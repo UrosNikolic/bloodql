@@ -139,6 +139,13 @@ static bool simple(Session *s, Result *r, const char *sql) {
 // Runs one statement and keeps its rows up to `max_rows`.
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     PGconn *c = s->conn;
+    const char *no = q->flags & BQL_READ_ONLY ? reaches_out(st->sql, 'p') : NULL;
+    if (no) {
+        result_fail(r, BQL_ERROR, no);
+        free(r->code);
+        r->code = copy_text("reading");
+        return false;
+    }
     if (!PQsendQueryParams(c, st->sql, (int)st->params, NULL, st->values, NULL, NULL, 0)) {
         failure(s, r, NULL);
         return false;

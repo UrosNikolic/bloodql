@@ -655,6 +655,7 @@ gone:
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     Conn *c = s->conn;
     const char *no = q->flags & BQL_READ_ONLY ? not_reading(st->sql) : NULL;
+    if (!no && q->flags & BQL_READ_ONLY) no = reaches_out(st->sql, 'm');
     if (no) {
         result_fail(r, BQL_ERROR, no);
         free(r->code);

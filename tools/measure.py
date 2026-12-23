@@ -505,12 +505,15 @@ def query_editor(display, mouse, system, env):
         control("End")
         control("Return")
         confirm("QUERY-03", "An error leaves no older rows under it", picture().area(*rows) == failed.area(*rows))
+        display.keys("End")
         before = picture()
         control("a")
         write("x")
         control("z")
         control("End")
         control("Return")
+        time.sleep(0.4)
+        display.keys("End")
         confirm("QUERY-04", "Undo brings back text typed over", picture().area(*code) == before.area(*code))
         control("a")
         write("delete from orders")
@@ -954,6 +957,98 @@ def clickhouse_in_the_window(display, mouse, system, env):
     ask("drop database window_test")
 
 
+def structure_editing(display, mouse, system, env):
+    """Columns changed, added and deleted in the Structure view of a Postgres table and of a SQLite file."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def click(*places):
+        for place in places:
+            mouse.click(*place)
+            time.sleep(0.45)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def connect(link):
+        mouse.click(180, 68)
+        time.sleep(0.4)
+        write(link)
+        display.keys("Return")
+        time.sleep(1.5)
+        click((1377, 68))
+        time.sleep(0.5)
+
+    def ask(sql):
+        return lab.psql("pg19", "-tAc", sql, database="window_shape").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_shape", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_shape", database="postgres")
+    lab.psql("pg19", "-qc", "create table items (id int primary key, name text not null, size int, old text); insert into items values (1, 'x', 5, 'o')", database="window_shape")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        connect(lab.link("pg19", "window_shape"))
+        # Renames a column and makes it required, then adds one, and saves both together.
+        click((400, 214))
+        write("_cm")
+        click((480, 365), (1380, 365), (1298, 116))
+        write("tag")
+        click((870, 152))
+        write("text")
+        click((1380, 265))
+        picture("structure")
+        before = ask("select string_agg(attname, ' ' order by attnum) from pg_attribute where attrelid = 'items'::regclass and attnum > 0")
+        click((1368, 22))
+        picture("structure-review")
+        click((1027, 562))
+        time.sleep(1)
+        picture("structure-after")
+        after = ask("select string_agg(attname || case when attnotnull then '!' else '' end, ' ' order by attnum) from pg_attribute where attrelid = 'items'::regclass and attnum > 0")
+        confirm("ALTER-06", "A column renamed, made required and another added in the window arrive in Postgres together", (before, after) == ("id name size old", "id! name! size_cm! old tag"))
+        confirm("ALTER-06", "The app is still running", run.alive())
+    lab.psql("pg19", "-qc", "drop database window_shape", database="postgres")
+
+    file = os.path.join(display.env["BLOODQL_HOME"], "shape.db")
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    with sqlite3.connect(file) as db:
+        db.executescript("create table items (id integer primary key, name text not null, size int, old text); create index by_name on items (name); insert into items values (1, 'x', 5, 'o')")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        connect(file)
+        click((400, 214), (480, 297), (1380, 297), (1368, 22), (1027, 526))
+        time.sleep(1)
+        with sqlite3.connect(file) as db:
+            columns = [(row[1], row[3]) for row in db.execute("pragma table_info(items)")]
+            kept = db.execute("select * from items").fetchall(), [row[0] for row in db.execute("select name from sqlite_schema where type = 'index'")]
+        confirm("ALTER-06", "A SQLite column made required in the window rebuilds the table and keeps its rows and index", columns == [("id", 0), ("name", 1), ("size", 1), ("old", 0)] and kept == ([(1, "x", 5, "o")], ["by_name"]))
+
+
+def blinking_caret(display, mouse, system, env):
+    """The caret of a text field fades in and out, and costs next to nothing."""
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.6)
+        mouse.move(700, 30)
+        seen, until = [], time.time() + 2.6
+        while time.time() < until:
+            raw = subprocess.run(["grim", "-t", "ppm", "-g", "446,458 6x30", "-"], env=display.env, capture_output=True).stdout[-6 * 30 * 3:]
+            # The brightest spot above the letters, where only the caret reaches.
+            seen.append(max(raw[y * 18 + x * 3] for y in range(5, 8) for x in range(6)))
+        confirm("CARET-01", "The caret goes away and comes back, softly", max(seen) > 200 and min(seen) < 60 and any(70 < one < 190 for one in seen))
+        tall = 0
+        while tall == 0 and time.time() < until + 2:
+            raw = subprocess.run(["grim", "-t", "ppm", "-g", "446,458 6x30", "-"], env=display.env, capture_output=True).stdout[-6 * 30 * 3:]
+            columns = [sum(raw[y * 18 + x * 3] > 200 for y in range(30)) for x in range(6)]
+            tall = max(columns) if max(columns) > 12 else 0
+        confirm("CARET-01", "The caret is as tall as the letters, not the box", 14 <= tall <= 19)
+
+
 def ask_for_a_password(display, mouse, system, env):
     """A saved connection on a computer without a keyring."""
     home = display.env["BLOODQL_HOME"]
@@ -1069,6 +1164,8 @@ def main():
         (None, ask_for_a_password),
         (None, mysql_in_the_window),
         (None, clickhouse_in_the_window),
+        (None, structure_editing),
+        (None, blinking_caret),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

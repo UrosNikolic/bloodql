@@ -1,0 +1,181 @@
+Give the caret in text fields the height of the letters, make it slimmer, and let it fade in and out.
+It repaints only while it fades, and rests after half a minute without typing.
+
+diff --git a/pkg/ui/app/runner.blood b/pkg/ui/app/runner.blood
+index 3d8960a..4c46c44 100644
+--- a/pkg/ui/app/runner.blood
++++ b/pkg/ui/app/runner.blood
+@@ -2107,7 +2107,13 @@ priv fn queue_due_timer_ticks<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, host
+         }
+         let s_now = r.live[wi].session.now_ns()
+         let eff_now = if host_now > s_now { host_now } else { s_now }
+-        if latest_due_at_or_before(r.live[wi].session.scene.later, eff_now) is .Some(max_due) {
++        let due = latest_due_at_or_before(r.live[wi].session.scene.later, eff_now)
++        // A caret that is about to change needs a frame as well.
++        if r.live[wi].session.scene.eph.caret_shows() {
++            let blink = r.live[wi].session.scene.eph.caret_due
++            if blink != 0u64 && blink <= eff_now && (match due { .Some(at) => blink > at, .None => true }) { due = .Some(blink) }
++        }
++        if due is .Some(max_due) {
+             let seq = r.live[wi].seq
+             let cover_ns = if s_now > max_due { s_now } else { max_due }
+             if !has_tick_covering(r, seq, polled_n, cover_ns) && r.ev_n < r.ev_buf.len() {
+diff --git a/pkg/ui/routing/ephemera.blood b/pkg/ui/routing/ephemera.blood
+index 0d2f22e..25666e6 100644
+--- a/pkg/ui/routing/ephemera.blood
++++ b/pkg/ui/routing/ephemera.blood
+@@ -148,6 +148,12 @@ pub struct Ephemera {
+     pointer_y: f32
+     pointer: ui.engine.Pointer = .Away
+     caret: Option<ui.engine.Caret>
++    /// Where the caret was last painted and since when, so it stays solid while it moves.
++    caret_seen: Option<ui.engine.Caret> = .None
++    caret_since: u64 = 0
++    /// When the caret looks different next, or zero when it stays as it is.
++    caret_due: u64 = 0
++    caret_alpha: f32 = 1.0
+     selection: Option<ui.engine.Selection>
+     declared_selection: Option<ui.engine.DeclaredSelection> = .None
+     deferred_selection: Option<ui.engine.DeclaredSelection> = .None
+@@ -499,3 +505,47 @@ pub fn Ephemera.pan(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, vi
+     let moving = if spring is .Some(_) { y } else { ui.engine.clamp(y, top) }
+     scroll_set(mut e, id, ui.engine.Sprung.from(spring, ui.motion.Pose { x: moving, v: 0.0 }, ui.engine.clamp(y, top), t_ns, 0.01), t_ns)
+ }
++
++/// How long a caret stays solid, fades, stays away and fades back, in nanoseconds.
++priv const CARET_SOLID_NS: u64 = 560_000_000
++priv const CARET_FADE_NS: u64 = 160_000_000
++priv const CARET_AWAY_NS: u64 = 260_000_000
++priv const CARET_STEP_NS: u64 = 20_000_000
++/// After this long without typing it stays solid, so a forgotten window can sleep.
++priv const CARET_REST_NS: u64 = 30_000_000_000
++
++/// Whether an editable field shows a caret right now.
++@budget(max_heap_allocs: 0)
++pub fn Ephemera.caret_shows(e: ui.engine.Ephemera) -> bool {
++    match e.caret { .Some(c) => !c.field.is_none() && e.focus == c.field, .None => false }
++}
++
++/// Works out how strong the caret is at `now_ns` and when it changes next. `fades` is false when motion is off.
++@budget(max_heap_allocs: 0)
++pub fn Ephemera.caret_beat(mut e: ui.engine.Ephemera, now_ns: u64, fades: bool) {
++    e.caret_alpha = 1.0
++    e.caret_due = 0
++    if !e.caret_shows() { e.caret_seen = .None; return }
++    let same = match (e.caret, e.caret_seen) { (.Some(a), .Some(b)) => a.field == b.field && a.at == b.at, _ => false }
++    if !same || e.caret_since == 0u64 || now_ns < e.caret_since { e.caret_since = now_ns }
++    e.caret_seen = e.caret
++    let gone = now_ns - e.caret_since
++    if gone >= CARET_REST_NS { return }
++    let round = CARET_SOLID_NS + CARET_FADE_NS + CARET_AWAY_NS + CARET_FADE_NS
++    let at = gone % round
++    let start = now_ns - at
++    let away = CARET_SOLID_NS + CARET_FADE_NS
++    let back = away + CARET_AWAY_NS
++    if at < CARET_SOLID_NS { e.caret_due = start + CARET_SOLID_NS; return }
++    if at >= away && at < back { e.caret_alpha = 0.0; e.caret_due = start + back; return }
++    if !fades {
++        e.caret_alpha = if at < away { 0.0 } else { 1.0 }
++        e.caret_due = start + (if at < away { back } else { round })
++        return
++    }
++    let into = if at < away { at - CARET_SOLID_NS } else { at - back }
++    let x = into.to_f32() / CARET_FADE_NS.to_f32()
++    let eased = x * x * (3.0 - 2.0 * x)
++    e.caret_alpha = if at < away { 1.0 - eased } else { eased }
++    e.caret_due = now_ns + CARET_STEP_NS
++}
+diff --git a/pkg/ui/slab/field.blood b/pkg/ui/slab/field.blood
+index 9e6a44f..dc5e3f7 100644
+--- a/pkg/ui/slab/field.blood
++++ b/pkg/ui/slab/field.blood
+@@ -226,7 +226,8 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
+         let at = shown.presented[i]
+         if !(f.kind is .SingleLine) { continue }
+         let st = shown.style[i]
+-        let caret_color = field_caret_color(decl, shown.style.view_of(), i)
++        let full_ink = field_caret_color(decl, shown.style.view_of(), i)
++        let caret_color = ui.Color { a: full_ink.a * eph.caret_alpha, ..full_ink }
+         let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+         let value_len = f.value_len
+         let text_at = decl.text_at[i]
+@@ -262,8 +263,12 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
+         }
+         let room = if tr.w > 1.5 { tr.w - 1.5 } else { 0.0 }
+         let margin = if room * 0.2 > 14.0 { 14.0 } else if room * 0.2 > 0.0 { room * 0.2 } else { 0.0 }
+-        let oy = tr.y - at.y
+-        let h = if tr.h > 0.0 { tr.h } else { at.h }
++        // As tall as the letters and not the whole box.
++        let box_h = if tr.h > 0.0 { tr.h } else { at.h }
++        let size_pt = decl.font[i].size_pt
++        let line_h = if size_pt > 0.0 { size_pt * 1.35 } else { box_h }
++        let h = if line_h < box_h { line_h } else { box_h }
++        let oy = tr.y - at.y + (box_h - h) * 0.5
+         if pre_info is .Some((plen, p_cs, p_ce)) {
+             let base = text_at.to_u64()
+             let avail = field_span_avail(bytes, text_at, value_len)
+@@ -328,7 +333,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
+             if clause_lo == clause_hi {
+                 shown.field_paints.push(ui.engine.PaintAt {
+                     node: f.node
+-                    mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
++                    mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.0, h), fill: caret_color }
+                     caret_ink: true
+                 })
+             }
+@@ -367,7 +372,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
+         let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
+         shown.field_paints.push(ui.engine.PaintAt {
+             node: f.node
+-            mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
++            mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.0, h), fill: caret_color }
+             caret_ink: true
+         })
+         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
+diff --git a/pkg/ui/step.blood b/pkg/ui/step.blood
+index 569988e..dab469c 100644
+--- a/pkg/ui/step.blood
++++ b/pkg/ui/step.blood
+@@ -331,9 +331,11 @@ pub fn Scene.wants_frame_now<Msg>(w: ui.Scene<Msg>) -> bool {
+ @budget(max_heap_allocs: 0)
+ pub fn Scene.next_deadline_ns<Msg>(w: ui.Scene<Msg>) -> Option<u64> {
+     let n = w.later.len()
+-    if n == 0u64 { return .None }
++    let blink = if w.eph.caret_shows() { w.eph.caret_due } else { 0u64 }
++    if n == 0u64 { return if blink == 0u64 { .None } else { .Some(blink) } }
+     let best = w.later[0u64].due_ns
+-    for i in 1u64..n {
++    if blink != 0u64 && blink < best { best = blink }
++    for i in 0u64..n {
+         let due = w.later[i].due_ns
+         if due < best { best = due }
+     }
+@@ -1281,6 +1283,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
+                 sync_scene_hover_sidecars(mut w)
+             }
+             ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
++            w.eph.caret_beat(w.now_ns, !(w.motion.pref is .Instant))
+             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
+             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
+             w.scroll_moved = false
+@@ -3749,7 +3752,7 @@ fn pop_due_timer<Msg>(mut w: ui.Scene<Msg>, now_ns: u64, mut i: u64, mut rem: u6
+ fn input_tick_need<Msg>(w: ui.Scene<Msg>) -> ui.engine.FrameKind {
+     if springing(w) { ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Motion } }
+     else if w.motion.sizing_busy(w.shown_ns) { ui.engine.FrameKind.Relayout }
+-    else { paint_if(moving(w)) }
++    else { paint_if(moving(w) || (w.eph.caret_due != 0u64 && w.eph.caret_shows() && w.now_ns >= w.eph.caret_due)) }
+ }
+ 
+ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> InputPlan<Msg> {
+diff --git a/pkg/ui/window/shell.blood b/pkg/ui/window/shell.blood
+index 9c41093..24cd436 100644
+--- a/pkg/ui/window/shell.blood
++++ b/pkg/ui/window/shell.blood
+@@ -436,6 +436,7 @@ priv fn live_relayout_apply(mut st: LiveRelayoutBox, target_host: u64, modal_ev:
+         if st.shown.has_hover_effects { ui.engine.refresh_hover_sidecars(st.decl, st.now_ns, mut st.shown) }
+     }
+     ui.engine.ensure_field_text(st.fields.view_of(), st.eph, mut st.shown)
++    st.eph.caret_beat(st.now_ns, !(st.motion.pref is .Instant))
+     ui.engine.refresh_field_chrome_host_text(st.decl, st.fields, st.stops.view_of(), st.laid, st.text, mut st.shown, st.eph)
+     ui.engine.project(st.decl, st.shown, false, mut st.out)
+     let _ = st.routing.prepare_at(mut st.latch, st.members, st.decl, st.laid, st.shown,

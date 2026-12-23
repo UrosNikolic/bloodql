@@ -70,6 +70,30 @@ with t as (
         (select string_agg(case when r = 0 then 'public' else pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(r)) end, ', ') from unnest(p.polroles) r) as who,
         concat(' using (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')', ' with check (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')') as rule
     from t join pg_catalog.pg_policy p on p.polrelid = t.oid
+), ix as (
+    select i.oid, i.relname, x.*, pg_catalog.pg_relation_size(i.oid) as size, coalesce(u.idx_scan, 0) as scans, i.relam, pg_catalog.pg_get_expr(x.indpred, x.indrelid) as part,
+        exists (select 1 from pg_catalog.pg_constraint k where k.conindid = i.oid and k.contype in ('p', 'u', 'x')) as owned
+    from t join pg_catalog.pg_index x on x.indrelid = t.oid join pg_catalog.pg_class i on i.oid = x.indexrelid left join pg_catalog.pg_stat_all_indexes u on u.indexrelid = i.oid where x.indisvalid and t.relkind = 'r'
+), twice as (
+    -- Only an index that another one can replace in full. 403 is btree, the only kind where the first columns can be used alone.
+    select distinct on (a.oid) a.oid, a.relname, a.size, b.relname as by, a.indkey = b.indkey as same from ix a join ix b on a.oid <> b.oid and a.relam = b.relam and a.indexprs is null and b.indexprs is null and a.part is not distinct from b.part
+        and not a.owned and not a.indisunique and not a.indisreplident and not a.indisclustered and a.indnatts = a.indnkeyatts and a.indnatts <= b.indnkeyatts and (a.indnatts = b.indnatts or a.relam = 403)
+        and b.indkey::text || ' ' like a.indkey::text || ' %' and b.indclass::text || ' ' like a.indclass::text || ' %' and b.indcollation::text || ' ' like a.indcollation::text || ' %' and b.indoption::text || ' ' like a.indoption::text || ' %'
+        and (a.indnatts < b.indnatts or b.indisunique or b.owned or a.relname > b.relname)
+    order by a.oid, b.indnatts, b.relname
+), since as (
+    select stats_reset as at from pg_catalog.pg_stat_database where datname = current_database()
+), used as (
+    select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) as reads, n_live_tup as live, n_dead_tup as dead, greatest(last_vacuum, last_autovacuum) as cleaned from t join pg_catalog.pg_stat_all_tables u on u.relid = t.oid where t.relkind = 'r'
+), advice(at, name, kind, wants, words) as (
+    select 1, relname, 'not needed', '', concat(case when same then 'Does the same as ' else 'Starts the same as ' end, by, ', which can do its work. It takes ', pg_catalog.pg_size_pretty(size), '.') from twice
+    union all select 2, relname, 'never used', '', concat('The table was read ', reads, ' times since ', coalesce(to_char(since.at, 'YYYY-MM-DD'), 'the server began to count'), ', but never through this index. It takes ', pg_catalog.pg_size_pretty(size), '.')
+        from ix, used, since where scans = 0 and reads >= 100 and not owned and not indisunique and oid not in (select oid from twice)
+    union all select 3, k.conname, 'no index', cols.names, concat('No index starts with ', cols.names, ', so a delete from ', k.confrelid::regclass, ' has to read all of ', t.relname, '.')
+        from t join pg_catalog.pg_constraint k on k.conrelid = t.oid and k.contype = 'f' cross join lateral (select string_agg(a.attname, ', ' order by n) as names from unnest(k.conkey) with ordinality c(num, n) join pg_catalog.pg_attribute a on a.attrelid = t.oid and a.attnum = c.num) cols
+        where t.relkind = 'r' and not exists (select 1 from ix where part is null and (string_to_array(indkey::text, ' ')::int2[])[1:cardinality(k.conkey)] @> k.conkey)
+    union all select 4, t.relname, 'needs a vacuum', '', concat(dead, ' deleted rows still take space beside ', live, ' others. ', case when cleaned is null then 'It was never vacuumed.' else 'It was last vacuumed on ' || to_char(cleaned, 'YYYY-MM-DD') || '.' end)
+        from t, used where dead >= 1000 and dead > live * 0.2
 ), parts as (
     select string_agg('    ' || line, E',\n' order by a, b) as body from (
         select 1 as a, attnum::int as b, concat(pg_catalog.quote_ident(attname), ' ', kind, ' collate ' || sorts,
@@ -98,6 +122,8 @@ with t as (
     select 2, row_number() over (order by position(contype::text in 'pufxc'), conname), 'Keys and rules', conname, case contype when 'p' then 'primary key' when 'u' then 'unique' when 'f' then 'foreign key' when 'c' then 'check' else 'exclusion' end, case when not convalidated then 'not checked yet' end, def, pg_catalog.obj_description(oid, 'pg_constraint') from con
     union all
     select 3, row_number() over (order by relname), 'Indexes', relname, amname, concat_ws(', ', case when indisunique then 'unique' end, case when partial then 'partial' end, case when not indisvalid then 'broken' end, pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(oid)), case scans when 0 then 'never used' when 1 then 'used once' else 'used ' || scans || ' times' end), def, pg_catalog.obj_description(oid, 'pg_class') from idx
+    union all
+    select 3, 100000 + row_number() over (order by at, name), 'Suggestions', name, kind, wants, words, null from advice
     union all
     select 4, row_number() over (order by tgname), 'Triggers', tgname, '', case tgenabled when 'D' then 'off' when 'R' then 'on replicas only' when 'A' then 'always' end, def, null from trg
     union all

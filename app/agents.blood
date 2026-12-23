@@ -11,6 +11,8 @@ const MOST_BOARD: u64 = 400_000
 
 struct Server {
     folder: str
+    /// Where exported files go.
+    saves: str = ""
     agent: str = "An agent"
     sessions: Vec<(str, u64)> = []
     ticket: u64 = 0
@@ -66,6 +68,7 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "list_boards", about: "The saved boards.", takes: [], needs: 0, reads: true },
         Tool { name: "read_board", about: "The code of a saved board.", takes: [("name", "Its name")], needs: 1, reads: true },
         Tool { name: "render_board", about: "Draws a board and returns it as a picture, with every mistake named. Its queries run, and only read. Nothing is saved. Use it to look at your work, change the code, and look again.", takes: [on.clone(), ("code", "The code of the board. Leave it out to draw a saved one"), ("name", "Name of a saved board"), ("filters", "What to set the filters to, as in country=US; since=Last 7 days"), ("width", "Width in points, 1200 unless said"), ("theme", "dark or light, by default what the person uses")], needs: 1, reads: true },
+        Tool { name: "export_board", about: "Saves a board as a PDF report, a PNG or one HTML file, or one tile of it as PNG, SVG or CSV. Its queries run, and only read. The file is new and goes to the person's folder for downloads. The answer says where it is.", takes: [on.clone(), ("format", "pdf, png or html for a board, and png, svg or csv for a tile"), ("name", "Name of a saved board"), ("code", "The code of a board that is not saved"), ("tile", "The title of one tile"), ("filters", "What to set the filters to, as in render_board")], needs: 2, reads: true },
         Tool { name: "save_board", about: "Saves a board. The open window shows it at once. The last version of a board with the same name is kept aside. A board with a mistake in it is not saved.", takes: [("name", "Its name"), ("code", "The code of the board")], needs: 2, reads: false },
         Tool { name: "get_activity", about: "What the server is doing right now.", takes: [on.clone()], needs: 1, reads: true },
         Tool { name: "get_settings", about: "Every setting of the app, with what it can be.", takes: [], needs: 0, reads: true },
@@ -500,7 +503,8 @@ priv fn save_board(s: Server, args: std.json.Value) -> str needs { std.sys.Clock
 }
 
 /// Draws a board like the window would. The picture goes along with the text.
-priv fn render(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { No } {
+/// A board with the answers to its queries, and its code.
+priv fn answered(mut s: Server, args: std.json.Value) -> (bloodql.Boards, str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
     let home = readable(s, args)?
     let code = text_of(args, "code")
     if code == "" {
@@ -539,11 +543,42 @@ priv fn render(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
         b.asked[i].table = .Some(b.tables.len() - 1)
     }
     b.program = .Some(move p)
+    (move b, move code)
+}
+
+/// Saves a board or a tile as a file and says where it is.
+priv fn export(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { No } {
+    let form = std.text.upper(text_of(args, "format"))
+    let wanted = text_of(args, "tile")
+    let known = false
+    if wanted == "" { for one in bloodql.FORMS { if one == form { known = true } } } else { for one in bloodql.TILE_FORMS { if one == form { known = true } } }
+    if !known { fail No { why: if wanted == "" { "A board can be saved as pdf, png or html. Name a tile to save that as png, svg or csv." } else { "A tile can be saved as png, svg or csv." } } }
+    let (b, _code) = answered(mut s, args)?
+    let line: Option<u64> = .None
+    if wanted != "" {
+        let names = ""
+        if b.program is .Some(p) { for one in bloodql.board.tile_lines(p, b.own) {
+            let name = bloodql.tile_name(b, one)
+            if name == wanted && line is .None { line = .Some(one) }
+            names.push("${if names == "" { "" } else { ", " }}$name")
+        } }
+        if line is .None { fail No { why: "This board has no tile called $wanted. It has $names." } }
+    }
+    let name = if wanted != "" { wanted.clone() } else if text_of(args, "name") != "" { text_of(args, "name").clone() } else { "Board" }
+    let prefs = bloodql.settings.load(s.folder)
+    let when = bloodql.board.dated(std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0, "day_year")
+    let data = bloodql.exported(b, name, line, form, prefs.theme, 1200.0, when) catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }
+    let path = bloodql.put_file(s.saves, name, form, data.view_of()) catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }
+    "Saved as $path"
+}
+
+priv fn render(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { No } {
+    let (b, code) = answered(mut s, args)?
     let prefs = bloodql.settings.load(s.folder)
     let theme = match text_of(args, "theme") { "" => prefs.theme.clone(), other => other }
     let t = bloodql.tints(theme)
     let w = std.f64.max(number_of(args, "width", 1200, 3000).to_f64(), 320.0)
-    let (shots, tall) = bloodql.shots_of(b, w, w, .None, t)
+    let (shots, tall) = bloodql.shots_of(b, w, w, .None, 0.0, t)
     if shots.len() == 0 { fail No { why: "This board has nothing on it yet." } }
     let sheets: Vec<bloodql.picture.Sheet> = []
     let wrong = ""
@@ -670,6 +705,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
         }
         "read_board" => board_text(s, text_of(args, "name"))?
         "render_board" => render(mut s, args)?
+        "export_board" => export(mut s, args)?
         "save_board" => save_board(s, args)?
         "get_activity" => {
             let c = readable(s, args)?
@@ -755,8 +791,8 @@ pub fn calls(folder: str, most: u64) -> Vec<Call> needs { std.sys.Fs } {
 }
 
 /// Answers messages, one a line, until the agent closes the input.
-pub fn serve(folder: str) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    let s = Server { folder: folder.clone() }
+pub fn serve(folder: str, saves: str) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let s = Server { folder: folder.clone(), saves: saves.clone() }
     // Only the newest calls are kept.
     let log = std.sys.Fs.read_text("$folder/agents.log") catch { _ => "" }
     if log.len() > 4_000_000 {
@@ -788,7 +824,7 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
         bloodql.db.Engines.free(done.handle)
         bloodql.db.Engines.close(made)
         assert bloodql.store.save(dir, [c.clone(), bloodql.connection.Connection { id: "two", name: "Closed", kind: .Sqlite, file: "$dir/shop.db", agents: .Off, access: .Ask }])
-        let s = Server { folder: dir.clone() }
+        let s = Server { folder: dir.clone(), saves: "$dir/exports" }
         let wrong = ""
         for (tool, args, want) in [
             ("list_connections", "", "Shop"),
@@ -823,6 +859,11 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
             ("read_board", "\"name\":\"../connections\"", "\"isError\":true"),
             ("read_board", "\"name\":\"People\"", "Hello"),
             ("render_board", "\"name\":\"People\"", "1 tiles"),
+            ("export_board", "\"format\":\"pdf\",\"name\":\"People\"", "/exports/People.pdf"),
+            ("export_board", "\"format\":\"pdf\",\"name\":\"People\"", "/exports/People 2.pdf"),
+            ("export_board", "\"format\":\"csv\",\"tile\":\"Rows/all\",\"code\":\"table \\\"Rows/all\\\" { sql select 1 as one\\n}\"", "/exports/Rows all.csv"),
+            ("export_board", "\"format\":\"csv\",\"name\":\"People\"", "Name a tile"),
+            ("export_board", "\"format\":\"svg\",\"tile\":\"Nobody\",\"name\":\"People\"", "no tile called Nobody"),
             ("get_activity", "", "no server to ask"),
             ("get_settings", "", "theme"),
             // These wait for a person, and no window is open.

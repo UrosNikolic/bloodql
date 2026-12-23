@@ -1604,6 +1604,28 @@ def arranging_boards(display, mouse, system, env):
         display.keys("Escape")
         time.sleep(1.0)
         confirm("BOARD-27", "Full screen shows only the board, and Escape goes back", run.alive() and alone != around and display.picture().area(0, 0, 300, 860) == around)
+        # Exporting the board, and one tile of it.
+        exports = os.path.join(display.env["BLOODQL_HOME"], "exports")
+        mouse.click(1228, 68)
+        time.sleep(0.3)
+        picture("export-menu")
+        mouse.click(1228, 114)
+        time.sleep(0.8)
+        picture("export-done")
+        mouse.move(1200, 300)
+        time.sleep(0.3)
+        picture("export-tile")
+        mouse.click(1391, 130)
+        time.sleep(0.3)
+        picture("export-tile-menu")
+        mouse.click(1350, 236)
+        time.sleep(0.6)
+        made = {n: open(os.path.join(exports, n), "rb").read() for n in os.listdir(exports)} if os.path.isdir(exports) else {}
+        confirm("BOARD-31", "Export saves the board as a PDF", run.alive() and made.get("Desk.pdf", b"")[:5] == b"%PDF-" and made["Desk.pdf"].rstrip().endswith(b"%%EOF"))
+        if shutil.which("pdftotext"):
+            words = subprocess.run(["pdftotext", os.path.join(exports, "Desk.pdf"), "-"], capture_output=True, text=True).stdout
+            confirm("BOARD-31", "The words of the PDF can be found", all(w in words for w in ("Desk", "Three", "22")))
+        confirm("BOARD-31", "The button of a tile saves its rows as a CSV", made.get("Three.csv", b"").split(b"\r\n")[1:3] == [b"a,4", b"b,7"])
         # Boards stand in the list by name, so Joined is the second and Plain the third.
         mouse.click(150, 177)
         time.sleep(0.8)

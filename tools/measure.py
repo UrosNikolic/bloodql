@@ -14,6 +14,7 @@ import sqlite3
 import socket
 import statistics
 import struct
+import threading
 import subprocess
 import sys
 import tempfile
@@ -1049,6 +1050,138 @@ def blinking_caret(display, mouse, system, env):
         confirm("CARET-01", "The caret is as tall as the letters, not the box", 14 <= tall <= 19)
 
 
+# Where to click on the Agents screen and in the windows an agent opens.
+AGENT_READS, AGENT_ASKS = (1132, 364), (1210, 364)
+AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 558), (990, 537)
+
+
+class Agent:
+    """Talks to `bloodql mcp` the way Claude Code does."""
+
+    def __init__(self, env):
+        self.process = subprocess.Popen([APP, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True)
+        self.count = 0
+        self.heard = []
+        self.ask("initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code"}, "capabilities": {}})
+        self.process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        self.process.stdin.flush()
+
+    def ask(self, method, params):
+        self.count += 1
+        self.process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.count, "method": method, "params": params}) + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        self.heard.append(line)
+        return json.loads(line)["result"]
+
+    def call(self, tool, **arguments):
+        """Whether it worked, and what was said."""
+        answer = self.ask("tools/call", {"name": tool, "arguments": arguments})
+        return not answer["isError"], answer["content"][0]["text"]
+
+    def later(self, tool, **arguments):
+        """Calls something a person has to allow first. Join the thread, then read the list."""
+        said = []
+        thread = threading.Thread(target=lambda: said.extend(self.call(tool, **arguments)), daemon=True)
+        thread.start()
+        return thread, said
+
+
+def an_agent_at_work(display, mouse, system, env):
+    """An agent adds a connection, reads, and changes things a person allows."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def click(x, y, wait=0.6):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(sql):
+        return lab.psql("pg19", "-tAc", sql, database="window_agent").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_agent with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_agent", database="postgres")
+    ask("create table people (id int primary key, name text not null); create table orders (id int primary key, person_id int references people, total numeric); insert into people values (1, 'Ana'), (2, 'Bo'); insert into orders values (1, 1, 9.5)")
+    link = "postgres://postgres@127.0.0.1:56419/window_agent"
+    # There is no keyring here, so the driver is given the password its own way.
+    agent = Agent({**display.env, "PGPASSWORD": lab.PASSWORD})
+    try:
+        closed = agent.call("add_connection", link=link, reason="Test")
+        confirm("AGENT-01", "Without a window nobody can allow anything, and the agent is told so", not closed[0] and "not open" in closed[1])
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            waits, said = agent.later("add_connection", link=link, reason="You asked for the shop database.", name="Shop", label="local")
+            time.sleep(1)
+            picture("agent-connection")
+            mouse.click(860, 527)
+            time.sleep(0.3)
+            subprocess.run(["wtype", "-s", "150", "--", lab.PASSWORD], env=display.env, check=True)
+            time.sleep(0.3)
+            click(940, 654, 1.5)
+            waits.join(3)
+            confirm("AGENT-01", "A connection an agent prepared is saved once a person adds the password", bool(said) and said[0] and '"Shop"' in agent.call("list_connections")[1])
+            confirm("AGENT-02", "A new connection is closed to agents", not agent.call("run_query", connection="Shop", sql="select 1")[0])
+            click(33, 275)
+            picture("agent-page")
+            # Read, then ask to change.
+            click(*AGENT_READS)
+            read = agent.call("run_query", connection="Shop", sql="select * from people order by id")
+            wrote = agent.call("run_query", connection="Shop", sql="update people set name = 'x'")
+            confirm("AGENT-02", "With reading allowed an agent gets rows, and the database refuses a change", read[0] and '["1","Ana"]' in read[1] and not wrote[0] and "read-only" in wrote[1])
+            confirm("AGENT-02", "Reading does not allow asking for changes", not agent.call("propose_change", connection="Shop", reason="x", changes=[{"sql": "drop table orders"}])[0])
+            path = agent.call("find_path", connection="Shop", **{"from": "orders", "to": "people"})
+            confirm("AGENT-03", "An agent finds how tables join, and what they look like", path[0] and "join" in path[1] and "foreign key" in agent.call("describe_table", connection="Shop", table="orders")[1])
+            click(*AGENT_ASKS)
+            change = [{"sql": "update people set name = 'Eva' where id = 1", "rows": 1}, {"sql": "alter table people add column age int"}]
+            waits, said = agent.later("propose_change", connection="Shop", reason="Ana asked for a new name.", changes=change)
+            time.sleep(1.2)
+            picture("agent-change")
+            before = ask("select name from people where id = 1")
+            click(*AGENT_DENIES)
+            waits.join(3)
+            confirm("AGENT-04", "Nothing changes when a person says no", said[:1] == [False] and before == "Ana" == ask("select name from people where id = 1"))
+            waits, said = agent.later("propose_change", connection="Shop", reason="Ana asked for a new name.", changes=change)
+            time.sleep(1.2)
+            click(*AGENT_ALLOWS)
+            waits.join(3)
+            confirm("AGENT-04", "What a person allows runs, all of it", said[:1] == [True] and ask("select name || coalesce(age::text, '?') from people where id = 1") == "Eva?")
+            waits, said = agent.later("propose_change", connection="Shop", reason="Wrong count.", changes=[{"sql": "delete from orders", "rows": 5}])
+            time.sleep(1.2)
+            picture("agent-one")
+            click(*AGENT_ALLOWS_ONE)
+            waits.join(3)
+            confirm("AGENT-04", "Another number of rows than allowed changes nothing", said[:1] == [False] and ask("select count(*) from orders") == "1")
+            waits, said = agent.later("change_setting", name="theme", value="light", reason="You like it bright.")
+            time.sleep(1.2)
+            picture("agent-setting")
+            click(*AGENT_ALLOWS_SETTING, 1)
+            waits.join(3)
+            picture("agent-after")
+            confirm("AGENT-05", "A setting an agent changes shows at once in the open window", said[:1] == [True] and sum(display.picture().at(330, 860)) > 700)
+            quits = Agent({**display.env, "PGPASSWORD": lab.PASSWORD})
+            quits.process.stdin.write('{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"change_setting","arguments":{"name":"theme","value":"dark","reason":"x"}}}\n')
+            quits.process.stdin.flush()
+            waiting = os.path.join(display.env["BLOODQL_HOME"], "requests")
+            time.sleep(0.6)
+            asked = len(os.listdir(waiting))
+            quits.process.stdin.close()
+            quits.process.wait(5)
+            confirm("AGENT-06", "The question of an agent that quit goes away with it", asked == 1 and os.listdir(waiting) == [])
+            with open(os.path.join(display.env["BLOODQL_HOME"], "agents.log")) as f:
+                log = f.read()
+            confirm("AGENT-06", "Every call is in the log, and no password is anywhere", log.count("\n") >= len([one for one in agent.heard if '"content"' in one]) and lab.PASSWORD not in log + "".join(agent.heard))
+            confirm("AGENT-06", "The app is still running", run.alive())
+    finally:
+        agent.process.stdin.close()
+        gone = agent.process.wait(5)
+        confirm("AGENT-06", "The agent's side ends when the agent does", gone == 0)
+    lab.psql("pg19", "-qc", "drop database window_agent with (force)", database="postgres")
+
+
 def ask_for_a_password(display, mouse, system, env):
     """A saved connection on a computer without a keyring."""
     home = display.env["BLOODQL_HOME"]
@@ -1166,6 +1299,7 @@ def main():
         (None, clickhouse_in_the_window),
         (None, structure_editing),
         (None, blinking_caret),
+        (None, an_agent_at_work),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

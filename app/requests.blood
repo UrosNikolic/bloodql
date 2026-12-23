@@ -1,0 +1,136 @@
+/// What agents ask a person to allow. Both sides use small files in the `requests` folder, so the
+/// agent's side never gets more than a yes or a no.
+namespace bloodql.requests
+
+/// One statement, and the number of rows it has to change. Any other number changes nothing.
+@derive(Eq)
+pub struct Change { pub sql: str, pub rows: Option<u32> }
+
+@derive(Eq)
+pub struct Request {
+    pub id: str = ""
+    pub agent: str = ""
+    pub at: i64 = 0
+    /// Why, in the agent's own words.
+    pub reason: str = ""
+    /// The connection to change something in, or empty for a new connection.
+    pub connection: str = ""
+    pub changes: Vec<Change> = []
+    /// A connection the agent prepared, as it would be saved. Never holds a password.
+    pub prepared: str = ""
+    /// Settings to change, one `name = value` a line.
+    pub settings: str = ""
+}
+
+/// How long an agent waits for an answer.
+pub const PATIENCE_MS: u64 = 300_000
+
+priv fn quote(text: str) -> str { toml.format_toml_string(text) }
+
+pub fn Request.write(r: Request) -> str {
+    let out = "agent = ${quote(r.agent)}\nat = ${r.at}\nreason = ${quote(r.reason)}\nconnection = ${quote(r.connection)}\nprepared = ${quote(r.prepared)}\nsettings = ${quote(r.settings)}\n"
+    for c in r.changes { out.push("\n[[change]]\nsql = ${quote(c.sql)}\n${match c.rows { .Some(n) => "rows = $n\n", .None => "" }}") }
+    out
+}
+
+pub fn read(id: str, text: str) -> Option<Request> {
+    let doc = toml.parse(text) catch { _ => return .None }
+    let out = Request {
+        id: id.clone()
+        agent: doc.get_str("agent") ?? ""
+        at: doc.get_int("at") ?? 0
+        reason: doc.get_str("reason") ?? ""
+        connection: doc.get_str("connection") ?? ""
+        prepared: doc.get_str("prepared") ?? ""
+        settings: doc.get_str("settings") ?? ""
+    }
+    let items = doc.get_array("change") ?? Vec.new()
+    for item in items {
+        let rows: Option<u32> = match item.get_int("rows") { .Some(n) => .Some(n.to_u32()), .None => .None }
+        out.changes.push(Change { sql: item.get_str("sql") ?? "", rows })
+    }
+    .Some(out)
+}
+
+/// Every statement as one text. The answer repeats it, so what runs is exactly what was read.
+pub fn Request.whole(r: Request) -> str {
+    let out = ""
+    for c in r.changes { out.push("${c.sql}\n;;\n${match c.rows { .Some(n) => "$n", .None => "any" }}\n") }
+    out.push(r.prepared)
+    out.push(r.settings)
+    out
+}
+
+/// Requests that still wait, the oldest first. Ones nobody waits for any more are removed.
+pub fn waiting(folder: str, now: i64) -> Vec<Request> needs { std.sys.Fs } {
+    let out: Vec<Request> = []
+    let all = std.sys.Fs.list("$folder/requests") catch { _ => return out }
+    for e in all {
+        let old = (std.sys.Fs.stat("$folder/requests/${e.name}") catch { _ => continue }).modified.ns < now - 660_000_000_000
+        if old {
+            std.sys.Fs.remove("$folder/requests/${e.name}") catch { _ => () }
+            continue
+        }
+        if !std.text.ends_with(e.name, ".toml") { continue }
+        let id = e.name[0..e.name.len() - 5].clone()
+        if std.sys.Fs.exists("$folder/requests/$id.answer") catch { _ => true } { continue }
+        if read(id, std.sys.Fs.read_text("$folder/requests/${e.name}") catch { _ => continue }) is .Some(r) {
+            let k = out.len()
+            while k > 0 && out[k - 1].at > r.at { k -= 1 }
+            out.insert(k, r.clone()) catch { _ => () }
+        }
+    }
+    out
+}
+
+pub fn answer(folder: str, r: Request, yes: bool) needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic("$folder/requests/${r.id}.answer", if yes { "yes\n${r.whole()}" } else { "no" }) catch { _ => () }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Answer { Yes, No, Nobody }
+
+/// Asks and waits. Only an answer that repeats the request word for word counts as a yes. When the
+/// agent quits, its question goes away with it.
+pub fn ask(folder: str, r: Request, ms: u64) -> Answer needs { std.sys.Clock, std.sys.Fs, bloodql.db.Engines } {
+    bloodql.store.make_folder("$folder/requests")
+    let path = "$folder/requests/${r.id}"
+    std.sys.Fs.write_atomic("$path.toml", r.write()) catch { _ => return .Nobody }
+    let out: Answer = .Nobody
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        let said = std.sys.Fs.read_text("$path.answer") catch { _ => "" }
+        if said != "" {
+            out = if said == "yes\n${r.whole()}" { .Yes } else { .No }
+            break
+        }
+        if bloodql.db.Engines.alone() == 1 { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Fs.remove("$path.toml") catch { _ => () }
+    std.sys.Fs.remove("$path.answer") catch { _ => () }
+    out
+}
+
+test "ASK-01 a request comes back the same, and only the very same text is a yes" {
+    let r = Request { id: "x", agent: "claude \"code\"", at: 5, reason: "two\nlines", connection: "c", changes: [Change { sql: "update t set a = 'é\\n;;'", rows: .Some(3) }, Change { sql: "drop table t", rows: .None }] }
+    assert read("x", r.write()) == .Some(r.clone())
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_ask")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        assert ask(dir, r, 1) == .Nobody
+        assert waiting(dir, 0).len() == 0
+        let other = r.clone()
+        other.changes[0].rows = .Some(4)
+        answer(dir, other, true)
+        assert ask(dir, r, 1000) == .No
+        answer(dir, r, true)
+        assert ask(dir, r, 1000) == .Yes
+        answer(dir, r, false)
+        assert ask(dir, r, 1000) == .No
+        std.sys.Fs.write_atomic("$dir/requests/x.toml", r.write())?
+        assert waiting(dir, 0) == [r.clone()]
+        answer(dir, r, true)
+        assert waiting(dir, 0).len() == 0
+    } }
+}

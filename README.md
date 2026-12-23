@@ -1,6 +1,6 @@
 # BloodQL
 
-A desktop database client written in [Blood](https://github.com/anomalyco/blood). This is the first speed test, one window with the real sidebar and a table of a million made-up orders held in memory. It does not connect to a database yet.
+A desktop database client for PostgreSQL, MySQL, SQLite and ClickHouse, written in [Blood](https://github.com/anomalyco/blood). It is still being built. You can browse and edit rows, change tables, write SQL, see a diagram of the schema, and let coding agents work with your databases while you allow every change.
 
 ```sh
 bin/setup       # once, and again after pulling
@@ -9,6 +9,14 @@ bin/test        # unit tests
 bin/regression  # every scenario in tests/scenarios, on Linux
 bin/measure     # only speed, memory and mouse checks, on Linux
 ```
+
+To connect Claude Code, open Agents in the app and copy the line it shows, or run this from the project folder.
+
+```sh
+claude mcp add --scope user bloodql -- "$PWD/build/bloodql" mcp
+```
+
+Then ask it to add a connection. BloodQL opens the filled in form, and you type the password and save. New connections are closed to agents until you allow them under Agents.
 
 What we are building is in [docs/PRD.md](docs/PRD.md).
 

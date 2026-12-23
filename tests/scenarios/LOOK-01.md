@@ -4,4 +4,4 @@
 
 **Expected.** Values are in the usual text colour and empty ones are faint. Colour marks only what is chosen, changed, new, removed or wrong.
 
-**Checked by.** The window by hand
+**Checked by.** `bin/measure` for Postgres in the dark theme, and the window by hand for the rest

@@ -1,0 +1,300 @@
+/// Open queries as tabs. The one on screen lives in the state itself, and the others wait here with their
+/// text, their rows and their own session, so a slow query never holds up another tab.
+namespace bloodql
+
+struct Desk {
+    query: str = ""
+    code: bloodql.editor.Editor = bloodql.editor.empty()
+    top: u64 = 0
+    left: u64 = 0
+    unkept: bool = false
+    pane: Pane = Pane {}
+    session: u64 = 0
+    wants: u64 = 0
+    said: str = ""
+    failed: bool = false
+    ran_from: Vec<u64> = []
+    running: Vec<str> = []
+    writes: bool = false
+    confirm: bool = false
+    /// Only looked at so far, so the next query that is opened takes its place.
+    fresh: bool = false
+    /// Its text is still only in its file.
+    asleep: bool = false
+    /// Something finished here while another tab was on screen.
+    news: bool = false
+}
+
+/// Changes places with a waiting tab. It works from every screen, since each keeps the query somewhere else.
+priv fn exchange(mut s: State, mut d: Desk) {
+    d.query = std.mem.replace(mut s.prefs.query, d.query.clone())
+    if s.screen == .Boards {
+        let code = std.mem.replace(mut d.code, bloodql.editor.empty())
+        d.code = std.mem.replace(mut s.spare, move code)
+        let top = d.top
+        d.top = s.spare_top
+        s.spare_top = top
+        d.left = 0
+    } else {
+        let code = std.mem.replace(mut d.code, bloodql.editor.empty())
+        d.code = std.mem.replace(mut s.code, move code)
+        let (top, left) = (d.top, d.left)
+        d.top = s.code_top
+        d.left = s.code_left
+        s.code_top = top
+        s.code_left = left
+    }
+    let showing = s.screen == .Queries
+    if showing { swap(mut s) }
+    let pane = std.mem.replace(mut d.pane, Pane {})
+    d.pane = std.mem.replace(mut s.other, move pane)
+    if showing { swap(mut s) }
+    let (unkept, session, wants) = (d.unkept, d.session, d.wants)
+    d.unkept = s.unkept
+    d.session = s.own
+    d.wants = s.wants_query
+    s.unkept = unkept
+    s.own = session
+    s.wants_query = wants
+    let (failed, writes, confirm, fresh) = (d.failed, d.writes, d.confirm, d.fresh)
+    d.failed = s.failed
+    d.writes = s.writes
+    d.confirm = s.confirm
+    d.fresh = s.fresh
+    s.failed = failed
+    s.writes = writes
+    s.confirm = confirm
+    s.fresh = fresh
+    d.said = std.mem.replace(mut s.said, d.said.clone())
+    d.ran_from = std.mem.replace(mut s.ran_from, d.ran_from.clone())
+    d.running = std.mem.replace(mut s.running, d.running.clone())
+}
+
+/// Brings a tab into the state without saving anything. The slot of the one on screen stays empty.
+fn turn_to(mut s: State, i: u64) {
+    if i == s.desk || i >= s.desks.len() { return }
+    for at in [s.desk, i] {
+        let d = std.mem.replace(mut s.desks[at], Desk {})
+        exchange(mut s, mut d)
+        s.desks[at] = move d
+    }
+    // What the first exchange put in the state was the empty slot, and it went into the second one.
+    s.desk = i
+}
+
+/// The name of an open query, wherever it is.
+fn desk_name(s: State, i: u64) -> str { if i == s.desk { s.prefs.query.clone() } else { s.desks[i].query.clone() } }
+
+/// The tab that waits for this answer.
+fn desk_waiting(s: State, session: u64, ticket: u64) -> Option<u64> {
+    if ticket == 0 { return .None }
+    if s.own == session && s.wants_query == ticket { return .Some(s.desk) }
+    for i in 0..s.desks.len() { if i != s.desk && s.desks[i].session == session && s.desks[i].wants == ticket { return .Some(i) } }
+    .None
+}
+
+fn show_desk(mut s: State, i: u64) needs { std.sys.Fs } {
+    if i >= s.desks.len() { return }
+    keep_query(mut s)
+    s.naming = .None
+    s.note = ""
+    turn_to(mut s, i)
+    if s.desks[i].asleep {
+        s.desks[i].asleep = false
+        let name = s.prefs.query.clone()
+        if bloodql.library.read(s.folder, name) is .Some(sql) { set_code(mut s, sql) } else { s.prefs.query = ""; s.note = "$name is no longer there." }
+    }
+    s.desks[i].news = false
+    keep_settings(mut s)
+}
+
+fn next_desk(mut s: State, by: i64) needs { std.sys.Fs } {
+    let n = s.desks.len().to_i64()
+    if n < 2 { return }
+    show_desk(mut s, ((s.desk.to_i64() + by + n) % n).to_u64())
+}
+
+/// An empty tab beside the one on screen. One that is empty already will do.
+fn new_desk(mut s: State) needs { std.sys.Fs } {
+    keep_query(mut s)
+    let text: view str = if s.screen == .Boards { s.spare.text } else { s.code.text }
+    let reuse = s.wants_query == 0 && (s.fresh || (s.prefs.query == "" && std.text.trim(text) == ""))
+    if reuse { s.fresh = false; return }
+    let at = s.desk + 1
+    s.desks.insert(at, Desk {}) catch { _ => return }
+    turn_to(mut s, at)
+    keep_desks(s)
+}
+
+priv fn quit_session(s: State, session: u64, wants: u64) needs { bloodql.db.Engines } {
+    if session == 0 { return }
+    if wants != 0 { bloodql.db.Engines.cancel(session, wants) }
+    if session != s.session { bloodql.db.Engines.close(session) }
+}
+
+fn close_desk(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.desks.len() { return }
+    keep_query(mut s)
+    let was = s.desk
+    turn_to(mut s, i)
+    if s.prefs.query != "" { s.closed.push(s.prefs.query.clone()) }
+    quit_session(s, s.own, s.wants_query)
+    let d = Desk {}
+    exchange(mut s, mut d)
+    if d.pane.grid.handle != 0 { bloodql.db.Engines.free(d.pane.grid.handle) }
+    s.naming = .None
+    s.note = ""
+    if s.desks.len() > 1 {
+        // Closing the one on screen shows the one after it, or the last one.
+        let last = s.desks.len() - 1
+        let to = if i != was { was } else if i < last { i + 1 } else { i - 1 }
+        show_desk(mut s, to)
+        let _ = s.desks.remove(i) catch { _ => return }
+        if to > i { s.desk = to - 1 }
+    }
+    keep_settings(mut s)
+    keep_desks(s)
+}
+
+/// Opens the query that was closed last, if it is still there.
+fn reopen_desk(mut s: State) needs { std.sys.Fs } {
+    while s.closed.len() > 0 {
+        let name = s.closed.remove(s.closed.len() - 1) catch { _ => return }
+        for i in 0..s.queries.len() { if s.queries[i] == name { open_query(mut s, i); s.fresh = false; return } }
+    }
+}
+
+/// Every tab lets go of its connection. The texts stay open for the next one.
+fn quiet_desks(mut s: State) needs { bloodql.db.Engines } {
+    quit_session(s, s.own, s.wants_query)
+    s.own = 0
+    for i in 0..s.desks.len() {
+        if i == s.desk { continue }
+        let d = std.mem.replace(mut s.desks[i], Desk {})
+        quit_session(s, d.session, d.wants)
+        if d.pane.grid.handle != 0 { bloodql.db.Engines.free(d.pane.grid.handle) }
+        d.pane = Pane {}
+        d.session = 0
+        d.wants = 0
+        d.said = ""
+        d.failed = false
+        d.confirm = false
+        d.news = false
+        s.desks[i] = move d
+    }
+}
+
+/// The session of the tab on screen, opened when something runs for the first time.
+fn own_session(mut s: State) -> u64 needs { bloodql.db.Engines } {
+    if s.own != 0 { return s.own }
+    let .Some(c) = s.current else { return 0 }
+    // The sample shop is only in the memory of its one session.
+    s.own = if c.id == "" { s.session } else { bloodql.db.Engines.open(c.kind.number(), c.target(), known_password(s, c.id), c.id, c.ssh, c.ssh_key) }
+    s.own
+}
+
+/// Writes down which queries are open, one name a line.
+fn keep_desks(s: State) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for i in 0..s.desks.len() { let n = desk_name(s, i); if n != "" { names.push(n) } }
+    std.sys.Fs.write_atomic("${s.folder}/open.txt", std.text.join(names, "\n")) catch { _ => () }
+}
+
+/// The tabs from last time. Their texts are read when somebody looks at them.
+fn wake_desks(mut s: State) needs { std.sys.Fs } {
+    s.desks = [Desk {}]
+    s.desk = 0
+    let text = std.sys.Fs.read_text("${s.folder}/open.txt") catch { _ => return }
+    let list: Vec<Desk> = []
+    let here = false
+    for name in std.text.split(text, "\n") {
+        if name == s.prefs.query && !here { here = true; s.desk = list.len(); list.push(Desk {}); continue }
+        let known = false
+        for q in s.queries { if q == name { known = true } }
+        for d in list { if d.query == name { known = false } }
+        if known && name != s.prefs.query { list.push(Desk { query: name.clone(), asleep: true }) }
+    }
+    if !here { s.desk = list.len(); list.push(Desk {}) }
+    s.desks = move list
+}
+
+const TAB_MOST: f32 = 190.0
+const TAB_LEAST: f32 = 104.0
+
+/// How wide each tab is in this much room, the first one that shows, and how many do.
+fn tab_places(n: u64, on: u64, room: f32) -> (f32, u64, u64) {
+    let each = std.f32.clamp((room / n.to_f32()).floor() - 4.0, TAB_LEAST, TAB_MOST)
+    let fits = std.num.max<u64>((room / (each + 4.0)).to_u64(), 1)
+    if n <= fits { return (each, 0, n) }
+    (each, if on >= fits { on + 1 - fits } else { 0 }, fits)
+}
+
+fn query_tabs(s: State, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 5.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, clip_children: true })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, clip_children: true })
+    let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let small = v.style(ui.Style { hover_bg: .Some(t.line), radius: 4.0 })
+    let busy = v.style(ui.Style { bg: .Some(t.number), radius: 3.0 })
+    let done = v.style(ui.Style { bg: .Some(t.quote), radius: 3.0 })
+    let bad = v.style(ui.Style { bg: .Some(t.red), radius: 3.0 })
+    let (w, first, many) = tab_places(s.desks.len(), s.desk, room)
+    v.row("tabs", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
+        for k in 0..many {
+            let i = first + k
+            let here = i == s.desk
+            let name = desk_name(s, i)
+            let label = if name == "" { "New query" } else { name }
+            let (runs, failed, news) = if here { (s.wants_query != 0, false, false) } else { (s.desks[i].wants != 0, s.desks[i].failed, s.desks[i].news) }
+            v.row_at("tab", i, ui.Box { w: fixed(w), h: fixed(30.0), align: .Center, gap: 8.0, style: if here { on } else { off } }) { mut v =>
+                v.on_click(.ShowDesk(i))
+                // In a narrow tab the name matters more than its picture.
+                let tight = w < 132.0
+                if runs || news { v.rect("dot", ui.Box { w: fixed(6.0), h: fixed(6.0), style: if runs { busy } else if failed { bad } else { done } }) } else if !tight { bloodql.icons.draw(mut v, "icon", .Query, 15.0, if here { t.ink } else { t.dim }) }
+                let shuts = here || !tight
+                let wide = w - 10.0 - 4.0 - (if shuts { 28.0 } else { 6.0 }) - (if runs || news { 14.0 } else if tight { 0.0 } else { 23.0 })
+                line(mut v, "name", bloodql.board.fit(label, wide.to_f64(), 13.0, if here { 1 } else { 0 }), if here { bright } else { quiet })
+                if shuts { v.row("close", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                    v.on_click(.CloseDesk(i))
+                    bloodql.icons.draw(mut v, "icon", .Close, 11.0, t.dim)
+                } }
+            }
+        }
+        let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+        v.row("new", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: round }) { mut v =>
+            v.on_click(.NewQuery)
+            bloodql.icons.draw(mut v, "icon", .Plus, 14.0, t.mid)
+        }
+    }
+}
+
+test "TAB-01 tabs shrink before any is left out, and the open one always shows" {
+    for (n, on, room, want) in [(1u64, 0u64, 900.0f32, "190 0 1"), (4, 3, 900.0, "190 0 4"), (8, 7, 900.0, "108 0 8"), (20, 0, 900.0, "104 0 8"), (20, 19, 900.0, "104 12 8"), (20, 9, 900.0, "104 2 8"), (3, 2, 50.0, "104 2 1")] {
+        let (w, first, many) = tab_places(n, on, room)
+        assert "$n $on ${w.to_u64()} $first $many" == "$n $on $want"
+    }
+}
+
+test "TAB-02 every tab keeps its own text, rows and answer" {
+    let s = State { folder: "", screen: .Queries, desks: [Desk {}, Desk { query: "b", asleep: true }, Desk {}] }
+    s.prefs.query = "a"
+    s.code.insert("select 1")
+    s.said = "1 row"
+    s.at = 7
+    s.own = 5
+    s.wants_query = 9
+    turn_to(mut s, 2)
+    assert s.prefs.query == "" && s.code.text == "" && s.said == "" && s.at == 0 && s.own == 0
+    s.prefs.query = "c"
+    s.code.insert("select 3")
+    s.at = 3
+    assert desk_waiting(s, 5, 9) == .Some(0) && desk_waiting(s, 5, 8) is .None && desk_waiting(s, 0, 0) is .None
+    // The same from the screen of the boards, which holds the text and the rows elsewhere.
+    show(mut s, .Boards)
+    turn_to(mut s, 0)
+    show(mut s, .Queries)
+    assert s.prefs.query == "a" && s.code.text == "select 1" && s.said == "1 row" && s.at == 7 && s.own == 5 && s.wants_query == 9
+    assert desk_name(s, 0) == "a" && desk_name(s, 1) == "b" && desk_name(s, 2) == "c"
+    turn_to(mut s, 2)
+    assert s.code.text == "select 3" && s.at == 3
+}

@@ -1880,6 +1880,104 @@ def scheduling(display, mouse, system, env):
             agent.process.wait(5)
 
 
+def query_tabs(display, mouse, system, env):
+    """Several queries open at once, each on its own session."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(*keys, shift=False):
+        more = ["-M", "shift"] if shift else []
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, *[x for k in keys for x in ("-k", k, "-s", "60")], *(["-m", "shift"] if shift else []), "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def copied():
+        control("a", "c")
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def active():
+        said = lab.psql("pg19", "-tAc", "select count(*) from pg_stat_activity where application_name ilike 'bloodql%' and state = 'active' and query like '%pg_sleep%' and pid <> pg_backend_pid()", database="postgres").stdout
+        return int(said.strip() or 0)
+
+    def until(what, seconds=5):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    queries = lambda: sorted(n for n in os.listdir(f"{home}/queries") if n.endswith(".sql"))
+    history = lambda: open(f"{home}/history.tsv").read() if os.path.exists(f"{home}/history.tsv") else ""
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(500, 412)
+        time.sleep(1.2)
+        control("2")
+        write("select pg_sleep(4), 'slow' as answer")
+        control("Return")
+        slow = until(lambda: active() == 1)
+        control("t")
+        write("select 'quick' as answer")
+        started = time.time()
+        control("Return")
+        quick = until(lambda: "quick" in history(), 3)
+        took = time.time() - started
+        picture("tabs-two")
+        confirm("TAB-03", "A slow query does not hold up another tab", slow and quick and active() == 1 and took < 1.5)
+        finished = until(lambda: "slow" in history(), 6)
+        time.sleep(0.3)
+        picture("tabs-news")
+        confirm("TAB-03", "And it finishes behind it", finished and copied() == "select 'quick' as answer")
+        control("Tab")
+        time.sleep(0.3)
+        picture("tabs-back")
+        confirm("TAB-04", "Ctrl and Tab goes to the next tab, with its own text", copied() == "select pg_sleep(4), 'slow' as answer")
+        # A tab that closes takes its query with it.
+        control("Return")
+        until(lambda: active() == 1)
+        control("w")
+        confirm("TAB-05", "Closing a tab stops what it runs, and shows the next one", until(lambda: active() == 0, 2) and copied() == "select 'quick' as answer")
+        confirm("TAB-05", "A closed query is still saved", len(queries()) == 2)
+        control("t", shift=True)
+        confirm("TAB-05", "Ctrl, Shift and T brings it back", "pg_sleep" in copied())
+        for i in range(9):
+            control("t")
+            write(f"select {i}")
+        picture("tabs-many")
+        display.resize(1000, 560)
+        time.sleep(0.6)
+        picture("tabs-low")
+        display.resize(1440, 900)
+        time.sleep(0.8)
+        kept = open(f"{home}/open.txt").read().splitlines()
+        confirm("TAB-06", "Which queries are open is written down", len(kept) == 11 == len(queries()))
+        confirm("RUN-01", "The app is still running after using tabs", run.alive())
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(500, 412)
+        time.sleep(1.2)
+        control("2")
+        picture("tabs-again")
+        first = copied()
+        control("Tab")
+        confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first == "select 8" and copied().startswith("select"))
+
+
 WALL_BOARD = """board "Wall" refresh 5s
 
 number "Orders" { sql select abs(random()) % 9000 as orders
@@ -2342,6 +2440,7 @@ def main():
         (None, drawing_boards),
         (None, filtering_boards),
         (None, a_wall_display),
+        (None, query_tabs),
         (None, arranging_boards),
         (None, crowded_boards),
         (None, scheduling),

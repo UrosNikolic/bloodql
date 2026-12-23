@@ -1725,7 +1725,7 @@ def scheduling(display, mouse, system, env):
     for folder in ("queries", "boards", "stand-in"):
         os.makedirs(os.path.join(home, folder), exist_ok=True)
     told = os.path.join(home, "told")
-    for name in ("systemctl", "notify-send"):
+    for name in ("systemctl", "notify-send", "secret-tool"):
         with open(os.path.join(tools, name), "w") as f:
             # The system takes its time, and the window must not wait for it.
             f.write(f'#!/bin/sh\n[ {name} = systemctl ] && sleep 0.4\necho {name} "$@" >> {told}\n')
@@ -1776,7 +1776,7 @@ def scheduling(display, mouse, system, env):
         display.keys("BackSpace", "BackSpace")
         subprocess.run(["wtype", "-s", "150", "15"], env=display.env, check=True)
         time.sleep(0.2)
-        mouse.click(966, 452)
+        mouse.click(824, 450)
         time.sleep(0.4)
         picture("plan-filled")
         mouse.click(969, 667)
@@ -1791,7 +1791,7 @@ def scheduling(display, mouse, system, env):
         good = 'cron = "15 7 * * 1-5"' in text and 'then = "notify"' in text and os.path.isdir(units) and len(os.listdir(units)) == 2 and "enable bloodql-" in read(told)
         confirm("SCHED-16", "A query is scheduled with the mouse", good)
         confirm("SCHED-16", "The window goes on while the system answers", busy != display.picture().area(429, 100, 1029, 700))
-        mouse.click(SCHEDULE_BUTTON[0] - 40, SCHEDULE_BUTTON[1])
+        mouse.click(*SCHEDULE_BUTTON)
         time.sleep(0.6)
         picture("plan-again")
         mouse.click(550, 667)
@@ -1803,6 +1803,26 @@ def scheduling(display, mouse, system, env):
         gone = until(lambda: "disable --now" in read(told))
         picture("plan-gone")
         confirm("SCHED-16", "Remove takes it back from the system", gone and "[[schedule]]" not in read(plans) and not os.listdir(units))
+        time.sleep(0.4)
+        mouse.click(*SCHEDULE_BUTTON)
+        time.sleep(0.5)
+        mouse.click(885, 450)
+        time.sleep(0.5)
+        picture("plan-email")
+        display.keys("Escape")
+        time.sleep(0.5)
+        mouse.click(*SCHEDULE_BUTTON)
+        time.sleep(0.5)
+        mouse.click(955, 450)
+        time.sleep(0.5)
+        picture("plan-hook")
+        display.keys("Escape")
+        time.sleep(0.3)
+        display.resize(1000, 560)
+        time.sleep(0.6)
+        mouse.click(800, 68)
+        time.sleep(0.5)
+        picture("plan-low")
 
 
 def filtering_boards(display, mouse, system, env):
@@ -2116,7 +2136,7 @@ def starting(display):
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
 QUERIES_SCREEN = (33, 193)
-SCHEDULE_BUTTON = (1330, 68)
+SCHEDULE_BUTTON = (1240, 68)
 BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
 COMPARE_OTHER = (460, 122)

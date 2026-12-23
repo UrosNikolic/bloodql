@@ -18,6 +18,16 @@ pub struct Plan {
     /// The session that talks to the system, and whether it ends the schedule or runs it once.
     pub busy: u64 = 0
     pub running: bool = false
+    /// The mail server is being set up, with what was typed. A typed password or address goes to the keyring and nowhere else.
+    pub mail: bool = false
+    pub host: str = ""
+    pub port: str = "465"
+    pub user: str = ""
+    pub from: str = ""
+    pub password: str = ""
+    pub hook: str = ""
+    /// The keyring already has an address for it.
+    pub hooked: bool = false
     /// Whether the connection allows changes at all.
     pub open: bool = false
 }
@@ -69,11 +79,23 @@ fn open_plan(mut s: State) needs { std.sys.Fs } {
         let one = s.schedules[i].clone()
         let (every, clock) = usual(one.cron)
         let notes = run_notes(s.folder, one.id, 1)
-        s.plan = .Some(Plan { every, clock, old: true, open, last: if notes.len() > 0 { Option<RunNote>.Some(notes[0].clone()) } else { Option<RunNote>.None }, s: one })
+        s.plan = .Some(Plan { every, clock, old: true, open, hooked: one.then == .Webhook, last: if notes.len() > 0 { Option<RunNote>.Some(notes[0].clone()) } else { Option<RunNote>.None }, s: one })
         return
     }
     let board = s.screen == .Boards
     s.plan = .Some(Plan { open, s: bloodql.schedules.Schedule { query: if board { "" } else { s.prefs.query.clone() }, board: if board { s.boards.name.clone() } else { "" }, connection: connection_id(s), form: if board { "pdf" } else { "csv" }, then: if board { .File } else { .Keep } } })
+}
+
+/// Puts in the mail server that is known, and asks for one when there is none.
+fn know_mail(mut s: State) {
+    let .Some(old) = s.plan else { return }
+    let p = old.clone()
+    p.host = s.prefs.mail_host.clone()
+    p.port = s.prefs.mail_port.clone()
+    p.user = s.prefs.mail_user.clone()
+    p.from = s.prefs.mail_from.clone()
+    p.mail = p.host == "" || p.from == ""
+    s.plan = .Some(move p)
 }
 
 fn plan_fill(old: Plan, slot: Slot, text: str) -> Plan {
@@ -85,6 +107,13 @@ fn plan_fill(old: Plan, slot: Slot, text: str) -> Plan {
         .Minute => p.clock = "${std.text.split(p.clock, ":")[0]}:${std.text.trim(text)}"
         .CronLine => p.s.cron = text.clone()
         .Zone => p.s.zone = std.text.trim(text).clone()
+        .To => p.s.to = std.text.trim(text).clone()
+        .Hook => p.hook = unmask(p.hook, text)
+        .MailHost => p.host = std.text.trim(text).clone()
+        .MailPort => p.port = std.text.trim(text).clone()
+        .MailUser => p.user = std.text.trim(text).clone()
+        .MailFrom => p.from = std.text.trim(text).clone()
+        .MailPassword => p.password = unmask(p.password, text)
         _ => ()
     }
     settle(mut p)
@@ -101,7 +130,7 @@ fn plan_choose(old: Plan, what: Choice, at: u64) -> Plan {
     match what {
         .Every => p.every = at
         .Tells => p.s.tell = if at == 0 { .Always } else if at == 1 { .Rows } else { .Changed }
-        .Thens => p.s.then = if at == 0 { .Keep } else if at == 1 { .File } else { .Notify }
+        .Thens => p.s.then = if at == 0 { .Keep } else if at == 1 { .File } else if at == 2 { .Notify } else if at == 3 { .Email } else { .Webhook }
         .Forms => p.s.form = if p.s.board != "" { if at == 0 { "pdf" } else if at == 1 { "png" } else { "html" } } else if at == 0 { "csv" } else { "json" }
         .Lates => p.s.late = at == 0
         .Changes => p.s.writes = at == 1
@@ -114,6 +143,13 @@ fn plan_choose(old: Plan, what: Choice, at: u64) -> Plan {
 /// What keeps this from being saved.
 priv fn plan_wrong(p: Plan) -> Option<str> needs { std.sys.Fs } {
     if p.every < 5 && clock_of(p.clock) is .None { return .Some("Write the time as 09:30.") }
+    if p.s.then == .Email && p.mail {
+        if p.host == "" { return .Some("Give the server that sends your emails.") }
+        if bloodql.settings.with(bloodql.settings.Settings {}, "mail_port", p.port) is .None { return .Some("The port of a mail server is 465 or 587.") }
+        if !bloodql.schedules.address(p.from) { return .Some("Give the address emails come from.") }
+    }
+    // Only a schedule that already sends to a webhook has an address in the keyring.
+    if p.s.then == .Webhook && (p.hook != "" || !p.hooked) && !std.text.starts_with(p.hook, "https://") { return .Some("Give the address of the webhook, which starts with https://.") }
     let one = p.s.clone()
     if one.id == "" { one.id = "new" }
     bloodql.schedules.wrong(one)
@@ -125,6 +161,17 @@ fn save_plan(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
     let p = old.clone()
     if plan_wrong(p) is .Some(why) { p.said = why.clone(); s.plan = .Some(move p); return }
     if p.s.id == "" { p.s.id = std.text.lower(std.text.replace("${std.Uuid.v4() catch { _ => { return } }}", "-", "")) }
+    if p.s.then == .Email && p.mail {
+        let prefs = s.prefs.clone()
+        prefs.mail_host = p.host.clone()
+        prefs.mail_port = p.port.clone()
+        prefs.mail_user = p.user.clone()
+        prefs.mail_from = p.from.clone()
+        if !bloodql.settings.save(s.folder, prefs) { p.said = "The mail server could not be saved."; s.plan = .Some(move p); return }
+        s.prefs = move prefs
+        if p.password != "" { keep_password("mail", p.password) }
+    }
+    if p.s.then == .Webhook && p.hook != "" { keep_password("webhook-${p.s.id}", p.hook) }
     if bloodql.timers.written(s.folder, s.timers, p.s, true) is .Some(why) { p.said = why.clone(); s.plan = .Some(move p); return }
     let list: Vec<bloodql.schedules.Schedule> = []
     for one in s.schedules { if one.id != p.s.id { list.push(one.clone()) } }
@@ -153,6 +200,7 @@ fn drop_plan(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.schedules = move list
     let (name, _file) = bloodql.timers.named(s.timers, id)
     if bloodql.timers.cleared(s.timers, id) { bloodql.db.Engines.close(tell_system(name, "off", "")) }
+    if p.s.then == .Webhook { forget_password("webhook-$id") }
     s.plan = .None
 }
 
@@ -215,22 +263,14 @@ fn plan_sheet(s: State, p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
     let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
     let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
-    let board = p.s.board != ""
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
     v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("plan", ui.Box { w: fixed(600.0), h: .Hug, style: panel }) { mut v =>
             v.on_click(.Nothing)
             v.row("title", ui.Box { h: fixed(64.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", "Schedule ${bloodql.board.fit(p.s.name(), 420.0, 17.0, 1)}", title) }
-            v.col("rows", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 14.0 } }) { mut v =>
-                choice_row(mut v, t, "every", "Run every", EVERY, p.every, .Every)
-                if p.every == 5 { typed_row(mut v, t, "cron", "Cron", "0 9 * * 1-5", p.s.cron, 170.0, .CronLine) } else { if p.every == 0 { typed_row(mut v, t, "minute", "Minutes past", "0", minute_of(p.clock), 90.0, .Minute) } else { typed_row(mut v, t, "clock", "At", "09:00", p.clock, 90.0, .Clock) } }
-                typed_row(mut v, t, "zone", "Time zone", "This computer's", p.s.zone, 170.0, .Zone)
-                choice_row(mut v, t, "tell", "Tell me", ["Always", "If rows come back", "If it changed"], match p.s.tell { .Always => 0, .Rows => 1, .Changed => 2 }, .Tells)
-                choice_row(mut v, t, "then", "Then", ["Keep the result", "Save to Downloads", "Notify"], match p.s.then { .Keep => 0, .File => 1, _ => 2 }, .Thens)
-                if p.s.then != .Notify { if board { choice_row(mut v, t, "form", "Format", ["PDF", "PNG", "HTML"], match p.s.form { "png" => 1, "html" => 2, _ => 0 }, .Forms) } else { choice_row(mut v, t, "form", "Format", ["CSV", "JSON"], if p.s.form == "json" { 1 } else { 0 }, .Forms) } }
-                choice_row(mut v, t, "late", "After a missed time", ["Run once", "Wait for the next"], if p.s.late { 0 } else { 1 }, .Lates)
-                if p.open && !board { choice_row(mut v, t, "changes", "Changes to data", ["Never", "Allowed"], if p.s.writes { 1 } else { 0 }, .Changes) }
-            }
+            // In a low window the rows scroll, so Save is always in sight.
+            let room = v.vp().h - 64.0 - 126.0 - 24.0
+            if rows_tall(p) > room { v.scroll("some-rows", ui.Box { h: fixed(room) }) { mut v => plan_rows(p, t, mut v) } } else { plan_rows(p, t, mut v) }
             rule(mut v, "foot-line", t.line)
             let last = if p.last is .Some(n) { "Last run ${p.ran}${if n.late { ", late" } else { "" }}. ${if n.state == "failed" { n.about.clone() } else { "${n.rows} ${if n.rows == 1 { "row" } else { "rows" }}${if n.state == "quiet" { ", nothing to tell" } else { "" }}." }}" } else { "" }
             v.col("said", ui.Box { gap: 6.0, pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 0.0 } }) { mut v =>
@@ -247,6 +287,53 @@ fn plan_sheet(s: State, p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         }
     }
     v.key(.Enter, ui.Mods {}, .PlanSave)
+}
+
+priv fn rows_tall(p: Plan) -> f32 {
+    let lines = 7u64
+    if p.s.then == .Notify { lines -= 1 }
+    if p.s.then == .Email { lines += if p.mail { 1 } else { 2 } }
+    if p.open && p.s.board == "" { lines += 1 }
+    lines.to_f32() * 46.0 + (if p.s.then == .Email && p.mail { 146.0 } else { 0.0 }) + 14.0
+}
+
+priv fn plan_rows(p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let board = p.s.board != ""
+    v.col("rows", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+        choice_row(mut v, t, "every", "Run every", EVERY, p.every, .Every)
+        if p.every == 5 { typed_row(mut v, t, "cron", "Cron", "0 9 * * 1-5", p.s.cron, 170.0, .CronLine) } else { if p.every == 0 { typed_row(mut v, t, "minute", "Minutes past", "0", minute_of(p.clock), 90.0, .Minute) } else { typed_row(mut v, t, "clock", "At", "09:00", p.clock, 90.0, .Clock) } }
+        typed_row(mut v, t, "zone", "Time zone", "This computer's", p.s.zone, 170.0, .Zone)
+        choice_row(mut v, t, "tell", "Tell me", ["Always", "If rows come back", "If it changed"], match p.s.tell { .Always => 0, .Rows => 1, .Changed => 2 }, .Tells)
+        choice_row(mut v, t, "then", "Then", ["Keep", "Download", "Notify", "Email", "Webhook"], match p.s.then { .Keep => 0, .File => 1, .Notify => 2, .Email => 3, .Webhook => 4 }, .Thens)
+        if p.s.then == .Webhook { typed_row(mut v, t, "hook", "Address", if p.hooked { "Unchanged" } else { "https://" }, dots(p.hook), 330.0, .Hook) }
+        if p.s.then == .Email { mail_rows(p, t, mut v) }
+        if p.s.then != .Notify && p.s.then != .Webhook { if board { choice_row(mut v, t, "form", "Format", ["PDF", "PNG", "HTML"], match p.s.form { "png" => 1, "html" => 2, _ => 0 }, .Forms) } else { choice_row(mut v, t, "form", "Format", ["CSV", "JSON"], if p.s.form == "json" { 1 } else { 0 }, .Forms) } }
+        choice_row(mut v, t, "late", "After a missed time", ["Run once", "Wait for the next"], if p.s.late { 0 } else { 1 }, .Lates)
+        if p.open && !board { choice_row(mut v, t, "changes", "Changes to data", ["Never", "Allowed"], if p.s.writes { 1 } else { 0 }, .Changes) }
+    }
+}
+
+/// Who gets the email, and the server that sends it while that is being set up.
+priv fn mail_rows(p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    typed_row(mut v, t, "to", "To", "you@example.com", p.s.to, 330.0, .To)
+    if !p.mail {
+        let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+        v.row("server", ui.Box { h: fixed(44.0), align: .Center }) { mut v =>
+            v.text("label", "Mail server", name)
+            v.spacer("push", .Fill, fixed(1.0))
+            button(mut v, t, "change", p.host, false, .PlanMail)
+        }
+        return
+    }
+    v.row("mail", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        entry(mut v, t, "host", "Mail server", "smtp.example.com", p.host, .Fill, .MailHost)
+        entry(mut v, t, "port", "Port", "465", p.port, fixed(80.0), .MailPort)
+        entry(mut v, t, "from", "From", "you@example.com", p.from, fixed(200.0), .MailFrom)
+    }
+    v.row("mail-who", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+        entry(mut v, t, "user", "User", "", p.user, .Fill, .MailUser)
+        entry(mut v, t, "password", "Password", "", dots(p.password), .Fill, .MailPassword)
+    }
 }
 
 /// One short line of text beside its label.

@@ -160,7 +160,7 @@ static void mail_run(Session *s, Request *q, Result *r) {
     Wire w;
     Buf b = { 0 };
     bool good = false;
-    if (!plain_host(host) || !*port || strspn(port, "0123456789") != strlen(port)) { result_fail(r, BQL_ERROR, "The mail server in Settings could not be read."); goto done; }
+    if (!plain_host(host) || !*port || strspn(port, "0123456789") != strlen(port)) { result_fail(r, BQL_ERROR, "The name or port of the mail server could not be read."); goto done; }
     bool at_once = strcmp(port, "465") == 0;
     if (!reach(&w, s, host, port, at_once, r)) goto done;
     good = talk(&w, NULL, '2', answer, sizeof answer) && talk(&w, "EHLO bloodql.local", '2', answer, sizeof answer);

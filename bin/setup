@@ -24,6 +24,10 @@ Linux-x86_64)
     blood_sha256=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
     need clang clang
     need cargo Rust
+    need perl Perl
+    need make make
+    need bison Bison
+    need flex Flex
     ;;
 *)
     echo "BloodQL builds on Apple Silicon Macs and on Linux x86_64, not on $system."
@@ -52,14 +56,75 @@ if [ "$(cat pkg/.version 2>/dev/null)" != "$toolkit" ]; then
     git clone -q --depth 1 --filter=blob:none --sparse -c advice.detachedHead=false \
         --branch "v$blood_version" https://github.com/anomalyco/blood.git "$work/blood"
     [ "$(git -C "$work/blood" rev-parse HEAD)" = "$blood_commit" ] || { echo "The Blood release is not the expected one."; exit 1; }
-    git -C "$work/blood" sparse-checkout set pkg/abi pkg/ui pkg/verify
+    git -C "$work/blood" sparse-checkout set pkg/abi pkg/toml pkg/ui pkg/verify
     for patch in patches/*.patch; do
         git -C "$work/blood" apply "$PWD/$patch" || { echo "$patch no longer fits Blood $blood_version."; exit 1; }
     done
     rm -rf pkg
     mkdir pkg
-    cp -r "$work/blood/pkg/abi" "$work/blood/pkg/ui" "$work/blood/pkg/verify" pkg/
+    cp -r "$work/blood/pkg/abi" "$work/blood/pkg/toml" "$work/blood/pkg/ui" "$work/blood/pkg/verify" pkg/
     echo "$toolkit" > pkg/.version
+fi
+
+# The official client libraries, built into the app so nobody has to install them.
+openssl=3.5.10
+postgres=18.7
+sqlite=3550000
+libraries="$system $openssl $postgres $sqlite 1"
+if [ "$(cat app/vendor/.version 2>/dev/null)" != "$libraries" ]; then
+    echo "Building the database libraries, which takes a minute"
+    fetch() {
+        curl -fsSL -o "$work/$1.tar.gz" "$2"
+        [ "$(checksum "$work/$1.tar.gz" | cut -d' ' -f1)" = "$3" ] || { echo "The $1 download is damaged. Run bin/setup again."; exit 1; }
+        mkdir "$work/$1"
+        tar xzf "$work/$1.tar.gz" -C "$work/$1" --strip-components 1
+    }
+    # Quiet unless something goes wrong.
+    quietly() { "$@" >quietly.log 2>&1 || { tail -40 quietly.log; echo "Could not build the database libraries."; exit 1; }; }
+    fetch openssl "https://github.com/openssl/openssl/releases/download/openssl-$openssl/openssl-$openssl.tar.gz" \
+        809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 & openssl_fetch=$!
+    fetch postgres "https://ftp.postgresql.org/pub/source/v$postgres/postgresql-$postgres.tar.gz" \
+        19c2dc7d8520e10532d082b43c36c4d2dcc6cd9e40506c6f598e7338f84bbde7 & postgres_fetch=$!
+    fetch sqlite "https://sqlite.org/2026/sqlite-autoconf-$sqlite.tar.gz" \
+        1d9c4569215c99f8e8e1c4a8aa405a89105de45bb1ce010a6bfba9dfa74049e8 & sqlite_fetch=$!
+    wait "$openssl_fetch"
+    wait "$postgres_fetch"
+    wait "$sqlite_fetch"
+    out="$work/libraries"
+    jobs="$(getconf _NPROCESSORS_ONLN)"
+    [ "$system" != Darwin-arm64 ] || export MACOSX_DEPLOYMENT_TARGET=15.0
+    (
+        cd "$work/sqlite"
+        mkdir -p "$out/lib" "$out/include"
+        quietly cc -c -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_DQS=0 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE \
+            -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_ENABLE_STAT4 \
+            -DSQLITE_ENABLE_DBSTAT_VTAB -o sqlite3.o sqlite3.c
+        quietly ar rcs "$out/lib/libsqlite3.a" sqlite3.o
+        cp sqlite3.h "$out/include/"
+    ) & sqlite_build=$!
+    (
+        cd "$work/openssl"
+        quietly ./Configure no-shared no-tests no-apps no-docs no-legacy no-engine no-dso \
+            --prefix="$out" --libdir=lib --openssldir=/etc/ssl
+        quietly make -j"$jobs" build_libs
+        quietly make install_dev
+    )
+    (
+        cd "$work/postgres"
+        CPPFLAGS="-I$out/include" LDFLAGS="-L$out/lib" LIBS="-lpthread -ldl" quietly ./configure \
+            --with-openssl --without-readline --without-icu --without-zlib
+        quietly make -j"$jobs" -C src/interfaces/libpq all-static-lib
+        cp src/interfaces/libpq/libpq.a "$out/lib/"
+        cp src/common/libpgcommon_shlib.a "$out/lib/libpgcommon.a"
+        cp src/port/libpgport_shlib.a "$out/lib/libpgport.a"
+        cp src/interfaces/libpq/libpq-fe.h src/include/postgres_ext.h "$out/include/"
+    )
+    wait "$sqlite_build"
+    rm -rf app/vendor
+    mkdir -p app/vendor/lib app/vendor/include
+    for name in ssl crypto pq pgcommon pgport sqlite3; do cp "$out/lib/lib$name.a" app/vendor/lib/; done
+    cp "$out/include/libpq-fe.h" "$out/include/postgres_ext.h" "$out/include/sqlite3.h" app/vendor/include/
+    echo "$libraries" > app/vendor/.version
 fi
 
 # macOS draws with Metal, which is part of the system.

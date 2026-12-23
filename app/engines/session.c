@@ -1,0 +1,482 @@
+#include "engine.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+enum { MAX_SESSIONS = 64 };
+static const size_t MAX_RESULT = 512u << 20;
+
+static pthread_mutex_t all = PTHREAD_MUTEX_INITIALIZER;
+static Session *sessions[MAX_SESSIONS];
+static uint64_t next_id = 1;
+static Result *ready_first, *ready_last;
+static int wake_pipe[2] = { -1, -1 };
+
+char *copy_text(const char *s) {
+    if (!s) s = "";
+    size_t n = strlen(s) + 1;
+    char *out = malloc(n);
+    if (!out) abort();
+    memcpy(out, s, n);
+    return out;
+}
+
+static void *must(void *p) {
+    if (!p) abort();
+    return p;
+}
+
+void result_fail(Result *r, uint32_t status, const char *message) {
+    r->status = status;
+    free(r->error);
+    r->error = copy_text(message);
+    size_t n = strlen(r->error);
+    while (n && (r->error[n - 1] == '\n' || r->error[n - 1] == ' ')) r->error[--n] = 0;
+}
+
+static void clear_rows(Result *r) {
+    for (uint32_t i = 0; i < r->columns; i++) {
+        free(r->names[i]);
+        free(r->types[i]);
+    }
+    free(r->names);
+    free(r->types);
+    free(r->type_ids);
+    free(r->table_ids);
+    free(r->table_columns);
+    free(r->ends);
+    free(r->text.data);
+    r->names = r->types = NULL;
+    r->type_ids = r->table_ids = r->table_columns = NULL;
+    r->ends = NULL;
+    r->text = (Buf){ 0 };
+    r->ends_cap = 0;
+    r->rows = 0;
+    r->columns = 0;
+    r->filled = 0;
+    r->truncated = false;
+}
+
+void result_columns(Result *r, uint32_t n) {
+    clear_rows(r);
+    r->columns = n;
+    size_t slots = n ? n : 1;
+    r->names = must(calloc(slots, sizeof *r->names));
+    r->types = must(calloc(slots, sizeof *r->types));
+    r->type_ids = must(calloc(slots, sizeof *r->type_ids));
+    r->table_ids = must(calloc(slots, sizeof *r->table_ids));
+    r->table_columns = must(calloc(slots, sizeof *r->table_columns));
+}
+
+// Adds the next value, going along each row and then down. `rows` counts finished rows.
+void result_value(Result *r, const char *data, size_t len, bool null) {
+    static const uint64_t NULL_BIT = 1ull << 63;
+    size_t at = (size_t)r->rows * r->columns + r->filled;
+    if (at == r->ends_cap) {
+        r->ends_cap = r->ends_cap ? r->ends_cap * 2 : 256;
+        r->ends = must(realloc(r->ends, r->ends_cap * sizeof *r->ends));
+    }
+    if (r->text.len + len > r->text.cap) {
+        size_t cap = r->text.cap ? r->text.cap : 4096;
+        while (cap < r->text.len + len) cap *= 2;
+        r->text.data = must(realloc(r->text.data, cap));
+        r->text.cap = cap;
+    }
+    if (len) memcpy(r->text.data + r->text.len, data, len);
+    r->text.len += len;
+    r->ends[at] = r->text.len | (null ? NULL_BIT : 0);
+    if (++r->filled == r->columns) {
+        r->filled = 0;
+        r->rows++;
+        if (r->text.len > MAX_RESULT) r->truncated = true;
+    }
+}
+
+static void free_result(Result *r) {
+    clear_rows(r);
+    free(r->error);
+    free(r->code);
+    free(r->hint);
+    free(r->command);
+    free(r);
+}
+
+static void free_request(Request *q) {
+    if (!q) return;
+    for (uint32_t i = 0; i < q->statements; i++) free(q->list[i].values);
+    free(q->list);
+    free(q->block);
+    free(q);
+}
+
+static void deliver(Result *r) {
+    pthread_mutex_lock(&all);
+    if (ready_last) ready_last->next = r; else ready_first = r;
+    ready_last = r;
+    int fd = wake_pipe[1];
+    pthread_mutex_unlock(&all);
+    ssize_t ignored = write(fd, "!", 1);
+    (void)ignored;
+}
+
+static uint64_t now_micros(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+
+static void *session_main(void *arg) {
+    Session *s = arg;
+    for (;;) {
+        pthread_mutex_lock(&s->lock);
+        s->busy = false;
+        while (!s->first && !s->closing) pthread_cond_wait(&s->wake, &s->lock);
+        if (s->closing) {
+            while (s->cancelling) pthread_cond_wait(&s->wake, &s->lock);
+            break;
+        }
+        Request *q = s->first;
+        s->first = q->next;
+        if (!s->first) s->last = NULL;
+        s->busy = true;
+        s->running = q->ticket;
+        s->cancelled = false;
+        pthread_mutex_unlock(&s->lock);
+
+        Result *r = must(calloc(1, sizeof *r));
+        r->session = s->id;
+        r->ticket = q->ticket;
+        uint64_t began = now_micros();
+        if (!s->conn && !*s->password && *s->secret) {
+            char *kept = keyring_read(s->secret);
+            if (kept) { free(s->password); s->password = kept; }
+        }
+        if (s->conn || s->engine->open(s, r)) {
+            // An empty request only connects, which is how a connection is tested.
+            if (q->statements) s->engine->run(s, q, r);
+        }
+        r->micros = now_micros() - began;
+        pthread_mutex_lock(&s->lock);
+        if (s->cancelled && r->status != BQL_OK) r->status = BQL_CANCELLED;
+        bool closing = s->closing;
+        pthread_mutex_unlock(&s->lock);
+        free_request(q);
+        if (closing) free_result(r); else deliver(r);
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (s->conn) s->engine->close(s);
+    while (s->first) {
+        Request *q = s->first;
+        s->first = q->next;
+        free_request(q);
+    }
+    if (s->password) {
+        volatile char *p = s->password;
+        while (*p) *p++ = 0;
+    }
+    free(s->password);
+    free(s->target);
+    free(s->secret);
+    free(s->ssh);
+    free(s->ssh_key);
+    pthread_mutex_destroy(&s->lock);
+    pthread_cond_destroy(&s->wake);
+    free(s);
+    return NULL;
+}
+
+static char *copy_bytes(const uint8_t *data, size_t len) {
+    char *out = must(malloc(len + 1));
+    if (len) memcpy(out, data, len);
+    out[len] = 0;
+    return out;
+}
+
+static Session *find(uint64_t id) {
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (sessions[i] && sessions[i]->id == id) return sessions[i];
+    }
+    return NULL;
+}
+
+// Returns the readable end of the pipe that wakes the window.
+int32_t bql_wake_fd(void) {
+    pthread_mutex_lock(&all);
+    if (wake_pipe[0] < 0 && pipe(wake_pipe) == 0) {
+        for (int i = 0; i < 2; i++) {
+            fcntl(wake_pipe[i], F_SETFD, FD_CLOEXEC);
+            fcntl(wake_pipe[i], F_SETFL, O_NONBLOCK);
+        }
+        signal(SIGPIPE, SIG_IGN);
+    }
+    int fd = wake_pipe[0];
+    pthread_mutex_unlock(&all);
+    return fd;
+}
+
+// `kind` is 0 for PostgreSQL, 1 for SQLite and 2 for the system keyring. Nothing is contacted until
+// the first request. An empty password is looked up in the keyring under `secret`.
+uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
+                  const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine };
+    if (kind >= sizeof engines / sizeof *engines) return 0;
+    bql_wake_fd();
+    Session *s = must(calloc(1, sizeof *s));
+    s->engine = engines[kind];
+    s->target = copy_bytes(target, target_len);
+    s->password = copy_bytes(password, password_len);
+    s->secret = copy_bytes(secret, secret_len);
+    s->ssh = copy_bytes(ssh, ssh_len);
+    s->ssh_key = copy_bytes(ssh_key, ssh_key_len);
+    pthread_mutex_init(&s->lock, NULL);
+    pthread_cond_init(&s->wake, NULL);
+    pthread_mutex_lock(&all);
+    int slot = 0;
+    while (slot < MAX_SESSIONS && sessions[slot]) slot++;
+    if (slot < MAX_SESSIONS) {
+        s->id = next_id++;
+        sessions[slot] = s;
+    }
+    pthread_mutex_unlock(&all);
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 512u << 10);
+    if (slot == MAX_SESSIONS || pthread_create(&thread, &attr, session_main, s) != 0) {
+        pthread_mutex_lock(&all);
+        if (slot < MAX_SESSIONS) sessions[slot] = NULL;
+        pthread_mutex_unlock(&all);
+        free(s->target);
+        free(s->password);
+        free(s->secret);
+        free(s->ssh);
+        free(s->ssh_key);
+        free(s);
+        return 0;
+    }
+    return s->id;
+}
+
+static uint32_t read_u32(const char *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+// `block` holds the statements one after another, in little-endian. Each has its length, its SQL
+// and a zero byte, how many rows it must change (-1 for any), how many values it takes, and for
+// each value its length (-1 for null), its text and a zero byte.
+uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len) {
+    Request *q = must(calloc(1, sizeof *q));
+    q->ticket = ticket;
+    q->flags = flags;
+    q->max_rows = max_rows;
+    q->statements = statements;
+    q->block = copy_bytes(block, len);
+    q->list = must(calloc(statements ? statements : 1, sizeof *q->list));
+    char *p = q->block, *end = q->block + len;
+    for (uint32_t i = 0; i < statements; i++) {
+        Statement *st = &q->list[i];
+        if (end - p < 4) goto bad;
+        uint32_t n = read_u32(p);
+        p += 4;
+        if ((size_t)(end - p) < (size_t)n + 9) goto bad;
+        st->sql = p;
+        p += n + 1;
+        st->expected = (int32_t)read_u32(p);
+        st->params = read_u32(p + 4);
+        p += 8;
+        if (st->params > (size_t)(end - p) / 4) goto bad;
+        st->values = must(calloc(st->params ? st->params : 1, sizeof *st->values));
+        for (uint32_t k = 0; k < st->params; k++) {
+            if (end - p < 4) goto bad;
+            int32_t size = (int32_t)read_u32(p);
+            p += 4;
+            if (size < 0) continue;
+            if ((size_t)(end - p) < (size_t)size + 1) goto bad;
+            st->values[k] = p;
+            p += (size_t)size + 1;
+        }
+    }
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        if (s->last) s->last->next = q; else s->first = q;
+        s->last = q;
+        pthread_cond_broadcast(&s->wake);
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+    if (s) return 1;
+bad:
+    free_request(q);
+    return 0;
+}
+
+static void *cancel_main(void *arg) {
+    Session *s = arg;
+    // The session's lock is held for the whole cancel, so it cannot be freed or start other work.
+    pthread_mutex_lock(&s->lock);
+    if (s->busy && s->cancelled && s->conn) s->engine->cancel(s);
+    s->cancelling--;
+    pthread_cond_broadcast(&s->wake);
+    pthread_mutex_unlock(&s->lock);
+    return NULL;
+}
+
+// The caller holds the session's lock.
+static void start_cancel(Session *s) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 256u << 10);
+    s->cancelled = true;
+    s->cancelling++;
+    if (pthread_create(&thread, &attr, cancel_main, s) != 0) {
+        s->cancelled = false;
+        s->cancelling--;
+    }
+    pthread_attr_destroy(&attr);
+}
+
+// Stops `ticket`, whether it is running or still waiting its turn.
+void bql_cancel(uint64_t id, uint64_t ticket) {
+    Request *dropped = NULL;
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        if (s->busy && s->running == ticket) {
+            start_cancel(s);
+        } else {
+            Request **at = &s->first, *before = NULL;
+            while (*at && (*at)->ticket != ticket) { before = *at; at = &(*at)->next; }
+            if (*at) {
+                dropped = *at;
+                *at = dropped->next;
+                if (s->last == dropped) s->last = before;
+            }
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+    if (dropped) {
+        Result *r = must(calloc(1, sizeof *r));
+        r->session = id;
+        r->ticket = ticket;
+        result_fail(r, BQL_CANCELLED, "Stopped before it started.");
+        free_request(dropped);
+        deliver(r);
+    }
+}
+
+// Forgets the session. Its thread stops whatever it is doing and frees everything.
+void bql_close(uint64_t id) {
+    pthread_mutex_lock(&all);
+    Session *s = NULL;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        if (sessions[i] && sessions[i]->id == id) {
+            s = sessions[i];
+            sessions[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&all);
+    if (!s) return;
+    pthread_mutex_lock(&s->lock);
+    s->closing = true;
+    if (s->busy) start_cancel(s);
+    pthread_cond_broadcast(&s->wake);
+    pthread_mutex_unlock(&s->lock);
+}
+
+// Blood holds results as plain numbers.
+static Result *held(uint64_t handle) { return (Result *)(uintptr_t)handle; }
+
+// Takes the next finished result, or zero. The caller frees it.
+uint64_t bql_take(void) {
+    char junk[64];
+    pthread_mutex_lock(&all);
+    Result *r = ready_first;
+    if (r) {
+        ready_first = r->next;
+        if (!ready_first) ready_last = NULL;
+        r->next = NULL;
+    } else {
+        while (read(wake_pipe[0], junk, sizeof junk) > 0) {}
+    }
+    pthread_mutex_unlock(&all);
+    return (uint64_t)(uintptr_t)r;
+}
+
+// Sleeps until a result may be ready, for at most `ms`. The window uses the pipe instead.
+void bql_wait(uint32_t ms) {
+    struct pollfd p = { .fd = wake_pipe[0], .events = POLLIN };
+    poll(&p, 1, (int)ms);
+}
+
+void bql_free(uint64_t handle) { if (handle) free_result(held(handle)); }
+
+// What a number about the result means is in db.blood, beside the call.
+uint64_t bql_number(uint64_t handle, uint32_t what) {
+    const Result *r = held(handle);
+    switch (what) {
+    case 0: return r->session;
+    case 1: return r->ticket;
+    case 2: return r->status;
+    case 3: return r->columns;
+    case 4: return r->rows;
+    case 5: return r->affected;
+    case 6: return r->micros;
+    case 7: return r->truncated;
+    case 8: return r->failed_at;
+    case 9: return r->position;
+    case 10: return r->text.cap + r->ends_cap * sizeof *r->ends;
+    default: return 0;
+    }
+}
+
+uint32_t bql_column_number(uint64_t handle, uint32_t column, uint32_t what) {
+    const Result *r = held(handle);
+    if (column >= r->columns) return 0;
+    return what == 0 ? r->type_ids[column] : what == 1 ? r->table_ids[column] : r->table_columns[column];
+}
+
+static int64_t give(const char *text, size_t n, uint8_t *out, size_t room) {
+    size_t copied = n < room ? n : room;
+    if (copied) memcpy(out, text, copied);
+    return (int64_t)n;
+}
+
+// Copies as much as fits and returns the full length.
+int64_t bql_text(uint64_t handle, uint32_t what, uint8_t *out, size_t room) {
+    const Result *r = held(handle);
+    const char *t = what == 0 ? r->error : what == 1 ? r->code : what == 2 ? r->hint : r->command;
+    return t ? give(t, strlen(t), out, room) : 0;
+}
+
+int64_t bql_column_text(uint64_t handle, uint32_t column, uint32_t what, uint8_t *out, size_t room) {
+    const Result *r = held(handle);
+    if (column >= r->columns) return 0;
+    const char *t = what == 0 ? r->names[column] : r->types[column];
+    return t ? give(t, strlen(t), out, room) : 0;
+}
+
+// Returns -1 for null.
+int64_t bql_cell(uint64_t handle, uint64_t row, uint32_t column, uint8_t *out, size_t room) {
+    const Result *r = held(handle);
+    if (row >= r->rows || column >= r->columns) return -1;
+    static const uint64_t MASK = ~(1ull << 63);
+    size_t at = (size_t)row * r->columns + column;
+    if (r->ends[at] & ~MASK) return -1;
+    size_t from = at ? (size_t)(r->ends[at - 1] & MASK) : 0, to = (size_t)(r->ends[at] & MASK);
+    return give(r->text.data + from, to - from, out, room);
+}

@@ -1,0 +1,63 @@
+"""Runs the keyring and SSH tests with a keyring, an SSH server and keys that exist only for this run."""
+
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
+        os.chmod(home, 0o700)
+        for key in ("host", "person"):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{home}/{key}"], check=True)
+        port = free_port()
+        with open(f"{home}/person.pub") as f:
+            person = f.read()
+        with open(f"{home}/host.pub") as f:
+            host = f.read()
+        files = {
+            "allowed": person,
+            "known": f"[127.0.0.1]:{port} {host}",
+            "server": f"Port {port}\nListenAddress 127.0.0.1\nHostKey {home}/host\nAuthorizedKeysFile {home}/allowed\n"
+                      f"StrictModes no\nUsePAM no\nPasswordAuthentication no\nPidFile none\nLogLevel ERROR\n",
+            "config": f"Host bloodql-lab\n HostName 127.0.0.1\n Port {port}\n"
+                      f"Host bloodql-refused\n HostName 127.0.0.1\n Port 1\n"
+                      f"Host *\n IdentityFile {home}/person\n IdentitiesOnly yes\n IdentityAgent none\n UserKnownHostsFile {home}/known\n GlobalKnownHostsFile none\n",
+        }
+        for name, text in files.items():
+            with open(f"{home}/{name}", "w") as f:
+                f.write(text)
+        os.mkdir(f"{home}/bin")
+        with open(f"{home}/bin/ssh", "w") as f:
+            f.write(f'#!/bin/sh\nexec /usr/bin/ssh -F {home}/config "$@"\n')
+        os.chmod(f"{home}/bin/ssh", 0o700)
+
+        server = subprocess.Popen(["/usr/bin/sshd", "-D", "-e", "-f", f"{home}/server"], stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(0.5)
+            env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
+                   "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home"}
+            for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
+                env.pop(name, None)
+            script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "
+                      ". bin/env; blood test app/secret_tests.blood")
+            ran = subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=90)
+        finally:
+            server.terminate()
+            server.wait()
+    sys.exit(ran.returncode)
+
+
+if __name__ == "__main__":
+    main()

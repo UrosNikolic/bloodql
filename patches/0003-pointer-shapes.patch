@@ -1,0 +1,176 @@
+Pointer shapes. A hand over anything clickable, a text beam over fields, an arrow elsewhere,
+and a style can choose its own. Wayland uses cursor-shape-v1 and X11 the cursor font.
+
+diff --git i/pkg/ui/app/runner.blood w/pkg/ui/app/runner.blood
+index 8b74234..3d8960a 100644
+--- i/pkg/ui/app/runner.blood
++++ w/pkg/ui/app/runner.blood
+@@ -172,6 +172,7 @@ priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool
+ }
+ 
+ priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
++    let _ = lw.sh.set_cursor(lw.session.scene.pointer_cursor())
+     let active = slot_wants_display_link(lw.session)
+     if !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit() || lw.sh.needs_active_disarm(active) {
+         let bytes = lw.session.scene.slab.v.decl.bytes.view_of()
+diff --git i/pkg/ui/linux/shell_linux.c w/pkg/ui/linux/shell_linux.c
+index 0486d9f..af057be 100644
+--- i/pkg/ui/linux/shell_linux.c
++++ w/pkg/ui/linux/shell_linux.c
+@@ -1319,7 +1319,14 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
+     if (kind > UI_CURSOR_RESIZE_NS) return 0u;
+     BORROW_SHELL(s, host);
+     if (!s || s->dead) return 0u;
+-    return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
++    s->cursor_kind = kind;
++    if (s->kind == UI_SURFACE_WAYLAND) {
++        wl_apply_cursor(s);
++        wl_display_flush(s->wl_dpy);
++    } else if (s->kind == UI_SURFACE_XCB) {
++        x11_apply_cursor(s);
++    }
++    return 1u;
+ }
+ 
+ uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_t rects_len, uint64_t blocking_len) {
+diff --git i/pkg/ui/linux/shell_linux.h w/pkg/ui/linux/shell_linux.h
+index 32490e5..db0a798 100644
+--- i/pkg/ui/linux/shell_linux.h
++++ w/pkg/ui/linux/shell_linux.h
+@@ -130,6 +130,11 @@ typedef struct LinuxShell {
+     uint32_t              wl_seat_ver;
+     struct wl_keyboard   *wl_kbd;
+     struct wl_pointer    *wl_ptr;
++    struct wl_proxy      *cursor_mgr;
++    struct wl_proxy      *cursor_dev;
++    uint32_t              ptr_serial;
++    uint32_t              cursor_kind;
++    uint32_t              x11_cursor_kind;
+     struct wl_output     *wl_out[MAX_OUTPUTS];
+     int32_t               out_x[MAX_OUTPUTS];
+     int32_t               out_y[MAX_OUTPUTS];
+diff --git i/pkg/ui/linux/wayland_linux.c w/pkg/ui/linux/wayland_linux.c
+index 117fefb..2a671ed 100644
+--- i/pkg/ui/linux/wayland_linux.c
++++ w/pkg/ui/linux/wayland_linux.c
+@@ -444,9 +444,33 @@ static const struct wl_keyboard_listener kbd_l = {
+     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
+ };
+ 
++// wp_cursor_shape_v1, the few parts used here. The compositor draws its own theme's pointer.
++static const struct wl_interface cursor_device_interface;
++static const struct wl_interface *cursor_get_pointer_types[] = { &cursor_device_interface, &wl_pointer_interface };
++static const struct wl_interface *cursor_no_types[] = { NULL, NULL };
++static const struct wl_message cursor_mgr_requests[] = {
++    { "destroy", "", cursor_no_types }, { "get_pointer", "no", cursor_get_pointer_types }, { "get_tablet_tool_v2", "no", cursor_no_types },
++};
++static const struct wl_message cursor_dev_requests[] = { { "destroy", "", cursor_no_types }, { "set_shape", "uu", cursor_no_types } };
++static const struct wl_interface cursor_mgr_interface = { "wp_cursor_shape_manager_v1", 1, 3, cursor_mgr_requests, 0, NULL };
++static const struct wl_interface cursor_device_interface = { "wp_cursor_shape_device_v1", 1, 2, cursor_dev_requests, 0, NULL };
++
++static void wl_apply_cursor(LinuxShell *s) {
++    if (!s->cursor_mgr || !s->wl_ptr || !s->ptr_serial) return;
++    if (!s->cursor_dev) {
++        s->cursor_dev = wl_proxy_marshal_flags(s->cursor_mgr, 1u, &cursor_device_interface, 1u, 0u, NULL, s->wl_ptr);
++        if (!s->cursor_dev) return;
++    }
++    // In the order of UI_CURSOR_*, which is arrow, hand, text beam and the two resize shapes.
++    static const uint32_t shapes[] = { 1u, 4u, 9u, 26u, 27u };
++    wl_proxy_marshal_flags(s->cursor_dev, 1u, NULL, 1u, 0u, s->ptr_serial, shapes[s->cursor_kind]);
++}
++
+ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
+-    (void)p; (void)ser; (void)sf;
++    (void)p; (void)sf;
+     LinuxShell *s = d;
++    s->ptr_serial = ser;
++    wl_apply_cursor(s);
+     double us = (double)ui_scale_of(s);
+     s->ptr_x = wl_fixed_to_double(x) / us;
+     s->ptr_y = wl_fixed_to_double(y) / us;
+@@ -501,6 +525,9 @@ static void release_wl_keyboard(LinuxShell *s) {
+ 
+ static void release_wl_pointer(LinuxShell *s) {
+     if (!s->wl_ptr) return;
++    if (s->cursor_dev) wl_proxy_marshal_flags(s->cursor_dev, 0u, NULL, 1u, WL_MARSHAL_FLAG_DESTROY);
++    s->cursor_dev = NULL;
++    s->ptr_serial = 0u;
+     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
+     else wl_pointer_destroy(s->wl_ptr);
+     s->wl_ptr = NULL;
+@@ -731,6 +758,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+                 wl_clip_ensure_device(s);
+             }
+         }
++    } else if (strcmp(iface, cursor_mgr_interface.name) == 0 && !s->cursor_mgr) {
++        s->cursor_mgr = (struct wl_proxy *)wl_registry_bind(reg, name, &cursor_mgr_interface, 1u);
+     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !s->wl_seat) {
+         uint32_t bind_ver = ver < 5u ? ver : 5u;
+         s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, bind_ver);
+diff --git i/pkg/ui/linux/x11_linux.c w/pkg/ui/linux/x11_linux.c
+index 8328f7d..4b5515c 100644
+--- i/pkg/ui/linux/x11_linux.c
++++ w/pkg/ui/linux/x11_linux.c
+@@ -12,6 +12,25 @@ UI_LINUX_DEP_LIB("xcb-randr");
+ 
+ // Pure X11 key repeat classification (no xcb types) so the host and the unit test share one rule:
+ // X11 reports repeats as a release immediately followed by a press with the same keycode and time.
++static void x11_apply_cursor(LinuxShell *s) {
++    if (!s->xcb || !s->xwin || s->x11_cursor_kind == s->cursor_kind) return;
++    s->x11_cursor_kind = s->cursor_kind;
++    // Glyphs of X11's own cursor font, in the order of UI_CURSOR_*. The arrow is the desktop's own.
++    static const uint16_t glyphs[] = { 0u, 60u, 152u, 108u, 116u };
++    uint16_t glyph = glyphs[s->cursor_kind];
++    xcb_cursor_t cursor = XCB_CURSOR_NONE;
++    if (glyph) {
++        xcb_font_t font = xcb_generate_id(s->xcb);
++        xcb_open_font(s->xcb, font, 6, "cursor");
++        cursor = xcb_generate_id(s->xcb);
++        xcb_create_glyph_cursor(s->xcb, cursor, font, font, glyph, (uint16_t)(glyph + 1u), 0, 0, 0, 0xFFFFu, 0xFFFFu, 0xFFFFu);
++        xcb_close_font(s->xcb, font);
++    }
++    xcb_change_window_attributes(s->xcb, s->xwin, XCB_CW_CURSOR, &cursor);
++    if (cursor) xcb_free_cursor(s->xcb, cursor);
++    xcb_flush(s->xcb);
++}
++
+ static inline bool x11_repeat_consume_press(
+     bool *has_rel, uint8_t last_detail, uint32_t last_time,
+     bool synthetic, uint8_t detail, uint32_t ev_time, uint32_t current_time
+diff --git i/pkg/ui/slab/slab.blood w/pkg/ui/slab/slab.blood
+index dc7d10a..a45bd16 100644
+--- i/pkg/ui/slab/slab.blood
++++ w/pkg/ui/slab/slab.blood
+@@ -396,6 +396,8 @@ pub struct Style {
+     inherit_hover: bool = false
+     /// Presentation-only opacity window over the resolved presence opacity.
+     opacity_window: ui.OpacityWindow = ui.OpacityWindow {}
++    /// Pointer shape over this node. `.None` is a hand over anything that can be clicked, a text beam over fields, and an arrow elsewhere.
++    cursor: Option<ui.PointerCursor> = Option.None
+     /// Local transition override, resolved via `ui.motion.Curve.resolve` (`Reduced` keeps fade and scroll lanes animated and snaps geometry; `Instant` snaps all). `.Inherit` uses the property default, `.Snap` lands immediately (and suppresses the node's own exit ghost), and `.Curve(spring)` uses an explicit spring and opts into FLIP/style motion; that exit curve applies to the node itself and is not inherited into descendant `Style.transition`.
+     transition: ui.Transition = ui.Transition.Inherit
+     /// Opt this node into automatic FLIP X/Y layout springs and style-property transitions.
+diff --git i/pkg/ui/step.blood w/pkg/ui/step.blood
+index 2ba985d..569988e 100644
+--- i/pkg/ui/step.blood
++++ w/pkg/ui/step.blood
+@@ -414,6 +414,19 @@ pub fn Scene.hovered<Msg>(w: ui.Scene<Msg>) -> ui.Id {
+     w.eph.hover
+ }
+ 
++/// The pointer shape for the control that is pressed or, failing that, hovered.
++@budget(max_heap_allocs: 0)
++pub fn Scene.pointer_cursor<Msg>(w: ui.Scene<Msg>) -> ui.PointerCursor {
++    let id = if w.eph.press.is_none() { w.eph.hover } else { w.eph.press }
++    if id.is_none() { return .Default }
++    let d = w.slab.v.decl
++    let .Some(ix) = d.find(id) else { return .Default }
++    let node = ix.to_u64()
++    if d.styles[d.style[node].to_u64()].cursor is .Some(shape) { return shape }
++    if d.msg[node] is .Some(_) { return .Pointer }
++    if ui.engine.field_flags(d, node).1 { .Text } else { .Default }
++}
++
+ /// Returns the currently focused control `Id`, or `Id.none()` when none is focused.
+ @budget(max_heap_allocs: 0)
+ pub fn Scene.focused<Msg>(w: ui.Scene<Msg>) -> ui.Id {

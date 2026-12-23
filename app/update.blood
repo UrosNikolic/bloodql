@@ -1,0 +1,313 @@
+/// What each click, key and finished piece of work changes.
+namespace bloodql
+
+/// The ticket for making the sample shop.
+const SAMPLE: u64 = 999_999
+
+/// Sends reads to the open session. Returns the ticket the answer will carry.
+fn ask(mut s: State, move work: bloodql.db.Statement, most: u64) -> u64 needs { bloodql.db.Engines } {
+    s.tickets += 1
+    let _ = bloodql.db.run(s.session, s.tickets, .Read, most, [move work])
+    s.tickets
+}
+
+fn drop_rows(mut s: State) needs { bloodql.db.Engines } {
+    if s.grid.handle != 0 { bloodql.db.Engines.free(s.grid.handle) }
+    s.grid = bloodql.grid.Grid {}
+    s.at = 0
+    s.x = 0.0
+    s.selected = 0
+}
+
+fn leave(mut s: State) needs { bloodql.db.Engines } {
+    drop_rows(mut s)
+    if s.session != 0 { bloodql.db.Engines.close(s.session) }
+    s.session = 0
+    s.current = .None
+    s.tables = []
+    s.fields = []
+    s.table = .None
+    s.sort = .None
+    s.version = ""
+    s.wants_tables = 0
+    s.wants_fields = 0
+    s.wants_rows = 0
+    s.problem = ""
+    s.search = ""
+}
+
+/// Opens a connection. Without a password, the one in the system keyring is used.
+fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { bloodql.db.Engines } {
+    leave(mut s)
+    s.session = bloodql.db.Engines.open(c.kind.number(), c.target(), password, c.id, c.ssh, c.ssh_key)
+    s.current = .Some(c.clone())
+    list_tables(mut s)
+}
+
+fn kind_of(s: State) -> bloodql.db.Kind { match s.current { .Some(c) => c.kind, .None => .Postgres } }
+
+fn list_tables(mut s: State) needs { bloodql.db.Engines } {
+    s.problem = ""
+    let work = bloodql.db.Statement.of(bloodql.catalog.tables_sql(kind_of(s)))
+    s.wants_tables = ask(mut s, move work, 50_000)
+}
+
+fn load_rows(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(open) = s.table else { return }
+    if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+    s.problem = ""
+    let order = ""
+    if s.sort != .None && s.sorted < s.grid.columns.len() {
+        order = " order by ${bloodql.catalog.quoted(s.grid.columns[s.sorted].name)}${if s.sort == .Down { " desc" } else { "" }}"
+    } else {
+        // Rows need a fixed order, or they jump around between two loads.
+        let keys = ""
+        for f in s.fields {
+            if !f.primary { continue }
+            if keys != "" { keys.push(", ") }
+            keys.push(bloodql.catalog.quoted(f.name))
+        }
+        if keys != "" { order = " order by $keys" }
+    }
+    // One row more than is kept, which tells whether there are any more.
+    let work = bloodql.db.Statement.of("select * from ${s.tables[open].path()}$order limit ${s.most + 1}")
+    let most = s.most
+    s.wants_rows = ask(mut s, move work, most)
+}
+
+fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+    s.wants_rows = 0
+    drop_rows(mut s)
+    s.table = .Some(i)
+    s.open = true
+    s.sort = .None
+    s.fields = []
+    s.problem = ""
+    // The rows follow once the primary key is known.
+    let work = bloodql.catalog.fields_statement(kind_of(s), s.tables[i])
+    s.wants_fields = ask(mut s, move work, 5000)
+}
+
+/// Puts the newest results on screen, and throws away the ones nobody waits for any more.
+fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let .Some(done) = bloodql.db.take() else { return }
+        let ticket = done.ticket
+        let mine = done.session == s.session && ticket != 0
+        if !mine {
+            bloodql.db.Engines.free(done.handle)
+            continue
+        }
+        if ticket == s.wants_tables {
+            s.wants_tables = 0
+            tables_came(mut s, move done)
+        } else if ticket == s.wants_fields {
+            s.wants_fields = 0
+            if done.status == .Ok {
+                s.fields = bloodql.catalog.fields(done.handle, done.rows)
+                load_rows(mut s)
+            } else {
+                s.problem = done.failure.message.clone()
+            }
+            bloodql.db.Engines.free(done.handle)
+        } else if ticket == s.wants_rows {
+            s.wants_rows = 0
+            if done.status == .Ok {
+                if s.grid.handle != 0 { bloodql.db.Engines.free(s.grid.handle) }
+                s.grid = bloodql.grid.Grid.of(move done)
+                if s.selected >= s.grid.rows { s.selected = 0 }
+            } else {
+                if done.status != .Stopped { s.problem = done.failure.message.clone() }
+                bloodql.db.Engines.free(done.handle)
+            }
+        } else {
+            if ticket == SAMPLE && done.status != .Ok { std.sys.Stdio.eprintln("The sample shop failed. ${done.failure.message}") }
+            bloodql.db.Engines.free(done.handle)
+        }
+    }
+}
+
+fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
+    if done.status == .Ok {
+        s.tables = bloodql.catalog.tables(done.handle, done.rows)
+        bloodql.db.Engines.free(done.handle)
+        // It works, so now it is worth keeping.
+        if s.trying is .Some((c, password)) {
+            let keep = c.clone()
+            let secret = password.clone()
+            s.trying = .None
+            s.sheet = false
+            s.link = ""
+            if !s.unreadable {
+                s.connections.push(keep.clone())
+                if !bloodql.store.save(s.folder, s.connections) { s.problem = "Connected, but the connection could not be saved in ${s.folder}." }
+                if secret != "" { keep_password(keep.id, secret) }
+            }
+        }
+        if s.tables.len() > 0 && s.problem == "" {
+            // The table that was open before a reload, or the first one.
+            let first = 0u64
+            for i in 0..s.tables.len() { if s.tables[i].name == s.first { first = i } }
+            open_table(mut s, first)
+        }
+    } else {
+        let why = done.failure.message.clone()
+        bloodql.db.Engines.free(done.handle)
+        if s.trying is .Some(_) {
+            s.trying = .None
+            leave(mut s)
+            s.link_problem = why
+        } else {
+            s.problem = why
+        }
+    }
+}
+
+/// The keyring may ask to be unlocked, so it gets a session of its own and nothing waits for it.
+fn keep_password(id: str, password: str) needs { bloodql.db.Engines } {
+    let ring = bloodql.db.Engines.open(bloodql.db.Kind.Keyring.number(), id, "", "", "", "")
+    let _ = bloodql.db.run(ring, 1, .Plain, 0, [bloodql.db.Statement { sql: "save", values: [.Some(password.clone())] }])
+    bloodql.db.Engines.close(ring)
+}
+
+fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Random } {
+    if s.trying is .Some(_) { return }
+    s.link_problem = ""
+    let .Some((c, password)) = bloodql.connection.from_link(s.link) else {
+        s.link_problem = "Start with postgres://, or use a file ending in .db or .sqlite"
+        return
+    }
+    if c.problem() is .Some(why) {
+        s.link_problem = why.clone()
+        return
+    }
+    c.id = "${std.Uuid.v4() catch { _ => { s.link_problem = "This computer gave no random number. Try again."; return } }}"
+    enter(mut s, c, password)
+    s.trying = .Some((move c, move password))
+}
+
+fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let rows = s.grid.rows
+    match move msg {
+        .ScrollTo(at) => s.at = at
+        .Wheel { at, x } => {
+            s.at = at
+            s.x = x
+        }
+        .Grab { held, at } => {
+            s.held = held
+            s.at = at
+        }
+        .Select(row) => s.selected = row
+        .Move { by, view_h } => {
+            if rows == 0 { return }
+            let to = s.selected.to_i64() + by
+            let last = rows.to_i64() - 1
+            s.selected = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
+            s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h), rows, view_h)
+        }
+        .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { open_table(mut s, i) }
+        .Sort(i) => {
+            if s.sorted != i || s.sort == .None { s.sort = .Up } else if s.sort == .Up { s.sort = .Down } else { s.sort = .None }
+            s.sorted = i
+            s.at = 0
+            load_rows(mut s)
+        }
+        .Search(text) => s.search = move text
+        .Link(text) => {
+            s.link = move text
+            s.link_problem = ""
+        }
+        .Woke => collect(mut s)
+        .Connections => {
+            s.sheet = true
+            s.link_problem = ""
+        }
+        .Close => s.sheet = false
+        .Connect => connect(mut s)
+        .Use(i) => {
+            let chosen = s.connections[i].clone()
+            s.trying = .None
+            s.sheet = false
+            enter(mut s, chosen, "")
+        }
+        .Forget(i) => {
+            let gone = s.connections[i].id.clone()
+            if s.current is .Some(now) { if now.id == gone { leave(mut s) } }
+            let _ = s.connections.remove(i) catch { _ => return }
+            let _ = bloodql.store.save(s.folder, s.connections)
+            let ring = bloodql.db.Engines.open(bloodql.db.Kind.Keyring.number(), gone, "", "", "", "")
+            let _ = bloodql.db.run(ring, 1, .Plain, 0, [bloodql.db.Statement.of("delete")])
+            bloodql.db.Engines.close(ring)
+        }
+        .Reload => if s.tables.len() == 0 { if s.session != 0 { list_tables(mut s) } } else { load_rows(mut s) }
+        .Stop => if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+        .Sidebar => s.sidebar = !s.sidebar
+        .Tick => {
+            let next = s.at + s.auto
+            s.at = bloodql.scroll.clamp(next, rows, 0.0)
+            if s.at != next { s.auto = 0 - s.auto }
+        }
+        .Quit => c.quit()
+    }
+}
+
+/// A made-up shop in memory, for the speed checks.
+fn sample(mut s: State, rows: u64) needs { bloodql.db.Engines } {
+    let c = bloodql.connection.from_file("file:bloodql-sample?mode=memory")
+    c.name = "shop"
+    s.most = rows
+    s.first = "orders"
+    s.session = bloodql.db.Engines.open(c.kind.number(), c.target(), "", "", "", "")
+    let work: Vec<bloodql.db.Statement> = [
+        bloodql.db.Statement.of("create table customers (id integer primary key)"),
+        bloodql.db.Statement.of("with recursive n(i) as (select 1 union all select i + 1 from n where i < 48000) insert into customers select i from n"),
+        bloodql.db.Statement.of("create table orders (id integer primary key, customer_id bigint references customers, status text, total numeric, country text, coupon text, created_at text)"),
+        bloodql.db.Statement.of("with recursive n(i) as (select 1 union all select i + 1 from n where i < $rows) insert into orders select i, 1 + i * 7919 % 48000, substr('paid   shippedpending', 1 + i % 3 * 7, 7), (499 + i * 104729 % 24500) / 100.0, substr('USGBDENLFRSE', 1 + i % 6 * 2, 2), case when i % 5 = 0 then 'WINTER10' end, datetime(1797983956 - i * 47, 'unixepoch') from n"),
+    ]
+    for name in ["addresses", "audit_log", "categories", "coupons", "order_items", "payments", "product_suppliers", "products", "refunds", "shipments", "staff", "stock_levels", "suppliers", "warehouses"] {
+        work.push(bloodql.db.Statement.of("create table $name (id integer primary key)"))
+    }
+    let _ = bloodql.db.run(s.session, SAMPLE, .Whole, 0, work)
+    s.current = .Some(move c)
+    list_tables(mut s)
+}
+
+/// `bloodql [--rows N] [--auto-scroll]`
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let rows = 0u64
+    let auto = 0i64
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--auto-scroll" { auto = bloodql.scroll.units(24.0) }
+        if args[i] == "--rows" && i + 1 < args.len() { rows = std.num.parse_u64(args[i + 1]) catch { _ => rows } }
+    }
+    let state = State { folder: bloodql.store.folder(), auto }
+    state.connections = bloodql.store.load(state.folder) catch { _ => { state.unreadable = true; [] } }
+    provide { ui.WindowHost, bloodql.db.Engines } {
+        if rows > 0 { sample(mut state, rows) }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        r.font(bloodql.theme.SANS, "assets/fonts/IBMPlexSans-Regular.ttf")
+        r.font(bloodql.theme.SANS_MEDIUM, "assets/fonts/IBMPlexSans-Medium.ttf")
+        r.font(bloodql.theme.SANS_SEMIBOLD, "assets/fonts/IBMPlexSans-SemiBold.ttf")
+        r.font(bloodql.theme.MONO, "assets/fonts/IBMPlexMono-Regular.ttf")
+        let wake = bloodql.db.Engines.wake_fd()
+        while r.next(
+            mut state,
+            { s, mut sh =>
+                sh.window_with(ui.app.Main {}, "BloodQL", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {} }
+                    capacity: 2048
+                })
+                sh.fd(wake, .Woke)
+                if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
+            },
+            { _w, s, mut v => draw(s, mut v) },
+            { mut s, move m, mut c => on(mut s, m, mut c) },
+        ) {}
+        if r.open_error_count() > 0 { return 2 }
+    }
+    0
+}

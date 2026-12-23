@@ -39,9 +39,9 @@ def setup_checks():
     quiet = again.returncode == 0 and "Fetching" not in again.stdout and "Building" not in again.stdout
     results.append(("SETUP-02", "Setup changes nothing the second time", quiet and time.time() - began < 1, again.stdout + again.stderr))
     with tempfile.TemporaryDirectory(prefix="bloodql-") as copy:
-        for name in ("bin", "patches", "pkg", "vendor"):
+        for name in ("bin", "patches", "pkg", "vendor", "app/vendor"):
             shutil.copytree(os.path.join(ROOT, name), os.path.join(copy, name), symlinks=True)
-        patch = sorted(glob.glob(os.path.join(copy, "patches", "*.patch")))[-1]
+        patch = glob.glob(os.path.join(copy, "patches", "0002-*.patch"))[0]
         with open(patch) as f:
             text = f.read()
         with open(patch, "w") as f:
@@ -53,16 +53,41 @@ def setup_checks():
     return results
 
 
+def database_checks():
+    """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
+    lab = run("bin/lab", "up", "pg14", "pg19")
+    results = []
+    files = ["app/connection.blood", "app/store.blood", "app/catalog_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
+
+    def test(path):
+        if path == "app/secret_tests.blood":
+            return path, run(sys.executable, "tools/private.py")
+        return path, run("sh", "-c", f". bin/env && blood test {path}")
+
+    with concurrent.futures.ThreadPoolExecutor(len(files)) as pool:
+        for path, ran in pool.map(test, files):
+            log = lab.stderr + ran.stdout + ran.stderr
+            with open(os.path.join(ROOT, path)) as f:
+                named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
+            for name, title in named:
+                # A failure names its test. If none is named, nothing ran, so nothing passed.
+                blamed = [other for other, _ in named if re.search(rf"^(refused )?\S+\.{other} .*(native|: )", log, re.M)]
+                passed = ran.returncode == 0 or (blamed and name not in blamed)
+                results.append((name, title, passed, log))
+    return results
+
+
 def main():
     began = time.time()
     os.makedirs(REPORT, exist_ok=True)
     known = scenarios()
     results = []
 
-    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
         testing = pool.submit(run, "bin/test")
         checking = pool.submit(setup_checks)
-        tests, setup = testing.result(), checking.result()
+        asking = pool.submit(database_checks)
+        tests, setup = testing.result(), checking.result() + asking.result()
     for name in sorted(UNIT_TESTS):
         results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if tests.returncode == 0 else "FAIL", "log": tests.stdout + tests.stderr})
     for name, title, passed, log in setup:

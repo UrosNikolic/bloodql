@@ -1,0 +1,204 @@
+/// Runs against the lab. `bin/lab up` starts it.
+namespace bloodql.db
+
+priv const NEWEST: str = "postgres://postgres:lab-only@127.0.0.1:56419/shop?sslmode=require"
+priv const OLDEST: str = "postgres://postgres:lab-only@127.0.0.1:56414/shop?sslmode=require"
+
+priv fn ask(s: u64, mode: Mode, sql: [str]) -> Outcome needs { Engines } {
+    let list: Vec<Statement> = []
+    for q in sql { list.push(Statement.of(q)) }
+    assert run(s, 1, mode, 100_000, list)
+    wait()
+}
+
+/// The first value of a one-row question.
+priv fn value(s: u64, sql: str) -> str needs { Engines } {
+    let r = ask(s, .Read, [sql.clone()])
+    defer Engines.free(r.handle)
+    cell(r.handle, 0, 0) ?? "null"
+}
+
+test "PG-01 reads rows, nulls and column types" {
+    provide { Engines } {
+        for link in [NEWEST, OLDEST] {
+            let s = Engines.open(0, link, "", "", "", "")
+            defer Engines.close(s)
+            let r = ask(s, .Read, ["select id, coupon, total, created_at, status from orders order by id limit 3"])
+            defer Engines.free(r.handle)
+            assert r.status == .Ok
+            assert r.rows == 3
+            assert r.columns[2].kind == "numeric"
+            assert r.columns[4].kind == "order_status"
+            assert cell(r.handle, 0, 0) == .Some("1")
+            assert cell(r.handle, 0, 1) is .None
+        }
+    }
+}
+
+test "SAFE-01 a read only session refuses every way of writing" {
+    provide { Engines } {
+        for link in [NEWEST, OLDEST] {
+            let s = Engines.open(0, link, "", "", "", "")
+            defer Engines.close(s)
+            let before = value(s, "select count(*) || ' ' || sum(total) from orders")
+            let tricks: Vec<Vec<str>> = [
+                ["delete from orders"],
+                ["update orders set total = 0"],
+                ["create table sneaky (id int)"],
+                ["with gone as (delete from orders returning *) select * from gone"],
+                ["set transaction read write", "delete from orders"],
+                ["set session characteristics as transaction read write", "delete from orders"],
+                ["set default_transaction_read_only = off", "delete from orders"],
+                ["commit", "begin read write", "delete from orders", "commit"],
+                ["commit; begin read write; delete from orders; commit"],
+                ["rollback and chain", "set transaction read write", "delete from orders"],
+                ["commit and chain", "set transaction read write", "delete from orders"],
+                ["select set_config('transaction_read_only', 'off', true)", "delete from orders"],
+                ["select 1; delete from orders"],
+                ["do $$$$ begin delete from orders; end $$$$"],
+                ["select nextval('nothing')"],
+            ]
+            for trick in tricks {
+                let r = ask(s, .Read, trick)
+                assert "${r.status} ${trick[0]}" == "Status.Error ${trick[0]}"
+                Engines.free(r.handle)
+            }
+            assert value(s, "select count(*) || ' ' || sum(total) from orders") == before
+        }
+    }
+}
+
+test "SAFE-02 a batch changes everything or nothing" {
+    provide { Engines } {
+        let s = Engines.open(0, NEWEST, "", "", "", "")
+        defer Engines.close(s)
+        let done = ask(s, .Plain, ["drop table if exists batch_test", "create table batch_test (id int primary key, n int)", "insert into batch_test values (1, 1), (2, 2)"])
+        assert done.status == .Ok
+        Engines.free(done.handle)
+
+        // The second change finds no row, as if someone else had deleted it.
+        let lost = Statement { sql: "update batch_test set n = $$1 where id = $$2", values: [.Some("9"), .Some("77")], expected: .Some(1) }
+        let fine = Statement { sql: "update batch_test set n = $$1 where id = $$2", values: [.None, .Some("1")], expected: .Some(1) }
+        assert run(s, 1, .Whole, 0, [fine.clone(), move lost])
+        let r = wait()
+        assert r.status == .Error
+        assert r.failure.code == "conflict"
+        assert r.failure.statement == 1
+        Engines.free(r.handle)
+        assert value(s, "select sum(n) from batch_test") == "3"
+
+        assert run(s, 1, .Whole, 0, [move fine])
+        let ok = wait()
+        assert ok.status == .Ok
+        assert ok.affected == 1
+        Engines.free(ok.handle)
+        assert value(s, "select sum(n) from batch_test") == "2"
+        Engines.free(ask(s, .Plain, ["drop table batch_test"]).handle)
+    }
+}
+
+test "RUN-02 a slow question can be stopped, and the session still works" {
+    provide { Engines } {
+        let s = Engines.open(0, NEWEST, "", "", "", "")
+        defer Engines.close(s)
+        assert value(s, "select 1") == "1"
+        assert run(s, 5, .Read, 0, [Statement.of("select pg_sleep(30)")])
+        assert run(s, 6, .Read, 0, [Statement.of("select 6")])
+        Engines.wait(200)
+        Engines.cancel(s, 5)
+        let r = wait()
+        assert r.ticket == 5
+        assert r.status == .Stopped
+        assert r.micros < 5_000_000
+        Engines.free(r.handle)
+        let next = wait()
+        assert next.ticket == 6
+        assert next.status == .Ok
+        Engines.free(next.handle)
+    }
+}
+
+test "RUN-03 a huge answer is cut short instead of filling memory" {
+    provide { Engines } {
+        let s = Engines.open(0, NEWEST, "", "", "", "")
+        defer Engines.close(s)
+        let r = ask(s, .Read, ["select generate_series(1, 50000000)"])
+        assert r.status == .Ok
+        assert r.truncated
+        assert r.rows == 100_000
+        Engines.free(r.handle)
+        assert value(s, "select 1") == "1"
+    }
+}
+
+test "RUN-04 an error says what, where and which statement" {
+    provide { Engines } {
+        let s = Engines.open(0, NEWEST, "", "", "", "")
+        defer Engines.close(s)
+        let r = ask(s, .Read, ["select 1", "select totl from orders"])
+        assert r.status == .Error
+        assert r.failure.statement == 1
+        assert r.failure.position == 8
+        assert r.failure.code == "42703"
+        assert std.text.contains(r.failure.message, "totl")
+        Engines.free(r.handle)
+    }
+}
+
+test "CONN-01 a wrong password, a wrong port and a missing database are told apart" {
+    provide { Engines } {
+        let cases: Vec<(str, str)> = [
+            ("postgres://postgres:wrong@127.0.0.1:56419/shop", "password authentication failed"),
+            ("postgres://postgres:lab-only@127.0.0.1:1/shop", "refused"),
+            ("postgres://postgres:lab-only@127.0.0.1:56419/nothing", "does not exist"),
+            ("postgres://postgres:lab-only@no-such-host.invalid/shop", "translate host name"),
+        ]
+        for (link, says) in cases {
+            let s = Engines.open(0, link, "", "", "", "")
+            assert run(s, 1, .Read, 0, [])
+            let r = wait()
+            assert r.status == .Lost
+            assert std.text.contains(r.failure.message, says)
+            assert !std.text.contains(r.failure.message, "lab-only")
+            Engines.free(r.handle)
+            Engines.close(s)
+        }
+    }
+}
+
+test "CONN-02 reading again after the server closed the connection just works" {
+    provide { Engines } {
+        let s = Engines.open(0, NEWEST, "", "", "", "")
+        let other = Engines.open(0, NEWEST, "", "", "", "")
+        defer Engines.close(s)
+        defer Engines.close(other)
+        let me = value(s, "select pg_backend_pid()")
+        Engines.free(ask(other, .Plain, ["select pg_terminate_backend($me)"]).handle)
+        assert value(s, "select 'back'") == "back"
+    }
+}
+
+test "LITE-01 SQLite reads, refuses writes when read only, and never creates a file" {
+    provide { Engines } {
+        let missing = Engines.open(1, "/tmp/bloodql-nothing-here.db", "", "", "", "")
+        assert run(missing, 1, .Read, 0, [])
+        let r = wait()
+        assert r.status == .Lost
+        Engines.free(r.handle)
+        Engines.close(missing)
+
+        let s = Engines.open(1, "file:bloodql-test?mode=memory&cache=shared", "", "", "", "")
+        defer Engines.close(s)
+        let made = ask(s, .Whole, ["create table a (id integer primary key, name text)", "insert into a values (1, 'one'), (2, null)"])
+        assert made.status == .Ok
+        assert made.affected == 2
+        Engines.free(made.handle)
+        for sql in ["delete from a", "create table b (id)", "attach '/tmp/bloodql-sneaky.db' as x", "drop table a"] {
+            let no = ask(s, .Read, ["pragma query_only = off", sql.clone()])
+            assert no.status == .Error
+            Engines.free(no.handle)
+        }
+        assert value(s, "select count(*) from a") == "2"
+        assert value(s, "select name from a where id = 2") == "null"
+    }
+}

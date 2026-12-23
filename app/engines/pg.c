@@ -1,0 +1,281 @@
+#include "engine.h"
+#include "tunnel.h"
+
+#include <libpq-fe.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    PGcancelConn *cancel;
+    Tunnel *tunnel;
+} Extra;
+
+// The value of one setting in a connection text, or `otherwise`.
+static char *setting(const char *target, const char *name, const char *otherwise) {
+    PQconninfoOption *all = PQconninfoParse(target, NULL);
+    char *out = NULL;
+    for (PQconninfoOption *o = all; o && o->keyword; o++) {
+        if (strcmp(o->keyword, name) == 0 && o->val && *o->val) out = copy_text(o->val);
+    }
+    PQconninfoFree(all);
+    return out ? out : copy_text(otherwise);
+}
+
+static void ignore_notice(void *arg, const PGresult *res) { (void)arg; (void)res; }
+
+static bool pg_open(Session *s, Result *r) {
+    Tunnel *tunnel = NULL;
+    char local[8] = "";
+    if (*s->ssh) {
+        char *host = setting(s->target, "host", "localhost"), *port = setting(s->target, "port", "5432");
+        tunnel = tunnel_open(s->ssh, s->ssh_key, host, port, r);
+        free(host);
+        free(port);
+        if (!tunnel) return false;
+        snprintf(local, sizeof local, "%d", tunnel_port(tunnel));
+    }
+    // Values given later win, so a connection text cannot turn off what BloodQL relies on.
+    const char *keys[] = { "dbname", "password", "client_encoding", "application_name", "fallback_application_name",
+                           "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout",
+                           tunnel ? "hostaddr" : NULL, "port", NULL };
+    const char *values[] = { s->target, s->password && *s->password ? s->password : NULL, "UTF8", "BloodQL", "BloodQL",
+                             "30", "10", "3", "30000",
+                             "127.0.0.1", local, NULL };
+    PGconn *c = PQconnectdbParams(keys, values, 1);
+    if (!c || PQstatus(c) != CONNECTION_OK) {
+        result_fail(r, BQL_LOST, c ? PQerrorMessage(c) : "Out of memory.");
+        if (c && PQconnectionNeedsPassword(c)) r->code = copy_text("password");
+        else if (c && PQconnectionUsedPassword(c)) r->code = copy_text("28P01");
+        if (c) PQfinish(c);
+        tunnel_close(tunnel);
+        return false;
+    }
+    PQsetNoticeReceiver(c, ignore_notice, NULL);
+    // Dates and decimals must come back the same way whatever the server's own settings are.
+    PQclear(PQexec(c, "SET datestyle = 'ISO, YMD'; SET intervalstyle = 'postgres'; SET extra_float_digits = 1; SET bytea_output = 'hex'"));
+    Extra *e = calloc(1, sizeof *e);
+    if (!e) abort();
+    e->cancel = PQcancelCreate(c);
+    e->tunnel = tunnel;
+    pthread_mutex_lock(&s->lock);
+    s->conn = c;
+    s->extra = e;
+    pthread_mutex_unlock(&s->lock);
+    return true;
+}
+
+static void pg_close(Session *s) {
+    pthread_mutex_lock(&s->lock);
+    Extra *e = s->extra;
+    PGconn *c = s->conn;
+    s->extra = NULL;
+    s->conn = NULL;
+    pthread_mutex_unlock(&s->lock);
+    if (e) PQcancelFinish(e->cancel);
+    if (c) PQfinish(c);
+    if (e) tunnel_close(e->tunnel);
+    free(e);
+}
+
+static void pg_cancel(Session *s) {
+    Extra *e = s->extra;
+    if (!e || !e->cancel) return;
+    PQcancelBlocking(e->cancel);
+    PQcancelReset(e->cancel);
+}
+
+static void failure(Session *s, Result *r, const PGresult *res) {
+    PGconn *c = s->conn;
+    const char *message = res ? PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY) : NULL;
+    bool lost = PQstatus(c) != CONNECTION_OK;
+    char *text = copy_text(message ? message : PQerrorMessage(c));
+    const char *detail = res ? PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL) : NULL;
+    if (detail) {
+        size_t n = strlen(text) + strlen(detail) + 3;
+        char *both = malloc(n);
+        if (!both) abort();
+        snprintf(both, n, "%s. %s", text, detail);
+        free(text);
+        text = both;
+    }
+    result_fail(r, lost ? BQL_LOST : BQL_ERROR, text);
+    free(text);
+    if (!res) return;
+    const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE), *hint = PQresultErrorField(res, PG_DIAG_MESSAGE_HINT);
+    const char *position = PQresultErrorField(res, PG_DIAG_STATEMENT_POSITION);
+    free(r->code);
+    free(r->hint);
+    r->code = copy_text(code);
+    r->hint = copy_text(hint);
+    r->position = position ? (uint32_t)strtoul(position, NULL, 10) : 0;
+}
+
+// The common types by name, so most results need no second question to the server.
+static const char *type_name(Oid oid) {
+    switch (oid) {
+    case 16: return "bool"; case 17: return "bytea"; case 18: return "char"; case 19: return "name"; case 20: return "int8";
+    case 21: return "int2"; case 23: return "int4"; case 25: return "text"; case 26: return "oid"; case 114: return "json";
+    case 142: return "xml"; case 600: return "point"; case 700: return "float4"; case 701: return "float8"; case 790: return "money";
+    case 829: return "macaddr"; case 650: return "cidr"; case 869: return "inet"; case 1000: return "bool[]"; case 1005: return "int2[]";
+    case 1007: return "int4[]"; case 1009: return "text[]"; case 1015: return "varchar[]"; case 1016: return "int8[]";
+    case 1042: return "bpchar"; case 1043: return "varchar"; case 1082: return "date"; case 1083: return "time";
+    case 1114: return "timestamp"; case 1184: return "timestamptz"; case 1186: return "interval"; case 1231: return "numeric[]";
+    case 1266: return "timetz"; case 1560: return "bit"; case 1562: return "varbit"; case 1700: return "numeric"; case 2249: return "record";
+    case 2278: return "void"; case 2950: return "uuid"; case 2951: return "uuid[]"; case 3614: return "tsvector"; case 3802: return "jsonb";
+    case 3807: return "jsonb[]"; case 3904: return "int4range"; case 3908: return "tsrange"; case 3910: return "tstzrange";
+    case 3912: return "daterange"; case 3926: return "int8range"; default: return "";
+    }
+}
+
+static bool simple(Session *s, Result *r, const char *sql) {
+    PGresult *res = PQexec(s->conn, sql);
+    bool ok = PQresultStatus(res) == PGRES_COMMAND_OK;
+    if (!ok && r) failure(s, r, res);
+    PQclear(res);
+    return ok;
+}
+
+// Runs one statement and keeps its rows up to `max_rows`.
+static bool one(Session *s, Request *q, const Statement *st, Result *r) {
+    PGconn *c = s->conn;
+    if (!PQsendQueryParams(c, st->sql, (int)st->params, NULL, st->values, NULL, NULL, 0)) {
+        failure(s, r, NULL);
+        return false;
+    }
+    PQsetChunkedRowsMode(c, 500);
+    bool ok = true, described = false, stopped = false;
+    r->affected = 0;
+    for (PGresult *res; (res = PQgetResult(c)); PQclear(res)) {
+        ExecStatusType status = PQresultStatus(res);
+        if (status == PGRES_TUPLES_CHUNK || status == PGRES_TUPLES_OK || status == PGRES_SINGLE_TUPLE) {
+            int columns = PQnfields(res), rows = PQntuples(res);
+            if (!described) {
+                result_columns(r, (uint32_t)columns);
+                for (int i = 0; i < columns; i++) {
+                    r->names[i] = copy_text(PQfname(res, i));
+                    r->type_ids[i] = PQftype(res, i);
+                    r->types[i] = copy_text(type_name(PQftype(res, i)));
+                    r->table_ids[i] = PQftable(res, i);
+                    r->table_columns[i] = (uint32_t)PQftablecol(res, i);
+                }
+                described = true;
+            }
+            for (int y = 0; y < rows && columns && !stopped; y++) {
+                if ((q->max_rows && r->rows >= q->max_rows) || r->truncated) {
+                    r->truncated = true;
+                    stopped = true;
+                    // Only reading may be cut short. Cancelling a change would undo it.
+                    if (q->flags & BQL_READ_ONLY) {
+                        pthread_mutex_lock(&s->lock);
+                        pg_cancel(s);
+                        pthread_mutex_unlock(&s->lock);
+                    }
+                    break;
+                }
+                for (int x = 0; x < columns; x++) result_value(r, PQgetvalue(res, y, x), (size_t)PQgetlength(res, y, x), PQgetisnull(res, y, x));
+            }
+            if (status == PGRES_TUPLES_OK) r->affected = strtoull(PQcmdTuples(res), NULL, 10);
+        } else if (status == PGRES_COMMAND_OK) {
+            r->affected = strtoull(PQcmdTuples(res), NULL, 10);
+        } else if (status == PGRES_COPY_IN) {
+            PQputCopyEnd(c, "BloodQL does not run COPY FROM STDIN here");
+        } else if (status == PGRES_COPY_OUT || status == PGRES_COPY_BOTH) {
+            char *data;
+            while (PQgetCopyData(c, &data, 0) > 0) PQfreemem(data);
+        } else if (status != PGRES_EMPTY_QUERY) {
+            if (!stopped) {
+                failure(s, r, res);
+                ok = false;
+            }
+        }
+        if (PQcmdStatus(res)[0]) {
+            free(r->command);
+            r->command = copy_text(PQcmdStatus(res));
+        }
+    }
+    return ok;
+}
+
+static void name_types(Session *s, Result *r) {
+    for (uint32_t i = 0; i < r->columns; i++) {
+        if (r->types[i][0]) continue;
+        char oid[16];
+        snprintf(oid, sizeof oid, "%u", r->type_ids[i]);
+        const char *values[] = { oid };
+        PGresult *res = PQexecParams(s->conn, "SELECT pg_catalog.format_type($1::oid, NULL)", 1, NULL, values, NULL, NULL, 0);
+        if (PQntuples(res) == 1) {
+            free(r->types[i]);
+            r->types[i] = copy_text(PQgetvalue(res, 0, 0));
+        }
+        PQclear(res);
+    }
+}
+
+// The server itself refuses every write inside this. The SELECT matters. Until a transaction has
+// read something, SET TRANSACTION READ WRITE can still turn it back into a writing one.
+static bool begin_read_only(Session *s, Result *r) {
+    PGresult *res = PQexec(s->conn, "BEGIN READ ONLY; SELECT 1");
+    bool ok = PQresultStatus(res) == PGRES_TUPLES_OK && PQtransactionStatus(s->conn) == PQTRANS_INTRANS;
+    if (!ok) failure(s, r, res);
+    PQclear(res);
+    return ok;
+}
+
+static void attempt(Session *s, Request *q, Result *r) {
+    PGconn *c = s->conn;
+    bool read = (q->flags & BQL_READ_ONLY) != 0;
+    bool wrapped = (q->flags & (BQL_READ_ONLY | BQL_ALL_OR_NOTHING)) != 0;
+    if (read ? !begin_read_only(s, r) : wrapped && !simple(s, r, "BEGIN")) return;
+    bool ok = true;
+    uint32_t i = 0;
+    for (; i < q->statements && ok; i++) {
+        const Statement *st = &q->list[i];
+        // Every statement gets a new transaction, so COMMIT, BEGIN or COMMIT AND CHAIN in one of
+        // them cannot open a door for the next.
+        if (read && i > 0) {
+            if (PQtransactionStatus(c) != PQTRANS_IDLE) simple(s, NULL, "COMMIT");
+            if (!begin_read_only(s, r)) {
+                ok = false;
+                break;
+            }
+        }
+        ok = one(s, q, st, r);
+        if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
+            char text[160];
+            snprintf(text, sizeof text, "This would have changed %llu rows instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
+                     (unsigned long long)r->affected, (long long)st->expected);
+            result_fail(r, BQL_ERROR, text);
+            free(r->code);
+            r->code = copy_text("conflict");
+            ok = false;
+        }
+        if (!ok) break;
+    }
+    if (ok && r->columns) name_types(s, r);
+    r->failed_at = ok ? 0 : i;
+    if (PQstatus(c) != CONNECTION_OK) return;
+    PGTransactionStatusType state = PQtransactionStatus(c);
+    if (wrapped && state != PQTRANS_IDLE) {
+        bool keep = ok && state == PQTRANS_INTRANS;
+        if (!simple(s, ok ? r : NULL, keep ? "COMMIT" : "ROLLBACK")) r->failed_at = i;
+    }
+}
+
+static void pg_run(Session *s, Request *q, Result *r) {
+    bool fresh = false;
+    if (PQstatus(s->conn) != CONNECTION_OK) {
+        pg_close(s);
+        if (!pg_open(s, r)) return;
+        fresh = true;
+    }
+    attempt(s, q, r);
+    if (r->status != BQL_LOST) return;
+    pg_close(s);
+    // A server that restarted closes idle connections. Reading again is always safe, writing is not.
+    if (fresh || s->cancelled || !(q->flags & BQL_READ_ONLY)) return;
+    r->status = BQL_OK;
+    if (pg_open(s, r)) attempt(s, q, r);
+}
+
+const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel };

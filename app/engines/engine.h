@@ -1,0 +1,95 @@
+// One session is one background thread that owns one database connection, so the window never
+// waits for a network or a disk. Blood sends requests and is woken through a pipe when a
+// result is ready.
+#pragma once
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u };
+enum { BQL_OK = 0u, BQL_ERROR = 1u, BQL_CANCELLED = 2u, BQL_LOST = 3u };
+
+typedef struct {
+    char *data;
+    size_t len, cap;
+} Buf;
+
+// Rows are kept as one block of text and one list of where each value ends.
+typedef struct Result {
+    struct Result *next;
+    uint64_t session, ticket;
+    uint32_t status, columns;
+    uint64_t rows, affected, micros;
+    bool truncated;
+    // Which statement of a batch failed, counted from zero.
+    uint32_t failed_at;
+    // How far into the statement the error is, counted in characters from one. Zero when unknown.
+    uint32_t position;
+    char *error, *code, *hint, *command;
+    char **names, **types;
+    uint32_t *type_ids, *table_ids, *table_columns;
+    Buf text;
+    // Each entry is where the value ends, with the top bit set for null.
+    uint64_t *ends;
+    size_t ends_cap;
+    // How many values of the unfinished last row are in.
+    uint32_t filled;
+} Result;
+
+typedef struct {
+    const char *sql;
+    uint32_t params;
+    const char **values;
+    // How many rows this statement must change, or -1 when it does not matter.
+    int64_t expected;
+} Statement;
+
+typedef struct Request {
+    struct Request *next;
+    uint64_t ticket;
+    uint32_t flags, statements;
+    uint64_t max_rows;
+    Statement *list;
+    char *block;
+} Request;
+
+typedef struct Session Session;
+
+typedef struct {
+    // Both return false and fill `r` with the reason when they fail.
+    bool (*open)(Session *s, Result *r);
+    void (*run)(Session *s, Request *q, Result *r);
+    void (*close)(Session *s);
+    // Called from another thread while `run` is busy.
+    void (*cancel)(Session *s);
+} Engine;
+
+struct Session {
+    uint64_t id;
+    const Engine *engine;
+    char *target, *password;
+    // Where the password is kept, for when none was given.
+    char *secret;
+    // The SSH server and key file to go through, or empty.
+    char *ssh, *ssh_key;
+    void *conn;
+    void *extra;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    Request *first, *last;
+    bool closing, busy, cancelled;
+    // Threads that are cancelling this session's work, which must finish before it is freed.
+    uint32_t cancelling;
+    uint64_t running;
+};
+
+extern const Engine pg_engine, sqlite_engine, keyring_engine;
+
+// Returns a copy the caller frees, or null.
+char *keyring_read(const char *id);
+
+void result_fail(Result *r, uint32_t status, const char *message);
+void result_columns(Result *r, uint32_t n);
+void result_value(Result *r, const char *data, size_t len, bool null);
+char *copy_text(const char *s);

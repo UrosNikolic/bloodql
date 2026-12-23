@@ -29,6 +29,9 @@ SERVERS = {
     "pg17": (56417, "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"),
     "pg18": (56418, "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"),
     "pg19": (56419, "postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8"),
+    "my80": (56480, "mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b"),
+    "my84": (56484, "mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea"),
+    "my9": (56490, "mysql:9@sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96"),
 }
 
 
@@ -65,8 +68,15 @@ def running(name):
     return bool(full) and docker("inspect", "-f", "{{.State.Running}} {{.State.Paused}}", full).stdout.split() == ["true", "false"]
 
 
-def link(name, database="shop", user="postgres", password=PASSWORD):
+def is_mysql(name):
+    return name.startswith("my")
+
+
+def link(name, database="shop", user=None, password=PASSWORD):
     container(name)
+    if is_mysql(name):
+        return f"mysql://{user or 'root'}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
+    user = user or "postgres"
     return f"postgres://{user}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
 
 
@@ -76,6 +86,14 @@ def psql(name, *arguments, database="shop", **options):
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     interactive = ["-i"] if "input" in options else []
     return docker("exec", *interactive, "-e", "PGTZ=UTC", full, "psql", "-X", "-U", "postgres", "-d", database, *arguments, **options)
+
+
+def mysql(name, *arguments, database="shop", **options):
+    full = ours(name)
+    if not full:
+        raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
+    interactive = ["-i"] if "input" in options else []
+    return docker("exec", *interactive, "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "--default-character-set=utf8mb4", "-uroot", *([database] if database else []), *arguments, **options)
 
 
 def openssl(*arguments):
@@ -116,6 +134,16 @@ def make_certificates():
 def use_certificate(name, which):
     """Gives a running server another certificate, without restarting it."""
     full = ours(name)
+    if is_mysql(name):
+        for kind in ("crt", "key"):
+            with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
+                docker("exec", "-i", "-u", "mysql", full, "sh", "-c", f"umask 077; cat > /var/lib/mysql/lab.{kind}", input=f.read())
+        # Newer versions refuse a certificate whose authority they do not have.
+        authority = {"unknown": "unknown-ca", "self-signed": "self-signed"}.get(which, "ca")
+        with open(os.path.join(CERTIFICATES, f"{authority}.crt")) as f:
+            docker("exec", "-i", "-u", "mysql", full, "sh", "-c", "cat > /var/lib/mysql/lab-ca.crt", input=f.read())
+        mysql(name, "-e", "set persist ssl_ca = '/var/lib/mysql/lab-ca.crt'; set persist ssl_cert = '/var/lib/mysql/lab.crt'; set persist ssl_key = '/var/lib/mysql/lab.key'; alter instance reload tls")
+        return
     for kind in ("crt", "key"):
         with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
             place = f"/var/lib/postgresql/lab.{kind}"
@@ -128,6 +156,12 @@ def use_certificate(name, which):
 def wait_until_ready(name):
     full = ours(name)
     # The image starts a private server first to set itself up. Only the real one listens on TCP.
+    if is_mysql(name):
+        for _ in range(900):
+            if docker("exec", "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "-h127.0.0.1", "-uroot", "-e", "select 1", check=False).returncode == 0:
+                return
+            time.sleep(0.1)
+        raise Refused(f"{name} did not start. See docker logs {full}")
     for _ in range(300):
         if docker("exec", full, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", check=False).returncode == 0:
             return
@@ -137,6 +171,11 @@ def wait_until_ready(name):
 
 def add_objects(name):
     """A second database with one of every kind of thing in it. Made once, then only read."""
+    if is_mysql(name):
+        if not mysql(name, "-Ne", "show databases like 'objects'").stdout.strip():
+            with open(os.path.join(ROOT, "lab", "objects.mysql.sql")) as f:
+                mysql(name, database=None, input=f.read())
+        return
     if psql(name, "-qAtc", "select 1 from pg_database where datname = 'objects'").stdout.strip():
         return
     psql(name, "-qc", "create database objects")
@@ -153,6 +192,19 @@ def up(name):
         fix(name)
         return f"{name} is up again"
     port, image = SERVERS[name]
+    if is_mysql(name):
+        old = ["--mysql-native-password=ON"] if name == "my84" else []
+        docker("run", "-d", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:3306",
+               "-e", f"MYSQL_ROOT_PASSWORD={PASSWORD}", "-e", "MYSQL_DATABASE=shop", image,
+               "--innodb-flush-log-at-trx-commit=0", "--skip-log-bin", *old)
+        wait_until_ready(name)
+        use_certificate(name, "good")
+        with open(os.path.join(ROOT, "lab", "shop.mysql.sql")) as f:
+            mysql(name, input=f"set @orders = {ORDERS};\n" + f.read())
+        if name != "my9":
+            mysql(name, "-e", "create user old_way identified with mysql_native_password by 'lab-old'; grant select on shop.* to old_way")
+        add_objects(name)
+        return f"{name} is up at {link(name)}"
     docker("run", "-d", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:5432",
            "-e", f"POSTGRES_PASSWORD={PASSWORD}", "-e", "POSTGRES_DB=shop", image,
            "-c", "fsync=off", "-c", "shared_preload_libraries=pg_stat_statements")

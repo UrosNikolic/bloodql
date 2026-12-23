@@ -1660,6 +1660,58 @@ def arranging_boards(display, mouse, system, env):
         confirm("BOARD-25", "Joined answers with metrics draw like the same numbers written down", run.alive() and joined == plain and display.picture().area(313, 95, 1430, 890) != plain)
 
 
+def crowded_boards(display, mouse, system, env):
+    """Boards that hold far more than fits, and tiles that draw too much."""
+    import sqlite3
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    folder = os.path.join(display.env["BLOODQL_HOME"], "boards")
+    os.makedirs(folder, exist_ok=True)
+    small = "".join(f"""table "T{i}" width 2 height 150 {{ sql select * from many limit 9
+}}
+""" for i in range(120))
+    with open(os.path.join(folder, "Crowd.board"), "w") as f:
+        f.write(small)
+    with open(os.path.join(folder, "Words.board"), "w") as f:
+        f.write("""words "Fine" height 60
+component letters {
+  prop width 12
+  prop height 400
+  layer { for i in range(3000) { text "x" x (i % 60 * 16) y (floor(i / 60) * 8) size 8 } }
+}
+letters
+""")
+    file = os.path.join(display.env["BLOODQL_HOME"], "crowd.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table many (a integer, b text, c real, d integer)")
+        db.executemany("insert into many values (?, ?, ?, ?)", [(i, f"name {i}", i / 7, i * i) for i in range(50)])
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1.2)
+        picture("crowd")
+        first = display.picture().area(313, 95, 1430, 890)
+        mouse.move(800, 400)
+        for _ in range(6):
+            mouse.wheel(400)
+            time.sleep(0.1)
+        time.sleep(0.4)
+        picture("crowd-below")
+        below = display.picture().area(313, 95, 1430, 890)
+        mouse.click(150, 177)
+        time.sleep(0.8)
+        picture("crowd-words")
+        confirm("BOARD-34", "A board with 120 tiles scrolls", run.alive() and first != below)
+
+
 def filtering_boards(display, mouse, system, env):
     """Filters over a board, and a board that refreshes by itself."""
     import datetime
@@ -2034,6 +2086,7 @@ def main():
         (None, drawing_boards),
         (None, filtering_boards),
         (None, arranging_boards),
+        (None, crowded_boards),
         (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),

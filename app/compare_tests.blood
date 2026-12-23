@@ -176,3 +176,32 @@ test "COMPARE-05 a table that cannot be read in full is left alone" {
     left_alone(good, Thing { object: o.clone(), facts: move none, script: "" })
     assert settled("a 'It\\'s' '\\\\' b") == "a 'It''s' '\\\\' b"
 }
+
+@tag("lab")
+test "COMPARE-06 views on a table that changes are made again in the right order, with who may use them" {
+    provide { bloodql.db.Engines } {
+        for port in ["56414", "56419"] {
+            let base = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/shop", "", "", "", "")
+            defer bloodql.db.Engines.close(base)
+            for sql in ["drop database if exists views_test with (force)", "create database views_test"] { assert did(base, .Plain, [bloodql.db.Statement.of(sql)]) == "" }
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/views_test", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            // The names are in the opposite order of how they use each other. The partition comes before what it is a part of.
+            for (schema, size, more) in [("mine_test", "int", ""), ("model_test", "bigint", "create table model_test.whole (id int) partition by range (id); create table model_test.a_part partition of model_test.whole for values from (1) to (5); create view model_test.b_new as select * from model_test.y_new; create view model_test.y_new2 as select 1 as one;")] {
+                let y = if more == "" { "" } else { "create view $schema.y_new as select size from $schema.people;" }
+                let last = if more == "" { "create view $schema.changed as select id, size from $schema.people" } else { "create view $schema.changed as select size, id from $schema.people" }
+                assert did(s, .Whole, split_all("create schema $schema; create table $schema.people (id int primary key, size $size, ${if more == "" { "old int" } else { "young int" }}); create view $schema.z_first as select id, size from $schema.people; create view $schema.m_second as select size from $schema.z_first; create materialized view $schema.a_third as select sum(size) as n from $schema.m_second; create view $schema.other as select 1 as people_count; comment on view $schema.z_first is 'First'; $y $more $last")) == ""
+            }
+            assert did(s, .Whole, split_all("insert into mine_test.people values (1, 7, 3); grant select on mine_test.z_first to public; grant select (id) on mine_test.changed to reader")) == ""
+            let f = between(.Postgres, read(s, .Postgres, "mine_test"), read(s, .Postgres, "model_test"))
+            assert !std.text.contains(f.script(), "people_count")
+            let same = matched(s, .Postgres, "mine_test", s, "model_test")
+            assert "$port $same" == "$port "
+            assert did(s, .Read, [bloodql.db.Statement.of("select 1 / (n = 7 and has_table_privilege('reader', 'mine_test.z_first', 'select') and has_column_privilege('reader', 'mine_test.changed', 'id', 'select') and obj_description('mine_test.z_first'::regclass) = 'First')::int from mine_test.a_third")]) == ""
+            // And back again, where the new things have to go.
+            let back = matched(s, .Postgres, "model_test", s, "mine_test")
+            assert "$port $back" == "$port "
+            assert did(base, .Plain, [bloodql.db.Statement.of("drop database views_test with (force)")]) == ""
+        }
+    }
+}

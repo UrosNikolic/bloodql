@@ -41,16 +41,25 @@ pub struct Found { pub list: Vec<Difference> = [], pub work: Vec<bloodql.db.Stat
 /// One part of a `create table`: a column, a key, an index or a rule.
 priv struct Part { group: str, name: str, text: str }
 
+/// Something to make or delete, with the name others use it by and the text that says what it uses itself.
+priv struct Made { name: str, uses: str, text: str }
+
+priv fn as_is(name: str, text: str) -> Made { Made { name: name.clone(), uses: text.clone(), text: text.clone() } }
+
 /// Statements in the order they have to run.
 priv struct Steps {
     undo: Vec<str> = []
     links_off: Vec<str> = []
     kinds: Vec<str> = []
-    tables: Vec<str> = []
+    tables: Vec<Made> = []
     columns: Vec<str> = []
     rules: Vec<str> = []
     links: Vec<str> = []
-    views: Vec<str> = []
+    views: Vec<Made> = []
+    /// Tables whose columns change so much that views on them are in the way.
+    moved: Vec<str> = []
+    no_views: Vec<Made> = []
+    access: Vec<str> = []
     last: Vec<str> = []
     gone: Vec<str> = []
     rebuilds: Vec<bloodql.db.Statement> = []
@@ -262,6 +271,7 @@ priv fn pg_columns(mine: Thing, model: Thing, from: str, to: str, table: str, mu
         if kind != bare(o.kind, to) || sorts != piece(o.detail, "collation ") {
             if was != "" { steps.columns.push("alter table $table alter column $name drop default") }
             let order = if sorts == "" { "" } else { " collate ${sorts[10..sorts.len()]}" }
+            if spot(steps.moved, mine.object.name) is .None { steps.moved.push(mine.object.name.clone()) }
             steps.columns.push("alter table $table alter column $name type $kind$order using $name::$kind")
             if value != "" { steps.columns.push("alter table $table alter column $name set default $value") }
             d.lines.push("${n.name} becomes $kind$order instead of ${bare(o.kind, to)}")
@@ -293,6 +303,7 @@ priv fn pg_columns(mine: Thing, model: Thing, from: str, to: str, table: str, mu
         let kept = false
         for n in new { if n.name == o.name { kept = true } }
         if !kept {
+            if spot(steps.moved, mine.object.name) is .None { steps.moved.push(mine.object.name.clone()) }
             steps.columns.push("alter table $table drop column ${bloodql.catalog.name_in(.Postgres, o.name)}")
             d.lines.push("Without column ${o.name}")
         }
@@ -436,9 +447,10 @@ priv fn spot(all: [str], one: str) -> Option<u64> {
 }
 
 /// Views, functions, types and the like. The model's script takes the place of what is there.
-priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, to: str, mut steps: Steps) -> Difference {
+priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, longer: bool, to: str, mut steps: Steps) -> Difference {
     let what: view str = mine.object.kind
-    let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: mine.object.name.clone(), lines: ["Another definition"] }
+    if mine.script == "" || will == "" { return Difference { state: .Changed, kind: mine.object.kind.clone(), name: called(mine.object), by_hand: ["Its script could not be read, so it was left alone"] } }
+    let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: called(mine.object), lines: ["Another definition"] }
     let own = mine.object.clone()
     own.schema = to.clone()
     let full = own.path(kind)
@@ -454,12 +466,12 @@ priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, to: str, mu
             steps.kinds.push("alter type $full add value ${now[i]}${if i > 0 { " after ${now[i - 1]}" } else if now.len() > 1 { " before ${now[1]}" } else { "" }}")
             d.lines.push("New value ${now[i]}")
         }
-    } else if what == "materialized view" && kind == .Postgres || kind == .Sqlite || (kind == .MySql && what != "view") {
+    } else if (kind == .Postgres && (what == "materialized view" || (what == "view" && !longer))) || kind == .Sqlite || (kind == .MySql && what != "view") {
         let drop = bloodql.objects.dropped(kind, own)
-        if what == "view" || what == "materialized view" { steps.undo.push(drop); steps.views.push(will.clone()) } else { steps.kinds.push(drop); steps.kinds.push(will.clone()) }
+        if what == "view" || what == "materialized view" { steps.no_views.push(Made { name: mine.object.name.clone(), uses: mine.script.clone(), text: drop }); steps.views.push(as_is(mine.object.name, will)); steps.moved.push(mine.object.name.clone()) } else { steps.kinds.push(drop); steps.kinds.push(will.clone()) }
     } else {
         let next = bloodql.objects.edited(kind, own, will)
-        if next == "" || what == "materialized view" { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" { steps.views.push(next) } else { steps.kinds.push(next) }
+        if next == "" || what == "materialized view" { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" { steps.views.push(as_is(mine.object.name, next)) } else { steps.kinds.push(next) }
     }
     d
 }
@@ -472,6 +484,8 @@ priv fn counter(t: Thing, side: Side) -> bool {
     if user == "" { return false }
     for other in side.things {
         if !like_table(other.object) { continue }
+        // Cheap to rule out, because there can be thousands of both.
+        if !std.text.starts_with(user, if user.byte(0) == '"' { "\"" } else { other.object.name.clone() }) { continue }
         for f in columns(other) {
             if std.text.contains(f.detail, "numbered") && (user == "${other.object.name}.${f.name}" || user == "${bloodql.catalog.quoted(other.object.name)}.${bloodql.catalog.quoted(f.name)}") { return true }
         }
@@ -479,13 +493,82 @@ priv fn counter(t: Thing, side: Side) -> bool {
     false
 }
 
+/// Whether a view only gained columns at its end, which is all that Postgres takes without making it again.
+priv fn extends(old: Thing, new: Thing, from: str, to: str) -> bool {
+    let was = columns(old)
+    let now = columns(new)
+    if was.len() > now.len() { return false }
+    for i in 0..was.len() { if was[i].name != now[i].name || bare(was[i].kind, to) != bare(now[i].kind, from) { return false } }
+    true
+}
+
+/// Gives back who may use a view that is made again.
+priv fn access(t: Thing, to: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let owner = ""
+    for f in t.facts { if f.name == "Owner" { owner = f.value.clone() } }
+    for f in t.facts {
+        if f.section != "Access" || f.value == "" || f.name == owner { continue }
+        let who = if f.name == "everyone" { "public" } else { bloodql.catalog.name_in(.Postgres, f.name) }
+        let what = ""
+        for one in std.text.split(f.value, ", ") {
+            let column = if std.text.starts_with(f.detail, "only ") { " (${bloodql.catalog.name_in(.Postgres, f.detail[5..f.detail.len()].clone())})" } else { "" }
+            what.push(if what == "" { "$one$column" } else { ", $one$column" })
+        }
+        out.push("grant $what on ${path(.Postgres, to, t.object.name)} to $who")
+    }
+    out
+}
+
+/// Views that stay as they are, but use something that Postgres only changes while nothing uses it.
+priv fn set_aside(mine: Side, model: Side, mut steps: Steps, mut list: Vec<Difference>) {
+    let again: Vec<u64> = []
+    loop {
+        let more = false
+        for i in 0..mine.things.len() {
+            let t: view Thing = mine.things[i]
+            if t.object.kind != "view" && t.object.kind != "materialized view" { continue }
+            if spot(steps.moved, t.object.name) is .Some(_) { continue }
+            let hit = false
+            for name in steps.moved { if mentions(t.script, name) { hit = true; break } }
+            if !hit { continue }
+            steps.moved.push(t.object.name.clone())
+            more = true
+            // One that is deleted anyway is out of the way already.
+            for m in model.things { if same_thing(t.object, m.object, model.schema, mine.schema) { again.push(i); break } }
+        }
+        if !more { break }
+    }
+    for i in again {
+        let t: view Thing = mine.things[i]
+        let own = t.object.clone()
+        own.schema = mine.schema.clone()
+        steps.no_views.push(Made { name: own.name.clone(), uses: t.script.clone(), text: bloodql.objects.dropped(.Postgres, own) })
+        let planned = false
+        for k in 0..steps.views.len() { if steps.views[k].name == own.name { planned = true } }
+        if !planned {
+            steps.views.push(as_is(own.name, bare(t.script, mine.schema)))
+            list.push(Difference { state: .Changed, kind: own.kind.clone(), name: own.name.clone(), lines: ["Made again, because of what it uses"] })
+        }
+    }
+    for t in mine.things {
+        let stays = false
+        for one in steps.views { if one.name == t.object.name { stays = true } }
+        if !stays { continue }
+        for one in steps.no_views { if one.name == t.object.name && (t.object.kind == "view" || t.object.kind == "materialized view") { for g in access(t, mine.schema) { steps.access.push(g.clone()) } } }
+    }
+}
+
 /// Kinds that belong to the server or to one table, and are not compared by themselves.
-priv fn counts(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool {
+pub fn counts(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool {
     if kind != .Sqlite && o.schema == "" { return false }
     !(kind == .Sqlite && (o.kind == "index" || o.kind == "trigger")) && o.kind != "shadow table"
 }
 
 priv fn like_table(o: bloodql.catalog.Object) -> bool { o.kind == "table" || o.kind == "partitioned table" || o.kind == "partition" }
+
+/// Several functions can have one name, so what they take belongs to it.
+priv fn called(o: bloodql.catalog.Object) -> str { if std.text.starts_with(o.detail, "(") { "${o.name}${o.detail}" } else { o.name.clone() } }
 
 priv fn same_thing(a: bloodql.catalog.Object, b: bloodql.catalog.Object, from: str, to: str) -> bool {
     a.kind == b.kind && a.name == b.name && (a.kind != "function" && a.kind != "procedure" && a.kind != "aggregate" || bare(a.detail, to) == bare(b.detail, from))
@@ -496,6 +579,49 @@ priv fn made(kind: bloodql.db.Kind, t: Thing, from: str, to: str) -> str {
     let text = if from == to { t.script.clone() } else if kind == .ClickHouse { moved(t.script, from, "${bloodql.catalog.name_in(kind, to)}.") } else { bare(t.script, from) }
     if like_table(t.object) && kind != .Postgres { return bloodql.ddl.renamed(text, path(kind, to, t.object.name)) }
     text
+}
+
+/// Names a text uses, in small letters and without quotes.
+priv fn mentions(text: str, name: str) -> bool {
+    let at = 0u64
+    loop {
+        let found = (try std.text.find(text[at..text.len()], name)).ok()
+        let .Some(i) = found else { return false }
+        let from = at + i
+        let end = from + name.len()
+        let before = from == 0 || !letter(text.byte(from - 1))
+        let after = end >= text.len() || !letter(text.byte(end))
+        if before && after { return true }
+        at = end
+    }
+}
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 128 }
+
+/// The same things, with each after what it uses. Things in a circle stay as they were.
+priv fn in_order(all: [Made]) -> Vec<Made> {
+    let out: Vec<Made> = []
+    let done: Vec<bool> = []
+    for _i in 0..all.len { done.push(false) }
+    let left = all.len
+    while left > 0 {
+        let moved_one = false
+        for i in 0..all.len {
+            if done[i] { continue }
+            let waits = false
+            for k in 0..all.len { if k != i && !done[k] && all[k].name != all[i].name && mentions(all[i].uses, all[k].name) { waits = true; break } }
+            if waits { continue }
+            done[i] = true
+            left -= 1
+            moved_one = true
+            out.push(all[i].clone())
+        }
+        if !moved_one {
+            for i in 0..all.len { if !done[i] { out.push(all[i].clone()) } }
+            return out
+        }
+    }
+    out
 }
 
 /// What has to change in `mine` to match `model`. Nothing runs here.
@@ -510,17 +636,21 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
         for i in 0..mine.things.len() { if same_thing(mine.things[i].object, t.object, from, to) { found = .Some(i) } }
         let .Some(i) = found else {
             let script = made(kind, t, from, to)
+            if script == "" {
+                out.list.push(Difference { state: .Added, kind: t.object.kind.clone(), name: called(t.object), by_hand: ["Its script could not be read"] })
+                continue
+            }
             if like_table(t.object) {
                 let table = path(kind, to, t.object.name)
-                steps.tables.push(unlinked(kind, script))
+                steps.tables.push(as_is(t.object.name, unlinked(kind, script)))
                 for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { steps.links.push("alter table $table add ${p.text}") } }
                 for one in tail(kind, script) { steps.last.push(one.clone()) }
-            } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { steps.views.push(script) } else { steps.kinds.push(script) }
-            out.list.push(Difference { state: .Added, kind: t.object.kind.clone(), name: t.object.name.clone() })
+            } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { steps.views.push(as_is(t.object.name, script)) } else { steps.kinds.push(script) }
+            out.list.push(Difference { state: .Added, kind: t.object.kind.clone(), name: called(t.object) })
             continue
         }
         let old: view Thing = mine.things[i]
-        let d = if like_table(t.object) { tables_differ(kind, old, t, from, to, mut steps) } else if tight(bare(old.script, to)) != tight(bare(t.script, from)) { others_differ(kind, old, made(kind, t, from, to), to, mut steps) } else { continue }
+        let d = if like_table(t.object) { tables_differ(kind, old, t, from, to, mut steps) } else if tight(bare(old.script, to)) != tight(bare(t.script, from)) { others_differ(kind, old, made(kind, t, from, to), extends(old, t, from, to), to, mut steps) } else { continue }
         if d.lines.len() > 0 || d.by_hand.len() > 0 { out.list.push(move d) }
     }
     for k in 0..mine.things.len() {
@@ -530,21 +660,31 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
         let kept = false
         for m in model.things { if same_thing(t.object, m.object, from, to) { kept = true } }
         if kept { continue }
-        let d = Difference { state: .Gone, kind: t.object.kind.clone(), name: t.object.name.clone() }
+        let d = Difference { state: .Gone, kind: t.object.kind.clone(), name: called(t.object) }
         if like_table(t.object) {
             let table = path(kind, to, t.object.name)
             for p in parts(kind, t.script) { if p.group == "rule" && is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { steps.links_off.insert(0, "alter table $table drop ${if kind == .MySql { "foreign key" } else { "constraint" }} ${bloodql.catalog.name_in(kind, p.name)}") catch { _ => () } } }
-            steps.gone.push("drop table $table")
+            steps.gone.push(if t.object.kind == "partition" { "drop table if exists $table" } else { "drop table $table" })
         } else {
             let own = t.object.clone()
             own.schema = to.clone()
             let drop = bloodql.objects.dropped(kind, own)
-            if drop == "" { d.by_hand.push("This cannot be deleted here") } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { steps.undo.push(drop) } else { steps.gone.push(drop) }
+            if drop == "" { d.by_hand.push("This cannot be deleted here") } else if t.object.kind == "view" || t.object.kind == "materialized view" { steps.no_views.push(Made { name: own.name.clone(), uses: t.script.clone(), text: drop }) } else if t.object.kind == "trigger" { steps.undo.push(drop) } else { steps.gone.push(drop) }
         }
         out.list.push(move d)
     }
+    if kind == .Postgres { set_aside(mine, model, mut steps, mut out.list) }
+    // Views go in the opposite order of how they are made, and before everything else.
+    let first: Vec<str> = []
+    for one in in_order(steps.no_views) { first.insert(0, one.text.clone()) catch { _ => () } }
+    for one in steps.undo { first.push(one.clone()) }
+    steps.undo = move first
+    let new_tables: Vec<str> = []
+    for one in in_order(steps.tables) { new_tables.push(one.text.clone()) }
+    let new_views: Vec<str> = []
+    for one in in_order(steps.views) { new_views.push(one.text.clone()) }
     let any = false
-    for list in [steps.undo.clone(), steps.links_off.clone(), steps.kinds.clone(), steps.tables.clone(), steps.columns.clone(), steps.rules.clone(), steps.links.clone(), steps.last.clone(), steps.views.clone(), steps.gone.clone()] {
+    for list in [steps.undo.clone(), steps.links_off.clone(), steps.kinds.clone(), new_tables.clone(), steps.columns.clone(), steps.rules.clone(), steps.links.clone(), steps.last.clone(), new_views.clone(), steps.access.clone(), steps.gone.clone()] {
         for text in list {
             // Scripts name nothing outside their own schema, so this decides where they go.
             if !any && kind == .Postgres { out.work.push(bloodql.db.Statement.of("set local search_path = ${bloodql.catalog.name_in(kind, to)}, public")) ; out.work.push(bloodql.db.Statement.of("set local check_function_bodies = off")) }

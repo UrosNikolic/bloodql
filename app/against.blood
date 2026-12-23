@@ -1,0 +1,478 @@
+/// The page that compares two schemas. It reads both over connections of its own, so the rest of the app
+/// never waits for it, and shows what differs beside the script that takes the differences away.
+namespace bloodql
+
+const LIST_TICKET: u64 = 1
+const APPLY_TICKET: u64 = 2
+const KEEP_TICKET: u64 = 3
+const FIRST_TICKET: u64 = 10
+
+@derive(Copy, Eq)
+pub enum Step { Choosing, Reading, Done, Applying }
+
+pub struct Against {
+    open: bool = false
+    step: Step = .Choosing
+    /// The schema that changes, and the one it is held against.
+    mine: str = ""
+    with: Option<bloodql.connection.Connection> = .None
+    model: str = ""
+    /// The schemas of the other side, once they are known.
+    schemas: Vec<str> = []
+    /// Sessions of its own. Both are the same when both schemas are in one database.
+    home: u64 = 0
+    away: u64 = 0
+    lists: u64 = 0
+    a: Vec<bloodql.compare.Thing> = []
+    b: Vec<bloodql.compare.Thing> = []
+    /// What each ticket asked for: which side, which thing, and whether only its script.
+    asked: Vec<(bool, u64, bool)> = []
+    came: u64 = 0
+    found: bloodql.compare.Found = bloodql.compare.Found {}
+    script: str = ""
+    /// What goes together with the rows in it, in words.
+    losses: str = ""
+    /// Somebody pressed Apply and still has to say that it should run.
+    sure: bool = false
+    problem: str = ""
+}
+
+priv fn secret_of(s: State, id: str) -> str { known_password(s, id) }
+
+/// Ends the sessions, so that answers still on their way belong to nobody.
+priv fn hang_up(mut s: State) needs { bloodql.db.Engines } {
+    if s.against.home != 0 { bloodql.db.Engines.close(s.against.home) }
+    if s.against.away != 0 && s.against.away != s.against.home { bloodql.db.Engines.close(s.against.away) }
+    s.against.home = 0
+    s.against.away = 0
+}
+
+fn close_compare(mut s: State) needs { bloodql.db.Engines } {
+    hang_up(mut s)
+    s.against = Against {}
+}
+
+fn open_compare(mut s: State) needs { bloodql.db.Engines } {
+    close_compare(mut s)
+    if s.current is .None { return }
+    s.against.open = true
+    s.against.mine = if s.table is .Some(i) { s.has.objects[i].schema.clone() } else if s.has.schemas.len() > 0 { s.has.schemas[0].clone() } else { "" }
+    // Without another connection there is only one place to look.
+    let others = 0u64
+    for c in s.connections { if comparable(s, c) { others += 1 } }
+    if s.current is .Some(c) { if others == 0 || (others == 1 && c.id != "" && s.has.schemas.len() > 1) { compare_with(mut s, c) } }
+}
+
+priv fn comparable(s: State, c: bloodql.connection.Connection) -> bool {
+    let .Some(now) = s.current else { return false }
+    // With one schema there is nothing else in it to compare with.
+    c.kind == now.kind && !(c.id == now.id && s.has.schemas.len() < 2)
+}
+
+priv fn session_for(s: State, c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } {
+    bloodql.db.Engines.open(c.kind.number(), c.target(), secret_of(s, c.id), c.id, c.ssh, c.ssh_key)
+}
+
+priv fn same_place(s: State) -> bool {
+    let .Some(with) = s.against.with else { return true }
+    match s.current { .Some(now) => now.id == with.id, .None => true }
+}
+
+fn compare_with(mut s: State, c: bloodql.connection.Connection) needs { bloodql.db.Engines } {
+    let .Some(now) = s.current else { return }
+    let mine = s.against.mine.clone()
+    close_compare(mut s)
+    s.against.open = true
+    s.against.mine = move mine
+    if !comparable(s, c) { return }
+    s.against.with = .Some(c.clone())
+    if now.id == c.id {
+        s.against.schemas = s.has.schemas.clone()
+        choose_model(mut s, "")
+        return
+    }
+    s.against.away = session_for(s, c)
+    s.against.lists = 1
+    if !ask_list(s, s.against.away) { s.against.problem = "${c.name} could not be reached." }
+}
+
+priv fn ask_list(s: State, session: u64) -> bool needs { bloodql.db.Engines } {
+    bloodql.db.run(session, LIST_TICKET, .Read, 50_000, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind_of(s)))])
+}
+
+/// Picks the schema that is most likely meant when none is given, and starts when there is one.
+fn choose_model(mut s: State, wanted: str) needs { bloodql.db.Engines } {
+    let same = same_place(s)
+    let pick: Option<str> = .None
+    for one in s.against.schemas {
+        if same && one == s.against.mine { continue }
+        if one == wanted || (wanted == "" && !same && one == s.against.mine) { pick = .Some(one.clone()) }
+    }
+    if s.against.schemas.len() == 0 { pick = .Some("") }
+    if pick is .None && !same && s.against.schemas.len() == 1 { pick = .Some(s.against.schemas[0].clone()) }
+    let .Some(name) = pick else {
+        s.against.model = ""
+        s.against.step = .Choosing
+        s.against.found = bloodql.compare.Found {}
+        s.against.script = ""
+        return
+    }
+    s.against.model = move name
+    read_both(mut s)
+}
+
+/// Reads both sides again from the start.
+fn read_both(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(now) = s.current else { return }
+    if s.against.step == .Reading { hang_up(mut s) }
+    if s.against.home == 0 { s.against.home = session_for(s, now) }
+    let same = same_place(s)
+    if same { s.against.away = s.against.home } else if s.against.away == 0 { if s.against.with is .Some(c) { s.against.away = session_for(s, c) } }
+    s.against.step = .Reading
+    s.against.a = []
+    s.against.b = []
+    s.against.asked = []
+    s.against.came = 0
+    s.against.problem = ""
+    s.against.sure = false
+    s.against.lists = if same { 1 } else { 2 }
+    let ok = ask_list(s, s.against.home)
+    if !same { ok = ask_list(s, s.against.away) && ok }
+    if !ok { stop_compare(mut s, "The database could not be reached.") }
+}
+
+priv fn stop_compare(mut s: State, why: str) needs { bloodql.db.Engines } {
+    hang_up(mut s)
+    s.against.problem = why.clone()
+    s.against.step = .Choosing
+}
+
+priv fn spotted(all: [str], one: str) -> bool {
+    for x in all { if x == one { return true } }
+    false
+}
+
+/// Asks for everything inside the things of one side.
+priv fn ask_inside(mut s: State, other: bool, has: bloodql.catalog.Contents) needs { bloodql.db.Engines } {
+    let kind = kind_of(s)
+    let session = if other { s.against.away } else { s.against.home }
+    let schema = if other { s.against.model.clone() } else { s.against.mine.clone() }
+    let kept: Vec<str> = []
+    for o in has.objects {
+        if o.schema != schema || !bloodql.compare.counts(kind, o) { continue }
+        let i = if other { s.against.b.len() } else { s.against.a.len() }
+        let none: Vec<bloodql.catalog.Fact> = []
+        let one = bloodql.compare.Thing { object: o.clone(), facts: move none }
+        if other { s.against.b.push(move one) } else { s.against.a.push(move one) }
+        s.against.asked.push((other, i, false))
+        let ticket = FIRST_TICKET + s.against.asked.len() - 1
+        if bloodql.catalog.kept_statements(kind, o) is .Some((make, use_it)) {
+            if !spotted(kept, o.kind) {
+                kept.push(o.kind.clone())
+                let _ = bloodql.db.run(session, KEEP_TICKET, .Read, 1, [bloodql.db.Statement.of(make)])
+            }
+            let _ = bloodql.db.run(session, ticket, .Read, 20_000, [bloodql.db.Statement.of(use_it)])
+        } else { let _ = bloodql.db.run(session, ticket, .Read, 20_000, [bloodql.catalog.inside_statement(kind, o)]) }
+        if bloodql.catalog.script_statement(kind, o) is .Some(more) {
+            s.against.asked.push((other, i, true))
+            let _ = bloodql.db.run(session, FIRST_TICKET + s.against.asked.len() - 1, .Read, 100, [more.clone()])
+        }
+    }
+}
+
+/// Takes an answer that belongs to this page. The caller frees it.
+fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    if !s.against.open { return }
+    if done.ticket == APPLY_TICKET {
+        s.against.sure = false
+        if done.status == .Ok {
+            s.map.loaded = false
+            read_both(mut s)
+        } else {
+            s.against.step = .Done
+            s.against.problem = done.failure.message.clone()
+        }
+        s.stale = true
+        list_tables(mut s)
+        return
+    }
+    if done.ticket == LIST_TICKET {
+        if s.against.lists > 0 { s.against.lists -= 1 }
+        if done.status != .Ok {
+            let name = if done.session == s.against.away { match s.against.with { .Some(c) => c.name.clone(), .None => "" } } else { "" }
+            // Every engine has its own words for a missing password.
+            let secret = std.text.contains(std.text.lower(done.failure.message), "password")
+            stop_compare(mut s, if secret && name != "" { "$name wants a password. Open it once and type it, then compare again." } else { done.failure.message.clone() })
+            return
+        }
+        let has = bloodql.catalog.contents(done.handle, done.rows)
+        if s.against.step != .Reading {
+            s.against.schemas = has.schemas.clone()
+            choose_model(mut s, "")
+            return
+        }
+        if s.against.home == s.against.away {
+            ask_inside(mut s, false, has)
+            ask_inside(mut s, true, has)
+        } else { ask_inside(mut s, done.session == s.against.away, has) }
+    } else if done.ticket >= FIRST_TICKET && done.ticket - FIRST_TICKET < s.against.asked.len() {
+        let (other, i, script) = s.against.asked[done.ticket - FIRST_TICKET]
+        // Behind some poolers every question can reach another server, which does not know the plan.
+        if !script && done.failure.code == "26000" {
+            let o = if other { s.against.b[i].object.clone() } else { s.against.a[i].object.clone() }
+            let _ = bloodql.db.run(done.session, done.ticket, .Read, 20_000, [bloodql.catalog.inside_statement(kind_of(s), o)])
+            return
+        }
+        s.against.came += 1
+        if done.status == .Lost { stop_compare(mut s, done.failure.message); return }
+        if done.status == .Ok {
+            if other { take_facts(mut s.against.b[i], done, script) } else { take_facts(mut s.against.a[i], done, script) }
+        }
+    }
+    if s.against.step == .Reading && s.against.lists == 0 && s.against.came == s.against.asked.len() { finish_compare(mut s) }
+}
+
+priv fn take_facts(mut one: bloodql.compare.Thing, done: bloodql.db.Outcome, script: bool) needs { bloodql.db.Engines } {
+    if script { bloodql.catalog.add_script(mut one.facts, done) } else { one.facts = bloodql.catalog.facts(done.handle, done.rows) }
+}
+
+priv fn finish_compare(mut s: State) {
+    let kind = kind_of(s)
+    let a = bloodql.compare.Side { schema: s.against.mine.clone() }
+    for one in s.against.a { a.things.push(bloodql.compare.Thing.of(kind, one.object, one.facts)) }
+    let b = bloodql.compare.Side { schema: s.against.model.clone() }
+    for one in s.against.b { b.things.push(bloodql.compare.Thing.of(kind, one.object, one.facts)) }
+    s.against.a = []
+    s.against.b = []
+    s.against.found = bloodql.compare.between(kind, a, b)
+    s.against.script = s.against.found.script()
+    s.against.losses = losses_in(s.against.found)
+    s.against.step = .Done
+}
+
+fn apply_compare(mut s: State) needs { bloodql.db.Engines } {
+    if s.against.step != .Done || s.against.found.work.len() == 0 || !may_change(s) { return }
+    if !s.against.sure { s.against.sure = true; return }
+    s.against.problem = ""
+    s.against.step = .Applying
+    if !bloodql.db.run(s.against.home, APPLY_TICKET, s.against.found.mode, 100, s.against.found.work) {
+        s.against.step = .Done
+        s.against.problem = "This could not be sent. Try again."
+    }
+}
+
+/// Puts the script into a new query, to change it before it runs.
+fn compare_script(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    let sql = s.against.script.clone()
+    if sql == "" { return }
+    close_compare(mut s)
+    show(mut s, .Queries)
+    new_query(mut s, sql)
+    // All of it runs together, or none of it.
+    s.code.select_all()
+}
+
+/// The tables and columns that are deleted with what they hold. Views and indexes can be made again.
+priv fn losses_in(f: bloodql.compare.Found) -> str {
+    let tables = 0u64
+    let fields = 0u64
+    for d in f.list {
+        if d.state == .Gone && (d.kind == "table" || d.kind == "partitioned table" || d.kind == "partition") { tables += 1 }
+        for one in d.lines { if std.text.starts_with(one, "Without column ") { fields += 1 } }
+    }
+    let a = if tables == 0 { "" } else if tables == 1 { "1 table" } else { "$tables tables" }
+    let b = if fields == 0 { "" } else if fields == 1 { "1 column" } else { "$fields columns" }
+    if a == "" && b == "" { return "" }
+    "Deletes ${if a != "" && b != "" { "$a and $b" } else { "$a$b" }}, with what is in ${if tables + fields == 1 { "it" } else { "them" }}."
+}
+
+/// A name to press, in a row of names of which one is chosen.
+priv fn chip(mut v: ui.View<Msg>, t: bloodql.theme.Theme, i: u64, name: str, note: str, on: bool, move msg: Msg) {
+    let look = v.style(if on { ui.Style { bg: .Some(t.on), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) } } else { ui.Style { hover_bg: .Some(t.hover), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) } })
+    let text = ink(mut v, 12.5, if on { bloodql.theme.SANS_MEDIUM } else { bloodql.theme.SANS }, if on { t.ink } else { t.mid })
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, if note == "Production" { t.red } else { t.dim })
+    v.row_at("chip", i, ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 7.0, style: look }) { mut v =>
+        v.on_click(move msg)
+        v.text("name", name, text)
+        if note != "" { v.text("note", note, dim) }
+    }
+}
+
+/// How many letters wide a chip is, about, to break them into lines.
+priv fn rows_of(names: [str], notes: [str], room: f32) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let line: Vec<u64> = []
+    let used = 0.0f32
+    for i in 0..names.len {
+        let w = names[i].len().to_f32() * 7.2 + 30.0 + (if notes[i] == "" { 0.0 } else { notes[i].len().to_f32() * 6.6 + 7.0 })
+        if used > 0.0 && used + w > room { out.push(move line); line = []; used = 0.0 }
+        line.push(i)
+        used += w
+    }
+    if line.len() > 0 { out.push(move line) }
+    out
+}
+
+priv fn chips(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, names: [str], notes: [str], chosen: u64, room: f32, how: |u64| -> Msg) {
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    v.row(key, ui.Box { h: .Hug, gap: 0.0 }) { mut v =>
+        v.row("label", ui.Box { w: fixed(86.0), h: fixed(30.0), align: .Center }) { mut v => v.text("text", label, dim) }
+        v.col("lines", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            let lines = rows_of(names, notes, room - 86.0)
+            for k in 0..lines.len() {
+                v.row_at("line", k, ui.Box { h: fixed(30.0), gap: 6.0 }) { mut v => for i in lines[k] { chip(mut v, t, i, names[i], notes[i], i == chosen, how(i)) } }
+            }
+        }
+    }
+}
+
+priv fn differences(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let mid = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let hand = ink(mut v, 12.5, bloodql.theme.SANS, t.number)
+    let signs = [ink(mut v, 13.0, bloodql.theme.MONO, t.quote), ink(mut v, 13.0, bloodql.theme.MONO, t.red), ink(mut v, 13.0, bloodql.theme.MONO, t.number)]
+    let row = v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0) })
+    v.scroll("differences", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, top: 6.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        for i in 0..s.against.found.list.len() {
+            let d: view bloodql.compare.Difference = s.against.found.list[i]
+            let k = match d.state { .Added => 0u64, .Gone => 1u64, .Changed => 2u64 }
+            v.row_at("one", i, ui.Box { h: .Hug, gap: 9.0, style: row }) { mut v =>
+                v.text_box("sign", if k == 0 { "+" } else if k == 1 { "−" } else { "~" }, fixed(10.0), .Hug, signs[k])
+                v.col("what", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.row("head", ui.Box { h: .Hug, gap: 7.0 }) { mut v =>
+                        v.text("name", d.name, name)
+                        v.text("kind", d.kind, dim)
+                    }
+                    for n in 0..d.lines.len() { v.row_at("line", n, ui.Box { h: .Hug }) { mut v => v.text_box("text", d.lines[n], .Fill, .Hug, mid) } }
+                    for n in 0..d.by_hand.len() { v.row_at("hand", n, ui.Box { h: .Hug }) { mut v => v.text_box("text", "By hand. ${d.by_hand[n]}", .Fill, .Hug, hand) } }
+                }
+            }
+        }
+        v.spacer("end", fixed(1.0), fixed(12.0))
+    }
+}
+
+/// The two schemas as people would say them.
+priv fn side_name(connection: str, schema: str) -> str { if schema == "" || schema == connection { connection.clone() } else { "$schema in $connection" } }
+
+fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let title = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0 })
+    let room = v.vp().w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - 38.0
+    let g: view Against = s.against
+    let here = match s.current { .Some(c) => c.name.clone(), .None => "" }
+    v.col("compare", ui.Box { h: .Fill, style: panel }) { mut v =>
+        v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            v.text("text", "Compare", title)
+            v.spacer("push", .Fill, fixed(1.0))
+            if g.step == .Done { word_button(mut v, t, "again", "Read again", .CompareAgain) }
+            v.row("close", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                v.on_click(.CompareClose)
+                bloodql.icons.draw(mut v, "icon", .Close, 14.0, t.mid)
+            }
+        }
+        rule(mut v, "line", t.line)
+        v.col("choose", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets.xy(18.0, 14.0) }) { mut v =>
+            let none: Vec<str> = []
+            for _one in s.has.schemas { none.push("") }
+            if s.has.schemas.len() > 1 {
+                let at = s.has.schemas.len()
+                for i in 0..s.has.schemas.len() { if s.has.schemas[i] == g.mine { at = i } }
+                chips(mut v, t, "mine", "Change", s.has.schemas, none, at, room) { i => .CompareMine(i) }
+            }
+            let names: Vec<str> = []
+            let labels: Vec<str> = []
+            let at = 1_000_000u64
+            for i in 0..s.connections.len() {
+                if !comparable(s, s.connections[i]) { continue }
+                if g.with is .Some(w) { if w.id == s.connections[i].id { at = names.len() } }
+                names.push(s.connections[i].name.clone())
+                labels.push(s.connections[i].label.name())
+            }
+            // Alone, the connection that is open already is no choice.
+            let several = names.len() > 1 || (names.len() == 1 && at != 0) || g.schemas.len() < 2
+            if names.len() > 0 && several { chips(mut v, t, "with", "To match", names, labels, at, room) { i => .CompareWith(i) } }
+            if g.schemas.len() > 1 {
+                let quiet: Vec<str> = []
+                let shown: Vec<str> = []
+                let chosen = 1_000_000u64
+                for one in g.schemas {
+                    if same_place(s) && one == g.mine { continue }
+                    if one == g.model { chosen = shown.len() }
+                    shown.push(one.clone())
+                    quiet.push("")
+                }
+                chips(mut v, t, "model", if names.len() > 0 && several { "Schema" } else { "To match" }, shown, quiet, chosen, room) { i => .CompareModel(i) }
+            }
+            if names.len() == 0 && g.schemas.len() < 2 { v.text_box("nothing", "There is nothing to compare with yet. Add another ${engine_word(s)} connection first.", .Fill, .Hug, dim) }
+        }
+        rule(mut v, "line-2", t.line)
+        if g.problem != "" {
+            v.row("problem", ui.Box { h: .Hug, pad: ui.Insets.xy(18.0, 12.0) }) { mut v => v.text_box("text", g.problem, .Fill, .Hug, red) }
+            rule(mut v, "line-3", t.line)
+        }
+        if g.step == .Reading {
+            v.row("busy", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", if g.asked.len() == 0 { "Reading" } else { "Reading ${bloodql.data.grouped(g.came)} of ${bloodql.data.grouped(g.asked.len())}" }, dim) }
+        } else if g.step == .Choosing {
+            v.spacer("empty", .Fill, .Fill)
+        } else if g.found.list.len() == 0 {
+            v.row("same", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", "Nothing differs.", mid) }
+        } else {
+            let split = room > 820.0
+            let half = (room + 38.0) * 0.42
+            v.row("result", ui.Box { h: .Fill }) { mut v =>
+                v.col("left", ui.Box { w: if split { fixed(half) } else { .Fill }, h: .Fill }) { mut v => differences(s, t, mut v) }
+                if split {
+                    v.rect("between", ui.Box { w: fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.line) }) })
+                    let most = ((room + 38.0 - half - 40.0) / LETTER_W).to_u64()
+                    v.scroll("script", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 6.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        script_lines(g.script, most, t, mut v)
+                        v.spacer("end", fixed(1.0), fixed(12.0))
+                    }
+                }
+            }
+            rule(mut v, "foot-line", t.line)
+            v.row("foot", ui.Box { h: fixed(56.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                let n = g.found.work.len()
+                if g.sure || g.step == .Applying {
+                    v.text("ask", "Change ${side_name(here, g.mine)}?", mid)
+                    if g.losses != "" { v.text("losses", g.losses, red) }
+                } else {
+                    let count = g.found.list.len()
+                    v.text("count", "${bloodql.data.grouped(count)} ${if count == 1 { "difference" } else { "differences" }}", dim)
+                    if n > 0 && !may_change(s) { v.text("locked", "$here is read only", dim) }
+                }
+                v.spacer("push", .Fill, fixed(1.0))
+                if g.step == .Applying { v.text("busy", "Running", dim) } else if g.sure {
+                    button(mut v, t, "no", "Cancel", false, .CompareUnsure)
+                    button(mut v, t, "yes", if n == 1 { "Run 1 statement" } else { "Run $n statements" }, true, .CompareApply)
+                } else if n > 0 {
+                    // Tables in a file are made again with their rows, which only happens here and not in the editor.
+                    if g.found.mode != .Rebuild { button(mut v, t, "script", "Open in editor", false, .CompareScript) } else { button(mut v, t, "copy", "Copy script", false, .CompareCopy) }
+                    if may_change(s) { button(mut v, t, "apply", "Apply", true, .CompareApply) }
+                }
+            }
+        }
+    }
+}
+
+priv fn engine_word(s: State) -> str { match kind_of(s) { .Sqlite => "SQLite", .MySql => "MySQL", .ClickHouse => "ClickHouse", _ => "Postgres" } }
+
+/// The place in the list of connections of the one shown at this place on the page.
+fn comparable_at(s: State, at: u64) -> Option<bloodql.connection.Connection> {
+    let n = 0u64
+    for c in s.connections { if comparable(s, c) { if n == at { return .Some(c.clone()) }; n += 1 } }
+    .None
+}
+
+/// The schema shown at this place, without the one that changes.
+fn model_at(s: State, at: u64) -> str {
+    let n = 0u64
+    for one in s.against.schemas { if same_place(s) && one == s.against.mine { continue }; if n == at { return one.clone() }; n += 1 }
+    ""
+}

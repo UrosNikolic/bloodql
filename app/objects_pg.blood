@@ -58,9 +58,9 @@ with t as (
 ), con as (
     select k.oid, k.conname, k.contype, k.convalidated, k.conindid, pg_catalog.pg_get_constraintdef(k.oid) as def from t join pg_catalog.pg_constraint k on k.conrelid = t.oid where k.contype in ('p', 'u', 'f', 'c', 'x')
 ), idx as (
-    select i.oid, i.relname, m.amname, x.indisunique, x.indpred is not null as partial, x.indisvalid, pg_catalog.pg_get_indexdef(i.oid) as def, coalesce(u.idx_scan, 0) as scans,
+    select i.oid, i.relname, m.amname, x.indisunique, x.indpred is not null as partial, x.indisvalid, pg_catalog.pg_get_indexdef(i.oid) as def, pg_catalog.pg_stat_get_numscans(i.oid) as scans,
         exists (select 1 from pg_catalog.pg_constraint k where k.conindid = i.oid and k.contype in ('p', 'u', 'x')) as owned
-    from t join pg_catalog.pg_index x on x.indrelid = t.oid join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_am m on m.oid = i.relam left join pg_catalog.pg_stat_all_indexes u on u.indexrelid = i.oid
+    from t join pg_catalog.pg_index x on x.indrelid = t.oid join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_am m on m.oid = i.relam
 ), trg as (
     select g.tgname, g.tgenabled, pg_catalog.pg_get_triggerdef(g.oid) as def from t join pg_catalog.pg_trigger g on g.tgrelid = t.oid and not g.tgisinternal
 ), rul as (
@@ -71,9 +71,9 @@ with t as (
         concat(' using (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')', ' with check (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')') as rule
     from t join pg_catalog.pg_policy p on p.polrelid = t.oid
 ), ix as (
-    select i.oid, i.relname, x.*, pg_catalog.pg_relation_size(i.oid) as size, coalesce(u.idx_scan, 0) as scans, i.relam, pg_catalog.pg_get_expr(x.indpred, x.indrelid) as part,
+    select i.oid, i.relname, x.*, pg_catalog.pg_relation_size(i.oid) as size, pg_catalog.pg_stat_get_numscans(i.oid) as scans, i.relam, pg_catalog.pg_get_expr(x.indpred, x.indrelid) as part,
         exists (select 1 from pg_catalog.pg_constraint k where k.conindid = i.oid and k.contype in ('p', 'u', 'x')) as owned
-    from t join pg_catalog.pg_index x on x.indrelid = t.oid join pg_catalog.pg_class i on i.oid = x.indexrelid left join pg_catalog.pg_stat_all_indexes u on u.indexrelid = i.oid where x.indisvalid and t.relkind = 'r'
+    from t join pg_catalog.pg_index x on x.indrelid = t.oid join pg_catalog.pg_class i on i.oid = x.indexrelid where x.indisvalid and t.relkind = 'r'
 ), twice as (
     -- Only an index that another one can replace in full. 403 is btree, the only kind where the first columns can be used alone.
     select distinct on (a.oid) a.oid, a.relname, a.size, b.relname as by, a.indkey = b.indkey as same from ix a join ix b on a.oid <> b.oid and a.relam = b.relam and a.indexprs is null and b.indexprs is null and a.part is not distinct from b.part
@@ -84,7 +84,9 @@ with t as (
 ), since as (
     select stats_reset as at from pg_catalog.pg_stat_database where datname = current_database()
 ), used as (
-    select coalesce(seq_scan, 0) + coalesce(idx_scan, 0) as reads, n_live_tup as live, n_dead_tup as dead, greatest(last_vacuum, last_autovacuum) as cleaned from t join pg_catalog.pg_stat_all_tables u on u.relid = t.oid where t.relkind = 'r'
+    -- Straight from the counters of this table. The views that show them add up every table first.
+    select pg_catalog.pg_stat_get_numscans(t.oid) + coalesce((select sum(scans) from idx), 0) as reads, pg_catalog.pg_stat_get_live_tuples(t.oid) as live, pg_catalog.pg_stat_get_dead_tuples(t.oid) as dead,
+        greatest(pg_catalog.pg_stat_get_last_vacuum_time(t.oid), pg_catalog.pg_stat_get_last_autovacuum_time(t.oid)) as cleaned from t where t.relkind = 'r'
 ), advice(at, name, kind, wants, words) as (
     select 1, relname, 'not needed', '', concat(case when same then 'Does the same as ' else 'Starts the same as ' end, by, ', which can do its work. It takes ', pg_catalog.pg_size_pretty(size), '.') from twice
     union all select 2, relname, 'never used', '', concat('The table was read ', reads, ' times since ', coalesce(to_char(since.at, 'YYYY-MM-DD'), 'the server began to count'), ', but never through this index. It takes ', pg_catalog.pg_size_pretty(size), '.')
@@ -138,9 +140,9 @@ with t as (
     union all
     select 8, 1000 + row_number() over (order by a.attnum, r.rolname), 'Access', coalesce(r.rolname, 'everyone'), '', 'only ' || a.attname, string_agg(lower(x.privilege_type), ', ' order by x.privilege_type), null from t join pg_catalog.pg_attribute a on a.attrelid = t.oid and a.attacl is not null cross join lateral pg_catalog.aclexplode(a.attacl) x left join pg_catalog.pg_roles r on r.oid = x.grantee group by r.rolname, a.attname, a.attnum
     union all
-    select 9, x.at, 'Storage', x.name, '', '', x.value, null from t left join pg_catalog.pg_stat_all_tables u on u.relid = t.oid cross join lateral (values
+    select 9, x.at, 'Storage', x.name, '', '', x.value, null from t cross join lateral (values
         (1, 'Owner', pg_catalog.pg_get_userbyid(t.relowner)::text), (2, 'Table size', case when t.relkind in ('r', 'm', 'p') then pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(t.oid)) end), (3, 'Index size', case when t.relkind in ('r', 'm', 'p') then pg_catalog.pg_size_pretty(pg_catalog.pg_indexes_size(t.oid)) end),
-        (4, 'Dead rows', u.n_dead_tup::text), (5, 'Last vacuum', to_char(greatest(u.last_vacuum, u.last_autovacuum), 'YYYY-MM-DD HH24:MI:SS')), (6, 'Last analyze', to_char(greatest(u.last_analyze, u.last_autoanalyze), 'YYYY-MM-DD HH24:MI:SS')),
+        (4, 'Dead rows', case when t.relkind in ('r', 'm') then pg_catalog.pg_stat_get_dead_tuples(t.oid)::text end), (5, 'Last vacuum', to_char(greatest(pg_catalog.pg_stat_get_last_vacuum_time(t.oid), pg_catalog.pg_stat_get_last_autovacuum_time(t.oid)), 'YYYY-MM-DD HH24:MI:SS')), (6, 'Last analyze', to_char(greatest(pg_catalog.pg_stat_get_last_analyze_time(t.oid), pg_catalog.pg_stat_get_last_autoanalyze_time(t.oid)), 'YYYY-MM-DD HH24:MI:SS')),
         (7, 'Tablespace', (select spcname::text from pg_catalog.pg_tablespace where oid = t.reltablespace)), (8, 'Partitioned by', pg_catalog.pg_get_partkeydef(t.oid)),
         (9, 'Partition of', (select i.inhparent::regclass::text from pg_catalog.pg_inherits i where i.inhrelid = t.oid and t.relispartition limit 1)),
         (10, 'Inherits', (select string_agg(i.inhparent::regclass::text, ', ') from pg_catalog.pg_inherits i where i.inhrelid = t.oid and not t.relispartition)),

@@ -20,6 +20,11 @@ fn drop_rows(mut s: State) needs { bloodql.db.Engines } {
 }
 
 fn leave(mut s: State) needs { bloodql.db.Engines } {
+    // Edits stay, and come back with their connection.
+    s.editing = false
+    s.review = false
+    s.wants_save = 0
+    s.note = ""
     drop_rows(mut s)
     swap(mut s)
     drop_rows(mut s)
@@ -84,6 +89,8 @@ fn load_rows(mut s: State) needs { bloodql.db.Engines } {
 }
 
 fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    if !commit(mut s) { return }
+    s.note = ""
     show(mut s, .Data)
     if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
     s.wants_rows = 0
@@ -142,6 +149,12 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Stdio }
                 bloodql.db.Engines.free(done.handle)
             }
         } else {
+            if ticket == s.wants_save && ticket != 0 {
+                s.wants_save = 0
+                saved(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
             if ticket == s.wants_query && ticket != 0 {
                 s.wants_query = 0
                 query_came(mut s, move done)
@@ -212,8 +225,8 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Random } {
     s.trying = .Some((move c, move password))
 }
 
-fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    let rows = s.grid.rows
+fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let rows = total(s)
     match move msg {
         .ScrollTo(at) => s.at = at
         .Wheel { at, x } => {
@@ -224,9 +237,10 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             s.held = held
             s.at = at
         }
-        .Select(row) => s.selected = row
+        .Select(row) => if commit(mut s) { s.selected = row }
         .Move { by, view_h } => {
-            if rows == 0 { return }
+            if rows == 0 || !commit(mut s) { return }
+            s.note = ""
             let to = s.selected.to_i64() + by
             let last = rows.to_i64() - 1
             s.selected = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
@@ -241,9 +255,59 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             load_rows(mut s)
         }
         .Cell { row, column } => {
+            if s.editing && row == s.selected && column == s.column { return }
+            if !commit(mut s) { return }
+            s.note = ""
+            let now = std.sys.Clock.now()
+            let twice = row == s.selected && column == s.column && now - s.pressed_at < DOUBLE_CLICK_NS
+            s.pressed_at = now
             s.selected = row
             s.column = column
+            if twice && s.screen == .Data { begin(mut s, .None, mut c) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         }
+        .Begin(first) => begin(mut s, first, mut c)
+        .Draft(text) => {
+            s.draft = move text
+            s.touched = true
+            s.note = ""
+        }
+        .FocusCell => c.focus(cell_id(s.selected, s.column))
+        .FocusTable => c.focus(if s.screen == .Data { view_id() } else { ui.key("root").child("app").child("main").child("content").child("queries").child("table").child("view") })
+        .Done => if commit(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+        .DoneAside => if commit(mut s) {
+            if s.column + 1 < s.grid.columns.len() { s.column += 1 }
+            c.after(std.time.Duration { ns: 0 }, .FocusTable)
+        }
+        .CancelCell => {
+            s.editing = false
+            s.note = ""
+            c.after(std.time.Duration { ns: 0 }, .FocusTable)
+        }
+        .Null => set_null(mut s)
+        .AddRow => if commit(mut s) { add_row(mut s, false); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+        .CopyAsNew => if commit(mut s) { add_row(mut s, true); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+        .RemoveRow => if commit(mut s) { remove_row(mut s) }
+        .Side { column, x } => {
+            s.note = ""
+            s.column = column
+            s.x = x
+        }
+        .Review => if commit(mut s) && mine(s).len() > 0 {
+            s.review = true
+            s.save_problem = ""
+        }
+        .ReviewSql => s.review_sql = !s.review_sql
+        .Undo { edit, part } => undo(mut s, edit, part)
+        .UndoAll => {
+            if s.wants_save != 0 { return }
+            let all = mine(s)
+            for k in 0..all.len() { let _ = s.edits.remove(all[all.len() - 1 - k]) catch { _ => continue } }
+            s.review = false
+            s.quitting = false
+            if s.selected >= total(s) { s.selected = 0 }
+        }
+        .Save => save(mut s)
+        .QuitNow => c.quit()
         .Resize { column, by, start } => {
             if column >= s.grid.widths.len() { return }
             if start { s.width_before = s.grid.widths[column] }
@@ -271,7 +335,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             let out = ""
             for i in 0..s.grid.columns.len() {
                 if i > 0 { out.push("\t") }
-                out.push(bloodql.grid.tabbed(bloodql.db.cell(s.grid.handle, s.selected, i) ?? ""))
+                out.push(bloodql.grid.tabbed(shown(s, edit_at(s, s.selected), s.selected, i, true).text ?? ""))
             }
             s.copied = .Some(move out)
         }
@@ -287,7 +351,12 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             s.link_problem = ""
             s.forgetting = .None
         }
-        .Close => s.sheet = false
+        .Close => {
+            if s.wants_save != 0 { return }
+            s.sheet = false
+            s.review = false
+            s.quitting = false
+        }
         .Connect => connect(mut s)
         .Use(i) => {
             let chosen = s.connections[i].clone()
@@ -349,13 +418,19 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             s.at = bloodql.scroll.clamp(next, rows, 0.0)
             if s.at != next { s.auto = 0 - s.auto }
         }
-        .Quit => c.quit()
+        .Quit => {
+            // Edits live only in this window, so losing them takes a second answer.
+            if s.edits.len() == 0 { c.quit(); return }
+            s.editing = false
+            s.review = true
+            s.quitting = true
+        }
     }
 }
 
 fn copy_cell(mut s: State, column: u64) needs { bloodql.db.Engines } {
-    if s.selected >= s.grid.rows || column >= s.grid.columns.len() { return }
-    s.copied = .Some(bloodql.db.cell(s.grid.handle, s.selected, column) ?? "")
+    if s.selected >= total(s) || column >= s.grid.columns.len() { return }
+    s.copied = .Some(shown(s, edit_at(s, s.selected), s.selected, column, true).text ?? "")
 }
 
 /// A made-up shop in memory, for the speed checks.
@@ -380,7 +455,7 @@ fn sample(mut s: State, rows: u64) needs { bloodql.db.Engines } {
 }
 
 /// `bloodql [--rows N] [--auto-scroll]`
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = 0u64
     let auto = 0i64
     let args = std.os.args()
@@ -404,10 +479,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
             mut state,
             { s, mut sh =>
                 sh.window_with(ui.app.Main {}, "BloodQL", ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {} }
+                    kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {}, close: .Ask }
                     capacity: 2048
                 })
                 sh.on_change { info => .Sized { w: info.w, h: info.h } }
+                sh.on_close(.Quit)
+                sh.on_quit(.Quit)
                 sh.fd(wake, .Woke)
                 if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
             },

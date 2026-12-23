@@ -1,0 +1,357 @@
+/// Editing rows. Edits wait in the app until they are reviewed and saved together.
+namespace bloodql
+
+const DOUBLE_CLICK_NS: u64 = 400_000_000
+
+fn open_path(s: State) -> str { match s.table { .Some(i) => s.tables[i].path(), .None => "" } }
+
+fn connection_id(s: State) -> str { match s.current { .Some(c) => c.id.clone(), .None => "" } }
+
+/// The waiting edits that belong to the open connection.
+fn mine(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let id = connection_id(s)
+    for i in 0..s.edits.len() { if s.edits[i].connection == id { out.push(i) } }
+    out
+}
+
+/// New rows waiting for the open table. They show below the rows of the database.
+fn adds(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.edits.len() == 0 || s.screen != .Data { return out }
+    let path = open_path(s)
+    let id = connection_id(s)
+    for i in 0..s.edits.len() {
+        if s.edits[i].act == .Add && s.edits[i].path == path && s.edits[i].connection == id { out.push(i) }
+    }
+    out
+}
+
+fn total(s: State) -> u64 { s.grid.rows + adds(s).len() }
+
+/// What finds a row again, or nothing when its table has no primary key.
+fn keys_at(s: State, row: u64) -> Vec<bloodql.edits.Part> needs { bloodql.db.Engines } {
+    let out: Vec<bloodql.edits.Part> = []
+    for f in s.fields {
+        if !f.primary { continue }
+        for i in 0..s.grid.columns.len() {
+            if s.grid.columns[i].name == f.name { out.push(bloodql.edits.Part { column: f.name.clone(), old: bloodql.db.cell(s.grid.handle, row, i) }) }
+        }
+    }
+    out
+}
+
+fn edit_at(s: State, row: u64) -> Option<u64> needs { bloodql.db.Engines } {
+    if s.edits.len() == 0 || s.screen != .Data { return .None }
+    if row >= s.grid.rows {
+        let new = adds(s)
+        let at = row - s.grid.rows
+        return if at < new.len() { .Some(new[at]) } else { .None }
+    }
+    bloodql.edits.find(s.edits, connection_id(s), open_path(s), keys_at(s, row))
+}
+
+/// A value on screen, with its waiting change.
+struct Shown { text: Option<str>, changed: bool = false, unset: bool = false }
+
+fn shown(s: State, edit: Option<u64>, row: u64, column: u64, whole: bool) -> Shown needs { bloodql.db.Engines } {
+    if edit is .Some(e) {
+        if s.edits[e].part(s.grid.columns[column].name) is .Some(p) && s.edits[e].act != .Remove {
+            return Shown { text: s.edits[e].parts[p].new.clone(), changed: true }
+        }
+        if s.edits[e].act == .Add { return Shown { text: .None, unset: true } }
+    }
+    Shown { text: if whole { bloodql.db.cell(s.grid.handle, row, column) } else { bloodql.db.cell_start(s.grid.handle, row, column) } }
+}
+
+/// Why the open table cannot be changed, or nothing when it can.
+fn locked(s: State) -> Option<str> {
+    let .Some(open) = s.table else { return .Some("Open a table first.") }
+    let .Some(c) = s.current else { return .Some("Open a table first.") }
+    if s.screen != .Data { return .Some("Answers of a query cannot be edited. Open the table in Data.") }
+    if s.wants_save != 0 { return .Some("Saving. One moment.") }
+    if c.access == .ReadOnly { return .Some("${c.name} is read only.") }
+    if s.tables[open].form == .View { return .Some("This is a view, so its rows cannot be edited here.") }
+    let keyed = false
+    for f in s.fields { if f.primary { keyed = true } }
+    if !keyed { return .Some("This table has no primary key, so a row cannot be told apart from its copies.") }
+    .None
+}
+
+fn field_of(s: State, column: u64) -> Option<bloodql.catalog.Field> {
+    if column >= s.grid.columns.len() { return .None }
+    for f in s.fields { if f.name == s.grid.columns[column].name { return .Some(f.clone()) } }
+    .None
+}
+
+/// Starts typing into the selected cell. `first` replaces what is there.
+fn begin(mut s: State, first: Option<str>, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    s.note = ""
+    if s.editing || s.selected >= total(s) { return }
+    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    let .Some(f) = field_of(s, s.column) else { return }
+    if bloodql.edits.refused(kind_of(s), f.kind) is .Some(why) { s.note = why.clone(); return }
+    let edit = edit_at(s, s.selected)
+    if edit is .Some(e) { if s.edits[e].act == .Remove { s.note = "This row will be deleted. Press Delete again to keep it."; return } }
+    let now = shown(s, edit, s.selected, s.column, true)
+    let text = now.text ?? ""
+    if first is .None && std.text.contains(text, "\n") { s.note = "This value has more than one line and cannot be edited here yet."; return }
+    s.touched = first is .Some(_)
+    s.draft = (first ?? text).clone()
+    s.editing = true
+    c.after(std.time.Duration { ns: 0 }, .FocusCell)
+}
+
+fn view_id() -> ui.Id { ui.key("root").child("app").child("main").child("content").child("table").child("view") }
+
+fn cell_id(row: u64, column: u64) -> ui.Id {
+    view_id().child("rows").child("row").index(row).child("cells").child("cell").index(column).child("value").child("edit")
+}
+
+/// Sets one value of the selected row.
+fn put(mut s: State, value: Option<str>) needs { bloodql.db.Engines } {
+    let row = s.selected
+    let name = s.grid.columns[s.column].name.clone()
+    let edit = edit_at(s, row)
+    if edit is .None && row < s.grid.rows {
+        s.edits.push(bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act: .Change, keys: keys_at(s, row) })
+        edit = .Some(s.edits.len() - 1)
+    }
+    let .Some(e) = edit else { return }
+    let old: Option<str> = if row < s.grid.rows { bloodql.db.cell(s.grid.handle, row, s.column) } else { .None }
+    s.edits[e].set(name, old, value)
+    if s.edits[e].act == .Change && s.edits[e].parts.len() == 0 { let _ = s.edits.remove(e) catch { _ => return } }
+}
+
+fn table_name(s: State) -> str { match s.table { .Some(i) => s.tables[i].name.clone(), .None => "" } }
+
+/// Keeps what was typed. Returns false when the value cannot be right, and typing goes on.
+fn commit(mut s: State) -> bool needs { bloodql.db.Engines } {
+    if !s.editing { return true }
+    s.note = ""
+    if s.touched {
+        if field_of(s, s.column) is .Some(f) {
+            if bloodql.edits.wrong(kind_of(s), f.kind, s.draft) is .Some(why) { s.note = why.clone(); return false }
+        }
+        let text = s.draft.clone()
+        put(mut s, .Some(move text))
+    }
+    s.editing = false
+    true
+}
+
+fn set_null(mut s: State) needs { bloodql.db.Engines } {
+    s.note = ""
+    if s.selected >= total(s) { return }
+    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    let .Some(f) = field_of(s, s.column) else { return }
+    if !f.nullable { s.note = "${f.name} cannot be null."; return }
+    if bloodql.edits.refused(kind_of(s), f.kind) is .Some(why) { s.note = why.clone(); return }
+    if edit_at(s, s.selected) is .Some(e) { if s.edits[e].act == .Remove { return } }
+    put(mut s, .None)
+}
+
+/// Adds a row, empty or as a copy of the selected one. A copy gets a key of its own.
+fn add_row(mut s: State, copy: bool) needs { bloodql.db.Engines } {
+    s.note = ""
+    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    let new = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act: .Add }
+    if copy {
+        if s.selected >= total(s) { return }
+        let from = edit_at(s, s.selected)
+        for i in 0..s.grid.columns.len() {
+            let .Some(f) = field_of(s, i) else { continue }
+            if f.primary || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
+            let value = shown(s, from, s.selected, i, true)
+            if !value.unset { new.set(f.name, .None, value.text) }
+        }
+    }
+    s.edits.push(move new)
+    s.selected = total(s) - 1
+    // Past the end, which the table on screen brings back to its last row.
+    s.at = std.i64.MAX / 2
+}
+
+/// Marks the selected row for deletion, or takes the mark away.
+fn remove_row(mut s: State) needs { bloodql.db.Engines } {
+    s.note = ""
+    if s.selected >= total(s) { return }
+    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    let edit = edit_at(s, s.selected)
+    if edit is .Some(e) {
+        let act = s.edits[e].act
+        let _ = s.edits.remove(e) catch { _ => return }
+        if act != .Change {
+            if s.selected >= total(s) && s.selected > 0 { s.selected -= 1 }
+            return
+        }
+    }
+    let gone = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act: .Remove, keys: keys_at(s, s.selected) }
+    // The whole row is compared when it is deleted, so nobody's newer change disappears with it.
+    for i in 0..s.grid.columns.len() {
+        let .Some(f) = field_of(s, i) else { continue }
+        if f.primary || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
+        gone.parts.push(bloodql.edits.Part { column: f.name.clone(), old: bloodql.db.cell(s.grid.handle, s.selected, i) })
+    }
+    s.edits.push(move gone)
+}
+
+/// Takes back one value, or a whole row when `part` is nothing.
+fn undo(mut s: State, edit: u64, part: Option<u64>) {
+    if s.wants_save != 0 || edit >= s.edits.len() { return }
+    s.save_problem = ""
+    if part is .Some(p) {
+        let _ = s.edits[edit].parts.remove(p) catch { _ => return }
+        if s.edits[edit].parts.len() > 0 { return }
+    }
+    let _ = s.edits.remove(edit) catch { _ => return }
+    if mine(s).len() == 0 { s.review = false }
+}
+
+fn save(mut s: State) needs { bloodql.db.Engines } {
+    let all = mine(s)
+    if s.wants_save != 0 || s.session == 0 || all.len() == 0 { return }
+    if s.current is .Some(c) { if c.access == .ReadOnly { s.save_problem = "${c.name} is read only."; return } }
+    s.save_problem = ""
+    let kind = kind_of(s)
+    let work: Vec<bloodql.db.Statement> = []
+    for i in all { work.push(s.edits[i].statement(kind)) }
+    s.tickets += 1
+    s.wants_save = s.tickets
+    if !bloodql.db.run(s.session, s.wants_save, .Whole, 0, work) {
+        s.wants_save = 0
+        s.save_problem = "The changes could not be sent. Try again."
+    }
+}
+
+fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let all = mine(s)
+    if done.status == .Ok {
+        for k in 0..all.len() { let _ = s.edits.remove(all[all.len() - 1 - k]) catch { _ => continue } }
+        s.review = false
+        s.quitting = false
+        if s.selected > 0 && s.selected >= s.grid.rows { s.selected = 0 }
+        load_rows(mut s)
+        return
+    }
+    let at = done.failure.statement
+    let place = if at < all.len() { "${s.edits[all[at]].table}, ${s.edits[all[at]].place()}. " } else { "" }
+    s.save_problem = if done.status == .Lost {
+        "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
+    } else if done.failure.code == "conflict" {
+        "${place}Someone else changed or deleted this row, so nothing was saved."
+    } else {
+        "$place${done.failure.message} Nothing was saved."
+    }
+}
+
+fn count_text(n: u64) -> str { if n == 1 { "1 edit" } else { "$n edits" } }
+
+fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default) })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 18.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let old = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let new = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let none = ink(mut v, 12.5, bloodql.theme.MONO, t.dim)
+    let quiet = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let block = v.style(ui.Style { bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(14.0, 10.0) })
+    let all = mine(s)
+    // As tall as its lines need, up to what fits the window.
+    let lines = 0u64
+    for i in all { lines += if s.edits[i].act == .Change { s.edits[i].parts.len() } else { 1u64 } }
+    let room = v.vp().h - 290.0
+    let need = lines.to_f32() * 36.0 + (if s.review_sql { all.len().to_f32() * 52.0 + 28.0 } else { 0.0 })
+    let list_h = if need < room { need } else { room }
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("review", ui.Box { w: fixed(720.0), h: .Hug, style: panel }) { mut v =>
+            v.col("title", ui.Box { gap: 6.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 14.0 } }) { mut v =>
+                v.text("text", if s.quitting { "Quit without saving ${count_text(s.edits.len())}?" } else { "Save ${count_text(all.len())}?" }, title)
+                if s.current is .Some(c) {
+                    v.row("where", ui.Box { gap: 6.0, h: fixed(20.0), align: .Center }) { mut v =>
+                        v.text("name", c.name, name)
+                        v.text("label", c.label.name(), if c.label == .Production { red } else { dim })
+                    }
+                }
+            }
+            v.row("head", ui.Box { h: fixed(28.0), align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                v.text_box("row", "Row", fixed(170.0), .Hug, dim)
+                v.text_box("column", "Column", fixed(130.0), .Hug, dim)
+                v.text_box("now", "Now", fixed(170.0), .Hug, dim)
+                v.text("after", "After saving", dim)
+            }
+            rule(mut v, "head-line", t.line)
+            v.scroll("changes", ui.Box { h: fixed(list_h) }) { mut v =>
+                for k in 0..all.len() {
+                    let e = s.edits[all[k]].clone()
+                    let count = if e.act == .Change { e.parts.len() } else { 1u64 }
+                    for p in 0..count {
+                        v.col_at("change", k * 10_000 + p, ui.Box { h: fixed(36.0) }) { mut v =>
+                            v.row("line", ui.Box { h: fixed(35.0), align: .Center, pad: ui.Insets { left: 24.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                                v.text_box("row", if p == 0 { "${e.table}, ${e.place()}" } else { " " }, fixed(160.0), .Hug, name)
+                                v.spacer("gap", fixed(10.0), fixed(1.0))
+                                if e.act == .Change {
+                                    let part = e.parts[p].clone()
+                                    v.text_box("column", part.column, fixed(120.0), .Hug, mid)
+                                    v.spacer("gap2", fixed(10.0), fixed(1.0))
+                                    v.text_box("now", flat(part.old), fixed(160.0), .Hug, if part.old is .None { none } else { old })
+                                    v.spacer("gap3", fixed(10.0), fixed(1.0))
+                                    v.text_box("after", flat(part.new), .Fill, .Hug, if part.new is .None { none } else { new })
+                                } else if e.act == .Add {
+                                    let values = ""
+                                    for one in e.parts {
+                                        if values != "" { values.push(", ") }
+                                        values.push("${one.column} ${flat(one.new)}")
+                                    }
+                                    v.text_box("after", if values == "" { "All defaults" } else { bloodql.grid.start(values, 200) }, .Fill, .Hug, new)
+                                } else {
+                                    v.text_box("after", "Deleted", .Fill, .Hug, red)
+                                }
+                                v.row("undo", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: quiet }) { mut v =>
+                                    v.on_click(.Undo { edit: all[k], part: if e.act == .Change { .Some(p) } else { .None } })
+                                    bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                                }
+                            }
+                            rule(mut v, "under", t.hair)
+                        }
+                    }
+                }
+                if s.review_sql {
+                    v.col("sql", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
+                        v.col("block", ui.Box { gap: 10.0, style: block }) { mut v =>
+                            for k in 0..all.len() { v.col_at("one", k, ui.Box {}) { mut v => v.text_box("text", bloodql.grid.start(s.edits[all[k]].sql(), 2000), .Fill, .Hug, old) } }
+                        }
+                    }
+                }
+            }
+            if s.save_problem != "" {
+                v.col("problem", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", s.save_problem, .Fill, .Hug, red) }
+            }
+            rule(mut v, "foot-line", t.line)
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                button(mut v, t, "sql", if s.review_sql { "Hide SQL" } else { "Show SQL" }, false, .ReviewSql)
+                button(mut v, t, "all", "Undo all", false, .UndoAll)
+                v.spacer("push", .Fill, fixed(1.0))
+                if s.wants_save != 0 {
+                    v.text("busy", "Saving", dim)
+                } else {
+                    if s.quitting { button(mut v, t, "quit", "Quit anyway", false, .QuitNow) }
+                    button(mut v, t, "keep", "Keep editing", false, .Close)
+                    button(mut v, t, "save", "Save", true, .Save)
+                }
+            }
+        }
+    }
+}
+
+/// A value on one line, with null spelled out.
+fn flat(value: Option<str>) -> str {
+    let .Some(text) = value else { return "null" }
+    if text == "" { return "''" }
+    bloodql.grid.one_line(bloodql.grid.start(text, 200))
+}

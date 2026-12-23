@@ -1,0 +1,80 @@
+/// Saves edits to real databases. `bin/lab up` starts them.
+namespace bloodql.edits
+
+priv fn run(s: u64, mode: bloodql.db.Mode, move list: Vec<bloodql.db.Statement>) -> bloodql.db.Outcome needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, mode, 1000, list)
+    bloodql.db.wait()
+}
+
+priv fn read(s: u64, sql: str) -> str needs { bloodql.db.Engines } {
+    let r = run(s, .Read, [bloodql.db.Statement.of(sql)])
+    defer bloodql.db.Engines.free(r.handle)
+    if r.status != .Ok { return r.failure.message.clone() }
+    bloodql.db.cell(r.handle, 0, 0) ?? "null"
+}
+
+priv fn set_up(s: u64, sql: [str]) needs { bloodql.db.Engines } {
+    let list: Vec<bloodql.db.Statement> = []
+    for q in sql { list.push(bloodql.db.Statement.of(q)) }
+    let r = run(s, .Plain, move list)
+    assert r.failure.message == ""
+    bloodql.db.Engines.free(r.handle)
+}
+
+@tag("lab")
+test "ROWS-04 every kind of Postgres value can be changed, added and removed" {
+    provide { bloodql.db.Engines } {
+        for link in ["postgres://postgres:lab-only@127.0.0.1:56419/shop?sslmode=require", "postgres://postgres:lab-only@127.0.0.1:56414/shop?sslmode=require"] {
+            let s = bloodql.db.Engines.open(0, link, "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            set_up(s, [
+                "drop table if exists \"Odd \"\"name\"",
+                "create table \"Odd \"\"name\" (a int, b char(3), n numeric, r real, t text, j json, jb jsonb, u uuid, ts timestamptz, arr int[], i inet, iv interval, bo boolean, primary key (a, b))",
+                "insert into \"Odd \"\"name\" values (1, 'x', 1.50, 0.1, 'é', '{\"b\": 1, \"a\":2}', '{\"b\":1}', '00000000-0000-0000-0000-000000000001', '2026-01-02 03:04:05.678+00', '{1,2}', '10.0.0.1/8', '1 day 02:00', true), (2, 'x', null, null, null, null, null, null, null, null, null, null, null)",
+            ])
+            let before = run(s, .Read, [bloodql.db.Statement.of("select * from \"Odd \"\"name\" order by a")])
+            let e = Edit { connection: "", path: "\"Odd \"\"name\"", table: "", act: .Change }
+            for i in 0..2 { e.keys.push(Part { column: before.columns[i].name.clone(), old: bloodql.db.cell(before.handle, 0, i) }) }
+            let next = ["7.25", "2.5", "it's", "[1]", "{\"z\": null}", "00000000-0000-0000-0000-000000000002", "2027-01-01 00:00:00+00", "{3}", "::1", "3 days", "false"]
+            for i in 2..13 { e.set(before.columns[i].name, bloodql.db.cell(before.handle, 0, i), .Some(next[i - 2].clone())) }
+            bloodql.db.Engines.free(before.handle)
+            let gone = Edit { connection: "", path: e.path.clone(), table: "", act: .Remove, keys: [Part { column: "a", old: .Some("2") }, Part { column: "b", old: .Some("x") }] }
+            let new = Edit { connection: "", path: e.path.clone(), table: "", act: .Add }
+            new.set("a", .None, .Some("3"))
+            new.set("b", .None, .Some("y"))
+            let r = run(s, .Whole, [e.statement(.Postgres), gone.statement(.Postgres), new.statement(.Postgres)])
+            assert r.failure.message == ""
+            bloodql.db.Engines.free(r.handle)
+            assert read(s, "select string_agg(a || ' ' || coalesce(t, '-'), ',' order by a) from \"Odd \"\"name\"") == "1 it's,3 -"
+            // The same edit again finds other values now, so nothing may change.
+            let again = run(s, .Whole, [e.statement(.Postgres)])
+            assert again.failure.code == "conflict"
+            bloodql.db.Engines.free(again.handle)
+            set_up(s, ["drop table \"Odd \"\"name\""])
+        }
+    }
+}
+
+test "ROWS-05 SQLite edits keep their types, and one conflict stops them all" {
+    provide { bloodql.db.Engines } {
+        let s = bloodql.db.Engines.open(1, "file:rows05?mode=memory", "", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        set_up(s, ["create table t (id integer primary key, n integer, r real, x text, d numeric)", "insert into t values (1, 5, 0.1, null, 1e20), (2, 6, 1.0, 'b', 3)"])
+        let before = run(s, .Read, [bloodql.db.Statement.of("select * from t")])
+        let e = Edit { connection: "", path: "\"t\"", table: "t", act: .Change, keys: [Part { column: "id", old: .Some("1") }] }
+        for (column, value) in [(1u64, "9"), (2u64, "2.5"), (3u64, "12"), (4u64, "4")] {
+            e.set(before.columns[column].name, bloodql.db.cell(before.handle, 0, column), .Some(value.clone()))
+        }
+        bloodql.db.Engines.free(before.handle)
+        let bad = Edit { connection: "", path: "\"t\"", table: "t", act: .Change, keys: [Part { column: "id", old: .Some("2") }] }
+        bad.set("x", .Some("not this"), .Some("c"))
+        let r = run(s, .Whole, [e.statement(.Sqlite), bad.statement(.Sqlite)])
+        assert r.failure.code == "conflict"
+        bloodql.db.Engines.free(r.handle)
+        assert read(s, "select group_concat(n) from t") == "5,6"
+        let good = run(s, .Whole, [e.statement(.Sqlite)])
+        assert good.failure.message == ""
+        bloodql.db.Engines.free(good.handle)
+        assert read(s, "select typeof(n) || typeof(r) || typeof(x) || typeof(d) from t where id = 1") == "integerrealtextinteger"
+    }
+}

@@ -324,7 +324,7 @@ BloodQL is an MCP server. Claude Code, OpenCode and other agents can use your co
 | M6 | A log lists every call by agent, time, connection, statement and result. | It can be searched and exported. |
 | M9 | Every setting in the app can be read and changed by an agent, including themes, key maps, shortcuts and safety levels. You choose Never, Ask or Yes. | Changes appear at once in the open app, are written to the log, and can be undone. Lowering safety always asks, even on Yes. |
 | M7 | Limits on rows, time and size per call. | An agent cannot fill its context, or your disk, by accident. |
-| M8 | Everything the app can do has a tool, using the same code and the same checks. | A test compares the tool list with the command list. |
+| M8 | Everything the app can do has a tool, using the same code and the same checks. A feature is not finished until an agent can do it and configure it. | A test compares the tool list with the command list, and the settings an agent sees with the settings in the app. |
 
 ### Tools
 
@@ -446,7 +446,9 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | L4 | The accent is for the main action. Red always means Production. Yellow is for unsaved changes. Colour is never the only sign. |
 | L5 | Empty, loading, error, offline and no-permission states are designed for every screen. |
 | L6 | Messages say what happened and what to do next, in plain words, with the server's own message one click away. |
-| L7 | Text contrast of at least 4.5 to 1 in every theme, including ones people make. Motion is short and stops when the system asks for less. |
+| L7 | Text contrast of at least 4.5 to 1 in every theme, including ones people make. |
+| L15 | Panels, tabs, the sidebar, menus and selection move smoothly, in under 200 ms. Typing, scrolling and drawing rows are never delayed by it. |
+| L16 | Motion is one setting, which is System, On or Off. System is the default and follows the computer's own choice for less motion. Off draws every change at once and changes nothing else. Agents can change it like any other setting. |
 | L8 | Everything works with the keyboard alone, with a visible focus and a sensible order. |
 | L9 | Works with VoiceOver on macOS and Orca on Linux, including the grid and the editor. |
 | L10 | Input methods for Chinese, Japanese and Korean, right-to-left text in data, and sharp text at any screen scale. |
@@ -657,6 +659,7 @@ Each of these runs on every supported version of PostgreSQL, MySQL, SQLite and C
 | APP-06 | 1,000 random themes | Text is readable in all of them |
 | APP-07 | Every feature by keyboard only, and by screen reader names only | All can be reached |
 | APP-08 | Update from each older version, then go back | Settings and files still open |
+| APP-10 | Turn motion Off, On and to System, by hand and by an agent, then use every animated part | Off never draws an in-between picture. System follows the computer. Scrolling stays inside its target in all three |
 | APP-09 | An agent sets up a connection, changes settings, builds a board and schedules it | Finished through MCP alone, with approvals where they belong |
 
 ### From change to release
@@ -736,6 +739,9 @@ Step 1 comes first because it answers the largest question, which is whether Blo
 | Question | Answer |
 | --- | --- |
 | Licence | Open source under MIT, decided 23 December 2026 |
+| Motion | Smooth transitions with a setting to turn them off, decided 23 December 2026 |
+| Agents | Everything can be configured and done by an agent, decided 23 December 2026 |
+| Polish | Every piece gets ten rounds of polish, and every check that was run is written down as a scenario, decided 23 December 2026 |
 | Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026 |
 | Is the name safe to use | Open. Suggested to ask Anomaly before the first public release, since it plays on their language's name |
 | Do we require Apple Silicon | Open. Suggested yes, until Blood supports more |

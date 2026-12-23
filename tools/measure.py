@@ -592,6 +592,58 @@ def saved_queries(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using saved queries", run.alive())
 
 
+def objects_and_structure(display, mouse, system, env):
+    """Everything a database holds, and what is inside each thing."""
+    path = os.path.join(display.folder, "things.db")
+    with sqlite3.connect(path) as shop:
+        shop.executescript("""create table "言葉" (id integer primary key, a text not null default 'x');
+            insert into "言葉" values (1, '日日日'), (2, '本本本'), (3, 'سلام');
+            create index by_a on "言葉" (a);
+            create view shown as select * from "言葉";
+            create trigger watch after insert on "言葉" begin select 1; end;""")
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def script():
+        control("c")
+        return clipboard()
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def click(x, y):
+        mouse.click(x, y)
+        time.sleep(0.5)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        click(180, 68)
+        subprocess.run(["wtype", "-s", "150", "--", path], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.2)
+        seen = display.picture()
+        cells = [[seen.at(x, y + dy) for x in range(430, 480) for dy in range(20)] for y in (134, 166, 198)]
+        confirm("TEXT-01", "Letters the app's own fonts lack are drawn, not shown as boxes", len({str(c) for c in cells}) == 3 and all(len(set(map(str, c))) > 8 for c in cells))
+        click(1377, 68)
+        text = script()
+        confirm("OBJ-06", "The structure's script holds the table, its index and its trigger", all(w in text for w in ('CREATE TABLE "言葉"', "CREATE INDEX by_a", "CREATE TRIGGER watch")))
+        click(150, 187)
+        with sqlite3.connect(path) as shop:
+            shop.execute("create table added (z int)")
+        control("r")
+        control("r")
+        text = script()
+        confirm("OBJ-07", "Reloading brings the list up to date, and what is open stays open", 'CREATE TABLE "言葉"' in text)
+        click(150, 187)
+        # The new table comes first in the list now.
+        text = script()
+        confirm("OBJ-07", "A table made by another program can be opened", "CREATE TABLE added" in text)
+        confirm("OBJ-06", "The app is still running", run.alive())
+
+
 def schema_diagram(display, mouse, system, env):
     """Five hundred linked tables, moved about with the mouse."""
     path = os.path.join(display.folder, "big.db")
@@ -936,6 +988,7 @@ def main():
         (None, query_editor),
         (None, saved_queries),
         (None, schema_diagram),
+        (None, objects_and_structure),
         (None, row_editing),
         (None, connection_form),
         (None, ask_for_a_password),

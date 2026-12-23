@@ -40,6 +40,10 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
     s.table = .None
     s.sort = .None
     s.version = ""
+    s.flipped = []
+    s.facts = []
+    s.wants_inside = 0
+    s.inside_problem = ""
     s.wants_tables = 0
     s.wants_fields = 0
     s.wants_rows = 0
@@ -108,6 +112,10 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     s.column = 0
     s.fields = []
     s.problem = ""
+    s.facts = []
+    s.inside_problem = ""
+    if s.inside || is_other(s) { load_inside(mut s) }
+    if is_other(s) { return }
     // The rows follow once the primary key is known.
     let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i])
     s.wants_fields = ask(mut s, move work, 5000)
@@ -161,6 +169,12 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 bloodql.db.Engines.free(done.handle)
                 continue
             }
+            if ticket == s.wants_inside && ticket != 0 {
+                s.wants_inside = 0
+                inside_came(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
             if ticket == s.wants_map && ticket != 0 {
                 s.wants_map = 0
                 map_came(mut s, done)
@@ -180,6 +194,8 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
 
 fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
     if done.status == .Ok {
+        let before: Option<bloodql.catalog.Object> = match s.table { .Some(i) => .Some(s.has.objects[i].clone()), .None => .None }
+        let marked: Option<bloodql.catalog.Object> = match s.map.picked { .Some(i) => .Some(s.has.objects[i].clone()), .None => .None }
         s.has = bloodql.catalog.contents(done.handle, done.rows)
         bloodql.db.Engines.free(done.handle)
         // It works, so now it is worth keeping.
@@ -195,11 +211,30 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
                 if secret != "" { keep_password(keep.id, secret) }
             }
         }
+        if marked is .Some(o) { s.map.picked = again(s.has.objects, o) }
+        if before is .Some(o) {
+            // The list was only brought up to date, so what is open stays open.
+            s.table = again(s.has.objects, o)
+            if s.table is .None {
+                drop_rows(mut s)
+                s.wants_rows = 0
+                s.wants_fields = 0
+                s.fields = []
+                s.facts = []
+            }
+            return
+        }
         if s.has.objects.len() > 0 && s.problem == "" {
             // The table that was open before a reload, or the first one.
-            let first = 0u64
-            for i in 0..s.has.objects.len() { if s.has.objects[i].name == s.first { first = i } }
-            open_table(mut s, first)
+            let first: Option<u64> = .None
+            for i in 0..s.has.objects.len() {
+                if s.has.objects[i].form == .Other { continue }
+                if first is .None || s.has.objects[i].name == s.first { first = .Some(i) }
+            }
+            if first is .Some(i) {
+                for heading in bloodql.catalog.way_to(s.has, s.flipped, s.has.objects[i]) { s.flipped.push(heading.clone()) }
+                open_table(mut s, i)
+            }
         }
     } else {
         let why = done.failure.message.clone()
@@ -212,6 +247,12 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
             s.problem = why
         }
     }
+}
+
+/// Where something is in a new list.
+priv fn again(all: [bloodql.catalog.Object], o: bloodql.catalog.Object) -> Option<u64> {
+    for i in 0..all.len { if all[i].name == o.name && all[i].schema == o.schema && all[i].kind == o.kind && all[i].detail == o.detail { return .Some(i) } }
+    .None
 }
 
 /// The keyring may ask to be unlocked, so it gets a session of its own and nothing waits for it.
@@ -360,6 +401,16 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             s.at = 0
             if had { load_rows(mut s) }
         }
+        .Flip(key) => {
+            for i in 0..s.flipped.len() { if s.flipped[i] == key { let _ = s.flipped.remove(i) catch { _ => "" }; return } }
+            s.flipped.push(key)
+        }
+        .Inside(on) => {
+            if !commit(mut s) { return }
+            s.inside = on
+            if on && s.facts.len() == 0 { load_inside(mut s) }
+        }
+        .CopyScript => { let text = script(s); if text != "" { s.copied = .Some(text) } }
         .Copy => copy_cell(mut s, s.column)
         .CopyField(i) => copy_cell(mut s, i)
         .CopyRow => {
@@ -476,10 +527,18 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         .Motion(on) => { s.prefs.motion = on; keep_settings(mut s) }
         .Mascot(on) => { s.prefs.mascot = on; keep_settings(mut s) }
         .Rows(n) => { s.prefs.rows = n; s.most = n; keep_settings(mut s) }
-        .Reload => if s.screen == .Schema { s.map.loaded = false; load_map(mut s) } else if s.screen == .Queries { run_query(mut s) } else if s.has.objects.len() == 0 { if s.session != 0 { list_tables(mut s) } } else if s.fields.len() == 0 {
+        .Reload => {
+            if s.session == 0 { return }
+            if s.screen == .Queries { run_query(mut s); return }
+            if s.has.objects.len() == 0 || s.table is .None { list_tables(mut s); if s.screen == .Data { return } }
+            if s.screen == .Schema { s.map.loaded = false; load_map(mut s); return }
+            // Tables may have come or gone as well.
+            list_tables(mut s)
+            if s.inside || is_other(s) { load_inside(mut s) }
+            if is_other(s) { return }
             // Reading the columns failed, so start this table over.
-            if s.table is .Some(open) { open_table(mut s, open) }
-        } else { load_rows(mut s) }
+            if s.fields.len() == 0 { if s.table is .Some(open) { open_table(mut s, open) } } else { load_rows(mut s) }
+        }
         .Stop => {
             if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
             if s.wants_query != 0 { bloodql.db.Engines.cancel(s.session, s.wants_query) }

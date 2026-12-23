@@ -1202,6 +1202,28 @@ def drawing_boards(display, mouse, system, env):
         time.sleep(1)
         picture("boards-more")
         confirm("BOARD-09", "What is typed shows on the board right away", display.picture().area(*board) != whole)
+        # Another database with the same tables and hardly any orders.
+        other = os.path.join(display.env["BLOODQL_HOME"], "other.db")
+        with sqlite3.connect(other) as db:
+            db.execute("create table orders (id integer primary key, customer_id integer, status text, total numeric, country text, created_at text)")
+            db.execute("insert into orders values (1, 1, 'paid', 5, 'RS', '2026-11-20 10:00:00')")
+        # Out of the code first, so the keys go to the window that opens.
+        mouse.click(*BOARD_EDIT)
+        time.sleep(0.4)
+        was = display.picture().area(330, 100, 1400, 850)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", other], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.5)
+        # A database opens on its tables.
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1.2)
+        picture("boards-other")
+        now = display.picture().area(330, 100, 1400, 850)
+        # The same board is open, so its first tile is where it was, and nearly every bar and line is gone.
+        blue = lambda rows: sum(row[i + 2] > 200 and row[i] < 90 for row in rows for i in range(0, len(row), 3))
+        confirm("BOARD-14", "Another database brings its own numbers", run.alive() and now[:20] == was[:20] and blue(was) > 5000 and blue(now) != blue(was))
 
 
 def comparing_schemas(display, mouse, system, env):

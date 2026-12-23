@@ -45,7 +45,7 @@ priv fn legible(bg: u32, ink: u32, share: f64) -> u32 {
     bloodql.board.mixed(bg, ink, k)
 }
 
-priv fn tints(id: str) -> bloodql.board.Tints {
+fn tints(id: str) -> bloodql.board.Tints {
     let (bg, ink) = bloodql.theme.pair(id)
     let dark = bloodql.board.contrast(bg, 0xffffff) > bloodql.board.contrast(bg, 0x000000)
     bloodql.board.Tints { dark, bg, ink, mid: legible(bg, ink, 0.74), dim: legible(bg, ink, 0.55), line: bloodql.board.mixed(bg, ink, if dark { 0.1 } else { 0.13 }), edge: bloodql.board.mixed(bg, ink, 0.26), hover: bloodql.board.mixed(bg, ink, 0.06) }
@@ -147,6 +147,45 @@ fn enter_boards(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     if s.boards.name != "" { ask_board(mut s, false) }
 }
 
+/// An agent, or another program, wrote a board. The open one follows, unless the person is typing in it.
+fn board_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    let names = board_files(s)
+    if names != s.boards.names { s.boards.names = move names }
+    if s.boards.name == "" { if s.boards.names.len() > 0 { let first = s.boards.names[0].clone(); open_board(mut s, first) }; return }
+    if s.boards.unkept { return }
+    let text = std.sys.Fs.read_text("${s.folder}/boards/${s.boards.name}.board") catch { _ => return }
+    if text == s.code.text { return }
+    set_code(mut s, text)
+    read_board(mut s)
+    ask_board(mut s, false)
+}
+
+/// The questions a board asks, and which one each line with SQL waits for. Answers that are here already stay,
+/// so nothing on screen goes blank.
+fn questions(p: bloodql.board.Program, own: u64, before: [Question]) -> (Vec<(u64, u64)>, Vec<Question>) {
+    let of: Vec<(u64, u64)> = []
+    let ask: Vec<Question> = []
+    for i in 0..p.lines.len() {
+        let l: view bloodql.board.Line = p.lines[i]
+        if l.from >= own { continue }
+        let place = named_place(p, i)
+        for k in l.inside {
+            if p.lines[k].name != "sql" || p.lines[k].raw == "" { continue }
+            let sql = p.lines[k].raw.clone()
+            let at: Option<u64> = .None
+            for q in 0..ask.len() { if ask[q].sql == sql && ask[q].place == place { at = .Some(q) } }
+            let n = match at { .Some(q) => q, .None => {
+                let q = Question { sql: sql.clone(), place: place.clone() }
+                for old in before { if old.sql == sql && old.place == place { q = old.clone() } }
+                ask.push(move q)
+                ask.len() - 1
+            } }
+            of.push((k, n))
+        }
+    }
+    (of, ask)
+}
+
 /// Reads the text of the board. A mistake leaves the last good board on screen.
 fn read_board(mut s: State) {
     s.boards.turn += 1
@@ -156,27 +195,8 @@ fn read_board(mut s: State) {
     } }
     s.boards.problem = .None
     s.boards.own = s.code.text.len()
-    s.boards.of = []
-    let ask: Vec<Question> = []
-    for i in 0..p.lines.len() {
-        let l: view bloodql.board.Line = p.lines[i]
-        if l.from >= s.boards.own { continue }
-        let place = named_place(p, i)
-        for k in l.inside {
-            if p.lines[k].name != "sql" || p.lines[k].raw == "" { continue }
-            let sql = p.lines[k].raw.clone()
-            let at: Option<u64> = .None
-            for q in 0..ask.len() { if ask[q].sql == sql && ask[q].place == place { at = .Some(q) } }
-            let n = match at { .Some(q) => q, .None => {
-                // The answer that is here already stays, so nothing on screen goes blank.
-                let q = Question { sql: sql.clone(), place: place.clone() }
-                for old in s.boards.asked { if old.sql == sql && old.place == place { q = old.clone() } }
-                ask.push(move q)
-                ask.len() - 1
-            } }
-            s.boards.of.push((k, n))
-        }
-    }
+    let (of, ask) = questions(p, s.boards.own, s.boards.asked)
+    s.boards.of = move of
     // Answers of questions that nobody asks any more go away.
     let tables: Vec<bloodql.board.Table> = []
     for q in 0..ask.len() { if ask[q].table is .Some(t) { let kept = std.mem.replace(mut s.boards.tables[t], bloodql.board.Table {}); ask[q].table = .Some(tables.len()); tables.push(move kept) } }
@@ -233,7 +253,9 @@ fn boards_hold(s: State, session: u64) -> bool {
 fn close_boards(mut s: State) needs { bloodql.db.Engines } {
     for (_one, open) in s.boards.sessions { bloodql.db.Engines.close(open) }
     s.boards.sessions = []
-    for i in 0..s.boards.asked.len() { s.boards.asked[i].busy = false; if s.boards.asked[i].place == "" { s.boards.asked[i].table = .None; s.boards.asked[i].problem = "" } }
+    // Numbers of one database must never stand under the name of another.
+    s.boards.tables = []
+    for i in 0..s.boards.asked.len() { s.boards.asked[i].busy = false; s.boards.asked[i].table = .None; s.boards.asked[i].problem = "" }
     s.boards.turn += 1
 }
 
@@ -307,6 +329,25 @@ fn board_room(s: State) -> (f64, f64) {
     ((if s.boards.coding { w * 0.58 } else { w }) - 2.0, h)
 }
 
+/// Every tile of a board this wide, and how tall that makes it.
+fn shots_of(b: Boards, w: f64, t: bloodql.board.Tints) -> (Vec<Shot>, f64) {
+    let shots: Vec<Shot> = []
+    let tall: f64 = 0.0
+    let .Some(p) = b.program else { return (shots, tall) }
+    let given: Vec<(u64, u64)> = []
+    for (line, q) in b.of { if b.asked[q].table is .Some(at) { given.push((line, at)) } }
+    let known = bloodql.board.names_with_colors(p, b.own, given, b.tables)
+    for tile in bloodql.board.tiles(p, b.own, w - BOARD_PAD * 2.0) {
+        let failed: Option<str> = .None
+        for (line, q) in b.of { if b.asked[q].problem != "" { for k in p.lines[tile.line].inside { if k == line { failed = .Some(b.asked[q].problem.clone()) } } } }
+        let scene = bloodql.board.paint(p, tile.line, tile.at.w, tile.at.h, given, b.tables, t, known)
+        if failed is .Some(why) { scene.problem = .Some(bloodql.board.Problem { at: p.lines[tile.line].from, why: why.clone() }) }
+        tall = std.f64.max(tall, tile.at.y + tile.at.h + BOARD_PAD * 2.0)
+        shots.push(Shot { line: tile.line, at: bloodql.board.Area { x: tile.at.x + BOARD_PAD, y: tile.at.y + BOARD_PAD, w: tile.at.w, h: tile.at.h }, scene: move scene, asked: failed is .Some(_) })
+    }
+    (shots, tall)
+}
+
 /// Draws the tiles again when anything they depend on is different.
 fn draw_boards(mut s: State) {
     if s.screen != .Boards { return }
@@ -317,21 +358,10 @@ fn draw_boards(mut s: State) {
         s.boards.over = .None
         s.boards.shots = []
         s.boards.tall = 0.0
-        let .Some(p) = s.boards.program else { return }
-        let t = tints(s.prefs.theme)
-        let given: Vec<(u64, u64)> = []
-        for (line, q) in s.boards.of { if s.boards.asked[q].table is .Some(at) { given.push((line, at)) } }
-        let known = bloodql.board.names_with_colors(p, s.boards.own, given, s.boards.tables)
-        let shots: Vec<Shot> = []
-        for tile in bloodql.board.tiles(p, s.boards.own, w - BOARD_PAD * 2.0) {
-            let failed: Option<str> = .None
-            for (line, q) in s.boards.of { if s.boards.asked[q].problem != "" { for k in p.lines[tile.line].inside { if k == line { failed = .Some(s.boards.asked[q].problem.clone()) } } } }
-            let scene = bloodql.board.paint(p, tile.line, tile.at.w, tile.at.h, given, s.boards.tables, t, known)
-            if failed is .Some(why) { scene.problem = .Some(bloodql.board.Problem { at: p.lines[tile.line].from, why: why.clone() }) }
-            s.boards.tall = std.f64.max(s.boards.tall, tile.at.y + tile.at.h + BOARD_PAD * 2.0)
-            shots.push(Shot { line: tile.line, at: bloodql.board.Area { x: tile.at.x + BOARD_PAD, y: tile.at.y + BOARD_PAD, w: tile.at.w, h: tile.at.h }, scene: move scene, asked: failed is .Some(_) })
-        }
+        if s.boards.program is .None { return }
+        let (shots, tall) = shots_of(s.boards, w, tints(s.prefs.theme))
         s.boards.shots = move shots
+        s.boards.tall = tall
     }
     s.boards.y = std.f64.clamp(s.boards.y, 0.0, std.f64.max(s.boards.tall - h, 0.0))
 }

@@ -1,0 +1,167 @@
+/// Talks to databases. Each session works on its own thread, so nothing here ever waits.
+namespace bloodql.db
+
+/// The C side, in `engines/session.c`.
+extern service Engines {
+    fn wake_fd() -> i32 = "bql_wake_fd"
+    fn open(kind: u32, target: [u8], password: [u8], secret: [u8], ssh: [u8], ssh_key: [u8]) -> u64 = "bql_open"
+    fn run(session: u64, ticket: u64, flags: u32, max_rows: u64, statements: u32, block: [u8]) -> u32 = "bql_run"
+    fn cancel(session: u64, ticket: u64) = "bql_cancel"
+    fn close(session: u64) = "bql_close"
+    fn take() -> u64 = "bql_take"
+    fn wait(ms: u32) = "bql_wait"
+    fn free(result: u64) = "bql_free"
+    fn number(result: u64, what: u32) -> u64 = "bql_number"
+    fn column_number(result: u64, column: u32, what: u32) -> u32 = "bql_column_number"
+    fn text(result: u64, what: u32, mut out: [u8]) -> i64 = "bql_text"
+    fn column_text(result: u64, column: u32, what: u32, mut out: [u8]) -> i64 = "bql_column_text"
+    fn cell(result: u64, row: u64, column: u32, mut out: [u8]) -> i64 = "bql_cell"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Postgres, Sqlite, Keyring }
+
+pub fn Kind.number(k: Kind) -> u32 { match k { .Postgres => 0, .Sqlite => 1, .Keyring => 2 } }
+
+/// How a batch of statements runs. `Read` is refused every write by the database itself.
+/// `Whole` changes everything or nothing. `Plain` runs statements one by one, as written.
+@derive(Copy, Eq, Show)
+pub enum Mode { Read, Whole, Plain }
+
+@derive(Copy, Eq, Show)
+pub enum Status { Ok, Error, Stopped, Lost }
+
+pub struct Statement {
+    pub sql: str
+    pub values: Vec<Option<str>> = []
+    /// How many rows it must change, or nothing changes at all.
+    pub expected: Option<u32> = .None
+}
+
+pub fn Statement.of(sql: str) -> Statement { Statement { sql: sql.clone() } }
+
+pub struct Column { pub name: str, pub kind: str, pub kind_id: u32, pub table_id: u32, pub table_column: u32 }
+
+pub struct Failure { pub message: str, pub code: str, pub hint: str, pub position: u32, pub statement: u64 }
+
+/// A finished piece of work. Its rows stay on the C side until `free`.
+pub struct Outcome {
+    pub session: u64
+    pub ticket: u64
+    pub status: Status
+    pub failure: Failure
+    pub columns: Vec<Column>
+    pub rows: u64
+    pub affected: u64
+    pub micros: u64
+    pub truncated: bool
+    pub command: str
+    pub handle: u64
+}
+
+priv fn push_u32(mut out: Vec<u8>, n: u32) { out.push_u32_le(n) }
+
+priv fn push_text(mut out: Vec<u8>, s: str) {
+    push_u32(mut out, s.len().to_u32())
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out.push(0)
+}
+
+/// Packs statements the way `bql_run` reads them.
+priv fn pack(list: [Statement]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for s in list {
+        push_text(mut out, s.sql)
+        push_u32(mut out, s.expected ?? std.u32.MAX)
+        push_u32(mut out, s.values.len().to_u32())
+        for value in s.values {
+            match value {
+                .Some(text) => push_text(mut out, text)
+                .None => push_u32(mut out, std.u32.MAX)
+            }
+        }
+    }
+    out
+}
+
+pub fn run(session: u64, ticket: u64, mode: Mode, max_rows: u64, list: [Statement]) -> bool needs { Engines } {
+    let flags = match mode { .Read => 1u32, .Whole => 2u32, .Plain => 0u32 }
+    Engines.run(session, ticket, flags, max_rows, list.len.to_u32(), pack(list)) == 1
+}
+
+/// Reads text that C gives in two steps, first how long it is and then the text itself.
+priv fn text(ask: |mut [u8]| -> i64) -> str {
+    let small = [0u8; 256]
+    let n = ask(mut small)
+    if n <= 0 { return "" }
+    if n <= 256 { return std.text.from_utf8_lossy(small[0..n.to_u64()]) }
+    let all = std.bytes.Bytes.zeroed(n.to_u64())
+    let _ = ask(mut all.slice_mut(0, n.to_u64()))
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+/// One value, or nothing when it is null.
+pub fn cell(result: u64, row: u64, column: u64) -> Option<str> needs { Engines } {
+    let small = [0u8; 256]
+    let n = Engines.cell(result, row, column.to_u32(), mut small)
+    if n < 0 { return .None }
+    if n <= 256 { return .Some(std.text.from_utf8_lossy(small[0..n.to_u64()])) }
+    let all = std.bytes.Bytes.zeroed(n.to_u64())
+    let _ = Engines.cell(result, row, column.to_u32(), mut all.slice_mut(0, n.to_u64()))
+    .Some(std.text.from_utf8_lossy(all.view_of()))
+}
+
+/// At most the first 256 bytes of a value, which is all a cell on screen can show.
+pub fn cell_start(result: u64, row: u64, column: u64) -> Option<str> needs { Engines } {
+    let small = [0u8; 256]
+    let n = Engines.cell(result, row, column.to_u32(), mut small)
+    if n < 0 { return .None }
+    let end = if n < 256 { n.to_u64() } else { 256u64 }
+    // Never cut through the middle of a character.
+    if n > 256 { while end > 0 && small[end - 1] >= 0x80 { end -= 1 } }
+    .Some(std.text.from_utf8_lossy(small[0..end]))
+}
+
+/// Takes the next finished piece of work.
+pub fn take() -> Option<Outcome> needs { Engines } {
+    let h = Engines.take()
+    if h == 0 { return .None }
+    let columns: Vec<Column> = []
+    for i in 0..Engines.number(h, 3) {
+        let at = i.to_u32()
+        columns.push(Column {
+            name: text { mut out => Engines.column_text(h, at, 0, mut out) }
+            kind: text { mut out => Engines.column_text(h, at, 1, mut out) }
+            kind_id: Engines.column_number(h, at, 0)
+            table_id: Engines.column_number(h, at, 1)
+            table_column: Engines.column_number(h, at, 2)
+        })
+    }
+    .Some(Outcome {
+        session: Engines.number(h, 0)
+        ticket: Engines.number(h, 1)
+        status: match Engines.number(h, 2) { 0 => .Ok, 1 => .Error, 2 => .Stopped, _ => .Lost }
+        failure: Failure {
+            message: text { mut out => Engines.text(h, 0, mut out) }
+            code: text { mut out => Engines.text(h, 1, mut out) }
+            hint: text { mut out => Engines.text(h, 2, mut out) }
+            position: Engines.number(h, 9).to_u32()
+            statement: Engines.number(h, 8)
+        }
+        columns
+        rows: Engines.number(h, 4)
+        affected: Engines.number(h, 5)
+        micros: Engines.number(h, 6)
+        truncated: Engines.number(h, 7) == 1
+        command: text { mut out => Engines.text(h, 3, mut out) }
+        handle: h
+    })
+}
+
+/// Waits for one result. Only for tests and command line use, never for the window.
+pub fn wait() -> Outcome needs { Engines } {
+    loop {
+        if take() is .Some(done) { break move done }
+        Engines.wait(1000)
+    }
+}

@@ -1,0 +1,243 @@
+"""The test databases. Everything here runs in containers this file starts and labels itself.
+
+    bin/lab up [NAME ...]        start all test servers, or the named ones, with data in them
+    bin/lab down [NAME ...]      stop and remove them
+    bin/lab status               list them
+    bin/lab link NAME            print the link to connect to one
+    bin/lab psql NAME [ARG ...]  open the server's own psql, which our client is checked against
+    bin/lab break NAME HOW       cut, slow, stop, or expire-cert
+    bin/lab fix NAME             undo every break
+"""
+
+import concurrent.futures
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CERTIFICATES = os.path.join(ROOT, "build", "lab", "certificates")
+LABEL = "co.bloodql.lab"
+PASSWORD = "lab-only"
+ORDERS = 10_000
+
+# Fixed versions, so a failure is never caused by a server that changed by itself.
+SERVERS = {
+    "pg14": (56414, "postgres:14-alpine@sha256:e7d9e6aac7fe3232f7661da103aebc0ce38b04105b46af5e9edd5ef6bc343f20"),
+    "pg15": (56415, "postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1"),
+    "pg16": (56416, "postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"),
+    "pg17": (56417, "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"),
+    "pg18": (56418, "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"),
+    "pg19": (56419, "postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8"),
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def docker(*arguments, check=True, **options):
+    done = subprocess.run(["docker", *arguments], capture_output=True, text=True, **options)
+    if check and done.returncode:
+        raise Refused(done.stderr.strip() or done.stdout.strip())
+    return done
+
+
+def container(name):
+    if name not in SERVERS:
+        raise Refused(f"{name} is not a lab server. They are {', '.join(SERVERS)}.")
+    return f"bloodql-lab-{name}"
+
+
+def ours(name):
+    """The container, but only if this lab made it. Nothing else is ever stopped, changed or removed."""
+    full = container(name)
+    label = docker("inspect", "-f", '{{index .Config.Labels "' + LABEL + '"}}', full, check=False)
+    if label.returncode:
+        return None
+    if label.stdout.strip() != name:
+        raise Refused(f"A container called {full} exists, but the lab did not start it, so it is left alone.")
+    return full
+
+
+def running(name):
+    full = ours(name)
+    return bool(full) and docker("inspect", "-f", "{{.State.Running}} {{.State.Paused}}", full).stdout.split() == ["true", "false"]
+
+
+def link(name, database="shop", user="postgres", password=PASSWORD):
+    container(name)
+    return f"postgres://{user}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
+
+
+def psql(name, *arguments, **options):
+    full = ours(name)
+    if not full:
+        raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
+    interactive = ["-i"] if "input" in options else []
+    return docker("exec", *interactive, "-e", "PGTZ=UTC", full, "psql", "-X", "-U", "postgres", "-d", "shop", *arguments, **options)
+
+
+def openssl(*arguments):
+    subprocess.run(["openssl", *arguments], check=True, capture_output=True, cwd=CERTIFICATES)
+
+
+def make_certificates():
+    """A private authority, one good certificate, and one for each way a certificate can be wrong."""
+    if os.path.exists(os.path.join(CERTIFICATES, "done")):
+        return
+    os.makedirs(CERTIFICATES, exist_ok=True)
+
+    def authority(name):
+        openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "3650",
+                "-subj", f"/CN=BloodQL lab {name}", "-keyout", f"{name}.key", "-out", f"{name}.crt",
+                "-addext", "basicConstraints=critical,CA:TRUE")
+
+    def certificate(name, signer, names, *dates):
+        with open(os.path.join(CERTIFICATES, f"{name}.ext"), "w") as f:
+            f.write(f"subjectAltName={names}\nbasicConstraints=CA:FALSE\n")
+        openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                "-subj", f"/CN={name}", "-keyout", f"{name}.key", "-out", f"{name}.csr")
+        openssl("x509", "-req", "-in", f"{name}.csr", "-CA", f"{signer}.crt", "-CAkey", f"{signer}.key",
+                "-CAcreateserial", "-extfile", f"{name}.ext", "-out", f"{name}.crt", *(dates or ("-days", "3650")))
+
+    here = "DNS:localhost,IP:127.0.0.1"
+    authority("ca")
+    authority("unknown-ca")
+    certificate("good", "ca", here)
+    certificate("expired", "ca", here, "-not_before", "20240101000000Z", "-not_after", "20240201000000Z")
+    certificate("wrong-name", "ca", "DNS:other.example.com")
+    certificate("unknown", "unknown-ca", here)
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "3650",
+            "-subj", "/CN=localhost", "-addext", f"subjectAltName={here}", "-keyout", "self-signed.key", "-out", "self-signed.crt")
+    open(os.path.join(CERTIFICATES, "done"), "w").close()
+
+
+def use_certificate(name, which):
+    """Gives a running server another certificate, without restarting it."""
+    full = ours(name)
+    for kind in ("crt", "key"):
+        with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
+            place = f"/var/lib/postgresql/lab.{kind}"
+            docker("exec", "-i", "-u", "postgres", full, "sh", "-c", f"umask 077; cat > {place}", input=f.read())
+    for setting in ("ssl_cert_file = '/var/lib/postgresql/lab.crt'", "ssl_key_file = '/var/lib/postgresql/lab.key'", "ssl = on"):
+        docker("exec", full, "psql", "-X", "-U", "postgres", "-qc", f"alter system set {setting}")
+    docker("exec", full, "psql", "-X", "-U", "postgres", "-qAtc", "select pg_reload_conf()")
+
+
+def wait_until_ready(name):
+    full = ours(name)
+    # The image starts a private server first to set itself up. Only the real one listens on TCP.
+    for _ in range(300):
+        if docker("exec", full, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", check=False).returncode == 0:
+            return
+        time.sleep(0.1)
+    raise Refused(f"{name} did not start. See docker logs {full}")
+
+
+def up(name):
+    if running(name):
+        return f"{name} is already up"
+    full = ours(name)
+    if full:
+        fix(name)
+        return f"{name} is up again"
+    port, image = SERVERS[name]
+    docker("run", "-d", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:5432",
+           "-e", f"POSTGRES_PASSWORD={PASSWORD}", "-e", "POSTGRES_DB=shop", image,
+           "-c", "fsync=off", "-c", "shared_preload_libraries=pg_stat_statements")
+    wait_until_ready(name)
+    use_certificate(name, "good")
+    with open(os.path.join(ROOT, "lab", "shop.sql")) as f:
+        psql(name, "-q", "-v", f"orders={ORDERS}", "-f", "-", input=f.read())
+    return f"{name} is up at {link(name)}"
+
+
+def down(name):
+    full = ours(name)
+    if not full:
+        return f"{name} was not running"
+    docker("rm", "-f", "-v", full)
+    return f"{name} is gone"
+
+
+def network(name, *arguments, check=True):
+    """Runs tc inside the server's own network, so nothing outside this one container slows down."""
+    return docker("run", "--rm", "--label", f"{LABEL}=helper", "--network", f"container:{ours(name)}", "--cap-add", "NET_ADMIN",
+                  "--entrypoint", "sh", SERVERS[name][1], "-c",
+                  "command -v tc >/dev/null || apk add -q --no-cache iproute2-tc; tc " + " ".join(arguments), check=check)
+
+
+def break_it(name, how):
+    full = ours(name)
+    if not full:
+        raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
+    if how == "cut":
+        docker("pause", full)
+        return f"{name} no longer answers, though its connections still look open"
+    if how == "slow":
+        network(name, "qdisc replace dev eth0 root netem delay 2000ms loss 5%")
+        return f"{name} answers two seconds late and loses 5% of its packets"
+    if how == "stop":
+        docker("stop", "-t", "0", full)
+        return f"{name} is stopped"
+    if how == "expire-cert":
+        use_certificate(name, "expired")
+        return f"{name} now has an expired certificate"
+    raise Refused("It can be broken with cut, slow, stop or expire-cert.")
+
+
+def fix(name):
+    full = ours(name)
+    if not full:
+        raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
+    docker("unpause", full, check=False)
+    docker("start", full)
+    wait_until_ready(name)
+    if "netem" in network(name, "qdisc show dev eth0").stdout:
+        network(name, "qdisc del dev eth0 root")
+    use_certificate(name, "good")
+    return f"{name} is fixed"
+
+
+def every(action, names):
+    """Runs `action` for several servers at once and prints each result."""
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        for line in pool.map(action, names):
+            print(line, flush=True)
+
+
+def main(arguments):
+    command, rest = (arguments[0], arguments[1:]) if arguments else ("help", [])
+    if command == "up":
+        [container(name) for name in rest]
+        make_certificates()
+        every(up, rest or SERVERS)
+    elif command == "down":
+        [container(name) for name in rest]
+        every(down, rest or SERVERS)
+    elif command == "status":
+        for name in SERVERS:
+            print(f"{name}  {'up  ' + link(name) if running(name) else 'down'}")
+    elif command == "link" and len(rest) == 1:
+        print(link(*rest))
+    elif command == "psql" and rest:
+        done = psql(*rest)
+        sys.stdout.write(done.stdout)
+        sys.stderr.write(done.stderr)
+    elif command == "break" and len(rest) == 2:
+        print(break_it(*rest))
+    elif command == "fix" and len(rest) == 1:
+        print(fix(*rest))
+    else:
+        print(__doc__.strip())
+        return 0 if command == "help" else 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refused as why:
+        print(why, file=sys.stderr)
+        sys.exit(1)

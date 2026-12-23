@@ -1,0 +1,300 @@
+/// A saved connection. Everything about it is in `connections.toml` except its password, which
+/// stays in the system keyring.
+namespace bloodql.connection
+
+@derive(Copy, Eq, Show)
+pub enum Label { Local, Staging, Production }
+
+pub fn Label.name(l: Label) -> str { match l { .Local => "Local", .Staging => "Staging", .Production => "Production" } }
+
+/// What may be changed through this connection.
+@derive(Copy, Eq, Show)
+pub enum Access { ReadOnly, Ask, Open }
+
+pub fn Access.name(a: Access) -> str { match a { .ReadOnly => "Read only", .Ask => "Ask first", .Open => "Allow" } }
+
+/// What agents may do with this connection.
+@derive(Copy, Eq, Show)
+pub enum Agents { Off, ReadOnly, Ask }
+
+pub fn Agents.name(a: Agents) -> str { match a { .Off => "Off", .ReadOnly => "Read only", .Ask => "Ask to write" } }
+
+@derive(Copy, Eq, Show)
+pub enum Tls { Off, Required, CheckCertificate, Full }
+
+pub fn Tls.name(t: Tls) -> str { match t { .Off => "Off", .Required => "Required", .CheckCertificate => "Check certificate", .Full => "Full check" } }
+
+@derive(Eq)
+pub struct Connection {
+    pub id: str = ""
+    pub name: str = ""
+    pub kind: bloodql.db.Kind = .Postgres
+    pub label: Label = .Local
+    pub access: Access = .ReadOnly
+    pub agents: Agents = .Off
+    pub host: str = ""
+    pub port: str = ""
+    pub database: str = ""
+    pub user: str = ""
+    pub tls: Tls = .Required
+    pub ca: str = ""
+    pub certificate: str = ""
+    pub key: str = ""
+    pub ssh: str = ""
+    pub ssh_key: str = ""
+    /// The database file, for SQLite.
+    pub file: str = ""
+}
+
+pub fn is_local(host: str) -> bool { host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
+
+/// One `name='value'` pair of the text the Postgres library reads.
+priv fn push_pair(mut out: str, name: str, value: str) {
+    if value == "" { return }
+    out.push(name)
+    out.push("='")
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '\'' || b == '\\' { out.push("\\") }
+        out.push(value[i..i + 1])
+    }
+    out.push("' ")
+}
+
+/// What the engine needs to connect. Never holds the password.
+pub fn Connection.target(c: Connection) -> str {
+    if c.kind == .Sqlite { return c.file.clone() }
+    let out = ""
+    push_pair(mut out, "host", if c.host == "" { "localhost" } else { c.host })
+    push_pair(mut out, "port", if c.port == "" { "5432" } else { c.port })
+    push_pair(mut out, "dbname", if c.database == "" { "postgres" } else { c.database })
+    push_pair(mut out, "user", c.user)
+    push_pair(mut out, "connect_timeout", "10")
+    push_pair(mut out, "sslmode", match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" })
+    // Without a file of its own, a full check uses the certificates this computer trusts.
+    if c.ca != "" { push_pair(mut out, "sslrootcert", c.ca) } else if c.tls == .Full { push_pair(mut out, "sslrootcert", "system") }
+    push_pair(mut out, "sslcert", c.certificate)
+    push_pair(mut out, "sslkey", c.key)
+    out
+}
+
+/// Where it goes, in one short line for lists.
+pub fn Connection.place(c: Connection) -> str {
+    if c.kind == .Sqlite { return c.file.clone() }
+    let host = if c.host == "" { "localhost" } else { c.host }
+    let port = if c.port == "" || c.port == "5432" { "" } else { ":${c.port}" }
+    let database = if c.database == "" { "postgres" } else { c.database }
+    "$host$port/$database"
+}
+
+/// What is missing or cannot work, or nothing when it is ready to use.
+pub fn Connection.problem(c: Connection) -> Option<str> {
+    if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
+    if c.port != "" {
+        let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
+        if port == 0 || port > 65535 { return .Some("The port is a number from 1 to 65535.") }
+    }
+    if c.tls == .CheckCertificate && c.ca == "" { return .Some("Checking the certificate needs a CA file. Full check can use the ones this computer trusts.") }
+    if (c.certificate == "") != (c.key == "") { return .Some("A client certificate and its key go together.") }
+    .None
+}
+
+priv fn decode(s: [u8]) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, std.text.from_utf8_lossy(s))
+    out
+}
+
+/// Reads a pasted link or file path. Returns the connection and the password that was in the link.
+pub fn from_link(link: str) -> Option<(Connection, str)> {
+    let text = std.text.trim(link)
+    if text == "" { return .None }
+    let scheme = std.text.find(text, "://") catch { _ => text.len() }
+    if scheme == text.len() {
+        let looks = std.text.ends_with(text, ".db") || std.text.ends_with(text, ".sqlite") || std.text.ends_with(text, ".sqlite3") || std.text.starts_with(text, "/") || std.text.starts_with(text, "~/")
+        return if looks { .Some((from_file(text), "")) } else { .None }
+    }
+    let kind: view str = text[0..scheme]
+    if kind == "sqlite" || kind == "file" { return .Some((from_file(decode(text[scheme + 3..text.len()])), "")) }
+    if kind != "postgres" && kind != "postgresql" { return .None }
+
+    let rest: view str = text[scheme + 3..text.len()]
+    let question = std.text.find(rest, "?") catch { _ => rest.len() }
+    let main: view str = rest[0..question]
+    // A password may hold an unescaped @, so the last one before the path counts.
+    let slash_from = std.text.rfind(main, "@") catch { _ => 0u64 }
+    let slash = std.text.find_from(main, "/", slash_from) catch { _ => main.len() }
+    let authority: view str = main[0..slash]
+    let at = std.text.rfind(authority, "@") catch { _ => authority.len() }
+    let c = Connection {}
+    let password = ""
+    let place = 0u64
+    if at < authority.len() {
+        let who: view str = authority[0..at]
+        let colon = std.text.find(who, ":") catch { _ => who.len() }
+        c.user = decode(who[0..colon])
+        if colon < who.len() { password = decode(who[colon + 1..who.len()]) }
+        place = at + 1
+    }
+    let server: view str = authority[place..authority.len()]
+    // An IPv6 address is written in brackets, because it has colons itself.
+    let after = std.text.find(server, "]") catch { _ => 0u64 }
+    let colon = std.text.find_from(server, ":", after) catch { _ => server.len() }
+    let host: view str = server[0..colon]
+    c.host = if std.text.starts_with(host, "[") && host.len() > 2 { host[1..host.len() - 1].clone() } else { decode(host) }
+    if colon < server.len() { c.port = server[colon + 1..server.len()].clone() }
+    if slash + 1 < main.len() { c.database = decode(main[slash + 1..main.len()]) }
+    c.tls = if is_local(c.host) { .Off } else { .Required }
+
+    let i = question + 1
+    while i < rest.len() {
+        let end = std.text.find_from(rest, "&", i) catch { _ => rest.len() }
+        let pair: view str = rest[i..end]
+        let equals = std.text.find(pair, "=") catch { _ => pair.len() }
+        let name: view str = pair[0..equals]
+        let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
+        if name == "sslmode" {
+            c.tls = if value == "disable" { .Off } else if value == "verify-ca" { .CheckCertificate } else if value == "verify-full" { .Full } else if value == "require" { .Required } else { c.tls }
+        } else if name == "sslrootcert" {
+            if value != "system" { c.ca = move value }
+        } else if name == "sslcert" { c.certificate = move value } else if name == "sslkey" { c.key = move value } else if name == "host" { c.host = move value } else if name == "port" { c.port = move value } else if name == "user" { c.user = move value } else if name == "password" { password = move value }
+        i = end + 1
+    }
+    c.name = suggested_name(c)
+    c.label = if is_local(c.host) { .Local } else { .Production }
+    c.access = if c.label == .Local { .Ask } else { .ReadOnly }
+    .Some((move c, move password))
+}
+
+pub fn from_file(path: str) -> Connection {
+    let c = Connection { kind: .Sqlite, file: path.clone(), tls: .Off, label: .Local, access: .Ask }
+    c.name = suggested_name(c)
+    c
+}
+
+pub fn suggested_name(c: Connection) -> str {
+    if c.kind == .Sqlite {
+        let slash = std.text.rfind(c.file, "/") catch { _ => c.file.len() }
+        return if slash + 1 < c.file.len() { c.file[slash + 1..c.file.len()].clone() } else { c.file.clone() }
+    }
+    if c.database != "" { c.database.clone() } else if c.host != "" { c.host.clone() } else { "localhost" }
+}
+
+priv fn push_line(mut out: str, name: str, value: str) {
+    if value == "" { return }
+    out.push("$name = ${toml.format_toml_string(value)}\n")
+}
+
+pub fn write_all(list: [Connection]) -> str {
+    let out = "# BloodQL connections. Passwords are in the system keyring, never here.\n"
+    for c in list {
+        out.push("\n[[connection]]\n")
+        push_line(mut out, "id", c.id)
+        push_line(mut out, "name", c.name)
+        push_line(mut out, "engine", if c.kind == .Sqlite { "sqlite" } else { "postgres" })
+        push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
+        push_line(mut out, "changes", match c.access { .ReadOnly => "never", .Ask => "ask", .Open => "allow" })
+        push_line(mut out, "agents", match c.agents { .Off => "off", .ReadOnly => "read", .Ask => "ask" })
+        push_line(mut out, "host", c.host)
+        push_line(mut out, "port", c.port)
+        push_line(mut out, "database", c.database)
+        push_line(mut out, "user", c.user)
+        if c.kind == .Postgres { push_line(mut out, "encryption", match c.tls { .Off => "off", .Required => "required", .CheckCertificate => "check-certificate", .Full => "full" }) }
+        push_line(mut out, "ca", c.ca)
+        push_line(mut out, "certificate", c.certificate)
+        push_line(mut out, "key", c.key)
+        push_line(mut out, "ssh", c.ssh)
+        push_line(mut out, "ssh_key", c.ssh_key)
+        push_line(mut out, "file", c.file)
+    }
+    out
+}
+
+/// Reads what `write_all` wrote, or what a person wrote by hand. Anything unclear gets the safest meaning.
+pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
+    let doc = toml.parse(text)?
+    let out: Vec<Connection> = []
+    let items = doc.get_array("connection") ?? Vec.new()
+    for item in items {
+        let one = Connection {
+            id: item.get_str("id") ?? ""
+            name: item.get_str("name") ?? ""
+            kind: if (item.get_str("engine") ?? "") == "sqlite" { .Sqlite } else { .Postgres }
+            label: match item.get_str("label") ?? "" { "local" => .Local, "staging" => .Staging, _ => .Production }
+            access: match item.get_str("changes") ?? "" { "ask" => .Ask, "allow" => .Open, _ => .ReadOnly }
+            agents: match item.get_str("agents") ?? "" { "read" => .ReadOnly, "ask" => .Ask, _ => .Off }
+            host: item.get_str("host") ?? ""
+            port: item.get_str("port") ?? ""
+            database: item.get_str("database") ?? ""
+            user: item.get_str("user") ?? ""
+            tls: if (item.get_str("engine") ?? "") == "sqlite" { .Off } else { match item.get_str("encryption") ?? "" { "off" => .Off, "check-certificate" => .CheckCertificate, "full" => .Full, _ => .Required } }
+            ca: item.get_str("ca") ?? ""
+            certificate: item.get_str("certificate") ?? ""
+            key: item.get_str("key") ?? ""
+            ssh: item.get_str("ssh") ?? ""
+            ssh_key: item.get_str("ssh_key") ?? ""
+            file: item.get_str("file") ?? ""
+        }
+        out.push(move one)
+    }
+    out
+}
+
+test "LINK-01 a pasted link fills in everything" {
+    let .Some((c, password)) = from_link(" postgresql://ana:p%40ss@db.example.com:6432/shop?sslmode=verify-full ") else { assert false; return }
+    assert c.user == "ana"
+    assert password == "p@ss"
+    assert c.host == "db.example.com"
+    assert c.port == "6432"
+    assert c.database == "shop"
+    assert c.name == "shop"
+    assert c.tls == .Full
+    assert c.label == .Production
+    assert c.access == .ReadOnly
+}
+
+test "LINK-02 odd links still work" {
+    let .Some((six, _)) = from_link("postgres://u@[::1]:5433/x") else { assert false; return }
+    assert six.host == "::1"
+    assert six.port == "5433"
+    assert six.label == .Local
+    let .Some((at, password)) = from_link("postgres://u:a@b:c@host/x") else { assert false; return }
+    assert at.host == "host"
+    assert password == "a@b:c"
+    let .Some((bare, _)) = from_link("postgres://localhost") else { assert false; return }
+    assert bare.database == ""
+    assert bare.tls == .Off
+    assert from_link("hello") is .None
+    assert from_link("https://example.com") is .None
+    let .Some((file, _)) = from_link("/tmp/a b.sqlite") else { assert false; return }
+    assert file.kind == .Sqlite
+    assert file.name == "a b.sqlite"
+}
+
+test "SAVE-01 saved connections come back the same, and never hold a password" {
+    let .Some((c, _)) = from_link("postgres://ana:topsecret@db.example.com/shop") else { assert false; return }
+    c.id = "k1"
+    c.name = "Shop \"live\" \\ 日本"
+    c.agents = .Ask
+    c.ssh = "ana@jump:2222"
+    let file = from_file("/tmp/x.db")
+    let text = write_all([c.clone(), file.clone()])
+    assert !std.text.contains(text, "topsecret")
+    let back = read_all(text)?
+    assert back.len() == 2
+    assert back[0] == c
+    assert back[1] == file
+}
+
+test "SAVE-02 an unclear file gets the safest meaning" {
+    let back = read_all("[[connection]]\nname = \"x\"\nchanges = \"yes please\"\nagents = \"all\"\n")?
+    assert back[0].access == .ReadOnly
+    assert back[0].agents == .Off
+    assert back[0].label == .Production
+    assert back[0].tls == .Required
+}
+
+test "LINK-03 names cannot add settings of their own" {
+    let c = Connection { database: "x' host='evil", host: "db" }
+    assert std.text.contains(c.target(), "dbname='x\\' host=\\'evil'")
+}

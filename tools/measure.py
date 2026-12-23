@@ -1984,11 +1984,38 @@ def round_corner(display, mouse, system, env):
         with Run(display, "--empty", *more) as run:
             time.sleep(1)
             picture = display.picture()
-            return tuple(picture.at(1429, 889)), tuple(picture.at(1410, 870)), tuple(picture.at(1436, 896))
+            return tuple(picture.at(1427, 889)), tuple(picture.at(1410, 870)), tuple(picture.at(1436, 896))
 
     square, inside, frame = corner()
     curved, still, _ = corner("--round")
     confirm("LOOK-02", "The corner of the panel follows the window", square == inside == still and curved == frame != inside)
+
+
+def smooth_ring(display, mouse, system, env):
+    """The slices of a ring fade into the background, their straight ends too."""
+    import sqlite3
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(os.path.join(home, "boards"), exist_ok=True)
+    with open(os.path.join(home, "boards", "Ring.board"), "w") as f:
+        f.write('board "Ring"\npie "Status" {\n  sql select s, count(*) as n from t group by 1 order by 2 desc\n}\n')
+    file = os.path.join(home, "ring.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table t (s text)")
+        db.executemany("insert into t values (?)", [("ended",)] * 59 + [("completed",)] * 49 + [("waiting",)])
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1.5)
+        picture = display.picture()
+        # Rows through the lower end of the first slice, which leans, so its edge falls between pixels.
+        steps = [[picture.at(x, y) for x in range(385, 412)] for y in range(309, 330, 3)]
+        colours = [len({tuple(p) for p in row}) for row in steps]
+        confirm("LOOK-03", "The ends of a slice fade instead of being cut", run.alive() and min(colours) >= 4)
 
 
 def several_answers(display, mouse, system, env):
@@ -2525,6 +2552,7 @@ def main():
         (None, a_wall_display),
         (None, query_tabs),
         (None, round_corner),
+        (None, smooth_ring),
         (None, several_answers),
         (None, arranging_boards),
         (None, crowded_boards),

@@ -1,0 +1,210 @@
+/// Filters of a board, and how what is picked gets into its queries.
+///
+///   filter since "Since" { dates 30 }
+///   filter country "Country" { sql select distinct country from orders order by 1
+///   }
+///   ... where created_at >= :since [[ and country = :country ]]
+///
+/// A picked value is sent as a parameter and never becomes a part of the SQL. What stands in [[ ]] is left
+/// out while its filter says All.
+namespace bloodql.board
+
+pub const ALL: str = "All"
+
+@derive(Copy, Eq)
+pub enum From { Dates, List, Rows }
+
+pub struct Filter { pub name: str, pub title: str, pub from: From, pub items: Vec<str>, pub start: str, pub line: u64 }
+
+/// What a filter is set to. No value means all.
+@derive(Eq)
+pub struct Pick { pub name: str, pub label: str, pub value: Option<str> }
+
+priv fn span_name(n: u64) -> str { if n == 0 { "Today" } else if n == 365 { "Last 12 months" } else if n == 1 { "Since yesterday" } else { "Last $n days" } }
+
+/// The filters of a board, in the order they are written.
+pub fn filters(p: Program, own: u64) -> Vec<Filter> fails { Wrong } {
+    let out: Vec<Filter> = []
+    for i in p.top {
+        let l: view Line = p.lines[i]
+        if l.name != "filter" || l.from >= own { continue }
+        let f = Filter { name: l.names[0].clone(), title: l.names[0].clone(), from: .Rows, items: [ALL.clone()], start: ALL.clone(), line: i }
+        for one in out { if one.name == f.name { fail Wrong { at: l.from, why: "There are two filters called ${f.name}." } } }
+        if first_pair(p, i) == 1 && p.exprs[l.values[0]].what == .Text { f.title = p.exprs[l.values[0]].text.clone() }
+        if setting(p, i, "dates") is .Some(k) {
+            f.from = .Dates
+            let usual = if p.lines[k].values.len() == 1 && p.exprs[p.lines[k].values[0]].what == .Number { p.exprs[p.lines[k].values[0]].number.to_u64() } else { 30 }
+            f.items = []
+            let all = [0u64, 7, 30, 90, 365]
+            let put = false
+            for n in all {
+                if !put && usual <= n { put = true; if usual != n { f.items.push(span_name(usual)) } }
+                f.items.push(span_name(n))
+            }
+            if !put { f.items.push(span_name(usual)) }
+            f.items.push(ALL.clone())
+            f.start = span_name(usual)
+        } else if setting(p, i, "choose") is .Some(k) {
+            f.from = .List
+            for e in p.lines[k].values { if p.exprs[e].what != .Text && p.exprs[e].what != .Number { fail Wrong { at: p.exprs[e].at, why: "Choices are texts, as in choose \"paid\" \"open\"." } }; f.items.push(if p.exprs[e].what == .Text { p.exprs[e].text.clone() } else { digits(p.exprs[e].number, 6) }) }
+        } else if setting(p, i, "sql") is .None {
+            fail Wrong { at: l.from, why: "This filter needs its choices, as dates 30, choose \"a\" \"b\", or sql." }
+        }
+        if setting(p, i, "start") is .Some(k) { if p.lines[k].values.len() == 1 && p.exprs[p.lines[k].values[0]].what == .Text { f.start = p.exprs[p.lines[k].values[0]].text.clone() } }
+        out.push(move f)
+    }
+    out
+}
+
+/// What every filter is set to, with the day that a name such as Last 30 days means now.
+pub fn picks(all: [Filter], set: [(str, str)], now: f64) -> Vec<Pick> {
+    let out: Vec<Pick> = []
+    for f in all {
+        let label = f.start.clone()
+        for (name, one) in set { if name == f.name { label = one.clone() } }
+        let value: Option<str> = .Some(label.clone())
+        if label == ALL { value = .None } else if f.from == .Dates {
+            let back = 0u64
+            for n in 0..3700 { if span_name(n) == label { back = n; break } }
+            // Any other day can be given as it is.
+            if span_name(back) == label {
+                let (y, m, d) = civil(std.f64.floor(now / 86400.0).to_i64() - back.to_i64())
+                value = .Some("$y-${two(m)}-${two(d)}")
+            }
+        }
+        out.push(Pick { name: f.name.clone(), label, value })
+    }
+    out
+}
+
+/// How often a board asks again, in seconds, from `board refresh 5m`.
+pub fn refresh(p: Program, own: u64) -> Option<u64> {
+    for i in p.top {
+        if p.lines[i].name != "board" || p.lines[i].from >= own { continue }
+        let at = beside(p, i, "refresh")
+        if at is .None { if setting(p, i, "refresh") is .Some(k) { if p.lines[k].values.len() == 1 { at = .Some(p.lines[k].values[0]) } } }
+        let .Some(e) = at else { continue }
+        if p.exprs[e].what != .Number { continue }
+        let n = p.exprs[e].number * (match p.exprs[e].text { "m" => 60.0, "h" => 3600.0, _ => 1.0 })
+        // More often than this would only keep the database busy.
+        return .Some(std.f64.clamp(n, 5.0, 86400.0).to_u64())
+    }
+    .None
+}
+
+/// Where a text, a name in quotes or a comment ends, or the same place when none begins here.
+priv fn past(sql: str, at: u64) -> u64 {
+    let n = sql.len()
+    let b = sql.byte(at)
+    let next = if at + 1 < n { sql.byte(at + 1) } else { 0u8 }
+    let i = at + 1
+    if b == '\'' || b == '"' || b == '`' {
+        while i < n && sql.byte(i) != b { i += 1 }
+        return if i < n { i + 1 } else { n }
+    }
+    if b == '-' && next == '-' { while i < n && sql.byte(i) != '\n' { i += 1 }; return i }
+    if b == '/' && next == '*' {
+        i += 1
+        while i < n && !(sql.byte(i) == '*' && i + 1 < n && sql.byte(i + 1) == '/') { i += 1 }
+        return if i < n { i + 2 } else { n }
+    }
+    if b == '$' {
+        while i < n && (letter(sql.byte(i)) || digit(sql.byte(i))) { i += 1 }
+        if i >= n || sql.byte(i) != '$' || (at + 1 < n && digit(next)) { return at }
+        let mark = sql[at..i + 1]
+        i += 1
+        while i + mark.len() <= n { if sql.byte(i) == '$' && sql[i..i + mark.len()] == mark { return i + mark.len() }; i += 1 }
+        return n
+    }
+    at
+}
+
+pub struct Ready { pub sql: str, pub values: Vec<Option<str>>, pub used: Vec<str> }
+
+/// The SQL with its picks as parameters, written the way each database wants them.
+pub fn ready(sql: str, kind: bloodql.db.Kind, set: [Pick]) -> Ready {
+    let out = Ready { sql: "", values: [], used: [] }
+    if set.len() == 0 { out.sql = sql.clone(); return out }
+    let _ = fill(sql, kind, set, mut out)
+    out
+}
+
+/// Whether every pick that was used has a value.
+priv fn fill(sql: str, kind: bloodql.db.Kind, set: [Pick], mut out: Ready) -> bool {
+    let whole = true
+    let i = 0u64
+    let from = 0u64
+    let n = sql.len()
+    while i < n {
+        let end = past(sql, i)
+        if end > i { i = end; continue }
+        let b = sql.byte(i)
+        if b == '[' && i + 1 < n && sql.byte(i + 1) == '[' {
+            let to = i + 2
+            while to < n && !(sql.byte(to) == ']' && to + 1 < n && sql.byte(to + 1) == ']') { let over = past(sql, to); to = if over > to { over } else { to + 1 } }
+            if to < n {
+                let part = Ready { sql: "", values: [], used: [] }
+                // Numbers of parameters go on from those before.
+                let had = out.values.len()
+                for v in out.values { part.values.push(v.clone()) }
+                let has = fill(sql[i + 2..to], kind, set, mut part)
+                // Lists in lists look the same, but name no filter.
+                if part.used.len() > 0 {
+                    out.sql.push(sql[from..i])
+                    for u in part.used { out.used.push(u.clone()) }
+                    if has { out.sql.push(part.sql); for k in had..part.values.len() { out.values.push(part.values[k].clone()) } }
+                    i = to + 2
+                    from = i
+                    continue
+                }
+            }
+            i += 2
+            continue
+        }
+        if b == ':' && i + 1 < n && letter(sql.byte(i + 1)) && (i == 0 || sql.byte(i - 1) != ':') {
+            let to = i + 1
+            while to < n && (letter(sql.byte(to)) || digit(sql.byte(to))) { to += 1 }
+            let at: Option<u64> = .None
+            for k in 0..set.len() { if set[k].name == sql[i + 1..to] { at = .Some(k) } }
+            if at is .Some(k) {
+                out.sql.push(sql[from..i])
+                out.values.push(set[k].value.clone())
+                out.used.push(set[k].name.clone())
+                if set[k].value is .None { whole = false }
+                let number = out.values.len()
+                out.sql.push(match kind { .Postgres => "$$$number", .ClickHouse => "{p$number:${if set[k].value is .None { "Nullable(String)" } else { "String" }}}", _ => "?$number" })
+                i = to
+                from = i
+                continue
+            }
+            i = to
+            continue
+        }
+        i += 1
+    }
+    out.sql.push(sql[from..n])
+    whole
+}
+
+test "BOARD-15 what is picked in a filter reaches the query as a parameter and never as SQL" {
+    let code = "board \"Shop\" refresh 5m\nfilter since { dates 14 }\nfilter country \"Country\" { sql select distinct country from orders\n}\nfilter state { choose \"paid\" \"it's; drop table x\"; start \"paid\" }\nnumber \"Orders\" { sql select count(*) from orders\n}"
+    let p = whole_board(code)?
+    let all = filters(p, code.len())?
+    assert all.len() == 3 && refresh(p, code.len()) == .Some(300)
+    assert std.text.join(all[0].items, ", ") == "Today, Last 7 days, Last 14 days, Last 30 days, Last 90 days, Last 12 months, All"
+    let set = picks(all, [("state", "it's; drop table x")], moment("2026-12-23 20:00") ?? 0.0)
+    assert set[0].value == .Some("2026-12-09") && set[1].value is .None && set[2].label == "it's; drop table x"
+    let sql = "select ':since', a::text, x[1:2] from t -- :since\nwhere d >= :since [[ and country = :country ]] [[and state = :state]] and $$q$$ :state $$q$$ <> '' and array[[1,2]] is not null"
+    let r = ready(sql, .Postgres, set)
+    assert r.sql == "select ':since', a::text, x[1:2] from t -- :since\nwhere d >= $$1  and state = $$2 and $$q$$ :state $$q$$ <> '' and array[[1,2]] is not null"
+    assert r.values == [.Some("2026-12-09"), .Some("it's; drop table x")]
+    assert std.text.join(r.used, " ") == "since country state"
+    let open = ready("where :country is null or c = :country", .ClickHouse, set)
+    assert open.sql == "where {p1:Nullable(String)} is null or c = {p2:Nullable(String)}" && open.values.len() == 2
+    assert ready("a = :state", .MySql, set).sql == "a = ?1"
+    for (bad, want) in [("filter a", "needs its choices"), ("filter a { dates }\nfilter a { dates }", "two filters"), ("filter", "needs a name")] {
+        let why = ""
+        try { let _ = whole_board(bad)? } catch { Wrong { why: said, .. } => why = said.clone() }
+        assert "$bad ${std.text.contains(why, want)} $why" == "$bad true $why"
+    }
+}

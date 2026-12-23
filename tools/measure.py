@@ -1443,6 +1443,85 @@ class Agent:
         return thread, said
 
 
+FILTER_BOARD = """board "Shop" refresh 5s
+
+filter since "Since" { dates 30 }
+filter country "Country" { sql select distinct country from orders order by 1
+}
+filter state "Status" { choose "paid" "pending" "shipped" }
+
+number "Orders from {country}" {
+  sql select count(*) from orders where created_at >= :since [[ and country = :country ]] [[ and status = :state ]]
+}
+bar "By country" {
+  width 9
+  sql select country, count(*) as orders from orders where created_at >= :since [[ and country = :country ]] [[ and status = :state ]] group by 1 order by 2 desc
+}
+"""
+
+
+def filtering_boards(display, mouse, system, env):
+    """Filters over a board, and a board that refreshes by itself."""
+    import datetime
+    import sqlite3
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    folder = os.path.join(display.env["BLOODQL_HOME"], "boards")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "Shop.board"), "w") as f:
+        f.write(FILTER_BOARD)
+    file = os.path.join(display.env["BLOODQL_HOME"], "shop.db")
+    today = datetime.datetime.now(datetime.timezone.utc)
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, status text, country text, created_at text)")
+        db.executemany("insert into orders values (?, ?, ?, ?)", [(i, ("paid", "pending", "shipped")[i % 3], "US US US GB GB DE NL".split()[i % 7], (today - datetime.timedelta(days=i % 60)).strftime("%Y-%m-%d %H:%M:%S")) for i in range(6000)])
+
+    def board():
+        return display.picture().area(325, 145, 1420, 500)
+
+    def bars(rows):
+        """How much of a picture is the colour of the bars."""
+        return sum(row[i + 2] > 200 and row[i] < 90 for row in rows for i in range(0, len(row), 3))
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1.2)
+        everything = board()
+        picture("filters")
+        mouse.click(560, 119)
+        time.sleep(0.5)
+        opened = board()
+        picture("filters-open")
+        # Great Britain, third in the list.
+        mouse.click(560, 222)
+        time.sleep(0.8)
+        one = board()
+        picture("filters-picked")
+        confirm("BOARD-16", "A picked country narrows every tile", opened != everything and one != everything and 0 < bars(one) < bars(everything))
+        mouse.click(560, 119)
+        time.sleep(0.4)
+        display.keys("Escape")
+        time.sleep(0.4)
+        confirm("BOARD-16", "Escape closes the choices and changes nothing", board() == one)
+        # New orders come in from elsewhere. The board notices by itself and is never empty meanwhile.
+        with sqlite3.connect(file) as db:
+            db.executemany("insert into orders values (?, 'paid', ?, ?)", [(10000 + i, country, today.strftime("%Y-%m-%d %H:%M:%S")) for i, country in enumerate(["DE", "GB", "NL", "US"] * 3000)])
+        least, until = bars(one), time.time() + 6.5
+        while time.time() < until:
+            least = min(least, bars(board()))
+        picture("filters-later")
+        confirm("BOARD-17", "A board refreshes by itself and is never blank meanwhile", run.alive() and board() != one and least > bars(one) * 0.5)
+
+
 def colours(png):
     """The different colours in a PNG as BloodQL writes them, each row as its change from the one above."""
     if png[:4] != b"\x89PNG":
@@ -1739,6 +1818,7 @@ def main():
         (None, suggestions),
         (None, comparing_schemas),
         (None, drawing_boards),
+        (None, filtering_boards),
         (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),

@@ -6,7 +6,7 @@ const BOARD_PAD: f64 = 16.0
 const BOARD_BAR: f64 = 48.0
 
 /// One question a board asks. Tiles with the same SQL on the same connection share it.
-pub struct Question { sql: str, place: str, session: u64 = 0, ticket: u64 = 0, busy: bool = false, table: Option<u64> = .None, problem: str = "" }
+pub struct Question { sql: str, place: str, picks: Vec<bloodql.board.Pick> = [], stale: bool = false, session: u64 = 0, ticket: u64 = 0, busy: bool = false, table: Option<u64> = .None, problem: str = "" }
 
 /// A tile as it is drawn, at its place on the board.
 pub struct Shot { line: u64, at: bloodql.board.Area, scene: bloodql.board.Scene, asked: bool = false }
@@ -21,6 +21,12 @@ pub struct Boards {
     program: Option<bloodql.board.Program> = .None
     own: u64 = 0
     problem: Option<bloodql.board.Problem> = .None
+    filters: Vec<bloodql.board.Filter> = []
+    /// What was picked in each filter, by name, and the filter whose choices are open.
+    set: Vec<(str, str)> = []
+    menu: Option<u64> = .None
+    /// Seconds between two refreshes.
+    refresh: Option<u64> = .None
     asked: Vec<Question> = []
     /// The question that each line with SQL waits for.
     of: Vec<(u64, u64)> = []
@@ -66,6 +72,8 @@ fn open_board(mut s: State, name: str) needs { bloodql.db.Engines, std.sys.Fs } 
     } }
     s.boards.name = name.clone()
     s.boards.y = 0.0
+    s.boards.set = []
+    s.boards.menu = .None
     s.boards.program = .None
     s.boards.over = .None
     set_code(mut s, text)
@@ -162,7 +170,7 @@ fn board_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
 
 /// The questions a board asks, and which one each line with SQL waits for. Answers that are here already stay,
 /// so nothing on screen goes blank.
-fn questions(p: bloodql.board.Program, own: u64, before: [Question]) -> (Vec<(u64, u64)>, Vec<Question>) {
+fn questions(p: bloodql.board.Program, own: u64, before: [Question], set: [bloodql.board.Pick]) -> (Vec<(u64, u64)>, Vec<Question>) {
     let of: Vec<(u64, u64)> = []
     let ask: Vec<Question> = []
     for i in 0..p.lines.len() {
@@ -175,8 +183,13 @@ fn questions(p: bloodql.board.Program, own: u64, before: [Question]) -> (Vec<(u6
             let at: Option<u64> = .None
             for q in 0..ask.len() { if ask[q].sql == sql && ask[q].place == place { at = .Some(q) } }
             let n = match at { .Some(q) => q, .None => {
+                let used = bloodql.board.ready(sql, .Postgres, set).used
+                let mine: Vec<bloodql.board.Pick> = []
+                for one in set { for u in used { if u == one.name { mine.push(one.clone()); break } } }
                 let q = Question { sql: sql.clone(), place: place.clone() }
                 for old in before { if old.sql == sql && old.place == place { q = old.clone() } }
+                // Another choice asks again, and until the answer is here the last one stays.
+                if q.picks != mine { q.stale = true; q.busy = false; q.problem = ""; q.picks = move mine }
                 ask.push(move q)
                 ask.len() - 1
             } }
@@ -195,15 +208,77 @@ fn read_board(mut s: State) {
     } }
     s.boards.problem = .None
     s.boards.own = s.code.text.len()
-    let (of, ask) = questions(p, s.boards.own, s.boards.asked)
-    s.boards.of = move of
+    s.boards.filters = bloodql.board.filters(p, s.boards.own) catch { _ => [] }
+    s.boards.refresh = bloodql.board.refresh(p, s.boards.own)
+    s.boards.program = .Some(move p)
+    sort_questions(mut s)
+}
+
+/// Works out what the board asks with its filters as they are.
+fn sort_questions(mut s: State) {
+    let .Some(p) = s.boards.program else { return }
+    s.boards.turn += 1
+    let set = bloodql.board.picks(s.boards.filters, s.boards.set, s.now.to_f64() / 1_000_000_000.0)
+    let (of, ask) = questions(p, s.boards.own, s.boards.asked, set)
     // Answers of questions that nobody asks any more go away.
     let tables: Vec<bloodql.board.Table> = []
     for q in 0..ask.len() { if ask[q].table is .Some(t) { let kept = std.mem.replace(mut s.boards.tables[t], bloodql.board.Table {}); ask[q].table = .Some(tables.len()); tables.push(move kept) } }
+    let next = p.clone()
+    next.picked = []
+    for one in set { next.picked.push((one.name.clone(), one.label.clone())) }
+    s.boards.of = move of
     s.boards.asked = move ask
     s.boards.tables = move tables
-    s.boards.program = .Some(move p)
+    s.boards.program = .Some(move next)
 }
+
+/// Sets a filter to one of its choices.
+fn pick_filter(mut s: State, filter: u64, item: u64) needs { bloodql.db.Engines } {
+    s.boards.menu = .None
+    if filter >= s.boards.filters.len() { return }
+    let items = choices(s, filter)
+    if item >= items.len() { return }
+    let name = s.boards.filters[filter].name.clone()
+    let set: Vec<(str, str)> = []
+    for (one, label) in s.boards.set { if one != name { set.push((one.clone(), label.clone())) } }
+    set.push((move name, items[item].clone()))
+    s.boards.set = move set
+    sort_questions(mut s)
+    ask_board(mut s, false)
+}
+
+/// What a filter can be set to.
+fn choices(s: State, filter: u64) -> Vec<str> {
+    let f: view bloodql.board.Filter = s.boards.filters[filter]
+    let out: Vec<str> = []
+    for one in f.items { out.push(one.clone()) }
+    if f.from != .Rows { return out }
+    let .Some(p) = s.boards.program else { return out }
+    for (line, q) in s.boards.of {
+        let mine = false
+        for k in p.lines[f.line].inside { if k == line { mine = true } }
+        if !mine { continue }
+        if s.boards.asked[q].table is .Some(t) {
+            let from: view bloodql.board.Table = s.boards.tables[t]
+            for r in 0..std.num.min<u64>(from.rows, 1000) {
+                let text = bloodql.board.text_of(from.cells[r * from.names.len()])
+                let has = text == ""
+                for one in out { if one == text { has = true } }
+                if !has { out.push(move text) }
+            }
+        }
+    }
+    out
+}
+
+fn picked(s: State, filter: u64) -> str {
+    let f: view bloodql.board.Filter = s.boards.filters[filter]
+    for (name, label) in s.boards.set { if name == f.name { return label.clone() } }
+    f.start.clone()
+}
+
+/// The height of the row with filters.
+fn filters_h(s: State) -> f64 { if s.boards.filters.len() > 0 { 46.0 } else { 0.0 } }
 
 /// The connection a tile names, or the one the board names, or nothing for the one in use.
 priv fn named_place(p: bloodql.board.Program, line: u64) -> str {
@@ -218,7 +293,7 @@ priv fn named_place(p: bloodql.board.Program, line: u64) -> str {
 fn ask_board(mut s: State, again: bool) needs { bloodql.db.Engines } {
     for i in 0..s.boards.asked.len() {
         let q = s.boards.asked[i].clone()
-        if q.busy || (!again && (q.table is .Some(_) || q.problem != "")) { continue }
+        if q.busy || (!again && !q.stale && (q.table is .Some(_) || q.problem != "")) { continue }
         let place: Option<bloodql.connection.Connection> = .None
         if q.place == "" { if s.current is .Some(c) { place = .Some(c.clone()) } }
         for c in s.connections { if q.place != "" && c.name == q.place { place = .Some(c.clone()) } }
@@ -238,10 +313,17 @@ fn ask_board(mut s: State, again: bool) needs { bloodql.db.Engines } {
         s.boards.asked[i].ticket = s.boards.tickets
         s.boards.asked[i].problem = ""
         // A board only looks. The database itself refuses anything else.
-        s.boards.asked[i].busy = bloodql.db.run(session, s.boards.tickets, .Read, BOARD_ROWS, [bloodql.db.Statement.of(q.sql)])
+        s.boards.asked[i].busy = bloodql.db.run(session, s.boards.tickets, .Read, BOARD_ROWS, [statement_of(q, c.kind)])
+        s.boards.asked[i].stale = false
         if !s.boards.asked[i].busy { s.boards.asked[i].problem = "${c.name} could not be reached." }
     }
     s.boards.turn += 1
+}
+
+fn statement_of(q: Question, kind: bloodql.db.Kind) -> bloodql.db.Statement {
+    let r = bloodql.board.ready(q.sql, kind, q.picks)
+    let sql = move r.sql
+    bloodql.db.Statement { sql, values: r.values.clone() }
 }
 
 fn boards_hold(s: State, session: u64) -> bool {
@@ -325,7 +407,7 @@ fn table_from(done: bloodql.db.Outcome) -> bloodql.board.Table needs { bloodql.d
 /// Where the board lies in the window, and how much of it shows.
 fn board_room(s: State) -> (f64, f64) {
     let w = (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64()
-    let h = (s.win.h - top_h() - EDGE).to_f64() - BOARD_BAR
+    let h = (s.win.h - top_h() - EDGE).to_f64() - BOARD_BAR - filters_h(s)
     ((if s.boards.coding { w * 0.58 } else { w }) - 2.0, h)
 }
 

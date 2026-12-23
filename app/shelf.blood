@@ -1,0 +1,236 @@
+/// The saved queries and the history beside the editor, and what is done with them.
+namespace bloodql
+
+/// How many past runs are listed.
+const RUNS: u64 = 200
+/// How long typing has to pause before a query is written to its file.
+const KEEP_MS: i64 = 400
+const MONTH_NS: i64 = 2_592_000_000_000_000
+
+fn open_library(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
+    s.now = std.sys.Clock.wall().ns
+    bloodql.library.purge(s.folder, s.now - MONTH_NS)
+    s.queries = bloodql.library.names(s.folder)
+    s.runs = bloodql.library.history(s.folder, RUNS)
+    let text = bloodql.library.read(s.folder, s.prefs.query)
+    if text is .Some(sql) { set_code(mut s, sql) } else { s.prefs.query = "" }
+}
+
+fn set_code(mut s: State, sql: str) {
+    s.code = bloodql.editor.empty()
+    s.code.insert(without_returns(sql))
+    s.code.put(0, false)
+    s.code_top = 0
+    s.code_left = 0
+    s.unkept = false
+}
+
+/// Writes the open query once typing pauses, so nothing is lost and no key waits for the disk.
+fn keep_soon(mut s: State, mut c: ui.Cmds<Msg>) {
+    if s.unkept { return }
+    s.unkept = true
+    c.after(std.time.millis(KEEP_MS), .Keep)
+}
+
+fn keep_query(mut s: State) needs { std.sys.Fs } {
+    if !s.unkept { return }
+    s.unkept = false
+    if s.prefs.query == "" {
+        if std.text.trim(s.code.text) == "" { return }
+        s.prefs.query = bloodql.library.fresh(s.queries)
+        s.queries.push(s.prefs.query.clone())
+        keep_settings(mut s)
+    }
+    if !bloodql.library.write(s.folder, s.prefs.query, s.code.text) { s.note = "This query could not be saved in ${s.folder}." }
+}
+
+fn keep_settings(mut s: State) needs { std.sys.Fs } {
+    if !bloodql.settings.save(s.folder, s.prefs) { s.note = "Settings could not be saved in ${s.folder}." }
+}
+
+/// Starts a query with this text. An empty one is only kept once something is typed.
+fn new_query(mut s: State, sql: str) needs { std.sys.Fs } {
+    keep_query(mut s)
+    s.naming = .None
+    s.note = ""
+    s.prefs.query = ""
+    set_code(mut s, sql)
+    if sql != "" {
+        s.unkept = true
+        keep_query(mut s)
+    } else {
+        keep_settings(mut s)
+    }
+}
+
+fn open_query(mut s: State, i: u64) needs { std.sys.Fs } {
+    keep_query(mut s)
+    s.naming = .None
+    s.note = ""
+    let name = s.queries[i].clone()
+    let .Some(sql) = bloodql.library.read(s.folder, name) else {
+        s.queries = bloodql.library.names(s.folder)
+        s.note = "$name is no longer there."
+        return
+    }
+    set_code(mut s, sql)
+    s.prefs.query = move name
+    keep_settings(mut s)
+}
+
+fn delete_query(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
+    keep_query(mut s)
+    if s.prefs.query == "" { return }
+    if !bloodql.library.delete(s.folder, s.prefs.query, std.sys.Clock.wall().ns) {
+        s.note = "This query could not be deleted."
+        return
+    }
+    s.queries = bloodql.library.names(s.folder)
+    s.prefs.query = ""
+    s.naming = .None
+    set_code(mut s, "")
+    keep_settings(mut s)
+}
+
+/// Gives the open query the typed name. False when it cannot have it.
+fn rename_query(mut s: State) -> bool needs { std.sys.Fs } {
+    let .Some(typed) = s.naming else { return false }
+    let name = std.text.trim(typed).clone()
+    if name != s.prefs.query {
+        if bloodql.library.wrong(name) is .Some(why) { s.note = why.clone(); return false }
+        if !bloodql.library.rename(s.folder, s.prefs.query, name) { s.note = "There is already a query called $name."; return false }
+        s.prefs.query = move name
+        s.queries = bloodql.library.names(s.folder)
+        keep_settings(mut s)
+    }
+    s.naming = .None
+    s.note = ""
+    true
+}
+
+/// Text on one line. What does not fit is cut off at the edge.
+fn line(mut v: ui.View<Msg>, key: str, text: str, look: ui.StyleId) {
+    let cut = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { h: fixed(18.0), align: .Center, style: cut }) { mut v => v.text("text", text, look) }
+}
+
+fn shelf(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let dim12 = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let dim = ink(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 11.5, bloodql.theme.SANS, t.red)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let name_on = ink(mut v, 13.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let sql = ink(mut v, 12.0, bloodql.theme.MONO, t.mid)
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true })
+    let row_on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true })
+    let small = v.style(ui.Style { hover_bg: .Some(t.on), radius: 5.0 })
+    v.col("shelf", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            v.row("queries-heading", ui.Box { h: fixed(34.0), align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                v.text("text", "Queries", dim12)
+                v.spacer("push", .Fill, fixed(1.0))
+                v.row("new", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                    v.on_click(.NewQuery)
+                    bloodql.icons.draw(mut v, "icon", .Plus, 14.0, t.mid)
+                }
+            }
+            for i in 0..s.queries.len() {
+                let on = s.queries[i] == s.prefs.query
+                v.row_at("query", i, ui.Box { h: fixed(28.0), align: .Center, gap: 8.0, style: if on { row_on } else { row } }) { mut v =>
+                    v.on_click(.OpenQuery(i))
+                    bloodql.icons.draw(mut v, "icon", .Query, 14.0, if on { t.ink } else { t.dim })
+                    line(mut v, "name", s.queries[i], if on { name_on } else { name })
+                }
+            }
+            if s.runs.len() > 0 {
+                v.row("history-heading", ui.Box { h: fixed(38.0), align: .Center, pad: ui.Insets { left: 9.0, top: 8.0, right: 9.0, bottom: 0.0 } }) { mut v => v.text("text", "History", dim12) }
+            }
+            for i in 0..s.runs.len() {
+                let r: view bloodql.library.Run = s.runs[i]
+                v.col_at("run", i, ui.Box { h: fixed(46.0), justify: .Center, gap: 3.0, style: row }) { mut v =>
+                    v.on_click(.OpenRun(i))
+                    line(mut v, "sql", bloodql.grid.one_line(r.sql), sql)
+                    if r.ok {
+                        v.text("about", "${bloodql.library.ago(r.at, s.now)}, ${bloodql.data.grouped(r.rows)} ${if r.rows == 1 { "row" } else { "rows" }}", dim)
+                    } else {
+                        v.text("about", "${bloodql.library.ago(r.at, s.now)}, failed", red)
+                    }
+                }
+            }
+            v.spacer("end", fixed(1.0), fixed(8.0))
+        }
+    }
+}
+
+/// One setting with a few answers to choose from.
+priv fn pick(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, names: [str], chosen: u64, how: |u64| -> Msg) {
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(2.0, 2.0) })
+    let one_on = v.style(ui.Style { bg: .Some(t.on), radius: 5.0, pad: ui.Insets.xy(11.0, 0.0) })
+    let one = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(11.0, 0.0) })
+    v.row(key, ui.Box { h: fixed(46.0), align: .Center }) { mut v =>
+        v.text("label", label, name)
+        v.spacer("push", .Fill, fixed(1.0))
+        v.row("choices", ui.Box { w: .Hug, h: fixed(32.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+            for i in 0..names.len {
+                v.row_at("choice", i, ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: if i == chosen { one_on } else { one } }) { mut v =>
+                    v.on_click(how(i))
+                    v.text("name", names[i], if i == chosen { bright } else { quiet })
+                }
+            }
+        }
+    }
+}
+
+fn settings_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let label = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let label_on = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let rows = [10_000u64, 100_000, 1_000_000]
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("settings", ui.Box { w: fixed(620.0), h: .Hug, gap: 4.0, style: panel, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+            v.text("title", "Settings", title)
+            v.spacer("gap", fixed(1.0), fixed(8.0))
+            let all = bloodql.theme.list()
+            for line in 0..2 {
+                v.row_at("themes", line, ui.Box { gap: 12.0, h: fixed(98.0) }) { mut v =>
+                    for k in 0..4 {
+                        let (id, name) = all[line * 4 + k].clone()
+                        let look = bloodql.theme.find(id)
+                        let on = id == s.prefs.theme
+                        let card = v.style(ui.Style { bg: .Some(look.bg), border: .Some(if on { t.ink } else { t.line }), hover_border: .Some(if on { t.ink } else { t.edge }), border_w: if on { 2.0 } else { 1.0 }, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+                        let sample = v.style(ui.Style { color: .Some(look.ink), font: ui.Font.sized(17.0, bloodql.theme.SANS_MEDIUM) })
+                        let faint = v.style(ui.Style { bg: .Some(look.dim), radius: 2.0 })
+                        let word = v.style(ui.Style { bg: .Some(look.word), radius: 2.0 })
+                        v.col_at("theme", k, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                            v.on_click(.Theme(id.clone()))
+                            v.row("card", ui.Box { h: fixed(62.0), align: .Center, style: card }) { mut v =>
+                                v.text("sample", "Aa", sample)
+                                v.spacer("push", .Fill, fixed(1.0))
+                                v.col("lines", ui.Box { w: fixed(40.0), h: .Hug, gap: 5.0 }) { mut v =>
+                                    v.rect("a", ui.Box { w: fixed(24.0), h: fixed(4.0), style: word })
+                                    v.rect("b", ui.Box { w: fixed(40.0), h: fixed(4.0), style: faint })
+                                    v.rect("c", ui.Box { w: fixed(32.0), h: fixed(4.0), style: faint })
+                                }
+                            }
+                            v.text("name", name, if on { label_on } else { label })
+                        }
+                    }
+                }
+            }
+            v.spacer("gap-2", fixed(1.0), fixed(4.0))
+            rule(mut v, "line", t.line)
+            pick(mut v, t, "motion", "Smooth motion", ["On", "Off"], if s.prefs.motion { 0 } else { 1 }) { i => .Motion(i == 0) }
+            pick(mut v, t, "mascot", "Count Star on empty screens", ["On", "Off"], if s.prefs.mascot { 0 } else { 1 }) { i => .Mascot(i == 0) }
+            let chosen = 3u64
+            for i in 0..3 { if rows[i] == s.prefs.rows { chosen = i } }
+            pick(mut v, t, "rows", "Rows to load at most", ["10,000", "100,000", "1,000,000"], chosen) { i => .Rows(rows[i]) }
+        }
+    }
+}

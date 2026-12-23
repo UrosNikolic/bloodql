@@ -112,7 +112,7 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
 }
 
 /// Puts the newest results on screen, and throws away the ones nobody waits for any more.
-fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Stdio } {
+fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
@@ -231,6 +231,7 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Random } {
 
 fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = total(s)
+    s.now = std.sys.Clock.wall().ns
     match move msg {
         .ScrollTo(at) => s.at = at
         .Wheel { at, x } => {
@@ -378,6 +379,8 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             if s.wants_save != 0 { return }
             close_form(mut s)
             s.sheet = false
+            s.settings = false
+            if s.naming is .Some(_) { s.naming = .None; s.note = "" }
             s.review = false
             s.quitting = false
         }
@@ -405,14 +408,16 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             if screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         }
         .FocusCode => c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("text"))
-        .Key { key, mods } => code_key(mut s, key, mods)
+        .Key { key, mods } => { code_key(mut s, key, mods); keep_soon(mut s, mut c) }
         .Typed(text) => {
             s.code.insert(text)
             follow(mut s)
+            keep_soon(mut s, mut c)
         }
         .Pasted(text) => {
             s.code.insert(without_returns(text))
             follow(mut s)
+            keep_soon(mut s, mut c)
         }
         .Press { line, letter, keep, clicks } => {
             let at = bloodql.editor.along(s.code.text, bloodql.editor.line_at(s.code.text, line), letter)
@@ -428,6 +433,24 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         }
         .CodeWheel(by) => code_wheel(mut s, by)
         .Run => run_query(mut s)
+        .Keep => keep_query(mut s)
+        .NewQuery => { new_query(mut s, ""); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .OpenQuery(i) => { open_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .OpenRun(i) => { new_query(mut s, s.runs[i].sql.clone()); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .DeleteQuery => { delete_query(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .Rename => {
+            keep_query(mut s)
+            s.naming = .Some(s.prefs.query.clone())
+            c.after(std.time.Duration { ns: 0 }, .FocusName)
+        }
+        .FocusName => c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text"))
+        .Named(name) => { s.naming = .Some(move name); s.note = "" }
+        .Renamed => if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .Settings => { s.settings = !s.settings; s.sheet = false }
+        .Theme(id) => { s.prefs.theme = move id; keep_settings(mut s) }
+        .Motion(on) => { s.prefs.motion = on; keep_settings(mut s) }
+        .Mascot(on) => { s.prefs.mascot = on; keep_settings(mut s) }
+        .Rows(n) => { s.prefs.rows = n; s.most = n; keep_settings(mut s) }
         .Reload => if s.screen == .Queries { run_query(mut s) } else if s.tables.len() == 0 { if s.session != 0 { list_tables(mut s) } } else if s.fields.len() == 0 {
             // Reading the columns failed, so start this table over.
             if s.table is .Some(open) { open_table(mut s, open) }
@@ -443,6 +466,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             if s.at != next { s.auto = 0 - s.auto }
         }
         .Quit => {
+            keep_query(mut s)
             // Edits live only in this window, so losing them takes a second answer.
             if s.edits.len() == 0 { c.quit(); return }
             s.editing = false
@@ -496,6 +520,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     }
     let state = State { folder: bloodql.store.folder(), auto }
     state.connections = bloodql.store.load(state.folder) catch { _ => { state.unreadable = true; [] } }
+    state.prefs = bloodql.settings.load(state.folder)
+    state.most = state.prefs.rows
+    open_library(mut state)
     provide { ui.WindowHost, bloodql.db.Engines } {
         if rows > 0 { sample(mut state, rows) }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -511,6 +538,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
             { s, mut sh =>
                 sh.window_with(ui.app.Main {}, "BloodQL", ui.app.WindowSpec {
                     kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {}, close: .Ask }
+                    motion: if s.prefs.motion { .Full } else { .Instant }
                     capacity: 2048
                 })
                 sh.on_change { info => .Sized { w: info.w, h: info.h } }

@@ -1,0 +1,179 @@
+/// Saved queries, one `.sql` file each, and the history of everything that ran.
+namespace bloodql.library
+
+/// The names of the saved queries, in order.
+pub fn names(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all = std.sys.Fs.list("$folder/queries") catch { _ => return out }
+    for e in all {
+        if std.text.ends_with(e.name, ".sql") && !std.text.starts_with(e.name, ".") { out.push(e.name[0..e.name.len() - 4].clone()) }
+    }
+    // Few and short, so the simplest sort is enough.
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && std.text.lower(out[k]) < std.text.lower(out[k - 1]) {
+            let a = out[k].clone()
+            out[k] = out[k - 1].clone()
+            out[k - 1] = move a
+            k -= 1
+        }
+    }
+    out
+}
+
+/// Why a name cannot be used for a file, or nothing when it can.
+pub fn wrong(name: str) -> Option<str> {
+    if std.text.trim(name) == "" { return .Some("A query needs a name.") }
+    if std.text.contains(name, "/") || std.text.starts_with(name, ".") { return .Some("A name cannot hold a slash or start with a dot.") }
+    if name.len() > 120 { return .Some("This name is too long.") }
+    for i in 0..name.len() { if name.byte(i) < 0x20 { return .Some("A name is one line.") } }
+    .None
+}
+
+/// The first unused name of the form `Query 3`.
+pub fn fresh(taken: [str]) -> str {
+    let n = 1u64
+    loop {
+        let name = "Query $n"
+        let used = false
+        for t in taken { if std.text.lower(t) == std.text.lower(name) { used = true } }
+        if !used { return name }
+        n += 1
+    }
+}
+
+pub fn read(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    .Some(std.sys.Fs.read_text("$folder/queries/$name.sql") catch { _ => return .None })
+}
+
+pub fn write(folder: str, name: str, sql: str) -> bool needs { std.sys.Fs } {
+    if wrong(name) is .Some(_) { return false }
+    bloodql.store.make_folder("$folder/queries")
+    try { std.sys.Fs.write_atomic("$folder/queries/$name.sql", sql)?; true } catch { _ => false }
+}
+
+/// Renames a query. Never writes over another one.
+pub fn rename(folder: str, from: str, to: str) -> bool needs { std.sys.Fs } {
+    if wrong(to) is .Some(_) || (std.sys.Fs.exists("$folder/queries/$to.sql") catch { _ => true }) { return false }
+    try { std.sys.Fs.rename("$folder/queries/$from.sql", "$folder/queries/$to.sql")?; true } catch { _ => false }
+}
+
+/// Moves a query to the `deleted` folder, where it can still be found.
+pub fn delete(folder: str, name: str, at: i64) -> bool needs { std.sys.Fs } {
+    bloodql.store.make_folder("$folder/queries/deleted")
+    try { std.sys.Fs.rename("$folder/queries/$name.sql", "$folder/queries/deleted/$name $at.sql")?; true } catch { _ => false }
+}
+
+/// One statement that ran.
+@derive(Eq)
+pub struct Run { pub at: i64, pub connection: str, pub micros: u64, pub rows: u64, pub ok: bool, pub sql: str }
+
+priv fn packed(text: str) -> str {
+    std.text.replace(std.text.replace(std.text.replace(text, "\\", "\\\\"), "\n", "\\n"), "\t", "\\t")
+}
+
+priv fn unpacked(text: str) -> str {
+    let out = ""
+    let from = 0u64
+    let i = 0u64
+    while i + 1 < text.len() {
+        if text.byte(i) == '\\' {
+            out.push(text[from..i])
+            let b = text.byte(i + 1)
+            out.push(if b == 'n' { "\n" } else if b == 't' { "\t" } else { "\\" })
+            i += 2
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+pub fn Run.line(r: Run) -> str { "${r.at}\t${packed(r.connection)}\t${r.micros}\t${r.rows}\t${if r.ok { "ok" } else { "failed" }}\t${packed(r.sql)}\n" }
+
+pub fn read_run(line: str) -> Option<Run> {
+    let parts = std.text.split(line, "\t")
+    if parts.len() != 6 { return .None }
+    .Some(Run {
+        at: std.num.parse_i64(parts[0]) catch { _ => return .None }
+        connection: unpacked(parts[1])
+        micros: std.num.parse_u64(parts[2]) catch { _ => return .None }
+        rows: std.num.parse_u64(parts[3]) catch { _ => return .None }
+        ok: parts[4] == "ok"
+        sql: unpacked(parts[5])
+    })
+}
+
+/// Adds one line to the history, readable only by its owner.
+pub fn remember(folder: str, r: Run) needs { std.sys.Fs } {
+    bloodql.store.make_folder(folder)
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/history.tsv"), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, r.line())?
+    } catch { _ => () }
+}
+
+/// The newest runs first, at most this many.
+pub fn history(folder: str, most: u64) -> Vec<Run> needs { std.sys.Fs } {
+    let out: Vec<Run> = []
+    let text = std.sys.Fs.read_text("$folder/history.tsv") catch { _ => return out }
+    let lines = std.text.split(text, "\n")
+    for k in 0..lines.len() {
+        if out.len() >= most { break }
+        if read_run(lines[lines.len() - 1 - k]) is .Some(r) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// How long ago, in a few words.
+pub fn ago(then: i64, now: i64) -> str {
+    let s = (now - then) / 1_000_000_000
+    if s < 60 { "Just now" } else if s < 3600 { "${s / 60} min ago" } else if s < 86400 { "${s / 3600} h ago" } else if s < 172800 { "Yesterday" } else { "${s / 86400} days ago" }
+}
+
+test "LIB-01 the history keeps every character of a statement" {
+    let r = Run { at: 5, connection: "a\tb", micros: 7, rows: 9, ok: true, sql: "select '\\n', '\\\\'\n\tfrom t -- 日本" }
+    let line = r.line()
+    assert read_run(line[0..line.len() - 1]) == .Some(r.clone())
+    assert read_run("half a line") is .None
+}
+
+test "LIB-02 queries are files that are never lost or written over" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_library")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        assert names(dir).len() == 0
+        assert fresh(["query 1", "Query 2"]) == "Query 3"
+        assert write(dir, "b", "select 2")
+        assert write(dir, "A 日", "select 1")
+        assert names(dir) == ["A 日", "b"]
+        assert !rename(dir, "b", "A 日")
+        assert !write(dir, "../evil", "x")
+        assert !write(dir, ".hidden", "x")
+        assert rename(dir, "b", "c")
+        assert read(dir, "c") == .Some("select 2")
+        assert delete(dir, "c", 7)
+        assert names(dir) == ["A 日"]
+        assert std.sys.Fs.read_text("$dir/queries/deleted/c 7.sql")? == "select 2"
+        let r = Run { at: 1, connection: "x", micros: 1, rows: 1, ok: false, sql: "one" }
+        remember(dir, r)
+        r.sql = "two"
+        remember(dir, r)
+        assert history(dir, 10).len() == 2
+        assert history(dir, 1)[0].sql == "two"
+    }
+}
+
+/// Removes queries deleted before `until` for good.
+pub fn purge(folder: str, until: i64) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list("$folder/queries/deleted") catch { _ => return }
+    for e in all {
+        let space = std.text.rfind(e.name, " ") catch { _ => continue }
+        if !std.text.ends_with(e.name, ".sql") { continue }
+        let at = std.num.parse_i64(e.name[space + 1..e.name.len() - 4]) catch { _ => continue }
+        if at < until { std.sys.Fs.remove("$folder/queries/deleted/${e.name}") catch { _ => () } }
+    }
+}

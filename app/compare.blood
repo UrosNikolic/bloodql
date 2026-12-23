@@ -1,0 +1,581 @@
+/// Finds what differs between two schemas, and the statements that make one match the other.
+namespace bloodql.compare
+
+pub struct Thing { pub object: bloodql.catalog.Object, pub facts: Vec<bloodql.catalog.Fact> = [], pub script: str = "" }
+
+/// ClickHouse writes a quote inside text as \\', which nothing else does. Two quotes mean the same to it.
+priv fn settled(script: str) -> str {
+    let out = ""
+    let copied = 0u64
+    let i = 0u64
+    while i + 1 < script.len() {
+        if script.byte(i) != '\\' { i += 1; continue }
+        if script.byte(i + 1) == '\'' {
+            out.push(script[copied..i])
+            out.push("'")
+            copied = i + 1
+        }
+        i += 2
+    }
+    out.push(script[copied..script.len()])
+    out
+}
+
+pub fn Thing.of(kind: bloodql.db.Kind, o: bloodql.catalog.Object, facts: [bloodql.catalog.Fact]) -> Thing {
+    let script = ""
+    for f in facts { if f.section == "Definition" { script = f.value.clone() } }
+    Thing { object: o.clone(), facts: facts.to_vec(), script: if kind == .ClickHouse { settled(script) } else { script } }
+}
+
+/// One schema with everything in it.
+pub struct Side { pub schema: str = "", pub things: Vec<Thing> = [] }
+
+@derive(Copy, Eq)
+pub enum State { Added, Gone, Changed }
+
+/// `lines` say what differs in words, and `by_hand` what no statement here can change.
+pub struct Difference { pub state: State, pub kind: str, pub name: str, pub lines: Vec<str> = [], pub by_hand: Vec<str> = [] }
+
+pub struct Found { pub list: Vec<Difference> = [], pub work: Vec<bloodql.db.Statement> = [], pub mode: bloodql.db.Mode = .Whole }
+
+/// One part of a `create table`: a column, a key, an index or a rule.
+priv struct Part { group: str, name: str, text: str }
+
+/// Statements in the order they have to run.
+priv struct Steps {
+    undo: Vec<str> = []
+    links_off: Vec<str> = []
+    kinds: Vec<str> = []
+    tables: Vec<str> = []
+    columns: Vec<str> = []
+    rules: Vec<str> = []
+    links: Vec<str> = []
+    views: Vec<str> = []
+    last: Vec<str> = []
+    gone: Vec<str> = []
+    rebuilds: Vec<bloodql.db.Statement> = []
+}
+
+priv fn word(s: str, at: u64) -> (str, u64) {
+    let t = bloodql.ddl.token(s, at)
+    (std.text.lower(s[t.from..t.to]), t.to)
+}
+
+/// The text without the schema in front of names, so that two schemas can be compared.
+priv fn bare(text: str, schema: str) -> str { moved(text, schema, "") }
+
+/// The text with another schema in front of names, given with its quotes and its dot.
+priv fn moved(text: str, schema: str, to: str) -> str {
+    if schema == "" { return text.clone() }
+    let out = ""
+    let at = 0u64
+    let copied = 0u64
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { break }
+        at = t.to
+        if t.to < text.len() && text.byte(t.to) == '.' && text.byte(t.from) != '\'' && bloodql.ddl.plain(text[t.from..t.to].clone()) == schema {
+            out.push(text[copied..t.from])
+            out.push(to)
+            copied = t.to + 1
+            at = copied
+        }
+    }
+    out.push(text[copied..text.len()])
+    out
+}
+
+/// Without spaces and line ends that mean nothing.
+priv fn tight(text: str) -> str {
+    let out = ""
+    let at = 0u64
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { return out }
+        if out != "" { out.push(" ") }
+        out.push(text[t.from..t.to])
+        at = t.to
+    }
+}
+
+priv fn parts(kind: bloodql.db.Kind, script: str) -> Vec<Part> {
+    let s = bloodql.ddl.first(script)
+    let out: Vec<Part> = []
+    for d in bloodql.ddl.definitions(s) {
+        let text = std.text.trim(s[d.from..d.to]).clone()
+        let (one, after) = word(text, 0)
+        let (two, later) = word(text, after)
+        let named = bloodql.ddl.token(text, after)
+        let next = bloodql.ddl.plain(text[named.from..named.to].clone())
+        let group = "column"
+        let name = ""
+        if one == "constraint" { group = "rule"; name = next }
+        else if one == "primary" && two == "key" { group = "primary" }
+        else if (one == "foreign" && two == "key") || (one == "check" && two == "(") || (one == "unique" && two == "(") { group = "rule"; name = tight(text) }
+        else if kind == .MySql && (one == "key" || one == "index") { group = "index"; name = next }
+        else if kind == .MySql && (one == "unique" || one == "fulltext" || one == "spatial") {
+            group = "index"
+            let t = bloodql.ddl.token(text, later)
+            name = bloodql.ddl.plain(text[t.from..t.to].clone())
+        }
+        else if kind == .ClickHouse && (one == "index" || one == "projection") { group = one; name = next }
+        else {
+            let t = bloodql.ddl.token(text, 0)
+            name = bloodql.ddl.plain(text[t.from..t.to].clone())
+        }
+        out.push(Part { group, name, text })
+    }
+    out
+}
+
+priv fn part_of(all: [Part], group: str, name: str) -> Option<u64> {
+    for i in 0..all.len { if all[i].group == group && all[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn is_link(text: str) -> bool { std.text.contains(std.text.lower(tight(text)), "foreign key (") }
+
+priv fn path(kind: bloodql.db.Kind, schema: str, name: str) -> str {
+    let own = bloodql.catalog.name_in(kind, name)
+    if schema == "" { own } else { "${bloodql.catalog.name_in(kind, schema)}.$own" }
+}
+
+/// What follows the brackets of a `create table`, without the counter MySQL keeps there.
+priv fn options(script: str) -> str {
+    let s = bloodql.ddl.first(script)
+    let all = bloodql.ddl.definitions(s)
+    if all.len() == 0 { return "" }
+    let end = all[all.len() - 1].to
+    let close = bloodql.ddl.token(s, end)
+    let out = ""
+    for one in std.text.split(tight(s[close.to..s.len()]), " ") {
+        out.push(if out == "" { one.clone() } else { " $one" })
+    }
+    let at = (try std.text.find(out, "AUTO_INCREMENT = ")).ok()
+    if at is .Some(i) {
+        let number = bloodql.ddl.token(out, i + 17)
+        return "${out[0..i]}${std.text.trim(out[number.to..out.len()])}"
+    }
+    out
+}
+
+/// A `create table` without its links, which are added once every table is there.
+priv fn unlinked(kind: bloodql.db.Kind, script: str) -> str {
+    let s = bloodql.ddl.first(script)
+    let all = bloodql.ddl.definitions(s)
+    if all.len() == 0 { return s }
+    let kept = ""
+    for d in all {
+        let text = s[d.from..d.to].clone()
+        if is_link(text) && kind != .Sqlite { continue }
+        kept.push(if kept == "" { "\n    $text" } else { ",\n    $text" })
+    }
+    let head = s[0..all[0].from]
+    "${std.text.trim(head)}$kept\n${std.text.trim(s[all[all.len() - 1].to..s.len()])}"
+}
+
+/// The statements behind the table itself: its indexes, triggers, policies and notes.
+priv fn tail(kind: bloodql.db.Kind, script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // MySQL lists its triggers by themselves as well.
+    if kind == .MySql { return out }
+    let first = true
+    for one in bloodql.editor.statements(script) {
+        if !first { out.push(script[one.from..one.to].clone()) }
+        first = false
+    }
+    out
+}
+
+/// How to take back one of those statements, or nothing.
+priv fn undone(kind: bloodql.db.Kind, schema: str, table: str, sql: str) -> str {
+    let (one, a) = word(sql, 0)
+    let (two, b) = word(sql, a)
+    let (what, at) = if two == "unique" { word(sql, b) } else { (two.clone(), b) }
+    let t = bloodql.ddl.token(sql, at)
+    let name = sql[t.from..t.to].clone()
+    if one == "create" && what == "index" { return if schema == "" { "drop index $name" } else { "drop index ${bloodql.catalog.name_in(kind, schema)}.$name" } }
+    if one == "create" && what == "trigger" { return if kind == .Sqlite { "drop trigger $name" } else { "drop trigger $name on $table" } }
+    if one == "create" && (what == "policy" || what == "rule") { return "drop $what $name on $table" }
+    if one == "alter" && std.text.contains(sql, " enable row level") { return "alter table $table disable row level security" }
+    if one == "alter" && std.text.contains(sql, " force row level") { return "alter table $table no force row level security" }
+    if one == "comment" { if (try std.text.find(sql, " is '")).ok() is .Some(i) { return "${sql[0..i]} is null" } }
+    ""
+}
+
+/// What such a statement is about, for people.
+priv fn about(sql: str) -> str {
+    let (one, a) = word(sql, 0)
+    let (two, b) = word(sql, a)
+    let (what, at) = if two == "unique" { word(sql, b) } else { (two.clone(), b) }
+    let t = bloodql.ddl.token(sql, at)
+    if one == "create" { return "$what ${bloodql.ddl.plain(sql[t.from..t.to].clone())}" }
+    if one == "comment" { return "note" }
+    "row security"
+}
+
+priv fn holds(all: [str], one: str) -> bool {
+    for x in all { if tight(x) == tight(one) { return true } }
+    false
+}
+
+priv fn columns(t: Thing) -> Vec<bloodql.catalog.Fact> {
+    let out: Vec<bloodql.catalog.Fact> = []
+    for f in t.facts { if f.section == "Columns" { out.push(f.clone()) } }
+    out
+}
+
+priv fn piece(detail: str, start: str) -> str {
+    for one in std.text.split(detail, ", ") { if std.text.starts_with(one, start) { return one.clone() } }
+    ""
+}
+
+/// The columns of one Postgres table. Each property is changed by itself, so the rows stay.
+priv fn pg_columns(mine: Thing, model: Thing, from: str, to: str, table: str, mut d: Difference, mut steps: Steps) {
+    let old = columns(mine)
+    let new = columns(model)
+    let made = parts(.Postgres, bare(model.script, from))
+    for n in new {
+        let name = bloodql.catalog.name_in(.Postgres, n.name)
+        let found: Option<bloodql.catalog.Fact> = .None
+        for o in old { if o.name == n.name { found = .Some(o.clone()) } }
+        let .Some(o) = found else {
+            if part_of(made, "column", n.name) is .Some(i) { steps.columns.push("alter table $table add column ${made[i].text}") }
+            if n.note != "" { steps.last.push("comment on column $table.$name is ${bloodql.edits.literal(.Postgres, .Some(n.note.clone()))}") }
+            d.lines.push("New column ${n.name}, ${n.kind}")
+            continue
+        }
+        let kind = bare(n.kind, from)
+        let value = bare(n.value, from)
+        let was = bare(o.value, to)
+        let counted = piece(n.detail, "computed")
+        if counted != piece(o.detail, "computed") || (counted != "" && (value != was || kind != bare(o.kind, to))) {
+            // A computed column has nothing to lose, because it is worked out again.
+            if counted != "" && piece(o.detail, "computed") != "" {
+                steps.columns.push("alter table $table drop column $name")
+                if part_of(made, "column", n.name) is .Some(i) { steps.columns.push("alter table $table add column ${made[i].text}") }
+                d.lines.push("${n.name} is computed another way")
+            } else { d.by_hand.push("${n.name} is ${if counted == "" { "no longer computed" } else { "computed now" }}, which would lose what it holds") }
+            continue
+        }
+        let sorts = piece(n.detail, "collation ")
+        if kind != bare(o.kind, to) || sorts != piece(o.detail, "collation ") {
+            if was != "" { steps.columns.push("alter table $table alter column $name drop default") }
+            let order = if sorts == "" { "" } else { " collate ${sorts[10..sorts.len()]}" }
+            steps.columns.push("alter table $table alter column $name type $kind$order using $name::$kind")
+            if value != "" { steps.columns.push("alter table $table alter column $name set default $value") }
+            d.lines.push("${n.name} becomes $kind$order instead of ${bare(o.kind, to)}")
+        } else if value != was {
+            steps.columns.push(if value == "" { "alter table $table alter column $name drop default" } else { "alter table $table alter column $name set default $value" })
+            d.lines.push(if value == "" { "${n.name} loses its default" } else { "${n.name} defaults to $value" })
+        }
+        let numbered = if piece(n.detail, "always numbered") != "" { "always" } else if piece(n.detail, "numbered") != "" { "by default" } else { "" }
+        let was_numbered = if piece(o.detail, "always numbered") != "" { "always" } else if piece(o.detail, "numbered") != "" { "by default" } else { "" }
+        let required = piece(n.detail, "required") != ""
+        if required != (piece(o.detail, "required") != "") && required {
+            steps.columns.push("alter table $table alter column $name set not null")
+            d.lines.push("${n.name} becomes required")
+        }
+        if numbered != was_numbered {
+            steps.columns.push(if numbered == "" { "alter table $table alter column $name drop identity" } else if was_numbered == "" { "alter table $table alter column $name add generated $numbered as identity" } else { "alter table $table alter column $name set generated $numbered" })
+            d.lines.push(if numbered == "" { "${n.name} is no longer numbered" } else { "${n.name} is numbered" })
+        }
+        if required != (piece(o.detail, "required") != "") && !required {
+            steps.columns.push("alter table $table alter column $name drop not null")
+            d.lines.push("${n.name} may be empty")
+        }
+        if n.note != o.note {
+            steps.last.push("comment on column $table.$name is ${if n.note == "" { "null" } else { bloodql.edits.literal(.Postgres, .Some(n.note.clone())) }}")
+            d.lines.push("New note for ${n.name}")
+        }
+    }
+    for o in old {
+        let kept = false
+        for n in new { if n.name == o.name { kept = true } }
+        if !kept {
+            steps.columns.push("alter table $table drop column ${bloodql.catalog.name_in(.Postgres, o.name)}")
+            d.lines.push("Without column ${o.name}")
+        }
+    }
+}
+
+/// The columns of a MySQL or ClickHouse table, which are written again as a whole.
+priv fn whole_columns(kind: bloodql.db.Kind, old: [Part], new: [Part], mine: Thing, model: Thing, table: str, mut d: Difference, mut steps: Steps) {
+    for n in new {
+        if n.group != "column" { continue }
+        match part_of(old, "column", n.name) {
+            .None => { steps.columns.push("alter table $table add column ${n.text}"); d.lines.push("New column ${n.name}") }
+            .Some(i) => if tight(old[i].text) != tight(n.text) {
+                steps.columns.push("alter table $table modify column ${n.text}")
+                if kind == .ClickHouse {
+                    // What is left out stays as it was, so it is removed by name.
+                    for f in columns(model) { if f.name == n.name {
+                        for o in columns(mine) { if o.name == n.name {
+                            if f.value == "" && o.value != "" { steps.columns.push("alter table $table modify column ${bloodql.catalog.name_in(kind, n.name)} remove default") }
+                            if f.note == "" && o.note != "" { steps.columns.push("alter table $table comment column ${bloodql.catalog.name_in(kind, n.name)} ''") }
+                        } }
+                    } }
+                }
+                d.lines.push("${n.name} becomes ${n.text[bloodql.ddl.token(n.text, 0).to..n.text.len()]}")
+            }
+        }
+    }
+    for o in old {
+        if o.group == "column" && part_of(new, "column", o.name) is .None {
+            steps.columns.push("alter table $table drop column ${bloodql.catalog.name_in(kind, o.name)}")
+            d.lines.push("Without column ${o.name}")
+        }
+    }
+}
+
+/// Keys, rules and indexes that are part of the table's script.
+priv fn rules(kind: bloodql.db.Kind, old: [Part], new: [Part], table: str, mut d: Difference, mut steps: Steps) {
+    for o in old {
+        if o.group == "column" { continue }
+        let same = match part_of(new, o.group, o.name) { .Some(i) => tight(new[i].text) == tight(o.text), .None => false }
+        if same { continue }
+        let name = bloodql.catalog.name_in(kind, o.name)
+        let link = is_link(o.text)
+        let off = if o.group == "primary" { "drop primary key" } else if o.group == "rule" { if kind == .MySql && link { "drop foreign key $name" } else { "drop constraint $name" } } else { "drop ${o.group} $name" }
+        if link { steps.links_off.insert(0, "alter table $table $off") catch { _ => () } } else if o.group == "primary" && kind == .MySql && part_of(new, "primary", "") is .Some(i) {
+            // Both in one statement, because a numbered column is never without its key.
+            steps.rules.insert(0, "alter table $table drop primary key, add ${new[i].text}") catch { _ => () }
+        } else { steps.links_off.push("alter table $table $off") }
+        if part_of(new, o.group, o.name) is .None { d.lines.push("Without ${if o.group == "primary" { "a primary key" } else { "${o.group} ${o.name}" }}") }
+    }
+    for n in new {
+        if n.group == "column" { continue }
+        let before = part_of(old, n.group, n.name)
+        if before is .Some(i) { if tight(old[i].text) == tight(n.text) { continue } }
+        let sql = "alter table $table add ${n.text}"
+        if is_link(n.text) { steps.links.push(sql) } else if !(n.group == "primary" && kind == .MySql && before is .Some(_)) {
+            steps.rules.push(sql)
+            if kind == .ClickHouse && (n.group == "index" || n.group == "projection") { steps.rules.push("alter table $table materialize ${n.group} ${bloodql.catalog.name_in(kind, n.name)}") }
+        }
+        let called = if n.group == "primary" { "primary key" } else { "${n.group} ${n.name}" }
+        d.lines.push(if before is .Some(_) { "Another $called" } else { "New $called" })
+    }
+}
+
+/// Whether the script and the list of columns agree on what is there.
+priv fn whole(all: [Part], t: Thing) -> bool {
+    if t.object.kind == "partition" { return true }
+    let n = 0u64
+    for p in all { if p.group == "column" { n += 1 } }
+    n > 0 && n == columns(t).len()
+}
+
+priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: str, to: str, mut steps: Steps) -> Difference {
+    let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: mine.object.name.clone() }
+    let table = path(kind, to, mine.object.name)
+    let a = bare(mine.script, to)
+    let b = bare(model.script, from)
+    let old = parts(kind, a)
+    let new = parts(kind, b)
+    // A table that was not read in full would look as if everything in it was deleted.
+    if !whole(old, mine) || !whole(new, model) {
+        d.by_hand.push("Its script could not be read, so it was left alone")
+        return d
+    }
+    if kind == .Sqlite {
+        let was = bloodql.ddl.first(a)
+        let will = bloodql.ddl.first(b)
+        if tight(bloodql.ddl.renamed(was, "x")) != tight(bloodql.ddl.renamed(will, "x")) {
+            let made = "bloodql new ${mine.object.name}"
+            steps.rebuilds.push(bloodql.db.Statement { sql: bloodql.ddl.renamed(will, bloodql.catalog.name_in(kind, made)), values: [.Some(mine.object.name.clone()), .Some(made)] })
+            for n in new { match part_of(old, n.group, n.name) {
+                .None => d.lines.push(if n.group == "column" { "New column ${n.name}" } else { "New rule ${n.text}" })
+                .Some(i) => if tight(old[i].text) != tight(n.text) { d.lines.push("${if n.group == "column" { n.name.clone() } else { "A key" }} becomes ${n.text}") }
+            } }
+            for o in old { if part_of(new, o.group, o.name) is .None { d.lines.push(if o.group == "column" { "Without column ${o.name}" } else { "Without rule ${o.text}" }) } }
+            if d.lines.len() == 0 { d.lines.push("Another order of columns or other options") }
+        }
+    } else {
+        if kind == .Postgres { pg_columns(mine, model, from, to, table, mut d, mut steps) } else { whole_columns(kind, old, new, mine, model, table, mut d, mut steps) }
+        rules(kind, old, new, table, mut d, mut steps)
+        let (was, will) = (options(a), options(b))
+        if was != will {
+            if kind == .MySql && !std.text.contains(was, "PARTITION") && !std.text.contains(will, "PARTITION") { steps.columns.push("alter table $table $will"); d.lines.push("Other options, $will") } else { d.by_hand.push(if will == "" { "Without ${was}" } else { "Made with $will" }) }
+        }
+    }
+    let older = tail(kind, a)
+    let newer = tail(kind, b)
+    for one in older {
+        if holds(newer, one) { continue }
+        let back = undone(kind, to, table, one)
+        let again = false
+        for other in newer { if undone(kind, to, table, other) == back { again = true } }
+        if back != "" && !(again && word(one, 0).0 == "comment") { steps.undo.push(back) }
+        // The note of a column was named already.
+        if !again && !(about(one) == "note" && std.text.starts_with(std.text.lower(one), "comment on column")) { d.lines.push("Without ${about(one)}") }
+    }
+    for one in newer {
+        if holds(older, one) || std.text.starts_with(std.text.lower(one), "comment on column") { continue }
+        steps.last.push(one.clone())
+        let before = false
+        for other in older { if undone(kind, to, table, other) == undone(kind, to, table, one) { before = true } }
+        d.lines.push("${if before { "Another" } else { "New" }} ${about(one)}")
+    }
+    d
+}
+
+priv fn labels(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    loop {
+        let t = bloodql.ddl.token(script, at)
+        if t.to == t.from { return out }
+        if script.byte(t.from) == '\'' { out.push(script[t.from..t.to].clone()) }
+        at = t.to
+    }
+}
+
+priv fn spot(all: [str], one: str) -> Option<u64> {
+    for i in 0..all.len { if all[i] == one { return .Some(i) } }
+    .None
+}
+
+/// Views, functions, types and the like. The model's script takes the place of what is there.
+priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, to: str, mut steps: Steps) -> Difference {
+    let what: view str = mine.object.kind
+    let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: mine.object.name.clone(), lines: ["Another definition"] }
+    let own = mine.object.clone()
+    own.schema = to.clone()
+    let full = own.path(kind)
+    if kind == .Postgres && what == "sequence" {
+        steps.kinds.push("alter${will[6..will.len()]}")
+    } else if kind == .Postgres && what == "enum" {
+        let was = labels(mine.script)
+        let now = labels(will)
+        for one in was { if spot(now, one) is .None { d.by_hand.push("Postgres cannot take $one out of ${mine.object.name}") } }
+        d.lines = []
+        for i in 0..now.len() {
+            if spot(was, now[i]) is .Some(_) { continue }
+            steps.kinds.push("alter type $full add value ${now[i]}${if i > 0 { " after ${now[i - 1]}" } else if now.len() > 1 { " before ${now[1]}" } else { "" }}")
+            d.lines.push("New value ${now[i]}")
+        }
+    } else if what == "materialized view" && kind == .Postgres || kind == .Sqlite || (kind == .MySql && what != "view") {
+        let drop = bloodql.objects.dropped(kind, own)
+        if what == "view" || what == "materialized view" { steps.undo.push(drop); steps.views.push(will.clone()) } else { steps.kinds.push(drop); steps.kinds.push(will.clone()) }
+    } else {
+        let next = bloodql.objects.edited(kind, own, will)
+        if next == "" || what == "materialized view" { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" { steps.views.push(next) } else { steps.kinds.push(next) }
+    }
+    d
+}
+
+/// Whether a sequence only counts for a numbered column, and comes and goes with it.
+priv fn counter(t: Thing, side: Side) -> bool {
+    if t.object.kind != "sequence" { return false }
+    let user = ""
+    for f in t.facts { if f.name == "Used by" { user = bare(f.value, side.schema) } }
+    if user == "" { return false }
+    for other in side.things {
+        if !like_table(other.object) { continue }
+        for f in columns(other) {
+            if std.text.contains(f.detail, "numbered") && (user == "${other.object.name}.${f.name}" || user == "${bloodql.catalog.quoted(other.object.name)}.${bloodql.catalog.quoted(f.name)}") { return true }
+        }
+    }
+    false
+}
+
+/// Kinds that belong to the server or to one table, and are not compared by themselves.
+priv fn counts(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool {
+    if kind != .Sqlite && o.schema == "" { return false }
+    !(kind == .Sqlite && (o.kind == "index" || o.kind == "trigger")) && o.kind != "shadow table"
+}
+
+priv fn like_table(o: bloodql.catalog.Object) -> bool { o.kind == "table" || o.kind == "partitioned table" || o.kind == "partition" }
+
+priv fn same_thing(a: bloodql.catalog.Object, b: bloodql.catalog.Object, from: str, to: str) -> bool {
+    a.kind == b.kind && a.name == b.name && (a.kind != "function" && a.kind != "procedure" && a.kind != "aggregate" || bare(a.detail, to) == bare(b.detail, from))
+}
+
+/// The script of a new thing, in the schema it goes to.
+priv fn made(kind: bloodql.db.Kind, t: Thing, from: str, to: str) -> str {
+    let text = if from == to { t.script.clone() } else if kind == .ClickHouse { moved(t.script, from, "${bloodql.catalog.name_in(kind, to)}.") } else { bare(t.script, from) }
+    if like_table(t.object) && kind != .Postgres { return bloodql.ddl.renamed(text, path(kind, to, t.object.name)) }
+    text
+}
+
+/// What has to change in `mine` to match `model`. Nothing runs here.
+pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
+    let out = Found { mode: if kind == .Postgres { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain } }
+    let steps = Steps {}
+    let from = model.schema.clone()
+    let to = mine.schema.clone()
+    for t in model.things {
+        if !counts(kind, t.object) || counter(t, model) { continue }
+        let found: Option<u64> = .None
+        for i in 0..mine.things.len() { if same_thing(mine.things[i].object, t.object, from, to) { found = .Some(i) } }
+        let .Some(i) = found else {
+            let script = made(kind, t, from, to)
+            if like_table(t.object) {
+                let table = path(kind, to, t.object.name)
+                steps.tables.push(unlinked(kind, script))
+                for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { steps.links.push("alter table $table add ${p.text}") } }
+                for one in tail(kind, script) { steps.last.push(one.clone()) }
+            } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { steps.views.push(script) } else { steps.kinds.push(script) }
+            out.list.push(Difference { state: .Added, kind: t.object.kind.clone(), name: t.object.name.clone() })
+            continue
+        }
+        let old: view Thing = mine.things[i]
+        let d = if like_table(t.object) { tables_differ(kind, old, t, from, to, mut steps) } else if tight(bare(old.script, to)) != tight(bare(t.script, from)) { others_differ(kind, old, made(kind, t, from, to), to, mut steps) } else { continue }
+        if d.lines.len() > 0 || d.by_hand.len() > 0 { out.list.push(move d) }
+    }
+    for k in 0..mine.things.len() {
+        // What was made last goes first, because it may use what was there before.
+        let t: view Thing = mine.things[mine.things.len() - 1 - k]
+        if !counts(kind, t.object) || counter(t, mine) { continue }
+        let kept = false
+        for m in model.things { if same_thing(t.object, m.object, from, to) { kept = true } }
+        if kept { continue }
+        let d = Difference { state: .Gone, kind: t.object.kind.clone(), name: t.object.name.clone() }
+        if like_table(t.object) {
+            let table = path(kind, to, t.object.name)
+            for p in parts(kind, t.script) { if p.group == "rule" && is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { steps.links_off.insert(0, "alter table $table drop ${if kind == .MySql { "foreign key" } else { "constraint" }} ${bloodql.catalog.name_in(kind, p.name)}") catch { _ => () } } }
+            steps.gone.push("drop table $table")
+        } else {
+            let own = t.object.clone()
+            own.schema = to.clone()
+            let drop = bloodql.objects.dropped(kind, own)
+            if drop == "" { d.by_hand.push("This cannot be deleted here") } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { steps.undo.push(drop) } else { steps.gone.push(drop) }
+        }
+        out.list.push(move d)
+    }
+    let any = false
+    for list in [steps.undo.clone(), steps.links_off.clone(), steps.kinds.clone(), steps.tables.clone(), steps.columns.clone(), steps.rules.clone(), steps.links.clone(), steps.last.clone(), steps.views.clone(), steps.gone.clone()] {
+        for text in list {
+            // Scripts name nothing outside their own schema, so this decides where they go.
+            if !any && kind == .Postgres { out.work.push(bloodql.db.Statement.of("set local search_path = ${bloodql.catalog.name_in(kind, to)}, public")) ; out.work.push(bloodql.db.Statement.of("set local check_function_bodies = off")) }
+            if !any && kind == .MySql { out.work.push(bloodql.db.Statement.of("use ${bloodql.catalog.name_in(kind, to)}")) }
+            any = true
+            for one in split(kind, text) { out.work.push(bloodql.db.Statement.of(one)) }
+        }
+        // SQLite rebuilds its tables once views and triggers are out of the way.
+        if kind == .Sqlite && steps.rebuilds.len() > 0 && list.len() == steps.undo.len() && list == steps.undo {
+            for one in steps.rebuilds { out.work.push(one.clone()) }
+            steps.rebuilds = []
+        }
+    }
+    out
+}
+
+/// A MySQL routine is sent as it is, because its body has semicolons of its own.
+priv fn split(kind: bloodql.db.Kind, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if kind == .MySql {
+        let end = std.text.trim(text).clone()
+        out.push(if end.ends_with(";") { end[0..end.len() - 1].clone() } else { end })
+        return out
+    }
+    for one in bloodql.editor.statements(text) { out.push(text[one.from..one.to].clone()) }
+    out
+}
+
+/// The statements as one text to read or keep.
+pub fn Found.script(f: Found) -> str {
+    let out = ""
+    for one in f.work { out.push("${one.sql};\n\n") }
+    std.text.trim(out).clone()
+}

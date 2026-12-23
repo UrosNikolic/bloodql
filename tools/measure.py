@@ -879,6 +879,39 @@ def connection_form(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the form", run.alive())
 
 
+def mysql_in_the_window(display, mouse, system, env):
+    """Connects to MySQL from a pasted link, changes a value and saves it."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    lab.mysql("my9", "-e", "drop database if exists window_test; create database window_test; create table window_test.t (code varchar(20) primary key, n int); insert into window_test.t values ('a', 1), ('b', 2)", database=None)
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", lab.link("my9", "window_test")], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.5)
+        display.keys("Right")
+        subprocess.run(["wtype", "-s", "150", "--", "42"], env=display.env, check=True)
+        time.sleep(0.2)
+        display.keys("Return")
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "s", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "mysql.png")], env=display.env)
+        before = lab.mysql("my9", "-Ne", "select n from window_test.t where code = 'a'").stdout.strip()
+        mouse.click(1027, 450 + (176 + 36) // 2 - 31)
+        time.sleep(0.8)
+        after = lab.mysql("my9", "-Ne", "select n from window_test.t where code = 'a'").stdout.strip()
+        confirm("MY-11", "A value changed in the window is saved in MySQL, after the review and not before", (before, after) == ("1", "42"))
+        confirm("KEYS-01", "After connecting, the arrow keys and typing work without a click", after == "42")
+        confirm("MY-11", "The app is still running", run.alive())
+    lab.mysql("my9", "-e", "drop database window_test")
+
+
 def ask_for_a_password(display, mouse, system, env):
     """A saved connection on a computer without a keyring."""
     home = display.env["BLOODQL_HOME"]
@@ -992,6 +1025,7 @@ def main():
         (None, row_editing),
         (None, connection_form),
         (None, ask_for_a_password),
+        (None, mysql_in_the_window),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

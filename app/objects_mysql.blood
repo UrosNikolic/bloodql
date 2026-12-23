@@ -1,0 +1,132 @@
+/// What MySQL holds. Every database on the server is listed the way Postgres schemas are.
+namespace bloodql.catalog
+
+const MYSQL_OBJECTS: str = r#"
+with everything(space, place, section, form, kind, name, detail, amount, id) as (
+    select schema_name, 0, '', '', 'schema', schema_name, '', null, '' from information_schema.schemata
+    union all
+    select table_schema, if(table_type = 'VIEW', 2, 1), if(table_type = 'VIEW', 'Views', 'Tables'), if(table_type = 'VIEW', 'v', 't'), if(table_type = 'VIEW', 'view', if(create_options like '%partitioned%', 'partitioned table', 'table')), table_name, '', if(table_type = 'VIEW', null, table_rows), '' from information_schema.tables
+    union all
+    select routine_schema, if(routine_type = 'FUNCTION', 3, 4), if(routine_type = 'FUNCTION', 'Functions', 'Procedures'), '', lower(routine_type), routine_name, '', null, '' from information_schema.routines
+    union all select trigger_schema, 5, 'Triggers', '', 'trigger', trigger_name, event_object_table, null, '' from information_schema.triggers
+    union all select event_schema, 6, 'Events', '', 'event', event_name, if(status = 'ENABLED', '', 'off'), null, '' from information_schema.events
+    union all select '', 7, 'Users', '', 'user', user, if(host = '%', '', host), null, host from information_schema.user_attributes where user not like 'mysql.%'
+)
+select space, section, form, kind, name, detail, amount, id from everything where space not in ('information_schema', 'mysql', 'performance_schema', 'sys')
+order by space = '', not (space <=> database()), space, place, name, detail
+"#
+
+/// `?1` is the database and `?2` the table or view.
+const MYSQL_RELATION: str = r#"
+with t as (
+    select * from information_schema.tables where table_schema = ?1 and table_name = ?2
+), everything(place, at, section, name, kind, detail, value, note) as (
+    select 1, c.ordinal_position, 'Columns', c.column_name, c.column_type,
+        concat_ws(', ', if(c.is_nullable = 'NO', 'required', null), if(c.extra like '%auto_increment%', 'numbered', null), if(c.extra like '%STORED GENERATED%', 'computed and stored', if(c.extra like '%VIRTUAL GENERATED%', 'computed', null)), if(c.extra like '%INVISIBLE%', 'hidden', null),
+            if(c.extra like '%on update%', 'renewed on every change', null), if(c.collation_name <> t.table_collation, concat('collation ', c.collation_name), null)),
+        coalesce(nullif(c.generation_expression, ''), c.column_default), c.column_comment
+    from information_schema.columns c join t on true where c.table_schema = ?1 and c.table_name = ?2
+    union all
+    select 2, if(k.constraint_type = 'PRIMARY KEY', 0, if(k.constraint_type = 'UNIQUE', 1, 2)), 'Keys and rules', if(k.constraint_type = 'PRIMARY KEY', '', k.constraint_name), lower(k.constraint_type),
+        concat_ws(', ', if(r.update_rule not in ('NO ACTION', 'RESTRICT'), concat('on update ', lower(r.update_rule)), null), if(r.delete_rule not in ('NO ACTION', 'RESTRICT'), concat('on delete ', lower(r.delete_rule)), null), if(k.enforced = 'NO', 'not checked', null)),
+        coalesce(h.check_clause, concat('(', u.own, ')', if(u.target is null, '', concat(' references ', if(u.space = ?1, '', concat(u.space, '.')), u.target, '(', u.theirs, ')')))), null
+    from information_schema.table_constraints k
+    left join information_schema.referential_constraints r on r.constraint_schema = ?1 and r.table_name = ?2 and r.constraint_name = k.constraint_name
+    left join information_schema.check_constraints h on k.constraint_type = 'CHECK' and h.constraint_schema = ?1 and h.constraint_name = k.constraint_name
+    left join (select constraint_name as rule, group_concat(column_name order by ordinal_position separator ', ') as own, max(referenced_table_schema) as space, max(referenced_table_name) as target, group_concat(referenced_column_name order by ordinal_position separator ', ') as theirs
+        from information_schema.key_column_usage where table_schema = ?1 and table_name = ?2 group by constraint_name) u on u.rule = k.constraint_name
+    where k.table_schema = ?1 and k.table_name = ?2
+    union all
+    select 3, 0, 'Indexes', index_name, lower(max(index_type)), concat_ws(', ', if(max(non_unique) = 0, 'unique', null), if(max(is_visible) = 'NO', 'hidden', null)),
+        concat('(', group_concat(coalesce(column_name, concat('(', expression, ')')), if(sub_part is null or index_type = 'SPATIAL', '', concat('(', sub_part, ')')), if(collation = 'D', ' desc', '') order by seq_in_index separator ', '), ')'), max(index_comment)
+    from information_schema.statistics where table_schema = ?1 and table_name = ?2 group by index_name
+    union all
+    select 4, action_order, 'Triggers', trigger_name, '', lower(concat(action_timing, ' ', event_manipulation)), action_statement, null from information_schema.triggers where event_object_schema = ?1 and event_object_table = ?2
+    union all
+    select 7, partition_ordinal_position * 1000 + coalesce(subpartition_ordinal_position, 0), 'Partitions', coalesce(subpartition_name, partition_name), lower(partition_method), concat('about ', table_rows, ' rows, ', trim(format_bytes(data_length))), concat(partition_expression, coalesce(concat(if(partition_method like 'RANGE%', ' less than ', ' in '), partition_description), '')), partition_comment
+    from information_schema.partitions where table_schema = ?1 and table_name = ?2 and partition_name is not null
+    union all
+    select 8, 0, 'Access', grantee, '', '', lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.table_privileges where table_schema = ?1 and table_name = ?2 group by grantee
+    union all
+    select 8, 1, 'Access', grantee, '', concat('only ', column_name), lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.column_privileges where table_schema = ?1 and table_name = ?2 group by grantee, column_name
+    union all
+    select 8, 2, 'Access', grantee, '', 'whole database', lower(group_concat(privilege_type order by privilege_type separator ', ')), null from information_schema.schema_privileges where ?1 like table_schema group by grantee
+    union all select 9, 1, 'Storage', 'Engine', '', '', engine, null from t
+    union all select 9, 2, 'Storage', 'Undo', '', '', 'This table cannot take changes back once they are made', null from t join information_schema.engines e on e.engine = t.engine and e.transactions <> 'YES'
+    union all select 9, 3, 'Storage', 'Row format', '', '', lower(row_format), null from t
+    union all select 9, 4, 'Storage', 'Table size', '', '', trim(format_bytes(data_length)), null from t
+    union all select 9, 5, 'Storage', 'Index size', '', '', trim(format_bytes(index_length)), null from t
+    union all select 9, 6, 'Storage', 'Free space', '', '', trim(format_bytes(data_free)), null from t where data_free > 0
+    union all select 9, 7, 'Storage', 'Next number', '', '', auto_increment, null from t
+    union all select 9, 8, 'Storage', 'Collation', '', '', table_collation, null from t
+    union all select 9, 9, 'Storage', 'Options', '', '', create_options, null from t
+    union all select 9, 10, 'Storage', 'Created', '', '', create_time, null from t
+    union all select 9, 11, 'Storage', 'Note', '', '', table_comment, null from t where table_type <> 'VIEW'
+    union all select 9, 12, 'Storage', 'Can be changed through', '', '', if(is_updatable = 'YES', 'yes', 'no'), null from information_schema.views where table_schema = ?1 and table_name = ?2
+    union all select 9, 13, 'Storage', 'Runs as', '', '', if(security_type = 'DEFINER', definer, 'whoever reads it'), null from information_schema.views where table_schema = ?1 and table_name = ?2
+    union all
+    select 10, 0, 'Definition', '', '', '', group_concat('create trigger `', replace(trigger_name, '`', '``'), '` ', lower(concat(action_timing, ' ', event_manipulation)), ' on `', replace(event_object_table, '`', '``'), '` for each row\n', action_statement, ';' order by trigger_name separator '\n\n'), null
+    from information_schema.triggers where event_object_schema = ?1 and event_object_table = ?2
+)
+select /*+ SET_VAR(group_concat_max_len = 16777216) */ section, name, kind, detail, value, note from everything where section in ('Columns', 'Definition', 'Triggers') or value <> '' order by place, at, name
+"#
+
+priv fn mysql_other(kind: str) -> str {
+    match kind {
+        "user" => r#"
+select 'About', 'From', '', '', if(?2 = '%', 'anywhere', ?2), null
+union all select 'Definition', '', '', '', '', null"#
+        "trigger" => r#"
+select 'About', 'Table', '', '', event_object_table, null from information_schema.triggers where trigger_schema = ?1 and trigger_name = ?2
+union all select 'About', 'Runs', '', '', lower(concat(action_timing, ' ', event_manipulation)), null from information_schema.triggers where trigger_schema = ?1 and trigger_name = ?2
+union all select 'About', 'Runs as', '', '', definer, null from information_schema.triggers where trigger_schema = ?1 and trigger_name = ?2
+union all select 'Definition', '', '', '', '', null"#
+        "event" => r#"
+select 'About', 'On', '', '', if(status = 'ENABLED', 'yes', 'no'), null from information_schema.events where event_schema = ?1 and event_name = ?2
+union all select 'About', 'Runs', '', '', if(event_type = 'RECURRING', concat('every ', interval_value, ' ', lower(interval_field)), concat('once, at ', execute_at)), null from information_schema.events where event_schema = ?1 and event_name = ?2
+union all select 'About', 'Last run', '', '', coalesce(last_executed, 'never'), null from information_schema.events where event_schema = ?1 and event_name = ?2
+union all select 'About', 'Runs as', '', '', definer, null from information_schema.events where event_schema = ?1 and event_name = ?2
+union all select 'About', 'Note', '', '', event_comment, null from information_schema.events where event_schema = ?1 and event_name = ?2 and event_comment <> ''
+union all select 'Definition', '', '', '', '', null"#
+        _ => r#"
+select section, name, kind, detail, value, note from (
+    select 1 as place, ordinal_position as at, 'Takes' as section, parameter_name as name, dtd_identifier as kind, coalesce(lower(parameter_mode), '') as detail, '' as value, null as note from information_schema.parameters where specific_schema = ?1 and specific_name = ?2 and routine_type = ?3 and ordinal_position > 0
+    union all select 2, 1, 'About', 'Returns', '', '', dtd_identifier, null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = ?3 and dtd_identifier <> ''
+    union all select 2, 2, 'About', 'Result', '', '', if(is_deterministic = 'YES', 'always the same for the same input', 'may differ every time'), null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = ?3
+    union all select 2, 3, 'About', 'Data', '', '', lower(sql_data_access), null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = ?3
+    union all select 2, 4, 'About', 'Runs as', '', '', if(security_type = 'DEFINER', definer, 'whoever calls it'), null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = ?3
+    union all select 2, 5, 'About', 'Changed', '', '', last_altered, null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = ?3
+    union all select 2, 6, 'About', 'Note', '', '', routine_comment, null from information_schema.routines where routine_schema = ?1 and routine_name = ?2 and routine_type = ?3 and routine_comment <> ''
+    union all select 3, 0, 'Definition', '', '', '', '', null
+) x order by place, at"#
+    }
+}
+
+priv fn mysql_inside(o: Object) -> bloodql.db.Statement {
+    if o.kind == "user" { return bloodql.db.Statement { sql: mysql_other(o.kind), values: [.Some(o.name.clone()), .Some(o.id.clone())] } }
+    if o.form != .Other { return bloodql.db.Statement { sql: MYSQL_RELATION.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] } }
+    let values: Vec<Option<str>> = [.Some(o.schema.clone()), .Some(o.name.clone())]
+    if o.kind == "function" || o.kind == "procedure" { values.push(.Some(std.text.upper(o.kind))) }
+    bloodql.db.Statement { sql: mysql_other(o.kind), values }
+}
+
+/// MySQL gives its scripts only through a statement of their own.
+priv fn mysql_script(o: Object) -> str {
+    if o.kind == "user" { return "show grants for ${text_mysql(o.name)}@${text_mysql(o.id)}" }
+    let what = match o.kind { "view" => "view", "function" => "function", "procedure" => "procedure", "trigger" => "trigger", "event" => "event", _ => "table" }
+    "show create $what ${o.path(.MySql)}"
+}
+
+/// Text that reads the same whether or not the server treats a backslash as special.
+priv fn text_mysql(s: str) -> str { if s == "" { return "''" }; bloodql.edits.literal(.MySql, .Some(s.clone())) }
+
+const MYSQL_FIELDS: str = r#"
+select c.column_name, c.column_type, c.is_nullable = 'YES', c.column_key = 'PRI', (select u.referenced_table_name from information_schema.key_column_usage u where u.table_schema = ?1 and u.table_name = ?2 and u.column_name = c.column_name and u.referenced_table_name is not null limit 1)
+from information_schema.columns c where c.table_schema = ?1 and c.table_name = ?2 and c.extra not like '%INVISIBLE%' order by c.ordinal_position
+"#
+
+pub const MYSQL_DIAGRAM: str = r#"
+select c.table_schema, c.table_name, c.column_name, c.column_type, c.is_nullable = 'YES', c.column_key = 'PRI', c.column_key = 'UNI', u.referenced_table_schema, u.referenced_table_name, u.referenced_column_name
+from information_schema.columns c left join information_schema.key_column_usage u on u.table_schema = c.table_schema and u.table_name = c.table_name and u.column_name = c.column_name and u.referenced_table_name is not null
+where c.table_schema not in ('information_schema', 'mysql', 'performance_schema', 'sys') order by not (c.table_schema <=> database()), c.table_schema, c.table_name, c.ordinal_position
+"#

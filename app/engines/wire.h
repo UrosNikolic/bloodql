@@ -1,0 +1,36 @@
+// A plain or encrypted connection to a server, for the engines that speak their own protocol.
+#pragma once
+#include "engine.h"
+#include "tunnel.h"
+
+#include <openssl/ssl.h>
+
+typedef struct {
+    int fd;
+    SSL *ssl;
+    SSL_CTX *ctx;
+    Tunnel *tunnel;
+    // Bytes that have arrived and are not used yet.
+    char *data;
+    size_t from, to;
+} Wire;
+
+// The value of one setting in a connection text, or `otherwise`. The caller frees it.
+char *wire_setting(const char *target, const char *name, const char *otherwise);
+bool wire_wants_tls(const char *target);
+
+// Connects, through SSH when the session says so. On failure `r` says why and nothing is left open.
+bool wire_open(Wire *w, Session *s, const char *port, Result *r);
+// Like the one above, but through the tunnel another connection already has.
+bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunnel, Result *r);
+bool wire_encrypt(Wire *w, Session *s, Result *r);
+// Until this is called, a silent server is given up on after ten seconds.
+void wire_be_patient(Wire *w);
+void wire_close(Wire *w);
+// Whether the server has hung up while nothing was asked of it.
+bool wire_gone(Wire *w);
+
+bool wire_send(Wire *w, const void *data, size_t len);
+// Reads what has arrived, at least one byte. Returns 0 when the connection is over.
+size_t wire_some(Wire *w, void *out, size_t room);
+bool wire_exactly(Wire *w, void *out, size_t len);

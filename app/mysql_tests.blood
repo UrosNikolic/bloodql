@@ -1,0 +1,256 @@
+/// Runs against the lab's three MySQL servers. `bin/lab up` starts them.
+namespace bloodql.catalog
+
+priv fn on_mysql(port: str, database: str) -> u64 needs { bloodql.db.Engines } {
+    bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='$database' user='root' sslmode='disable'", "lab-only", "", "", "")
+}
+
+priv fn did(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, mode, 100_000, list)
+    bloodql.db.wait()
+}
+
+priv fn asked(s: u64, sql: str) -> str needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [bloodql.db.Statement.of(sql)])
+    defer bloodql.db.Engines.free(r.handle)
+    if r.status != .Ok { return r.failure.message.clone() }
+    bloodql.db.cell(r.handle, 0, 0) ?? "null"
+}
+
+@tag("lab")
+test "MY-01 signs in every way, with and without encryption" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            for tls in ["disable", "require"] {
+                let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='reader' sslmode='$tls'", "lab-reader", "", "", "")
+                defer bloodql.db.Engines.close(s)
+                assert asked(s, "select count(*) from orders") == "10000"
+                assert (asked(s, "select variable_value from performance_schema.session_status where variable_name = 'Ssl_version'") == "") == (tls == "disable")
+            }
+            let wrong = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' user='reader' sslmode='require'", "nope", "", "", "")
+            defer bloodql.db.Engines.close(wrong)
+            let r = did(wrong, .Read, [bloodql.db.Statement.of("select 1")])
+            assert r.status == .Lost
+            assert r.failure.code == "28P01"
+            bloodql.db.Engines.free(r.handle)
+        }
+        let old = bloodql.db.Engines.open(3, "host='127.0.0.1' port='56484' dbname='shop' user='old_way' sslmode='disable'", "lab-old", "", "", "")
+        defer bloodql.db.Engines.close(old)
+        assert asked(old, "select 1") == "1"
+    }
+}
+
+@tag("lab")
+test "SAFE-03 a read only MySQL session refuses every way of writing" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = on_mysql(port, "objects")
+            defer bloodql.db.Engines.close(s)
+            for trick in [
+                "delete from plain", "update plain set note = 'x'", "insert into plain values (2, 'x')", "create table sneaky (id int)", "drop table plain", "truncate plain",
+                "with gone as (select 1) delete from plain", "/* select */ delete from plain", "/*! delete from plain */", "select 1; delete from plain", "call sneaky()", "/*!50000 call sneaky() */", "(select 1) ; call sneaky()",
+                "set transaction read write", "set global max_connections = 10", "commit", "begin", "prepare x from 'call sneaky()'", "execute x", "do release_all_locks()", "explain analyze delete from plain",
+                "select * from plain into outfile '/var/lib/mysql-files/x'", "select 1 into /* x */ dumpfile '/var/lib/mysql-files/x'", "load data local infile '/etc/hostname' into table plain", "kill 1", "flush tables", "grant all on *.* to reader", "analyze table plain",
+            ] {
+                let r = did(s, .Read, [bloodql.db.Statement.of(trick)])
+                assert "${r.status} $trick" == "Status.Error $trick"
+                bloodql.db.Engines.free(r.handle)
+            }
+            assert asked(s, "select concat(count(*), ' ', max(note)) from plain") == "1 still here"
+            assert asked(s, "-- a note\n/* another */ (select 5)") == "5"
+            assert asked(s, "select 'into outfile'") == "into outfile"
+        }
+    }
+}
+
+@tag("lab")
+test "MY-08 a batch changes everything or nothing, and a stopped question leaves the session working" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = on_mysql(port, "shop")
+            defer bloodql.db.Engines.close(s)
+            let made = did(s, .Plain, [bloodql.db.Statement.of("drop table if exists batch_test"), bloodql.db.Statement.of("create table batch_test (id int primary key, n int)"), bloodql.db.Statement.of("insert into batch_test values (1, 1), (2, 2)")])
+            assert made.failure.message == ""
+            bloodql.db.Engines.free(made.handle)
+            let fine = bloodql.db.Statement { sql: "update batch_test set n = ?1 where id = ?2", values: [.Some("9"), .Some("1")], expected: .Some(1) }
+            let lost = bloodql.db.Statement { sql: "update batch_test set n = ?1 where id = ?2", values: [.None, .Some("77")], expected: .Some(1) }
+            let r = did(s, .Whole, [fine.clone(), move lost])
+            assert r.failure.code == "conflict"
+            assert r.failure.statement == 1
+            bloodql.db.Engines.free(r.handle)
+            assert asked(s, "select sum(n) from batch_test") == "3"
+            // The second time nothing is different any more, and that still counts as the row being found.
+            for _ in 0..2 {
+                let ok = did(s, .Whole, [fine.clone()])
+                assert ok.failure.message == ""
+                bloodql.db.Engines.free(ok.handle)
+            }
+            assert asked(s, "select sum(n) from batch_test") == "11"
+            bloodql.db.Engines.free(did(s, .Plain, [bloodql.db.Statement.of("drop table batch_test")]).handle)
+
+            assert bloodql.db.run(s, 5, .Read, 0, [bloodql.db.Statement.of("select count(*) from orders a, orders b, orders c")])
+            bloodql.db.Engines.wait(200)
+            bloodql.db.Engines.cancel(s, 5)
+            let stopped = bloodql.db.wait()
+            assert stopped.status == .Stopped
+            assert stopped.micros < 5_000_000
+            bloodql.db.Engines.free(stopped.handle)
+            assert asked(s, "select 1") == "1"
+
+            let cut = did(s, .Read, [bloodql.db.Statement.of("select a.id from orders a, orders b")])
+            assert cut.status == .Ok
+            assert cut.truncated
+            assert cut.rows == 100_000
+            bloodql.db.Engines.free(cut.handle)
+            for _ in 0..20 { assert asked(s, "select 1") == "1" }
+        }
+    }
+}
+
+@tag("lab")
+test "MY-04 every type is shown, compared and saved without change" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = on_mysql(port, "shop")
+            defer bloodql.db.Engines.close(s)
+            for one in ["drop table if exists type_test", "create table type_test like every_type", "set session sql_mode = ''", "insert into type_test select * from every_type"] {
+                let r = did(s, .Plain, [bloodql.db.Statement.of(one)])
+                assert r.failure.message == ""
+                bloodql.db.Engines.free(r.handle)
+            }
+            let list = did(s, .Read, [fields_statement(.MySql, Object { schema: "shop", name: "type_test" })])
+            assert list.failure.message == ""
+            let all = fields(list.handle, list.rows)
+            bloodql.db.Engines.free(list.handle)
+            assert all.len() == 26
+            assert all[0].primary && !all[0].nullable
+            assert all[1].kind == "tinyint(1)"
+            let rows = did(s, .Read, [bloodql.db.Statement.of("select * from type_test order by id")])
+            let work: Vec<bloodql.db.Statement> = []
+            for r in 0..rows.rows {
+                for i in 1..all.len() {
+                    if bloodql.edits.refused(.MySql, all[i].kind) is .Some(_) { continue }
+                    let value = bloodql.db.cell(rows.handle, r, i)
+                    // Each value has to be found again exactly, and then goes back in as it was.
+                    let e = bloodql.edits.Edit { connection: "c", path: "`shop`.`type_test`", table: "type_test", act: .Change, keys: [bloodql.edits.Part { column: "id", old: bloodql.db.cell(rows.handle, r, 0) }] }
+                    e.parts.push(bloodql.edits.Part { column: all[i].name.clone(), old: value.clone(), new: value.clone() })
+                    let zero = match value { .Some(text) => std.text.starts_with(text, "0000-00-00"), .None => false }
+                    if zero { continue }
+                    let saved = did(s, .Whole, [e.statement(.MySql)])
+                    assert "${all[i].name} ${value ?? "null"} ${saved.failure.message}" == "${all[i].name} ${value ?? "null"} "
+                    bloodql.db.Engines.free(saved.handle)
+                }
+            }
+            bloodql.db.Engines.free(rows.handle)
+            assert asked(s, "select count(*) from (select * from every_type union select * from type_test) x") == "3"
+            // A server that is not strict would turn this into question marks.
+            let e = bloodql.edits.Edit { connection: "c", path: "`shop`.`type_test`", table: "type_test", act: .Change, keys: [bloodql.edits.Part { column: "id", old: .Some("2") }] }
+            e.set("a_latin", .Some("café"), .Some("日本"))
+            let r = did(s, .Whole, [e.statement(.MySql)])
+            assert r.status == .Error
+            bloodql.db.Engines.free(r.handle)
+            assert asked(s, "select a_latin from type_test where id = 2") == "café"
+            assert asked(s, "select @@session.sql_mode") == ""
+            bloodql.db.Engines.free(did(s, .Plain, [bloodql.db.Statement.of("drop table type_test")]).handle)
+        }
+    }
+}
+
+@tag("lab")
+test "MY-09 an error says where it is" {
+    provide { bloodql.db.Engines } {
+        let s = on_mysql("56490", "shop")
+        defer bloodql.db.Engines.close(s)
+        for (sql, at) in [("select '日', totl from orders", 13u32), ("select 1\nfrm x", 14u32), ("select * from ordrs", 15u32), ("select (1", 10u32)] {
+            let r = did(s, .Read, [bloodql.db.Statement.of(sql)])
+            assert r.status == .Error
+            assert "$sql ${r.failure.position}" == "$sql $at"
+            bloodql.db.Engines.free(r.handle)
+        }
+    }
+}
+
+priv fn known_of(s: u64, o: Object) -> Vec<Fact> needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [inside_statement(.MySql, o)])
+    assert "${o.kind} ${r.failure.message}" == "${o.kind} "
+    let out = facts(r.handle, r.rows)
+    bloodql.db.Engines.free(r.handle)
+    if script_statement(.MySql, o) is .Some(more) {
+        let next = did(s, .Read, [more.clone()])
+        assert "${o.kind} ${next.failure.message}" == "${o.kind} "
+        add_script(mut out, next)
+        bloodql.db.Engines.free(next.handle)
+    }
+    out
+}
+
+priv fn find_fact(all: [Fact], section: str, name: str) -> str {
+    for f in all { if f.section == section && f.name == name { return "${f.kind}|${f.detail}|${f.value}|${f.note}" } }
+    "missing"
+}
+
+priv fn find_object(all: [Object], kind: str, name: str) -> Object {
+    for o in all { if o.kind == kind && o.name == name { return o.clone() } }
+    Object { name: "missing $kind $name" }
+}
+
+@tag("lab")
+test "OBJ-08 shows every database and every kind of thing in MySQL, and what is inside each" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = on_mysql(port, "objects")
+            defer bloodql.db.Engines.close(s)
+            let r = did(s, .Read, [bloodql.db.Statement.of(contents_sql(.MySql))])
+            assert r.failure.message == ""
+            let has = contents(r.handle, r.rows)
+            bloodql.db.Engines.free(r.handle)
+            assert has.schemas == ["objects", "Odd `one", "shop"]
+            for want in [("table", "people"), ("partitioned table", "events"), ("table", "Table `日"), ("view", "adults"), ("function", "doubled"), ("procedure", "rename_person"), ("trigger", "people_upper"), ("event", "tidy"), ("user", "reader"), ("user", "watcher")] {
+                let (kind, name) = want
+                assert find_object(has.objects, kind, name).name == name
+            }
+            for o in has.objects {
+                let known = known_of(s, o)
+                assert known.len() > 0
+                let last = known[known.len() - 1].clone()
+                assert "${o.kind} ${o.name} ${last.section}" == "${o.kind} ${o.name} Definition"
+                assert "${o.name} ${last.value != ""}" == "${o.name} true"
+                assert !std.text.contains(last.value, "$$A$$")
+            }
+            let people = known_of(s, find_object(has.objects, "table", "people"))
+            assert find_fact(people, "Columns", "id") == "int unsigned|required, numbered||Counted up by itself"
+            assert find_fact(people, "Columns", "big_name") == "varchar(100)|computed and stored|upper(`name`)|"
+            assert find_fact(people, "Columns", "secret") == "int|hidden|7|"
+            assert std.text.contains(find_fact(people, "Columns", "email"), "collation latin1_bin")
+            assert find_fact(people, "Keys and rules", "") == "primary key||(id)|"
+            assert std.text.contains(find_fact(people, "Keys and rules", "loose"), "not checked")
+            assert find_fact(people, "Indexes", "by_name") == "btree||(name(10), born desc)|"
+            assert std.text.contains(find_fact(people, "Indexes", "by_lower"), "lower(")
+            assert find_fact(people, "Indexes", "unused") == "btree|hidden|(born)|"
+            assert find_fact(people, "Indexes", "by_place") == "spatial||(place)|"
+            assert std.text.contains(find_fact(people, "Definition", ""), "create trigger `people_upper` before insert")
+            assert find_fact(known_of(s, find_object(has.objects, "table", "pets")), "Keys and rules", "owned") == "foreign key|on delete cascade|(owner_id) references people(id)|"
+            assert find_fact(known_of(s, find_object(has.objects, "table", "toys")), "Keys and rules", "of_pet") == "foreign key|on delete set null|(owner_id, pet_number) references pets(owner_id, number)|"
+            assert find_fact(known_of(s, find_object(has.objects, "table", "plain")), "Storage", "Undo") != "missing"
+            assert std.text.contains(find_fact(known_of(s, find_object(has.objects, "partitioned table", "events")), "Partitions", "old"), "less than 2026")
+            assert find_fact(known_of(s, find_object(has.objects, "procedure", "rename_person")), "Takes", "new_name") == "varchar(100)|inout||"
+
+            let picture = did(s, .Read, [bloodql.diagram.statement(.MySql)])
+            assert picture.failure.message == ""
+            let d = bloodql.diagram.read(picture.handle, picture.rows)
+            bloodql.db.Engines.free(picture.handle)
+            assert d.links.len() == 5
+        }
+    }
+}
+
+test "MY-10 a MySQL edit is written safely and compares the old value" {
+    let e = bloodql.edits.Edit { connection: "c", path: "`shop`.`orders`", table: "orders", act: .Change, keys: [bloodql.edits.Part { column: "id", old: .Some("42") }] }
+    e.set("a`b", .Some("x"), .Some("it's \\ here"))
+    assert e.statement(.MySql).sql == "update `shop`.`orders` set `a``b` = ?1 where `id` = ?2 and cast(cast(`a``b` as char) as binary) <=> cast(?3 as binary)"
+    assert e.sql(.MySql) == "update `shop`.`orders` set `a``b` = 'it''s \\\\ here'\nwhere `id` = '42';"
+    assert bloodql.edits.refused(.MySql, "varbinary(16)") is .Some(_)
+    assert bloodql.edits.refused(.MySql, "varchar(16)") is .None
+    assert bloodql.edits.wrong(.MySql, "bigint unsigned", "x") is .Some(_)
+    assert bloodql.edits.wrong(.MySql, "enum('int')", "x") is .None
+}

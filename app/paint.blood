@@ -1,0 +1,493 @@
+/// Gives everything on a board its place and draws it into marks.
+namespace bloodql.board
+
+/// Where the kids of a line go. Rows and columns share out their room, and layers let everybody choose.
+const LAYER: u64 = 0
+const ROW: u64 = 1
+const COLUMN: u64 = 2
+
+/// The room something wants. Below zero it takes a share of what is left.
+@derive(Copy)
+struct Want { w: f64, h: f64 }
+
+const LEADING: f64 = 1.4
+
+fn is_table_line(p: Program, line: u64) -> Option<u64> { setting(p, line, "sql") }
+
+/// Makes the rows of the SQL inside a line known under their names. Says whether there was any.
+fn bring_rows(p: Program, mut st: Stage, tables: [Table], line: u64) -> bool fails { Wrong } {
+    let .Some(sql) = is_table_line(p, line) else { return false }
+    let items: Vec<Val> = []
+    let names: Vec<Val> = []
+    let kinds: Vec<Val> = []
+    let here = false
+    for (one, table) in st.given {
+        if one != sql { continue }
+        here = true
+        for k in 0..tables[table].rows { items.push(.Rec { table, row: k }) }
+        for n in tables[table].names { names.push(.Text { s: n.clone() }) }
+        for n in tables[table].kinds { kinds.push(.Text { s: n.clone() }) }
+    }
+    step(mut st, items.len(), p.lines[line].from)?
+    put_var(mut st, "rows", .List { items })
+    put_var(mut st, "columns", .List { items: names })
+    put_var(mut st, "kinds", .List { items: kinds })
+    put_var(mut st, "loading", .Yes { b: !here })
+    true
+}
+
+/// Goes through lines, repeats what repeats, and gives every element its place.
+fn go(p: Program, mut st: Stage, t: Tints, tables: [Table], all: [u64], room: Area, mut flow: Flow) fails { Wrong } {
+    let before = st.vars.len()
+    // Whether the last if was taken, for the else that follows.
+    let taken = true
+    for i in all {
+        let l: view Line = p.lines[i]
+        step(mut st, 1, l.from)?
+        if l.name == "let" {
+            if l.values.len() != 1 { fail Wrong { at: l.from, why: "let needs one value." } }
+            let v = if l.names.len() > 1 { Val.Work { line: i } } else { eval(p, mut st, t, tables, l.values[0])? }
+            put_var(mut st, l.names[0], move v)
+        } else if l.name == "for" {
+            if l.values.len() != 1 { fail Wrong { at: l.from, why: "for needs one list to go through." } }
+            let v = eval(p, mut st, t, tables, l.values[0])?
+            let items = match move v { .List { items } => move items, .Num { n } => { let c: Vec<Val> = []; for k in 0..(if n > 0.0 && n < 100000.0 { n.to_u64() } else { 0 }) { c.push(.Num { n: k.to_f64() }) }; move c }, _ => { let none: Vec<Val> = []; move none } }
+            let mark = st.vars.len()
+            for k in 0..items.len() {
+                put_var(mut st, l.names[0], items[k].clone())
+                if l.names.len() > 1 { put_var(mut st, l.names[1], .Num { n: k.to_f64() }) }
+                go(p, mut st, t, tables, l.inside, room, mut flow)?
+                drop_vars(mut st, mark)
+            }
+        } else if l.name == "if" {
+            if l.values.len() != 1 { fail Wrong { at: l.from, why: "if needs one question." } }
+            taken = truth(eval(p, mut st, t, tables, l.values[0])?)
+            if taken { go(p, mut st, t, tables, l.inside, room, mut flow)? }
+        } else if l.name == "else" {
+            if taken { continue }
+            taken = if l.names.len() > 0 && l.values.len() == 1 { truth(eval(p, mut st, t, tables, l.values[0])?) } else { true }
+            if taken { go(p, mut st, t, tables, l.inside, room, mut flow)? }
+        } else if l.name == "slot" {
+            // What was written inside the component's own block, with the names that are known there.
+            if st.calls.len() == 0 { fail Wrong { at: l.from, why: "slot only makes sense inside a component." } }
+            let c = st.calls[st.calls.len() - 1]
+            let line = c.line
+            let mine = st.frame
+            let back = Called { line, frame: c.frame }
+            let _ = st.calls.pop() catch { _ => return }
+            st.frame = back.frame
+            go(p, mut st, t, tables, p.lines[line].inside, room, mut flow)?
+            st.frame = mine
+            st.calls.push(back)
+        } else if has_word(ELEMENTS, l.name) || component(p, l.name) is .Some(_) {
+            place(p, mut st, t, tables, i, room, mut flow)?
+        } else if has_word(SETTINGS, l.name) || l.name == "component" || l.name == "prop" || l.name == "sql" || l.name == "about" || !l.block {
+            // It says something about the line around it, which reads it by itself.
+            ()
+        } else { fail Wrong { at: l.from, why: unknown(p, l.name) } }
+    }
+    // Inside a loop or an if the names go away again. Kids of one element see what came before them.
+    drop_vars(mut st, before)
+}
+
+/// Names that are near a wrong one.
+fn unknown(p: Program, name: str) -> str {
+    let best = ""
+    let least = 3u64
+    let all: Vec<str> = []
+    for one in std.text.split(std.text.trim(ELEMENTS), " ") { all.push(one.clone()) }
+    for i in p.top { if p.lines[i].name == "component" { all.push(p.lines[i].names[0].clone()) } }
+    for one in all { let d = apart(one, name); if d < least { least = d; best = one.clone() } }
+    if best == "" { "There is nothing called $name." } else { "There is nothing called $name. Did you mean $best?" }
+}
+
+/// How many letters have to change to get from one word to another.
+fn apart(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for k in 0..b.len() + 1 { row.push(k) }
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for k in 0..b.len() {
+            let next = std.num.min<u64>(std.num.min<u64>(row[k] + 1, row[k + 1] + 1), corner + (if a.byte(i) == b.byte(k) { 0 } else { 1 }))
+            corner = row[k + 1]
+            row[k + 1] = next
+        }
+    }
+    row[b.len()]
+}
+
+/// Starts a component: its settings become names, and its lines are drawn instead of the call.
+fn enter(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, made: u64) fails { Wrong } {
+    if st.calls.len() >= 24 { fail Wrong { at: p.lines[line].from, why: "${p.lines[line].name} uses itself without an end." } }
+    let l: view Line = p.lines[line]
+    let c: view Line = p.lines[made]
+    let mark = st.vars.len()
+    let given: Vec<(str, Val)> = []
+    // The values are worked out where the call stands, before its own names begin.
+    let own = bring_rows(p, mut st, tables, line)?
+    if value_of(p, mut st, t, tables, line, "rows")? is .Some(v) { given.push(("rows", move v)) }
+    if own { for name in ["rows", "columns", "kinds", "loading"] { if lookup(st, name) is .Some(k) { given.push((name.clone(), st.vars[k].val.clone())) } } }
+    if first_pair(p, line) == 1 { given.push(("title", eval(p, mut st, t, tables, l.values[0])?)) }
+    for i in c.inside {
+        let one: view Line = p.lines[i]
+        if one.name != "prop" { continue }
+        if value_of(p, mut st, t, tables, line, one.names[0])? is .Some(v) { given.push((one.names[0].clone(), move v)) }
+    }
+    check_settings(p, line, made)?
+    drop_vars(mut st, mark)
+    st.calls.push(Called { line, frame: st.frame })
+    st.frames += 1
+    st.frame = st.frames
+    for (name, v) in given { put_var(mut st, name, v.clone()) }
+    for i in c.inside {
+        let one: view Line = p.lines[i]
+        if one.name != "prop" { continue }
+        let has = false
+        for (name, _v) in given { if name == one.names[0] { has = true } }
+        if has { continue }
+        let v = if one.values.len() == 1 { eval(p, mut st, t, tables, one.values[0])? } else { Val.Nothing }
+        put_var(mut st, one.names[0], move v)
+    }
+    if lookup(st, "title") is .None { put_var(mut st, "title", .Text { s: "" }) }
+    for name in ["rows", "columns", "kinds"] { if lookup(st, name) is .None { let none: Vec<Val> = []; put_var(mut st, name, .List { items: none }) } }
+}
+
+fn leave(mut st: Stage, mark: u64) {
+    let c = st.calls.pop() catch { _ => return }
+    st.frame = c.frame
+    drop_vars(mut st, mark)
+}
+
+/// Says so when a setting has a name the component does not know.
+fn check_settings(p: Program, line: u64, made: u64) fails { Wrong } {
+    let known = " title w h x y width height sql about grow tip behind connection rows "
+    for i in p.lines[made].inside { if p.lines[i].name == "prop" { known.push("${p.lines[i].names[0]} ") } }
+    let l: view Line = p.lines[line]
+    let k = first_pair(p, line)
+    while k + 1 < l.values.len() {
+        let e: view Expr = p.exprs[l.values[k]]
+        if e.what != .Word || !has_word(known, e.text) { fail Wrong { at: e.at, why: "${l.name} has no setting called ${text_or(e)}. It has${known}" } }
+        k += 2
+    }
+    for i in l.inside {
+        let one: view Line = p.lines[i]
+        if one.block || has_word(" let for if else slot ", one.name) || has_word(ELEMENTS, one.name) || component(p, one.name) is .Some(_) { continue }
+        if !has_word(known, one.name) { fail Wrong { at: one.from, why: "${l.name} has no setting called ${one.name}. It has${known}" } }
+    }
+}
+
+fn text_or(e: Expr) -> str { if e.text == "" { "this" } else { e.text.clone() } }
+
+fn way_of(name: str) -> u64 { if name == "row" { ROW } else if name == "column" || name == "box" { COLUMN } else { LAYER } }
+
+fn pad_of(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64) -> (f64, f64, f64, f64) fails { Wrong } {
+    let .Some(v) = value_of(p, mut st, t, tables, line, "pad")? else { return (0.0, 0.0, 0.0, 0.0) }
+    let n = numbers(v)
+    if n.len() >= 4 { (n[0], n[1], n[2], n[3]) } else if n.len() == 2 { (n[0], n[1], n[0], n[1]) } else if n.len() == 1 { (n[0], n[0], n[0], n[0]) } else { (0.0, 0.0, 0.0, 0.0) }
+}
+
+fn words_of(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64) -> (str, f64, u64) fails { Wrong } {
+    let text = if first_pair(p, line) == 1 { text_of(eval(p, mut st, t, tables, p.lines[line].values[0])?) } else { "" }
+    let size = length(p, mut st, t, tables, line, "size", 0.0)? ?? 13.0
+    let weight = match value_of(p, mut st, t, tables, line, "weight")? { .Some(v) => match text_of(v) { "medium" => 1u64, "bold" => 2u64, "semibold" => 2u64, "code" => 3u64, _ => 0u64 }, .None => 0u64 }
+    (text, size, weight)
+}
+
+/// How much room a line would like, inside the given one.
+fn want(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, room: Area) -> Want fails { Wrong } {
+    let l: view Line = p.lines[line]
+    let grow = 0.0 - (length(p, mut st, t, tables, line, "grow", 0.0)? ?? 1.0)
+    let w = length(p, mut st, t, tables, line, "w", room.w)?
+    let h = length(p, mut st, t, tables, line, "h", room.h)?
+    if w is .Some(a) { if h is .Some(b) { return Want { w: a, h: b } } }
+    let own = if l.name == "text" {
+        let (text, size, weight) = words_of(p, mut st, t, tables, line)?
+        let wrap = match value_of(p, mut st, t, tables, line, "wrap")? { .Some(v) => truth(v), .None => false }
+        if wrap { let lines = wrapped(text, w ?? room.w, size, weight); Want { w: grow, h: lines.len().to_f64() * size * LEADING } } else {
+            Want { w: text_width(text, size, weight) + 0.5, h: size * LEADING }
+        }
+    } else if l.name == "row" || l.name == "column" || (l.name == "box" && has_kids(p, line)) {
+        let mark = st.vars.len()
+        let (left, top, right, bottom) = pad_of(p, mut st, t, tables, line)?
+        let inner = Area { x: 0.0, y: 0.0, w: (w ?? room.w) - left - right, h: (h ?? room.h) - top - bottom }
+        let _ = bring_rows(p, mut st, tables, line)?
+        put_size(mut st, inner)
+        let gap = length(p, mut st, t, tables, line, "gap", 0.0)? ?? 0.0
+        let out = sum_up(p, mut st, t, tables, l.inside, inner, way_of(l.name), gap)?
+        drop_vars(mut st, mark)
+        Want { w: if out.w < 0.0 { grow } else { out.w + left + right }, h: if out.h < 0.0 { grow } else { out.h + top + bottom } }
+    } else if component(p, l.name) is .Some(made) {
+        let mark = st.vars.len()
+        enter(p, mut st, t, tables, line, made)?
+        put_size(mut st, room)
+        let out = sum_up(p, mut st, t, tables, p.lines[made].inside, room, COLUMN, 0.0)?
+        leave(mut st, mark)
+        Want { w: if out.w < 0.0 { grow } else { out.w }, h: if out.h < 0.0 { grow } else { out.h } }
+    } else { Want { w: grow, h: grow } }
+    Want { w: w ?? own.w, h: h ?? own.h }
+}
+
+fn put_size(mut st: Stage, a: Area) {
+    put_var(mut st, "w", .Num { n: if a.w > 0.0 { a.w } else { 0.0 } })
+    put_var(mut st, "h", .Num { n: if a.h > 0.0 { a.h } else { 0.0 } })
+}
+
+fn has_kids(p: Program, line: u64) -> bool {
+    for i in p.lines[line].inside { if has_word(" for if slot ", p.lines[i].name) || has_word(ELEMENTS, p.lines[i].name) || component(p, p.lines[i].name) is .Some(_) { return true } }
+    false
+}
+
+/// What several things want together, one after another or side by side.
+fn sum_up(p: Program, mut st: Stage, t: Tints, tables: [Table], all: [u64], room: Area, way: u64, gap: f64) -> Want fails { Wrong } {
+    let f = Flow { way, gap, only_measure: true }
+    go(p, mut st, t, tables, all, room, mut f)?
+    let along = 0.0
+    let across = 0.0
+    let open_along = false
+    let open_across = false
+    for k in 0..f.sizes.len() {
+        if f.sizes[k] < 0.0 { open_along = true } else { along += f.sizes[k] }
+        if f.other[k] < 0.0 { open_across = true } else { across = std.f64.max(across, f.other[k]) }
+    }
+    if f.sizes.len() > 1 { along += gap * (f.sizes.len() - 1).to_f64() }
+    let a = if open_along { -1.0 } else { along }
+    let b = if open_across { -1.0 } else { across }
+    if way == ROW { Want { w: a, h: b } } else { Want { w: b, h: a } }
+}
+
+/// Lines and columns: works out who gets how much, then draws everybody.
+fn arrange(p: Program, mut st: Stage, t: Tints, tables: [Table], all: [u64], room: Area, way: u64, gap: f64, whole: bool) fails { Wrong } {
+    let f = Flow { way, gap }
+    if way != LAYER {
+        f.only_measure = true
+        let mark = st.marks.len()
+        go(p, mut st, t, tables, all, room, mut f)?
+        assert mark == st.marks.len()
+        // The one thing a component is made of fills all of its room.
+        if whole && f.sizes.len() == 1 { f.sizes[0] = -1.0 }
+        let left = (if way == ROW { room.w } else { room.h }) - gap * (if f.sizes.len() > 0 { f.sizes.len() - 1 } else { 0 }).to_f64()
+        let shares = 0.0
+        for n in f.sizes { if n < 0.0 { shares -= n } else { left -= n } }
+        for k in 0..f.sizes.len() { if f.sizes[k] < 0.0 { f.sizes[k] = if left > 0.0 { left * (0.0 - f.sizes[k]) / shares } else { 0.0 } } }
+        f.only_measure = false
+        f.next = 0
+        f.at = 0.0
+    }
+    go(p, mut st, t, tables, all, room, mut f)?
+}
+
+fn place(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, room: Area, mut flow: Flow) fails { Wrong } {
+    if flow.only_measure {
+        let n = want(p, mut st, t, tables, line, room)?
+        // Whoever says grow takes a share, also when its own size is known.
+        let fixed_size = length(p, mut st, t, tables, line, if flow.way == ROW { "w" } else { "h" }, 1.0)?
+        let grow = length(p, mut st, t, tables, line, "grow", 0.0)?
+        let own = if flow.way == ROW { n.w } else { n.h }
+        flow.sizes.push(if fixed_size is .None { match grow { .Some(g) => if g > 0.0 { 0.0 - g } else { own }, .None => own } } else { own })
+        flow.other.push(if flow.way == ROW { n.h } else { n.w })
+        return
+    }
+    let area = room
+    if flow.way == LAYER {
+        let x = length(p, mut st, t, tables, line, "x", room.w)? ?? 0.0
+        let y = length(p, mut st, t, tables, line, "y", room.h)? ?? 0.0
+        let n = if p.lines[line].name == "text" { want(p, mut st, t, tables, line, room)? } else { Want { w: length(p, mut st, t, tables, line, "w", room.w)? ?? -1.0, h: length(p, mut st, t, tables, line, "h", room.h)? ?? -1.0 } }
+        area = Area { x: room.x + x, y: room.y + y, w: if n.w < 0.0 { room.w - x } else { n.w }, h: if n.h < 0.0 { room.h - y } else { n.h } }
+    } else {
+        let size = flow.sizes[flow.next]
+        flow.next += 1
+        if flow.way == ROW {
+            let h = length(p, mut st, t, tables, line, "h", room.h)? ?? room.h
+            area = Area { x: room.x + flow.at, y: room.y + (if h < room.h { (room.h - h) / 2.0 } else { 0.0 }), w: size, h }
+        } else {
+            let w = length(p, mut st, t, tables, line, "w", room.w)? ?? room.w
+            area = Area { x: room.x, y: room.y + flow.at, w, h: size }
+        }
+        flow.at += size + flow.gap
+    }
+    draw(p, mut st, t, tables, line, area, flow.way == LAYER)?
+}
+
+fn mark(mut st: Stage, at: u64, move m: Mark) fails { Wrong } {
+    if st.marks.len() >= MOST_MARKS { fail Wrong { at, why: "This draws more than ${MOST_MARKS} things. Group the rows in the SQL, or show fewer." } }
+    st.marks.push(move m)
+}
+
+fn spots(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, area: Area) -> Vec<Spot> fails { Wrong } {
+    let out: Vec<Spot> = []
+    let v = value_of(p, mut st, t, tables, line, "points")?
+    if v is .Some(all) { if all is .List { items } {
+        step(mut st, items.len(), p.lines[line].from)?
+        for one in items {
+            // A point without a place is left out.
+            let x = number_of(item(tables, one, .Num { n: 0.0 }))
+            let y = number_of(item(tables, one, .Num { n: 1.0 }))
+            if x is .Some(a) { if y is .Some(b) { out.push(Spot { x: area.x + a, y: area.y + b }) } }
+        }
+    } }
+    out
+}
+
+fn draw(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, area: Area, free: bool) fails { Wrong } {
+    let l: view Line = p.lines[line]
+    if component(p, l.name) is .Some(made) {
+        if !has_word(ELEMENTS, l.name) {
+            let before = st.vars.len()
+            enter(p, mut st, t, tables, line, made)?
+            put_size(mut st, area)
+            arrange(p, mut st, t, tables, p.lines[made].inside, area, COLUMN, 0.0, true)?
+            leave(mut st, before)
+            return
+        }
+    }
+    match l.name {
+        "text" => {
+            let (text, size, weight) = words_of(p, mut st, t, tables, line)?
+            let ink = color_of(p, mut st, t, tables, line, "color")? ?? t.ink
+            let align = match value_of(p, mut st, t, tables, line, "align")? { .Some(v) => text_of(v), .None => "" }
+            let wrap = match value_of(p, mut st, t, tables, line, "wrap")? { .Some(v) => truth(v), .None => false }
+            let width = length(p, mut st, t, tables, line, "w", area.w)?
+            let lines: Vec<str> = if wrap { wrapped(text, area.w, size, weight) } else { [if free && width is .None { text.clone() } else { fit(text, area.w, size, weight) }] }
+            // In a layer x is the start, the middle or the end of the text, and y its middle if asked for.
+            let high = match value_of(p, mut st, t, tables, line, "valign")? { .Some(v) => text_of(v), .None => if free { "top" } else { "center" } }
+            let tall = lines.len().to_f64() * size * LEADING
+            let top = area.y + (if high == "center" { if free { 0.0 - tall / 2.0 } else { (area.h - tall) / 2.0 } } else if high == "bottom" { if free { 0.0 - tall } else { area.h - tall } } else { 0.0 })
+            for k in 0..lines.len() {
+                if lines[k] == "" { continue }
+                let w = text_width(lines[k], size, weight)
+                let spare = if free && width is .None { 0.0 - w } else { area.w - w }
+                let x = area.x + (if align == "center" { spare / 2.0 } else if align == "end" { spare } else { 0.0 })
+                mark(mut st, l.from, .Words { x, y: top + (k.to_f64() + 0.5) * size * LEADING, w, text: lines[k].clone(), size, weight, color: ink })?
+            }
+        }
+        "stroke" => {
+            let points = spots(p, mut st, t, tables, line, area)?
+            if points.len() == 0 {
+                let x1 = length(p, mut st, t, tables, line, "x1", area.w)? ?? 0.0
+                let y1 = length(p, mut st, t, tables, line, "y1", area.h)? ?? 0.0
+                let x2 = length(p, mut st, t, tables, line, "x2", area.w)? ?? x1
+                let y2 = length(p, mut st, t, tables, line, "y2", area.h)? ?? y1
+                // Two ends in the same place are nothing to draw.
+                if x1 != x2 || y1 != y2 { points = [Spot { x: area.x + x1, y: area.y + y1 }, Spot { x: area.x + x2, y: area.y + y2 }] }
+            }
+            if points.len() < 2 { return }
+            let thick = length(p, mut st, t, tables, line, "thick", 0.0)? ?? 1.0
+            let dash = match value_of(p, mut st, t, tables, line, "dash")? { .Some(v) => truth(v), .None => false }
+            let ink = color_of(p, mut st, t, tables, line, "color")? ?? t.ink
+            step(mut st, points.len(), l.from)?
+            mark(mut st, l.from, .Stroke { points, color: ink, thick, dash })?
+        }
+        "shape" => {
+            let points = spots(p, mut st, t, tables, line, area)?
+            if points.len() < 2 { return }
+            let base = length(p, mut st, t, tables, line, "base", area.h)?
+            let ink = color_of(p, mut st, t, tables, line, "fill")? ?? t.ink
+            mark(mut st, l.from, .Shape { points, base: match base { .Some(n) => .Some(area.y + n), .None => .None }, color: ink })?
+        }
+        "arc" | "dot" => {
+            let x = area.x + (if free { 0.0 } else { area.w / 2.0 })
+            let y = area.y + (if free { 0.0 } else { area.h / 2.0 })
+            let r = length(p, mut st, t, tables, line, "r", 0.0)? ?? 4.0
+            let ink = color_of(p, mut st, t, tables, line, "fill")? ?? t.ink
+            if l.name == "dot" { mark(mut st, l.from, .Dot { x, y, r, color: ink })? } else {
+                let inner = length(p, mut st, t, tables, line, "inner", r)? ?? 0.0
+                let from = length(p, mut st, t, tables, line, "from", 1.0)? ?? 0.0
+                let to = length(p, mut st, t, tables, line, "to", 1.0)? ?? 1.0
+                if to > from { mark(mut st, l.from, .Arc { x, y, r, inner, from, to, color: ink })? }
+            }
+        }
+        _ => {
+            let fill = color_of(p, mut st, t, tables, line, "fill")?
+            let border = color_of(p, mut st, t, tables, line, "border")?
+            if (fill is .Some(_) || border is .Some(_)) && area.w > 0.0 && area.h > 0.0 {
+                let radius = length(p, mut st, t, tables, line, "radius", 0.0)? ?? 0.0
+                let thick = length(p, mut st, t, tables, line, "thick", 0.0)? ?? 1.0
+                mark(mut st, l.from, .Box { at: area, fill, border, thick, radius })?
+            }
+            if has_kids(p, line) {
+                let before = st.vars.len()
+                let (left, top, right, bottom) = pad_of(p, mut st, t, tables, line)?
+                let inner = Area { x: area.x + left, y: area.y + top, w: area.w - left - right, h: area.h - top - bottom }
+                let _ = bring_rows(p, mut st, tables, line)?
+                put_size(mut st, inner)
+                let gap = length(p, mut st, t, tables, line, "gap", 0.0)? ?? 0.0
+                arrange(p, mut st, t, tables, l.inside, inner, way_of(l.name), gap, false)?
+                drop_vars(mut st, before)
+            }
+        }
+    }
+    if value_of(p, mut st, t, tables, line, "tip")? is .Some(v) {
+        let text = text_of(v)
+        let row: Option<(u64, u64)> = match value_of(p, mut st, t, tables, line, "behind")? { .Some(b) => match b { .Rec { table, row } => .Some((table, row)), _ => .None }, .None => .None }
+        // Small things are easier to hit than they are large.
+        let at = if l.name == "dot" || l.name == "arc" { let r = std.f64.max(length(p, mut st, t, tables, line, "r", 0.0)? ?? 4.0, 10.0); Area { x: area.x - r, y: area.y - r, w: r * 2.0, h: r * 2.0 } } else { area }
+        if text != "" { mark(mut st, l.from, .Tip { at, text, row })? }
+    }
+}
+
+/// Lines no wider than the room, broken at spaces.
+fn wrapped(text: str, room: f64, size: f64, weight: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in std.text.split(text, "\n") {
+        let line = ""
+        for word in std.text.split(one, " ") {
+            let next = if line == "" { word.clone() } else { "$line $word" }
+            if line != "" && text_width(next, size, weight) > room { out.push(move line); line = word.clone() } else { line = move next }
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// A tile on the board. `line` is where it stands in the program.
+pub struct Tile { pub line: u64, pub at: Area }
+
+fn plain_number(p: Program, line: u64, name: str) -> Option<f64> {
+    if beside(p, line, name) is .Some(e) { if p.exprs[e].what == .Number { return .Some(p.exprs[e].number) } }
+    if setting(p, line, name) is .Some(i) { if p.lines[i].values.len() == 1 && p.exprs[p.lines[i].values[0]].what == .Number { return .Some(p.exprs[p.lines[i].values[0]].number) } }
+    .None
+}
+
+/// The size a component has when nothing is said, from a `prop width 3` in it.
+fn usual(p: Program, line: u64, name: str) -> Option<f64> {
+    let .Some(made) = component(p, p.lines[line].name) else { return .None }
+    for i in p.lines[made].inside { let l: view Line = p.lines[i]; if l.name == "prop" && l.names[0] == name && l.values.len() == 1 { return .Some(p.exprs[l.values[0]].number) } }
+    .None
+}
+
+pub const TILE_GAP: f64 = 12.0
+
+/// Puts the tiles beside each other on twelve columns. Narrow boards have six or one.
+pub fn tiles(p: Program, own: u64, width: f64) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let x = 0.0
+    let y = 0.0
+    let tall = 0.0
+    for i in p.top {
+        let l: view Line = p.lines[i]
+        if l.from >= own || has_word(" board component let ", l.name) { continue }
+        let cols = std.f64.clamp(plain_number(p, i, "width") ?? usual(p, i, "width") ?? 6.0, 1.0, 12.0)
+        if width < 560.0 { cols = 12.0 } else if width < 900.0 { cols = std.f64.min(cols * 2.0, 12.0) }
+        let h = std.f64.clamp(plain_number(p, i, "height") ?? usual(p, i, "height") ?? 280.0, 24.0, 4000.0)
+        if x + cols > 12.0 { x = 0.0; y += tall + TILE_GAP; tall = 0.0 }
+        let one = (width - TILE_GAP * 11.0) / 12.0
+        out.push(Tile { line: i, at: Area { x: x * (one + TILE_GAP), y, w: cols * one + (cols - 1.0) * TILE_GAP, h } })
+        x += cols
+        tall = std.f64.max(tall, h)
+    }
+    out
+}
+
+/// Draws one tile at 0, 0. `given` says which table each line with SQL got.
+pub fn paint(p: Program, line: u64, w: f64, h: f64, given: [(u64, u64)], tables: [Table], t: Tints) -> Scene {
+    let st = Stage { given: given.to_vec() }
+    let problem: Option<Problem> = .None
+    try {
+        // Names that the whole board knows.
+        for i in p.top { if p.lines[i].name == "let" && p.lines[i].values.len() == 1 { let v = if p.lines[i].names.len() > 1 { Val.Work { line: i } } else { eval(p, mut st, t, tables, p.lines[i].values[0])? }; put_var(mut st, p.lines[i].names[0], move v) } }
+        if !has_word(ELEMENTS, p.lines[line].name) && component(p, p.lines[line].name) is .None { fail Wrong { at: p.lines[line].from, why: unknown(p, p.lines[line].name) } }
+        draw(p, mut st, t, tables, line, Area { x: 0.0, y: 0.0, w, h }, false)?
+    } catch { Wrong { at, why } => problem = .Some(Problem { at, why: why.clone() }) }
+    Scene { marks: move st.marks, problem }
+}

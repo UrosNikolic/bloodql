@@ -57,7 +57,7 @@ def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
     lab = run("bin/lab", "up", "pg14", "pg19", "my80", "my84", "my9", "ch24", "ch26")
     results = []
-    files = ["app/diagram.blood", "app/ddl.blood", "app/changes_tests.blood", "app/theme.blood", "app/settings.blood", "app/library.blood", "app/form.blood", "app/edits.blood", "app/edits_tests.blood", "app/editor.blood", "app/writing.blood", "app/objects_tests.blood", "app/compare_tests.blood", "app/grid.blood", "app/connection.blood", "app/agents.blood", "app/requests.blood", "app/store.blood", "app/catalog_tests.blood", "app/mysql_tests.blood", "app/clickhouse_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
+    files = ["app/diagram.blood", "app/ddl.blood", "app/changes_tests.blood", "app/theme.blood", "app/settings.blood", "app/library.blood", "app/form.blood", "app/edits.blood", "app/edits_tests.blood", "app/editor.blood", "app/writing.blood", "app/objects_tests.blood", "app/compare_tests.blood", "app/board.blood", "app/readable.blood", "app/board_tests.blood", "app/grid.blood", "app/connection.blood", "app/agents.blood", "app/requests.blood", "app/store.blood", "app/catalog_tests.blood", "app/mysql_tests.blood", "app/clickhouse_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
 
     def test(path):
         if path == "app/secret_tests.blood":

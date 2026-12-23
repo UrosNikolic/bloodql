@@ -1,0 +1,410 @@
+/// The language boards are written in. This part turns the text into lines and expressions, and remembers
+/// where each one came from, so that errors can point at it and the mouse can change it.
+///
+/// A line is a name, then values, then maybe a block:   bar "Orders" color blue { sql select 1 }
+/// Values with spaces around a sign belong together, so `x 1 + 2` has one value and `x 1 -2` has two.
+namespace bloodql.board
+
+@derive(Copy, Eq)
+pub enum What { Number, Text, Word, Call, Pair, Not, Minus, Field, At, List, Join }
+
+/// One expression. `parts` are other expressions, by their place in the program.
+pub struct Expr { pub what: What, pub text: str = "", pub number: f64 = 0.0, pub parts: Vec<u64> = [], pub at: u64 = 0 }
+
+pub struct Line {
+    pub name: str
+    pub values: Vec<u64> = []
+    pub inside: Vec<u64> = []
+    pub block: bool = false
+    /// Text that belongs to another language, such as SQL, and names that a line brings in itself.
+    pub raw: str = ""
+    pub names: Vec<str> = []
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+pub struct Problem { pub at: u64, pub why: str }
+
+pub struct Program {
+    pub text: str = ""
+    pub exprs: Vec<Expr> = []
+    pub lines: Vec<Line> = []
+    pub top: Vec<u64> = []
+}
+
+/// Raised while reading or drawing a board.
+pub struct Wrong { at: u64, why: str }
+
+priv struct Reader { p: Program, i: u64, deep: u64 = 0 }
+
+const DEEPEST: u64 = 60
+
+priv fn letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// The byte at the reader, or 0 at the end.
+priv fn here(r: Reader) -> u8 { if r.i < r.p.text.len() { r.p.text.byte(r.i) } else { 0 } }
+priv fn ahead(r: Reader, n: u64) -> u8 { if r.i + n < r.p.text.len() { r.p.text.byte(r.i + n) } else { 0 } }
+
+/// Skips spaces and comments, and line ends as well when they mean nothing here.
+priv fn skip(mut r: Reader, ends: bool) {
+    loop {
+        let b = here(r)
+        if b == ' ' || b == '\t' || b == '\r' || (ends && b == '\n') { r.i += 1; continue }
+        if b == '/' && ahead(r, 1) == '/' { while r.i < r.p.text.len() && here(r) != '\n' { r.i += 1 }; continue }
+        return
+    }
+}
+
+priv fn word(mut r: Reader) -> str {
+    let from = r.i
+    while letter(here(r)) || digit(here(r)) { r.i += 1 }
+    r.p.text[from..r.i].clone()
+}
+
+priv fn put(mut r: Reader, move e: Expr) -> u64 {
+    r.p.exprs.push(move e)
+    r.p.exprs.len() - 1
+}
+
+pub fn read(text: str) -> Program fails { Wrong } {
+    let r = Reader { p: Program { text: text.clone() }, i: 0 }
+    let top = lines(mut r, .None)?
+    r.p.top = move top
+    move r.p
+}
+
+/// Lines up to the end, or up to the end of the block that was opened at the given place.
+priv fn lines(mut r: Reader, opened: Option<u64>) -> Vec<u64> fails { Wrong } {
+    let out: Vec<u64> = []
+    loop {
+        skip(mut r, true)
+        while here(r) == ';' { r.i += 1; skip(mut r, true) }
+        if r.i >= r.p.text.len() { if opened is .Some(at) { fail Wrong { at, why: "A block is not closed. Its } is missing." } }; return out }
+        if here(r) == '}' {
+            if opened is .None { fail Wrong { at: r.i, why: "There is no block to close here." } }
+            return out
+        }
+        out.push(line(mut r)?)
+    }
+}
+
+priv fn line(mut r: Reader) -> u64 fails { Wrong } {
+    let from = r.i
+    if !letter(here(r)) { fail Wrong { at: r.i, why: "Every line starts with a word." } }
+    let out = Line { name: word(mut r), from }
+    skip(mut r, false)
+    if out.name == "sql" || out.name == "about" {
+        out.raw = raw(mut r)?
+        out.to = r.i
+    } else {
+        if out.name == "for" {
+            loop {
+                if !letter(here(r)) { fail Wrong { at: r.i, why: "This needs a name, as in for r in rows." } }
+                let name = word(mut r)
+                skip(mut r, false)
+                if name == "in" { break }
+                out.names.push(move name)
+                if here(r) == ',' { r.i += 1; skip(mut r, false) }
+            }
+            if out.names.len() == 0 { fail Wrong { at: from, why: "This needs a name, as in for r in rows." } }
+        } else if out.name == "let" || out.name == "component" || out.name == "prop" {
+            if !letter(here(r)) { fail Wrong { at: r.i, why: "This needs a name after ${out.name}." } }
+            out.names.push(word(mut r))
+            if out.name == "let" && here(r) == '(' {
+                // A small function of its own, as in let half(n) = n / 2.
+                r.i += 1
+                loop {
+                    skip(mut r, true)
+                    if here(r) == ')' { r.i += 1; break }
+                    if here(r) == ',' { r.i += 1; continue }
+                    if !letter(here(r)) { fail Wrong { at: r.i, why: "Only names go here, as in let half(n) = n / 2." } }
+                    out.names.push(word(mut r))
+                }
+                if out.names.len() == 1 { fail Wrong { at: r.i, why: "A function takes at least one value." } }
+            }
+            skip(mut r, false)
+            if here(r) == '=' && ahead(r, 1) != '=' { r.i += 1; skip(mut r, false) }
+        } else if out.name == "else" && letter(here(r)) {
+            let at = r.i
+            if word(mut r) != "if" { fail Wrong { at, why: "After else comes a block, or if." } }
+            out.names.push("if")
+            skip(mut r, false)
+        }
+        loop {
+            skip(mut r, false)
+            let b = here(r)
+            if b == 0 || b == '\n' || b == '}' || b == ';' || b == '{' { break }
+            if b == ',' { r.i += 1; continue }
+            out.values.push(whole(mut r, false, 0)?)
+        }
+        out.to = r.i
+        if here(r) == '{' {
+            r.deep += 1
+            if r.deep > DEEPEST { fail Wrong { at: r.i, why: "Too many blocks inside each other." } }
+            let at = r.i
+            r.i += 1
+            out.inside = lines(mut r, .Some(at))?
+            r.i += 1
+            r.deep -= 1
+            out.block = true
+            out.to = r.i
+        }
+    }
+    r.p.lines.push(move out)
+    r.p.lines.len() - 1
+}
+
+/// The rest of the line, or everything between brackets. Brackets in texts do not count.
+priv fn raw(mut r: Reader) -> str fails { Wrong } {
+    let from = r.i
+    if here(r) != '{' {
+        while r.i < r.p.text.len() && here(r) != '\n' { r.i += 1 }
+        return std.text.trim(r.p.text[from..r.i]).clone()
+    }
+    let deep = 0u64
+    let quote = 0u8
+    while r.i < r.p.text.len() {
+        let b = here(r)
+        r.i += 1
+        if quote != 0 { if b == quote { quote = 0 }; continue }
+        if b == '\'' || b == '"' { quote = b }
+        if b == '{' { deep += 1 }
+        if b == '}' { deep -= 1; if deep == 0 { return std.text.trim(r.p.text[from + 1..r.i - 1]).clone() } }
+    }
+    fail Wrong { at: from, why: "A block is not closed. Its } is missing." }
+}
+
+/// The sign at the reader and how strongly it holds, or 0.
+priv fn sign(r: Reader) -> (str, u64) {
+    let b = here(r)
+    let n = ahead(r, 1)
+    match b {
+        '|' => if n == '|' { ("||", 1) } else { ("", 0) }
+        '&' => if n == '&' { ("&&", 2) } else { ("", 0) }
+        '=' => if n == '=' { ("==", 3) } else { ("", 0) }
+        '!' => if n == '=' { ("!=", 3) } else { ("", 0) }
+        '<' => if n == '=' { ("<=", 4) } else { ("<", 4) }
+        '>' => if n == '=' { (">=", 4) } else { (">", 4) }
+        '?' => if n == '?' { ("??", 1) } else { ("", 0) }
+        '+' => ("+", 5)
+        '-' => ("-", 5)
+        '*' => ("*", 6)
+        '/' => if n == '/' { ("", 0) } else { ("/", 6) }
+        '%' => ("%", 6)
+        _ => {
+            // Bytes, because the text may have a longer letter here.
+            let size = if b == 'o' && n == 'r' { 2u64 } else if b == 'a' && n == 'n' && ahead(r, 2) == 'd' { 3u64 } else { 0u64 }
+            let after = ahead(r, size)
+            if size == 0 || letter(after) || digit(after) { ("", 0) } else if size == 2 { ("||", 1) } else { ("&&", 2) }
+        }
+    }
+}
+
+/// An expression with its signs. Inside brackets, line ends are only spaces.
+priv fn whole(mut r: Reader, bracket: bool, least: u64) -> u64 fails { Wrong } {
+    r.deep += 1
+    if r.deep > DEEPEST { fail Wrong { at: r.i, why: "Too many brackets inside each other." } }
+    let left = one(mut r, bracket)?
+    loop {
+        let start = r.i
+        skip(mut r, bracket)
+        let (name, holds) = sign(r)
+        if name == "" || holds < least + (if least > 0 { 1 } else { 0 }) { r.i = start; break }
+        let after = if name == "||" && here(r) == 'o' { 2 } else if name == "&&" && here(r) == 'a' { 3 } else { name.len() }
+        // A sign with a space only in front of it starts the next value.
+        let spaced = r.i > start
+        let next = ahead(r, after)
+        if !bracket && spaced && name == "-" && next != ' ' && next != '\t' { r.i = start; break }
+        let at = r.i
+        r.i += after
+        skip(mut r, bracket)
+        let right = whole(mut r, bracket, holds)?
+        left = put(mut r, Expr { what: .Pair, text: move name, parts: [left, right], at })
+    }
+    r.deep -= 1
+    left
+}
+
+priv fn one(mut r: Reader, bracket: bool) -> u64 fails { Wrong } {
+    let at = r.i
+    let b = here(r)
+    let out = if b == '(' {
+        r.i += 1
+        skip(mut r, true)
+        let inner = whole(mut r, true, 0)?
+        skip(mut r, true)
+        if here(r) != ')' { fail Wrong { at: r.i, why: "A ) is missing here." } }
+        r.i += 1
+        inner
+    } else if b == '-' {
+        r.i += 1
+        let inner = one(mut r, bracket)?
+        put(mut r, Expr { what: .Minus, parts: [inner], at })
+    } else if b == '!' {
+        r.i += 1
+        let inner = one(mut r, bracket)?
+        put(mut r, Expr { what: .Not, parts: [inner], at })
+    } else if b == '[' {
+        let parts = several(mut r, ']')?
+        put(mut r, Expr { what: .List, parts: move parts, at })
+    } else if b == '"' { quoted(mut r)? } else if b == '#' {
+        r.i += 1
+        while letter(here(r)) || digit(here(r)) { r.i += 1 }
+        put(mut r, Expr { what: .Text, text: r.p.text[at..r.i].clone(), at })
+    } else if digit(b) || (b == '.' && digit(ahead(r, 1))) {
+        while digit(here(r)) || (here(r) == '.' && digit(ahead(r, 1))) { r.i += 1 }
+        let number = std.num.parse_f64(r.p.text[at..r.i]) catch { _ => fail Wrong { at, why: "This number cannot be read." } }
+        // A unit stays with its number, such as 5m or 50%.
+        let from = r.i
+        if here(r) == '%' && !digit(ahead(r, 1)) && !letter(ahead(r, 1)) && ahead(r, 1) != '(' { r.i += 1 } else { while letter(here(r)) { r.i += 1 } }
+        put(mut r, Expr { what: .Number, text: r.p.text[from..r.i].clone(), number, at })
+    } else if letter(b) {
+        let name = word(mut r)
+        if here(r) == '(' {
+            let parts = several(mut r, ')')?
+            put(mut r, Expr { what: .Call, text: move name, parts: move parts, at })
+        } else { put(mut r, Expr { what: .Word, text: move name, at }) }
+    } else { fail Wrong { at, why: "A value is missing here." } }
+    loop {
+        if here(r) == '.' && letter(ahead(r, 1)) {
+            r.i += 1
+            let name = word(mut r)
+            out = put(mut r, Expr { what: .Field, text: move name, parts: [out], at })
+        } else if here(r) == '[' {
+            let parts = several(mut r, ']')?
+            if parts.len() != 1 { fail Wrong { at: r.i, why: "One value goes between these brackets." } }
+            out = put(mut r, Expr { what: .At, parts: [out, parts[0]], at })
+        } else { return out }
+    }
+}
+
+/// Values with commas between them, up to the closing sign.
+priv fn several(mut r: Reader, close: u8) -> Vec<u64> fails { Wrong } {
+    let from = r.i
+    r.i += 1
+    let out: Vec<u64> = []
+    loop {
+        skip(mut r, true)
+        if here(r) == close { r.i += 1; return out }
+        if here(r) == ',' { r.i += 1; continue }
+        if here(r) == 0 { fail Wrong { at: from, why: "This bracket is not closed." } }
+        out.push(whole(mut r, true, 0)?)
+    }
+}
+
+/// A text. Values go into it with {} around them.
+priv fn quoted(mut r: Reader) -> u64 fails { Wrong } {
+    let at = r.i
+    r.i += 1
+    let parts: Vec<u64> = []
+    let text = ""
+    loop {
+        let b = here(r)
+        if r.i >= r.p.text.len() || b == '\n' { fail Wrong { at, why: "This text is not closed. Its \" is missing." } }
+        if b == '"' { r.i += 1; break }
+        if b == '\\' {
+            let n = ahead(r, 1)
+            r.i += 2
+            if n == 'n' { text.push("\n") } else if n == 0 { r.i -= 1 } else { text.push(r.p.text[r.i - 1..bloodql.editor.next(r.p.text, r.i - 1)]); r.i = bloodql.editor.next(r.p.text, r.i - 1) }
+            continue
+        }
+        if b == '{' {
+            if text != "" { parts.push(put(mut r, Expr { what: .Text, text: text.clone(), at })); text = "" }
+            r.i += 1
+            skip(mut r, true)
+            parts.push(whole(mut r, true, 0)?)
+            skip(mut r, true)
+            if here(r) != '}' { fail Wrong { at: r.i, why: "A } is missing in this text." } }
+            r.i += 1
+            continue
+        }
+        let end = bloodql.editor.next(r.p.text, r.i)
+        text.push(r.p.text[r.i..end])
+        r.i = end
+    }
+    if parts.len() == 0 { return put(mut r, Expr { what: .Text, text, at }) }
+    if text != "" { parts.push(put(mut r, Expr { what: .Text, text, at })) }
+    put(mut r, Expr { what: .Join, parts: move parts, at })
+}
+
+/// A number the short way, with at most this many digits behind the point.
+pub fn digits(n: f64, most: u64) -> str {
+    let text = std.text.fmt_f64_fixed(n, most)
+    if !std.text.contains(text, ".") { return if text == "-0" { "0" } else { text } }
+    let end = text.len()
+    while end > 1 && text.byte(end - 1) == '0' { end -= 1 }
+    if text.byte(end - 1) == '.' { end -= 1 }
+    let out = text[0..end].clone()
+    if out == "-0" { "0" } else { out }
+}
+
+/// An expression as text with brackets around everything, for tests.
+priv fn shown(p: Program, i: u64) -> str {
+    let e: view Expr = p.exprs[i]
+    let all: Vec<str> = []
+    for k in e.parts { all.push(shown(p, k)) }
+    match e.what {
+        .Number => "${digits(e.number, 6)}${e.text}"
+        .Text => "'${e.text}'"
+        .Word => e.text.clone()
+        .Call => "${e.text}(${std.text.join(all, ", ")})"
+        .Pair => "(${all[0]} ${e.text} ${all[1]})"
+        .Not => "!${all[0]}"
+        .Minus => "-${all[0]}"
+        .Field => "${all[0]}.${e.text}"
+        .At => "${all[0]}[${all[1]}]"
+        .List => "[${std.text.join(all, ", ")}]"
+        .Join => "{${std.text.join(all, " ")}}"
+    }
+}
+
+priv fn tree(p: Program, all: [u64], deep: u64) -> str {
+    let out = ""
+    for i in all {
+        let l: view Line = p.lines[i]
+        for _k in 0..deep { out.push("  ") }
+        out.push(l.name)
+        for n in l.names { out.push(" $n") }
+        for e in l.values { out.push(" ${shown(p, e)}") }
+        if l.raw != "" { out.push(" <${l.raw}>") }
+        out.push("\n")
+        out.push(tree(p, l.inside, deep + 1))
+    }
+    out
+}
+
+priv fn why(text: str) -> str {
+    let p = read(text) catch { Wrong { at, why } => return "$at $why" }
+    tree(p, p.top, 0)
+}
+
+test "BOARD-01 a board is read into lines, blocks and values" {
+    assert why("board \"Daily sales\" { refresh 5m }\n// a note\nline \"Revenue\" {\n  width 12; format usd\n  sql select day, sum(total) from orders group by day\n}") == "board 'Daily sales'\n  refresh 5m\nline 'Revenue'\n  width 12\n  format usd\n  sql <select day, sum(total) from orders group by day>\n"
+    assert why("x 1 -2 3 - 4 a-b w*2 (1 +\n 2) -x") == "x 1 -2 (3 - 4) (a - b) (w * 2) (1 + 2) -x\n"
+    assert why("x 1 + 2 * 3 == 7 and !no or 8 - 4 - 2") == "x ((((1 + (2 * 3)) == 7) && !no) || ((8 - 4) - 2))\n"
+    assert why("x rows[0].name[1] max(1, f([2, 3])) #ff00aa 50% .5") == "x rows[0].name[1] max(1, f([2, 3])) '#ff00aa' 50% 0.5\n"
+    assert why("text \"a {r.b + 1} c\\\"\\{ é\"") == "text {'a ' (r.b + 1) ' c\"{ é'}\n"
+    assert why("for r, i in rows { if i > 2 { a } else if i == 1 { b } else { c } }\nlet k = 4\ncomponent my_bar { prop color blue }") == "for r i rows\n  if (i > 2)\n    a\n  else if (i == 1)\n    b\n  else\n    c\nlet k 4\ncomponent my_bar\n  prop color blue\n"
+    assert why("t { sql {\n select '}' from \"a}\"\n } }") == "t\n  sql <select '}' from \"a}\">\n"
+}
+
+test "BOARD-02 a mistake says what is wrong and where, and never crashes" {
+    assert why("bar {\n a 1") == "4 A block is not closed. Its } is missing."
+    assert why("a }") == "2 There is no block to close here."
+    assert why("a (1 + ") == "7 A value is missing here."
+    assert why("a (1") == "4 A ) is missing here."
+    assert why("a \"b\nc") == "2 This text is not closed. Its \" is missing."
+    assert why("5 a") == "0 Every line starts with a word."
+    assert why("for rows {}") == "9 This needs a name, as in for r in rows."
+    let good = "line \"Revénue {a[0].b}\" { let x = max(1, -2) * [3, 4][0]\n for r, i in rows { text \"{r.x}\" at (1 + 2) } sql { select 1 } }"
+    // Every beginning of it, and every single byte replaced. Any answer is fine, as long as there is one.
+    for i in 0..good.len() {
+        if good.byte(i) & 0xc0 == 0x80 { continue }
+        let _ = why(good[0..i].clone())
+        for odd in ["{", "}", "(", ")", "\"", "[", ",", ".", "-", "\\", "\n"] { let _ = why("${good[0..i]}$odd${good[bloodql.editor.next(good, i)..good.len()]}") }
+    }
+    let deep = ""
+    for _i in 0..5000 { deep.push("(") }
+    assert why("a $deep") == "62 Too many brackets inside each other."
+}

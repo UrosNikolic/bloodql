@@ -1,0 +1,495 @@
+/// Turns a board and its rows into marks at exact places: boxes, lines, shapes and text. Nothing here knows
+/// about a window, so an agent gets the same picture as a person. A board can only draw. There is no way
+/// from here to a file, the network or a database.
+namespace bloodql.board
+
+/// `Rec` is one row of a table that a query gave, and `Work` a function that the board made itself.
+pub enum Val { Nothing, Num { n: f64 }, Text { s: str }, Yes { b: bool }, List { items: Vec<Val> }, Rec { table: u64, row: u64 }, Work { line: u64 } }
+
+/// What a query gave. Cells lie row after row.
+pub struct Table { pub names: Vec<str> = [], pub kinds: Vec<str> = [], pub cells: Vec<Val> = [], pub rows: u64 = 0 }
+
+/// Colours as 0xrrggbb.
+@derive(Copy)
+pub struct Tints { pub dark: bool, pub bg: u32, pub ink: u32, pub mid: u32, pub dim: u32, pub line: u32, pub edge: u32, pub hover: u32 }
+
+@derive(Copy)
+pub struct Spot { pub x: f64, pub y: f64 }
+
+@derive(Copy)
+pub struct Area { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub enum Mark {
+    Box { at: Area, fill: Option<u32>, border: Option<u32>, thick: f64, radius: f64 }
+    Stroke { points: Vec<Spot>, color: u32, thick: f64, dash: bool }
+    /// A filled shape. With a base, everything between the points and that height.
+    Shape { points: Vec<Spot>, base: Option<f64>, color: u32 }
+    /// A part of a ring. Angles are in turns, from the top and with the clock.
+    Arc { x: f64, y: f64, r: f64, inner: f64, from: f64, to: f64, color: u32 }
+    Dot { x: f64, y: f64, r: f64, color: u32 }
+    /// `x` is the left end of the text, and `y` its middle.
+    Words { x: f64, y: f64, w: f64, text: str, size: f64, weight: u64, color: u32 }
+    /// What shows while the pointer is here, and the row behind it.
+    Tip { at: Area, text: str, row: Option<(u64, u64)> }
+}
+
+pub struct Scene { pub marks: Vec<Mark> = [], pub problem: Option<Problem> = .None }
+
+/// How much one tile may do. It says so when it wants more, and the app stays fast.
+pub const MOST_STEPS: u64 = 2_000_000
+pub const MOST_MARKS: u64 = 12_000
+
+const ELEMENTS: str = " row column layer box text stroke shape arc dot "
+const SETTINGS: str = " x y w h x1 y1 x2 y2 width height fill color border thick radius pad gap align valign size weight wrap points base dash r inner from to tip grow behind "
+
+struct Var { frame: u64, name: str, val: Val }
+struct Called { line: u64, frame: u64 }
+
+struct Stage {
+    vars: Vec<Var> = []
+    frame: u64 = 0
+    frames: u64 = 0
+    calls: Vec<Called> = []
+    /// Which table a line with SQL got.
+    given: Vec<(u64, u64)> = []
+    steps: u64 = 0
+    deep: u64 = 0
+    marks: Vec<Mark> = []
+}
+
+/// How the things inside something are lined up.
+struct Flow { way: u64, gap: f64, sizes: Vec<f64> = [], other: Vec<f64> = [], next: u64 = 0, at: f64 = 0.0, only_measure: bool = false }
+
+fn has_word(all: str, one: str) -> bool { std.text.contains(all, " $one ") }
+
+fn step(mut st: Stage, n: u64, at: u64) fails { Wrong } {
+    st.steps += n
+    if st.steps > MOST_STEPS { fail Wrong { at, why: "This works too hard. It may repeat too much." } }
+}
+
+fn component(p: Program, name: str) -> Option<u64> {
+    // The board's own come before the ones that come with the app.
+    for i in p.top { if p.lines[i].name == "component" && p.lines[i].names[0] == name { return .Some(i) } }
+    .None
+}
+
+/// The line that sets something inside another line.
+fn setting(p: Program, line: u64, name: str) -> Option<u64> {
+    for i in p.lines[line].inside { if p.lines[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A value given on the line itself, such as `size 12`, as the place of its expression.
+fn beside(p: Program, line: u64, name: str) -> Option<u64> {
+    let l: view Line = p.lines[line]
+    let i = first_pair(p, line)
+    while i + 1 < l.values.len() {
+        let e: view Expr = p.exprs[l.values[i]]
+        if e.what == .Word && e.text == name { return .Some(l.values[i + 1]) }
+        i += 2
+    }
+    .None
+}
+
+/// A line can start with one value of its own, such as a title. After that come names with values.
+fn first_pair(p: Program, line: u64) -> u64 { p.lines[line].values.len() % 2 }
+
+fn value_of(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, name: str) -> Option<Val> fails { Wrong } {
+    if beside(p, line, name) is .Some(e) { return .Some(eval(p, mut st, t, tables, e)?) }
+    if setting(p, line, name) is .Some(i) {
+        let l: view Line = p.lines[i]
+        if l.values.len() == 0 { return .Some(.Yes { b: true }) }
+        if l.values.len() == 1 { return .Some(eval(p, mut st, t, tables, l.values[0])?) }
+        // Several values are a list, such as `range last 30 days`.
+        let items: Vec<Val> = []
+        for e in l.values { items.push(eval(p, mut st, t, tables, e)?) }
+        return .Some(.List { items })
+    }
+    .None
+}
+
+fn number_of(v: Val) -> Option<f64> {
+    match v {
+        .Num { n } => .Some(n)
+        .Yes { b } => .Some(if b { 1.0 } else { 0.0 })
+        .Text { s } => (try std.num.parse_f64(std.text.trim(s))).ok()
+        _ => .None
+    }
+}
+
+fn text_of(v: Val) -> str {
+    match v { .Num { n } => digits(n, 6), .Text { s } => s.clone(), .Yes { b } => if b { "yes" } else { "no" }, .Nothing => "", .List { items } => { let all: Vec<str> = []; for one in items { all.push(text_of(one)) }; std.text.join(all, ", ") }, .Rec { .. } => "", .Work { .. } => "" }
+}
+
+fn truth(v: Val) -> bool { match v { .Nothing => false, .Num { n } => n != 0.0, .Text { s } => s != "" && s != "no", .Yes { b } => b, .List { items } => items.len() > 0, .Rec { .. } => true, .Work { .. } => true } }
+
+/// A length. Text such as 50% is a part of the whole.
+fn length(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, name: str, all: f64) -> Option<f64> fails { Wrong } {
+    let e = beside(p, line, name)
+    let i: Option<u64> = match e { .Some(x) => .Some(x), .None => match setting(p, line, name) { .Some(k) => if p.lines[k].values.len() == 1 { .Some(p.lines[k].values[0]) } else { .None }, .None => .None } }
+    let .Some(x) = i else { return .None }
+    if p.exprs[x].what == .Number && p.exprs[x].text == "%" { return .Some(p.exprs[x].number / 100.0 * all) }
+    let v = eval(p, mut st, t, tables, x)?
+    let n = number_of(v)
+    if n is .None { fail Wrong { at: p.exprs[x].at, why: "$name needs a number." } }
+    n
+}
+
+fn color_of(p: Program, mut st: Stage, t: Tints, tables: [Table], line: u64, name: str) -> Option<u32> fails { Wrong } {
+    let .Some(v) = value_of(p, mut st, t, tables, line, name)? else { return .None }
+    let s = text_of(v)
+    if s == "" || s == "none" { return .None }
+    let c = color(t, s)
+    if c is .None { fail Wrong { at: p.lines[line].from, why: "$s is not a colour. Use a name such as blue, or #ff8800." } }
+    c
+}
+
+pub const DARK: [u32; 8] = [0x338ced, 0xe76624, 0x00a888, 0xd28e05, 0xe24d8b, 0x0aac23, 0x9887ef, 0xeb6263]
+pub const LIGHT: [u32; 8] = [0x257de0, 0xf47230, 0x00b894, 0xf2a600, 0xee7fac, 0x008a17, 0x6a4ce2, 0xec4647]
+
+pub fn color(t: Tints, name: str) -> Option<u32> {
+    if name.len() == 7 && name.byte(0) == '#' { return .Some((std.num.parse_u64_radix(name[1..7], 16) catch { _ => return .None }).to_u32()) }
+    let own = match name { "blue" => 0u64, "accent" => 0u64, "orange" => 1u64, "aqua" => 2u64, "yellow" => 3u64, "pink" => 4u64, "green" => 5u64, "violet" => 6u64, "red" => 7u64, _ => 8u64 }
+    if own < 8 { return .Some(if t.dark { DARK[own] } else { LIGHT[own] }) }
+    match name {
+        "bg" => .Some(t.bg), "ink" => .Some(t.ink), "mid" => .Some(t.mid), "dim" => .Some(t.dim), "line" => .Some(t.line), "edge" => .Some(t.edge), "hover" => .Some(t.hover)
+        "good" => .Some(if t.dark { 0x53c556 } else { 0x006c10 }), "bad" => .Some(if t.dark { 0xff5c6c } else { 0xc8102e }), "warning" => .Some(0xfbb315)
+        _ => .None
+    }
+}
+
+fn mixed(a: u32, b: u32, k: f64) -> u32 {
+    let out = 0u32
+    for shift in [16u32, 8u32, 0u32] {
+        let x = ((a >> shift) & 0xff).to_f64()
+        let y = ((b >> shift) & 0xff).to_f64()
+        out |= (std.f64.clamp(x + (y - x) * k, 0.0, 255.0) + 0.5).to_u32() << shift
+    }
+    out
+}
+
+/// How well two colours can be told apart, from 1 to 21, as the accessibility rules count it.
+fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (light(a), light(b))
+    if x > y { (x + 0.05) / (y + 0.05) } else { (y + 0.05) / (x + 0.05) }
+}
+
+fn light(c: u32) -> f64 {
+    let sum = 0.0
+    for (shift, part) in [(16u32, 0.2126f64), (8u32, 0.7152f64), (0u32, 0.0722f64)] {
+        let k = ((c >> shift) & 0xff).to_f64() / 255.0
+        sum += part * (if k <= 0.04045 { k / 12.92 } else { std.f64.pow((k + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+
+const HEX: str = "0123456789abcdef"
+
+fn hex(c: u32) -> str {
+    let out = "#"
+    for shift in [20u32, 16u32, 12u32, 8u32, 4u32, 0u32] { let d = ((c >> shift) & 15).to_u64(); out.push(HEX[d..d + 1]) }
+    out
+}
+
+fn lookup(st: Stage, name: str) -> Option<u64> {
+    let i = st.vars.len()
+    while i > 0 { i -= 1; if (st.vars[i].frame == st.frame || st.vars[i].frame == 0) && st.vars[i].name == name { return .Some(i) } }
+    // A component without rows of its own works with those around it.
+    if name == "rows" || name == "columns" || name == "kinds" || name == "loading" {
+        let k = st.calls.len()
+        while k > 0 {
+            k -= 1
+            let i = st.vars.len()
+            while i > 0 { i -= 1; if st.vars[i].frame == st.calls[k].frame && st.vars[i].name == name { return .Some(i) } }
+        }
+    }
+    .None
+}
+
+fn put_var(mut st: Stage, name: str, move val: Val) { let frame = st.frame; st.vars.push(Var { frame, name: name.clone(), val: move val }) }
+
+fn drop_vars(mut st: Stage, n: u64) { while st.vars.len() > n { let _ = st.vars.pop() catch { _ => return } } }
+
+fn eval(p: Program, mut st: Stage, t: Tints, tables: [Table], i: u64) -> Val fails { Wrong } {
+    let e: view Expr = p.exprs[i]
+    step(mut st, 1, e.at)?
+    match e.what {
+        .Number => if e.text == "%" { .Num { n: e.number / 100.0 } } else if e.text == "" { .Num { n: e.number } } else { .Text { s: "${digits(e.number, 6)}${e.text}" } }
+        .Text => .Text { s: e.text.clone() }
+        .Word => match lookup(st, e.text) {
+            .Some(k) => {
+                let size = match st.vars[k].val { .List { items } => items.len(), _ => 0 }
+                step(mut st, size, e.at)?
+                st.vars[k].val.clone()
+            }
+            .None => if e.text == "yes" { .Yes { b: true } } else if e.text == "no" { .Yes { b: false } } else if e.text == "nothing" { .Nothing } else { .Text { s: e.text.clone() } }
+        }
+        .List => { let items: Vec<Val> = []; for k in e.parts { items.push(eval(p, mut st, t, tables, k)?) }; .List { items } }
+        .Join => { let out = ""; for k in e.parts { out.push(text_of(eval(p, mut st, t, tables, k)?)) }; .Text { s: out } }
+        .Not => { let v = eval(p, mut st, t, tables, e.parts[0])?; .Yes { b: !truth(v) } }
+        .Minus => { let v = eval(p, mut st, t, tables, e.parts[0])?; match number_of(v) { .Some(n) => .Num { n: 0.0 - n }, .None => .Nothing } }
+        .Field => {
+            let v = eval(p, mut st, t, tables, e.parts[0])?
+            field(mut st, tables, v, e.text, e.at)?
+        }
+        .At => {
+            // One item of a list that has a name, without a copy of the whole list.
+            let place = eval(p, mut st, t, tables, e.parts[1])?
+            let b: view Expr = p.exprs[e.parts[0]]
+            if b.what == .Word { if lookup(st, b.text) is .Some(k) { return item(tables, st.vars[k].val, place) } }
+            let v = eval(p, mut st, t, tables, e.parts[0])?
+            item(tables, v, place)
+        }
+        .Pair => pair(p, mut st, t, tables, e.text, e.parts[0], e.parts[1])?
+        .Call => call(p, mut st, t, tables, i)?
+    }
+}
+
+fn cell(tables: [Table], table: u64, row: u64, column: u64) -> Val {
+    let from: view Table = tables[table]
+    if row >= from.rows || column >= from.names.len() { return .Nothing }
+    from.cells[row * from.names.len() + column].clone()
+}
+
+fn item(tables: [Table], v: Val, place: Val) -> Val {
+    match v {
+        .List { items } => {
+            let .Some(n) = number_of(place) else { return .Nothing }
+            // From the end, as in list[-1].
+            let k = if n < 0.0 { items.len().to_f64() + n } else { n }
+            if k < 0.0 || k >= items.len().to_f64() { .Nothing } else { items[k.to_u64()].clone() }
+        }
+        .Rec { table, row } => match place {
+            .Text { s } => { for c in 0..tables[table].names.len() { if tables[table].names[c] == s { return cell(tables, table, row, c) } }; .Nothing }
+            _ => match number_of(place) { .Some(n) => if n < 0.0 { .Nothing } else { cell(tables, table, row, n.to_u64()) }, .None => .Nothing }
+        }
+        _ => .Nothing
+    }
+}
+
+/// A column of a row, or of every row in a list.
+fn field(mut st: Stage, tables: [Table], v: Val, name: str, at: u64) -> Val fails { Wrong } {
+    match v {
+        .Rec { table, row } => {
+            for c in 0..tables[table].names.len() { if tables[table].names[c] == name { return cell(tables, table, row, c) } }
+            fail Wrong { at, why: "The rows have no column called $name." }
+        }
+        .List { items } => {
+            step(mut st, items.len(), at)?
+            let out: Vec<Val> = []
+            for one in items { out.push(field(mut st, tables, one, name, at)?) }
+            .List { items: out }
+        }
+        _ => .Nothing
+    }
+}
+
+fn pair(p: Program, mut st: Stage, t: Tints, tables: [Table], sign: str, a: u64, b: u64) -> Val fails { Wrong } {
+    let x = eval(p, mut st, t, tables, a)?
+    if sign == "&&" { return if truth(x) { eval(p, mut st, t, tables, b)? } else { x } }
+    if sign == "||" { return if truth(x) { x } else { eval(p, mut st, t, tables, b)? } }
+    if sign == "??" { return match x { .Nothing => eval(p, mut st, t, tables, b)?, _ => x } }
+    let y = eval(p, mut st, t, tables, b)?
+    let both: Option<(f64, f64)> = match (number_of(x), number_of(y)) { (.Some(n), .Some(m)) => .Some((n, m)), _ => .None }
+    if sign == "==" || sign == "!=" {
+        let same = if both is .Some((n, m)) { n == m } else { text_of(x) == text_of(y) }
+        return .Yes { b: same == (sign == "==") }
+    }
+    let .Some((n, m)) = both else {
+        if sign == "+" && (x is .Text { .. } || y is .Text { .. }) { return .Text { s: "${text_of(x)}${text_of(y)}" } }
+        if x is .Text { .. } { if y is .Text { .. } {
+            let (l, r) = (text_of(x), text_of(y))
+            return .Yes { b: match sign { "<" => l < r, ">" => l > r, "<=" => l <= r, ">=" => l >= r, _ => false } }
+        } }
+        return .Nothing
+    }
+    match sign {
+        "+" => .Num { n: n + m }, "-" => .Num { n: n - m }, "*" => .Num { n: n * m }
+        "/" => if m == 0.0 { .Nothing } else { .Num { n: n / m } }
+        "%" => if m == 0.0 { .Nothing } else { .Num { n: std.f64.rem_euclid(n, m) } }
+        "<" => .Yes { b: n < m }, ">" => .Yes { b: n > m }, "<=" => .Yes { b: n <= m }, _ => .Yes { b: n >= m }
+    }
+}
+
+/// The names of everything a call can use, for agents and for errors.
+pub const FUNCTIONS: str = "len first last sum avg min max count abs round floor ceil sqrt pow ln sin cos if range reverse sort unique group join lower upper cut format time each ticks cover time_ticks palette ramp mix fade on text_width is_number i_of time_how find scale until"
+
+fn numbers(v: Val) -> Vec<f64> {
+    let out: Vec<f64> = []
+    match v { .List { items } => for one in items { if number_of(one) is .Some(n) { out.push(n) } else { for more in inner(one) { out.push(more) } } }, _ => if number_of(v) is .Some(n) { out.push(n) } }
+    out
+}
+
+/// Numbers of a list in a list.
+fn inner(v: Val) -> Vec<f64> { match v { .List { .. } => numbers(v), _ => { let none: Vec<f64> = []; none } } }
+
+fn call(p: Program, mut st: Stage, t: Tints, tables: [Table], i: u64) -> Val fails { Wrong } {
+    let e: view Expr = p.exprs[i]
+    let at = e.at
+    // Only the side that is needed, so the other one may make no sense.
+    if e.text == "if" {
+        if e.parts.len() != 3 { fail Wrong { at, why: "if takes a question and two values." } }
+        let yes = eval(p, mut st, t, tables, e.parts[0])?
+        return eval(p, mut st, t, tables, if truth(yes) { e.parts[1] } else { e.parts[2] })?
+    }
+    // The most common questions about a list, without a copy of it.
+    if e.text == "len" && e.parts.len() == 1 && p.exprs[e.parts[0]].what == .Word {
+        if lookup(st, p.exprs[e.parts[0]].text) is .Some(k) { if st.vars[k].val is .List { items } { return .Num { n: items.len().to_f64() } } }
+    }
+    // each(list, name, value) works the value out for every item.
+    if e.text == "each" {
+        if e.parts.len() != 3 || p.exprs[e.parts[1]].what != .Word { fail Wrong { at, why: "each takes a list, a name, and what to make of every item, as in each(rows, r, r[1])." } }
+        let from = eval(p, mut st, t, tables, e.parts[0])?
+        let out: Vec<Val> = []
+        if move from is .List { items } {
+            let mark = st.vars.len()
+            for one in items {
+                put_var(mut st, p.exprs[e.parts[1]].text, one.clone())
+                out.push(eval(p, mut st, t, tables, e.parts[2])?)
+                drop_vars(mut st, mark)
+            }
+        }
+        return .List { items: out }
+    }
+    if lookup(st, e.text) is .Some(k) { if st.vars[k].val is .Work { line } {
+        let l: view Line = p.lines[line]
+        if l.names.len() != e.parts.len() + 1 { fail Wrong { at, why: "${e.text} takes ${l.names.len() - 1} ${if l.names.len() == 2 { "value" } else { "values" }}." } }
+        if st.deep >= 40 { fail Wrong { at, why: "${e.text} uses itself without an end." } }
+        let mark = st.vars.len()
+        let got: Vec<Val> = []
+        for one in e.parts { got.push(eval(p, mut st, t, tables, one)?) }
+        for n in 0..got.len() { put_var(mut st, l.names[n + 1], got[n].clone()) }
+        st.deep += 1
+        let out = eval(p, mut st, t, tables, l.values[0])?
+        st.deep -= 1
+        drop_vars(mut st, mark)
+        return out
+    } }
+    let a: Vec<Val> = []
+    for k in e.parts { a.push(eval(p, mut st, t, tables, k)?) }
+    if a.len() == 0 { fail Wrong { at, why: "${e.text} needs a value between its brackets." } }
+    let n0 = number_of(a[0])
+    let n1: Option<f64> = if a.len() > 1 { number_of(a[1]) } else { .None }
+    let n2: Option<f64> = if a.len() > 2 { number_of(a[2]) } else { .None }
+    let size = match a[0] { .List { items } => items.len(), _ => 0 }
+    step(mut st, size, at)?
+    match e.text {
+        "len" => .Num { n: match a[0] { .Text { s } => bloodql.editor.letters(s, 0, s.len()).to_f64(), _ => size.to_f64() } }
+        "count" => .Num { n: size.to_f64() }
+        "first" => item(tables, a[0], .Num { n: 0.0 })
+        "last" => item(tables, a[0], .Num { n: -1.0 })
+        "sum" => { let s = 0.0; for n in numbers(a[0]) { s += n }; .Num { n: s } }
+        "avg" => { let all = numbers(a[0]); if all.len() == 0 { return .Nothing }; let s = 0.0; for n in all { s += n }; .Num { n: s / all.len().to_f64() } }
+        "min" | "max" => {
+            let best: Option<f64> = .None
+            for v in a { for n in numbers(v) { best = match best { .Some(b) => .Some(if (n < b) == (e.text == "min") { n } else { b }), .None => .Some(n) } } }
+            match best { .Some(n) => .Num { n }, .None => .Nothing }
+        }
+        "abs" | "round" | "floor" | "ceil" | "sqrt" | "ln" | "sin" | "cos" => {
+            let .Some(n) = n0 else { return .Nothing }
+            let k = std.f64.pow(10.0, n1 ?? 0.0)
+            .Num { n: match e.text { "abs" => if n < 0.0 { 0.0 - n } else { n }, "round" => std.f64.round(n * k) / k, "floor" => std.f64.floor(n), "ceil" => 0.0 - std.f64.floor(0.0 - n), "sqrt" => if n < 0.0 { 0.0 } else { std.f64.sqrt(n) }, "ln" => if n <= 0.0 { 0.0 } else { std.f64.ln(n) }, "sin" => std.f64.sin(n), _ => std.f64.cos(n) } }
+        }
+        "pow" => .Num { n: std.f64.pow(n0 ?? 0.0, n1 ?? 1.0) }
+        "range" => {
+            let n = n0 ?? 0.0
+            if n > 100_000.0 { fail Wrong { at, why: "This list is too long." } }
+            step(mut st, if n > 0.0 { n.to_u64() } else { 0 }, at)?
+            let items: Vec<Val> = []
+            for k in 0..(if n > 0.0 { n.to_u64() } else { 0 }) { items.push(.Num { n: k.to_f64() }) }
+            .List { items }
+        }
+        "reverse" => { let items: Vec<Val> = []; for k in 0..size { items.push(item(tables, a[0], .Num { n: (size - 1 - k).to_f64() })) }; .List { items } }
+        "sort" => sorted(mut st, tables, a, at)?
+        "unique" => {
+            let seen: std.Map<str, bool> = std.Map.new()
+            let items: Vec<Val> = []
+            if a[0] is .List { items: all } { for v in all { let s = text_of(v); if !seen.contains(s) { seen.insert(s.clone(), true); items.push(v.clone()) } } }
+            .List { items }
+        }
+        // Where in a list a value is, counted from 0.
+        "i_of" => {
+            if a[0] is .List { items } { let wanted = if a.len() > 1 { text_of(a[1]) } else { "" }; for k in 0..items.len() { if text_of(items[k]) == wanted { return .Num { n: k.to_f64() } } } }
+            .Nothing
+        }
+        // The items of a list whose column has this value.
+        "find" => {
+            let wanted = if a.len() > 2 { text_of(a[2]) } else { "" }
+            let items: Vec<Val> = []
+            if a[0] is .List { items: all } { for v in all { if a.len() > 1 && text_of(item(tables, v, a[1])) == wanted { items.push(v.clone()) } } }
+            .List { items }
+        }
+        // As many items as fit, from the start of the list.
+        "until" => { let items: Vec<Val> = []; let most = n1 ?? 0.0; for k in 0..size { if k.to_f64() < most { items.push(item(tables, a[0], .Num { n: k.to_f64() })) } }; .List { items } }
+        "join" => { let all: Vec<str> = []; if a[0] is .List { items } { for v in items { all.push(text_of(v)) } }; .Text { s: std.text.join(all, if a.len() > 1 { text_of(a[1]) } else { ", " }) } }
+        "lower" => .Text { s: std.text.lower(text_of(a[0])) }
+        "upper" => .Text { s: std.text.upper(text_of(a[0])) }
+        "cut" => .Text { s: fit(text_of(a[0]), n1 ?? 100.0, n2 ?? 12.0, 0) }
+        "text_width" => .Num { n: text_width(text_of(a[0]), n1 ?? 12.0, (n2 ?? 0.0).to_u64()) }
+        "is_number" => .Yes { b: a[0] is .Num { .. } }
+        "format" => .Text { s: formatted(a[0], if a.len() > 1 { text_of(a[1]) } else { "" }) }
+        "time" => match a[0] { .Text { s } => match moment(s) { .Some(n) => .Num { n }, .None => .Nothing }, _ => match n0 { .Some(n) => .Num { n }, .None => .Nothing } }
+        "ticks" => .List { items: as_values(ticks(n0 ?? 0.0, n1 ?? 1.0, n2 ?? 5.0)) }
+        // Like ticks, with one more at an end where the numbers would stick out.
+        "cover" => .List { items: as_values(cover(n0 ?? 0.0, n1 ?? 1.0, n2 ?? 5.0)) }
+        "time_ticks" => .List { items: as_values(time_ticks(n0 ?? 0.0, n1 ?? 1.0, n2 ?? 5.0)) }
+        "time_how" => {
+            let .List { items } = a[0] else { return .Text { s: time_how(n0 ?? 0.0) } }
+            // Times that are all the first of a month mean the month.
+            let lo = 0.0; let hi = 0.0; let firsts = items.len() > 1
+            for k in 0..items.len() {
+                let .Some(n) = moment(text_of(items[k])) else { continue }
+                if k == 0 || n < lo { lo = n }
+                if k == 0 || n > hi { hi = n }
+                if civil(std.f64.floor(n / 86400.0).to_i64()).2 != 1 || std.f64.rem_euclid(n, 86400.0) != 0.0 { firsts = false }
+            }
+            .Text { s: if firsts { "month" } else { time_how(hi - lo) } }
+        }
+        // From one range to another: scale(value, from low, from high, to low, to high).
+        "scale" => {
+            if a.len() != 5 { fail Wrong { at, why: "scale takes a value, the low and high it can have, and the low and high it becomes." } }
+            let .Some(n) = n0 else { return .Nothing }
+            let (lo, hi, low, high) = (n1 ?? 0.0, n2 ?? 1.0, number_of(a[3]) ?? 0.0, number_of(a[4]) ?? 1.0)
+            .Num { n: if hi == lo { (low + high) / 2.0 } else { low + (n - lo) / (hi - lo) * (high - low) } }
+        }
+        "palette" => { let k = (n0 ?? 0.0).to_u64(); .Text { s: hex(if k >= 8 { t.dim } else if t.dark { DARK[k] } else { LIGHT[k] }) } }
+        // One hue from faint to strong, for amounts between 0 and 1.
+        "ramp" => { let k = std.f64.clamp(n0 ?? 0.0, 0.0, 1.0); let c = if a.len() > 1 { color(t, text_of(a[1])) ?? DARK[0] } else if t.dark { DARK[0] } else { LIGHT[0] }; .Text { s: hex(mixed(t.bg, c, 0.14 + 0.86 * k)) } }
+        "mix" => .Text { s: hex(mixed(color(t, text_of(a[0])) ?? t.bg, if a.len() > 1 { color(t, text_of(a[1])) ?? t.ink } else { t.ink }, n2 ?? 0.5)) }
+        // The ink that reads best on a colour.
+        "on" => { let c = color(t, text_of(a[0])) ?? t.bg; .Text { s: if contrast(c, 0xffffff) >= contrast(c, 0x161616) { "#ffffff" } else { "#161616" } } }
+        "fade" => .Text { s: hex(mixed(t.bg, color(t, text_of(a[0])) ?? t.ink, n1 ?? 0.1)) }
+        "group" => {
+            // Lists of rows that share a value, in the order the values first came.
+            let at_of: std.Map<str, u64> = std.Map.new()
+            let groups: Vec<Vec<Val>> = []
+            let by = if a.len() > 1 { a[1].clone() } else { Val.Num { n: 0.0 } }
+            if a[0] is .List { items } { for v in items {
+                let key = text_of(item(tables, v, by))
+                match at_of.get_cloned(key) { .Some(k) => { let g = k; groups[g].push(v.clone()) }, .None => { at_of.insert(key, groups.len()); groups.push([v.clone()]) } }
+            } }
+            let out: Vec<Val> = []
+            for g in groups { out.push(.List { items: g.clone() }) }
+            .List { items: out }
+        }
+        _ => fail Wrong { at, why: "There is nothing called ${e.text} to calculate with." }
+    }
+}
+
+fn as_values(all: [f64]) -> Vec<Val> { let out: Vec<Val> = []; for n in all { out.push(.Num { n }) }; out }
+
+/// By value, or by a column of each row. A third value of yes puts the largest first.
+fn sorted(mut st: Stage, tables: [Table], a: [Val], at: u64) -> Val fails { Wrong } {
+    let keyed: Vec<(Option<f64>, str, u64)> = []
+    let all = match a[0] { .List { items } => items.clone(), _ => { let none: Vec<Val> = []; none } }
+    step(mut st, all.len() * 12, at)?
+    for k in 0..all.len() {
+        let key = if a.len > 1 { item(tables, all[k], a[1]) } else { all[k].clone() }
+        keyed.push((number_of(key), text_of(key), k))
+    }
+    keyed.sort_by({ x, y => match (x.0, y.0) { (.Some(n), .Some(m)) => if n < m { .Less } else if n > m { .Greater } else { x.2.cmp(y.2) }, _ => if x.1 == y.1 { x.2.cmp(y.2) } else { x.1.cmp(y.1) } } })
+    let down = a.len > 2 && truth(a[2])
+    let out: Vec<Val> = []
+    for k in 0..keyed.len() { out.push(all[keyed[if down { keyed.len() - 1 - k } else { k }].2].clone()) }
+    .List { items: out }
+}

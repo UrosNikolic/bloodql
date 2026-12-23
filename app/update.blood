@@ -142,6 +142,11 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 bloodql.db.Engines.free(done.handle)
                 continue
             }
+            if boards_hold(s, done.session) {
+                board_came(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
             if ticket == TEST { if s.form is .Some(f) { if f.testing == done.session { tested(mut s, done) } } }
             bloodql.db.Engines.free(done.handle)
             continue
@@ -297,10 +302,29 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Random } {
     s.trying = .Some((move c, move password))
 }
 
+/// Takes a message, and then brings up to date what depends on the size and the text.
 fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    react(mut s, move msg, mut c)
+    measure_code(mut s)
+    draw_boards(mut s)
+}
+
+/// How many lines and letters of code fit.
+priv fn measure_code(mut s: State) {
+    let room = s.win.w - RAIL_W - EDGE - NUMBERS_W - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
+    s.code_lines = ((code_height(s.win.h) - BAR_H - 18.0) / LINE_H).to_u64()
+    if s.screen == .Boards {
+        room = (room + NUMBERS_W) * 0.42 - NUMBERS_W
+        let h = s.win.h - top_h() - EDGE - BAR_H - 12.0 - (if s.boards.problem is .Some(_) { 60.0 } else { 0.0 })
+        s.code_lines = std.num.max<u64>((h / LINE_H).to_u64(), 3)
+    }
+    s.code_letters = if room > 200.0 { (room / LETTER_W).to_u64() - 3 } else { 20u64 }
+}
+
+priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = total(s)
     s.now = std.sys.Clock.wall().ns
-    if s.screen == .Queries && !(msg is .Beat) { s.beat = 0; s.beats += 1 }
+    if (s.screen == .Queries || s.screen == .Boards) && !(msg is .Beat) { s.beat = 0; s.beats += 1 }
     match move msg {
         .ScrollTo(at) => s.at = at
         .Wheel { at, x } => {
@@ -556,11 +580,12 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             show(mut s, screen)
             if screen == .Data && s.stale { s.stale = false; load_rows(mut s) }
             if screen == .Schema { load_map(mut s) }
+            if screen == .Boards { enter_boards(mut s) }
             if screen == .Agents { s.calls = bloodql.agents.calls(s.folder, 200); s.setup_copied = false }
             // The editor can only take the keyboard once it has been drawn.
             if screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         }
-        .FocusCode => c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("text"))
+        .FocusCode => if s.screen == .Boards { if s.boards.coding { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("body").child("code").child("text")) } } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("text")) }
         .Key { key, mods } => {
             // The editor still has the keyboard while a window waits in front of it.
             if s.confirm {
@@ -591,9 +616,6 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         .Let => s.pressing = false
         .Sized { w, h } => {
             s.win = ui.Size { w, h }
-            s.code_lines = ((code_height(h) - BAR_H - 18.0) / LINE_H).to_u64()
-            let room = w - RAIL_W - EDGE - NUMBERS_W - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
-            s.code_letters = if room > 200.0 { (room / LETTER_W).to_u64() - 3 } else { 20u64 }
         }
         .CodeWheel(by) => code_wheel(mut s, by)
         .Run => run_query(mut s)
@@ -614,20 +636,21 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         .OpenRun(i) => { new_query(mut s, s.runs[i].sql.clone()); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .DeleteQuery => { delete_query(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .Rename => {
-            keep_query(mut s)
-            s.naming = .Some(s.prefs.query.clone())
+            if s.screen == .Boards { keep_board(mut s) } else { keep_query(mut s) }
+            s.naming = .Some(if s.screen == .Boards { s.boards.name.clone() } else { s.prefs.query.clone() })
             c.after(std.time.Duration { ns: 0 }, .FocusName)
         }
         .FocusLink => c.focus(ui.key("root").child("place").child("sheet").child("add").child("link").child("box").child("text"))
-        .FocusName => c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text"))
+        .FocusName => if s.screen == .Boards { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("title").child("naming").child("text")) } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text")) }
         .Named(name) => { s.naming = .Some(move name); s.note = "" }
-        .Renamed => if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .Renamed => if s.screen == .Boards { let _ = rename_board(mut s) } else if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .Settings => { s.settings = !s.settings; s.sheet = false }
         .Theme(id) => { s.prefs.theme = move id; keep_settings(mut s) }
         .Motion(on) => { s.prefs.motion = on; keep_settings(mut s) }
         .Mascot(on) => { s.prefs.mascot = on; keep_settings(mut s) }
         .Rows(n) => { s.prefs.rows = n; s.most = n; keep_settings(mut s) }
         .Reload => {
+            if s.screen == .Boards { ask_board(mut s, true); return }
             if s.session == 0 { return }
             if s.screen == .Queries { run_query(mut s); return }
             if s.has.objects.len() == 0 || s.table is .None { list_tables(mut s); if s.screen == .Data { return } }
@@ -643,6 +666,13 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
             if s.wants_query != 0 { bloodql.db.Engines.cancel(s.session, s.wants_query) }
         }
+        .OpenBoard(i) => { let name = s.boards.names[i].clone(); open_board(mut s, name) }
+        .NewBoard => { new_board(mut s); if s.boards.coding { c.after(std.time.Duration { ns: 0 }, .FocusCode) } }
+        .DeleteBoard => delete_board(mut s)
+        .BoardCode => { s.boards.coding = !s.boards.coding; if s.boards.coding { c.after(std.time.Duration { ns: 0 }, .FocusCode) } }
+        .BoardWheel(by) => { s.boards.y += by.to_f64(); s.boards.over = .None }
+        .BoardOver(at) => s.boards.over = at
+        .KeepBoard => { keep_board(mut s); ask_board(mut s, false) }
         .Sidebar => s.sidebar = !s.sidebar
         .Beat => s.beat += if s.prefs.motion || s.beat % 4 != 0 { 1 } else { 4 }
         .Tick => {
@@ -652,6 +682,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         }
         .Quit => {
             keep_query(mut s)
+            keep_board(mut s)
             // Edits live only in this window, so losing them takes a second answer.
             if s.edits.len() == 0 && s.changes.len() == 0 { c.quit(); return }
             s.editing = false
@@ -739,7 +770,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                 sh.fd(wake, .Woke)
                 if s.changed_fd >= 0 { sh.fd(s.changed_fd, .Changed) }
                 // It rests after half a minute, so an idle window can sleep.
-                if s.screen == .Queries && s.session != 0 && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_)) {
+                if (s.screen == .Queries && s.session != 0 || s.screen == .Boards && s.boards.coding) && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_)) {
                     let step = s.beat % 8
                     sh.every("caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
                 }

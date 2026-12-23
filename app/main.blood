@@ -91,12 +91,14 @@ pub enum Msg {
     Changed, Decide(bool), Nothing, RunAnyway, Sketch(bloodql.objects.Sketch)
     /// Holds one schema against another, by its place in the lists on that page.
     Compare, CompareMine(u64), CompareWith(u64), CompareModel(u64), CompareAgain, CompareScript, CompareCopy, CompareApply, CompareUnsure, CompareClose
+    /// Boards. Their list, their code, and the pointer over what they draw.
+    OpenBoard(u64), NewBoard, DeleteBoard, BoardCode, BoardWheel(f32), BoardOver(Option<(u64, u64)>), KeepBoard
     AgentKind(u64), CopySetup, AllowAgents { connection: u64, how: bloodql.connection.Agents }, AgentSettings(u64)
     Settings, Theme(str), Motion(bool), Mascot(bool), Rows(u64)
 }
 
 @derive(Copy, Eq)
-pub enum Screen { Data, Schema, Queries, Agents }
+pub enum Screen { Data, Schema, Queries, Boards, Agents }
 
 /// The parts of a table on screen that belong to one place, so each screen keeps its own.
 pub struct Pane { grid: bloodql.grid.Grid = bloodql.grid.Grid {}, at: i64 = 0, x: f32 = 0.0, selected: u64 = 0, column: u64 = 0 }
@@ -220,6 +222,10 @@ pub struct State {
     map: Map = Map {}
     wants_map: u64 = 0
     against: Against = Against {}
+    boards: Boards = Boards {}
+    /// The text of the screen that is not showing, which is a query or the code of a board.
+    spare: bloodql.editor.Editor = bloodql.editor.empty()
+    spare_top: u64 = 0
     /// The window's size.
     win: ui.Size = ui.Size { w: 1440.0, h: 900.0 }
     prefs: bloodql.settings.Settings = bloodql.settings.Settings {}
@@ -261,6 +267,17 @@ fn top_h() -> f32 { if std.os.macos() { 52.0 } else { 44.0 } }
 
 fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
 
+/// Two boxes that put something `size` big at `at`, which may be less than zero. The first is a column and the
+/// second a row in it. Space before a thing cannot be less than nothing, so past an edge it hangs on the end
+/// of a shorter box.
+fn down_to(at: f32, size: f32) -> ui.Box {
+    if at < 0.0 { ui.Box { h: fixed(at + size), justify: .End } } else { ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: at, right: 0.0, bottom: 0.0 } } }
+}
+
+fn along_to(at: f32, size: f32, tall: f32) -> ui.Box {
+    if at < 0.0 { ui.Box { w: fixed(at + size), h: fixed(tall), justify: .End } } else { ui.Box { h: fixed(tall), pad: ui.Insets { left: at, top: 0.0, right: 0.0, bottom: 0.0 } } }
+}
+
 fn ink<M>(mut v: ui.View<M>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
     v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
 }
@@ -287,6 +304,11 @@ priv fn top_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 8.0, style: tab }) { mut v =>
                 bloodql.icons.draw(mut v, "icon", .Query, 15.0, t.ink)
                 v.text("name", "Query", name)
+            }
+        } else if s.screen == .Boards {
+            v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 8.0, style: tab }) { mut v =>
+                bloodql.icons.draw(mut v, "icon", .Board, 15.0, t.ink)
+                v.text("name", "Boards", name)
             }
         } else if s.screen == .Schema && s.current is .Some(_) {
             v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 8.0, style: tab }) { mut v =>
@@ -323,7 +345,7 @@ priv fn rail(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         rail_item(t, mut v, "Data", .Table, s.screen == .Data, .Some(.Show(.Data)))
         rail_item(t, mut v, "Schema", .Schema, s.screen == .Schema, .Some(.Show(.Schema)))
         rail_item(t, mut v, "Queries", .Query, s.screen == .Queries, .Some(.Show(.Queries)))
-        rail_item(t, mut v, "Boards", .Board, false, .None)
+        rail_item(t, mut v, "Boards", .Board, s.screen == .Boards, .Some(.Show(.Boards)))
         rail_item(t, mut v, "Agents", .Plug, s.screen == .Agents, .Some(.Show(.Agents)))
         v.spacer("push", .Fill, .Fill)
         rail_item(t, mut v, "Settings", .Sliders, s.settings, .Some(.Settings))
@@ -360,7 +382,7 @@ priv fn sidebar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             bloodql.icons.draw(mut v, "switch", .Switch, 14.0, t.dim)
         }
         rule(mut v, "line", t.line)
-        if s.screen == .Queries { shelf(s, t, mut v) } else { tables_list(s, t, mut v) }
+        if s.screen == .Queries { shelf(s, t, mut v) } else if s.screen == .Boards { boards_list(s, t, mut v) } else { tables_list(s, t, mut v) }
     }
 }
 
@@ -794,6 +816,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
                 v.stack("content", ui.Box { h: .Fill }) { mut v =>
                     if s.screen == .Agents {
                         agents_page(s, t, mut v)
+                    } else if s.screen == .Boards {
+                        boards_page(s, t, mut v)
                     } else if s.screen == .Queries && s.current is .Some(_) {
                         queries(s, t, mut v)
                     } else if s.screen == .Schema && s.against.open {
@@ -812,7 +836,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
                     v.spacer("map-gap", fixed(EDGE), fixed(1.0))
                     map_panel(s, i, t, mut v)
                 }
-                if s.row_open && !looks_inside(s) && s.screen != .Schema && s.screen != .Agents && (s.table is .Some(_) || s.screen == .Queries) {
+                if s.row_open && !looks_inside(s) && s.screen != .Schema && s.screen != .Agents && s.screen != .Boards && (s.table is .Some(_) || s.screen == .Queries) {
                     v.spacer("row-gap", fixed(EDGE), fixed(1.0))
                     row_panel(s, t, mut v)
                 }
@@ -830,7 +854,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         return
     }
     if asks_now(s) { return }
-    if s.screen == .Agents {
+    if s.screen == .Agents || s.screen == .Boards {
         window_keys(mut v)
         return
     }
@@ -880,6 +904,7 @@ priv fn window_keys(mut v: ui.View<Msg>) {
     v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .Show(.Data))
     v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .Show(.Queries))
     v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .Show(.Schema))
+    v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, .Show(.Boards))
     v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Reload)
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Connections)
     v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Sidebar)

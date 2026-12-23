@@ -2,6 +2,7 @@
 // can be saved as pictures. Letters come from the fonts of the app, read here as plain TrueType.
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -566,4 +567,283 @@ int64_t bql_picture_take(uint8_t *out, size_t cap) {
     made = NULL, made_len = 0;
     pthread_mutex_unlock(&one_at_a_time);
     return n;
+}
+
+// ---- PDF ----
+//
+// The same marks as real shapes and real letters, so a page is sharp in print and its words can be found and
+// copied. Each font goes along with only the letters that are used.
+
+static void say(Out *o, const char *how, ...) {
+    char line[256];
+    va_list rest;
+    va_start(rest, how);
+    int n = vsnprintf(line, sizeof line, how, rest);
+    va_end(rest);
+    for (int i = 0; i < n && i < (int)sizeof line - 1; i++) put(o, (uint8_t)line[i]);
+}
+
+static void ink(Out *o, uint32_t color, const char *how) {
+    say(o, "%.3f %.3f %.3f %s\n", (double)(color >> 16 & 255) / 255, (double)(color >> 8 & 255) / 255, (double)(color & 255) / 255, how);
+}
+
+static void box(Out *o, float x, float y, float w, float h, float r) {
+    r = fmaxf(0, fminf(r, fminf(w, h) / 2));
+    if (r < 0.01f) { say(o, "%.2f %.2f %.2f %.2f re\n", (double)x, (double)y, (double)w, (double)h); return; }
+    const double l = x, t = y, e = x + w, b = y + h, c = r, d = r * 0.44772f;
+    say(o, "%.2f %.2f m %.2f %.2f l %.2f %.2f %.2f %.2f %.2f %.2f c\n", l + c, t, e - c, t, e - d, t, e, t + d, e, t + c);
+    say(o, "%.2f %.2f l %.2f %.2f %.2f %.2f %.2f %.2f c\n", e, b - c, e, b - d, e - d, b, e - c, b);
+    say(o, "%.2f %.2f l %.2f %.2f %.2f %.2f %.2f %.2f c\n", l + c, b, l + d, b, l, b - d, l, b - c);
+    say(o, "%.2f %.2f l %.2f %.2f %.2f %.2f %.2f %.2f c h\n", l, t + c, l, t + d, l + d, t, l + c, t);
+}
+
+// Which letters of a font a paper uses, by glyph. 0 is none, and a part of another letter is 1.
+typedef struct { uint32_t *letter; } Used;
+
+static size_t glyph_place(const Face *f, uint32_t g, size_t *len) {
+    size_t a = f->long_loca ? u32(f, (size_t)f->loca + g * 4) : (size_t)u16(f, (size_t)f->loca + g * 2) * 2;
+    size_t b = f->long_loca ? u32(f, (size_t)f->loca + g * 4 + 4) : (size_t)u16(f, (size_t)f->loca + g * 2 + 2) * 2;
+    a += f->glyf, b += f->glyf;
+    *len = b > a && b <= f->len ? b - a : 0;
+    return a;
+}
+
+// Letters such as é are made of others, which have to come along.
+static void with_parts(const Face *f, Used *u, uint32_t g, int deep) {
+    if (g >= f->glyphs || deep > 6) return;
+    if (!u->letter[g]) u->letter[g] = 1;
+    size_t len, at = glyph_place(f, g, &len);
+    if (len < 12 || s16(f, at) >= 0) return;
+    for (size_t p = at + 10; p + 4 <= at + len;) {
+        uint32_t flags = u16(f, p);
+        with_parts(f, u, u16(f, p + 2), deep + 1);
+        p += 4 + (flags & 1 ? 4 : 2) + (flags & 8 ? 2 : flags & 64 ? 4 : flags & 128 ? 8 : 0);
+        if (!(flags & 32)) break;
+    }
+}
+
+static void put16(Out *o, uint32_t v) { put(o, (uint8_t)(v >> 8)), put(o, (uint8_t)v); }
+
+static void font_file(Out *o, const Face *f, Used *u) {
+    static const char *names[] = {"cvt ", "fpgm", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "prep"};
+    Out part[9] = {0};
+    for (int k = 0; k < 9; k++) {
+        if (k == 2 || k == 6) continue;
+        for (uint32_t i = 0; i < u16(f, 4); i++) {
+            size_t at = 12 + (size_t)i * 16;
+            if (at + 16 > f->len || memcmp(f->data + at, names[k], 4)) continue;
+            size_t from = u32(f, at + 8), len = u32(f, at + 12);
+            for (size_t b = 0; b < len && from + b < f->len; b++) put(&part[k], f->data[from + b]);
+        }
+    }
+    for (uint32_t g = 0; g <= f->glyphs; g++) {
+        put32(&part[6], (uint32_t)part[2].len);
+        if (g == f->glyphs || (g && !u->letter[g])) continue;
+        size_t len, at = glyph_place(f, g, &len);
+        for (size_t b = 0; b < len; b++) put(&part[2], f->data[at + b]);
+        while (part[2].len % 4) put(&part[2], 0);
+    }
+    if (part[3].len >= 54) part[3].data[50] = 0, part[3].data[51] = 1, memset(part[3].data + 8, 0, 4);
+    uint32_t count = 0;
+    for (int k = 0; k < 9; k++) if (part[k].len) count++;
+    put32(o, 0x00010000), put16(o, count), put16(o, 128), put16(o, 3), put16(o, count * 16 - 128);
+    size_t at = 12 + (size_t)count * 16;
+    for (int k = 0; k < 9; k++) {
+        if (!part[k].len) continue;
+        uint32_t sum = 0;
+        size_t len = part[k].len;
+        while (part[k].len % 4) put(&part[k], 0);
+        for (size_t b = 0; !part[k].full && b + 3 < part[k].len; b += 4) sum += (uint32_t)part[k].data[b] << 24 | (uint32_t)part[k].data[b + 1] << 16 | (uint32_t)part[k].data[b + 2] << 8 | part[k].data[b + 3];
+        for (int i = 0; i < 4; i++) put(o, (uint8_t)names[k][i]);
+        put32(o, sum), put32(o, (uint32_t)at), put32(o, (uint32_t)len);
+        at += part[k].len;
+    }
+    for (int k = 0; k < 9; k++) {
+        for (size_t b = 0; b < part[k].len; b++) put(o, part[k].data[b]);
+        if (part[k].full) o->full = true;
+        free(part[k].data);
+    }
+}
+
+enum { MOST_OBJECTS = 2100, MOST_PAGES = 1000 };
+typedef struct { Out o; size_t at[MOST_OBJECTS]; int count; } Paper;
+
+static int object(Paper *p, int n) {
+    if (!n) n = ++p->count;
+    if (n < MOST_OBJECTS) p->at[n] = p->o.len;
+    say(&p->o, "%d 0 obj\n", n);
+    return n;
+}
+
+static int stream(Paper *p, const Out *what, const char *more) {
+    Out small = {0};
+    squeeze(&small, what->data, what->len);
+    int n = object(p, 0);
+    say(&p->o, "<< /Length %zu /Filter /FlateDecode %s >>\nstream\n", small.len, more);
+    for (size_t i = 0; i < small.len; i++) put(&p->o, small.data[i]);
+    say(&p->o, "\nendstream\nendobj\n");
+    if (small.full || what->full) p->o.full = true;
+    free(small.data);
+    return n;
+}
+
+static void page_words(Out *o, const Face *f, Used *u, uint32_t weight, const uint8_t *s, size_t n, float x, float y, float size, uint32_t color) {
+    ink(o, color, "rg");
+    bool open = false;
+    for (size_t i = 0; i < n;) {
+        uint32_t letter = letter_at(s, n, &i), g = glyph_of(f, letter < ' ' ? ' ' : letter);
+        if (!g) {
+            if (open) say(o, "> Tj ET\n"), open = false;
+            box(o, x + size * 0.11f, y - size * 0.65f, size * 0.36f, size * 0.62f, 0);
+            ink(o, color, "RG");
+            say(o, "%.2f w S\n", (double)size * 0.06);
+            x += 0.58f * size;
+            continue;
+        }
+        if (!open) say(o, "BT /F%u %.2f Tf 1 0 0 -1 %.2f %.2f Tm <", weight, (double)size, (double)x, (double)y), open = true;
+        say(o, "%04X", g);
+        if (u->letter[g] < 2) u->letter[g] = letter < ' ' ? ' ' : letter;
+        x += advance(f, g) * size;
+    }
+    if (open) say(o, "> Tj ET\n");
+}
+
+// Makes a PDF. The length comes back as with a picture. Besides the marks there are 6, which begins another
+// page, and 7, which names the whole paper.
+int64_t bql_paper(const uint8_t *data, size_t len, const uint8_t *fonts, size_t fonts_len) {
+    char folder[4096];
+    if (fonts_len >= sizeof folder) return -1;
+    memcpy(folder, fonts, fonts_len);
+    folder[fonts_len] = 0;
+    In in = {data, data + len, false};
+    const float w = next(&in), h = next(&in), k = next(&in);
+    const uint32_t bg = next32(&in);
+    if (!(w > 0) || !(h > 0) || !(k > 0)) return -1;
+    int64_t out = -1;
+    Paper *p = calloc(1, sizeof *p);
+    int *pages = calloc(MOST_PAGES, sizeof *pages), count = 0;
+    Used used[FACES] = {0};
+    Out page = {0}, name = {0};
+    if (!p || !pages) { free(p), free(pages); return -1; }
+    pthread_mutex_lock(&one_at_a_time);
+    say(&p->o, "%%PDF-1.7\n%%\xc3\xa4\xc3\xb6\n");
+    p->count = 3 + FACES;
+    bool inside = false, more = true;
+    say(&page, "%.4f 0 0 %.4f 0 %.2f cm 1 J 1 j\n", (double)k, (double)-k, (double)(h * k));
+    ink(&page, bg, "rg"), say(&page, "0 0 %.2f %.2f re f\n", (double)w, (double)h);
+    float left = 0, top = 0;
+    while (more && !in.bad) {
+        more = in.at < in.end;
+        uint32_t what = more ? next32(&in) : 6;
+        if (what == 6) {
+            if (inside) say(&page, "Q\n"), inside = false;
+            if (count == MOST_PAGES) { out = -2; goto end; }
+            pages[count++] = stream(p, &page, "");
+            page.len = 0;
+            say(&page, "%.4f 0 0 %.4f 0 %.2f cm 1 J 1 j\n", (double)k, (double)-k, (double)(h * k));
+            ink(&page, bg, "rg"), say(&page, "0 0 %.2f %.2f re f\n", (double)w, (double)h);
+        } else if (what == 7) {
+            uint32_t n = next32(&in);
+            if ((size_t)n > (size_t)(in.end - in.at)) { in.bad = true; break; }
+            for (size_t i = 0; i < n;) {
+                uint32_t letter = letter_at(in.at, n, &i);
+                if (letter > 0xffff) letter -= 0x10000, say(&name, "%04X%04X", 0xd800 + (letter >> 10), 0xdc00 + (letter & 1023));
+                else say(&name, "%04X", letter);
+            }
+            in.at += n;
+        } else if (what == 0) {
+            left = next(&in), top = next(&in);
+            float tw = next(&in), th = next(&in);
+            if (inside) say(&page, "Q\n");
+            say(&page, "q %.2f %.2f %.2f %.2f re W n\n", (double)left, (double)top, (double)tw, (double)th);
+            inside = true;
+        } else if (what == 1) {
+            float x = next(&in) + left, y = next(&in) + top, bw = next(&in), bh = next(&in), r = next(&in);
+            uint32_t has = next32(&in), fills = next32(&in), border = next32(&in);
+            float thick = next(&in);
+            if (bw <= 0 || bh <= 0) continue;
+            if (has & 1) ink(&page, fills, "rg"), box(&page, x, y, bw, bh, r), say(&page, "f\n");
+            if (has & 2) ink(&page, border, "RG"), say(&page, "%.2f w\n", (double)thick), box(&page, x + thick / 2, y + thick / 2, bw - thick, bh - thick, r - thick / 2), say(&page, "S\n");
+        } else if (what == 2 || what == 3) {
+            uint32_t color = next32(&in);
+            float thick = next(&in);
+            uint32_t dash = next32(&in), n = next32(&in);
+            if ((size_t)n > (size_t)(in.end - in.at) / 8) { in.bad = true; break; }
+            ink(&page, color, what == 2 ? "RG" : "rg");
+            if (what == 2) say(&page, "%.2f w %s d %s J\n", (double)thick, dash ? "[6 4] 0" : "[] 0", "0");
+            for (uint32_t i = 0; i < n; i++) {
+                float x = next(&in) + left, y = next(&in) + top;
+                say(&page, "%.2f %.2f %s\n", (double)x, (double)y, i ? "l" : "m");
+            }
+            if (n) say(&page, what == 2 ? "S [] 0 d\n" : "h f\n");
+        } else if (what == 4) {
+            float x = next(&in) + left, y = next(&in) + top, r = next(&in);
+            ink(&page, next32(&in), "rg"), box(&page, x - r, y - r, r * 2, r * 2, r), say(&page, "f\n");
+        } else if (what == 5) {
+            float x = next(&in) + left, y = next(&in) + top, size = next(&in);
+            uint32_t weight = next32(&in), color = next32(&in), n = next32(&in);
+            if ((size_t)n > (size_t)(in.end - in.at)) { in.bad = true; break; }
+            if (weight >= FACES) weight = 0;
+            const Face *f = face(weight, folder);
+            if (!f) { out = -3; goto end; }
+            if (!used[weight].letter && !(used[weight].letter = calloc(f->glyphs + 1, sizeof(uint32_t)))) goto end;
+            page_words(&page, f, &used[weight], weight, in.at, n, x, y + size * 0.35f, size, color);
+            in.at += n;
+        } else in.bad = true;
+    }
+    if (in.bad) goto end;
+    static const char *names[FACES] = {"IBMPlexSans", "IBMPlexSans-Medm", "IBMPlexSans-SmBld", "IBMPlexMono"};
+    for (int i = 0; i < FACES; i++) {
+        Used *u = &used[i];
+        if (!u->letter) continue;
+        const Face *f = face((uint32_t)i, folder);
+        for (uint32_t g = 0; g < f->glyphs; g++) if (u->letter[g] > 1) with_parts(f, u, g, 0);
+        Out file = {0}, map = {0};
+        font_file(&file, f, u);
+        char size[48];
+        snprintf(size, sizeof size, "/Length1 %zu", file.len);
+        int holds = stream(p, &file, size);
+        say(&map, "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Letters def /CMapType 2 def\n1 begincodespacerange <0000> <FFFF> endcodespacerange\n");
+        for (uint32_t g = 0; g < f->glyphs; g++) if (u->letter[g] > 1) say(&map, "1 beginbfchar <%04X> <%04X> endbfchar\n", g, u->letter[g]);
+        say(&map, "endcmap CMapName currentdict /CMap defineresource pop end end\n");
+        int reads = stream(p, &map, "");
+        int looks = object(p, 0);
+        say(&p->o, "<< /Type /FontDescriptor /FontName /BLOODQ+%s /Flags %d /FontBBox [-200 -300 1300 1100] /ItalicAngle 0 /Ascent 1025 /Descent -275 /CapHeight 698 /StemV %d /FontFile2 %d 0 R >>\nendobj\n", names[i], i == 3 ? 5 : 4, 80 + i % 3 * 20, holds);
+        int below = object(p, 0);
+        say(&p->o, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /BLOODQ+%s /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap /Identity /FontDescriptor %d 0 R /DW 600 /W [", names[i], looks);
+        for (uint32_t g = 0; g < f->glyphs; g++) if (u->letter[g] > 1) say(&p->o, "%u [%.1f] ", g, (double)advance(f, g) * 1000);
+        say(&p->o, "] >>\nendobj\n");
+        object(p, 4 + i);
+        say(&p->o, "<< /Type /Font /Subtype /Type0 /BaseFont /BLOODQ+%s /Encoding /Identity-H /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>\nendobj\n", names[i], below, reads);
+        if (file.full || map.full) p->o.full = true;
+        free(file.data), free(map.data);
+    }
+    int first = p->count + 1;
+    for (int i = 0; i < count; i++) {
+        object(p, 0);
+        say(&p->o, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources << /Font <<", (double)(w * k), (double)(h * k), pages[i]);
+        for (int j = 0; j < FACES; j++) if (used[j].letter) say(&p->o, " /F%d %d 0 R", j, 4 + j);
+        say(&p->o, " >> >> >>\nendobj\n");
+    }
+    object(p, 1), say(&p->o, "<< /Type /Catalog /Pages 2 0 R /ViewerPreferences << /DisplayDocTitle true >> >>\nendobj\n");
+    object(p, 2), say(&p->o, "<< /Type /Pages /Count %d /Kids [", count);
+    for (int i = 0; i < count; i++) say(&p->o, "%d 0 R ", first + i);
+    say(&p->o, "] >>\nendobj\n");
+    object(p, 3), say(&p->o, "<< /Producer (BloodQL) /Title <FEFF");
+    for (size_t i = 0; i < name.len; i++) put(&p->o, name.data[i]);
+    say(&p->o, "> >>\nendobj\n");
+    if (p->count >= MOST_OBJECTS) { out = -2; goto end; }
+    size_t list = p->o.len;
+    say(&p->o, "xref\n0 %d\n0000000000 65535 f \n", p->count + 1);
+    for (int i = 1; i <= p->count; i++) say(&p->o, p->at[i] ? "%010zu 00000 n \n" : "%010zu 65535 f \n", p->at[i]);
+    say(&p->o, "trailer\n<< /Size %d /Root 1 0 R /Info 3 0 R >>\nstartxref\n%zu\n%%%%EOF\n", p->count + 1, list);
+    if (p->o.full || name.full) goto end;
+    free(made);
+    made = p->o.data, made_len = p->o.len, out = (int64_t)made_len;
+    p->o.data = NULL;
+end:
+    pthread_mutex_unlock(&one_at_a_time);
+    for (int i = 0; i < FACES; i++) free(used[i].letter);
+    free(page.data), free(name.data), free(p->o.data), free(p), free(pages);
+    return out;
 }

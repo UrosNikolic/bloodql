@@ -1,0 +1,170 @@
+/// Saving boards and tiles as files, from the window and for agents.
+namespace bloodql
+
+/// Saved from a board, and from one tile.
+pub const FORMS: [str; 3] = ["PDF", "PNG", "HTML"]
+pub const TILE_FORMS: [str; 3] = ["PNG", "SVG", "CSV"]
+
+/// Paper is 1.37 times as wide in board points as in its own, which makes the words of a tile 9.5 points high.
+const PAPER: f64 = 0.73
+const PAPER_PAD: f64 = 48.0
+const TITLE_H: f64 = 64.0
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { out.push(text.byte(i)) }
+    std.bytes.Bytes.from_vec(move out)
+}
+
+struct NotSaved { why: str }
+
+/// The rows a tile shows, with the answers it joins already joined.
+fn tile_rows(b: Boards, line: u64) -> Option<bloodql.board.Table> {
+    let .Some(p) = b.program else { return .None }
+    let parts: Vec<bloodql.board.Table> = []
+    let wanted: Vec<u64> = []
+    if bloodql.board.setting(p, line, "sql") is .Some(sql) { wanted.push(sql) } else {
+        for one in bloodql.board.sources(p, line) { if bloodql.board.setting(p, one, "sql") is .Some(sql) { wanted.push(sql) } }
+    }
+    for sql in wanted { for (k, q) in b.of { if k == sql { if b.asked[q].table is .Some(at) { parts.push(b.tables[at].clone()) } } } }
+    if parts.len() == 0 || parts.len() < wanted.len() { return .None }
+    .Some(if parts.len() == 1 { parts[0].clone() } else { bloodql.board.joined(parts) })
+}
+
+/// What a tile is called, or what it is made of when it has no name.
+fn tile_name(b: Boards, line: u64) -> str {
+    let .Some(p) = b.program else { return "Tile" }
+    let l: view bloodql.board.Line = p.lines[line]
+    if l.values.len() % 2 == 1 { if p.exprs[l.values[0]].what == .Text { return p.exprs[l.values[0]].text.clone() } }
+    l.name.clone()
+}
+
+/// The marks of a tile, or why there are none.
+priv fn sheet_of(one: Shot, name: str, at: bloodql.board.Area, t: bloodql.board.Tints) -> bloodql.picture.Sheet {
+    let .Some(e) = one.scene.problem else { return bloodql.picture.Sheet { at, marks: one.scene.marks.clone() } }
+    let marks: Vec<bloodql.board.Mark> = [.Box { at: bloodql.board.Area { x: 0.0, y: 0.0, w: at.w, h: at.h }, fill: .None, border: .Some(t.line), thick: 1.0, radius: 8.0 }]
+    marks.push(said(name, 16.0, 24.0, 13.0, 1, t.ink))
+    marks.push(said(bloodql.board.fit(e.why, at.w - 32.0, 12.0, 0), 16.0, 46.0, 12.0, 0, t.dim))
+    bloodql.picture.Sheet { at, marks }
+}
+
+priv fn said(text: str, x: f64, y: f64, size: f64, weight: u64, color: u32) -> bloodql.board.Mark {
+    .Words { x, y, w: bloodql.board.text_width(text, size, weight), text: text.clone(), size, weight, color }
+}
+
+/// A board as pages of paper, with its name and the time on the first and a number on each.
+fn report_of(b: Boards, name: str, when: str, t: bloodql.board.Tints) -> std.bytes.Bytes needs { bloodql.picture.Pictures, bloodql.db.Engines, std.sys.Fs } fails { NotSaved } {
+    let .Some(p) = b.program else { fail NotSaved { why: "This board has nothing on it yet." } }
+    let how = bloodql.board.report(p, b.own) catch { _ => bloodql.board.Report {} }
+    let (short, long) = if how.letter { (612.0f64, 792.0f64) } else { (595.28f64, 841.89f64) }
+    let (w, h) = if how.upright { (short / PAPER, long / PAPER) } else { (long / PAPER, short / PAPER) }
+    let room = h - PAPER_PAD * 2.0
+    let full = w - PAPER_PAD * 2.0 + BOARD_PAD * 2.0
+    let (shots, _tall) = shots_of(b, full, full, .None, room - TITLE_H, t)
+    if shots.len() == 0 { fail NotSaved { why: "This board has nothing on it yet." } }
+    let tiles: Vec<bloodql.board.Area> = []
+    let breaks: Vec<bool> = []
+    let names: Vec<(str, u64)> = []
+    for i in 0..shots.len() {
+        let heading = p.lines[shots[i].line].name == "page"
+        tiles.push(shots[i].at)
+        breaks.push(heading)
+        if heading { names.push((tile_name(b, shots[i].line), i)) }
+    }
+    let list = how.contents && names.len() > 0
+    let places = bloodql.board.paged(tiles, breaks, if list { room } else { room - TITLE_H }, room)
+    // The list of contents has pages of its own in front.
+    let fits = std.f64.floor((room - TITLE_H) / 28.0).to_u64()
+    let before = if list { (names.len() + fits - 1) / fits } else { 0 }
+    let count = before
+    for (page, _y) in places { count = std.num.max<u64>(count, before + page + 1) }
+    let pages: Vec<Vec<bloodql.picture.Sheet>> = []
+    for n in 0..count {
+        let marks: Vec<bloodql.board.Mark> = []
+        if n == 0 {
+            marks.push(said(bloodql.board.fit(name, w - PAPER_PAD * 2.0 - 220.0, 24.0, 2), PAPER_PAD, PAPER_PAD + 14.0, 24.0, 2, t.ink))
+            marks.push(said(when, w - PAPER_PAD - bloodql.board.text_width(when, 12.0, 0), PAPER_PAD + 14.0, 12.0, 0, t.dim))
+        }
+        let foot = "${n + 1} of $count"
+        if count > 1 { marks.push(said(foot, w - PAPER_PAD - bloodql.board.text_width(foot, 11.0, 0), h - 24.0, 11.0, 0, t.dim)) }
+        if n < before {
+            for k in n * fits..std.num.min<u64>((n + 1) * fits, names.len()) {
+                let y = PAPER_PAD + TITLE_H + (k - n * fits).to_f64() * 28.0 + 8.0
+                let on = "${before + places[names[k].1].0 + 1}"
+                let title = bloodql.board.fit(names[k].0, w - PAPER_PAD * 2.0 - 60.0, 14.0, 0)
+                marks.push(said(title, PAPER_PAD, y, 14.0, 0, t.ink))
+                marks.push(said(on, w - PAPER_PAD - bloodql.board.text_width(on, 14.0, 0), y, 14.0, 0, t.mid))
+                marks.push(.Stroke { points: [bloodql.board.Spot { x: PAPER_PAD, y: y + 14.0 }, bloodql.board.Spot { x: w - PAPER_PAD, y: y + 14.0 }], color: t.line, thick: 1.0, dash: false })
+            }
+        }
+        pages.push([bloodql.picture.Sheet { at: bloodql.board.Area { x: 0.0, y: 0.0, w, h }, marks }])
+    }
+    for i in 0..shots.len() {
+        let (page, y) = places[i]
+        let top = PAPER_PAD + (if page == 0 && before == 0 { TITLE_H } else { 0.0 })
+        let at = bloodql.board.Area { x: shots[i].at.x - BOARD_PAD + PAPER_PAD, y: top + y, w: shots[i].at.w, h: shots[i].at.h }
+        pages[before + page].push(sheet_of(shots[i], tile_name(b, shots[i].line), at, t))
+    }
+    bloodql.picture.pdf(pages, name, w, h, PAPER, t.bg) catch { bloodql.picture.No { why } => fail NotSaved { why: why.clone() } }
+}
+
+/// A board, or one tile of it, as the bytes of a file.
+fn exported(b: Boards, name: str, tile: Option<u64>, form: str, theme: str, width: f64, when: str) -> std.bytes.Bytes needs { bloodql.picture.Pictures, bloodql.db.Engines, std.sys.Fs } fails { NotSaved } {
+    // Paper is white, whatever the window looks like.
+    if form == "PDF" { return report_of(b, name, when, tints("light"))? }
+    if form == "CSV" {
+        let .Some(line) = tile else { fail NotSaved { why: "A CSV holds the rows of one tile. Say which." } }
+        let .Some(rows) = tile_rows(b, line) else { fail NotSaved { why: "This tile has no rows." } }
+        return bytes_of(bloodql.board.csv(rows))
+    }
+    let t = tints(theme)
+    let (shots, tall) = shots_of(b, width, width, .None, 0.0, t)
+    if shots.len() == 0 { fail NotSaved { why: "This board has nothing on it yet." } }
+    let (w, h) = (width, tall)
+    let sheets: Vec<bloodql.picture.Sheet> = []
+    for one in shots {
+        let title = tile_name(b, one.line)
+        match tile {
+            .Some(line) => if one.line == line {
+                w = one.at.w
+                h = one.at.h
+                sheets.push(sheet_of(one, title, bloodql.board.Area { x: 0.0, y: 0.0, w, h }, t))
+            }
+            .None => sheets.push(sheet_of(one, title, one.at, t))
+        }
+    }
+    if sheets.len() == 0 { fail NotSaved { why: "This board has no such tile." } }
+    if form == "SVG" { return bytes_of(bloodql.board.svg(sheets[0].marks, w, h, t.bg)) }
+    if form == "HTML" { return bytes_of(bloodql.board.html(name, sheets, w, h, t)) }
+    // Twice as many pixels stay sharp on good screens, unless the board is very long.
+    let scale = std.f64.min(2.0, 8000.0 / std.f64.max(h, w))
+    bloodql.picture.png(sheets, w, h, scale, t.bg) catch { bloodql.picture.No { why } => fail NotSaved { why: why.clone() } }
+}
+
+/// Puts a file next to the others without ever replacing one, and says where it is.
+fn put_file(folder: str, name: str, form: str, data: [u8]) -> str needs { std.sys.Fs } fails { NotSaved } {
+    bloodql.store.make_folder(folder)
+    let base = "$folder/${bloodql.board.file_name(name)}"
+    let end = std.text.lower(form)
+    let path = "$base.$end"
+    let n = 1u64
+    while std.sys.Fs.exists(path) catch { _ => false } { n += 1; path = "$base $n.$end" }
+    std.sys.Fs.write_atomic(path, data) catch { _ => fail NotSaved { why: "The file could not be saved in $folder." } }
+    path
+}
+
+/// Saves the open board, or a tile of it, and says so above it.
+fn save_as(mut s: State, tile: Option<u64>, form: str) needs { bloodql.picture.Pictures, bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    s.note = ""
+    s.boards.saved = ""
+    let line = match tile { .Some(i) => if i < s.boards.shots.len() { Option<u64>.Some(s.boards.shots[i].line) } else { return }, .None => Option<u64>.None }
+    let name = match line { .Some(l) => tile_name(s.boards, l), .None => s.boards.name.clone() }
+    let when = bloodql.board.dated(std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0, "day_year")
+    let width = std.f64.max(full_room(s), 640.0)
+    let data = exported(s.boards, name, line, form, s.prefs.theme, width, when) catch { NotSaved { why } => { s.note = why.clone(); return } }
+    let path = put_file(s.saves, name, form, data.view_of()) catch { NotSaved { why } => { s.note = why.clone(); return } }
+    s.boards.saved = "Saved as ${short_path(path, s.home)}"
+}
+
+/// A path the way people write it, with ~ for the home folder.
+fn short_path(path: str, home: str) -> str { if home != "" && std.text.starts_with(path, "$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() } }

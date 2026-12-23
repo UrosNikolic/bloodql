@@ -54,6 +54,8 @@ pub struct Boards {
     tables: Vec<bloodql.board.Table> = []
     /// Connections of its own, so a slow tile never holds up the rest of the app.
     sessions: Vec<(str, u64)> = []
+    /// How many connections to one database a board may use.
+    beside: u64 = BESIDE
     tickets: u64 = 0
     shots: Vec<Shot> = []
     tall: f64 = 0.0
@@ -363,16 +365,31 @@ priv fn named_place(p: bloodql.board.Program, line: u64) -> str {
     p.exprs[p.lines[k].values[0]].text.clone()
 }
 
-/// Sends the questions that have no answer yet, or all of them again.
-/// A connection that only boards use, opened when it is first needed.
+/// How many questions of a board may run side by side on one database.
+const BESIDE: u64 = 4
+
+/// A connection that only boards use, opened when it is first needed. While all of them have something to do,
+/// another one is opened, so one slow tile does not hold up the rest.
 fn board_session(mut s: State, c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } {
     let key = if c.id == "" { c.name.clone() } else { c.id.clone() }
-    for (one, open) in s.boards.sessions { if one == key { return open } }
+    let count = 0u64
+    let best = 0u64
+    let least = 0u64
+    for (one, open) in s.boards.sessions {
+        if one != key { continue }
+        let work = 0u64
+        for q in s.boards.asked { if q.busy && q.session == open { work += 1 } }
+        if count == 0 || work < least { best = open; least = work }
+        count += 1
+    }
+    // The sample shop lives in the memory of one session.
+    if count > 0 && (least == 0 || count >= s.boards.beside || c.id == "") { return best }
     let session = bloodql.db.Engines.open(c.kind.number(), c.target(), known_password(s, c.id), c.id, c.ssh, c.ssh_key)
     s.boards.sessions.push((move key, session))
     session
 }
 
+/// Sends the questions that have no answer yet, or all of them again.
 fn ask_board(mut s: State, again: bool) needs { bloodql.db.Engines } {
     for i in 0..s.boards.asked.len() {
         let q = s.boards.asked[i].clone()
@@ -412,6 +429,7 @@ fn boards_hold(s: State, session: u64) -> bool {
 fn close_boards(mut s: State) needs { bloodql.db.Engines } {
     for (_one, open) in s.boards.sessions { bloodql.db.Engines.close(open) }
     s.boards.sessions = []
+    s.boards.beside = BESIDE
     s.boards.looking = .None
     // Numbers of one database must never stand under the name of another.
     s.boards.tables = []
@@ -422,7 +440,14 @@ fn close_boards(mut s: State) needs { bloodql.db.Engines } {
 /// Takes an answer. The caller frees it.
 fn board_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
     if s.boards.looking is .Some((session, ticket)) { if done.session == session && (done.ticket == ticket || done.status == .Lost) { sales_came(mut s, done) } }
+    let once_more = false
     if done.status == .Lost {
+        let whose = ""
+        for (one, open) in s.boards.sessions { if open == done.session { whose = one.clone() } }
+        let others = 0u64
+        for (one, open) in s.boards.sessions { if one == whose && open != done.session { others += 1 } }
+        // A server may allow only a few connections. Then the board goes on with the ones it has.
+        if others > 0 && s.boards.beside > 1 { s.boards.beside = others; once_more = true }
         let rest: Vec<(str, u64)> = []
         for (one, open) in s.boards.sessions { if open != done.session { rest.push((one.clone(), open)) } }
         s.boards.sessions = move rest
@@ -432,6 +457,7 @@ fn board_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines
         if s.boards.asked[i].session != done.session || (s.boards.asked[i].ticket != done.ticket && done.status != .Lost) { continue }
         s.boards.asked[i].busy = false
         s.boards.turn += 1
+        if once_more { s.boards.asked[i].stale = true; continue }
         if done.status != .Ok { s.boards.asked[i].problem = done.failure.message.clone(); continue }
         let table = table_from(done)
         match s.boards.asked[i].table {
@@ -439,6 +465,7 @@ fn board_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines
             .None => { s.boards.tables.push(move table); s.boards.asked[i].table = .Some(s.boards.tables.len() - 1) }
         }
     }
+    if once_more { ask_board(mut s, false) }
 }
 
 /// What a column holds, as far as a chart cares. Files say nothing about worked out columns, so there the

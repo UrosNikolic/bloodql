@@ -1,0 +1,180 @@
+namespace bloodql
+
+// Themes of one's own. They are small files in the `themes` folder, from other programs or written by hand.
+
+/// Reads the themes of the folder, as their colours and names.
+fn load_themes(mut s: State) needs { std.sys.Fs } {
+    s.own_themes = []
+    for name in bloodql.library.names_of("${s.folder}/themes", ".toml") {
+        let text = std.sys.Fs.read_text("${s.folder}/themes/$name.toml") catch { _ => continue }
+        if bloodql.palettes.read(text) is .Some(line) { s.own_themes.push((line, name.clone())) }
+    }
+}
+
+/// The name of the theme in use, or nothing when it is only colours.
+fn theme_name(s: State) -> str {
+    for (id, name) in bloodql.theme.list() { if id == s.prefs.theme { return name.clone() } }
+    for (id, name) in s.own_themes { if id == s.prefs.theme { return name.clone() } }
+    "Your own colours"
+}
+
+/// Keeps a theme, and puts it on.
+priv fn keep_theme(mut s: State, name: str, line: str) needs { std.sys.Fs } {
+    let plain = std.text.trim(std.text.replace(std.text.replace(name, "/", " "), "\n", " ")).clone()
+    if plain == "" || std.text.starts_with(plain, ".") { plain = "Theme" }
+    bloodql.store.make_folder("${s.folder}/themes")
+    std.sys.Fs.write_atomic("${s.folder}/themes/$plain.toml", bloodql.palettes.file_of(line)) catch { _ => { s.theme_problem = "The theme could not be saved."; return } }
+    load_themes(mut s)
+    s.theme_text = ""
+    s.theme_problem = ""
+    s.prefs.theme = line.clone()
+    keep_settings(mut s)
+    tell(mut s, "Added $plain")
+}
+
+/// A file with this name in one of the folders where Ghostty has its themes.
+priv fn of_ghostty(s: State, name: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let low = std.text.lower(name)
+    let share = "ghostty/themes"
+    for place in ["${s.home}/.config/$share", "/usr/share/$share", "/usr/local/share/$share", "/Applications/Ghostty.app/Contents/Resources/$share"] {
+        let all = std.sys.Fs.list(place) catch { _ => continue }
+        for e in all { if std.text.lower(e.name) == low { return .Some(("$place/${e.name}", e.name.clone())) } }
+    }
+    .None
+}
+
+/// Adds what was typed, which is a file or the name of a theme.
+fn add_theme(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    let typed = std.text.trim(std.text.replace(std.text.replace(s.theme_text, "\"", ""), "'", "")).clone()
+    if typed == "" || s.theme_asked != 0 { return }
+    s.theme_problem = ""
+    let low = std.text.lower(typed)
+    let has: Vec<(str, str)> = bloodql.theme.list()
+    for one in s.own_themes { has.push(one.clone()) }
+    for (id, name) in has { if std.text.lower(name) == low || id == low { s.theme_text = ""; s.prefs.theme = id.clone(); keep_settings(mut s); return } }
+    if bloodql.theme.colors_in(low) is .Some(_) { keep_theme(mut s, "My theme", low); return }
+    let path = if std.text.starts_with(typed, "~/") { "${s.home}${typed[1..typed.len()]}" } else if std.text.starts_with(typed, "file://") { typed[7..typed.len()].clone() } else { typed.clone() }
+    let name = typed.clone()
+    if !std.text.contains(path, "/") {
+        let .Some((file, real)) = of_ghostty(s, typed) else { ask_nvim(mut s, typed); return }
+        path = file
+        name = real
+    } else {
+        let slash = std.text.rfind(path, "/") catch { _ => 0u64 }
+        name = path[slash + 1..path.len()].clone()
+        for end in [".conf", ".toml", ".vim", ".yaml", ".yml", ".itermcolors", ".theme", ".lua"] { if std.text.ends_with(name, end) { name = name[0..name.len() - end.len()].clone() } }
+    }
+    if std.text.ends_with(path, ".lua") { ask_nvim(mut s, name); return }
+    let text = std.sys.Fs.read_text(path) catch { _ => { s.theme_problem = "This file could not be read."; return } }
+    let .Some(line) = bloodql.palettes.read(text) else { s.theme_problem = "This file has no background and text colour."; return }
+    keep_theme(mut s, name, line)
+}
+
+/// Asks Neovim for a theme, or for the one it uses when there is no name.
+fn ask_nvim(mut s: State, name: str) needs { bloodql.db.Engines } {
+    if s.theme_asked != 0 { return }
+    s.theme_problem = ""
+    s.theme_asked = tell_system("${s.folder}/nvim.colors", "colors", name)
+}
+
+fn nvim_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.theme_asked = 0
+    bloodql.db.Engines.close(done.session)
+    let file = "${s.folder}/nvim.colors"
+    let text = std.sys.Fs.read_text(file) catch { _ => "" }
+    std.sys.Fs.remove(file) catch { _ => () }
+    if done.status != .Ok {
+        s.theme_problem = if s.theme_text == "" { done.failure.message.clone() } else { "No theme is called “${std.text.trim(s.theme_text)}”." }
+        return
+    }
+    let .Some((given, line)) = bloodql.palettes.from_nvim(text, bloodql.theme.list()) else { s.theme_problem = "This theme has no colours that BloodQL can use."; return }
+    let name = "${std.text.upper(given[0..1])}${given[1..given.len()]}"
+    keep_theme(mut s, name, line)
+}
+
+/// Takes a theme out of the folder. It waits among the deleted ones, and can be brought back.
+fn drop_theme(mut s: State, name: str) needs { std.sys.Clock, std.sys.Fs } {
+    let from = "${s.folder}/themes/$name.toml"
+    let to = "${s.folder}/themes/deleted/$name ${std.sys.Clock.wall().ns}.toml"
+    bloodql.store.make_folder("${s.folder}/themes/deleted")
+    std.sys.Fs.rename(from, to) catch { _ => { s.theme_problem = "The theme could not be removed."; return } }
+    for (id, one) in s.own_themes { if one == name && id == s.prefs.theme { s.prefs.theme = "dark"; keep_settings(mut s); break } }
+    load_themes(mut s)
+    say_gone(mut s, "Removed $name", [(to, from)])
+}
+
+/// One theme as a small picture of itself.
+priv fn theme_card(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, n: u64, id: str, name: str, own: bool) {
+    let label = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let label_on = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let look = bloodql.theme.find(id)
+    let on = id == s.prefs.theme
+    let card = v.style(ui.Style { bg: .Some(look.bg), border: .Some(if on { t.ink } else { t.line }), hover_border: .Some(if on { t.ink } else { t.edge }), border_w: if on { 2.0 } else { 1.0 }, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let sample = v.style(ui.Style { color: .Some(look.ink), font: ui.Font.sized(17.0, bloodql.theme.SANS_MEDIUM) })
+    let faint = v.style(ui.Style { bg: .Some(look.dim), radius: 2.0 })
+    let word = v.style(ui.Style { bg: .Some(look.word), radius: 2.0 })
+    let cool = v.style(ui.Style { bg: .Some(look.blue), radius: 2.0 })
+    let warm = v.style(ui.Style { bg: .Some(look.number), radius: 2.0 })
+    let calm = v.style(ui.Style { bg: .Some(look.quote), radius: 2.0 })
+    v.col_at("theme", n, ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.row("card", ui.Box { h: fixed(62.0), align: .Center, style: card }) { mut v =>
+            v.on_click(.Theme(id.clone()))
+            v.text("sample", "Aa", sample)
+            v.spacer("push", .Fill, fixed(1.0))
+            v.col("lines", ui.Box { w: fixed(40.0), h: .Hug, gap: 5.0 }) { mut v =>
+                v.row("a", ui.Box { gap: 4.0, h: fixed(4.0) }) { mut v => v.rect("one", ui.Box { w: fixed(14.0), h: fixed(4.0), style: word }); v.rect("two", ui.Box { w: fixed(22.0), h: fixed(4.0), style: cool }) }
+                v.rect("b", ui.Box { w: fixed(40.0), h: fixed(4.0), style: faint })
+                v.row("c", ui.Box { gap: 4.0, h: fixed(4.0) }) { mut v => v.rect("one", ui.Box { w: fixed(20.0), h: fixed(4.0), style: calm }); v.rect("two", ui.Box { w: fixed(10.0), h: fixed(4.0), style: warm }) }
+            }
+        }
+        v.row("under", ui.Box { h: fixed(20.0), align: .Center }) { mut v =>
+            line(mut v, "name", name, if on { label_on } else { label })
+            if own {
+                let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+                v.row("drop", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                    v.on_click(.DropTheme(name.clone()))
+                    bloodql.icons.draw(mut v, "icon", .Close, 11.0, t.dim)
+                }
+            }
+        }
+    }
+}
+
+/// Every theme, and a place to add more.
+fn themes_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let label = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let quiet = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 12.5, bloodql.theme.SANS, t.red)
+    let all: Vec<(str, str, bool)> = []
+    for (id, name) in s.own_themes { all.push((id.clone(), name.clone(), true)) }
+    for (id, name) in bloodql.theme.list() { all.push((id.clone(), name.clone(), false)) }
+    v.row("theme-title", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("label", "Theme", label)
+        v.text_box("name", theme_name(s), .Fill, .Hug, quiet)
+        button(mut v, t, "nvim", if s.theme_asked != 0 { "Asking Neovim" } else { "Use Neovim's" }, false, .NvimTheme)
+    }
+    v.spacer("under-title", fixed(1.0), fixed(4.0))
+    let high = std.num.clamp<f32>(s.win.h - 410.0, 104.0, 344.0)
+    v.scroll("themes", ui.Box { h: fixed(high) }) { mut v =>
+        for line in 0..(all.len() + 3) / 4 {
+            v.row_at("themes", line, ui.Box { gap: 12.0, h: fixed(104.0), pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+                for k in 0..4 {
+                    if line * 4 + k >= all.len() { v.spacer("none$k", .Fill, fixed(1.0)); continue }
+                    let (id, name, own) = all[line * 4 + k].clone()
+                    theme_card(s, t, mut v, k, id, name, own)
+                }
+            }
+        }
+    }
+    let box = v.style(ui.Style { border: .Some(if s.theme_problem != "" { t.red } else { t.line }), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.theme_text == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    v.spacer("before-add", fixed(1.0), fixed(8.0))
+    v.row("add-theme", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("box", ui.Box { w: .Fill, h: fixed(32.0), align: .Center, style: box }) { mut v =>
+            v.field("text", "A theme file, or a name from Ghostty or Neovim", s.theme_text, ui.FieldSpec { h: fixed(30.0), style: typed }) { move text => .ThemeText(move text) }
+            v.on_key(.Enter, ui.Mods {}, .AddTheme)
+        }
+        button(mut v, t, "add", "Add", false, .AddTheme)
+    }
+    if s.theme_problem != "" { v.spacer("before-problem", fixed(1.0), fixed(4.0)); v.text_box("problem", s.theme_problem, .Fill, .Hug, red) }
+}

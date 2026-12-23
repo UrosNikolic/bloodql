@@ -442,9 +442,11 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 
 | ID | Requirement |
 | --- | --- |
-| L1 | Eight themes, which are Dark, Light, Dark red, Grey, Midnight, Moss, Sky and High contrast. One can follow light and another dark. |
+| L1 | Eight themes of our own, which are Dark, Light, Dark red, Grey, Midnight, Moss, Sky and High contrast, and well-known open ones such as Catppuccin, Tokyo Night, Gruvbox, Rosé Pine, Nord and Dracula. One can follow light and another dark. |
 | L12 | Make your own theme from three colours, which are background, text and accent. Everything else is worked out and kept readable. Any single colour can still be set by hand. |
 | L13 | Themes are small text files that reload when saved, and can be shared, imported, or made by an agent. A connection can have its own theme, so Production never looks like Local. |
+| L15 | Themes of Ghostty, kitty, Alacritty, iTerm2, Vim and base16 can be added from a file, those of Ghostty also by name, and Neovim's with one click. |
+| L16 | While something takes a moment, grey shapes stand where it will be. Boards have a `skeleton` piece for this, which anybody can use in a tile. A fast answer never flashes grey. |
 | L14 | Count Star, the mascot, appears where there is nothing to show, when a long job finishes and when a connection is lost. Never in the way of data, and it can be turned off. |
 | L2 | IBM Plex Sans for the interface and IBM Plex Mono for data and code. Both can be changed, along with size and row height. |
 | L3 | Sidebar and panels can be resized, hidden and split. The app remembers the layout per connection. |

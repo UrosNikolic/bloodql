@@ -80,8 +80,36 @@ static bool timer_open(Session *s, Result *r) {
     return true;
 }
 
+// Neovim runs with everything of the person, so a theme from any plugin is there. It writes its colours to a file.
+static int ask_nvim(const char *theme, const char *file) {
+    static const char *const ask =
+        "lua local want = vim.env.BLOODQL_THEME "
+        "if want ~= '' and not pcall(vim.cmd.colorscheme, want) then os.exit(3) end "
+        "local f = io.open(vim.env.BLOODQL_OUT, 'w') f:write(vim.g.colors_name or '', '\\t', vim.o.background, '\\n') "
+        "for _, n in ipairs({'Normal','NormalNC','NormalFloat','CursorLine','DiagnosticError','ErrorMsg','Error','Statement','Keyword','String','Number','Constant','Function','Identifier','Special'}) do "
+        "local h = vim.api.nvim_get_hl(0, {name = n, link = false}) "
+        "f:write(n, ' ', h.fg and string.format('#%06x', h.fg) or '-', ' ', h.bg and string.format('#%06x', h.bg) or '-', '\\n') end f:close() "
+        // Straight out, so no plugin saves a session or anything else on the way.
+        "os.exit(0)";
+    // An app started from the desktop knows fewer folders than a terminal. A plugin that asks something would wait for ever.
+    static const char *const run =
+        "PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.local/share/mise/shims\"; command -v nvim >/dev/null || exit 9; "
+        "export BLOODQL_THEME=\"$1\" BLOODQL_OUT=\"$2\"; "
+        "nvim --headless -n -i NONE -c \"$3\" -c 'lua os.exit(4)' </dev/null >/dev/null 2>&1 & p=$!; "
+        "(sleep 8; kill $p) >/dev/null 2>&1 & k=$!; wait $p; c=$?; kill $k 2>/dev/null; exit $c";
+    const char *args[] = { "/bin/sh", "-c", run, "bloodql", theme, file, ask, NULL };
+    return run_program(args, NULL, NULL);
+}
+
 static void timer_run(Session *s, Request *q, Result *r) {
     const Statement *st = &q->list[0];
+    if (strcmp(st->sql, "colors") == 0) {
+        int code = ask_nvim(st->values[0], s->target);
+        if (code == 9) result_fail(r, BQL_ERROR, "Neovim is not installed here.");
+        else if (code == 3) result_fail(r, BQL_ERROR, "Neovim has no theme with this name.");
+        else if (code != 0) result_fail(r, BQL_ERROR, "Neovim did not answer.");
+        return;
+    }
     if (strcmp(st->sql, "now") == 0) {
         // The program itself, the way the system starts it. It writes down how it went.
         const char *args[] = { s->target, "run", st->params ? st->values[0] : "", NULL };

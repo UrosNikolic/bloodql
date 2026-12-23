@@ -715,7 +715,7 @@ def ask_for_a_password(display, mouse, system, env):
         asked = display.picture()
         if os.environ.get("BLOODQL_PICTURES"):
             subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "password.png")], env=display.env)
-        mouse.click(872, 464)
+        mouse.click(872, 516)
         subprocess.run(["wtype", "-s", "150", "--", "lab-only"], env=display.env, check=True)
         display.keys("Return")
         time.sleep(1.2)

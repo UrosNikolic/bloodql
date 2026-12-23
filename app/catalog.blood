@@ -1,16 +1,31 @@
 /// What a database contains, for the sidebar and for finding rows again.
 namespace bloodql.catalog
 
+/// Whether a thing has rows to show, and whether they are its own.
 @derive(Copy, Eq, Show)
-pub enum Form { Table, View }
+pub enum Form { Table, View, Other }
 
-pub struct Table {
-    pub schema: str
-    pub name: str
-    pub form: Form
+/// Anything a database holds. Tables come first in a schema, so a table is found before a function of the same name.
+@derive(Eq)
+pub struct Object {
+    /// Empty for what belongs to the whole database, or when the database has no schemas.
+    pub schema: str = ""
+    /// The heading it is listed under, such as `Functions`.
+    pub section: str = ""
+    pub form: Form = .Table
+    /// What it is, in the database's own words.
+    pub kind: str = ""
+    pub name: str = ""
+    /// What tells it apart from others of the same name, such as what a function takes.
+    pub detail: str = ""
     /// An estimate from the database, or nothing when it has none.
-    pub rows: Option<u64>
+    pub rows: Option<u64> = .None
+    /// How the database finds it again.
+    pub id: str = ""
 }
+
+/// Everything in a database, in the order it is shown. Schemas are listed even when they are empty.
+pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = [] }
 
 pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub link: str }
 
@@ -25,36 +40,147 @@ pub fn quoted(name: str) -> str {
     out
 }
 
-pub fn Table.path(t: Table) -> str {
+pub fn Object.path(t: Object) -> str {
     if t.schema == "" { quoted(t.name) } else { "${quoted(t.schema)}.${quoted(t.name)}" }
 }
 
-pub fn tables_sql(kind: bloodql.db.Kind) -> str {
+/// The question that lists everything. Its columns are the schema, the heading, `t` for a table or `v`
+/// for a view, the kind, the name, the detail, the number of rows and the id.
+pub fn contents_sql(kind: bloodql.db.Kind) -> str {
     match kind {
-        .Sqlite => "select '' , name, type, null from sqlite_schema where type in ('table', 'view') and name not like 'sqlite^_%' escape '^' order by name"
-        _ => "select n.nspname, c.relname, case when c.relkind in ('v', 'm') then 'view' else 'table' end, case when c.relkind in ('v', 'f') or c.reltuples < 0 then null else c.reltuples::bigint end from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname"
+        .Sqlite => SQLITE_OBJECTS.clone()
+        _ => PG_OBJECTS.clone()
     }
 }
 
-pub fn tables(result: u64, rows: u64) -> Vec<Table> needs { bloodql.db.Engines } {
-    let out: Vec<Table> = []
+pub fn contents(result: u64, rows: u64) -> Contents needs { bloodql.db.Engines } {
+    let out = Contents {}
     for r in 0..rows {
-        let estimate: Option<u64> = match bloodql.db.cell(result, r, 3) {
+        let kind = bloodql.db.cell(result, r, 3) ?? ""
+        let name = bloodql.db.cell(result, r, 4) ?? ""
+        if kind == "schema" {
+            out.schemas.push(name)
+            continue
+        }
+        let estimate: Option<u64> = match bloodql.db.cell(result, r, 6) {
             .Some(n) => .Some(std.num.parse_u64(n) catch { _ => 0u64 })
             .None => .None
         }
-        out.push(Table {
+        out.objects.push(Object {
             schema: bloodql.db.cell(result, r, 0) ?? ""
-            name: bloodql.db.cell(result, r, 1) ?? ""
-            form: if (bloodql.db.cell(result, r, 2) ?? "") == "view" { .View } else { .Table }
+            section: bloodql.db.cell(result, r, 1) ?? ""
+            form: match bloodql.db.cell(result, r, 2) ?? "" { "t" => .Table, "v" => .View, _ => .Other }
+            kind
+            name
+            detail: bloodql.db.cell(result, r, 5) ?? ""
             rows: estimate
+            id: bloodql.db.cell(result, r, 7) ?? ""
         })
     }
     out
 }
 
+/// One fact about a thing, such as a column, an index or how large it is.
+pub struct Fact { pub section: str, pub name: str, pub kind: str, pub detail: str, pub value: str, pub note: str }
+
+/// The question that says all there is to know about one thing. The last row holds its script.
+pub fn inside_statement(kind: bloodql.db.Kind, o: Object) -> bloodql.db.Statement {
+    match kind {
+        .Sqlite => bloodql.db.Statement { sql: SQLITE_INSIDE.clone(), values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
+        _ => bloodql.db.Statement { sql: pg_inside(o.kind), values: [.Some(o.id.clone())] }
+    }
+}
+
+pub fn facts(result: u64, rows: u64) -> Vec<Fact> needs { bloodql.db.Engines } {
+    let out: Vec<Fact> = []
+    for r in 0..rows {
+        out.push(Fact {
+            section: bloodql.db.cell(result, r, 0) ?? ""
+            name: bloodql.db.cell(result, r, 1) ?? ""
+            kind: bloodql.db.cell(result, r, 2) ?? ""
+            detail: bloodql.db.cell(result, r, 3) ?? ""
+            value: bloodql.db.cell(result, r, 4) ?? ""
+            note: bloodql.db.cell(result, r, 5) ?? ""
+        })
+    }
+    out
+}
+
+/// One line of the list beside the table.
+@derive(Eq)
+pub enum Line {
+    Schema { name: str, count: u64, open: bool }
+    Section { schema: str, name: str, count: u64, open: bool }
+    Object(u64)
+}
+
+/// What a heading is remembered by when somebody opens or closes it.
+pub fn key(schema: str, section: str) -> str { "$schema\n$section" }
+
+priv fn has(list: [str], what: str) -> bool {
+    for one in list { if one == what { return true } }
+    false
+}
+
+/// Whether a thing's name has the searched text in it, in any case. A dot searches for the schema as well.
+priv fn found(o: Object, lower: str) -> bool {
+    if lower == "" { return true }
+    if std.text.contains(lower, ".") { return std.text.contains(std.text.lower("${o.schema}.${o.name}"), lower) }
+    std.text.contains(std.text.lower(o.name), lower)
+}
+
+/// The list as shown. `flipped` holds the headings somebody opened or closed. While searching, everything
+/// that fits is open.
+pub fn lines(c: Contents, flipped: [str], search: str, rows_only: bool) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let lower = std.text.lower(search)
+    let at = 0u64
+    // What belongs to no schema comes last, after a round without a name.
+    for n in 0..c.schemas.len() + 1 {
+        let schema = if n < c.schemas.len() { c.schemas[n].clone() } else { "" }
+        let start = at
+        while at < c.objects.len() && c.objects[at].schema == schema { at += 1 }
+        let open = true
+        let head = out.len()
+        if schema != "" {
+            // With many schemas only the first one starts open.
+            open = lower != "" || (n == 0 || c.schemas.len() <= 3) != has(flipped, key(schema, ""))
+            out.push(.Schema { name: schema.clone(), count: 0, open })
+        }
+        let total = 0u64
+        let i = start
+        while i < at {
+            let section = c.objects[i].section.clone()
+            let end = i
+            let count = 0u64
+            while end < at && c.objects[end].section == section {
+                if (!rows_only || c.objects[end].form != .Other) && found(c.objects[end], lower) { count += 1 }
+                end += 1
+            }
+            total += count
+            if count > 0 && open {
+                let usual = c.objects[i].form != .Other && section != "Partitions" && section != "Shadow tables"
+                let shown = lower != "" || usual != has(flipped, key(schema, section))
+                out.push(.Section { schema: schema.clone(), name: section.clone(), count, open: shown })
+                if shown {
+                    for o in i..end { if (!rows_only || c.objects[o].form != .Other) && found(c.objects[o], lower) { out.push(.Object(o)) } }
+                }
+            }
+            i = end
+        }
+        if schema != "" {
+            if total == 0 && (lower != "" || rows_only) {
+                let _ = out.remove(head) catch { _ => .Object(0) }
+            } else {
+                out[head] = .Schema { name: schema.clone(), count: total, open }
+            }
+        }
+    }
+    out
+}
+
 /// The question that lists one table's columns, with the table's name passed beside it.
-pub fn fields_statement(kind: bloodql.db.Kind, t: Table) -> bloodql.db.Statement {
+pub fn fields_statement(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement {
     match kind {
         .Sqlite => bloodql.db.Statement {
             sql: "select c.name, lower(c.type), c.\"notnull\" = 0 and c.pk = 0, c.pk > 0, (select f.\"table\" from pragma_foreign_key_list(?1) f where f.\"from\" = c.name) from pragma_table_info(?1) c order by c.cid"
@@ -82,3 +208,51 @@ pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines }
     }
     out
 }
+
+const SQLITE_OBJECTS: str = r#"
+with everything(rank, section, form, kind, name, detail, id) as (
+    select case type when 'table' then 1 when 'virtual' then 2 when 'view' then 3 else 4 end, case type when 'table' then 'Tables' when 'virtual' then 'Virtual tables' when 'view' then 'Views' else 'Shadow tables' end,
+        case type when 'view' then 'v' else 't' end, case type when 'table' then 'table' when 'view' then 'view' else type || ' table' end, name, '', name
+    from pragma_table_list where schema = 'main' and name not like 'sqlite^_%' escape '^'
+    union all
+    select case type when 'index' then 5 else 6 end, case type when 'index' then 'Indexes' else 'Triggers' end, '', type, name, tbl_name, name from sqlite_schema where type in ('index', 'trigger') and name not like 'sqlite^_%' escape '^'
+)
+select '', section, form, kind, name, detail, null, id from everything order by rank, name collate nocase
+"#
+
+const SQLITE_INSIDE: str = r#"
+with me as (select * from sqlite_schema where name = ?1 and type = case when ?2 like '%table' then 'table' else ?2 end),
+script(text) as (
+    select group_concat(sql || ';', char(10) || char(10)) from (select sql from sqlite_schema where sql is not null and (name = ?1 and type = (select type from me) or tbl_name = ?1 and (select type from me) in ('table', 'view') and type in ('index', 'trigger'))
+        order by case type when 'table' then 1 when 'view' then 1 when 'index' then 2 else 3 end, name)
+), everything(rank, at, section, name, kind, detail, value, note) as (
+    select 1, cid, 'Columns', name, lower(type), rtrim(case when "notnull" then 'required, ' else '' end || case hidden when 2 then 'computed, ' when 3 then 'computed and stored, ' when 1 then 'hidden, ' else '' end, ', '), dflt_value, null from pragma_table_xinfo(?1) where ?2 not in ('index', 'trigger')
+    union all
+    select 2, 0, 'Keys and rules', '', 'primary key', '', (select '(' || group_concat(name, ', ') || ')' from (select name from pragma_table_info(?1) where pk > 0 order by pk)), null where ?2 = 'table' and exists (select 1 from pragma_table_info(?1) where pk > 0)
+    union all
+    select 2, 1 + id, 'Keys and rules', '', 'foreign key', rtrim(case when on_update <> 'NO ACTION' then 'on update ' || lower(on_update) || ', ' else '' end || case when on_delete <> 'NO ACTION' then 'on delete ' || lower(on_delete) || ', ' else '' end, ', '),
+        '(' || group_concat("from", ', ') || ') references ' || "table" || coalesce('(' || group_concat("to", ', ') || ')', ''), null from pragma_foreign_key_list(?1) where ?2 = 'table' group by id
+    union all
+    select 3, l.seq, 'Indexes', l.name, '', rtrim(case when l."unique" then 'unique, ' else '' end || case when l.partial then 'partial, ' else '' end || case l.origin when 'pk' then 'from the primary key, ' when 'u' then 'from a unique rule, ' else '' end, ', '),
+        coalesce((select sql from sqlite_schema where type = 'index' and name = l.name), (select '(' || group_concat(name, ', ') || ')' from pragma_index_info(l.name))), null from pragma_index_list(?1) l where ?2 like '%table'
+    union all
+    select 4, rowid, 'Triggers', name, '', '', sql, null from sqlite_schema where type = 'trigger' and tbl_name = ?1 and ?2 in ('table', 'view')
+    union all
+    select 5, 1, 'Storage', 'On table', '', '', (select tbl_name from me), null where ?2 in ('index', 'trigger')
+    union all
+    select 5, 2, 'Storage', 'Row ids', '', '', case when wr then 'none' else 'yes' end, null from pragma_table_list where schema = 'main' and name = ?1 and ?2 = 'table'
+    union all
+    select 5, 3, 'Storage', 'Strict types', '', '', 'yes', null from pragma_table_list where schema = 'main' and name = ?1 and strict
+    union all
+    select 6, 1, 'Database', 'Page size', '', '', page_size || ' bytes', null from pragma_page_size where ?2 like '%table'
+    union all
+    select 6, 2, 'Database', 'Pages', '', '', page_count, null from pragma_page_count where ?2 like '%table'
+    union all
+    select 6, 3, 'Database', 'Free pages', '', '', freelist_count, null from pragma_freelist_count where ?2 like '%table'
+    union all
+    select 6, 4, 'Database', 'Journal', '', '', journal_mode, null from pragma_journal_mode where ?2 like '%table'
+    union all
+    select 7, 0, 'Definition', '', '', '', text, null from script
+)
+select section, name, kind, detail, value, note from everything order by rank, at
+"#

@@ -38,6 +38,8 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
     s.failed = false
     if s.session != 0 { bloodql.db.Engines.close(s.session) }
     s.session = 0
+    if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
+    s.through = Through {}
     close_boards(mut s)
     s.current = .None
     s.has = bloodql.catalog.Contents {}
@@ -69,6 +71,7 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
     s.session = bloodql.db.Engines.open(c.kind.number(), c.target(), secret, c.id, c.ssh, c.ssh_key)
     s.current = .Some(c.clone())
     s.arriving = true
+    ask_secrets(mut s)
     list_tables(mut s)
     if s.screen == .Boards { ask_board(mut s, false) }
 }
@@ -102,6 +105,7 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     s.problem = ""
     s.facts = []
     s.shape = .None
+    through_anew(mut s)
     s.inside_problem = ""
     if s.inside || is_other(s) { load_inside(mut s) }
     if is_other(s) { return }
@@ -139,6 +143,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 continue
             }
             if s.plan is .Some(p) { if p.busy != 0 && p.busy == done.session { plan_came(mut s, done); told_times(mut s) } }
+            if s.through.ring != 0 && s.through.ring == done.session { secrets_came(mut s, done) }
             if s.theme_asked != 0 && s.theme_asked == done.session { nvim_came(mut s, done) }
             if ticket == TEST { if s.form is .Some(f) { if f.testing == done.session { tested(mut s, done) } } }
             bloodql.db.Engines.free(done.handle)
@@ -176,11 +181,17 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 if same { s.grid.widths = move before }
                 if away { swap(mut s) }
                 if s.selected >= s.grid.rows { s.selected = 0 }
+                rows_settled(mut s)
             } else {
-                if done.status != .Stopped { s.problem = done.failure.message.clone() }
+                if done.status != .Stopped && !rows_failed(mut s, done.failure.message) { s.problem = done.failure.message.clone() }
                 bloodql.db.Engines.free(done.handle)
             }
         } else {
+            if ticket == s.through.wants && ticket != 0 {
+                try_came(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
             if ticket == s.wants_more && ticket != 0 {
                 s.wants_more = 0
                 more_came(mut s, done)
@@ -371,6 +382,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { s.trail = []; open_table(mut s, i); if s.table == .Some(i) && !is_other(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
         .Sort(i) => {
             if s.screen == .Queries { return }
+            if reads_through(s, i) { tell(mut s, "Sorted by what is stored, which can differ from what ${s.grid.columns[i].name} shows") }
             if s.sorted != i || s.sort == .None { s.sort = .Up } else if s.sort == .Up { s.sort = .Down } else { s.sort = .None }
             s.sorted = i
             s.at = 0
@@ -429,6 +441,25 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .PlanGone => drop_plan(mut s)
         .PlanNow => run_plan(mut s)
         .PlanMail => if s.plan is .Some(p) { let q = p.clone(); q.mail = !q.mail; s.plan = .Some(move q) }
+        .Stored(i, yes) => set_stored(mut s, i, yes)
+        .WriteRule(i) => { write_rule(mut s, i); if s.form is .Some(f) { c.after(std.time.Duration { ns: 0 }, .FocusRule(f.c.rules.len() - 1)) } }
+        .AddRule => { change_form(mut s) { mut f => { f.said = ""; f.c.rules.push(bloodql.rules.Rule {}) } }; if s.form is .Some(f) { c.after(std.time.Duration { ns: 0 }, .FocusRule(f.c.rules.len() - 1)) } }
+        .FocusRule(i) => {
+            let line = ui.key("root").child("place").child("form").child("fields").child("rules").child("all").child("list").child("rule").index(i)
+            let named = if s.form is .Some(f) { i < f.c.rules.len() && f.c.rules[i].columns != "" } else { false }
+            c.focus(line.child(if named { "with" } else { "columns" }).child("box").child("text"))
+        }
+        .OpenFound => if s.search != "" {
+            let first: Option<u64> = .None
+            for line in bloodql.catalog.lines(s.has, s.flipped, s.search, s.screen == .Schema) { if line is .Object(i) {
+                // One that is called exactly this goes before the ones that only have it in their name.
+                if std.text.lower(s.has.objects[i].name) == std.text.lower(s.search) { first = .Some(i); break }
+                if first is .None { first = .Some(i) }
+            } }
+            if first is .Some(i) { if s.screen == .Schema { react(mut s, .MapPick(i), mut c) } else if s.table != .Some(i) || s.problem != "" { react(mut s, .Table(i), mut c) } }
+        }
+        .DropRule(i) => change_form(mut s) { mut f => { f.said = ""; let _ = f.c.rules.remove(i) catch { _ => return } } }
+        .HideValue(i) => change_form(mut s) { mut f => hide_value(mut f, i) }
         .Turn(page) => change_form(mut s) { mut f => f.page = page }
         .AddRow => if commit(mut s) { add_row(mut s, false); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         .CopyAsNew => if commit(mut s) { add_row(mut s, true); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
@@ -688,6 +719,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Forget(i) => {
             s.forgetting = .None
             let gone = s.connections[i].id.clone()
+            for one in s.connections[i].values { if one.secret { forget_password("$gone/${one.name}") } }
             if s.current is .Some(now) { if now.id == gone { leave(mut s) } }
             let _ = s.connections.remove(i) catch { _ => return }
             let _ = bloodql.store.save(s.folder, s.connections)

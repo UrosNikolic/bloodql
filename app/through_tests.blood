@@ -1,0 +1,153 @@
+/// Rules for columns against real databases, driven the way the window does it.
+namespace bloodql
+
+/// Works through the answers until nothing is on its way.
+priv fn all_here(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _i in 0..4000 {
+        collect(mut s)
+        if s.wants_tables == 0 && s.wants_fields == 0 && s.wants_rows == 0 && s.wants_more == 0 && s.wants_full == 0 && s.through.wants == 0 && s.through.ring == 0 { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+}
+
+priv fn make(kind: u32, target: str, sql: [str]) needs { bloodql.db.Engines, std.sys.Stdio } {
+    let session = bloodql.db.Engines.open(kind, target, "lab-only", "", "", "")
+    for one in sql {
+        assert bloodql.db.run(session, 1, .Plain, 10, [bloodql.db.Statement.of(one)])
+        let done = bloodql.db.wait()
+        if done.status != .Ok { std.sys.Stdio.eprintln("${done.failure.message} in $one") }
+        assert done.status == .Ok
+        bloodql.db.Engines.free(done.handle)
+    }
+    bloodql.db.Engines.close(session)
+}
+
+priv fn open_named(mut s: State, name: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for i in 0..s.has.objects.len() { if s.has.objects[i].name == name { open_table(mut s, i); all_here(mut s); return } }
+    assert false
+}
+
+priv fn at(s: State, row: u64, name: str) -> str needs { bloodql.db.Engines } {
+    for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == name { return bloodql.db.cell(s.grid.handle, row, i) ?? "null" } }
+    "no such column"
+}
+
+priv fn lab(port: str, kind: bloodql.db.Kind, database: str, user: str) -> bloodql.connection.Connection {
+    bloodql.connection.Connection { id: "through-lab", name: "Lab", kind, host: "127.0.0.1", port: port.clone(), database: database.clone(), user: user.clone(), tls: .Off, access: .Ask }
+}
+
+@tag("lab")
+test "RULE-03 columns are read through rules, and as stored where no rule works" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let c = lab("56419", .Postgres, "shop", "postgres")
+        make(0, c.target(), [
+            "create extension if not exists pgcrypto"
+            "drop schema if exists rules_lab cascade"
+            "create schema rules_lab"
+            "create function rules_lab.open_text(value bytea, key text, version int) returns text language sql stable as 'select public.pgp_sym_decrypt(value, key || version)'"
+            "create function rules_lab.open_json(value bytea, key text, version int) returns jsonb language sql stable as 'select public.pgp_sym_decrypt(value, key || version)::jsonb'"
+            "create table rules_lab.letters (id int primary key, key_version int not null, body bytea, facts bytea, picture bytea, plain text)"
+            "insert into rules_lab.letters select n, 1 + n % 2, public.pgp_sym_encrypt(case when n = 3 then repeat('long ', 1000) else 'Dear ' || n end, 'sesame' || (1 + n % 2)), case when n > 1 then public.pgp_sym_encrypt(jsonb_build_object('n', n)::text, 'sesame' || (1 + n % 2)) end, decode('ffd8ffe000', 'hex'), 'as is' from generate_series(1, 300) n"
+        ])
+        c.rules = [
+            bloodql.rules.Rule { columns: "bytea", with: "rules_lab.open_json({value}, {key}, key_version)" }
+            bloodql.rules.Rule { columns: "body, facts, rules_lab.letters.picture", with: "rules_lab.open_text({value}, {key}, key_version) -- any text" }
+        ]
+        c.values = [bloodql.rules.Value { name: "key" }]
+        let s = State { folder: "" }
+        remember_password(mut s, "through-lab/key", "sesame")
+        enter(mut s, c, "lab-only")
+        all_here(mut s)
+        open_named(mut s, "letters")
+        assert s.problem == ""
+        assert at(s, 0, "body") == "Dear 1"
+        assert at(s, 0, "facts") == "null"
+        assert at(s, 1, "facts") == "{\"n\": 2}"
+        // No rule can read a picture, so it is what it was.
+        assert std.text.contains(at(s, 0, "picture"), "ffd8ffe000")
+        assert at(s, 0, "plain") == "as is"
+        // Only the start of a long one comes, and the whole of it when it is asked for.
+        assert at(s, 2, "body").len() == 1000
+        s.selected = 2
+        ask_full(mut s, .None)
+        all_here(mut s)
+        for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == "body" { s.column = i } }
+        assert (value_at(s, 2, s.column) ?? "").len() == 5000
+        // Further rows are read the same way.
+        s.every = true
+        more_rows(mut s)
+        all_here(mut s)
+        assert s.grid.rows == 300
+        assert at(s, 299, "body") == "Dear 300"
+        // Nothing here can change such a value or look for it by mistake.
+        let .Some(body) = field_of(s, s.column) else { assert false; return }
+        assert stays(s, body) is .Some(_)
+        only_value(mut s, true)
+        assert s.filter == ""
+        set_stored(mut s, s.column, true)
+        all_here(mut s)
+        assert std.text.starts_with(at(s, 0, "body"), "\\x")
+        set_stored(mut s, s.column, false)
+        all_here(mut s)
+        assert at(s, 0, "body") == "Dear 1"
+        // A filter that is wrong is not the fault of a rule.
+        s.filtered = "nothing = 1"
+        load_rows(mut s)
+        all_here(mut s)
+        assert std.text.contains(s.problem, "nothing")
+        s.filtered = ""
+        load_rows(mut s)
+        all_here(mut s)
+        assert at(s, 0, "body") == "Dear 1"
+        leave(mut s)
+        // A wrong key shows what is stored and says why.
+        let wrong = State { folder: "" }
+        remember_password(mut wrong, "through-lab/key", "open says me")
+        enter(mut wrong, c, "lab-only")
+        all_here(mut wrong)
+        open_named(mut wrong, "letters")
+        assert wrong.problem == ""
+        assert std.text.starts_with(at(wrong, 0, "body"), "\\x")
+        let told = if wrong.undone is .Some(u) { u.text.clone() } else { "" }
+        if !std.text.contains(told, "Wrong key") { std.sys.Stdio.eprintln(told) }
+        assert std.text.contains(told, "Wrong key")
+        leave(mut wrong)
+        make(0, c.target(), ["drop schema rules_lab cascade"])
+    }
+}
+
+@tag("lab")
+test "RULE-04 a rule is any SQL, on every kind of database" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let my = lab("56484", .MySql, "shop", "root")
+        make(bloodql.db.Kind.MySql.number(), my.target(), ["drop table if exists rules_lab", "create table rules_lab (id int primary key, secret varbinary(200), small text)", "insert into rules_lab values (1, aes_encrypt('Grüße', 'sesame'), 'quiet'), (2, null, null)"])
+        my.rules = [bloodql.rules.Rule { columns: "rules_lab.secret", with: "aes_decrypt({value}, {key})" }, bloodql.rules.Rule { columns: "small", with: "concat(upper({value}), {end})" }]
+        my.values = [bloodql.rules.Value { name: "key" }, bloodql.rules.Value { name: "end", text: "!", secret: false }]
+        let s = State { folder: "" }
+        remember_password(mut s, "through-lab/key", "sesame")
+        enter(mut s, my, "lab-only")
+        all_here(mut s)
+        open_named(mut s, "rules_lab")
+        assert s.problem == ""
+        assert at(s, 0, "secret") == "Grüße"
+        assert at(s, 0, "small") == "QUIET!"
+        assert at(s, 1, "secret") == "null"
+        leave(mut s)
+        make(bloodql.db.Kind.MySql.number(), my.target(), ["drop table rules_lab"])
+
+        let ch = lab("56426", .ClickHouse, "default", "default")
+        make(bloodql.db.Kind.ClickHouse.number(), ch.target(), ["drop table if exists rules_lab", "create table rules_lab (id UInt32, note String) engine = MergeTree order by id", "insert into rules_lab values (1, 'aGVsbG8=')"])
+        ch.rules = [bloodql.rules.Rule { columns: "note", with: "concat(base64Decode({value}), {end})" }]
+        ch.values = [bloodql.rules.Value { name: "end", text: "?", secret: false }]
+        let h = State { folder: "" }
+        enter(mut h, ch, "lab-only")
+        all_here(mut h)
+        open_named(mut h, "rules_lab")
+        assert h.problem == ""
+        assert at(h, 0, "note") == "hello?"
+        assert locked(h) is .Some(_)
+        leave(mut h)
+        make(bloodql.db.Kind.ClickHouse.number(), ch.target(), ["drop table rules_lab"])
+    }
+}

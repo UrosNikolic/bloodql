@@ -2,10 +2,10 @@
 namespace bloodql
 
 @derive(Copy, Eq)
-pub enum Slot { Name, File, Host, Port, Database, User, Password, Ssh, SshKey, Ca, Certificate, CertificateKey, Clock, Minute, CronLine, Zone, To, Hook, MailHost, MailPort, MailUser, MailFrom, MailPassword, Line, TileName }
+pub enum Slot { Name, File, Host, Port, Database, User, Password, Ssh, SshKey, Ca, Certificate, CertificateKey, Clock, Minute, CronLine, Zone, To, Hook, MailHost, MailPort, MailUser, MailFrom, MailPassword, Line, TileName, RuleColumns(u64), RuleWith(u64), Given(u64) }
 
 @derive(Copy, Eq)
-pub enum Page { Server, Ssh, Certificates, Safety }
+pub enum Page { Server, Ssh, Certificates, Columns, Safety }
 
 /// A choice in the form, by its place in the row of buttons.
 @derive(Copy, Eq)
@@ -96,9 +96,50 @@ fn fill(mut f: Form, slot: Slot, text: str) {
         .Ca => f.c.ca = move clean
         .Certificate => f.c.certificate = move clean
         .CertificateKey => f.c.key = move clean
+        .RuleColumns(i) => if i < f.c.rules.len() { f.c.rules[i].columns = text.clone() }
+        .RuleWith(i) => if i < f.c.rules.len() { f.c.rules[i].with = text.clone() }
+        .Given(i) => {
+            let at = value_at_name(mut f, i)
+            if at < f.c.values.len() {
+                let one = f.c.values[at].clone()
+                one.text = if one.secret { unmask(one.text, text) } else { text.clone() }
+                f.c.values[at] = move one
+            }
+        }
         // These belong to the schedule sheet.
         .Clock | .Minute | .CronLine | .Zone | .To | .Hook | .MailHost | .MailPort | .MailUser | .MailFrom | .MailPassword | .Line | .TileName => ()
     }
+}
+
+/// Where the value for the word number `i` is kept, which is made when there is none yet.
+priv fn value_at_name(mut f: Form, i: u64) -> u64 {
+    let names = bloodql.rules.needed(f.c.rules)
+    if i >= names.len() { return std.u64.MAX }
+    let name = names[i].clone()
+    let k = 0u64
+    for one in f.c.values {
+        if one.name == name { return k }
+        k += 1
+    }
+    f.c.values.push(bloodql.rules.Value { name: move name })
+    k
+}
+
+/// Keeps a value in the keyring, or shows it and keeps it with the connection.
+fn hide_value(mut f: Form, i: u64) {
+    let at = value_at_name(mut f, i)
+    if at < f.c.values.len() {
+        let one = f.c.values[at].clone()
+        one.secret = !one.secret
+        f.c.values[at] = move one
+    }
+}
+
+/// Whether a secret value was saved earlier and is only not shown.
+priv fn is_kept(s: State, f: Form, name: str) -> bool {
+    let .Some(i) = f.saved else { return false }
+    for one in s.connections[i].values { if one.name == name && one.secret { return true } }
+    false
 }
 
 fn choose(mut f: Form, what: Choice, at: u64) {
@@ -201,6 +242,30 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Rando
         s.form = .Some(move f)
         return
     }
+    // Only the values that the rules use are kept, and a secret one leaves the connection before that is written.
+    let secrets: Vec<(str, str)> = []
+    let values: Vec<bloodql.rules.Value> = []
+    let names = bloodql.rules.needed(f.c.rules)
+    for i in 0..names.len() {
+        let at = value_at_name(mut f, i)
+        let one = f.c.values[at].clone()
+        if one.text == "" && !(one.secret && is_kept(s, f, one.name)) {
+            f.said = "Give {${one.name}} a value."
+            f.good = false
+            f.page = .Columns
+            s.form = .Some(move f)
+            return
+        }
+        if one.secret { if one.text != "" { secrets.push((one.name.clone(), one.text.clone())) }; one.text = "" }
+        values.push(move one)
+    }
+    f.c.values = move values
+    let gone: Vec<str> = []
+    if f.saved is .Some(i) { for old_one in s.connections[i].values {
+        let stays = !old_one.secret
+        for one in f.c.values { if one.secret && one.name == old_one.name { stays = true } }
+        if !stays { gone.push(old_one.name.clone()) }
+    } }
     let list = s.connections.clone()
     if f.saved is .Some(i) {
         list[i] = f.c.clone()
@@ -223,13 +288,26 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Rando
         s.form = .Some(move g)
     }
     if f.password != "" { keep_password(f.c.id, f.password) }
+    for (name, text) in secrets { keep_password("${f.c.id}/$name", text); remember_password(mut s, "${f.c.id}/$name", text) }
+    for name in gone { forget_password("${f.c.id}/$name") }
     close_form(mut s)
     tell(mut s, "Saved ${f.c.name}")
     // The link may hold a password, so it does not stay on screen.
     s.link = ""
     // A new one opens at once. The open one starts again with its new settings.
     let open = f.saved is .None || connection_id(s) == f.c.id
+    if open && f.password == "" { if s.current is .Some(now) { if same_server(now, f.c) {
+        // Nothing about the way there changed, so everything stays open.
+        s.current = .Some(f.c.clone())
+        rules_changed(mut s)
+        return
+    } } }
     if open { enter(mut s, f.c, f.password) }
+}
+
+/// Whether two versions of a connection go to the same place in the same way.
+fn same_server(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> bool {
+    a.id == b.id && a.kind == b.kind && a.target() == b.target() && a.ssh == b.ssh && a.ssh_key == b.ssh_key
 }
 
 fn segment(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, names: [str], chosen: u64, what: Choice) {
@@ -254,7 +332,7 @@ fn entry(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, hint
     let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
     let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if value == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
     v.col(key, ui.Box { w, gap: 6.0 }) { mut v =>
-        v.text("label", label, name)
+        if label != "" { v.text("label", label, name) }
         v.row("box", ui.Box { h: fixed(36.0), align: .Center, style: field }) { mut v =>
             v.field("text", hint, value, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .Fill { slot, text: move text } }
         }
@@ -293,10 +371,10 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 if f.saved is .None { segment(mut v, t, "kind", ["PostgreSQL", "MySQL", "ClickHouse", "SQLite"], match c.kind { .MySql => 1, .ClickHouse => 2, .Sqlite => 3, _ => 0 }, .Kind) }
             }
             v.row("tabs", ui.Box { h: fixed(38.0), gap: 2.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 10.0 } }) { mut v =>
-                for i in 0..4 {
-                    let page: Page = if i == 0 { .Server } else if i == 1 { .Ssh } else if i == 2 { .Certificates } else { .Safety }
+                for i in 0..5 {
+                    let page: Page = if i == 0 { .Server } else if i == 1 { .Ssh } else if i == 2 { .Certificates } else if i == 3 { .Columns } else { .Safety }
                     if c.kind == .Sqlite && (page == .Ssh || page == .Certificates) { continue }
-                    let name = match page { .Server => if c.kind == .Sqlite { "File" } else { "Server" }, .Ssh => "SSH", .Certificates => "Encryption", .Safety => "Safety" }
+                    let name = match page { .Server => if c.kind == .Sqlite { "File" } else { "Server" }, .Ssh => "SSH", .Certificates => "Encryption", .Columns => "Columns", .Safety => "Safety" }
                     let on = f.page == page
                     v.row_at("tab", i, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if on { tab_on } else { tab_off } }) { mut v =>
                         v.on_click(.Turn(page))
@@ -336,6 +414,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                             entry(mut v, t, "key", "Client key", "", c.key, .Fill, .CertificateKey)
                         }
                     }
+                    .Columns => rules_page(s, f, t, mut v)
                     .Safety => {
                         choice_row(mut v, t, "label", "Label", ["Local", "Staging", "Production"], match c.label { .Local => 0, .Staging => 1, .Production => 2 }, .Label)
                         choice_row(mut v, t, "access", "Changes", ["Never", "After review"], if c.access == .ReadOnly { 0 } else { 1 }, .Access)
@@ -358,6 +437,59 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         }
     }
     v.key(.Enter, ui.Mods {}, .SaveForm)
+}
+
+/// The rules of a connection. The words in braces ask for their values by themselves.
+priv fn rules_page(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0 })
+    let example = match f.c.kind { .MySql => "aes_decrypt({value}, {key})", .ClickHouse => "base64Decode({value})", .Sqlite => "hex({value})", _ => "decrypt_text({value}, {key})" }
+    let kind = match f.c.kind { .MySql => "varbinary", .ClickHouse => "notes", .Sqlite => "blob", _ => "bytea" }
+    v.text_box("about", "Reads the columns you name through any SQL, such as a function that decrypts them. Agents still get what is stored.", .Fill, .Hug, mid)
+    v.scroll("rules", ui.Box { h: .Fill }) { mut v =>
+        v.col("all", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+            if f.c.rules.len() > 0 { v.col("list", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                for i in 0..f.c.rules.len() {
+                    let r = f.c.rules[i].clone()
+                    v.row_at("rule", i, ui.Box { h: .Hug, gap: 8.0, align: .End }) { mut v =>
+                        entry(mut v, t, "columns", if i == 0 { "Columns, by name or type" } else { "" }, kind, r.columns, fixed(220.0), .RuleColumns(i))
+                        entry(mut v, t, "with", if i == 0 { "Read with" } else { "" }, example, r.with, .Fill, .RuleWith(i))
+                        v.row("drop", ui.Box { w: fixed(28.0), h: fixed(36.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                            v.on_click(.DropRule(i))
+                            bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                        }
+                    }
+                }
+            } }
+            let names = bloodql.rules.needed(f.c.rules)
+            for i in 0..names.len() {
+                let one = bloodql.rules.Value { name: names[i].clone() }
+                for known in f.c.values { if known.name == names[i] { one = known.clone() } }
+                v.row_at("value", i, ui.Box { h: .Hug, gap: 12.0, align: .End }) { mut v =>
+                    entry(mut v, t, "text", one.name, if one.secret && is_kept(s, f, one.name) { "Unchanged" } else { "" }, if one.secret { dots(one.text) } else { one.text }, .Fill, .Given(i))
+                    choice_plain(mut v, t, i, one.secret)
+                }
+            }
+            v.row("add", ui.Box { h: .Hug }) { mut v => button(mut v, t, "add", "Add a rule", false, .AddRule) }
+        }
+    }
+}
+
+priv fn choice_plain(mut v: ui.View<Msg>, t: bloodql.theme.Theme, i: u64, secret: bool) {
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let on = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.raised_line), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    v.row("kind", ui.Box { w: .Hug, h: fixed(36.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+        for k in 0..2 {
+            let chosen = (k == 0) == secret
+            v.row_at("choice", k, ui.Box { w: .Hug, h: fixed(30.0), align: .Center, style: if chosen { on } else { off } }) { mut v =>
+                v.on_click(if chosen { .Nothing } else { .HideValue(i) })
+                v.text("name", if k == 0 { "Secret" } else { "Shown" }, if chosen { bright } else { quiet })
+            }
+        }
+    }
 }
 
 test "FORM-01 a password shows as dots and still types, pastes and deletes" {

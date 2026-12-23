@@ -159,6 +159,7 @@ Looking at a local test file and looking at live customer data are different job
 | D14 | Select cells, rows and columns. Copy as text, CSV, TSV, JSON, Markdown, SQL insert or an `in` list. | Pastes cleanly into a spreadsheet. |
 | D15 | A summary of the selected cells with count, sum, average, smallest and largest. | Updates as the selection changes. |
 | D16 | Tables without a primary key can be edited when a row can still be identified. Otherwise the app says why not. | An edit can never match more than one row by accident. |
+| D17 | A connection can have rules that read columns, chosen by name or type, through any SQL, with named values of one's own. Secret values go to the keyring. Decrypting is one use. There are no rules until somebody writes one. | Works on every engine. A column that no rule can read shows as stored, with the reason. Agents get what is stored. |
 
 ### What saving means on ClickHouse
 
@@ -480,7 +481,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | `~/.config/bloodql/themes/` | Your themes |
 | `~/BloodQL/` or any project folder | `queries/*.sql`, `boards/*.board`, `views/*.toml`, `schedules.toml` |
 | `~/.local/share/bloodql/` | History, drafts, schema cache, agent log, run results |
-| System keyring | Passwords, passphrases, tokens, assistant keys |
+| System keyring | Passwords, passphrases, tokens, assistant keys, secret values of column rules |
 
 A project folder can live in a git repository, which is how a team shares queries, boards and diagram views. The app shows which files changed. On macOS, data and settings use the matching folders in `~/Library`.
 

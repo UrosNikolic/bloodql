@@ -46,7 +46,7 @@ fn run_notes(folder: str, id: str, most: u64) -> Vec<RunNote> needs { std.sys.Fs
 }
 
 /// What came back, ready to be saved or sent.
-struct Result { rows: u64, plain: str, file: std.bytes.Bytes, form: str }
+struct Result { rows: u64, plain: str, file: std.bytes.Bytes, form: str, number: Option<f64> }
 
 struct RunFailed { why: str, again: bool = false }
 
@@ -82,7 +82,8 @@ fn result_of_query(folder: str, all: [bloodql.connection.Connection], s: bloodql
     if done.truncated { fail RunFailed { why: "This gives more than a million rows. Group them in the SQL, or add a limit." } }
     let plain = csv_of(done)
     let text = if s.form == "json" { json_of(done) } else { plain.clone() }
-    Result { rows: done.rows, file: bytes_of(text), plain, form: s.form.clone() }
+    let number: Option<f64> = if done.rows > 0 && done.columns.len() > 0 { bloodql.schedules.number(bloodql.db.cell(done.handle, 0, done.columns.len() - 1) ?? "") } else { .None }
+    Result { rows: done.rows, file: bytes_of(text), plain, form: s.form.clone(), number }
 }
 
 /// Rows as the database wrote them. A board would turn numbers into decimals, which breaks long ids.
@@ -147,9 +148,25 @@ fn result_of_board(folder: str, all: [bloodql.connection.Connection], s: bloodql
         b.asked[i].table = .Some(b.tables.len() - 1)
     }
     b.program = .Some(move p)
+    let number: Option<f64> = if s.tell.counts() { tile_number(b, s.tile)? } else { .None }
     let prefs = bloodql.settings.load(folder)
     let file = exported(b, s.board, .None, std.text.upper(s.form), prefs.theme, 1200.0, bloodql.board.dated(now, "day_year")) catch { NotSaved { why } => fail RunFailed { why: why.clone() } }
-    Result { rows, plain, file: move file, form: s.form.clone() }
+    Result { rows, plain, file: move file, form: s.form.clone(), number }
+}
+
+/// The number a tile shows, which is the last one in its first row.
+fn tile_number(b: Boards, name: str) -> Option<f64> fails { RunFailed } {
+    let names = ""
+    if b.program is .Some(p) { for line in bloodql.board.tile_lines(p, b.own) {
+        let one = tile_name(b, line)
+        if one == name {
+            let .Some(rows) = tile_rows(b, line) else { return .None }
+            if rows.rows == 0 || rows.names.len() == 0 { return .None }
+            return match rows.cells[rows.names.len() - 1] { .Num { n } => .Some(n), .Text { s } => bloodql.schedules.number(s), _ => .None }
+        }
+        names.push("${if names == "" { "" } else { ", " }}$one")
+    } }
+    fail RunFailed { why: "This board has no tile called $name. It has $names." }
 }
 
 /// Runs one schedule from beginning to end, and writes down how it went, whatever happens.
@@ -169,10 +186,19 @@ fn run_schedule(folder: str, saves: str, id: str, late: bool) -> RunNote needs {
         let kept = "$folder/runs/$id.last"
         let before = (try std.sys.Fs.read_text(kept)).ok()
         let tell = bloodql.schedules.worth(s.tell, r.rows, r.plain, before)
+        let words = "${r.rows} ${if r.rows == 1 { "row" } else { "rows" }}"
+        if s.tell.counts() {
+            // An alert that cannot see its number must say so. Silence would look like all is well.
+            let .Some(n) = r.number else { fail RunFailed { why: if r.rows == 0 { "There are no rows, so there is no number to compare." } else { "The last value in the first row is not a number." } } }
+            let line = bloodql.schedules.number(s.line) ?? 0.0
+            let old = bloodql.schedules.number((try std.sys.Fs.read_text("$folder/runs/$id.number")).ok() ?? "")
+            tell = bloodql.schedules.crossed(s.tell, line, n, old)
+            words = if tell { bloodql.schedules.told(s.tell, line, n, old) } else { bloodql.board.digits(n, 6) }
+            if !tell { note.about = words.clone() }
+        }
         if tell {
-            let words = "${r.rows} ${if r.rows == 1 { "row" } else { "rows" }}"
             if s.then == .Webhook {
-                delivered(s, .Webhook, "", "webhook-$id", bloodql.db.Statement { sql: "send", values: [.Some(hook_body(s, r, at))] })?
+                delivered(s, .Webhook, "", "webhook-$id", bloodql.db.Statement { sql: "send", values: [.Some(hook_body(s, r, words, at))] })?
                 note.about = "$words sent to the webhook"
             } else if s.then == .Email {
                 let prefs = bloodql.settings.load(folder)
@@ -193,6 +219,7 @@ fn run_schedule(folder: str, saves: str, id: str, late: bool) -> RunNote needs {
         // This comes last. A result that could not be delivered must not count as the one before.
         bloodql.store.make_folder("$folder/runs")
         std.sys.Fs.write_atomic(kept, r.plain) catch { _ => fail RunFailed { why: "The result could not be kept in $folder." } }
+        if r.number is .Some(n) { if s.tell.counts() { std.sys.Fs.write_atomic("$folder/runs/$id.number", "$n") catch { _ => fail RunFailed { why: "The number could not be kept in $folder." } } } }
         note.state = if tell { "told" } else { "quiet" }
     } catch { RunFailed { why, .. } => {
         note.about = why.clone()
@@ -247,8 +274,8 @@ fn delivered(s: bloodql.schedules.Schedule, kind: bloodql.db.Kind, target: str, 
 }
 
 /// What a webhook gets. `text` is there for chat programs, and the rows only as long as they are few.
-fn hook_body(s: bloodql.schedules.Schedule, r: Result, at: i64) -> str {
-    let text = "${s.name()}, ${r.rows} ${if r.rows == 1 { "row" } else { "rows" }}"
+fn hook_body(s: bloodql.schedules.Schedule, r: Result, words: str, at: i64) -> str {
+    let text = "${s.name()}, $words"
     let small = r.plain.len() <= 200_000
     "{\"text\":${std.json.encode(text.clone())},\"content\":${std.json.encode(text)},\"schedule\":${std.json.encode(s.name())},\"at\":$at,\"rows\":${r.rows}${if small { ",\"csv\":${std.json.encode(r.plain.clone())}" } else { ",\"csv\":null" }}}"
 }

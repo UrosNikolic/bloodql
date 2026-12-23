@@ -112,6 +112,37 @@ def main():
             f.write(text.replace('id = "keep"', 'id = "keep"\nstate = "paused"'))
         subprocess.run([f"{ROOT}/build/bloodql", "schedules"], env=env, capture_output=True, timeout=30)
         check("SCHED-14", "A paused schedule is taken back", len(os.listdir(units)) == 16 and "disable --now bloodql-keep.timer" in open(f"{home}/timers").read(), sorted(os.listdir(units)))
+        # Alerts, which look at one number.
+        db.executescript("create table money(total numeric)")
+        for name, sql in {"Total": "select 'today', total from money", "Words": "select 'many'"}.items():
+            with open(f"{home}/config/queries/{name}.sql", "w") as f:
+                f.write(sql)
+        with open(f"{home}/config/boards/Shop.board", "w") as f:
+            f.write('number "Orders" { sql select count(*) from orders\n}\nnumber "Total" { sql select total from money\n}\n')
+        with open(f"{home}/config/schedules.toml", "w") as f:
+            for name, what, tell, line, more in (("over", 'query = "Total"', "above", "1,000", ""), ("under", 'query = "Total"', "below", "500", ""), ("moves", 'query = "Total"', "moved", "20", ""), ("words", 'query = "Words"', "above", "1", ""),
+                                                 ("tile", 'board = "Shop"', "above", "1000", 'form = "pdf"\ntile = "Total"\n'), ("nowhere", 'board = "Shop"', "above", "1", 'form = "pdf"\ntile = "Totals"\n')):
+                f.write(f'[[schedule]]\nid = "{name}"\n{what}\nconnection = "shop"\ncron = "0 9 * * *"\nthen = "notify"\ntell = "{tell}"\nline = "{line}"\n{more}')
+
+        def when(total, *names):
+            db.execute("delete from money")
+            if total is not None:
+                db.execute("insert into money values (?)", (total,))
+            db.commit()
+            return [run(name)[1] for name in names]
+
+        over = [when(n, "over")[0] for n in (900, 1200, 1300, 1000, 1000.5)]
+        check("ALERT-01", "A number over the line is told once, until it was back", over == ["quiet 900", "told 1200 is above 1000", "quiet 1300", "quiet 1000", "told 1000.5 is above 1000"], over)
+        under = [when(n, "under")[0] for n in (499, 498, 700, 0)]
+        check("ALERT-01", "The first run tells when it is over already", under == ["told 499 is below 500", "quiet 498", "quiet 700", "told 0 is below 500"], under)
+        moves = [when(n, "moves")[0] for n in (100, 119, 150, 75)]
+        check("ALERT-02", "A change by enough percent is told with both numbers", moves == ["quiet 100", "quiet 119", "told 150, up 26.1% from 119", "told 75, down 50% from 150"], moves)
+        tile = [when(n, "tile")[0] for n in (10, 5000)]
+        check("ALERT-04", "A tile of a board can be watched", tile == ["quiet 10", "told 5000 is above 1000"], tile)
+        silent = when(None, "over", "tile") + [run("words")[1], run("nowhere")[1]]
+        good = "no rows" in silent[0] and "not a number" in silent[1] and "not a number" in silent[2] and "no tile called Totals. It has Orders, Total" in silent[3]
+        check("ALERT-05", "An alert that cannot see its number says so", good and notes().count(" failed|") >= 4, silent)
+        check("ALERT-05", "And the number before is still the one to compare with", when(1100, "over") == ["quiet 1100"])
     return 1 if failed else 0
 
 

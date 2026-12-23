@@ -58,7 +58,7 @@ def schedule_checks():
     built = run("bin/build")
     out = []
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01")]):
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37")]):
             told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
             log = built.stdout[-2000:] + ran.stdout + ran.stderr
             out += [(name, title, state == "pass", log) for name, state, title in told]

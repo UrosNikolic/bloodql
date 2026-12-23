@@ -2,7 +2,10 @@
 namespace bloodql.schedules
 
 @derive(Copy, Eq, Show)
-pub enum Tell { Always, Rows, Changed }
+pub enum Tell { Always, Rows, Changed, Above, Below, Moved }
+
+/// Whether it watches one number.
+pub fn Tell.counts(t: Tell) -> bool { t == .Above || t == .Below || t == .Moved }
 
 @derive(Copy, Eq, Show)
 pub enum Then { Keep, File, Email, Webhook, Notify }
@@ -19,6 +22,10 @@ pub struct Schedule {
     /// Nothing is the clock of this computer.
     pub zone: str = ""
     pub tell: Tell = .Always
+    /// The number to compare with, or the percentage. The number itself is the last one in the first row.
+    pub line: str = ""
+    /// The tile of a board that shows the number.
+    pub tile: str = ""
     pub then: Then = .Keep
     /// csv or json for a query, and pdf, png or html for a board.
     pub form: str = "csv"
@@ -47,7 +54,9 @@ pub fn write_all(list: [Schedule]) -> str {
         line(mut out, "connection", s.connection)
         line(mut out, "cron", s.cron)
         line(mut out, "zone", s.zone)
-        line(mut out, "tell", match s.tell { .Always => "always", .Rows => "rows", .Changed => "changed" })
+        line(mut out, "tell", match s.tell { .Always => "always", .Rows => "rows", .Changed => "changed", .Above => "above", .Below => "below", .Moved => "moved" })
+        line(mut out, "line", s.line)
+        line(mut out, "tile", s.tile)
         line(mut out, "then", match s.then { .Keep => "keep", .File => "file", .Email => "email", .Webhook => "webhook", .Notify => "notify" })
         line(mut out, "form", s.form)
         line(mut out, "to", s.to)
@@ -73,7 +82,9 @@ pub fn read_all(text: str) -> Vec<Schedule> fails { toml.Error } {
             connection: item.get_str("connection") ?? ""
             cron: item.get_str("cron") ?? ""
             zone: item.get_str("zone") ?? ""
-            tell: match item.get_str("tell") ?? "" { "rows" => .Rows, "changed" => .Changed, _ => .Always }
+            tell: match item.get_str("tell") ?? "" { "rows" => .Rows, "changed" => .Changed, "above" => .Above, "below" => .Below, "moved" => .Moved, _ => .Always }
+            line: item.get_str("line") ?? ""
+            tile: item.get_str("tile") ?? ""
             then: match item.get_str("then") ?? "" { "file" => .File, "email" => .Email, "webhook" => .Webhook, "notify" => .Notify, _ => .Keep }
             form: item.get_str("form") ?? "csv"
             to: item.get_str("to") ?? ""
@@ -103,6 +114,11 @@ pub fn wrong(s: Schedule) -> Option<str> needs { std.sys.Fs } {
     if s.board != "" && s.writes { return .Some("A board only reads.") }
     let known = if s.board != "" { s.form == "pdf" || s.form == "png" || s.form == "html" } else { s.form == "csv" || s.form == "json" }
     if !known { return .Some(if s.board != "" { "A board can be saved as pdf, png or html." } else { "A result can be saved as csv or json." }) }
+    if s.tell.counts() {
+        let .Some(n) = number(s.line) else { return .Some(if s.tell == .Moved { "Give the percentage as a number." } else { "Give the number to compare with." }) }
+        if s.tell == .Moved && n <= 0.0 { return .Some("The percentage has to be above zero.") }
+        if s.board != "" && s.tile == "" { return .Some("Give the name of the tile that shows the number.") }
+    }
     if s.then == .Email && !address(s.to) { return .Some("Give the email address it should go to.") }
     .None
 }
@@ -134,6 +150,46 @@ pub fn worth(tell: Tell, rows: u64, now: str, before: Option<str>) -> bool {
         .Always => true
         .Rows => rows > 0
         .Changed => match before { .Some(old) => old != now, .None => true }
+        // These look at one number, which `crossed` does.
+        .Above | .Below | .Moved => false
+    }
+}
+
+/// A number the way people and databases write it, or nothing.
+pub fn number(text: str) -> Option<f64> {
+    let t = std.text.replace(std.text.trim(text), ",", "")
+    if t == "" { return .None }
+    // Words such as nan and inf are no numbers to compare with.
+    for i in 0..t.len() { let b = t.byte(i); if !(b >= '0' && b <= '9' || b == '.' || b == '-' || b == '+' || b == 'e' || b == 'E') { return .None } }
+    let n = std.num.parse_f64(t) catch { _ => return .None }
+    if n - n != 0.0 { return .None }
+    .Some(n)
+}
+
+/// Whether a number went over the line since the last run. While it stays there nothing is told again.
+/// The first run tells when the number is over it already.
+pub fn crossed(tell: Tell, line: f64, now: f64, before: Option<f64>) -> bool {
+    match tell {
+        .Above => now > line && (match before { .Some(old) => old <= line, .None => true })
+        .Below => now < line && (match before { .Some(old) => old >= line, .None => true })
+        .Moved => match before { .Some(old) => if old == 0.0 { now != 0.0 } else { change(now, old) >= line - 0.000001 }, .None => false }
+        _ => false
+    }
+}
+
+priv fn change(now: f64, before: f64) -> f64 {
+    let by = (now - before) * 100.0 / before
+    if by < 0.0 { 0.0 - by } else { by }
+}
+
+/// What an alert says.
+pub fn told(tell: Tell, line: f64, now: f64, before: Option<f64>) -> str {
+    let n = bloodql.board.digits(now, 6)
+    match tell {
+        .Above => "$n is above ${bloodql.board.digits(line, 6)}"
+        .Below => "$n is below ${bloodql.board.digits(line, 6)}"
+        .Moved => { let old = before ?? 0.0; "$n, ${if now > old { "up" } else { "down" }} ${if old == 0.0 { "" } else { "${bloodql.board.digits(change(now, old), 1)}% " }}from ${bloodql.board.digits(old, 6)}" }
+        _ => n
     }
 }
 
@@ -193,5 +249,33 @@ test "SCHED-06 it tells always, when rows come back, or when the result changed"
         let said: Vec<str> = []
         for t in [Tell.Always, Tell.Rows, Tell.Changed] { said.push(if worth(t, rows, now, old) { "yes" } else { "no" }) }
         assert std.text.join(said, " ") == want
+    }
+}
+
+test "ALERT-01 a number tells once when it crosses a line" {
+    let said: Vec<str> = []
+    let before: Option<f64> = .None
+    for now in [900.0f64, 1000.0, 1001.0, 1500.0, 1000.0, 1200.0] { said.push(if crossed(.Above, 1000.0, now, before) { "yes" } else { "no" }); before = .Some(now) }
+    assert std.text.join(said, " ") == "no no yes no no yes"
+    assert crossed(.Below, 5.0, 4.0, .None) && !crossed(.Below, 5.0, 5.0, .None) && !crossed(.Below, 5.0, 3.0, .Some(4.0)) && crossed(.Below, 5.0, 4.9, .Some(5.0))
+}
+
+test "ALERT-02 a change is a share of the number before" {
+    for (now, old, want) in [(120.0f64, 100.0f64, true), (119.9, 100.0, false), (80.0, 100.0, true), (-120.0, -100.0, true), (1.0, 0.0, true), (0.0, 0.0, false)] { assert crossed(.Moved, 20.0, now, .Some(old)) == want }
+    assert !crossed(.Moved, 20.0, 5.0, .None)
+    assert told(.Moved, 20.0, 120.0, .Some(100.0)) == "120, up 20% from 100" && told(.Moved, 20.0, 75.5, .Some(100.0)) == "75.5, down 24.5% from 100" && told(.Moved, 20.0, 3.0, .Some(0.0)) == "3, up from 0"
+    assert told(.Below, 1000.0, 950.0, .None) == "950 is below 1000"
+}
+
+test "ALERT-03 only a real number can be a line" {
+    for (text, good) in [("1000", true), ("1,000.5", true), ("-3", true), (" 7 ", true), ("", false), ("nan", false), ("inf", false), ("12 %", false), ("1e999", false), ("abc", false)] { assert (number(text) is .Some(_)) == good }
+    provide { std.sys.Fs = std.sys.SystemFs } {
+    let s = Schedule { id: "a", board: "Sales", connection: "c", form: "pdf", tell: .Above, line: "5" }
+    assert wrong(s) == .Some("Give the name of the tile that shows the number.")
+    s.tile = "Revenue"
+    assert wrong(s) == .None && (read_all(write_all([s.clone()])) catch { _ => [] }) == [s.clone()]
+    s.tell = .Moved
+    s.line = "0"
+    assert wrong(s) == .Some("The percentage has to be above zero.")
     }
 }

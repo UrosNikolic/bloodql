@@ -338,7 +338,7 @@ BloodQL is an MCP server. Claude Code, OpenCode and other agents can use your co
 | `propose_change` | A row or table change with its SQL and row count | Your approval |
 | `list_queries`, `save_query`, `run_saved_query` | Saved queries and snippets | Read |
 | `list_boards`, `save_board`, `render_board` | Board code, and a picture of the result | Read |
-| `create_schedule`, `list_schedules`, `get_run` | Schedules and their history | Your approval |
+| `create_schedule`, `remove_schedule`, `list_schedules`, `get_run` | Schedules, alerts and their history. Saving a query or board that runs on a schedule asks too. | Your approval to create, change or remove |
 | `get_settings`, `change_settings`, `list_themes`, `save_theme` | Every setting, theme and key map | Your choice in Settings |
 | `set_safety` | Raises the safety level of a connection, or asks to lower it | Nothing to raise, approval to lower |
 | `get_activity`, `get_health` | Running queries, locks and advice | Read |
@@ -379,7 +379,7 @@ A board is a short text file. The code and the board sit side by side, and each 
 | B6 | Metrics defined once and used in many tiles. | Changing the definition changes every tile. |
 | B7 | Click a mark to see the rows behind it, and open them as a query. | Works for every chart type. |
 | B8 | Refresh by hand, on a timer or by schedule. Tiles that use the same query run it once. | A refresh never blanks the board. |
-| B9 | An alert when a number crosses a line or changes by a percentage. | Sent through the same ways as schedules. |
+| B9 | An alert when a number crosses a line or changes by a percentage. It is a schedule that watches one number, of a query or of a tile. | Sent through the same ways as schedules. Told once per crossing, and an alert that cannot see its number says so. |
 | B10 | Full screen, and a mode for a wall display. | Runs for 30 days without growing in memory. |
 | B11 | Reports with a title, text, page breaks, and a table of contents, saved or emailed as PDF. | A report prints cleanly on A4 and Letter. |
 | B12 | Export a tile as PNG, SVG or CSV, and a board as PDF or one HTML file. | The HTML file opens offline and contains only the data shown. |

@@ -107,6 +107,8 @@ fn plan_fill(old: Plan, slot: Slot, text: str) -> Plan {
         .Minute => p.clock = "${std.text.split(p.clock, ":")[0]}:${std.text.trim(text)}"
         .CronLine => p.s.cron = text.clone()
         .Zone => p.s.zone = std.text.trim(text).clone()
+        .Line => p.s.line = std.text.trim(text).clone()
+        .TileName => p.s.tile = text.clone()
         .To => p.s.to = std.text.trim(text).clone()
         .Hook => p.hook = unmask(p.hook, text)
         .MailHost => p.host = std.text.trim(text).clone()
@@ -129,7 +131,8 @@ fn plan_choose(old: Plan, what: Choice, at: u64) -> Plan {
     p.said = ""
     match what {
         .Every => p.every = at
-        .Tells => p.s.tell = if at == 0 { .Always } else if at == 1 { .Rows } else { .Changed }
+        .Tells => p.s.tell = if at == 0 { .Always } else if at == 1 { .Rows } else if at == 2 { .Changed } else if p.s.tell.counts() { p.s.tell } else { .Above }
+        .Crosses => p.s.tell = if at == 0 { .Above } else if at == 1 { .Below } else { .Moved }
         .Thens => p.s.then = if at == 0 { .Keep } else if at == 1 { .File } else if at == 2 { .Notify } else if at == 3 { .Email } else { .Webhook }
         .Forms => p.s.form = if p.s.board != "" { if at == 0 { "pdf" } else if at == 1 { "png" } else { "html" } } else if at == 0 { "csv" } else { "json" }
         .Lates => p.s.late = at == 0
@@ -205,6 +208,28 @@ fn drop_plan(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     if bloodql.timers.cleared(s.timers, id) { bloodql.db.Engines.close(tell_system(name, "off", "")) }
     if p.s.then == .Webhook { forget_password("webhook-$id") }
     s.plan = .None
+}
+
+/// The schedules of a query or board that got another name follow it. With no new name they end.
+fn schedules_follow(mut s: State, board: bool, from: str, to: str) needs { bloodql.db.Engines, std.sys.Fs } {
+    if from == "" { return }
+    s.schedules = bloodql.schedules.load(s.folder) catch { _ => { s.note = "The schedules could not be read."; return } }
+    let list: Vec<bloodql.schedules.Schedule> = []
+    let ended: Vec<str> = []
+    let found = false
+    for one in s.schedules {
+        let next = one.clone()
+        if (if board { one.board == from } else { one.query == from }) {
+            found = true
+            if to == "" { ended.push(one.id.clone()); if one.then == .Webhook { forget_password("webhook-${one.id}") }; continue }
+            if board { next.board = to.clone() } else { next.query = to.clone() }
+        }
+        list.push(next)
+    }
+    if !found { return }
+    if !bloodql.schedules.save(s.folder, list) { s.note = "The schedule of $from could not be changed."; return }
+    s.schedules = move list
+    for id in ended { if bloodql.timers.cleared(s.timers, id) { let (name, _) = bloodql.timers.named(s.timers, id); bloodql.db.Engines.close(tell_system(name, "off", "")) } }
 }
 
 fn run_plan(mut s: State) needs { bloodql.db.Engines } {
@@ -297,6 +322,7 @@ priv fn rows_tall(p: Plan) -> f32 {
     if p.s.then == .Notify { lines -= 1 }
     if p.s.then == .Email { lines += if p.mail { 1 } else { 2 } }
     if p.open && p.s.board == "" { lines += 1 }
+    if p.s.tell.counts() { lines += if p.s.board != "" { 3 } else { 2 } }
     lines.to_f32() * 46.0 + (if p.s.then == .Email && p.mail { 146.0 } else { 0.0 }) + 14.0
 }
 
@@ -306,7 +332,12 @@ priv fn plan_rows(p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         choice_row(mut v, t, "every", "Run every", EVERY, p.every, .Every)
         if p.every == 5 { typed_row(mut v, t, "cron", "Cron", "0 9 * * 1-5", p.s.cron, 170.0, .CronLine) } else { if p.every == 0 { typed_row(mut v, t, "minute", "Minutes past", "0", minute_of(p.clock), 90.0, .Minute) } else { typed_row(mut v, t, "clock", "At", "09:00", p.clock, 90.0, .Clock) } }
         typed_row(mut v, t, "zone", "Time zone", "This computer's", p.s.zone, 170.0, .Zone)
-        choice_row(mut v, t, "tell", "Tell me", ["Always", "If rows come back", "If it changed"], match p.s.tell { .Always => 0, .Rows => 1, .Changed => 2 }, .Tells)
+        choice_row(mut v, t, "tell", "Tell me", ["Always", "If rows come back", "If it changed", "If a number"], match p.s.tell { .Always => 0, .Rows => 1, .Changed => 2, _ => 3 }, .Tells)
+        if p.s.tell.counts() {
+            choice_row(mut v, t, "crosses", "", ["Goes above", "Goes below", "Changes by"], match p.s.tell { .Above => 0, .Below => 1, _ => 2 }, .Crosses)
+            typed_row(mut v, t, "line", if p.s.tell == .Moved { "Percent" } else { "Number" }, if p.s.tell == .Moved { "20" } else { "1000" }, p.s.line, 170.0, .Line)
+            if board { typed_row(mut v, t, "tile", "Tile", "Revenue", p.s.tile, 330.0, .TileName) }
+        }
         choice_row(mut v, t, "then", "Then", ["Keep", "Download", "Notify", "Email", "Webhook"], match p.s.then { .Keep => 0, .File => 1, .Notify => 2, .Email => 3, .Webhook => 4 }, .Thens)
         if p.s.then == .Webhook { typed_row(mut v, t, "hook", "Address", if p.hooked { "Unchanged" } else { "https://" }, dots(p.hook), 330.0, .Hook) }
         if p.s.then == .Email { mail_rows(p, t, mut v) }

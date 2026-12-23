@@ -34,11 +34,50 @@ fn keys_at(s: State, row: u64) -> Vec<bloodql.edits.Part> needs { bloodql.db.Eng
     let out: Vec<bloodql.edits.Part> = []
     for f in s.fields {
         if !f.primary { continue }
+        if kind_of(s) == .ClickHouse && !comes_first(f) { continue }
         for i in 0..s.grid.columns.len() {
             if s.grid.columns[i].name == f.name { out.push(bloodql.edits.Part { column: f.name.clone(), old: bloodql.db.cell(s.grid.handle, row, i) }) }
         }
     }
+    if kind_of(s) == .ClickHouse {
+        // Nothing is unique there, so the rest of the row belongs to it as well.
+        for f in s.fields {
+            if (f.primary && comes_first(f)) || std.text.contains(f.kind, "AggregateFunction(") { continue }
+            for i in 0..s.grid.columns.len() {
+                if s.grid.columns[i].name == f.name { out.push(bloodql.edits.Part { column: f.name.clone(), old: bloodql.db.cell(s.grid.handle, row, i) }) }
+            }
+        }
+    }
     out
+}
+
+/// Whether a column of the sorting key can be compared as it is.
+fn comes_first(f: bloodql.catalog.Field) -> bool {
+    let kind = bloodql.edits.bare(f.kind)
+    for one in ["Array", "Tuple", "Map", "Float", "JSON", "Variant", "Dynamic"] { if std.text.starts_with(kind, one) { return false } }
+    true
+}
+
+/// An edit of the open table, not filled in yet.
+fn blank(s: State, act: bloodql.edits.Act) -> bloodql.edits.Edit {
+    let e = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act }
+    if kind_of(s) == .ClickHouse {
+        let n = 0u64
+        for f in s.fields {
+            if f.primary && comes_first(f) { n += 1 }
+            e.store = f.store.clone()
+        }
+        e.named = .Some(n)
+    }
+    e
+}
+
+/// Why a value of a row that is already saved must stay, or nothing.
+fn stays(s: State, f: bloodql.catalog.Field) -> Option<str> {
+    if f.fixed == "" { return .None }
+    if f.fixed == "nested" { return .Some("Nested values cannot be edited yet.") }
+    if s.selected >= s.grid.rows { return .None }
+    .Some("${f.name} is part of the ${f.fixed}, so it cannot be changed. Duplicate the row, change the copy and delete this one.")
 }
 
 fn edit_at(s: State, row: u64) -> Option<u64> needs { bloodql.db.Engines } {
@@ -72,6 +111,13 @@ fn locked(s: State) -> Option<str> {
     if s.wants_save != 0 { return .Some("Saving. One moment.") }
     if c.access == .ReadOnly { return .Some("${c.name} is read only.") }
     if s.has.objects[open].form == .View { return .Some("This is a view, so its rows cannot be edited here.") }
+    if kind_of(s) == .ClickHouse {
+        if s.fields.len() > 0 {
+            let store = s.fields[0].store.clone()
+            if std.text.starts_with(store, "never\n\n") { return .Some("ClickHouse cannot change rows of a ${store[7..store.len()]} table.") }
+        }
+        return .None
+    }
     let keyed = false
     for f in s.fields { if f.primary { keyed = true } }
     if !keyed { return .Some("This table has no primary key, so a row cannot be told apart from its copies.") }
@@ -91,6 +137,7 @@ fn begin(mut s: State, first: Option<str>, mut c: ui.Cmds<Msg>) needs { bloodql.
     if locked(s) is .Some(why) { s.note = why.clone(); return }
     let .Some(f) = field_of(s, s.column) else { return }
     if bloodql.edits.refused(kind_of(s), f.kind) is .Some(why) { s.note = why.clone(); return }
+    if stays(s, f) is .Some(why) { s.note = why.clone(); return }
     let edit = edit_at(s, s.selected)
     if edit is .Some(e) { if s.edits[e].act == .Remove { s.note = "This row will be deleted. Press Delete again to keep it."; return } }
     let now = shown(s, edit, s.selected, s.column, true)
@@ -114,12 +161,15 @@ fn put(mut s: State, value: Option<str>) needs { bloodql.db.Engines } {
     let name = s.grid.columns[s.column].name.clone()
     let edit = edit_at(s, row)
     if edit is .None && row < s.grid.rows {
-        s.edits.push(bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act: .Change, keys: keys_at(s, row) })
+        let new = blank(s, .Change)
+        new.keys = keys_at(s, row)
+        s.edits.push(move new)
         edit = .Some(s.edits.len() - 1)
     }
     let .Some(e) = edit else { return }
     let old: Option<str> = if row < s.grid.rows { bloodql.db.cell(s.grid.handle, row, s.column) } else { .None }
     s.edits[e].set(name, old, value)
+    if kind_of(s) == .ClickHouse { if field_of(s, s.column) is .Some(f) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
     if s.edits[e].act == .Change && s.edits[e].parts.len() == 0 { let _ = s.edits.remove(e) catch { _ => return } }
 }
 
@@ -145,6 +195,7 @@ fn set_null(mut s: State) needs { bloodql.db.Engines } {
     if s.selected >= total(s) { return }
     if locked(s) is .Some(why) { s.note = why.clone(); return }
     let .Some(f) = field_of(s, s.column) else { return }
+    if stays(s, f) is .Some(why) { s.note = why.clone(); return }
     if !f.nullable { s.note = "${f.name} cannot be null."; return }
     if bloodql.edits.refused(kind_of(s), f.kind) is .Some(why) { s.note = why.clone(); return }
     if edit_at(s, s.selected) is .Some(e) { if s.edits[e].act == .Remove { return } }
@@ -155,15 +206,17 @@ fn set_null(mut s: State) needs { bloodql.db.Engines } {
 fn add_row(mut s: State, copy: bool) needs { bloodql.db.Engines } {
     s.note = ""
     if locked(s) is .Some(why) { s.note = why.clone(); return }
-    let new = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act: .Add }
+    let new = blank(s, .Add)
+    let ch = kind_of(s) == .ClickHouse
     if copy {
         if s.selected >= total(s) { return }
         let from = edit_at(s, s.selected)
         for i in 0..s.grid.columns.len() {
             let .Some(f) = field_of(s, i) else { continue }
-            if f.primary || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
+            if (f.primary && !ch) || f.fixed == "nested" || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
             let value = shown(s, from, s.selected, i, true)
             if !value.unset { new.set(f.name, .None, value.text) }
+            if ch { if new.part(f.name) is .Some(p) { new.parts[p].kind = f.kind.clone() } }
         }
     }
     s.edits.push(move new)
@@ -186,9 +239,11 @@ fn remove_row(mut s: State) needs { bloodql.db.Engines } {
             return
         }
     }
-    let gone = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act: .Remove, keys: keys_at(s, s.selected) }
+    let gone = blank(s, .Remove)
+    gone.keys = keys_at(s, s.selected)
     // The whole row is compared when it is deleted, so nobody's newer change disappears with it.
     for i in 0..s.grid.columns.len() {
+        if kind_of(s) == .ClickHouse { break }
         let .Some(f) = field_of(s, i) else { continue }
         if f.primary || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
         gone.parts.push(bloodql.edits.Part { column: f.name.clone(), old: bloodql.db.cell(s.grid.handle, s.selected, i) })
@@ -215,7 +270,9 @@ fn save(mut s: State) needs { bloodql.db.Engines } {
     s.save_problem = ""
     let kind = kind_of(s)
     let work: Vec<bloodql.db.Statement> = []
-    for i in all { work.push(s.edits[i].statement(kind)) }
+    // Without transactions, everything that can go wrong is looked for before the first change.
+    if kind == .ClickHouse { for i in all { for one in s.edits[i].checks() { work.push(one.clone()) } } }
+    for i in all { for one in s.edits[i].statements(kind) { work.push(one.clone()) } }
     s.tickets += 1
     s.wants_save = s.tickets
     if !bloodql.db.run(s.session, s.wants_save, .Whole, 0, work) {
@@ -234,15 +291,61 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
         load_rows(mut s)
         return
     }
-    let at = done.failure.statement
+    // Which edit the failed statement belongs to, and whether changes had already begun.
+    let kind = kind_of(s)
+    let step = done.failure.statement
+    let at = all.len()
+    let begun = kind != .ClickHouse
+    let n = 0u64
+    if kind == .ClickHouse {
+        for k in 0..all.len() { n += s.edits[all[k]].checks().len(); if step < n && at == all.len() { at = k } }
+        begun = at == all.len()
+    }
+    if begun { for k in 0..all.len() { n += s.edits[all[k]].statements(kind).len(); if step < n && at == all.len() { at = k } } }
+    let saved = if kind == .ClickHouse && begun && at < all.len() { at } else { 0u64 }
     let place = if at < all.len() { "${s.edits[all[at]].table}, ${s.edits[all[at]].place()}. " } else { "" }
     s.save_problem = if done.status == .Lost {
         "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
     } else if done.failure.code == "conflict" {
-        "${place}Someone else changed or deleted this row, so nothing was saved."
+        if kind == .ClickHouse {
+            "$place${done.failure.message} ${so_far(saved)}"
+        } else {
+            "${place}Someone else changed or deleted this row, so nothing was saved."
+        }
     } else {
-        "$place${done.failure.message} Nothing was saved."
+        "$place${done.failure.message} ${so_far(saved)}"
     }
+    if saved > 0 {
+        // What did arrive is no longer waiting, and the table should show it.
+        for k in 0..saved { let _ = s.edits.remove(all[saved - 1 - k]) catch { _ => continue } }
+        load_rows(mut s)
+    }
+}
+
+priv fn so_far(saved: u64) -> str {
+    if saved == 0 { "Nothing was saved." } else if saved == 1 { "The edit before it was saved." } else { "The $saved edits before it were saved." }
+}
+
+/// What saving does on ClickHouse, which changes rows unlike any other database.
+priv fn cost(s: State, all: [u64]) -> str {
+    let out = ""
+    let told: Vec<str> = []
+    for i in all {
+        let e: view bloodql.edits.Edit = s.edits[i]
+        let how = if e.act == .Change { if e.patches() { "Changes to ${e.table} are stored as a small patch." } else { "Changing ${e.table} rewrites the parts of the table that hold these rows. It is ${e.size()} in all." } } else if e.act == .Remove { if e.marks() { "Rows deleted from ${e.table} are hidden at once and cleaned up later." } else { "Deleting from ${e.table} rewrites the parts of the table that hold these rows. It is ${e.size()} in all." } } else { "" }
+        if how == "" { continue }
+        let known = false
+        for one in told { if one == how { known = true } }
+        if known { continue }
+        if out != "" { out.push(" ") }
+        out.push(how)
+        told.push(how)
+    }
+    if all.len > 1 {
+        if out != "" { out.push(" ") }
+        out.push("ClickHouse saves edits one after another, so if one fails, those before it stay.")
+    }
+    out
 }
 
 fn count_text(n: u64) -> str { if n == 1 { "1 edit" } else { "$n edits" } }
@@ -265,7 +368,8 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     // As tall as its lines need, up to what fits the window.
     let lines = 0u64
     for i in all { lines += if s.edits[i].act == .Change { s.edits[i].parts.len() } else { 1u64 } }
-    let room = v.vp().h - 290.0
+    let about = if kind_of(s) == .ClickHouse { cost(s, all) } else { "" }
+    let room = v.vp().h - (if about == "" { 290.0 } else { 360.0 })
     let need = lines.to_f32() * 36.0 + (if s.review_sql { all.len().to_f32() * 52.0 + 28.0 } else { 0.0 })
     let list_h = if need < room { need } else { room }
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
@@ -330,6 +434,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            if about != "" { v.col("about", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", about, .Fill, .Hug, mid) } }
             if s.save_problem != "" {
                 v.col("problem", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", s.save_problem, .Fill, .Hug, red) }
             }

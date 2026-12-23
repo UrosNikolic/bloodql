@@ -912,6 +912,48 @@ def mysql_in_the_window(display, mouse, system, env):
     lab.mysql("my9", "-e", "drop database window_test")
 
 
+def clickhouse_in_the_window(display, mouse, system, env):
+    """The same on ClickHouse, where a column of the sorting key has to stay as it is."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def ask(sql):
+        return lab.clickhouse("ch26", "--multiquery", "--query", sql, database="default").stdout.strip()
+
+    ask("drop database if exists window_test; create database window_test; create table window_test.t (code String, n Int32) engine = MergeTree order by code; insert into window_test.t values ('a', 1), ('b', 2)")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", lab.link("ch26", "window_test")], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.5)
+        # Typing into the sorting key does nothing but say why.
+        subprocess.run(["wtype", "-s", "150", "--", "z"], env=display.env, check=True)
+        time.sleep(0.3)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "clickhouse-key.png")], env=display.env)
+        display.keys("Right")
+        subprocess.run(["wtype", "-s", "150", "--", "42"], env=display.env, check=True)
+        time.sleep(0.2)
+        display.keys("Return")
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "s", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "clickhouse.png")], env=display.env)
+        before = ask("select n from window_test.t where code = 'a'")
+        mouse.click(1027, 547)
+        time.sleep(1)
+        after = ask("select arrayStringConcat(groupArray(concat(code, toString(n))), ' ') from (select * from window_test.t order by code)")
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "clickhouse-after.png")], env=display.env)
+        confirm("CH-02", "A value changed in the window is saved in ClickHouse after the review, and the sorting key stays", (before, after) == ("1", "a42 b2"))
+        confirm("CH-02", "The app is still running", run.alive())
+    ask("drop database window_test")
+
+
 def ask_for_a_password(display, mouse, system, env):
     """A saved connection on a computer without a keyring."""
     home = display.env["BLOODQL_HOME"]
@@ -1026,6 +1068,7 @@ def main():
         (None, connection_form),
         (None, ask_for_a_password),
         (None, mysql_in_the_window),
+        (None, clickhouse_in_the_window),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

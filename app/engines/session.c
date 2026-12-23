@@ -136,6 +136,7 @@ static void *session_main(void *arg) {
     for (;;) {
         pthread_mutex_lock(&s->lock);
         s->busy = false;
+        pthread_cond_broadcast(&s->wake);
         while (!s->first && !s->closing) pthread_cond_wait(&s->wake, &s->lock);
         if (s->closing) {
             while (s->cancelling) pthread_cond_wait(&s->wake, &s->lock);
@@ -220,11 +221,12 @@ int32_t bql_wake_fd(void) {
     return fd;
 }
 
-// `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring and 3 for MySQL. Nothing is contacted until
+// `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring, 3 for MySQL and
+// 4 for ClickHouse. Nothing is contacted until
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -325,7 +327,18 @@ static void *cancel_main(void *arg) {
     Session *s = arg;
     // The session's lock is held for the whole cancel, so it cannot be freed or start other work.
     pthread_mutex_lock(&s->lock);
-    if (s->busy && s->cancelled && s->conn) s->engine->cancel(s);
+    uint64_t ticket = s->running;
+    long pause = 20000000;
+    while (s->busy && s->cancelled && s->running == ticket) {
+        if (s->conn) s->engine->cancel(s);
+        // A server forgets a stop that arrives before the statement does, so it is asked again until it is over.
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += pause;
+        if (pause < 300000000) pause *= 2;
+        if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
+        pthread_cond_timedwait(&s->wake, &s->lock, &until);
+    }
     s->cancelling--;
     pthread_cond_broadcast(&s->wake);
     pthread_mutex_unlock(&s->lock);

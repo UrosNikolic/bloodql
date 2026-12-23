@@ -84,7 +84,7 @@ struct Session {
     uint64_t running;
 };
 
-extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine;
+extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);

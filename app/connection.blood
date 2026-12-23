@@ -49,9 +49,15 @@ pub struct Connection {
 pub fn is_local(host: str) -> bool { host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
 
 /// What is used when nothing is filled in.
-pub fn first_port(kind: bloodql.db.Kind) -> str { if kind == .MySql { "3306" } else { "5432" } }
+pub fn Connection.first_port(c: Connection) -> str {
+    match c.kind {
+        .MySql => "3306"
+        .ClickHouse => if c.tls == .Off { "8123" } else { "8443" }
+        _ => "5432"
+    }
+}
 
-pub fn first_database(kind: bloodql.db.Kind) -> str { if kind == .MySql { "" } else { "postgres" } }
+pub fn first_database(kind: bloodql.db.Kind) -> str { if kind == .Postgres { "postgres" } else if kind == .ClickHouse { "default" } else { "" } }
 
 /// One `name='value'` pair of the text the Postgres library reads.
 priv fn push_pair(mut out: str, name: str, value: str) {
@@ -71,7 +77,9 @@ pub fn Connection.target(c: Connection) -> str {
     if c.kind == .Sqlite { return c.file.clone() }
     let out = ""
     push_pair(mut out, "host", if c.host == "" { "localhost" } else { c.host })
-    push_pair(mut out, "port", if c.port == "" { first_port(c.kind) } else { c.port })
+    // Links for ClickHouse often name the port of its own client. The same server answers here as well.
+    let port = if c.port == "" { c.first_port() } else if c.kind == .ClickHouse && c.port == "9000" { "8123" } else if c.kind == .ClickHouse && c.port == "9440" { "8443" } else { c.port.clone() }
+    push_pair(mut out, "port", port)
     push_pair(mut out, "dbname", if c.database == "" { first_database(c.kind) } else { c.database })
     push_pair(mut out, "user", c.user)
     push_pair(mut out, "connect_timeout", "10")
@@ -87,7 +95,7 @@ pub fn Connection.target(c: Connection) -> str {
 pub fn Connection.place(c: Connection) -> str {
     if c.kind == .Sqlite { return c.file.clone() }
     let host = if c.host == "" { "localhost" } else { c.host }
-    let port = if c.port == "" || c.port == first_port(c.kind) { "" } else { ":${c.port}" }
+    let port = if c.port == "" || c.port == c.first_port() { "" } else { ":${c.port}" }
     let database = if c.database == "" { first_database(c.kind) } else { c.database.clone() }
     if database == "" { "$host$port" } else { "$host$port/$database" }
 }
@@ -121,7 +129,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     }
     let kind: view str = text[0..scheme]
     if kind == "sqlite" || kind == "file" { return .Some((from_file(decode(text[scheme + 3..text.len()])), "")) }
-    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else { return .None }
+    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
     let question = std.text.find(rest, "?") catch { _ => rest.len() }
@@ -149,7 +157,10 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     c.host = if std.text.starts_with(host, "[") && host.len() > 2 { host[1..host.len() - 1].clone() } else { decode(host) }
     if colon < server.len() { c.port = server[colon + 1..server.len()].clone() }
     if slash + 1 < main.len() { c.database = decode(main[slash + 1..main.len()]) }
-    c.tls = if is_local(c.host) { .Off } else { .Required }
+    c.tls = if kind == "http" || (is_local(c.host) && kind != "https" && kind != "clickhouses") { .Off } else { .Required }
+    if engine == .ClickHouse {
+        if c.port == "8443" || c.port == "9440" { c.tls = .Required } else if c.port == "8123" || c.port == "9000" { c.tls = .Off }
+    }
 
     let i = question + 1
     while i < rest.len() {
@@ -158,7 +169,11 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let equals = std.text.find(pair, "=") catch { _ => pair.len() }
         let name: view str = pair[0..equals]
         let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
-        if name == "ssl-mode" || name == "sslMode" {
+        if name == "secure" || name == "ssl" {
+            if engine == .ClickHouse { c.tls = if value == "true" || value == "1" { .Required } else { .Off } }
+        } else if name == "database" {
+            c.database = move value
+        } else if name == "ssl-mode" || name == "sslMode" {
             let mode = std.text.lower(value)
             c.tls = if mode == "disabled" { .Off } else if mode == "verify_ca" { .CheckCertificate } else if mode == "verify_identity" { .Full } else if mode == "required" { .Required } else { c.tls }
         } else if name == "ssl-ca" { c.ca = move value } else if name == "ssl-cert" { c.certificate = move value } else if name == "ssl-key" { c.key = move value } else if name == "sslmode" {
@@ -199,7 +214,7 @@ pub fn write_all(list: [Connection]) -> str {
         out.push("\n[[connection]]\n")
         push_line(mut out, "id", c.id)
         push_line(mut out, "name", c.name)
-        push_line(mut out, "engine", match c.kind { .Sqlite => "sqlite", .MySql => "mysql", _ => "postgres" })
+        push_line(mut out, "engine", match c.kind { .Sqlite => "sqlite", .MySql => "mysql", .ClickHouse => "clickhouse", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
         push_line(mut out, "changes", match c.access { .ReadOnly => "never", .Ask => "ask", .Open => "allow" })
         push_line(mut out, "agents", match c.agents { .Off => "off", .ReadOnly => "read", .Ask => "ask" })
@@ -227,7 +242,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         let one = Connection {
             id: item.get_str("id") ?? ""
             name: item.get_str("name") ?? ""
-            kind: match item.get_str("engine") ?? "" { "sqlite" => .Sqlite, "mysql" => .MySql, _ => .Postgres }
+            kind: match item.get_str("engine") ?? "" { "sqlite" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, _ => .Postgres }
             label: match item.get_str("label") ?? "" { "local" => .Local, "staging" => .Staging, _ => .Production }
             access: match item.get_str("changes") ?? "" { "ask" => .Ask, "allow" => .Open, _ => .ReadOnly }
             agents: match item.get_str("agents") ?? "" { "read" => .ReadOnly, "ask" => .Ask, _ => .Off }
@@ -277,6 +292,23 @@ test "LINK-02 odd links still work" {
     let .Some((file, _)) = from_link("/tmp/a b.sqlite") else { assert false; return }
     assert file.kind == .Sqlite
     assert file.name == "a b.sqlite"
+}
+
+test "LINK-05 a ClickHouse link goes to the port that answers the app" {
+    for (link, port, tls) in [("clickhouse://ana:p%40ss@db.example.com:9000/shop", "8123", "disable"), ("clickhouse://ana:p%40ss@db.example.com:9440/shop?secure=true", "8443", "require"), ("clickhouse://ana:p%40ss@db.example.com/shop?secure=true", "8443", "require"), ("https://ana:p%40ss@x.eu-west-1.aws.clickhouse.cloud:8443/shop", "8443", "require"), ("https://ana:p%40ss@x.eu-west-1.aws.clickhouse.cloud/shop", "8443", "require"), ("http://ana:p%40ss@db.example.com:8123/?database=shop", "8123", "disable")] {
+        let .Some((c, password)) = from_link(link) else { assert link == ""; return }
+        assert c.kind == .ClickHouse
+        assert password == "p@ss"
+        assert c.database == "shop"
+        assert std.text.contains(c.target(), "port='$port'")
+        assert std.text.contains(c.target(), "sslmode='$tls'")
+    }
+    // An ordinary web address is not a database.
+    assert from_link("https://example.com/shop") is .None
+    let .Some((c, _)) = from_link("clickhouse://localhost") else { assert false; return }
+    let back = read_all(write_all([c])) catch { _ => [] }
+    assert back.len() == 1
+    assert back[0].kind == .ClickHouse
 }
 
 test "LINK-04 a MySQL link fills in everything" {

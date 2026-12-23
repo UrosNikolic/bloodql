@@ -1,0 +1,285 @@
+/// Runs against the lab's two ClickHouse servers. `bin/lab up` starts them.
+namespace bloodql.catalog
+
+priv fn on_clickhouse(port: str, database: str) -> u64 needs { bloodql.db.Engines } {
+    bloodql.db.Engines.open(4, "host='127.0.0.1' port='$port' dbname='$database' user='default' sslmode='disable'", "lab-only", "", "", "")
+}
+
+/// Runs statements that have to work.
+priv fn sets_up(s: u64, list: [str]) needs { bloodql.db.Engines } {
+    for sql in list {
+        let r = did(s, .Plain, [bloodql.db.Statement.of(sql)])
+        assert "${r.failure.message} $sql" == " $sql"
+        bloodql.db.Engines.free(r.handle)
+    }
+}
+
+/// The way the app saves edits, which looks for every problem before the first change.
+priv fn saves(s: u64, edits: [bloodql.edits.Edit]) -> str needs { bloodql.db.Engines } {
+    let work: Vec<bloodql.db.Statement> = []
+    for e in edits { for one in e.checks() { work.push(one.clone()) } }
+    for e in edits { for one in e.statements(.ClickHouse) { work.push(one.clone()) } }
+    let r = did(s, .Whole, work)
+    defer bloodql.db.Engines.free(r.handle)
+    r.failure.message.clone()
+}
+
+priv fn table(schema: str, name: str) -> Object { Object { schema: schema.clone(), section: "Tables", form: .Table, kind: "table", name: name.clone(), detail: "", rows: .None, id: "" } }
+
+priv fn columns_of(s: u64, schema: str, name: str) -> Vec<Field> needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [fields_statement(.ClickHouse, table(schema, name))])
+    assert r.failure.message == ""
+    defer bloodql.db.Engines.free(r.handle)
+    fields(r.handle, r.rows)
+}
+
+/// An edit of the row with this id, holding the whole row as it was read.
+priv fn edit_row(s: u64, schema: str, name: str, id: str, act: bloodql.edits.Act) -> bloodql.edits.Edit needs { bloodql.db.Engines } {
+    let list = columns_of(s, schema, name)
+    let e = bloodql.edits.Edit { connection: "c", path: table(schema, name).path(.ClickHouse), table: name.clone(), act, named: .Some(1) }
+    let r = did(s, .Read, [bloodql.db.Statement { sql: "select * from ${e.path} where id = {p1:String}", values: [.Some(id.clone())] }])
+    assert r.rows == 1
+    defer bloodql.db.Engines.free(r.handle)
+    for i in 0..list.len() {
+        e.store = list[i].store.clone()
+        e.keys.push(bloodql.edits.Part { column: r.columns[i].name.clone(), old: bloodql.db.cell(r.handle, 0, i) })
+    }
+    e
+}
+
+priv fn change(mut e: bloodql.edits.Edit, column: str, kind: str, new: Option<str>) { e.parts.push(bloodql.edits.Part { column: column.clone(), new: new.clone(), kind: kind.clone() }) }
+
+@tag("lab")
+test "CH-07 signs in with and without encryption, and says why when it cannot" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let tls = if port == "56424" { "56444" } else { "56446" }
+            for (at, mode) in [(port.clone(), "disable"), (tls.clone(), "require")] {
+                let s = bloodql.db.Engines.open(4, "host='127.0.0.1' port='$at' dbname='shop' user='reader' sslmode='$mode'", "lab-reader", "", "", "")
+                defer bloodql.db.Engines.close(s)
+                assert asked(s, "select count() from orders") == "10000"
+                // This user may only read, whatever the app asks for.
+                let r = did(s, .Plain, [bloodql.db.Statement.of("drop table orders")])
+                assert r.status == .Error
+                bloodql.db.Engines.free(r.handle)
+            }
+            let wrong = bloodql.db.Engines.open(4, "host='127.0.0.1' port='$port' user='reader' sslmode='disable'", "nope", "", "", "")
+            defer bloodql.db.Engines.close(wrong)
+            let r = did(wrong, .Read, [bloodql.db.Statement.of("select 1")])
+            assert r.status == .Lost
+            assert r.failure.code == "28P01"
+            assert !std.text.contains(r.failure.message, "\n")
+            bloodql.db.Engines.free(r.handle)
+        }
+    }
+}
+
+@tag("lab")
+test "SAFE-06 a read only ClickHouse session refuses every way of writing" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = on_clickhouse(port, "shop")
+            defer bloodql.db.Engines.close(s)
+            for trick in [
+                "insert into coupons values ('x', 1)", "alter table coupons delete where 1", "alter table coupons update percent = 0 where 1", "delete from coupons where 1", "truncate table coupons", "drop table coupons", "rename table coupons to c2",
+                "create table sneaky (a Int8) engine = Memory", "optimize table coupons final", "set readonly = 0", "select 1 settings readonly = 0", "system flush logs", "create temporary table sneaky (a Int8)", "kill query where 1 settings max_threads = 1", "kill mutation where 1", "(kill query where 1)", "/* /* */ select */ kill query where 1", "-- select\nkill query where 1", "grant all on *.* to reader", "create user sneaky",
+                "insert into function file('x.csv') select 1", "/* select */ drop table coupons", "select 1; drop table coupons",
+            ] {
+                let r = did(s, .Read, [bloodql.db.Statement.of(trick)])
+                assert "${r.status} $trick" == "Status.Error $trick"
+                bloodql.db.Engines.free(r.handle)
+            }
+            assert asked(s, "-- a note\n/* another */ (select 5)") == "5"
+            assert asked(s, "with 5 as n select n") == "5"
+            assert asked(s, "select concat(toString(count()), ' ', toString(sum(percent))) from coupons") == "3 30"
+        }
+    }
+}
+
+@tag("lab")
+test "CH-08 a stopped question leaves the session working, and a cut answer says so" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = on_clickhouse(port, "shop")
+            defer bloodql.db.Engines.close(s)
+            assert bloodql.db.run(s, 5, .Read, 0, [bloodql.db.Statement.of("select count() from numbers(100000000000) where sipHash64(number) = 1")])
+            bloodql.db.Engines.wait(300)
+            bloodql.db.Engines.cancel(s, 5)
+            let stopped = bloodql.db.wait()
+            assert stopped.status == .Stopped
+            assert stopped.micros < 5_000_000
+            bloodql.db.Engines.free(stopped.handle)
+            assert asked(s, "select 1") == "1"
+            let cut = did(s, .Read, [bloodql.db.Statement.of("select number from numbers(100000000)")])
+            assert cut.status == .Ok && cut.truncated
+            assert cut.rows == 100_000
+            bloodql.db.Engines.free(cut.handle)
+            for _ in 0..20 { assert asked(s, "select 1") == "1" }
+            // An error after the first rows have already arrived.
+            let late = did(s, .Read, [bloodql.db.Statement.of("select throwIf(number = 90000, 'too far') from numbers(99000) settings max_block_size = 1000")])
+            assert late.status == .Error
+            assert std.text.contains(late.failure.message, "too far")
+            bloodql.db.Engines.free(late.handle)
+            let wrong = did(s, .Read, [bloodql.db.Statement.of("select '日本',\n  totl from orders")])
+            assert wrong.failure.position == 16
+            bloodql.db.Engines.free(wrong.handle)
+            // Settings and temporary tables stay for the whole session.
+            sets_up(s, ["set max_threads = 3"])
+            assert asked(s, "select getSetting('max_threads')") == "3"
+        }
+    }
+}
+
+@tag("lab")
+test "CH-05 every type is shown, found again and saved without loss" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = on_clickhouse(port, "shop")
+            defer bloodql.db.Engines.close(s)
+            sets_up(s, ["drop table if exists type_test", "create table type_test as every_type", "insert into type_test select * from every_type"])
+            let list = columns_of(s, "shop", "type_test")
+            for id in ["2", "3"] {
+                let e = edit_row(s, "shop", "type_test", id, .Change)
+                assert e.keys[9].old == asked_cell(s, "select a_string from type_test where id = $id")
+                // Every value is written back exactly as it was read.
+                for i in 1..list.len() {
+                    if list[i].fixed != "" || bloodql.edits.refused(.ClickHouse, list[i].kind) is .Some(_) { continue }
+                    change(mut e, list[i].name, list[i].kind, e.keys[i].old)
+                }
+                assert e.parts.len() == 21
+                assert saves(s, [e]) == ""
+            }
+            assert asked(s, "select count() from (select * from type_test except select * from every_type)") == "0"
+            // A row with every value set to null finds itself as well.
+            let nulls = edit_row(s, "shop", "type_test", "1", .Remove)
+            assert saves(s, [nulls]) == ""
+            assert asked(s, "select count() from type_test") == "2"
+            sets_up(s, ["drop table type_test"])
+        }
+    }
+}
+
+priv fn asked_cell(s: u64, sql: str) -> Option<str> needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [bloodql.db.Statement.of(sql)])
+    defer bloodql.db.Engines.free(r.handle)
+    bloodql.db.cell(r.handle, 0, 0)
+}
+
+@tag("lab")
+test "CH-01 uses a patch where the table allows it and a rewrite elsewhere, and touches one row" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = on_clickhouse(port, "default")
+            defer bloodql.db.Engines.close(s)
+            for (name, extra) in [("plain", ""), ("patchy", " settings enable_block_number_column = 1, enable_block_offset_column = 1"), ("projected", "")] {
+                sets_up(s, ["drop table if exists ways_$name", "create table ways_$name (id Int64, n Int32, note Nullable(String)${if name == "projected" { ", projection p (select * order by n)" } else { "" }}) engine = MergeTree order by id$extra", "insert into ways_$name values (1, 10, 'it''s \\\\ here'), (2, 20, null), (3, 30, 'x'), (3, 30, 'x')"])
+                let e = edit_row(s, "default", "ways_$name", "1", .Change)
+                change(mut e, "n", "Int32", .Some("11"))
+                change(mut e, "note", "Nullable(String)", .None)
+                assert e.patches() == (name == "patchy" && port == "56426")
+                assert e.marks() == (name != "projected")
+                let gone = edit_row(s, "default", "ways_$name", "2", .Remove)
+                let new = bloodql.edits.Edit { connection: "c", path: e.path.clone(), table: "t", act: .Add }
+                change(mut new, "id", "Int64", .Some("4"))
+                change(mut new, "note", "Nullable(String)", .Some("a\\b'c\td\n日本"))
+                assert saves(s, [e.clone(), move gone, move new]) == ""
+                assert asked(s, "select arrayStringConcat(arraySort(groupArray(concat(toString(id), ' ', toString(n), ' ', ifNull(note, 'null')))), '|') from ways_$name") == "1 11 null|3 30 x|3 30 x|4 0 a\\b'c\td\n日本"
+                // Nobody's newer change is written over, and two equal rows are never confused.
+                assert std.text.contains(saves(s, [move e]), "changed or deleted by someone else")
+                let twin = bloodql.edits.Edit { connection: "c", path: "ways_$name", table: "t", act: .Remove, store: "rewrite\nmark\n1 B", named: .Some(1), keys: [bloodql.edits.Part { column: "id", old: .Some("3") }, bloodql.edits.Part { column: "n", old: .Some("30") }, bloodql.edits.Part { column: "note", old: .Some("x") }] }
+                assert std.text.contains(saves(s, [twin]), "More than one row")
+                assert asked(s, "select count() from ways_$name") == "4"
+                sets_up(s, ["drop table ways_$name"])
+            }
+            assert asked(s, "select count() from system.mutations where not is_done") == "0"
+        }
+    }
+}
+
+@tag("lab")
+test "CH-09 a value ClickHouse would quietly store as something else is refused before anything changes" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = on_clickhouse(port, "default")
+            defer bloodql.db.Engines.close(s)
+            sets_up(s, ["drop table if exists strict", "create table strict (id Int64, i Int8, d Nullable(Decimal(10, 2)), t Date, dt DateTime64(3, 'UTC'), l Array(Int8), e Enum8('a' = 1), f Float64) engine = MergeTree order by id", "insert into strict values (1, 5, 1.5, '2026-01-02', '2026-01-02 03:04:05.678', [1], 'a', 0.5)"])
+            let all = asked(s, "select toString(tuple(*)) from strict")
+            for (column, kind, value) in [("i", "Int8", "999"), ("i", "Int8", "abc"), ("i", "Int8", ""), ("d", "Nullable(Decimal(10, 2))", "abc"), ("d", "Nullable(Decimal(10, 2))", "1.239"), ("d", "Nullable(Decimal(10, 2))", ""), ("t", "Date", "2300-01-01"), ("t", "Date", "soon"), ("t", "Date", ""), ("dt", "DateTime64(3, 'UTC')", "2026-01-02 03:04:05.6789"), ("l", "Array(Int8)", "[999]"), ("l", "Array(Int8)", "oops"), ("e", "Enum8('a' = 1)", "b"), ("f", "Float64", "many")] {
+                for act in [bloodql.edits.Act.Change, .Add] {
+                    let e = if act == .Change { edit_row(s, "default", "strict", "1", .Change) } else { bloodql.edits.Edit { connection: "c", path: "`default`.`strict`", table: "strict", act: .Add } }
+                    change(mut e, column, kind, .Some(value.clone()))
+                    // A good edit in front of the bad one must not get through either.
+                    let good = edit_row(s, "default", "strict", "1", .Change)
+                    change(mut good, "f", "Float64", .Some("7"))
+                    assert "$column $value ${saves(s, [move good, move e]) != ""}" == "$column $value true"
+                    assert asked(s, "select toString(tuple(*)) from strict") == all
+                }
+            }
+            for (column, kind, value, stored) in [("i", "Int8", "+7", "7"), ("d", "Nullable(Decimal(10, 2))", "2.50", "2.5"), ("d", "Nullable(Decimal(10, 2))", "100", "100"), ("d", "Nullable(Decimal(10, 2))", "3.0", "3"), ("dt", "DateTime64(3, 'UTC')", "2026-05-06 07:08:09", "2026-05-06 07:08:09.000"), ("f", "Float64", "1e3", "1000")] {
+                let e = edit_row(s, "default", "strict", "1", .Change)
+                change(mut e, column, kind, .Some(value.clone()))
+                assert saves(s, [move e]) == ""
+                assert asked(s, "select toString($column) from strict") == stored
+            }
+            sets_up(s, ["drop table strict"])
+        }
+    }
+}
+
+@tag("lab")
+test "OBJ-09 lists everything in ClickHouse, each with its structure and script" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = on_clickhouse(port, "objects")
+            defer bloodql.db.Engines.close(s)
+            let r = did(s, .Read, [bloodql.db.Statement.of(contents_sql(.ClickHouse))])
+            assert r.failure.message == ""
+            let all = contents(r.handle, r.rows)
+            bloodql.db.Engines.free(r.handle)
+            assert all.schemas[0] == "objects"
+            for sql in guarded_sql(.ClickHouse) {
+                let more = did(s, .Read, [bloodql.db.Statement.of(sql)])
+                assert more.failure.message == ""
+                for o in contents(more.handle, more.rows).objects { all.objects.push(o.clone()) }
+                bloodql.db.Engines.free(more.handle)
+            }
+            for (section, name) in [("Tables", "visits"), ("Views", "busy"), ("Materialized views", "count_days"), ("Dictionaries", "names"), ("Streams", "stream"), ("Tables", "Table `日"), ("Functions", "doubled"), ("Users", "reader"), ("Roles", "watcher"), ("Row policies", "only_a"), ("Quotas", "gently"), ("Settings profiles", "careful"), ("Named collections", "far")] {
+                let at: Option<u64> = .None
+                for i in 0..all.objects.len() { if all.objects[i].section == section && all.objects[i].name == name { at = .Some(i) } }
+                let .Some(i) = at else { assert "missing" == name; continue }
+                let o = all.objects[i].clone()
+                let first = did(s, .Read, [inside_statement(.ClickHouse, o)])
+                assert "$name ${first.failure.message}" == "$name "
+                let list = facts(first.handle, first.rows)
+                bloodql.db.Engines.free(first.handle)
+                if script_statement(.ClickHouse, o) is .Some(more) {
+                    let second = did(s, .Read, [more.clone()])
+                    assert "$name ${second.failure.message}" == "$name "
+                    add_script(mut list, second)
+                    bloodql.db.Engines.free(second.handle)
+                }
+                let script = ""
+                for f in list { if f.section == "Definition" { script = f.value.clone() } }
+                let begins = if section == "Users" || section == "Roles" { name == "reader" || std.text.starts_with(script, "GRANT ") } else { std.text.starts_with(script, "CREATE ") }
+                assert "$name $begins $script" == "$name true $script"
+                assert !std.text.contains(script, "hidden-from-view")
+                if o.form != .Other { let f = columns_of(s, o.schema, o.name); assert f.len() > 0 }
+                if name == "visits" {
+                    let seen = ""
+                    for f in list { seen.push("${f.section}/${f.name}/${f.kind}/${f.detail}/${f.value}/${f.note}\n") }
+                    for want in ["Columns/twice/UInt32/computed and stored", "Columns/page/String/codec(zstd(3))", "Never a real person", "/partition key//toYYYYMM(day)/", "/sorting key//shop, day, visitor, page/", "/sampling key//visitor/", "/sane/check//took < 1000000/", "/kept until/only secret/", "Indexes/by_page/bloom_filter/", "Projections/by_visitor/", "Partitions/202611/", "Storage/Engine///MergeTree/", "Access/watcher/role/whole database/select/"] {
+                        assert "$want ${std.text.contains(seen, want)}" == "$want true"
+                    }
+                }
+            }
+            let map = did(s, .Read, [bloodql.diagram.statement(.ClickHouse)])
+            assert map.failure.message == ""
+            assert bloodql.diagram.read(map.handle, map.rows).nodes.len() > 10
+            bloodql.db.Engines.free(map.handle)
+            let list = columns_of(s, "objects", "visits")
+            assert list[0].fixed == "sorting key"
+            assert list[4].fixed == ""
+            assert std.text.starts_with(columns_of(s, "objects", "log")[0].store, "never")
+        }
+    }
+}

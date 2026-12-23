@@ -13,6 +13,7 @@ import concurrent.futures
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +33,8 @@ SERVERS = {
     "my80": (56480, "mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b"),
     "my84": (56484, "mysql:8.4@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea"),
     "my9": (56490, "mysql:9@sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96"),
+    "ch24": (56424, "clickhouse/clickhouse-server:24.8@sha256:1ffa82edee000a42c09313bd9f1293d94c570aee74babc1b3ca9983a35fa597b"),
+    "ch26": (56426, "clickhouse/clickhouse-server@sha256:30aaf1793584875cc525690af0bb7c8efe96523fc1346e03a29fd9345e1a292d"),
 }
 
 
@@ -72,10 +75,16 @@ def is_mysql(name):
     return name.startswith("my")
 
 
+def is_clickhouse(name):
+    return name.startswith("ch")
+
+
 def link(name, database="shop", user=None, password=PASSWORD):
     container(name)
     if is_mysql(name):
         return f"mysql://{user or 'root'}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
+    if is_clickhouse(name):
+        return f"clickhouse://{user or 'default'}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
     user = user or "postgres"
     return f"postgres://{user}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
 
@@ -94,6 +103,14 @@ def mysql(name, *arguments, database="shop", **options):
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     interactive = ["-i"] if "input" in options else []
     return docker("exec", *interactive, "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "--default-character-set=utf8mb4", "-uroot", *([database] if database else []), *arguments, **options)
+
+
+def clickhouse(name, *arguments, database="shop", **options):
+    full = ours(name)
+    if not full:
+        raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
+    interactive = ["-i"] if "input" in options else []
+    return docker("exec", *interactive, full, "clickhouse-client", "--password", PASSWORD, "--database", database, *arguments, **options)
 
 
 def openssl(*arguments):
@@ -134,6 +151,18 @@ def make_certificates():
 def use_certificate(name, which):
     """Gives a running server another certificate, without restarting it."""
     full = ours(name)
+    if is_clickhouse(name):
+        for kind in ("crt", "key"):
+            # The newest image has no shell inside. These keys are worth nothing, so everyone in there may read them.
+            with tempfile.NamedTemporaryFile("w") as copy:
+                with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
+                    copy.write(f.read())
+                copy.flush()
+                os.chmod(copy.name, 0o644)
+                docker("cp", copy.name, f"{full}:/etc/clickhouse-server/lab.{kind}")
+        if running(name):
+            clickhouse(name, "--query", "system reload config", database="default")
+        return
     if is_mysql(name):
         for kind in ("crt", "key"):
             with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
@@ -156,6 +185,13 @@ def use_certificate(name, which):
 def wait_until_ready(name):
     full = ours(name)
     # The image starts a private server first to set itself up. Only the real one listens on TCP.
+    if is_clickhouse(name):
+        for _ in range(600):
+            # The private server the image sets itself up with does not listen where the health page is asked for.
+            if docker("exec", full, "clickhouse-client", "--host", "127.0.0.1", "--password", PASSWORD, "--query", "select 1", check=False).returncode == 0:
+                return
+            time.sleep(0.1)
+        raise Refused(f"{name} did not start. See docker logs {full}")
     if is_mysql(name):
         for _ in range(900):
             if docker("exec", "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "-h127.0.0.1", "-uroot", "-e", "select 1", check=False).returncode == 0:
@@ -171,6 +207,11 @@ def wait_until_ready(name):
 
 def add_objects(name):
     """A second database with one of every kind of thing in it. Made once, then only read."""
+    if is_clickhouse(name):
+        if clickhouse(name, "--query", "exists database objects", database="default").stdout.strip() != "1":
+            with open(os.path.join(ROOT, "lab", "objects.clickhouse.sql")) as f:
+                clickhouse(name, "--multiquery", "--allow_experimental_projection_optimization", "1", database="default", input=f.read())
+        return
     if is_mysql(name):
         if not mysql(name, "-Ne", "show databases like 'objects'").stdout.strip():
             with open(os.path.join(ROOT, "lab", "objects.mysql.sql")) as f:
@@ -192,6 +233,19 @@ def up(name):
         fix(name)
         return f"{name} is up again"
     port, image = SERVERS[name]
+    if is_clickhouse(name):
+        docker("create", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:8123", "-p", f"127.0.0.1:{port + 20}:8443",
+               "--ulimit", "nofile=262144:262144", "-e", f"CLICKHOUSE_PASSWORD={PASSWORD}", "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", image)
+        docker("cp", os.path.join(ROOT, "lab", "clickhouse.xml"), f"{container(name)}:/etc/clickhouse-server/config.d/lab.xml")
+        docker("cp", os.path.join(ROOT, "lab", "clickhouse-users.xml"), f"{container(name)}:/etc/clickhouse-server/users.d/lab.xml")
+        use_certificate(name, "good")
+        docker("start", container(name))
+        wait_until_ready(name)
+        clickhouse(name, "--query", "create database shop", database="default")
+        with open(os.path.join(ROOT, "lab", "shop.clickhouse.sql")) as f:
+            clickhouse(name, "--multiquery", input=f.read().replace("{orders}", str(ORDERS)))
+        add_objects(name)
+        return f"{name} is up at {link(name)}"
     if is_mysql(name):
         old = ["--mysql-native-password=ON"] if name == "my84" else []
         docker("run", "-d", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:3306",

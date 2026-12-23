@@ -1,0 +1,114 @@
+"""Runs every written scenario and reports on each one, so nothing is skipped quietly."""
+
+import concurrent.futures
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPORT = os.path.join(ROOT, "build", "regression")
+# These need a clean machine or a Mac. The Mac workflow on GitHub runs them for every pull request.
+ON_GITHUB = {"SETUP-01", "MAC-01"}
+UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
+
+
+def run(*command, cwd=ROOT):
+    return subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+
+
+def scenarios():
+    found = {}
+    for path in sorted(glob.glob(os.path.join(ROOT, "tests", "scenarios", "*.md"))):
+        with open(path) as f:
+            name, title = re.match(r"# (\S+) (.+)", f.readline()).groups()
+        found[name] = title
+    return found
+
+
+def setup_checks():
+    """Runs in a copy, so a patch broken on purpose never touches the real project."""
+    results = []
+    began = time.time()
+    again = run("bin/setup")
+    quiet = again.returncode == 0 and "Fetching" not in again.stdout and "Building" not in again.stdout
+    results.append(("SETUP-02", "Setup changes nothing the second time", quiet and time.time() - began < 1, again.stdout + again.stderr))
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as copy:
+        for name in ("bin", "patches", "pkg", "vendor"):
+            shutil.copytree(os.path.join(ROOT, name), os.path.join(copy, name), symlinks=True)
+        patch = sorted(glob.glob(os.path.join(copy, "patches", "*.patch")))[-1]
+        with open(patch) as f:
+            text = f.read()
+        with open(patch, "w") as f:
+            f.write(text.replace("push_point", "push_dot"))
+        broken = run("bin/setup", cwd=copy)
+        named = os.path.basename(patch) in broken.stdout and broken.returncode != 0
+        kept = os.path.exists(os.path.join(copy, "pkg", "ui", "package.blood"))
+        results.append(("SETUP-03", "A patch that no longer fits is named", named and kept, broken.stdout + broken.stderr))
+    return results
+
+
+def main():
+    began = time.time()
+    os.makedirs(REPORT, exist_ok=True)
+    known = scenarios()
+    results = []
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        testing = pool.submit(run, "bin/test")
+        checking = pool.submit(setup_checks)
+        tests, setup = testing.result(), checking.result()
+    for name in sorted(UNIT_TESTS):
+        results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if tests.returncode == 0 else "FAIL", "log": tests.stdout + tests.stderr})
+    for name, title, passed, log in setup:
+        results.append({"scenario": name, "name": title, "state": "pass" if passed else "FAIL", "log": log})
+
+    measured = os.path.join(REPORT, "measure.json")
+    if os.path.exists(measured):
+        os.remove(measured)
+    measure = run(sys.executable, "tools/measure.py", measured)
+    if os.path.exists(measured):
+        with open(measured) as f:
+            results += json.load(f)
+    else:
+        results.append({"scenario": "RUN-01", "name": "Measuring stopped early", "state": "FAIL", "log": measure.stdout + measure.stderr})
+
+    ran = {r["scenario"] for r in results}
+    for name in sorted(set(known) - ran - ON_GITHUB):
+        results.append({"scenario": name, "name": known[name], "state": "FAIL", "log": "Written down, but nothing ran it."})
+    for name in sorted(ran - set(known)):
+        results.append({"scenario": name, "name": name, "state": "FAIL", "log": "Ran, but is not written down in tests/scenarios."})
+
+    commit = run("git", "rev-parse", "--short", "HEAD").stdout.strip()
+    changed = " with uncommitted changes" if run("git", "status", "--porcelain").stdout.strip() else ""
+    count = {state: sum(1 for r in results if r["state"] == state) for state in ("pass", "gap", "FAIL")}
+    summary = f"{count['pass']} passed, {count['FAIL']} failed, {count['gap']} known gaps"
+
+    lines = [f"# Regression run on {commit}{changed}", "", f"{summary}, in {time.time() - began:.0f} seconds.", "", "| Scenario | Check | Result |", "| --- | --- | --- |"]
+    for r in sorted(results, key=lambda r: (r["state"] != "FAIL", r["scenario"])):
+        value = f", {r['value']} {r['unit']} against {r['limit']}".replace("  ", " ") if "value" in r else ""
+        lines.append(f"| {r['scenario']} | {r['name']} | {r['state']}{value} |")
+    lines += ["", f"Not run here: {', '.join(sorted(ON_GITHUB))}. The Mac workflow on GitHub runs them."]
+    for r in results:
+        if r["state"] == "FAIL" and r.get("log"):
+            lines += ["", f"## {r['scenario']}", "", "```", r["log"].strip()[-4000:], "```"]
+    with open(os.path.join(REPORT, "report.md"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    with open(os.path.join(REPORT, "report.json"), "w") as f:
+        json.dump({"commit": commit + changed, "results": results}, f, indent=2)
+
+    for r in results:
+        if r["state"] != "pass":
+            print(f"{r['state']:<5} {r['scenario']:<10} {r['name']}")
+    print(summary)
+    print("The full report is in build/regression/report.md")
+    sys.exit(1 if count["FAIL"] else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -328,12 +328,14 @@ static void *cancel_main(void *arg) {
     // The session's lock is held for the whole cancel, so it cannot be freed or start other work.
     pthread_mutex_lock(&s->lock);
     uint64_t ticket = s->running;
+    long pause = 20000000;
     while (s->busy && s->cancelled && s->running == ticket) {
         if (s->conn) s->engine->cancel(s);
         // A server forgets a stop that arrives before the statement does, so it is asked again until it is over.
         struct timespec until;
         clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_nsec += 300000000;
+        until.tv_nsec += pause;
+        if (pause < 300000000) pause *= 2;
         if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
         pthread_cond_timedwait(&s->wake, &s->lock, &until);
     }

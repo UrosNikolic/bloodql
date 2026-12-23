@@ -1,0 +1,358 @@
+/// Setting up a connection by hand, and changing a saved one.
+namespace bloodql
+
+@derive(Copy, Eq)
+pub enum Slot { Name, File, Host, Port, Database, User, Password, Ssh, SshKey, Ca, Certificate, CertificateKey }
+
+@derive(Copy, Eq)
+pub enum Page { Server, Ssh, Certificates, Safety }
+
+/// A choice in the form, by its place in the row of buttons.
+@derive(Copy, Eq)
+pub enum Choice { Kind, Label, Tls, Access, Agents }
+
+pub struct Form {
+    pub c: bloodql.connection.Connection
+    pub password: str = ""
+    pub page: Page = .Server
+    /// Which saved connection is being changed, or nothing for a new one.
+    pub saved: Option<u64> = .None
+    /// The session of a running test, and what the last one said.
+    pub testing: u64 = 0
+    pub said: str = ""
+    pub good: bool = false
+}
+
+fn open_form(mut s: State, saved: Option<u64>) {
+    let f = Form { c: bloodql.connection.Connection { tls: .Full }, saved }
+    if saved is .Some(i) {
+        f.c = s.connections[i].clone()
+    } else if bloodql.connection.from_link(s.link) is .Some((c, password)) {
+        // A link that was already pasted fills in the form.
+        f.c = c.clone()
+        f.password = password.clone()
+    }
+    s.sheet = false
+    s.form = .Some(move f)
+}
+
+/// Whether the three bytes of a dot are at `at`.
+priv fn dot_at(text: str, at: u64) -> bool {
+    at + 3 <= text.len() && text.byte(at) == 0xe2 && text.byte(at + 1) == 0x80 && text.byte(at + 2) == 0xa2
+}
+
+/// Typing changes the text, but the screen only ever has dots.
+fn unmask(old: str, typed: str) -> str {
+    let dot = "•"
+    let n = old.len()
+    // Old passwords are cut by character, since the dots stand for characters.
+    let letters = bloodql.editor.letters(old, 0, n)
+    let front = 0u64
+    let i = 0u64
+    while i + dot.len() <= typed.len() && dot_at(typed, i) {
+        front += 1
+        i += dot.len()
+    }
+    let j = typed.len()
+    let back = 0u64
+    while j >= i + dot.len() && dot_at(typed, j - dot.len()) {
+        back += 1
+        j -= dot.len()
+    }
+    if front > letters { front = letters }
+    if front + back > letters { back = letters - front }
+    let out = old[0..bloodql.editor.along(old, 0, front)].clone()
+    out.push(typed[i..j])
+    out.push(old[bloodql.editor.along(old, 0, letters - back)..n])
+    out
+}
+
+fn dots(password: str) -> str {
+    let out = ""
+    for _i in 0..bloodql.editor.letters(password, 0, password.len()) { out.push("•") }
+    out
+}
+
+fn fill(mut f: Form, slot: Slot, text: str) {
+    f.said = ""
+    let clean = std.text.trim(text).clone()
+    match slot {
+        .Name => f.c.name = text.clone()
+        .File => f.c.file = move clean
+        .Host => {
+            let was = bloodql.connection.is_local(f.c.host)
+            f.c.host = move clean
+            // A server elsewhere gets encryption unless somebody turned it off on purpose.
+            if was && !bloodql.connection.is_local(f.c.host) && f.c.tls == .Off { f.c.tls = .Full }
+        }
+        .Port => f.c.port = move clean
+        .Database => f.c.database = move clean
+        .User => f.c.user = move clean
+        .Password => f.password = unmask(f.password, text)
+        .Ssh => f.c.ssh = move clean
+        .SshKey => f.c.ssh_key = move clean
+        .Ca => f.c.ca = move clean
+        .Certificate => f.c.certificate = move clean
+        .CertificateKey => f.c.key = move clean
+    }
+}
+
+fn choose(mut f: Form, what: Choice, at: u64) {
+    f.said = ""
+    match what {
+        .Kind => {
+            f.c.kind = if at == 0 { .Postgres } else { .Sqlite }
+            if f.c.kind == .Sqlite {
+                f.c.tls = .Off
+                f.page = .Server
+            }
+        }
+        .Label => {
+            f.c.label = if at == 0 { .Local } else if at == 1 { .Staging } else { .Production }
+            if f.c.label == .Production { f.c.access = .ReadOnly }
+        }
+        .Tls => f.c.tls = if at == 0 { .Off } else if at == 1 { .Required } else if at == 2 { .CheckCertificate } else { .Full }
+        .Access => f.c.access = if at == 0 { .ReadOnly } else { .Ask }
+        .Agents => f.c.agents = if at == 0 { .Off } else if at == 1 { .ReadOnly } else { .Ask }
+    }
+}
+
+/// Fills in what was left empty, or says what is missing.
+fn ready(mut f: Form) -> bool {
+    if f.c.problem() is .Some(why) {
+        f.said = why.clone()
+        f.good = false
+        return false
+    }
+    if std.text.trim(f.c.name) == "" { f.c.name = bloodql.connection.suggested_name(f.c) }
+    true
+}
+
+const TEST: u64 = 999_998
+
+fn test_form(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(f) = s.form else { return }
+    if f.testing != 0 { return }
+    let g = f.clone()
+    if ready(mut g) {
+        g.testing = bloodql.db.Engines.open(g.c.kind.number(), g.c.target(), g.password, g.c.id, g.c.ssh, g.c.ssh_key)
+        g.said = ""
+        let sql = if g.c.kind == .Sqlite { "select 'SQLite ' || sqlite_version() || ', ' || (select count(*) from sqlite_schema where type = 'table') || ' tables'" } else { "select 'PostgreSQL ' || current_setting('server_version') || ', signed in as ' || current_user || ' on ' || current_database() || coalesce((select ', encrypted with ' || version from pg_stat_ssl where pid = pg_backend_pid() and ssl), ', not encrypted')" }
+        let _ = bloodql.db.run(g.testing, TEST, .Read, 1, [bloodql.db.Statement.of(sql)])
+    }
+    s.form = .Some(move g)
+}
+
+fn tested(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    bloodql.db.Engines.close(done.session)
+    let .Some(f) = s.form else { return }
+    let g = f.clone()
+    g.testing = 0
+    g.good = done.status == .Ok
+    g.said = if g.good { bloodql.db.cell(done.handle, 0, 0) ?? "Connected" } else { done.failure.message.clone() }
+    s.form = .Some(move g)
+}
+
+/// The server refused to let us in without the right password.
+fn wants_password(s: State) -> bool {
+    s.tables.len() == 0 && kind_of(s) == .Postgres && (std.text.contains(s.problem, "no password supplied") || std.text.contains(s.problem, "password authentication failed"))
+}
+
+/// The password used earlier today, or nothing, which means the keyring is asked.
+fn known_password(s: State, id: str) -> str {
+    for (one, password) in s.known { if one == id { return password.clone() } }
+    ""
+}
+
+fn remember_password(mut s: State, id: str, password: str) {
+    if id == "" || password == "" { return }
+    let rest: Vec<(str, str)> = []
+    for (one, old) in s.known { if one != id { rest.push((one.clone(), old.clone())) } }
+    rest.push((id.clone(), password.clone()))
+    s.known = move rest
+}
+
+fn close_form(mut s: State) needs { bloodql.db.Engines } {
+    if s.form is .Some(f) { if f.testing != 0 { bloodql.db.Engines.close(f.testing) } }
+    s.form = .None
+}
+
+fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Random } {
+    let .Some(old) = s.form else { return }
+    let f = old.clone()
+    if !ready(mut f) {
+        s.form = .Some(move f)
+        return
+    }
+    if s.unreadable {
+        f.said = "Your saved connections could not be read, so nothing is written over them. Fix or move ${s.folder}/connections.toml first."
+        f.good = false
+        s.form = .Some(move f)
+        return
+    }
+    let list = s.connections.clone()
+    if f.saved is .Some(i) {
+        list[i] = f.c.clone()
+    } else {
+        f.c.id = "${std.Uuid.v4() catch { _ => { return } }}"
+        list.push(f.c.clone())
+    }
+    if !bloodql.store.save(s.folder, list) {
+        f.said = "The connection could not be saved in ${s.folder}."
+        f.good = false
+        s.form = .Some(move f)
+        return
+    }
+    s.connections = move list
+    if f.password != "" { keep_password(f.c.id, f.password) }
+    close_form(mut s)
+    // The link may hold a password, so it does not stay on screen.
+    s.link = ""
+    // A new one opens at once. The open one starts again with its new settings.
+    let open = f.saved is .None || connection_id(s) == f.c.id
+    if open { enter(mut s, f.c, f.password) }
+}
+
+fn segment(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, names: [str], chosen: u64, what: Choice) {
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 4.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(12.0, 0.0) })
+    let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    v.row(key, ui.Box { w: .Hug, h: fixed(34.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+        for i in 0..names.len {
+            v.row_at("choice", i, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if i == chosen { on } else { off } }) { mut v =>
+                v.on_click(.Choose { what, at: i })
+                v.text("name", names[i], if i == chosen { bright } else { quiet })
+            }
+        }
+    }
+}
+
+/// One labelled line of text. `hint` shows while it is empty.
+fn entry(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, hint: str, value: str, w: ui.Sizing, slot: Slot) {
+    let name = ink(mut v, 12.0, bloodql.theme.SANS, t.mid)
+    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if value == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    v.col(key, ui.Box { w, gap: 6.0 }) { mut v =>
+        v.text("label", label, name)
+        v.row("box", ui.Box { h: fixed(36.0), align: .Center, style: field }) { mut v =>
+            v.field("text", hint, value, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .Fill { slot, text: move text } }
+        }
+    }
+}
+
+fn choice_row(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, names: [str], chosen: u64, what: Choice) {
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    v.row(key, ui.Box { h: fixed(44.0), align: .Center }) { mut v =>
+        v.text("label", label, name)
+        v.spacer("push", .Fill, fixed(1.0))
+        segment(mut v, t, "choices", names, chosen, what)
+    }
+}
+
+fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default) })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let green = ink(mut v, 13.0, bloodql.theme.SANS, t.quote)
+    let tab_on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(11.0, 0.0) })
+    let tab_off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(11.0, 0.0) })
+    let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let c: view bloodql.connection.Connection = f.c
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.col("form", ui.Box { w: fixed(600.0), h: .Hug, style: panel }) { mut v =>
+            v.row("title", ui.Box { h: fixed(68.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                v.text("text", if f.saved is .Some(_) { "Edit connection" } else { "New connection" }, title)
+                v.spacer("push", .Fill, fixed(1.0))
+                if f.saved is .None { segment(mut v, t, "kind", ["PostgreSQL", "SQLite"], if c.kind == .Sqlite { 1 } else { 0 }, .Kind) }
+            }
+            v.row("tabs", ui.Box { h: fixed(38.0), gap: 2.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 10.0 } }) { mut v =>
+                for i in 0..4 {
+                    let page: Page = if i == 0 { .Server } else if i == 1 { .Ssh } else if i == 2 { .Certificates } else { .Safety }
+                    if c.kind == .Sqlite && (page == .Ssh || page == .Certificates) { continue }
+                    let name = match page { .Server => if c.kind == .Sqlite { "File" } else { "Server" }, .Ssh => "SSH", .Certificates => "Encryption", .Safety => "Safety" }
+                    let on = f.page == page
+                    v.row_at("tab", i, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if on { tab_on } else { tab_off } }) { mut v =>
+                        v.on_click(.Turn(page))
+                        v.text("name", name, if on { bright } else { mid })
+                    }
+                }
+            }
+            rule(mut v, "tab-line", t.line)
+            v.col("fields", ui.Box { h: fixed(268.0), gap: 14.0, pad: ui.Insets.xy(22.0, 18.0) }) { mut v =>
+                match f.page {
+                    .Server => {
+                        entry(mut v, t, "name", "Name", bloodql.connection.suggested_name(c), c.name, .Fill, .Name)
+                        if c.kind == .Sqlite {
+                            entry(mut v, t, "file", "Database file", "/path/to/shop.db", c.file, .Fill, .File)
+                        } else {
+                            v.row("where", ui.Box { gap: 12.0 }) { mut v =>
+                                entry(mut v, t, "host", "Host", "localhost", c.host, .Fill, .Host)
+                                entry(mut v, t, "port", "Port", "5432", c.port, fixed(110.0), .Port)
+                                entry(mut v, t, "database", "Database", "postgres", c.database, fixed(170.0), .Database)
+                            }
+                            v.row("who", ui.Box { gap: 12.0 }) { mut v =>
+                                entry(mut v, t, "user", "User", "", c.user, .Fill, .User)
+                                entry(mut v, t, "password", "Password", if f.saved is .Some(_) { "Unchanged" } else { "" }, dots(f.password), .Fill, .Password)
+                            }
+                        }
+                    }
+                    .Ssh => {
+                        v.text_box("about", "Goes through another computer first, with your own SSH settings, keys and agent. Leave it empty to connect directly.", .Fill, .Hug, mid)
+                        entry(mut v, t, "ssh", "SSH host", "you@bastion.example.com", c.ssh, .Fill, .Ssh)
+                        entry(mut v, t, "ssh-key", "Key file", "The ones in your SSH settings", c.ssh_key, .Fill, .SshKey)
+                    }
+                    .Certificates => {
+                        choice_row(mut v, t, "tls", "Encryption", ["Off", "Required", "Check issuer", "Full check"], match c.tls { .Off => 0, .Required => 1, .CheckCertificate => 2, .Full => 3 }, .Tls)
+                        entry(mut v, t, "ca", "CA certificate", "The ones this computer trusts", c.ca, .Fill, .Ca)
+                        v.row("own", ui.Box { gap: 12.0 }) { mut v =>
+                            entry(mut v, t, "certificate", "Client certificate", "", c.certificate, .Fill, .Certificate)
+                            entry(mut v, t, "key", "Client key", "", c.key, .Fill, .CertificateKey)
+                        }
+                    }
+                    .Safety => {
+                        choice_row(mut v, t, "label", "Label", ["Local", "Staging", "Production"], match c.label { .Local => 0, .Staging => 1, .Production => 2 }, .Label)
+                        choice_row(mut v, t, "access", "Changes", ["Never", "After review"], if c.access == .ReadOnly { 0 } else { 1 }, .Access)
+                        if c.label == .Production && c.access != .ReadOnly { v.text_box("live", "Saved edits change live data.", .Fill, .Hug, red) }
+                    }
+                }
+            }
+            rule(mut v, "foot-line", t.line)
+            if f.said != "" {
+                v.col("said", ui.Box { pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", f.said, .Fill, .Hug, if f.good { green } else { red }) }
+            }
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                if f.testing != 0 { v.text("busy", "Connecting", mid) } else { button(mut v, t, "test", "Test connection", false, .Test) }
+                v.spacer("push", .Fill, fixed(1.0))
+                button(mut v, t, "back", "Back", false, .Back)
+                button(mut v, t, "save", if f.saved is .Some(_) { "Save" } else { "Save and open" }, true, .SaveForm)
+            }
+        }
+    }
+    v.key(.Enter, ui.Mods {}, .SaveForm)
+}
+
+test "FORM-01 a password shows as dots and still types, pastes and deletes" {
+    assert dots("né") == "••"
+    assert unmask("", "s") == "s"
+    assert unmask("né日", "•••x") == "né日x"
+    assert unmask("abc", "••") == "ab"
+    assert unmask("abc", "") == ""
+    assert unmask("abc", "whole new") == "whole new"
+    assert unmask("abc", "•X••") == "aXbc"
+}
+
+test "FORM-02 choosing Production or a far server turns protection on" {
+    let f = Form { c: bloodql.connection.from_file("/x.db") }
+    choose(mut f, .Kind, 0)
+    fill(mut f, .Host, " db.example.com ")
+    assert f.c.host == "db.example.com"
+    assert f.c.tls == .Full
+    f.c.access = .Ask
+    choose(mut f, .Label, 2)
+    assert f.c.access == .ReadOnly
+}

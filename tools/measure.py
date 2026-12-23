@@ -29,6 +29,8 @@ TRACK_TOP, TRACK_BOTTOM = 128, 855
 TABLE = (320, 130, 1400, 850)
 COLUMN_LIST = (80, 205, 290, 370)
 
+LEFT, RIGHT = 0x110, 0x111
+
 results = []
 
 
@@ -51,7 +53,8 @@ class Display:
         config = os.path.join(folder, "sway.conf")
         with open(config, "w") as f:
             f.write(f"output HEADLESS-1 mode --custom {WIDTH}x{HEIGHT}@{HERTZ}Hz\n")
-            f.write("default_border none\nxwayland disable\n")
+            f.write("default_border none\nxwayland enable\n")
+            f.write(f"exec echo $DISPLAY > {folder}/x-display\n")
         self.env = {
             **os.environ,
             "XDG_RUNTIME_DIR": folder,
@@ -74,6 +77,15 @@ class Display:
                 return found[0]
             time.sleep(0.05)
         raise SystemExit("The off-screen display did not start.")
+
+    def x_display(self):
+        with open(self.wait_for("x-display")) as f:
+            return f.read().strip()
+
+    def resize(self, width, height):
+        mode = f"{width}x{height}@{HERTZ}Hz"
+        subprocess.run(["swaymsg", f"output HEADLESS-1 mode --custom {mode}"], env=self.env, capture_output=True, check=True)
+        time.sleep(0.5)
 
     def refresh(self):
         out = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], env=self.env, capture_output=True, text=True)
@@ -102,10 +114,13 @@ class Picture:
 
     def at(self, x, y):
         i = (y * self.width + x) * 3
-        return tuple(self.pixels[i:i + 3])
+        return tuple(self.pixels[i:i + 3]) if x < self.width else (0, 0, 0)
 
     def area(self, left, top, right, bottom):
         return [self.pixels[(y * self.width + left) * 3:(y * self.width + right) * 3] for y in range(top, bottom)]
+
+    def thumb_top(self, x):
+        return next((y for y in range(TRACK_TOP, TRACK_BOTTOM) if min(self.at(x, y)) > 0x40), -1)
 
     def thumb_middle(self):
         """The middle of the scrollbar's thumb, found by its lighter colour."""
@@ -146,35 +161,38 @@ class Mouse:
         self.send(5, 1, struct.pack("<IIIII", self.now(), x, y, WIDTH, HEIGHT))
         self.send(5, 4)
 
-    def button(self, down):
-        self.send(5, 2, struct.pack("<III", self.now(), 272, down))
+    def button(self, down, code=LEFT):
+        self.send(5, 2, struct.pack("<III", self.now(), code, down))
         self.send(5, 4)
 
-    def click(self, x, y):
+    def click(self, x, y, code=LEFT):
         self.move(x - 1, y)
         self.move(x, y)
         time.sleep(0.05)
-        self.button(1)
-        self.button(0)
+        self.button(1, code)
+        self.button(0, code)
         time.sleep(0.25)
 
-    def wheel(self, amount):
+    def wheel(self, amount, sideways=False):
         self.send(5, 5, struct.pack("<I", 0))
-        self.send(5, 3, struct.pack("<IIi", self.now(), 0, int(amount * 256)))
+        if sideways:
+            self.send(5, 7, struct.pack("<IIii", self.now(), 1, int(amount * 256), 1 if amount > 0 else -1))
+        else:
+            self.send(5, 3, struct.pack("<IIi", self.now(), 0, int(amount * 256)))
         self.send(5, 4)
 
 
 class Run:
     """One run of the app, with its Wayland messages kept for timing."""
 
-    def __init__(self, display, *arguments):
+    def __init__(self, display, *arguments, env=None):
         self.path = os.path.join(display.folder, "messages.log")
         self.log = open(self.path, "w")
         self.started = time.time()
         self.process = subprocess.Popen(
             [APP, *arguments],
             cwd=ROOT,
-            env={**display.env, "WAYLAND_DEBUG": "client"},
+            env=env or {**display.env, "WAYLAND_DEBUG": "client"},
             stdout=subprocess.DEVNULL,
             stderr=self.log,
         )
@@ -229,6 +247,29 @@ class Run:
                 sizes = re.findall(r"^drm-(?:resident|memory)-(vram|gtt):\s*(\d+) KiB", text, re.M)
                 clients[client[1]] = sum(dict((place, int(size)) for place, size in sizes).values())
         return round(own / 1024), round(sum(clients.values()) / 1024)
+
+
+def right_click_and_sideways(display, mouse, system, env=None):
+    """In a window too narrow for every column, so there is something to scroll to."""
+    with Run(display, env=env) as run:
+        time.sleep(1.2)
+        before = display.picture()
+        mouse.click(500, 401, RIGHT)
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        picked = display.picture()
+        confirm(f"Right-click selects a row on {system}", picked.at(960, 401) != before.at(960, 401))
+        mouse.move(700, 401)
+        for _ in range(60):
+            mouse.wheel(15, sideways=True)
+            time.sleep(0.01)
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        after = display.picture()
+        confirm(f"Tables scroll sideways on {system}", after.area(330, 100, 960, 122) != picked.area(330, 100, 960, 122))
+        confirm(f"Scrolling sideways stays on the same rows on {system}", after.thumb_top(985) == picked.thumb_top(985))
+        confirm(f"The app is still running on {system}", run.alive())
+        return after
 
 
 def smooth(name, frames, refresh):
@@ -313,6 +354,13 @@ def main():
                 mouse.click(*ORDERS_IN_TREE)
                 confirm("Clicking a table closes its columns", display.picture().area(*COLUMN_LIST) != open_tree.area(*COLUMN_LIST))
                 confirm("The app is still running", run.alive())
+
+            display.resize(1000, 900)
+            right_click_and_sideways(display, mouse, "Wayland")
+            plain = {k: v for k, v in display.env.items() if k != "WAYLAND_DISPLAY"}
+            right_click_and_sideways(display, mouse, "X11", {**plain, "DISPLAY": display.x_display()})
+            if os.environ.get("BLOODQL_PICTURE"):
+                subprocess.run(["grim", os.environ["BLOODQL_PICTURE"]], env=display.env)
         finally:
             display.close()
 

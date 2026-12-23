@@ -371,7 +371,7 @@ A board is a short text file. The code and the board sit side by side, and each 
 
 | ID | Requirement | Done when |
 | --- | --- | --- |
-| B1 | Tiles for number, line, area, bar, stacked bar, table, pie, scatter, heat map, funnel, retention, map and text. | Each has sensible defaults from the query's columns. |
+| B1 | Tiles for number, line, area, bar, stacked bar, table, pie, scatter, heat map, funnel, retention and text. | Each has sensible defaults from the query's columns. |
 | B2 | Build in code or with the mouse. Dragging and resizing a tile rewrites the code. | A round trip keeps comments and spacing. |
 | B3 | Filters for the whole board, such as dates, country or any list from a query. | Values are sent as parameters. |
 | B4 | Compare with the period before, set a target, and say whether up is good. | A metric where down is good is not coloured as a loss. |

@@ -1,0 +1,231 @@
+diff --git a/pkg/ui/linux/text_linux.c b/pkg/ui/linux/text_linux.c
+index 6a982ee..970216b 100644
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -12,6 +12,7 @@ UI_LINUX_DEP_LIB("harfbuzz");
+ UI_LINUX_DEP_LIB("fontconfig");
+ UI_LINUX_DEP_LIB("freetype");
+ #include <math.h>
++#include <time.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -75,6 +76,7 @@ struct UiText {
+     FT_Library   ft;
+     float        scale;
+     FaceFile     faces[UI_FACE_SLOTS];
++    uint32_t looked;
+     FaceFile     fallback;
+     SizedFont    fonts[FONT_CACHE];
+     uint64_t     clock;
+@@ -217,6 +219,15 @@ static void drop_font(SizedFont *f) {
+     memset(f, 0, sizeof(*f));
+ }
+ 
++// Looks for a system face once. Most apps bring their own and never need these.
++static void find_system_face(UiText *t, uint32_t slot) {
++    if (slot >= 32 || t->faces[slot].set || (t->looked >> slot & 1u)) return;
++    t->looked |= 1u << slot;
++    if (slot < 4) fc_find(FC_FAMILY, "sans-serif", fc_weight(slot), false, &t->faces[slot]);
++    else if (slot == UI_FACE_MONO || slot == UI_FACE_TABULAR_MONO) fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &t->faces[slot]);
++    else if (slot == UI_FACE_LIGHT) fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &t->faces[slot]);
++}
++
+ UiText *ui_text_create(float scale) {
+     UiText *t = calloc(1, sizeof(UiText));
+     if (!t) return NULL;
+@@ -228,10 +239,8 @@ UiText *ui_text_create(float scale) {
+         return NULL;
+     }
+     t->scale = (isfinite(scale) && scale >= 0.25f) ? scale : 1.0f;
+-    for (uint32_t w = 0; w < 4; w++) fc_find(FC_FAMILY, "sans-serif", fc_weight(w), false, &t->faces[w]);
+-    fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_MONO]);
+-    fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &t->faces[UI_FACE_LIGHT]);
+-    fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &t->faces[UI_FACE_TABULAR_MONO]);
++    // The other system faces are looked for when something first draws with them.
++    fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_REGULAR, false, &t->faces[0]);
+     if (!fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &t->fallback) &&
+         !fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &t->fallback)) {
+         t->fallback = t->faces[0];
+@@ -245,6 +254,14 @@ UiText *ui_text_create(float scale) {
+     return t;
+ }
+ 
++const char *ui_text_system_face(const UiText *t, uint32_t face, int *index) {
++    if (!t || (face != UINT32_MAX && face >= UI_FACE_SLOTS)) return NULL;
++    const FaceFile *f = face == UINT32_MAX ? &t->fallback : &t->faces[face];
++    if (!f->set) return NULL;
++    *index = f->index;
++    return f->path;
++}
++
+ void ui_text_destroy(UiText *t) {
+     if (!t) return;
+     for (uint32_t i = 0; i < FONT_CACHE; i++) {
+@@ -316,6 +333,7 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
+     } else if (slot == FALLBACK_SLOT) {
+         ff = &t->fallback;
+     } else {
++        find_system_face(t, slot);
+         if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
+         ff = &t->faces[slot];
+     }
+@@ -791,6 +809,11 @@ UiText *ui_text_create(float scale) {
+     return NULL;
+ }
+ 
++const char *ui_text_system_face(const UiText *t, uint32_t face, int *index) {
++    (void)t; (void)face; (void)index;
++    return NULL;
++}
++
+ void ui_text_destroy(UiText *t) {
+     (void)t;
+ }
+diff --git a/pkg/ui/linux/ui_linux.h b/pkg/ui/linux/ui_linux.h
+index 1bb0e29..0ca3323 100644
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -151,6 +151,8 @@ void         ui_linux_a11y_destroy(UiLinuxA11y *a);
+ // by FreeType from the faces Fontconfig finds, shaped by HarfBuzz.
+ typedef struct UiText UiText;
+ UiText        *ui_text_create(float scale);
++// The file of a system face, so that measuring need not search for it again. UINT32_MAX is the fallback.
++const char    *ui_text_system_face(const UiText *t, uint32_t face, int *index);
+ void           ui_text_destroy(UiText *t);
+ // A changed backing scale starts the atlas and every sized face over.
+ void           ui_text_set_scale(UiText *t, float scale);
+diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
+index cf939e8..88d8f8f 100644
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -61,7 +61,7 @@ typedef struct {
+ } Image;
+ 
+ #if UI_LINUX_MEASURE_DIRECT_HB
+-static void ui_measure_warm(void);
++static void ui_measure_warm(const UiText *t);
+ #endif
+ 
+ struct UiGpu {
+@@ -396,17 +396,12 @@ static bool make_pipelines(UiGpu *g) {
+     g->image_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
+     if (!g->frame_pl || !g->image_pl) return false;
+ 
+-    WGPUBlendState vib_blend = {
+-        .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+-        .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+-    };
++    // The pipelines for pictures and for vibrancy are made when something first needs them.
+     g->quad_pso = make_pso(g, g->frame_pl, "quad_vs", "quad_fs");
+-    g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", vib_blend);
+     g->glyph_pso = make_pso(g, g->frame_pl, "glyph_vs", "glyph_fs");
+     g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
+     g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
+-    g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
+-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
++    return g->tri_pso && g->quad_pso && g->glyph_pso && g->stroke_pso;
+ }
+ 
+ static bool make_resources(UiGpu *g) {
+@@ -461,7 +456,7 @@ static void *load_fonts(void *arg) {
+     UiGpu *g = arg;
+     g->text = ui_text_create(g->scale);
+ #if UI_LINUX_MEASURE_DIRECT_HB
+-    ui_measure_warm();
++    ui_measure_warm(g->text);
+ #endif
+     return NULL;
+ }
+@@ -671,6 +666,8 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
+ // an instance whose image is not uploaded draws nothing.
+ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
+     if (count == 0) return;
++    if (!g->image_pso) g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
++    if (!g->image_pso) return;
+     wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
+     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+     uint32_t i = first, end = first + count;
+@@ -702,6 +699,14 @@ static void draw_quads(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint3
+         bool is_vib = g->quads[i].kind == 1u;
+         uint32_t j = i + 1;
+         while (j < end && (g->quads[j].kind == 1u) == is_vib) j++;
++        if (is_vib && !g->vibrancy_pso) {
++            WGPUBlendState hole = {
++                .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
++                .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
++            };
++            g->vibrancy_pso = make_pso_with_blend(g, g->frame_pl, "quad_vs", "vibrancy_fs", hole);
++        }
++        if (is_vib && !g->vibrancy_pso) { i = j; continue; }
+         wgpuRenderPassEncoderSetPipeline(rp, is_vib ? g->vibrancy_pso : g->quad_pso);
+         wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+         i = j;
+@@ -1752,6 +1757,16 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
+     return false;
+ }
+ 
++// Looks for a system face once, when something first measures with it.
++static void ui_measure_find_system_face(uint32_t face) {
++    static uint32_t looked;
++    if (face >= UI_FACE_USER || face >= 32 || g_measure.sys_faces[face].set || (looked >> face & 1u)) return;
++    looked |= 1u << face;
++    if (face < 4) ui_measure_fc_find(FC_FAMILY, "sans-serif", ui_measure_fc_weight(face), false, &g_measure.sys_faces[face]);
++    else if (face == UI_FACE_MONO || face == UI_FACE_TABULAR_MONO) ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[face]);
++    else if (face == UI_FACE_LIGHT) ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[face]);
++}
++
+ static bool ui_measure_ensure_init_locked(void) {
+     if (g_measure.inited) return !g_measure.failed;
+     g_measure.inited = true;
+@@ -1763,12 +1778,8 @@ static bool ui_measure_ensure_init_locked(void) {
+         g_measure.failed = true;
+         return false;
+     }
+-    for (uint32_t w = 0; w < 4u; w++) {
+-        ui_measure_fc_find(FC_FAMILY, "sans-serif", ui_measure_fc_weight(w), false, &g_measure.sys_faces[w]);
+-    }
+-    ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_MONO]);
+-    ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_LIGHT, false, &g_measure.sys_faces[UI_FACE_LIGHT]);
+-    ui_measure_fc_find(FC_FAMILY, "monospace", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[UI_FACE_TABULAR_MONO]);
++    if (g_measure.sys_faces[0].set && g_measure.fallback.set) return true;
++    ui_measure_fc_find(FC_FAMILY, "sans-serif", FC_WEIGHT_REGULAR, false, &g_measure.sys_faces[0]);
+     if (!ui_measure_fc_find(FC_FAMILY, "DejaVu Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback) &&
+         !ui_measure_fc_find(FC_FAMILY, "Noto Sans", FC_WEIGHT_REGULAR, true, &g_measure.fallback)) {
+         g_measure.fallback = g_measure.sys_faces[0];
+@@ -1780,8 +1791,25 @@ static bool ui_measure_ensure_init_locked(void) {
+     return true;
+ }
+ 
+-static void ui_measure_warm(void) {
++static bool ui_measure_take(const UiText *t, uint32_t face, MeasureFaceFile *out) {
++    int index = 0;
++    const char *path = ui_text_system_face(t, face, &index);
++    size_t n = path ? strlen(path) : 0;
++    if (n == 0 || n >= sizeof(out->path)) return false;
++    memcpy(out->path, path, n + 1);
++    out->path_hash = ui_measure_fnv1a((const uint8_t *)path, n);
++    out->face_ix = index;
++    out->set = true;
++    return true;
++}
++
++// The faces that drawing has found already. Each search costs most of a millisecond.
++static void ui_measure_warm(const UiText *t) {
+     pthread_mutex_lock(&g_measure_mu);
++    if (!g_measure.inited && t) {
++        ui_measure_take(t, 0, &g_measure.sys_faces[0]);
++        ui_measure_take(t, UINT32_MAX, &g_measure.fallback);
++    }
+     ui_measure_ensure_init_locked();
+     pthread_mutex_unlock(&g_measure_mu);
+ }
+@@ -1992,7 +2020,7 @@ float ui_text_measure(
+                     break;
+                 }
+             }
+-        } else if (g_measure.sys_faces[face].set) {
++        } else if (ui_measure_find_system_face(face), g_measure.sys_faces[face].set) {
+             ff = &g_measure.sys_faces[face];
+         }
+         if (!ff) ff = &g_measure.sys_faces[0];

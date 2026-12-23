@@ -87,6 +87,8 @@ def database_checks():
 def main():
     began = time.time()
     os.makedirs(REPORT, exist_ok=True)
+    # The pictures of every chart go here. A fresh copy of the project does not have it yet.
+    os.makedirs(os.path.join(ROOT, "build", "boards"), exist_ok=True)
     known = scenarios()
     results = []
 

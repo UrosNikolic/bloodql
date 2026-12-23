@@ -1,0 +1,197 @@
+/// What runs by itself, when, and what happens with the result.
+namespace bloodql.schedules
+
+@derive(Copy, Eq, Show)
+pub enum Tell { Always, Rows, Changed }
+
+@derive(Copy, Eq, Show)
+pub enum Then { Keep, File, Email, Webhook, Notify }
+
+@derive(Eq)
+pub struct Schedule {
+    pub id: str = ""
+    /// A saved query, or a saved board.
+    pub query: str = ""
+    pub board: str = ""
+    /// The id of the connection.
+    pub connection: str = ""
+    pub cron: str = "0 9 * * *"
+    /// Nothing is the clock of this computer.
+    pub zone: str = ""
+    pub tell: Tell = .Always
+    pub then: Then = .Keep
+    /// csv or json for a query, and pdf, png or html for a board.
+    pub form: str = "csv"
+    /// Who gets the email. The address of a webhook works like a password, so it is in the keyring and not here.
+    pub to: str = ""
+    /// Runs once when the computer wakes after a time it slept through.
+    pub late: bool = true
+    /// How often it tries again after a failure.
+    pub again: u64 = 2
+    /// Only a schedule that is allowed to can change data.
+    pub writes: bool = false
+    pub paused: bool = false
+}
+
+pub fn Schedule.name(s: Schedule) -> str { if s.board != "" { s.board.clone() } else { s.query.clone() } }
+
+priv fn line(mut out: str, name: str, value: str) { if value != "" { out.push("$name = ${toml.format_toml_string(value)}\n") } }
+
+pub fn write_all(list: [Schedule]) -> str {
+    let out = "# BloodQL schedules. The addresses of webhooks are in the system keyring, never here.\n"
+    for s in list {
+        out.push("\n[[schedule]]\n")
+        line(mut out, "id", s.id)
+        line(mut out, "query", s.query)
+        line(mut out, "board", s.board)
+        line(mut out, "connection", s.connection)
+        line(mut out, "cron", s.cron)
+        line(mut out, "zone", s.zone)
+        line(mut out, "tell", match s.tell { .Always => "always", .Rows => "rows", .Changed => "changed" })
+        line(mut out, "then", match s.then { .Keep => "keep", .File => "file", .Email => "email", .Webhook => "webhook", .Notify => "notify" })
+        line(mut out, "form", s.form)
+        line(mut out, "to", s.to)
+        line(mut out, "late", if s.late { "once" } else { "never" })
+        line(mut out, "again", "${s.again}")
+        line(mut out, "changes", if s.writes { "allow" } else { "never" })
+        line(mut out, "state", if s.paused { "paused" } else { "on" })
+    }
+    out
+}
+
+/// Reads what `write_all` wrote, or what a person wrote by hand. Anything unclear gets the safest meaning.
+pub fn read_all(text: str) -> Vec<Schedule> fails { toml.Error } {
+    let doc = toml.parse(text)?
+    let out: Vec<Schedule> = []
+    let items = doc.get_array("schedule") ?? Vec.new()
+    for item in items {
+        let again = std.num.parse_u64(item.get_str("again") ?? "2") catch { _ => 2 }
+        out.push(Schedule {
+            id: item.get_str("id") ?? ""
+            query: item.get_str("query") ?? ""
+            board: item.get_str("board") ?? ""
+            connection: item.get_str("connection") ?? ""
+            cron: item.get_str("cron") ?? ""
+            zone: item.get_str("zone") ?? ""
+            tell: match item.get_str("tell") ?? "" { "rows" => .Rows, "changed" => .Changed, _ => .Always }
+            then: match item.get_str("then") ?? "" { "file" => .File, "email" => .Email, "webhook" => .Webhook, "notify" => .Notify, _ => .Keep }
+            form: item.get_str("form") ?? "csv"
+            to: item.get_str("to") ?? ""
+            late: (item.get_str("late") ?? "once") != "never"
+            again: std.num.min<u64>(again, 10)
+            writes: (item.get_str("changes") ?? "") == "allow"
+            paused: (item.get_str("state") ?? "") == "paused"
+        })
+    }
+    out
+}
+
+/// Why a schedule cannot be saved, or nothing when it can.
+pub fn wrong(s: Schedule) -> Option<str> needs { std.sys.Fs } {
+    // The id becomes part of the name of a file that the system runs.
+    if s.id == "" { return .Some("A schedule needs an id.") }
+    for i in 0..s.id.len() {
+        let b = s.id.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9') { return .Some("The id of a schedule is made of small letters and digits.") }
+    }
+    if (s.query == "") == (s.board == "") { return .Some("A schedule runs one saved query or one saved board.") }
+    if bloodql.library.wrong(s.name()) is .Some(why) { return .Some(why.clone()) }
+    if s.connection == "" { return .Some("Choose a connection.") }
+    if bloodql.when.cron(s.cron) is .None { return .Some("A cron line has five parts, which are minute, hour, day, month and weekday.") }
+    let .Some(z) = bloodql.when.zone(s.zone) else { return .Some("There is no time zone called ${s.zone}.") }
+    if bloodql.when.next(bloodql.when.cron(s.cron) ?? bloodql.when.Cron {}, 0, z) is .None { return .Some("This time never comes.") }
+    if s.board != "" && s.writes { return .Some("A board only reads.") }
+    let known = if s.board != "" { s.form == "pdf" || s.form == "png" || s.form == "html" } else { s.form == "csv" || s.form == "json" }
+    if !known { return .Some(if s.board != "" { "A board can be saved as pdf, png or html." } else { "A result can be saved as csv or json." }) }
+    if s.then == .Email && !address(s.to) { return .Some("Give the email address it should go to.") }
+    .None
+}
+
+/// The text on one line, without anything that could begin another one.
+pub fn one_line(text: str) -> str {
+    let out = ""
+    // Letters can be several bytes long, so the pieces between control characters are kept whole.
+    let from = 0u64
+    for i in 0..text.len() { if text.byte(i) < 0x20 || text.byte(i) == 0x7f { out.push("${text[from..i]} "); from = i + 1 } }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Whether it looks like one address and nothing more, so it can never add a line to an email.
+fn address(text: str) -> bool {
+    let ats = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 0x20 || b == 0x7f || b == ',' || b == ';' || b == '<' || b == '>' || b == '"' { return false }
+        if b == '@' { ats += 1 }
+    }
+    ats == 1 && !std.text.starts_with(text, "@") && !std.text.ends_with(text, "@") && !std.text.starts_with(text, "-")
+}
+
+/// Whether a result is worth telling. `before` is the last one, if there was one.
+pub fn worth(tell: Tell, rows: u64, now: str, before: Option<str>) -> bool {
+    match tell {
+        .Always => true
+        .Rows => rows > 0
+        .Changed => match before { .Some(old) => old != now, .None => true }
+    }
+}
+
+/// The schedules in the folder, or why they could not be read. A missing file is simply an empty list.
+pub fn load(folder: str) -> Vec<Schedule> needs { std.sys.Fs } fails { bloodql.store.Unreadable } {
+    let path = "$folder/schedules.toml"
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { return [] }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail bloodql.store.Unreadable {} }
+    read_all(text) catch { _ => fail bloodql.store.Unreadable {} }
+}
+
+pub fn save(folder: str, list: [Schedule]) -> bool needs { std.sys.Fs } {
+    bloodql.store.make_folder(folder)
+    try { std.sys.Fs.write_atomic("$folder/schedules.toml", write_all(list))?; true } catch { _ => false }
+}
+
+test "SCHED-04 a schedule comes back the same, and by hand anything unclear only reads" {
+    let a = Schedule { id: "a1", query: "Late \"orders\"", connection: "shop", cron: "30 8 * * 1-5", zone: "Europe/Belgrade", tell: .Changed, then: .Email, form: "json", to: "me@example.com", late: false, again: 5, writes: true, paused: true }
+    let b = Schedule { id: "b2", board: "Sales", connection: "shop", form: "pdf", then: .File }
+    let back = read_all(write_all([a.clone(), b.clone()]))?
+    assert back.len() == 2 && back[0] == a && back[1] == b
+    let c = read_all("[[schedule]]\nid = \"c\"\nchanges = \"yes\"\nthen = \"shout\"\ntell = \"maybe\"\nagain = \"9999\"\n")?
+    assert !c[0].writes && c[0].then == .Keep && c[0].tell == .Always && c[0].again == 10
+}
+
+test "SCHED-05 a mistake in a schedule is named before it is saved" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        let good = Schedule { id: "a1", query: "Q", connection: "shop" }
+        assert wrong(good) is .None
+        for (id, query, board, cron, zone, form, to, want) in [
+            ("../x", "Q", "", "0 9 * * *", "", "csv", "", "small letters"),
+            ("a1", "Q", "B", "0 9 * * *", "", "csv", "", "one saved query or one saved board"),
+            ("a1", "", "", "0 9 * * *", "", "csv", "", "one saved query or one saved board"),
+            ("a1", "a/b", "", "0 9 * * *", "", "csv", "", "slash"),
+            ("a1", "Q", "", "9 o'clock", "", "csv", "", "five parts"),
+            ("a1", "Q", "", "0 0 30 2 *", "", "csv", "", "never comes"),
+            ("a1", "Q", "", "0 9 * * *", "Mars/Base", "csv", "", "no time zone"),
+            ("a1", "Q", "", "0 9 * * *", "", "pdf", "", "csv or json"),
+            ("a1", "", "B", "0 9 * * *", "", "csv", "", "pdf, png or html"),
+            ("a1", "Q", "", "0 9 * * *", "", "csv", "a@b.c\nBcc: x@y.z", "email address"),
+            ("a1", "Q", "", "0 9 * * *", "", "csv", "a@b.c,x@y.z", "email address")
+        ] {
+            let s = Schedule { id: id.clone(), query: query.clone(), board: board.clone(), connection: "shop", cron: cron.clone(), zone: zone.clone(), form: form.clone(), to: to.clone(), then: if to == "" { .Keep } else { .Email } }
+            let why = wrong(s) ?? "nothing"
+            assert "$why ${std.text.contains(why, want)}" == "$why true"
+        }
+    }
+}
+
+test "SCHED-17 a name with line breaks stays on one line" {
+    assert one_line("Žute\nExecStart=x\t1") == "Žute ExecStart=x 1" && one_line("") == "" && one_line("\n") == " "
+}
+
+test "SCHED-06 it tells always, when rows come back, or when the result changed" {
+    for (rows, now, before, want) in [(0u64, "a\n", "", "yes no yes"), (2, "a\n1\n2\n", "", "yes yes yes"), (2, "a\n1\n2\n", "a\n1\n2\n", "yes yes no"), (0, "a\n", "a\n1\n2\n", "yes no yes"), (0, "a\n", "a\n", "yes no no")] {
+        let old = if before == "" { Option<str>.None } else { Option<str>.Some(before.clone()) }
+        let said: Vec<str> = []
+        for t in [Tell.Always, Tell.Rows, Tell.Changed] { said.push(if worth(t, rows, now, old) { "yes" } else { "no" }) }
+        assert std.text.join(said, " ") == want
+    }
+}

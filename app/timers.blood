@@ -1,0 +1,185 @@
+/// Tells the system when to start the program for a schedule. systemd does it on Linux and launchd on a Mac.
+/// They treat sleep, power cuts and time zones differently, so the program itself decides if a run is due.
+namespace bloodql.timers
+
+/// A timer may come a little after its time. From here on it counts as late.
+const LATE_AFTER: i64 = 120
+
+@derive(Copy, Eq, Show)
+pub enum Due { Now, Late, Not }
+
+/// Whether a run is due, when the last one was at `last`.
+pub fn due(c: bloodql.when.Cron, z: bloodql.when.Zone, last: i64, now: i64) -> Due {
+    let .Some(first) = bloodql.when.next(c, last, z) else { return .Not }
+    if first > now { return .Not }
+    match bloodql.when.next(c, now - LATE_AFTER, z) { .Some(n) => if n <= now { .Now } else { .Late }, .None => .Late }
+}
+
+/// One argument in a systemd file.
+priv fn word(text: str) -> str {
+    let out = std.text.replace(std.text.replace(text, "\\", "\\\\"), "\"", "\\\"")
+    "\"${std.text.replace(std.text.replace(out, "%", "%%"), "$$", "$$$$")}\""
+}
+
+pub fn service(program: str, home: str, id: str, name: str) -> str {
+    let safe = std.text.replace(bloodql.schedules.one_line(name), "%", "%%")
+    let place = if home == "" { "" } else { "Environment=${word("BLOODQL_HOME=$home")}\n" }
+    "[Unit]\nDescription=BloodQL runs $safe\n\n[Service]\nType=oneshot\n${place}ExecStart=${word(program)} run $id --timer\n"
+}
+
+pub fn timer(s: bloodql.schedules.Schedule, c: bloodql.when.Cron) -> str {
+    let times = ""
+    for one in bloodql.when.calendar(c, s.zone) { times.push("OnCalendar=$one\n") }
+    "[Unit]\nDescription=BloodQL schedule ${s.id}\n\n[Timer]\n${times}Persistent=${if s.late { "true" } else { "false" }}\nAccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"
+}
+
+priv fn xml(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+priv fn numbers(set: u64, low: u64, high: u64) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for n in low..high + 1 { if set & (1u64 << n) != 0 { out.push(Option<u64>.Some(n)) } }
+    // Every one of them is the same as not naming any.
+    if out.len() == high + 1 - low { return [Option<u64>.None] }
+    out
+}
+
+/// The times for launchd, which only knows the clock of the Mac.
+pub fn intervals(c: bloodql.when.Cron, zone: str) -> str {
+    let minutes = c.minutes
+    let one = c.clone()
+    if zone != "" {
+        // Clocks elsewhere differ by quarters of an hour. It is started at each of them and mostly ends at once.
+        for m in 0..60 { if c.minutes & (1u64 << m) != 0 { for k in 1..4 { minutes = minutes | (1u64 << ((m + k * 15) % 60)) } } }
+        one = bloodql.when.cron("* * * * *") ?? c.clone()
+    }
+    let entries = ""
+    let sets: Vec<(Vec<Option<u64>>, Vec<Option<u64>>)> = []
+    let (days, week) = (numbers(one.days, 1, 31), numbers(one.weekdays, 0, 6))
+    if one.any_day || one.any_weekday { sets.push((move days, move week)) } else {
+        sets.push((move days, [Option<u64>.None]))
+        sets.push(([Option<u64>.None], move week))
+    }
+    for (some_days, some_week) in sets { for month in numbers(one.months, 1, 12) { for day in some_days { for weekday in some_week { for hour in numbers(one.hours, 0, 23) { for minute in numbers(minutes, 0, 59) {
+        entries.push("<dict>${key("Month", month)}${key("Day", day)}${key("Weekday", weekday)}${key("Hour", hour)}${key("Minute", minute)}</dict>\n")
+    } } } } } }
+    entries
+}
+
+priv fn key(name: str, n: Option<u64>) -> str { match n { .Some(v) => "<key>$name</key><integer>$v</integer>", .None => "" } }
+
+pub fn label(id: str) -> str { "io.github.urosnikolic.bloodql.$id" }
+
+pub fn agent(program: str, home: str, s: bloodql.schedules.Schedule, c: bloodql.when.Cron) -> str {
+    let place = if home == "" { "" } else { "<key>EnvironmentVariables</key><dict><key>BLOODQL_HOME</key><string>${xml(home)}</string></dict>\n" }
+    // It also starts at login, to catch up on what was missed while the Mac was off.
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>${label(s.id)}</string>\n<key>ProgramArguments</key><array><string>${xml(program)}</string><string>run</string><string>${s.id}</string><string>--timer</string></array>\n$place<key>RunAtLoad</key>${if s.late { "<true/>" } else { "<false/>" }}\n<key>ProcessType</key><string>Background</string>\n<key>StartCalendarInterval</key><array>\n${intervals(c, s.zone)}</array>\n</dict></plist>\n"
+}
+
+/// Where the system looks for timers, and what it starts.
+pub struct Place { pub mac: bool = false, pub at: str = "", pub program: str = "", pub home: str = "" }
+
+pub fn here() -> Place needs { bloodql.db.Engines, std.sys.Env } {
+    let mac = bloodql.db.Engines.is_mac() == 1
+    let home = bloodql.store.home()
+    let at = if mac { "$home/Library/LaunchAgents" } else { "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/systemd/user" }
+    Place { mac, at, program: bloodql.db.program(), home: std.sys.Env.var_non_empty("BLOODQL_HOME") ?? "" }
+}
+
+/// What the system calls a timer, and the file that launchd is given.
+pub fn named(p: Place, id: str) -> (str, str) { if p.mac { (label(id), "${p.at}/${label(id)}.plist") } else { ("bloodql-$id.timer", "") } }
+
+/// Writes the files of a timer, or says why not. A `fresh` one counts from now, so a new or changed schedule never begins with a late run.
+pub fn written(folder: str, p: Place, s: bloodql.schedules.Schedule, fresh: bool) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    if bloodql.schedules.wrong(s) is .Some(why) { return .Some(why.clone()) }
+    let c = bloodql.when.cron(s.cron) ?? bloodql.when.Cron {}
+    bloodql.store.make_folder(p.at)
+    if fresh || !(std.sys.Fs.exists("$folder/runs/${s.id}.at") catch { _ => false }) { ran(folder, s.id, std.sys.Clock.wall().ns / 1_000_000_000) }
+    try {
+        if p.mac { std.sys.Fs.write_atomic("${p.at}/${label(s.id)}.plist", agent(p.program, p.home, s, c))? } else {
+            std.sys.Fs.write_atomic("${p.at}/bloodql-${s.id}.service", service(p.program, p.home, s.id, s.name()))?
+            std.sys.Fs.write_atomic("${p.at}/bloodql-${s.id}.timer", timer(s, c))?
+        }
+        Option<str>.None
+    } catch { _ => .Some("The timer could not be saved in ${p.at}.") }
+}
+
+/// Removes the files of a timer, and says whether there were any.
+pub fn cleared(p: Place, id: str) -> bool needs { std.sys.Fs } {
+    let files: Vec<str> = if p.mac { ["${p.at}/${label(id)}.plist"] } else { ["${p.at}/bloodql-$id.timer", "${p.at}/bloodql-$id.service"] }
+    let had = false
+    for f in files { if std.sys.Fs.exists(f) catch { _ => false } { had = true; std.sys.Fs.remove(f) catch { _ => () } } }
+    had
+}
+
+/// Hands a schedule to the system and waits for it, or takes it back when it is paused. Says why when that fails.
+pub fn set(folder: str, p: Place, s: bloodql.schedules.Schedule, fresh: bool) -> Option<str> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let (name, file) = named(p, s.id)
+    if s.paused {
+        if cleared(p, s.id) && bloodql.db.Engines.timer(0, name, "") != 1 { return .Some("The system did not end the timer.") }
+        return .None
+    }
+    if written(folder, p, s, fresh) is .Some(why) { return .Some(why.clone()) }
+    if bloodql.db.Engines.timer(1, name, file) == 1 { return .None }
+    let _ = cleared(p, s.id)
+    .Some(if p.mac { "launchd did not take the timer." } else { "systemd did not take the timer. BloodQL needs it to run schedules on Linux." })
+}
+
+/// Remembers when a schedule last ran.
+pub fn ran(folder: str, id: str, at: i64) needs { std.sys.Fs } {
+    bloodql.store.make_folder("$folder/runs")
+    std.sys.Fs.write_atomic("$folder/runs/$id.at", "$at") catch { _ => () }
+}
+
+/// Whether the run that the system just started is due. Without a time to count from it is.
+pub fn asked(folder: str, id: str, now: i64) -> Due needs { std.sys.Fs } {
+    let all = bloodql.schedules.load(folder) catch { _ => return .Now }
+    for s in all { if s.id == id {
+        if s.paused { return .Not }
+        let .Some(c) = bloodql.when.cron(s.cron) else { return .Now }
+        let .Some(z) = bloodql.when.zone(s.zone) else { return .Now }
+        let last = std.num.parse_i64(std.text.trim(std.sys.Fs.read_text("$folder/runs/$id.at") catch { _ => return .Now })) catch { _ => return .Now }
+        let is = due(c, z, last, now)
+        return if is == .Late && !s.late { .Not } else { is }
+    } }
+    // It is gone, and the run says so.
+    .Now
+}
+
+test "SCHED-12 a run is due once, and late after sleep" {
+    let c = bloodql.when.cron("0 9 * * *") ?? bloodql.when.Cron {}
+    let z = bloodql.when.Zone {}
+    let nine = 9i64 * 3600
+    let day = 86400i64
+    for (last, now, want) in [
+        (0i64, nine + 1, Due.Now),
+        // Started twice for the same time.
+        (nine + 1, nine + 3, .Not),
+        (nine + 1, nine + day + 2, .Now),
+        // Asleep at nine, awake at half past ten.
+        (nine + 1, nine + day + 5400, .Late),
+        (nine + day + 5400, nine + day + 5460, .Not),
+        // Three days off are one run.
+        (nine + 1, nine + 3 * day + 5400, .Late),
+        (nine + 3 * day + 5400, nine + 3 * day + 7200, .Not),
+        // Started for no reason, such as at login.
+        (nine + 1, nine + 7200, .Not)
+    ] { assert "$last $now ${due(c, z, last, now)}" == "$last $now $want" }
+    let every = bloodql.when.cron("* * * * *") ?? bloodql.when.Cron {}
+    assert due(every, z, 61, 121) == .Now && due(every, z, 121, 125) == .Not
+}
+
+test "SCHED-13 the files for the system hold nothing but one schedule" {
+    let s = bloodql.schedules.Schedule { id: "a1", query: "Q", connection: "shop", cron: "30 9 * * 1-5" }
+    let c = bloodql.when.cron(s.cron) ?? bloodql.when.Cron {}
+    let one = service("/opt/My \"Apps\"/100%/$$HOME/bloodql", "/home/x y", "a1", "Late\nExecStart=/bin/evil 100%")
+    let runs = 0u64
+    for l in std.text.split(one, "\n") { if std.text.starts_with(l, "ExecStart=") { runs += 1; assert l == "ExecStart=\"/opt/My \\\"Apps\\\"/100%%/$$$$HOME/bloodql\" run a1 --timer" } }
+    assert runs == 1 && std.text.contains(one, "Environment=\"BLOODQL_HOME=/home/x y\"")
+    assert std.text.contains(timer(s, c), "OnCalendar=Mon,Tue,Wed,Thu,Fri *-*-* 9:30:00\nPersistent=true\n")
+    let mac = agent("/Applications/B & Co <1>/bloodql", "", s, c)
+    assert std.text.contains(mac, "<string>/Applications/B &amp; Co &lt;1&gt;/bloodql</string>")
+    assert std.text.split(intervals(c, ""), "\n").len() == 6
+    assert intervals(bloodql.when.cron("0 * * * *") ?? c.clone(), "") == "<dict><key>Minute</key><integer>0</integer></dict>\n"
+    // Four starts an hour find nine o'clock anywhere.
+    assert std.text.split(intervals(c, "Asia/Kolkata"), "\n").len() == 5
+}

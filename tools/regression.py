@@ -53,6 +53,21 @@ def setup_checks():
     return results
 
 
+def schedule_checks():
+    """Schedules run by the program itself. It is built again first, since the tests may have used an older one."""
+    built = run("bin/build")
+    out = []
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01")]):
+            told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
+            log = built.stdout[-2000:] + ran.stdout + ran.stderr
+            out += [(name, title, state == "pass", log) for name, state, title in told]
+            # A script that broke off halfway has not passed.
+            if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
+                out.append((first, f"{path} ran to its end", False, log))
+    return out
+
+
 def speed_checks():
     """What is timed inside a test. Other tests on the same processor would be measured with it."""
     path = "app/board_speed_tests.blood"
@@ -66,7 +81,7 @@ def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
     lab = run("bin/lab", "up", "pg14", "pg19", "my80", "my84", "my9", "ch24", "ch26")
     results = []
-    files = ["app/diagram.blood", "app/ddl.blood", "app/changes_tests.blood", "app/theme.blood", "app/settings.blood", "app/library.blood", "app/form.blood", "app/edits.blood", "app/edits_tests.blood", "app/editor.blood", "app/writing.blood", "app/objects_tests.blood", "app/compare_tests.blood", "app/board.blood", "app/filters.blood", "app/behind.blood", "app/arrange.blood", "app/metrics.blood", "app/exports.blood", "app/starters.blood", "app/readable.blood", "app/board_tests.blood", "app/grid.blood", "app/connection.blood", "app/agents.blood", "app/requests.blood", "app/store.blood", "app/catalog_tests.blood", "app/mysql_tests.blood", "app/clickhouse_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
+    files = ["app/diagram.blood", "app/ddl.blood", "app/changes_tests.blood", "app/theme.blood", "app/settings.blood", "app/library.blood", "app/form.blood", "app/edits.blood", "app/edits_tests.blood", "app/editor.blood", "app/writing.blood", "app/objects_tests.blood", "app/compare_tests.blood", "app/board.blood", "app/filters.blood", "app/behind.blood", "app/arrange.blood", "app/metrics.blood", "app/exports.blood", "app/starters.blood", "app/when.blood", "app/schedules.blood", "app/timers.blood", "app/plan.blood", "app/readable.blood", "app/board_tests.blood", "app/grid.blood", "app/connection.blood", "app/agents.blood", "app/requests.blood", "app/store.blood", "app/catalog_tests.blood", "app/mysql_tests.blood", "app/clickhouse_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
 
     def test(path):
         if path == "app/secret_tests.blood":
@@ -108,6 +123,7 @@ def main():
         asking = pool.submit(database_checks)
         setup = checking.result() + asking.result()
     setup += speed_checks()
+    setup += schedule_checks()
     for name in sorted(UNIT_TESTS):
         results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if tests.returncode == 0 else "FAIL", "log": tests.stdout + tests.stderr})
     for name, title, passed, log in setup:

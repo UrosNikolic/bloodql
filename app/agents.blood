@@ -13,6 +13,8 @@ struct Server {
     folder: str
     /// Where exported files go.
     saves: str = ""
+    /// Where the system keeps its timers.
+    timers: bloodql.timers.Place = bloodql.timers.Place {}
     agent: str = "An agent"
     sessions: Vec<(str, u64)> = []
     ticket: u64 = 0
@@ -71,6 +73,10 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "starter_board", about: "The code of a board that already works for this database, to save or to build on. health shows size, connections and the largest tables, slow the queries that take the most time, and sales the amounts of the table that looks like it holds orders.", takes: [on.clone(), ("about", "health, slow or sales")], needs: 2, reads: true },
         Tool { name: "export_board", about: "Saves a board as a PDF report, a PNG or one HTML file, or one tile of it as PNG, SVG or CSV. Its queries run, and only read. The file is new and goes to the person's folder for downloads. The answer says where it is.", takes: [on.clone(), ("format", "pdf, png or html for a board, and png, svg or csv for a tile"), ("name", "Name of a saved board"), ("code", "The code of a board that is not saved"), ("tile", "The title of one tile"), ("filters", "What to set the filters to, as in render_board")], needs: 2, reads: true },
         Tool { name: "save_board", about: "Saves a board. The open window shows it at once. The last version of a board with the same name is kept aside. A board with a mistake in it is not saved.", takes: [("name", "Its name"), ("code", "The code of the board")], needs: 2, reads: false },
+        Tool { name: "list_schedules", about: "What runs by itself, when it runs next, and how the last run went.", takes: [], needs: 0, reads: true },
+        Tool { name: "create_schedule", about: "Runs a saved query or a saved board by itself, also while BloodQL is closed. The person allows it first. It only ever reads. For a webhook the person has to set it up, since its address is a secret.", takes: [on.clone(), ("cron", "Minute, hour, day, month and weekday, such as 0 9 * * 1-5"), ("query", "Name of a saved query"), ("board", "Name of a saved board, in place of a query"), ("zone", "Time zone such as Europe/Belgrade. Leave it out for the clock of this computer"), ("tell", "always, rows when it should only tell if rows come back, or changed when the result has to differ from the last one"), ("then", "keep, file to save it in the folder for downloads, notify, or email"), ("format", "csv or json for a query, and pdf, png or html for a board"), ("to", "Who gets the email"), why.clone()], needs: 2, reads: false },
+        Tool { name: "remove_schedule", about: "Ends a schedule. The person allows it first.", takes: [("id", "Its id from list_schedules"), why.clone()], needs: 1, reads: false },
+        Tool { name: "get_run", about: "The last runs of a schedule, newest first, with their time, rows and what went wrong.", takes: [("id", "Its id from list_schedules")], needs: 1, reads: true },
         Tool { name: "get_activity", about: "What the server is doing right now.", takes: [on.clone()], needs: 1, reads: true },
         Tool { name: "get_settings", about: "Every setting of the app, with what it can be.", takes: [], needs: 0, reads: true },
         Tool { name: "change_setting", about: "Changes a setting. The open window follows at once.", takes: [("name", "Such as theme"), ("value", "The new value"), why.clone()], needs: 2, reads: false },
@@ -457,7 +463,8 @@ priv fn setting(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engin
     let .Some(next) = bloodql.settings.with(now, name, text_of(args, "value")) else { fail No { why: "This setting does not exist, or cannot have that value. get_settings shows what is possible." } }
     if next == now { return "It is set like that already." }
     if now.agents == "never" { fail No { why: "The person does not let agents change settings." } }
-    if now.agents == "ask" || name == "agents" {
+    // The password goes to the mail server, so a person has to know which one that is.
+    if now.agents == "ask" || name == "agents" || std.text.starts_with(name, "mail_") {
         let r = request(s, args)?
         r.settings = "$name = ${text_of(args, "value")}"
         allowed(s, r)?
@@ -473,6 +480,86 @@ priv fn board_text(s: Server, name: str) -> str needs { std.sys.Fs } fails { No 
     std.sys.Fs.read_text("${s.folder}/boards/$name.board") catch { _ => fail No { why: "There is no board called $name." } }
 }
 
+priv fn all_schedules(s: Server) -> Vec<bloodql.schedules.Schedule> needs { std.sys.Fs } fails { No } {
+    bloodql.schedules.load(s.folder) catch { _ => fail No { why: "The schedules could not be read." } }
+}
+
+priv fn scheduled(s: Server, id: str) -> bloodql.schedules.Schedule needs { std.sys.Fs } fails { No } {
+    for one in all_schedules(s)? { if one.id == id && id != "" { return one.clone() } }
+    fail No { why: "There is no schedule with this id. list_schedules shows them." }
+}
+
+/// What a schedule runs was allowed once. A person reads it again before an agent changes it.
+priv fn still_theirs(s: Server, args: std.json.Value, query: str, board: str, now: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    for one in all_schedules(s)? {
+        if one.query == query && one.board == board {
+            let r = request(s, args)?
+            r.wants = "change ${one.name()}, which runs on a schedule"
+            r.settings = now.clone()
+            return allowed(s, r)?
+        }
+    }
+}
+
+priv fn schedules_told(s: Server) -> str needs { std.sys.Clock, std.sys.Fs } fails { No } {
+    let out = ""
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let known = connections(s)?
+    for one in all_schedules(s)? {
+        let where = one.connection.clone()
+        for c in known { if c.id == one.connection { where = c.name.clone() } }
+        let next = ""
+        if !one.paused { if bloodql.when.cron(one.cron) is .Some(c) { if bloodql.when.zone(one.zone) is .Some(z) { if bloodql.when.next(c, now, z) is .Some(n) { next = " Next ${bloodql.when.shown(n, z)}${if one.zone == "" { "" } else { " ${one.zone}" }}." } } } }
+        let notes = bloodql.run_notes(s.folder, one.id, 1)
+        let last = if notes.len() == 0 { " It has not run yet." } else if notes[0].state == "failed" { " The last run failed. ${notes[0].about}" } else { " The last run gave ${notes[0].rows} rows." }
+        out.push("${one.id}  ${if one.board != "" { "Board" } else { "Query" }} ${one.name()} on $where. ${bloodql.when.said(one.cron)}${if one.paused { ", paused" } else { "" }}.$next$last\n")
+    }
+    if out == "" { "Nothing is scheduled." } else { out }
+}
+
+priv fn schedule(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let c = readable(s, args)?
+    let (query, board) = (text_of(args, "query"), text_of(args, "board"))
+    let one = bloodql.schedules.Schedule { query: query.clone(), board: board.clone(), connection: c.id.clone(), cron: std.text.trim(text_of(args, "cron")).clone(), zone: text_of(args, "zone"), to: text_of(args, "to") }
+    one.id = std.text.replace("${std.Uuid.v4() catch { _ => fail No { why: "This computer gave no random numbers." } }}", "-", "")
+    one.tell = match text_of(args, "tell") { "" | "always" => .Always, "rows" => .Rows, "changed" => .Changed, _ => fail No { why: "tell is always, rows or changed." } }
+    one.then = match text_of(args, "then") { "" => if board != "" { .File } else { .Keep }, "keep" => .Keep, "file" => .File, "notify" => .Notify, "email" => .Email, "webhook" => fail No { why: "The address of a webhook is a secret, so the person sets that up in BloodQL with the Schedule button." }, _ => fail No { why: "then is keep, file, notify or email." } }
+    one.form = match text_of(args, "format") { "" => if board != "" { "pdf" } else { "csv" }, other => std.text.lower(other) }
+    if bloodql.schedules.wrong(one) is .Some(why) { fail No { why: why.clone() } }
+    let what = if board != "" { board_text(s, board)? } else { bloodql.library.read(s.folder, query) ?? (fail No { why: "There is no saved query called $query. save_query makes one." }) }
+    if one.then == .Email && bloodql.settings.load(s.folder).mail_host == "" { fail No { why: "No mail server is set up. The person adds one in BloodQL with the Schedule button." } }
+    let r = request(s, args)?
+    r.wants = "schedule ${one.name()} on ${c.name}"
+    let goes = match one.then { .Keep => "Keeps the result as ${one.form}", .File => "Saves it as ${one.form} in the folder for downloads", .Notify => "Shows a notification", .Email => "Emails it as ${one.form} to ${one.to}", .Webhook => "" }
+    r.settings = "${bloodql.when.said(one.cron)}${if one.zone == "" { "" } else { ", ${one.zone}" }}\n$goes${match one.tell { .Always => "", .Rows => " if rows come back", .Changed => " if it changed" }}\nOnly reads\n\n$what"
+    allowed(s, r)?
+    // What was read is what runs. Someone may have changed it while this one waited.
+    let same = if board != "" { board_text(s, board)? } else { bloodql.library.read(s.folder, query) ?? "" }
+    if same != what { fail No { why: "${one.name()} was changed in the meantime. Ask again." } }
+    if bloodql.timers.set(s.folder, s.timers, one, true) is .Some(why) { fail No { why: why.clone() } }
+    let list = all_schedules(s)?
+    let id = one.id.clone()
+    list.push(one)
+    if !bloodql.schedules.save(s.folder, list) {
+        if bloodql.timers.cleared(s.timers, id) { let _ = bloodql.db.Engines.timer(0, bloodql.timers.named(s.timers, id).0, "") }
+        fail No { why: "The schedule could not be saved." }
+    }
+    "Scheduled with the id $id. The person allowed it."
+}
+
+priv fn unschedule(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let one = scheduled(s, text_of(args, "id"))?
+    let r = request(s, args)?
+    r.wants = "end the schedule of ${one.name()}"
+    r.settings = bloodql.when.said(one.cron)
+    allowed(s, r)?
+    let list: Vec<bloodql.schedules.Schedule> = []
+    for other in all_schedules(s)? { if other.id != one.id { list.push(other.clone()) } }
+    if !bloodql.schedules.save(s.folder, list) { fail No { why: "The schedule could not be removed." } }
+    if bloodql.timers.cleared(s.timers, one.id) { let _ = bloodql.db.Engines.timer(0, bloodql.timers.named(s.timers, one.id).0, "") }
+    "Removed."
+}
+
 priv fn line_at(text: str, at: u64) -> u64 {
     let n = 1u64
     for i in 0..std.num.min<u64>(at, text.len()) { if text.byte(i) == '\n' { n += 1 } }
@@ -484,11 +571,12 @@ priv fn board_from(code: str) -> bloodql.board.Program fails { No } {
     bloodql.board.whole_board(code) catch { bloodql.board.Wrong { at, why } => fail No { why: "Line ${line_at(code, at)}. $why" } }
 }
 
-priv fn save_board(s: Server, args: std.json.Value) -> str needs { std.sys.Clock, std.sys.Fs } fails { No } {
+priv fn save_board(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let name = std.text.trim(text_of(args, "name")).clone()
     let code = text_of(args, "code")
     if bloodql.library.wrong(name) is .Some(why) { fail No { why: why.clone() } }
     let _ = board_from(code)?
+    still_theirs(s, args, "", name, code)?
     let folder = "${s.folder}/boards"
     bloodql.store.make_folder(folder)
     let had = false
@@ -710,6 +798,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             let title = text_of(args, "name")
             if bloodql.library.wrong(title) is .Some(why) { fail No { why: why.clone() } }
             if bloodql.library.read(s.folder, title) is .Some(_) { fail No { why: "A query called $title exists already. Choose another name, so the person's work stays." } }
+            still_theirs(s, args, title, "", text_of(args, "sql"))?
             if !bloodql.library.write(s.folder, title, text_of(args, "sql")) { fail No { why: "The query could not be saved." } }
             "Saved as $title."
         }
@@ -724,6 +813,16 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
                 let .Some(code) = bloodql.board.part(part) else { fail No { why: "There is no part called $part. There are ${bloodql.board.part_names()}." } }
                 code.clone()
             }
+        }
+        "list_schedules" => schedules_told(s)?
+        "create_schedule" => schedule(s, args)?
+        "remove_schedule" => unschedule(s, args)?
+        "get_run" => {
+            let id = text_of(args, "id")
+            let _ = scheduled(s, id)?
+            let out = ""
+            for n in bloodql.run_notes(s.folder, id, 20) { out.push("${bloodql.when.shown(n.at, bloodql.when.Zone {})} UTC${if n.late { ", late" } else { "" }}. ${if n.state == "failed" { "Failed. ${n.about}" } else { "${n.rows} rows${if n.state == "quiet" { ", nothing to tell" } else { "" }}. ${n.about}" }}\n") }
+            if out == "" { "It has not run yet." } else { out }
         }
         "list_boards" => {
             let out = std.text.join(bloodql.library.names_of("${s.folder}/boards", ".board"), "\n")
@@ -818,8 +917,8 @@ pub fn calls(folder: str, most: u64) -> Vec<Call> needs { std.sys.Fs } {
 }
 
 /// Answers messages, one a line, until the agent closes the input.
-pub fn serve(folder: str, saves: str) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    let s = Server { folder: folder.clone(), saves: saves.clone() }
+pub fn serve(folder: str, saves: str, timers: bloodql.timers.Place) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let s = Server { folder: folder.clone(), saves: saves.clone(), timers: timers.clone() }
     // Only the newest calls are kept.
     let log = std.sys.Fs.read_text("$folder/agents.log") catch { _ => "" }
     if log.len() > 4_000_000 {
@@ -900,6 +999,14 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
             ("add_connection", "\"link\":\"/tmp/x.db\",\"reason\":\"r\"", "not open"),
             ("propose_change", "\"reason\":\"r\",\"changes\":[{\"sql\":\"delete from people\",\"rows\":1}]", "not open"),
             ("change_setting", "\"name\":\"theme\",\"value\":\"light\",\"reason\":\"r\"", "not open"),
+            ("list_schedules", "", "Nothing is scheduled"),
+            ("create_schedule", "\"query\":\"all\",\"cron\":\"0 9 * * *\"", "not open"),
+            ("create_schedule", "\"query\":\"all\",\"cron\":\"every day\"", "five parts"),
+            ("create_schedule", "\"query\":\"none\",\"cron\":\"0 9 * * *\"", "no saved query called none"),
+            ("create_schedule", "\"query\":\"all\",\"cron\":\"0 9 * * *\",\"then\":\"webhook\"", "is a secret"),
+            ("create_schedule", "\"query\":\"all\",\"cron\":\"0 9 * * *\",\"then\":\"email\",\"to\":\"a@b.c\"", "No mail server"),
+            ("remove_schedule", "\"id\":\"x\"", "no schedule with this id"),
+            ("get_run", "\"id\":\"\"", "missing"),
             // Mistakes.
             ("run_query", "", "sql is missing"),
             ("run_query", "\"sql\":\"delete from people\"", "readonly"),

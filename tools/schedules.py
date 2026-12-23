@@ -1,0 +1,119 @@
+"""Runs schedules the way the system does, through the program itself, in a home of its own."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+failed = 0
+
+
+def check(name, title, good, about=""):
+    global failed
+    failed += 0 if good else 1
+    print(f"{name} {'pass' if good else 'FAIL'} {title}{'' if good else f': {about}'}")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
+        # A stand-in for the system's notifications, so a test never shows one on a real screen.
+        os.mkdir(f"{home}/bin")
+        shown = f"{home}/shown"
+        with open(f"{home}/bin/notify-send", "w") as f:
+            f.write(f'#!/bin/sh\nfor a in "$@"; do printf "%s|" "$a"; done >> {shown}\necho >> {shown}\n')
+        with open(f"{home}/bin/systemctl", "w") as f:
+            f.write(f'#!/bin/sh\necho "$@" >> {home}/timers\n')
+        for name in ("notify-send", "systemctl"):
+            os.chmod(f"{home}/bin/{name}", 0o755)
+        env = dict(os.environ, BLOODQL_HOME=f"{home}/config", XDG_CONFIG_HOME=f"{home}/xdg", HOME=home, PATH=f"{home}/bin:{os.environ['PATH']}")
+        for folder in ("config/queries", "config/boards"):
+            os.makedirs(f"{home}/{folder}")
+        db = sqlite3.connect(f"{home}/shop.db")
+        db.executescript("create table orders(id integer, note text); insert into orders values (9007199254740993, 'a, \"b\"'), (2, null), (3, '')")
+        with open(f"{home}/config/connections.toml", "w") as f:
+            for name, changes in (("shop", "allow"), ("safe", "never")):
+                f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nchanges = "{changes}"\nfile = "{home}/shop.db"\n')
+        queries = {"All": "select id, note from orders order by id", "None": "select id from orders where id < 0", "Add": "insert into orders values (4, 'new')", "Bad": "select nope from orders"}
+        for name, sql in queries.items():
+            with open(f"{home}/config/queries/{name}.sql", "w") as f:
+                f.write(sql)
+        with open(f"{home}/config/boards/Shop.board", "w") as f:
+            f.write('number "Orders" { sql select count(*) from orders\n}\n')
+        hour_ago = time.strftime("%M %H * * *", time.localtime(time.time() - 3600)).replace(" 0", " ").removeprefix("0")
+        plans = [("keep", "All", "shop", "always", "keep", "csv", "never"), ("json", "All", "shop", "always", "file", "json", "never"), ("rows", "None", "shop", "rows", "keep", "csv", "never"), ("changed", "All", "shop", "changed", "notify", "csv", "never"), ("reads", "Add", "shop", "always", "keep", "csv", "never"), ("writes", "Add", "shop", "always", "keep", "csv", "allow"), ("closed", "Add", "safe", "always", "keep", "csv", "allow"), ("bad", "Bad", "shop", "always", "keep", "csv", "never")]
+        with open(f"{home}/config/schedules.toml", "w") as f:
+            for name, query, on, tell, then, form, changes in plans:
+                f.write(f'[[schedule]]\nid = "{name}"\nquery = "{query}"\nconnection = "{on}"\ncron = "{hour_ago if name == 'bad' else '0 9 * * *'}"\ntell = "{tell}"\nthen = "{then}"\nform = "{form}"\nchanges = "{changes}"\n')
+            f.write('[[schedule]]\nid = "board"\nboard = "Shop"\nconnection = "shop"\ncron = "0 9 * * *"\nthen = "file"\nform = "pdf"\n')
+
+        def run(name, *more):
+            done = subprocess.run([f"{ROOT}/build/bloodql", "run", name, *more], env=env, capture_output=True, text=True, timeout=30)
+            return done.returncode, done.stdout.strip()
+
+        def count():
+            return db.execute("select count(*) from orders").fetchone()[0]
+
+        def notes():
+            return open(shown).read() if os.path.exists(shown) else ""
+
+        code, said = run("keep")
+        path = said.removeprefix("told ")
+        text = open(path, newline="").read() if os.path.exists(path) else ""
+        check("SCHED-07", "A result is saved exactly, with long ids, quotes, null and nothing", code == 0 and text == 'id,note\r\n2,\r\n3,""\r\n9007199254740993,"a, ""b"""\r\n', (said, text))
+        code, said = run("json")
+        path = said.removeprefix("told ")
+        rows = json.load(open(path)) if os.path.exists(path) else []
+        check("SCHED-07", "JSON holds the same", code == 0 and path.startswith(f"{home}/config/exports/") and rows == [{"id": "2", "note": None}, {"id": "3", "note": ""}, {"id": "9007199254740993", "note": 'a, "b"'}], (said, rows))
+        code, said = run("rows")
+        check("SCHED-08", "No rows, nothing told", code == 0 and said == "quiet", said)
+        first, second = run("changed"), run("changed")
+        check("SCHED-08", "The same result is told once", first == (0, "told 3 rows") and second == (0, "quiet") and notes().count("3 rows") == 1, (first, second, notes()))
+        code, said = run("reads")
+        check("SCHED-09", "A schedule only reads", code == 1 and count() == 3 and "Add failed" in notes(), (said, count(), notes()))
+        code, said = run("closed")
+        check("SCHED-09", "A connection that never allows changes has the last word", code == 1 and count() == 3 and "never allows changes" in said, (said, count()))
+        code, said = run("writes")
+        check("SCHED-09", "With both allowed it changes data, once", code == 0 and count() == 4, (said, count()))
+        code, said = run("changed")
+        check("SCHED-08", "A changed result is told again", said == "told 4 rows", said)
+        code, said = run("board")
+        path = said.removeprefix("told ")
+        check("SCHED-10", "A board becomes a PDF without a window", code == 0 and os.path.exists(path) and open(path, "rb").read(5) == b"%PDF-", said)
+        os.makedirs(f"{home}/config/runs", exist_ok=True)
+
+        def last(name, seconds_ago):
+            with open(f"{home}/config/runs/{name}.at", "w") as f:
+                f.write(str(int(time.time()) - seconds_ago))
+
+        last("bad", 3 * 86400)
+        code, said = run("bad", "--timer")
+        gone = run("nobody")
+        again = run("bad", "--timer")
+        check("SCHED-12", "Started again for nothing, it does nothing", again == (0, ""), again)
+        kept = open(f"{home}/config/runs/bad.tsv").read().split("\t")
+        check("SCHED-11", "A failure is shown and written down", code == 1 and "nope" in said and "Bad failed" in notes() and kept[1] == "late" and kept[4] == "failed" and gone[0] == 1, (said, kept, gone))
+        private = [p for p in ("config/runs/keep.tsv", "config/runs/keep.last") if os.stat(f"{home}/{p}").st_mode & 0o077]
+        check("SCHED-11", "Results and history are for their owner only", not private or os.stat(f"{home}/config/runs").st_mode & 0o077 == 0, private)
+        units = f"{home}/xdg/systemd/user"
+        done = subprocess.run([f"{ROOT}/build/bloodql", "schedules"], env=env, capture_output=True, text=True, timeout=30)
+        told = open(f"{home}/timers").read() if os.path.exists(f"{home}/timers") else ""
+        files = sorted(os.listdir(units)) if os.path.isdir(units) else []
+        good = done.returncode == 0 and len(files) == 18 and told.count("enable bloodql-") == 9
+        check("SCHED-14", "Every schedule is handed to the system", good, (done.stderr, files, told))
+        verified = subprocess.run(["systemd-analyze", "--user", "verify", *[f"{units}/{f}" for f in files]], capture_output=True, text=True, timeout=30)
+        about = [l for l in verified.stderr.splitlines() if "bloodql" in l]
+        check("SCHED-14", "systemd finds nothing wrong with the files", files and not about, about)
+        with open(f"{home}/config/schedules.toml") as f:
+            text = f.read()
+        with open(f"{home}/config/schedules.toml", "w") as f:
+            f.write(text.replace('id = "keep"', 'id = "keep"\nstate = "paused"'))
+        subprocess.run([f"{ROOT}/build/bloodql", "schedules"], env=env, capture_output=True, timeout=30)
+        check("SCHED-14", "A paused schedule is taken back", len(os.listdir(units)) == 16 and "disable --now bloodql-keep.timer" in open(f"{home}/timers").read(), sorted(os.listdir(units)))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

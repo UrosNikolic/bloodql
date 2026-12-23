@@ -142,6 +142,17 @@ static uint64_t now_micros(void) {
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
 }
 
+// Work that has to be done before the program ends.
+static uint32_t unfinished;
+static pthread_cond_t all_finished = PTHREAD_COND_INITIALIZER;
+
+static void one_finished(void) {
+    pthread_mutex_lock(&all);
+    unfinished--;
+    pthread_cond_broadcast(&all_finished);
+    pthread_mutex_unlock(&all);
+}
+
 static void *session_main(void *arg) {
     Session *s = arg;
     for (;;) {
@@ -149,7 +160,7 @@ static void *session_main(void *arg) {
         s->busy = false;
         pthread_cond_broadcast(&s->wake);
         while (!s->first && !s->closing) pthread_cond_wait(&s->wake, &s->lock);
-        if (s->closing) {
+        if (s->closing && !(s->engine->finishes && s->first)) {
             while (s->cancelling) pthread_cond_wait(&s->wake, &s->lock);
             break;
         }
@@ -180,6 +191,7 @@ static void *session_main(void *arg) {
         pthread_mutex_unlock(&s->lock);
         free_request(q);
         if (closing) free_result(r); else deliver(r);
+        if (s->engine->finishes) one_finished();
     }
     pthread_mutex_unlock(&s->lock);
     if (s->conn) s->engine->close(s);
@@ -237,7 +249,7 @@ int32_t bql_wake_fd(void) {
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -324,6 +336,7 @@ uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows
         pthread_mutex_lock(&s->lock);
         if (s->last) s->last->next = q; else s->first = q;
         s->last = q;
+        if (s->engine->finishes) unfinished++;
         pthread_cond_broadcast(&s->wake);
         pthread_mutex_unlock(&s->lock);
     }
@@ -417,9 +430,19 @@ void bql_close(uint64_t id) {
     if (!s) return;
     pthread_mutex_lock(&s->lock);
     s->closing = true;
-    if (s->busy) start_cancel(s);
+    if (s->busy && !s->engine->finishes) start_cancel(s);
     pthread_cond_broadcast(&s->wake);
     pthread_mutex_unlock(&s->lock);
+}
+
+// Waits until everything is finished what must not be lost, but never for long.
+void bql_finish(void) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 5;
+    pthread_mutex_lock(&all);
+    while (unfinished && pthread_cond_timedwait(&all_finished, &all, &until) == 0) {}
+    pthread_mutex_unlock(&all);
 }
 
 // Blood holds results as plain numbers.

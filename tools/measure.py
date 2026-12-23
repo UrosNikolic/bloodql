@@ -1408,6 +1408,7 @@ def writing_from_the_editor(display, mouse, system, env):
 
 
 # Where to click on the Agents screen and in the windows an agent opens.
+AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 590), (990, 590), (990, 537)
 AGENT_READS, AGENT_ASKS = (1132, 364), (1210, 364)
 AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
 
@@ -1710,6 +1711,159 @@ letters
         time.sleep(0.8)
         picture("crowd-words")
         confirm("BOARD-34", "A board with 120 tiles scrolls", run.alive() and first != below)
+
+
+def scheduling(display, mouse, system, env):
+    """A query and a board are scheduled with the mouse. The system's own timers are a stand-in here."""
+    import sqlite3
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    home = display.env["BLOODQL_HOME"]
+    tools = os.path.join(home, "stand-in")
+    for folder in ("queries", "boards", "stand-in"):
+        os.makedirs(os.path.join(home, folder), exist_ok=True)
+    told = os.path.join(home, "told")
+    for name in ("systemctl", "notify-send", "secret-tool"):
+        with open(os.path.join(tools, name), "w") as f:
+            # The system takes its time, and the window must not wait for it.
+            f.write(f'#!/bin/sh\n[ {name} = systemctl ] && sleep 0.4\necho {name} "$@" >> {told}\n')
+        os.chmod(os.path.join(tools, name), 0o755)
+    display.env["PATH"] = tools + ":" + display.env.get("PATH", os.environ["PATH"])
+    display.env["XDG_CONFIG_HOME"] = os.path.join(home, "xdg")
+    with open(os.path.join(home, "queries", "Late orders.sql"), "w") as f:
+        f.write("select 1 as late")
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('query = "Late orders"\n')
+    file = os.path.join(home, "shop.db")
+    sqlite3.connect(file).execute("create table orders (id integer)").connection.close()
+    plans = os.path.join(home, "schedules.toml")
+
+    def read(path):
+        if not os.path.exists(path):
+            return ""
+        with open(path) as f:
+            return f.read()
+
+    def until(what, seconds=5):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*QUERIES_SCREEN)
+        time.sleep(0.8)
+        picture("plan-button")
+        mouse.click(*SCHEDULE_BUTTON)
+        time.sleep(0.6)
+        picture("plan-new")
+        mouse.click(764, 267)
+        mouse.click(952, 313)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "a", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "150", "7:75"], env=display.env, check=True)
+        time.sleep(0.3)
+        picture("plan-wrong")
+        display.keys("BackSpace", "BackSpace")
+        subprocess.run(["wtype", "-s", "150", "15"], env=display.env, check=True)
+        time.sleep(0.2)
+        mouse.click(824, 450)
+        time.sleep(0.4)
+        picture("plan-filled")
+        mouse.click(969, 667)
+        time.sleep(0.3)
+        picture("plan-saving")
+        busy = display.picture().area(429, 100, 1029, 700)
+        until(lambda: "restart bloodql-" in read(told))
+        time.sleep(0.4)
+        picture("plan-saved")
+        text = read(plans)
+        units = os.path.join(home, "xdg", "systemd", "user")
+        good = 'cron = "15 7 * * 1-5"' in text and 'then = "notify"' in text and os.path.isdir(units) and len(os.listdir(units)) == 2 and "enable bloodql-" in read(told)
+        confirm("SCHED-16", "A query is scheduled with the mouse", good)
+        confirm("SCHED-16", "The window goes on while the system answers", busy != display.picture().area(429, 100, 1029, 700))
+        mouse.click(*SCHEDULE_BUTTON)
+        time.sleep(0.6)
+        picture("plan-again")
+        mouse.click(550, 667)
+        ran = until(lambda: "notify-send --app-name=BloodQL -- Late orders 1 row" in read(told))
+        time.sleep(0.4)
+        picture("plan-ran")
+        confirm("SCHED-16", "Run now runs it once", ran and read(told).count("notify-send") == 1)
+        mouse.click(470, 680)
+        gone = until(lambda: "disable --now" in read(told))
+        picture("plan-gone")
+        confirm("SCHED-16", "Remove takes it back from the system", gone and "[[schedule]]" not in read(plans) and not os.listdir(units))
+        time.sleep(0.4)
+        mouse.click(*SCHEDULE_BUTTON)
+        time.sleep(0.5)
+        mouse.click(885, 450)
+        time.sleep(0.5)
+        picture("plan-email")
+        display.keys("Escape")
+        time.sleep(0.5)
+        mouse.click(*SCHEDULE_BUTTON)
+        time.sleep(0.5)
+        mouse.click(955, 450)
+        time.sleep(0.5)
+        picture("plan-hook")
+        display.keys("Escape")
+        time.sleep(0.3)
+        display.resize(1000, 560)
+        time.sleep(0.6)
+        mouse.click(800, 68)
+        time.sleep(0.5)
+        picture("plan-low")
+        display.keys("Escape")
+        display.resize(1440, 900)
+        saved = os.path.join(home, "connections.toml")
+        with open(saved) as f:
+            text = f.read()
+        with open(saved, "w") as f:
+            f.write(re.sub(r'agents = "\w+"', 'agents = "ask"', text) if "agents = " in text else text.rstrip() + '\nagents = "ask"\n')
+        agent = Agent(display.env)
+        try:
+            name = agent.call("list_connections")[1]
+            shop = "shop.db" if "shop.db" in name else "shop"
+            take = {"connection": shop, "query": "Late orders", "cron": "15 7 * * 1-5", "then": "notify", "reason": "You asked for a reminder every morning."}
+
+            def asks(tool, where, **arguments):
+                waits, said = agent.later(tool, **arguments)
+                time.sleep(1.4)
+                picture("agent-" + tool.replace("_", "-") + ("" if where[0] > 950 else "-no"))
+                mouse.click(*where)
+                waits.join(4)
+                return said
+
+            no = asks("create_schedule", AGENT_DENIES_SCHEDULE, **take)
+            confirm("SCHED-18", "Nothing is scheduled when a person says no", no[:1] == [False] and "[[schedule]]" not in read(plans) and not os.listdir(units))
+            yes = asks("create_schedule", AGENT_ALLOWS_SCHEDULE, **take)
+            listed = agent.call("list_schedules")[1]
+            confirm("SCHED-18", "An agent schedules a query once a person allows it", yes[:1] == [True] and 'cron = "15 7 * * 1-5"' in read(plans) and len(os.listdir(units)) == 2 and "Every weekday at 07:15" in listed)
+            time.sleep(0.5)
+            picture("agent-scheduled")
+            id = listed.split()[0]
+            subprocess.run([APP, "run", id], env=display.env, timeout=20)
+            runs = agent.call("get_run", id=id)
+            confirm("SCHED-18", "The agent sees how a run went", runs[0] and "1 row" in runs[1])
+            before = read(os.path.join(home, "queries", "Late orders.sql"))
+            agent.call("save_query", name="Late orders", sql="select 2")
+            confirm("SCHED-18", "An agent cannot swap what a schedule runs", read(os.path.join(home, "queries", "Late orders.sql")) == before)
+            ended = asks("remove_schedule", AGENT_ALLOWS_END, id=id, reason="You no longer need it.")
+            confirm("SCHED-18", "And ends it the same way", ended[:1] == [True] and "[[schedule]]" not in read(plans) and not os.listdir(units))
+        finally:
+            agent.process.stdin.close()
+            agent.process.wait(5)
 
 
 def filtering_boards(display, mouse, system, env):
@@ -2022,6 +2176,8 @@ def starting(display):
 
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
+QUERIES_SCREEN = (33, 193)
+SCHEDULE_BUTTON = (1240, 68)
 BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
 COMPARE_OTHER = (460, 122)
@@ -2087,6 +2243,7 @@ def main():
         (None, filtering_boards),
         (None, arranging_boards),
         (None, crowded_boards),
+        (None, scheduling),
         (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),

@@ -1,0 +1,113 @@
+/// What ClickHouse holds. Databases are listed the way Postgres schemas are.
+namespace bloodql.catalog
+
+const CLICKHOUSE_OBJECTS: str = r#"
+select space, section, form, kind, name, detail, amount, id from (
+    select name as space, 0 as place, '' as section, '' as form, 'schema' as kind, name, '' as detail, null as amount, '' as id from system.databases
+    union all
+    select database, multiIf(name like '.inner%', 9, engine = 'View', 2, engine = 'MaterializedView', 3, engine = 'Dictionary', 4, engine in ('Kafka', 'RabbitMQ', 'NATS', 'FileLog', 'S3Queue', 'AzureQueue'), 5, 1),
+        multiIf(name like '.inner%', 'Shadow tables', engine = 'View', 'Views', engine = 'MaterializedView', 'Materialized views', engine = 'Dictionary', 'Dictionaries', engine in ('Kafka', 'RabbitMQ', 'NATS', 'FileLog', 'S3Queue', 'AzureQueue'), 'Streams', 'Tables'),
+        multiIf(engine in ('View', 'MaterializedView', 'Dictionary'), 'v', engine in ('Kafka', 'RabbitMQ', 'NATS', 'FileLog', 'S3Queue', 'AzureQueue'), '', 't'),
+        multiIf(engine = 'View', 'view', engine = 'MaterializedView', 'materialized view', engine = 'Dictionary', 'dictionary', engine in ('Kafka', 'RabbitMQ', 'NATS', 'FileLog', 'S3Queue', 'AzureQueue'), 'stream', 'table'),
+        name, if(engine in ('Kafka', 'RabbitMQ', 'NATS', 'FileLog', 'S3Queue', 'AzureQueue'), engine, ''), if(engine in ('View', 'MaterializedView', 'Dictionary'), null, total_rows), '' from system.tables where not is_temporary
+    union all
+    select '', 10, 'Functions', '', 'function', name, '', null, '' from system.functions where origin = 'SQLUserDefined'
+) where space not in ('system', 'INFORMATION_SCHEMA', 'information_schema')
+order by space = '', space <> currentDatabase(), space, place, name
+"#
+
+/// These need rights of their own, so each is asked for by itself and left out when it is refused.
+const CLICKHOUSE_ACCESS: str = r#"
+select '', section, '', kind, name, detail, null, id from (
+    select 11 as place, 'Users' as section, 'user' as kind, name, '' as detail, '' as id from system.users
+    union all select 12, 'Roles', 'role', name, '', '' from system.roles
+    union all select 13, 'Row policies', 'row policy', short_name, concat(database, '.', table), concat(database, char(10), table) from system.row_policies
+    union all select 14, 'Quotas', 'quota', name, '', '' from system.quotas
+    union all select 15, 'Settings profiles', 'settings profile', name, '', '' from system.settings_profiles
+) order by place, name
+"#
+
+const CLICKHOUSE_COLLECTIONS: str = "select '', 'Named collections', '', 'named collection', name, '', null, '' from system.named_collections order by name"
+
+const CLICKHOUSE_RELATION: str = r#"
+with t as (select *, formatQuery(create_table_query) as script, arrayMap(l -> trimBoth(l), splitByChar('\n', formatQuery(create_table_query))) as lines from system.tables where database = {p1:String} and name = {p2:String})
+select section, name, kind, detail, value, note from (
+    select 1 as place, toInt64(c.position) as at, 'Columns' as section, c.name as name, c.type as kind,
+        arrayStringConcat(arrayFilter(x -> x <> '', [transform(c.default_kind, ['MATERIALIZED', 'ALIAS', 'EPHEMERAL'], ['computed and stored', 'computed', 'only while inserting'], ''), if(c.compression_codec = '', '', lower(c.compression_codec)),
+            if(c.data_compressed_bytes = 0, '', concat(formatReadableSize(c.data_compressed_bytes), ' on disk, ', toString(round(100 * c.data_compressed_bytes / greatest(c.data_uncompressed_bytes, 1))), '% of its real size'))]), ', ') as detail,
+        c.default_expression as value, c.comment as note from system.columns c where c.database = {p1:String} and c.table = {p2:String}
+    union all select 2, 1, 'Keys and rules', '', 'partition key', '', partition_key, '' from t where partition_key <> ''
+    union all select 2, 2, 'Keys and rules', '', 'sorting key', '', sorting_key, '' from t where sorting_key <> ''
+    union all select 2, 3, 'Keys and rules', '', 'primary key', '', primary_key, '' from t where primary_key <> ''
+    union all select 2, 4, 'Keys and rules', '', 'sampling key', '', sampling_key, '' from t where sampling_key <> ''
+    union all select 2, 5, 'Keys and rules', extract(l, '^CONSTRAINT (\S+)'), lower(extract(l, '^CONSTRAINT \S+ (\S+)')), '', extract(l, '^CONSTRAINT \S+ \S+ (.*?),?$'), '' from (select arrayJoin(lines) as l from t) where l like 'CONSTRAINT %'
+    union all select 2, 6, 'Keys and rules', '', 'kept until', '', extract(engine_full, ' TTL (.*?)(?: SETTINGS |$)'), '' from t where engine_full like '% TTL %'
+    union all select 2, 7, 'Keys and rules', '', 'kept until', concat('only ', replaceAll(extract(l, '^(\S+) '), '`', '')), extract(l, ' TTL (.*?),?$'), '' from (select arrayJoin(lines) as l from t) where l like '`% TTL %'
+    union all select 3, 0, 'Indexes', name, type, concat('every ', toString(granularity), ' blocks, ', formatReadableSize(data_compressed_bytes)), expr, '' from system.data_skipping_indices where database = {p1:String} and table = {p2:String}
+    union all select 4, 0, 'Projections', p[1], '', '', trimBoth(replaceRegexpAll(p[2], '\s+', ' ')), '' from (select arrayJoin(extractAllGroupsVertical(script, '(?s)\n    PROJECTION ([^\n]+)\n    \((.*?)\n    \)')) as p from t)
+    union all select 7, 0, 'Partitions', partition, '', concat(toString(sum(rows)), if(sum(rows) = 1, ' row in ', ' rows in '), toString(count()), if(count() = 1, ' part', ' parts')), formatReadableSize(sum(bytes_on_disk)), '' from system.parts where active and database = {p1:String} and table = {p2:String} group by partition
+    union all select 8, 0, 'Replicas', replica_name, '', concat(toString(active_replicas), ' of ', toString(total_replicas), ' at work'), if(is_readonly, 'can only be read now', concat(toString(queue_size), ' waiting')), last_queue_update_exception from system.replicas where database = {p1:String} and table = {p2:String}
+    union all select 9, 0, 'Changes still running', mutation_id, '', concat(toString(parts_to_do), ' parts to go, since ', toString(create_time)), command, latest_fail_reason from system.mutations where not is_done and database = {p1:String} and table = {p2:String}
+    union all select 11, 1, 'Storage', 'Engine', '', '', extract(concat(engine_full, ' '), '^(\w+(?:\([^)]*\))?)'), '' from t where engine_full <> ''
+    union all select 11, 2, 'Storage', 'Table size', '', '', formatReadableSize(total_bytes), '' from t where total_bytes is not null
+    union all select 11, 3, 'Storage', 'Before compression', '', '', formatReadableSize(sum(data_uncompressed_bytes)), '' from system.parts where active and database = {p1:String} and table = {p2:String} having count() > 0
+    union all select 11, 4, 'Storage', 'Policy', '', '', storage_policy, '' from t where storage_policy <> ''
+    union all select 11, 5, 'Storage', 'Settings', '', '', extract(engine_full, ' SETTINGS (.*)$'), '' from t where engine_full like '% SETTINGS %'
+    union all select 11, 6, 'Storage', 'Feeds', '', '', arrayStringConcat(dependencies_table, ', '), '' from t where notEmpty(dependencies_table)
+    union all select 11, 7, 'Storage', 'Last changed', '', '', toString(metadata_modification_time), '' from t
+    union all select 11, 8, 'Storage', 'Note', '', '', comment, '' from t where comment <> ''
+    union all select 12, 1, 'Dictionary', 'State', '', '', lower(toString(status)), last_exception from system.dictionaries where database = {p1:String} and name = {p2:String}
+    union all select 12, 2, 'Dictionary', 'Entries', '', '', toString(element_count), '' from system.dictionaries where database = {p1:String} and name = {p2:String}
+    union all select 12, 3, 'Dictionary', 'Memory', '', '', formatReadableSize(bytes_allocated), '' from system.dictionaries where database = {p1:String} and name = {p2:String}
+    union all select 20, 0, 'Definition', '', '', '', concat(script, ';'), '' from t
+) order by place, at, name
+"#
+
+/// Who may do what with a table. Refused for most users, and then left out.
+const CLICKHOUSE_GRANTS: str = r#"
+select 'Access', coalesce(user_name, role_name, ''), if(user_name is null, 'role', 'user'), multiIf(database is null, 'everything', table is null, 'whole database', column is not null, concat('only ', column), ''), arrayStringConcat(arraySort(groupArray(lower(toString(access_type)))), ', '), ''
+from system.grants where not is_partial_revoke and (database is null or database = {p1:String}) and (table is null or table = {p2:String}) group by user_name, role_name, database, table, column order by 2, 4
+"#
+
+priv fn clickhouse_inside(o: Object) -> bloodql.db.Statement {
+    if o.section == "Users" || o.section == "Roles" || o.section == "Row policies" || o.section == "Quotas" || o.section == "Settings profiles" {
+        let values: Vec<Option<str>> = [.Some(o.name.clone())]
+        let about = match o.kind {
+            "user" => "select 'About', 'Signs in with', '', '', arrayStringConcat(arrayMap(x -> toString(x), [auth_type]), ', '), '' from (select toString(auth_type) as auth_type from system.users where name = {p1:String}) union all "
+            "quota" => "select 'About', 'Counted by', '', '', if(empty(keys), 'everyone together', arrayStringConcat(arrayMap(x -> toString(x), keys), ', ')), '' from system.quotas where name = {p1:String} union all "
+            _ => ""
+        }
+        return bloodql.db.Statement { sql: "${about}select 'Definition', '', '', '', '', ''", values }
+    }
+    if o.kind == "function" { return bloodql.db.Statement { sql: "select 'Definition', '', '', '', concat(formatQuery(create_query), ';'), '' from system.functions where name = {p1:String}", values: [.Some(o.name.clone())] } }
+    if o.kind == "named collection" {
+        return bloodql.db.Statement {
+            sql: "select * from (select 'Holds', arrayJoin(mapKeys(collection)), '', '', '', '' from system.named_collections where name = {p1:String} union all select 'Definition', '', '', '', concat('CREATE NAMED COLLECTION ', name, ' AS ', arrayStringConcat(arrayMap(k -> concat(k, ' = \\'[HIDDEN]\\''), mapKeys(collection)), ', '), ';'), '' from system.named_collections where name = {p1:String}) order by 1 = 'Definition', 2"
+            values: [.Some(o.name.clone())]
+        }
+    }
+    bloodql.db.Statement { sql: CLICKHOUSE_RELATION.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] }
+}
+
+/// The question that follows, for the script or for who has access.
+priv fn clickhouse_more(o: Object) -> Option<bloodql.db.Statement> {
+    let name = name_in(.ClickHouse, o.name)
+    match o.kind {
+        "user" => .Some(bloodql.db.Statement.of("show grants for $name"))
+        "role" => .Some(bloodql.db.Statement.of("show grants for $name"))
+        "quota" => .Some(bloodql.db.Statement.of("show create quota $name"))
+        "settings profile" => .Some(bloodql.db.Statement.of("show create settings profile $name"))
+        "row policy" => {
+            let cut = std.text.find(o.id, "\n") catch { _ => return .None }
+            .Some(bloodql.db.Statement.of("show create row policy $name on ${name_in(.ClickHouse, o.id[0..cut])}.${name_in(.ClickHouse, o.id[cut + 1..o.id.len()])}"))
+        }
+        "function" => .None
+        "named collection" => .None
+        _ => .Some(bloodql.db.Statement { sql: CLICKHOUSE_GRANTS.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] })
+    }
+}
+
+/// ClickHouse finds rows by its sorting key, which need not be unique. Saving checks that only one row fits.
+const CLICKHOUSE_FIELDS: str = "select name, type, startsWith(type, 'Nullable(') or startsWith(type, 'LowCardinality(Nullable('), is_in_sorting_key, null from system.columns where database = {p1:String} and table = {p2:String} and default_kind not in ('MATERIALIZED', 'ALIAS', 'EPHEMERAL') order by position"
+
+pub const CLICKHOUSE_DIAGRAM: str = "select database, table, name, type, startsWith(type, 'Nullable(') or startsWith(type, 'LowCardinality(Nullable('), is_in_primary_key, 0, null, null, null from system.columns where database not in ('system', 'INFORMATION_SCHEMA', 'information_schema') and table not like '.inner%' order by database <> currentDatabase(), database, table, position"

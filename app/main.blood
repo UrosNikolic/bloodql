@@ -78,6 +78,10 @@ pub enum Msg {
     Keep
     /// Starts naming the open query, or types its name.
     Rename, Named(str), Renamed, FocusName, FocusLink
+    /// Opens or closes a heading in the list of tables.
+    Flip(str)
+    /// The structure of the open table, or its rows.
+    Inside(bool), CopyScript
     Settings, Theme(str), Motion(bool), Mascot(bool), Rows(u64)
 }
 
@@ -99,8 +103,15 @@ pub struct State {
     current: Option<bloodql.connection.Connection> = .None
     session: u64 = 0
     version: str = ""
-    tables: Vec<bloodql.catalog.Table> = []
+    has: bloodql.catalog.Contents = bloodql.catalog.Contents {}
     table: Option<u64> = .None
+    /// The headings in the list that somebody opened or closed.
+    flipped: Vec<str> = []
+    /// Tables show their structure and not their rows.
+    inside: bool = false
+    facts: Vec<bloodql.catalog.Fact> = []
+    wants_inside: u64 = 0
+    inside_problem: str = ""
     /// The name of the table to open once the list arrives.
     first: str = ""
     fields: Vec<bloodql.catalog.Field> = []
@@ -240,8 +251,8 @@ priv fn top_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             }
         } else if s.table is .Some(open) {
             v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 8.0, style: tab }) { mut v =>
-                bloodql.icons.draw(mut v, "icon", .Table, 15.0, t.ink)
-                v.text("name", s.tables[open].name, name)
+                bloodql.icons.draw(mut v, "icon", icon_of(s.has.objects[open]), 15.0, t.ink)
+                v.text("name", s.has.objects[open].name, name)
             }
         }
         let waiting = mine(s).len()
@@ -324,36 +335,48 @@ priv fn tables_list(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         v.row("search", ui.Box { h: fixed(30.0), align: .Center, gap: 8.0, style: search }) { mut v =>
             bloodql.icons.draw(mut v, "icon", .Search, 14.0, t.dim)
             v.stack("box", ui.Box { h: fixed(28.0) }) { mut v =>
-                v.field("text", "Search tables", s.search, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Search(move text) }
+                v.field("text", "Search", s.search, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Search(move text) }
             }
         }
         v.spacer("gap", fixed(1.0), fixed(6.0))
         v.scroll("tables", ui.Box { h: .Fill }) { mut v =>
-            let shown = 0u64
-            for i in 0..s.tables.len() { if matches(s.tables[i].name, s.search) { shown += 1 } }
-            if s.tables.len() > 0 {
-                v.row("heading", ui.Box { h: fixed(34.0), align: .Center, pad: ui.Insets { left: 9.0, top: 4.0, right: 9.0, bottom: 0.0 } }) { mut v =>
-                    v.text("tables", "Tables", dim12)
-                    v.spacer("push", .Fill, fixed(1.0))
-                    v.text("count", "$shown", dim12)
+            let list = bloodql.catalog.lines(s.has, s.flipped, s.search, s.screen == .Schema)
+            let schemas = s.has.schemas.len() > 0
+            for n in 0..list.len() {
+                let i = match list[n] {
+                    .Schema { name: schema, count: inside, open } => {
+                        v.row_at("schema", n, ui.Box { h: fixed(30.0), align: .Center, gap: 6.0, style: row }) { mut v =>
+                            v.on_click(.Flip(bloodql.catalog.key(schema, "")))
+                            bloodql.icons.draw(mut v, "arrow", if open { .Down } else { .Right }, 12.0, t.mid)
+                            line(mut v, "name", schema, name_on)
+                            if !open || inside == 0 { v.text("count", if inside == 0 { "empty" } else { bloodql.data.grouped(inside) }, count) }
+                        }
+                        continue
+                    }
+                    .Section { schema, name: section, count: inside, open } => {
+                        v.row_at("section", n, ui.Box { h: fixed(if schemas { 28.0 } else { 34.0 }), align: .Center, gap: 6.0, style: row }) { mut v =>
+                            v.on_click(.Flip(bloodql.catalog.key(schema, section)))
+                            if schema != "" { v.spacer("in", fixed(6.0), fixed(1.0)) }
+                            bloodql.icons.draw(mut v, "arrow", if open { .Down } else { .Right }, 12.0, t.dim)
+                            line(mut v, "name", section, dim12)
+                            v.text("count", bloodql.data.grouped(inside), count)
+                        }
+                        continue
+                    }
+                    .Object(at) => at
                 }
-            }
-            for i in 0..s.tables.len() {
-                if !matches(s.tables[i].name, s.search) { continue }
+                let o: view bloodql.catalog.Object = s.has.objects[i]
                 let on = if s.screen == .Schema { s.map.picked == .Some(i) } else { s.table == .Some(i) }
                 v.row_at("table", i, ui.Box { h: fixed(28.0), align: .Center, gap: 6.0, style: if on { row_on } else { row } }) { mut v =>
                     v.on_click(if s.screen == .Schema { .MapPick(i) } else { .Table(i) })
-                    if s.screen == .Schema { v.spacer("arrow", fixed(1.0), fixed(1.0)) } else { bloodql.icons.draw(mut v, "arrow", if on && s.open && s.screen == .Data { .Down } else { .Right }, 12.0, if on { t.mid } else { t.dim }) }
-                    bloodql.icons.draw(mut v, "icon", .Table, 14.0, if on { t.ink } else { t.dim })
-                    if s.tables[i].schema != "" && s.tables[i].schema != "public" {
-                        line(mut v, "name", "${s.tables[i].schema}.${s.tables[i].name}", if on { name_on } else { name })
-                    } else {
-                        line(mut v, "name", s.tables[i].name, if on { name_on } else { name })
-                    }
-                    if s.tables[i].rows is .Some(n) { v.text("count", short(n), count) }
+                    if o.schema != "" { v.spacer("in", fixed(12.0), fixed(1.0)) }
+                    if s.screen == .Schema || o.form == .Other { v.spacer("arrow", fixed(12.0), fixed(1.0)) } else { bloodql.icons.draw(mut v, "arrow", if on && s.open && s.screen == .Data { .Down } else { .Right }, 12.0, if on { t.mid } else { t.dim }) }
+                    bloodql.icons.draw(mut v, "icon", icon_of(o), 14.0, if on { t.ink } else { t.dim })
+                    line(mut v, "name", if std.text.starts_with(o.detail, "(") { "${o.name}${o.detail}" } else { o.name }, if on { name_on } else { name })
+                    if o.rows is .Some(n) { v.text("count", short(n), count) } else if o.form == .Other && o.detail != "" && !std.text.starts_with(o.detail, "(") { v.text("count", o.detail, count) }
                 }
                 if on && s.screen == .Data && s.open && s.fields.len() > 0 {
-                    v.row("columns", ui.Box { pad: ui.Insets { left: 14.0, top: 2.0, right: 0.0, bottom: 5.0 } }) { mut v =>
+                    v.row("columns", ui.Box { pad: ui.Insets { left: if schemas { 32.0 } else { 14.0 }, top: 2.0, right: 0.0, bottom: 5.0 } }) { mut v =>
                         let guide = v.style(ui.Style { bg: .Some(t.line) })
                         v.rect("guide", ui.Box { w: fixed(1.0), h: fixed(24.0 * s.fields.len().to_f32()), style: guide })
                         v.col("list", ui.Box { pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
@@ -374,9 +397,12 @@ priv fn tables_list(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     }
 }
 
-/// Whether a table's name has the searched text in it, in any case.
-fn matches(name: str, search: str) -> bool {
-    search == "" || std.text.contains(std.text.lower(name), std.text.lower(search))
+fn icon_of(o: bloodql.catalog.Object) -> bloodql.icons.Icon {
+    match o.form {
+        .Table => .Table
+        .View => .Eye
+        .Other => if o.kind == "function" || o.kind == "procedure" || o.kind == "aggregate" || o.kind == "trigger" || o.kind == "operator" || o.kind == "event trigger" || o.kind == "event" { .Code } else { .Part }
+    }
 }
 
 /// A column type as people say it.
@@ -464,8 +490,8 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     v.text_box("said", s.said, .Fill, .Hug, if s.failed { bad } else { dim13 })
                 }
             } else if s.table is .Some(open) {
-            if s.tables[open].schema != "" { v.text("schema", "${s.tables[open].schema} /", dim14) }
-            v.text("name", s.tables[open].name, name14)
+            if s.has.objects[open].schema != "" { v.text("schema", "${s.has.objects[open].schema} /", dim14) }
+            v.text("name", s.has.objects[open].name, name14)
             v.spacer("gap", fixed(4.0), fixed(1.0))
             if s.wants_rows != 0 {
                 v.text("rows", "Loading", dim13)
@@ -490,6 +516,8 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     }
                 }
             }
+            v.spacer("before-look", fixed(4.0), fixed(1.0))
+            look_switch(s, t, mut v)
             }
         }
         rule(mut v, "line", t.line)
@@ -701,12 +729,12 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
                 v.stack("content", ui.Box { h: .Fill }) { mut v =>
                     if s.screen == .Queries && s.current is .Some(_) {
                         queries(s, t, mut v)
-                    } else if s.screen == .Schema && s.tables.len() > 0 {
+                    } else if s.screen == .Schema && s.has.objects.len() > 0 {
                         map(s, t, mut v)
                     } else if s.problem != "" && s.table is .None {
                         message(s, t, mut v)
-                    } else if s.table is .Some(_) {
-                        table(s, t, mut v)
+                    } else if s.table is .Some(open) {
+                        if looks_inside(s) { inside(s, open, t, mut v) } else { table(s, t, mut v) }
                     } else {
                         message(s, t, mut v)
                     }
@@ -715,7 +743,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
                     v.spacer("map-gap", fixed(EDGE), fixed(1.0))
                     map_panel(s, i, t, mut v)
                 }
-                if s.row_open && s.screen != .Schema && (s.table is .Some(_) || s.screen == .Queries) {
+                if s.row_open && !looks_inside(s) && s.screen != .Schema && (s.table is .Some(_) || s.screen == .Queries) {
                     v.spacer("row-gap", fixed(EDGE), fixed(1.0))
                     row_panel(s, t, mut v)
                 }
@@ -730,6 +758,11 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     let view_h = table_height(v.vp().h - (if s.screen == .Queries { code_height(v.vp().h) + EDGE } else { 0.0 }))
     if s.screen == .Schema {
         map_keys(mut v)
+        window_keys(mut v)
+        return
+    }
+    if looks_inside(s) {
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyScript)
         window_keys(mut v)
         return
     }
@@ -784,10 +817,10 @@ priv fn message(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         ("Your saved connections could not be read", "Fix or move ${s.folder}/connections.toml, then open BloodQL again.")
     } else if s.current is .None {
         ("Open a database", "Paste a link from your host, or the path of a SQLite file.")
-    } else if s.tables.len() == 0 {
-        ("No tables yet", "")
+    } else if s.has.objects.len() == 0 {
+        ("Nothing here yet", "")
     } else {
-        ("Pick a table", "")
+        ("Pick something from the list", "")
     }
     v.col("message", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, style: panel, pad: ui.Insets.xy(40.0, 0.0) }) { mut v =>
         let mood: bloodql.mascot.Mood = if wants_password(s) || s.problem == "" && s.current is .None { .Hello } else if s.problem != "" { .Lost } else { .Asleep }

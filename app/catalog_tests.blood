@@ -7,12 +7,13 @@ test "CAT-01 lists tables, views, keys and links on the oldest and newest Postgr
         for link in ["postgres://reader:lab-reader@127.0.0.1:56414/shop", "postgres://reader:lab-reader@127.0.0.1:56419/shop"] {
             let s = bloodql.db.Engines.open(0, link, "", "", "", "")
             defer bloodql.db.Engines.close(s)
-            assert bloodql.db.run(s, 1, .Read, 1000, [bloodql.db.Statement.of(tables_sql(.Postgres))])
+            assert bloodql.db.run(s, 1, .Read, 5000, [bloodql.db.Statement.of(contents_sql(.Postgres))])
             let r = bloodql.db.wait()
             assert r.status == .Ok
-            let all = tables(r.handle, r.rows)
+            let has = contents(r.handle, r.rows)
+            let all = has.objects.clone()
             bloodql.db.Engines.free(r.handle)
-            assert all.len() == 5
+            assert has.schemas == ["public"]
             assert all[3].name == "orders"
             assert all[3].rows == .Some(10_000)
             assert all[4].form == .View
@@ -41,10 +42,10 @@ test "CAT-02 lists SQLite tables, keys and links, and survives awkward names" {
         let made = bloodql.db.wait()
         assert made.status == .Ok
         bloodql.db.Engines.free(made.handle)
-        assert bloodql.db.run(s, 2, .Read, 100, [bloodql.db.Statement.of(tables_sql(.Sqlite))])
+        assert bloodql.db.run(s, 2, .Read, 100, [bloodql.db.Statement.of(contents_sql(.Sqlite))])
         let r = bloodql.db.wait()
         assert r.status == .Ok
-        let all = tables(r.handle, r.rows)
+        let all = contents(r.handle, r.rows).objects
         bloodql.db.Engines.free(r.handle)
         assert all.len() == 2
         assert all[0].name == "odd \" name"
@@ -110,4 +111,157 @@ test "MAP-04 reads SQLite links, with two on one column, two columns in one, and
         for l in d.links { found.push("${d.nodes[l.from].fields[l.field].name}>${d.nodes[l.to].name}.${d.nodes[l.to].fields[l.target].name} ") }
         for one in ["id>b.id", "x>a.x", "y>a.y", "z>b.id", "z>c.id"] { assert std.text.contains(found, one) }
     }
+}
+
+priv fn of_kind(all: [Object], kind: str, name: str) -> Object {
+    for o in all { if o.kind == kind && o.name == name { return o.clone() } }
+    Object { name: "missing $kind $name" }
+}
+
+/// Everything known about a thing. The last fact is its script.
+priv fn inside(s: u64, kind: bloodql.db.Kind, o: Object) -> Vec<Fact> needs { bloodql.db.Engines } {
+    let none: Vec<Fact> = []
+    if !bloodql.db.run(s, 9, .Read, 5000, [inside_statement(kind, o)]) { return none }
+    let r = bloodql.db.wait()
+    let out = if r.status == .Ok { facts(r.handle, r.rows) } else { none.push(Fact { section: "Error", name: o.name.clone(), kind: o.kind.clone(), detail: "", value: r.failure.message.clone(), note: "" }); none }
+    bloodql.db.Engines.free(r.handle)
+    out
+}
+
+priv fn fact(all: [Fact], section: str, name: str) -> str {
+    for f in all { if f.section == section && f.name == name { return "${f.kind}|${f.detail}|${f.value}|${f.note}" } }
+    "missing"
+}
+
+@tag("lab")
+test "OBJ-01 shows every schema and every kind of thing, and what is inside each, on all Postgres versions" {
+    provide { bloodql.db.Engines } {
+        for port in ["56414", "56415", "56416", "56417", "56418", "56419"] {
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/objects", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            assert bloodql.db.run(s, 1, .Read, 50_000, [bloodql.db.Statement.of(contents_sql(.Postgres))])
+            let r = bloodql.db.wait()
+            assert r.failure.message == ""
+            let has = contents(r.handle, r.rows)
+            bloodql.db.Engines.free(r.handle)
+            assert has.schemas == ["public", "Odd \"one", "empty_one", "sales"]
+            for want in [
+                ("table", "items"), ("table", "Table 日"), ("partitioned table", "parted"), ("partition", "parted_2026"), ("foreign table", "away"), ("view", "cheap"), ("materialized view", "counted"),
+                ("sequence", "counter"), ("function", "add"), ("procedure", "work"), ("aggregate", "total"), ("enum", "mood"), ("domain", "positive"), ("composite type", "pair"), ("range", "span"),
+                ("operator", "@+@"), ("collation", "plain"), ("text search configuration", "words"), ("text search dictionary", "book"), ("extension", "postgres_fdw"), ("foreign server", "far"),
+                ("publication", "news"), ("event trigger", "watching"), ("role", "reader"),
+            ] {
+                let (kind, name) = want
+                let o = of_kind(has.objects, kind, name)
+                assert o.name == name
+                assert o.kind == kind
+            }
+            for o in has.objects {
+                let known = inside(s, .Postgres, o)
+                assert known.len() > 0
+                let last = known[known.len() - 1].clone()
+                assert "${last.section} ${o.kind}${if last.section == "Error" { last.value } else { "" }}" == "Definition ${o.kind}"
+                assert last.value != ""
+            }
+            let items = inside(s, .Postgres, of_kind(has.objects, "table", "items"))
+            assert fact(items, "Columns", "id") == "integer|required, always numbered||"
+            assert fact(items, "Columns", "price") == "numeric(10,2)|||In US dollars"
+            assert std.text.starts_with(fact(items, "Columns", "twice"), "numeric|computed|")
+            assert std.text.contains(fact(items, "Keys and rules", "items_parent_fkey"), "ON DELETE CASCADE")
+            assert std.text.starts_with(fact(items, "Keys and rules", "no_overlap"), "exclusion|")
+            assert std.text.contains(fact(items, "Indexes", "items_mood"), "INCLUDE (price) WHERE")
+            assert std.text.contains(fact(items, "Triggers", "touched"), "BEFORE UPDATE")
+            assert std.text.contains(fact(items, "Rewrite rules", "quiet"), "DO INSTEAD NOTHING")
+            assert fact(items, "Row policies", "cheap") == "select|permissive, to public|using ((price < (100)::numeric))|"
+            assert fact(items, "Access", "reader") == "||select|"
+            assert fact(items, "Storage", "Row security") == "||on|"
+            assert fact(items, "Storage", "Note") == "||It's for sale|"
+            assert fact(inside(s, .Postgres, of_kind(has.objects, "partitioned table", "parted")), "Storage", "Partitioned by") == "||RANGE (day)|"
+            assert std.text.contains(fact(inside(s, .Postgres, of_kind(has.objects, "enum", "mood")), "Definition", ""), "'it''s bad'")
+        }
+    }
+}
+
+test "OBJ-02 shows every kind of thing in a SQLite file, and what is inside each" {
+    provide { bloodql.db.Engines } {
+        let s = bloodql.db.Engines.open(1, "file:bloodql-objects?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        assert bloodql.db.run(s, 1, .Whole, 0, [
+            bloodql.db.Statement.of("create table parent (a int, b int, primary key (a, b)) strict, without rowid"),
+            bloodql.db.Statement.of("create table child (id integer primary key, a int, b int, n text not null default 'x', twice int generated always as (a * 2) stored, unique (n), foreign key (a, b) references parent (a, b) on delete cascade)"),
+            bloodql.db.Statement.of("create index child_a on child (a) where a > 1"),
+            bloodql.db.Statement.of("create view both_of as select * from child join parent using (a)"),
+            bloodql.db.Statement.of("create trigger watch after insert on child begin select 1; end"),
+            bloodql.db.Statement.of("create virtual table words using fts5(body)"),
+        ])
+        let made = bloodql.db.wait()
+        assert made.failure.message == ""
+        bloodql.db.Engines.free(made.handle)
+        assert bloodql.db.run(s, 2, .Read, 5000, [bloodql.db.Statement.of(contents_sql(.Sqlite))])
+        let r = bloodql.db.wait()
+        assert r.failure.message == ""
+        let all = contents(r.handle, r.rows).objects
+        bloodql.db.Engines.free(r.handle)
+        assert of_kind(all, "virtual table", "words").section == "Virtual tables"
+        assert of_kind(all, "view", "both_of").form == .View
+        assert of_kind(all, "shadow table", "words_data").section == "Shadow tables"
+        assert of_kind(all, "trigger", "watch").detail == "child"
+        assert of_kind(all, "index", "child_a").form == .Other
+        for o in all {
+            let known = inside(s, .Sqlite, o)
+            assert known.len() > 0
+            let last = known[known.len() - 1].clone()
+            assert "${last.section} ${o.name}${if last.section == "Error" { last.value } else { "" }}" == "Definition ${o.name}"
+            assert last.value != ""
+        }
+        let child = inside(s, .Sqlite, of_kind(all, "table", "child"))
+        assert fact(child, "Columns", "n") == "text|required|'x'|"
+        assert fact(child, "Columns", "twice") == "int|computed and stored||"
+        assert fact(child, "Keys and rules", "") == "primary key||(id)|"
+        assert std.text.contains(fact(child, "Definition", ""), "CREATE INDEX child_a")
+        assert std.text.contains(fact(child, "Definition", ""), "CREATE TRIGGER watch")
+        assert std.text.contains(fact(child, "Indexes", "child_a"), "|partial|")
+        assert fact(inside(s, .Sqlite, of_kind(all, "table", "parent")), "Storage", "Row ids") == "||none|"
+    }
+}
+
+test "OBJ-03 the list opens, closes and searches by schema" {
+    let c = Contents { schemas: ["public", "empty", "sales", "z"], objects: [
+        Object { schema: "public", section: "Tables", name: "orders" },
+        Object { schema: "public", section: "Functions", form: .Other, name: "total" },
+        Object { schema: "sales", section: "Tables", name: "Orders" },
+        Object { section: "Extensions", form: .Other, name: "plpgsql" },
+    ] }
+    let none: Vec<str> = []
+    // Only the first of many schemas starts open, and only tables and views in it.
+    assert lines(c, none, "", false) == [
+        .Schema { name: "public", count: 2, open: true }, .Section { schema: "public", name: "Tables", count: 1, open: true }, .Object(0), .Section { schema: "public", name: "Functions", count: 1, open: false },
+        .Schema { name: "empty", count: 0, open: false }, .Schema { name: "sales", count: 1, open: false }, .Schema { name: "z", count: 0, open: false }, .Section { schema: "", name: "Extensions", count: 1, open: false },
+    ]
+    assert lines(c, [key("public", ""), key("sales", ""), key("sales", "Tables")], "", false)[3] == .Section { schema: "sales", name: "Tables", count: 1, open: false }
+    assert lines(c, none, "ORD", false) == [
+        .Schema { name: "public", count: 1, open: true }, .Section { schema: "public", name: "Tables", count: 1, open: true }, .Object(0),
+        .Schema { name: "sales", count: 1, open: true }, .Section { schema: "sales", name: "Tables", count: 1, open: true }, .Object(2),
+    ]
+    assert lines(c, none, "sales.o", false).len() == 3
+    assert lines(c, none, "nothing", false).len() == 0
+    // The diagram only knows tables.
+    assert lines(c, none, "", true).len() == 4
+}
+
+test "OBJ-04 names in any language are quoted whole" {
+    assert quoted("Table 日") == "\"Table 日\""
+    assert quoted("a \"b\" 👩‍👧") == "\"a \"\"b\"\" 👩‍👧\""
+    assert quoted("") == "\"\""
+}
+
+test "OBJ-05 a table that opens by itself can be seen in the list" {
+    let c = Contents { schemas: ["public", "b", "c", "d"], objects: [
+        Object { schema: "c", section: "Tables", name: "orders" },
+        Object { schema: "c", section: "Partitions", name: "orders_1" },
+    ] }
+    let none: Vec<str> = []
+    assert way_to(c, none, c.objects[0]) == [key("c", "")]
+    assert way_to(c, [key("c", "")], c.objects[0]).len() == 0
+    assert way_to(c, [key("c", "")], c.objects[1]) == [key("c", "Partitions")]
 }

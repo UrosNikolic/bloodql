@@ -70,12 +70,12 @@ def link(name, database="shop", user="postgres", password=PASSWORD):
     return f"postgres://{user}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
 
 
-def psql(name, *arguments, **options):
+def psql(name, *arguments, database="shop", **options):
     full = ours(name)
     if not full:
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     interactive = ["-i"] if "input" in options else []
-    return docker("exec", *interactive, "-e", "PGTZ=UTC", full, "psql", "-X", "-U", "postgres", "-d", "shop", *arguments, **options)
+    return docker("exec", *interactive, "-e", "PGTZ=UTC", full, "psql", "-X", "-U", "postgres", "-d", database, *arguments, **options)
 
 
 def openssl(*arguments):
@@ -135,8 +135,18 @@ def wait_until_ready(name):
     raise Refused(f"{name} did not start. See docker logs {full}")
 
 
+def add_objects(name):
+    """A second database with one of every kind of thing in it. Made once, then only read."""
+    if psql(name, "-qAtc", "select 1 from pg_database where datname = 'objects'").stdout.strip():
+        return
+    psql(name, "-qc", "create database objects")
+    with open(os.path.join(ROOT, "lab", "objects.sql")) as f:
+        psql(name, "-q", "-f", "-", database="objects", input=f.read())
+
+
 def up(name):
     if running(name):
+        add_objects(name)
         return f"{name} is already up"
     full = ours(name)
     if full:
@@ -150,6 +160,7 @@ def up(name):
     use_certificate(name, "good")
     with open(os.path.join(ROOT, "lab", "shop.sql")) as f:
         psql(name, "-q", "-v", f"orders={ORDERS}", "-f", "-", input=f.read())
+    add_objects(name)
     return f"{name} is up at {link(name)}"
 
 

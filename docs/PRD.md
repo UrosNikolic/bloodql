@@ -312,7 +312,7 @@ The assistant sits in a panel on the right of every screen and knows the schema 
 
 ## Agents and MCP
 
-BloodQL is an MCP server. Claude Code, OpenCode and other agents can use your connections without ever holding a password.
+BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and other agents can use your connections without ever holding a password.
 
 | ID | Requirement | Done when |
 | --- | --- | --- |

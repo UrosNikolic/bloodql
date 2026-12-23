@@ -14,7 +14,7 @@ priv fn everything(s: u64, kind: bloodql.db.Kind) -> Vec<(bloodql.catalog.Object
     let out: Vec<(bloodql.catalog.Object, str, Vec<bloodql.catalog.Fact>)> = []
     for o in has.objects {
         // Another test makes and drops these at the same time.
-        if o.schema == "alter_test" || o.schema == "rules_test" || o.schema == "" && kind != .Sqlite && o.kind != "function" { continue }
+        if o.schema.ends_with("_test") || o.schema == "" && kind != .Sqlite && o.kind != "function" { continue }
         let first = did(s, .Read, [bloodql.catalog.inside_statement(kind, o)])
         let list = bloodql.catalog.facts(first.handle, first.rows)
         bloodql.db.Engines.free(first.handle)
@@ -112,5 +112,91 @@ test "OBJ-12 the scripts for changing, copying and deleting work in SQLite" {
         for (o, script, list) in everything(s, .Sqlite) {
             for sql in [edited(.Sqlite, o, script), dropped(.Sqlite, o), if o.kind == "table" { copied(.Sqlite, o, script, list) } else { "" }] { if sql != "" { assert "$sql ${tried(s, sql)}" == "$sql " } }
         }
+    }
+}
+
+/// The suggestions for one table, a line for each, without the numbers that differ between runs.
+priv fn suggestions(s: u64, kind: bloodql.db.Kind, table: str) -> str needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind))])
+    let has = bloodql.catalog.contents(r.handle, r.rows)
+    bloodql.db.Engines.free(r.handle)
+    let out = ""
+    for o in has.objects {
+        if o.name != table || o.kind != "table" || (kind != .Sqlite && o.schema != "advice_test") { continue }
+        let first = did(s, .Read, [bloodql.catalog.inside_statement(kind, o)])
+        assert first.failure.message == ""
+        let list = bloodql.catalog.facts(first.handle, first.rows)
+        bloodql.db.Engines.free(first.handle)
+        if bloodql.catalog.use_statement(kind, o) is .Some(more) {
+            let second = did(s, .Read, [more.clone()])
+            assert second.failure.message == ""
+            bloodql.catalog.add_script(mut list, second)
+            bloodql.db.Engines.free(second.handle)
+        }
+        let before = ""
+        for f in list {
+            if f.section == "Suggestions" {
+                assert before == "Indexes" || before == "Suggestions" || before == "Keys and rules"
+                out.push("${f.name}, ${f.kind}${if f.detail == "" { "" } else { " on ${f.detail}" }}\n")
+                assert f.value.ends_with(".")
+            }
+            before = f.section.clone()
+        }
+    }
+    out
+}
+
+@tag("lab")
+test "ADVICE-01 points out indexes that do nothing, links without one, and tables in need of a vacuum" {
+    provide { bloodql.db.Engines } {
+        for port in ["56414", "56419"] {
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/shop", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in [
+                "drop schema if exists advice_test cascade; create schema advice_test; set search_path = advice_test; create table people (id int primary key); create table visits (id int primary key, person int references people, other int references people, a int, b int, kind text)",
+                "create index v_person on advice_test.visits (person); create index v_a on advice_test.visits (a); create index v_a_b on advice_test.visits (a, b); create index v_desc on advice_test.visits (a desc); create index v_part on advice_test.visits (kind) where a > 3; create unique index v_only on advice_test.visits (b, id); create index v_same1 on advice_test.visits (kind); create index v_same2 on advice_test.visits (kind)",
+                "insert into advice_test.people select i from generate_series(1, 100) i; insert into advice_test.visits select i, i % 100 + 1, null, i, i, 'k' || i from generate_series(1, 5000) i; delete from advice_test.visits where id % 2 = 0; analyze advice_test.visits",
+                "do $$$$ begin for i in 1..120 loop perform count(*) from advice_test.visits where person = i; end loop; end $$$$",
+            ] {
+                let work: Vec<bloodql.db.Statement> = split(sql)
+                let r = did(s, .Whole, work)
+                assert r.failure.message == ""
+                bloodql.db.Engines.free(r.handle)
+            }
+            // The server writes its counts down a little later.
+            let want = "v_a, not needed\nv_same2, not needed\nv_a_b, never used\nv_desc, never used\nv_part, never used\nv_same1, never used\nvisits_other_fkey, no index on other\nvisits, needs a vacuum\n"
+            let got = ""
+            for _ in 0..40 {
+                got = suggestions(s, .Postgres, "visits")
+                if got == want { break }
+                bloodql.db.Engines.free(did(s, .Read, [bloodql.db.Statement.of("select pg_sleep(0.1)")]).handle)
+            }
+            assert got == want
+            assert suggestions(s, .Postgres, "people") == ""
+            bloodql.db.Engines.free(did(s, .Whole, [bloodql.db.Statement.of("drop schema advice_test cascade")]).handle)
+        }
+
+        for port in ["56480", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='objects' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in [
+                "drop database if exists advice_test", "create database advice_test", "create table advice_test.people (id int primary key)",
+                "create table advice_test.visits (id int primary key, person int, a int, b int, kind varchar(50), foreign key (person) references advice_test.people (id), key v_a (a), key v_a_b (a, b), key v_start (kind(5)), unique key v_only (b, a), key v_b (b), key v_desc (a desc))",
+                "insert into advice_test.visits with recursive n(i) as (select 1 union all select i + 1 from n where i < 300) select i, null, i, i, i from n", "select sum(length(kind)) from advice_test.visits ignore index (v_a)",
+            ] {
+                let r = did(s, .Whole, [bloodql.db.Statement.of(sql)])
+                assert r.failure.message == ""
+                bloodql.db.Engines.free(r.handle)
+            }
+            assert suggestions(s, .MySql, "visits") == "v_a, not needed\nv_b, not needed\nv_a_b, never used\nv_desc, never used\nv_start, never used\n"
+            bloodql.db.Engines.free(did(s, .Whole, [bloodql.db.Statement.of("drop database advice_test")]).handle)
+        }
+
+        let lite = bloodql.db.Engines.open(1, "file:bloodql-advice?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(lite)
+        let made = did(lite, .Whole, split("create table people (id integer primary key); create table visits (id integer primary key references people, person int references people, other int references people(id), a int, b int, k text collate nocase); create index v_a on visits(a); create index v_ab on visits(a, b); create index v_desc on visits(a desc); create index v_part on visits(a) where b > 1; create index v_other on visits(other); create index v_k on visits(k); create index v_kb on visits(k collate binary, b)"))
+        assert made.failure.message == ""
+        bloodql.db.Engines.free(made.handle)
+        assert suggestions(lite, .Sqlite, "visits") == "v_a, not needed\nperson, no index on person\n"
     }
 }

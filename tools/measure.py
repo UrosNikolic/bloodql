@@ -1051,6 +1051,55 @@ def structure_editing(display, mouse, system, env):
         confirm("ALTER-06", "A SQLite column made required in the window rebuilds the table and keeps its rows and index", columns == [("id", 0), ("name", 1), ("size", 1), ("old", 0)] and kept == ([(1, "x", 5, "o")], ["by_name"]))
 
 
+def suggestions(display, mouse, system, env):
+    """A missing index is added and a table vacuumed from the suggestions under its indexes."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def click(*places):
+        for place in places:
+            mouse.click(*place)
+            time.sleep(0.45)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(sql):
+        return lab.psql("pg19", "-tAc", sql, database="window_advice").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_advice", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_advice", database="postgres")
+    lab.psql("pg19", "-qc", "create table people (id int primary key); create table visits (id int primary key, person int references people, day date); create index v_day on visits (day); create index v_day_person on visits (day, person); "
+             "alter table visits set (autovacuum_enabled = off); insert into visits select i, null, null from generate_series(1, 6000) i; delete from visits where id > 4000", database="window_advice")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", lab.link("pg19", "window_advice")], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.5)
+        click((165, 270), (1377, 68))
+        time.sleep(0.5)
+        picture("advice")
+        click((1378, 638))
+        picture("advice-form")
+        click((1380, 196), (1368, 22))
+        picture("advice-review")
+        click((1027, 565))
+        time.sleep(0.8)
+        picture("advice-after")
+        confirm("ADVICE-02", "A missing index is added from its suggestion", ask("select indexdef from pg_indexes where indexname = 'visits_person'") == "CREATE INDEX visits_person ON public.visits USING btree (person)")
+        click((1383, 689))
+        picture("advice-vacuum")
+        click((1010, 535))
+        time.sleep(0.8)
+        picture("advice-vacuumed")
+        confirm("ADVICE-02", "A table is vacuumed from its suggestion", ask("select vacuum_count from pg_stat_user_tables where relname = 'visits'") == "1")
+        confirm("ADVICE-02", "The app is still running", run.alive())
+    lab.psql("pg19", "-qc", "drop database window_advice", database="postgres")
+
+
 def blinking_caret(display, mouse, system, env):
     """The caret of a text field fades in and out, and costs next to nothing."""
     with Run(display, "--empty") as run:
@@ -1414,6 +1463,7 @@ def main():
         (None, mysql_in_the_window),
         (None, clickhouse_in_the_window),
         (None, structure_editing),
+        (None, suggestions),
         (None, blinking_caret),
         (None, an_agent_at_work),
         (None, writing_from_the_editor),

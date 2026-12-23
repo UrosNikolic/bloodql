@@ -20,6 +20,9 @@ order by space = '', not (space <=> database()), space, place, name, detail
 const MYSQL_RELATION: str = r#"
 with t as (
     select * from information_schema.tables where table_schema = ?1 and table_name = ?2
+), ix as (
+    select index_name as name, max(non_unique) as many, max(index_type) as type, group_concat(concat(coalesce(column_name, concat('(', expression, ')')), ' ', coalesce(sub_part, ''), ' ', coalesce(collation, ''), ';') order by seq_in_index separator '') as cols
+    from information_schema.statistics where table_schema = ?1 and table_name = ?2 group by index_name
 ), everything(place, at, section, name, kind, detail, value, note) as (
     select 1, c.ordinal_position, 'Columns', c.column_name, c.column_type,
         concat_ws(', ', if(c.is_nullable = 'NO', 'required', null), if(c.extra like '%auto_increment%', 'numbered', null), if(c.extra like '%STORED GENERATED%', 'computed and stored', if(c.extra like '%VIRTUAL GENERATED%', 'computed', null)), if(c.extra like '%INVISIBLE%', 'hidden', null),
@@ -40,6 +43,9 @@ with t as (
     select 3, 0, 'Indexes', index_name, lower(max(index_type)), concat_ws(', ', if(max(non_unique) = 0, 'unique', null), if(max(is_visible) = 'NO', 'hidden', null)),
         concat('(', group_concat(coalesce(column_name, concat('(', expression, ')')), if(sub_part is null or index_type = 'SPATIAL', '', concat('(', sub_part, ')')), if(collation = 'D', ' desc', '') order by seq_in_index separator ', '), ')'), max(index_comment)
     from information_schema.statistics where table_schema = ?1 and table_name = ?2 group by index_name
+    union all
+    select 3, 1, 'Suggestions', a.name, 'not needed', '', concat(if(a.cols = min(b.cols), 'Does the same as ', 'Starts the same as '), min(b.name), ', which can do its work.'), null
+        from ix a join ix b on a.name <> b.name and a.type = b.type and a.many = 1 and left(b.cols, length(a.cols)) = a.cols and (a.type = 'BTREE' or a.cols = b.cols) and (a.cols <> b.cols or b.many = 0 or a.name > b.name) group by a.name, a.cols
     union all
     select 4, action_order, 'Triggers', trigger_name, '', lower(concat(action_timing, ' ', event_manipulation)), action_statement, null from information_schema.triggers where event_object_schema = ?1 and event_object_table = ?2
     union all
@@ -109,6 +115,18 @@ priv fn mysql_inside(o: Object) -> bloodql.db.Statement {
     if o.kind == "function" || o.kind == "procedure" { values.push(.Some(std.text.upper(o.kind))) }
     bloodql.db.Statement { sql: mysql_other(o.kind), values }
 }
+
+/// How indexes are used is not for every user to read, so it comes by itself. An index under a foreign key has to stay.
+const MYSQL_USE: str = r#"
+with u as (
+    select index_name, count_read from performance_schema.table_io_waits_summary_by_index_usage where object_type = 'TABLE' and object_schema = ?1 and object_name = ?2
+)
+select 'Suggestions' as section, i.index_name as name, 'never used' as kind, '' as detail, concat((select sum(count_read) from u), ' rows were read since ', (select date(now() - interval variable_value second) from performance_schema.global_status where variable_name = 'Uptime'), ', but never through this index.') as value, null as note
+from information_schema.statistics i join u on u.index_name = i.index_name and u.count_read = 0
+where i.table_schema = ?1 and i.table_name = ?2 and i.seq_in_index = 1 and i.non_unique = 1 and (select sum(count_read) from u) >= 100
+    and not exists (select 1 from information_schema.key_column_usage k where k.table_schema = ?1 and k.table_name = ?2 and k.referenced_table_name is not null and k.column_name = i.column_name)
+order by i.index_name
+"#
 
 /// MySQL gives its scripts only through a statement of their own.
 priv fn mysql_script(o: Object) -> str {

@@ -111,12 +111,34 @@ pub fn script_statement(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.S
     .None
 }
 
+/// Which indexes are never used, where that takes a question of its own.
+pub fn use_statement(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> {
+    if kind == .MySql && o.kind == "table" { return .Some(bloodql.db.Statement { sql: MYSQL_USE.clone(), values: [.Some(o.schema.clone()), .Some(o.name.clone())] }) }
+    .None
+}
+
+/// Suggestions go under the indexes, and one for each index is enough.
+priv fn add_suggestions(mut list: Vec<Fact>, more: [Fact]) {
+    let at = 0u64
+    for i in 0..list.len() { if list[i].section == "Columns" || list[i].section == "Keys and rules" || list[i].section == "Indexes" || list[i].section == "Suggestions" { at = i + 1 } }
+    let out: Vec<Fact> = []
+    for i in 0..at { out.push(list[i].clone()) }
+    for f in more {
+        let known = false
+        for old in list { if old.section == "Suggestions" && old.name == f.name { known = true } }
+        if !known { out.push(f.clone()) }
+    }
+    for i in at..list.len() { out.push(list[i].clone()) }
+    list = move out
+}
+
 /// Puts the answer to that question in its place, before what is there already.
 pub fn add_script(mut list: Vec<Fact>, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
     let text = ""
     // Who may use a table goes before its script.
     if done.columns.len() == 6 && done.columns[0].name == "section" {
         let more = facts(done.handle, done.rows)
+        if more.len() > 0 && more[0].section == "Suggestions" { add_suggestions(mut list, more); return }
         for f in list { if f.section == "Definition" { more.push(f.clone()) } }
         let kept: Vec<Fact> = []
         for f in list { if f.section != "Definition" { kept.push(f.clone()) } }
@@ -286,6 +308,10 @@ with me as (select * from sqlite_schema where name = ?1 and type = case when ?2 
 script(text) as (
     select group_concat(sql || ';', char(10) || char(10)) from (select sql from sqlite_schema where sql is not null and (name = ?1 and type = (select type from me) or tbl_name = ?1 and (select type from me) in ('table', 'view') and type in ('index', 'trigger'))
         order by case type when 'table' then 1 when 'view' then 1 when 'index' then 2 else 3 end, name)
+), ix as (
+    select l.name, l."unique" as one, l.origin, l.partial, (select name from pragma_index_info(l.name) where seqno = 0) as first,
+        (select group_concat(c, '') from (select coalesce(name, '?' || l.name || seqno) || ' ' || "desc" || ' ' || coll || ';' as c from pragma_index_xinfo(l.name) where key order by seqno)) as cols
+    from pragma_index_list(?1) l
 ), everything(rank, at, section, name, kind, detail, value, note) as (
     select 1, cid, 'Columns', name, lower(type), rtrim(case when "notnull" then 'required, ' else '' end || case hidden when 2 then 'computed, ' when 3 then 'computed and stored, ' when 1 then 'hidden, ' else '' end, ', '), dflt_value, null from pragma_table_xinfo(?1) where ?2 not in ('index', 'trigger')
     union all
@@ -296,6 +322,12 @@ script(text) as (
     union all
     select 3, l.seq, 'Indexes', l.name, '', rtrim(case when l."unique" then 'unique, ' else '' end || case when l.partial then 'partial, ' else '' end || case l.origin when 'pk' then 'from the primary key, ' when 'u' then 'from a unique rule, ' else '' end, ', '),
         coalesce((select sql from sqlite_schema where type = 'index' and name = l.name), (select '(' || group_concat(name, ', ') || ')' from pragma_index_info(l.name))), null from pragma_index_list(?1) l where ?2 like '%table'
+    union all
+    select 3, 1000, 'Suggestions', a.name, 'not needed', '', case when a.cols = b.cols then 'Does the same as ' else 'Starts the same as ' end || min(b.name) || ', which can do its work.', null
+        from ix a join ix b on a.name <> b.name and a.origin = 'c' and not a.one and not a.partial and not b.partial and substr(b.cols, 1, length(a.cols)) = a.cols and (a.cols <> b.cols or b.one or a.name > b.name) where ?2 = 'table' group by a.name
+    union all
+    select 3, 1001 + f.id, 'Suggestions', f."from", 'no index', f."from", 'No index starts with ' || f."from" || ', so a delete from ' || f."table" || ' has to read all of ' || ?1 || '.', null from pragma_foreign_key_list(?1) f
+        where ?2 = 'table' and f.seq = 0 and not exists (select 1 from ix where not partial and first = f."from" collate nocase) and not exists (select 1 from pragma_table_info(?1) where name = f."from" collate nocase and pk = 1)
     union all
     select 4, rowid, 'Triggers', name, '', '', sql, null from sqlite_schema where type = 'trigger' and tbl_name = ?1 and ?2 in ('table', 'view')
     union all

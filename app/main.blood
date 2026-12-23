@@ -1,0 +1,367 @@
+/// The BloodQL speed test. One window with the real sidebar and a table held in memory.
+namespace bloodql
+
+priv const TOP_H: f32 = 44.0
+priv const HEAD_H: f32 = 84.0
+priv const FOOT_H: f32 = 36.0
+priv const EDGE: f32 = 8.0
+
+@derive(Copy)
+pub enum Msg {
+    Select(u64)
+    /// Moves the selection by some rows and keeps it on screen, in a table this tall.
+    Move { by: i64, view_h: f32 }
+    ScrollTo(i64)
+    /// Takes hold of the scrollbar this far down its thumb, and scrolls there.
+    Grab { held: f32, at: i64 }
+    Tree, Tick, Quit
+}
+
+pub struct State {
+    orders: bloodql.data.Orders
+    at: i64 = 0
+    selected: u64 = 4
+    open: bool = true
+    /// How far down the scrollbar's thumb the pointer took hold.
+    held: f32 = 0.0
+    /// How far the self-running scroll moves on each tick. Zero when a person is scrolling.
+    auto: i64 = 0
+}
+
+priv struct Column { name: str, kind: str, w: f32, right: bool = false }
+
+priv const COLUMNS: [Column; 7] = [
+    Column { name: "id", kind: "int8", w: 92.0 },
+    Column { name: "customer_id", kind: "int8", w: 140.0 },
+    Column { name: "status", kind: "text", w: 100.0 },
+    Column { name: "total", kind: "numeric", w: 112.0, right: true },
+    Column { name: "country", kind: "text", w: 108.0 },
+    Column { name: "coupon", kind: "text", w: 108.0 },
+    Column { name: "created_at", kind: "timestamptz", w: 190.0 },
+]
+
+priv const TABLES: [(str, str); 15] = [
+    ("order_items", "2.9M"), ("customers", "48K"), ("addresses", "61K"), ("payments", "1.2M"),
+    ("refunds", "42K"), ("shipments", "1.2M"), ("coupons", "6"), ("products", "8"),
+    ("categories", "5"), ("suppliers", "4"), ("product_suppliers", "11"), ("warehouses", "2"),
+    ("stock_levels", "16"), ("staff", "14"), ("audit_log", "5.4M"),
+]
+
+priv fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+
+priv fn ink<M>(mut v: ui.View<M>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+priv fn right<M>(mut v: ui.View<M>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.aligned(size, face, .Right) })
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let line = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { h: fixed(1.0), style: line })
+}
+
+priv fn top_bar(t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let tab = v.style(ui.Style { bg: .Some(t.on), radius: 5.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    v.row("top", ui.Box { h: fixed(TOP_H), align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+        bloodql.icons.draw(mut v, "panel", .Panel, 16.0, t.mid)
+        v.spacer("gap", fixed(4.0), fixed(1.0))
+        v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 8.0, style: tab }) { mut v =>
+            bloodql.icons.draw(mut v, "icon", .Table, 15.0, t.ink)
+            v.text("name", "orders", name)
+        }
+    }
+}
+
+priv fn rail_item(t: bloodql.theme.Theme, mut v: ui.View<Msg>, name: str, icon: bloodql.icons.Icon, on: bool) {
+    let color = if on { t.ink } else { t.dim }
+    let box = v.style(ui.Style { bg: if on { .Some(t.on) } else { .None }, hover_bg: .Some(if on { t.on } else { t.hover }), radius: 8.0 })
+    let label = v.style(ui.Style { color: .Some(color), font: ui.Font.aligned(10.5, if on { bloodql.theme.SANS_MEDIUM } else { bloodql.theme.SANS }, .Center) })
+    v.col(name, ui.Box { w: fixed(54.0), h: fixed(50.0), gap: 4.0, align: .Center, justify: .Center, style: box }) { mut v =>
+        bloodql.icons.draw(mut v, "icon", icon, 18.0, color)
+        v.text("name", name, label)
+    }
+}
+
+priv fn rail(t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    v.col("rail", ui.Box { w: fixed(66.0), h: .Fill, gap: 2.0, align: .Center, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+        rail_item(t, mut v, "Data", .Table, true)
+        rail_item(t, mut v, "Schema", .Schema, false)
+        rail_item(t, mut v, "Queries", .Query, false)
+        rail_item(t, mut v, "Boards", .Board, false)
+        rail_item(t, mut v, "Agents", .Plug, false)
+        v.spacer("push", .Fill, .Fill)
+        rail_item(t, mut v, "Settings", .Sliders, false)
+    }
+}
+
+priv fn sidebar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let title = ink(mut v, 13.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let red = ink(mut v, 11.5, bloodql.theme.SANS, t.red)
+    let dim = ink(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    let dim12 = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let hint = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let search = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let name_on = ink(mut v, 13.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let column = ink(mut v, 12.0, bloodql.theme.MONO, t.mid)
+    let count = right(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(7.0, 0.0) })
+    let row_on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(7.0, 0.0) })
+    v.col("side", ui.Box { w: fixed(238.0), h: .Fill, style: panel }) { mut v =>
+        v.row("database", ui.Box { h: fixed(48.0), align: .Center, gap: 14.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            v.col("names", ui.Box { gap: 1.0 }) { mut v =>
+                v.text("name", "shop", title)
+                v.row("where", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("kind", "Production", red)
+                    v.text("version", "PostgreSQL 18.1", dim)
+                }
+            }
+            bloodql.icons.draw(mut v, "switch", .Switch, 14.0, t.dim)
+            bloodql.icons.draw(mut v, "lock", .Lock, 15.0, t.mid)
+        }
+        rule(mut v, "line", t.line)
+        v.col("body", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 8.0 } }) { mut v =>
+            v.row("search", ui.Box { h: fixed(30.0), align: .Center, gap: 8.0, style: search }) { mut v =>
+                bloodql.icons.draw(mut v, "icon", .Search, 14.0, t.dim)
+                v.text("text", "Search", hint)
+            }
+            v.row("heading", ui.Box { h: fixed(40.0), align: .Center, pad: ui.Insets { left: 9.0, top: 10.0, right: 9.0, bottom: 0.0 } }) { mut v =>
+                v.text("tables", "Tables", dim12)
+                v.spacer("push", .Fill, fixed(1.0))
+                v.text("count", "16", dim12)
+            }
+            v.row("orders", ui.Box { h: fixed(28.0), align: .Center, gap: 6.0, style: row_on }) { mut v =>
+                v.on_click(.Tree)
+                bloodql.icons.draw(mut v, "arrow", if s.open { .Down } else { .Right }, 12.0, t.mid)
+                bloodql.icons.draw(mut v, "icon", .Table, 14.0, t.ink)
+                v.text("name", "orders", name_on)
+                v.spacer("push", .Fill, fixed(1.0))
+                v.text("count", short(s.orders.len()), count)
+            }
+            if s.open {
+                v.row("columns", ui.Box { pad: ui.Insets { left: 14.0, top: 2.0, right: 0.0, bottom: 5.0 } }) { mut v =>
+                    let guide = v.style(ui.Style { bg: .Some(t.line) })
+                    v.rect("guide", ui.Box { w: fixed(1.0), h: fixed(168.0), style: guide })
+                    v.col("list", ui.Box { pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        for i in 0..COLUMNS.len() {
+                            v.row_at("column", i, ui.Box { h: fixed(24.0), align: .Center, gap: 6.0, style: row }) { mut v =>
+                                v.text("name", COLUMNS[i].name, column)
+                                v.spacer("push", .Fill, fixed(1.0))
+                                if i == 0 { bloodql.icons.draw(mut v, "key", .Key, 12.0, t.dim) }
+                                if i == 1 || i == 5 { bloodql.icons.draw(mut v, "link", .Link, 12.0, t.dim) }
+                                v.text("kind", if i == 6 { "timestamp" } else { COLUMNS[i].kind }, count)
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..TABLES.len() {
+                let (table, size) = TABLES[i]
+                v.row_at("table", i, ui.Box { h: fixed(28.0), align: .Center, gap: 6.0, style: row }) { mut v =>
+                    bloodql.icons.draw(mut v, "arrow", .Right, 12.0, t.dim)
+                    bloodql.icons.draw(mut v, "icon", .Table, 14.0, t.dim)
+                    v.text("name", table, name)
+                    v.spacer("push", .Fill, fixed(1.0))
+                    v.text("count", size, count)
+                }
+            }
+        }
+    }
+}
+
+/// `n` the way the sidebar writes it, such as `1M` or `48K`.
+priv fn short(n: u64) -> str {
+    if n >= 1_000_000 {
+        let tenths = n / 100_000
+        if tenths % 10 == 0 { "${tenths / 10}M" } else { "${tenths / 10}.${tenths % 10}M" }
+    } else if n >= 1000 { "${n / 1000}K" } else { "$n" }
+}
+
+priv fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let rows = s.orders.len()
+    let view_h = table_height(v.vp().h)
+    let at = bloodql.scroll.clamp(s.at, rows, view_h)
+    let see = bloodql.scroll.shown(at, rows, view_h)
+
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let dim14 = ink(mut v, 14.0, bloodql.theme.SANS, t.dim)
+    let name14 = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let dim13 = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let head = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.mid)
+    let kind = ink(mut v, 11.5, bloodql.theme.MONO, t.dim)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let mono_mid = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let mono_dim = ink(mut v, 12.5, bloodql.theme.MONO, t.dim)
+    let mono_right = right(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let plain = v.style(ui.Style { hover_bg: .Some(t.hover) })
+    let picked = v.style(ui.Style { bg: .Some(t.select) })
+    let clip = v.style(ui.Style { clip_children: true })
+
+    v.col("table", ui.Box { h: .Fill, style: panel }) { mut v =>
+        v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.text("schema", "shop /", dim14)
+            v.text("name", "orders", name14)
+            v.spacer("gap", fixed(4.0), fixed(1.0))
+            v.text("rows", "${bloodql.data.grouped(rows)} rows", dim13)
+        }
+        rule(mut v, "line", t.line)
+        v.row("columns", ui.Box { h: fixed(34.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            for i in 0..COLUMNS.len() {
+                let pad = ui.Insets { left: 0.0, top: 0.0, right: if COLUMNS[i].right { 26.0 } else { 0.0 }, bottom: 0.0 }
+                v.row_at("column", i, ui.Box { w: fixed(COLUMNS[i].w), align: .Baseline, justify: if COLUMNS[i].right { .End } else { .Start }, gap: 7.0, pad }) { mut v =>
+                    v.text("name", COLUMNS[i].name, head)
+                    v.text("kind", COLUMNS[i].kind, kind)
+                }
+            }
+        }
+        rule(mut v, "head-line", t.line)
+        v.stack("view", ui.Box { h: .Fill, style: clip }) { mut v =>
+            let window = ui.ListAt { first: see.first, end: see.end, anchor: see.first, top: see.top, sticky: .None, count: rows }
+            v.list("rows", ui.Box { h: .Fill }, window) { mut v =>
+                for row in see.first..see.end {
+                    let on = row == s.selected
+                    v.col_at("row", row, ui.Box { h: fixed(bloodql.scroll.ROW_H), style: if on { picked } else { plain } }) { mut v =>
+                        v.on_click(.Select(row))
+                        v.row("cells", ui.Box { h: fixed(bloodql.scroll.ROW_H - 1.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                            let o = s.orders
+                            let coupon = o.coupon[row].to_u64()
+                            v.text_box("id", "${o.id(row)}", fixed(92.0), .Hug, mono_mid)
+                            v.text_box("customer", "${o.customer[row]}", fixed(140.0), .Hug, mono)
+                            v.text_box("status", bloodql.data.STATUS[o.status[row].to_u64()], fixed(100.0), .Hug, mono)
+                            v.text_box("total", bloodql.data.money(o.cents[row]), fixed(86.0), .Hug, mono_right)
+                            v.spacer("gap", fixed(26.0), fixed(1.0))
+                            v.text_box("country", bloodql.data.COUNTRY[o.country[row].to_u64()], fixed(108.0), .Hug, mono)
+                            v.text_box("coupon", bloodql.data.COUPON[coupon], fixed(108.0), .Hug, if coupon == 0 { mono_dim } else { mono })
+                            v.text_box("created", bloodql.data.stamp(o.created[row]), fixed(190.0), .Hug, mono_mid)
+                        }
+                        rule(mut v, "line", t.hair)
+                    }
+                }
+            }
+            scrollbar(at, rows, view_h, s.held, t, mut v)
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(.ScrollTo(bloodql.scroll.clamp(at + bloodql.scroll.units(dy), rows, view_h)))
+                _ => .Pass
+            }
+        }
+        rule(mut v, "foot-line", t.line)
+        v.row("foot", ui.Box { h: fixed(FOOT_H - 1.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.text("range", "${bloodql.data.grouped(see.first + 1)} to ${bloodql.data.grouped(see.end)} of ${bloodql.data.grouped(rows)}", dim13)
+        }
+    }
+}
+
+priv fn scrollbar(at: i64, rows: u64, view_h: f32, held: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let (y, h) = bloodql.scroll.thumb(at, rows, view_h)
+    if h <= 0.0 { return }
+    let thumb = v.style(ui.Style { bg: .Some(t.edge), radius: 3.0 })
+    v.row("bar", ui.Box { h: .Fill, justify: .End }) { mut v =>
+        v.col("track", ui.Box { w: fixed(12.0), h: .Fill, pad: ui.Insets { left: 3.0, top: y, right: 3.0, bottom: 0.0 } }) { mut v =>
+            v.on_drag { e =>
+                let pointer = e.y - e.rect.y
+                if e.kind is .Start {
+                    // Pressing the thumb holds it where it was pressed. Pressing beside it jumps there.
+                    let hold = if pointer >= y && pointer <= y + h { pointer - y } else { h / 2.0 }
+                    .Some(Msg.Grab { held: hold, at: bloodql.scroll.from_thumb(pointer - hold, rows, view_h) })
+                } else {
+                    .Some(Msg.ScrollTo(bloodql.scroll.from_thumb(pointer - held, rows, view_h)))
+                }
+            }
+            v.rect("thumb", ui.Box { h: fixed(h), style: thumb })
+        }
+    }
+}
+
+/// The height left for rows in a window `h` points tall.
+priv fn table_height(h: f32) -> f32 {
+    let left = h - TOP_H - EDGE - 48.0 - 34.0 - 2.0 - FOOT_H
+    if left > bloodql.scroll.ROW_H { left } else { bloodql.scroll.ROW_H }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = bloodql.theme.dark()
+    let page = v.style(ui.Style { bg: .Some(t.frame) })
+    v.col("app", ui.Box { h: .Fill, style: page }) { mut v =>
+        top_bar(t, mut v)
+        v.row("main", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: EDGE, bottom: EDGE } }) { mut v =>
+            rail(t, mut v)
+            sidebar(s, t, mut v)
+            v.spacer("gap", fixed(EDGE), fixed(1.0))
+            table(s, t, mut v)
+        }
+    }
+    let view_h = table_height(v.vp().h)
+    let page_rows = (view_h / bloodql.scroll.ROW_H).to_i64()
+    v.key(.Down, ui.Mods {}, .Move { by: 1, view_h })
+    v.key(.Up, ui.Mods {}, .Move { by: -1, view_h })
+    v.key(.PageDown, ui.Mods {}, .Move { by: page_rows, view_h })
+    v.key(.PageUp, ui.Mods {}, .Move { by: 0 - page_rows, view_h })
+    v.key(.Home, ui.Mods {}, .Move { by: -1_000_000_000, view_h })
+    v.key(.End, ui.Mods {}, .Move { by: 1_000_000_000, view_h })
+    v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+}
+
+fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) {
+    let rows = s.orders.len()
+    match msg {
+        .ScrollTo(at) => s.at = at
+        .Grab { held, at } => {
+            s.held = held
+            s.at = at
+        }
+        .Select(row) => s.selected = row
+        .Move { by, view_h } => {
+            let to = s.selected.to_i64() + by
+            let last = rows.to_i64() - 1
+            s.selected = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
+            s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h), rows, view_h)
+        }
+        .Tree => s.open = !s.open
+        .Tick => {
+            let next = s.at + s.auto
+            s.at = bloodql.scroll.clamp(next, rows, 0.0)
+            if s.at != next { s.auto = 0 - s.auto }
+        }
+        .Quit => c.quit()
+    }
+}
+
+/// `bloodql [--rows N] [--auto-scroll]`
+pub fn main() -> u8 needs { std.sys.Env } {
+    let rows = 1_000_000u64
+    let auto = 0i64
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--auto-scroll" { auto = bloodql.scroll.units(24.0) }
+        if args[i] == "--rows" && i + 1 < args.len() { rows = std.num.parse_u64(args[i + 1]) catch { _ => rows } }
+    }
+    let state = State { orders: bloodql.data.make(rows), auto }
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        r.font(bloodql.theme.SANS, "assets/fonts/IBMPlexSans-Regular.ttf")
+        r.font(bloodql.theme.SANS_MEDIUM, "assets/fonts/IBMPlexSans-Medium.ttf")
+        r.font(bloodql.theme.SANS_SEMIBOLD, "assets/fonts/IBMPlexSans-SemiBold.ttf")
+        r.font(bloodql.theme.MONO, "assets/fonts/IBMPlexMono-Regular.ttf")
+        while r.next(
+            mut state,
+            { s, mut sh =>
+                sh.window_with(ui.app.Main {}, "BloodQL", ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)) }
+                    capacity: 2048
+                })
+                if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
+            },
+            { _w, s, mut v => draw(s, mut v) },
+            { mut s, move m, mut c => on(mut s, m, mut c) },
+        ) {}
+        if r.open_error_count() > 0 { return 2 }
+    }
+    0
+}

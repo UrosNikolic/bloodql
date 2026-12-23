@@ -55,9 +55,9 @@ def setup_checks():
 
 def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
-    lab = run("bin/lab", "up", "pg14", "pg19", "my80", "my84", "my9")
+    lab = run("bin/lab", "up", "pg14", "pg19", "my80", "my84", "my9", "ch24", "ch26")
     results = []
-    files = ["app/diagram.blood", "app/theme.blood", "app/settings.blood", "app/library.blood", "app/form.blood", "app/edits.blood", "app/edits_tests.blood", "app/editor.blood", "app/grid.blood", "app/connection.blood", "app/store.blood", "app/catalog_tests.blood", "app/mysql_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
+    files = ["app/diagram.blood", "app/theme.blood", "app/settings.blood", "app/library.blood", "app/form.blood", "app/edits.blood", "app/edits_tests.blood", "app/editor.blood", "app/grid.blood", "app/connection.blood", "app/store.blood", "app/catalog_tests.blood", "app/mysql_tests.blood", "app/clickhouse_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
 
     def test(path):
         if path == "app/secret_tests.blood":
@@ -71,7 +71,8 @@ def database_checks():
                 named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
             for name, title in named:
                 # A failure names its test. If none is named, nothing ran, so nothing passed.
-                blamed = [other for other, _ in named if re.search(rf"^(refused )?\S+\.{other} .*(native|: )", log, re.M)]
+                # It may live in another file that this one also runs, which then reports it.
+                blamed = re.findall(r"^(?:refused )?\S+\.([A-Z]+-\d+) .*(?:native|: )", log, re.M)
                 passed = ran.returncode == 0 or (blamed and name not in blamed)
                 results.append((name, title, passed, log))
     return results

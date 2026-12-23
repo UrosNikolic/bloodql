@@ -220,6 +220,12 @@ static void complain(Result *r, const char *sql, char *text) {
     }
     char *version = strstr(text, " (version ");
     if (version) *version = 0;
+    // What the server was in the middle of helps nobody here.
+    static const char *const asides[] = { ": while executing", ": While processing", ": While executing", ": In scope ", ". In scope " };
+    for (size_t i = 0; i < sizeof asides / sizeof *asides; i++) {
+        char *aside = strstr(text, asides[i]);
+        if (aside) *aside = 0;
+    }
     // Advice for the administrator follows after an empty line.
     char *advice = strstr(text, "\n\n");
     if (advice) *advice = 0;
@@ -284,8 +290,26 @@ static size_t plain(char *p, size_t n) {
     return (size_t)(to - p);
 }
 
+// `LowCardinality(Nullable(DateTime('UTC')))` leaves no room for the column's name, so the grid gets `DateTime`.
+static char *short_type(const char *type) {
+    size_t n = strlen(type);
+    static const char *const wraps[] = { "LowCardinality(", "Nullable(" };
+    for (size_t i = 0; i < 2; i++) {
+        size_t w = strlen(wraps[i]);
+        if (n > w && strncmp(type, wraps[i], w) == 0) { type += w; n -= w + 1; }
+    }
+    static const char *const heads[] = { "Enum8(", "Enum16(", "DateTime(", "DateTime64(", "AggregateFunction(", "SimpleAggregateFunction(" };
+    for (size_t i = 0; i < sizeof heads / sizeof *heads; i++) if (strncmp(type, heads[i], strlen(heads[i])) == 0) n = strlen(heads[i]) - 1;
+    if (n > 28) n = strcspn(type, "(");
+    char *out = malloc(n + 1);
+    if (!out) abort();
+    memcpy(out, type, n);
+    out[n] = 0;
+    return out;
+}
+
 static bool nested(const char *type) {
-    static const char *const kinds[] = { "Array(", "Map(", "Tuple(", "Nested(", "Variant(", "Dynamic", "JSON", "Object(" };
+    static const char *const kinds[] = { "Array(", "Map(", "Tuple(", "Nested(", "Variant(", "Dynamic", "JSON", "Object(", "Tuple", "Map", "Array", "Variant" };
     for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) if (strncmp(type, kinds[i], strlen(kinds[i])) == 0) return true;
     return false;
 }
@@ -383,7 +407,7 @@ static bool answer(Session *s, Conn *c, Request *q, const Statement *st, Result 
                     char *tab = memchr(at, '\t', (size_t)(row + len - at));
                     size_t size = plain(at, tab ? (size_t)(tab - at) : (size_t)(row + len - at));
                     at[size] = 0;
-                    r->types[i] = copy_text(at);
+                    r->types[i] = short_type(at);
                     at = tab ? tab + 1 : row + len;
                 }
                 stage = 2;
@@ -413,9 +437,32 @@ static bool answer(Session *s, Conn *c, Request *q, const Statement *st, Result 
     return ok;
 }
 
+// The server's own reading mode still lets a user stop other people's queries, so only statements that
+// begin like a question are sent at all. Whatever cannot be read for certain here is refused.
+static bool asks(const char *p) {
+    for (;;) {
+        if (isspace((unsigned char)*p) || *p == '(') p++;
+        else if (p[0] == '-' && p[1] == '-') while (*p && *p != '\n') p++;
+        else if (p[0] == '/' && p[1] == '*') {
+            const char *stop = strstr(p + 2, "*/"), *inner = strstr(p + 2, "/*");
+            if (!stop || (inner && inner < stop)) return false;
+            p = stop + 2;
+        } else break;
+    }
+    static const char *const words[] = { "select", "with", "from", "show", "describe", "desc", "explain", "exists", "use", "set", "check" };
+    size_t n = 0;
+    while (isalnum((unsigned char)p[n]) || p[n] == '_') n++;
+    for (size_t i = 0; i < sizeof words / sizeof *words; i++) if (strlen(words[i]) == n && strncasecmp(p, words[i], n) == 0) return true;
+    return false;
+}
+
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     Conn *c = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0;
+    if (read && !asks(st->sql)) {
+        result_fail(r, BQL_ERROR, "Only reading is allowed here, and this statement does more than read.");
+        return false;
+    }
     for (int go = 0, waits = 0;; go++) {
         bool used = c->open;
         if (c->open && (c->dead || wire_gone(&c->wire))) {

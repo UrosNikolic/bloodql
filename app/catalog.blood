@@ -27,7 +27,12 @@ pub struct Object {
 /// Everything in a database, in the order it is shown. Schemas are listed even when they are empty.
 pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = [] }
 
-pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub link: str }
+pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub link: str
+    /// Why ClickHouse cannot change this column, or nothing when it can.
+    pub fixed: str = ""
+    /// How ClickHouse changes and deletes rows of this table, and how large the table is.
+    pub store: str = ""
+}
 
 /// A name written so the database reads it exactly as it is.
 pub fn quoted(name: str) -> str {
@@ -36,7 +41,7 @@ pub fn quoted(name: str) -> str {
 
 /// The same, in the way each database wants it.
 pub fn name_in(kind: bloodql.db.Kind, name: str) -> str {
-    if kind == .MySql { "`${std.text.replace(name, "`", "``")}`" } else { quoted(name) }
+    if kind == .MySql { "`${std.text.replace(name, "`", "``")}`" } else if kind == .ClickHouse { "`${std.text.replace(std.text.replace(name, "\\", "\\\\"), "`", "\\`")}`" } else { quoted(name) }
 }
 
 pub fn Object.path(t: Object, kind: bloodql.db.Kind) -> str {
@@ -49,8 +54,14 @@ pub fn contents_sql(kind: bloodql.db.Kind) -> str {
     match kind {
         .Sqlite => SQLITE_OBJECTS.clone()
         .MySql => MYSQL_OBJECTS.clone()
+        .ClickHouse => CLICKHOUSE_OBJECTS.clone()
         _ => PG_OBJECTS.clone()
     }
+}
+
+/// Lists that not every user may read. Each is asked for by itself, and left out when it is refused.
+pub fn guarded_sql(kind: bloodql.db.Kind) -> Vec<str> {
+    if kind == .ClickHouse { [CLICKHOUSE_ACCESS.clone(), CLICKHOUSE_COLLECTIONS.clone()] } else { [] }
 }
 
 pub fn contents(result: u64, rows: u64) -> Contents needs { bloodql.db.Engines } {
@@ -88,18 +99,31 @@ pub fn inside_statement(kind: bloodql.db.Kind, o: Object) -> bloodql.db.Statemen
     match kind {
         .Sqlite => bloodql.db.Statement { sql: SQLITE_INSIDE.clone(), values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
         .MySql => mysql_inside(o)
+        .ClickHouse => clickhouse_inside(o)
         _ => bloodql.db.Statement { sql: pg_inside(o.kind), values: [.Some(o.id.clone())] }
     }
 }
 
 /// Another question for the script, when the first one cannot hold it.
 pub fn script_statement(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> {
-    if kind == .MySql { .Some(bloodql.db.Statement { sql: mysql_script(o) }) } else { .None }
+    if kind == .MySql { return .Some(bloodql.db.Statement { sql: mysql_script(o) }) }
+    if kind == .ClickHouse { return clickhouse_more(o) }
+    .None
 }
 
 /// Puts the answer to that question in its place, before what is there already.
 pub fn add_script(mut list: Vec<Fact>, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
     let text = ""
+    // Who may use a table goes before its script.
+    if done.columns.len() == 6 && done.columns[0].name == "section" {
+        let more = facts(done.handle, done.rows)
+        for f in list { if f.section == "Definition" { more.push(f.clone()) } }
+        let kept: Vec<Fact> = []
+        for f in list { if f.section != "Definition" { kept.push(f.clone()) } }
+        for f in more { kept.push(f.clone()) }
+        list = move kept
+        return
+    }
     // What a user may do comes as one row for each grant.
     if done.columns.len() == 1 { for r in 0..done.rows { text.push("${if r > 0 { ";\n" } else { "" }}${bloodql.db.cell(done.handle, r, 0) ?? ""}") } }
     for i in 0..done.columns.len() {
@@ -220,6 +244,7 @@ pub fn fields_statement(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statemen
             values: [.Some(t.name.clone())]
         }
         .MySql => bloodql.db.Statement { sql: MYSQL_FIELDS.clone(), values: [.Some(t.schema.clone()), .Some(t.name.clone())] }
+        .ClickHouse => bloodql.db.Statement { sql: CLICKHOUSE_FIELDS.clone(), values: [.Some(t.schema.clone()), .Some(t.name.clone())] }
         _ => bloodql.db.Statement {
             sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), (select f.relname from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid where k.conrelid = a.attrelid and k.contype = 'f' and a.attnum = any(k.conkey) limit 1) from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
             values: [.Some(t.schema.clone()), .Some(t.name.clone())]
@@ -238,6 +263,8 @@ pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines }
             nullable: yes(bloodql.db.cell(result, r, 2))
             primary: yes(bloodql.db.cell(result, r, 3))
             link: bloodql.db.cell(result, r, 4) ?? ""
+            fixed: bloodql.db.cell(result, r, 5) ?? ""
+            store: bloodql.db.cell(result, r, 6) ?? ""
         })
     }
     out

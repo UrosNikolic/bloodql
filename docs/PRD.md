@@ -385,6 +385,11 @@ A board is a short text file. The code and the board sit side by side, and each 
 | B12 | Export a tile as PNG, SVG or CSV, and a board as PDF or one HTML file. | The HTML file opens offline and contains only the data shown. |
 | B13 | Starter boards for database health, slow queries and sales. | Useful within one minute of connecting. |
 | B14 | Errors in the code show at the line, and the last good board stays on screen. | Typing never makes the board disappear. |
+| B15 | Everything on a board is built from three layers, and each can be used directly. Primitives are rows, columns, grids, layers, text, boxes, lines, shapes, images, colours, scales, inputs, and loops over query results. Blocks such as an axis, a legend or a tooltip are made of primitives. Components such as a line chart are made of blocks. | Every component that comes with the app is written in the board language, with nothing hidden in the app. |
+| B16 | Any component can be taken apart. Its code is copied into the board, where every piece can be changed, and the result can be saved as a component of your own. | Taking a component apart changes nothing on screen. |
+| B17 | An agent can build any layout, chart or number from any layer, and gets a picture of the result to check its own work. | An agent builds a seat map coloured by sales, which no component offers. |
+| B18 | A board only describes what to draw and which queries to run. It cannot reach files or the network, and its queries only read. | A board from a stranger can be opened safely, and a test tries to break out. |
+| B19 | A board that draws too much says so, and the rest of the app stays fast. | The limit is named together with the tile that crosses it. |
 
 ## Search and shortcuts
 

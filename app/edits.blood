@@ -6,7 +6,13 @@ pub enum Act { Change, Add, Remove }
 
 /// One value of a row, as text. Nothing means null.
 @derive(Eq)
-pub struct Part { pub column: str, pub old: Option<str> = .None, pub new: Option<str> = .None }
+pub struct Part {
+    pub column: str
+    pub old: Option<str> = .None
+    pub new: Option<str> = .None
+    /// The column's type, where the database would otherwise store something else without a word.
+    pub kind: str = ""
+}
 
 /// Everything that will happen to one row.
 @derive(Eq)
@@ -20,6 +26,10 @@ pub struct Edit {
     /// The primary key as it was read, which finds the row again.
     pub keys: Vec<Part> = []
     pub parts: Vec<Part> = []
+    /// How many of the keys are worth naming to a person. Nothing means all of them.
+    pub named: Option<u64> = .None
+    /// How ClickHouse changes and deletes rows of this table, and how large the table is, one on each line.
+    pub store: str = ""
 }
 
 /// Whether two rows are the same one.
@@ -97,7 +107,102 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
 }
 
 /// Puts a value beside the statement, and returns the mark that stands for it.
+/// Everything to run for one edit, in order. Only ClickHouse needs more than one statement.
+pub fn Edit.statements(e: Edit, kind: bloodql.db.Kind) -> Vec<bloodql.db.Statement> {
+    if kind != .ClickHouse { return [e.statement(kind)] }
+    let out: Vec<bloodql.db.Statement> = []
+    if e.act != .Add { out.push(find_row(e)) }
+    let values: Vec<Option<str>> = []
+    let sql = ""
+    match e.act {
+        .Add => return [e.statement(kind)]
+        .Change => {
+            sql.push(if e.patches() { "update ${e.path} set " } else { "alter table ${e.path} update " })
+            for i in 0..e.parts.len() {
+                if i > 0 { sql.push(", ") }
+                sql.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${place(mut values, kind, e.parts[i].new)}")
+            }
+        }
+        .Remove => sql.push(if e.marks() { "delete from ${e.path}" } else { "alter table ${e.path} delete" })
+    }
+    push_row(mut sql, mut values, e)
+    out.push(bloodql.db.Statement { sql, values })
+    out
+}
+
+/// What must hold before anything is changed on ClickHouse, which cannot take changes back. The row must be
+/// there once, and every new value must be stored the way it was typed.
+pub fn Edit.checks(e: Edit) -> Vec<bloodql.db.Statement> {
+    let out: Vec<bloodql.db.Statement> = []
+    if e.act != .Add { out.push(find_row(e)) }
+    let values: Vec<Option<str>> = []
+    let sql = ""
+    if e.act != .Remove {
+        for p in e.parts {
+            if p.new is .None || p.kind == "" { continue }
+            let mark = place(mut values, .ClickHouse, p.new)
+            let kind = bare(p.kind)
+            let base = plain_name(kind)
+            let as_stored = "toString(cast($mark as $kind))"
+            let differs = if std.text.starts_with(base, "Int") || std.text.starts_with(base, "UInt") {
+                "$as_stored <> replaceRegexpOne($mark, '^[+]', '')"
+            } else if std.text.starts_with(base, "Decimal") {
+                "$as_stored <> replaceRegexpOne(replaceRegexpOne($mark, '^[+]', ''), '([.][0-9]*[1-9])0+$|[.]0*$', '\\1')"
+            } else if std.text.starts_with(base, "Date") {
+                "$mark = '' or not startsWith($as_stored, $mark)"
+            } else if among(base, ["Array", "Tuple", "Map"]) {
+                "$as_stored <> $mark"
+            } else {
+                // The others refuse what they cannot hold.
+                "$as_stored = '' and $mark <> ''"
+            }
+            if sql != "" { sql.push(", ") }
+            sql.push("throwIf($differs, ${literal(.ClickHouse, .Some("${p.column} would not be stored the way it was typed. Its type is $kind."))})")
+        }
+    }
+    if sql != "" { out.push(bloodql.db.Statement { sql: "select $sql", values }) }
+    out
+}
+
+priv fn find_row(e: Edit) -> bloodql.db.Statement {
+    let values: Vec<Option<str>> = []
+    let sql = "select 1 from ${e.path}"
+    push_row(mut sql, mut values, e)
+    sql.push(" limit 2")
+    bloodql.db.Statement { sql, values, expected: .Some(1) }
+}
+
+/// Compares the whole row. The sorting key comes first and as it is, so only a little has to be read.
+priv fn push_row(mut sql: str, mut values: Vec<Option<str>>, e: Edit) {
+    let direct = e.named ?? 0
+    for i in 0..e.keys.len() {
+        sql.push(if i == 0 { " where " } else { " and " })
+        let name = bloodql.catalog.name_in(.ClickHouse, e.keys[i].column)
+        if e.keys[i].old is .None { sql.push("$name is null"); continue }
+        let mark = place(mut values, .ClickHouse, e.keys[i].old)
+        sql.push(if i < direct { "$name = $mark" } else { "toString($name) = $mark" })
+    }
+}
+
+/// Whether a change is stored as a small patch, and not by rewriting parts of the table.
+pub fn Edit.patches(e: Edit) -> bool { std.text.starts_with(e.store, "patch") }
+
+/// Whether deleted rows are only marked at first.
+pub fn Edit.marks(e: Edit) -> bool { std.text.contains(e.store, "\nmark\n") }
+
+/// The size of the table, such as `14.90 KiB`.
+pub fn Edit.size(e: Edit) -> str {
+    let at = std.text.rfind(e.store, "\n") catch { _ => return "" }
+    e.store[at + 1..e.store.len()].clone()
+}
+
 priv fn place(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, value: Option<str>) -> str {
+    if kind == .ClickHouse {
+        // A mark for null would need a type of its own.
+        if value is .None { return "null" }
+        values.push(value.clone())
+        return "{p${values.len()}:String}"
+    }
     values.push(value.clone())
     if kind == .Sqlite || kind == .MySql { "?${values.len()}" } else { "$$${values.len()}" }
 }
@@ -135,17 +240,19 @@ pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
             return "insert into ${e.path} ($names)\nvalues ($values);"
         }
         .Change => {
-            out.push("update ${e.path} set ")
+            out.push(if kind == .ClickHouse && !e.patches() { "alter table ${e.path} update " } else { "update ${e.path} set " })
             for i in 0..e.parts.len() {
                 if i > 0 { out.push(", ") }
                 out.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${literal(kind, e.parts[i].new)}")
             }
         }
-        .Remove => out.push("delete from ${e.path}")
+        .Remove => out.push(if kind == .ClickHouse && !e.marks() { "alter table ${e.path} delete" } else { "delete from ${e.path}" })
     }
     for i in 0..e.keys.len() {
         out.push(if i == 0 { "\nwhere " } else { " and " })
-        out.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${literal(kind, e.keys[i].old)}")
+        // The rest of a ClickHouse row is compared too, but only its sorting key says something to a person.
+        if e.named is .Some(n) { if n > 0 && i >= n { continue } }
+        out.push("${bloodql.catalog.name_in(kind, e.keys[i].column)}${if e.keys[i].old is .None { " is null" } else { " = ${literal(kind, e.keys[i].old)}" }}")
     }
     out.push(";")
     out
@@ -154,15 +261,18 @@ pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
 pub fn literal(kind: bloodql.db.Kind, value: Option<str>) -> str {
     let .Some(text) = value else { return "null" }
     let safe = std.text.replace(text, "'", "''")
-    // MySQL reads a backslash as the start of something special.
-    "'${if kind == .MySql { std.text.replace(safe, "\\", "\\\\") } else { safe }}'"
+    // Both read a backslash as the start of something special.
+    "'${if kind == .MySql || kind == .ClickHouse { std.text.replace(safe, "\\", "\\\\") } else { safe }}'"
 }
 
 /// How a row is called in the review, such as `id 42`.
 pub fn Edit.place(e: Edit) -> str {
     if e.act == .Add { return "new row" }
     let out = ""
-    for k in e.keys {
+    let most = if e.named is .Some(n) { if n > 0 { n } else { 2u64 } } else { e.keys.len() }
+    for i in 0..e.keys.len() {
+        if i >= most { break }
+        let k = e.keys[i].clone()
         if out != "" { out.push(", ") }
         out.push("${k.column} ${k.old ?? "null"}")
     }
@@ -178,13 +288,25 @@ pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
         if std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary") { return .Some("Binary values cannot be edited yet.") }
         if among(base, ["bit", "vector", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"]) { return .Some("Values of this type cannot be edited yet.") }
     }
+    if kind == .ClickHouse {
+        for part in ["map(", "aggregatefunction(", "variant(", "dynamic", "nested(", "object("] { if std.text.contains(name, part) { return .Some("Values of this type cannot be edited yet.") } }
+    }
     // SQLite would quietly turn a number into text here.
     if kind == .Sqlite && (name == "" || name == "any") { return .Some("This column has no type, so its values cannot be edited safely yet.") }
     .None
 }
 
+/// A ClickHouse type without what is wrapped around it.
+pub fn bare(kind: str) -> str {
+    let out = kind.clone()
+    for wrap in ["LowCardinality(", "Nullable("] {
+        if std.text.starts_with(out, wrap) && std.text.ends_with(out, ")") { out = out[wrap.len()..out.len() - 1].clone() }
+    }
+    out
+}
+
 /// A type without its size, such as `int` for `int(10) unsigned`.
-priv fn plain_name(kind: str) -> str {
+pub fn plain_name(kind: str) -> str {
     for i in 0..kind.len() { if kind.byte(i) == '(' || kind.byte(i) == ' ' { return kind[0..i].clone() } }
     kind.clone()
 }
@@ -202,10 +324,10 @@ priv fn digits(text: str) -> bool {
 
 /// What is wrong with a typed value, for the types where that is certain. The database checks the rest.
 pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
-    let name = if kind == .MySql { plain_name(std.text.lower(column)) } else { std.text.lower(column) }
+    let name = if kind == .MySql { plain_name(std.text.lower(column)) } else if kind == .ClickHouse { std.text.lower(bare(column)) } else { std.text.lower(column) }
     let text = std.text.trim(value)
     let body: view str = if std.text.starts_with(text, "-") || std.text.starts_with(text, "+") { text[1..text.len()] } else { text }
-    if among(name, ["integer", "bigint", "smallint", "int", "int2", "int4", "int8", "tinyint", "mediumint"]) {
+    if among(name, ["integer", "bigint", "smallint", "int", "int2", "int4", "int8", "tinyint", "mediumint", "int16", "int32", "int64", "int128", "int256", "uint8", "uint16", "uint32", "uint64", "uint128", "uint256"]) {
         if digits(body) { return .None }
         return .Some("This column only takes whole numbers.")
     }

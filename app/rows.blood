@@ -260,12 +260,14 @@ fn undo(mut s: State, edit: u64, part: Option<u64>) {
         if s.edits[edit].parts.len() > 0 { return }
     }
     let _ = s.edits.remove(edit) catch { _ => return }
-    if mine(s).len() == 0 { s.review = false }
+    if waiting(s) == 0 { s.review = false }
 }
 
 fn save(mut s: State) needs { bloodql.db.Engines } {
     let all = mine(s)
-    if s.wants_save != 0 || s.session == 0 || all.len() == 0 { return }
+    if s.wants_save != 0 || s.session == 0 || waiting(s) == 0 { return }
+    let must = must_type(s)
+    if must != "" && std.text.trim(s.typed_name) != must { s.save_problem = "Type $must to confirm."; return }
     if s.current is .Some(c) { if c.access == .ReadOnly { s.save_problem = "${c.name} is read only."; return } }
     s.save_problem = ""
     let kind = kind_of(s)
@@ -273,9 +275,20 @@ fn save(mut s: State) needs { bloodql.db.Engines } {
     // Without transactions, everything that can go wrong is looked for before the first change.
     if kind == .ClickHouse { for i in all { for one in s.edits[i].checks() { work.push(one.clone()) } } }
     for i in all { for one in s.edits[i].statements(kind) { work.push(one.clone()) } }
+    let mode = bloodql.db.Mode.Whole
+    let shapes: Vec<bloodql.changes.Change> = []
+    for i in shaped(s) { shapes.push(s.changes[i].clone()) }
+    // Postgres and SQLite save rows and tables together. The other two cannot, so rows go first there.
+    s.saving_shape = all.len() == 0
+    if shapes.len() > 0 && (all.len() == 0 || kind == .Postgres || kind == .Sqlite) {
+        let p = bloodql.changes.plan(shapes, kind)
+        if p.problem != "" { s.save_problem = p.problem.clone(); return }
+        mode = p.mode
+        for one in p.work { work.push(one.clone()) }
+    }
     s.tickets += 1
     s.wants_save = s.tickets
-    if !bloodql.db.run(s.session, s.wants_save, .Whole, 0, work) {
+    if !bloodql.db.run(s.session, s.wants_save, mode, 0, work) {
         s.wants_save = 0
         s.save_problem = "The changes could not be sent. Try again."
     }
@@ -285,12 +298,18 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
     let all = mine(s)
     if done.status == .Ok {
         for k in 0..all.len() { let _ = s.edits.remove(all[all.len() - 1 - k]) catch { _ => continue } }
+        if shaped(s).len() > 0 {
+            if !s.saving_shape && (kind_of(s) == .MySql || kind_of(s) == .ClickHouse) { save(mut s); return }
+            arrived(mut s, shaped(s).len())
+            return
+        }
         s.review = false
         s.quitting = false
         if s.selected > 0 && s.selected >= s.grid.rows { s.selected = 0 }
         load_rows(mut s)
         return
     }
+    if done.failure.statement >= edit_steps(s) && shaped(s).len() > 0 || s.saving_shape { shape_failed(mut s, done); return }
     // Which edit the failed statement belongs to, and whether changes had already begun.
     let kind = kind_of(s)
     let step = done.failure.statement
@@ -308,18 +327,81 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
         "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
     } else if done.failure.code == "conflict" {
         if kind == .ClickHouse {
-            "$place${done.failure.message} ${so_far(saved)}"
+            "$place${sentence(done.failure.message)} ${so_far(saved)}"
         } else {
             "${place}Someone else changed or deleted this row, so nothing was saved."
         }
     } else {
-        "$place${done.failure.message} ${so_far(saved)}"
+        "$place${sentence(done.failure.message)} ${so_far(saved)}"
     }
     if saved > 0 {
         // What did arrive is no longer waiting, and the table should show it.
         for k in 0..saved { let _ = s.edits.remove(all[saved - 1 - k]) catch { _ => continue } }
         load_rows(mut s)
     }
+}
+
+/// How many statements the edits of rows take.
+priv fn edit_steps(s: State) -> u64 {
+    let kind = kind_of(s)
+    let n = 0u64
+    for i in mine(s) { n += s.edits[i].statements(kind).len() + (if kind == .ClickHouse { s.edits[i].checks().len() } else { 0u64 }) }
+    n
+}
+
+/// Forgets changes to tables that are done, and brings everything on screen up to date.
+priv fn arrived(mut s: State, count: u64) needs { bloodql.db.Engines } {
+    let list = shaped(s)
+    for k in 0..count {
+        let c = s.changes[list[count - 1 - k]].clone()
+        let _ = s.changes.remove(list[count - 1 - k]) catch { _ => continue }
+        // The list still has the old name, and would lose the open table otherwise.
+        if c.what == .NameTable { for i in 0..s.has.objects.len() { if s.has.objects[i].name == c.table && s.has.objects[i].schema == c.schema { s.has.objects[i].name = c.to.clone() } } }
+    }
+    if shaped(s).len() == 0 { s.review = false; s.quitting = false }
+    s.saving_shape = false
+    s.typed_name = ""
+    s.selected = 0
+    s.map.loaded = false
+    let open = s.table
+    if open is .Some(i) { open_table(mut s, i) }
+    list_tables(mut s)
+}
+
+priv fn shape_failed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let list = shaped(s)
+    let kind = kind_of(s)
+    let shapes: Vec<bloodql.changes.Change> = []
+    for i in list { shapes.push(s.changes[i].clone()) }
+    let p = bloodql.changes.plan(shapes, kind)
+    let before = if s.saving_shape { 0u64 } else { edit_steps(s) }
+    let step = if done.failure.statement >= before { done.failure.statement - before } else { 0u64 }
+    let at = if step < p.of.len() { p.of[step] } else { 0u64 }
+    let place = if at < shapes.len() { let (part, _, _) = told(shapes[at]); "${shapes[at].table}${if part == "" { "" } else { ", $part" }}. " } else { "" }
+    let kept = "Nothing was saved."
+    if kind == .MySql || kind == .ClickHouse {
+        // These two keep every change as it is made. What is done already must not run again.
+        let finished: Vec<u64> = []
+        for k in 0..shapes.len() {
+            let last = 0u64
+            for j in 0..p.of.len() { if p.of[j] == k { last = j } }
+            if last < step { finished.push(k) }
+        }
+        for k in 0..finished.len() { let _ = s.changes.remove(list[finished[finished.len() - 1 - k]]) catch { _ => continue } }
+        if finished.len() > 0 {
+            kept = if finished.len() == 1 { "One change before it was made." } else { "${finished.len()} changes before it were made." }
+            s.saving_shape = false
+            arrived(mut s, 0)
+        }
+    }
+    s.saving_shape = false
+    s.save_problem = if done.status == .Lost { "The connection was lost while saving. Reload to see whether the changes arrived. ${done.failure.message}" } else { "$place${sentence(done.failure.message)} $kept" }
+}
+
+/// The database's words with a full stop, so ours can follow.
+fn sentence(text: str) -> str {
+    let t = std.text.trim(text).clone()
+    if t == "" || std.text.ends_with(t, ".") || std.text.ends_with(t, "?") || std.text.ends_with(t, "!") { t } else { "$t." }
 }
 
 priv fn so_far(saved: u64) -> str {
@@ -365,18 +447,21 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let quiet = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
     let block = v.style(ui.Style { bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(14.0, 10.0) })
     let all = mine(s)
+    let shapes = shaped(s)
+    let must = must_type(s)
     // As tall as its lines need, up to what fits the window.
     let lines = 0u64
     for i in all { lines += if s.edits[i].act == .Change { s.edits[i].parts.len() } else { 1u64 } }
+    lines += shapes.len()
     let about = if kind_of(s) == .ClickHouse { cost(s, all) } else { "" }
-    let room = v.vp().h - (if about == "" { 290.0 } else { 360.0 })
-    let need = lines.to_f32() * 36.0 + (if s.review_sql { all.len().to_f32() * 52.0 + 28.0 } else { 0.0 })
+    let room = v.vp().h - (if about == "" { 290.0 } else { 360.0 }) - (if must == "" { 0.0 } else { 90.0 })
+    let need = lines.to_f32() * 36.0 + (if s.review_sql { (all.len() + shapes.len()).to_f32() * 52.0 + 28.0 } else { 0.0 })
     let list_h = if need < room { need } else { room }
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
     v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("review", ui.Box { w: fixed(720.0), h: .Hug, style: panel }) { mut v =>
             v.col("title", ui.Box { gap: 6.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 14.0 } }) { mut v =>
-                v.text("text", if s.quitting { "Quit without saving ${count_text(s.edits.len())}?" } else { "Save ${count_text(all.len())}?" }, title)
+                v.text("text", if s.quitting { "Quit without saving ${count_text(s.edits.len() + s.changes.len())}?" } else { "Save ${count_text(waiting(s))}?" }, title)
                 if s.current is .Some(c) {
                     v.row("where", ui.Box { gap: 6.0, h: fixed(20.0), align: .Center }) { mut v =>
                         v.text("name", c.name, name)
@@ -385,7 +470,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
             v.row("head", ui.Box { h: fixed(28.0), align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
-                v.text_box("row", "Row", fixed(170.0), .Hug, dim)
+                v.text_box("row", if all.len() == 0 { "Table" } else { "Row" }, fixed(170.0), .Hug, dim)
                 v.text_box("column", "Column", fixed(130.0), .Hug, dim)
                 v.text_box("now", "Now", fixed(170.0), .Hug, dim)
                 v.text("after", "After saving", dim)
@@ -426,15 +511,47 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         }
                     }
                 }
+                for k in 0..shapes.len() {
+                    let c = s.changes[shapes[k]].clone()
+                    let (part, before, after) = told(c)
+                    v.col_at("shape", k, ui.Box { h: fixed(36.0) }) { mut v =>
+                        v.row("line", ui.Box { h: fixed(35.0), align: .Center, pad: ui.Insets { left: 24.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                            v.text_box("row", c.table, fixed(160.0), .Hug, name)
+                            v.spacer("gap", fixed(10.0), fixed(1.0))
+                            v.text_box("column", if part == "" { " " } else { part }, fixed(120.0), .Hug, mid)
+                            v.spacer("gap2", fixed(10.0), fixed(1.0))
+                            v.text_box("now", if before == "" { " " } else { before }, fixed(160.0), .Hug, old)
+                            v.spacer("gap3", fixed(10.0), fixed(1.0))
+                            v.text_box("after", after, .Fill, .Hug, if is_loss(c.what) { red } else { new })
+                            v.row("undo", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: quiet }) { mut v =>
+                                v.on_click(.UndoShape(shapes[k]))
+                                bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                            }
+                        }
+                        rule(mut v, "under", t.hair)
+                    }
+                }
                 if s.review_sql {
                     v.col("sql", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
                         v.col("block", ui.Box { gap: 10.0, style: block }) { mut v =>
                             for k in 0..all.len() { v.col_at("one", k, ui.Box {}) { mut v => v.text_box("text", bloodql.grid.start(s.edits[all[k]].sql(kind_of(s)), 2000), .Fill, .Hug, old) } }
+                            let list: Vec<bloodql.changes.Change> = []
+                            for i in shapes { list.push(s.changes[i].clone()) }
+                            let p = bloodql.changes.plan(list, kind_of(s))
+                            for k in 0..p.work.len() { v.col_at("shape", k, ui.Box {}) { mut v => v.text_box("text", "${bloodql.grid.start(p.work[k].sql, 2000)};", .Fill, .Hug, old) } }
                         }
                     }
                 }
             }
             if about != "" { v.col("about", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", about, .Fill, .Hug, mid) } }
+            if must != "" {
+                v.col("must", ui.Box { gap: 8.0, pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
+                    v.text_box("text", "This is a production database. Type $must to confirm.", .Fill, .Hug, mid)
+                    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+                    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+                    v.row("box", ui.Box { h: fixed(34.0), align: .Center, style: field }) { mut v => v.field("text", "", s.typed_name, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .TypeName(move text) } }
+                }
+            }
             if s.save_problem != "" {
                 v.col("problem", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", s.save_problem, .Fill, .Hug, red) }
             }

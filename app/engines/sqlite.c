@@ -112,14 +112,78 @@ static bool one(sqlite3 *db, Request *q, const Statement *st, Result *r) {
     return ok;
 }
 
+static bool quiet(sqlite3 *db, Result *r, char *sql) {
+    bool ok = sql && sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) failure(db, r);
+    sqlite3_free(sql);
+    return ok;
+}
+
+static int64_t ask_number(sqlite3 *db, char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    int64_t n = 0;
+    if (sql && sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) n = sqlite3_column_int64(stmt, 0);
+    sqlite3_finalize(stmt);
+    sqlite3_free(sql);
+    return n;
+}
+
+// The order SQLite's own documentation gives for changes that `alter table` cannot make. The new table is
+// made under another name, filled, and put in the place of the old one with its indexes and triggers.
+static bool rebuild(sqlite3 *db, const Statement *st, Result *r) {
+    const char *table = st->values[0], *made = st->values[1];
+    char *names = NULL;
+    sqlite3_stmt *stmt = NULL;
+    sqlite3_str *after = sqlite3_str_new(db);
+    char *ask = sqlite3_mprintf("SELECT sql FROM sqlite_schema WHERE tbl_name = %Q AND type IN ('index', 'trigger') AND sql IS NOT NULL ORDER BY type, rowid", table);
+    bool ok = ask && sqlite3_prepare_v2(db, ask, -1, &stmt, NULL) == SQLITE_OK;
+    while (ok && sqlite3_step(stmt) == SQLITE_ROW) sqlite3_str_appendf(after, "%s;\n", sqlite3_column_text(stmt, 0));
+    sqlite3_finalize(stmt);
+    sqlite3_free(ask);
+    if (!ok) failure(db, r);
+    int64_t next = ask_number(db, sqlite3_mprintf("SELECT seq FROM sqlite_sequence WHERE name = %Q", table));
+    ok = ok && quiet(db, r, sqlite3_mprintf("%s", st->sql));
+    if (ok) {
+        // Columns that are worked out from others fill themselves.
+        ask = sqlite3_mprintf("SELECT group_concat('\"' || replace(n.name, '\"', '\"\"') || '\"', ', ') FROM pragma_table_xinfo(%Q) n JOIN pragma_table_xinfo(%Q) o ON o.name = n.name WHERE n.hidden = 0", made, table);
+        ok = ask && sqlite3_prepare_v2(db, ask, -1, &stmt, NULL) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW;
+        if (ok) names = sqlite3_mprintf("%s", sqlite3_column_text(stmt, 0));
+        else failure(db, r);
+        sqlite3_finalize(stmt);
+        sqlite3_free(ask);
+    }
+    int64_t before = ok ? ask_number(db, sqlite3_mprintf("SELECT count(*) FROM \"%w\"", table)) : 0;
+    ok = ok && quiet(db, r, sqlite3_mprintf("INSERT INTO \"%w\" (%s) SELECT %s FROM \"%w\"", made, names, names, table));
+    if (ok && ask_number(db, sqlite3_mprintf("SELECT count(*) FROM \"%w\"", made)) != before) {
+        result_fail(r, BQL_ERROR, "Not every row could be moved, so nothing was changed.");
+        ok = false;
+    }
+    ok = ok && quiet(db, r, sqlite3_mprintf("DROP TABLE \"%w\"", table));
+    // Otherwise views and triggers that use the table would stop the renaming, because it is gone right now.
+    sqlite3_exec(db, "PRAGMA legacy_alter_table = ON", NULL, NULL, NULL);
+    ok = ok && quiet(db, r, sqlite3_mprintf("ALTER TABLE \"%w\" RENAME TO \"%w\"", made, table));
+    sqlite3_exec(db, "PRAGMA legacy_alter_table = OFF", NULL, NULL, NULL);
+    char *rest = sqlite3_str_finish(after);
+    if (ok && rest) ok = quiet(db, r, sqlite3_mprintf("%s", rest));
+    sqlite3_free(rest);
+    if (ok && next) ok = quiet(db, r, sqlite3_mprintf("UPDATE sqlite_sequence SET seq = max(seq, %lld) WHERE name = %Q", (long long)next, table));
+    sqlite3_free(names);
+    return ok;
+}
+
 static void sqlite_run(Session *s, Request *q, Result *r) {
     sqlite3 *db = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0, whole = !read && (q->flags & BQL_ALL_OR_NOTHING);
     sqlite3_exec(db, "PRAGMA query_only = OFF", NULL, NULL, NULL);
     // Attaching would create a missing file, even while reading.
     sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, read ? 0 : 10);
+    bool links = (q->flags & BQL_REBUILD) != 0;
+    int64_t broken = links ? ask_number(db, sqlite3_mprintf("SELECT count(*) FROM pragma_foreign_key_check")) : 0;
+    // This has no effect inside a transaction, so it comes first.
+    if (links) sqlite3_exec(db, "PRAGMA foreign_keys = OFF", NULL, NULL, NULL);
     if (whole && sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
         failure(db, r);
+        if (links) sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
         return;
     }
     bool ok = true;
@@ -128,7 +192,8 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
         // SQLite refuses every write while this is on. It is set again before each statement, in
         // case the one before turned it off.
         if (read) sqlite3_exec(db, "PRAGMA query_only = ON", NULL, NULL, NULL);
-        ok = one(db, q, &q->list[i], r);
+        const Statement *st = &q->list[i];
+        ok = links && st->params == 2 && sqlite3_strnicmp(st->sql, "create table", 12) == 0 ? rebuild(db, st, r) : one(db, q, st, r);
         if (ok && q->list[i].expected >= 0 && r->affected != (uint64_t)q->list[i].expected) {
             char text[160];
             snprintf(text, sizeof text, "This would have changed %llu rows instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
@@ -141,6 +206,10 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
         if (!ok) break;
     }
     r->failed_at = ok ? 0 : i;
+    if (ok && links && ask_number(db, sqlite3_mprintf("SELECT count(*) FROM pragma_foreign_key_check")) > broken) {
+        result_fail(r, BQL_ERROR, "Rows in other tables would no longer point at anything, so nothing was changed.");
+        ok = false;
+    }
     if (whole) {
         if (ok && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
             failure(db, r);
@@ -148,6 +217,7 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
         }
         if (!ok && !sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
     }
+    if (links) sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
 }
 
 const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel };

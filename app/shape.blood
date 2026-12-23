@@ -1,0 +1,329 @@
+/// Changing a table's columns, indexes and name from its Structure view.
+namespace bloodql
+
+@derive(Copy, Eq)
+pub enum Part { Name, Type, Default, Note, Columns }
+
+@derive(Copy, Eq)
+pub enum Draws { Column, Index, Table }
+
+/// What is being typed about one column, index or table.
+pub struct Draft {
+    pub what: Draws
+    /// The column as it is, or nothing for a new one.
+    pub of: Option<str> = .None
+    pub name: str = ""
+    pub kind: str = ""
+    pub default: str = ""
+    pub note: str = ""
+    pub columns: str = ""
+    pub on: bool = false
+    pub problem: str = ""
+}
+
+/// The waiting changes to tables that belong to the open connection.
+fn shaped(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let id = connection_id(s)
+    for i in 0..s.changes.len() { if s.changes[i].connection == id { out.push(i) } }
+    out
+}
+
+fn waiting(s: State) -> u64 { mine(s).len() + shaped(s).len() }
+
+/// Whether the open thing is a table whose shape can change, and why not.
+fn shape_locked(s: State) -> Option<str> {
+    let .Some(open) = s.table else { return .Some("Open a table first.") }
+    let .Some(c) = s.current else { return .Some("Open a table first.") }
+    if s.wants_save != 0 { return .Some("Saving. One moment.") }
+    if s.has.objects[open].kind != "table" { return .Some("Only tables can be changed here yet.") }
+    if c.access == .ReadOnly { return .Some("${c.name} is read only. Its settings can allow changes.") }
+    .None
+}
+
+priv fn blank_change(s: State, what: bloodql.changes.What) -> bloodql.changes.Change {
+    let c = bloodql.changes.Change { connection: connection_id(s), table: table_name(s), what }
+    if s.table is .Some(i) { c.schema = s.has.objects[i].schema.clone() }
+    c.script = script(s)
+    c
+}
+
+/// The waiting change of one kind to one part of the open table.
+fn change_of(s: State, what: bloodql.changes.What, name: str) -> Option<u64> {
+    let table = table_name(s)
+    let schema = match s.table { .Some(i) => s.has.objects[i].schema.clone(), .None => "" }
+    for i in shaped(s) {
+        let c: view bloodql.changes.Change = s.changes[i]
+        if c.what == what && c.name == name && c.table == table && c.schema == schema { return .Some(i) }
+    }
+    .None
+}
+
+priv fn drop_change(mut s: State, what: bloodql.changes.What, name: str) {
+    if change_of(s, what, name) is .Some(i) { let _ = s.changes.remove(i) catch { _ => return } }
+}
+
+/// A column as the server has it now.
+struct Now { kind: str = "", default: str = "", note: str = "", required: bool = false, computed: bool = false }
+
+fn column_now(s: State, name: str) -> Now {
+    let out = Now {}
+    for f in s.facts {
+        if f.section != "Columns" || f.name != name { continue }
+        out.kind = f.kind.clone()
+        out.default = f.value.clone()
+        out.note = f.note.clone()
+        out.required = std.text.contains(f.detail, "required")
+        out.computed = std.text.contains(f.detail, "computed")
+        // These two tell a text apart from a function only in the script.
+        if kind_of(s) == .MySql || kind_of(s) == .Sqlite { out.default = bloodql.ddl.default_of(script(s), name) }
+        if kind_of(s) == .ClickHouse { out.required = bloodql.edits.nullable(f.kind) == false }
+    }
+    out
+}
+
+fn draft_column(mut s: State, name: str) {
+    s.note = ""
+    if shape_locked(s) is .Some(why) { s.note = why.clone(); return }
+    let now = column_now(s, name)
+    if now.computed { s.note = "$name is computed, so it cannot be changed here yet."; return }
+    let d = Draft { what: .Column, of: .Some(name.clone()), name: name.clone(), kind: now.kind.clone(), default: now.default.clone(), note: now.note.clone(), on: now.required }
+    // What already waits is what somebody wants to see again.
+    if change_of(s, .NameColumn, name) is .Some(i) { d.name = s.changes[i].to.clone() }
+    if change_of(s, .Kind, name) is .Some(i) { d.kind = s.changes[i].to.clone() }
+    if change_of(s, .Default, name) is .Some(i) { d.default = s.changes[i].to.clone() }
+    if change_of(s, .Note, name) is .Some(i) { d.note = s.changes[i].to.clone() }
+    if change_of(s, .Required, name) is .Some(i) { d.on = s.changes[i].on }
+    s.shape = .Some(move d)
+}
+
+fn draft_new(mut s: State, what: Draws) {
+    s.note = ""
+    if shape_locked(s) is .Some(why) { s.note = why.clone(); return }
+    let d = Draft { what }
+    if what == .Table { d.name = match change_of(s, .NameTable, "") { .Some(i) => s.changes[i].to.clone(), .None => table_name(s) } }
+    s.shape = .Some(move d)
+}
+
+fn draft_type(mut s: State, part: Part, text: str) {
+    let .Some(old) = s.shape else { return }
+    let d = old.clone()
+    let clean = std.text.replace(text, "\n", " ")
+    match part {
+        .Name => d.name = move clean
+        .Type => d.kind = move clean
+        .Default => d.default = move clean
+        .Note => d.note = move clean
+        .Columns => d.columns = move clean
+    }
+    d.problem = ""
+    s.shape = .Some(move d)
+}
+
+/// Keeps one change, or takes it away when nothing is different any more.
+priv fn put_change(mut s: State, what: bloodql.changes.What, name: str, before: str, to: str, on: bool, different: bool, now: Now) {
+    drop_change(mut s, what, name)
+    if !different { return }
+    let c = blank_change(s, what)
+    c.name = name.clone()
+    c.before = before.clone()
+    c.to = to.clone()
+    c.on = on
+    c.kind = now.kind.clone()
+    c.default = now.default.clone()
+    s.changes.push(move c)
+}
+
+fn keep_draft(mut s: State) {
+    let .Some(held) = s.shape else { return }
+    let d = held.clone()
+    let name = std.text.trim(d.name).clone()
+    if d.what == .Table {
+        put_change(mut s, .NameTable, "", table_name(s), name, false, name != table_name(s), Now {})
+    } else if d.what == .Index {
+        let c = blank_change(s, .AddIndex)
+        c.name = name.clone()
+        c.on = d.on
+        for one in std.text.split(d.columns, ",") { let t = std.text.trim(one); if t != "" { c.columns.push(t.clone()) } }
+        s.changes.push(move c)
+    } else if d.of is .Some(of) {
+        let now = column_now(s, of)
+        let kind = kind_of(s)
+        put_change(mut s, .NameColumn, of, of, name, false, name != of, now)
+        put_change(mut s, .Kind, of, now.kind, std.text.trim(d.kind), false, std.text.trim(d.kind) != now.kind, now)
+        // The type may have changed in the same go, and ClickHouse keeps both in one place.
+        let later = now.clone()
+        if kind == .ClickHouse { later.kind = std.text.trim(d.kind).clone() }
+        put_change(mut s, .Required, of, if now.required { "required" } else { "may be empty" }, if d.on { "required" } else { "may be empty" }, d.on, d.on != (if kind == .ClickHouse { !bloodql.edits.nullable(d.kind) } else { now.required }), later)
+        put_change(mut s, .Default, of, now.default, std.text.trim(d.default), false, std.text.trim(d.default) != now.default, now)
+        put_change(mut s, .Note, of, now.note, d.note, false, d.note != now.note, now)
+    } else {
+        let c = blank_change(s, .AddColumn)
+        c.name = name.clone()
+        c.kind = std.text.trim(d.kind).clone()
+        c.default = std.text.trim(d.default).clone()
+        c.to = d.note.clone()
+        c.on = d.on
+        s.changes.push(move c)
+    }
+    // Whatever cannot work is said here, where it was typed.
+    let all: Vec<bloodql.changes.Change> = []
+    for i in shaped(s) { all.push(s.changes[i].clone()) }
+    let p = bloodql.changes.plan(all, kind_of(s))
+    if p.problem != "" {
+        let list = shaped(s)
+        if p.at < list.len() { let _ = s.changes.remove(list[p.at]) catch { _ => return } }
+        let again = d.clone()
+        again.problem = p.problem.clone()
+        s.shape = .Some(move again)
+        return
+    }
+    s.shape = .None
+}
+
+/// Marks a column, index, rule or the table to be removed, or takes the mark away.
+fn mark_gone(mut s: State, what: bloodql.changes.What, name: str) {
+    s.note = ""
+    if shape_locked(s) is .Some(why) { s.note = why.clone(); return }
+    if change_of(s, what, name) is .Some(i) { let _ = s.changes.remove(i) catch { _ => return }; return }
+    if what == .DropColumn {
+        for one in [bloodql.changes.What.Kind, .Required, .Default, .Note, .NameColumn] { drop_change(mut s, one, name) }
+    }
+    if what == .EmptyTable { drop_change(mut s, .DropTable, "") }
+    if what == .DropTable {
+        // Nothing else about it matters any more.
+        let all = shaped(s)
+        let table = table_name(s)
+        for k in 0..all.len() { if s.changes[all[all.len() - 1 - k]].table == table { let _ = s.changes.remove(all[all.len() - 1 - k]) catch { _ => continue } } }
+    }
+    let c = blank_change(s, what)
+    c.name = name.clone()
+    s.changes.push(move c)
+    s.shape = .None
+}
+
+priv fn or_none(text: str) -> str { if text == "" { "none" } else { text.clone() } }
+
+/// The part of a change's row in the review, what it is now, and what it becomes.
+fn told(c: bloodql.changes.Change) -> (str, str, str) {
+    match c.what {
+        .NameTable => ("name", c.before.clone(), c.to.clone())
+        .NameColumn => (c.name.clone(), c.before.clone(), c.to.clone())
+        .Kind => ("${c.name} type", c.before.clone(), c.to.clone())
+        .Required => (c.name.clone(), c.before.clone(), c.to.clone())
+        .Default => ("${c.name} default", or_none(c.before), or_none(c.to))
+        .Note => ("${c.name} note", or_none(c.before), or_none(c.to))
+        .AddColumn => (c.name.clone(), "", "New column ${c.kind}${if c.on { ", required" } else { "" }}${if c.default != "" { ", default ${c.default}" } else { "" }}")
+        .AddIndex => (c.name.clone(), "", "New ${if c.on { "unique " } else { "" }}index on ${std.text.join(c.columns, ", ")}")
+        .DropColumn => (c.name.clone(), "", "Column deleted with its values")
+        .DropIndex => (c.name.clone(), "", "Index deleted")
+        .DropRule => (c.name.clone(), "", "Rule deleted")
+        .EmptyTable => ("", "", "Every row deleted")
+        .DropTable => ("", "", "Table deleted with its rows")
+    }
+}
+
+fn is_loss(w: bloodql.changes.What) -> bool { w == .DropColumn || w == .DropIndex || w == .DropRule || w == .EmptyTable || w == .DropTable }
+
+/// The table whose name has to be typed before it is emptied or deleted on Production.
+fn must_type(s: State) -> str {
+    let .Some(c) = s.current else { return "" }
+    if c.label != .Production { return "" }
+    for i in shaped(s) { if s.changes[i].what == .EmptyTable || s.changes[i].what == .DropTable { return s.changes[i].table.clone() } }
+    ""
+}
+
+/// A small word to click at the end of a row.
+fn word_button(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, name: str, move msg: Msg) {
+    let box = v.style(ui.Style { hover_bg: .Some(t.on), radius: 5.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let label = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    v.row(key, ui.Box { w: .Hug, h: fixed(18.0), align: .Center, style: box }) { mut v =>
+        v.on_click(move msg)
+        v.text("name", name, label)
+    }
+}
+
+priv fn draft_field(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, hint: str, value: str, w: ui.Sizing, part: Part) {
+    let name = ink(mut v, 12.0, bloodql.theme.SANS, t.mid)
+    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if value == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, if part == .Note { bloodql.theme.SANS } else { bloodql.theme.MONO }) })
+    v.col(key, ui.Box { w, gap: 6.0 }) { mut v =>
+        v.text("label", label, name)
+        v.row("box", ui.Box { h: fixed(34.0), align: .Center, style: field }) { mut v =>
+            v.field("text", hint, value, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .ShapeType { part, text: move text } }
+            v.on_key(.Enter, ui.Mods {}, .KeepShape)
+            v.on_key(.Escape, ui.Mods {}, .CloseShape)
+        }
+    }
+}
+
+/// Two words, of which one holds.
+priv fn either(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, no: str, yes: str, on: bool) {
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let one_on = v.style(ui.Style { bg: .Some(t.on), radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let one = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: fixed(32.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+        v.row("no", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: if on { one } else { one_on } }) { mut v =>
+            v.on_click(.ShapeOn(false))
+            v.text("name", no, if on { quiet } else { bright })
+        }
+        v.row("yes", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: if on { one_on } else { one } }) { mut v =>
+            v.on_click(.ShapeOn(true))
+            v.text("name", yes, if on { bright } else { quiet })
+        }
+    }
+}
+
+/// The panel that opens in place of the row being changed.
+fn draft_panel(s: State, d: Draft, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(t.hover), radius: 8.0, pad: ui.Insets.xy(14.0, 14.0), cursor: .Some(.Default) })
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let kind = kind_of(s)
+    v.col("draft", ui.Box { gap: 12.0, style: panel }) { mut v =>
+        v.row("fields", ui.Box { gap: 10.0, align: .End }) { mut v =>
+            draft_field(mut v, t, "name", if d.what == .Table { "Table name" } else { "Name" }, "", d.name, if d.what == .Table { fixed(320.0) } else { .Fill }, .Name)
+            if d.what == .Column {
+                draft_field(mut v, t, "type", "Type", if kind == .ClickHouse { "String" } else { "text" }, d.kind, .Fill, .Type)
+                draft_field(mut v, t, "default", "Default", "none", d.default, .Fill, .Default)
+            } else if d.what == .Index {
+                draft_field(mut v, t, "columns", "Columns, with commas between", s_first_column(s), d.columns, .Fill, .Columns)
+            }
+        }
+        if d.what == .Column && kind != .Sqlite { draft_field(mut v, t, "note", "Note", "", d.note, .Fill, .Note) }
+        if d.problem != "" { v.text_box("problem", d.problem, .Fill, .Hug, red) }
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if d.what == .Column { either(mut v, t, "must", "May be empty", "Required", d.on) }
+            if d.what == .Index && kind != .ClickHouse { either(mut v, t, "unique", "Any values", "Unique values", d.on) }
+            if d.of is .Some(of) { button(mut v, t, "gone", "Delete column", false, .Gone { what: .DropColumn, name: of.clone() }) }
+            v.spacer("push", .Fill, fixed(1.0))
+            button(mut v, t, "cancel", "Cancel", false, .CloseShape)
+            button(mut v, t, "keep", "Done", true, .KeepShape)
+        }
+    }
+}
+
+priv fn s_first_column(s: State) -> str {
+    for f in s.facts { if f.section == "Columns" { return f.name.clone() } }
+    ""
+}
+
+/// What waits for one line of the structure, in words, and whether the line goes away.
+fn pending(s: State, section: str, name: str) -> (str, bool) {
+    let out = ""
+    let gone = false
+    for i in shaped(s) {
+        let c: view bloodql.changes.Change = s.changes[i]
+        if c.name != name || c.table != table_name(s) { continue }
+        let fits = match c.what { .DropIndex => section == "Indexes", .DropRule => section == "Keys and rules", .Kind | .Required | .Default | .Note | .NameColumn | .DropColumn => section == "Columns", _ => false }
+        if !fits { continue }
+        if is_loss(c.what) { gone = true }
+        let (_, _, after) = told(c)
+        if out != "" { out.push(", ") }
+        let words = match c.what { .NameColumn => "Will be called $after", .Kind => "Will be $after", .Default => "Will default to $after", .Note => "New note", .Required => if c.on { "Will be required" } else { "Will be allowed to be empty" }, _ => "Will be deleted" }
+        // Only the first one starts a sentence.
+        out.push(if out == "" { words } else if std.text.starts_with(words, "New") { "new note" } else { "will${words[4..words.len()]}" })
+    }
+    (out, gone)
+}

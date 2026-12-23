@@ -1,0 +1,183 @@
+/// Changes to tables themselves. Like edits of rows, they wait until somebody has reviewed them.
+namespace bloodql.changes
+
+@derive(Copy, Eq, Show)
+pub enum What { Kind, Required, Default, Note, DropIndex, DropRule, DropColumn, NameColumn, AddColumn, AddIndex, NameTable, EmptyTable, DropTable }
+
+@derive(Eq)
+pub struct Change {
+    pub connection: str
+    pub schema: str = ""
+    pub table: str
+    pub what: What
+    /// The column, index or rule.
+    pub name: str = ""
+    /// The new name, type, default or note.
+    pub to: str = ""
+    pub before: str = ""
+    /// Whether a column has to have a value, or an index allows each value once.
+    pub on: bool = false
+    /// The type of the column as it is, or of a new one.
+    pub kind: str = ""
+    pub default: str = ""
+    pub columns: Vec<str> = []
+    /// The table's script as it is, which SQLite and MySQL need for some changes.
+    pub script: str = ""
+}
+
+/// Everything to run, which change each statement belongs to, and why it cannot be done at all.
+pub struct Plan { pub work: Vec<bloodql.db.Statement> = [], pub of: Vec<u64> = [], pub mode: bloodql.db.Mode = .Whole, pub problem: str = "", pub at: u64 = 0 }
+
+/// The order changes run in, so each finds the names it knows.
+priv const ORDER: [What; 13] = [.Kind, .Required, .Default, .Note, .DropIndex, .DropRule, .DropColumn, .NameColumn, .AddColumn, .AddIndex, .EmptyTable, .DropTable, .NameTable]
+
+priv fn in_script(w: What) -> bool { w == .Kind || w == .Required || w == .Default || w == .Note }
+
+pub fn Change.path(c: Change, kind: bloodql.db.Kind) -> str {
+    let name = bloodql.catalog.name_in(kind, c.table)
+    if c.schema == "" { name } else { "${bloodql.catalog.name_in(kind, c.schema)}.$name" }
+}
+
+/// Whether text typed as a type or a default stays inside its place in the statement.
+pub fn whole(text: str) -> bool {
+    let at = 0u64
+    let depth = 0i64
+    loop {
+        let t = bloodql.ddl.token(text, at)
+        if t.to == t.from { return depth == 0 && std.text.trim(text) != "" && std.text.trim(text[at..text.len()]) == "" }
+        let b = text.byte(t.from)
+        if b == ';' || (b == ',' && depth == 0) { return false }
+        if b == '(' { depth += 1 }
+        if b == ')' { depth -= 1; if depth < 0 { return false } }
+        // Quotes that never close would swallow what comes after.
+        if (b == '\'' || b == '"' || b == '`') && (t.to - t.from < 2 || text.byte(t.to - 1) != b) { return false }
+        at = t.to
+    }
+}
+
+priv fn note(kind: bloodql.db.Kind, text: str) -> str { bloodql.edits.literal(kind, .Some(text.clone())) }
+
+priv fn wish(c: Change) -> bloodql.ddl.Wish {
+    match c.what {
+        .Kind => bloodql.ddl.Wish { kind: .Some(c.to.clone()) }
+        .Required => bloodql.ddl.Wish { required: .Some(c.on) }
+        .Default => bloodql.ddl.Wish { default: .Some(c.to.clone()) }
+        _ => bloodql.ddl.Wish { note: .Some(note(.MySql, c.to)) }
+    }
+}
+
+priv fn wrong(c: Change, kind: bloodql.db.Kind) -> str {
+    if c.what == .Kind && !whole(c.to) { return "This is not a type." }
+    if c.what == .AddColumn && c.name == "" { return "The new column needs a name." }
+    if c.what == .AddColumn && kind != .Sqlite && !whole(c.kind) { return "The new column needs a type." }
+    if (c.what == .NameColumn || c.what == .NameTable) && c.to == "" { return "A name cannot be empty." }
+    if c.what == .Default && c.to != "" && !whole(c.to) { return "This default is not finished. Text needs quotes around it." }
+    if c.what == .AddColumn && c.default != "" && !whole(c.default) { return "This default is not finished. Text needs quotes around it." }
+    if c.what == .AddIndex && (c.name == "" || c.columns.len() == 0) { return "An index needs a name and a column." }
+    if c.what == .AddIndex && c.on && kind == .ClickHouse { return "ClickHouse has no unique indexes." }
+    if c.what == .Note && kind == .Sqlite { return "SQLite keeps no notes." }
+    if c.what == .DropRule && kind == .Sqlite { return "SQLite rules cannot be removed here yet." }
+    ""
+}
+
+/// Turns waiting changes into statements. Nothing runs here.
+pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
+    let out = Plan { mode: if kind == .Postgres { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain } }
+    for i in 0..all.len {
+        let why = wrong(all[i], kind)
+        if why != "" { return Plan { problem: why, at: i } }
+    }
+    // Several changes to one column build on each other, so the script moves along.
+    let scripts: Vec<(str, str)> = []
+    for step in ORDER {
+        for i in 0..all.len {
+            let c: view Change = all[i]
+            if c.what != step { continue }
+            let path = c.path(kind)
+            if in_script(step) && (kind == .Sqlite || kind == .MySql) {
+                let k = scripts.len()
+                for j in 0..scripts.len() { if scripts[j].0 == path { k = j } }
+                if k == scripts.len() { scripts.push((path.clone(), bloodql.ddl.first(c.script))) }
+                let .Some(next) = bloodql.ddl.with_column(scripts[k].1, c.name, wish(c)) else { return Plan { problem: "${c.name} was not found in the script of ${c.table}.", at: i } }
+                scripts[k].1 = next.clone()
+                if kind == .MySql {
+                    let .Some(d) = bloodql.ddl.column(next, c.name) else { return Plan { problem: "${c.name} was not found in the script of ${c.table}.", at: i } }
+                    out.add(i, "alter table $path modify column ${next[d.from..d.to]}")
+                } else {
+                    let made = "bloodql new ${c.table}"
+                    let work = bloodql.db.Statement { sql: bloodql.ddl.renamed(next, bloodql.catalog.name_in(kind, made)), values: [.Some(c.table.clone()), .Some(made)] }
+                    // One rebuild is enough for all changes to a table.
+                    let last = out.work.len()
+                    if last > 0 && out.work[last - 1].values.len() == 2 && out.work[last - 1].values[0] == .Some(c.table.clone()) { out.work[last - 1] = move work } else {
+                        out.work.push(move work)
+                        out.of.push(i)
+                    }
+                }
+                continue
+            }
+            let name = bloodql.catalog.name_in(kind, c.name)
+            let to = bloodql.catalog.name_in(kind, c.to)
+            match step {
+                .Kind => out.add(i, if kind == .ClickHouse { "alter table $path modify column $name ${c.to}" } else { "alter table $path alter column $name type ${c.to} using $name::${c.to}" })
+                .Required => {
+                    if kind == .ClickHouse {
+                        let bare = bloodql.edits.bare(c.kind)
+                        if c.on {
+                            // The server wants a value for empty rows, and would quietly put it there. So there must be none.
+                            let value = if c.default == "" { "defaultValueOfTypeName(${note(kind, bare)})" } else { c.default.clone() }
+                            out.add(i, "select throwIf(count() > 0, ${note(kind, "${c.name} still has empty values, so nothing was changed.")}) from $path where $name is null")
+                            out.add(i, "alter table $path modify column $name $bare default $value")
+                            if c.default == "" { out.add(i, "alter table $path modify column $name remove default") }
+                        } else { out.add(i, "alter table $path modify column $name Nullable($bare)") }
+                    } else { out.add(i, "alter table $path alter column $name ${if c.on { "set" } else { "drop" }} not null") }
+                }
+                .Default => {
+                    if kind == .ClickHouse { out.add(i, if c.to == "" { "alter table $path modify column $name remove default" } else { "alter table $path modify column $name default ${c.to}" }) } else { out.add(i, if c.to == "" { "alter table $path alter column $name drop default" } else { "alter table $path alter column $name set default ${c.to}" }) }
+                }
+                .Note => out.add(i, if kind == .ClickHouse { "alter table $path comment column $name ${note(kind, c.to)}" } else { "comment on column $path.$name is ${if c.to == "" { "null" } else { note(kind, c.to) }}" })
+                .DropIndex => out.add(i, match kind {
+                    .Postgres => "drop index ${bloodql.catalog.name_in(kind, c.schema)}.$name"
+                    .Sqlite => "drop index $name"
+                    .MySql => "drop index $name on $path"
+                    _ => "alter table $path drop index $name"
+                })
+                .DropRule => out.add(i, "alter table $path drop constraint $name")
+                .DropColumn => out.add(i, "alter table $path drop column $name")
+                .NameColumn => out.add(i, "alter table $path rename column $name to $to")
+                .AddColumn => {
+                    let sql = "alter table $path add column $name"
+                    let wanted = if kind == .ClickHouse && !c.on { "Nullable(${bloodql.edits.bare(c.kind)})" } else { c.kind.clone() }
+                    if wanted != "" { sql.push(" $wanted") }
+                    if c.on && kind != .ClickHouse { sql.push(" not null") }
+                    if c.default != "" { sql.push(" default ${c.default}") }
+                    if c.to != "" && (kind == .MySql || kind == .ClickHouse) { sql.push(" comment ${note(kind, c.to)}") }
+                    out.add(i, sql)
+                    if c.to != "" && kind == .Postgres { out.add(i, "comment on column $path.$name is ${note(kind, c.to)}") }
+                }
+                .AddIndex => {
+                    let list = ""
+                    for one in c.columns {
+                        if list != "" { list.push(", ") }
+                        // A column renamed in the same go already has its new name.
+                        let now = one.clone()
+                        for other in all { if other.what == .NameColumn && other.name == one && other.path(kind) == path { now = other.to.clone() } }
+                        list.push(bloodql.catalog.name_in(kind, now))
+                    }
+                    if kind == .ClickHouse {
+                        out.add(i, "alter table $path add index $name ($list) type minmax granularity 4")
+                        out.add(i, "alter table $path materialize index $name")
+                    } else { out.add(i, "create ${if c.on { "unique " } else { "" }}index $name on $path ($list)") }
+                }
+                .NameTable => out.add(i, if kind == .ClickHouse { "rename table $path to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else if kind == .MySql { "alter table $path rename to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else { "alter table $path rename to $to" })
+                .EmptyTable => out.add(i, if kind == .Sqlite { "delete from $path" } else { "truncate table $path" })
+                .DropTable => out.add(i, "drop table $path")
+            }
+        }
+    }
+    out
+}
+
+priv fn Plan.add(mut p: Plan, i: u64, sql: str) {
+    p.work.push(bloodql.db.Statement { sql: sql.clone() })
+    p.of.push(i)
+}

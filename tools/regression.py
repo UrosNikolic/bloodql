@@ -56,10 +56,16 @@ def setup_checks():
 def schedule_checks():
     """Schedules run by the program itself. It is built again first, since the tests may have used an older one."""
     built = run("bin/build")
-    ran = run(sys.executable, "tools/schedules.py")
-    told = re.findall(r"^(SCHED-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
-    log = built.stdout[-2000:] + ran.stdout + ran.stderr
-    return [(name, title, state == "pass", log) for name, state, title in told] or [("SCHED-07", "Schedules ran", False, log)]
+    out = []
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01")]):
+            told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
+            log = built.stdout[-2000:] + ran.stdout + ran.stderr
+            out += [(name, title, state == "pass", log) for name, state, title in told]
+            # A script that broke off halfway has not passed.
+            if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
+                out.append((first, f"{path} ran to its end", False, log))
+    return out
 
 
 def speed_checks():

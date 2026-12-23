@@ -170,13 +170,23 @@ fn run_schedule(folder: str, saves: str, id: str, late: bool) -> RunNote needs {
         let before = (try std.sys.Fs.read_text(kept)).ok()
         let tell = bloodql.schedules.worth(s.tell, r.rows, r.plain, before)
         if tell {
-            if s.then == .Email || s.then == .Webhook { fail RunFailed { why: "Sending is not set up yet." } }
-            if s.then != .Notify {
+            let words = "${r.rows} ${if r.rows == 1 { "row" } else { "rows" }}"
+            if s.then == .Webhook {
+                delivered(s, .Webhook, "", "webhook-$id", bloodql.db.Statement { sql: "send", values: [.Some(hook_body(s, r, at))] })?
+                note.about = "$words sent to the webhook"
+            } else if s.then == .Email {
+                let prefs = bloodql.settings.load(folder)
+                if prefs.mail_host == "" || prefs.mail_from == "" { fail RunFailed { why: "No mail server is set up in Settings." } }
+                let target = "host='${quoted(prefs.mail_host)}' port='${quoted(prefs.mail_port)}'${if prefs.mail_user == "" { "" } else { " user='${quoted(prefs.mail_user)}'" }}"
+                let text = letter(prefs.mail_from, s.to, s.name(), words, bloodql.board.file_name(s.name()), r.form, r.file.view_of(), at)
+                delivered(s, .Mail, target, "mail", bloodql.db.Statement { sql: "send", values: [.Some(prefs.mail_from.clone()), .Some(s.to.clone()), .Some(text)] })?
+                note.about = "$words sent to ${s.to}"
+            } else if s.then != .Notify {
                 let where = if s.then == .Keep { "$folder/results" } else { saves.clone() }
                 note.about = put_file(where, s.name(), r.form, r.file.view_of()) catch { NotSaved { why } => fail RunFailed { why: why.clone() } }
             }
             if s.then == .Notify {
-                note.about = "${r.rows} ${if r.rows == 1 { "row" } else { "rows" }}"
+                note.about = words.clone()
                 if bloodql.db.Engines.notify(s.name(), note.about) == 0 { fail RunFailed { why: "The system did not show the notification." } }
             }
         }
@@ -214,4 +224,92 @@ fn tried(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules
         } }
         return r
     }
+}
+
+priv fn quoted(text: str) -> str { std.text.replace(std.text.replace(text, "\\", "\\\\"), "'", "\\'") }
+
+/// Sends something, and tries again when the other side may only be busy.
+fn delivered(s: bloodql.schedules.Schedule, kind: bloodql.db.Kind, target: str, secret: str, move one: bloodql.db.Statement) needs { bloodql.db.Engines, std.sys.Clock } fails { RunFailed } {
+    let n = 0u64
+    loop {
+        let session = bloodql.db.Engines.open(kind.number(), target, "", secret, "", "")
+        defer bloodql.db.Engines.close(session)
+        let again = bloodql.db.Statement { sql: one.sql.clone(), values: one.values.clone() }
+        if !bloodql.db.run(session, 1, .Plain, 0, [move again]) { fail RunFailed { why: "The result could not be sent." } }
+        let done = bloodql.db.wait_for(session, 1, 120_000)
+        let (status, why) = (done.status, done.failure.message.clone())
+        bloodql.db.Engines.free(done.handle)
+        if status == .Ok { return }
+        if status != .Lost || n >= s.again { fail RunFailed { why: if why == "" { "The result could not be sent." } else { why } } }
+        n += 1
+        std.time.sleep(std.time.seconds((n * n * 5).to_i64()))
+    }
+}
+
+/// What a webhook gets. `text` is there for chat programs, and the rows only as long as they are few.
+fn hook_body(s: bloodql.schedules.Schedule, r: Result, at: i64) -> str {
+    let text = "${s.name()}, ${r.rows} ${if r.rows == 1 { "row" } else { "rows" }}"
+    let small = r.plain.len() <= 200_000
+    "{\"text\":${std.json.encode(text.clone())},\"content\":${std.json.encode(text)},\"schedule\":${std.json.encode(s.name())},\"at\":$at,\"rows\":${r.rows}${if small { ",\"csv\":${std.json.encode(r.plain.clone())}" } else { ",\"csv\":null" }}}"
+}
+
+priv fn lines_of(b64: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < b64.len() { out.push("${b64[i..std.num.min<u64>(i + 76, b64.len())]}\r\n"); i += 76 }
+    out
+}
+
+priv fn encoded(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_base64(mut out, bytes, bytes.len(), std.enc.Base64.Standard)
+    out
+}
+
+/// A header with any letters in it, in pieces that are short enough for every mail server.
+priv fn header(text: str) -> str {
+    let plain = true
+    for i in 0..text.len() { if text.byte(i) < 0x20 || text.byte(i) > 0x7e { plain = false } }
+    if plain && text.len() < 60 && !std.text.contains(text, "=?") { return text.clone() }
+    let out = ""
+    let from = 0u64
+    while from < text.len() {
+        let end = std.num.min<u64>(from + 42, text.len())
+        while end < text.len() && text.byte(end) & 0xc0 == 0x80 { end -= 1 }
+        out.push("${if from > 0 { "\r\n " } else { "" }}=?UTF-8?B?${encoded(bytes_of(text[from..end].clone()).view_of())}?=")
+        from = end
+    }
+    out
+}
+
+/// The whole email, with the result attached.
+fn letter(from: str, to: str, name: str, words: str, file: str, form: str, data: [u8], at: i64) -> str {
+    let day = at / 86400
+    let (y, m, d) = bloodql.board.civil(day)
+    let rest = (at % 86400).to_u64()
+    let two = "${if d < 10 { "0" } else { "" }}$d"
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][((day + 4) % 7).to_u64()]
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1).to_u64()]
+    let clock = "${pad(rest / 3600)}:${pad(rest % 3600 / 60)}:${pad(rest % 60)}"
+    let kind = match form { "pdf" => "application/pdf", "png" => "image/png", "html" => "text/html; charset=utf-8", "json" => "application/json", _ => "text/csv; charset=utf-8" }
+    let edge = "bloodql-$at-part"
+    let one = bloodql.grid.one_line(name)
+    let said = "$one, $words.\n"
+    // Base64 never holds the edge, so nothing inside can end a part early.
+    "From: BloodQL <$from>\r\nTo: <$to>\r\nSubject: ${header("$one, $words")}\r\nDate: $weekday, $two $month $y $clock +0000\r\nMessage-ID: <$at.${data.len()}@bloodql.local>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"$edge\"\r\n\r\n--$edge\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${lines_of(encoded(bytes_of(said).view_of()))}--$edge\r\nContent-Type: $kind\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename*=UTF-8''${percent("$file.$form")}\r\n\r\n${lines_of(encoded(data))}--$edge--\r\n"
+}
+
+priv fn pad(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn percent(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '-' || b == '_' { out.push(text[i..i + 1]) } else {
+            let (hi, lo) = ((b / 16).to_u64(), (b % 16).to_u64())
+            out.push("%${hex[hi..hi + 1]}${hex[lo..lo + 1]}")
+        }
+    }
+    out
 }

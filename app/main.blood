@@ -82,6 +82,10 @@ pub enum Msg {
     NewQuery, OpenQuery(u64), OpenRun(u64), DeleteQuery
     /// The menu of a right click, and what its lines do. The first value says whether it is a board.
     LoadAll
+    /// The value on its own.
+    Read, ReadCopy, ReadEdit, ReadFocus, ReadSearch, ReadFoldAll, ReadFold(u64), ReadPart(u64, bool), ReadScroll(f32), ReadStep(i64), ReadNext(i64), ReadFind(str)
+    /// Where a foreign key leads.
+    Follow, FollowField(u64), GoBack, Tip(Option<Tip>)
     Menu { about: Subject, x: f32, y: f32 }, MenuPick(u64), MenuStep(i64), MenuEnter, MenuClose, FocusMenu, Switcher
     Mark(bool, u64, bool), DeleteMarked, OpenMarked, DeleteOne(bool, u64), Duplicate(bool, u64), CopyQuery(u64), Put(str), NewWith(str), ForgetRun(u64), ClearHistory
     Retitle(bool, u64), RetitleText(str), RetitleDone, RetitleStop, FocusRetitle, TakeBack, UndoneOver(u64), OnlyValue(bool), Narrow(str), SortBy(u64, Sort), GoColumn(u64), CloseOthers(u64, bool), CodeBoard
@@ -175,6 +179,12 @@ pub struct State {
     full: u64 = 0
     full_row: u64 = 0
     after_full: Option<Msg> = .None
+    /// The value that is open on its own.
+    reading: Option<Reading> = .None
+    /// The tables somebody came through by following links, and how many rows the last one had.
+    trail: Vec<Place> = []
+    least: u64 = 0
+    tip: Option<Tip> = .None
     tickets: u64 = 0
     /// What went wrong, in the database's own words.
     problem: str = ""
@@ -527,10 +537,15 @@ priv fn tables_list(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                                     v.on_click(.GoColumn(f))
                                     line(mut v, "name", s.fields[f].name, column)
                                     if s.fields[f].primary { bloodql.icons.draw(mut v, "key", .Key, 12.0, t.dim) }
-                                    if s.fields[f].link != "" { bloodql.icons.draw(mut v, "link", .Link, 12.0, t.dim) }
+                                    if s.fields[f].link != "" {
+                                        v.row("link", ui.Box { w: fixed(20.0), h: fixed(20.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                                            v.on_click(.FollowField(f))
+                                            bloodql.icons.draw(mut v, "icon", .Link, 12.0, t.mid)
+                                        }
+                                    }
                                     v.text("kind", short_kind(s.fields[f].kind, kind_of(s)), count)
                                 }
-                                list_input(mut v, .Field(f))
+                                tip_input(mut v, .Field(f), link_name(s, s.fields[f]), true)
                             }
                         }
                     }
@@ -648,6 +663,15 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     v.text_box("said", s.said, .Fill, .Hug, if s.failed { bad } else { dim13 })
                 }
             } else if s.table is .Some(open) {
+            if s.trail.len() > 0 {
+                let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+                v.row("back", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: round }) { mut v =>
+                    v.on_click(.GoBack)
+                    bloodql.icons.draw(mut v, "icon", .Left, 14.0, t.mid)
+                }
+                let before = s.trail[s.trail.len() - 1].name.clone()
+                v.on_input { move e => match e.kind { .Move => .Send(.Tip(.Some(Tip { text: "Back to $before", x: e.rect.x, y: e.rect.y + 32.0 }))), .Leave => .Send(.Tip(.None)), _ => .Pass } }
+            }
             if s.has.objects[open].schema != "" { v.text("schema", "${s.has.objects[open].schema} /", dim14) }
             v.text("name", s.has.objects[open].name, name14)
             v.spacer("gap", fixed(4.0), fixed(1.0))
@@ -695,7 +719,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                             if s.sort != .None && s.sorted == i { v.text("sort", if s.sort == .Up { "↑" } else { "↓" }, head) }
                             v.text("kind", s.grid.columns[i].kind, kind)
                         }
-                        list_input(mut v, .Column(i))
+                        tip_input(mut v, .Column(i), link_of(s, i), false)
                         v.row("edge", ui.Box { w: fixed(HANDLE_W), h: .Fill, style: handle }) { mut v =>
                             v.on_drag { e => .Some(Msg.Resize { column: i, by: e.x - e.start_x, start: e.kind is .Start }) }
                         }
@@ -730,7 +754,10 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                                         if typing_here {
                                             v.field("edit", "", s.draft, ui.FieldSpec { h: fixed(22.0), style: typing }) { move text => .Draft(move text) }
                                         } else {
+                                            let act_on: Option<(bloodql.icons.Icon, Msg)> = if !chosen || text is .None { .None } else if link_of(s, i) != "" { .Some((.Link, .Follow)) } else if large(text ?? "", s.grid.columns[i].kind, widths[i] - 2.0 * CELL) { .Some((.Expand, .Read)) } else { .None }
+                                            if act_on is .Some((icon, does)) { if s.grid.right[i] { cell_button(mut v, t, icon, does) } }
                                             v.text_box("text", text ?? (if value.unset { "default" } else { "null" }), .Fill, .Hug, look)
+                                            if act_on is .Some((icon, does)) { if !s.grid.right[i] { cell_button(mut v, t, icon, does) } }
                                         }
                                     }
                                 }
@@ -776,12 +803,13 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     while column + 1 < columns && e.x > end { column += 1; end += widths[column] }
                     .Send(.CellMenu { row, column, x: e.rect.x + e.x, y: e.rect.y + e.y })
                 }
-                .Text { text } => if s.editing || s.screen != .Data { .Pass } else { .Send(.Begin(.Some(text.clone()))) }
+                .Text { text } => if text == " " && !s.editing { .Take } else if s.editing || s.screen != .Data { .Pass } else { .Send(.Begin(.Some(text.clone()))) }
                 .Key { key, .. } => {
                     if s.editing || e.mods.shift || e.mods.opt || e.mods.ctrl { return .Pass }
                     if e.mods.cmd { return if key is .Backspace && s.screen == .Data { .Send(.Null) } else { .Pass } }
                     match key {
-                        .Enter => if s.screen == .Data { .Send(.Begin(.None)) } else { .Take }
+                        .Enter => if s.screen == .Queries || reads_better(s) { .Send(.Read) } else { .Send(.Begin(.None)) }
+                        .Space => .Send(.Read)
                         .Backspace | .Delete => if s.screen == .Data { .Send(.RemoveRow) } else { .Take }
                         .Left => if s.column > 0 { .Send(side(s.column - 1, widths, x, view_w)) } else { .Take }
                         .Right => if s.column + 1 < columns { .Send(side(s.column + 1, widths, x, view_w)) } else { .Take }
@@ -816,6 +844,15 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
     }
 }
 
+/// The one thing to do with a chosen value, at its end.
+priv fn cell_button(mut v: ui.View<Msg>, t: bloodql.theme.Theme, icon: bloodql.icons.Icon, does: Msg) {
+    let look = v.style(ui.Style { hover_bg: .Some(t.on), radius: 4.0, cursor: .Some(.Pointer) })
+    v.row("do", ui.Box { w: fixed(22.0), h: fixed(20.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(does.clone())
+        bloodql.icons.draw(mut v, "icon", icon, 12.0, t.ink)
+    }
+}
+
 /// Every value of the selected row, in full.
 priv fn row_panel(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
@@ -847,7 +884,8 @@ priv fn row_panel(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs {
                         v.on_click(.CopyField(i))
                         v.text("name", s.grid.columns[i].name, name)
                         // A very long value would take many screens. Copying still gives all of it.
-                        let shown = bloodql.grid.start(text ?? (if now.unset { "default" } else { "null" }), 2000)
+                        let whole = text ?? (if now.unset { "default" } else { "null" })
+                        let shown = bloodql.grid.start(if text is .Some(_) { if lay_json(whole) is .Some(l) { l.whole() } else { whole } } else { whole }, 2000)
                         v.text_box("value", if shown == "" { " " } else { shown }, .Fill, .Hug, if text is .None { none } else { value })
                     }
                 }
@@ -944,7 +982,9 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         } }
         if s.round && !s.boards.wall { round_corner(t, mut v) }
         if s.undone is .Some(u) { undo_bar(s, u, t, mut v) }
+        if s.reading is .Some(r) { reading_sheet(s, r, t, mut v) }
         if s.pop is .Some(p) { menu(s, p, t, mut v) }
+        if s.tip is .Some(tip) { if s.pop is .None { tip_box(tip, t, mut v) } }
         if s.settings { settings_sheet(s, t, mut v) } else if s.review { review(s, t, mut v) } else if s.form is .Some(f) { form_sheet(s, f, t, mut v) } else if s.plan is .Some(p) { plan_sheet(s, p, t, mut v) } else if s.sheet { sheet(s, t, mut v) } else if s.confirm { confirm_sheet(s, t, mut v) } else if asks_now(s) { request_sheet(s, t, mut v) }
     }
     if s.pop is .Some(_) {
@@ -952,6 +992,11 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         v.key(.Enter, ui.Mods {}, .MenuEnter)
         v.key(.Down, ui.Mods {}, .MenuStep(1))
         v.key(.Up, ui.Mods {}, .MenuStep(-1))
+        return
+    }
+    if s.reading is .Some(_) {
+        v.key(.Escape, ui.Mods {}, .Close)
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .ReadSearch)
         return
     }
     if s.settings || s.sheet || s.review || s.form is .Some(_) || s.plan is .Some(_) {
@@ -1003,6 +1048,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         v.key(.Escape, ui.Mods {}, .CancelCell)
     }
     if s.screen == .Data {
+        v.key(.Left, ui.Mods { opt: true }, .GoBack)
+        v.key(.Enter, ui.Mods { cmd: true }, .Follow)
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .AddRow)
         v.key(.Char { ch: 'd' }, ui.Mods { cmd: true }, .CopyAsNew)
         v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Review)
@@ -1199,5 +1246,5 @@ fn side(column: u64, widths: Vec<f32>, x: f32, view_w: f32) -> Msg {
     let left = 0.0f32
     for i in 0..column { left += widths[i] }
     let right = left + widths[column]
-    .Side { column, x: if left < x { left } else if right > x + view_w { right - view_w } else { x } }
+    .Side { column, x: if left < x { left } else if right > x + view_w - BAR_W { right - view_w + BAR_W } else { x } }
 }

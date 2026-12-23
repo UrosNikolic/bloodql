@@ -1,0 +1,531 @@
+/// One value on its own, large enough to read. JSON is laid out over lines, and its parts fold.
+namespace bloodql
+
+priv const TALL: f32 = 20.0
+priv const STEP_IN: f32 = 16.0
+priv const FACE: f32 = 13.0
+
+/// A line of laid out text, which stands `deep` steps in. `close` is the line that ends what this one opens, or 0.
+@derive(Copy, Eq)
+pub struct Line { pub from: u64, pub to: u64, pub deep: u32, pub close: u64 }
+
+pub struct Laid { pub text: str = "", pub lines: Vec<Line> = [], pub json: bool = false }
+
+priv fn space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Past the string that starts at `at`, or past the end when it never closes.
+priv fn past_string(text: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '"' { return i + 1 }
+        i += 1
+    }
+    text.len() + 1
+}
+
+/// Past a number, true, false or null, or `at` itself when there is none of them.
+priv fn past_word(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !space(text.byte(i)) && text.byte(i) != ',' && text.byte(i) != ']' && text.byte(i) != '}' && text.byte(i) != ':' { i += 1 }
+    let word: view str = text[at..i]
+    if word == "true" || word == "false" || word == "null" { return i }
+    if i == at || !(text.byte(at) == '-' || text.byte(at) >= '0' && text.byte(at) <= '9') { return at }
+    for k in at..i { let b = text.byte(k); if !(b >= '0' && b <= '9' || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E') { return at } }
+    i
+}
+
+/// A list of plain values that fits on one line, already spaced, and where it ends.
+priv fn short_list(text: str, at: u64) -> Option<(str, u64)> {
+    let out = "["
+    let i = at + 1
+    // 0 at the start, 1 after a value, 2 after a comma.
+    let was = 0u8
+    while i < text.len() && out.len() < 72 {
+        let b = text.byte(i)
+        if space(b) { i += 1; continue }
+        if b == ']' { if was == 2 { return .None }; out.push("]"); return .Some((out, i + 1)) }
+        if b == '{' || b == '[' || b == ':' || b == '}' { return .None }
+        if b == ',' { if was != 1 { return .None }; was = 2; out.push(", "); i += 1; continue }
+        if was == 1 { return .None }
+        was = 1
+        let to = if b == '"' { past_string(text, i) } else { past_word(text, i) }
+        if to <= i || to > text.len() { return .None }
+        out.push(text[i..to])
+        i = to
+    }
+    .None
+}
+
+/// Lays JSON out over lines, or says that it is none. Every key and value stays exactly as it was written.
+fn lay_json(text: str) -> Option<Laid> {
+    let n = text.len()
+    let i = 0u64
+    while i < n && space(text.byte(i)) { i += 1 }
+    if i >= n || text.byte(i) != '{' && text.byte(i) != '[' { return .None }
+    let out = ""
+    let lines: Vec<Line> = []
+    // For everything that is open, its line and whether it is a list.
+    let open: Vec<(u64, bool)> = []
+    let from = 0u64
+    let deep = 0u32
+    // 0 wants a value or an end, 1 a value, 2 a comma or an end, 3 a colon, 4 a key.
+    let wants = 1u8
+    let first = false
+    loop {
+        while i < n && space(text.byte(i)) { i += 1 }
+        if i >= n { return .None }
+        let b = text.byte(i)
+        if b == '}' || b == ']' {
+            if open.len() == 0 || (wants != 2 && !first) { return .None }
+            let (line, list) = open[open.len() - 1]
+            if list != (b == ']') { return .None }
+            let _ = open.pop() catch { _ => return .None }
+            if first { out.push(if list { "]" } else { "}" }) } else {
+                lines.push(Line { from, to: out.len(), deep, close: 0 })
+                deep -= 1
+                from = out.len()
+                out.push(if list { "]" } else { "}" })
+                lines[line].close = lines.len()
+            }
+            i += 1
+            first = false
+            wants = 2
+        } else if wants == 2 {
+            if b != ',' { return .None }
+            out.push(",")
+            lines.push(Line { from, to: out.len(), deep, close: 0 })
+            from = out.len()
+            i += 1
+            wants = if open[open.len() - 1].1 { 1 } else { 4 }
+            continue
+        } else {
+            // The first thing in something open starts a line of its own.
+            if first { lines.push(Line { from, to: out.len(), deep, close: 0 }); deep += 1; from = out.len(); open[open.len() - 1].0 = lines.len() - 1 }
+            first = false
+            if wants == 4 {
+                if b != '"' { return .None }
+                let to = past_string(text, i)
+                if to > n { return .None }
+                out.push(text[i..to])
+                i = to
+                while i < n && space(text.byte(i)) { i += 1 }
+                if i >= n || text.byte(i) != ':' { return .None }
+                out.push(": ")
+                i += 1
+                wants = 1
+                continue
+            }
+            if b == '[' { if short_list(text, i) is .Some((whole, to)) {
+                out.push(whole)
+                i = to
+                wants = 2
+                if open.len() == 0 { break }
+                continue
+            } }
+            if b == '{' || b == '[' {
+                if open.len() > 500 { return .None }
+                out.push(if b == '{' { "{" } else { "[" })
+                open.push((lines.len(), b == '['))
+                first = true
+                wants = if b == '{' { 4 } else { 1 }
+                i += 1
+                continue
+            }
+            let to = if b == '"' { past_string(text, i) } else { past_word(text, i) }
+            if to <= i || to > n { return .None }
+            out.push(text[i..to])
+            i = to
+            wants = 2
+        }
+        if open.len() == 0 { break }
+    }
+    while i < n { if !space(text.byte(i)) { return .None }; i += 1 }
+    lines.push(Line { from, to: out.len(), deep, close: 0 })
+    .Some(Laid { text: move out, lines: move lines, json: true })
+}
+
+/// Any text by its own lines, and JSON by its parts.
+fn lay_out(text: str) -> Laid {
+    if lay_json(text) is .Some(l) { return l }
+    let lines: Vec<Line> = []
+    let from = 0u64
+    for i in 0..text.len() { if text.byte(i) == '\n' { lines.push(Line { from, to: if i > from && text.byte(i - 1) == '\r' { i - 1 } else { i }, deep: 0, close: 0 }); from = i + 1 } }
+    lines.push(Line { from, to: text.len(), deep: 0, close: 0 })
+    Laid { text: text.clone(), lines: move lines }
+}
+
+/// The laid out text as one text, two spaces a step, the way other programs write it.
+fn Laid.whole(l: Laid) -> str {
+    if !l.json { return l.text.clone() }
+    let out = ""
+    for i in 0..l.lines.len() {
+        if i > 0 { out.push("\n") }
+        for _ in 0..l.lines[i].deep { out.push("  ") }
+        out.push(l.text[l.lines[i].from..l.lines[i].to])
+    }
+    out
+}
+
+/// A line on screen. A long one goes on below, and `first` says where it starts.
+@derive(Copy, Eq)
+pub struct Strip { pub line: u64, pub from: u64, pub to: u64, pub first: bool }
+
+pub struct Reading {
+    pub name: str = ""
+    pub kind: str = ""
+    pub none: bool = false
+    pub size: u64 = 0
+    pub laid: Laid = Laid {}
+    pub folded: std.Set<u64> = std.Set.new()
+    pub bits: Vec<Strip> = []
+    pub letters: u64 = 80
+    pub at: f32 = 0.0
+    pub find: str = ""
+    /// The lines that hold what is looked for, and which of them is the current one.
+    pub found: Vec<u64> = []
+    pub on: u64 = 0
+}
+
+priv fn reading_w(w: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(w - 80.0, 920.0), 320.0) }
+priv fn reading_h(h: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(h - 100.0, 760.0), 240.0) }
+priv fn page_h(h: f32) -> f32 { reading_h(h) - 48.0 - 1.0 }
+priv fn letters_in(w: f32) -> u64 { ((reading_w(w) - 60.0) / LETTER_W).to_u64() }
+
+/// Works out the lines on screen again, after folding or a change of the window.
+fn Reading.break_up(mut r: Reading) {
+    let out: Vec<Strip> = []
+    let i = 0u64
+    while i < r.laid.lines.len() {
+        let one = r.laid.lines[i]
+        let room = std.num.max<u64>(r.letters - std.num.min<u64>(r.letters, one.deep.to_u64() * 2), 20)
+        let from = one.from
+        let first = true
+        loop {
+            let to = from
+            let n = 0u64
+            let gap = 0u64
+            while to < one.to && n < room {
+                if r.laid.text.byte(to) == ' ' && n > room / 2 { gap = to + 1 }
+                to += 1
+                while to < one.to && r.laid.text.byte(to) & 0xc0 == 0x80 { to += 1 }
+                n += 1
+            }
+            // Between two words where there are any.
+            if to < one.to && gap > from { to = gap }
+            out.push(Strip { line: i, from, to, first })
+            first = false
+            from = to
+            if from >= one.to { break }
+        }
+        i = if r.folded.contains(i) { one.close } else { i }
+        i += 1
+    }
+    r.bits = move out
+}
+
+fn Reading.search(mut r: Reading) {
+    r.found = []
+    r.on = 0
+    if r.find == "" { return }
+    let want = std.text.lower(r.find)
+    for i in 0..r.laid.lines.len() {
+        let one = r.laid.lines[i]
+        if std.text.contains(std.text.lower(r.laid.text[one.from..one.to]), want) { r.found.push(i) }
+    }
+}
+
+/// Opens whatever hides the current match, and scrolls to it.
+fn Reading.reveal(mut r: Reading, h: f32) {
+    if r.on >= r.found.len() { return }
+    let line = r.found[r.on]
+    let hidden = false
+    for i in 0..line { if r.folded.contains(i) && r.laid.lines[i].close > line { let _ = r.folded.remove(i); hidden = true } }
+    if hidden { r.break_up() }
+    for k in 0..r.bits.len() { if r.bits[k].line == line {
+        let y = k.to_f32() * TALL
+        if y < r.at || y + TALL > r.at + page_h(h) - 24.0 { r.at = y - page_h(h) / 3.0 }
+        r.hold(h)
+        return
+    } }
+}
+
+fn Reading.hold(mut r: Reading, h: f32) {
+    let most = r.bits.len().to_f32() * TALL + 24.0 - page_h(h)
+    if r.at > most { r.at = most }
+    if r.at < 0.0 { r.at = 0.0 }
+}
+
+/// How SQL reaches the part of a JSON value that a line shows.
+fn path_to(r: Reading, line: u64, kind: bloodql.db.Kind) -> str {
+    let steps: Vec<(str, bool)> = []
+    let i = line
+    // The end of something has the path of its start.
+    for k in 0..line { if r.laid.lines[k].close == line { i = k } }
+    loop {
+        let one = r.laid.lines[i]
+        if one.deep == 0 { break }
+        let up = i
+        let before = 0u64
+        while up > 0 { up -= 1; let l = r.laid.lines[up]; if l.deep < one.deep { break }; if l.deep == one.deep && !(l.to > l.from && (r.laid.text.byte(l.from) == '}' || r.laid.text.byte(l.from) == ']')) { before += 1 } }
+        let above = r.laid.lines[up]
+        if r.laid.text.byte(above.to - 1) == '[' { steps.push(("$before", true)) } else { steps.push((r.laid.text[one.from + 1..past_string(r.laid.text, one.from) - 1].clone(), false)) }
+        i = up
+    }
+    let column = easy_name(kind, r.name)
+    let out = if kind == .Postgres { column.clone() } else { "$" }
+    for k in 0..steps.len() {
+        let name = steps[steps.len() - 1 - k].0.clone()
+        let number = steps[steps.len() - 1 - k].1
+        if kind == .Postgres {
+            out.push(if k + 1 == steps.len() { "->>" } else { "->" })
+            out.push(if number { name.clone() } else { bloodql.edits.literal(kind, .Some(name.clone())) })
+        } else { out.push(if number { "[$name]" } else { ".\"$name\"" }) }
+    }
+    if kind == .Postgres { return out }
+    if kind == .MySql { return "$column->>${bloodql.edits.literal(kind, .Some(out))}" }
+    if kind == .ClickHouse { return "JSON_VALUE($column, ${bloodql.edits.literal(kind, .Some(out))})" }
+    "$column->>${bloodql.edits.literal(kind, .Some(out))}"
+}
+
+/// The value a line shows, without its key and comma. Something that opens here comes with all that is in it.
+fn part_at(r: Reading, line: u64) -> str {
+    let one = r.laid.lines[line]
+    if !r.laid.json { return r.laid.text[one.from..one.to].clone() }
+    let from = one.from
+    if one.deep > 0 && r.laid.text.byte(from) == '"' {
+        let to = past_string(r.laid.text, from)
+        if to < one.to && r.laid.text.byte(to) == ':' { from = to + 2 }
+    }
+    let last = if one.close > 0 { one.close } else { line }
+    let to = r.laid.lines[last].to
+    if to > from && r.laid.text.byte(to - 1) == ',' { to -= 1 }
+    if one.close == 0 {
+        // A text is copied without its quotes when nothing in it is written in a special way.
+        if to > from + 1 && r.laid.text.byte(from) == '"' && !std.text.contains(r.laid.text[from..to], "\\") { return r.laid.text[from + 1..to - 1].clone() }
+        return r.laid.text[from..to].clone()
+    }
+    let out = r.laid.text[from..one.to].clone()
+    for i in line + 1..last + 1 {
+        out.push("\n")
+        for _ in one.deep..r.laid.lines[i].deep { out.push("  ") }
+        out.push(r.laid.text[r.laid.lines[i].from..(if i == last { to } else { r.laid.lines[i].to })])
+    }
+    out
+}
+
+priv fn among(all: [u64], one: u64) -> bool { for i in all { if i == one { return true } }; false }
+
+/// Whether a value is worth opening on its own.
+fn large(text: str, kind: str, room: f32) -> bool {
+    if std.text.starts_with(std.text.lower(kind), "json") { return text != "{}" && text != "[]" && text.len() > 0 }
+    if text.len().to_f32() * LETTER_W > room { return true }
+    for i in 0..text.len() { if text.byte(i) == '\n' { return true } }
+    false
+}
+
+/// Whether double click and Enter open the value instead of editing it in its narrow cell.
+fn reads_better(s: State) -> bool needs { bloodql.db.Engines } {
+    if s.column >= s.grid.columns.len() || s.selected >= total(s) { return false }
+    if s.screen == .Queries { return true }
+    let .Some(text) = shown(s, edit_at(s, s.selected), s.selected, s.column, false).text else { return false }
+    if std.text.starts_with(std.text.lower(s.grid.columns[s.column].kind), "json") { return text.len() > 2 }
+    std.text.contains(text, "\n") || is_start(s, s.selected, s.column)
+}
+
+/// Shows the chosen value on its own. What was looked for stays while stepping through rows.
+fn read_value(mut s: State) needs { bloodql.db.Engines } {
+    if s.column >= s.grid.columns.len() || s.selected >= total(s) { return }
+    let text = shown(s, edit_at(s, s.selected), s.selected, s.column, true).text
+    let find = match s.reading { .Some(r) => r.find.clone(), .None => "" }
+    let r = Reading { name: s.grid.columns[s.column].name.clone(), kind: s.grid.columns[s.column].kind.clone(), none: text is .None, laid: lay_out(text ?? "null"), size: (text ?? "").len(), letters: letters_in(s.win.w), find: move find }
+    r.break_up()
+    r.search()
+    r.reveal(s.win.h)
+    s.reading = .Some(move r)
+}
+
+fn change_reading(mut s: State, how: |mut Reading| -> ()) {
+    if std.mem.replace(mut s.reading, Option<Reading>.None) is .Some(r) {
+        let mine = move r
+        how(mut mine)
+        s.reading = .Some(move mine)
+    }
+}
+
+fn fit_reading(mut s: State) {
+    let letters = letters_in(s.win.w)
+    let h = s.win.h
+    if s.reading is .Some(r) { if r.letters == letters { return } } else { return }
+    change_reading(mut s) { mut r => r.letters = letters; r.break_up(); r.hold(h) }
+}
+
+fn fold_all(mut r: Reading, h: f32) {
+    let had = r.folded.len() > 0
+    r.folded = std.Set.new()
+    // The outermost one stays open, or there would be nothing left to see.
+    if !had { for i in 1..r.laid.lines.len() { if r.laid.lines[i].close > 0 { let _ = r.folded.insert(i) } } }
+    r.break_up()
+    r.hold(h)
+}
+
+priv fn size_of(n: u64) -> str { if n < 1000 { "$n characters" } else if n < 1_000_000 { "${n / 1000}.${n / 100 % 10} KB" } else { "${n / 1_000_000}.${n / 100_000 % 10} MB" } }
+
+@derive(Copy, Eq)
+priv enum Hue { Key, Text, Number, Word, Plain }
+
+/// The colours of one line of JSON, as pieces that cover all of it.
+priv fn hues(text: str, one: Line) -> Vec<(u64, Hue)> {
+    let out: Vec<(u64, Hue)> = []
+    let i = one.from
+    while i < one.to {
+        let b = text.byte(i)
+        if b == '"' {
+            let to = std.num.min<u64>(past_string(text, i), one.to)
+            out.push((to, if i == one.from && to < one.to && text.byte(to) == ':' { .Key } else { .Text }))
+            i = to
+        } else {
+            let to = past_word(text, i)
+            if to > i { out.push((to, if b >= 'a' { .Word } else { .Number })); i = to } else { out.push((i + 1, .Plain)); i += 1 }
+        }
+    }
+    out
+}
+
+fn reading_id() -> ui.Id { ui.key("root").child("value-place").child("value-sheet").child("value-page") }
+
+fn reading_sheet(s: State, r: Reading, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let mono = ink(mut v, 12.0, bloodql.theme.MONO, t.dim)
+    let clip = v.style(ui.Style { clip_children: true })
+    let key = ink(mut v, FACE, bloodql.theme.MONO, t.ink)
+    let quote = ink(mut v, FACE, bloodql.theme.MONO, if r.laid.json { t.quote } else { t.ink })
+    let number = ink(mut v, FACE, bloodql.theme.MONO, t.number)
+    let word = ink(mut v, FACE, bloodql.theme.MONO, t.word)
+    let plain = ink(mut v, FACE, bloodql.theme.MONO, if r.laid.json { t.dim } else if r.none { t.dim } else { t.ink })
+    let opens = v.style(ui.Style { hover_bg: .Some(t.hover), cursor: .Some(.Pointer) })
+    let still = v.style(ui.Style { hover_bg: .Some(t.hover), cursor: .Some(.Default) })
+    let hit = v.style(ui.Style { bg: .Some(t.hover), cursor: .Some(.Default) })
+    let here = v.style(ui.Style { bg: .Some(t.select), cursor: .Some(.Default) })
+    let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let w = reading_w(v.vp().w)
+    let h = reading_h(v.vp().h)
+    let page = page_h(v.vp().h)
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
+    v.col("value-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("value-sheet", ui.Box { w: fixed(w), h: fixed(h), style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 11.0, bottom: 0.0 } }) { mut v =>
+                v.text("name", r.name, title)
+                v.text("kind", r.kind, mono)
+                if !r.none { v.text("size", size_of(r.size), dim) }
+                v.spacer("push", .Fill, fixed(1.0))
+                let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 0.0) })
+                let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if r.find == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.SANS) })
+                v.row("find", ui.Box { w: fixed(190.0), h: fixed(28.0), align: .Center, style: box }) { mut v =>
+                    v.field("text", "Find", r.find, ui.FieldSpec { h: fixed(26.0), style: typed }) { move text => .ReadFind(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .ReadNext(1))
+                    v.on_key(.Enter, ui.Mods { shift: true }, .ReadNext(-1))
+                    if r.find != "" { v.text("count", if r.found.len() == 0 { "None" } else { "${r.on + 1} of ${r.found.len()}" }, dim); v.spacer("end", fixed(5.0), fixed(1.0)) }
+                }
+                if r.laid.json && r.laid.lines.len() > 3 { button(mut v, t, "fold", if r.folded.len() > 0 { "Unfold" } else { "Fold" }, false, .ReadFoldAll) }
+                if s.screen == .Data && locked(s) is .None { button(mut v, t, "edit", "Edit", false, .ReadEdit) }
+                if !r.none { button(mut v, t, "copy", "Copy", false, .ReadCopy) }
+                v.row("close", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: round }) { mut v =>
+                    v.on_click(.Close)
+                    bloodql.icons.draw(mut v, "icon", .Close, 13.0, t.mid)
+                }
+            }
+            rule(mut v, "line", t.line)
+            let first = (std.num.max<f32>(r.at - 12.0, 0.0) / TALL).to_u64()
+            let end = std.num.min<u64>(first + (page / TALL).to_u64() + 2, r.bits.len())
+            v.stack("value-page", ui.Box { h: fixed(page), style: clip }) { mut v =>
+                for k in first..end {
+                    let bit = r.bits[k]
+                    let one = r.laid.lines[bit.line]
+                    let mine = if r.found.len() > 0 && r.on < r.found.len() && r.found[r.on] == bit.line { here } else if among(r.found, bit.line) { hit } else if one.close > 0 { opens } else { still }
+                    v.col_at("at", k, ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 12.0 + k.to_f32() * TALL - r.at, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.row("line", ui.Box { h: fixed(TALL), align: .Center, pad: ui.Insets { left: 14.0 + one.deep.to_f32() * STEP_IN, top: 0.0, right: 0.0, bottom: 0.0 }, style: mine }) { mut v =>
+                            v.row("arrow", ui.Box { w: fixed(18.0), align: .Center }) { mut v => if bit.first && one.close > 0 { bloodql.icons.draw(mut v, "icon", if r.folded.contains(bit.line) { .Right } else { .Down }, 11.0, t.dim) } else { v.spacer("none", fixed(1.0), fixed(1.0)) } }
+                            if r.laid.json {
+                                let from = one.from
+                                let n = 0u64
+                                for (to, hue) in hues(r.laid.text, one) {
+                                    let a = std.num.max<u64>(from, bit.from)
+                                    let b = std.num.min<u64>(to, bit.to)
+                                    if a < b { v.text("p$n", r.laid.text[a..b], match hue { .Key => key, .Text => quote, .Number => number, .Word => word, .Plain => plain }) }
+                                    n += 1
+                                    from = to
+                                }
+                                if r.folded.contains(bit.line) && bit.to == one.to { v.text("folded", " … ${if r.laid.text.byte(one.to - 1) == '[' { "]" } else { "}" }}", plain) }
+                            } else { v.text("words", r.laid.text[bit.from..bit.to], plain) }
+                        }
+                        let line = bit.line
+                        let folds = one.close > 0
+                        v.on_input { move e => match e.kind {
+                            .Down { button: .Right, .. } => .Send(.Menu { about: .Part(line), x: e.rect.x + e.x, y: e.rect.y + e.y })
+                            .Down { button: .Left, .. } => if folds { .Send(.ReadFold(line)) } else { .Send(.ReadFocus) }
+                            _ => .Pass
+                        } }
+                    }
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => .Send(.ReadScroll(dy))
+                    .Key { key, .. } => {
+                        if e.mods.cmd || e.mods.ctrl { return if key is .Char { ch: 'c' } { .Send(.ReadCopy) } else if key is .Char { ch: 'f' } { .Send(.ReadSearch) } else { .Pass } }
+                        match key {
+                            .Down => .Send(.ReadStep(1))
+                            .Up => .Send(.ReadStep(-1))
+                            .PageDown => .Send(.ReadScroll(page - TALL))
+                            .PageUp => .Send(.ReadScroll(TALL - page))
+                            .Home => .Send(.ReadScroll(-1.0e9))
+                            .End => .Send(.ReadScroll(1.0e9))
+                            .Escape | .Enter | .Space => .Send(.Close)
+                            _ => .Take
+                        }
+                    }
+                    .Text { .. } => .Take
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+test "VALUE-01 JSON is laid out over lines and nothing in it changes" {
+    let .Some(l) = lay_json(" {\"a\":{\"b\" : [1,2.50, \"x, y\"],\"c\":{}},\"d\":[{\"e\":null}],\"f\":\"q\\\"}\",\"g\":12345678901234567890.10} ") else { assert false; return }
+    assert l.whole() == "{\n  \"a\": {\n    \"b\": [1, 2.50, \"x, y\"],\n    \"c\": {}\n  },\n  \"d\": [\n    {\n      \"e\": null\n    }\n  ],\n  \"f\": \"q\\\"}\",\n  \"g\": 12345678901234567890.10\n}"
+    assert l.lines[0].close == l.lines.len() - 1
+    // Laying it out twice gives the same.
+    let .Some(again) = lay_json(l.whole()) else { assert false; return }
+    assert again.whole() == l.whole()
+    for text in ["", "hello", "[INFO] started", "{abc}", "{\"a\" 1}", "{\"a\":1", "[1}", "{\"a\":1} x", "{,}", "[1,]", "{\"a\":}"] { assert text == "" || lay_json(text) is .None }
+    assert lay_out("one\r\ntwo\n").lines.len() == 3
+}
+
+test "VALUE-02 long lines go on below, folds hide lines, and a match opens its fold" {
+    let words = ""
+    for _ in 0..40 { words.push("wörd ") }
+    let r = Reading { name: "doc", laid: lay_out("{\"a\":{\"b\":\"$words\",\"list\":[{\"x\":1},{\"x\":2}]},\"z\":true}"), letters: 60 }
+    r.break_up()
+    let all = r.bits.len()
+    assert all > r.laid.lines.len()
+    for b in r.bits { assert b.to - b.from <= 80 }
+    fold_all(mut r, 700.0)
+    assert r.bits.len() == 4
+    r.find = "\"x\": 2"
+    r.search()
+    r.reveal(700.0)
+    assert r.found.len() == 1 && r.bits.len() > 4
+    let line = r.found[0]
+    assert path_to(r, line, .Postgres) == "doc->'a'->'list'->1->>'x'"
+    assert path_to(r, line, .MySql) == "doc->>'$.\"a\".\"list\"[1].\"x\"'"
+    assert part_at(r, line) == "2"
+}

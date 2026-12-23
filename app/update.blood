@@ -63,6 +63,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
 fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { bloodql.db.Engines } {
     leave(mut s)
     s.answer = ""
+    s.trail = []
     remember_password(mut s, c.id, password)
     let secret = if password == "" { known_password(s, c.id) } else { password.clone() }
     s.session = bloodql.db.Engines.open(c.kind.number(), c.target(), secret, c.id, c.ssh, c.ssh_key)
@@ -311,6 +312,8 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Random } {
 /// Takes a message, and then brings up to date what depends on the size and the text.
 fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let before = s.undone_count
+    // A tip belongs to where the pointer rests, and goes with the first thing somebody does.
+    if s.tip is .Some(_) { match msg { .Tip(_) | .Woke | .Tick | .Beat | .UndoneOver(_) => (), _ => s.tip = .None } }
     if wants_whole(msg) && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .Some(msg)) } else { react(mut s, move msg, mut c) }
     // What waited for the whole row goes on, unless somebody has moved to another one since.
     if s.full != 0 && s.after_full is .Some(m) {
@@ -320,6 +323,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     }
     if s.row_open && s.wants_full == 0 && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .None) }
     more_rows(mut s)
+    fit_reading(mut s)
     if s.again && !still_reading(s) { s.again = false; if s.problem == "" { tell(mut s, "Up to date") } }
     // Long enough to read, and longer when it can be taken back.
     if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else { 2_400 }), .UndoneOver(u.number)) } }
@@ -362,7 +366,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.selected = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
             s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h), rows, view_h)
         }
-        .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { open_table(mut s, i) }
+        .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { s.trail = []; open_table(mut s, i); if s.table == .Some(i) && !is_other(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
         .Sort(i) => {
             if s.screen == .Queries { return }
             if s.sorted != i || s.sort == .None { s.sort = .Up } else if s.sort == .Up { s.sort = .Down } else { s.sort = .None }
@@ -379,7 +383,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.pressed_at = now
             s.selected = row
             s.column = column
-            if twice && s.screen == .Data { c.send(.Begin(.None)) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+            if twice && reads_better(s) { c.send(.Read) } else if twice && s.screen == .Data { c.send(.Begin(.None)) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         }
         .Begin(first) => begin(mut s, first, mut c)
         .Draft(text) => {
@@ -548,6 +552,33 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             c.after(std.time.Duration { ns: 0 }, .FocusMenu)
         }
         .Menu { about, x, y } => { open_menu(mut s, about, x, y); c.after(std.time.Duration { ns: 0 }, .FocusMenu) }
+        .Read => { read_value(mut s); c.after(std.time.Duration { ns: 0 }, .ReadFocus) }
+        .ReadFocus => if s.reading is .Some(_) { c.focus(reading_id()) }
+        .ReadSearch => c.focus(ui.key("root").child("value-place").child("value-sheet").child("title").child("find").child("text"))
+        .ReadCopy => if s.reading is .Some(r) { let text = r.laid.whole(); copy_out(mut s, text, "Copied the value") }
+        .ReadEdit => { s.reading = .None; begin(mut s, .None, mut c) }
+        .ReadFoldAll => { let h = s.win.h; change_reading(mut s) { mut r => fold_all(mut r, h) } }
+        .ReadFold(line) => { let h = s.win.h; change_reading(mut s) { mut r => if !r.folded.remove(line) { let _ = r.folded.insert(line) }; r.break_up(); r.hold(h) }; c.after(std.time.Duration { ns: 0 }, .ReadFocus) }
+        .ReadScroll(by) => { let h = s.win.h; change_reading(mut s) { mut r => r.at += by; r.hold(h) } }
+        .ReadFind(text) => { let h = s.win.h; change_reading(mut s) { mut r => r.find = text.clone(); r.search(); r.reveal(h) } }
+        .ReadNext(by) => { let h = s.win.h; change_reading(mut s) { mut r => if r.found.len() > 0 { let n = r.found.len().to_i64(); r.on = ((r.on.to_i64() + by + n) % n).to_u64(); r.reveal(h) } } }
+        .ReadStep(by) => {
+            let to = s.selected.to_i64() + by
+            if to < 0 || to >= rows.to_i64() { return }
+            s.selected = to.to_u64()
+            let view_h = table_height(s.win.h - (if s.screen == .Queries { code_height(s.win.h) + EDGE } else { 0.0 }))
+            s.at = bloodql.scroll.reveal(s.at, s.selected, view_h)
+            c.send(.Read)
+        }
+        .ReadPart(line, path) => {
+            let kind = kind_of(s)
+            let text = match s.reading { .Some(r) => if path { path_to(r, line, kind) } else { part_at(r, line) }, .None => "" }
+            copy_out(mut s, text, if path { "Copied the path" } else { "Copied the value" })
+        }
+        .Follow => follow_cell(mut s)
+        .FollowField(i) => if i < s.fields.len() { let f = s.fields[i].clone(); go_along(mut s, f, .None) }
+        .GoBack => go_back(mut s)
+        .Tip(tip) => s.tip = tip.clone()
         .FocusMenu => if s.pop is .Some(_) { c.focus(ui.key("root").child("menu-down").child("menu")) }
         .Switcher => if s.connections.len() == 0 { react(mut s, .Connections, mut c) } else { open_switcher(mut s); c.after(std.time.Duration { ns: 0 }, .FocusMenu) }
         .MenuClose => { close_menu(mut s, mut c) }
@@ -630,6 +661,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Close => {
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
+            if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
             if s.wants_save != 0 { return }
             close_form(mut s)
             s.plan = .None
@@ -734,7 +766,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .MapTyping(name) => s.map.typing = .Some(move name)
         .MapKeep => { if s.map.typing is .Some(name) { if bloodql.diagram.flat(name) != "" { keep_view(mut s, name.clone()); s.map.typing = .None } } }
         .MapCopy(sql) => { let text = map_text(s, sql); copy_out(mut s, text, if sql { "Copied as SQL" } else { "Copied as Mermaid" }); s.map.menu = false }
-        .OpenRows(i) => open_table(mut s, i)
+        .OpenRows(i) => { s.trail = []; open_table(mut s, i) }
         .Keep => keep_query(mut s)
         .NewQuery => { new_query(mut s, ""); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenQuery(i) => { open_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }

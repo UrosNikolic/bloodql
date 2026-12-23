@@ -10,6 +10,7 @@ import concurrent.futures
 import json
 import os
 import re
+import sqlite3
 import socket
 import statistics
 import struct
@@ -431,7 +432,7 @@ def table_tools(display, mouse, system, env):
         confirm("COPY-02", "Copy row takes every value", clipboard().split("\t") == ["3", "23758", "paid", "206.86", "NL", "", "2026-12-22 23:56:55"])
 
         before = picture()
-        mouse.move(416, 111)
+        mouse.move(422, 111)
         mouse.button(1)
         for x in range(416, 500, 4):
             mouse.move(x, 111)
@@ -589,6 +590,65 @@ def saved_queries(display, mouse, system, env):
         click(1328, 68)
         confirm("SAVED-04", "A deleted query is kept aside", queries() == ["Late orders.sql"] and len(os.listdir(f"{home}/queries/deleted")) == 1)
         confirm("RUN-01", "The app is still running after using saved queries", run.alive())
+
+
+def schema_diagram(display, mouse, system, env):
+    """Five hundred linked tables, moved about with the mouse."""
+    path = os.path.join(display.folder, "big.db")
+    with sqlite3.connect(path) as shop:
+        for i in range(500):
+            shop.execute(f"create table t{i:04} (id integer primary key, parent int references t{i // 3:04}, a text, b text, c numeric)")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+
+    def start(run):
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+
+    with Run(display, "--empty") as run:
+        start(run)
+        subprocess.run(["wtype", "-s", "150", "--", path], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(33, 125)
+        time.sleep(0.8)
+        # A table from the list comes to the middle of what is left beside the panel.
+        mouse.click(180, 215)
+        time.sleep(0.4)
+        near = display.picture()
+        confirm("MAP-05", "A table picked in the list is lit up in the diagram", sum(near.at(718, 400)) + sum(near.at(718, 401)) > 600)
+        first = len(run.frames())
+        mouse.move(700, 414)
+        mouse.button(1)
+        for step in range(1, 121):
+            mouse.move(700 - step, 414 + step)
+            time.sleep(1 / 120)
+        mouse.button(0)
+        time.sleep(0.3)
+        frames = run.frames()[first:]
+        gaps = sorted(b - a for a, b in zip(frames, frames[1:]))
+        check("MAP-06", "Dragging a table among 500, middle frame time", round(gaps[len(gaps) // 2], 1), 17, "ms")
+        moved = display.picture()
+        confirm("MAP-05", "The table went with the mouse", sum(moved.at(598, 520)) + sum(moved.at(598, 521)) > 600)
+        places = open(glob.glob(f"{home}/places/*.tsv")[0]).read()
+        first = len(run.frames())
+        for step in range(120):
+            mouse.wheel(8)
+            time.sleep(1 / 120)
+        gaps = sorted(b - a for a, b in zip(run.frames()[first:], run.frames()[first + 1:]))
+        check("MAP-06", "Moving over 500 tables, middle frame time", round(gaps[len(gaps) // 2], 1), 17, "ms")
+    with Run(display, "--empty") as run:
+        start(run)
+        mouse.click(500, 395)
+        time.sleep(1.2)
+        mouse.click(33, 125)
+        time.sleep(0.8)
+        mouse.click(1385, 860)
+        time.sleep(0.4)
+        confirm("MAP-07", "Tidy up puts the moved table back, and that is kept", open(glob.glob(f"{home}/places/*.tsv")[0]).read() != places)
+        confirm("RUN-01", "The app is still running after using the diagram", run.alive())
 
 
 def row_editing(display, mouse, system, env):
@@ -875,6 +935,7 @@ def main():
         (None, table_tools),
         (None, query_editor),
         (None, saved_queries),
+        (None, schema_diagram),
         (None, row_editing),
         (None, connection_form),
         (None, ask_for_a_password),

@@ -1,0 +1,258 @@
+/// The schema as a picture: where every table goes, and how the links between them run.
+namespace bloodql.diagram
+
+pub const WIDTH: f32 = 236.0
+pub const HEAD: f32 = 36.0
+pub const LINE: f32 = 24.0
+priv const FOOT: f32 = 8.0
+priv const GAP_X: f32 = 96.0
+priv const GAP_Y: f32 = 32.0
+
+pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub unique: bool, pub linked: bool }
+
+pub struct Node { pub schema: str, pub name: str, pub fields: Vec<Field> = [], pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+pub fn Node.height(n: Node) -> f32 { HEAD + n.fields.len().to_f32() * LINE + FOOT }
+
+/// A foreign key, from the column that holds it to the column it points at.
+@derive(Copy, Eq)
+pub struct Link { pub from: u64, pub field: u64, pub to: u64, pub target: u64 }
+
+pub struct Diagram { pub nodes: Vec<Node> = [], pub links: Vec<Link> = [] }
+
+/// Lists every column of every table, with what it points at.
+pub fn statement(kind: bloodql.db.Kind) -> bloodql.db.Statement {
+    bloodql.db.Statement.of(match kind {
+        .Sqlite => "select '', m.name, c.name, lower(c.type), c.\"notnull\" = 0 and c.pk = 0, c.pk > 0, exists (select 1 from pragma_index_list(m.name) i where i.\"unique\" and (select count(*) from pragma_index_info(i.name)) = 1 and (select x.name from pragma_index_info(i.name) x) = c.name), '', f.\"table\", coalesce(f.\"to\", (select p.name from pragma_table_info(f.\"table\") p where p.pk = 1)) from sqlite_schema m join pragma_table_info(m.name) c left join pragma_foreign_key_list(m.name) f on f.\"from\" = c.name where m.type in ('table', 'view') and m.name not like 'sqlite^_%' escape '^' order by m.name, c.cid"
+        _ => "select n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)), exists (select 1 from pg_catalog.pg_index i where i.indrelid = c.oid and i.indisunique and i.indnatts = 1 and i.indkey[0] = a.attnum), fn.nspname, fc.relname, fa.attname from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped left join pg_catalog.pg_constraint k on k.conrelid = c.oid and k.contype = 'f' and k.conparentid = 0 and a.attnum = any(k.conkey) left join pg_catalog.pg_class fc on fc.oid = k.confrelid left join pg_catalog.pg_namespace fn on fn.oid = fc.relnamespace left join pg_catalog.pg_attribute fa on fa.attrelid = k.confrelid and fa.attnum = k.confkey[array_position(k.conkey, a.attnum)] where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' order by n.nspname <> 'public', n.nspname, c.relname, a.attnum"
+    })
+}
+
+pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
+    let out = Diagram {}
+    // What each link points at, looked up once every table is known.
+    let targets: Vec<(u64, u64, str, str, str)> = []
+    let places: std.Map<str, u64> = std.Map.new()
+    for r in 0..rows {
+        let get = bloodql.db.cell(result, r, 0) ?? ""
+        let name = bloodql.db.cell(result, r, 1) ?? ""
+        let last = out.nodes.len()
+        if last == 0 || out.nodes[last - 1].name != name || out.nodes[last - 1].schema != get {
+            places.insert("$get\n$name", last)
+            out.nodes.push(Node { schema: move get, name: move name })
+        }
+        let n = out.nodes.len() - 1
+        let column = bloodql.db.cell(result, r, 2) ?? ""
+        let to = bloodql.db.cell(result, r, 8)
+        let k = out.nodes[n].fields.len()
+        // A column with two foreign keys comes twice.
+        if k > 0 && out.nodes[n].fields[k - 1].name == column {
+            k -= 1
+        } else {
+            out.nodes[n].fields.push(Field { name: move column, kind: bloodql.db.cell(result, r, 3) ?? "", nullable: bloodql.catalog.yes(bloodql.db.cell(result, r, 4)), primary: bloodql.catalog.yes(bloodql.db.cell(result, r, 5)), unique: bloodql.catalog.yes(bloodql.db.cell(result, r, 6)), linked: to is .Some(_) })
+        }
+        if to is .Some(table) { targets.push((n, k, bloodql.db.cell(result, r, 7) ?? "", table.clone(), bloodql.db.cell(result, r, 9) ?? "")) }
+    }
+    for i in 0..targets.len() {
+        let (from, field, schema, table, column) = targets[i].clone()
+        let to = places.get("$schema\n$table") catch { _ => continue }
+        let target = 0u64
+        for k in 0..out.nodes[to].fields.len() { if out.nodes[to].fields[k].name == column { target = k } }
+        out.links.push(Link { from, field, to, target })
+    }
+    out
+}
+
+/// Puts tables in columns, with the ones others point at on the left. The same tables always end up in the same places.
+pub fn arrange(mut d: Diagram) {
+    let count = d.nodes.len()
+    let depth: Vec<u64> = []
+    let linked: Vec<bool> = []
+    let area = 0.0f32
+    for i in 0..count {
+        depth.push(0)
+        linked.push(false)
+        area += (d.nodes[i].height() + GAP_Y) * (WIDTH + GAP_X)
+    }
+    for l in d.links { if l.from != l.to { linked[l.from] = true; linked[l.to] = true } }
+    // Pushes each table right of what it points at. Circles stop after a few rounds.
+    for _round in 0..12 {
+        let moved = false
+        for l in d.links {
+            if l.from != l.to && depth[l.from] <= depth[l.to] && depth[l.to] < 12 {
+                depth[l.from] = depth[l.to] + 1
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    let deepest = 0u64
+    for i in 0..count { if linked[i] && depth[i] > deepest { deepest = depth[i] } }
+    // About as tall as a screen is to its width, however many tables there are.
+    let tall = std.f32.sqrt(area / 1.7)
+    for i in 0..count { if d.nodes[i].height() > tall { tall = d.nodes[i].height() } }
+    let x = 0.0f32
+    for level in 0..deepest + 2 {
+        let list: Vec<u64> = []
+        for i in 0..count {
+            let here = if linked[i] { depth[i] == level && level <= deepest } else { level == deepest + 1 }
+            if here { list.push(i) }
+        }
+        if list.len() == 0 { continue }
+        if level > 0 && level <= deepest { by_neighbours(d, mut list) }
+        let y = 0.0f32
+        for i in list {
+            let h = d.nodes[i].height()
+            if y > 0.0 && y + h > tall {
+                y = 0.0
+                x += WIDTH + GAP_X
+            }
+            d.nodes[i].x = x
+            d.nodes[i].y = y
+            y += h + GAP_Y
+        }
+        x += WIDTH + GAP_X
+    }
+}
+
+/// Sorts tables by how high the ones they point at are, which keeps lines short.
+priv fn by_neighbours(d: Diagram, mut list: Vec<u64>) {
+    let height: Vec<f32> = []
+    for i in list {
+        let sum = 0.0f32
+        let n = 0.0f32
+        for l in d.links { if l.from == i && l.to != i { sum += d.nodes[l.to].y; n += 1.0 } }
+        height.push(if n > 0.0 { sum / n } else { 0.0 })
+    }
+    for i in 1..list.len() {
+        let k = i
+        while k > 0 && height[k] < height[k - 1] {
+            let a = height[k]
+            height[k] = height[k - 1]
+            height[k - 1] = a
+            let b = list[k]
+            list[k] = list[k - 1]
+            list[k - 1] = b
+            k -= 1
+        }
+    }
+}
+
+/// The corners around every table: left, top, right, bottom.
+pub fn bounds(d: Diagram) -> (f32, f32, f32, f32) {
+    if d.nodes.len() == 0 { return (0.0, 0.0, 1.0, 1.0) }
+    let left = 1.0e9f32
+    let top = 1.0e9f32
+    let right = -1.0e9f32
+    let bottom = -1.0e9f32
+    for n in d.nodes {
+        if n.x < left { left = n.x }
+        if n.y < top { top = n.y }
+        if n.x + WIDTH > right { right = n.x + WIDTH }
+        if n.y + n.height() > bottom { bottom = n.y + n.height() }
+    }
+    (left, top, right, bottom)
+}
+
+/// The table at a point, the one drawn last first.
+pub fn node_at(d: Diagram, x: f32, y: f32) -> Option<u64> {
+    let n = d.nodes.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if x >= d.nodes[i].x && x < d.nodes[i].x + WIDTH && y >= d.nodes[i].y && y < d.nodes[i].y + d.nodes[i].height() { return .Some(i) }
+    }
+    .None
+}
+
+/// How a link runs: out of one side of a table, down a gap, and into a side of the other.
+@derive(Copy, Eq)
+pub struct Route { pub x0: f32, pub y0: f32, pub mid: f32, pub x1: f32, pub y1: f32, pub out_right: bool, pub in_right: bool }
+
+pub fn route(d: Diagram, i: u64) -> Route {
+    let l = d.links[i]
+    let ax = d.nodes[l.from].x
+    let bx = d.nodes[l.to].x
+    let y0 = d.nodes[l.from].y + HEAD + (l.field.to_f32() + 0.5) * LINE
+    let y1 = d.nodes[l.to].y + HEAD + (l.target.to_f32() + 0.5) * LINE
+    // Lines in the same gap are spread out, so they can be told apart.
+    let spread = ((i % 7).to_f32() - 3.0) * 7.0
+    if ax > bx + WIDTH + 24.0 {
+        Route { x0: ax, y0, mid: ax - GAP_X / 2.0 + spread, x1: bx + WIDTH, y1, out_right: false, in_right: true }
+    } else if bx > ax + WIDTH + 24.0 {
+        Route { x0: ax + WIDTH, y0, mid: bx - GAP_X / 2.0 + spread, x1: bx, y1, out_right: true, in_right: false }
+    } else {
+        let far = if ax > bx { ax } else { bx }
+        Route { x0: ax + WIDTH, y0, mid: far + WIDTH + GAP_X / 2.0 + spread, x1: bx + WIDTH, y1, out_right: true, in_right: true }
+    }
+}
+
+/// The places somebody chose, one table a line.
+pub fn write_places(d: Diagram) -> str {
+    let out = ""
+    for n in d.nodes { out.push("${std.text.replace(n.schema, "\t", " ")}\t${std.text.replace(n.name, "\t", " ")}\t${n.x.to_i64()}\t${n.y.to_i64()}\n") }
+    out
+}
+
+/// Puts tables where they were. New ones keep the place they were given.
+pub fn read_places(mut d: Diagram, text: str) {
+    let known: std.Map<str, (f32, f32)> = std.Map.new()
+    for line in std.text.split(text, "\n") {
+        let parts = std.text.split(line, "\t")
+        if parts.len() != 4 { continue }
+        let x = std.num.parse_i64(parts[2]) catch { _ => continue }
+        let y = std.num.parse_i64(parts[3]) catch { _ => continue }
+        known.insert("${parts[0]}\t${parts[1]}", (x.to_f32(), y.to_f32()))
+    }
+    for i in 0..d.nodes.len() {
+        let (x, y) = known.get("${d.nodes[i].schema}\t${d.nodes[i].name}") catch { _ => continue }
+        d.nodes[i].x = x
+        d.nodes[i].y = y
+    }
+}
+
+priv fn table(name: str, fields: u64) -> Node {
+    let n = Node { schema: "", name: name.clone() }
+    for i in 0..fields { n.fields.push(Field { name: "f$i", kind: "int", nullable: false, primary: i == 0, unique: false, linked: false }) }
+    n
+}
+
+test "MAP-01 tables never overlap, and stand right of what they point at" {
+    let d = Diagram {}
+    for i in 0..60 { d.nodes.push(table("t$i", 2 + i * 7 % 13)) }
+    for i in 1..50 { d.links.push(Link { from: i, field: 1, to: i / 4, target: 0 }) }
+    // A circle and a table that points at itself.
+    d.links.push(Link { from: 0, field: 1, to: 49, target: 0 })
+    d.links.push(Link { from: 7, field: 1, to: 7, target: 0 })
+    arrange(mut d)
+    for i in 0..60 {
+        for k in 0..i {
+            let apart = d.nodes[i].x >= d.nodes[k].x + WIDTH || d.nodes[k].x >= d.nodes[i].x + WIDTH || d.nodes[i].y >= d.nodes[k].y + d.nodes[k].height() || d.nodes[k].y >= d.nodes[i].y + d.nodes[i].height()
+            assert apart
+        }
+    }
+    let first = write_places(d)
+    arrange(mut d)
+    assert write_places(d) == first
+    let (left, top, right, bottom) = bounds(d)
+    assert left == 0.0 && top == 0.0
+    assert (right - left) / (bottom - top) > 0.6 && (right - left) / (bottom - top) < 5.0
+}
+
+test "MAP-02 a moved table stays where it was put" {
+    let d = Diagram {}
+    d.nodes.push(table("a", 2))
+    d.nodes.push(table("b", 2))
+    d.links.push(Link { from: 1, field: 1, to: 0, target: 0 })
+    arrange(mut d)
+    assert d.nodes[1].x > d.nodes[0].x + WIDTH
+    d.nodes[0].x = -340.0
+    let kept = write_places(d)
+    d.nodes.push(table("c", 2))
+    arrange(mut d)
+    read_places(mut d, kept)
+    read_places(mut d, "nonsense\na\tb\n\ta\tx\ty\n")
+    assert d.nodes[0].x == -340.0
+    assert node_at(d, -330.0, d.nodes[0].y + 5.0) == .Some(0)
+    let r = route(d, 0)
+    assert !r.out_right && r.in_right && r.x1 == -340.0 + WIDTH && r.x0 == d.nodes[1].x
+}

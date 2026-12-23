@@ -1712,6 +1712,99 @@ letters
         confirm("BOARD-34", "A board with 120 tiles scrolls", run.alive() and first != below)
 
 
+def scheduling(display, mouse, system, env):
+    """A query and a board are scheduled with the mouse. The system's own timers are a stand-in here."""
+    import sqlite3
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    home = display.env["BLOODQL_HOME"]
+    tools = os.path.join(home, "stand-in")
+    for folder in ("queries", "boards", "stand-in"):
+        os.makedirs(os.path.join(home, folder), exist_ok=True)
+    told = os.path.join(home, "told")
+    for name in ("systemctl", "notify-send"):
+        with open(os.path.join(tools, name), "w") as f:
+            # The system takes its time, and the window must not wait for it.
+            f.write(f'#!/bin/sh\n[ {name} = systemctl ] && sleep 0.4\necho {name} "$@" >> {told}\n')
+        os.chmod(os.path.join(tools, name), 0o755)
+    display.env["PATH"] = tools + ":" + display.env.get("PATH", os.environ["PATH"])
+    display.env["XDG_CONFIG_HOME"] = os.path.join(home, "xdg")
+    with open(os.path.join(home, "queries", "Late orders.sql"), "w") as f:
+        f.write("select 1 as late")
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('query = "Late orders"\n')
+    file = os.path.join(home, "shop.db")
+    sqlite3.connect(file).execute("create table orders (id integer)").connection.close()
+    plans = os.path.join(home, "schedules.toml")
+
+    def read(path):
+        if not os.path.exists(path):
+            return ""
+        with open(path) as f:
+            return f.read()
+
+    def until(what, seconds=5):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*QUERIES_SCREEN)
+        time.sleep(0.8)
+        picture("plan-button")
+        mouse.click(*SCHEDULE_BUTTON)
+        time.sleep(0.6)
+        picture("plan-new")
+        mouse.click(764, 267)
+        mouse.click(952, 313)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "a", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "150", "7:75"], env=display.env, check=True)
+        time.sleep(0.3)
+        picture("plan-wrong")
+        display.keys("BackSpace", "BackSpace")
+        subprocess.run(["wtype", "-s", "150", "15"], env=display.env, check=True)
+        time.sleep(0.2)
+        mouse.click(966, 452)
+        time.sleep(0.4)
+        picture("plan-filled")
+        mouse.click(969, 667)
+        time.sleep(0.3)
+        picture("plan-saving")
+        busy = display.picture().area(429, 100, 1029, 700)
+        until(lambda: "restart bloodql-" in read(told))
+        time.sleep(0.4)
+        picture("plan-saved")
+        text = read(plans)
+        units = os.path.join(home, "xdg", "systemd", "user")
+        good = 'cron = "15 7 * * 1-5"' in text and 'then = "notify"' in text and os.path.isdir(units) and len(os.listdir(units)) == 2 and "enable bloodql-" in read(told)
+        confirm("SCHED-16", "A query is scheduled with the mouse", good)
+        confirm("SCHED-16", "The window goes on while the system answers", busy != display.picture().area(429, 100, 1029, 700))
+        mouse.click(SCHEDULE_BUTTON[0] - 40, SCHEDULE_BUTTON[1])
+        time.sleep(0.6)
+        picture("plan-again")
+        mouse.click(550, 667)
+        ran = until(lambda: "notify-send --app-name=BloodQL -- Late orders 1 row" in read(told))
+        time.sleep(0.4)
+        picture("plan-ran")
+        confirm("SCHED-16", "Run now runs it once", ran and read(told).count("notify-send") == 1)
+        mouse.click(470, 680)
+        gone = until(lambda: "disable --now" in read(told))
+        picture("plan-gone")
+        confirm("SCHED-16", "Remove takes it back from the system", gone and "[[schedule]]" not in read(plans) and not os.listdir(units))
+
+
 def filtering_boards(display, mouse, system, env):
     """Filters over a board, and a board that refreshes by itself."""
     import datetime
@@ -2022,6 +2115,8 @@ def starting(display):
 
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
+QUERIES_SCREEN = (33, 193)
+SCHEDULE_BUTTON = (1330, 68)
 BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
 COMPARE_OTHER = (460, 122)
@@ -2087,6 +2182,7 @@ def main():
         (None, filtering_boards),
         (None, arranging_boards),
         (None, crowded_boards),
+        (None, scheduling),
         (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),

@@ -1,0 +1,276 @@
+/// The sheet that sets up when a query or a board runs by itself.
+namespace bloodql
+
+const EVERY: [str; 6] = ["Hour", "Day", "Weekday", "Week", "Month", "Custom"]
+
+pub struct Plan {
+    pub s: bloodql.schedules.Schedule
+    /// A place in EVERY, and the time of day as typed.
+    pub every: u64 = 1
+    pub clock: str = "09:00"
+    /// It was there before.
+    pub old: bool = false
+    pub said: str = ""
+    /// The next times and the time of the last run, in words.
+    pub next: str = ""
+    pub ran: str = ""
+    pub last: Option<RunNote> = .None
+    /// The session that talks to the system, and whether it ends the schedule or runs it once.
+    pub busy: u64 = 0
+    pub running: bool = false
+    /// Whether the connection allows changes at all.
+    pub open: bool = false
+}
+
+/// The query or board on screen, and the schedule it has.
+priv fn planned(s: State) -> Option<u64> {
+    let id = connection_id(s)
+    for i in 0..s.schedules.len() {
+        let one: view bloodql.schedules.Schedule = s.schedules[i]
+        if one.connection == id && (if s.screen == .Boards { one.board == s.boards.name && one.board != "" } else { one.query == s.prefs.query && one.query != "" }) { return .Some(i) }
+    }
+    .None
+}
+
+fn plan_name(s: State) -> str {
+    let .Some(i) = planned(s) else { return "Schedule" }
+    if s.schedules[i].paused { "Paused" } else { bloodql.when.said(s.schedules[i].cron) }
+}
+
+/// The hour and minute of a time as people type it, such as 9, 9:30 or 09.30.
+fn clock_of(text: str) -> Option<(u64, u64)> {
+    let parts = std.text.split(std.text.replace(std.text.trim(text), ".", ":"), ":")
+    if parts.len() > 2 { return .None }
+    let h = std.num.parse_u64(parts[0]) catch { _ => return .None }
+    let m = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { _ => return .None } } else { 0 }
+    if h > 23 || m > 59 { return .None }
+    .Some((h, m))
+}
+
+fn minute_of(clock: str) -> str { let parts = std.text.split(clock, ":"); if parts.len() == 2 { parts[1].clone() } else { "0" } }
+
+fn cron_line(every: u64, h: u64, m: u64) -> str { match every { 0 => "$m * * * *", 1 => "$m $h * * *", 2 => "$m $h * * 1-5", 3 => "$m $h * * 1", _ => "$m $h 1 * *" } }
+
+/// Which of the usual ones a cron line is, and its time.
+fn usual(cron: str) -> (u64, str) {
+    let parts = std.text.split(cron, " ")
+    if parts.len() == 5 {
+        let m = std.num.parse_u64(parts[0]) catch { _ => 99 }
+        let h = std.num.parse_u64(parts[1]) catch { _ => 0 }
+        if m < 60 && h < 24 { for every in 0..5 { if cron_line(every, h, m) == cron { return (every, "${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m") } } }
+    }
+    (5, "09:00")
+}
+
+fn open_plan(mut s: State) needs { std.sys.Fs } {
+    s.schedules = bloodql.schedules.load(s.folder) catch { _ => { s.note = "The schedules could not be read."; return } }
+    let open = if s.current is .Some(c) { c.access != .ReadOnly } else { false }
+    if planned(s) is .Some(i) {
+        let one = s.schedules[i].clone()
+        let (every, clock) = usual(one.cron)
+        let notes = run_notes(s.folder, one.id, 1)
+        s.plan = .Some(Plan { every, clock, old: true, open, last: if notes.len() > 0 { Option<RunNote>.Some(notes[0].clone()) } else { Option<RunNote>.None }, s: one })
+        return
+    }
+    let board = s.screen == .Boards
+    s.plan = .Some(Plan { open, s: bloodql.schedules.Schedule { query: if board { "" } else { s.prefs.query.clone() }, board: if board { s.boards.name.clone() } else { "" }, connection: connection_id(s), form: if board { "pdf" } else { "csv" }, then: if board { .File } else { .Keep } } })
+}
+
+fn plan_fill(old: Plan, slot: Slot, text: str) -> Plan {
+    let p = old.clone()
+    p.said = ""
+    match slot {
+        .Clock => p.clock = text.clone()
+        // Every hour only has minutes, and the hour stays for when another one is chosen.
+        .Minute => p.clock = "${std.text.split(p.clock, ":")[0]}:${std.text.trim(text)}"
+        .CronLine => p.s.cron = text.clone()
+        .Zone => p.s.zone = std.text.trim(text).clone()
+        _ => ()
+    }
+    settle(mut p)
+    p
+}
+
+priv fn settle(mut p: Plan) {
+    if p.every < 5 { if clock_of(p.clock) is .Some((h, m)) { p.s.cron = cron_line(p.every, h, m) } }
+}
+
+fn plan_choose(old: Plan, what: Choice, at: u64) -> Plan {
+    let p = old.clone()
+    p.said = ""
+    match what {
+        .Every => p.every = at
+        .Tells => p.s.tell = if at == 0 { .Always } else if at == 1 { .Rows } else { .Changed }
+        .Thens => p.s.then = if at == 0 { .Keep } else if at == 1 { .File } else { .Notify }
+        .Forms => p.s.form = if p.s.board != "" { if at == 0 { "pdf" } else if at == 1 { "png" } else { "html" } } else if at == 0 { "csv" } else { "json" }
+        .Lates => p.s.late = at == 0
+        .Changes => p.s.writes = at == 1
+        _ => ()
+    }
+    settle(mut p)
+    p
+}
+
+/// What keeps this from being saved.
+priv fn plan_wrong(p: Plan) -> Option<str> needs { std.sys.Fs } {
+    if p.every < 5 && clock_of(p.clock) is .None { return .Some("Write the time as 09:30.") }
+    let one = p.s.clone()
+    if one.id == "" { one.id = "new" }
+    bloodql.schedules.wrong(one)
+}
+
+fn save_plan(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let .Some(old) = s.plan else { return }
+    if old.busy != 0 { return }
+    let p = old.clone()
+    if plan_wrong(p) is .Some(why) { p.said = why.clone(); s.plan = .Some(move p); return }
+    if p.s.id == "" { p.s.id = std.text.lower(std.text.replace("${std.Uuid.v4() catch { _ => { return } }}", "-", "")) }
+    if bloodql.timers.written(s.folder, s.timers, p.s, true) is .Some(why) { p.said = why.clone(); s.plan = .Some(move p); return }
+    let list: Vec<bloodql.schedules.Schedule> = []
+    for one in s.schedules { if one.id != p.s.id { list.push(one.clone()) } }
+    list.push(p.s.clone())
+    if !bloodql.schedules.save(s.folder, list) { p.said = "The schedule could not be saved in ${s.folder}."; s.plan = .Some(move p); return }
+    s.schedules = move list
+    let (name, file) = bloodql.timers.named(s.timers, p.s.id)
+    p.running = false
+    p.busy = tell_system(name, "on", file)
+    s.plan = .Some(move p)
+}
+
+/// The system can take a while, so it gets a session of its own and the window goes on.
+priv fn tell_system(target: str, what: str, more: str) -> u64 needs { bloodql.db.Engines } {
+    let session = bloodql.db.Engines.open(bloodql.db.Kind.Timer.number(), target, "", "", "", "")
+    let _ = bloodql.db.run(session, 1, .Plain, 0, [bloodql.db.Statement { sql: what.clone(), values: [.Some(more.clone())] }])
+    session
+}
+
+fn drop_plan(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(p) = s.plan else { return }
+    let id = p.s.id.clone()
+    let list: Vec<bloodql.schedules.Schedule> = []
+    for one in s.schedules { if one.id != id { list.push(one.clone()) } }
+    if !bloodql.schedules.save(s.folder, list) { let q = p.clone(); q.said = "The schedule could not be removed."; s.plan = .Some(move q); return }
+    s.schedules = move list
+    let (name, _file) = bloodql.timers.named(s.timers, id)
+    if bloodql.timers.cleared(s.timers, id) { bloodql.db.Engines.close(tell_system(name, "off", "")) }
+    s.plan = .None
+}
+
+fn run_plan(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(old) = s.plan else { return }
+    if old.busy != 0 || !old.old { return }
+    let p = old.clone()
+    p.said = ""
+    p.running = true
+    p.busy = tell_system(s.timers.program, "now", p.s.id)
+    s.plan = .Some(move p)
+}
+
+fn plan_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
+    bloodql.db.Engines.close(done.session)
+    let .Some(old) = s.plan else { return }
+    let p = old.clone()
+    p.busy = 0
+    if done.status != .Ok { p.said = done.failure.message.clone(); p.old = true; s.plan = .Some(move p); return }
+    if !p.running { s.plan = .None; return }
+    let notes = run_notes(s.folder, p.s.id, 1)
+    if notes.len() > 0 { p.last = .Some(notes[0].clone()) }
+    s.plan = .Some(move p)
+}
+
+/// The next three times, on the clock that was chosen.
+fn told_times(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.plan else { return }
+    let p = old.clone()
+    // What stands there never belongs to an older time than the one typed.
+    p.next = match plan_wrong(p) { .Some(why) => why.clone(), .None => "Next ${times_said(p)}" }
+    if p.last is .Some(n) { if bloodql.when.zone("") is .Some(z) { p.ran = day_and_time(n.at + bloodql.when.offset(z, n.at)) } }
+    s.plan = .Some(move p)
+}
+
+priv fn times_said(p: Plan) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(c) = bloodql.when.cron(p.s.cron) else { return "" }
+    let .Some(z) = bloodql.when.zone(p.s.zone) else { return "" }
+    let at = std.sys.Clock.wall().ns / 1_000_000_000
+    let out: Vec<str> = []
+    for _ in 0..3 {
+        let .Some(n) = bloodql.when.next(c, at, z) else { break }
+        at = n
+        out.push(day_and_time(n + bloodql.when.offset(z, n)))
+    }
+    std.text.join(out, ", ")
+}
+
+fn day_and_time(local: i64) -> str {
+    let at = local.to_f64()
+    let minutes = (local / 60 % 1440).to_u64()
+    let (h, m) = (minutes / 60, minutes % 60)
+    "${bloodql.board.dated(at, "day")} ${if h < 10 { "0" } else { "" }}$h:${if m < 10 { "0" } else { "" }}$m"
+}
+
+fn plan_sheet(s: State, p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let board = p.s.board != ""
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("plan", ui.Box { w: fixed(600.0), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("title", ui.Box { h: fixed(64.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", "Schedule ${bloodql.board.fit(p.s.name(), 420.0, 17.0, 1)}", title) }
+            v.col("rows", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 14.0 } }) { mut v =>
+                choice_row(mut v, t, "every", "Run every", EVERY, p.every, .Every)
+                if p.every == 5 { typed_row(mut v, t, "cron", "Cron", "0 9 * * 1-5", p.s.cron, 170.0, .CronLine) } else { if p.every == 0 { typed_row(mut v, t, "minute", "Minutes past", "0", minute_of(p.clock), 90.0, .Minute) } else { typed_row(mut v, t, "clock", "At", "09:00", p.clock, 90.0, .Clock) } }
+                typed_row(mut v, t, "zone", "Time zone", "This computer's", p.s.zone, 170.0, .Zone)
+                choice_row(mut v, t, "tell", "Tell me", ["Always", "If rows come back", "If it changed"], match p.s.tell { .Always => 0, .Rows => 1, .Changed => 2 }, .Tells)
+                choice_row(mut v, t, "then", "Then", ["Keep the result", "Save to Downloads", "Notify"], match p.s.then { .Keep => 0, .File => 1, _ => 2 }, .Thens)
+                if p.s.then != .Notify { if board { choice_row(mut v, t, "form", "Format", ["PDF", "PNG", "HTML"], match p.s.form { "png" => 1, "html" => 2, _ => 0 }, .Forms) } else { choice_row(mut v, t, "form", "Format", ["CSV", "JSON"], if p.s.form == "json" { 1 } else { 0 }, .Forms) } }
+                choice_row(mut v, t, "late", "After a missed time", ["Run once", "Wait for the next"], if p.s.late { 0 } else { 1 }, .Lates)
+                if p.open && !board { choice_row(mut v, t, "changes", "Changes to data", ["Never", "Allowed"], if p.s.writes { 1 } else { 0 }, .Changes) }
+            }
+            rule(mut v, "foot-line", t.line)
+            let last = if p.last is .Some(n) { "Last run ${p.ran}${if n.late { ", late" } else { "" }}. ${if n.state == "failed" { n.about.clone() } else { "${n.rows} ${if n.rows == 1 { "row" } else { "rows" }}${if n.state == "quiet" { ", nothing to tell" } else { "" }}." }}" } else { "" }
+            v.col("said", ui.Box { gap: 6.0, pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+                if p.said != "" { v.text_box("wrong", p.said, .Fill, .Hug, red) } else if p.next != "" { v.text_box("next", p.next, .Fill, .Hug, mid) }
+                if last != "" { v.text_box("last", last, .Fill, .Hug, if p.last is .Some(n) { if n.state == "failed" { red } else { mid } } else { mid }) }
+            }
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                if p.old { button(mut v, t, "remove", "Remove", false, .PlanGone) }
+                if p.old { if p.busy != 0 && p.running { v.text("busy", "Running", mid) } else { button(mut v, t, "now", "Run now", false, .PlanNow) } }
+                v.spacer("push", .Fill, fixed(1.0))
+                button(mut v, t, "cancel", "Cancel", false, .Close)
+                if p.busy != 0 && !p.running { v.text("saving", "Saving", mid) } else { button(mut v, t, "save", "Save", true, .PlanSave) }
+            }
+        }
+    }
+    v.key(.Enter, ui.Mods {}, .PlanSave)
+}
+
+/// One short line of text beside its label.
+priv fn typed_row(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, hint: str, value: str, w: f32, slot: Slot) {
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if value == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    v.row(key, ui.Box { h: fixed(44.0), align: .Center }) { mut v =>
+        v.text("label", label, name)
+        v.spacer("push", .Fill, fixed(1.0))
+        v.row("box", ui.Box { w: fixed(w), h: fixed(34.0), align: .Center, style: field }) { mut v =>
+            v.field("text", hint, value, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .Fill { slot, text: move text } }
+        }
+    }
+}
+
+test "SCHED-15 the usual times and cron lines are the same thing" {
+    for (cron, every, clock) in [("0 9 * * *", 1u64, "09:00"), ("5 14 * * 1-5", 2, "14:05"), ("30 0 * * 1", 3, "00:30"), ("0 8 1 * *", 4, "08:00"), ("15 * * * *", 0, "00:15"), ("*/5 * * * *", 5, "09:00"), ("0 9 * * 2", 5, "09:00")] {
+        let (e, k) = usual(cron)
+        assert "$cron $e $k" == "$cron $every $clock"
+    }
+    for (text, want) in [("9", "9 0"), ("09:30", "9 30"), ("9.05", "9 5"), (" 23:59 ", "23 59"), ("24:00", ""), ("9:60", ""), ("nine", ""), ("", ""), ("1:2:3", "")] { assert "$text ${match clock_of(text) { .Some((h, m)) => "$h $m", .None => "" }}" == "$text $want" }
+    let p = plan_choose(plan_fill(Plan { s: bloodql.schedules.Schedule { query: "Q" } }, .Clock, "7:15"), .Every, 2)
+    assert p.s.cron == "15 7 * * 1-5"
+    // Custom begins with what was chosen before.
+    assert plan_choose(p, .Every, 5).s.cron == "15 7 * * 1-5"
+}

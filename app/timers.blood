@@ -75,48 +75,53 @@ pub fn agent(program: str, home: str, s: bloodql.schedules.Schedule, c: bloodql.
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>${label(s.id)}</string>\n<key>ProgramArguments</key><array><string>${xml(program)}</string><string>run</string><string>${s.id}</string><string>--timer</string></array>\n$place<key>RunAtLoad</key>${if s.late { "<true/>" } else { "<false/>" }}\n<key>ProcessType</key><string>Background</string>\n<key>StartCalendarInterval</key><array>\n${intervals(c, s.zone)}</array>\n</dict></plist>\n"
 }
 
-/// Where the system looks for timers.
-priv fn place(mac: bool) -> str needs { std.sys.Env } {
+/// Where the system looks for timers, and what it starts.
+pub struct Place { pub mac: bool = false, pub at: str = "", pub program: str = "", pub home: str = "" }
+
+pub fn here() -> Place needs { bloodql.db.Engines, std.sys.Env } {
+    let mac = bloodql.db.Engines.is_mac() == 1
     let home = bloodql.store.home()
-    if mac { return "$home/Library/LaunchAgents" }
-    "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/systemd/user"
+    let at = if mac { "$home/Library/LaunchAgents" } else { "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"}/systemd/user" }
+    Place { mac, at, program: bloodql.db.program(), home: std.sys.Env.var_non_empty("BLOODQL_HOME") ?? "" }
 }
 
-/// Hands a schedule to the system, or takes it back when it is paused. Says why when that fails.
-/// A `fresh` one counts from now, so a new or changed schedule never begins with a late run.
-pub fn set(folder: str, s: bloodql.schedules.Schedule, fresh: bool) -> Option<str> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+/// What the system calls a timer, and the file that launchd is given.
+pub fn named(p: Place, id: str) -> (str, str) { if p.mac { (label(id), "${p.at}/${label(id)}.plist") } else { ("bloodql-$id.timer", "") } }
+
+/// Writes the files of a timer, or says why not. A `fresh` one counts from now, so a new or changed schedule never begins with a late run.
+pub fn written(folder: str, p: Place, s: bloodql.schedules.Schedule, fresh: bool) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
     if bloodql.schedules.wrong(s) is .Some(why) { return .Some(why.clone()) }
-    if s.paused { return remove(s.id) }
     let c = bloodql.when.cron(s.cron) ?? bloodql.when.Cron {}
-    let mac = bloodql.db.Engines.is_mac() == 1
-    let program = bloodql.db.program()
-    let home = std.sys.Env.var_non_empty("BLOODQL_HOME") ?? ""
-    let at = place(mac)
-    bloodql.store.make_folder(at)
+    bloodql.store.make_folder(p.at)
     if fresh || !(std.sys.Fs.exists("$folder/runs/${s.id}.at") catch { _ => false }) { ran(folder, s.id, std.sys.Clock.wall().ns / 1_000_000_000) }
-    let written = try {
-        if mac { std.sys.Fs.write_atomic("$at/${label(s.id)}.plist", agent(program, home, s, c))? } else {
-            std.sys.Fs.write_atomic("$at/bloodql-${s.id}.service", service(program, home, s.id, s.name()))?
-            std.sys.Fs.write_atomic("$at/bloodql-${s.id}.timer", timer(s, c))?
+    try {
+        if p.mac { std.sys.Fs.write_atomic("${p.at}/${label(s.id)}.plist", agent(p.program, p.home, s, c))? } else {
+            std.sys.Fs.write_atomic("${p.at}/bloodql-${s.id}.service", service(p.program, p.home, s.id, s.name()))?
+            std.sys.Fs.write_atomic("${p.at}/bloodql-${s.id}.timer", timer(s, c))?
         }
-        true
-    } catch { _ => false }
-    if !written { return .Some("The timer could not be saved in $at.") }
-    let on = if mac { bloodql.db.Engines.timer(1, label(s.id), "$at/${label(s.id)}.plist") } else { bloodql.db.Engines.timer(1, "bloodql-${s.id}.timer", "") }
-    if on == 1 { return .None }
-    let _ = remove(s.id)
-    .Some(if mac { "launchd did not take the timer." } else { "systemd did not take the timer. BloodQL needs it to run schedules on Linux." })
+        Option<str>.None
+    } catch { _ => .Some("The timer could not be saved in ${p.at}.") }
 }
 
-/// Takes a schedule back from the system.
-pub fn remove(id: str) -> Option<str> needs { bloodql.db.Engines, std.sys.Env, std.sys.Fs } {
-    let mac = bloodql.db.Engines.is_mac() == 1
-    let at = place(mac)
-    let files: Vec<str> = if mac { ["$at/${label(id)}.plist"] } else { ["$at/bloodql-$id.timer", "$at/bloodql-$id.service"] }
-    if !(std.sys.Fs.exists(files[0]) catch { _ => false }) { return .None }
-    let off = bloodql.db.Engines.timer(0, if mac { label(id) } else { "bloodql-$id.timer" }, "")
-    for f in files { std.sys.Fs.remove(f) catch { _ => return .Some("The timer in $at could not be removed.") } }
-    if off == 1 { .None } else { .Some("The system did not end the timer.") }
+/// Removes the files of a timer, and says whether there were any.
+pub fn cleared(p: Place, id: str) -> bool needs { std.sys.Fs } {
+    let files: Vec<str> = if p.mac { ["${p.at}/${label(id)}.plist"] } else { ["${p.at}/bloodql-$id.timer", "${p.at}/bloodql-$id.service"] }
+    let had = false
+    for f in files { if std.sys.Fs.exists(f) catch { _ => false } { had = true; std.sys.Fs.remove(f) catch { _ => () } } }
+    had
+}
+
+/// Hands a schedule to the system and waits for it, or takes it back when it is paused. Says why when that fails.
+pub fn set(folder: str, p: Place, s: bloodql.schedules.Schedule, fresh: bool) -> Option<str> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let (name, file) = named(p, s.id)
+    if s.paused {
+        if cleared(p, s.id) && bloodql.db.Engines.timer(0, name, "") != 1 { return .Some("The system did not end the timer.") }
+        return .None
+    }
+    if written(folder, p, s, fresh) is .Some(why) { return .Some(why.clone()) }
+    if bloodql.db.Engines.timer(1, name, file) == 1 { return .None }
+    let _ = cleared(p, s.id)
+    .Some(if p.mac { "launchd did not take the timer." } else { "systemd did not take the timer. BloodQL needs it to run schedules on Linux." })
 }
 
 /// Remembers when a schedule last ran.

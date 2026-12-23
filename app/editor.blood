@@ -1,0 +1,423 @@
+/// The text of a query, and everything that can be done to it. Knows nothing about the screen.
+namespace bloodql.editor
+
+priv struct Step { text: str, caret: u64 }
+
+pub struct Editor {
+    pub text: str = ""
+    /// Where typing goes, in bytes. Always between two characters.
+    pub caret: u64 = 0
+    /// The other end of the selection. The same as the caret when nothing is selected.
+    pub anchor: u64 = 0
+    /// The column Up and Down try to keep, in characters.
+    priv goal: Option<u64> = .None
+    priv undo: Vec<Step> = []
+    priv redo: Vec<Step> = []
+    /// Letters typed in a row are undone together.
+    priv typing: bool = false
+}
+
+priv fn inside(text: str, at: u64) -> bool { at < text.len() && text.byte(at) & 0xc0 == 0x80 }
+
+priv fn before(text: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && inside(text, i) { i -= 1 }
+    i
+}
+
+priv fn after(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let i = at + 1
+    while inside(text, i) { i += 1 }
+    i
+}
+
+/// The place right behind the character at `at`.
+pub fn next(text: str, at: u64) -> u64 { after(text, at) }
+
+pub fn line_start(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+pub fn line_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// Characters between two places on one line.
+pub fn letters(text: str, from: u64, to: u64) -> u64 {
+    let n = 0u64
+    for i in from..to { if text.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// The place `count` characters into the line that starts at `from`, or the line's end.
+pub fn along(text: str, from: u64, count: u64) -> u64 {
+    let i = from
+    let left = count
+    while left > 0 && i < text.len() && text.byte(i) != '\n' {
+        i = after(text, i)
+        left -= 1
+    }
+    i
+}
+
+/// Where the given line starts, counted from 0. Past the end gives the last line.
+pub fn line_at(text: str, line: u64) -> u64 {
+    let start = 0u64
+    let left = line
+    for i in 0..text.len() {
+        if left == 0 { break }
+        if text.byte(i) == '\n' {
+            start = i + 1
+            left -= 1
+        }
+    }
+    start
+}
+
+pub fn line_of(text: str, at: u64) -> u64 {
+    let n = 0u64
+    for i in 0..at { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+pub fn empty() -> Editor { Editor {} }
+
+pub fn Editor.from(e: Editor) -> u64 { if e.caret < e.anchor { e.caret } else { e.anchor } }
+pub fn Editor.to(e: Editor) -> u64 { if e.caret > e.anchor { e.caret } else { e.anchor } }
+pub fn Editor.selected(e: Editor) -> str { e.text[e.from()..e.to()].clone() }
+
+priv fn remember(mut e: Editor, typing: bool) {
+    if typing && e.typing { return }
+    e.undo.push(Step { text: e.text.clone(), caret: e.caret })
+    if e.undo.len() > 200 { let _ = e.undo.remove(0) catch { _ => return } }
+    e.redo = []
+    e.typing = typing
+}
+
+priv fn replace(mut e: Editor, from: u64, to: u64, with: str) {
+    let out = e.text[0..from].clone()
+    out.push(with)
+    out.push(e.text[to..e.text.len()])
+    e.text = move out
+    e.caret = from + with.len()
+    e.anchor = e.caret
+    e.goal = .None
+}
+
+pub fn Editor.insert(mut e: Editor, text: str) {
+    if text == "" { return }
+    let single = text.len() == 1 && text != "\n" && text != " " && e.caret == e.anchor
+    remember(mut e, single)
+    replace(mut e, e.from(), e.to(), text)
+}
+
+/// A new line that starts as deep as the one before it.
+pub fn Editor.enter(mut e: Editor) {
+    let start = line_start(e.text, e.from())
+    let end = start
+    while end < e.from() && e.text.byte(end) == ' ' { end += 1 }
+    let line = "\n${e.text[start..end]}"
+    e.insert(line)
+}
+
+pub fn Editor.backspace(mut e: Editor, word: bool) {
+    let from = if e.caret != e.anchor { e.from() } else if word { word_left(e.text, e.caret) } else { before(e.text, e.caret) }
+    let to = e.to()
+    if from == to { return }
+    remember(mut e, false)
+    replace(mut e, from, to, "")
+}
+
+pub fn Editor.delete(mut e: Editor, word: bool) {
+    let to = if e.caret != e.anchor { e.to() } else if word { word_right(e.text, e.caret) } else { after(e.text, e.caret) }
+    let from = e.from()
+    if from == to { return }
+    remember(mut e, false)
+    replace(mut e, from, to, "")
+}
+
+pub fn Editor.back(mut e: Editor) {
+    let step = e.undo.pop() catch { _ => return }
+    e.redo.push(Step { text: e.text.clone(), caret: e.caret })
+    e.text = step.text.clone()
+    e.caret = step.caret
+    e.anchor = step.caret
+    e.typing = false
+}
+
+pub fn Editor.again(mut e: Editor) {
+    let step = e.redo.pop() catch { _ => return }
+    e.undo.push(Step { text: e.text.clone(), caret: e.caret })
+    e.text = step.text.clone()
+    e.caret = step.caret
+    e.anchor = step.caret
+    e.typing = false
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
+
+priv fn word_left(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word(text.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word(text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn word_right(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !is_word(text.byte(i)) { i += 1 }
+    while i < text.len() && is_word(text.byte(i)) { i += 1 }
+    i
+}
+
+@derive(Copy, Eq)
+pub enum Go { Left, Right, WordLeft, WordRight, Up, Down, LineStart, LineEnd, Start, End }
+
+/// Moves the caret. `keep` holds on to the other end, which selects.
+pub fn Editor.go(mut e: Editor, where: Go, keep: bool) {
+    e.typing = false
+    let goal: Option<u64> = .None
+    let picked = e.caret != e.anchor && !keep
+    let to = match where {
+        .Left => if picked { e.from() } else { before(e.text, e.caret) }
+        .Right => if picked { e.to() } else { after(e.text, e.caret) }
+        .WordLeft => word_left(e.text, e.caret)
+        .WordRight => word_right(e.text, e.caret)
+        .LineStart => line_start(e.text, e.caret)
+        .LineEnd => line_end(e.text, e.caret)
+        .Start => 0u64
+        .End => e.text.len()
+        .Up => {
+            let start = line_start(e.text, e.caret)
+            let want = e.goal ?? letters(e.text, start, e.caret)
+            goal = .Some(want)
+            if start == 0 { 0u64 } else { along(e.text, line_start(e.text, start - 1), want) }
+        }
+        .Down => {
+            let start = line_start(e.text, e.caret)
+            let want = e.goal ?? letters(e.text, start, e.caret)
+            goal = .Some(want)
+            let end = line_end(e.text, e.caret)
+            if end == e.text.len() { end } else { along(e.text, end + 1, want) }
+        }
+    }
+    e.caret = to
+    if !keep { e.anchor = to }
+    e.goal = goal
+}
+
+pub fn Editor.put(mut e: Editor, at: u64, keep: bool) {
+    e.typing = false
+    e.goal = .None
+    let to = if at > e.text.len() { e.text.len() } else { at }
+    while inside(e.text, to) { to -= 1 }
+    e.caret = to
+    if !keep { e.anchor = to }
+}
+
+pub fn Editor.select_word(mut e: Editor) {
+    let a = e.caret
+    while a > 0 && is_word(e.text.byte(a - 1)) { a -= 1 }
+    let b = e.caret
+    while b < e.text.len() && is_word(e.text.byte(b)) { b += 1 }
+    e.anchor = a
+    e.caret = b
+}
+
+pub fn Editor.select_all(mut e: Editor) {
+    e.anchor = 0
+    e.caret = e.text.len()
+}
+
+@derive(Copy, Eq, Show)
+pub enum Part { Plain, Keyword, Text, Number, Comment, Name }
+
+@derive(Copy)
+pub struct Piece { pub from: u64, pub to: u64, pub part: Part }
+
+priv const KEYWORDS: str = " all alter analyze and any as asc begin between by case cast check column commit constraint create cross current default delete desc distinct drop else end except exists explain false fetch filter first for foreign from full function group having if ilike in index inner insert intersect into is join key last lateral left like limit materialized natural not null nulls offset on only or order outer over partition primary recursive references returning right rollback rows select set table then to true truncate union unique update using values view when where window with "
+
+/// Compares bytes, since `at + what.len()` may be in the middle of a character.
+priv fn starts(text: str, at: u64, what: str) -> bool {
+    if at + what.len() > text.len() { return false }
+    for i in 0..what.len() { if text.byte(at + i) != what.byte(i) { return false } }
+    true
+}
+
+/// The end of a quoted piece that opens at `at`. The quote is written twice to mean itself.
+priv fn past_quote(text: str, at: u64, quote: u8, escapes: bool) -> u64 {
+    let i = at + 1
+    while i < text.len() {
+        if escapes && text.byte(i) == '\\' { i = after(text, i + 1); continue }
+        if text.byte(i) == quote {
+            if i + 1 < text.len() && text.byte(i + 1) == quote { i += 2; continue }
+            return i + 1
+        }
+        i += 1
+    }
+    text.len()
+}
+
+/// The next piece of SQL. The pieces of a text cover all of it, in order.
+pub fn piece(text: str, at: u64) -> Piece {
+    let b = text.byte(at)
+    let n = text.len()
+    if starts(text, at, "--") { return Piece { from: at, to: line_end(text, at), part: .Comment } }
+    if starts(text, at, "/*") {
+        let i = at + 2
+        let deep = 1u64
+        while i < n && deep > 0 {
+            if starts(text, i, "*/") { deep -= 1; i += 2 } else if starts(text, i, "/*") { deep += 1; i += 2 } else { i += 1 }
+        }
+        return Piece { from: at, to: i, part: .Comment }
+    }
+    if b == '\'' { return Piece { from: at, to: past_quote(text, at, '\'', false), part: .Text } }
+    if (b == 'e' || b == 'E') && at + 1 < n && text.byte(at + 1) == '\'' {
+        let to = past_quote(text, at + 1, '\'', true)
+        return Piece { from: at, to: if to > n { n } else { to }, part: .Text }
+    }
+    if b == '"' { return Piece { from: at, to: past_quote(text, at, '"', false), part: .Name } }
+    if b == '$' {
+        // Postgres can quote with a word of your own between dollar signs.
+        let i = at + 1
+        while i < n && is_word(text.byte(i)) { i += 1 }
+        let tagged = i < n && text.byte(i) == '$' && !(at + 1 < i && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9')
+        if tagged {
+            let tag = text[at..i + 1].clone()
+            let k = i + 1
+            while k < n && !starts(text, k, tag) { k += 1 }
+            return Piece { from: at, to: if k < n { k + tag.len() } else { n }, part: .Text }
+        }
+        return Piece { from: at, to: i, part: .Plain }
+    }
+    if b >= '0' && b <= '9' {
+        let i = at
+        while i < n && (is_word(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+        return Piece { from: at, to: i, part: .Number }
+    }
+    if is_word(b) {
+        let i = at
+        while i < n && (is_word(text.byte(i)) || text.byte(i) == '$') { i += 1 }
+        let known = i - at < 14 && std.text.contains(KEYWORDS, " ${std.text.lower(text[at..i])} ")
+        return Piece { from: at, to: i, part: if known { .Keyword } else { .Plain } }
+    }
+    Piece { from: at, to: at + 1, part: .Plain }
+}
+
+/// Where each statement begins and ends, without its semicolon. Empty ones are left out.
+pub fn statements(text: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from = 0u64
+    let i = 0u64
+    // The end of the last piece that means something, so trailing comments stay outside.
+    let end = 0u64
+    let begun = false
+    while i < text.len() {
+        let p = piece(text, i)
+        let b = text.byte(i)
+        if p.part == .Plain && b == ';' {
+            if begun { out.push(Piece { from, to: end, part: .Plain }) }
+            begun = false
+        } else if p.part != .Comment && b > ' ' {
+            if !begun { from = i }
+            begun = true
+            end = p.to
+        }
+        i = p.to
+    }
+    if begun { out.push(Piece { from, to: end, part: .Plain }) }
+    out
+}
+
+/// The statement the caret is in or just behind.
+pub fn statement_at(text: str, caret: u64) -> Option<Piece> {
+    let found: Option<Piece> = .None
+    for s in statements(text) {
+        if found is .None || s.from <= caret { found = .Some(s) }
+    }
+    found
+}
+
+priv fn typed(text: str) -> Editor {
+    let e = Editor {}
+    e.insert(text)
+    e
+}
+
+test "EDIT-01 typing, deleting and undoing never cut a character in half" {
+    let e = typed("né日")
+    e.backspace(false)
+    assert e.text == "né"
+    e.go(.Left, false)
+    assert e.caret == 1
+    e.insert("x")
+    e.insert("y")
+    assert e.text == "nxyé"
+    e.back()
+    assert e.text == "né"
+    e.back()
+    assert e.text == "né日"
+    e.again()
+    assert e.text == "né"
+    e.select_all()
+    e.insert("z")
+    assert e.text == "z"
+}
+
+test "EDIT-02 the caret keeps its column over short lines, and selects with shift" {
+    let e = typed("select 1\nab\nfrom orders")
+    e.put(6, false)
+    e.go(.Down, false)
+    assert e.caret == 11
+    e.go(.Down, false)
+    assert e.caret == 18
+    e.put(13, false)
+    e.go(.WordLeft, true)
+    assert e.selected() == "f"
+    e.go(.End, false)
+    e.go(.WordLeft, true)
+    assert e.selected() == "orders"
+    e.go(.Left, false)
+    assert e.caret == e.text.len() - 6
+}
+
+test "EDIT-03 statements end only at real semicolons" {
+    let text = "select ';' as a; -- one; two\nselect $$$$ a; b $$$$ ;\n/* x; /* y; */ */ select \"odd;name\", e'it\\'s;';  ;"
+    let all = statements(text)
+    assert all.len() == 3
+    assert text[all[0].from..all[0].to] == "select ';' as a"
+    assert text[all[1].from..all[1].to] == "select $$$$ a; b $$$$"
+    assert text[all[2].from..all[2].to] == "select \"odd;name\", e'it\\'s;'"
+    assert statements(" -- nothing\n ; ;").len() == 0
+}
+
+test "EDIT-04 running picks the statement under the caret" {
+    let text = "select 1;\nselect 2;\nselect 3"
+    let .Some(first) = statement_at(text, 9) else { assert false; return }
+    assert text[first.from..first.to] == "select 1"
+    let .Some(second) = statement_at(text, 14) else { assert false; return }
+    assert text[second.from..second.to] == "select 2"
+    let .Some(last) = statement_at(text, text.len()) else { assert false; return }
+    assert text[last.from..last.to] == "select 3"
+    assert statement_at("", 0) is .None
+}
+
+test "EDIT-05 colouring covers every byte, even of unfinished SQL" {
+    for text in ["select 'open", "/* open", "$$$$ open", "e'\\", "\"", "$1 + 2.5e3 日本 --"] {
+        let i = 0u64
+        while i < text.len() {
+            let p = piece(text, i)
+            assert p.from == i
+            assert p.to > i && p.to <= text.len()
+            i = p.to
+        }
+    }
+    assert piece("SELECT 1", 0).part == .Keyword
+    assert piece("selection", 0).part == .Plain
+}

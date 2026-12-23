@@ -1880,6 +1880,67 @@ def scheduling(display, mouse, system, env):
             agent.process.wait(5)
 
 
+WALL_BOARD = """board "Wall" refresh 5s
+
+number "Orders" { sql select abs(random()) % 9000 as orders
+}
+line "By hour" { width 9; sql with recursive h(n) as (select 0 union all select n + 1 from h where n < 47) select n, abs(random()) % 500 as orders from h
+}
+bar "By country" { sql select 'Country ' || abs(random() % 60) as country, abs(random()) % 90 as orders from (select 1 union all select 2 union all select 3 union all select 4)
+}
+table "Last orders" { sql select hex(randomblob(12)) as name, abs(random()) % 900 as total, hex(randomblob(20)) as note from (select 1 union all select 2 union all select 3 union all select 4 union all select 5)
+}
+"""
+
+
+def a_wall_display(display, mouse, system, env):
+    """A board that refreshes all day must not grow. Every answer is different, so nothing is drawn from before."""
+    import sqlite3
+
+    folder = os.path.join(display.env["BLOODQL_HOME"], "boards")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "Wall.board"), "w") as f:
+        f.write(WALL_BOARD)
+    file = os.path.join(display.env["BLOODQL_HOME"], "wall.db")
+    sqlite3.connect(file).execute("create table orders (id integer)").connection.close()
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-M", "shift", "-k", "f", "-m", "shift", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.6)
+
+        def own():
+            with open(f"/proc/{run.process.pid}/smaps_rollup") as f:
+                return int(re.search(r"^Private_Dirty:\s+(\d+)", f.read(), re.M)[1])
+
+        def refreshed(times):
+            first = len(run.frames())
+            again = ["-k", "r", "-s", "12"] * times
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *again, "-m", "ctrl"], env=display.env, check=True)
+            time.sleep(0.6)
+            return len(run.frames()) - first
+
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "wall-display.png")], env=display.env)
+        # The first ones fill caches that then stay the same size. In a run of 15,456 pictures the memory was the
+        # same to the kilobyte for the last 8,800. A leak of half a kilobyte a refresh fails here.
+        refreshed(400)
+        sizes, drawn = [own()], 0
+        for _ in range(4):
+            drawn += refreshed(400)
+            sizes.append(own())
+        month = max(0, sizes[-1] - sizes[0]) / max(drawn, 1) * 30 * 86400 / 5 / 1024
+        print(f"      {drawn} pictures of a wall display, own memory in KB {sizes}, which would be {month:.0f} MB in 30 days")
+        confirm("BOARD-39", "A wall display draws every refresh", drawn > 800)
+        confirm("BOARD-39", "And its memory stays the same", sizes[-1] - sizes[0] < 600 and sizes[-1] - sizes[-3] < 200)
+
+
 def filtering_boards(display, mouse, system, env):
     """Filters over a board, and a board that refreshes by itself."""
     import datetime
@@ -2279,6 +2340,7 @@ def main():
         (None, comparing_schemas),
         (None, drawing_boards),
         (None, filtering_boards),
+        (None, a_wall_display),
         (None, arranging_boards),
         (None, crowded_boards),
         (None, scheduling),

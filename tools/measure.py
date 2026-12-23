@@ -620,6 +620,112 @@ def row_editing(display, mouse, system, env):
         confirm("ROWS-08", "Quitting without edits just quits", not run.alive())
 
 
+def connection_form(display, mouse, system, env):
+    saved = os.path.join(display.env["BLOODQL_HOME"], "connections.toml")
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def click(x, y, wait=0.35):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def picture(name):
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def file():
+        return open(saved).read() if os.path.exists(saved) else ""
+
+    sheet = (425, 180, 1015, 720)
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        control("k")
+        click(720, 472)
+        write("postgres://postgres:wrong@127.0.0.1:56419/shop?sslmode=require")
+        click(490, 517)
+        before = picture("form")
+        click(503, 638, 1.2)
+        refused = picture("form-refused")
+        confirm("FORM-03", "A failed test says why and saves nothing", refused.area(*sheet) != before.area(*sheet) and file() == "")
+        # The sheet grew by one line, so everything above moved up by half of it.
+        click(860, 527)
+        control("a")
+        write("lab-only")
+        picture("form-typed")
+        click(503, 638, 1.2)
+        picture("form-works")
+        click(585, 297)
+        picture("form-encryption")
+        click(518, 297)
+        picture("form-ssh")
+        click(658, 297)
+        picture("form-safety")
+        display.keys("Return")
+        time.sleep(1.2)
+        text = file()
+        confirm("FORM-03", "Saving keeps everything but the password", 'encryption = "required"' in text and 'changes = "ask"' in text and "lab-only" not in text)
+        opened = picture("form-opened")
+        confirm("FORM-03", "The saved connection opens", max(opened.at(337, 69)) > 0 and opened.area(330, 130, 1400, 850) != refused.area(330, 130, 1400, 850))
+        control("k")
+        listed = picture("form-list")
+        confirm("FORM-04", "The pasted link is gone after saving", max(max(listed.at(x, 494)) for x in range(620, 860)) < 0xC0)
+        click(964, 399)
+        click(658, 313)
+        click(870, 436)
+        picture("form-edit")
+        click(975, 638, 1.2)
+        confirm("FORM-04", "Editing changes the saved connection, not a copy", 'changes = "never"' in file() and file().count("[[connection]]") == 1)
+        click(460, 175)
+        write("9")
+        locked = picture("form-locked")
+        confirm("SAFE-03", "A read only connection takes no typing, and says so", locked.area(1200, 5, 1430, 40) == opened.area(1200, 5, 1430, 40)
+                and locked.area(400, 862, 1000, 888) != opened.area(400, 862, 1000, 888))
+        control("k")
+        click(996, 399)
+        picture("form-forget")
+        still = "[[connection]]" in file()
+        click(958, 399)
+        confirm("FORM-05", "Removing a connection takes a second click", still and "[[connection]]" not in file())
+        confirm("RUN-01", "The app is still running after using the form", run.alive())
+
+
+def ask_for_a_password(display, mouse, system, env):
+    """A saved connection on a computer without a keyring."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(500, 412)
+        time.sleep(1.2)
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        asked = display.picture()
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "password.png")], env=display.env)
+        mouse.click(872, 464)
+        subprocess.run(["wtype", "-s", "150", "--", "lab-only"], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        inside = display.picture()
+        confirm("CONN-04", "Without a kept password the app asks, and then opens", inside.area(70, 170, 300, 400) != asked.area(70, 170, 300, 400))
+        confirm("RUN-01", "The app is still running after asking for a password", run.alive())
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -700,6 +806,8 @@ def main():
         (None, table_tools),
         (None, query_editor),
         (None, row_editing),
+        (None, connection_form),
+        (None, ask_for_a_password),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

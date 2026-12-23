@@ -61,6 +61,12 @@ pub enum Msg {
     Side { column: u64, x: f32 }
     Review, ReviewSql, Save, UndoAll, QuitNow
     Undo { edit: u64, part: Option<u64> }
+    /// Opens the form for a new connection, or for a saved one.
+    SetUp(Option<u64>), Back, Test, SaveForm
+    Fill { slot: Slot, text: str }
+    Choose { what: Choice, at: u64 }
+    Turn(Page)
+    Answer(str), Unlock
     Sidebar, Tick, Quit
 }
 
@@ -99,6 +105,11 @@ pub struct State {
     problem: str = ""
     sheet: bool = false
     link: str = ""
+    form: Option<Form> = .None
+    /// Passwords used since the app opened, by connection. For computers without a keyring.
+    known: Vec<(str, str)> = []
+    /// A password being typed because the server asked for one.
+    answer: str = ""
     link_problem: str = ""
     /// A new connection being tried, with its password. Saved only once it works.
     trying: Option<(bloodql.connection.Connection, str)> = .None
@@ -660,9 +671,9 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
                 }
             }
         }
-        if s.review { review(s, t, mut v) } else if s.sheet { sheet(s, t, mut v) }
+        if s.review { review(s, t, mut v) } else if s.form is .Some(f) { form_sheet(s, f, t, mut v) } else if s.sheet { sheet(s, t, mut v) }
     }
-    if s.sheet || s.review {
+    if s.sheet || s.review || s.form is .Some(_) {
         v.key(.Escape, ui.Mods {}, .Close)
         return
     }
@@ -700,7 +711,9 @@ priv fn message(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0 })
     let title = ink(mut v, 15.0, bloodql.theme.SANS_MEDIUM, t.ink)
     let text = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) })
-    let (head, body) = if s.problem != "" {
+    let (head, body) = if wants_password(s) {
+        (if s.current is .Some(c) { "${c.name} needs a password" } else { "" }, if std.text.contains(s.problem, "authentication failed") { "The last one was not accepted." } else { "" })
+    } else if s.problem != "" {
         (if s.current is .None { "Could not connect" } else { "That did not work" }, s.problem.clone())
     } else if s.wants_tables != 0 || s.trying is .Some(_) {
         ("Connecting", "")
@@ -718,7 +731,18 @@ priv fn message(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         if body != "" { v.text_box("body", body, fixed(460.0), .Hug, text) }
         if s.problem != "" && s.current is .Some(_) {
             v.spacer("gap", fixed(1.0), fixed(6.0))
-            button(mut v, t, "again", "Try again", false, .Reload)
+            if wants_password(s) {
+                let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+                let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if s.answer == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+                v.row("password", ui.Box { w: fixed(320.0), h: fixed(36.0), align: .Center, style: field }) { mut v =>
+                    v.field("text", "Password", dots(s.answer), ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .Answer(move text) }
+                    v.on_key(.Enter, ui.Mods {}, .Unlock)
+                }
+                v.spacer("gap-2", fixed(1.0), fixed(2.0))
+                button(mut v, t, "unlock", "Connect", true, .Unlock)
+            } else {
+                button(mut v, t, "again", "Try again", false, .Reload)
+            }
         } else if s.current is .None && s.trying is .None && !s.unreadable {
             v.spacer("gap", fixed(1.0), fixed(6.0))
             button(mut v, t, "add", "Add a database", true, .Connections)
@@ -751,6 +775,7 @@ priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if s.link == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
     let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
     let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let small = v.style(ui.Style { hover_bg: .Some(t.on), radius: 5.0 })
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v =>
         v.on_click(.Close)
     }
@@ -769,7 +794,11 @@ priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                             button(mut v, t, "remove", "Remove", false, .Forget(i))
                         } else {
                             v.text("place", c.place(), place)
-                            v.row("forget", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: row }) { mut v =>
+                            v.row("edit", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                                v.on_click(.SetUp(.Some(i)))
+                                bloodql.icons.draw(mut v, "icon", .Pencil, 13.0, t.dim)
+                            }
+                            v.row("forget", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
                                 v.on_click(.AskForget(i))
                                 bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
                             }
@@ -787,6 +816,7 @@ priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
                 if s.link_problem != "" { v.text_box("problem", s.link_problem, .Fill, .Hug, red) }
                 v.row("buttons", ui.Box { align: .Center }) { mut v =>
+                    if s.trying is .None { button(mut v, t, "by-hand", "Set up by hand", false, .SetUp(.None)) }
                     v.spacer("push", .Fill, fixed(1.0))
                     if s.trying is .Some(_) { v.text("busy", "Connecting", dim) } else { button(mut v, t, "connect", "Connect", true, .Connect) }
                 }

@@ -235,24 +235,9 @@ fn show(mut s: State, screen: Screen) {
     s.screen = screen
 }
 
-fn run_query(mut s: State) needs { bloodql.db.Engines } {
-    if s.screen != .Queries || s.session == 0 || s.wants_query != 0 { return }
-    let sql = s.code.selected()
-    s.ran_from = s.code.from()
-    if sql == "" {
-        let .Some(one) = bloodql.editor.statement_at(s.code.text, s.code.caret) else { return }
-        sql = s.code.text[one.from..one.to].clone()
-        s.ran_from = one.from
-    }
-    s.said = ""
-    s.failed = false
-    s.running = sql.clone()
-    let most = s.most
-    s.wants_query = ask(mut s, bloodql.db.Statement.of(sql), most)
-}
-
 fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
-    let run = bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: match s.current { .Some(c) => c.name.clone(), .None => "" }, micros: done.micros, rows: done.rows, ok: done.status == .Ok, sql: s.running.clone() }
+    if asks_first(mut s, done) { return }
+    let run = bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: match s.current { .Some(c) => c.name.clone(), .None => "" }, micros: done.micros, rows: if s.writes { done.affected } else { done.rows }, ok: done.status == .Ok, sql: std.text.join(s.running, ";\n") }
     bloodql.library.remember(s.folder, run)
     s.runs.insert(0, move run) catch { _ => () }
     if s.runs.len() > RUNS { s.runs.truncate(RUNS) }
@@ -263,7 +248,7 @@ fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.En
         s.failed = false
         let time = if done.micros < 1000 { "under 1 ms" } else if done.micros < 10_000_000 { "${done.micros / 1000} ms" } else { "${done.micros / 1_000_000} s" }
         let count = "${bloodql.data.grouped(done.rows)} ${if done.rows == 1 { "row" } else { "rows" }}"
-        s.said = if done.columns.len() == 0 { "Done in $time" } else if done.truncated { "First $count in $time" } else { "$count in $time" }
+        s.said = if done.columns.len() == 0 { if s.writes && done.affected > 0 && s.running.len() == 1 { "${bloodql.data.grouped(done.affected)} ${if done.affected == 1 { "row" } else { "rows" }} changed in $time" } else { "Done in $time" } } else if done.truncated { "First $count in $time" } else { "$count in $time" }
         s.grid = bloodql.grid.Grid.of(move done)
     } else {
         // Older rows under a new error would look like its answer.
@@ -272,7 +257,8 @@ fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.En
         s.said = if done.status == .Stopped { "Stopped" } else { done.failure.message.clone() }
         if done.failure.position > 0 {
             // The database counts characters from 1, from the start of the statement.
-            let at = s.ran_from
+            let which = done.failure.statement
+            let at = if which < s.ran_from.len() { s.ran_from[which] } else { 0u64 }
             for _i in 1..done.failure.position.to_u64() { at = bloodql.editor.next(s.code.text, at) }
             s.code.put(at, false)
             follow(mut s)
@@ -280,4 +266,10 @@ fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.En
         bloodql.db.Engines.free(done.handle)
     }
     if away { swap(mut s) }
+    if s.writes && s.session != 0 {
+        // Tables may be new, gone or different now.
+        s.map.loaded = false
+        s.stale = true
+        list_tables(mut s)
+    }
 }

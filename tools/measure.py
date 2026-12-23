@@ -519,11 +519,16 @@ def query_editor(display, mouse, system, env):
         control("a")
         write("delete from orders")
         control("Return")
+        time.sleep(0.4)
+        asked = picture()
+        display.keys("Escape")
+        time.sleep(0.4)
+        confirm("QUERY-05", "A delete waits in a window of its own", asked.area(400, 330, 1040, 560) != picture().area(400, 330, 1040, 560))
         mouse.click(33, 75)
         time.sleep(0.4)
         control("r")
         time.sleep(0.4)
-        confirm("QUERY-05", "The table is as it was, and a delete was refused", picture().area(330, 100, 1400, 850) == table.area(330, 100, 1400, 850))
+        confirm("QUERY-05", "The table is as it was after the delete was cancelled", picture().area(330, 100, 1400, 850) == table.area(330, 100, 1400, 850))
         confirm("RUN-01", "The app is still running after using the editor", run.alive())
 
 
@@ -997,7 +1002,7 @@ def structure_editing(display, mouse, system, env):
         # Renames a column and makes it required, then adds one, and saves both together.
         click((400, 214))
         write("_cm")
-        click((480, 365), (1380, 365), (1298, 116))
+        click((480, 365), (1380, 365), (1236, 116))
         write("tag")
         click((870, 152))
         write("text")
@@ -1006,11 +1011,28 @@ def structure_editing(display, mouse, system, env):
         before = ask("select string_agg(attname, ' ' order by attnum) from pg_attribute where attrelid = 'items'::regclass and attnum > 0")
         click((1368, 22))
         picture("structure-review")
-        click((1027, 562))
+        click((1027, 583))
         time.sleep(1)
         picture("structure-after")
         after = ask("select string_agg(attname || case when attnotnull then '!' else '' end, ' ' order by attnum) from pg_attribute where attrelid = 'items'::regclass and attnum > 0")
         confirm("ALTER-06", "A column renamed, made required and another added in the window arrive in Postgres together", (before, after) == ("id name size old", "id! name! size_cm! old tag"))
+        # A check and an index, where the index is built by itself afterwards.
+        click((1378, 116), (513, 196), (1140, 152))
+        write("size_cm > 0")
+        click((1380, 196), (1314, 148))
+        write("by_name")
+        click((1140, 152))
+        write("name")
+        click((1380, 196))
+        picture("structure-rule")
+        click((1368, 22))
+        click((485, 534))
+        picture("structure-cost")
+        click((1027, 592))
+        time.sleep(1.2)
+        picture("structure-end")
+        made = ask("select (select pg_get_constraintdef(oid) from pg_constraint where conname = 'items_check') || ' ' || (select indisvalid from pg_index where indexrelid = to_regclass('by_name'))")
+        confirm("ALTER-07", "A check arrives first, and then an index that was built without blocking", made == "CHECK ((size_cm > 0)) true")
         confirm("ALTER-06", "The app is still running", run.alive())
     lab.psql("pg19", "-qc", "drop database window_shape", database="postgres")
 
@@ -1021,7 +1043,7 @@ def structure_editing(display, mouse, system, env):
     with Run(display, "--empty") as run:
         time.sleep(1)
         connect(file)
-        click((400, 214), (480, 297), (1380, 297), (1368, 22), (1027, 526))
+        click((400, 214), (480, 297), (1380, 297), (1368, 22), (1027, 547))
         time.sleep(1)
         with sqlite3.connect(file) as db:
             columns = [(row[1], row[3]) for row in db.execute("pragma table_info(items)")]
@@ -1050,9 +1072,72 @@ def blinking_caret(display, mouse, system, env):
         confirm("CARET-01", "The caret is as tall as the letters, not the box", 14 <= tall <= 19)
 
 
+def writing_from_the_editor(display, mouse, system, env):
+    """Changes typed into the editor run only after a person confirmed them."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.6)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(sql):
+        return lab.psql("pg19", "-tAc", sql, database="window_write").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_write with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_write", database="postgres")
+    ask("create table people (id int primary key, name text); insert into people values (1, 'Ana'), (2, 'Bo')")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.4)
+        write(lab.link("pg19", "window_write"))
+        display.keys("Return")
+        time.sleep(1.5)
+        mouse.click(33, 175)
+        time.sleep(0.5)
+        write("update people set name = 'Eva'")
+        control("Return")
+        picture("write-confirm")
+        display.keys("Escape")
+        time.sleep(0.4)
+        cancelled = ask("select string_agg(name, ' ' order by id) from people")
+        control("Return")
+        display.keys("Return")
+        time.sleep(0.8)
+        picture("write-done")
+        confirm("WRITE-03", "A change typed into the editor waits for a person, and then runs", (cancelled, ask("select string_agg(name, ' ' order by id) from people")) == ("Ana Bo", "Eva Eva"))
+        control("a")
+        write("create table made (a int); insert into made values (1); insert into people values (1, 'twice')")
+        control("a")
+        control("Return")
+        picture("write-several")
+        display.keys("Return")
+        time.sleep(0.8)
+        picture("write-failed")
+        confirm("WRITE-03", "When the last of several statements fails, none of them happened", ask("select to_regclass('made') is null") == "t")
+        control("a")
+        write("vacuum people")
+        control("Return")
+        display.keys("Return")
+        time.sleep(0.8)
+        picture("write-vacuum")
+        confirm("WRITE-03", "A statement that cannot run in a transaction runs too", ask("select vacuum_count from pg_stat_user_tables where relname = 'people'") == "1")
+        confirm("WRITE-03", "The app is still running", run.alive())
+    lab.psql("pg19", "-qc", "drop database window_write with (force)", database="postgres")
+
+
 # Where to click on the Agents screen and in the windows an agent opens.
 AGENT_READS, AGENT_ASKS = (1132, 364), (1210, 364)
-AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 558), (990, 537)
+AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
 
 
 class Agent:
@@ -1300,6 +1385,7 @@ def main():
         (None, structure_editing),
         (None, blinking_caret),
         (None, an_agent_at_work),
+        (None, writing_from_the_editor),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

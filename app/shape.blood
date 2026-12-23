@@ -2,10 +2,12 @@
 namespace bloodql
 
 @derive(Copy, Eq)
-pub enum Part { Name, Type, Default, Note, Columns }
+pub enum Part { Name, Type, Default, Note, Columns, Target }
 
 @derive(Copy, Eq)
-pub enum Draws { Column, Index, Table }
+pub enum Draws { Column, Index, Table, Rule }
+
+priv const RULES: [str; 4] = ["primary key", "unique", "check", "foreign key"]
 
 /// What is being typed about one column, index or table.
 pub struct Draft {
@@ -17,6 +19,9 @@ pub struct Draft {
     pub default: str = ""
     pub note: str = ""
     pub columns: str = ""
+    /// What a link points at, and which kind of rule this is.
+    pub target: str = ""
+    pub rule: u64 = 1
     pub on: bool = false
     pub problem: str = ""
 }
@@ -30,6 +35,15 @@ fn shaped(s: State) -> Vec<u64> {
 }
 
 fn waiting(s: State) -> u64 { mine(s).len() + shaped(s).len() }
+
+/// The changes to tables that go together in the next step. Postgres builds an index without
+/// blocking only by itself, so those come last.
+fn staged(s: State) -> Vec<u64> {
+    let first: Vec<u64> = []
+    let last: Vec<u64> = []
+    for i in shaped(s) { if s.changes[i].gently { last.push(i) } else { first.push(i) } }
+    if first.len() > 0 || mine(s).len() > 0 { first } else { last }
+}
 
 /// Whether the open thing is a table whose shape can change, and why not.
 fn shape_locked(s: State) -> Option<str> {
@@ -115,6 +129,7 @@ fn draft_type(mut s: State, part: Part, text: str) {
         .Default => d.default = move clean
         .Note => d.note = move clean
         .Columns => d.columns = move clean
+        .Target => d.target = move clean
     }
     d.problem = ""
     s.shape = .Some(move d)
@@ -145,6 +160,14 @@ fn keep_draft(mut s: State) {
         c.name = name.clone()
         c.on = d.on
         for one in std.text.split(d.columns, ",") { let t = std.text.trim(one); if t != "" { c.columns.push(t.clone()) } }
+        s.changes.push(move c)
+    } else if d.what == .Rule {
+        let c = blank_change(s, .AddRule)
+        let rule = if kind_of(s) == .ClickHouse { 2u64 } else { d.rule }
+        c.kind = RULES[rule].clone()
+        c.name = if name != "" { name.clone() } else { "${table_name(s)}_${match rule { 0 => "key", 1 => "unique", 2 => "check", _ => "link" }}" }
+        if rule == 2 { c.to = std.text.trim(d.columns).clone() } else { for one in std.text.split(d.columns, ",") { let t = std.text.trim(one); if t != "" { c.columns.push(t.clone()) } } }
+        if rule == 3 { c.to = std.text.trim(d.target).clone() }
         s.changes.push(move c)
     } else if d.of is .Some(of) {
         let now = column_now(s, of)
@@ -215,6 +238,7 @@ fn told(c: bloodql.changes.Change) -> (str, str, str) {
         .Note => ("${c.name} note", or_none(c.before), or_none(c.to))
         .AddColumn => (c.name.clone(), "", "New column ${c.kind}${if c.on { ", required" } else { "" }}${if c.default != "" { ", default ${c.default}" } else { "" }}")
         .AddIndex => (c.name.clone(), "", "New ${if c.on { "unique " } else { "" }}index on ${std.text.join(c.columns, ", ")}")
+        .AddRule => (c.name.clone(), "", match c.kind { "check" => "New check, ${c.to}", "foreign key" => "New link from ${std.text.join(c.columns, ", ")} to ${c.to}", "unique" => "Unique values in ${std.text.join(c.columns, ", ")}", _ => "Primary key on ${std.text.join(c.columns, ", ")}" })
         .DropColumn => (c.name.clone(), "", "Column deleted with its values")
         .DropIndex => (c.name.clone(), "", "Index deleted")
         .DropRule => (c.name.clone(), "", "Rule deleted")
@@ -276,6 +300,22 @@ priv fn either(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, no: str, y
     }
 }
 
+priv fn several(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, words: [str], at: u64) {
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let one_on = v.style(ui.Style { bg: .Some(t.on), radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let one = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: fixed(32.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+        for i in 0..words.len {
+            v.row_at("word", i, ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: if i == at { one_on } else { one } }) { mut v =>
+                v.on_click(.ShapeRule(i))
+                v.text("name", words[i], if i == at { bright } else { quiet })
+            }
+        }
+    }
+}
+
 /// The panel that opens in place of the row being changed.
 fn draft_panel(s: State, d: Draft, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let panel = v.style(ui.Style { bg: .Some(t.hover), radius: 8.0, pad: ui.Insets.xy(14.0, 14.0), cursor: .Some(.Default) })
@@ -289,11 +329,16 @@ fn draft_panel(s: State, d: Draft, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                 draft_field(mut v, t, "default", "Default", "none", d.default, .Fill, .Default)
             } else if d.what == .Index {
                 draft_field(mut v, t, "columns", "Columns, with commas between", s_first_column(s), d.columns, .Fill, .Columns)
+            } else if d.what == .Rule {
+                let check = d.rule == 2 || kind == .ClickHouse
+                draft_field(mut v, t, "columns", if check { "Condition" } else { "Columns, with commas between" }, if check { "price > 0" } else { s_first_column(s) }, d.columns, .Fill, .Columns)
+                if d.rule == 3 && !check { draft_field(mut v, t, "target", "Links to", "people (id)", d.target, .Fill, .Target) }
             }
         }
         if d.what == .Column && kind != .Sqlite { draft_field(mut v, t, "note", "Note", "", d.note, .Fill, .Note) }
         if d.problem != "" { v.text_box("problem", d.problem, .Fill, .Hug, red) }
         v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if d.what == .Rule && kind != .ClickHouse { several(mut v, t, "rule", ["Primary key", "Unique", "Check", "Link"], d.rule) }
             if d.what == .Column { either(mut v, t, "must", "May be empty", "Required", d.on) }
             if d.what == .Index && kind != .ClickHouse { either(mut v, t, "unique", "Any values", "Unique values", d.on) }
             if d.of is .Some(of) { button(mut v, t, "gone", "Delete column", false, .Gone { what: .DropColumn, name: of.clone() }) }

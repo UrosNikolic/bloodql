@@ -2,7 +2,7 @@
 namespace bloodql.changes
 
 @derive(Copy, Eq, Show)
-pub enum What { Kind, Required, Default, Note, DropIndex, DropRule, DropColumn, NameColumn, AddColumn, AddIndex, NameTable, EmptyTable, DropTable }
+pub enum What { Kind, Required, Default, Note, DropIndex, DropRule, DropColumn, NameColumn, AddColumn, AddIndex, AddRule, NameTable, EmptyTable, DropTable }
 
 @derive(Eq)
 pub struct Change {
@@ -21,6 +21,8 @@ pub struct Change {
     pub kind: str = ""
     pub default: str = ""
     pub columns: Vec<str> = []
+    /// Builds a Postgres index without making anybody wait, which cannot be part of a transaction.
+    pub gently: bool = false
     /// The table's script as it is, which SQLite and MySQL need for some changes.
     pub script: str = ""
 }
@@ -29,9 +31,9 @@ pub struct Change {
 pub struct Plan { pub work: Vec<bloodql.db.Statement> = [], pub of: Vec<u64> = [], pub mode: bloodql.db.Mode = .Whole, pub problem: str = "", pub at: u64 = 0 }
 
 /// The order changes run in, so each finds the names it knows.
-priv const ORDER: [What; 13] = [.Kind, .Required, .Default, .Note, .DropIndex, .DropRule, .DropColumn, .NameColumn, .AddColumn, .AddIndex, .EmptyTable, .DropTable, .NameTable]
+priv const ORDER: [What; 14] = [.Kind, .Required, .Default, .Note, .DropIndex, .DropRule, .DropColumn, .NameColumn, .AddColumn, .AddIndex, .AddRule, .EmptyTable, .DropTable, .NameTable]
 
-priv fn in_script(w: What) -> bool { w == .Kind || w == .Required || w == .Default || w == .Note }
+priv fn in_script(w: What) -> bool { w == .Kind || w == .Required || w == .Default || w == .Note || w == .AddRule }
 
 pub fn Change.path(c: Change, kind: bloodql.db.Kind) -> str {
     let name = bloodql.catalog.name_in(kind, c.table)
@@ -76,8 +78,63 @@ priv fn wrong(c: Change, kind: bloodql.db.Kind) -> str {
     if c.what == .AddIndex && (c.name == "" || c.columns.len() == 0) { return "An index needs a name and a column." }
     if c.what == .AddIndex && c.on && kind == .ClickHouse { return "ClickHouse has no unique indexes." }
     if c.what == .Note && kind == .Sqlite { return "SQLite keeps no notes." }
+    if c.what == .AddRule {
+        if c.name == "" { return "The rule needs a name." }
+        if kind == .ClickHouse && c.kind != "check" { return "ClickHouse only has checks." }
+        if c.kind == "check" { if !whole(c.to) { return "This condition is not finished." } } else if c.columns.len() == 0 { return "The rule needs a column." }
+        if c.kind == "foreign key" && !whole(c.to) { return "Say which table and column it links to, such as people (id)." }
+    }
     if c.what == .DropRule && kind == .Sqlite { return "SQLite rules cannot be removed here yet." }
     ""
+}
+
+/// The part of a statement that holds a new rule.
+priv fn rule_text(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
+    let list = names(c, all, kind)
+    let body = match c.kind {
+        "check" => "check (${c.to})"
+        "foreign key" => "foreign key ($list) references ${c.to}"
+        other => "$other ($list)"
+    }
+    "constraint ${bloodql.catalog.name_in(kind, c.name)} $body"
+}
+
+/// The columns a change is about, with commas between. One renamed in the same go already has its new name.
+priv fn names(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
+    let list = ""
+    for one in c.columns {
+        if list != "" { list.push(", ") }
+        let now = one.clone()
+        for other in all { if !(kind == .Sqlite && c.what == .AddRule) && other.what == .NameColumn && other.name == one && other.path(kind) == c.path(kind) { now = other.to.clone() } }
+        list.push(bloodql.catalog.name_in(kind, now))
+    }
+    list
+}
+
+/// What a change makes others wait for, or nothing when it is done at once.
+pub fn Change.cost(c: Change, kind: bloodql.db.Kind) -> str {
+    let t = c.table.clone()
+    match kind {
+        .Postgres => match c.what {
+            .Kind => "Changing the type of ${c.name} usually rewrites $t. Nobody can read or write it until that is done."
+            .Required => if c.on { "Nobody can read or write $t while its rows are checked for empty values." } else { "" }
+            .AddIndex => if c.gently { "${c.name} is built after everything else, while others keep reading and writing." } else { "Nobody can write to $t while ${c.name} is built." }
+            .AddRule => if c.kind == "check" { "Nobody can read or write $t while its rows are checked." } else if c.kind == "foreign key" { "Nobody can write to either table while the links are checked." } else { "Nobody can read or write $t while the index for ${c.name} is built." }
+            _ => ""
+        }
+        .MySql => match c.what {
+            .Kind => "Changing the type of ${c.name} copies $t. Nobody can write to it until that is done."
+            .Required => "Changing whether ${c.name} may be empty rebuilds $t."
+            .AddRule => if c.kind == "check" { "Nobody can write to $t while its rows are checked." } else { "" }
+            _ => ""
+        }
+        .Sqlite => if c.what == .Kind || c.what == .Required || c.what == .Default || c.what == .AddRule { "$t is written again with its new shape, in one go." } else { "" }
+        _ => match c.what {
+            .Kind | .Required => "Changing ${c.name} writes this column again in every part of $t."
+            .AddIndex => "${c.name} is worked out for every part of $t."
+            _ => ""
+        }
+    }
 }
 
 /// Turns waiting changes into statements. Nothing runs here.
@@ -89,7 +146,14 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
     }
     // Several changes to one column build on each other, so the script moves along.
     let scripts: Vec<(str, str)> = []
+    // SQLite writes a new rule into the script together with other changes to it, before columns get new names.
+    let order: Vec<What> = []
     for step in ORDER {
+        if kind == .Sqlite && step == .AddRule { continue }
+        order.push(step)
+        if kind == .Sqlite && step == .Note { order.push(.AddRule) }
+    }
+    for step in order {
         for i in 0..all.len {
             let c: view Change = all[i]
             if c.what != step { continue }
@@ -98,7 +162,8 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                 let k = scripts.len()
                 for j in 0..scripts.len() { if scripts[j].0 == path { k = j } }
                 if k == scripts.len() { scripts.push((path.clone(), bloodql.ddl.first(c.script))) }
-                let .Some(next) = bloodql.ddl.with_column(scripts[k].1, c.name, wish(c)) else { return Plan { problem: "${c.name} was not found in the script of ${c.table}.", at: i } }
+                if step == .AddRule && kind == .MySql { out.add(i, "alter table $path add ${rule_text(c, all, kind)}"); continue }
+                let .Some(next) = (if step == .AddRule { bloodql.ddl.with_rule(scripts[k].1, rule_text(c, all, kind)) } else { bloodql.ddl.with_column(scripts[k].1, c.name, wish(c)) }) else { return Plan { problem: "${c.name} was not found in the script of ${c.table}.", at: i } }
                 scripts[k].1 = next.clone()
                 if kind == .MySql {
                     let .Some(d) = bloodql.ddl.column(next, c.name) else { return Plan { problem: "${c.name} was not found in the script of ${c.table}.", at: i } }
@@ -155,19 +220,13 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                     if c.to != "" && kind == .Postgres { out.add(i, "comment on column $path.$name is ${note(kind, c.to)}") }
                 }
                 .AddIndex => {
-                    let list = ""
-                    for one in c.columns {
-                        if list != "" { list.push(", ") }
-                        // A column renamed in the same go already has its new name.
-                        let now = one.clone()
-                        for other in all { if other.what == .NameColumn && other.name == one && other.path(kind) == path { now = other.to.clone() } }
-                        list.push(bloodql.catalog.name_in(kind, now))
-                    }
+                    let list = names(c, all, kind)
                     if kind == .ClickHouse {
                         out.add(i, "alter table $path add index $name ($list) type minmax granularity 4")
                         out.add(i, "alter table $path materialize index $name")
-                    } else { out.add(i, "create ${if c.on { "unique " } else { "" }}index $name on $path ($list)") }
+                    } else { out.add(i, "create ${if c.on { "unique " } else { "" }}index ${if c.gently && kind == .Postgres { "concurrently " } else { "" }}$name on $path ($list)") }
                 }
+                .AddRule => out.add(i, "alter table $path add ${rule_text(c, all, kind)}")
                 .NameTable => out.add(i, if kind == .ClickHouse { "rename table $path to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else if kind == .MySql { "alter table $path rename to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else { "alter table $path rename to $to" })
                 .EmptyTable => out.add(i, if kind == .Sqlite { "delete from $path" } else { "truncate table $path" })
                 .DropTable => out.add(i, "drop table $path")

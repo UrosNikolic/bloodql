@@ -1,0 +1,118 @@
+/// Scripts that change, copy, make or delete what is in a database.
+namespace bloodql.objects
+
+@derive(Copy, Eq)
+pub enum Sketch { NewTable, Edit, Copy, Delete }
+
+priv fn path(kind: bloodql.db.Kind, schema: str, name: str) -> str {
+    let own = bloodql.catalog.name_in(kind, name)
+    if schema == "" { own } else { "${bloodql.catalog.name_in(kind, schema)}.$own" }
+}
+
+/// What the thing is called after `drop`, or nothing when it cannot be deleted here.
+priv fn noun(kind: bloodql.db.Kind, what: str) -> str {
+    match kind {
+        .Postgres => match what {
+            "enum" | "range" | "composite type" => "type"
+            "partition" | "partitioned table" => "table"
+            "role" | "tablespace" | "subscription" | "table" => ""
+            other => other.clone()
+        }
+        .Sqlite => if what == "view" || what == "trigger" { what.clone() } else if what == "virtual table" { "table" } else { "" }
+        .MySql => if what == "view" || what == "trigger" || what == "function" || what == "procedure" || what == "event" { what.clone() } else { "" }
+        _ => match what { "view" | "dictionary" | "function" => what.clone(), "materialized view" => "view", _ => "" }
+    }
+}
+
+/// The statement that deletes it, or nothing.
+pub fn dropped(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> str {
+    let what = noun(kind, o.kind)
+    if what == "" { return "" }
+    let full = path(kind, o.schema, o.name)
+    // An operator has a sign for a name, which takes no quotes.
+    if o.kind == "operator" { full = "${bloodql.catalog.name_in(kind, o.schema)}.${o.name}" }
+    if kind == .Postgres && std.text.starts_with(o.detail, "(") { full.push(o.detail) }
+    "drop $what $full"
+}
+
+/// Puts `or replace` behind the first word, where it is not there yet.
+priv fn replacing(script: str) -> str {
+    let first = bloodql.ddl.token(script, 0)
+    let next = bloodql.ddl.token(script, first.to)
+    if std.text.lower(script[first.from..first.to]) != "create" || std.text.lower(script[next.from..next.to]) == "or" { return script.clone() }
+    "${script[0..first.to]} or replace${script[first.to..script.len()]}"
+}
+
+/// Where the query of a view begins in its script.
+priv fn query_at(script: str) -> Option<u64> {
+    let at = 0u64
+    loop {
+        let t = bloodql.ddl.token(script, at)
+        if t.to == t.from { return .None }
+        if std.text.lower(script[t.from..t.to]) == "as" {
+            let next = bloodql.ddl.token(script, t.to)
+            let word = std.text.lower(script[next.from..next.to])
+            if word == "select" || word == "with" || word == "(" { return .Some(next.from) }
+        }
+        at = t.to
+    }
+}
+
+/// A script to edit and run, which then takes the place of what is there. Nothing for what has none.
+pub fn edited(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str) -> str {
+    if script == "" { return "" }
+    let again = "${dropped(kind, o)};\n\n${script.clone()}"
+    match kind {
+        .Postgres => match o.kind {
+            "view" | "function" | "procedure" => replacing(script)
+            "materialized view" => again
+            "enum" => "alter type ${path(kind, o.schema, o.name)} add value 'new'"
+            _ => ""
+        }
+        .Sqlite => if o.kind == "view" || o.kind == "trigger" { again } else { "" }
+        .MySql => match o.kind {
+            "view" => replacing(script)
+            "function" | "procedure" | "trigger" | "event" => again
+            _ => ""
+        }
+        _ => match o.kind {
+            "view" | "dictionary" | "function" => replacing(script)
+            "materialized view" => match query_at(script) { .Some(at) => "alter table ${path(kind, o.schema, o.name)} modify query\n${script[at..script.len()]}", .None => "" }
+            _ => ""
+        }
+    }
+}
+
+/// Makes a table with the same columns and rows beside this one.
+pub fn copied(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str, facts: [bloodql.catalog.Fact]) -> str {
+    // Computed columns fill themselves, and take no value.
+    let names = ""
+    let computed = false
+    for f in facts {
+        if f.section != "Columns" { continue }
+        if std.text.contains(f.detail, "computed") { computed = true; continue }
+        if names != "" { names.push(", ") }
+        names.push(bloodql.catalog.name_in(kind, f.name))
+    }
+    let into = if computed && kind != .ClickHouse { " ($names)" } else { "" }
+    let what = if computed && kind != .ClickHouse { names } else { "*" }
+    let from = path(kind, o.schema, o.name)
+    let to = path(kind, o.schema, "${o.name}_copy")
+    match kind {
+        .Postgres => "create table $to (like $from including all);\n\ninsert into $to$into overriding system value select $what from $from"
+        .Sqlite => "${bloodql.ddl.renamed(bloodql.ddl.first(script), to)};\n\ninsert into $to$into select $what from $from"
+        .MySql => "create table $to like $from;\n\ninsert into $to$into select $what from $from"
+        _ => "create table $to as $from;\n\ninsert into $to$into select $what from $from"
+    }
+}
+
+/// A first script for a new table.
+pub fn fresh(kind: bloodql.db.Kind, schema: str) -> str {
+    let name = path(kind, schema, "new_table")
+    match kind {
+        .Postgres => "create table $name (\n    id bigint generated always as identity primary key,\n    name text not null,\n    created_at timestamptz not null default now()\n)"
+        .Sqlite => "create table $name (\n    id integer primary key,\n    name text not null,\n    created_at text not null default current_timestamp\n)"
+        .MySql => "create table $name (\n    id bigint unsigned not null auto_increment primary key,\n    name varchar(255) not null,\n    created_at timestamp not null default current_timestamp\n)"
+        _ => "create table $name (\n    id UInt64,\n    name String,\n    created_at DateTime default now()\n)\nengine = MergeTree\norder by id"
+    }
+}

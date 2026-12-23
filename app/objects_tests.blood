@@ -1,0 +1,116 @@
+/// Runs the scripts for everything in the lab, and takes them back again.
+namespace bloodql.objects
+
+priv fn did(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, mode, 5000, list)
+    bloodql.db.wait()
+}
+
+/// Everything in the database with its script.
+priv fn everything(s: u64, kind: bloodql.db.Kind) -> Vec<(bloodql.catalog.Object, str, Vec<bloodql.catalog.Fact>)> needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind))])
+    let has = bloodql.catalog.contents(r.handle, r.rows)
+    bloodql.db.Engines.free(r.handle)
+    let out: Vec<(bloodql.catalog.Object, str, Vec<bloodql.catalog.Fact>)> = []
+    for o in has.objects {
+        // Another test makes and drops these at the same time.
+        if o.schema == "alter_test" || o.schema == "rules_test" || o.schema == "" && kind != .Sqlite && o.kind != "function" { continue }
+        let first = did(s, .Read, [bloodql.catalog.inside_statement(kind, o)])
+        let list = bloodql.catalog.facts(first.handle, first.rows)
+        bloodql.db.Engines.free(first.handle)
+        if bloodql.catalog.script_statement(kind, o) is .Some(more) {
+            let second = did(s, .Read, [more.clone()])
+            bloodql.catalog.add_script(mut list, second)
+            bloodql.db.Engines.free(second.handle)
+        }
+        let script = ""
+        for f in list { if f.section == "Definition" { script = f.value.clone() } }
+        out.push((o.clone(), script, list))
+    }
+    out
+}
+
+priv fn split(sql: str) -> Vec<bloodql.db.Statement> {
+    let out: Vec<bloodql.db.Statement> = []
+    for one in bloodql.editor.statements(sql) { out.push(bloodql.db.Statement.of(sql[one.from..one.to].clone())) }
+    out
+}
+
+/// Runs a script for real and then takes everything back. Says what went wrong.
+priv fn tried(s: u64, sql: str) -> str needs { bloodql.db.Engines } {
+    let work = split(sql)
+    let n = work.len()
+    work.push(bloodql.db.Statement.of("select * from there_is_no_such_table"))
+    let r = did(s, .Whole, work)
+    defer bloodql.db.Engines.free(r.handle)
+    if r.failure.statement == n { "" } else { r.failure.message.clone() }
+}
+
+@tag("lab")
+test "OBJ-10 the scripts for changing, copying and deleting work on everything in Postgres" {
+    provide { bloodql.db.Engines } {
+        for port in ["56414", "56419"] {
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/objects", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let edits = 0u64
+            let wrong = ""
+            for (o, script, list) in everything(s, .Postgres) {
+                let change = edited(.Postgres, o, script)
+                if change != "" { edits += 1; let why = tried(s, change); if why != "" && !std.text.contains(why, "depend on it") { wrong.push("$port edit ${o.kind} ${o.name}, $why\n$change\n") } }
+                let drop = dropped(.Postgres, o)
+                if drop != "" { let why = tried(s, drop); if why != "" && !std.text.contains(why, "depend on it") && !std.text.contains(why, "requires it") { wrong.push("$port delete ${o.kind} ${o.name}, $why\n") } }
+                if o.kind == "table" { let why = tried(s, copied(.Postgres, o, script, list)); if why != "" { wrong.push("$port copy ${o.name}, $why\n") } }
+            }
+            assert wrong == ""
+            assert edits > 6
+            assert tried(s, fresh(.Postgres, "public")) == ""
+        }
+    }
+}
+
+@tag("lab")
+test "OBJ-11 the scripts for changing and copying work in MySQL and ClickHouse" {
+    provide { bloodql.db.Engines } {
+        for (kind, target) in [
+            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='objects' user='root' sslmode='disable'"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='objects' user='root' sslmode='disable'"),
+            (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56424' dbname='objects' user='default' sslmode='disable'"), (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='objects' user='default' sslmode='disable'")
+        ] {
+            let s = bloodql.db.Engines.open(kind.number(), target, "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let edits = 0u64
+            let wrong = ""
+            for (o, script, list) in everything(s, kind) {
+                let change = edited(kind, o, script)
+                if change == "" { continue }
+                edits += 1
+                // Saving it as it is must leave everything the same.
+                let r = did(s, .Plain, split(change))
+                if r.failure.message != "" { wrong.push("$target edit ${o.kind} ${o.name}, ${r.failure.message}\n$change\n") }
+                bloodql.db.Engines.free(r.handle)
+            }
+            assert wrong == ""
+            assert edits > 3
+            let o = bloodql.catalog.Object { schema: "objects", kind: "table", name: "new_table" }
+            for sql in ["drop table if exists new_table", "drop table if exists new_table_copy", fresh(kind, "objects"), "insert into new_table (id, name) values (5, 'x')", copied(kind, o, "", []), "drop table new_table", "drop table new_table_copy"] {
+                let r = did(s, .Plain, split(sql))
+                assert "$sql ${r.failure.message}" == "$sql "
+                bloodql.db.Engines.free(r.handle)
+            }
+        }
+    }
+}
+
+test "OBJ-12 the scripts for changing, copying and deleting work in SQLite" {
+    provide { bloodql.db.Engines } {
+        let s = bloodql.db.Engines.open(1, "file:scripts?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        for sql in [fresh(.Sqlite, ""), "alter table new_table add column loud text as (upper(name))", "create index by_name on new_table (name)", "create view \"odd view\" as select name from new_table", "create trigger later after insert on new_table begin update new_table set name = 'a;b' where id = 1; select 1; end"] {
+            let r = did(s, .Plain, [bloodql.db.Statement.of(sql)])
+            assert "$sql ${r.failure.message}" == "$sql "
+            bloodql.db.Engines.free(r.handle)
+        }
+        for (o, script, list) in everything(s, .Sqlite) {
+            for sql in [edited(.Sqlite, o, script), dropped(.Sqlite, o), if o.kind == "table" { copied(.Sqlite, o, script, list) } else { "" }] { if sql != "" { assert "$sql ${tried(s, sql)}" == "$sql " } }
+        }
+    }
+}

@@ -580,10 +580,10 @@ def saved_queries(display, mouse, system, env):
         control("comma")
         time.sleep(0.4)
         drawn = len(run.frames())
-        click(646, 322)
+        click(646, 297)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(985, 531)
+        click(985, 506)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -1612,10 +1612,10 @@ def arranging_boards(display, mouse, system, env):
         confirm("BOARD-27", "Full screen shows only the board, and Escape goes back", run.alive() and alone != around and display.picture().area(0, 0, 300, 860) == around)
         # Exporting the board, and one tile of it.
         exports = os.path.join(display.env["BLOODQL_HOME"], "exports")
-        mouse.click(1228, 68)
+        mouse.click(1185, 68)
         time.sleep(0.3)
         picture("export-menu")
-        mouse.click(1228, 114)
+        mouse.click(1185, 114)
         time.sleep(0.8)
         picture("export-done")
         mouse.move(1200, 300)
@@ -1978,6 +1978,19 @@ def query_tabs(display, mouse, system, env):
         confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first == "select 8" and copied().startswith("select"))
 
 
+def round_corner(display, mouse, system, env):
+    """On a Mac the panel follows the wide corner of the window."""
+    def corner(*more):
+        with Run(display, "--empty", *more) as run:
+            time.sleep(1)
+            picture = display.picture()
+            return tuple(picture.at(1429, 889)), tuple(picture.at(1410, 870)), tuple(picture.at(1436, 896))
+
+    square, inside, frame = corner()
+    curved, still, _ = corner("--round")
+    confirm("LOOK-02", "The corner of the panel follows the window", square == inside == still and curved == frame != inside)
+
+
 def several_answers(display, mouse, system, env):
     """Several statements in one run, each with its own rows."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -2095,18 +2108,19 @@ def a_wall_display(display, mouse, system, env):
 
         if os.environ.get("BLOODQL_PICTURES"):
             subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "wall-display.png")], env=display.env)
-        # The first ones fill caches that then stay the same size. In a run of 15,456 pictures the memory was the
-        # same to the kilobyte for the last 8,800. Until then it
-        # grows in uneven steps, 260 to 420 KB in all. A leak of half a kilobyte a refresh would add 800 KB here.
-        refreshed(400)
+        # The first ones fill caches, which grow in uneven steps and then stay the same size. In a run of 15,456
+        # pictures the memory was the same to the kilobyte for the last 8,800, so this starts after that. A leak
+        # grows in every span, so the smallest step tells them apart. 50 KB is 60 bytes a picture.
+        for _ in range(8):
+            refreshed(400)
         sizes, drawn = [own()], 0
-        for _ in range(4):
+        for _ in range(3):
             drawn += refreshed(400)
             sizes.append(own())
         month = max(0, sizes[-1] - sizes[0]) / max(drawn, 1) * 30 * 86400 / 5 / 1024
         print(f"      {drawn} pictures of a wall display, own memory in KB {sizes}, which would be {month:.0f} MB in 30 days")
         confirm("BOARD-39", "A wall display draws every refresh", drawn > 800)
-        confirm("BOARD-39", "And its memory stays the same", sizes[-1] - sizes[0] < 800)
+        confirm("BOARD-39", "And its memory stays the same", min(b - a for a, b in zip(sizes, sizes[1:])) < 50)
 
 
 def filtering_boards(display, mouse, system, env):
@@ -2510,6 +2524,7 @@ def main():
         (None, filtering_boards),
         (None, a_wall_display),
         (None, query_tabs),
+        (None, round_corner),
         (None, several_answers),
         (None, arranging_boards),
         (None, crowded_boards),

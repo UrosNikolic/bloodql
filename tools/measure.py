@@ -706,7 +706,7 @@ def schema_diagram(display, mouse, system, env):
         time.sleep(1.2)
         mouse.click(33, 125)
         time.sleep(0.8)
-        mouse.click(1385, 860)
+        mouse.click(1314, 860)
         time.sleep(0.4)
         confirm("MAP-07", "Tidy up puts the moved table back, and that is kept", open(glob.glob(f"{home}/places/*.tsv")[0]).read() != places)
         confirm("RUN-01", "The app is still running after using the diagram", run.alive())
@@ -1100,6 +1100,102 @@ def suggestions(display, mouse, system, env):
     lab.psql("pg19", "-qc", "drop database window_advice", database="postgres")
 
 
+def comparing_schemas(display, mouse, system, env):
+    """Makes one schema match another from the window, on every engine."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def click(x, y, wait=0.5):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(sql):
+        return lab.psql("pg19", "-tAc", sql, database="window_compare").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_compare with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_compare", database="postgres")
+    ask("""create schema live; create schema next;
+        create table live.people (id int primary key, name text, old int); insert into live.people values (1, 'Ana', 5);
+        create table live.unused (id int); create view live.names as select name from live.people;
+        create table next.people (id int primary key, name text not null, age int default 18); create index by_name on next.people (name);
+        create table next.teams (id int primary key, lead int references next.people);
+        create view next.names as select name, age from next.people""")
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        click(180, 68)
+        subprocess.run(["wtype", "-s", "150", "--", f"postgres://postgres:{lab.PASSWORD}@127.0.0.1:56419/window_compare"], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.5)
+        click(*COMPARE_SCREEN, 1)
+        click(*COMPARE_OPEN, 0.8)
+        click(498, 162, 1)
+        picture("compare-list")
+        click(1375, 864)
+        picture("compare-sure")
+        click(1345, 864, 1.5)
+        picture("compare-same")
+        confirm("COMPARE-07", "Applying makes one schema match the other and keeps the rows", ask("select (select count(*) from live.people where age = 18), to_regclass('live.unused') is null, to_regclass('live.teams') is not null") == "1|t|t")
+        # A change that cannot work, because the row has no name.
+        ask("insert into next.people values (1, 'x'); alter table live.people alter column name drop not null; update live.people set name = null; alter table next.people add column size int")
+        click(1347, 68, 1)
+        click(1375, 864)
+        click(1345, 864, 1)
+        picture("compare-fails")
+        confirm("COMPARE-08", "A change that fails is taken back whole, and the page says why", ask("select count(*) from information_schema.columns where table_schema = 'live' and column_name = 'size'") == "0" and run.alive())
+        # The script goes to the editor for whoever wants to change it first.
+        click(1291, 864, 1)
+        picture("compare-editor")
+        confirm("COMPARE-08", "The app is still running", run.alive())
+
+
+def comparing_many(display, mouse, system, env):
+    """Compares two databases of a thousand tables each."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def click(x, y, wait=0.5):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    lab.psql("pg19", "-qc", "drop database if exists window_a with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "drop database if exists window_b with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_a", database="postgres")
+    many = "do $$ begin for i in 1..1000 loop execute format('create table t%s (id int primary key, name text not null default ''x'', size numeric(10,2), other int references t%s)', i, greatest(i - 1, 1)); execute format('create index on t%s (name)', i); end loop; end $$"
+    # Links to itself need the first table to be there already.
+    many = many.replace("other int references t%s)', i, greatest(i - 1, 1))", "other int)', i)")
+    lab.psql("pg19", "-qc", many, database="window_a")
+    lab.psql("pg19", "-qc", "create database window_b template window_a", database="postgres")
+    lab.psql("pg19", "-qc", "alter table t500 add column added int; drop table t7", database="window_b")
+    with Run(display, "--empty") as run:
+        for name in ("window_b", "window_a"):
+            time.sleep(0.8)
+            click(180, 68)
+            subprocess.run(["wtype", "-s", "150", "--", f"postgres://postgres:{lab.PASSWORD}@127.0.0.1:56419/{name}"], env=display.env, check=True)
+            display.keys("Return")
+            time.sleep(1.5)
+        click(*COMPARE_SCREEN, 1.5)
+        click(*COMPARE_OPEN, 0.8)
+        picture("compare-choose")
+        click(*COMPARE_OTHER, 0)
+        started = time.time()
+        while time.time() - started < 15:
+            time.sleep(0.05)
+            if sum(display.picture().at(1358, 856)) > 600:
+                break
+        took = (time.time() - started) * 1000
+        picture("compare-many")
+        check("COMPARE-09", "Two thousand tables compared", took, 4000, "ms")
+        confirm("COMPARE-09", "The app is still running", run.alive())
+
+
 def blinking_caret(display, mouse, system, env):
     """The caret of a text field fades in and out, and costs next to nothing."""
     with Run(display, "--empty") as run:
@@ -1269,6 +1365,13 @@ def an_agent_at_work(display, mouse, system, env):
             confirm("AGENT-02", "Reading does not allow asking for changes", not agent.call("propose_change", connection="Shop", reason="x", changes=[{"sql": "drop table orders"}])[0])
             path = agent.call("find_path", connection="Shop", **{"from": "orders", "to": "people"})
             confirm("AGENT-03", "An agent finds how tables join, and what they look like", path[0] and "join" in path[1] and "foreign key" in agent.call("describe_table", connection="Shop", table="orders")[1])
+            ask("create schema next; create table next.people (id int primary key, name text, age int); create table next.teams (id int primary key)")
+            which = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public")
+            differ = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public", with_schema="next")
+            again = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="next", with_schema="next")
+            words = ("Missing table teams", "Only here table orders", "New column age, integer", "name may be empty", "drop table", "add column age integer")
+            confirm("AGENT-08", "An agent compares two schemas and gets the SQL, and nothing changes", not which[0] and not again[0] and differ[0] and all(w in differ[1] for w in words) and ask("select count(*) from orders") == "1")
+            ask("drop schema next cascade")
             click(*AGENT_ASKS)
             change = [{"sql": "update people set name = 'Eva' where id = 1", "rows": 1}, {"sql": "alter table people add column age int"}]
             waits, said = agent.later("propose_change", connection="Shop", reason="Ana asked for a new name.", changes=change)
@@ -1400,13 +1503,18 @@ def starting(display):
     check("START-02", "Start without its files in memory, slowest of 10", round(cold[-1]), 100, "ms")
     hogs = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(os.cpu_count())]
     try:
-        busy = starts(display, 20)
+        busy = starts(display, 60)
     finally:
         for hog in hogs:
             hog.kill()
             hog.wait()
-    print(f"      start with every processor core busy is {statistics.median(busy):.0f} ms in the middle of 20")
-    check("START-03", "Start with every processor core busy, 19 of 20", round(busy[-2]), 100, "ms")
+    print(f"      start with every processor core busy is {statistics.median(busy):.0f} ms in the middle of 60")
+    check("START-03", "Start with every processor core busy, 57 of 60", round(busy[-4]), 100, "ms")
+
+
+COMPARE_SCREEN = (33, 141)
+COMPARE_OPEN = (1380, 860)
+COMPARE_OTHER = (460, 122)
 
 
 def main():
@@ -1464,6 +1572,8 @@ def main():
         (None, clickhouse_in_the_window),
         (None, structure_editing),
         (None, suggestions),
+        (None, comparing_schemas),
+        (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),
         (None, writing_from_the_editor),

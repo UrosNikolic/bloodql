@@ -51,6 +51,7 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "search_schema", about: "Finds tables and columns by a part of their name.", takes: [on.clone(), ("text", "What to look for")], needs: 2, reads: true },
         Tool { name: "get_diagram", about: "Tables and the links between them, as a Mermaid diagram.", takes: [on.clone(), ("tables", "Only these, with commas between")], needs: 1, reads: true },
         Tool { name: "find_path", about: "The shortest way to join two tables, as SQL.", takes: [on.clone(), ("from", "First table"), ("to", "Second table")], needs: 3, reads: true },
+        Tool { name: "compare_schemas", about: "What differs between two schemas, and the SQL that makes the first match the second. Nothing is changed. Pass the statements to propose_change if the person wants them to run.", takes: [on.clone(), ("with", "Name or id of the connection to match. The same one for two schemas of one database"), ("schema", "The schema that would change, when there is more than one"), ("with_schema", "The schema to match, by default one with the same name")], needs: 2, reads: true },
         Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000")], needs: 2, reads: true },
         Tool { name: "explain_query", about: "How the database would run a statement, without running it.", takes: [on.clone(), ("sql", "The statement")], needs: 2, reads: true },
         Tool { name: "propose_change", about: "Changes rows or tables, once the person has read the exact SQL and allowed it. All statements succeed together or none does, where the database can do that. Waits up to five minutes for the answer.", takes: [on.clone(), ("changes", "A list of {sql, rows}. rows is how many rows the statement has to change, and any other number changes nothing. Leave it out for changes to tables"), why.clone()], needs: 3, reads: false },
@@ -219,6 +220,69 @@ priv fn describe(mut s: Server, c: bloodql.connection.Connection, wanted: str) -
         for one in [f.name.clone(), f.kind.clone(), f.detail.clone(), f.value.clone(), f.note.clone()] { if one != "" { parts.push(if parts == "" { one.clone() } else { " | $one" }) } }
         out.push("$parts\n")
     }
+    out
+}
+
+/// Everything in one schema, for comparing it.
+priv fn side(mut s: Server, c: bloodql.connection.Connection, wanted: str) -> bloodql.compare.Side needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let has = contents(mut s, c)?
+    let schema = wanted.clone()
+    if schema == "" && has.schemas.len() == 1 { schema = has.schemas[0].clone() }
+    if schema == "" && has.schemas.len() > 1 { fail No { why: "${c.name} has several schemas. Say which one. ${std.text.join(has.schemas, ", ")}" } }
+    let known = has.schemas.len() == 0
+    for one in has.schemas { if one == schema { known = true } }
+    if !known { fail No { why: "There is no schema called $schema in ${c.name}." } }
+    let out = bloodql.compare.Side { schema: schema.clone() }
+    let kept: Vec<str> = []
+    for o in has.objects {
+        if o.schema != schema || !bloodql.compare.counts(c.kind, o) { continue }
+        let got: Option<bloodql.db.Outcome> = .None
+        if bloodql.catalog.kept_statements(c.kind, o) is .Some((make, use_it)) {
+            let ready = false
+            for one in kept { if one == o.kind { ready = true } }
+            if !ready {
+                kept.push(o.kind.clone())
+                // It fails when an earlier call made it already, which is just as good.
+                if (try run(mut s, c, .Read, 1, [bloodql.db.Statement.of(make)])).ok() is .Some(done) { bloodql.db.Engines.free(done.handle) }
+            }
+            got = (try run(mut s, c, .Read, 20_000, [bloodql.db.Statement.of(use_it)])).ok()
+        }
+        let done = match got { .Some(one) => one, .None => run(mut s, c, .Read, 20_000, [bloodql.catalog.inside_statement(c.kind, o)])? }
+        let facts = bloodql.catalog.facts(done.handle, done.rows)
+        bloodql.db.Engines.free(done.handle)
+        if bloodql.catalog.script_statement(c.kind, o) is .Some(more) {
+            if (try run(mut s, c, .Read, 100, [more.clone()])).ok() is .Some(second) {
+                bloodql.catalog.add_script(mut facts, second)
+                bloodql.db.Engines.free(second.handle)
+            }
+        }
+        out.things.push(bloodql.compare.Thing.of(c.kind, o, facts))
+    }
+    out
+}
+
+priv fn compare(mut s: Server, c: bloodql.connection.Connection, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let other = find(s, text_of(args, "with"))?
+    if other.agents == .Off { fail No { why: "Agents may not use ${other.name}. The person can allow it in BloodQL, under Agents." } }
+    if other.kind != c.kind { fail No { why: "${c.name} is ${engine_name(c.kind)} and ${other.name} is ${engine_name(other.kind)}. Only two of the same kind can be compared." } }
+    let mine = side(mut s, c, text_of(args, "schema"))?
+    let wanted = text_of(args, "with_schema")
+    if other.id == c.id && (wanted == "" || wanted == mine.schema) { fail No { why: "These are the same schema. Say which other one to match in with_schema." } }
+    let has = contents(mut s, other)?
+    if wanted == "" { for one in has.schemas { if one == mine.schema { wanted = one.clone() } } }
+    let model = side(mut s, other, wanted)?
+    let f = bloodql.compare.between(c.kind, mine, model)
+    if f.list.len() == 0 { return "Nothing differs." }
+    let out = "${f.list.len()} ${if f.list.len() == 1 { "difference" } else { "differences" }}\n"
+    for d in f.list {
+        out.push("\n${match d.state { .Added => "Missing", .Gone => "Only here", .Changed => "Changed" }} ${d.kind} ${d.name}\n")
+        for one in d.lines { out.push("  $one\n") }
+        for one in d.by_hand { out.push("  By hand. $one\n") }
+    }
+    if f.work.len() == 0 { return out }
+    if f.mode == .Rebuild {
+        out.push("\nSQLite tables have to be made again for this, together with their rows. Ask the person to do it in BloodQL, under Schema and then Compare.\n")
+    } else { out.push("\nThe SQL, in order. All of it has to run together.\n\n${f.script()}\n") }
     out
 }
 
@@ -435,6 +499,10 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
         "describe_table" => {
             let c = readable(s, args)?
             describe(mut s, c, text_of(args, "table"))?
+        }
+        "compare_schemas" => {
+            let c = readable(s, args)?
+            compare(mut s, c, args)?
         }
         "search_schema" => {
             let c = readable(s, args)?

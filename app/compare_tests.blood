@@ -1,0 +1,207 @@
+/// Makes one schema match another on every engine, and compares them again.
+namespace bloodql.compare
+
+priv fn did(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> str needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, mode, 5000, list)
+    let r = bloodql.db.wait()
+    defer bloodql.db.Engines.free(r.handle)
+    if r.failure.message == "" { "" } else { "${r.failure.message}\nin ${list[r.failure.statement].sql}" }
+}
+
+priv fn read(s: u64, kind: bloodql.db.Kind, schema: str) -> Side needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, .Read, 50_000, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind))])
+    let r = bloodql.db.wait()
+    let has = bloodql.catalog.contents(r.handle, r.rows)
+    bloodql.db.Engines.free(r.handle)
+    let out = Side { schema: schema.clone() }
+    for o in has.objects {
+        if o.schema != schema { continue }
+        assert bloodql.db.run(s, 1, .Read, 5000, [bloodql.catalog.inside_statement(kind, o)])
+        let one = bloodql.db.wait()
+        assert one.failure.message == ""
+        let facts = bloodql.catalog.facts(one.handle, one.rows)
+        bloodql.db.Engines.free(one.handle)
+        if bloodql.catalog.script_statement(kind, o) is .Some(more) {
+            assert bloodql.db.run(s, 1, .Read, 100, [more.clone()])
+            let two = bloodql.db.wait()
+            if two.status == .Ok { bloodql.catalog.add_script(mut facts, two) }
+            bloodql.db.Engines.free(two.handle)
+        }
+        out.things.push(Thing.of(kind, o, facts))
+    }
+    out
+}
+
+priv fn told(f: Found) -> str {
+    let out = ""
+    for d in f.list {
+        out.push("${match d.state { .Added => "+", .Gone => "-", .Changed => "~" }} ${d.kind} ${d.name}\n")
+        for one in d.lines { out.push("  $one\n") }
+        for one in d.by_hand { out.push("  by hand, $one\n") }
+    }
+    out
+}
+
+/// Changes `mine` until it matches, and says what is left or went wrong.
+priv fn matched(s: u64, kind: bloodql.db.Kind, mine: str, other: u64, model: str) -> str needs { bloodql.db.Engines } {
+    let f = between(kind, read(s, kind, mine), read(other, kind, model))
+    let why = if f.work.len() == 0 { "" } else { did(s, f.mode, f.work) }
+    if why != "" { return "$why\n\n${f.script()}" }
+    let again = between(kind, read(s, kind, mine), read(other, kind, model))
+    let left = told(again)
+    if left == "" { "" } else { "$left\n${again.script()}" }
+}
+
+priv fn split_all(sql: str) -> Vec<bloodql.db.Statement> {
+    let out: Vec<bloodql.db.Statement> = []
+    for one in bloodql.editor.statements(sql) { out.push(bloodql.db.Statement.of(sql[one.from..one.to].clone())) }
+    out
+}
+
+@tag("lab")
+test "COMPARE-01 a Postgres schema becomes the same as another one, and keeps its rows" {
+    provide { bloodql.db.Engines } {
+        for port in ["56414", "56419"] {
+            // A database of its own, because servers and extensions belong to all of it.
+            let base = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/shop", "", "", "", "")
+            defer bloodql.db.Engines.close(base)
+            for sql in ["drop database if exists compare_test with (force)", "create database compare_test"] { assert did(base, .Plain, [bloodql.db.Statement.of(sql)]) == "" }
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/compare_test", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            assert did(s, .Whole, split_all("create extension postgres_fdw; create server far foreign data wrapper postgres_fdw options (host 'example.invalid')")) == ""
+            assert did(s, .Whole, split_all(r#"drop schema if exists mine_test cascade; drop schema if exists model_test cascade; create schema mine_test; create schema model_test;
+create type mine_test.mood as enum ('ok', 'bad'); create sequence mine_test.counter; create function mine_test.twice(a int) returns int language sql as 'select a * 2';
+create table mine_test.people (id int primary key, name text, age text default '7', old int, key text, note text not null);
+create table mine_test.visits (id int primary key, person int constraint who references mine_test.people, constraint sane check (id > 0));
+create table mine_test.gone (id int primary key, person int references mine_test.people);
+create index by_name on mine_test.people (name); create index by_old on mine_test.people (old); create view mine_test.adults as select id from mine_test.people; create view mine_test.unused as select 1 as a;
+insert into mine_test.people values (1, 'Ann', '41', 5, 'k', 'n'); insert into mine_test.visits values (1, 1);
+create type model_test.mood as enum ('ok', 'fine', 'bad', 'worse'); create sequence model_test.counter increment 5; create function model_test.twice(a int) returns int language sql as 'select a + a'; create domain model_test.positive as int check (value > 0);
+create table model_test.people (id int generated by default as identity primary key, name text not null, age int default 8, key varchar(20), note text, mood model_test.mood default 'ok', size model_test.positive, double int generated always as (id * 2) stored);
+comment on column model_test.people.name is 'It''s a name'; comment on table model_test.people is 'Everyone';
+create table model_test.teams (id int primary key, lead int constraint leads references model_test.people); create table model_test.visits (id bigint primary key, person int constraint who references model_test.people on delete cascade, team int constraint of_team references model_test.teams, constraint sane check (id > 5 or person = 1));
+alter table model_test.people add team int constraint in_team references model_test.teams; create unique index by_name on model_test.people (lower(name)) where age > 3; create view model_test.adults as select id, name from model_test.people where age > 17;
+create function model_test.touch() returns trigger language plpgsql as 'begin return new; end'; create trigger touched before update on model_test.people for each row execute function model_test.touch(); alter table model_test.people enable row level security; create policy own on model_test.people using (id > 0)"#)) == ""
+            let same = matched(s, .Postgres, "mine_test", s, "model_test")
+            assert "$port $same" == "$port "
+            assert did(s, .Read, [bloodql.db.Statement.of("select 1 / (count(*) = 1)::int from mine_test.people join mine_test.visits v on v.person = people.id where name = 'Ann' and age = 41 and double = 2")]) == ""
+            // Everything the lab knows, into a schema with nothing in it.
+            assert did(s, .Whole, split_all("drop schema mine_test cascade; drop schema model_test cascade; create schema mine_test")) == ""
+            let all = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/objects", "", "", "", "")
+            defer bloodql.db.Engines.close(all)
+            let f = between(.Postgres, read(s, .Postgres, "mine_test"), read(all, .Postgres, "sales"))
+            assert f.list.len() > 10
+            let why = did(s, f.mode, f.work)
+            assert "$port $why" == "$port "
+            let left = told(between(.Postgres, read(s, .Postgres, "mine_test"), read(all, .Postgres, "sales")))
+            assert "$port $left" == "$port "
+            assert did(base, .Plain, [bloodql.db.Statement.of("drop database compare_test with (force)")]) == ""
+        }
+    }
+}
+
+@tag("lab")
+test "COMPARE-02 the same in MySQL" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='objects' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in ["drop database if exists mine_test", "drop database if exists model_test", "create database mine_test", "create database model_test",
+                "create table mine_test.people (id int primary key, name varchar(20), age varchar(5) default '7', old int, `key` int, key by_name (name), key by_old (old)) comment 'x'", "create table mine_test.visits (id int primary key, person int, constraint who foreign key (person) references mine_test.people (id))", "create table mine_test.gone (id int primary key, person int, foreign key (person) references mine_test.people (id))",
+                "create view mine_test.adults as select id from mine_test.people", "insert into mine_test.people values (1, 'Ann', '41', 5, 6)", "insert into mine_test.visits values (1, 1)",
+                "create table model_test.people (id int primary key auto_increment, name varchar(50) not null comment 'It''s', age int default 8, `key` int, size int check (size > 0), twice int as (age * 2) stored, unique key by_name (name, age)) comment 'Everyone'", "create table model_test.teams (id int primary key, lead_id int, constraint leads foreign key (lead_id) references model_test.people (id))",
+                "create table model_test.visits (id bigint primary key, person int, team int, constraint who foreign key (person) references model_test.people (id) on delete cascade, constraint of_team foreign key (team) references model_test.teams (id))", "create view model_test.adults as select id, name from model_test.people where age > 17",
+                "create function model_test.twice(a int) returns int deterministic begin declare b int; set b = a * 2; return b; end", "create trigger model_test.touched before insert on model_test.people for each row begin set new.age = 5; end"] {
+                assert did(s, .Whole, [bloodql.db.Statement.of(sql)]) == ""
+            }
+            let same = matched(s, .MySql, "mine_test", s, "model_test")
+            assert "$port $same" == "$port "
+            assert did(s, .Read, [bloodql.db.Statement.of("select cast(if(count(*) = 1, '1', 'no') as json) from mine_test.people p join mine_test.visits v on v.person = p.id where name = 'Ann' and age = 41 and twice = 82")]) == ""
+            for sql in ["drop database mine_test", "drop database model_test"] { assert did(s, .Whole, [bloodql.db.Statement.of(sql)]) == "" }
+        }
+    }
+}
+
+test "COMPARE-03 the same in SQLite, where tables are made again without losing linked rows" {
+    provide { bloodql.db.Engines } {
+        let mine = bloodql.db.Engines.open(1, "file:bloodql-mine?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(mine)
+        let model = bloodql.db.Engines.open(1, "file:bloodql-model?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(model)
+        assert did(mine, .Whole, split_all("create table people (id integer primary key, name text, key text, old int); create table visits (id integer primary key, person int references people on delete cascade); create table gone (id int); create index by_name on people (name); create view adults as select id from people; insert into people values (1, 'Ann', 'k', 5); insert into visits values (1, 1)")) == ""
+        assert did(model, .Whole, split_all("create table people (id integer primary key, name text not null, key text default 'x', age int check (age is null or age > 0)); create table visits (id integer primary key, person int references people on delete cascade, day text); create table teams (id int); create unique index by_name on people (name, age); create view adults as select id, name from people where age > 17; create trigger touched after insert on people begin update people set age = 5 where id = new.id; end")) == ""
+        assert matched(mine, .Sqlite, "", model, "") == ""
+        assert did(mine, .Read, [bloodql.db.Statement.of("select json(case when count(*) = 1 then '1' else 'no' end) from people p join visits v on v.person = p.id where name = 'Ann' and key = 'k'")]) == ""
+        assert between(.Sqlite, read(mine, .Sqlite, ""), read(model, .Sqlite, "")).work.len() == 0
+    }
+}
+
+@tag("lab")
+test "COMPARE-04 the same in ClickHouse, and says what has to be done by hand" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = bloodql.db.Engines.open(4, "host='127.0.0.1' port='$port' dbname='default' user='default' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in ["drop database if exists mine_test", "drop database if exists model_test", "create database mine_test", "create database model_test",
+                "create table mine_test.people (id UInt64, name String default 'x' comment 'gone', age Int32, old Int8, index by_age age type minmax granularity 4, constraint sane check id > 0) engine = MergeTree order by id", "create table mine_test.gone (id Int8) engine = MergeTree order by id", "create table mine_test.other (id Int8, b Int8) engine = MergeTree order by id", "create view mine_test.adults as select id from mine_test.people", "insert into mine_test.people values (1, 'Ann', 41, 5)",
+                "create table model_test.people (id UInt64, name String, age Int64 default 8, tag LowCardinality(String) comment 'It''s', index by_age age type set(10) granularity 2, constraint sane check id >= 0) engine = MergeTree order by id", "create table model_test.teams (id Int8) engine = MergeTree order by id", "create table model_test.other (id Int8, b Int8) engine = MergeTree order by (id, b)", "create view model_test.adults as select id, name from model_test.people where age > 17"] {
+                assert did(s, .Plain, [bloodql.db.Statement.of(sql)]) == ""
+            }
+            let same = matched(s, .ClickHouse, "mine_test", s, "model_test")
+            assert (if std.text.starts_with(same, "~ table other\n  by hand, Made with ") { "" } else { same.clone() }) == ""
+            assert !std.text.contains(same, "people") && !std.text.contains(same, "adults")
+            assert did(s, .Read, [bloodql.db.Statement.of("select throwIf(count() != 1) from mine_test.adults where name = 'Ann'")]) == ""
+            for sql in ["drop database mine_test", "drop database model_test"] { assert did(s, .Plain, [bloodql.db.Statement.of(sql)]) == "" }
+        }
+    }
+}
+
+priv fn column(name: str) -> bloodql.catalog.Fact { bloodql.catalog.Fact { section: "Columns", name: name.clone(), kind: "integer", detail: "", value: "", note: "" } }
+
+priv fn left_alone(good: Thing, broken: Thing) {
+    for kind in [bloodql.db.Kind.Postgres, bloodql.db.Kind.Sqlite, bloodql.db.Kind.MySql, bloodql.db.Kind.ClickHouse] {
+        let f = between(kind, Side { schema: "a", things: [good.clone()] }, Side { schema: "a", things: [broken.clone()] })
+        assert f.work.len() == 0
+        assert told(f) == "~ table t\n  by hand, Its script could not be read, so it was left alone\n"
+    }
+}
+
+test "COMPARE-05 a table that cannot be read in full is left alone" {
+    let o = bloodql.catalog.Object { name: "t", kind: "table", schema: "a" }
+    let good = Thing { object: o.clone(), facts: [column("id"), column("size")], script: "create table a.t (\n    id integer,\n    size integer\n);" }
+    let one: Vec<bloodql.catalog.Fact> = [column("id")]
+    let none: Vec<bloodql.catalog.Fact> = []
+    left_alone(good, Thing { object: o.clone(), facts: move one, script: good.script.clone() })
+    left_alone(good, Thing { object: o.clone(), facts: good.facts.clone(), script: "create table a.t (\n    id integer default 'x\n);" })
+    left_alone(good, Thing { object: o.clone(), facts: move none, script: "" })
+    assert settled("a 'It\\'s' '\\\\' b") == "a 'It''s' '\\\\' b"
+}
+
+@tag("lab")
+test "COMPARE-06 views on a table that changes are made again in the right order, with who may use them" {
+    provide { bloodql.db.Engines } {
+        for port in ["56414", "56419"] {
+            let base = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/shop", "", "", "", "")
+            defer bloodql.db.Engines.close(base)
+            for sql in ["drop database if exists views_test with (force)", "create database views_test"] { assert did(base, .Plain, [bloodql.db.Statement.of(sql)]) == "" }
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/views_test", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            // The names are in the opposite order of how they use each other. The partition comes before what it is a part of.
+            for (schema, size, more) in [("mine_test", "int", ""), ("model_test", "bigint", "create table model_test.whole (id int) partition by range (id); create table model_test.a_part partition of model_test.whole for values from (1) to (5); create view model_test.b_new as select * from model_test.y_new; create view model_test.y_new2 as select 1 as one;")] {
+                let y = if more == "" { "" } else { "create view $schema.y_new as select size from $schema.people;" }
+                let last = if more == "" { "create view $schema.changed as select id, size from $schema.people" } else { "create view $schema.changed as select size, id from $schema.people" }
+                assert did(s, .Whole, split_all("create schema $schema; create table $schema.people (id int primary key, size $size, ${if more == "" { "old int" } else { "young int" }}); create view $schema.z_first as select id, size from $schema.people; create view $schema.m_second as select size from $schema.z_first; create materialized view $schema.a_third as select sum(size) as n from $schema.m_second; create view $schema.other as select 1 as people_count; comment on view $schema.z_first is 'First'; $y $more $last")) == ""
+            }
+            assert did(s, .Whole, split_all("insert into mine_test.people values (1, 7, 3); grant select on mine_test.z_first to public; grant select (id) on mine_test.changed to reader")) == ""
+            let f = between(.Postgres, read(s, .Postgres, "mine_test"), read(s, .Postgres, "model_test"))
+            assert !std.text.contains(f.script(), "people_count")
+            let same = matched(s, .Postgres, "mine_test", s, "model_test")
+            assert "$port $same" == "$port "
+            assert did(s, .Read, [bloodql.db.Statement.of("select 1 / (n = 7 and has_table_privilege('reader', 'mine_test.z_first', 'select') and has_column_privilege('reader', 'mine_test.changed', 'id', 'select') and obj_description('mine_test.z_first'::regclass) = 'First')::int from mine_test.a_third")]) == ""
+            // And back again, where the new things have to go.
+            let back = matched(s, .Postgres, "model_test", s, "mine_test")
+            assert "$port $back" == "$port "
+            assert did(base, .Plain, [bloodql.db.Statement.of("drop database views_test with (force)")]) == ""
+        }
+    }
+}

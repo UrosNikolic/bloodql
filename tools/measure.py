@@ -1520,6 +1520,20 @@ def filtering_boards(display, mouse, system, env):
             least = min(least, bars(board()))
         picture("filters-later")
         confirm("BOARD-17", "A board refreshes by itself and is never blank meanwhile", run.alive() and board() != one and least > bars(one) * 0.5)
+        # The one bar that is left stands for every order from Great Britain in the last 30 days.
+        mouse.move(1028, 300)
+        time.sleep(0.4)
+        picture("filters-over")
+        mouse.click(1028, 300)
+        time.sleep(1.5)
+        picture("board-rows")
+        shelf = os.path.join(display.env["BLOODQL_HOME"], "queries")
+        opened = [open(os.path.join(shelf, name)).read() for name in os.listdir(shelf)] if os.path.isdir(shelf) else []
+        since = (today - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+        with sqlite3.connect(file) as db:
+            counted = db.execute("select count(*) from orders where country = 'GB' and created_at >= ?", (since,)).fetchone()[0]
+            shown = len(db.execute(opened[0]).fetchall()) if len(opened) == 1 else -1
+        confirm("BOARD-20", "A click on a bar opens the rows that were counted", run.alive() and counted == shown > 3000)
 
 
 def colours(png):

@@ -1,0 +1,178 @@
+/// The rows behind a mark. A query that groups is turned back into one that shows what was grouped.
+///
+///   select country, count(*) from orders where total > 5 group by 1      on the bar DE
+///   select * from orders where (total > 5) and country = 'DE'
+///
+/// Only plain queries can be turned around. For all others the answer is nothing, never a guess.
+namespace bloodql.board
+
+priv struct Token { word: str, from: u64, to: u64 }
+
+/// Words and commas that stand in no bracket, text or comment.
+priv fn outer(sql: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let deep = 0i64
+    let i = 0u64
+    while i < sql.len() {
+        let end = past(sql, i)
+        if end > i { i = end; continue }
+        let b = sql.byte(i)
+        if b == '(' || b == '[' { deep += 1 }
+        if b == ')' || b == ']' { deep -= 1 }
+        if deep == 0 && (b == ',' || b == ';') { out.push(Token { word: sql[i..i + 1].clone(), from: i, to: i + 1 }) }
+        if letter(b) || digit(b) {
+            let to = i
+            while to < sql.len() && (letter(sql.byte(to)) || digit(sql.byte(to)) || sql.byte(to) == '$') { to += 1 }
+            if deep == 0 { out.push(Token { word: std.text.lower(sql[i..to]), from: i, to }) }
+            i = to
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+/// Parts of a piece of SQL between its commas.
+priv fn split_list(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    for t in outer(sql) { if t.word == "," { out.push(std.text.trim(sql[from..t.from]).clone()); from = t.to } }
+    out.push(std.text.trim(sql[from..sql.len()]).clone())
+    out
+}
+
+/// What is worked out, without the name it is given.
+priv fn without_name(item: str) -> str {
+    let all = outer(item)
+    if all.len() == 0 { return item.clone() }
+    for t in all { if t.word == "as" { return std.text.trim(item[0..t.from]).clone() } }
+    let last: view Token = all[all.len() - 1]
+    if last.to != item.len() || last.from == 0 || digit(item.byte(last.from)) || has_word(" end null true false day month year hour minute second week quarter ", last.word) { return item.clone() }
+    let k = last.from
+    while k > 0 && (item.byte(k - 1) == ' ' || item.byte(k - 1) == '\n' || item.byte(k - 1) == '\t') { k -= 1 }
+    if k == last.from || k == 0 { return item.clone() }
+    let b = item.byte(k - 1)
+    if !(letter(b) || digit(b) || b == ')' || b == '"' || b == '`' || b == '\'') { return item.clone() }
+    if all.len() > 1 { if has_word(" and or not is in like ilike between div mod collate interval date time timestamp zone ", all[all.len() - 2].word) && all[all.len() - 2].to == k { return item.clone() } }
+    std.text.trim(item[0..k]).clone()
+}
+
+priv fn name_of(item: str) -> str {
+    let all = outer(item)
+    for i in 0..all.len() { if all[i].word == "as" { return std.text.lower(std.text.trim(item[all[i].to..item.len()])) } }
+    let bare = without_name(item)
+    if bare.len() < item.len() { std.text.lower(std.text.trim(item[bare.len()..item.len()])) } else { "" }
+}
+
+/// The same thing written with other spaces or letters is still the same.
+priv fn plain(sql: str) -> str { std.text.lower(std.text.replace(std.text.replace(std.text.replace(sql, " ", ""), "\n", ""), "\t", "")) }
+
+/// Whether something counts or adds up, so that it says nothing about a single row.
+priv fn adds_up(item: str) -> bool {
+    let low = std.text.lower(item)
+    let i = 0u64
+    while i < low.len() {
+        let end = past(low, i)
+        if end > i { i = end; continue }
+        if !letter(low.byte(i)) { i += 1; continue }
+        let to = i
+        while to < low.len() && (letter(low.byte(to)) || digit(low.byte(to))) { to += 1 }
+        let next = to
+        while next < low.len() && low.byte(next) == ' ' { next += 1 }
+        let word = low[i..to]
+        if word == "over" || word == "filter" || word == "within" { return true }
+        if next < low.len() && low.byte(next) == '(' {
+            for one in ["count", "sum", "total", "avg", "min", "max", "median", "mode", "any", "uniq", "quantile", "percentile", "stddev", "variance", "var_", "corr", "covar", "string_agg", "group_", "array_agg", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "json_arrayagg", "json_group", "bool_", "every", "arg", "top", "bit_"] { if std.text.starts_with(word, one) { return true } }
+        }
+        i = to
+    }
+    false
+}
+
+/// The query that shows what is behind some rows of an answer. Values that differ between them are left open.
+pub fn origin(sql: str, kind: bloodql.db.Kind, from: Table, rows: [u64]) -> Option<str> {
+    let text = std.text.trim(sql).clone()
+    while text.len() > 0 && text.byte(text.len() - 1) == ';' { text = std.text.trim(text[0..text.len() - 1]).clone() }
+    let all = outer(text)
+    if all.len() < 2 || all[0].word != "select" || rows.len() == 0 { return .None }
+    let source: Option<Token> = .None
+    let limits: Option<Token> = .None
+    let group: Option<Token> = .None
+    let rest = text.len()
+    let grouped = text.len()
+    for i in 0..all.len() {
+        let t: view Token = all[i]
+        if has_word(" with union intersect except distinct prewhere window rollup cube sets over into ", t.word) || t.word == ";" { return .None }
+        let by = i + 1 < all.len() && all[i + 1].word == "by"
+        if t.word == "from" && source is .None { source = .Some(Token { word: "", from: t.from, to: t.to }); continue }
+        if source is .None { continue }
+        let ends = (t.word == "group" && by) || t.word == "having" || (t.word == "order" && by) || t.word == "limit" || t.word == "offset" || t.word == "fetch" || t.word == "settings" || t.word == "format" || t.word == "qualify" || t.word == "for"
+        if t.word == "where" && limits is .None && rest == text.len() { limits = .Some(Token { word: "", from: t.from, to: t.to }) }
+        if ends && rest == text.len() { rest = t.from }
+        if ends && group is .Some(_) && grouped == text.len() { grouped = t.from }
+        if t.word == "group" && by { group = .Some(Token { word: "", from: t.from, to: all[i + 1].to }) }
+    }
+    let .Some(start) = source else { return .None }
+    let items = split_list(text[all[0].to..start.from])
+    if items.len() != from.names.len() { return .None }
+    // Which columns say something about the rows themselves.
+    let says: Vec<bool> = []
+    for one in items { says.push(false) }
+    if group is .Some(g) {
+        for one in split_list(text[g.to..grouped]) {
+            let found = false
+            for k in 0..items.len() {
+                if one == "${k + 1}" || plain(one) == plain(without_name(items[k])) || (name_of(items[k]) != "" && std.text.lower(one) == name_of(items[k])) { says[k] = true; found = true }
+            }
+            // Grouped by something that is not shown, so nobody can tell which group this was.
+            if !found { return .None }
+        }
+    } else { for k in 0..items.len() { if items[k] == "*" || std.text.ends_with(items[k], ".*") { return .None }; says[k] = !adds_up(items[k]) } }
+    let out = "select *\n${std.text.trim(text[start.from..(match limits { .Some(w) => w.from, .None => rest })])}"
+    let terms: Vec<str> = []
+    let asked = ""
+    if limits is .Some(w) {
+        let own = std.text.trim(text[w.to..rest]).clone()
+        let either = false
+        for t in outer(own) { if t.word == "or" { either = true } }
+        // What is asked already need not be asked twice, unless it is only one of several ways.
+        if !either { asked = plain(own) }
+        terms.push(if either || std.text.contains(own, "--") { "($own\n)" } else { own })
+    }
+    for k in 0..items.len() {
+        if !says[k] { continue }
+        let one = without_name(items[k])
+        let first = from.cells[rows[0] * from.names.len() + k].clone()
+        let same = true
+        for r in rows { if text_of(from.cells[r * from.names.len() + k]) != text_of(first) { same = false } }
+        if !same { continue }
+        let term = match first {
+            .Nothing => "$one is null"
+            // Parts of a number may have been rounded on the way, and then nothing would match.
+            .Num { n } => if n == std.f64.floor(n) && std.f64.abs(n) < 9_000_000_000_000_000.0 { "$one = ${digits(n, 0)}" } else if group is .Some(_) { return .None } else { continue }
+            _ => "$one = ${bloodql.edits.literal(kind, .Some(text_of(first)))}"
+        }
+        if asked == plain(term) || std.text.ends_with(asked, "and${plain(term)}") || std.text.contains(asked, "and${plain(term)}and") { continue }
+        terms.push(move term)
+    }
+    if terms.len() > 0 { out.push("\nwhere ${std.text.join(terms, "\n  and ")}") }
+    .Some(out)
+}
+
+test "BOARD-19 the query behind a mark shows the rows that were counted" {
+    let t = Table { names: ["day", "c", "n"], kinds: ["time", "text", "number"], cells: [.Text { s: "2026-12-01" }, .Text { s: "O'Neil" }, .Num { n: 4.0 }, .Text { s: "2026-12-01" }, .Nothing, .Num { n: 2.0 }], rows: 2 }
+    let two = Table { names: ["h", "n"], kinds: ["number", "number"], cells: [.Num { n: 7.0 }, .Num { n: 4.0 }], rows: 1 }
+    let sql = "select date(at) as day, country c, count(*) as n -- from here\nfrom orders o join people p on p.id = o.person_id\nwhere total > 5 or note = ' group by '\ngroup by 1, country order by 1 limit 5;"
+    let from = "select *\nfrom orders o join people p on p.id = o.person_id\nwhere (total > 5 or note = ' group by '\n)\n  and date(at) = '2026-12-01'"
+    assert (origin(sql, .Postgres, t, [0]) ?? "") == "$from\n  and country = 'O''Neil'"
+    assert (origin(sql, .Postgres, t, [1]) ?? "") == "$from\n  and country is null"
+    assert (origin(sql, .Postgres, t, [0, 1]) ?? "") == from
+    assert (origin("select extract(hour from at) h, sum(x) from t group by h", .Postgres, two, [0]) ?? "") == "select *\nfrom t\nwhere extract(hour from at) = 7"
+    assert (origin("select id, note from t", .Sqlite, two, [0]) ?? "") == "select *\nfrom t\nwhere id = 7\n  and note = 4"
+    assert (origin("select 1, count(*) from t", .Sqlite, two, [0]) ?? "") == "select *\nfrom t\nwhere 1 = 7"
+    assert (origin("select h, count(*) from t where a = 1 and H = 7 group by h", .Sqlite, two, [0]) ?? "") == "select *\nfrom t\nwhere a = 1 and H = 7"
+    assert (origin("select h, count(*) from t where a = 1 and h = 70 group by h", .Sqlite, two, [0]) ?? "") == "select *\nfrom t\nwhere a = 1 and h = 70\n  and h = 7"
+    for bad in ["select a, count(*) from t group by a, b", "with x as (select 1) select a, b from x", "select a, b from t union select 1, 2", "select distinct a, b from t", "select * from t", "select a, row_number() over (order by a) from (select 1) t window w as (order by a)", "", "delete from t", "select 1, 2; select 3, 4"] {
+        assert "$bad ${origin(bad, .Postgres, two, [0]) is .None}" == "$bad true"
+    }
+}

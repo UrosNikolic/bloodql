@@ -258,6 +258,10 @@ static void attempt(Session *s, Request *q, Result *r) {
             ok = false;
         }
         if (!ok) break;
+        if (q->flags & BQL_EACH && i + 1 < q->statements) {
+            if (r->columns) name_types(s, r);
+            result_step(s, q, r, i);
+        }
     }
     if (ok && r->columns) name_types(s, r);
     r->failed_at = ok ? 0 : i;

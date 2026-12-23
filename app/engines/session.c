@@ -142,6 +142,22 @@ static uint64_t now_micros(void) {
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
 }
 
+void result_step(Session *s, Request *q, Result *r, uint32_t i) {
+    if (!(q->flags & BQL_EACH) || i + 1 >= q->statements) return;
+    Result *out = must(malloc(sizeof *out));
+    *out = *r;
+    *r = (Result){ .session = s->id, .ticket = q->ticket };
+    out->more = true;
+    out->failed_at = i;
+    uint64_t now = now_micros();
+    out->micros = now - s->began;
+    s->began = now;
+    pthread_mutex_lock(&s->lock);
+    bool closing = s->closing;
+    pthread_mutex_unlock(&s->lock);
+    if (closing) free_result(out); else deliver(out);
+}
+
 // Work that has to be done before the program ends.
 static uint32_t unfinished;
 static pthread_cond_t all_finished = PTHREAD_COND_INITIALIZER;
@@ -175,7 +191,7 @@ static void *session_main(void *arg) {
         Result *r = must(calloc(1, sizeof *r));
         r->session = s->id;
         r->ticket = q->ticket;
-        uint64_t began = now_micros();
+        s->began = now_micros();
         if (!s->conn && !*s->password && *s->secret) {
             char *kept = keyring_read(s->secret);
             if (kept) { free(s->password); s->password = kept; }
@@ -184,7 +200,7 @@ static void *session_main(void *arg) {
             // An empty request only connects, which is how a connection is tested.
             if (q->statements) s->engine->run(s, q, r);
         }
-        r->micros = now_micros() - began;
+        r->micros = now_micros() - s->began;
         pthread_mutex_lock(&s->lock);
         if (s->cancelled && r->status != BQL_OK) r->status = BQL_CANCELLED;
         bool closing = s->closing;
@@ -486,6 +502,7 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 7: return r->truncated;
     case 8: return r->failed_at;
     case 9: return r->position;
+    case 11: return r->more;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }

@@ -29,6 +29,8 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
     swap(mut s)
     drop_rows(mut s)
     swap(mut s)
+    quiet_desks(mut s)
+    drop_answers(mut s)
     s.wants_query = 0
     s.confirm = false
     s.stale = false
@@ -137,6 +139,17 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
+        if desk_waiting(s, done.session, ticket) is .Some(i) {
+            // A tab behind this one gets its answer as if it were on screen.
+            let on = s.desk
+            turn_to(mut s, i)
+            if !done.more { s.wants_query = 0 }
+            query_came(mut s, move done)
+            let finished = s.wants_query == 0
+            turn_to(mut s, on)
+            if i != on && finished { s.desks[i].news = true }
+            continue
+        }
         let mine = done.session == s.session && ticket != 0
         if !mine {
             if done.session != 0 && (done.session == s.against.home || done.session == s.against.away) {
@@ -204,11 +217,6 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 s.wants_map = 0
                 map_came(mut s, done)
                 bloodql.db.Engines.free(done.handle)
-                continue
-            }
-            if ticket == s.wants_query && ticket != 0 {
-                s.wants_query = 0
-                query_came(mut s, move done)
                 continue
             }
             if ticket == SAMPLE && done.status != .Ok { std.sys.Stdio.eprintln("The sample shop failed. ${done.failure.message}") }
@@ -635,7 +643,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.win = ui.Size { w, h }
         }
         .CodeWheel(by) => code_wheel(mut s, by)
-        .Run => run_query(mut s)
+        .Run => run_query(mut s, false)
+        .RunAll => run_query(mut s, true)
         .MapDown { x, y, clicks } => map_down(mut s, x, y, clicks)
         .MapMove { x, y } => map_move(mut s, x, y)
         .MapUp => map_up(mut s)
@@ -651,6 +660,14 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .NewQuery => { new_query(mut s, ""); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenQuery(i) => { open_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenRun(i) => { new_query(mut s, s.runs[i].sql.clone()); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .PickAnswer(i) => pick_answer(mut s, i)
+        .NextAnswer(by) => next_answer(mut s, by)
+        .GoOn(on) => { s.prefs.go_on = on; keep_settings(mut s) }
+        .ShowDesk(i) => { show_desk(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .CloseDesk(i) => { close_desk(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .CloseThis => { let at = s.desk; close_desk(mut s, at); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .NextDesk(by) => { next_desk(mut s, by); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .Reopen => { reopen_desk(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .DeleteQuery => { delete_query(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .Rename => {
             if s.screen == .Boards { keep_board(mut s) } else { keep_query(mut s) }
@@ -669,7 +686,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Reload => {
             if s.screen == .Boards { ask_board(mut s, true); return }
             if s.session == 0 { return }
-            if s.screen == .Queries { run_query(mut s); return }
+            if s.screen == .Queries { run_query(mut s, false); return }
             if s.has.objects.len() == 0 || s.table is .None { list_tables(mut s); if s.screen == .Data { return } }
             if s.screen == .Schema { s.map.loaded = false; load_map(mut s); return }
             // Tables may have come or gone as well.
@@ -681,7 +698,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Stop => {
             if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
-            if s.wants_query != 0 { bloodql.db.Engines.cancel(s.session, s.wants_query) }
+            if s.wants_query != 0 { bloodql.db.Engines.cancel(s.own, s.wants_query) }
         }
         .OpenBoard(i) => { let name = s.boards.names[i].clone(); open_board(mut s, name) }
         .NewBoard => { s.boards.choosing = s.boards.name == "" || !s.boards.choosing; s.note = "" }
@@ -808,11 +825,13 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("${note.state} ${note.about}\n").view_of())).ok()
         return if note.state == "failed" { 1 } else { 0 }
     }
+    let round = std.os.macos()
     for i in 0..args.len() {
+        if args[i] == "--round" { round = true }
         if args[i] == "--auto-scroll" { auto = bloodql.scroll.units(24.0) }
         if args[i] == "--rows" && i + 1 < args.len() { rows = std.num.parse_u64(args[i + 1]) catch { _ => rows } }
     }
-    let state = State { folder: bloodql.store.folder(), home: bloodql.store.home(), auto }
+    let state = State { folder: bloodql.store.folder(), home: bloodql.store.home(), auto, round }
     state.saves = bloodql.store.downloads(state.folder)
     state.connections = bloodql.store.load(state.folder) catch { _ => { state.unreadable = true; [] } }
     state.prefs = bloodql.settings.load(state.folder)

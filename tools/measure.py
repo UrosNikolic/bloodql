@@ -580,10 +580,10 @@ def saved_queries(display, mouse, system, env):
         control("comma")
         time.sleep(0.4)
         drawn = len(run.frames())
-        click(646, 322)
+        click(646, 297)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(985, 531)
+        click(985, 506)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -1612,10 +1612,10 @@ def arranging_boards(display, mouse, system, env):
         confirm("BOARD-27", "Full screen shows only the board, and Escape goes back", run.alive() and alone != around and display.picture().area(0, 0, 300, 860) == around)
         # Exporting the board, and one tile of it.
         exports = os.path.join(display.env["BLOODQL_HOME"], "exports")
-        mouse.click(1228, 68)
+        mouse.click(1185, 68)
         time.sleep(0.3)
         picture("export-menu")
-        mouse.click(1228, 114)
+        mouse.click(1185, 114)
         time.sleep(0.8)
         picture("export-done")
         mouse.move(1200, 300)
@@ -1878,6 +1878,276 @@ def scheduling(display, mouse, system, env):
         finally:
             agent.process.stdin.close()
             agent.process.wait(5)
+
+
+def query_tabs(display, mouse, system, env):
+    """Several queries open at once, each on its own session."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(*keys, shift=False):
+        more = ["-M", "shift"] if shift else []
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, *[x for k in keys for x in ("-k", k, "-s", "60")], *(["-m", "shift"] if shift else []), "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def copied():
+        control("a", "c")
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def active():
+        said = lab.psql("pg19", "-tAc", "select count(*) from pg_stat_activity where application_name ilike 'bloodql%' and state = 'active' and query like '%pg_sleep%' and pid <> pg_backend_pid()", database="postgres").stdout
+        return int(said.strip() or 0)
+
+    def until(what, seconds=5):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    queries = lambda: sorted(n for n in os.listdir(f"{home}/queries") if n.endswith(".sql"))
+    history = lambda: open(f"{home}/history.tsv").read() if os.path.exists(f"{home}/history.tsv") else ""
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(500, 412)
+        time.sleep(1.2)
+        control("2")
+        write("select pg_sleep(4), 'slow' as answer")
+        control("Return")
+        slow = until(lambda: active() == 1)
+        control("t")
+        write("select 'quick' as answer")
+        started = time.time()
+        control("Return")
+        quick = until(lambda: "quick" in history(), 3)
+        took = time.time() - started
+        picture("tabs-two")
+        confirm("TAB-03", "A slow query does not hold up another tab", slow and quick and active() == 1 and took < 1.5)
+        finished = until(lambda: "slow" in history(), 6)
+        time.sleep(0.3)
+        picture("tabs-news")
+        confirm("TAB-03", "And it finishes behind it", finished and copied() == "select 'quick' as answer")
+        control("Tab")
+        time.sleep(0.3)
+        picture("tabs-back")
+        confirm("TAB-04", "Ctrl and Tab goes to the next tab, with its own text", copied() == "select pg_sleep(4), 'slow' as answer")
+        # A tab that closes takes its query with it.
+        control("Return")
+        until(lambda: active() == 1)
+        control("w")
+        confirm("TAB-05", "Closing a tab stops what it runs, and shows the next one", until(lambda: active() == 0, 2) and copied() == "select 'quick' as answer")
+        confirm("TAB-05", "A closed query is still saved", len(queries()) == 2)
+        control("t", shift=True)
+        confirm("TAB-05", "Ctrl, Shift and T brings it back", "pg_sleep" in copied())
+        for i in range(9):
+            control("t")
+            write(f"select {i}")
+        picture("tabs-many")
+        display.resize(1000, 560)
+        time.sleep(0.6)
+        picture("tabs-low")
+        display.resize(1440, 900)
+        time.sleep(0.8)
+        kept = open(f"{home}/open.txt").read().splitlines()
+        confirm("TAB-06", "Which queries are open is written down", len(kept) == 11 == len(queries()))
+        confirm("RUN-01", "The app is still running after using tabs", run.alive())
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(500, 412)
+        time.sleep(1.2)
+        control("2")
+        picture("tabs-again")
+        first = copied()
+        control("Tab")
+        confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first == "select 8" and copied().startswith("select"))
+
+
+def round_corner(display, mouse, system, env):
+    """On a Mac the panel follows the wide corner of the window."""
+    def corner(*more):
+        with Run(display, "--empty", *more) as run:
+            time.sleep(1)
+            picture = display.picture()
+            return tuple(picture.at(1427, 889)), tuple(picture.at(1410, 870)), tuple(picture.at(1436, 896))
+
+    square, inside, frame = corner()
+    curved, still, _ = corner("--round")
+    confirm("LOOK-02", "The corner of the panel follows the window", square == inside == still and curved == frame != inside)
+
+
+def smooth_ring(display, mouse, system, env):
+    """The slices of a ring fade into the background, their straight ends too."""
+    import sqlite3
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(os.path.join(home, "boards"), exist_ok=True)
+    with open(os.path.join(home, "boards", "Ring.board"), "w") as f:
+        f.write('board "Ring"\npie "Status" {\n  sql select s, count(*) as n from t group by 1 order by 2 desc\n}\n')
+    file = os.path.join(home, "ring.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table t (s text)")
+        db.executemany("insert into t values (?)", [("ended",)] * 59 + [("completed",)] * 49 + [("waiting",)])
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1.5)
+        picture = display.picture()
+        # Rows through the lower end of the first slice, which leans, so its edge falls between pixels.
+        steps = [[picture.at(x, y) for x in range(385, 412)] for y in range(309, 330, 3)]
+        colours = [len({tuple(p) for p in row}) for row in steps]
+        confirm("LOOK-03", "The ends of a slice fade instead of being cut", run.alive() and min(colours) >= 4)
+
+
+def several_answers(display, mouse, system, env):
+    """Several statements in one run, each with its own rows."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(*keys, shift=False):
+        more = ["-M", "shift"] if shift else []
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, *[x for k in keys for x in ("-k", k, "-s", "60")], *(["-m", "shift"] if shift else []), "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def until(what, seconds=5):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    def cell():
+        """The value under the cursor of the rows, through the clipboard."""
+        mouse.click(420, 512)
+        time.sleep(0.2)
+        control("c")
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout.strip()
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    runs = lambda: len(open(f"{home}/history.tsv").read().splitlines()) if os.path.exists(f"{home}/history.tsv") else 0
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(500, 412)
+        time.sleep(1.2)
+        control("2")
+        write("select 'one' as a; select 'two' as b; select 'three' as c")
+        control("Return", shift=True)
+        until(lambda: runs() == 1)
+        time.sleep(0.3)
+        picture("answers-first")
+        first = cell()
+        control("bracketright")
+        second = cell()
+        control("bracketleft")
+        control("bracketleft")
+        third = cell()
+        picture("answers-last")
+        confirm("ANSWER-01", "Every statement of a run has its own rows", (first, second, third) == ("one", "two", "three"))
+        mouse.click(700, 180)
+        control("a")
+        write("select 'good' as a; select nothing_here; select 'after' as c")
+        control("Return", shift=True)
+        until(lambda: runs() == 2)
+        time.sleep(0.3)
+        picture("answers-failed")
+        control("bracketleft")
+        confirm("ANSWER-02", "A statement that fails leaves the answers before it", cell() == "good")
+        confirm("RUN-01", "The app is still running after several answers", run.alive())
+
+
+WALL_BOARD = """board "Wall" refresh 5s
+
+number "Orders" { sql select abs(random()) % 9000 as orders
+}
+line "By hour" { width 9; sql with recursive h(n) as (select 0 union all select n + 1 from h where n < 47) select n, abs(random()) % 500 as orders from h
+}
+bar "By country" { sql select 'Country ' || abs(random() % 60) as country, abs(random()) % 90 as orders from (select 1 union all select 2 union all select 3 union all select 4)
+}
+table "Last orders" { sql select hex(randomblob(12)) as name, abs(random()) % 900 as total, hex(randomblob(20)) as note from (select 1 union all select 2 union all select 3 union all select 4 union all select 5)
+}
+"""
+
+
+def a_wall_display(display, mouse, system, env):
+    """A board that refreshes all day must not grow. Every answer is different, so nothing is drawn from before."""
+    import sqlite3
+
+    folder = os.path.join(display.env["BLOODQL_HOME"], "boards")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "Wall.board"), "w") as f:
+        f.write(WALL_BOARD)
+    file = os.path.join(display.env["BLOODQL_HOME"], "wall.db")
+    sqlite3.connect(file).execute("create table orders (id integer)").connection.close()
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-M", "shift", "-k", "f", "-m", "shift", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.6)
+
+        def own():
+            with open(f"/proc/{run.process.pid}/smaps_rollup") as f:
+                return int(re.search(r"^Private_Dirty:\s+(\d+)", f.read(), re.M)[1])
+
+        def refreshed(times):
+            first = len(run.frames())
+            again = ["-k", "r", "-s", "12"] * times
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *again, "-m", "ctrl"], env=display.env, check=True)
+            time.sleep(0.6)
+            return len(run.frames()) - first
+
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "wall-display.png")], env=display.env)
+        # The first ones fill caches, which grow in uneven steps and then stay the same size. In a run of 15,456
+        # pictures the memory was the same to the kilobyte for the last 8,800, so this starts after that. A leak
+        # grows in every span, so the smallest step tells them apart. 50 KB is 60 bytes a picture.
+        for _ in range(8):
+            refreshed(400)
+        sizes, drawn = [own()], 0
+        for _ in range(3):
+            drawn += refreshed(400)
+            sizes.append(own())
+        month = max(0, sizes[-1] - sizes[0]) / max(drawn, 1) * 30 * 86400 / 5 / 1024
+        print(f"      {drawn} pictures of a wall display, own memory in KB {sizes}, which would be {month:.0f} MB in 30 days")
+        confirm("BOARD-39", "A wall display draws every refresh", drawn > 800)
+        confirm("BOARD-39", "And its memory stays the same", min(b - a for a, b in zip(sizes, sizes[1:])) < 50)
 
 
 def filtering_boards(display, mouse, system, env):
@@ -2279,6 +2549,11 @@ def main():
         (None, comparing_schemas),
         (None, drawing_boards),
         (None, filtering_boards),
+        (None, a_wall_display),
+        (None, query_tabs),
+        (None, round_corner),
+        (None, smooth_ring),
+        (None, several_answers),
         (None, arranging_boards),
         (None, crowded_boards),
         (None, scheduling),

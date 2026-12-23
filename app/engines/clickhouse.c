@@ -620,6 +620,7 @@ static void clickhouse_run(Session *s, Request *q, Result *r) {
             r->failed_at = i;
             return;
         }
+        result_step(s, q, r, i);
     }
 }
 

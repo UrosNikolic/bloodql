@@ -727,6 +727,7 @@ static void attempt(Session *s, Request *q, Result *r) {
         // Stopping can arrive just after the statement was done, and would then hit this one instead.
         if (read && !c->dead && !simple(c, NULL, "ROLLBACK") && !c->dead) simple(c, NULL, "ROLLBACK");
         if (!ok) break;
+        result_step(s, q, r, i);
     }
     r->failed_at = ok ? 0 : i;
     if (whole && !c->dead) {

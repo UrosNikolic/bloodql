@@ -204,6 +204,7 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
             ok = false;
         }
         if (!ok) break;
+        result_step(s, q, r, i);
     }
     r->failed_at = ok ? 0 : i;
     if (ok && links && ask_number(db, sqlite3_mprintf("SELECT count(*) FROM pragma_foreign_key_check")) > broken) {

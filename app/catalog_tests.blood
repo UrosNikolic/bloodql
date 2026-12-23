@@ -58,3 +58,54 @@ test "CAT-02 lists SQLite tables, keys and links, and survives awkward names" {
         assert !list[2].nullable
     }
 }
+
+priv fn read_diagram(kind: bloodql.db.Kind, session: u64) -> bloodql.diagram.Diagram needs { bloodql.db.Engines } {
+    let _ = bloodql.db.run(session, 9, .Read, 1000, [bloodql.diagram.statement(kind)])
+    let r = bloodql.db.wait()
+    let d = bloodql.diagram.read(r.handle, r.rows)
+    bloodql.db.Engines.free(r.handle)
+    d
+}
+
+test "MAP-03 reads every link from Postgres, old and new" {
+    provide { bloodql.db.Engines } {
+        for link in ["postgres://reader:lab-reader@127.0.0.1:56414/shop", "postgres://reader:lab-reader@127.0.0.1:56419/shop"] {
+            let s = bloodql.db.Engines.open(0, link, "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let d = read_diagram(.Postgres, s)
+            assert d.nodes.len() == 5
+            assert d.links.len() == 2
+            for l in d.links {
+                assert d.nodes[l.from].name == "orders"
+                let column = d.nodes[l.from].fields[l.field].name.clone()
+                let to = "${d.nodes[l.to].name}.${d.nodes[l.to].fields[l.target].name}"
+                assert column == "customer_id" && to == "customers.id" || column == "coupon" && to == "coupons.code"
+            }
+        }
+    }
+}
+
+test "MAP-04 reads SQLite links, with two on one column, two columns in one, and an unnamed target" {
+    provide { bloodql.db.Engines } {
+        let s = bloodql.db.Engines.open(1, "file:bloodql-diagram?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        assert bloodql.db.run(s, 1, .Whole, 0, [
+            bloodql.db.Statement.of("create table a (x int, y int, primary key (x, y))"),
+            bloodql.db.Statement.of("create table b (id integer primary key)"),
+            bloodql.db.Statement.of("create table c (id integer primary key references b, x int, y int not null, z int unique references b references c (id), foreign key (x, y) references a (x, y))"),
+            bloodql.db.Statement.of("create table lost (id int references gone (id))"),
+        ])
+        let made = bloodql.db.wait()
+        assert made.status == .Ok
+        bloodql.db.Engines.free(made.handle)
+        let d = read_diagram(.Sqlite, s)
+        assert d.nodes.len() == 4
+        assert d.nodes[2].fields.len() == 4
+        assert d.links.len() == 5
+        assert d.nodes[2].fields[3].unique
+        assert !d.nodes[2].fields[2].nullable
+        let found = ""
+        for l in d.links { found.push("${d.nodes[l.from].fields[l.field].name}>${d.nodes[l.to].name}.${d.nodes[l.to].fields[l.target].name} ") }
+        for one in ["id>b.id", "x>a.x", "y>a.y", "z>b.id", "z>c.id"] { assert std.text.contains(found, one) }
+    }
+}

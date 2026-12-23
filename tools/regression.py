@@ -57,9 +57,11 @@ def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
     lab = run("bin/lab", "up", "pg14", "pg19")
     results = []
-    files = ["app/connection.blood", "app/store.blood", "app/catalog_tests.blood", "app/db_tests.blood"]
+    files = ["app/connection.blood", "app/store.blood", "app/catalog_tests.blood", "app/db_tests.blood", "app/secret_tests.blood"]
 
     def test(path):
+        if path == "app/secret_tests.blood":
+            return path, run(sys.executable, "tools/private.py")
         return path, run("sh", "-c", f". bin/env && blood test {path}")
 
     with concurrent.futures.ThreadPoolExecutor(len(files)) as pool:

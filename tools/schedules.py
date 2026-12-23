@@ -24,8 +24,11 @@ def main():
         shown = f"{home}/shown"
         with open(f"{home}/bin/notify-send", "w") as f:
             f.write(f'#!/bin/sh\nfor a in "$@"; do printf "%s|" "$a"; done >> {shown}\necho >> {shown}\n')
-        os.chmod(f"{home}/bin/notify-send", 0o755)
-        env = dict(os.environ, BLOODQL_HOME=f"{home}/config", HOME=home, PATH=f"{home}/bin:{os.environ['PATH']}")
+        with open(f"{home}/bin/systemctl", "w") as f:
+            f.write(f'#!/bin/sh\necho "$@" >> {home}/timers\n')
+        for name in ("notify-send", "systemctl"):
+            os.chmod(f"{home}/bin/{name}", 0o755)
+        env = dict(os.environ, BLOODQL_HOME=f"{home}/config", XDG_CONFIG_HOME=f"{home}/xdg", HOME=home, PATH=f"{home}/bin:{os.environ['PATH']}")
         for folder in ("config/queries", "config/boards"):
             os.makedirs(f"{home}/{folder}")
         db = sqlite3.connect(f"{home}/shop.db")
@@ -39,10 +42,11 @@ def main():
                 f.write(sql)
         with open(f"{home}/config/boards/Shop.board", "w") as f:
             f.write('number "Orders" { sql select count(*) from orders\n}\n')
+        hour_ago = time.strftime("%M %H * * *", time.localtime(time.time() - 3600)).replace(" 0", " ").removeprefix("0")
         plans = [("keep", "All", "shop", "always", "keep", "csv", "never"), ("json", "All", "shop", "always", "file", "json", "never"), ("rows", "None", "shop", "rows", "keep", "csv", "never"), ("changed", "All", "shop", "changed", "notify", "csv", "never"), ("reads", "Add", "shop", "always", "keep", "csv", "never"), ("writes", "Add", "shop", "always", "keep", "csv", "allow"), ("closed", "Add", "safe", "always", "keep", "csv", "allow"), ("bad", "Bad", "shop", "always", "keep", "csv", "never")]
         with open(f"{home}/config/schedules.toml", "w") as f:
             for name, query, on, tell, then, form, changes in plans:
-                f.write(f'[[schedule]]\nid = "{name}"\nquery = "{query}"\nconnection = "{on}"\ncron = "0 9 * * *"\ntell = "{tell}"\nthen = "{then}"\nform = "{form}"\nchanges = "{changes}"\n')
+                f.write(f'[[schedule]]\nid = "{name}"\nquery = "{query}"\nconnection = "{on}"\ncron = "{hour_ago if name == 'bad' else '0 9 * * *'}"\ntell = "{tell}"\nthen = "{then}"\nform = "{form}"\nchanges = "{changes}"\n')
             f.write('[[schedule]]\nid = "board"\nboard = "Shop"\nconnection = "shop"\ncron = "0 9 * * *"\nthen = "file"\nform = "pdf"\n')
 
         def run(name, *more):
@@ -78,12 +82,36 @@ def main():
         code, said = run("board")
         path = said.removeprefix("told ")
         check("SCHED-10", "A board becomes a PDF without a window", code == 0 and os.path.exists(path) and open(path, "rb").read(5) == b"%PDF-", said)
-        code, said = run("bad", "--late")
+        os.makedirs(f"{home}/config/runs", exist_ok=True)
+
+        def last(name, seconds_ago):
+            with open(f"{home}/config/runs/{name}.at", "w") as f:
+                f.write(str(int(time.time()) - seconds_ago))
+
+        last("bad", 3 * 86400)
+        code, said = run("bad", "--timer")
         gone = run("nobody")
+        again = run("bad", "--timer")
+        check("SCHED-12", "Started again for nothing, it does nothing", again == (0, ""), again)
         kept = open(f"{home}/config/runs/bad.tsv").read().split("\t")
         check("SCHED-11", "A failure is shown and written down", code == 1 and "nope" in said and "Bad failed" in notes() and kept[1] == "late" and kept[4] == "failed" and gone[0] == 1, (said, kept, gone))
         private = [p for p in ("config/runs/keep.tsv", "config/runs/keep.last") if os.stat(f"{home}/{p}").st_mode & 0o077]
         check("SCHED-11", "Results and history are for their owner only", not private or os.stat(f"{home}/config/runs").st_mode & 0o077 == 0, private)
+        units = f"{home}/xdg/systemd/user"
+        done = subprocess.run([f"{ROOT}/build/bloodql", "schedules"], env=env, capture_output=True, text=True, timeout=30)
+        told = open(f"{home}/timers").read() if os.path.exists(f"{home}/timers") else ""
+        files = sorted(os.listdir(units)) if os.path.isdir(units) else []
+        good = done.returncode == 0 and len(files) == 18 and told.count("enable bloodql-") == 9
+        check("SCHED-14", "Every schedule is handed to the system", good, (done.stderr, files, told))
+        verified = subprocess.run(["systemd-analyze", "--user", "verify", *[f"{units}/{f}" for f in files]], capture_output=True, text=True, timeout=30)
+        about = [l for l in verified.stderr.splitlines() if "bloodql" in l]
+        check("SCHED-14", "systemd finds nothing wrong with the files", files and not about, about)
+        with open(f"{home}/config/schedules.toml") as f:
+            text = f.read()
+        with open(f"{home}/config/schedules.toml", "w") as f:
+            f.write(text.replace('id = "keep"', 'id = "keep"\nstate = "paused"'))
+        subprocess.run([f"{ROOT}/build/bloodql", "schedules"], env=env, capture_output=True, timeout=30)
+        check("SCHED-14", "A paused schedule is taken back", len(os.listdir(units)) == 16 and "disable --now bloodql-keep.timer" in open(f"{home}/timers").read(), sorted(os.listdir(units)))
     return 1 if failed else 0
 
 

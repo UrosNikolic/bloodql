@@ -149,3 +149,48 @@ uint32_t bql_notify(const uint8_t *title, uint64_t title_len, const uint8_t *bod
     free(b);
     return code == 0;
 }
+
+uint32_t bql_is_mac(void) {
+#ifdef __APPLE__
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+uint32_t bql_timer(uint32_t on, const uint8_t *name, uint64_t name_len, const uint8_t *file, uint64_t file_len) {
+    char *n = strndup((const char *)name, name_len), *f = strndup((const char *)file, file_len);
+    if (!n || !f) abort();
+    int code;
+#ifdef __APPLE__
+    char domain[32], target[256];
+    snprintf(domain, sizeof domain, "gui/%u", (unsigned)getuid());
+    snprintf(target, sizeof target, "%s/%s", domain, n);
+    // An older version of the same timer has to go first. It fails when there is none.
+    const char *out[] = { "/bin/launchctl", "bootout", target, NULL };
+    code = run_program(out, NULL, NULL);
+    if (on) {
+        const char *in[] = { "/bin/launchctl", "bootstrap", domain, f, NULL };
+        code = run_program(in, NULL, NULL);
+        // The old one may still be on its way out.
+        for (int i = 0; code != 0 && i < 10; i++) { usleep(100000); code = run_program(in, NULL, NULL); }
+    } else {
+        code = 0;
+    }
+#else
+    const char *reload[] = { "systemctl", "--user", "daemon-reload", NULL };
+    const char *enable[] = { "systemctl", "--user", "enable", n, NULL };
+    const char *again[] = { "systemctl", "--user", "restart", n, NULL };
+    const char *disable[] = { "systemctl", "--user", "disable", "--now", n, NULL };
+    if (on) {
+        code = run_program(reload, NULL, NULL);
+        if (code == 0) code = run_program(enable, NULL, NULL);
+        if (code == 0) code = run_program(again, NULL, NULL);
+    } else {
+        code = run_program(disable, NULL, NULL);
+    }
+#endif
+    free(n);
+    free(f);
+    return code == 0;
+}

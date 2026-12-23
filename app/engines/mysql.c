@@ -492,8 +492,15 @@ static Buf fill_in(const Statement *st) {
             const char *stop = past_quote(p);
             append(&out, p, (size_t)(stop - p));
             p = stop;
-        } else if (*p == '?' && used < st->params) {
-            const char *v = st->values[used++];
+        } else if (*p == '?' && (isdigit((unsigned char)p[1]) || used < st->params)) {
+            // `?2` is the second value, wherever it stands, and a bare `?` the next one.
+            uint32_t which = used;
+            if (isdigit((unsigned char)p[1])) {
+                char *stop;
+                which = (uint32_t)strtoul(p + 1, &stop, 10) - 1;
+                p = stop - 1;
+            } else used++;
+            const char *v = which < st->params ? st->values[which] : NULL;
             if (!v) append(&out, "NULL", 4);
             else if (!*v) append(&out, "_utf8mb4 ''", 11);
             else {

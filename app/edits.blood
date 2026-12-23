@@ -65,7 +65,7 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
         .Add => {
             sql.push("insert into ${e.path}")
             if e.parts.len() == 0 {
-                sql.push(" default values")
+                sql.push(if kind == .MySql { " () values ()" } else { " default values" })
             } else {
                 let names = ""
                 let marks = ""
@@ -74,7 +74,7 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
                         names.push(", ")
                         marks.push(", ")
                     }
-                    names.push(bloodql.catalog.quoted(p.column))
+                    names.push(bloodql.catalog.name_in(kind, p.column))
                     marks.push(place(mut values, kind, p.new))
                 }
                 sql.push(" ($names) values ($marks)")
@@ -84,7 +84,7 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
             sql.push("update ${e.path} set ")
             for i in 0..e.parts.len() {
                 if i > 0 { sql.push(", ") }
-                sql.push("${bloodql.catalog.quoted(e.parts[i].column)} = ${place(mut values, kind, e.parts[i].new)}")
+                sql.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${place(mut values, kind, e.parts[i].new)}")
             }
             push_where(mut sql, mut values, kind, e)
         }
@@ -99,29 +99,29 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
 /// Puts a value beside the statement, and returns the mark that stands for it.
 priv fn place(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, value: Option<str>) -> str {
     values.push(value.clone())
-    if kind == .Sqlite { "?${values.len()}" } else { "$$${values.len()}" }
+    if kind == .Sqlite || kind == .MySql { "?${values.len()}" } else { "$$${values.len()}" }
 }
 
 priv fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, e: Edit) {
     for i in 0..e.keys.len() {
         sql.push(if i == 0 { " where " } else { " and " })
-        sql.push("${bloodql.catalog.quoted(e.keys[i].column)} = ${place(mut values, kind, e.keys[i].old)}")
+        sql.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${place(mut values, kind, e.keys[i].old)}")
     }
     for p in e.parts {
         // Compared as text, since that is how it was read, and some types cannot be compared at all.
         // `format` writes a value exactly as reading does. A cast turns `t` into `true` and trims char(n).
-        let name = bloodql.catalog.quoted(p.column)
+        let name = bloodql.catalog.name_in(kind, p.column)
         let mark = place(mut values, kind, p.old)
-        sql.push(if kind == .Sqlite { " and cast($name as text) is $mark" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
+        sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
     }
 }
 
 /// The statement as a person would write it, for the review.
-pub fn Edit.sql(e: Edit) -> str {
+pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
     let out = ""
     match e.act {
         .Add => {
-            if e.parts.len() == 0 { return "insert into ${e.path} default values;" }
+            if e.parts.len() == 0 { return if kind == .MySql { "insert into ${e.path} () values ();" } else { "insert into ${e.path} default values;" } }
             let names = ""
             let values = ""
             for p in e.parts {
@@ -129,8 +129,8 @@ pub fn Edit.sql(e: Edit) -> str {
                     names.push(", ")
                     values.push(", ")
                 }
-                names.push(bloodql.catalog.quoted(p.column))
-                values.push(literal(p.new))
+                names.push(bloodql.catalog.name_in(kind, p.column))
+                values.push(literal(kind, p.new))
             }
             return "insert into ${e.path} ($names)\nvalues ($values);"
         }
@@ -138,22 +138,24 @@ pub fn Edit.sql(e: Edit) -> str {
             out.push("update ${e.path} set ")
             for i in 0..e.parts.len() {
                 if i > 0 { out.push(", ") }
-                out.push("${bloodql.catalog.quoted(e.parts[i].column)} = ${literal(e.parts[i].new)}")
+                out.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${literal(kind, e.parts[i].new)}")
             }
         }
         .Remove => out.push("delete from ${e.path}")
     }
     for i in 0..e.keys.len() {
         out.push(if i == 0 { "\nwhere " } else { " and " })
-        out.push("${bloodql.catalog.quoted(e.keys[i].column)} = ${literal(e.keys[i].old)}")
+        out.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${literal(kind, e.keys[i].old)}")
     }
     out.push(";")
     out
 }
 
-pub fn literal(value: Option<str>) -> str {
+pub fn literal(kind: bloodql.db.Kind, value: Option<str>) -> str {
     let .Some(text) = value else { return "null" }
-    "'${std.text.replace(text, "'", "''")}'"
+    let safe = std.text.replace(text, "'", "''")
+    // MySQL reads a backslash as the start of something special.
+    "'${if kind == .MySql { std.text.replace(safe, "\\", "\\\\") } else { safe }}'"
 }
 
 /// How a row is called in the review, such as `id 42`.
@@ -171,9 +173,20 @@ pub fn Edit.place(e: Edit) -> str {
 pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
     let name = std.text.lower(column)
     if name == "bytea" || name == "blob" { return .Some("Binary values cannot be edited yet.") }
+    if kind == .MySql {
+        let base = plain_name(name)
+        if std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary") { return .Some("Binary values cannot be edited yet.") }
+        if among(base, ["bit", "vector", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"]) { return .Some("Values of this type cannot be edited yet.") }
+    }
     // SQLite would quietly turn a number into text here.
     if kind == .Sqlite && (name == "" || name == "any") { return .Some("This column has no type, so its values cannot be edited safely yet.") }
     .None
+}
+
+/// A type without its size, such as `int` for `int(10) unsigned`.
+priv fn plain_name(kind: str) -> str {
+    for i in 0..kind.len() { if kind.byte(i) == '(' || kind.byte(i) == ' ' { return kind[0..i].clone() } }
+    kind.clone()
 }
 
 priv fn among(name: str, list: [str]) -> bool {
@@ -189,10 +202,10 @@ priv fn digits(text: str) -> bool {
 
 /// What is wrong with a typed value, for the types where that is certain. The database checks the rest.
 pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
-    let name = std.text.lower(column)
+    let name = if kind == .MySql { plain_name(std.text.lower(column)) } else { std.text.lower(column) }
     let text = std.text.trim(value)
     let body: view str = if std.text.starts_with(text, "-") || std.text.starts_with(text, "+") { text[1..text.len()] } else { text }
-    if among(name, ["integer", "bigint", "smallint", "int", "int2", "int4", "int8"]) {
+    if among(name, ["integer", "bigint", "smallint", "int", "int2", "int4", "int8", "tinyint", "mediumint"]) {
         if digits(body) { return .None }
         return .Some("This column only takes whole numbers.")
     }
@@ -213,7 +226,7 @@ test "ROWS-01 the SQL compares old values and never mixes values into the text" 
     assert pg.sql == "update \"shop\".\"orders\" set \"note\" = $$1, \"status\" = $$2 where \"id\" = $$3 and case when \"note\" is not null then format('%s', \"note\") end is not distinct from $$4 and case when \"status\" is not null then format('%s', \"status\") end is not distinct from $$5"
     assert pg.values == [.Some("it's; drop"), .None, .Some("42"), .None, .Some("paid")]
     assert pg.expected == .Some(1)
-    assert e.sql() == "update \"shop\".\"orders\" set \"note\" = 'it''s; drop', \"status\" = null\nwhere \"id\" = '42';"
+    assert e.sql(.Postgres) == "update \"shop\".\"orders\" set \"note\" = 'it''s; drop', \"status\" = null\nwhere \"id\" = '42';"
     e.act = .Remove
     e.parts = []
     assert e.statement(.Sqlite).sql == "delete from \"shop\".\"orders\" where \"id\" = ?1"

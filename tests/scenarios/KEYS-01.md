@@ -1,9 +1,7 @@
-# KEYS-01 A saved password works until it is forgotten
+# KEYS-01 The keyboard after connecting
 
-**Steps.** Save a password in the system keyring, connect without giving one, forget it, and connect again.
+**Steps.** Paste a link, press Enter, and once the rows show press Right and type.
 
-**Expected.** The first connects. The second says a password is needed.
+**Expected.** The next cell is chosen and typing edits it, without a click first.
 
-**Why it exists.** Passwords are kept nowhere else. Checked on Linux only.
-
-**Checked by.** `tools/private.py`
+**Checked by.** `tools/measure.py`

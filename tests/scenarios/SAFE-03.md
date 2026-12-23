@@ -1,7 +1,7 @@
-# SAFE-03 A read only connection cannot be edited
+# SAFE-03 Read only on MySQL
 
-**Steps.** Set Changes to Never and type into a cell.
+**Steps.** Try 28 ways to write through a read only connection, among them hidden comments, procedures that end the transaction, server settings and files on the server.
 
-**Expected.** Nothing is staged, and the reason shows below the table.
+**Expected.** Every one is refused, and the data is the same afterwards.
 
-**Checked by.** `bin/measure`
+**Checked by.** `app/mysql_tests.blood`

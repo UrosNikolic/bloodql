@@ -48,6 +48,11 @@ pub struct Connection {
 
 pub fn is_local(host: str) -> bool { host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
 
+/// What is used when nothing is filled in.
+pub fn first_port(kind: bloodql.db.Kind) -> str { if kind == .MySql { "3306" } else { "5432" } }
+
+pub fn first_database(kind: bloodql.db.Kind) -> str { if kind == .MySql { "" } else { "postgres" } }
+
 /// One `name='value'` pair of the text the Postgres library reads.
 priv fn push_pair(mut out: str, name: str, value: str) {
     if value == "" { return }
@@ -66,8 +71,8 @@ pub fn Connection.target(c: Connection) -> str {
     if c.kind == .Sqlite { return c.file.clone() }
     let out = ""
     push_pair(mut out, "host", if c.host == "" { "localhost" } else { c.host })
-    push_pair(mut out, "port", if c.port == "" { "5432" } else { c.port })
-    push_pair(mut out, "dbname", if c.database == "" { "postgres" } else { c.database })
+    push_pair(mut out, "port", if c.port == "" { first_port(c.kind) } else { c.port })
+    push_pair(mut out, "dbname", if c.database == "" { first_database(c.kind) } else { c.database })
     push_pair(mut out, "user", c.user)
     push_pair(mut out, "connect_timeout", "10")
     push_pair(mut out, "sslmode", match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" })
@@ -82,9 +87,9 @@ pub fn Connection.target(c: Connection) -> str {
 pub fn Connection.place(c: Connection) -> str {
     if c.kind == .Sqlite { return c.file.clone() }
     let host = if c.host == "" { "localhost" } else { c.host }
-    let port = if c.port == "" || c.port == "5432" { "" } else { ":${c.port}" }
-    let database = if c.database == "" { "postgres" } else { c.database }
-    "$host$port/$database"
+    let port = if c.port == "" || c.port == first_port(c.kind) { "" } else { ":${c.port}" }
+    let database = if c.database == "" { first_database(c.kind) } else { c.database.clone() }
+    if database == "" { "$host$port" } else { "$host$port/$database" }
 }
 
 /// What is missing or cannot work, or nothing when it is ready to use.
@@ -116,7 +121,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     }
     let kind: view str = text[0..scheme]
     if kind == "sqlite" || kind == "file" { return .Some((from_file(decode(text[scheme + 3..text.len()])), "")) }
-    if kind != "postgres" && kind != "postgresql" { return .None }
+    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
     let question = std.text.find(rest, "?") catch { _ => rest.len() }
@@ -126,7 +131,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     let slash = std.text.find_from(main, "/", slash_from) catch { _ => main.len() }
     let authority: view str = main[0..slash]
     let at = std.text.rfind(authority, "@") catch { _ => authority.len() }
-    let c = Connection {}
+    let c = Connection { kind: engine }
     let password = ""
     let place = 0u64
     if at < authority.len() {
@@ -153,7 +158,10 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let equals = std.text.find(pair, "=") catch { _ => pair.len() }
         let name: view str = pair[0..equals]
         let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
-        if name == "sslmode" {
+        if name == "ssl-mode" || name == "sslMode" {
+            let mode = std.text.lower(value)
+            c.tls = if mode == "disabled" { .Off } else if mode == "verify_ca" { .CheckCertificate } else if mode == "verify_identity" { .Full } else if mode == "required" { .Required } else { c.tls }
+        } else if name == "ssl-ca" { c.ca = move value } else if name == "ssl-cert" { c.certificate = move value } else if name == "ssl-key" { c.key = move value } else if name == "sslmode" {
             c.tls = if value == "disable" { .Off } else if value == "verify-ca" { .CheckCertificate } else if value == "verify-full" { .Full } else if value == "require" { .Required } else { c.tls }
         } else if name == "sslrootcert" {
             if value != "system" { c.ca = move value }
@@ -191,7 +199,7 @@ pub fn write_all(list: [Connection]) -> str {
         out.push("\n[[connection]]\n")
         push_line(mut out, "id", c.id)
         push_line(mut out, "name", c.name)
-        push_line(mut out, "engine", if c.kind == .Sqlite { "sqlite" } else { "postgres" })
+        push_line(mut out, "engine", match c.kind { .Sqlite => "sqlite", .MySql => "mysql", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
         push_line(mut out, "changes", match c.access { .ReadOnly => "never", .Ask => "ask", .Open => "allow" })
         push_line(mut out, "agents", match c.agents { .Off => "off", .ReadOnly => "read", .Ask => "ask" })
@@ -199,7 +207,7 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "port", c.port)
         push_line(mut out, "database", c.database)
         push_line(mut out, "user", c.user)
-        if c.kind == .Postgres { push_line(mut out, "encryption", match c.tls { .Off => "off", .Required => "required", .CheckCertificate => "check-certificate", .Full => "full" }) }
+        if c.kind != .Sqlite { push_line(mut out, "encryption", match c.tls { .Off => "off", .Required => "required", .CheckCertificate => "check-certificate", .Full => "full" }) }
         push_line(mut out, "ca", c.ca)
         push_line(mut out, "certificate", c.certificate)
         push_line(mut out, "key", c.key)
@@ -219,7 +227,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         let one = Connection {
             id: item.get_str("id") ?? ""
             name: item.get_str("name") ?? ""
-            kind: if (item.get_str("engine") ?? "") == "sqlite" { .Sqlite } else { .Postgres }
+            kind: match item.get_str("engine") ?? "" { "sqlite" => .Sqlite, "mysql" => .MySql, _ => .Postgres }
             label: match item.get_str("label") ?? "" { "local" => .Local, "staging" => .Staging, _ => .Production }
             access: match item.get_str("changes") ?? "" { "ask" => .Ask, "allow" => .Open, _ => .ReadOnly }
             agents: match item.get_str("agents") ?? "" { "read" => .ReadOnly, "ask" => .Ask, _ => .Off }
@@ -269,6 +277,19 @@ test "LINK-02 odd links still work" {
     let .Some((file, _)) = from_link("/tmp/a b.sqlite") else { assert false; return }
     assert file.kind == .Sqlite
     assert file.name == "a b.sqlite"
+}
+
+test "LINK-04 a MySQL link fills in everything" {
+    let .Some((c, password)) = from_link("mysql://ana:p%40ss@db.example.com/shop?ssl-mode=VERIFY_IDENTITY") else { assert false; return }
+    assert c.kind == .MySql
+    assert password == "p@ss"
+    assert c.tls == .Full
+    assert c.place() == "db.example.com/shop"
+    assert std.text.contains(c.target(), "port='3306'")
+    let .Some((bare, _)) = from_link("mysql://root@localhost") else { assert false; return }
+    assert bare.place() == "localhost"
+    assert !std.text.contains(bare.target(), "dbname")
+    assert read_all(write_all([c.clone()]))?[0] == c
 }
 
 test "SAVE-01 saved connections come back the same, and never hold a password" {

@@ -59,7 +59,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | ID | What | Target | Measured on |
 | --- | --- | --- | --- |
 | S1 | Click to a usable window, app not in memory | 300 ms, never more than one Dock bounce | M1 Air, and a 2020 Linux laptop |
-| S2 | Click to a usable window, opened recently | 120 ms | Same |
+| S2 | Click to a usable window, opened recently | 100 ms, every time and not on average | Same |
 | S3 | Memory when idle with one connection open | 60 MB or less, graphics memory included | Same |
 | S4 | Memory with a 1 million row result open | 150 MB or less | Same |
 | S5 | Scrolling and dragging | Every frame within 8.3 ms at 120 Hz | 1 million rows, 200 columns |

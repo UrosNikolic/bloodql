@@ -2,13 +2,19 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 extern char **environ;
+
+// A program started between making a pipe and marking it private would keep the pipe open.
+static pthread_mutex_t starting = PTHREAD_MUTEX_INITIALIZER;
 
 static void private_pipe(int ends[2]) {
     if (pipe(ends) != 0) { ends[0] = ends[1] = -1; return; }
@@ -18,6 +24,7 @@ static void private_pipe(int ends[2]) {
 
 int run_program(const char *const *args, const char *input, char **output) {
     int in[2], out[2];
+    pthread_mutex_lock(&starting);
     private_pipe(in);
     private_pipe(out);
     posix_spawn_file_actions_t act;
@@ -27,6 +34,7 @@ int run_program(const char *const *args, const char *input, char **output) {
     posix_spawn_file_actions_addopen(&act, 2, "/dev/null", O_WRONLY, 0);
     pid_t pid = -1;
     int failed = posix_spawnp(&pid, args[0], &act, NULL, (char *const *)args, environ);
+    pthread_mutex_unlock(&starting);
     posix_spawn_file_actions_destroy(&act);
     close(in[0]);
     close(out[1]);
@@ -65,19 +73,63 @@ int run_program(const char *const *args, const char *input, char **output) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-pid_t start_program(const char *const *args, int *errors) {
+// Waits for a word from this app. When the app goes away without one, the pipe closes and the program is ended.
+static void start_guard(Program *p) {
+    int life[2];
+    char number[24];
+    snprintf(number, sizeof number, "%ld", (long)p->pid);
+    const char *args[] = { "/bin/sh", "-c", "read -r done || kill \"$1\"", "bloodql-guard", number, NULL };
+    private_pipe(life);
+    posix_spawn_file_actions_t act;
+    posix_spawn_file_actions_init(&act);
+    posix_spawn_file_actions_adddup2(&act, life[0], 0);
+    posix_spawn_file_actions_addopen(&act, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&act, 2, "/dev/null", O_WRONLY, 0);
+    // A closing terminal must not end the guard before the app.
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    if (posix_spawn(&p->guard, args[0], &act, &attr, (char *const *)args, environ) != 0) p->guard = -1;
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&act);
+    close(life[0]);
+    p->life = life[1];
+}
+
+Program start_program(const char *const *args) {
+    Program p = { -1, -1, -1, -1 };
     int err[2];
+    pthread_mutex_lock(&starting);
     private_pipe(err);
     posix_spawn_file_actions_t act;
     posix_spawn_file_actions_init(&act);
     posix_spawn_file_actions_addopen(&act, 0, "/dev/null", O_RDONLY, 0);
     posix_spawn_file_actions_addopen(&act, 1, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_adddup2(&act, err[1], 2);
-    pid_t pid = -1;
-    if (posix_spawnp(&pid, args[0], &act, NULL, (char *const *)args, environ) != 0) pid = -1;
+    if (posix_spawnp(&p.pid, args[0], &act, NULL, (char *const *)args, environ) != 0) p.pid = -1;
+    if (p.pid > 0) start_guard(&p);
+    pthread_mutex_unlock(&starting);
     posix_spawn_file_actions_destroy(&act);
     close(err[1]);
-    if (pid < 0) { close(err[0]); err[0] = -1; }
-    if (errors) *errors = err[0]; else if (err[0] >= 0) close(err[0]);
-    return pid;
+    p.errors = err[0];
+    return p;
+}
+
+static void collect(pid_t pid) {
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+void end_program(Program *p) {
+    if (p->pid > 0) {
+        kill(p->pid, SIGTERM);
+        collect(p->pid);
+    }
+    if (p->guard > 0) {
+        // Only now, when the program is gone. Its number cannot have gone to another one before this.
+        ssize_t told = write(p->life, "done\n", 5);
+        (void)told;
+        close(p->life);
+        collect(p->guard);
+    } else if (p->life >= 0) close(p->life);
+    if (p->errors >= 0) close(p->errors);
 }

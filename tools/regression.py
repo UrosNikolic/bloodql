@@ -64,11 +64,13 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py")
         return path, run("sh", "-c", f". bin/env && blood test {path}")
 
-    with concurrent.futures.ThreadPoolExecutor(len(files)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
         for path, ran in pool.map(test, files):
             log = lab.stderr + ran.stdout + ran.stderr
             with open(os.path.join(ROOT, path)) as f:
                 named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
+            if path == "app/secret_tests.blood":
+                results.append(("SSH-03", "A tunnel never outlives the app", "SSH-03 pass" in ran.stdout, log))
             for name, title in named:
                 # A failure names its test. If none is named, nothing ran, so nothing passed.
                 # It may live in another file that this one also runs, which then reports it.
@@ -84,11 +86,12 @@ def main():
     known = scenarios()
     results = []
 
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        testing = pool.submit(run, "bin/test")
+    # The first run fills the compiler's cache. Everything at once would compile the same code many times over.
+    tests = run("bin/test")
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
         checking = pool.submit(setup_checks)
         asking = pool.submit(database_checks)
-        tests, setup = testing.result(), checking.result() + asking.result()
+        setup = checking.result() + asking.result()
     for name in sorted(UNIT_TESTS):
         results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if tests.returncode == 0 else "FAIL", "log": tests.stdout + tests.stderr})
     for name, title, passed, log in setup:

@@ -1323,6 +1323,43 @@ def smooth(scenario, name, frames, refresh):
     check(scenario, f"{name}, middle frame time", round(statistics.median(gaps), 1), round(1000 / refresh + 0.2, 1), "ms")
 
 
+def starts(display, count, before=lambda: None):
+    """How long each start took to its first picture, fastest first."""
+    out = []
+    for _ in range(count):
+        before()
+        with Run(display) as run:
+            time.sleep(0.25)
+            out.append(run.frames()[0])
+    return sorted(out)
+
+
+def forget_files():
+    """Pushes the app and the libraries nothing else is using out of memory, as after a restart of the computer."""
+    linked = subprocess.check_output(["ldd", APP], text=True)
+    for path in [APP, *re.findall(r"=> (/\S+)", linked)]:
+        with open(path, "rb") as f:
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def starting(display):
+    quiet = starts(display, 30)
+    print(f"      start is {statistics.median(quiet):.0f} ms in the middle of 30")
+    check("START-01", "Start, slowest of 30", round(quiet[-1]), 100, "ms")
+    cold = starts(display, 10, forget_files)
+    print(f"      start without its files in memory is {statistics.median(cold):.0f} ms in the middle of 10")
+    check("START-02", "Start without its files in memory, slowest of 10", round(cold[-1]), 100, "ms")
+    hogs = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(os.cpu_count())]
+    try:
+        busy = starts(display, 20)
+    finally:
+        for hog in hogs:
+            hog.kill()
+            hog.wait()
+    print(f"      start with every processor core busy is {statistics.median(busy):.0f} ms in the middle of 20")
+    check("START-03", "Start with every processor core busy, 19 of 20", round(busy[-2]), 100, "ms")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         display = Display(folder)
@@ -1330,13 +1367,7 @@ def main():
             refresh = display.refresh()
             print(f"Off-screen display at {refresh:.0f} Hz")
 
-            starts = []
-            for _ in range(8):
-                with Run(display) as run:
-                    time.sleep(0.6)
-                    starts.append(run.frames()[0])
-            print(f"      start is {statistics.median(starts):.0f} ms in the middle of 8")
-            check("START-01", "Start, slowest of 8", round(max(starts)), 120, "ms")
+            starting(display)
 
             with Run(display, "--rows", "1") as run:
                 time.sleep(1)
@@ -1353,7 +1384,7 @@ def main():
                 own, graphics = run.memory()
                 smooth("SCROLL-01", "Scrolling by itself", run.frames()[30:], refresh)
                 print(f"      memory is {own} MB plus {graphics} MB of graphics memory")
-                check("MEM-02", "Memory with 1 million rows", own + graphics, 150, "MB", for_now=260)
+                check("MEM-02", "Memory with 1 million rows", own + graphics, 150, "MB")
 
             mouse = Mouse(display)
             with Run(display) as run:

@@ -1477,6 +1477,22 @@ bar "Three" width 6 height 260 {
 """
 
 
+JOINED_BOARDS = {
+    "Joined": """metric paid sum(v) * 10
+metric twice {paid} * 2
+
+line "Both" width 12 {
+  from "desk.db" { sql { select '2026-12-0' || d as day, {paid} as paid from (select 1 as d, 1 as v union all select 2, 3 union all select 3, 2) group by 1 } }
+  from "desk.db" { sql { select '2026-12-0' || d as day, {twice} as twice from (select 1 as d, 1 as v union all select 2, 3 union all select 3, 2) group by 1 } }
+}
+""",
+    "Plain": """line "Both" width 12 {
+  sql select '2026-12-01' as day, 10 as paid, 20 as twice union all select '2026-12-02', 30, 60 union all select '2026-12-03', 20, 40
+}
+""",
+}
+
+
 def arranging_boards(display, mouse, system, env):
     """Tiles moved and resized with the mouse, which changes the code."""
     import sqlite3
@@ -1490,6 +1506,9 @@ def arranging_boards(display, mouse, system, env):
     path = os.path.join(folder, "Desk.board")
     with open(path, "w") as f:
         f.write(ARRANGE_BOARD)
+    for name, text in JOINED_BOARDS.items():
+        with open(os.path.join(folder, name + ".board"), "w") as f:
+            f.write(text)
     file = os.path.join(display.env["BLOODQL_HOME"], "desk.db")
     with sqlite3.connect(file) as db:
         db.execute("create table things (id integer primary key)")
@@ -1557,6 +1576,46 @@ def arranging_boards(display, mouse, system, env):
         display.keys("Escape")
         mouse.button(0)
         confirm("BOARD-23", "Escape puts a held tile back", run.alive() and code() == swapped)
+        # The bars are the third tile. Its button only shows while the pointer is there.
+        bars = lambda: display.picture().area(650, 150, 940, 362)
+        mouse.move(800, 250)
+        time.sleep(0.3)
+        picture("arrange-apart")
+        mouse.move(1200, 700)
+        time.sleep(0.4)
+        was = bars()
+        mouse.move(800, 200)
+        time.sleep(0.2)
+        mouse.click(895, 130)
+        after = code()
+        mouse.move(1200, 700)
+        time.sleep(0.4)
+        picture("arrange-apart-done")
+        confirm("BOARD-26", "Taking a chart apart copies its code and changes nothing on screen", run.alive() and "component my_bar {" in after and 'my_bar "Three"' in after and bars() == was and "colors_for(" in after)
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "z", "-m", "ctrl"], env=display.env, check=True)
+        confirm("BOARD-26", "One undo puts the ready-made chart back", code() == swapped)
+        mouse.click(1392, 68)
+        time.sleep(0.4)
+        around = display.picture().area(0, 0, 300, 860)
+        mouse.click(1305, 68)
+        time.sleep(1.0)
+        picture("wall")
+        alone = display.picture().area(0, 0, 300, 860)
+        display.keys("Escape")
+        time.sleep(1.0)
+        confirm("BOARD-27", "Full screen shows only the board, and Escape goes back", run.alive() and alone != around and display.picture().area(0, 0, 300, 860) == around)
+        # Boards stand in the list by name, so Joined is the second and Plain the third.
+        mouse.click(150, 177)
+        time.sleep(0.8)
+        picture("joined")
+        joined = display.picture().area(313, 95, 1430, 890)
+        mouse.click(150, 205)
+        time.sleep(0.8)
+        picture("joined-plain")
+        plain = display.picture().area(313, 95, 1430, 890)
+        mouse.click(150, 149)
+        time.sleep(0.8)
+        confirm("BOARD-25", "Joined answers with metrics draw like the same numbers written down", run.alive() and joined == plain and display.picture().area(313, 95, 1430, 890) != plain)
 
 
 def filtering_boards(display, mouse, system, env):

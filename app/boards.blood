@@ -63,6 +63,8 @@ pub struct Boards {
     over: Option<(u64, u64)> = .None
     /// While editing, the tile under the pointer and what a press there would do.
     near: Option<(u64, u64)> = .None
+    /// The board fills the whole screen, with nothing around it.
+    wall: bool = false
     hold: Option<HeldTile> = .None
 }
 
@@ -195,13 +197,14 @@ fn board_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
 fn questions(p: bloodql.board.Program, own: u64, before: [Question], set: [bloodql.board.Pick]) -> (Vec<(u64, u64)>, Vec<Question>) {
     let of: Vec<(u64, u64)> = []
     let ask: Vec<Question> = []
+    let metrics = bloodql.board.metrics(p, own) catch { _ => [] }
     for i in 0..p.lines.len() {
         let l: view bloodql.board.Line = p.lines[i]
         if l.from >= own { continue }
         let place = named_place(p, i)
         for k in l.inside {
             if p.lines[k].name != "sql" || p.lines[k].raw == "" { continue }
-            let sql = p.lines[k].raw.clone()
+            let sql = bloodql.board.with_metrics(p.lines[k].raw, metrics, 0) ?? ""
             let at: Option<u64> = .None
             for q in 0..ask.len() { if ask[q].sql == sql && ask[q].place == place { at = .Some(q) } }
             let n = match at { .Some(q) => q, .None => {
@@ -305,6 +308,9 @@ fn filters_h(s: State) -> f64 { if s.boards.filters.len() > 0 { 46.0 } else { 0.
 /// The connection a tile names, or the one the board names, or nothing for the one in use.
 priv fn named_place(p: bloodql.board.Program, line: u64) -> str {
     let at = bloodql.board.setting(p, line, "connection")
+    // In from "Shop" { } the name stands right there.
+    let l: view bloodql.board.Line = p.lines[line]
+    if l.name == "from" && l.values.len() == 1 { return p.exprs[l.values[0]].text.clone() }
     if at is .None { for i in p.top { if p.lines[i].name == "board" { at = bloodql.board.setting(p, i, "connection") } } }
     let .Some(k) = at else { return "" }
     if p.lines[k].values.len() != 1 { return "" }
@@ -427,27 +433,51 @@ fn table_from(done: bloodql.db.Outcome) -> bloodql.board.Table needs { bloodql.d
 }
 
 /// How wide the board is when its code is closed.
-fn full_room(s: State) -> f64 { (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64() - 2.0 }
+fn full_room(s: State) -> f64 {
+    if s.boards.wall { return s.win.w.to_f64() }
+    (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64() - 2.0
+}
 
 /// Where the board lies in the window, and how much of it shows.
 fn board_room(s: State) -> (f64, f64) {
+    if s.boards.wall { return (s.win.w.to_f64(), s.win.h.to_f64()) }
     let w = (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64()
     let h = (s.win.h - top_h() - EDGE).to_f64() - BOARD_BAR - filters_h(s)
     ((if s.boards.coding { w * 0.58 } else { w }) - 2.0, h)
 }
 
 /// Every tile of a board this wide, and how tall that makes it.
-fn shots_of(b: Boards, w: f64, full: f64, t: bloodql.board.Tints) -> (Vec<Shot>, f64) {
+/// With `high` the tiles are made taller or shorter, so that together they fill that much.
+fn shots_of(b: Boards, w: f64, full: f64, high: Option<f64>, t: bloodql.board.Tints) -> (Vec<Shot>, f64) {
     let shots: Vec<Shot> = []
     let tall: f64 = 0.0
     let .Some(p) = b.program else { return (shots, tall) }
     let given: Vec<(u64, u64)> = []
     for (line, q) in b.of { if b.asked[q].table is .Some(at) { given.push((line, at)) } }
-    let known = bloodql.board.names_with_colors(p, b.own, given, b.tables)
-    for tile in bloodql.board.tiles(p, b.own, w - BOARD_PAD * 2.0, full - BOARD_PAD * 2.0) {
+    // Answers that a tile joins become one more table. Most boards have none, and then nothing is copied.
+    let more: Vec<bloodql.board.Table> = []
+    for line in bloodql.board.tile_lines(p, b.own) {
+        let all = bloodql.board.sources(p, line)
+        if all.len() == 0 { continue }
+        let parts: Vec<bloodql.board.Table> = []
+        for one in all { if bloodql.board.setting(p, one, "sql") is .Some(sql) { for (k, at) in given { if k == sql { parts.push(b.tables[at].clone()) } } } }
+        if parts.len() < all.len() { continue }
+        given.push((all[0], b.tables.len() + more.len()))
+        more.push(bloodql.board.joined(parts))
+    }
+    let every: Vec<bloodql.board.Table> = []
+    if more.len() > 0 { for one in b.tables { every.push(one.clone()) }; for one in more { every.push(one.clone()) } }
+    let tables: [bloodql.board.Table] = if more.len() > 0 { every } else { b.tables }
+    let known = bloodql.board.names_with_colors(p, b.own, given, tables)
+    let all = bloodql.board.tiles(p, b.own, w - BOARD_PAD * 2.0, full - BOARD_PAD * 2.0)
+    if high is .Some(h) { bloodql.board.fill_height(mut all, h - BOARD_PAD * 2.0) }
+    for tile in all {
         let failed: Option<str> = .None
-        for (line, q) in b.of { if b.asked[q].problem != "" { for k in p.lines[tile.line].inside { if k == line { failed = .Some(b.asked[q].problem.clone()) } } } }
-        let scene = bloodql.board.paint(p, tile.line, tile.at.w, tile.at.h, given, b.tables, t, known)
+        for (line, q) in b.of { if b.asked[q].problem != "" { for k in p.lines[tile.line].inside {
+            if k == line { failed = .Some(b.asked[q].problem.clone()) }
+            if p.lines[k].name == "from" { for deep in p.lines[k].inside { if deep == line { failed = .Some(b.asked[q].problem.clone()) } } }
+        } } }
+        let scene = bloodql.board.paint(p, tile.line, tile.at.w, tile.at.h, given, tables, t, known)
         if failed is .Some(why) { scene.problem = .Some(bloodql.board.Problem { at: p.lines[tile.line].from, why: why.clone() }) }
         tall = std.f64.max(tall, tile.at.y + tile.at.h + BOARD_PAD * 2.0)
         shots.push(Shot { line: tile.line, at: bloodql.board.Area { x: tile.at.x + BOARD_PAD, y: tile.at.y + BOARD_PAD, w: tile.at.w, h: tile.at.h }, scene: move scene, asked: failed is .Some(_) })
@@ -459,14 +489,14 @@ fn shots_of(b: Boards, w: f64, full: f64, t: bloodql.board.Tints) -> (Vec<Shot>,
 fn draw_boards(mut s: State) {
     if s.screen != .Boards { return }
     let (w, h) = board_room(s)
-    let key = "${s.boards.turn} ${w.to_i64()} ${s.prefs.theme}"
+    let key = "${s.boards.turn} ${w.to_i64()} ${if s.boards.wall { h.to_i64() } else { 0 }} ${s.prefs.theme}"
     if key != s.boards.made {
         s.boards.made = move key
         s.boards.over = .None
         s.boards.shots = []
         s.boards.tall = 0.0
         if s.boards.program is .None { return }
-        let (shots, tall) = shots_of(s.boards, w, full_room(s), tints(s.prefs.theme))
+        let (shots, tall) = shots_of(s.boards, w, full_room(s), if s.boards.wall { .Some(h) } else { .None }, tints(s.prefs.theme))
         s.boards.shots = move shots
         s.boards.tall = tall
     }
@@ -477,7 +507,7 @@ fn draw_boards(mut s: State) {
 fn has_behind(s: State) -> bool {
     let .Some((i, k)) = s.boards.over else { return false }
     if i >= s.boards.shots.len() || k >= s.boards.shots[i].scene.marks.len() { return false }
-    match s.boards.shots[i].scene.marks[k] { .Tip { row, .. } => row is .Some(_), _ => false }
+    match s.boards.shots[i].scene.marks[k] { .Tip { row, .. } => match row { .Some((table, _rows)) => table < s.boards.tables.len(), .None => false }, _ => false }
 }
 
 /// Opens the rows behind a mark as a query of its own, which can then be changed.
@@ -620,5 +650,33 @@ fn let_go(mut s: State) -> bool {
     if !changed { return false }
     s.code.back()
     read_board(mut s)
+    true
+}
+
+/// Where the button that takes a tile apart lies, for the tile under the pointer while editing.
+fn apart_at(s: State) -> Option<(u64, bloodql.board.Area)> {
+    if !s.boards.coding || s.boards.hold is .Some(_) || s.boards.menu is .Some(_) { return .None }
+    let .Some((i, _how)) = s.boards.near else { return .None }
+    let .Some(p) = s.boards.program else { return .None }
+    if i >= s.boards.shots.len() { return .None }
+    let at = s.boards.shots[i].at
+    if at.w < 140.0 || at.h < 56.0 || !bloodql.board.can_take_apart(p, s.boards.own, s.boards.shots[i].line) { return .None }
+    .Some((i, bloodql.board.Area { x: at.x + at.w - 96.0, y: at.y - s.boards.y + 9.0, w: 87.0, h: 26.0 }))
+}
+
+/// Copies the code of the part a tile is made of into the board, and shows it.
+fn take_apart(mut s: State, tile: u64) -> bool {
+    let text: Option<str> = match s.boards.program {
+        .Some(p) => if tile < s.boards.shots.len() && s.code.text == p.text[0..s.boards.own] { bloodql.board.taken_apart(p, s.boards.own, s.boards.shots[tile].line) } else { Option<str>.None }
+        .None => .None
+    }
+    let .Some(next) = text else { return false }
+    let before = s.code.text.len()
+    s.code.change(next, true)
+    s.boards.near = .None
+    s.boards.over = .None
+    read_board(mut s)
+    s.code.put(std.num.min<u64>(before + 2, s.code.text.len()), false)
+    follow(mut s)
     true
 }

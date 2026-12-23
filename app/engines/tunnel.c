@@ -21,8 +21,8 @@
 struct Tunnel {
     struct Tunnel *next;
     char *key;
-    pid_t pid;
-    int errors, port;
+    Program ssh;
+    int port;
     uint32_t users;
 };
 
@@ -48,11 +48,7 @@ static bool answers(int port) {
 }
 
 static void end(struct Tunnel *t) {
-    if (t->pid > 0) {
-        kill(t->pid, SIGTERM);
-        while (waitpid(t->pid, NULL, 0) < 0 && errno == EINTR) {}
-    }
-    if (t->errors >= 0) close(t->errors);
+    end_program(&t->ssh);
     free(t->key);
     free(t);
 }
@@ -63,7 +59,10 @@ Tunnel *tunnel_open(const char *ssh, const char *key, const char *host, const ch
     snprintf(name, sizeof name, "%s|%s|%s|%s", ssh, key, host, port);
     pthread_mutex_lock(&lock);
     for (Tunnel *t = tunnels; t; t = t->next) {
-        if (strcmp(t->key, name) == 0 && waitpid(t->pid, NULL, WNOHANG) == 0) {
+        if (strcmp(t->key, name) != 0 || t->ssh.pid < 0) continue;
+        // Once collected its number is free for another program, so it is forgotten at once.
+        if (waitpid(t->ssh.pid, NULL, WNOHANG) != 0) t->ssh.pid = -1;
+        else {
             t->users++;
             pthread_mutex_unlock(&lock);
             return t;
@@ -105,14 +104,14 @@ Tunnel *tunnel_open(const char *ssh, const char *key, const char *host, const ch
     if (!t) abort();
     t->key = copy_text(name);
     t->port = local;
-    t->pid = start_program(args, &t->errors);
+    t->ssh = start_program(args);
     char said[1500] = "";
     size_t len = 0;
-    bool ready = false, gone = t->pid < 0;
+    bool ready = false, gone = t->ssh.pid < 0;
     for (int tries = 0; !gone && !ready && tries < 600; tries++) {
-        struct pollfd p = { .fd = t->errors, .events = POLLIN };
+        struct pollfd p = { .fd = t->ssh.errors, .events = POLLIN };
         if (poll(&p, 1, 25) > 0) {
-            ssize_t got = read(t->errors, said + len, sizeof said - 1 - len);
+            ssize_t got = read(t->ssh.errors, said + len, sizeof said - 1 - len);
             if (got <= 0) gone = true;
             else { len += (size_t)got; said[len] = 0; if (len > sizeof said - 200) len = 0; }
         }
@@ -129,7 +128,7 @@ Tunnel *tunnel_open(const char *ssh, const char *key, const char *host, const ch
         return NULL;
     }
     // Nothing reads what ssh says from here on, and a full pipe must not stop it.
-    fcntl(t->errors, F_SETFL, O_NONBLOCK);
+    fcntl(t->ssh.errors, F_SETFL, O_NONBLOCK);
     t->users = 1;
     t->next = tunnels;
     tunnels = t;

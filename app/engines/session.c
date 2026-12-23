@@ -50,13 +50,13 @@ static void clear_rows(Result *r) {
     free(r->type_ids);
     free(r->table_ids);
     free(r->table_columns);
-    free(r->ends);
+    free(r->marks);
     free(r->text.data);
     r->names = r->types = NULL;
     r->type_ids = r->table_ids = r->table_columns = NULL;
-    r->ends = NULL;
+    r->marks = NULL;
     r->text = (Buf){ 0 };
-    r->ends_cap = 0;
+    r->marks_cap = 0;
     r->rows = 0;
     r->columns = 0;
     r->filled = 0;
@@ -74,23 +74,34 @@ void result_columns(Result *r, uint32_t n) {
     r->table_columns = must(calloc(slots, sizeof *r->table_columns));
 }
 
+// How many values share one mark.
+enum { STEP = 32 };
+
 // Adds the next value, going along each row and then down. `rows` counts finished rows.
 void result_value(Result *r, const char *data, size_t len, bool null) {
-    static const uint64_t NULL_BIT = 1ull << 63;
     size_t at = (size_t)r->rows * r->columns + r->filled;
-    if (at == r->ends_cap) {
-        r->ends_cap = r->ends_cap ? r->ends_cap * 2 : 256;
-        r->ends = must(realloc(r->ends, r->ends_cap * sizeof *r->ends));
+    if (at % STEP == 0) {
+        if (at / STEP == r->marks_cap) {
+            r->marks_cap = r->marks_cap ? r->marks_cap * 2 : 64;
+            r->marks = must(realloc(r->marks, r->marks_cap * sizeof *r->marks));
+        }
+        r->marks[at / STEP] = r->text.len;
     }
-    if (r->text.len + len > r->text.cap) {
+    // The length takes at most ten bytes.
+    if (r->text.len + len + 10 > r->text.cap) {
         size_t cap = r->text.cap ? r->text.cap : 4096;
-        while (cap < r->text.len + len) cap *= 2;
+        while (cap < r->text.len + len + 10) cap *= 2;
         r->text.data = must(realloc(r->text.data, cap));
         r->text.cap = cap;
     }
-    if (len) memcpy(r->text.data + r->text.len, data, len);
-    r->text.len += len;
-    r->ends[at] = r->text.len | (null ? NULL_BIT : 0);
+    // Zero stands for null, so every length is one more. Seven bits go in each byte.
+    uint64_t left = null ? 0 : (uint64_t)len + 1;
+    for (; left > 127; left >>= 7) r->text.data[r->text.len++] = (char)(left | 128);
+    r->text.data[r->text.len++] = (char)left;
+    if (len && !null) {
+        memcpy(r->text.data + r->text.len, data, len);
+        r->text.len += len;
+    }
     if (++r->filled == r->columns) {
         r->filled = 0;
         r->rows++;
@@ -452,7 +463,7 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 7: return r->truncated;
     case 8: return r->failed_at;
     case 9: return r->position;
-    case 10: return r->text.cap + r->ends_cap * sizeof *r->ends;
+    case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }
 }
@@ -487,9 +498,15 @@ int64_t bql_column_text(uint64_t handle, uint32_t column, uint32_t what, uint8_t
 int64_t bql_cell(uint64_t handle, uint64_t row, uint32_t column, uint8_t *out, size_t room) {
     const Result *r = held(handle);
     if (row >= r->rows || column >= r->columns) return -1;
-    static const uint64_t MASK = ~(1ull << 63);
     size_t at = (size_t)row * r->columns + column;
-    if (r->ends[at] & ~MASK) return -1;
-    size_t from = at ? (size_t)(r->ends[at - 1] & MASK) : 0, to = (size_t)(r->ends[at] & MASK);
-    return give(r->text.data + from, to - from, out, room);
+    const uint8_t *p = (const uint8_t *)r->text.data + r->marks[at / STEP];
+    for (size_t skip = at % STEP;; skip--) {
+        uint64_t len = 0;
+        for (int shift = 0;; shift += 7) {
+            len |= (uint64_t)(*p & 127) << shift;
+            if (*p++ < 128) break;
+        }
+        if (skip == 0) return len == 0 ? -1 : give((const char *)p, (size_t)len - 1, out, room);
+        if (len) p += len - 1;
+    }
 }

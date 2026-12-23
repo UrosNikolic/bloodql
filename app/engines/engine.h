@@ -15,7 +15,7 @@ typedef struct {
     size_t len, cap;
 } Buf;
 
-// Rows are kept as one block of text and one list of where each value ends.
+// Rows are kept as one block. Each value is its length and then its text, going along each row.
 typedef struct Result {
     struct Result *next;
     uint64_t session, ticket;
@@ -30,9 +30,9 @@ typedef struct Result {
     char **names, **types;
     uint32_t *type_ids, *table_ids, *table_columns;
     Buf text;
-    // Each entry is where the value ends, with the top bit set for null.
-    uint64_t *ends;
-    size_t ends_cap;
+    // Where every 32nd value starts, so any value is at most 31 short steps away.
+    uint64_t *marks;
+    size_t marks_cap;
     // How many values of the unfinished last row are in.
     uint32_t filled;
 } Result;

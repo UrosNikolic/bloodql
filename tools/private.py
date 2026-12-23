@@ -16,6 +16,38 @@ def free_port():
         return s.getsockname()[1]
 
 
+def running(words):
+    return subprocess.run(["pgrep", "-f", words], capture_output=True, text=True).stdout.split()
+
+
+def soon(true):
+    until = time.time() + 3
+    while time.time() < until:
+        if true():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def nothing_left(home):
+    """The tests end with tunnels open, just as an app that crashes does."""
+    return soon(lambda: not running(f"ssh -F {home}/config"))
+
+
+def killed_with_the_app(home):
+    """A program that was started the way a tunnel is, by something that is then killed without a warning."""
+    with open(f"{home}/app.c", "w") as f:
+        f.write('#include "process.h"\n#include <unistd.h>\n'
+                f'int main(void) {{ const char *a[] = {{ "tail", "-f", "{home}/known", 0 }}; start_program(a); pause(); }}\n')
+    engines = os.path.join(ROOT, "app", "engines")
+    subprocess.run(["cc", "-I", engines, "-o", f"{home}/app", f"{home}/app.c", f"{engines}/process.c"], check=True)
+    app = subprocess.Popen([f"{home}/app"])
+    began = soon(lambda: running(f"tail -f {home}/known"))
+    app.kill()
+    app.wait()
+    return began and soon(lambda: not running(f"tail -f {home}/known") and not running("bloodql-guard"))
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         os.chmod(home, 0o700)
@@ -52,7 +84,8 @@ def main():
                 env.pop(name, None)
             script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "
                       ". bin/env; blood test app/secret_tests.blood")
-            ran = subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=90)
+            ran = subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=170)
+            print("SSH-03 pass" if nothing_left(home) and killed_with_the_app(home) else "SSH-03 FAIL", flush=True)
         finally:
             server.terminate()
             server.wait()

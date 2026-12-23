@@ -1,0 +1,118 @@
+diff --git a/pkg/ui/linux/text_linux.c b/pkg/ui/linux/text_linux.c
+index ed060c4..6a982ee 100644
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -201,9 +201,13 @@ static bool fc_find(const char *object, const char *name, int weight, bool exact
+ 
+ static void forget_glyphs(UiText *t) {
+     memset(t->glyphs, 0, sizeof(t->glyphs));
+-    memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
++    // Only the rows that hold letters. A new sheet has none, and then its memory stays untouched.
++    uint32_t used = t->shelf_y + t->shelf_h + 1u;
++    if (used > UI_ATLAS_DIM) used = UI_ATLAS_DIM;
++    if (used <= 2u) used = 0;
++    memset(t->atlas, 0, (size_t)used * UI_ATLAS_DIM);
+     t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
+-    t->dirty_y0 = 0; t->dirty_y1 = UI_ATLAS_DIM;
++    t->dirty_y0 = used ? 0 : UI_ATLAS_DIM; t->dirty_y1 = used;
+     t->atlas_full = false;
+ }
+ 
+diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
+index 11f4556..cf939e8 100644
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -28,6 +28,7 @@ static void ui_measure_forget_text(const UiText *t);
+ #if UI_LINUX_HAS_WGPU
+ UI_LINUX_DEP_LIB("wgpu_native");
+ #include <math.h>
++#include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -59,7 +60,14 @@ typedef struct {
+     WGPUBindGroup   group;
+ } Image;
+ 
++#if UI_LINUX_MEASURE_DIRECT_HB
++static void ui_measure_warm(void);
++#endif
++
+ struct UiGpu {
++    // Fonts are looked up beside the graphics setup, because neither needs the other.
++    pthread_t           font_thread;
++    bool                fonts_loading;
+     UiLinuxPostPass     post_next;
+     void               *post_ctx;
+     WGPUInstance        instance;
+@@ -449,6 +457,20 @@ static bool make_resources(UiGpu *g) {
+     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
+ }
+ 
++static void *load_fonts(void *arg) {
++    UiGpu *g = arg;
++    g->text = ui_text_create(g->scale);
++#if UI_LINUX_MEASURE_DIRECT_HB
++    ui_measure_warm();
++#endif
++    return NULL;
++}
++
++static void wait_for_fonts(UiGpu *g) {
++    if (g->fonts_loading) pthread_join(g->font_thread, NULL);
++    g->fonts_loading = false;
++}
++
+ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
+     UiGpu *g = calloc(1, sizeof(UiGpu));
+     if (!g) return NULL;
+@@ -458,13 +480,15 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
+     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
++    g->fonts_loading = pthread_create(&g->font_thread, NULL, load_fonts, g) == 0;
++    if (!g->fonts_loading) load_fonts(g);
+ 
+     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+     // Only Vulkan is ever used below. Without this, wgpu also loads the OpenGL driver and keeps it.
+     WGPUInstanceExtras ix = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .backends = WGPUInstanceBackend_Vulkan };
+     idesc.nextInChain = &ix.chain;
+     g->instance = wgpuCreateInstance(&idesc);
+-    if (!g->instance) { free(g); return NULL; }
++    if (!g->instance) { ui_gpu_destroy(g); return NULL; }
+     if (!g->headless) {
+         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
+@@ -546,8 +570,9 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
+     g->queue = wgpuDeviceGetQueue(g->device);
+ 
+     if (!g->headless) choose_surface_format(g);
+-    g->text = ui_text_create(g->scale);
+-    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || !configure_targets(g)) {
++    bool ready = g->queue && make_pipelines(g) && make_resources(g);
++    wait_for_fonts(g);
++    if (!ready || !g->text || !configure_targets(g)) {
+         fprintf(stderr, "ui wgpu: could not build the renderer\n");
+         ui_gpu_destroy(g);
+         return NULL;
+@@ -1440,6 +1465,7 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
+ 
+ void ui_gpu_destroy(UiGpu *g) {
+     if (!g) return;
++    wait_for_fonts(g);
+     // Let every submitted frame finish before its buffers and textures go away.
+     if (g->device) wgpuDevicePoll(g->device, true, NULL);
+     // The swapchain is the device's and the queue's: unconfigure it before either is released, or
+@@ -1754,6 +1780,12 @@ static bool ui_measure_ensure_init_locked(void) {
+     return true;
+ }
+ 
++static void ui_measure_warm(void) {
++    pthread_mutex_lock(&g_measure_mu);
++    ui_measure_ensure_init_locked();
++    pthread_mutex_unlock(&g_measure_mu);
++}
++
+ static MeasureSizedFont *ui_measure_get_sized_locked(const MeasureFaceFile *ff, uint32_t px_q4) {
+     if (!ff || !ff->set) return NULL;
+     uint32_t free_ix = MEASURE_FONT_CAP;

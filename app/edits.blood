@@ -1,0 +1,249 @@
+/// Changes that wait for review. Nothing here reaches a database by itself.
+namespace bloodql.edits
+
+@derive(Copy, Eq, Show)
+pub enum Act { Change, Add, Remove }
+
+/// One value of a row, as text. Nothing means null.
+@derive(Eq)
+pub struct Part { pub column: str, pub old: Option<str> = .None, pub new: Option<str> = .None }
+
+/// Everything that will happen to one row.
+@derive(Eq)
+pub struct Edit {
+    /// The connection it belongs to, so switching databases never loses or mixes edits.
+    pub connection: str
+    /// The table, written the way the database reads it.
+    pub path: str
+    pub table: str
+    pub act: Act
+    /// The primary key as it was read, which finds the row again.
+    pub keys: Vec<Part> = []
+    pub parts: Vec<Part> = []
+}
+
+/// Whether two rows are the same one.
+pub fn same_keys(a: [Part], b: [Part]) -> bool {
+    if a.len != b.len || a.len == 0 { return false }
+    for i in 0..a.len { if a[i].column != b[i].column || a[i].old != b[i].old { return false } }
+    true
+}
+
+/// The waiting edit of a row, if there is one.
+pub fn find(all: [Edit], connection: str, path: str, keys: [Part]) -> Option<u64> {
+    for i in 0..all.len {
+        if all[i].act != .Add && all[i].connection == connection && all[i].path == path && same_keys(all[i].keys, keys) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Edit.part(e: Edit, column: str) -> Option<u64> {
+    for i in 0..e.parts.len() { if e.parts[i].column == column { return .Some(i) } }
+    .None
+}
+
+/// Sets one value. Setting it back to what it was takes the change away.
+pub fn Edit.set(mut e: Edit, column: str, old: Option<str>, new: Option<str>) {
+    if e.part(column) is .Some(i) {
+        if e.act != .Add && e.parts[i].old == new {
+            let _ = e.parts.remove(i) catch { _ => return }
+        } else {
+            e.parts[i].new = new.clone()
+        }
+        return
+    }
+    if e.act != .Add && old == new { return }
+    e.parts.push(Part { column: column.clone(), old: old.clone(), new: new.clone() })
+}
+
+/// The statement that carries out one edit. Each must touch exactly one row, or nothing is saved.
+/// The old values are compared too, so somebody else's newer change is never written over.
+pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
+    let values: Vec<Option<str>> = []
+    let sql = ""
+    match e.act {
+        .Add => {
+            sql.push("insert into ${e.path}")
+            if e.parts.len() == 0 {
+                sql.push(" default values")
+            } else {
+                let names = ""
+                let marks = ""
+                for p in e.parts {
+                    if names != "" {
+                        names.push(", ")
+                        marks.push(", ")
+                    }
+                    names.push(bloodql.catalog.quoted(p.column))
+                    marks.push(place(mut values, kind, p.new))
+                }
+                sql.push(" ($names) values ($marks)")
+            }
+        }
+        .Change => {
+            sql.push("update ${e.path} set ")
+            for i in 0..e.parts.len() {
+                if i > 0 { sql.push(", ") }
+                sql.push("${bloodql.catalog.quoted(e.parts[i].column)} = ${place(mut values, kind, e.parts[i].new)}")
+            }
+            push_where(mut sql, mut values, kind, e)
+        }
+        .Remove => {
+            sql.push("delete from ${e.path}")
+            push_where(mut sql, mut values, kind, e)
+        }
+    }
+    bloodql.db.Statement { sql, values, expected: .Some(1) }
+}
+
+/// Puts a value beside the statement, and returns the mark that stands for it.
+priv fn place(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, value: Option<str>) -> str {
+    values.push(value.clone())
+    if kind == .Sqlite { "?${values.len()}" } else { "$$${values.len()}" }
+}
+
+priv fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, e: Edit) {
+    for i in 0..e.keys.len() {
+        sql.push(if i == 0 { " where " } else { " and " })
+        sql.push("${bloodql.catalog.quoted(e.keys[i].column)} = ${place(mut values, kind, e.keys[i].old)}")
+    }
+    for p in e.parts {
+        // Compared as text, since that is how it was read, and some types cannot be compared at all.
+        // `format` writes a value exactly as reading does. A cast turns `t` into `true` and trims char(n).
+        let name = bloodql.catalog.quoted(p.column)
+        let mark = place(mut values, kind, p.old)
+        sql.push(if kind == .Sqlite { " and cast($name as text) is $mark" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
+    }
+}
+
+/// The statement as a person would write it, for the review.
+pub fn Edit.sql(e: Edit) -> str {
+    let out = ""
+    match e.act {
+        .Add => {
+            if e.parts.len() == 0 { return "insert into ${e.path} default values;" }
+            let names = ""
+            let values = ""
+            for p in e.parts {
+                if names != "" {
+                    names.push(", ")
+                    values.push(", ")
+                }
+                names.push(bloodql.catalog.quoted(p.column))
+                values.push(literal(p.new))
+            }
+            return "insert into ${e.path} ($names)\nvalues ($values);"
+        }
+        .Change => {
+            out.push("update ${e.path} set ")
+            for i in 0..e.parts.len() {
+                if i > 0 { out.push(", ") }
+                out.push("${bloodql.catalog.quoted(e.parts[i].column)} = ${literal(e.parts[i].new)}")
+            }
+        }
+        .Remove => out.push("delete from ${e.path}")
+    }
+    for i in 0..e.keys.len() {
+        out.push(if i == 0 { "\nwhere " } else { " and " })
+        out.push("${bloodql.catalog.quoted(e.keys[i].column)} = ${literal(e.keys[i].old)}")
+    }
+    out.push(";")
+    out
+}
+
+pub fn literal(value: Option<str>) -> str {
+    let .Some(text) = value else { return "null" }
+    "'${std.text.replace(text, "'", "''")}'"
+}
+
+/// How a row is called in the review, such as `id 42`.
+pub fn Edit.place(e: Edit) -> str {
+    if e.act == .Add { return "new row" }
+    let out = ""
+    for k in e.keys {
+        if out != "" { out.push(", ") }
+        out.push("${k.column} ${k.old ?? "null"}")
+    }
+    out
+}
+
+/// Why a column cannot be edited, or nothing when it can.
+pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
+    let name = std.text.lower(column)
+    if name == "bytea" || name == "blob" { return .Some("Binary values cannot be edited yet.") }
+    // SQLite would quietly turn a number into text here.
+    if kind == .Sqlite && (name == "" || name == "any") { return .Some("This column has no type, so its values cannot be edited safely yet.") }
+    .None
+}
+
+priv fn among(name: str, list: [str]) -> bool {
+    for one in list { if one == name { return true } }
+    false
+}
+
+priv fn digits(text: str) -> bool {
+    if text == "" { return false }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+/// What is wrong with a typed value, for the types where that is certain. The database checks the rest.
+pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
+    let name = std.text.lower(column)
+    let text = std.text.trim(value)
+    let body: view str = if std.text.starts_with(text, "-") || std.text.starts_with(text, "+") { text[1..text.len()] } else { text }
+    if among(name, ["integer", "bigint", "smallint", "int"]) {
+        if digits(body) { return .None }
+        return .Some("This column only takes whole numbers.")
+    }
+    if name == "boolean" && kind == .Postgres {
+        if among(std.text.lower(text), ["t", "f", "true", "false", "yes", "no", "on", "off", "1", "0"]) { return .None }
+        return .Some("This column takes true or false.")
+    }
+    .None
+}
+
+priv fn key(value: str) -> Vec<Part> { [Part { column: "id", old: .Some(value.clone()) }] }
+
+test "ROWS-01 the SQL compares old values and never mixes values into the text" {
+    let e = Edit { connection: "c", path: "\"shop\".\"orders\"", table: "orders", act: .Change, keys: key("42") }
+    e.set("note", .None, .Some("it's; drop"))
+    e.set("status", .Some("paid"), .None)
+    let pg = e.statement(.Postgres)
+    assert pg.sql == "update \"shop\".\"orders\" set \"note\" = $$1, \"status\" = $$2 where \"id\" = $$3 and case when \"note\" is not null then format('%s', \"note\") end is not distinct from $$4 and case when \"status\" is not null then format('%s', \"status\") end is not distinct from $$5"
+    assert pg.values == [.Some("it's; drop"), .None, .Some("42"), .None, .Some("paid")]
+    assert pg.expected == .Some(1)
+    assert e.sql() == "update \"shop\".\"orders\" set \"note\" = 'it''s; drop', \"status\" = null\nwhere \"id\" = '42';"
+    e.act = .Remove
+    e.parts = []
+    assert e.statement(.Sqlite).sql == "delete from \"shop\".\"orders\" where \"id\" = ?1"
+}
+
+test "ROWS-02 setting a value back takes the change away" {
+    let e = Edit { connection: "c", path: "t", table: "t", act: .Change, keys: key("1") }
+    e.set("a", .Some("x"), .Some("y"))
+    e.set("a", .Some("x"), .Some("z"))
+    assert e.parts.len() == 1 && e.parts[0].new == .Some("z")
+    e.set("a", .Some("x"), .Some("x"))
+    assert e.parts.len() == 0
+    // Empty text and null are different.
+    e.set("a", .None, .Some(""))
+    assert e.parts.len() == 1
+    let all = [e.clone()]
+    assert find(all, "c", "t", key("1")) == .Some(0)
+    assert find(all, "other", "t", key("1")) is .None
+    assert find(all, "c", "t", key("2")) is .None
+    // A row without a key can never be found, so it can never be changed by accident.
+    assert find(all, "c", "t", []) is .None
+}
+
+test "ROWS-03 values a column cannot hold are refused at once" {
+    assert wrong(.Postgres, "bigint", "12x") is .Some(_)
+    assert wrong(.Postgres, "bigint", "-12") is .None
+    assert wrong(.Postgres, "integer", "") is .Some(_)
+    assert wrong(.Postgres, "boolean", "maybe") is .Some(_)
+    assert wrong(.Postgres, "text", "") is .None
+    assert refused(.Postgres, "bytea") is .Some(_)
+    assert refused(.Sqlite, "") is .Some(_)
+    assert refused(.Sqlite, "text") is .None
+}

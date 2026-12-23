@@ -522,6 +522,104 @@ def query_editor(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the editor", run.alive())
 
 
+def row_editing(display, mouse, system, env):
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def press(*keys):
+        display.keys(*keys)
+        time.sleep(0.25)
+
+    def picture():
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        return display.picture()
+
+    def twice(x, y):
+        mouse.click(x, y)
+        time.sleep(0.05)
+        mouse.click(x, y)
+        time.sleep(0.35)
+
+    def ask(sql):
+        """Asks the database itself, on the other screen."""
+        mouse.click(33, 175)
+        time.sleep(0.4)
+        control("a")
+        write(sql)
+        control("Return")
+        mouse.click(345, 511)
+        time.sleep(0.2)
+        control("c")
+        mouse.click(33, 75)
+        time.sleep(0.4)
+        return clipboard()
+
+    def save(lines):
+        control("s")
+        mouse.click(1027, 450 + (176 + 36 * lines) // 2 - 31)
+        time.sleep(0.6)
+
+    corner, rows = (1200, 5, 1430, 40), (330, 130, 1400, 850)
+    look = "select group_concat(id || ifnull(status, '-') || ifnull(coupon, '-')) || (select count(*) from orders) from orders where id in (2, 3, 5, 201)"
+    with Run(display, "--rows", "200") as run:
+        time.sleep(1)
+        clean = picture()
+        mouse.click(700, 69)
+        write("ab")
+        press("BackSpace", "BackSpace")
+        confirm("ROWS-06", "Backspace in the filter deletes text, not rows", picture().area(*corner) == clean.area(*corner))
+
+        twice(615, 175)
+        control("a")
+        write("refunded")
+        press("Return")
+        confirm("ROWS-06", "A double click edits, and the edit waits for review", picture().area(*corner) != clean.area(*corner))
+        confirm("ROWS-06", "Nothing is written before saving", ask(look).startswith("2pending-,3paid-,5pendingWINTER10"))
+
+        mouse.click(860, 207)
+        press("Right")
+        write("GIFT")
+        press("Return", "Down", "Down", "Delete")
+        control("n")
+        write("NEW")
+        press("Return")
+        save(4)
+        after = ask(look)
+        confirm("ROWS-07", "Changed, deleted and new rows are saved together", after == "2refunded-,3paidGIFT,201-NEW200")
+        confirm("ROWS-07", "Nothing waits after saving", picture().area(*corner) == clean.area(*corner))
+
+        twice(500, 143)
+        control("a")
+        write("12x")
+        press("Return")
+        still = picture()
+        press("Escape")
+        cancelled = picture()
+        confirm("ROWS-03", "A wrong value is not taken, and Escape drops it", still.area(330, 860, 1100, 890) != cancelled.area(330, 860, 1100, 890)
+                and cancelled.area(*corner) == clean.area(*corner))
+
+        mouse.click(860, 143)
+        write("ZZ")
+        press("Return")
+        control("q")
+        asked = picture()
+        confirm("ROWS-08", "Quitting with unsaved edits asks first", run.alive() and asked.area(400, 280, 1000, 600) != cancelled.area(400, 280, 1000, 600))
+        press("Escape")
+        press("Delete", "Delete")
+        control("q")
+        time.sleep(0.8)
+        confirm("ROWS-08", "Quitting without edits just quits", not run.alive())
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -601,6 +699,7 @@ def main():
         (None, connect_from_the_window),
         (None, table_tools),
         (None, query_editor),
+        (None, row_editing),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

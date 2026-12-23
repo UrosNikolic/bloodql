@@ -1,0 +1,217 @@
+/// Runs a schedule without a window. The system starts the program for it, and it ends when the work is done.
+namespace bloodql
+
+/// Longer than a person would wait, since nobody is waiting.
+const RUN_PATIENCE: u64 = 1_800_000
+const RUN_ROWS: u64 = 1_000_000
+
+/// What one run came to. `state` is told, quiet, or failed.
+@derive(Eq)
+pub struct RunNote { pub at: i64, pub late: bool, pub micros: u64, pub rows: u64, pub state: str, pub about: str }
+
+fn RunNote.line(n: RunNote) -> str {
+    "${n.at}\t${if n.late { "late" } else { "on time" }}\t${n.micros}\t${n.rows}\t${n.state}\t${std.text.replace(bloodql.grid.one_line(n.about), "\t", " ")}\n"
+}
+
+fn read_note(line: str) -> Option<RunNote> {
+    let parts = std.text.split(line, "\t")
+    if parts.len() != 6 { return .None }
+    .Some(RunNote {
+        at: std.num.parse_i64(parts[0]) catch { _ => return .None }
+        late: parts[1] == "late"
+        micros: std.num.parse_u64(parts[2]) catch { _ => return .None }
+        rows: std.num.parse_u64(parts[3]) catch { _ => return .None }
+        state: parts[4].clone()
+        about: parts[5].clone()
+    })
+}
+
+fn note_run(folder: str, id: str, n: RunNote) needs { std.sys.Fs } {
+    bloodql.store.make_folder("$folder/runs")
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/runs/$id.tsv"), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, n.line())?
+    } catch { _ => () }
+}
+
+/// The newest runs of a schedule first, at most this many.
+fn run_notes(folder: str, id: str, most: u64) -> Vec<RunNote> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$folder/runs/$id.tsv") catch { _ => return [] }
+    let lines = std.text.split(text, "\n")
+    let out: Vec<RunNote> = []
+    let i = lines.len()
+    while i > 0 && out.len() < most { i -= 1; if read_note(lines[i]) is .Some(n) { out.push(move n) } }
+    out
+}
+
+/// What came back, ready to be saved or sent.
+struct Result { rows: u64, plain: str, file: std.bytes.Bytes, form: str }
+
+struct RunFailed { why: str, again: bool = false }
+
+/// One request on a session of its own.
+fn ask_once(c: bloodql.connection.Connection, session: u64, ticket: u64, mode: bloodql.db.Mode, most: u64, move one: bloodql.db.Statement) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } fails { RunFailed } {
+    if !bloodql.db.run(session, ticket, mode, most, [move one]) { fail RunFailed { why: "${c.name} could not be reached.", again: true } }
+    let done = bloodql.db.wait_for(session, ticket, RUN_PATIENCE)
+    if done.status == .Ok { return done }
+    let why = if done.status == .Stopped { "This took longer than 30 minutes and was stopped." } else { done.failure.message.clone() }
+    // Only a lost connection is worth another try. A mistake in the SQL stays one.
+    let again = done.status == .Lost
+    bloodql.db.Engines.free(done.handle)
+    if std.text.contains(why, "no password supplied") { fail RunFailed { why: "No password is saved for ${c.name}. Open it in BloodQL once and type the password." } }
+    fail RunFailed { why, again }
+}
+
+fn open_for(c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } { bloodql.db.Engines.open(c.kind.number(), c.target(), "", c.id, c.ssh, c.ssh_key) }
+
+fn connection_of(all: [bloodql.connection.Connection], id: str) -> bloodql.connection.Connection fails { RunFailed } {
+    for c in all { if c.id == id || c.name == id { return c.clone() } }
+    fail RunFailed { why: "Its connection is gone." }
+}
+
+fn result_of_query(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule) -> Result needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
+    let .Some(sql) = bloodql.library.read(folder, s.query) else { fail RunFailed { why: "There is no saved query called ${s.query}." } }
+    let c = connection_of(all, s.connection)?
+    // Both the schedule and the connection have to allow changes.
+    if s.writes && c.access == .ReadOnly { fail RunFailed { why: "${c.name} never allows changes, so this schedule may not make any." } }
+    let session = open_for(c)
+    defer bloodql.db.Engines.close(session)
+    let done = ask_once(c, session, 1, if s.writes { .Whole } else { .Read }, RUN_ROWS, bloodql.db.Statement.of(sql))?
+    defer bloodql.db.Engines.free(done.handle)
+    if done.truncated { fail RunFailed { why: "This gives more than a million rows. Group them in the SQL, or add a limit." } }
+    let plain = csv_of(done)
+    let text = if s.form == "json" { json_of(done) } else { plain.clone() }
+    Result { rows: done.rows, file: bytes_of(text), plain, form: s.form.clone() }
+}
+
+/// Rows as the database wrote them. A board would turn numbers into decimals, which breaks long ids.
+fn csv_of(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
+    let out = ""
+    for i in 0..done.columns.len() { out.push("${if i > 0 { "," } else { "" }}${csv_cell(done.columns[i].name)}") }
+    out.push("\r\n")
+    for r in 0..done.rows {
+        for i in 0..done.columns.len() {
+            if i > 0 { out.push(",") }
+            // Nothing at all is null, and two quotes are an empty text.
+            if bloodql.db.cell(done.handle, r, i) is .Some(text) { out.push(if text == "" { "\"\"" } else { csv_cell(text) }) }
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+fn csv_cell(text: str) -> str {
+    let plain = true
+    for i in 0..text.len() { let b = text.byte(i); if b == ',' || b == '"' || b == '\n' || b == '\r' { plain = false } }
+    if plain { text.clone() } else { "\"${std.text.replace(text, "\"", "\"\"")}\"" }
+}
+
+/// A list of objects. Every value is a text, exactly as the database wrote it, or null.
+fn json_of(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
+    let out = "["
+    for r in 0..done.rows {
+        out.push(if r > 0 { ",\n{" } else { "\n{" })
+        for i in 0..done.columns.len() {
+            let value = match bloodql.db.cell(done.handle, r, i) { .Some(text) => std.json.encode(text), .None => "null" }
+            out.push("${if i > 0 { "," } else { "" }}${std.json.encode(done.columns[i].name.clone())}:$value")
+        }
+        out.push("}")
+    }
+    out.push("\n]\n")
+    out
+}
+
+/// Runs every question of a board, only reading, and draws it as a file.
+fn result_of_board(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule, now: f64) -> Result needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
+    let code = std.sys.Fs.read_text("$folder/boards/${s.board}.board") catch { _ => fail RunFailed { why: "There is no board called ${s.board}." } }
+    let p = bloodql.board.whole_board(code) catch { bloodql.board.Wrong { why, .. } => fail RunFailed { why: "The board has a mistake. $why" } }
+    let filters: Vec<bloodql.board.Filter> = bloodql.board.filters(p, code.len()) catch { _ => [] }
+    let given: Vec<(str, str)> = []
+    let set = bloodql.board.picks(filters, given, now)
+    for one in set { p.picked.push((one.name.clone(), one.label.clone())) }
+    let (of, asked) = questions(p, code.len(), [], set)
+    let b = Boards { own: code.len(), of: move of, asked: move asked }
+    let rows = 0u64
+    let plain = ""
+    for i in 0..b.asked.len() {
+        let place = b.asked[i].place.clone()
+        let c = connection_of(all, if place == "" { s.connection.clone() } else { place })?
+        let session = open_for(c)
+        defer bloodql.db.Engines.close(session)
+        let done = ask_once(c, session, i + 1, .Read, BOARD_ROWS, statement_of(b.asked[i], c.kind))?
+        rows += done.rows
+        plain.push("${csv_of(done)}\r\n")
+        b.tables.push(table_from(done))
+        bloodql.db.Engines.free(done.handle)
+        b.asked[i].table = .Some(b.tables.len() - 1)
+    }
+    b.program = .Some(move p)
+    let prefs = bloodql.settings.load(folder)
+    let file = exported(b, s.board, .None, std.text.upper(s.form), prefs.theme, 1200.0, bloodql.board.dated(now, "day_year")) catch { NotSaved { why } => fail RunFailed { why: why.clone() } }
+    Result { rows, plain, file: move file, form: s.form.clone() }
+}
+
+/// Runs one schedule from beginning to end, and writes down how it went, whatever happens.
+fn run_schedule(folder: str, saves: str, id: str, late: bool) -> RunNote needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } {
+    let from = std.sys.Clock.now()
+    let at = std.sys.Clock.wall().ns / 1_000_000_000
+    let note = RunNote { at, late, micros: 0, rows: 0, state: "failed", about: "" }
+    let name = "A schedule"
+    try {
+        let list = bloodql.schedules.load(folder) catch { _ => fail RunFailed { why: "The schedules could not be read." } }
+        let s = one_schedule(list, id)?
+        name = s.name()
+        let all = bloodql.store.load(folder) catch { _ => fail RunFailed { why: "The saved connections could not be read." } }
+        let r = tried(folder, all, s, at)?
+        note.rows = r.rows
+        // The last result is kept for comparing, readable only by its owner like everything here.
+        let kept = "$folder/runs/$id.last"
+        let before = (try std.sys.Fs.read_text(kept)).ok()
+        let tell = bloodql.schedules.worth(s.tell, r.rows, r.plain, before)
+        if tell {
+            if s.then == .Email || s.then == .Webhook { fail RunFailed { why: "Sending is not set up yet." } }
+            if s.then != .Notify {
+                let where = if s.then == .Keep { "$folder/results" } else { saves.clone() }
+                note.about = put_file(where, s.name(), r.form, r.file.view_of()) catch { NotSaved { why } => fail RunFailed { why: why.clone() } }
+            }
+            if s.then == .Notify {
+                note.about = "${r.rows} ${if r.rows == 1 { "row" } else { "rows" }}"
+                if bloodql.db.Engines.notify(s.name(), note.about) == 0 { fail RunFailed { why: "The system did not show the notification." } }
+            }
+        }
+        // This comes last. A result that could not be delivered must not count as the one before.
+        bloodql.store.make_folder("$folder/runs")
+        std.sys.Fs.write_atomic(kept, r.plain) catch { _ => fail RunFailed { why: "The result could not be kept in $folder." } }
+        note.state = if tell { "told" } else { "quiet" }
+    } catch { RunFailed { why, .. } => {
+        note.about = why.clone()
+        // A schedule never fails without a word.
+        let _ = bloodql.db.Engines.notify("$name failed", why)
+    } }
+    note.micros = ((std.sys.Clock.now() - from).to_f64() / 1000.0).to_u64()
+    note_run(folder, id, note)
+    note
+}
+
+fn one_schedule(list: [bloodql.schedules.Schedule], id: str) -> bloodql.schedules.Schedule needs { std.sys.Fs } fails { RunFailed } {
+    for s in list { if s.id == id {
+        if bloodql.schedules.wrong(s) is .Some(why) { fail RunFailed { why: why.clone() } }
+        return s.clone()
+    } }
+    fail RunFailed { why: "This schedule is gone." }
+}
+
+/// Tries again after a lost connection, each time after a longer wait. Changes are never sent twice.
+fn tried(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule, at: i64) -> Result needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
+    let n = 0u64
+    loop {
+        let r = try { if s.board != "" { result_of_board(folder, all, s, at.to_f64())? } else { result_of_query(folder, all, s)? } } catch { RunFailed { why, again } => {
+            if !again || s.writes || n >= s.again { fail RunFailed { why: why.clone() } }
+            n += 1
+            std.time.sleep(std.time.seconds((n * n * 5).to_i64()))
+            continue
+        } }
+        return r
+    }
+}

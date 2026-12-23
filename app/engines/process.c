@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,4 +133,19 @@ void end_program(Program *p) {
         collect(p->guard);
     } else if (p->life >= 0) close(p->life);
     if (p->errors >= 0) close(p->errors);
+}
+
+// The words are arguments of their own, so nothing in them is ever read as a command.
+uint32_t bql_notify(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) {
+    char *t = strndup((const char *)title, title_len), *b = strndup((const char *)body, body_len);
+    if (!t || !b) abort();
+#ifdef __APPLE__
+    const char *args[] = { "/usr/bin/osascript", "-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", "--", t, b, NULL };
+#else
+    const char *args[] = { "notify-send", "--app-name=BloodQL", "--", t, b, NULL };
+#endif
+    int code = run_program(args, NULL, NULL);
+    free(t);
+    free(b);
+    return code == 0;
 }

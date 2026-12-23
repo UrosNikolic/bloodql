@@ -50,7 +50,7 @@ fn code(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             // Its name changes with the schedule, so it stands first and moves nothing else.
             if s.prefs.query != "" && s.current is .Some(_) { button(mut v, t, "schedule", plan_name(s), false, .PlanOpen) }
             if s.prefs.query != "" { button(mut v, t, "delete", "Delete", false, .DeleteQuery) }
-            if s.wants_query != 0 { button(mut v, t, "stop", "Stop", false, .Stop) } else { button(mut v, t, "run", "Run", true, .Run) }
+            if s.wants_query != 0 { button(mut v, t, "stop", "Stop", false, .Stop) } else { if has_several(s.code.text) && s.code.selected() == "" { button(mut v, t, "all", "Run all", false, .RunAll) }; button(mut v, t, "run", "Run", true, .Run) }
         }
         rule(mut v, "line", t.line)
         code_text(s, t, fit, mut v)
@@ -259,36 +259,43 @@ fn show(mut s: State, screen: Screen) {
 }
 
 fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
-    if asks_first(mut s, done) { return }
-    let run = bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: match s.current { .Some(c) => c.name.clone(), .None => "" }, micros: done.micros, rows: if s.writes { done.affected } else { done.rows }, ok: done.status == .Ok, sql: std.text.join(s.running, ";\n"), counted: done.columns.len() > 0 || done.affected > 0 }
+    if !done.more && asks_first(mut s, done) { return }
+    s.spent += done.micros
+    let away = s.screen != .Queries
+    if done.more {
+        // The others are still running.
+        if away { swap(mut s) }
+        answer_came(mut s, move done)
+        if away { swap(mut s) }
+        return
+    }
+    let run = bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: match s.current { .Some(c) => c.name.clone(), .None => "" }, micros: s.spent, rows: if s.writes { done.affected } else { done.rows }, ok: done.status == .Ok, sql: std.text.join(s.running, ";\n"), counted: done.columns.len() > 0 || done.affected > 0 }
+    let which = s.base + done.failure.statement
+    let (status, position) = (done.status, done.failure.position)
+    if away { swap(mut s) }
+    if s.running.len() > 1 {
+        answer_came(mut s, move done)
+        if status != .Ok && s.whole { taken_back(mut s) }
+    } else {
+        // Older rows under a new error would look like its answer.
+        drop_answers(mut s)
+        drop_rows(mut s)
+        s.failed = status != .Ok && status != .Stopped
+        s.said = outcome_text(done, s.writes)
+        if status == .Ok { s.grid = bloodql.grid.Grid.of(move done) } else { bloodql.db.Engines.free(done.handle) }
+    }
+    if away { swap(mut s) }
+    if status == .Error && go_on(mut s, which) { return }
     bloodql.library.remember(s.folder, run)
     s.runs.insert(0, move run) catch { _ => () }
     if s.runs.len() > RUNS { s.runs.truncate(RUNS) }
-    let away = s.screen != .Queries
-    if away { swap(mut s) }
-    if done.status == .Ok {
-        drop_rows(mut s)
-        s.failed = false
-        let time = if done.micros < 1000 { "under 1 ms" } else if done.micros < 10_000_000 { "${done.micros / 1000} ms" } else { "${done.micros / 1_000_000} s" }
-        let count = "${bloodql.data.grouped(done.rows)} ${if done.rows == 1 { "row" } else { "rows" }}"
-        s.said = if done.columns.len() == 0 { if s.writes && done.affected > 0 && s.running.len() == 1 { "${bloodql.data.grouped(done.affected)} ${if done.affected == 1 { "row" } else { "rows" }} changed in $time" } else { "Done in $time" } } else if done.truncated { "First $count in $time" } else { "$count in $time" }
-        s.grid = bloodql.grid.Grid.of(move done)
-    } else {
-        // Older rows under a new error would look like its answer.
-        drop_rows(mut s)
-        s.failed = done.status != .Stopped
-        s.said = if done.status == .Stopped { "Stopped" } else { done.failure.message.clone() }
-        if done.failure.position > 0 && s.screen != .Boards {
-            // The database counts characters from 1, from the start of the statement.
-            let which = done.failure.statement
-            let at = if which < s.ran_from.len() { s.ran_from[which] } else { 0u64 }
-            for _i in 1..done.failure.position.to_u64() { at = bloodql.editor.next(s.code.text, at) }
-            s.code.put(at, false)
-            follow(mut s)
-        }
-        bloodql.db.Engines.free(done.handle)
+    if status != .Ok && position > 0 && s.screen != .Boards {
+        // The database counts characters from 1, from the start of the statement.
+        let at = if which < s.ran_from.len() { s.ran_from[which] } else { 0u64 }
+        for _i in 1..position.to_u64() { at = bloodql.editor.next(s.code.text, at) }
+        s.code.put(at, false)
+        follow(mut s)
     }
-    if away { swap(mut s) }
     if s.writes && s.session != 0 {
         // Tables may be new, gone or different now.
         s.map.loaded = false

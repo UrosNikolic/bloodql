@@ -1978,6 +1978,75 @@ def query_tabs(display, mouse, system, env):
         confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first == "select 8" and copied().startswith("select"))
 
 
+def several_answers(display, mouse, system, env):
+    """Several statements in one run, each with its own rows."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(*keys, shift=False):
+        more = ["-M", "shift"] if shift else []
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, *[x for k in keys for x in ("-k", k, "-s", "60")], *(["-m", "shift"] if shift else []), "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def until(what, seconds=5):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    def cell():
+        """The value under the cursor of the rows, through the clipboard."""
+        mouse.click(420, 512)
+        time.sleep(0.2)
+        control("c")
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout.strip()
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    runs = lambda: len(open(f"{home}/history.tsv").read().splitlines()) if os.path.exists(f"{home}/history.tsv") else 0
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(500, 412)
+        time.sleep(1.2)
+        control("2")
+        write("select 'one' as a; select 'two' as b; select 'three' as c")
+        control("Return", shift=True)
+        until(lambda: runs() == 1)
+        time.sleep(0.3)
+        picture("answers-first")
+        first = cell()
+        control("bracketright")
+        second = cell()
+        control("bracketleft")
+        control("bracketleft")
+        third = cell()
+        picture("answers-last")
+        confirm("ANSWER-01", "Every statement of a run has its own rows", (first, second, third) == ("one", "two", "three"))
+        mouse.click(700, 180)
+        control("a")
+        write("select 'good' as a; select nothing_here; select 'after' as c")
+        control("Return", shift=True)
+        until(lambda: runs() == 2)
+        time.sleep(0.3)
+        picture("answers-failed")
+        control("bracketleft")
+        confirm("ANSWER-02", "A statement that fails leaves the answers before it", cell() == "good")
+        confirm("RUN-01", "The app is still running after several answers", run.alive())
+
+
 WALL_BOARD = """board "Wall" refresh 5s
 
 number "Orders" { sql select abs(random()) % 9000 as orders
@@ -2441,6 +2510,7 @@ def main():
         (None, filtering_boards),
         (None, a_wall_display),
         (None, query_tabs),
+        (None, several_answers),
         (None, arranging_boards),
         (None, crowded_boards),
         (None, scheduling),

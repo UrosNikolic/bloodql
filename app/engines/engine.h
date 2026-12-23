@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u };
+enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH = 8u };
 enum { BQL_OK = 0u, BQL_ERROR = 1u, BQL_CANCELLED = 2u, BQL_LOST = 3u };
 
 typedef struct {
@@ -22,6 +22,8 @@ typedef struct Result {
     uint32_t status, columns;
     uint64_t rows, affected, micros;
     bool truncated;
+    // The answers of later statements follow, with the same ticket.
+    bool more;
     // Which statement of a batch failed, counted from zero.
     uint32_t failed_at;
     // How far into the statement the error is, counted in characters from one. Zero when unknown.
@@ -84,6 +86,8 @@ struct Session {
     // Threads that are cancelling this session's work, which must finish before it is freed.
     uint32_t cancelling;
     uint64_t running;
+    // When the statement that runs now began.
+    uint64_t began;
 };
 
 extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine;
@@ -95,6 +99,8 @@ void result_fail(Result *r, uint32_t status, const char *message);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
 char *copy_text(const char *s);
+// Hands over the answer of statement `i` when each one was asked for and more follow. `r` is empty after that.
+void result_step(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
 const char *reaches_out(const char *sql, char engine);

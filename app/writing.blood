@@ -48,13 +48,15 @@ priv fn by_hand(sql: str) -> u64 {
 }
 
 /// Runs the selected statements, or the one under the caret.
-fn run_query(mut s: State) needs { bloodql.db.Engines } {
+fn run_query(mut s: State, all: bool) needs { bloodql.db.Engines } {
     if s.screen != .Queries || s.session == 0 || s.wants_query != 0 { return }
     s.fresh = false
     let list: Vec<str> = []
     let from: Vec<u64> = []
     let chosen = s.code.selected()
-    if chosen == "" {
+    if all {
+        for one in bloodql.editor.statements(s.code.text) { list.push(s.code.text[one.from..one.to].clone()); from.push(one.from) }
+    } else if chosen == "" {
         let .Some(one) = bloodql.editor.statement_at(s.code.text, s.code.caret) else { return }
         list.push(s.code.text[one.from..one.to].clone())
         from.push(one.from)
@@ -80,15 +82,25 @@ fn run_query(mut s: State) needs { bloodql.db.Engines } {
     }
     if work.len() == 0 { return }
     s.running = move work
+    s.base = 0
     send_query(mut s, .Read)
 }
 
 priv fn send_query(mut s: State, mode: bloodql.db.Mode) needs { bloodql.db.Engines } {
     let work: Vec<bloodql.db.Statement> = []
-    for sql in s.running { work.push(bloodql.db.Statement.of(sql)) }
+    for i in s.base..s.running.len() { work.push(bloodql.db.Statement.of(s.running[i])) }
     s.tickets += 1
     s.writes = mode != .Read
-    if bloodql.db.run(own_session(mut s), s.tickets, mode, s.most, work) { s.wants_query = s.tickets } else { s.failed = true; s.said = "This could not be sent. Try again." }
+    s.whole = mode == .Whole
+    if s.base == 0 { s.begun = false; s.spent = 0 }
+    if bloodql.db.run_each(own_session(mut s), s.tickets, mode, s.most, work) { s.wants_query = s.tickets } else { s.failed = true; s.said = "This could not be sent. Try again." }
+}
+
+/// Whether something follows the first semicolon, which is quick to see even in a long text.
+fn has_several(text: view str) -> bool {
+    let .Some(at) = (try std.text.find(text, ";")).ok() else { return false }
+    for i in at + 1..text.len() { let c = text.byte(i); if c > 32 && c != ';' { return true } }
+    false
 }
 
 /// A person read the statements and wants them to run.
@@ -97,6 +109,7 @@ fn run_anyway(mut s: State) needs { bloodql.db.Engines } {
     s.confirm = false
     let .Some(c) = s.current else { return }
     if c.access == .ReadOnly { return }
+    s.base = 0
     // One statement needs no transaction around it, and some, such as vacuum, cannot have one.
     send_query(mut s, if s.running.len() == 1 || c.kind == .ClickHouse { .Plain } else { .Whole })
 }
@@ -114,6 +127,14 @@ fn asks_first(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db
     s.confirm = true
     if c.access == .Open && c.label != .Production { run_anyway(mut s) }
     true
+}
+
+/// The statements after one that failed, when the person wants them to run anyway.
+fn go_on(mut s: State, failed: u64) -> bool needs { bloodql.db.Engines } {
+    if !s.prefs.go_on || s.whole || failed + 1 >= s.running.len() { return false }
+    s.base = failed + 1
+    send_query(mut s, if s.writes { .Plain } else { .Read })
+    s.wants_query != 0
 }
 
 fn may_change(s: State) -> bool { match s.current { .Some(c) => c.access != .ReadOnly && s.session != 0, .None => false } }
@@ -135,7 +156,7 @@ fn sketch(mut s: State, what: bloodql.objects.Sketch) needs { bloodql.db.Engines
     show(mut s, .Queries)
     new_query(mut s, sql)
     if what != .NewTable { s.code.select_all() }
-    if what == .Delete || what == .Vacuum { run_query(mut s) }
+    if what == .Delete || what == .Vacuum { run_query(mut s, false) }
 }
 
 /// How many lines a text takes at most in the window below.

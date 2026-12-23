@@ -1,0 +1,155 @@
+/// Every statement of a run gives its own answer. The one on screen lives in the state, like a tab does,
+/// and the others wait here.
+namespace bloodql
+
+struct Answer { pane: Pane = Pane {}, said: str = "", failed: bool = false, sql: str = "" }
+
+/// Changes places with a waiting answer. The rows of the queries have to be on screen, or swapped in.
+priv fn trade(mut s: State, mut a: Answer) {
+    let now = Pane { grid: std.mem.replace(mut s.grid, bloodql.grid.Grid {}), at: s.at, x: s.x, selected: s.selected, column: s.column }
+    let then = std.mem.replace(mut a.pane, move now)
+    s.at = then.at
+    s.x = then.x
+    s.selected = then.selected
+    s.column = then.column
+    s.grid = move then.grid
+    a.said = std.mem.replace(mut s.said, a.said.clone())
+    let failed = a.failed
+    a.failed = s.failed
+    s.failed = failed
+}
+
+fn pick_answer(mut s: State, i: u64) {
+    if i >= s.answers.len() || i == s.seen { return }
+    let away = s.screen != .Queries
+    if away { swap(mut s) }
+    for at in [s.seen, i] {
+        let a = std.mem.replace(mut s.answers[at], Answer {})
+        let sql = a.sql.clone()
+        trade(mut s, mut a)
+        a.sql = move sql
+        s.answers[at] = move a
+    }
+    s.seen = i
+    if away { swap(mut s) }
+}
+
+fn next_answer(mut s: State, by: i64) {
+    let n = s.answers.len().to_i64()
+    if n > 1 { pick_answer(mut s, ((s.seen.to_i64() + by + n) % n).to_u64()) }
+}
+
+fn drop_answers(mut s: State) needs { bloodql.db.Engines } {
+    free_answers(s.answers)
+    s.answers = []
+    s.seen = 0
+}
+
+fn free_answers(list: [Answer]) needs { bloodql.db.Engines } { for a in list { if a.pane.grid.handle != 0 { bloodql.db.Engines.free(a.pane.grid.handle) } } }
+
+/// How long something took, the way a person says it.
+fn took(micros: u64) -> str { if micros < 1000 { "under 1 ms" } else if micros < 10_000_000 { "${micros / 1000} ms" } else { "${micros / 1_000_000} s" } }
+
+priv fn rows_text(n: u64) -> str { "${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }}" }
+
+/// What one finished statement says for itself.
+fn outcome_text(done: bloodql.db.Outcome, writes: bool) -> str {
+    if done.status == .Stopped { return "Stopped" }
+    if done.status != .Ok { return done.failure.message.clone() }
+    let time = took(done.micros)
+    if done.columns.len() == 0 { return if writes && done.affected > 0 { "${rows_text(done.affected)} changed in $time" } else { "Done in $time" } }
+    if done.truncated { "First ${rows_text(done.rows)} in $time" } else { "${rows_text(done.rows)} in $time" }
+}
+
+/// Puts the answer of one statement on screen, or behind the others. The rows of the queries are swapped in.
+fn answer_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let which = s.base + (if done.more || done.status != .Ok { done.failure.statement } else { s.running.len() - 1 - s.base })
+    if !s.begun {
+        s.begun = true
+        drop_answers(mut s)
+        drop_rows(mut s)
+    }
+    // After a lost connection reading starts over, and the first answers come a second time.
+    if which < s.answers.len() { bloodql.db.Engines.free(done.handle); return }
+    let a = Answer { said: outcome_text(done, s.writes), failed: done.status != .Ok && done.status != .Stopped, sql: if which < s.running.len() { s.running[which].clone() } else { "" } }
+    if done.status == .Ok { a.pane.grid = bloodql.grid.Grid.of(move done) } else { bloodql.db.Engines.free(done.handle) }
+    let (failed, sql) = (a.failed, a.sql.clone())
+    if s.answers.len() == 0 {
+        s.at = 0
+        s.x = 0.0
+        s.selected = 0
+        s.answers.push(Answer { sql })
+        s.seen = 0
+        trade(mut s, mut a)
+        s.answers[0] = Answer { sql: s.answers[0].sql.clone() }
+        return
+    }
+    s.answers.push(move a)
+    if failed {
+        let last = s.answers.len() - 1
+        let away = s.screen != .Queries
+        if away { swap(mut s) }
+        pick_answer(mut s, last)
+        if away { swap(mut s) }
+    }
+}
+
+/// All statements ran together and one of them failed, so nothing of the others is left.
+fn taken_back(mut s: State) {
+    let n = s.answers.len()
+    for i in 0..n {
+        if i + 1 == n { continue }
+        if i == s.seen { s.said = "Taken back, because statement $n failed" } else { s.answers[i].said = "Taken back, because statement $n failed" }
+    }
+}
+
+/// The answers to choose from, above the rows.
+fn answer_tabs(s: State, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true })
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.red)
+    let (each, first, many) = tab_places(s.answers.len(), s.seen, room)
+    let w = std.f32.min(each, 150.0)
+    v.row("answers", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+        for k in 0..many {
+            let i = first + k
+            let here = i == s.seen
+            let bad = if here { s.failed } else { s.answers[i].failed }
+            v.row_at("answer", i, ui.Box { w: fixed(w), h: fixed(28.0), align: .Center, style: if here { on } else { off } }) { mut v =>
+                v.on_click(.PickAnswer(i))
+                line(mut v, "name", bloodql.board.fit("${i + 1}  ${about(s.answers[i].sql)}", (w - 20.0).to_f64(), 12.5, if here { 1 } else { 0 }), if bad { red } else if here { bright } else { quiet })
+            }
+        }
+    }
+}
+
+/// A few words that tell one statement from another, which is the table it is about when there is one.
+fn about(sql: str) -> str {
+    let words: Vec<str> = []
+    let i = 0u64
+    while i < sql.len() && words.len() < 60 {
+        let p = bloodql.editor.piece(sql, i)
+        if p.part == .Keyword || (p.part == .Plain && std.text.trim(sql[p.from..p.to]) != "") { words.push(std.text.trim(sql[p.from..p.to]).clone()) }
+        i = p.to
+    }
+    if words.len() == 0 { return "" }
+    for k in 0..words.len() {
+        let w = std.text.lower(words[k])
+        if (w == "from" || w == "into" || w == "update" || w == "table" || w == "join") && k + 1 < words.len() {
+            // Names with a schema come in pieces around the point.
+            let at = k + 1
+            while at + 2 < words.len() && words[at + 1] == "." { at += 2 }
+            let c = words[at].byte(0)
+            if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80 { return words[at].clone() }
+        }
+    }
+    std.text.lower(words[0])
+}
+
+test "ANSWER-03 an answer is named after its table" {
+    for (sql, want) in [("select * from orders where id = 1", "orders"), ("SELECT 1", "select"), ("insert into shop.people values (1)", "people"), ("update people set a = 1", "people"), ("-- from nowhere\nselect 2", "select"), ("with x as (select 1) select * from x", "x"), ("select * from (select 1) y", "select"), ("vacuum", "vacuum"), ("", "")] {
+        assert "$sql ${about(sql)}" == "$sql $want"
+    }
+}

@@ -224,7 +224,8 @@ static void complain(Result *r, const char *sql, char *text) {
     static const char *const asides[] = { ": while executing", ": While processing", ": While executing", ": In scope ", ". In scope " };
     for (size_t i = 0; i < sizeof asides / sizeof *asides; i++) {
         char *aside = strstr(text, asides[i]);
-        if (aside) *aside = 0;
+        // A full stop still belongs to the sentence.
+        if (aside) aside[*aside == '.'] = 0;
     }
     // Advice for the administrator follows after an empty line.
     char *advice = strstr(text, "\n\n");

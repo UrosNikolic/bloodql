@@ -1,0 +1,168 @@
+/// Changes tables on the lab's servers, and compares them with what the server says afterwards.
+namespace bloodql.changes
+
+priv fn did(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, mode, 1000, list)
+    bloodql.db.wait()
+}
+
+priv fn runs(s: u64, list: [str]) needs { bloodql.db.Engines } {
+    for sql in list {
+        let r = did(s, .Plain, [bloodql.db.Statement.of(sql)])
+        assert "${r.failure.message} $sql" == " $sql"
+        bloodql.db.Engines.free(r.handle)
+    }
+}
+
+/// Every value of an answer, rows on lines and columns apart by a bar.
+priv fn all_of(s: u64, sql: str) -> str needs { bloodql.db.Engines } {
+    let r = did(s, .Read, [bloodql.db.Statement.of(sql)])
+    defer bloodql.db.Engines.free(r.handle)
+    if r.failure.message != "" { return r.failure.message.clone() }
+    let out = ""
+    for i in 0..r.rows {
+        if i > 0 { out.push("\n") }
+        for k in 0..r.columns.len() { out.push("${if k > 0 { "|" } else { "" }}${bloodql.db.cell(r.handle, i, k) ?? "null"}") }
+    }
+    out
+}
+
+priv fn applies(s: u64, kind: bloodql.db.Kind, list: [Change]) -> str needs { bloodql.db.Engines } {
+    let p = plan(list, kind)
+    if p.problem != "" { return p.problem }
+    let r = did(s, p.mode, p.work)
+    defer bloodql.db.Engines.free(r.handle)
+    r.failure.message.clone()
+}
+
+priv fn make(schema: str, script: str, what: What, name: str, to: str, on: bool) -> Change {
+    Change { connection: "c", schema: schema.clone(), table: "t", what, name: name.clone(), to: to.clone(), on, script: script.clone() }
+}
+
+/// One of everything, all at once.
+priv fn everything(schema: str, script: str, kind: bloodql.db.Kind) -> Vec<Change> {
+    let ch = kind == .ClickHouse
+    let size = make(schema, script, .Required, "size", "", true)
+    size.kind = "Nullable(Int64)"
+    let extra = make(schema, script, .AddColumn, "ex`tra", if kind == .Sqlite { "" } else { "it's new" }, true)
+    extra.kind = if ch { "Int32" } else { "int" }
+    extra.default = "7"
+    let index = make(schema, script, .AddIndex, "by_title", "", false)
+    index.columns = ["name"]
+    let list = [
+        make(schema, script, .NameColumn, "name", "title", false), move index, move extra, make(schema, script, .DropColumn, "old", "", false),
+        make(schema, script, .Default, "name", "'a; b, (c'", false), make(schema, script, .Kind, "size", if ch { "Nullable(Int64)" } else { "bigint" }, false), move size,
+    ]
+    if kind != .Sqlite { list.push(make(schema, script, .Note, "size", "in cm", false)) }
+    list
+}
+
+test "ALTER-01 text that would leave its place is never put into a statement" {
+    for good in ["int", "varchar(20)", "double precision", "numeric(10, 2)", "'a; b'", "now()", "'it''s'", "-1.5", "Enum8('a' = 1, 'b' = 2)", "\"Odd type\""] { assert "$good ${whole(good)}" == "$good true" }
+    for bad in ["", "  ", "int; drop table t", "int, drop column x", "int)", "(1", "'open", "int -- ", "int /* x", "1) , (2"] { assert "$bad ${whole(bad)}" == "$bad false" }
+    let c = make("", "create table t (a int)", .Kind, "a", "int; drop table t", false)
+    assert plan([c], .Postgres).problem != ""
+    assert plan([make("", "create table t (a int)", .Kind, "b", "text", false)], .Sqlite).problem == "b was not found in the script of t."
+}
+
+@tag("lab")
+test "ALTER-02 changes everything about a Postgres table in one go, or nothing" {
+    provide { bloodql.db.Engines } {
+        for port in ["56414", "56419"] {
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/postgres", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            runs(s, ["drop schema if exists alter_test cascade", "create schema alter_test", "create table alter_test.t (id int primary key, name text not null, size int, old text)", "insert into alter_test.t values (1, 'x', 5, 'o')"])
+            let list = everything("alter_test", "", .Postgres)
+            // A mistake at the very end takes back all the rest.
+            let bad = make("alter_test", "", .NameTable, "", "t", false)
+            let more: Vec<Change> = []
+            for c in list { more.push(c.clone()) }
+            more.push(move bad)
+            assert applies(s, .Postgres, more) != ""
+            assert all_of(s, "select * from alter_test.t") == "1|x|5|o"
+            assert applies(s, .Postgres, list) == ""
+            assert all_of(s, "select * from alter_test.t") == "1|x|5|7"
+            assert all_of(s, "select column_name, data_type, is_nullable, column_default, col_description('alter_test.t'::regclass, ordinal_position) from information_schema.columns where table_schema = 'alter_test' order by ordinal_position") == "id|integer|NO|null|null\ntitle|text|NO|'a; b, (c'::text|null\nsize|bigint|NO|null|in cm\nex`tra|integer|NO|7|it's new"
+            assert all_of(s, "select indexdef from pg_indexes where indexname = 'by_title'") == "CREATE INDEX by_title ON alter_test.t USING btree (title)"
+            assert applies(s, .Postgres, [make("alter_test", "", .DropIndex, "by_title", "", false), make("alter_test", "", .DropRule, "t_pkey", "", false), make("alter_test", "", .EmptyTable, "", "", false), make("alter_test", "", .NameTable, "", "t \"2", false)]) == ""
+            assert all_of(s, "select count(*) from alter_test.\"t \"\"2\"") != "1"
+            runs(s, ["drop schema alter_test cascade"])
+        }
+    }
+}
+
+@tag("lab")
+test "ALTER-03 changes everything about a MySQL table, and keeps what was not asked about" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            runs(s, ["drop database if exists alter_test", "create database alter_test", "create table alter_test.t (id int primary key, name varchar(20) character set latin1 collate latin1_bin not null comment 'who', size int, old text)", "insert into alter_test.t values (1, 'x', 5, 'o')"])
+            let r = did(s, .Read, [bloodql.db.Statement.of("show create table alter_test.t")])
+            let script = bloodql.db.cell(r.handle, 0, 1) ?? ""
+            bloodql.db.Engines.free(r.handle)
+            assert applies(s, .MySql, everything("alter_test", script, .MySql)) == ""
+            assert all_of(s, "select * from alter_test.t") == "1|x|5|7"
+            assert all_of(s, "select column_name, column_type, is_nullable, column_default, column_comment, collation_name from information_schema.columns where table_schema = 'alter_test' order by ordinal_position") == "id|int|NO|null||null\ntitle|varchar(20)|NO|a; b, (c|who|latin1_bin\nsize|bigint|NO|null|in cm|null\nex`tra|int|NO|7|it's new|null"
+            assert all_of(s, "select column_name from information_schema.statistics where table_schema = 'alter_test' and index_name = 'by_title'") == "title"
+            assert applies(s, .MySql, [make("alter_test", script, .DropIndex, "by_title", "", false), make("alter_test", script, .EmptyTable, "", "", false)]) == ""
+            assert all_of(s, "select count(*) from alter_test.t") == "0"
+            runs(s, ["drop database alter_test"])
+        }
+    }
+}
+
+@tag("lab")
+test "ALTER-04 changes everything about a ClickHouse table" {
+    provide { bloodql.db.Engines } {
+        for port in ["56424", "56426"] {
+            let s = bloodql.db.Engines.open(4, "host='127.0.0.1' port='$port' dbname='default' user='default' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            runs(s, ["drop database if exists alter_test", "create database alter_test", "create table alter_test.t (id Int32, name String, size Nullable(Int32), old String) engine = MergeTree order by id", "insert into alter_test.t values (1, 'x', 5, 'o')"])
+            assert applies(s, .ClickHouse, everything("alter_test", "", .ClickHouse)) == ""
+            assert all_of(s, "select * from alter_test.t") == "1|x|5|7"
+            // Empty values are never filled in behind somebody's back.
+            runs(s, ["create table alter_test.gaps (id Int32, n Nullable(Int32)) engine = MergeTree order by id", "insert into alter_test.gaps values (1, null)"])
+            let gaps = Change { connection: "c", schema: "alter_test", table: "gaps", what: .Required, name: "n", on: true, kind: "Nullable(Int32)" }
+            assert std.text.starts_with(applies(s, .ClickHouse, [move gaps]), "n still has empty values, so nothing was changed")
+            assert all_of(s, "select toString(n is null) from alter_test.gaps") == "1"
+            runs(s, ["drop table alter_test.gaps"])
+            assert all_of(s, "select name, type, default_expression, comment from system.columns where database = 'alter_test' order by position") == "id|Int32||\ntitle|String|'a; b, (c'|\nsize|Int64||in cm\nex`tra|Int32|7|it's new"
+            assert all_of(s, "select name, expr from system.data_skipping_indices where database = 'alter_test'") == "by_title|title"
+            runs(s, ["drop database alter_test"])
+        }
+    }
+}
+
+test "ALTER-05 rebuilds a SQLite table with its indexes, triggers, links and numbers" {
+    provide { bloodql.db.Engines } {
+        let s = bloodql.db.Engines.open(1, "file:bloodql-alter?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        let script = "CREATE TABLE t (id integer primary key autoincrement, name text not null, size int, old text, twice int as (size * 2) stored, note text check (note <> 'no'))"
+        runs(s, [
+            script.clone(), "create table child (id integer primary key, t_id int references t (id) on delete cascade)", "create table log (n int)", "create index t_size on t (size)", "create view seen as select name, size from t",
+            "create trigger t_log after insert on t begin insert into log values (new.id); update log set n = n; end", "insert into t (id, name, size, old) values (1, 'x', 5, 'o'), (90, 'y', null, 'p')", "delete from t where id = 90", "insert into child values (1, 1)",
+        ])
+        assert applies(s, .Sqlite, [make("", script, .Kind, "size", "bigint", false), make("", script, .Required, "size", "", true), make("", script, .Default, "name", "'a; b'", false)]) == ""
+        assert all_of(s, "select sql from sqlite_schema where name = 't'") == "CREATE TABLE \"t\" (id integer primary key autoincrement, name text not null default 'a; b', size bigint not null, old text, twice int as (size * 2) stored, note text check (note <> 'no'))"
+        assert all_of(s, "select * from t") == "1|x|5|o|10|null"
+        // The child was not emptied, the view and the index still work, and numbers are not used twice.
+        assert all_of(s, "select * from child") == "1|1"
+        assert all_of(s, "select * from seen") == "x|5"
+        assert all_of(s, "select group_concat(name, ' ') from (select name from sqlite_schema where name not like 'sqlite_%' order by name)") == "child log seen t t_log t_size"
+        runs(s, ["insert into t (size) values (6)"])
+        assert all_of(s, "select id, name from t where size = 6") == "91|a; b"
+        assert all_of(s, "select max(n) from log") == "91"
+        assert all_of(s, "pragma foreign_keys") == "1"
+        // A row that does not fit stops everything, and nothing is left behind.
+        runs(s, ["update t set note = null"])
+        assert applies(s, .Sqlite, [make("", all_of(s, "select sql from sqlite_schema where name = 't'"), .Required, "note", "", true)]) != ""
+        assert all_of(s, "select count(*) from t") == "2"
+        assert all_of(s, "select count(*) from sqlite_schema where name like 'bloodql%'") == "0"
+        assert all_of(s, "pragma foreign_keys") == "1"
+        assert applies(s, .Sqlite, [make("", script, .NameColumn, "name", "title", false), make("", script, .NameTable, "", "people", false)]) == ""
+        assert all_of(s, "select title from people where id = 1") == "x"
+        assert all_of(s, "select * from seen where size = 5") == "x|5"
+        assert all_of(s, "pragma foreign_key_check") == ""
+    }
+}

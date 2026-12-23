@@ -1100,6 +1100,108 @@ def suggestions(display, mouse, system, env):
     lab.psql("pg19", "-qc", "drop database window_advice", database="postgres")
 
 
+SALES_BOARD = """board "Sales"
+
+number "Revenue" {
+  format usd
+  sql select date(created_at) as day, sum(total) as revenue from orders group by 1 order by 1
+}
+number "Orders" {
+  sql select date(created_at) as day, count(*) as orders from orders group by 1 order by 1
+}
+number "Average order" {
+  format usd
+  sql select avg(total) as average from orders
+}
+number "Refunds" {
+  good down
+  sql select 38 as now, 45 as before
+}
+line "Revenue by day" {
+  format usd
+  width 8
+  sql select date(created_at) as day, sum(total) as revenue from orders group by 1 order by 1
+}
+pie "Orders by status" {
+  sql select status, count(*) as orders from orders group by 1
+}
+bar "Revenue by country" {
+  format usd
+  sql select country, sum(total) as revenue from orders group by 1 order by 2 desc
+}
+stacked "Orders by day and status" {
+  sql select date(created_at) as day, status, count(*) as orders from orders group by 1, 2 order by 1
+}
+table "Largest orders" {
+  sql select id, customer_id, status, total, country from orders order by total desc limit 50
+}
+heat "Orders by country and hour" {
+  sql select country, cast(strftime('%H', created_at) as integer) as hour, count(*) as orders from orders group by 1, 2 order by 1, 2
+}
+"""
+
+
+def drawing_boards(display, mouse, system, env):
+    """Boards from a file, with their code beside them."""
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    folder = os.path.join(display.env["BLOODQL_HOME"], "boards")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "Sales.board"), "w") as f:
+        f.write(SALES_BOARD)
+    import sqlite3
+    file = os.path.join(display.env["BLOODQL_HOME"], "sales.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, customer_id integer, status text, total numeric, country text, created_at text)")
+        db.executemany("insert into orders values (?, ?, ?, ?, ?, ?)", [
+            (i, i * 7919 % 48000, "paid paid paid shipped pending".split()[i * 31 % 5], round(5 + i * 104729 % 24500 / 100 * (1 + i / 20000), 2),
+             "US US US GB GB DE DE NL FR SE".split()[i * 17 % 10], time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(1795300000 + i * 131 + 40000 * (i % 7 % 3)))) for i in range(20000)])
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1.2)
+        picture("boards")
+        mouse.move(700, 400)
+        time.sleep(0.4)
+        picture("boards-tip")
+        # Down to the last tiles.
+        mouse.wheel(1200) if hasattr(mouse, "wheel") else None
+        time.sleep(0.4)
+        picture("boards-end")
+        mouse.click(*BOARD_EDIT)
+        time.sleep(0.6)
+        picture("boards-code")
+        # A mistake in the code. The board stays as it was, and the file keeps what was typed.
+        board = (325, 100, 950, 640)
+        whole = display.picture().area(*board)
+        mouse.click(1200, 111)
+        display.keys("End")
+        subprocess.run(["wtype", "-s", "100", "--", " {"], env=display.env, check=True)
+        time.sleep(1)
+        broken = display.picture().area(*board)
+        picture("boards-broken")
+        with open(os.path.join(folder, "Sales.board")) as f:
+            kept = f.read()
+        confirm("BOARD-08", "A mistake in the code leaves the last good board on screen, and the file keeps what was typed", run.alive() and len(set(map(bytes, whole))) > 20 and whole == broken and kept.startswith('board "Sales" {'))
+        for _ in range(2):
+            display.keys("BackSpace")
+        display.keys("Down", "Down", "Home")
+        subprocess.run(["wtype", "-s", "100", "--", "words \"Hello\" {"], env=display.env, check=True)
+        display.keys("Return")
+        subprocess.run(["wtype", "-s", "100", "--", "}"], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1)
+        picture("boards-more")
+        confirm("BOARD-09", "What is typed shows on the board right away", display.picture().area(*board) != whole)
+
+
 def comparing_schemas(display, mouse, system, env):
     """Makes one schema match another from the window, on every engine."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -1513,6 +1615,8 @@ def starting(display):
 
 
 COMPARE_SCREEN = (33, 141)
+BOARDS_SCREEN = (33, 245)
+BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
 COMPARE_OTHER = (460, 122)
 
@@ -1573,6 +1677,7 @@ def main():
         (None, structure_editing),
         (None, suggestions),
         (None, comparing_schemas),
+        (None, drawing_boards),
         (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),

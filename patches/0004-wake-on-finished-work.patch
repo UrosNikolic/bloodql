@@ -1,0 +1,132 @@
+Wake a sleeping window when a file descriptor is readable, on Linux. The Mac already had this.
+Without it the window drew every frame while it waited, even with nothing to show.
+
+diff --git i/pkg/ui/linux/shell_linux.c w/pkg/ui/linux/shell_linux.c
+index af057be..10cbbdf 100644
+--- i/pkg/ui/linux/shell_linux.c
++++ w/pkg/ui/linux/shell_linux.c
+@@ -5,6 +5,7 @@
+ // wayland_linux.c (Wayland xdg-shell + text-input-v3) and x11_linux.c (XCB + RandR).
+ #define _POSIX_C_SOURCE 200809L
+ #include "ui_linux.h"
++#include <fcntl.h>
+ #include "../ui_ime.h"
+ #include "../ui_inbox.h"
+ 
+@@ -1624,11 +1625,112 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
+     return 0u;
+ #endif
+ }
+-uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
+-    (void)host; (void)fd; (void)event_kind; return 0u;
++// One thread sleeps until a watched descriptor is readable, then posts its event once. The owner
++// rearms it after reading, so an unread descriptor never spins.
++#define LINUX_FD_WATCH_CAP 16u
++static struct { uint64_t host; int32_t fd; uint32_t kind, gen; bool used, armed; } fd_watches[LINUX_FD_WATCH_CAP];
++static pthread_mutex_t fd_watch_mu = PTHREAD_MUTEX_INITIALIZER;
++static int fd_watch_poke[2] = { -1, -1 };
++
++static void fd_watch_changed(void) {
++    ssize_t n;
++    do { n = write(fd_watch_poke[1], "", 1); } while (n < 0 && errno == EINTR);
+ }
+-uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
+-uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
++
++static void *fd_watch_main(void *unused) {
++    (void)unused;
++    for (;;) {
++        struct pollfd list[LINUX_FD_WATCH_CAP + 1u] = { { .fd = fd_watch_poke[0], .events = POLLIN } };
++        uint32_t slot[LINUX_FD_WATCH_CAP + 1u], gen[LINUX_FD_WATCH_CAP + 1u];
++        nfds_t count = 1;
++        pthread_mutex_lock(&fd_watch_mu);
++        for (uint32_t i = 0u; i < LINUX_FD_WATCH_CAP; i++) {
++            if (!fd_watches[i].used || !fd_watches[i].armed) continue;
++            list[count] = (struct pollfd){ .fd = fd_watches[i].fd, .events = POLLIN };
++            slot[count] = i;
++            gen[count++] = fd_watches[i].gen;
++        }
++        pthread_mutex_unlock(&fd_watch_mu);
++        if (poll(list, count, -1) < 0) continue;
++        if (list[0].revents) {
++            char junk[64];
++            while (read(fd_watch_poke[0], junk, sizeof junk) > 0) {}
++        }
++        for (nfds_t i = 1; i < count; i++) {
++            if (!list[i].revents) continue;
++            uint64_t host = 0u;
++            uint32_t kind = 0u;
++            int32_t fd = -1;
++            pthread_mutex_lock(&fd_watch_mu);
++            uint32_t at = slot[i];
++            if (fd_watches[at].used && fd_watches[at].armed && fd_watches[at].gen == gen[i]) {
++                fd_watches[at].armed = false;
++                host = fd_watches[at].host;
++                kind = fd_watches[at].kind;
++                fd = fd_watches[at].fd;
++            }
++            pthread_mutex_unlock(&fd_watch_mu);
++            // Posting fails when the inbox is full, so try for a second, or when the window is gone.
++            for (int tries = 0; host && tries < 200 && !blood_linux_post_event(host, kind, 0u, fd, 0); tries++) {
++                (void)poll(NULL, 0, 5);
++            }
++        }
++    }
++    return NULL;
++}
++
++static bool fd_watch_start(void) {
++    if (fd_watch_poke[0] >= 0) return true;
++    if (pipe(fd_watch_poke) != 0) return false;
++    for (int i = 0; i < 2; i++) {
++        (void)fcntl(fd_watch_poke[i], F_SETFD, FD_CLOEXEC);
++        (void)fcntl(fd_watch_poke[i], F_SETFL, O_NONBLOCK);
++    }
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, fd_watch_main, NULL) == 0) {
++        pthread_detach(thread);
++        return true;
++    }
++    close(fd_watch_poke[0]);
++    close(fd_watch_poke[1]);
++    fd_watch_poke[0] = fd_watch_poke[1] = -1;
++    return false;
++}
++
++uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
++    if (!host || fd < 0) return 0u;
++    uint64_t handle = 0u;
++    pthread_mutex_lock(&fd_watch_mu);
++    for (uint32_t i = 0u; fd_watch_start() && i < LINUX_FD_WATCH_CAP; i++) {
++        if (fd_watches[i].used) continue;
++        fd_watches[i].host = host;
++        fd_watches[i].fd = fd;
++        fd_watches[i].kind = event_kind;
++        fd_watches[i].gen++;
++        fd_watches[i].used = fd_watches[i].armed = true;
++        handle = ((uint64_t)fd_watches[i].gen << 16u) | (i + 1u);
++        break;
++    }
++    pthread_mutex_unlock(&fd_watch_mu);
++    if (handle) fd_watch_changed();
++    return handle;
++}
++
++static uint64_t fd_watch_set(uint64_t watch, bool used) {
++    uint32_t i = (uint32_t)(watch & 0xffffu) - 1u;
++    bool found = false;
++    pthread_mutex_lock(&fd_watch_mu);
++    if (i < LINUX_FD_WATCH_CAP && fd_watches[i].used && fd_watches[i].gen == (uint32_t)(watch >> 16u)) {
++        fd_watches[i].used = fd_watches[i].armed = used;
++        found = true;
++    }
++    pthread_mutex_unlock(&fd_watch_mu);
++    if (found) fd_watch_changed();
++    return found ? 1u : 0u;
++}
++
++uint64_t blood_ui_rearm_fd(uint64_t watch) { return fd_watch_set(watch, true); }
++uint64_t blood_ui_unwatch_fd(uint64_t watch) { return fd_watch_set(watch, false); }
+ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
+     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
+ }

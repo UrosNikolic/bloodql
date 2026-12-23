@@ -24,11 +24,11 @@ WIDTH, HEIGHT, HERTZ = 1440, 900, 120
 
 # Where things are in a 1440 x 900 window.
 ROW_4 = (700, 401)
-ORDERS_IN_TREE = (180, 188)
+ORDERS_IN_TREE = (180, 356)
 SCROLLBAR_X = 1425
 TRACK_TOP, TRACK_BOTTOM = 128, 855
 TABLE = (320, 130, 1400, 850)
-COLUMN_LIST = (80, 205, 290, 370)
+COLUMN_LIST = (80, 373, 290, 538)
 
 LEFT, RIGHT = 0x110, 0x111
 
@@ -64,6 +64,9 @@ class Display:
             "XDG_RUNTIME_DIR": folder,
             "WLR_BACKENDS": "headless",
             "WLR_LIBINPUT_NO_DEVICES": "1",
+            # Never the person's own connections or keyring.
+            "BLOODQL_HOME": os.path.join(folder, "home"),
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
         }
         for name in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK"):
             self.env.pop(name, None)
@@ -200,7 +203,7 @@ class Run:
         self.log = open(self.path, "w")
         self.started = time.time()
         self.process = subprocess.Popen(
-            [APP, *arguments],
+            [APP, *(arguments or ("--rows", "100000"))],
             cwd=ROOT,
             env=env or {**display.env, "WAYLAND_DEBUG": "client"},
             stdout=subprocess.DEVNULL,
@@ -364,6 +367,36 @@ def full_window(display, mouse, system, env):
         confirm("RUN-01", "The app is still running", run.alive())
 
 
+def connect_from_the_window(display, mouse, system, env):
+    link = "postgres://postgres:{}@127.0.0.1:56419/shop"
+    saved = os.path.join(display.env["BLOODQL_HOME"], "connections.toml")
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", text], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 75)
+        time.sleep(0.4)
+        mouse.click(720, 480)
+        write(link.format("wrong"))
+        refused = not os.path.exists(saved)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        write(link.format("lab-only"))
+        kept = open(saved).read() if os.path.exists(saved) else ""
+        confirm("CONN-03", "A wrong password saves nothing", refused)
+        confirm("CONN-03", "Connecting saves the connection without its password", 'port = "56419"' in kept and "lab-only" not in kept)
+        mouse.click(180, 326)
+        time.sleep(0.8)
+        plain = display.picture()
+        mouse.click(620, 111)
+        time.sleep(0.6)
+        confirm("CONN-03", "Rows appear and can be sorted", plain.area(*TABLE) != display.picture().area(*TABLE))
+        confirm("RUN-01", "The app is still running after connecting", run.alive())
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -417,12 +450,12 @@ def main():
                 print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory")
                 check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=110)
 
-            with Run(display, "--auto-scroll") as run:
+            with Run(display, "--rows", "1000000", "--auto-scroll") as run:
                 time.sleep(9)
                 own, graphics = run.memory()
                 smooth("SCROLL-01", "Scrolling by itself", run.frames()[30:], refresh)
                 print(f"      memory is {own} MB plus {graphics} MB of graphics memory")
-                check("MEM-02", "Memory with 1 million rows", own + graphics, 150, "MB")
+                check("MEM-02", "Memory with 1 million rows", own + graphics, 150, "MB", for_now=275)
 
             mouse = Mouse(display)
             with Run(display) as run:
@@ -440,6 +473,7 @@ def main():
     # Only after everything that is timed, so the timings have the machine to themselves.
     jobs = [
         (None, full_window),
+        (None, connect_from_the_window),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

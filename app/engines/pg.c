@@ -243,8 +243,8 @@ static void attempt(Session *s, Request *q, Result *r) {
         ok = one(s, q, st, r);
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[160];
-            snprintf(text, sizeof text, "This would have changed %llu rows instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
-                     (unsigned long long)r->affected, (long long)st->expected);
+            snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
+                     (unsigned long long)r->affected, r->affected == 1 ? "row" : "rows", (long long)st->expected);
             result_fail(r, BQL_ERROR, text);
             free(r->code);
             r->code = copy_text("conflict");

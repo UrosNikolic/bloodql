@@ -1,0 +1,203 @@
+/// The Agents screen, and the window in which a person allows what an agent asks for.
+namespace bloodql
+
+const AGENTS_W: f32 = 780.0
+
+/// Starts looking at the folder agents write into, and says that a window is open.
+fn listen(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    bloodql.store.make_folder("${s.folder}/requests")
+    let _ = bloodql.db.Engines.present("${s.folder}/window", 1)
+    s.changed_fd = bloodql.db.Engines.watch(s.folder)
+    let _ = bloodql.db.Engines.watch("${s.folder}/requests")
+}
+
+/// Something in the folder is different. An agent may ask, or may have changed a setting.
+fn folder_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let _ = bloodql.db.Engines.watched()
+    let prefs = bloodql.settings.load(s.folder)
+    if prefs != s.prefs {
+        // The open query is this window's own business.
+        prefs.query = s.prefs.query.clone()
+        s.prefs = move prefs
+        s.most = s.prefs.rows
+    }
+    if s.form is .None && !s.unreadable {
+        let list = bloodql.store.load(s.folder) catch { _ => s.connections.clone() }
+        if list != s.connections { s.connections = move list }
+    }
+    if s.screen == .Agents { s.calls = bloodql.agents.calls(s.folder, 200) }
+    let first = if s.asked.len() > 0 { s.asked[0].id.clone() } else { "" }
+    s.asked = bloodql.requests.waiting(s.folder, std.sys.Clock.wall().ns)
+    if s.asked.len() > 0 && s.asked[0].id != first { s.asked_at = std.sys.Clock.wall().ns }
+    // A connection an agent prepared opens in the usual form.
+    if s.form is .None && s.asked.len() > 0 && s.asked[0].prepared != "" {
+        let r = s.asked[0].clone()
+        let list: Vec<bloodql.connection.Connection> = bloodql.connection.read_all(r.prepared) catch { _ => [] }
+        if list.len() == 0 { bloodql.requests.answer(s.folder, r, false); return }
+        s.sheet = false
+        s.settings = false
+        s.form = .Some(Form { c: list[0].clone(), from: .Some(move r) })
+    } else if s.form is .Some(f) {
+        // The agent gave up waiting. What it filled in may still be useful.
+        if f.from is .Some(r) {
+            let still = false
+            for one in s.asked { if one.id == r.id { still = true } }
+            if !still { let g = f.clone(); g.from = .None; g.said = "${r.agent} stopped waiting. You can still save this."; g.good = true; s.form = .Some(move g) }
+        }
+    }
+}
+
+fn decide(mut s: State, yes: bool) needs { std.sys.Clock, std.sys.Fs } {
+    if s.asked.len() == 0 || s.asked[0].prepared != "" { return }
+    let now = std.sys.Clock.wall().ns
+    // A click meant for what was here a moment ago is not a yes.
+    if yes && now - s.asked_at < 600_000_000 { return }
+    bloodql.requests.answer(s.folder, s.asked[0], yes)
+    let _ = s.asked.remove(0) catch { _ => return }
+    s.asked_at = now
+}
+
+fn asks_now(s: State) -> bool { s.asked.len() > 0 && s.asked[0].prepared == "" && !s.settings && !s.sheet && !s.review && s.form is .None }
+
+fn allow_agents(mut s: State, connection: u64, how: bloodql.connection.Agents) needs { std.sys.Fs } {
+    if connection >= s.connections.len() || s.unreadable { return }
+    let list = s.connections.clone()
+    list[connection].agents = how
+    if !bloodql.store.save(s.folder, list) { return }
+    if s.current is .Some(c) { if c.id == list[connection].id { let now = c.clone(); now.agents = how; s.current = .Some(move now) } }
+    s.connections = move list
+}
+
+/// What to give each agent once, so it finds BloodQL.
+fn setup_text(s: State) -> str {
+    match s.agent_kind {
+        0 => "claude mcp add --scope user bloodql -- ${shell_word(s.program)} mcp"
+        1 => "\"mcp\": { \"bloodql\": { \"type\": \"local\", \"command\": [${std.json.encode(s.program.clone())}, \"mcp\"] } }"
+        _ => "${shell_word(s.program)} mcp"
+    }
+}
+
+priv fn shell_word(path: str) -> str {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_' || b == '-') { return "'${std.text.replace(path, "'", "'\\''")}'" }
+    }
+    path.clone()
+}
+
+fn agents_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let title = ink(mut v, 20.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let heading = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 12.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let quiet_code = ink(mut v, 12.0, bloodql.theme.MONO, t.mid)
+    let block = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let left = RAIL_W + EDGE + (if s.sidebar { SIDE_W + EDGE } else { 0.0 })
+    let room = v.vp().w - left - 48.0
+    let w = if room < AGENTS_W { room } else { AGENTS_W }
+    v.col("agents", ui.Box { h: .Fill, align: .Center, style: panel }) { mut v =>
+        v.scroll("page", ui.Box { w: fixed(w), h: .Fill, gap: 0.0 }) { mut v =>
+            v.spacer("top", fixed(1.0), fixed(28.0))
+            v.text("title", "Agents", title)
+            v.spacer("gap", fixed(1.0), fixed(6.0))
+            v.text_box("about", "Coding agents can look through your databases, add connections and suggest changes. You allow every change, and they never see a password.", .Fill, .Hug, mid)
+            v.spacer("gap-2", fixed(1.0), fixed(18.0))
+            pick(mut v, t, "kind", "Connect an agent", ["Claude Code", "OpenCode", "Another agent"], s.agent_kind) { i => .AgentKind(i) }
+            v.row("command", ui.Box { gap: 12.0, align: .Center, style: block }) { mut v =>
+                v.text_box("text", setup_text(s), .Fill, .Hug, code)
+                button(mut v, t, "copy", if s.setup_copied { "Copied" } else { "Copy" }, false, .CopySetup)
+            }
+            v.spacer("gap-3", fixed(1.0), fixed(8.0))
+            v.text_box("where", match s.agent_kind { 0 => "Run this once in a terminal, then start Claude Code again.", 1 => "Add this to opencode.json, then start OpenCode again.", _ => "Any agent that knows MCP can start this program." }, .Fill, .Hug, dim)
+            v.spacer("gap-4", fixed(1.0), fixed(30.0))
+            v.text("may", "What they may do", heading)
+            v.spacer("gap-5", fixed(1.0), fixed(6.0))
+            for i in 0..s.connections.len() {
+                let c: view bloodql.connection.Connection = s.connections[i]
+                v.col_at("allow", i, ui.Box {}) { mut v => pick(mut v, t, "pick", c.name, ["Nothing", "Read", "Ask to change"], match c.agents { .Off => 0, .ReadOnly => 1, .Ask => 2 }) { k => .AllowAgents { connection: i, how: if k == 0 { .Off } else if k == 1 { .ReadOnly } else { .Ask } } } }
+                if c.agents == .Ask && c.access == .ReadOnly { v.row_at("never", i, ui.Box { h: fixed(22.0) }) { mut v => v.text("text", "Changes are off for this connection, so agents can only read.", dim) } }
+            }
+            pick(mut v, t, "settings", "Settings of the app", ["Nothing", "Ask to change", "Change"], match s.prefs.agents { "never" => 0, "yes" => 2, _ => 1 }) { k => .AgentSettings(k) }
+            v.spacer("gap-6", fixed(1.0), fixed(30.0))
+            v.text("log", "What they did", heading)
+            v.spacer("gap-7", fixed(1.0), fixed(10.0))
+            if s.calls.len() == 0 { v.text("none", "Nothing yet", mid) }
+            for i in 0..s.calls.len() {
+                let c: view bloodql.agents.Call = s.calls[i]
+                v.col_at("call", i, ui.Box {}) { mut v =>
+                    v.row("line", ui.Box { gap: 12.0, align: .Start, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+                        v.text_box("when", bloodql.library.ago(c.at, s.now), fixed(96.0), .Hug, dim)
+                        v.col("what", ui.Box { gap: 4.0 }) { mut v =>
+                            v.row("who", ui.Box { gap: 8.0 }) { mut v =>
+                                v.text("agent", c.agent, name)
+                                v.text("tool", std.text.replace(c.tool, "_", " "), mid)
+                                if c.connection != "" { v.text("on", c.connection, dim) }
+                            }
+                            if c.about != "" { line(mut v, "about", c.about, quiet_code) }
+                            if c.problem != "" { v.text_box("problem", c.problem, .Fill, .Hug, red) }
+                        }
+                    }
+                    rule(mut v, "under", t.hair)
+                }
+            }
+            v.spacer("end", fixed(1.0), fixed(40.0))
+        }
+    }
+}
+
+fn request_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let r: view bloodql.requests.Request = s.asked[0]
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 18.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let block = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let on: Option<u64> = .None
+    for i in 0..s.connections.len() { if s.connections[i].id == r.connection { on = .Some(i) } }
+    // Long statements scroll, so the answer is always in sight.
+    let need = 32.0f32
+    for c in r.changes { need += (std.text.split(c.sql, "\n").len() + c.sql.len() / 80).to_f32() * 19.0 + 40.0 + (if c.rows is .Some(_) { 26.0 } else { 0.0 }) }
+    let room = v.vp().h - 300.0
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("request", ui.Box { w: fixed(680.0), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.col("title", ui.Box { gap: 8.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 16.0 } }) { mut v =>
+                v.text_box("text", if r.settings != "" { "${r.agent} wants to change a setting" } else { "${r.agent} wants to change ${if r.changes.len() == 1 { "something" } else { "${r.changes.len()} things" }}" }, .Fill, .Hug, title)
+                if on is .Some(i) {
+                    v.row("where", ui.Box { gap: 6.0, h: fixed(20.0), align: .Center }) { mut v =>
+                        v.text("name", s.connections[i].name, name)
+                        v.text("label", s.connections[i].label.name(), if s.connections[i].label == .Production { red } else { dim })
+                    }
+                }
+                if r.reason != "" { v.text_box("why", r.reason, .Fill, .Hug, mid) }
+            }
+            rule(mut v, "line", t.line)
+            v.scroll("all", ui.Box { h: fixed(if r.settings != "" { 84.0 } else if need < room { need } else { room }), pad: ui.Insets.xy(24.0, 16.0) }) { mut v =>
+                if r.settings != "" { v.col("setting", ui.Box { style: block }) { mut v => v.text_box("text", r.settings, .Fill, .Hug, code) } }
+                for i in 0..r.changes.len() {
+                    v.col_at("change", i, ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+                        v.col("block", ui.Box { style: block }) { mut v => v.text_box("text", r.changes[i].sql, .Fill, .Hug, code) }
+                        if r.changes[i].rows is .Some(n) { v.text("rows", if n == 1 { "Changes 1 row, or nothing at all" } else { "Changes $n rows, or nothing at all" }, dim) }
+                    }
+                }
+            }
+            rule(mut v, "foot-line", t.line)
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                if s.asked.len() > 1 { v.text("more", "${s.asked.len() - 1} more after this", dim) }
+                v.spacer("push", .Fill, fixed(1.0))
+                button(mut v, t, "deny", "Deny", false, .Decide(false))
+                button(mut v, t, "allow", "Allow once", true, .Decide(true))
+            }
+        }
+    }
+}

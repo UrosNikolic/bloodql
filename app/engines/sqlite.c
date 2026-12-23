@@ -196,8 +196,8 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
         ok = links && st->params == 2 && sqlite3_strnicmp(st->sql, "create table", 12) == 0 ? rebuild(db, st, r) : one(db, q, st, r);
         if (ok && q->list[i].expected >= 0 && r->affected != (uint64_t)q->list[i].expected) {
             char text[160];
-            snprintf(text, sizeof text, "This would have changed %llu rows instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
-                     (unsigned long long)r->affected, (long long)q->list[i].expected);
+            snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
+                     (unsigned long long)r->affected, r->affected == 1 ? "row" : "rows", (long long)q->list[i].expected);
             result_fail(r, BQL_ERROR, text);
             free(r->code);
             r->code = copy_text("conflict");

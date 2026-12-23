@@ -1,0 +1,648 @@
+/// What agents talk to. `bloodql mcp` speaks the Model Context Protocol over its input and output, with the
+/// connections, checks and engines of the app. It never sees or says a password.
+namespace bloodql.agents
+
+const ROWS: u64 = 100
+const MOST_ROWS: u64 = 2000
+const MOST_TEXT: u64 = 120_000
+const MOST_CELL: u64 = 2000
+const PATIENCE: u64 = 30_000
+
+struct Server {
+    folder: str
+    agent: str = "An agent"
+    sessions: Vec<(str, u64)> = []
+    ticket: u64 = 0
+}
+
+/// Said to the agent in place of a result.
+struct No { why: str }
+
+priv fn q(text: str) -> str { std.json.encode(text.clone()) }
+
+priv fn text_of(v: std.json.Value, name: str) -> str {
+    match v.get(name) catch { _ => return "" } { .Str { value } => value.clone(), .Number { value } => value.text.clone(), .Bool { value } => "$value", _ => "" }
+}
+
+priv fn all_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    loop { out.push(v.at(out.len()) catch { _ => return out }) }
+}
+
+priv fn number_of(v: std.json.Value, name: str, usual: u64, most: u64) -> u64 {
+    let n = std.num.parse_u64(text_of(v, name)) catch { _ => return usual }
+    if n > most { most } else { n }
+}
+
+/// How each tool is told to agents. The last part is whether it only reads.
+priv struct Tool { name: str, about: str, takes: Vec<(str, str)>, needs: u64, reads: bool }
+
+/// The first `needs` of the things a tool takes have to be there.
+priv fn tools() -> Vec<Tool> {
+    let on = ("connection", "Name or id of the connection")
+    let why = ("reason", "Why, in one short sentence. The person reads it before deciding")
+    [
+        Tool { name: "list_connections", about: "Every database saved in BloodQL, and what agents may do with it.", takes: [], needs: 0, reads: true },
+        Tool { name: "get_connection", about: "How one connection is set up. Passwords are never included.", takes: [on.clone()], needs: 1, reads: true },
+        Tool { name: "add_connection", about: "Prepares a new connection. BloodQL shows it to the person, who types the password and saves it. Never ask for the password yourself.", takes: [("link", "Such as postgres://user@host:5432/database, mysql://, clickhouse://, or the path of a SQLite file. Leave out the password"), why.clone(), ("name", "How to call it"), ("label", "local, staging or production"), ("ssh", "user@host:port of an SSH server to go through"), ("ssh_key", "Path of the SSH key"), ("ca", "Path of the CA certificate"), ("certificate", "Path of the client certificate"), ("key", "Path of the client key"), ("encryption", "off, required, check-certificate or full")], needs: 2, reads: false },
+        Tool { name: "test_connection", about: "Checks that a saved connection works.", takes: [on.clone()], needs: 1, reads: true },
+        Tool { name: "list_tables", about: "Tables, views, functions and everything else in a database.", takes: [on.clone(), ("schema", "Only this schema")], needs: 1, reads: true },
+        Tool { name: "describe_table", about: "Columns, keys, indexes, sizes, notes and the script of one table, view or function.", takes: [on.clone(), ("table", "Its name, with the schema when there is more than one")], needs: 2, reads: true },
+        Tool { name: "search_schema", about: "Finds tables and columns by a part of their name.", takes: [on.clone(), ("text", "What to look for")], needs: 2, reads: true },
+        Tool { name: "get_diagram", about: "Tables and the links between them, as a Mermaid diagram.", takes: [on.clone(), ("tables", "Only these, with commas between")], needs: 1, reads: true },
+        Tool { name: "find_path", about: "The shortest way to join two tables, as SQL.", takes: [on.clone(), ("from", "First table"), ("to", "Second table")], needs: 3, reads: true },
+        Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000")], needs: 2, reads: true },
+        Tool { name: "explain_query", about: "How the database would run a statement, without running it.", takes: [on.clone(), ("sql", "The statement")], needs: 2, reads: true },
+        Tool { name: "propose_change", about: "Changes rows or tables, once the person has read the exact SQL and allowed it. All statements succeed together or none does, where the database can do that. Waits up to five minutes for the answer.", takes: [on.clone(), ("changes", "A list of {sql, rows}. rows is how many rows the statement has to change, and any other number changes nothing. Leave it out for changes to tables"), why.clone()], needs: 3, reads: false },
+        Tool { name: "list_queries", about: "The saved queries.", takes: [], needs: 0, reads: true },
+        Tool { name: "read_query", about: "The SQL of a saved query.", takes: [("name", "Its name")], needs: 1, reads: true },
+        Tool { name: "save_query", about: "Saves a query under a name, for the person and for later.", takes: [("name", "Its name"), ("sql", "The SQL")], needs: 2, reads: false },
+        Tool { name: "run_saved_query", about: "Runs a saved query that only reads.", takes: [on.clone(), ("name", "Its name"), ("rows", "Rows to return at most")], needs: 2, reads: true },
+        Tool { name: "get_activity", about: "What the server is doing right now.", takes: [on.clone()], needs: 1, reads: true },
+        Tool { name: "get_settings", about: "Every setting of the app, with what it can be.", takes: [], needs: 0, reads: true },
+        Tool { name: "change_setting", about: "Changes a setting. The open window follows at once.", takes: [("name", "Such as theme"), ("value", "The new value"), why.clone()], needs: 2, reads: false },
+    ]
+}
+
+pub fn tool_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tools() { out.push(t.name.clone()) }
+    out
+}
+
+priv fn tools_json() -> str {
+    let out = "{\"tools\":["
+    let first = true
+    for t in tools() {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${q(t.name)},\"description\":${q(t.about)},\"inputSchema\":{\"type\":\"object\",\"properties\":{")
+        for i in 0..t.takes.len() {
+            let (name, about) = t.takes[i]
+            if i > 0 { out.push(",") }
+            if name == "changes" {
+                out.push("\"changes\":{\"type\":\"array\",\"description\":${q(about)},\"items\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"rows\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}}")
+            } else { out.push("${q(name)}:{\"type\":${if name == "rows" { "\"integer\"" } else { "\"string\"" }},\"description\":${q(about)}}") }
+        }
+        out.push("},\"required\":[")
+        for i in 0..t.needs { out.push("${if i > 0 { "," } else { "" }}${q(t.takes[i].0)}") }
+        out.push("]},\"annotations\":{\"readOnlyHint\":${t.reads}}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn connections(s: Server) -> Vec<bloodql.connection.Connection> needs { std.sys.Fs } fails { No } {
+    bloodql.store.load(s.folder) catch { _ => fail No { why: "The saved connections could not be read." } }
+}
+
+priv fn find(s: Server, name: str) -> bloodql.connection.Connection needs { std.sys.Fs } fails { No } {
+    let all = connections(s)?
+    for c in all { if c.id == name || c.name == name { return c.clone() } }
+    fail No { why: "There is no connection called $name. list_connections shows them, and add_connection prepares a new one." }
+}
+
+/// The connection, if agents may read it.
+priv fn readable(s: Server, args: std.json.Value) -> bloodql.connection.Connection needs { std.sys.Fs } fails { No } {
+    let c = find(s, text_of(args, "connection"))?
+    if c.agents == .Off { fail No { why: "Agents may not use ${c.name}. The person can allow it in BloodQL, under Agents." } }
+    c
+}
+
+priv fn run(mut s: Server, c: bloodql.connection.Connection, mode: bloodql.db.Mode, most: u64, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let session = 0u64
+    for (id, one) in s.sessions { if id == c.id { session = one } }
+    if session == 0 {
+        // The engine asks the system keyring for the password by itself.
+        session = bloodql.db.Engines.open(c.kind.number(), c.target(), "", c.id, c.ssh, c.ssh_key)
+        s.sessions.push((c.id.clone(), session))
+    }
+    s.ticket += 1
+    if !bloodql.db.run(session, s.ticket, mode, most, list) { fail No { why: "The database could not be reached." } }
+    let done = bloodql.db.wait_for(session, s.ticket, PATIENCE)
+    if done.status == .Lost {
+        let rest: Vec<(str, u64)> = []
+        for (id, one) in s.sessions { if one != session { rest.push((id.clone(), one)) } }
+        s.sessions = move rest
+        bloodql.db.Engines.close(session)
+    }
+    if done.status == .Ok { return done }
+    let why = if done.status == .Stopped { "This took longer than 30 seconds and was stopped." } else { "${done.failure.message}${if done.failure.hint != "" { " ${done.failure.hint}" } else { "" }}" }
+    bloodql.db.Engines.free(done.handle)
+    if std.text.contains(why, "no password supplied") { fail No { why: "No password is saved for ${c.name}. The person can open it in BloodQL once and type the password. Never ask for it yourself." } }
+    fail No { why }
+}
+
+/// Rows as compact JSON, cut before they fill the agent's memory.
+priv fn rows_json(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
+    let out = "{\"columns\":["
+    for i in 0..done.columns.len() { out.push("${if i > 0 { "," } else { "" }}${q(done.columns[i].name)}") }
+    out.push("],\"rows\":[")
+    let shown = 0u64
+    let cut = false
+    for r in 0..done.rows {
+        if out.len() > MOST_TEXT { break }
+        out.push(if r > 0 { ",[" } else { "[" })
+        for i in 0..done.columns.len() {
+            if i > 0 { out.push(",") }
+            out.push(match bloodql.db.cell(done.handle, r, i) {
+                .Some(text) => {
+                    if text.len() > MOST_CELL { cut = true }
+                    q(bloodql.grid.start(text, MOST_CELL))
+                }
+                .None => "null"
+            })
+        }
+        out.push("]")
+        shown += 1
+    }
+    out.push("],\"ms\":${done.micros / 1000}")
+    if done.truncated || shown < done.rows { out.push(",\"more\":true") }
+    if cut { out.push(",\"long_values_cut\":true") }
+    if done.columns.len() == 0 { out.push(",\"changed\":${done.affected}") }
+    out.push("}")
+    out
+}
+
+priv fn read_rows(mut s: Server, c: bloodql.connection.Connection, sql: str, most: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let done = run(mut s, c, .Read, most, [bloodql.db.Statement.of(sql)])?
+    let out = rows_json(done)
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn contents(mut s: Server, c: bloodql.connection.Connection) -> bloodql.catalog.Contents needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let done = run(mut s, c, .Read, 50_000, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(c.kind))])?
+    let out = bloodql.catalog.contents(done.handle, done.rows)
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn drawing(mut s: Server, c: bloodql.connection.Connection) -> bloodql.diagram.Diagram needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let done = run(mut s, c, .Read, 200_000, [bloodql.diagram.statement(c.kind)])?
+    let out = bloodql.diagram.read(done.handle, done.rows)
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn full_name(schema: str, name: str) -> str { if schema == "" { name.clone() } else { "$schema.$name" } }
+
+priv fn is_called(schema: str, name: str, wanted: str) -> bool {
+    std.text.lower(name) == std.text.lower(wanted) || std.text.lower(full_name(schema, name)) == std.text.lower(wanted)
+}
+
+priv fn describe(mut s: Server, c: bloodql.connection.Connection, wanted: str) -> str needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let has = contents(mut s, c)?
+    let found: Option<u64> = .None
+    for i in 0..has.objects.len() { if found is .None && is_called(has.objects[i].schema, has.objects[i].name, wanted) { found = .Some(i) } }
+    let .Some(i) = found else { fail No { why: "There is nothing called $wanted. search_schema finds names by a part of them." } }
+    let o = has.objects[i].clone()
+    let done = run(mut s, c, .Read, 20_000, [bloodql.catalog.inside_statement(c.kind, o)])?
+    let facts = bloodql.catalog.facts(done.handle, done.rows)
+    bloodql.db.Engines.free(done.handle)
+    if bloodql.catalog.script_statement(c.kind, o) is .Some(more) {
+        // Not every user may see the script. The rest is still useful.
+        let second: Option<bloodql.db.Outcome> = (try run(mut s, c, .Read, 100, [more.clone()])).ok()
+        if second is .Some(got) {
+            bloodql.catalog.add_script(mut facts, got)
+            bloodql.db.Engines.free(got.handle)
+        }
+    }
+    let out = "${full_name(o.schema, o.name)}, ${o.kind}\n"
+    let section = ""
+    for f in facts {
+        if f.section != section {
+            out.push("\n${f.section}\n")
+            section = f.section.clone()
+        }
+        let parts = ""
+        for one in [f.name.clone(), f.kind.clone(), f.detail.clone(), f.value.clone(), f.note.clone()] { if one != "" { parts.push(if parts == "" { one.clone() } else { " | $one" }) } }
+        out.push("$parts\n")
+    }
+    out
+}
+
+priv fn mermaid(d: bloodql.diagram.Diagram, only: str) -> str {
+    let wanted: Vec<str> = []
+    for one in std.text.split(only, ",") { let t = std.text.trim(one); if t != "" { wanted.push(t.clone()) } }
+    let shows = Vec.with_capacity<bool>(d.nodes.len())
+    for n in d.nodes {
+        let yes = wanted.len() == 0
+        for w in wanted { if is_called(n.schema, n.name, w) { yes = true } }
+        shows.push(yes)
+    }
+    let out = "erDiagram\n"
+    for i in 0..d.nodes.len() {
+        if !shows[i] { continue }
+        out.push("    ${plain(d.nodes[i].name)} {\n")
+        for f in d.nodes[i].fields { out.push("        ${plain(f.kind)} ${plain(f.name)}${if f.primary { " PK" } else if f.linked { " FK" } else { "" }}\n") }
+        out.push("    }\n")
+    }
+    for l in d.links { if shows[l.from] && shows[l.to] { out.push("    ${plain(d.nodes[l.to].name)} ||--o{ ${plain(d.nodes[l.from].name)} : ${plain(d.nodes[l.from].fields[l.field].name)}\n") } }
+    out
+}
+
+/// Mermaid takes letters, digits and lines in names, and nothing else.
+priv fn plain(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        out.push(if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { name[i..i + 1] } else { "_" })
+    }
+    out
+}
+
+/// The fewest joins between two tables, followed in both directions.
+priv fn join_path(d: bloodql.diagram.Diagram, kind: bloodql.db.Kind, from: str, to: str) -> str fails { No } {
+    let start = d.nodes.len()
+    let end = d.nodes.len()
+    for i in 0..d.nodes.len() {
+        if is_called(d.nodes[i].schema, d.nodes[i].name, from) { start = i }
+        if is_called(d.nodes[i].schema, d.nodes[i].name, to) { end = i }
+    }
+    if start == d.nodes.len() { fail No { why: "There is no table called $from." } }
+    if end == d.nodes.len() { fail No { why: "There is no table called $to." } }
+    // The link each table was reached by, starting from the end so the way reads forwards.
+    let by: Vec<Option<u64>> = []
+    let seen: Vec<bool> = []
+    for _i in 0..d.nodes.len() { by.push(.None); seen.push(false) }
+    seen[end] = true
+    let queue: Vec<u64> = [end]
+    let k = 0u64
+    while k < queue.len() && !seen[start] {
+        let here = queue[k]
+        k += 1
+        for i in 0..d.links.len() {
+            let l = d.links[i]
+            let next = if l.from == here { l.to } else if l.to == here { l.from } else { continue }
+            if seen[next] { continue }
+            seen[next] = true
+            by[next] = .Some(i)
+            queue.push(next)
+        }
+    }
+    if !seen[start] { fail No { why: "No links connect $from and $to." } }
+    let out = "select *\nfrom ${node_name(d, start, kind)}"
+    let here = start
+    while by[here] is .Some(i) {
+        let l = d.links[i]
+        let next = if l.from == here { l.to } else { l.from }
+        let left = "${node_name(d, l.from, kind)}.${bloodql.catalog.name_in(kind, d.nodes[l.from].fields[l.field].name)}"
+        let right = "${node_name(d, l.to, kind)}.${bloodql.catalog.name_in(kind, d.nodes[l.to].fields[l.target].name)}"
+        out.push("\njoin ${node_name(d, next, kind)} on $left = $right")
+        here = next
+    }
+    out
+}
+
+priv fn node_name(d: bloodql.diagram.Diagram, i: u64, kind: bloodql.db.Kind) -> str {
+    let name = bloodql.catalog.name_in(kind, d.nodes[i].name)
+    if d.nodes[i].schema == "" { name } else { "${bloodql.catalog.name_in(kind, d.nodes[i].schema)}.$name" }
+}
+
+/// Asks the person in the open window.
+priv fn allowed(s: Server, r: bloodql.requests.Request) needs { std.sys.Clock, std.sys.Fs, bloodql.db.Engines } fails { No } {
+    if bloodql.db.Engines.present("${s.folder}/window", 0) == 0 { fail No { why: "BloodQL is not open, so nobody can allow this. Ask the person to open it, then try again." } }
+    match bloodql.requests.ask(s.folder, r, bloodql.requests.PATIENCE_MS) {
+        .Yes => ()
+        .No => fail No { why: "The person said no." }
+        .Nobody => fail No { why: "Nobody answered within five minutes, so nothing was changed." }
+    }
+}
+
+priv fn request(s: Server, args: std.json.Value) -> bloodql.requests.Request needs { std.sys.Clock, std.sys.Random } fails { No } {
+    let at = std.sys.Clock.wall().ns
+    bloodql.requests.Request { id: "${std.Uuid.v4() catch { _ => fail No { why: "This computer gave no random numbers." } }}", agent: s.agent.clone(), at, reason: text_of(args, "reason") }
+}
+
+priv fn first_word(sql: str) -> str {
+    let t = bloodql.ddl.token(sql, 0)
+    sql[t.from..t.to].clone()
+}
+
+priv fn engine_name(k: bloodql.db.Kind) -> str { match k { .Postgres => "PostgreSQL", .Sqlite => "SQLite", .MySql => "MySQL", .ClickHouse => "ClickHouse", _ => "" } }
+
+priv fn propose(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let c = readable(s, args)?
+    if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
+    if c.access == .ReadOnly { fail No { why: "${c.name} is set to never change. The person can change that in the settings of the connection." } }
+    let r = request(s, args)?
+    r.connection = c.id.clone()
+    let work: Vec<bloodql.db.Statement> = []
+    let list = args.get("changes") catch { _ => fail No { why: "Say what to change." } }
+    let .List { .. } = list else { fail No { why: "changes has to be a list." } }
+    for one in all_items(list) {
+        let sql = std.text.trim(text_of(one, "sql")).clone()
+        if sql == "" { fail No { why: "Every change needs its SQL." } }
+        let rows: Option<u32> = .None
+        if text_of(one, "rows") != "" {
+            let n = std.num.parse_u64(text_of(one, "rows")) catch { _ => fail No { why: "rows has to be a whole number." } }
+            if n > 1_000_000_000 { fail No { why: "rows is too large." } }
+            rows = .Some(n.to_u32())
+        }
+        let first = std.text.lower(first_word(sql))
+        if rows is .None && (first == "update" || first == "delete" || first == "insert" || first == "replace" || first == "merge") { fail No { why: "Say how many rows this changes. Count them first with run_query." } }
+        // ClickHouse cannot hold a change to a number of rows, so the person is not promised that.
+        if c.kind == .ClickHouse { rows = .None }
+        r.changes.push(bloodql.requests.Change { sql: sql.clone(), rows })
+        work.push(bloodql.db.Statement { sql, expected: rows })
+    }
+    if work.len() == 0 { fail No { why: "Say what to change." } }
+    allowed(s, r)?
+    let done = run(mut s, c, .Whole, 0, work)?
+    let n = done.affected
+    bloodql.db.Engines.free(done.handle)
+    "Done. The person allowed it${if n > 0 { ", and the last statement changed $n ${if n == 1 { "row" } else { "rows" }}" } else { "" }}."
+}
+
+priv fn add(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let link = text_of(args, "link")
+    let .Some((c, password)) = bloodql.connection.from_link(link) else { fail No { why: "This is not a link BloodQL knows. It looks like postgres://user@host:5432/database, or the path of a SQLite file." } }
+    if password != "" { fail No { why: "Leave the password out of the link. The person types it in BloodQL." } }
+    if text_of(args, "name") != "" { c.name = text_of(args, "name") } else { c.name = bloodql.connection.suggested_name(c) }
+    c.label = match text_of(args, "label") { "local" => .Local, "staging" => .Staging, "production" => .Production, _ => c.label }
+    c.ssh = text_of(args, "ssh")
+    c.ssh_key = text_of(args, "ssh_key")
+    c.ca = text_of(args, "ca")
+    c.certificate = text_of(args, "certificate")
+    c.key = text_of(args, "key")
+    c.tls = match text_of(args, "encryption") { "off" => .Off, "required" => .Required, "check-certificate" => .CheckCertificate, "full" => .Full, _ => c.tls }
+    // What an agent sets up starts as strict as anything else.
+    c.agents = .Off
+    let r = request(s, args)?
+    r.prepared = bloodql.connection.write_all([c.clone()])
+    allowed(s, r)?
+    "The person saved ${c.name}. Agents may use it once the person allows that under Agents, unless they did so already. list_connections shows it."
+}
+
+priv fn setting(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let now = bloodql.settings.load(s.folder)
+    let name = text_of(args, "name")
+    let .Some(next) = bloodql.settings.with(now, name, text_of(args, "value")) else { fail No { why: "This setting does not exist, or cannot have that value. get_settings shows what is possible." } }
+    if next == now { return "It is set like that already." }
+    if now.agents == "never" { fail No { why: "The person does not let agents change settings." } }
+    if now.agents == "ask" || name == "agents" {
+        let r = request(s, args)?
+        r.settings = "$name = ${text_of(args, "value")}"
+        allowed(s, r)?
+    }
+    // Someone may have changed another setting while this one waited.
+    let .Some(latest) = bloodql.settings.with(bloodql.settings.load(s.folder), name, text_of(args, "value")) else { fail No { why: "This setting does not exist." } }
+    if !bloodql.settings.save(s.folder, latest) { fail No { why: "The settings could not be saved." } }
+    "Done. The open window shows it already."
+}
+
+priv fn activity_sql(kind: bloodql.db.Kind) -> str {
+    match kind {
+        .Postgres => "select pid, usename as user, state, wait_event_type as waits_for, now() - query_start as running_for, left(query, 500) as query from pg_stat_activity where pid <> pg_backend_pid() and state is not null order by query_start"
+        .MySql => "select id, user, command, time as seconds, state, left(info, 500) as query from information_schema.processlist where id <> connection_id() order by time desc"
+        .ClickHouse => "select query_id, user, elapsed as seconds, read_rows, formatReadableSize(memory_usage) as memory, substring(query, 1, 500) as query from system.processes where query_id <> queryID() order by elapsed desc"
+        _ => ""
+    }
+}
+
+priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    for t in tools() { if t.name == name { for i in 0..t.needs { if t.takes[i].0 != "changes" && text_of(args, t.takes[i].0) == "" { fail No { why: "${t.takes[i].0} is missing." } } } } }
+    match name {
+        "list_connections" => {
+            let out = "["
+            for c in connections(s)? { out.push("${if out == "[" { "" } else { "," }}{\"name\":${q(c.name)},\"engine\":${q(engine_name(c.kind))},\"label\":${q(c.label.name())},\"agents\":${q(c.agents.name())}}") }
+            out.push("]")
+            out
+        }
+        "get_connection" => {
+            let c = find(s, text_of(args, "connection"))?
+            bloodql.connection.write_all([c])
+        }
+        "add_connection" => add(s, args)?
+        "test_connection" => {
+            let c = readable(s, args)?
+            let done = run(mut s, c, .Read, 1, [bloodql.db.Statement.of("select 1")])?
+            bloodql.db.Engines.free(done.handle)
+            "${c.name} works."
+        }
+        "list_tables" => {
+            let c = readable(s, args)?
+            let has = contents(mut s, c)?
+            let only = text_of(args, "schema")
+            let out = ""
+            for o in has.objects {
+                if (only != "" && o.schema != only) || out.len() > MOST_TEXT { continue }
+                out.push("${full_name(o.schema, o.name)}${if std.text.starts_with(o.detail, "(") { o.detail.clone() } else { "" }}, ${o.kind}${match o.rows { .Some(n) => ", about $n rows", .None => "" }}\n")
+            }
+            if out == "" { "Nothing here yet." } else { out }
+        }
+        "describe_table" => {
+            let c = readable(s, args)?
+            describe(mut s, c, text_of(args, "table"))?
+        }
+        "search_schema" => {
+            let c = readable(s, args)?
+            let text = std.text.lower(text_of(args, "text"))
+            let d = drawing(mut s, c)?
+            let out = ""
+            for n in d.nodes {
+                if out.len() > MOST_TEXT { break }
+                if std.text.contains(std.text.lower(n.name), text) { out.push("${full_name(n.schema, n.name)}\n") }
+                for f in n.fields { if std.text.contains(std.text.lower(f.name), text) { out.push("${full_name(n.schema, n.name)}.${f.name}, ${f.kind}\n") } }
+            }
+            if out == "" { "Nothing is called like that." } else { out }
+        }
+        "get_diagram" => {
+            let c = readable(s, args)?
+            let d = drawing(mut s, c)?
+            let out = mermaid(d, text_of(args, "tables"))
+            if out.len() > MOST_TEXT { fail No { why: "This diagram is too large. Name the tables you need." } }
+            out
+        }
+        "find_path" => {
+            let c = readable(s, args)?
+            let d = drawing(mut s, c)?
+            join_path(d, c.kind, text_of(args, "from"), text_of(args, "to"))?
+        }
+        "run_query" => {
+            let c = readable(s, args)?
+            read_rows(mut s, c, text_of(args, "sql"), number_of(args, "rows", ROWS, MOST_ROWS))?
+        }
+        "explain_query" => {
+            let c = readable(s, args)?
+            read_rows(mut s, c, "${if c.kind == .Sqlite { "explain query plan" } else { "explain" }} ${text_of(args, "sql")}", MOST_ROWS)?
+        }
+        "propose_change" => propose(mut s, args)?
+        "list_queries" => {
+            let out = std.text.join(bloodql.library.names(s.folder), "\n")
+            if out == "" { "No saved queries yet." } else { out }
+        }
+        "read_query" => match bloodql.library.read(s.folder, text_of(args, "name")) { .Some(sql) => sql.clone(), .None => fail No { why: "There is no saved query with this name." } }
+        "save_query" => {
+            let title = text_of(args, "name")
+            if bloodql.library.wrong(title) is .Some(why) { fail No { why: why.clone() } }
+            if bloodql.library.read(s.folder, title) is .Some(_) { fail No { why: "A query called $title exists already. Choose another name, so the person's work stays." } }
+            if !bloodql.library.write(s.folder, title, text_of(args, "sql")) { fail No { why: "The query could not be saved." } }
+            "Saved as $title."
+        }
+        "run_saved_query" => {
+            let c = readable(s, args)?
+            let .Some(sql) = bloodql.library.read(s.folder, text_of(args, "name")) else { fail No { why: "There is no saved query with this name." } }
+            read_rows(mut s, c, sql, number_of(args, "rows", ROWS, MOST_ROWS))?
+        }
+        "get_activity" => {
+            let c = readable(s, args)?
+            if c.kind == .Sqlite { "SQLite is a file, so there is no server to ask." } else { read_rows(mut s, c, activity_sql(c.kind), 200)? }
+        }
+        "get_settings" => bloodql.settings.told(bloodql.settings.load(s.folder))
+        "change_setting" => setting(s, args)?
+        _ => fail No { why: "There is no tool called $name." }
+    }
+}
+
+/// One message in, and the answer to it, or nothing for messages that want none.
+fn answer(mut s: Server, line: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let m = std.json.Value.parse(line) catch { _ => return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"This is not JSON.\"}}" }
+    let id = match m.get("id") catch { _ => return "" } { .Null => return "", other => other.encode() }
+    let method = text_of(m, "method")
+    let params = m.get("params") catch { _ => std.json.Value.Null }
+    let result = match method {
+        "initialize" => {
+            let info = params.get("clientInfo") catch { _ => std.json.Value.Null }
+            let name = text_of(info, "name")
+            if name != "" { s.agent = bloodql.grid.one_line(bloodql.grid.start(if name == "claude-code" { "Claude Code" } else if name == "opencode" { "OpenCode" } else { name }, 60)) }
+            let version = text_of(params, "protocolVersion")
+            "{\"protocolVersion\":${q(if version == "" { "2025-06-18" } else { version })},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodql\",\"title\":\"BloodQL\",\"version\":\"1.0.0\"},\"instructions\":\"Databases the person saved in BloodQL. Start with list_connections, then list_tables and describe_table. run_query only reads. propose_change shows the exact SQL to the person first. Never ask the person for a password, BloodQL does that itself.\"}"
+        }
+        "ping" => "{}"
+        "tools/list" => tools_json()
+        "tools/call" => {
+            let name = text_of(params, "name")
+            let args = params.get("arguments") catch { _ => std.json.Value.Null }
+            let failed = false
+            let text = call(mut s, name, args) catch { No { why } => { failed = true; why.clone() } }
+            note(s, name, args, if failed { text.clone() } else { "" })
+            "{\"content\":[{\"type\":\"text\",\"text\":${q(text)}}],\"isError\":$failed}"
+        }
+        _ => return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":${q("There is no $method here.")}}}"
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+/// One call of an agent, as the log keeps it.
+@derive(Eq)
+pub struct Call { pub at: i64, pub agent: str, pub connection: str, pub tool: str, pub about: str, pub problem: str }
+
+priv fn flat(text: str) -> str { std.text.replace(bloodql.grid.one_line(bloodql.grid.start(text, 4000)), "\t", " ") }
+
+priv fn note(s: Server, tool: str, args: std.json.Value, problem: str) needs { std.sys.Clock, std.sys.Fs } {
+    let about = text_of(args, "sql")
+    for name in ["table", "text", "name", "link", "tables", "from"] { if about == "" { about = text_of(args, name) } }
+    if text_of(args, "value") != "" { about = "$about = ${text_of(args, "value")}" }
+    // A password an agent put into a link is refused, and does not end up here either.
+    if bloodql.connection.from_link(about) is .Some((_, password)) { if password != "" { about = "A link with a password in it" } }
+    let changes = args.get("changes") catch { _ => std.json.Value.Null }
+    if changes is .List { .. } { for one in all_items(changes) { about.push("${if about == "" { "" } else { "; " }}${text_of(one, "sql")}") } }
+    bloodql.store.make_folder(s.folder)
+    let line = "${std.sys.Clock.wall().ns}\t${flat(s.agent)}\t${flat(text_of(args, "connection"))}\t${flat(tool)}\t${flat(about)}\t${flat(problem)}\n"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${s.folder}/agents.log"), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    } catch { _ => () }
+}
+
+pub fn read_call(line: str) -> Option<Call> {
+    let parts = std.text.split(line, "\t")
+    if parts.len() != 6 { return .None }
+    let at = std.num.parse_i64(parts[0]) catch { _ => return .None }
+    .Some(Call { at, agent: parts[1].clone(), connection: parts[2].clone(), tool: parts[3].clone(), about: parts[4].clone(), problem: parts[5].clone() })
+}
+
+/// The latest calls first.
+pub fn calls(folder: str, most: u64) -> Vec<Call> needs { std.sys.Fs } {
+    let out: Vec<Call> = []
+    let text = std.sys.Fs.read_text("$folder/agents.log") catch { _ => return out }
+    let lines = std.text.split(text, "\n")
+    let i = lines.len()
+    while i > 0 && out.len() < most {
+        i -= 1
+        if read_call(lines[i]) is .Some(c) { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Answers messages, one a line, until the agent closes the input.
+pub fn serve(folder: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let s = Server { folder: folder.clone() }
+    // Only the newest calls are kept.
+    let log = std.sys.Fs.read_text("$folder/agents.log") catch { _ => "" }
+    if log.len() > 4_000_000 {
+        let at = log.len() - 2_000_000
+        while at < log.len() && log.byte(at) != '\n' { at += 1 }
+        if at < log.len() { std.sys.Fs.write_atomic("$folder/agents.log", log[at + 1..log.len()].clone()) catch { _ => () } }
+    }
+    let lines = std.io.StdinLineReader.new(std.io.Options.bounded(4_000_000))
+    loop {
+        let next = lines.next_line() catch { _ => return }
+        let .Some(line) = next else { return }
+        if std.text.trim(line) == "" { continue }
+        let said = answer(mut s, line)
+        if said == "" { continue }
+        std.sys.Stdio.write_out(std.bytes.of_str("$said\n").view_of()) catch { _ => return }
+    }
+}
+
+test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_agent")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = bloodql.connection.Connection { id: "one", name: "Shop", kind: .Sqlite, file: "$dir/shop.db", agents: .Ask, access: .Ask }
+        std.sys.Fs.write_atomic("$dir/shop.db", "")?
+        let made = bloodql.db.Engines.open(c.kind.number(), c.target(), "", "", "", "")
+        assert bloodql.db.run(made, 1, .Whole, 10, [bloodql.db.Statement.of("create table people (id integer primary key, name text)"), bloodql.db.Statement.of("create table orders (id integer primary key, person_id int references people (id))"), bloodql.db.Statement.of("insert into people values (1, 'Ana')")])
+        let done = bloodql.db.wait_for(made, 1, 5000)
+        assert done.status == .Ok
+        bloodql.db.Engines.free(done.handle)
+        bloodql.db.Engines.close(made)
+        assert bloodql.store.save(dir, [c.clone()])
+        let s = Server { folder: dir.clone() }
+        let wrong = ""
+        for (tool, args, want) in [
+            ("list_connections", "", "Shop"),
+            ("get_connection", "", "shop.db"),
+            ("test_connection", "", "Shop works"),
+            ("list_tables", "", "people"),
+            ("describe_table", "\"table\":\"orders\"", "person_id"),
+            ("search_schema", "\"text\":\"person\"", "orders"),
+            ("get_diagram", "", "erDiagram"),
+            ("find_path", "\"from\":\"orders\",\"to\":\"people\"", "join"),
+            ("run_query", "\"sql\":\"select name from people\"", "Ana"),
+            ("run_query", "\"sql\":\"select 1\",\"rows\":1", "rows"),
+            ("explain_query", "\"sql\":\"select * from people\"", "people"),
+            ("save_query", "\"name\":\"all\",\"sql\":\"select name from people\"", "all"),
+            ("list_queries", "", "all"),
+            ("read_query", "\"name\":\"all\"", "select name"),
+            ("run_saved_query", "\"name\":\"all\"", "Ana"),
+            ("get_activity", "", "no server to ask"),
+            ("get_settings", "", "theme"),
+            // These wait for a person, and no window is open.
+            ("add_connection", "\"link\":\"/tmp/x.db\",\"reason\":\"r\"", "not open"),
+            ("propose_change", "\"reason\":\"r\",\"changes\":[{\"sql\":\"delete from people\",\"rows\":1}]", "not open"),
+            ("change_setting", "\"name\":\"theme\",\"value\":\"light\",\"reason\":\"r\"", "not open"),
+            // Mistakes.
+            ("run_query", "", "sql is missing"),
+            ("run_query", "\"sql\":\"delete from people\"", "readonly"),
+            ("describe_table", "\"table\":\"nothing\"", "nothing"),
+            ("change_setting", "\"name\":\"theme\",\"value\":\"pink\",\"reason\":\"r\"", "cannot have that value"),
+            ("add_connection", "\"link\":\"postgres://ana:topsecret@db/shop\",\"reason\":\"r\"", "Leave the password out"),
+            ("fly", "", "fly")
+        ] {
+            let said = answer(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"connection\":\"Shop\"${if args == "" { "" } else { ",$args" }}}}}")
+            if !std.text.contains(said, want) { wrong.push("$tool $args\n  wanted $want\n  got $said\n") }
+            let _ = std.json.Value.parse(said) catch { _ => { wrong.push("$tool is not JSON\n"); std.json.Value.Null } }
+        }
+        assert wrong == ""
+        assert !std.text.contains(std.sys.Fs.read_text("$dir/agents.log")?, "topsecret")
+        assert std.text.contains(answer(mut s, "not json"), "-32700")
+        assert std.text.contains(answer(mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}"), "-32601")
+        assert answer(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == ""
+        for (_, session) in s.sessions { bloodql.db.Engines.close(session) }
+    } }
+}

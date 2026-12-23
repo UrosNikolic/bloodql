@@ -97,6 +97,8 @@ Tunnel *tunnel_open(const char *ssh, const char *key, const char *host, const ch
     if (*key) { args[n++] = "-i"; args[n++] = key; }
     if (*ssh_port) { args[n++] = "-p"; args[n++] = ssh_port; }
     args[n++] = "-L"; args[n++] = forward;
+    // Never let a host that begins with a dash become an option.
+    args[n++] = "--";
     args[n++] = where;
     args[n] = NULL;
     Tunnel *t = calloc(1, sizeof *t);

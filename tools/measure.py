@@ -461,6 +461,67 @@ def table_tools(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the table", run.alive())
 
 
+def query_editor(display, mouse, system, env):
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def picture():
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        return display.picture()
+
+    said, rows, code = (330, 420, 1400, 455), (330, 500, 1400, 850), (314, 95, 1400, 400)
+    with Run(display, "--rows", "20000") as run:
+        time.sleep(1)
+        table = picture()
+        mouse.click(33, 175)
+        time.sleep(0.4)
+        text = "select 'first; one' as a, 7 as b;\n-- é日\nselect nope from orders"
+        write(text)
+        control("Return")
+        failed = picture()
+        control("a")
+        control("c")
+        confirm("QUERY-01", "Typed text arrives whole, without clicking the editor first", clipboard() == text)
+        display.keys("Home")
+        control("Home")
+        control("Return")
+        good = picture()
+        confirm("QUERY-02", "Each run uses the statement under the caret", good.area(*said) != failed.area(*said) and good.area(*rows) != failed.area(*rows))
+        mouse.click(345, 511)
+        time.sleep(0.2)
+        control("c")
+        confirm("QUERY-02", "The answer holds the real value", clipboard() == "first; one")
+        mouse.click(700, 300)
+        control("End")
+        control("Return")
+        confirm("QUERY-03", "An error leaves no older rows under it", picture().area(*rows) == failed.area(*rows))
+        before = picture()
+        control("a")
+        write("x")
+        control("z")
+        control("End")
+        control("Return")
+        confirm("QUERY-04", "Undo brings back text typed over", picture().area(*code) == before.area(*code))
+        control("a")
+        write("delete from orders")
+        control("Return")
+        mouse.click(33, 75)
+        time.sleep(0.4)
+        control("r")
+        time.sleep(0.4)
+        confirm("QUERY-05", "The table is as it was, and a delete was refused", picture().area(330, 100, 1400, 850) == table.area(330, 100, 1400, 850))
+        confirm("RUN-01", "The app is still running after using the editor", run.alive())
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -539,6 +600,7 @@ def main():
         (None, full_window),
         (None, connect_from_the_window),
         (None, table_tools),
+        (None, query_editor),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

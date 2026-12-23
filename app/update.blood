@@ -21,6 +21,12 @@ fn drop_rows(mut s: State) needs { bloodql.db.Engines } {
 
 fn leave(mut s: State) needs { bloodql.db.Engines } {
     drop_rows(mut s)
+    swap(mut s)
+    drop_rows(mut s)
+    swap(mut s)
+    s.wants_query = 0
+    s.said = ""
+    s.failed = false
     if s.session != 0 { bloodql.db.Engines.close(s.session) }
     s.session = 0
     s.current = .None
@@ -78,6 +84,7 @@ fn load_rows(mut s: State) needs { bloodql.db.Engines } {
 }
 
 fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    show(mut s, .Data)
     if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
     s.wants_rows = 0
     drop_rows(mut s)
@@ -119,18 +126,27 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Stdio }
         } else if ticket == s.wants_rows {
             s.wants_rows = 0
             if done.status == .Ok {
+                // Rows of a table belong to the data screen, even while the other one shows.
+                let away = s.screen == .Queries
+                if away { swap(mut s) }
                 if s.grid.handle != 0 { bloodql.db.Engines.free(s.grid.handle) }
                 // Widths somebody chose stay when the same columns come back.
                 let before = s.grid.widths.clone()
                 let same = before.len() == done.columns.len()
                 s.grid = bloodql.grid.Grid.of(move done)
                 if same { s.grid.widths = move before }
+                if away { swap(mut s) }
                 if s.selected >= s.grid.rows { s.selected = 0 }
             } else {
                 if done.status != .Stopped { s.problem = done.failure.message.clone() }
                 bloodql.db.Engines.free(done.handle)
             }
         } else {
+            if ticket == s.wants_query && ticket != 0 {
+                s.wants_query = 0
+                query_came(mut s, move done)
+                continue
+            }
             if ticket == SAMPLE && done.status != .Ok { std.sys.Stdio.eprintln("The sample shop failed. ${done.failure.message}") }
             bloodql.db.Engines.free(done.handle)
         }
@@ -218,6 +234,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         }
         .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { open_table(mut s, i) }
         .Sort(i) => {
+            if s.screen == .Queries { return }
             if s.sorted != i || s.sort == .None { s.sort = .Up } else if s.sort == .Up { s.sort = .Down } else { s.sort = .None }
             s.sorted = i
             s.at = 0
@@ -289,11 +306,43 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             let _ = bloodql.db.run(ring, 1, .Plain, 0, [bloodql.db.Statement.of("delete")])
             bloodql.db.Engines.close(ring)
         }
-        .Reload => if s.tables.len() == 0 { if s.session != 0 { list_tables(mut s) } } else if s.fields.len() == 0 {
+        .Show(screen) => {
+            show(mut s, screen)
+            // The editor can only take the keyboard once it has been drawn.
+            if screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        }
+        .FocusCode => c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("text"))
+        .Key { key, mods } => code_key(mut s, key, mods)
+        .Typed(text) => {
+            s.code.insert(text)
+            follow(mut s)
+        }
+        .Pasted(text) => {
+            s.code.insert(without_returns(text))
+            follow(mut s)
+        }
+        .Press { line, letter, keep, clicks } => {
+            let at = bloodql.editor.along(s.code.text, bloodql.editor.line_at(s.code.text, line), letter)
+            s.code.put(at, keep)
+            s.pressing = true
+            if clicks == 2 { s.code.select_word() }
+        }
+        .Let => s.pressing = false
+        .Sized { w, h } => {
+            s.code_lines = ((code_height(h) - BAR_H - 18.0) / LINE_H).to_u64()
+            let room = w - RAIL_W - EDGE - NUMBERS_W - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
+            s.code_letters = if room > 200.0 { (room / LETTER_W).to_u64() - 3 } else { 20u64 }
+        }
+        .CodeWheel(by) => code_wheel(mut s, by)
+        .Run => run_query(mut s)
+        .Reload => if s.screen == .Queries { run_query(mut s) } else if s.tables.len() == 0 { if s.session != 0 { list_tables(mut s) } } else if s.fields.len() == 0 {
             // Reading the columns failed, so start this table over.
             if s.table is .Some(open) { open_table(mut s, open) }
         } else { load_rows(mut s) }
-        .Stop => if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+        .Stop => {
+            if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+            if s.wants_query != 0 { bloodql.db.Engines.cancel(s.session, s.wants_query) }
+        }
         .Sidebar => s.sidebar = !s.sidebar
         .Tick => {
             let next = s.at + s.auto
@@ -349,6 +398,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
         r.font(bloodql.theme.SANS_MEDIUM, "assets/fonts/IBMPlexSans-Medium.ttf")
         r.font(bloodql.theme.SANS_SEMIBOLD, "assets/fonts/IBMPlexSans-SemiBold.ttf")
         r.font(bloodql.theme.MONO, "assets/fonts/IBMPlexMono-Regular.ttf")
+        let buffer = std.bytes.Bytes.zeroed(1_048_576)
         let wake = bloodql.db.Engines.wake_fd()
         while r.next(
             mut state,
@@ -357,6 +407,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
                     kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {} }
                     capacity: 2048
                 })
+                sh.on_change { info => .Sized { w: info.w, h: info.h } }
                 sh.fd(wake, .Woke)
                 if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
             },
@@ -366,6 +417,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
             if state.copied is .Some(text) {
                 let _ = ui.WindowHost.clipboard_write(r.window_handle(ui.app.Main {}), text)
                 state.copied = .None
+            }
+            if state.paste {
+                state.paste = false
+                let n = ui.WindowHost.clipboard_read(r.window_handle(ui.app.Main {}), mut buffer.slice_mut(0, buffer.len()))
+                let size = if n > buffer.len() { buffer.len() } else { n }
+                if size > 0 { r.send(mut state, ui.app.Main {}, .Pasted(std.text.from_utf8_lossy(buffer.view_of()[0..size])), { mut s, move m, mut c => on(mut s, m, mut c) }) }
             }
         }
         if r.open_error_count() > 0 { return 2 }

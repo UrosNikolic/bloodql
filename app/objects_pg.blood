@@ -1,0 +1,185 @@
+/// What Postgres holds, and what each thing looks like inside.
+namespace bloodql.catalog
+
+/// Schemas and everything in them. See `Object` for what the columns mean.
+const PG_OBJECTS: str = r#"
+with space as (
+    select oid, nspname from pg_catalog.pg_namespace where nspname <> 'information_schema' and nspname !~ '^pg_'
+), extra as (
+    select classid, objid from pg_catalog.pg_depend where deptype in ('e', 'i') and classid in ('pg_catalog.pg_proc'::regclass, 'pg_catalog.pg_type'::regclass, 'pg_catalog.pg_operator'::regclass, 'pg_catalog.pg_collation'::regclass)
+), everything(space, rank, section, form, kind, name, detail, rows, id) as (
+    select nspname, 0, '', '', 'schema', nspname, '', null::bigint, oid from space
+    union all
+    select n.nspname, k.rank, k.section, k.form, k.kind, c.relname,
+        case when c.relispartition then (select p.relname from pg_catalog.pg_inherits i join pg_catalog.pg_class p on p.oid = i.inhparent where i.inhrelid = c.oid limit 1) else '' end,
+        case when c.relkind in ('v', 'f', 'S') or c.reltuples < 0 then null else c.reltuples::bigint end, c.oid
+    from pg_catalog.pg_class c join space n on n.oid = c.relnamespace
+    join (values ('r', false, 1, 'Tables', 't', 'table'), ('p', false, 1, 'Tables', 't', 'partitioned table'), ('r', true, 2, 'Partitions', 't', 'partition'), ('p', true, 2, 'Partitions', 't', 'partition'),
+        ('f', false, 3, 'Foreign tables', 't', 'foreign table'), ('f', true, 2, 'Partitions', 't', 'foreign table'), ('v', false, 4, 'Views', 'v', 'view'), ('m', false, 5, 'Materialized views', 'v', 'materialized view'), ('S', false, 9, 'Sequences', '', 'sequence'))
+        k(relkind, part, rank, section, form, kind) on k.relkind = c.relkind::text and k.part = c.relispartition
+    union all
+    select n.nspname, case p.prokind when 'p' then 7 when 'a' then 8 else 6 end, case p.prokind when 'p' then 'Procedures' when 'a' then 'Aggregates' else 'Functions' end, '',
+        case p.prokind when 'p' then 'procedure' when 'a' then 'aggregate' else 'function' end, p.proname, '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')', null, p.oid
+    from pg_catalog.pg_proc p join space n on n.oid = p.pronamespace where not exists (select 1 from extra e where e.classid = 'pg_catalog.pg_proc'::regclass and e.objid = p.oid)
+    union all
+    select n.nspname, 10, 'Types', '', case y.typtype when 'e' then 'enum' when 'd' then 'domain' when 'r' then 'range' else 'composite type' end, y.typname, case y.typtype when 'e' then 'enum' when 'd' then 'domain' when 'r' then 'range' else 'composite' end, null, y.oid
+    from pg_catalog.pg_type y join space n on n.oid = y.typnamespace left join pg_catalog.pg_class c on c.oid = y.typrelid
+    where (y.typtype in ('e', 'd', 'r') or y.typtype = 'c' and c.relkind = 'c') and not exists (select 1 from extra e where e.classid = 'pg_catalog.pg_type'::regclass and e.objid = y.oid)
+    union all
+    select n.nspname, 11, 'Operators', '', 'operator', o.oprname, '(' || concat_ws(', ', case when o.oprleft <> 0 then pg_catalog.format_type(o.oprleft, null) end, case when o.oprright <> 0 then pg_catalog.format_type(o.oprright, null) end) || ')', null, o.oid
+    from pg_catalog.pg_operator o join space n on n.oid = o.oprnamespace where not exists (select 1 from extra e where e.classid = 'pg_catalog.pg_operator'::regclass and e.objid = o.oid)
+    union all
+    select n.nspname, 12, 'Collations', '', 'collation', o.collname, '', null, o.oid
+    from pg_catalog.pg_collation o join space n on n.oid = o.collnamespace where not exists (select 1 from extra e where e.classid = 'pg_catalog.pg_collation'::regclass and e.objid = o.oid)
+    union all
+    select n.nspname, 13, 'Text search', '', 'text search configuration', o.cfgname, 'configuration', null, o.oid from pg_catalog.pg_ts_config o join space n on n.oid = o.cfgnamespace
+    union all
+    select n.nspname, 13, 'Text search', '', 'text search dictionary', o.dictname, 'dictionary', null, o.oid from pg_catalog.pg_ts_dict o join space n on n.oid = o.dictnamespace
+    union all select '', 20, 'Extensions', '', 'extension', extname, extversion, null, oid from pg_catalog.pg_extension
+    union all select '', 21, 'Foreign servers', '', 'foreign server', srvname, '', null, oid from pg_catalog.pg_foreign_server
+    union all select '', 22, 'Publications', '', 'publication', pubname, '', null, oid from pg_catalog.pg_publication
+    union all select '', 23, 'Subscriptions', '', 'subscription', subname, '', null, oid from pg_catalog.pg_subscription where subdbid = (select oid from pg_catalog.pg_database where datname = current_database())
+    union all select '', 24, 'Event triggers', '', 'event trigger', evtname, evtevent, null, oid from pg_catalog.pg_event_trigger
+    union all select '', 25, 'Roles', '', 'role', rolname, case when rolsuper then 'superuser' when not rolcanlogin then 'group' else '' end, null, oid from pg_catalog.pg_roles where rolname !~ '^pg_'
+    union all select '', 26, 'Tablespaces', '', 'tablespace', spcname, '', null, oid from pg_catalog.pg_tablespace where spcname !~ '^pg_'
+)
+select space, section, form, kind, name, detail, rows, id::text from everything order by space = '', space <> 'public', space, rank, name, detail
+"#
+
+/// A table, view or anything else with columns.
+const PG_RELATION: str = r#"
+with t as (
+    select c.*, n.nspname, pg_catalog.format('%I.%I', n.nspname, c.relname) as path from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.oid = $1::oid
+), col as (
+    select a.attnum, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) as kind, a.attnotnull, a.attidentity, a.attgenerated, pg_catalog.pg_get_expr(d.adbin, d.adrelid) as value,
+        case when a.attcollation <> y.typcollation then (select pg_catalog.quote_ident(collname) from pg_catalog.pg_collation where oid = a.attcollation) end as collation,
+        pg_catalog.col_description(a.attrelid, a.attnum) as note
+    from t join pg_catalog.pg_attribute a on a.attrelid = t.oid and a.attnum > 0 and not a.attisdropped join pg_catalog.pg_type y on y.oid = a.atttypid left join pg_catalog.pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+), con as (
+    select k.oid, k.conname, k.contype, k.convalidated, k.conindid, pg_catalog.pg_get_constraintdef(k.oid) as def from t join pg_catalog.pg_constraint k on k.conrelid = t.oid where k.contype in ('p', 'u', 'f', 'c', 'x')
+), idx as (
+    select i.oid, i.relname, m.amname, x.indisunique, x.indpred is not null as partial, x.indisvalid, pg_catalog.pg_get_indexdef(i.oid) as def, coalesce(u.idx_scan, 0) as scans,
+        exists (select 1 from pg_catalog.pg_constraint k where k.conindid = i.oid and k.contype in ('p', 'u', 'x')) as owned
+    from t join pg_catalog.pg_index x on x.indrelid = t.oid join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_am m on m.oid = i.relam left join pg_catalog.pg_stat_all_indexes u on u.indexrelid = i.oid
+), trg as (
+    select g.tgname, g.tgenabled, pg_catalog.pg_get_triggerdef(g.oid) as def from t join pg_catalog.pg_trigger g on g.tgrelid = t.oid and not g.tgisinternal
+), rul as (
+    select r.rulename, pg_catalog.pg_get_ruledef(r.oid) as def from t join pg_catalog.pg_rewrite r on r.ev_class = t.oid where r.rulename <> '_RETURN'
+), pol as (
+    select p.polname, case p.polcmd when 'r' then 'select' when 'a' then 'insert' when 'w' then 'update' when 'd' then 'delete' else 'all' end as cmd, p.polpermissive,
+        (select string_agg(case when r = 0 then 'public' else pg_catalog.quote_ident(pg_catalog.pg_get_userbyid(r)) end, ', ') from unnest(p.polroles) r) as who,
+        concat(' using (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')', ' with check (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')') as rule
+    from t join pg_catalog.pg_policy p on p.polrelid = t.oid
+), parts as (
+    select string_agg('    ' || line, E',\n' order by a, b) as body from (
+        select 1 as a, attnum::int as b, concat(pg_catalog.quote_ident(attname), ' ', kind, ' collate ' || collation,
+            case when attgenerated = 's' then ' generated always as (' || value || ') stored' when attgenerated <> '' then ' generated always as (' || value || ')' when attidentity = 'a' then ' generated always as identity' when attidentity = 'd' then ' generated by default as identity' else ' default ' || value end,
+            case when attnotnull then ' not null' end) as line from col
+        union all select 2, row_number() over (order by contype <> 'p', conname)::int, 'constraint ' || pg_catalog.quote_ident(conname) || ' ' || def from con) lines
+), script as (
+    select concat_ws(E'\n\n',
+        case when t.relkind in ('v', 'm') then concat('create ', case t.relkind when 'm' then 'materialized view ' else 'view ' end, t.path, ' as', E'\n', pg_catalog.pg_get_viewdef(t.oid, true))
+        when t.relispartition then concat('create table ', t.path, ' partition of ', (select i.inhparent::regclass from pg_catalog.pg_inherits i where i.inhrelid = t.oid limit 1), E'\n', pg_catalog.pg_get_expr(t.relpartbound, t.oid), ' partition by ' || pg_catalog.pg_get_partkeydef(t.oid), ';')
+        else concat('create ', case when t.relpersistence = 'u' then 'unlogged ' end, case when t.relkind = 'f' then 'foreign ' end, 'table ', t.path, ' (', E'\n' || (select body from parts) || E'\n', ')',
+            ' partition by ' || pg_catalog.pg_get_partkeydef(t.oid), ' with (' || array_to_string(t.reloptions, ', ') || ')',
+            (select ' server ' || pg_catalog.quote_ident(s.srvname) || coalesce(' options (' || (select string_agg(pg_catalog.quote_ident(option_name) || ' ' || pg_catalog.quote_literal(option_value), ', ') from pg_catalog.pg_options_to_table(f.ftoptions)) || ')', '')
+                from pg_catalog.pg_foreign_table f join pg_catalog.pg_foreign_server s on s.oid = f.ftserver where f.ftrelid = t.oid), ';') end,
+        (select string_agg(def || ';', E'\n' order by relname) from idx where not owned),
+        (select string_agg(def || ';', E'\n' order by tgname) from trg),
+        (select string_agg(def, E'\n' order by rulename) from rul),
+        case when t.relrowsecurity then concat('alter table ', t.path, ' enable row level security;') end,
+        case when t.relforcerowsecurity then concat('alter table ', t.path, ' force row level security;') end,
+        (select string_agg(concat('create policy ', pg_catalog.quote_ident(polname), ' on ', t.path, case when not polpermissive then ' as restrictive' end, ' for ', cmd, ' to ', who, rule, ';'), E'\n' order by polname) from pol),
+        case when pg_catalog.obj_description(t.oid, 'pg_class') is not null then concat('comment on ', case t.relkind when 'v' then 'view ' when 'm' then 'materialized view ' when 'f' then 'foreign table ' else 'table ' end, t.path, ' is ', pg_catalog.quote_literal(pg_catalog.obj_description(t.oid, 'pg_class')), ';') end,
+        (select string_agg(concat('comment on column ', t.path, '.', pg_catalog.quote_ident(attname), ' is ', pg_catalog.quote_literal(note), ';'), E'\n' order by attnum) from col where note is not null)) as text from t
+), everything(rank, at, section, name, kind, detail, value, note) as (
+    select 1, attnum::bigint, 'Columns', attname::text, kind, concat_ws(', ', case when attnotnull then 'required' end, case attidentity when 'a' then 'always numbered' when 'd' then 'numbered' end, case when attgenerated <> '' then 'computed' end, 'collation ' || collation), value, note from col
+    union all
+    select 2, row_number() over (order by position(contype::text in 'pufxc'), conname), 'Keys and rules', conname, case contype when 'p' then 'primary key' when 'u' then 'unique' when 'f' then 'foreign key' when 'c' then 'check' else 'exclusion' end, case when not convalidated then 'not checked yet' end, def, pg_catalog.obj_description(oid, 'pg_constraint') from con
+    union all
+    select 3, row_number() over (order by relname), 'Indexes', relname, amname, concat_ws(', ', case when indisunique then 'unique' end, case when partial then 'partial' end, case when not indisvalid then 'broken' end, pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(oid)), case scans when 0 then 'never used' when 1 then 'used once' else 'used ' || scans || ' times' end), def, pg_catalog.obj_description(oid, 'pg_class') from idx
+    union all
+    select 4, row_number() over (order by tgname), 'Triggers', tgname, '', case tgenabled when 'D' then 'off' when 'R' then 'on replicas only' when 'A' then 'always' end, def, null from trg
+    union all
+    select 5, row_number() over (order by rulename), 'Rewrite rules', rulename, '', '', def, null from rul
+    union all
+    select 6, row_number() over (order by polname), 'Row policies', polname, cmd, concat(case when polpermissive then 'permissive' else 'restrictive' end, ', to ', who), trim(rule), null from pol
+    union all
+    select 7, row_number() over (order by c.relname), 'Partitions', c.relname, '', pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(c.oid)), pg_catalog.pg_get_expr(c.relpartbound, c.oid), null from t join pg_catalog.pg_inherits i on i.inhparent = t.oid join pg_catalog.pg_class c on c.oid = i.inhrelid where t.relkind = 'p'
+    union all
+    select 8, row_number() over (order by g.who), 'Access', g.who, '', '', g.what, null from (select coalesce(r.rolname, 'everyone') as who, string_agg(lower(a.privilege_type), ', ' order by a.privilege_type) as what
+        from t cross join lateral pg_catalog.aclexplode(coalesce(t.relacl, pg_catalog.acldefault('r', t.relowner))) a left join pg_catalog.pg_roles r on r.oid = a.grantee group by r.rolname) g
+    union all
+    select 8, 1000 + row_number() over (order by a.attnum, r.rolname), 'Access', coalesce(r.rolname, 'everyone'), '', 'only ' || a.attname, string_agg(lower(x.privilege_type), ', ' order by x.privilege_type), null from t join pg_catalog.pg_attribute a on a.attrelid = t.oid and a.attacl is not null cross join lateral pg_catalog.aclexplode(a.attacl) x left join pg_catalog.pg_roles r on r.oid = x.grantee group by r.rolname, a.attname, a.attnum
+    union all
+    select 9, x.at, 'Storage', x.name, '', '', x.value, null from t left join pg_catalog.pg_stat_all_tables u on u.relid = t.oid cross join lateral (values
+        (1, 'Owner', pg_catalog.pg_get_userbyid(t.relowner)::text), (2, 'Table size', case when t.relkind in ('r', 'm', 'p') then pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(t.oid)) end), (3, 'Index size', case when t.relkind in ('r', 'm', 'p') then pg_catalog.pg_size_pretty(pg_catalog.pg_indexes_size(t.oid)) end),
+        (4, 'Dead rows', u.n_dead_tup::text), (5, 'Last vacuum', to_char(greatest(u.last_vacuum, u.last_autovacuum), 'YYYY-MM-DD HH24:MI:SS')), (6, 'Last analyze', to_char(greatest(u.last_analyze, u.last_autoanalyze), 'YYYY-MM-DD HH24:MI:SS')),
+        (7, 'Tablespace', (select spcname::text from pg_catalog.pg_tablespace where oid = t.reltablespace)), (8, 'Partitioned by', pg_catalog.pg_get_partkeydef(t.oid)),
+        (9, 'Partition of', (select i.inhparent::regclass::text from pg_catalog.pg_inherits i where i.inhrelid = t.oid and t.relispartition limit 1)),
+        (10, 'Inherits', (select string_agg(i.inhparent::regclass::text, ', ') from pg_catalog.pg_inherits i where i.inhrelid = t.oid and not t.relispartition)),
+        (11, 'Row security', case when t.relrowsecurity then case when t.relforcerowsecurity then 'on, for the owner too' else 'on' end end),
+        (12, 'Written to the log', case t.relpersistence when 'u' then 'no' end), (13, 'Options', array_to_string(t.reloptions, ', ')), (14, 'Note', pg_catalog.obj_description(t.oid, 'pg_class'))) x(at, name, value) where x.value is not null
+    union all
+    select 10, 0, 'Definition', '', '', '', text, null from script
+)
+select section, name, kind, detail, value, note from everything order by rank, at
+"#
+
+/// Each kind that has no columns. They all give rows of a name and a value, and one with the definition.
+priv fn pg_other(kind: str) -> str {
+    match kind {
+        "function" => PG_ROUTINE
+        "procedure" => PG_ROUTINE
+        "aggregate" => PG_ROUTINE
+        "sequence" => r#"select pg_catalog.format('create sequence %I.%I as %s', n.nspname, c.relname, pg_catalog.format_type(s.seqtypid, null)) || pg_catalog.format(E'\n    increment %s minvalue %s maxvalue %s start %s cache %s%s;', s.seqincrement, s.seqmin, s.seqmax, s.seqstart, s.seqcache, case when s.seqcycle then ' cycle' else '' end),
+            array['Owner', pg_catalog.pg_get_userbyid(c.relowner)::text, 'Last value', case when pg_catalog.has_sequence_privilege(c.oid, 'select, usage') then coalesce(pg_catalog.pg_sequence_last_value(c.oid)::text, 'not used yet') end, 'Used by', (select d.refobjid::regclass || '.' || a.attname from pg_catalog.pg_depend d join pg_catalog.pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid where d.objid = c.oid and d.deptype in ('a', 'i') and d.classid = 'pg_catalog.pg_class'::regclass and d.refobjsubid > 0 limit 1), 'Note', pg_catalog.obj_description(c.oid, 'pg_class')]
+            from pg_catalog.pg_sequence s join pg_catalog.pg_class c on c.oid = s.seqrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.oid = $1::oid"#
+        "enum" => r#"select pg_catalog.format(E'create type %I.%I as enum (\n    %s\n);', n.nspname, t.typname, (select string_agg(pg_catalog.quote_literal(enumlabel), E',\n    ' order by enumsortorder) from pg_catalog.pg_enum where enumtypid = t.oid)),
+            array['Owner', pg_catalog.pg_get_userbyid(t.typowner)::text, 'Note', pg_catalog.obj_description(t.oid, 'pg_type')] from pg_catalog.pg_type t join pg_catalog.pg_namespace n on n.oid = t.typnamespace where t.oid = $1::oid"#
+        "domain" => r#"select concat(pg_catalog.format('create domain %I.%I as %s', n.nspname, t.typname, pg_catalog.format_type(t.typbasetype, t.typtypmod)), ' default ' || t.typdefault, case when t.typnotnull then ' not null' end,
+            (select string_agg(pg_catalog.format(E'\n    constraint %I %s', conname, pg_catalog.pg_get_constraintdef(oid)), '' order by conname) from pg_catalog.pg_constraint where contypid = t.oid and contype = 'c'), ';'),
+            array['Owner', pg_catalog.pg_get_userbyid(t.typowner)::text, 'Note', pg_catalog.obj_description(t.oid, 'pg_type')] from pg_catalog.pg_type t join pg_catalog.pg_namespace n on n.oid = t.typnamespace where t.oid = $1::oid"#
+        "composite type" => r#"select pg_catalog.format(E'create type %I.%I as (\n    %s\n);', n.nspname, t.typname, (select string_agg(pg_catalog.format('%I %s', attname, pg_catalog.format_type(atttypid, atttypmod)), E',\n    ' order by attnum) from pg_catalog.pg_attribute where attrelid = t.typrelid and attnum > 0 and not attisdropped)),
+            array['Owner', pg_catalog.pg_get_userbyid(t.typowner)::text, 'Note', pg_catalog.obj_description(t.oid, 'pg_type')] from pg_catalog.pg_type t join pg_catalog.pg_namespace n on n.oid = t.typnamespace where t.oid = $1::oid"#
+        "range" => r#"select pg_catalog.format('create type %I.%I as range (subtype = %s, multirange_type_name = %I);', n.nspname, t.typname, pg_catalog.format_type(r.rngsubtype, null), (select typname from pg_catalog.pg_type where oid = r.rngmultitypid)),
+            array['Owner', pg_catalog.pg_get_userbyid(t.typowner)::text, 'Note', pg_catalog.obj_description(t.oid, 'pg_type')] from pg_catalog.pg_type t join pg_catalog.pg_namespace n on n.oid = t.typnamespace join pg_catalog.pg_range r on r.rngtypid = t.oid where t.oid = $1::oid"#
+        "operator" => r#"select concat(pg_catalog.format('create operator %I.%s (', n.nspname, o.oprname), E'\n    function = ', o.oprcode, case when o.oprleft <> 0 then E',\n    leftarg = ' || pg_catalog.format_type(o.oprleft, null) end, case when o.oprright <> 0 then E',\n    rightarg = ' || pg_catalog.format_type(o.oprright, null) end, case when o.oprcanhash then E',\n    hashes' end, case when o.oprcanmerge then E',\n    merges' end, E'\n);'),
+            array['Owner', pg_catalog.pg_get_userbyid(o.oprowner)::text, 'Returns', pg_catalog.format_type(o.oprresult, null), 'Note', pg_catalog.obj_description(o.oid, 'pg_operator')] from pg_catalog.pg_operator o join pg_catalog.pg_namespace n on n.oid = o.oprnamespace where o.oid = $1::oid"#
+        "collation" => r#"select concat(pg_catalog.format('create collation %I.%I (', n.nspname, c.collname), 'provider = ', case c.collprovider when 'i' then 'icu' when 'b' then 'builtin' else 'libc' end, ', locale = ' || pg_catalog.quote_literal(coalesce(c.collcollate, to_jsonb(c) ->> 'colllocale', to_jsonb(c) ->> 'colliculocale')), case when not c.collisdeterministic then ', deterministic = false' end, ');'),
+            array['Owner', pg_catalog.pg_get_userbyid(c.collowner)::text, 'Version', c.collversion, 'Note', pg_catalog.obj_description(c.oid, 'pg_collation')] from pg_catalog.pg_collation c join pg_catalog.pg_namespace n on n.oid = c.collnamespace where c.oid = $1::oid"#
+        "text search configuration" => r#"select concat(pg_catalog.format('create text search configuration %I.%I (parser = %s);', n.nspname, c.cfgname, p.prsname),
+            (select string_agg(pg_catalog.format(E'\nalter text search configuration %I.%I add mapping for %s with %s;', n.nspname, c.cfgname, y.alias, m.dicts), '' order by y.alias) from (select maptokentype, string_agg(mapdict::regdictionary::text, ', ' order by mapseqno) as dicts from pg_catalog.pg_ts_config_map where mapcfg = c.oid group by maptokentype) m join pg_catalog.ts_token_type(c.cfgparser) y on y.tokid = m.maptokentype)),
+            array['Owner', pg_catalog.pg_get_userbyid(c.cfgowner)::text, 'Note', pg_catalog.obj_description(c.oid, 'pg_ts_config')] from pg_catalog.pg_ts_config c join pg_catalog.pg_namespace n on n.oid = c.cfgnamespace join pg_catalog.pg_ts_parser p on p.oid = c.cfgparser where c.oid = $1::oid"#
+        "text search dictionary" => r#"select concat(pg_catalog.format('create text search dictionary %I.%I (template = %s', n.nspname, d.dictname, m.tmplname), ', ' || d.dictinitoption, ');'),
+            array['Owner', pg_catalog.pg_get_userbyid(d.dictowner)::text, 'Note', pg_catalog.obj_description(d.oid, 'pg_ts_dict')] from pg_catalog.pg_ts_dict d join pg_catalog.pg_namespace n on n.oid = d.dictnamespace join pg_catalog.pg_ts_template m on m.oid = d.dicttemplate where d.oid = $1::oid"#
+        "extension" => r#"select pg_catalog.format('create extension %I with schema %I version %L;', e.extname, n.nspname, e.extversion),
+            array['Owner', pg_catalog.pg_get_userbyid(e.extowner)::text, 'Newest version here', (select default_version from pg_catalog.pg_available_extensions where name = e.extname), 'Note', pg_catalog.obj_description(e.oid, 'pg_extension')] from pg_catalog.pg_extension e join pg_catalog.pg_namespace n on n.oid = e.extnamespace where e.oid = $1::oid"#
+        "foreign server" => r#"select concat(pg_catalog.format('create server %I', s.srvname), ' type ' || pg_catalog.quote_literal(s.srvtype), ' version ' || pg_catalog.quote_literal(s.srvversion), pg_catalog.format(' foreign data wrapper %I', w.fdwname),
+            ' options (' || (select string_agg(pg_catalog.quote_ident(option_name) || ' ' || case when option_name ilike '%pass%' then '''hidden''' else pg_catalog.quote_literal(option_value) end, ', ') from pg_catalog.pg_options_to_table(s.srvoptions)) || ')', ';'),
+            array['Owner', pg_catalog.pg_get_userbyid(s.srvowner)::text, 'Note', pg_catalog.obj_description(s.oid, 'pg_foreign_server')] from pg_catalog.pg_foreign_server s join pg_catalog.pg_foreign_data_wrapper w on w.oid = s.srvfdw where s.oid = $1::oid"#
+        "publication" => r#"select concat(pg_catalog.format('create publication %I', p.pubname), case when p.puballtables then ' for all tables' else ' for table ' || (select string_agg(pg_catalog.format('%I.%I', schemaname, tablename), ', ' order by schemaname, tablename) from pg_catalog.pg_publication_tables where pubname = p.pubname) end,
+            pg_catalog.format(' with (publish = %L);', concat_ws(', ', case when p.pubinsert then 'insert' end, case when p.pubupdate then 'update' end, case when p.pubdelete then 'delete' end, case when p.pubtruncate then 'truncate' end))),
+            array['Owner', pg_catalog.pg_get_userbyid(p.pubowner)::text, 'Note', pg_catalog.obj_description(p.oid, 'pg_publication')] from pg_catalog.pg_publication p where p.oid = $1::oid"#
+        "subscription" => r#"select pg_catalog.format('create subscription %I connection ''hidden'' publication %s;', s.subname, array_to_string(s.subpublications, ', ')),
+            array['Owner', pg_catalog.pg_get_userbyid(s.subowner)::text, 'On', case when s.subenabled then 'yes' else 'no' end, 'Slot', s.subslotname::text] from pg_catalog.pg_subscription s where s.oid = $1::oid"#
+        "event trigger" => r#"select concat(pg_catalog.format('create event trigger %I on %s', e.evtname, e.evtevent), ' when tag in (' || (select string_agg(pg_catalog.quote_literal(x), ', ') from unnest(e.evttags) x) || ')', ' execute function ', e.evtfoid::regproc, '();'),
+            array['Owner', pg_catalog.pg_get_userbyid(e.evtowner)::text, 'On', case e.evtenabled when 'D' then 'no' else 'yes' end, 'Note', pg_catalog.obj_description(e.oid, 'pg_event_trigger')] from pg_catalog.pg_event_trigger e where e.oid = $1::oid"#
+        "role" => r#"select concat(pg_catalog.format('create role %I', r.rolname), case when r.rolcanlogin then ' login' end, case when r.rolsuper then ' superuser' end, case when r.rolcreatedb then ' createdb' end, case when r.rolcreaterole then ' createrole' end, case when r.rolreplication then ' replication' end, case when r.rolbypassrls then ' bypassrls' end, case when not r.rolinherit then ' noinherit' end, case when r.rolconnlimit >= 0 then ' connection limit ' || r.rolconnlimit end, ';'),
+            array['Member of', (select string_agg(pg_catalog.pg_get_userbyid(roleid), ', ') from pg_catalog.pg_auth_members where member = r.oid), 'Members', (select string_agg(pg_catalog.pg_get_userbyid(member), ', ') from pg_catalog.pg_auth_members where roleid = r.oid), 'Expires', r.rolvaliduntil::text, 'Settings', array_to_string(r.rolconfig, ', '), 'Note', pg_catalog.shobj_description(r.oid, 'pg_authid')] from pg_catalog.pg_roles r where r.oid = $1::oid"#
+        "tablespace" => r#"select pg_catalog.format('create tablespace %I location %L;', s.spcname, pg_catalog.pg_tablespace_location(s.oid)), array['Owner', pg_catalog.pg_get_userbyid(s.spcowner)::text, 'Note', pg_catalog.shobj_description(s.oid, 'pg_tablespace')] from pg_catalog.pg_tablespace s where s.oid = $1::oid"#
+        _ => ""
+    }
+}
+
+const PG_ROUTINE: str = r#"select case when p.prokind = 'a' then concat(pg_catalog.format('create aggregate %I.%I(%s) (', n.nspname, p.proname, pg_catalog.pg_get_function_identity_arguments(p.oid)), E'\n    sfunc = ', g.aggtransfn, E',\n    stype = ', pg_catalog.format_type(g.aggtranstype, null), case when g.aggfinalfn <> 0 then E',\n    finalfunc = ' || g.aggfinalfn end, E',\n    initcond = ' || pg_catalog.quote_literal(g.agginitval), E'\n);') else pg_catalog.pg_get_functiondef(p.oid) end,
+    array['Owner', pg_catalog.pg_get_userbyid(p.proowner)::text, 'Returns', pg_catalog.pg_get_function_result(p.oid), 'Language', l.lanname::text, 'Result', case p.provolatile when 'i' then 'always the same for the same input' when 's' then 'the same within one statement' when 'v' then case p.prokind when 'p' then null else 'may differ every time' end end,
+        'Runs as', case when p.prosecdef then 'its owner' else 'whoever calls it' end, 'Parallel', case p.proparallel when 's' then 'safe' when 'r' then 'restricted' else 'unsafe' end,
+        'May be called by', (select string_agg(distinct coalesce(pg_catalog.pg_get_userbyid(nullif(a.grantee, 0)), 'everyone'), ', ') from pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a), 'Note', pg_catalog.obj_description(p.oid, 'pg_proc')]
+    from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace join pg_catalog.pg_language l on l.oid = p.prolang left join pg_catalog.pg_aggregate g on g.aggfnoid = p.oid where p.oid = $1::oid"#
+
+fn pg_inside(kind: str) -> str {
+    let other = pg_other(kind)
+    if other == "" { return PG_RELATION.clone() }
+    "with x(script, pairs) as ($other) select 'About', x.pairs[2 * i - 1], '', '', x.pairs[2 * i], null from x, generate_series(1, array_length(x.pairs, 1) / 2) i where x.pairs[2 * i] is not null union all select 'Definition', '', '', '', script, null from x"
+}

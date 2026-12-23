@@ -1,0 +1,328 @@
+"""Measures the real app on a private, off-screen Wayland display.
+
+Every number comes from outside the app. Frame times are read from the Wayland messages it
+sends, and memory from the kernel, so the app cannot flatter itself.
+"""
+
+import datetime
+import glob
+import json
+import os
+import re
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP = os.path.join(ROOT, "build", "bloodql")
+WIDTH, HEIGHT, HERTZ = 1440, 900, 120
+
+# Where things are in a 1440 x 900 window.
+ROW_4 = (700, 401)
+ORDERS_IN_TREE = (180, 188)
+SCROLLBAR_X = 1425
+TRACK_TOP, TRACK_BOTTOM = 128, 855
+TABLE = (320, 130, 1400, 850)
+COLUMN_LIST = (80, 205, 290, 370)
+
+results = []
+
+
+def check(name, value, limit, unit):
+    passed = value <= limit
+    results.append({"name": name, "value": value, "limit": limit, "unit": unit, "passed": passed})
+    print(f"{'pass' if passed else 'FAIL'}  {name:<44} {value:>8} {unit}  (at most {limit})", flush=True)
+
+
+def confirm(name, passed):
+    results.append({"name": name, "passed": bool(passed)})
+    print(f"{'pass' if passed else 'FAIL'}  {name}", flush=True)
+
+
+class Display:
+    """A headless sway with its own runtime folder, so the desktop is never touched."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        config = os.path.join(folder, "sway.conf")
+        with open(config, "w") as f:
+            f.write(f"output HEADLESS-1 mode --custom {WIDTH}x{HEIGHT}@{HERTZ}Hz\n")
+            f.write("default_border none\nxwayland disable\n")
+        self.env = {
+            **os.environ,
+            "XDG_RUNTIME_DIR": folder,
+            "WLR_BACKENDS": "headless",
+            "WLR_LIBINPUT_NO_DEVICES": "1",
+        }
+        for name in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK"):
+            self.env.pop(name, None)
+        self.log = open(os.path.join(folder, "sway.log"), "w")
+        self.process = subprocess.Popen(["sway", "-c", config], env=self.env, stdout=self.log, stderr=self.log)
+        self.socket = self.wait_for("wayland-?")
+        self.env["WAYLAND_DISPLAY"] = os.path.basename(self.socket)
+        self.env["SWAYSOCK"] = self.wait_for("sway-ipc*")
+        time.sleep(0.3)
+
+    def wait_for(self, pattern):
+        for _ in range(100):
+            found = glob.glob(os.path.join(self.folder, pattern))
+            if found:
+                return found[0]
+            time.sleep(0.05)
+        raise SystemExit("The off-screen display did not start.")
+
+    def refresh(self):
+        out = subprocess.run(["swaymsg", "-t", "get_outputs", "-r"], env=self.env, capture_output=True, text=True)
+        return json.loads(out.stdout)[0]["current_mode"]["refresh"] / 1000
+
+    def picture(self):
+        return Picture(subprocess.run(["grim", "-t", "ppm", "-"], env=self.env, capture_output=True).stdout)
+
+    def keys(self, *names):
+        command = ["wtype", "-s", "150"]
+        for name in names:
+            command += ["-k", name, "-s", "60"]
+        subprocess.run(command, env=self.env, check=True)
+
+    def close(self):
+        self.process.terminate()
+        self.process.wait()
+        self.log.close()
+
+
+class Picture:
+    def __init__(self, ppm):
+        head = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", ppm)
+        self.width = int(head[1])
+        self.pixels = ppm[head.end():]
+
+    def at(self, x, y):
+        i = (y * self.width + x) * 3
+        return tuple(self.pixels[i:i + 3])
+
+    def area(self, left, top, right, bottom):
+        return [self.pixels[(y * self.width + left) * 3:(y * self.width + right) * 3] for y in range(top, bottom)]
+
+    def thumb_middle(self):
+        """The middle of the scrollbar's thumb, found by its lighter colour."""
+        lit = [y for y in range(TRACK_TOP, TRACK_BOTTOM) if min(self.at(SCROLLBAR_X, y)) > 0x40]
+        return (lit[0] + lit[-1]) / 2 if lit else -1
+
+
+class Mouse:
+    """A virtual pointer, speaking just enough of the Wayland protocol to move, press and scroll."""
+
+    def __init__(self, display):
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.connect(display.socket)
+        self.send(1, 1, struct.pack("<I", 2))
+        self.send(1, 0, struct.pack("<I", 3))
+        time.sleep(0.2)
+        data = self.socket.recv(1 << 16)
+        at, names = 0, {}
+        while at < len(data):
+            target, opcode, size = struct.unpack_from("<IHH", data, at)
+            if target == 2 and opcode == 0:
+                name, length = struct.unpack_from("<II", data, at + 8)
+                names[data[at + 16:at + 15 + length].decode()] = name
+            at += size
+        manager = b"zwlr_virtual_pointer_manager_v1\0"
+        self.send(2, 0, struct.pack("<II", names[manager[:-1].decode()], len(manager)) + manager + struct.pack("<II", 1, 4))
+        self.send(4, 0, struct.pack("<II", 0, 5))
+        time.sleep(0.2)
+
+    def send(self, target, opcode, body=b""):
+        self.socket.sendall(struct.pack("<IHH", target, opcode, 8 + len(body)) + body)
+
+    @staticmethod
+    def now():
+        return int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+    def move(self, x, y):
+        self.send(5, 1, struct.pack("<IIIII", self.now(), x, y, WIDTH, HEIGHT))
+        self.send(5, 4)
+
+    def button(self, down):
+        self.send(5, 2, struct.pack("<III", self.now(), 272, down))
+        self.send(5, 4)
+
+    def click(self, x, y):
+        self.move(x - 1, y)
+        self.move(x, y)
+        time.sleep(0.05)
+        self.button(1)
+        self.button(0)
+        time.sleep(0.25)
+
+    def wheel(self, amount):
+        self.send(5, 5, struct.pack("<I", 0))
+        self.send(5, 3, struct.pack("<IIi", self.now(), 0, int(amount * 256)))
+        self.send(5, 4)
+
+
+class Run:
+    """One run of the app, with its Wayland messages kept for timing."""
+
+    def __init__(self, display, *arguments):
+        self.path = os.path.join(display.folder, "messages.log")
+        self.log = open(self.path, "w")
+        self.started = time.time()
+        self.process = subprocess.Popen(
+            [APP, *arguments],
+            cwd=ROOT,
+            env={**display.env, "WAYLAND_DEBUG": "client"},
+            stdout=subprocess.DEVNULL,
+            stderr=self.log,
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.terminate()
+        self.process.wait()
+        self.log.close()
+
+    def alive(self):
+        return self.process.poll() is None
+
+    def frames(self):
+        """When each picture reached the display, in milliseconds since the app was started."""
+        midnight = datetime.datetime.fromtimestamp(self.started, datetime.timezone.utc).replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+        out, attached = [], False
+        with open(self.path, errors="replace") as lines:
+            for line in lines:
+                if ".attach(wl_buffer" in line:
+                    attached = True
+                elif attached and ".commit(" in line:
+                    stamp = re.match(r"\[(\d+):(\d+):(\d+\.\d+)\]", line)
+                    if stamp:
+                        seconds = int(stamp[1]) * 3600 + int(stamp[2]) * 60 + float(stamp[3])
+                        since = (midnight + seconds - self.started) * 1000
+                        out.append(since if since >= 0 else since + 86_400_000)
+                        attached = False
+        return out
+
+    def processor_seconds(self):
+        with open(f"/proc/{self.process.pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    def memory(self):
+        """Its own share of memory and its graphics memory, in MB."""
+        with open(f"/proc/{self.process.pid}/smaps_rollup") as f:
+            own = int(re.search(r"^Pss:\s+(\d+)", f.read(), re.M)[1])
+        clients = {}
+        for path in glob.glob(f"/proc/{self.process.pid}/fdinfo/*"):
+            try:
+                with open(path) as f:
+                    text = f.read()
+            except OSError:
+                continue
+            client = re.search(r"drm-client-id:\s*(\d+)", text)
+            if client:
+                sizes = re.findall(r"^drm-(?:resident|memory)-(vram|gtt):\s*(\d+) KiB", text, re.M)
+                clients[client[1]] = sum(dict((place, int(size)) for place, size in sizes).values())
+        return round(own / 1024), round(sum(clients.values()) / 1024)
+
+
+def smooth(name, frames, refresh):
+    gaps = sorted(b - a for a, b in zip(frames, frames[1:]))
+    late = sum(1 for gap in gaps if gap > 1.5 * 1000 / refresh)
+    print(f"      {name}, {len(gaps)} frames, middle {statistics.median(gaps):.2f} ms, longest {gaps[-1]:.2f} ms")
+    check(f"{name}, dropped frames", late, 0, "")
+    check(f"{name}, middle frame time", round(statistics.median(gaps), 1), round(1000 / refresh + 0.2, 1), "ms")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
+        display = Display(folder)
+        try:
+            refresh = display.refresh()
+            print(f"Off-screen display at {refresh:.0f} Hz")
+
+            starts = []
+            for _ in range(8):
+                with Run(display) as run:
+                    time.sleep(0.6)
+                    starts.append(run.frames()[0])
+            print(f"      start is {statistics.median(starts):.0f} ms in the middle of 8")
+            check("S2 start, opened recently, slowest of 8", round(max(starts)), 120, "ms")
+
+            with Run(display, "--rows", "1") as run:
+                time.sleep(1)
+                before, drawn = run.processor_seconds(), len(run.frames())
+                time.sleep(3)
+                check("S9 processor use when idle", round((run.processor_seconds() - before) / 3 * 100, 1), 0, "%")
+                check("S9 pictures drawn while idle", len(run.frames()) - drawn, 0, "")
+                own, graphics = run.memory()
+                print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory")
+                check("S3 idle memory, graphics included", own + graphics, 60, "MB")
+
+            with Run(display, "--auto-scroll") as run:
+                time.sleep(9)
+                own, graphics = run.memory()
+                smooth("S5 scrolling by itself", run.frames()[30:], refresh)
+                print(f"      memory is {own} MB plus {graphics} MB of graphics memory")
+                check("S4 memory with 1 million rows", own + graphics, 150, "MB")
+
+            mouse = Mouse(display)
+            with Run(display) as run:
+                time.sleep(1)
+                mouse.move(*ROW_4)
+                first = len(run.frames())
+                until = time.time() + 5
+                while time.time() < until:
+                    mouse.wheel(15)
+                    time.sleep(1 / 240)
+                smooth("S5 scrolling with the wheel", run.frames()[first + 10:-2], refresh)
+
+                before = display.picture()
+                mouse.click(*ROW_4)
+                mouse.move(700, 20)
+                time.sleep(0.2)
+                confirm("Clicking a row selects it", display.picture().at(1300, 401) != before.at(1300, 401))
+
+                display.keys("Home")
+                time.sleep(0.2)
+                start = display.picture().thumb_middle()
+                mouse.move(SCROLLBAR_X, round(start))
+                mouse.button(1)
+                for y in range(round(start), 492, 3):
+                    mouse.move(SCROLLBAR_X, y)
+                    time.sleep(0.005)
+                mouse.move(SCROLLBAR_X, 492)
+                mouse.button(0)
+                time.sleep(0.2)
+                confirm("The scrollbar stays under the pointer", abs(display.picture().thumb_middle() - 492) <= 2)
+
+                display.keys("End")
+                time.sleep(0.2)
+                at_end = display.picture()
+                confirm("End goes to the last row", at_end.thumb_middle() > TRACK_BOTTOM - 25)
+                display.keys("Up", "Prior")
+                time.sleep(0.2)
+                confirm("Up and Page Up move back", display.picture().area(*TABLE) != at_end.area(*TABLE))
+
+                open_tree = display.picture()
+                mouse.click(*ORDERS_IN_TREE)
+                confirm("Clicking a table closes its columns", display.picture().area(*COLUMN_LIST) != open_tree.area(*COLUMN_LIST))
+                confirm("The app is still running", run.alive())
+        finally:
+            display.close()
+
+    if len(sys.argv) > 1:
+        with open(sys.argv[1], "w") as f:
+            json.dump(results, f, indent=2)
+    failed = [r["name"] for r in results if not r["passed"]]
+    print(f"\n{len(results) - len(failed)} of {len(results)} passed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

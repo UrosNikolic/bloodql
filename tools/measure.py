@@ -1460,6 +1460,105 @@ bar "By country" {
 """
 
 
+ARRANGE_BOARD = """board "Desk"
+
+// The first one
+number "One" width 3 height 120 {
+  sql select 11
+}
+
+number "Two" width 3 height 120 {
+  sql select 22
+}
+
+bar "Three" width 6 height 260 {
+  sql select 'a', 4 union all select 'b', 7
+}
+"""
+
+
+def arranging_boards(display, mouse, system, env):
+    """Tiles moved and resized with the mouse, which changes the code."""
+    import sqlite3
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    folder = os.path.join(display.env["BLOODQL_HOME"], "boards")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "Desk.board")
+    with open(path, "w") as f:
+        f.write(ARRANGE_BOARD)
+    file = os.path.join(display.env["BLOODQL_HOME"], "desk.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table things (id integer primary key)")
+
+    def code():
+        time.sleep(1.2)
+        with open(path) as f:
+            return f.read()
+
+    def drag(x, y, to_x, to_y, name=None, end=True):
+        mouse.move(x - 1, y)
+        mouse.move(x, y)
+        time.sleep(0.1)
+        mouse.button(1)
+        for k in range(1, 13):
+            mouse.move(x + (to_x - x) * k // 12, y + (to_y - y) * k // 12)
+            time.sleep(0.02)
+        time.sleep(0.2)
+        if name:
+            picture(name)
+        if end:
+            mouse.button(0)
+            time.sleep(0.3)
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", file], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(*BOARDS_SCREEN)
+        time.sleep(1.0)
+        # Outside of editing nothing can be moved by accident.
+        shown = display.picture().area(1000, 110, 1420, 380)
+        blue = any(row[i + 2] > 200 and row[i] < 90 for row in shown for i in range(0, len(row), 3))
+        drag(380, 200, 900, 200)
+        untouched = blue and code() == ARRANGE_BOARD
+        confirm("BOARD-23", "A board that is only looked at cannot be rearranged", run.alive() and untouched)
+        mouse.click(1396, 68)
+        time.sleep(0.6)
+        picture("arrange")
+        # With the code open the board is 627 wide. One twelfth and its gap take 51.
+        left, twelfth = 329, (647 - 32 + 12) / 12
+        edge = round(left + 3 * twelfth - 12)
+        drag(edge, 170, round(edge + 2 * twelfth), 170, "arrange-wider")
+        wider = code()
+        confirm("BOARD-23", "Pulling the side of a tile changes its width in the code", wider == ARRANGE_BOARD.replace('"One" width 3', '"One" width 5'))
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "z", "-m", "ctrl"], env=display.env, check=True)
+        back = code()
+        confirm("BOARD-23", "One undo takes back the whole pull", back == ARRANGE_BOARD)
+        drag(left + 60, 228, left + 60, 289, "arrange-taller")
+        taller = code()
+        confirm("BOARD-23", "Pulling the bottom of a tile changes its height in the code", taller == ARRANGE_BOARD.replace('"One" width 3 height 120', '"One" width 3 height 180'))
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "z", "-m", "ctrl"], env=display.env, check=True)
+        code()
+        drag(left + 60, 170, left + 250, 180, "arrange-moving")
+        first, second = ARRANGE_BOARD.index("// The first"), ARRANGE_BOARD.index('number "Two"')
+        third = ARRANGE_BOARD.index('bar "Three"')
+        swapped = ARRANGE_BOARD[:first] + ARRANGE_BOARD[second:third].strip() + "\n\n" + ARRANGE_BOARD[first:second].strip() + "\n\n" + ARRANGE_BOARD[third:]
+        now = code()
+        picture("arrange-moved")
+        confirm("BOARD-23", "A moved tile takes its lines and its comment along", now == swapped)
+        drag(left + 60, 170, left + 450, 200, end=False)
+        display.keys("Escape")
+        mouse.button(0)
+        confirm("BOARD-23", "Escape puts a held tile back", run.alive() and code() == swapped)
+
+
 def filtering_boards(display, mouse, system, env):
     """Filters over a board, and a board that refreshes by itself."""
     import datetime
@@ -1833,6 +1932,7 @@ def main():
         (None, comparing_schemas),
         (None, drawing_boards),
         (None, filtering_boards),
+        (None, arranging_boards),
         (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),

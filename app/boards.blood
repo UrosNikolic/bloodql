@@ -11,6 +11,25 @@ pub struct Question { sql: str, place: str, picks: Vec<bloodql.board.Pick> = [],
 /// A tile as it is drawn, at its place on the board.
 pub struct Shot { line: u64, at: bloodql.board.Area, scene: bloodql.board.Scene, asked: bool = false }
 
+/// A tile held by the mouse. `how` is 0 to move it, 1 for its width, 2 for its height and 3 for both.
+pub struct HeldTile {
+    tile: u64
+    how: u64
+    /// Where the press was and where the pointer is, on the whole board.
+    x: f64
+    y: f64
+    nx: f64
+    ny: f64
+    /// A press that has not gone anywhere is still a click.
+    going: bool = false
+    /// The board as it was, the text it has now, and the tiles where they were.
+    program: bloodql.board.Program
+    own: u64
+    text: str
+    all: Vec<bloodql.board.Area>
+    changed: bool = false
+}
+
 pub struct Boards {
     names: Vec<str> = []
     name: str = ""
@@ -42,6 +61,9 @@ pub struct Boards {
     turn: u64 = 0
     /// The tile and the mark under the pointer.
     over: Option<(u64, u64)> = .None
+    /// While editing, the tile under the pointer and what a press there would do.
+    near: Option<(u64, u64)> = .None
+    hold: Option<HeldTile> = .None
 }
 
 /// The text colour with some of the background in it, but never so much that it is hard to read.
@@ -404,6 +426,9 @@ fn table_from(done: bloodql.db.Outcome) -> bloodql.board.Table needs { bloodql.d
     out
 }
 
+/// How wide the board is when its code is closed.
+fn full_room(s: State) -> f64 { (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64() - 2.0 }
+
 /// Where the board lies in the window, and how much of it shows.
 fn board_room(s: State) -> (f64, f64) {
     let w = (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64()
@@ -412,14 +437,14 @@ fn board_room(s: State) -> (f64, f64) {
 }
 
 /// Every tile of a board this wide, and how tall that makes it.
-fn shots_of(b: Boards, w: f64, t: bloodql.board.Tints) -> (Vec<Shot>, f64) {
+fn shots_of(b: Boards, w: f64, full: f64, t: bloodql.board.Tints) -> (Vec<Shot>, f64) {
     let shots: Vec<Shot> = []
     let tall: f64 = 0.0
     let .Some(p) = b.program else { return (shots, tall) }
     let given: Vec<(u64, u64)> = []
     for (line, q) in b.of { if b.asked[q].table is .Some(at) { given.push((line, at)) } }
     let known = bloodql.board.names_with_colors(p, b.own, given, b.tables)
-    for tile in bloodql.board.tiles(p, b.own, w - BOARD_PAD * 2.0) {
+    for tile in bloodql.board.tiles(p, b.own, w - BOARD_PAD * 2.0, full - BOARD_PAD * 2.0) {
         let failed: Option<str> = .None
         for (line, q) in b.of { if b.asked[q].problem != "" { for k in p.lines[tile.line].inside { if k == line { failed = .Some(b.asked[q].problem.clone()) } } } }
         let scene = bloodql.board.paint(p, tile.line, tile.at.w, tile.at.h, given, b.tables, t, known)
@@ -441,7 +466,7 @@ fn draw_boards(mut s: State) {
         s.boards.shots = []
         s.boards.tall = 0.0
         if s.boards.program is .None { return }
-        let (shots, tall) = shots_of(s.boards, w, tints(s.prefs.theme))
+        let (shots, tall) = shots_of(s.boards, w, full_room(s), tints(s.prefs.theme))
         s.boards.shots = move shots
         s.boards.tall = tall
     }
@@ -491,4 +516,109 @@ fn board_at(s: State, x: f64, y: f64) -> Option<(u64, u64)> {
         }
     }
     .None
+}
+
+/// The tile at a place on the board, and what a press there does. Near its right and bottom edge it changes size.
+fn hold_at(s: State, x: f64, y: f64) -> Option<(u64, u64)> {
+    if !s.boards.coding || s.boards.problem is .Some(_) || s.boards.program is .None { return .None }
+    for i in 0..s.boards.shots.len() {
+        let at = s.boards.shots[i].at
+        let (a, b) = (x - at.x, y + s.boards.y - at.y)
+        if a < 0.0 || b < 0.0 || a > at.w + 6.0 || b > at.h + 6.0 { continue }
+        // The narrowest boards have one column, so there is no width to change.
+        let side = a > at.w - 7.0 && full_room(s) - BOARD_PAD * 2.0 >= 560.0
+        let under = b > at.h - 7.0
+        return .Some((i, (if side { 1 } else { 0 }) + (if under { 2 } else { 0 })))
+    }
+    .None
+}
+
+fn take_hold(mut s: State, tile: u64, how: u64, x: f64, y: f64) {
+    let .Some(p) = s.boards.program else { return }
+    if tile >= s.boards.shots.len() || s.code.text != p.text[0..s.boards.own] { return }
+    let all: Vec<bloodql.board.Area> = []
+    for one in s.boards.shots { all.push(one.at) }
+    s.boards.over = .None
+    s.boards.hold = .Some(HeldTile { tile, how, x, y: y + s.boards.y, nx: x, ny: y + s.boards.y, program: p.clone(), own: s.boards.own, text: s.code.text.clone(), all })
+}
+
+/// The size a held tile would have, in twelfths and in points. Nothing for what stays as it is.
+fn held_size(s: State, h: HeldTile) -> (Option<f64>, Option<f64>) {
+    let at = h.all[h.tile]
+    let (w, _tall) = board_room(s)
+    let room = w - BOARD_PAD * 2.0
+    let full = full_room(s) - BOARD_PAD * 2.0
+    let wide = bloodql.board.twelfths(room, full, at.w + h.nx - h.x)
+    let high = std.f64.clamp(std.f64.round((at.h + h.ny - h.y) / 10.0) * 10.0, 40.0, 4000.0)
+    (if h.how % 2 == 1 && wide != bloodql.board.twelfths(room, full, at.w) { .Some(wide) } else { .None }, if h.how >= 2 && std.f64.abs(h.ny - h.y) >= 5.0 { .Some(high) } else { .None })
+}
+
+/// Uses a changed text for the board. The whole drag is one step to undo.
+priv fn rewrite(mut s: State, text: str) -> bool {
+    if s.boards.hold is .None || text == s.code.text { return false }
+    let h = match s.boards.hold { .Some(one) => one.clone(), .None => return false }
+    let fresh = !h.changed
+    h.changed = true
+    h.text = text.clone()
+    s.boards.hold = .Some(move h)
+    s.code.change(text, fresh)
+    read_board(mut s)
+    true
+}
+
+/// Follows the pointer with a held tile. Says whether the code changed.
+fn drag_tile(mut s: State, x: f64, y: f64) -> bool {
+    let h = match s.boards.hold { .Some(one) => one.clone(), .None => return false }
+    // Somebody typed or an agent changed the file meanwhile, and that counts for more.
+    if h.text != s.code.text { s.boards.hold = .None; return false }
+    h.nx = x
+    h.ny = y + s.boards.y
+    if !h.going && std.f64.abs(h.nx - h.x) < 4.0 && std.f64.abs(h.ny - h.y) < 4.0 { return false }
+    h.going = true
+    s.boards.hold = .Some(h.clone())
+    if h.how == 0 { return false }
+    let line = bloodql.board.tile_lines(h.program, h.own)[h.tile]
+    let (wide, high) = held_size(s, h)
+    let text = h.program.text[0..h.own].clone()
+    if wide is .Some(n) { let .Some(next) = bloodql.board.sized(h.program, h.own, line, "width", n) else { return false }; text = move next }
+    if high is .Some(n) {
+        let p = bloodql.board.whole_board(text) catch { _ => return false }
+        let .Some(next) = bloodql.board.sized(p, text.len(), line, "height", n) else { return false }
+        text = move next
+    }
+    rewrite(mut s, text)
+}
+
+/// Where a held tile would go, and the line that shows it.
+fn held_place(h: HeldTile) -> (u64, Option<bloodql.board.Area>) { bloodql.board.landing(h.all, h.tile, h.nx, h.ny) }
+
+/// Lets a held tile go. A press that went nowhere puts the caret at the tile's code.
+fn drop_tile(mut s: State) -> bool {
+    let .Some(h) = s.boards.hold else { return false }
+    let changed = false
+    if h.text == s.code.text {
+        if !h.going {
+            s.code.put(h.program.lines[bloodql.board.tile_lines(h.program, h.own)[h.tile]].from, false)
+            follow(mut s)
+        } else if h.how == 0 {
+            let (to, _line) = held_place(h)
+            if to != h.tile {
+                if bloodql.board.moved(h.program, h.own, h.tile, to) is .Some(text) { changed = rewrite(mut s, text) } else { s.note = "Put each tile on lines of its own to move it." }
+            }
+        }
+    }
+    s.boards.hold = .None
+    s.boards.near = .None
+    changed
+}
+
+/// Puts everything back as it was before the tile was taken.
+fn let_go(mut s: State) -> bool {
+    let changed = match s.boards.hold { .Some(h) => h.changed && h.text == s.code.text, .None => return false }
+    s.boards.hold = .None
+    s.boards.near = .None
+    if !changed { return false }
+    s.code.back()
+    read_board(mut s)
+    true
 }

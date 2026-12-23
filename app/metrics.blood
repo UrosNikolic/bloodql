@@ -1,0 +1,192 @@
+/// Metrics, tiles that join the answers of several queries, and taking ready-made parts apart.
+///
+///   metric revenue sum(total - refunded)
+///   number "Revenue" { sql select {revenue} from orders
+///   }
+///
+///   line "Orders and visits" {
+///     from "Shop"   { sql { select day, orders from sales } }
+///     from "Events" { sql { select day, visits from pages } }
+///   }
+namespace bloodql.board
+
+/// What stands on a board without being a tile.
+pub const NO_TILES: str = " board component let filter metric "
+
+/// The metrics of a board. A mistake in one is found before anything is asked.
+pub fn metrics(p: Program, own: u64) -> Vec<(str, str)> fails { Wrong } {
+    let out: Vec<(str, str)> = []
+    for i in p.top {
+        let l: view Line = p.lines[i]
+        if l.name != "metric" || l.from >= own { continue }
+        if l.raw == "" { fail Wrong { at: l.from, why: "This metric needs what it works out, as in metric ${l.names[0]} sum(total)." } }
+        for (name, _sql) in out { if name == l.names[0] { fail Wrong { at: l.from, why: "There are two metrics called $name." } } }
+        out.push((l.names[0].clone(), l.raw.clone()))
+    }
+    for (name, sql) in out {
+        if with_metrics(sql, out, 0) is .None { fail Wrong { at: 0, why: "The metric $name uses itself." } }
+    }
+    out
+}
+
+/// The SQL with every metric written out. Nothing when they go round in a circle.
+pub fn with_metrics(sql: str, all: [(str, str)], deep: u64) -> Option<str> {
+    if all.len() == 0 { return .Some(sql.clone()) }
+    if deep > all.len() { return .None }
+    let out = ""
+    let from = 0u64
+    let i = 0u64
+    while i < sql.len() {
+        let end = past(sql, i)
+        if end > i { i = end; continue }
+        if sql.byte(i) != '{' { i += 1; continue }
+        let to = i + 1
+        while to < sql.len() && sql.byte(to) != '}' && sql.byte(to) != '\n' { to += 1 }
+        if to >= sql.len() || sql.byte(to) != '}' { i += 1; continue }
+        let name = std.text.trim(sql[i + 1..to]).clone()
+        let found = false
+        for (one, what) in all {
+            if one != name { continue }
+            let .Some(inner) = with_metrics(what, all, deep + 1) else { return .None }
+            found = true
+            out.push(sql[from..i])
+            // In brackets, so that dividing one metric by another means what it says.
+            out.push("($inner)")
+        }
+        i = to + 1
+        if found { from = i }
+    }
+    out.push(sql[from..sql.len()])
+    .Some(out)
+}
+
+/// The blocks of a tile that each bring an answer to join.
+pub fn sources(p: Program, line: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in p.lines[line].inside { if p.lines[i].name == "from" && p.lines[i].block && setting(p, i, "sql") is .Some(_) { out.push(i) } }
+    out
+}
+
+/// The same day or name from two databases, which may write it differently.
+priv fn same_key(v: Val, timed: bool) -> str {
+    let text = text_of(v)
+    if timed { if moment(text) is .Some(n) { return digits(n, 0) } }
+    text
+}
+
+/// Answers side by side. Rows belong together when their first cells are the same, and single values stand
+/// next to each other. Times are put in order, everything else stays in the order it came.
+pub fn joined(parts: [Table]) -> Table {
+    let out = Table {}
+    if parts.len() == 0 { return out }
+    let single = true
+    for one in parts { if one.names.len() != 1 || one.rows > 1 { single = false } }
+    if single {
+        out.rows = 1
+        for one in parts {
+            out.names.push(one.names[0].clone())
+            out.kinds.push(one.kinds[0].clone())
+            out.cells.push(if one.rows > 0 { one.cells[0].clone() } else { .Nothing })
+        }
+        return out
+    }
+    let first: view Table = parts[0]
+    if first.names.len() == 0 { return out }
+    let timed = first.kinds[0] == "time"
+    out.names.push(first.names[0].clone())
+    out.kinds.push(first.kinds[0].clone())
+    let wide = 1u64
+    for one in parts { for c in 1..one.names.len() { out.names.push(one.names[c].clone()); out.kinds.push(one.kinds[c].clone()); wide += 1 } }
+    let keys: std.Map<str, u64> = std.Map.new()
+    let rows: Vec<Vec<Val>> = []
+    let start = 1u64
+    for one in parts {
+        let n = one.names.len()
+        for r in 0..one.rows {
+            if n == 0 { break }
+            let key = same_key(one.cells[r * n], timed)
+            let at = match (try keys.get(key)).ok() { .Some(k) => k, .None => {
+                let fresh: Vec<Val> = [one.cells[r * n].clone()]
+                for _c in 1..wide { fresh.push(.Nothing) }
+                rows.push(move fresh)
+                keys.insert(key.clone(), rows.len() - 1)
+                rows.len() - 1
+            } }
+            for c in 1..n { rows[at][start + c - 1] = one.cells[r * n + c].clone() }
+        }
+        start += if n > 0 { n - 1 } else { 0 }
+    }
+    let order: Vec<(f64, u64)> = []
+    for k in 0..rows.len() { order.push((if timed { moment(text_of(rows[k][0])) ?? 0.0 } else { k.to_f64() }, k)) }
+    order.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) } })
+    for (_when, k) in order { for one in rows[k] { out.cells.push(one.clone()) } }
+    out.rows = rows.len()
+    out
+}
+
+/// The ready-made part behind a tile, also when it was taken apart and is called my_bar or my_bar_2 now.
+pub fn made_from(p: Program, own: u64, name: str) -> str {
+    for i in p.top {
+        let l: view Line = p.lines[i]
+        if l.name != "component" || l.names[0] != name || l.from >= own || !std.text.starts_with(name, "my_") { continue }
+        let rest = name[3..name.len()].clone()
+        while rest.len() > 0 && (digit(rest.byte(rest.len() - 1)) || rest.byte(rest.len() - 1) == '_') { rest = rest[0..rest.len() - 1].clone() }
+        if part(rest) is .Some(_) { return rest }
+    }
+    name.clone()
+}
+
+/// Whether a tile is a ready-made part whose code is not on the board yet.
+pub fn can_take_apart(p: Program, own: u64, line: u64) -> bool {
+    let .Some(made) = component(p, p.lines[line].name) else { return false }
+    p.lines[made].from >= own
+}
+
+/// The code with a copy of the part that a tile is made of, and the tile made from that copy.
+pub fn taken_apart(p: Program, own: u64, line: u64) -> Option<str> {
+    if !can_take_apart(p, own, line) { return .None }
+    let l: view Line = p.lines[line]
+    let .Some(code) = part(l.name) else { return .None }
+    let name = "my_${l.name}"
+    let n = 1u64
+    while component(p, name) is .Some(_) { n += 1; name = "my_${l.name}_$n" }
+    let copy = std.text.replace(code, "component ${l.name} {", "component $name {")
+    let out = "${p.text[0..l.from]}$name${p.text[l.from + l.name.len()..own]}"
+    while out.len() > 0 && out.byte(out.len() - 1) == '\n' { out = out[0..out.len() - 1].clone() }
+    out.push("\n\n$copy")
+    let q = whole_board(out) catch { _ => return .None }
+    if component(q, name) is .None { return .None }
+    .Some(out)
+}
+
+test "BOARD-24 a metric is written once, and changing it changes every query" {
+    let text = "metric revenue sum(total - refunded)\nmetric orders count(*)\nmetric average {revenue} / nullif({orders}, 0)\nnumber \"A\" { sql select {average} as a, '{orders}', x[1] from t -- {orders}\n}"
+    let p = whole_board(text) catch { Wrong { why, .. } => { assert why == ""; return } }
+    let all = metrics(p, text.len()) catch { Wrong { why, .. } => { assert why == ""; return } }
+    assert all.len() == 3
+    assert tile_lines(p, text.len()).len() == 1
+    assert (with_metrics("select {average} as a, '{orders}', x[1] from t -- {orders}", all, 0) ?? "") == "select ((sum(total - refunded)) / nullif((count(*)), 0)) as a, '{orders}', x[1] from t -- {orders}"
+    // What is no metric stays, such as the parameters of ClickHouse.
+    assert (with_metrics("select {p1:String}, {nothing}, {", all, 0) ?? "") == "select {p1:String}, {nothing}, {"
+    for (bad, why) in [("metric a {b}\nmetric b {a}", "The metric a uses itself."), ("metric a 1\nmetric a 2", "There are two metrics called a."), ("metric a", "This metric needs what it works out, as in metric a sum(total).")] {
+        let said = ""
+        let _ = whole_board(bad) catch { Wrong { why: w, .. } => { said = w.clone(); Program {} } }
+        assert "$bad $said" == "$bad $why"
+    }
+}
+
+test "BOARD-25 answers of two databases become one table" {
+    let a = Table { names: ["day", "orders"], kinds: ["time", "number"], cells: [.Text { s: "2026-12-02" }, .Num { n: 5.0 }, .Text { s: "2026-12-01" }, .Num { n: 4.0 }], rows: 2 }
+    let b = Table { names: ["d", "visits", "bots"], kinds: ["time", "number", "number"], cells: [.Text { s: "2026-12-01 00:00:00" }, .Num { n: 90.0 }, .Num { n: 1.0 }, .Text { s: "2026-12-03 00:00:00" }, .Num { n: 80.0 }, .Num { n: 2.0 }], rows: 2 }
+    let t = joined([a.clone(), b])
+    let said: Vec<str> = []
+    for one in t.cells { said.push(text_of(one)) }
+    assert std.text.join(t.names, "|") == "day|orders|visits|bots"
+    assert std.text.join(said, "|") == "2026-12-01|4|90|1|2026-12-02|5|||2026-12-03 00:00:00||80|2"
+    assert t.rows == 3
+    let one = Table { names: ["paid"], kinds: ["number"], cells: [.Num { n: 7.0 }], rows: 1 }
+    let none = Table { names: ["seen"], kinds: ["number"], cells: [], rows: 0 }
+    let two = joined([one, none])
+    assert "${two.rows} ${std.text.join(two.names, "|")} ${text_of(two.cells[0])}${text_of(two.cells[1])}" == "1 paid|seen 7"
+    assert joined([]).rows == 0
+}

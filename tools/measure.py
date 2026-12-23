@@ -522,6 +522,75 @@ def query_editor(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the editor", run.alive())
 
 
+def saved_queries(display, mouse, system, env):
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def click(x, y):
+        mouse.click(x, y)
+        time.sleep(0.4)
+
+    home = display.env["BLOODQL_HOME"]
+    queries = lambda: sorted(n for n in os.listdir(f"{home}/queries") if n.endswith(".sql"))
+    text = "select 1 as one;\n-- é日"
+    with Run(display, "--rows", "200") as run:
+        time.sleep(1)
+        control("2")
+        write(text)
+        time.sleep(0.8)
+        confirm("SAVED-01", "A query is in its file soon after typing", open(f"{home}/queries/Query 1.sql").read() == text)
+        control("Home")
+        control("Return")
+        lines = open(f"{home}/history.tsv").read().splitlines()
+        confirm("SAVED-02", "A run is in the history, and only its owner can read it", len(lines) == 1 and lines[0].endswith("\tok\tselect 1 as one") and os.stat(f"{home}/history.tsv").st_mode & 0o077 == 0)
+        click(355, 68)
+        control("a")
+        write("../evil")
+        display.keys("Return")
+        display.keys("Escape")
+        time.sleep(0.3)
+        confirm("SAVED-03", "A name that is not a file name is refused", queries() == ["Query 1.sql"])
+        click(355, 68)
+        control("a")
+        write("Late orders")
+        display.keys("Return")
+        time.sleep(0.3)
+        confirm("SAVED-03", "Renaming moves the file", queries() == ["Late orders.sql"])
+        control("n")
+        write("select 2")
+        control("Return")
+        control("comma")
+        time.sleep(0.4)
+        drawn = len(run.frames())
+        click(646, 322)
+        light = display.picture()
+        confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
+        click(985, 531)
+        display.keys("Escape")
+        time.sleep(0.4)
+        drawn = len(run.frames())
+        control("comma")
+        time.sleep(0.4)
+        confirm("MOTION-01", "Without motion a sheet appears in one step", len(run.frames()) - drawn <= 3)
+        display.keys("Escape")
+    with Run(display, "--rows", "200") as run:
+        time.sleep(1)
+        confirm("SET-02", "The theme is still there after a restart", sum(display.picture().at(420, 895)) > 600)
+        control("2")
+        control("a")
+        control("c")
+        copied = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+        confirm("SAVED-01", "The query that was open comes back after a restart", copied == "select 2")
+        click(1328, 68)
+        confirm("SAVED-04", "A deleted query is kept aside", queries() == ["Late orders.sql"] and len(os.listdir(f"{home}/queries/deleted")) == 1)
+        confirm("RUN-01", "The app is still running after using saved queries", run.alive())
+
+
 def row_editing(display, mouse, system, env):
     def write(text):
         subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
@@ -777,14 +846,14 @@ def main():
                 check("IDLE-01", "Pictures drawn while idle", len(run.frames()) - drawn, 0, "")
                 own, graphics = run.memory()
                 print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory")
-                check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=110)
+                check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=102)
 
             with Run(display, "--rows", "1000000", "--auto-scroll") as run:
                 time.sleep(9)
                 own, graphics = run.memory()
                 smooth("SCROLL-01", "Scrolling by itself", run.frames()[30:], refresh)
                 print(f"      memory is {own} MB plus {graphics} MB of graphics memory")
-                check("MEM-02", "Memory with 1 million rows", own + graphics, 150, "MB", for_now=275)
+                check("MEM-02", "Memory with 1 million rows", own + graphics, 150, "MB", for_now=260)
 
             mouse = Mouse(display)
             with Run(display) as run:
@@ -805,6 +874,7 @@ def main():
         (None, connect_from_the_window),
         (None, table_tools),
         (None, query_editor),
+        (None, saved_queries),
         (None, row_editing),
         (None, connection_form),
         (None, ask_for_a_password),

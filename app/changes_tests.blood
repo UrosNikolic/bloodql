@@ -166,3 +166,59 @@ test "ALTER-05 rebuilds a SQLite table with its indexes, triggers, links and num
         assert all_of(s, "pragma foreign_key_check") == ""
     }
 }
+
+priv fn rule(schema: str, script: str, kind: str, name: str, columns: [str], to: str) -> Change {
+    let c = make(schema, script, .AddRule, name, to, false)
+    c.kind = kind.clone()
+    for one in columns { c.columns.push(one.clone()) }
+    c
+}
+
+@tag("lab")
+test "ALTER-07 adds keys, checks and links on every engine, and an index without blocking" {
+    provide { bloodql.db.Engines } {
+        for (kind, target) in [
+            (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56414/postgres"), (bloodql.db.Kind.Postgres, "postgres://postgres:lab-only@127.0.0.1:56419/postgres"),
+            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='' user='root' sslmode='disable'"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='' user='root' sslmode='disable'"),
+            (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56424' dbname='default' user='default' sslmode='disable'"), (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='default' user='default' sslmode='disable'"),
+            (bloodql.db.Kind.Sqlite, "file:rules?mode=memory&cache=shared")
+        ] {
+            let s = bloodql.db.Engines.open(kind.number(), target, if kind == .MySql || kind == .ClickHouse { "lab-only" } else { "" }, "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let lite = kind == .Sqlite
+            let ch = kind == .ClickHouse
+            // A name of its own, since the other tests make and drop theirs at the same time.
+            let schema = if lite { "" } else { "rules_test" }
+            let at = if lite { "" } else { "rules_test." }
+            let place = if kind == .Postgres { "schema" } else { "database" }
+            let engine = if ch { " engine = MergeTree order by tuple()" } else { "" }
+            if !lite { runs(s, ["drop $place if exists rules_test${if kind == .Postgres { " cascade" } else { "" }}", "create $place rules_test"]) }
+            let script = "create table t (id int not null, code int, size int, person int)"
+            runs(s, ["create table ${at}people (id int${if ch { "" } else { " primary key" }})$engine", "create table ${at}t (id int not null, code int, size int, person int)$engine", "insert into ${at}people values (1)", "insert into ${at}t values (1, 1, 5, 1)"])
+            let check = rule(schema, script, "check", "sane", [], "size > 0")
+            let list: Vec<Change> = [check.clone()]
+            if !ch { list = [check.clone(), rule(schema, script, "primary key", "t_key", ["id"], ""), rule(schema, script, "unique", "one_code", ["code"], ""), rule(schema, script, "foreign key", "who", ["person"], "${at}people (id)")] }
+            assert "$target ${applies(s, kind, list)}" == "$target "
+            let refuses: Vec<str> = if ch { ["(2, 2, -5, 1)"] } else { ["(2, 2, -5, 1)", "(1, 2, 5, 1)", "(2, 1, 5, 1)", "(2, 2, 5, 9)"] }
+            for values in refuses {
+                let r = did(s, .Plain, [bloodql.db.Statement.of("insert into ${at}t values $values")])
+                assert "$target $values ${r.failure.message != ""}" == "$target $values true"
+                bloodql.db.Engines.free(r.handle)
+            }
+            assert applies(s, kind, [rule(schema, script, "check", "never", [], "size > 100")]) != "" || ch
+            assert all_of(s, "select count(*) from ${at}t") == "1"
+            if kind == .Postgres {
+                let index = make(schema, "", .AddIndex, "later", "", false)
+                index.columns = ["size"]
+                index.gently = true
+                let p = plan([index.clone()], kind)
+                let r = did(s, .Plain, p.work)
+                assert "${r.failure.message} ${p.work[0].sql}" == " create index concurrently \"later\" on \"rules_test\".\"t\" (\"size\")"
+                bloodql.db.Engines.free(r.handle)
+            }
+            if !lite { runs(s, ["drop $place rules_test${if kind == .Postgres { " cascade" } else { "" }}"]) }
+        }
+    }
+    assert plan([rule("", "create table t (a int)", "check", "c", [], "1) , (2")], .Sqlite).problem != ""
+    assert plan([rule("", "", "foreign key", "c", ["a"], "")], .Postgres).problem != ""
+}

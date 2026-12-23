@@ -277,13 +277,14 @@ fn save(mut s: State) needs { bloodql.db.Engines } {
     for i in all { for one in s.edits[i].statements(kind) { work.push(one.clone()) } }
     let mode = bloodql.db.Mode.Whole
     let shapes: Vec<bloodql.changes.Change> = []
-    for i in shaped(s) { shapes.push(s.changes[i].clone()) }
+    for i in staged(s) { shapes.push(s.changes[i].clone()) }
     // Postgres and SQLite save rows and tables together. The other two cannot, so rows go first there.
     s.saving_shape = all.len() == 0
     if shapes.len() > 0 && (all.len() == 0 || kind == .Postgres || kind == .Sqlite) {
         let p = bloodql.changes.plan(shapes, kind)
         if p.problem != "" { s.save_problem = p.problem.clone(); return }
-        mode = p.mode
+        // An index built without blocking cannot be part of a transaction.
+        mode = if shapes[0].gently { .Plain } else { p.mode }
         for one in p.work { work.push(one.clone()) }
     }
     s.tickets += 1
@@ -297,10 +298,12 @@ fn save(mut s: State) needs { bloodql.db.Engines } {
 fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
     let all = mine(s)
     if done.status == .Ok {
+        let stage = staged(s)
         for k in 0..all.len() { let _ = s.edits.remove(all[all.len() - 1 - k]) catch { _ => continue } }
         if shaped(s).len() > 0 {
-            if !s.saving_shape && (kind_of(s) == .MySql || kind_of(s) == .ClickHouse) { save(mut s); return }
-            arrived(mut s, shaped(s).len())
+            if !s.saving_shape && (stage.len() == 0 || kind_of(s) == .MySql || kind_of(s) == .ClickHouse) { save(mut s); return }
+            arrived(mut s, stage)
+            if shaped(s).len() > 0 { save(mut s) }
             return
         }
         s.review = false
@@ -350,8 +353,8 @@ priv fn edit_steps(s: State) -> u64 {
 }
 
 /// Forgets changes to tables that are done, and brings everything on screen up to date.
-priv fn arrived(mut s: State, count: u64) needs { bloodql.db.Engines } {
-    let list = shaped(s)
+priv fn arrived(mut s: State, list: [u64]) needs { bloodql.db.Engines } {
+    let count = list.len
     for k in 0..count {
         let c = s.changes[list[count - 1 - k]].clone()
         let _ = s.changes.remove(list[count - 1 - k]) catch { _ => continue }
@@ -369,7 +372,7 @@ priv fn arrived(mut s: State, count: u64) needs { bloodql.db.Engines } {
 }
 
 priv fn shape_failed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
-    let list = shaped(s)
+    let list = staged(s)
     let kind = kind_of(s)
     let shapes: Vec<bloodql.changes.Change> = []
     for i in list { shapes.push(s.changes[i].clone()) }
@@ -378,8 +381,9 @@ priv fn shape_failed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.
     let step = if done.failure.statement >= before { done.failure.statement - before } else { 0u64 }
     let at = if step < p.of.len() { p.of[step] } else { 0u64 }
     let place = if at < shapes.len() { let (part, _, _) = told(shapes[at]); "${shapes[at].table}${if part == "" { "" } else { ", $part" }}. " } else { "" }
-    let kept = "Nothing was saved."
-    if kind == .MySql || kind == .ClickHouse {
+    let gently = shapes.len() > 0 && shapes[0].gently
+    let kept = if gently { "An unfinished index may be left behind. Delete it before you try again." } else { "Nothing was saved." }
+    if kind == .MySql || kind == .ClickHouse || gently {
         // These two keep every change as it is made. What is done already must not run again.
         let finished: Vec<u64> = []
         for k in 0..shapes.len() {
@@ -391,7 +395,7 @@ priv fn shape_failed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.
         if finished.len() > 0 {
             kept = if finished.len() == 1 { "One change before it was made." } else { "${finished.len()} changes before it were made." }
             s.saving_shape = false
-            arrived(mut s, 0)
+            arrived(mut s, [])
         }
     }
     s.saving_shape = false
@@ -445,6 +449,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let new = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
     let none = ink(mut v, 12.5, bloodql.theme.MONO, t.dim)
     let quiet = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let nudge = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, hover_bg: .Some(t.hover), pad: ui.Insets.xy(12.0, 0.0) })
     let block = v.style(ui.Style { bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(14.0, 10.0) })
     let all = mine(s)
     let shapes = shaped(s)
@@ -454,7 +459,16 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     for i in all { lines += if s.edits[i].act == .Change { s.edits[i].parts.len() } else { 1u64 } }
     lines += shapes.len()
     let about = if kind_of(s) == .ClickHouse { cost(s, all) } else { "" }
-    let room = v.vp().h - (if about == "" { 290.0 } else { 360.0 }) - (if must == "" { 0.0 } else { 90.0 })
+    let heavy = false
+    for i in shapes {
+        let c: view bloodql.changes.Change = s.changes[i]
+        let one = c.cost(kind_of(s))
+        // The same is said once, for a whole table in SQLite.
+        if one == "" || std.text.contains(about, one) { continue }
+        about.push("${if about == "" { "" } else { " " }}$one")
+        if kind_of(s) == .Postgres && c.what == .AddIndex { heavy = true }
+    }
+    let room = v.vp().h - (if about == "" { 290.0 } else if heavy { 420.0 } else { 380.0 }) - (if must == "" { 0.0 } else { 90.0 })
     let need = lines.to_f32() * 36.0 + (if s.review_sql { (all.len() + shapes.len()).to_f32() * 52.0 + 28.0 } else { 0.0 })
     let list_h = if need < room { need } else { room }
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
@@ -544,7 +558,20 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                     }
                 }
             }
-            if about != "" { v.col("about", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", about, .Fill, .Hug, mid) } }
+            if about != "" {
+                v.col("about", ui.Box { gap: 8.0, pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
+                    v.text_box("text", about, .Fill, .Hug, mid)
+                    if heavy {
+                        for i in shapes {
+                            if s.changes[i].what != .AddIndex { continue }
+                            v.row_at("gently", i, ui.Box { w: .Hug, h: fixed(30.0), align: .Center, style: nudge }) { mut v =>
+                                v.on_click(.Gently(i))
+                                v.text("how", if s.changes[i].gently { "Build ${s.changes[i].name} together with the rest" } else { "Build ${s.changes[i].name} without blocking" }, mid)
+                            }
+                        }
+                    }
+                }
+            }
             if must != "" {
                 v.col("must", ui.Box { gap: 8.0, pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
                     v.text_box("text", "This is a production database. Type $must to confirm.", .Fill, .Hug, mid)

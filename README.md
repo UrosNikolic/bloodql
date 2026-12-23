@@ -6,9 +6,12 @@ A desktop database client written in [Blood](https://github.com/anomalyco/blood)
 bin/setup   # once
 bin/run
 bin/test
+bin/measure # speed and memory against the PRD's targets
 ```
 
 What we are building is in [docs/PRD.md](docs/PRD.md).
+
+`bin/measure` opens the app on a private off-screen display, so it never touches your desktop. It needs `sway`, `grim`, `wtype` and Python 3.
 
 It runs on Linux x86_64 and needs Blood 0.0.19 and clang, plus the usual desktop libraries (Wayland, XCB, xkbcommon, HarfBuzz, FreeType, Fontconfig, Vulkan).
 

@@ -257,3 +257,63 @@ test "BOARD-18 a picked day, a text and no choice work in every database" {
         }
     }
 }
+
+/// Runs every query of a board and says what went wrong.
+fn board_mistakes(session: u64, kind: bloodql.db.Kind, text: str) -> str needs { bloodql.db.Engines } {
+    let p = whole_board(text) catch { Wrong { at, why } => return "$why at ${text[at..std.num.min<u64>(at + 60, text.len())]}" }
+    let (of, asked) = bloodql.questions(p, text.len(), [], [])
+    let out = ""
+    let tables: Vec<Table> = []
+    for q in asked {
+        let _ = bloodql.db.run(session, 1, .Read, 100, [bloodql.statement_of(q, kind)])
+        let done = bloodql.db.wait()
+        if done.status != .Ok { out.push("${done.failure.message} in ${q.sql}\n") }
+        tables.push(bloodql.table_from(done))
+        bloodql.db.Engines.free(done.handle)
+    }
+    if out != "" { return out }
+    for tile in tiles(p, text.len(), 1100.0, 1100.0) {
+        let drawn = paint(p, tile.line, tile.at.w, tile.at.h, of, tables, NIGHT, [])
+        if drawn.problem is .Some(e) { out.push("${e.why}\n") }
+    }
+    out
+}
+
+test "BOARD-33 every starter board works in every database, and finds the sales" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_start")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        std.sys.Fs.write_atomic("$dir/shop.db", "")?
+        let all: Vec<(bloodql.db.Kind, str)> = [(.Sqlite, "$dir/shop.db")]
+        for port in 56414..56420 { all.push((.Postgres, "host='127.0.0.1' port='$port' dbname='shop' user='postgres' sslmode='disable'")) }
+        for port in [56480u64, 56484, 56490] { all.push((.MySql, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'")) }
+        for port in [56424u64, 56426] { all.push((.ClickHouse, "host='127.0.0.1' port='$port' dbname='shop' user='default' sslmode='disable'")) }
+        for (kind, target) in all {
+            let s = bloodql.db.Engines.open(kind.number(), target, "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            if kind == .Sqlite {
+                assert bloodql.db.run(s, 1, .Whole, 10, [bloodql.db.Statement.of("create table orders (id integer primary key, created_at text, total_cents integer, country text)"), bloodql.db.Statement.of("insert into orders (created_at, total_cents, country) values ('2026-10-20 10:00:00', 1000, 'NO'), ('2026-12-01 11:00:00', 2500, 'RS'), ('2026-12-20', 500, 'RS')")])
+                bloodql.db.Engines.free(bloodql.db.wait().handle)
+            }
+            assert "$target ${board_mistakes(s, kind, bloodql.starters.health(kind))}" == "$target "
+            for counted in [false, true] {
+                if counted && kind == .Postgres {
+                    // The extension may be missing from the database, which is what the other half is for.
+                    let _ = bloodql.db.run(s, 1, .Read, 1, [bloodql.db.Statement.of("select 1 from pg_extension where extname = 'pg_stat_statements'")])
+                    let done = bloodql.db.wait()
+                    let there = done.rows > 0
+                    bloodql.db.Engines.free(done.handle)
+                    if !there { continue }
+                }
+                if bloodql.starters.slow(kind, counted) is .Some(text) { assert "$target ${board_mistakes(s, kind, text)}" == "$target " } else { assert kind == .Sqlite }
+            }
+            assert bloodql.db.run(s, 1, .Read, 50000, [bloodql.db.Statement.of(bloodql.starters.columns_sql(kind))])
+            let done = bloodql.db.wait()
+            assert "$target ${done.failure.message}" == "$target "
+            let found = bloodql.starters.sales_in(bloodql.starters.columns_from(done))
+            bloodql.db.Engines.free(done.handle)
+            let .Some(where) = found else { assert "$target has sales" == ""; return }
+            assert "$target ${where.table} ${board_mistakes(s, kind, bloodql.starters.sales(kind, where))}" == "$target ${where.table} "
+        }
+    }
+}

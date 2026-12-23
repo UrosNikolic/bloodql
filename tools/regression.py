@@ -64,8 +64,12 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py")
         return path, run("sh", "-c", f". bin/env && blood test {path}")
 
+    # This one drops and makes again what others look at in the same databases, so it runs on its own.
+    alone = "app/objects_tests.blood"
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        for path, ran in pool.map(test, files):
+        done = list(pool.map(test, [path for path in files if path != alone]))
+        done.append(test(alone))
+        for path, ran in done:
             log = lab.stderr + ran.stdout + ran.stderr
             with open(os.path.join(ROOT, path)) as f:
                 named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)

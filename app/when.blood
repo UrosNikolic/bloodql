@@ -1,0 +1,344 @@
+/// Cron lines, time zones and the next time something is due.
+namespace bloodql.when
+
+/// Every field is a set of numbers, one bit each.
+@derive(Eq)
+pub struct Cron { pub minutes: u64 = 0, pub hours: u64 = 0, pub days: u64 = 0, pub months: u64 = 0, pub weekdays: u64 = 0, pub any_day: bool = true, pub any_weekday: bool = true }
+
+const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+const WEEKDAYS: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+priv fn number(text: str, names: [str], first: u64) -> Option<u64> {
+    let low = std.text.lower(text)
+    for i in 0..names.len() { if low == names[i] { return .Some(i + first) } }
+    if text == "" || text.len() > 2 { return .None }
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return .None } }
+    (try std.num.parse_u64(text)).ok()
+}
+
+/// One field, such as `*/5`, `1-5` or `mon,thu`.
+priv fn field(text: str, low: u64, high: u64, names: [str]) -> Option<u64> {
+    let out = 0u64
+    for part in std.text.split(text, ",") {
+        let sides = std.text.split(part, "/")
+        if sides.len() > 2 { return .None }
+        let step = 1u64
+        if sides.len() == 2 { let .Some(n) = number(sides[1], [], 0) else { return .None }; step = n }
+        if step == 0 { return .None }
+        let (from, to) = (low, high)
+        if sides[0] != "*" {
+            let ends = std.text.split(sides[0], "-")
+            if ends.len() > 2 { return .None }
+            let .Some(a) = number(ends[0], names, low) else { return .None }
+            from = a
+            to = if sides.len() == 2 { high } else { a }
+            if ends.len() == 2 { let .Some(b) = number(ends[1], names, low) else { return .None }; to = b }
+        }
+        if from < low || to > high || from > to { return .None }
+        let n = from
+        while n <= to { out = out | (1u64 << n); n += step }
+    }
+    .Some(out)
+}
+
+/// Reads five fields, which are minute, hour, day, month and weekday, or a short form such as `@daily`.
+pub fn cron(text: str) -> Option<Cron> {
+    let line = match std.text.lower(std.text.trim(text)) { "@hourly" => "0 * * * *", "@daily" | "@midnight" => "0 0 * * *", "@weekly" => "0 0 * * 0", "@monthly" => "0 0 1 * *", "@yearly" | "@annually" => "0 0 1 1 *", _ => std.text.trim(text).clone() }
+    let parts: Vec<str> = []
+    for one in std.text.split(line, " ") { if std.text.trim(one) != "" { parts.push(std.text.trim(one).clone()) } }
+    if parts.len() != 5 { return .None }
+    let none: [str] = []
+    let .Some(minutes) = field(parts[0], 0, 59, none) else { return .None }
+    let .Some(hours) = field(parts[1], 0, 23, none) else { return .None }
+    let .Some(days) = field(parts[2], 1, 31, none) else { return .None }
+    let .Some(months) = field(parts[3], 1, 12, MONTHS) else { return .None }
+    let .Some(week) = field(parts[4], 0, 7, WEEKDAYS) else { return .None }
+    // Sunday is 0 and 7.
+    let weekdays = (week & 127) | (if week & 128 != 0 { 1u64 } else { 0 })
+    .Some(Cron { minutes, hours, days, months, weekdays, any_day: std.text.starts_with(parts[2], "*"), any_weekday: std.text.starts_with(parts[4], "*") })
+}
+
+priv fn has(set: u64, n: i64) -> bool { set & (1u64 << n.to_u64()) != 0 }
+
+/// When both a day and a weekday are given, either will do, as cron has always done it.
+priv fn day_fits(c: Cron, day: i64) -> bool {
+    let (_y, m, d) = bloodql.board.civil(day)
+    if !has(c.months, m) { return false }
+    let weekday = ((day + 4) % 7 + 7) % 7
+    let (by_day, by_week) = (has(c.days, d), has(c.weekdays, weekday))
+    if !c.any_day && !c.any_weekday { by_day || by_week } else { by_day && by_week }
+}
+
+/// The first time after `after`, in seconds since 1970, or nothing within eight years.
+pub fn next(c: Cron, after: i64, z: Zone) -> Option<i64> {
+    let local = after + offset(z, after)
+    let day = floor_div(local, 86400)
+    for i in 0..2930 {
+        let today = day + i.to_i64()
+        if !day_fits(c, today) { continue }
+        for h in 0..24 {
+            if !has(c.hours, h.to_i64()) { continue }
+            for m in 0..60 {
+                if !has(c.minutes, m.to_i64()) { continue }
+                let at = from_local(z, today * 86400 + h.to_i64() * 3600 + m.to_i64() * 60)
+                if at > after { return .Some(at) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { 0 - ((b - 1 - a) / b) } }
+
+/// A time on the clock there. One that is skipped in spring comes an hour later, and of two in autumn it is the first.
+pub fn from_local(z: Zone, local: i64) -> i64 {
+    let early = local - offset(z, local - 86400)
+    if early + offset(z, early) == local { return early }
+    let late = local - offset(z, local + 86400)
+    if late + offset(z, late) == local { return late }
+    early
+}
+
+/// The same as systemd writes it. Two lines when either a day or a weekday will do.
+pub fn calendar(c: Cron, zone: str) -> Vec<str> {
+    let end = if zone == "" { "" } else { " $zone" }
+    let clock = "${listed(c.hours, 0, 23)}:${listed(c.minutes, 0, 59)}:00"
+    let month = listed(c.months, 1, 12)
+    let days = ""
+    for i in 0..7 { if has(c.weekdays, i.to_i64()) { days.push("${if days == "" { "" } else { "," }}${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i]}") } }
+    if c.any_weekday && c.weekdays == 127 { return ["*-$month-${listed(c.days, 1, 31)} $clock$end"] }
+    if c.any_day || c.any_weekday { return ["$days *-$month-${listed(c.days, 1, 31)} $clock$end"] }
+    ["*-$month-${listed(c.days, 1, 31)} $clock$end", "$days *-$month-* $clock$end"]
+}
+
+priv fn listed(set: u64, low: u64, high: u64) -> str {
+    let out = ""
+    let all = true
+    for n in low..high + 1 { if set & (1u64 << n) != 0 { out.push("${if out == "" { "" } else { "," }}$n") } else { all = false } }
+    if all { "*" } else { out }
+}
+
+/// What people say for it, when it is one of the usual ones.
+pub fn said(text: str) -> str {
+    let parts = std.text.split(std.text.trim(text), " ")
+    if parts.len() != 5 || cron(text) is .None { return text.clone() }
+    if parts[1] == "*" && parts[2] == "*" && parts[3] == "*" && parts[4] == "*" && number(parts[0], [], 0) is .Some(n) { return if n == 0 { "Every hour" } else { "Every hour at ${two(n)}" } }
+    let .Some(m) = number(parts[0], [], 0) else { return text.clone() }
+    let .Some(h) = number(parts[1], [], 0) else { return text.clone() }
+    let at = "${two(h)}:${two(m)}"
+    if parts[3] != "*" { return text.clone() }
+    if parts[2] == "*" && parts[4] == "*" { return "Every day at $at" }
+    if parts[2] == "*" && parts[4] == "1-5" { return "Every weekday at $at" }
+    if parts[2] == "*" { if number(parts[4], WEEKDAYS, 0) is .Some(d) { return "Every ${["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][d % 7]} at $at" } }
+    if parts[4] == "*" { if number(parts[2], [], 0) is .Some(d) { return "Every month on day $d at $at" } }
+    text.clone()
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// When the clock of a place changed, and the rule for the years after that.
+pub struct Zone { pub changes: Vec<i64> = [], pub offsets: Vec<i64> = [], pub before: i64 = 0, pub rule: str = "" }
+
+priv fn whole(b: [u8], at: u64, n: u64) -> i64 {
+    let v = 0u64
+    for i in 0..n { v = v << 8 | (if at + i < b.len() { b[at + i].to_u64() } else { 0 }) }
+    if n == 4 && v >= 2_147_483_648 { return v.to_i64() - 4_294_967_296 }
+    if n == 8 && v >= 9_223_372_036_854_775_808 { return 0 - (18_446_744_073_709_551_615 - v).to_i64() - 1 }
+    v.to_i64()
+}
+
+/// Reads a file from the time zones that come with the system.
+pub fn zone_from(b: [u8]) -> Option<Zone> {
+    if b.len() < 44 || b[0] != 'T' || b[1] != 'Z' || b[2] != 'i' || b[3] != 'f' { return .None }
+    let at = 0u64
+    let wide = 4u64
+    if b[4] >= '2' {
+        // The first part is there for old programs. The same follows with larger numbers.
+        at = 44 + size_of(b, 0, 4)
+        wide = 8
+        if at + 44 > b.len() { return .None }
+    }
+    let times = whole(b, at + 32, 4).to_u64()
+    let kinds = whole(b, at + 36, 4).to_u64()
+    let from = at + 44
+    let end = from + size_of(b, at, wide)
+    if end > b.len() || kinds == 0 { return .None }
+    let table = from + times * wide + times
+    let out = Zone { before: whole(b, table, 4) }
+    // Before the first change it was the first time that is no summer time.
+    for k in 0..kinds { if b[table + k * 6 + 4] == 0 { out.before = whole(b, table + k * 6, 4); break } }
+    for i in 0..times {
+        let kind = b[from + times * wide + i].to_u64()
+        if kind >= kinds { return .None }
+        out.changes.push(whole(b, from + i * wide, wide))
+        out.offsets.push(whole(b, table + kind * 6, 4))
+    }
+    if wide == 8 && end + 1 < b.len() {
+        let stop = end + 1
+        while stop < b.len() && b[stop] != '\n' { stop += 1 }
+        out.rule = std.text.from_utf8_lossy(b[end + 1..stop])
+    }
+    .Some(out)
+}
+
+priv fn size_of(b: [u8], at: u64, wide: u64) -> u64 {
+    let times = whole(b, at + 32, 4).to_u64()
+    times * wide + times + whole(b, at + 36, 4).to_u64() * 6 + whole(b, at + 40, 4).to_u64() + whole(b, at + 28, 4).to_u64() * (wide + 4) + whole(b, at + 24, 4).to_u64() + whole(b, at + 20, 4).to_u64()
+}
+
+/// Seconds that the clock there is ahead of UTC.
+pub fn offset(z: Zone, at: i64) -> i64 {
+    let n = z.changes.len()
+    if n == 0 || at < z.changes[0] { return if n == 0 && z.rule != "" { by_rule(z.rule, at) ?? z.before } else { z.before } }
+    if at >= z.changes[n - 1] { return if z.rule == "" { z.offsets[n - 1] } else { by_rule(z.rule, at) ?? z.offsets[n - 1] } }
+    let (low, high) = (0u64, n - 1)
+    while low + 1 < high { let mid = (low + high) / 2; if z.changes[mid] <= at { low = mid } else { high = mid } }
+    z.offsets[low]
+}
+
+struct Reader { text: str, i: u64 = 0 }
+
+priv fn here(r: Reader) -> u8 { if r.i < r.text.len() { r.text.byte(r.i) } else { 0 } }
+
+/// A name such as CET or <+0330>.
+priv fn skip_name(mut r: Reader) {
+    if here(r) == '<' { while here(r) != 0 && here(r) != '>' { r.i += 1 }; r.i += 1; return }
+    while (here(r) >= 'A' && here(r) <= 'Z') || (here(r) >= 'a' && here(r) <= 'z') { r.i += 1 }
+}
+
+priv fn digits_at(mut r: Reader) -> i64 {
+    let n = 0i64
+    while here(r) >= '0' && here(r) <= '9' { n = n * 10 + (here(r) - '0').to_i64(); r.i += 1 }
+    n
+}
+
+/// Hours, and maybe minutes and seconds, in seconds.
+priv fn clock_at(mut r: Reader) -> i64 {
+    let less = here(r) == '-'
+    if less || here(r) == '+' { r.i += 1 }
+    let n = digits_at(mut r) * 3600
+    if here(r) == ':' { r.i += 1; n += digits_at(mut r) * 60 }
+    if here(r) == ':' { r.i += 1; n += digits_at(mut r) }
+    if less { 0 - n } else { n }
+}
+
+/// When in a year a change comes, as seconds on the clock before it.
+priv fn change_at(mut r: Reader, year: i64) -> i64 {
+    let day = 0i64
+    let first = bloodql.board.days(year, 1, 1)
+    if here(r) == 'M' {
+        r.i += 1
+        let m = digits_at(mut r); r.i += 1
+        let w = digits_at(mut r); r.i += 1
+        let d = digits_at(mut r)
+        let start = bloodql.board.days(year, m, 1)
+        let next = if m == 12 { bloodql.board.days(year + 1, 1, 1) } else { bloodql.board.days(year, m + 1, 1) }
+        day = start + (d - (start + 4) % 7 + 7) % 7 + (w - 1) * 7
+        while day >= next { day -= 7 }
+    } else if here(r) == 'J' {
+        // The 29th of February is never counted.
+        r.i += 1
+        let n = digits_at(mut r)
+        let leap = bloodql.board.days(year, 3, 1) - first == 60
+        day = first + n - 1 + (if leap && n >= 60 { 1 } else { 0 })
+    } else { day = first + digits_at(mut r) }
+    let clock = 7200i64
+    if here(r) == '/' { r.i += 1; clock = clock_at(mut r) }
+    day * 86400 + clock
+}
+
+/// The rule for years to come, such as `CET-1CEST,M3.5.0,M10.5.0/3`.
+priv fn by_rule(rule: str, at: i64) -> Option<i64> {
+    let r = Reader { text: rule.clone() }
+    skip_name(mut r)
+    if r.i == 0 { return .None }
+    // West is a plus here.
+    let usual = 0 - clock_at(mut r)
+    if here(r) == 0 { return .Some(usual) }
+    skip_name(mut r)
+    let summer = if here(r) == ',' || here(r) == 0 { usual + 3600 } else { 0 - clock_at(mut r) }
+    if here(r) != ',' { return .Some(usual) }
+    r.i += 1
+    let (year, _m, _d) = bloodql.board.civil(floor_div(at + usual, 86400))
+    let begins = change_at(mut r, year) - usual
+    if here(r) != ',' { return .None }
+    r.i += 1
+    let ends = change_at(mut r, year) - summer
+    let on = if begins < ends { at >= begins && at < ends } else { at >= begins || at < ends }
+    .Some(if on { summer } else { usual })
+}
+
+/// The clock of a place, from the files of the system. Nothing is the clock of this computer.
+pub fn zone(name: str) -> Option<Zone> needs { std.sys.Fs } {
+    if std.text.contains(name, "..") || std.text.starts_with(name, "/") { return .None }
+    let path = if name == "" { "/etc/localtime" } else { "/usr/share/zoneinfo/$name" }
+    let b = std.sys.Fs.read(path) catch { _ => return if name == "" || name == "UTC" { .Some(Zone {}) } else { .None } }
+    zone_from(b.view_of())
+}
+
+test "SCHED-01 cron lines mean what cron makes of them" {
+    let utc = Zone {}
+    let start = bloodql.board.days(2026, 12, 23) * 86400 + 22 * 3600 + 7 * 60 + 5
+    for (line, want) in [
+        ("0 * * * *", "2026-12-23 23:00, 2026-12-24 00:00, 2026-12-24 01:00"),
+        ("30 9 * * 1-5", "2026-12-24 09:30, 2026-12-25 09:30, 2026-12-28 09:30"),
+        ("0 9 1 * *", "2027-01-01 09:00, 2027-02-01 09:00, 2027-03-01 09:00"),
+        ("*/20 22 * * *", "2026-12-23 22:20, 2026-12-23 22:40, 2026-12-24 22:00"),
+        ("0 0 31 * *", "2026-12-31 00:00, 2027-01-31 00:00, 2027-03-31 00:00"),
+        ("0 0 29 feb *", "2028-02-29 00:00, 2032-02-29 00:00, 2036-02-29 00:00"),
+        // Either the 1st or a Monday.
+        ("0 0 1 * mon", "2026-12-28 00:00, 2027-01-01 00:00, 2027-01-04 00:00"),
+        ("0 12 * * 7", "2026-12-27 12:00, 2027-01-03 12:00, 2027-01-10 12:00"),
+        ("@weekly", "2026-12-27 00:00, 2027-01-03 00:00, 2027-01-10 00:00"),
+        ("5,35 8-9 24 12 *", "2026-12-24 08:05, 2026-12-24 08:35, 2026-12-24 09:05")
+    ] {
+        let c = cron(line) ?? Cron {}
+        let out: Vec<str> = []
+        let at = start
+        for _ in 0..3 { match next(c, at, utc) { .Some(n) => { at = n; out.push(shown(n, utc)) }, .None => out.push("") } }
+        assert "$line ${std.text.join(out, ", ")}" == "$line $want"
+    }
+    for bad in ["", "* * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 8", "5-1 * * * *", "*/0 * * * *", "a * * * *", "* * * * * *", "0 0 30 feb"] { assert "$bad ${cron(bad) is .None}" == "$bad true" }
+    assert next(cron("0 0 30 feb *") ?? Cron {}, start, utc) is .None
+}
+
+/// A time as the clock there shows it.
+pub fn shown(at: i64, z: Zone) -> str {
+    let local = at + offset(z, at)
+    let day = floor_div(local, 86400)
+    let (y, m, d) = bloodql.board.civil(day)
+    let rest = (local - day * 86400).to_u64()
+    "$y-${two(m.to_u64())}-${two(d.to_u64())} ${two(rest / 3600)}:${two(rest % 3600 / 60)}"
+}
+
+test "SCHED-02 a time zone is followed through summer and winter, now and in fifty years" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        for (name, line, from, want) in [
+            // The clocks go forward on 28 March 2027 at two and back on 31 October at three.
+            ("Europe/Belgrade", "30 2 * * *", (2027i64, 3i64, 27i64), "2027-03-27 01:30, 2027-03-28 01:30, 2027-03-29 00:30"),
+            ("Europe/Belgrade", "30 2 * * *", (2027, 10, 30), "2027-10-30 00:30, 2027-10-31 00:30, 2027-11-01 01:30"),
+            ("America/New_York", "0 9 * * *", (2076, 7, 1), "2076-07-01 13:00, 2076-07-02 13:00, 2076-07-03 13:00"),
+            ("America/New_York", "0 9 * * *", (2076, 1, 1), "2076-01-01 14:00, 2076-01-02 14:00, 2076-01-03 14:00"),
+            // South of the equator summer goes over the new year.
+            ("Australia/Sydney", "0 9 * * *", (2076, 1, 1), "2076-01-01 22:00, 2076-01-02 22:00, 2076-01-03 22:00"),
+            ("Asia/Kolkata", "0 9 * * *", (2026, 6, 1), "2026-06-01 03:30, 2026-06-02 03:30, 2026-06-03 03:30"),
+            ("UTC", "0 9 * * *", (2026, 6, 1), "2026-06-01 09:00, 2026-06-02 09:00, 2026-06-03 09:00")
+        ] {
+            let .Some(z) = zone(name) else { assert name == "is there"; return }
+            let out: Vec<str> = []
+            let at = bloodql.board.days(from.0, from.1, from.2) * 86400
+            for _ in 0..3 { at = next(cron(line) ?? Cron {}, at, z) ?? 0; out.push(shown(at, Zone {})) }
+            assert "$name ${std.text.join(out, ", ")}" == "$name $want"
+        }
+        assert zone("Nowhere/Land") is .None && zone("../../etc/passwd") is .None
+    }
+}
+
+test "SCHED-03 the system is told the same times" {
+    let all: Vec<str> = []
+    for line in ["0 9 * * 1-5", "*/30 * * * *", "0 9 1 * *", "0 0 1 * mon", "15 8 * 1,7 *"] { all.push(std.text.join(calendar(cron(line) ?? Cron {}, "Europe/Belgrade"), " + ")) }
+    assert std.text.join(all, "\n") == "Mon,Tue,Wed,Thu,Fri *-*-* 9:0:00 Europe/Belgrade\n*-*-* *:0,30:00 Europe/Belgrade\n*-*-1 9:0:00 Europe/Belgrade\n*-*-1 0:0:00 Europe/Belgrade + Mon *-*-* 0:0:00 Europe/Belgrade\n*-1,7-* 8:15:00 Europe/Belgrade"
+    let names: Vec<str> = []
+    for line in ["0 * * * *", "0 9 * * *", "5 9 * * 1-5", "0 9 * * 1", "0 9 1 * *", "*/7 * * * *"] { names.push(said(line)) }
+    assert std.text.join(names, "|") == "Every hour|Every day at 09:00|Every weekday at 09:05|Every Monday at 09:00|Every month on day 1 at 09:00|*/7 * * * *"
+}

@@ -1408,6 +1408,7 @@ def writing_from_the_editor(display, mouse, system, env):
 
 
 # Where to click on the Agents screen and in the windows an agent opens.
+AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 590), (990, 590), (990, 537)
 AGENT_READS, AGENT_ASKS = (1132, 364), (1210, 364)
 AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
 
@@ -1823,6 +1824,46 @@ def scheduling(display, mouse, system, env):
         mouse.click(800, 68)
         time.sleep(0.5)
         picture("plan-low")
+        display.keys("Escape")
+        display.resize(1440, 900)
+        saved = os.path.join(home, "connections.toml")
+        with open(saved) as f:
+            text = f.read()
+        with open(saved, "w") as f:
+            f.write(re.sub(r'agents = "\w+"', 'agents = "ask"', text) if "agents = " in text else text.rstrip() + '\nagents = "ask"\n')
+        agent = Agent(display.env)
+        try:
+            name = agent.call("list_connections")[1]
+            shop = "shop.db" if "shop.db" in name else "shop"
+            take = {"connection": shop, "query": "Late orders", "cron": "15 7 * * 1-5", "then": "notify", "reason": "You asked for a reminder every morning."}
+
+            def asks(tool, where, **arguments):
+                waits, said = agent.later(tool, **arguments)
+                time.sleep(1.4)
+                picture("agent-" + tool.replace("_", "-") + ("" if where[0] > 950 else "-no"))
+                mouse.click(*where)
+                waits.join(4)
+                return said
+
+            no = asks("create_schedule", AGENT_DENIES_SCHEDULE, **take)
+            confirm("SCHED-18", "Nothing is scheduled when a person says no", no[:1] == [False] and "[[schedule]]" not in read(plans) and not os.listdir(units))
+            yes = asks("create_schedule", AGENT_ALLOWS_SCHEDULE, **take)
+            listed = agent.call("list_schedules")[1]
+            confirm("SCHED-18", "An agent schedules a query once a person allows it", yes[:1] == [True] and 'cron = "15 7 * * 1-5"' in read(plans) and len(os.listdir(units)) == 2 and "Every weekday at 07:15" in listed)
+            time.sleep(0.5)
+            picture("agent-scheduled")
+            id = listed.split()[0]
+            subprocess.run([APP, "run", id], env=display.env, timeout=20)
+            runs = agent.call("get_run", id=id)
+            confirm("SCHED-18", "The agent sees how a run went", runs[0] and "1 row" in runs[1])
+            before = read(os.path.join(home, "queries", "Late orders.sql"))
+            agent.call("save_query", name="Late orders", sql="select 2")
+            confirm("SCHED-18", "An agent cannot swap what a schedule runs", read(os.path.join(home, "queries", "Late orders.sql")) == before)
+            ended = asks("remove_schedule", AGENT_ALLOWS_END, id=id, reason="You no longer need it.")
+            confirm("SCHED-18", "And ends it the same way", ended[:1] == [True] and "[[schedule]]" not in read(plans) and not os.listdir(units))
+        finally:
+            agent.process.stdin.close()
+            agent.process.wait(5)
 
 
 def filtering_boards(display, mouse, system, env):

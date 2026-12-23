@@ -284,7 +284,7 @@ def right_click_and_sideways(display, mouse, system, env=None):
         # Fully right, the end of created_at is readable and the strip beside it holds no text.
         def has_text(left, right):
             return any(max(row) > 0x60 for row in after.area(left, 130, right, 850))
-        confirm("BAR-02", f"The scrollbar covers nothing on {system}", has_text(900, 945) and not has_text(955, 982))
+        confirm("BAR-02", f"The scrollbar covers nothing on {system}", has_text(900, 945) and not has_text(962, 982))
         confirm("RUN-01", f"The app is still running on {system}", run.alive())
 
 
@@ -397,6 +397,70 @@ def connect_from_the_window(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after connecting", run.alive())
 
 
+def table_tools(display, mouse, system, env):
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def picture():
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        return display.picture()
+
+    rows, title, panel = (330, 130, 1080, 850), (330, 100, 1080, 122), (1120, 100, 1420, 850)
+    with Run(display, "--rows", "20000") as run:
+        time.sleep(1)
+        mouse.click(600, 175)
+        time.sleep(0.2)
+        control("c")
+        confirm("COPY-02", "Copying takes the chosen cell", clipboard() == "pending")
+        control("i")
+        first = picture()
+        display.keys("Down")
+        second = picture()
+        confirm("ROW-03", "The side panel follows the selected row", first.area(*panel) != second.area(*panel))
+        mouse.click(1340, 69)
+        time.sleep(0.3)
+        confirm("COPY-02", "Copy row takes every value", clipboard().split("\t") == ["3", "23758", "paid", "206.86", "NL", "", "2026-12-22 23:56:55"])
+
+        before = picture()
+        mouse.move(416, 111)
+        mouse.button(1)
+        for x in range(416, 500, 4):
+            mouse.move(x, 111)
+            time.sleep(0.01)
+        mouse.button(0)
+        wide = picture()
+        confirm("SIZE-01", "Dragging a column's edge makes it wider", wide.area(*title) != before.area(*title)
+                and wide.area(330, 130, 400, 850) == before.area(330, 130, 400, 850))
+
+        mouse.click(700, 69)
+        write("status = 'paid' and total > 200")
+        display.keys("Return")
+        time.sleep(0.5)
+        filtered = picture()
+        confirm("FILTER-01", "A filter changes the rows", filtered.area(*rows) != wide.area(*rows))
+        control("a")
+        write("1=1); delete from orders; --")
+        display.keys("Return")
+        time.sleep(0.5)
+        refused = picture()
+        confirm("FILTER-02", "A broken filter covers the rows and stays editable", refused.area(*rows) != filtered.area(*rows))
+        control("a")
+        write("status = 'paid' and total > 200")
+        display.keys("Return")
+        time.sleep(0.5)
+        confirm("FILTER-02", "Fixing the filter brings the rows back", picture().area(*rows) == filtered.area(*rows))
+        confirm("RUN-01", "The app is still running after using the table", run.alive())
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -474,6 +538,7 @@ def main():
     jobs = [
         (None, full_window),
         (None, connect_from_the_window),
+        (None, table_tools),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

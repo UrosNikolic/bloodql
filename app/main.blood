@@ -8,8 +8,14 @@ const RAIL_W: f32 = 66.0
 const SIDE_W: f32 = 238.0
 /// Kept free at the table's right edge, so the scrollbar never covers a value.
 const BAR_W: f32 = 12.0
+/// The panel that shows one row.
+const ROW_W: f32 = 320.0
+/// The part of a column's head that resizes it.
+const HANDLE_W: f32 = 8.0
 /// Space left and right of the table's text.
-const SIDE: f32 = 18.0
+const SIDE: f32 = 10.0
+/// Space before the text in every column.
+const CELL: f32 = 8.0
 
 pub enum Msg {
     Select(u64)
@@ -26,7 +32,16 @@ pub enum Msg {
     Link(str)
     /// Something finished in the background.
     Woke
-    Connections, Close, Connect, Use(u64), Forget(u64), Reload, Stop
+    Connections, Close, Connect, Use(u64), AskForget(u64), Forget(u64), Reload, Stop
+    /// Selects one cell.
+    Cell { row: u64, column: u64 }
+    /// Drags a column's edge. `from` is its width when the drag began.
+    Resize { column: u64, by: f32, start: bool }
+    Filter(str), Apply, ClearFilter
+    /// Copies the selected cell, or one column of the selected row.
+    Copy, CopyField(u64), CopyRow
+    /// Shows or hides the selected row beside the table.
+    Row
     Sidebar, Tick, Quit
 }
 
@@ -67,6 +82,17 @@ pub struct State {
     /// How far the table is scrolled sideways, in points.
     x: f32 = 0.0
     selected: u64 = 0
+    column: u64 = 0
+    /// A column's width when its edge was taken hold of.
+    width_before: f32 = 0.0
+    /// The condition as typed, and the one the rows on screen were read with.
+    filter: str = ""
+    filtered: str = ""
+    row_open: bool = false
+    /// Text on its way to the clipboard, which only the window can reach.
+    copied: Option<str> = .None
+    /// The saved connection somebody asked to remove, until they say so again.
+    forgetting: Option<u64> = .None
     open: bool = true
     sidebar: bool = true
     /// How far down the scrollbar's thumb the pointer took hold.
@@ -270,7 +296,7 @@ priv fn table(s: State, open: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
         content_w += w
     }
     let beside = if s.sidebar { SIDE_W + EDGE } else { 0.0 }
-    let view_w = v.vp().w - RAIL_W - beside - EDGE
+    let view_w = v.vp().w - RAIL_W - beside - EDGE - (if s.row_open { ROW_W + EDGE } else { 0.0 })
     let x = bloodql.scroll.clamp_x(s.x, content_w, view_w)
     let cols = bloodql.scroll.columns_shown(x, widths.view_of(), view_w)
     // Blood reads a negative offset as zero, but a row aligned to its end may overflow to the left.
@@ -291,6 +317,9 @@ priv fn table(s: State, open: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
     let plain = v.style(ui.Style { hover_bg: .Some(t.hover), cursor: .Some(.Default) })
     let picked = v.style(ui.Style { bg: .Some(t.select), cursor: .Some(.Default) })
     let clip = v.style(ui.Style { clip_children: true })
+    let handle = v.style(ui.Style { hover_bg: .Some(t.line), pressed_bg: .Some(t.edge), cursor: .Some(.ResizeEW) })
+    let cell_on = v.style(ui.Style { bg: .Some(t.edge), radius: 3.0, clip_children: true, cursor: .Some(.Default) })
+    let cell_off = v.style(ui.Style { clip_children: true, cursor: .Some(.Default) })
 
     v.col("table", ui.Box { h: .Fill, style: panel }) { mut v =>
         v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
@@ -299,22 +328,43 @@ priv fn table(s: State, open: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
             v.spacer("gap", fixed(4.0), fixed(1.0))
             if s.wants_rows != 0 {
                 v.text("rows", "Loading", dim13)
+            } else if s.problem != "" {
+                v.text("rows", "", dim13)
             } else if s.grid.more {
                 v.text("rows", "First ${bloodql.data.grouped(rows)} rows", dim13)
             } else {
                 v.text("rows", if rows == 1 { "1 row" } else { "${bloodql.data.grouped(rows)} rows" }, dim13)
             }
+            v.spacer("push", fixed(14.0), fixed(1.0))
+            let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 0.0) })
+            let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.filter == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+            v.row("filter", ui.Box { w: .Fill, h: fixed(30.0), align: .Center, style: box }) { mut v =>
+                v.field("text", "Filter, such as id > 100", s.filter, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Filter(move text) }
+                if s.filter != "" || s.filtered != "" {
+                    let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+                    v.row("clear", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: round }) { mut v =>
+                        v.on_click(.ClearFilter)
+                        bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                    }
+                }
+            }
         }
         rule(mut v, "line", t.line)
         v.row("columns", ui.Box { w: fixed(cols_end), h: fixed(34.0), align: .Center, justify: .End }) { mut v =>
             for i in cols.first..cols.end {
-                let last = if s.grid.right[i] { 26.0f32 } else { 0.0 }
-                let pad = ui.Insets { left: if i == 0 { SIDE } else { 0.0 }, top: 0.0, right: last, bottom: 0.0 }
-                v.row_at("column", i, ui.Box { w: fixed(widths[i]), align: .Baseline, justify: if s.grid.right[i] { .End } else { .Start }, gap: 7.0, pad }) { mut v =>
-                    v.on_click(.Sort(i))
-                    v.text("name", s.grid.columns[i].name, head)
-                    if s.sort != .None && s.sorted == i { v.text("sort", if s.sort == .Up { "↑" } else { "↓" }, head) }
-                    v.text("kind", s.grid.columns[i].kind, kind)
+                let last = if s.grid.right[i] { 26.0f32 - HANDLE_W } else { 0.0 }
+                let pad = ui.Insets { left: CELL + (if i == 0 { SIDE } else { 0.0 }), top: 0.0, right: last, bottom: 0.0 }
+                let end = if i + 1 == columns { BAR_W } else { 0.0 }
+                v.row_at("column", i, ui.Box { w: fixed(widths[i]), h: .Fill }) { mut v =>
+                    v.row("head", ui.Box { w: fixed(widths[i] - HANDLE_W - end), h: .Fill, align: .Center, justify: if s.grid.right[i] { .End } else { .Start }, gap: 7.0, pad, style: clip }) { mut v =>
+                        v.on_click(.Sort(i))
+                        v.text("name", s.grid.columns[i].name, head)
+                        if s.sort != .None && s.sorted == i { v.text("sort", if s.sort == .Up { "↑" } else { "↓" }, head) }
+                        v.text("kind", s.grid.columns[i].kind, kind)
+                    }
+                    v.row("edge", ui.Box { w: fixed(HANDLE_W), h: .Fill, style: handle }) { mut v =>
+                        v.on_drag { e => .Some(Msg.Resize { column: i, by: e.x - e.start_x, start: e.kind is .Start }) }
+                    }
                 }
             }
         }
@@ -331,9 +381,13 @@ priv fn table(s: State, open: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                                 let text = bloodql.grid.line(s.grid.handle, row, i)
                                 let look = if text is .None { mono_dim } else if s.grid.right[i] { mono_right } else if i == 0 { mono_mid } else { mono }
                                 let last = if s.grid.right[i] { 26.0f32 } else { 0.0 }
-                                let pad = ui.Insets { left: if i == 0 { SIDE } else { 0.0 }, top: 0.0, right: last, bottom: 0.0 }
-                                v.row_at("cell", i, ui.Box { w: fixed(widths[i]), pad }) { mut v =>
-                                    v.text_box("text", text ?? "null", .Fill, .Hug, look)
+                                let end = if i + 1 == columns { BAR_W } else { 0.0 }
+                                v.row_at("cell", i, ui.Box { w: fixed(widths[i]), h: .Fill, align: .Center, pad: ui.Insets { left: if i == 0 { SIDE } else { 0.0 }, top: 0.0, right: end, bottom: 0.0 }, style: cell_off }) { mut v =>
+                                    v.on_click(.Cell { row, column: i })
+                                    let chosen = on && i == s.column
+                                    v.row("value", ui.Box { h: fixed(24.0), align: .Center, pad: ui.Insets { left: CELL, top: 0.0, right: last, bottom: 0.0 }, style: if chosen { cell_on } else { cell_off } }) { mut v =>
+                                        v.text_box("text", text ?? "null", .Fill, .Hug, look)
+                                    }
                                 }
                             }
                         }
@@ -342,6 +396,19 @@ priv fn table(s: State, open: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                 }
             }
             scrollbar(at, rows, view_h, s.held, t, mut v)
+            if s.problem != "" {
+                // Covers the rows, which no longer belong to what was asked. The filter stays, so it can be fixed.
+                let cover = v.style(ui.Style { bg: .Some(t.bg), cursor: .Some(.Default) })
+                let center = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) })
+                v.col("problem", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0, style: cover }) { mut v =>
+                    v.text_box("text", s.problem, fixed(460.0), .Hug, center)
+                    button(mut v, t, "again", "Try again", false, .Reload)
+                }
+            } else if rows == 0 && s.wants_rows == 0 && s.wants_fields == 0 {
+                v.row("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("text", if s.filtered == "" { "This table is empty" } else { "No rows match this filter" }, dim13)
+                }
+            }
         }
         v.on_input { move e =>
             match e.kind {
@@ -366,7 +433,44 @@ priv fn table(s: State, open: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
         let cut = see.top + (see.end - see.first).to_f32() * bloodql.scroll.ROW_H > view_h
         let last_whole = if cut { see.end - 1 } else { see.end }
         v.row("foot", ui.Box { h: fixed(FOOT_H - 1.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
-            if rows > 0 { v.text("range", "${bloodql.data.grouped(first_whole)} to ${bloodql.data.grouped(last_whole)} of ${bloodql.data.grouped(rows)}", dim13) }
+            if rows > 0 && s.problem == "" { v.text("range", "${bloodql.data.grouped(first_whole)} to ${bloodql.data.grouped(last_whole)} of ${bloodql.data.grouped(rows)}", dim13) }
+        }
+    }
+}
+
+/// Every value of the selected row, in full.
+priv fn row_panel(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let title = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let name = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let value = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let none = ink(mut v, 12.5, bloodql.theme.MONO, t.dim)
+    let field = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    v.col("row", ui.Box { w: fixed(ROW_W), h: .Fill, style: panel }) { mut v =>
+        v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            v.text("text", if s.selected < s.grid.rows { "Row ${bloodql.data.grouped(s.selected + 1)}" } else { "No row" }, title)
+            v.spacer("push", .Fill, fixed(1.0))
+            if s.selected < s.grid.rows { button(mut v, t, "copy", "Copy row", false, .CopyRow) }
+            v.row("close", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: round }) { mut v =>
+                v.on_click(.Row)
+                bloodql.icons.draw(mut v, "icon", .Close, 13.0, t.mid)
+            }
+        }
+        rule(mut v, "line", t.line)
+        v.scroll("fields", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+            if s.selected < s.grid.rows {
+                for i in 0..s.grid.columns.len() {
+                    let text = bloodql.db.cell(s.grid.handle, s.selected, i)
+                    v.col_at("field", i, ui.Box { gap: 3.0, style: field }) { mut v =>
+                        v.on_click(.CopyField(i))
+                        v.text("name", s.grid.columns[i].name, name)
+                        // A very long value would take many screens. Copying still gives all of it.
+                        let shown = bloodql.grid.start(text ?? "null", 2000)
+                        v.text_box("value", if shown == "" { " " } else { shown }, .Fill, .Hug, if text is .None { none } else { value })
+                    }
+                }
+            }
         }
     }
 }
@@ -411,13 +515,17 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
                     v.spacer("gap", fixed(EDGE), fixed(1.0))
                 }
                 v.stack("content", ui.Box { h: .Fill }) { mut v =>
-                    if s.problem != "" {
+                    if s.problem != "" && s.table is .None {
                         message(s, t, mut v)
                     } else if s.table is .Some(open) {
                         table(s, open, t, mut v)
                     } else {
                         message(s, t, mut v)
                     }
+                }
+                if s.row_open && s.table is .Some(_) {
+                    v.spacer("row-gap", fixed(EDGE), fixed(1.0))
+                    row_panel(s, t, mut v)
                 }
             }
         }
@@ -435,6 +543,9 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     v.key(.PageUp, ui.Mods {}, .Move { by: 0 - page_rows, view_h })
     v.key(.Home, ui.Mods {}, .Move { by: -1_000_000_000, view_h })
     v.key(.End, ui.Mods {}, .Move { by: 1_000_000_000, view_h })
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
+    v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Row)
+    v.key(.Enter, ui.Mods {}, .Apply)
     v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Reload)
     v.key(.Char { ch: 'k' }, ui.Mods { cmd: true }, .Connections)
     v.key(.Char { ch: 'b' }, ui.Mods { cmd: true }, .Sidebar)
@@ -511,10 +622,14 @@ priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         v.text("name", c.name, name)
                         v.text("label", c.label.name(), if c.label == .Production { red } else { dim })
                         v.spacer("push", .Fill, fixed(1.0))
-                        v.text("place", c.place(), place)
-                        v.row("forget", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: row }) { mut v =>
-                            v.on_click(.Forget(i))
-                            bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                        if s.forgetting == .Some(i) {
+                            button(mut v, t, "remove", "Remove", false, .Forget(i))
+                        } else {
+                            v.text("place", c.place(), place)
+                            v.row("forget", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: row }) { mut v =>
+                                v.on_click(.AskForget(i))
+                                bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                            }
                         }
                     }
                 }

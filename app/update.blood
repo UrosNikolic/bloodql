@@ -70,7 +70,9 @@ fn load_rows(mut s: State) needs { bloodql.db.Engines } {
         if keys != "" { order = " order by $keys" }
     }
     // One row more than is kept, which tells whether there are any more.
-    let work = bloodql.db.Statement.of("select * from ${s.tables[open].path()}$order limit ${s.most + 1}")
+    // On a line of its own, so a comment in the filter cannot hide the rest.
+    let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
+    let work = bloodql.db.Statement.of("select * from ${s.tables[open].path()}$only$order limit ${s.most + 1}")
     let most = s.most
     s.wants_rows = ask(mut s, move work, most)
 }
@@ -82,6 +84,9 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     s.table = .Some(i)
     s.open = true
     s.sort = .None
+    s.filter = ""
+    s.filtered = ""
+    s.column = 0
     s.fields = []
     s.problem = ""
     // The rows follow once the primary key is known.
@@ -115,7 +120,11 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Stdio }
             s.wants_rows = 0
             if done.status == .Ok {
                 if s.grid.handle != 0 { bloodql.db.Engines.free(s.grid.handle) }
+                // Widths somebody chose stay when the same columns come back.
+                let before = s.grid.widths.clone()
+                let same = before.len() == done.columns.len()
                 s.grid = bloodql.grid.Grid.of(move done)
+                if same { s.grid.widths = move before }
                 if s.selected >= s.grid.rows { s.selected = 0 }
             } else {
                 if done.status != .Stopped { s.problem = done.failure.message.clone() }
@@ -214,6 +223,42 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             s.at = 0
             load_rows(mut s)
         }
+        .Cell { row, column } => {
+            s.selected = row
+            s.column = column
+        }
+        .Resize { column, by, start } => {
+            if column >= s.grid.widths.len() { return }
+            if start { s.width_before = s.grid.widths[column] }
+            let w = s.width_before + by
+            s.grid.widths[column] = if w < 48.0 { 48.0 } else if w > 1200.0 { 1200.0 } else { w }
+        }
+        .Filter(text) => s.filter = move text
+        .Apply => if std.text.trim(s.filter) != s.filtered {
+            s.filtered = std.text.trim(s.filter).clone()
+            s.at = 0
+            s.selected = 0
+            load_rows(mut s)
+        }
+        .ClearFilter => {
+            let had = s.filtered != ""
+            s.filter = ""
+            s.filtered = ""
+            s.at = 0
+            if had { load_rows(mut s) }
+        }
+        .Copy => copy_cell(mut s, s.column)
+        .CopyField(i) => copy_cell(mut s, i)
+        .CopyRow => {
+            if s.selected >= rows { return }
+            let out = ""
+            for i in 0..s.grid.columns.len() {
+                if i > 0 { out.push("\t") }
+                out.push(bloodql.grid.tabbed(bloodql.db.cell(s.grid.handle, s.selected, i) ?? ""))
+            }
+            s.copied = .Some(move out)
+        }
+        .Row => s.row_open = !s.row_open
         .Search(text) => s.search = move text
         .Link(text) => {
             s.link = move text
@@ -223,6 +268,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         .Connections => {
             s.sheet = true
             s.link_problem = ""
+            s.forgetting = .None
         }
         .Close => s.sheet = false
         .Connect => connect(mut s)
@@ -232,7 +278,9 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             s.sheet = false
             enter(mut s, chosen, "")
         }
+        .AskForget(i) => s.forgetting = .Some(i)
         .Forget(i) => {
+            s.forgetting = .None
             let gone = s.connections[i].id.clone()
             if s.current is .Some(now) { if now.id == gone { leave(mut s) } }
             let _ = s.connections.remove(i) catch { _ => return }
@@ -241,7 +289,10 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
             let _ = bloodql.db.run(ring, 1, .Plain, 0, [bloodql.db.Statement.of("delete")])
             bloodql.db.Engines.close(ring)
         }
-        .Reload => if s.tables.len() == 0 { if s.session != 0 { list_tables(mut s) } } else { load_rows(mut s) }
+        .Reload => if s.tables.len() == 0 { if s.session != 0 { list_tables(mut s) } } else if s.fields.len() == 0 {
+            // Reading the columns failed, so start this table over.
+            if s.table is .Some(open) { open_table(mut s, open) }
+        } else { load_rows(mut s) }
         .Stop => if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
         .Sidebar => s.sidebar = !s.sidebar
         .Tick => {
@@ -251,6 +302,11 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         }
         .Quit => c.quit()
     }
+}
+
+fn copy_cell(mut s: State, column: u64) needs { bloodql.db.Engines } {
+    if s.selected >= s.grid.rows || column >= s.grid.columns.len() { return }
+    s.copied = .Some(bloodql.db.cell(s.grid.handle, s.selected, column) ?? "")
 }
 
 /// A made-up shop in memory, for the speed checks.
@@ -264,7 +320,7 @@ fn sample(mut s: State, rows: u64) needs { bloodql.db.Engines } {
         bloodql.db.Statement.of("create table customers (id integer primary key)"),
         bloodql.db.Statement.of("with recursive n(i) as (select 1 union all select i + 1 from n where i < 48000) insert into customers select i from n"),
         bloodql.db.Statement.of("create table orders (id integer primary key, customer_id bigint references customers, status text, total numeric, country text, coupon text, created_at text)"),
-        bloodql.db.Statement.of("with recursive n(i) as (select 1 union all select i + 1 from n where i < $rows) insert into orders select i, 1 + i * 7919 % 48000, substr('paid   shippedpending', 1 + i % 3 * 7, 7), (499 + i * 104729 % 24500) / 100.0, substr('USGBDENLFRSE', 1 + i % 6 * 2, 2), case when i % 5 = 0 then 'WINTER10' end, datetime(1797983956 - i * 47, 'unixepoch') from n"),
+        bloodql.db.Statement.of("with recursive n(i) as (select 1 union all select i + 1 from n where i < $rows) insert into orders select i, 1 + i * 7919 % 48000, trim(substr('paid   shippedpending', 1 + i % 3 * 7, 7)), (499 + i * 104729 % 24500) / 100.0, substr('USGBDENLFRSE', 1 + i % 6 * 2, 2), case when i % 5 = 0 then 'WINTER10' end, datetime(1797983956 - i * 47, 'unixepoch') from n"),
     ]
     for name in ["addresses", "audit_log", "categories", "coupons", "order_items", "payments", "product_suppliers", "products", "refunds", "shipments", "staff", "stock_levels", "suppliers", "warehouses"] {
         work.push(bloodql.db.Statement.of("create table $name (id integer primary key)"))
@@ -306,7 +362,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
             },
             { _w, s, mut v => draw(s, mut v) },
             { mut s, move m, mut c => on(mut s, m, mut c) },
-        ) {}
+        ) {
+            if state.copied is .Some(text) {
+                let _ = ui.WindowHost.clipboard_write(r.window_handle(ui.app.Main {}), text)
+                state.copied = .None
+            }
+        }
         if r.open_error_count() > 0 { return 2 }
     }
     0

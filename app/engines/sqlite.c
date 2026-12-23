@@ -45,9 +45,23 @@ static void failure(sqlite3 *db, Result *r) {
 
 static bool one(sqlite3 *db, Request *q, const Statement *st, Result *r) {
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, st->sql, -1, &stmt, NULL) != SQLITE_OK) {
+    const char *rest = NULL;
+    if (sqlite3_prepare_v2(db, st->sql, -1, &stmt, &rest) != SQLITE_OK) {
         failure(db, r);
         return false;
+    }
+    // SQLite runs only the first statement of a text. Refuse the rest instead of skipping it.
+    while (rest && *rest) {
+        sqlite3_stmt *second = NULL;
+        const char *from = rest;
+        int rc = sqlite3_prepare_v2(db, from, -1, &second, &rest);
+        sqlite3_finalize(second);
+        if (rc != SQLITE_OK || second) {
+            sqlite3_finalize(stmt);
+            result_fail(r, BQL_ERROR, "Only one statement can run here.");
+            return false;
+        }
+        if (rest == from) break;
     }
     if (!stmt) return true;
     for (uint32_t i = 0; i < st->params; i++) {

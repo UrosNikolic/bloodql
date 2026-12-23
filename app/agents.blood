@@ -7,12 +7,15 @@ const MOST_ROWS: u64 = 2000
 const MOST_TEXT: u64 = 120_000
 const MOST_CELL: u64 = 2000
 const PATIENCE: u64 = 30_000
+const MOST_BOARD: u64 = 400_000
 
 struct Server {
     folder: str
     agent: str = "An agent"
     sessions: Vec<(str, u64)> = []
     ticket: u64 = 0
+    /// What the last call drew, to be sent with its answer.
+    picture: str = ""
 }
 
 /// Said to the agent in place of a result.
@@ -59,6 +62,11 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "read_query", about: "The SQL of a saved query.", takes: [("name", "Its name")], needs: 1, reads: true },
         Tool { name: "save_query", about: "Saves a query under a name, for the person and for later.", takes: [("name", "Its name"), ("sql", "The SQL")], needs: 2, reads: false },
         Tool { name: "run_saved_query", about: "Runs a saved query that only reads.", takes: [on.clone(), ("name", "Its name"), ("rows", "Rows to return at most")], needs: 2, reads: true },
+        Tool { name: "board_guide", about: "How to write a board, which is a dashboard as text. It has layouts, shapes, text, loops and ready-made charts, and anything can be built from them. Read this before the first board. With part it gives the full code of one ready-made chart, to copy and change.", takes: [("part", "Such as line, bar, number, table or card")], needs: 0, reads: true },
+        Tool { name: "list_boards", about: "The saved boards.", takes: [], needs: 0, reads: true },
+        Tool { name: "read_board", about: "The code of a saved board.", takes: [("name", "Its name")], needs: 1, reads: true },
+        Tool { name: "render_board", about: "Draws a board and returns it as a picture, with every mistake named. Its queries run, and only read. Nothing is saved. Use it to look at your work, change the code, and look again.", takes: [on.clone(), ("code", "The code of the board. Leave it out to draw a saved one"), ("name", "Name of a saved board"), ("width", "Width in points, 1200 unless said"), ("theme", "dark or light, by default what the person uses")], needs: 1, reads: true },
+        Tool { name: "save_board", about: "Saves a board. The open window shows it at once. The last version of a board with the same name is kept aside. A board with a mistake in it is not saved.", takes: [("name", "Its name"), ("code", "The code of the board")], needs: 2, reads: false },
         Tool { name: "get_activity", about: "What the server is doing right now.", takes: [on.clone()], needs: 1, reads: true },
         Tool { name: "get_settings", about: "Every setting of the app, with what it can be.", takes: [], needs: 0, reads: true },
         Tool { name: "change_setting", about: "Changes a setting. The open window follows at once.", takes: [("name", "Such as theme"), ("value", "The new value"), why.clone()], needs: 2, reads: false },
@@ -83,7 +91,7 @@ priv fn tools_json() -> str {
             if i > 0 { out.push(",") }
             if name == "changes" {
                 out.push("\"changes\":{\"type\":\"array\",\"description\":${q(about)},\"items\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\"},\"rows\":{\"type\":\"integer\"}},\"required\":[\"sql\"]}}")
-            } else { out.push("${q(name)}:{\"type\":${if name == "rows" { "\"integer\"" } else { "\"string\"" }},\"description\":${q(about)}}") }
+            } else { out.push("${q(name)}:{\"type\":${if name == "rows" || name == "width" { "\"integer\"" } else { "\"string\"" }},\"description\":${q(about)}}") }
         }
         out.push("},\"required\":[")
         for i in 0..t.needs { out.push("${if i > 0 { "," } else { "" }}${q(t.takes[i].0)}") }
@@ -456,6 +464,87 @@ priv fn setting(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engin
     "Done. The open window shows it already."
 }
 
+priv fn board_text(s: Server, name: str) -> str needs { std.sys.Fs } fails { No } {
+    if bloodql.library.wrong(name) is .Some(why) { fail No { why: why.clone() } }
+    std.sys.Fs.read_text("${s.folder}/boards/$name.board") catch { _ => fail No { why: "There is no board called $name." } }
+}
+
+priv fn line_at(text: str, at: u64) -> u64 {
+    let n = 1u64
+    for i in 0..std.num.min<u64>(at, text.len()) { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn board_from(code: str) -> bloodql.board.Program fails { No } {
+    if code.len() > MOST_BOARD { fail No { why: "This board is too long." } }
+    bloodql.board.whole_board(code) catch { bloodql.board.Wrong { at, why } => fail No { why: "Line ${line_at(code, at)}. $why" } }
+}
+
+priv fn save_board(s: Server, args: std.json.Value) -> str needs { std.sys.Clock, std.sys.Fs } fails { No } {
+    let name = std.text.trim(text_of(args, "name")).clone()
+    let code = text_of(args, "code")
+    if bloodql.library.wrong(name) is .Some(why) { fail No { why: why.clone() } }
+    let _ = board_from(code)?
+    let folder = "${s.folder}/boards"
+    bloodql.store.make_folder(folder)
+    let had = false
+    if (try std.sys.Fs.read_text("$folder/$name.board")).ok() is .Some(old) {
+        had = true
+        if old == code { return "$name is like this already." }
+        bloodql.store.make_folder("$folder/deleted")
+        // The person's work never goes away without a copy.
+        std.sys.Fs.write_atomic("$folder/deleted/$name ${std.sys.Clock.wall().ns}.board", old) catch { _ => fail No { why: "The board could not be saved." } }
+    }
+    std.sys.Fs.write_atomic("$folder/$name.board", code) catch { _ => fail No { why: "The board could not be saved." } }
+    if had { "Saved. The version before it is kept in $folder/deleted." } else { "Saved as $name." }
+}
+
+/// Draws a board like the window would. The picture goes along with the text.
+priv fn render(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { No } {
+    let home = readable(s, args)?
+    let code = text_of(args, "code")
+    if code == "" {
+        if text_of(args, "name") == "" { fail No { why: "Give the code of the board, or the name of a saved one." } }
+        code = board_text(s, text_of(args, "name"))?
+    }
+    let p = board_from(code)?
+    let (of, asked) = bloodql.questions(p, code.len(), [])
+    let b = bloodql.Boards { own: code.len(), of: move of, asked: move asked }
+    for i in 0..b.asked.len() {
+        // A tile may name another connection, and the person decides about that one too.
+        let place = b.asked[i].place.clone()
+        let c = if place == "" { home.clone() } else {
+            let found = find(s, place) catch { No { why } => { b.asked[i].problem = why.clone(); continue } }
+            if found.agents == .Off { b.asked[i].problem = "Agents may not use ${found.name}. The person can allow it in BloodQL, under Agents."; continue }
+            found
+        }
+        let sql = b.asked[i].sql.clone()
+        let done = run(mut s, c, .Read, bloodql.BOARD_ROWS, [bloodql.db.Statement.of(sql)]) catch { No { why } => { b.asked[i].problem = why.clone(); continue } }
+        b.tables.push(bloodql.table_from(done))
+        bloodql.db.Engines.free(done.handle)
+        b.asked[i].table = .Some(b.tables.len() - 1)
+    }
+    b.program = .Some(move p)
+    let prefs = bloodql.settings.load(s.folder)
+    let theme = match text_of(args, "theme") { "" => prefs.theme.clone(), other => other }
+    let t = bloodql.tints(theme)
+    let w = std.f64.max(number_of(args, "width", 1200, 3000).to_f64(), 320.0)
+    let (shots, tall) = bloodql.shots_of(b, w, t)
+    if shots.len() == 0 { fail No { why: "This board has nothing on it yet." } }
+    let sheets: Vec<bloodql.picture.Sheet> = []
+    let wrong = ""
+    for one in shots {
+        if one.scene.problem is .Some(e) { wrong.push("\nLine ${line_at(code, e.at)}. ${e.why}") }
+        sheets.push(bloodql.picture.Sheet { at: one.at, marks: one.scene.marks.clone() })
+    }
+    // A very long board is drawn smaller, so all of it can be seen.
+    let scale = std.f64.min(1.0, 4000.0 / std.f64.max(tall, 1.0))
+    let png = bloodql.picture.png(sheets, w, tall, scale, t.bg) catch { bloodql.picture.No { why } => fail No { why: why.clone() } }
+    s.picture = ""
+    std.enc.push_base64(mut s.picture, png.view_of(), png.len(), std.enc.Base64.Standard)
+    "${shots.len()} tiles.${if wrong == "" { " No mistakes." } else { " These are wrong.$wrong" }}"
+}
+
 priv fn activity_sql(kind: bloodql.db.Kind) -> str {
     match kind {
         .Postgres => "select pid, usename as user, state, wait_event_type as waits_for, now() - query_start as running_for, left(query, 500) as query from pg_stat_activity where pid <> pg_backend_pid() and state is not null order by query_start"
@@ -465,7 +554,7 @@ priv fn activity_sql(kind: bloodql.db.Kind) -> str {
     }
 }
 
-priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     for t in tools() { if t.name == name { for i in 0..t.needs { if t.takes[i].0 != "changes" && text_of(args, t.takes[i].0) == "" { fail No { why: "${t.takes[i].0} is missing." } } } } }
     match name {
         "list_connections" => {
@@ -554,6 +643,20 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             let .Some(sql) = bloodql.library.read(s.folder, text_of(args, "name")) else { fail No { why: "There is no saved query with this name." } }
             read_rows(mut s, c, sql, number_of(args, "rows", ROWS, MOST_ROWS))?
         }
+        "board_guide" => {
+            let part = std.text.trim(text_of(args, "part")).clone()
+            if part == "" { bloodql.board.GUIDE.clone() } else {
+                let .Some(code) = bloodql.board.part(part) else { fail No { why: "There is no part called $part. There are ${bloodql.board.part_names()}." } }
+                code.clone()
+            }
+        }
+        "list_boards" => {
+            let out = std.text.join(bloodql.library.names_of("${s.folder}/boards", ".board"), "\n")
+            if out == "" { "No boards yet." } else { out }
+        }
+        "read_board" => board_text(s, text_of(args, "name"))?
+        "render_board" => render(mut s, args)?
+        "save_board" => save_board(s, args)?
         "get_activity" => {
             let c = readable(s, args)?
             if c.kind == .Sqlite { "SQLite is a file, so there is no server to ask." } else { read_rows(mut s, c, activity_sql(c.kind), 200)? }
@@ -565,7 +668,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
 }
 
 /// One message in, and the answer to it, or nothing for messages that want none.
-fn answer(mut s: Server, line: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+fn answer(mut s: Server, line: str) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let m = std.json.Value.parse(line) catch { _ => return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"This is not JSON.\"}}" }
     let id = match m.get("id") catch { _ => return "" } { .Null => return "", other => other.encode() }
     let method = text_of(m, "method")
@@ -576,7 +679,7 @@ fn answer(mut s: Server, line: str) -> str needs { bloodql.db.Engines, std.sys.C
             let name = text_of(info, "name")
             if name != "" { s.agent = bloodql.grid.one_line(bloodql.grid.start(if name == "claude-code" { "Claude Code" } else if name == "opencode" { "OpenCode" } else { name }, 60)) }
             let version = text_of(params, "protocolVersion")
-            "{\"protocolVersion\":${q(if version == "" { "2025-06-18" } else { version })},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodql\",\"title\":\"BloodQL\",\"version\":\"1.0.0\"},\"instructions\":\"Databases the person saved in BloodQL. Start with list_connections, then list_tables and describe_table. run_query only reads. propose_change shows the exact SQL to the person first. Never ask the person for a password, BloodQL does that itself.\"}"
+            "{\"protocolVersion\":${q(if version == "" { "2025-06-18" } else { version })},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodql\",\"title\":\"BloodQL\",\"version\":\"1.0.0\"},\"instructions\":\"Databases the person saved in BloodQL. Start with list_connections, then list_tables and describe_table. run_query only reads. propose_change shows the exact SQL to the person first. Boards are dashboards you can build freely, so read board_guide and look at your work with render_board. Never ask the person for a password, BloodQL does that itself.\"}"
         }
         "ping" => "{}"
         "tools/list" => tools_json()
@@ -586,7 +689,8 @@ fn answer(mut s: Server, line: str) -> str needs { bloodql.db.Engines, std.sys.C
             let failed = false
             let text = call(mut s, name, args) catch { No { why } => { failed = true; why.clone() } }
             note(s, name, args, if failed { text.clone() } else { "" })
-            "{\"content\":[{\"type\":\"text\",\"text\":${q(text)}}],\"isError\":$failed}"
+            let drawn = std.mem.replace(mut s.picture, "")
+            "{\"content\":[{\"type\":\"text\",\"text\":${q(text)}}${if drawn == "" { "" } else { ",{\"type\":\"image\",\"data\":\"$drawn\",\"mimeType\":\"image/png\"}" }}],\"isError\":$failed}"
         }
         _ => return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":${q("There is no $method here.")}}}"
     }
@@ -637,7 +741,7 @@ pub fn calls(folder: str, most: u64) -> Vec<Call> needs { std.sys.Fs } {
 }
 
 /// Answers messages, one a line, until the agent closes the input.
-pub fn serve(folder: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn serve(folder: str) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let s = Server { folder: folder.clone() }
     // Only the newest calls are kept.
     let log = std.sys.Fs.read_text("$folder/agents.log") catch { _ => "" }
@@ -658,7 +762,7 @@ pub fn serve(folder: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs,
 }
 
 test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, std.sys.Random.Fixed } {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
         let dir = std.os.temp_dir("/tmp", "bloodql_agent")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let c = bloodql.connection.Connection { id: "one", name: "Shop", kind: .Sqlite, file: "$dir/shop.db", agents: .Ask, access: .Ask }
@@ -669,7 +773,7 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
         assert done.status == .Ok
         bloodql.db.Engines.free(done.handle)
         bloodql.db.Engines.close(made)
-        assert bloodql.store.save(dir, [c.clone()])
+        assert bloodql.store.save(dir, [c.clone(), bloodql.connection.Connection { id: "two", name: "Closed", kind: .Sqlite, file: "$dir/shop.db", agents: .Off, access: .Ask }])
         let s = Server { folder: dir.clone() }
         let wrong = ""
         for (tool, args, want) in [
@@ -688,6 +792,23 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
             ("list_queries", "", "all"),
             ("read_query", "\"name\":\"all\"", "select name"),
             ("run_saved_query", "\"name\":\"all\"", "Ana"),
+            ("board_guide", "", "seat"),
+            ("board_guide", "\"part\":\"bar\"", "component bar"),
+            ("board_guide", "\"part\":\"sausage\"", "There are card"),
+            ("list_boards", "", "No boards yet"),
+            ("render_board", "\"code\":\"number \\\"People\\\" { sql select count(*) from people\\n}\"", "\"mimeType\":\"image/png\""),
+            ("render_board", "\"code\":\"number \\\"People\\\" { sql select count(*) from people\\n}\"", "1 tiles. No mistakes"),
+            ("render_board", "\"code\":\"number \\\"People\\\" { sql delete from people\\n}\"", "readonly"),
+            ("render_board", "\"code\":\"number \\\"People\\\" { connection \\\"Closed\\\"; sql select 1\\n}\"", "Agents may not use Closed"),
+            ("render_board", "\"code\":\"\\nnumbr \\\"People\\\" { sql select 1\\n}\"", "Line 2. There is nothing called numbr. Did you mean number?"),
+            ("render_board", "", "Give the code"),
+            ("save_board", "\"name\":\"People\",\"code\":\"words \\\"Hi\\\"\"", "Saved as People"),
+            ("save_board", "\"name\":\"People\",\"code\":\"words \\\"Hello\\\"\"", "The version before it is kept"),
+            ("save_board", "\"name\":\"People\",\"code\":\"words {\"", "Line 1"),
+            ("save_board", "\"name\":\"../../People\",\"code\":\"words \\\"Hi\\\"\"", "\"isError\":true"),
+            ("read_board", "\"name\":\"../connections\"", "\"isError\":true"),
+            ("read_board", "\"name\":\"People\"", "Hello"),
+            ("render_board", "\"name\":\"People\"", "1 tiles"),
             ("get_activity", "", "no server to ask"),
             ("get_settings", "", "theme"),
             // These wait for a person, and no window is open.

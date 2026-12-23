@@ -7,6 +7,8 @@ sends, and memory from the kernel, so the app cannot flatter itself.
 import datetime
 import glob
 import concurrent.futures
+import base64
+import zlib
 import json
 import os
 import re
@@ -1419,6 +1421,20 @@ class Agent:
         return thread, said
 
 
+def colours(png):
+    """The different colours in a PNG as BloodQL writes them, each row as its change from the one above."""
+    if png[:4] != b"\x89PNG":
+        return set()
+    width, height = struct.unpack(">II", png[16:24])
+    size = struct.unpack(">I", png[33:37])[0]
+    raw = zlib.decompress(png[41:41 + size])
+    line, seen, above = width * 3 + 1, set(), bytes(width * 3)
+    for y in range(height):
+        above = bytes((a + b) & 255 for a, b in zip(raw[y * line + 1:(y + 1) * line], above))
+        seen.update(above[x:x + 3] for x in range(0, width * 3, 3))
+    return seen
+
+
 def an_agent_at_work(display, mouse, system, env):
     """An agent adds a connection, reads, and changes things a person allows."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -1467,6 +1483,29 @@ def an_agent_at_work(display, mouse, system, env):
             confirm("AGENT-02", "Reading does not allow asking for changes", not agent.call("propose_change", connection="Shop", reason="x", changes=[{"sql": "drop table orders"}])[0])
             path = agent.call("find_path", connection="Shop", **{"from": "orders", "to": "people"})
             confirm("AGENT-03", "An agent finds how tables join, and what they look like", path[0] and "join" in path[1] and "foreign key" in agent.call("describe_table", connection="Shop", table="orders")[1])
+            # A board, from nothing to the window.
+            code = ('card "Seats" {\n  width 12\n  height 300\n  sql select r, s, (r * 37 + s * 23) % 100 as sold from generate_series(1, 6) r, generate_series(1, 20) s order by 1, 2\n'
+                    '  layer {\n    for g, i in group(rows, 0) {\n      for c in g { box x (c[1] * 34) y (i * 34) w 30 h 30 radius 5 fill ramp(c[2] / 100) }\n    }\n  }\n}\n')
+            guide = agent.call("board_guide")
+            drawn = agent.ask("tools/call", {"name": "render_board", "arguments": {"connection": "Shop", "code": code, "theme": "dark"}})["content"]
+            png = base64.b64decode(drawn[1]["data"]) if len(drawn) > 1 else b""
+            if os.environ.get("BLOODQL_PICTURES"):
+                with open(os.path.join(os.environ["BLOODQL_PICTURES"], "agent-board.png"), "wb") as f:
+                    f.write(png)
+            confirm("BOARD-12", "An agent builds a seat map, which no tile offers, and gets a picture of it", guide[0] and "No mistakes" in drawn[0]["text"] and len(colours(png)) > 60)
+            refused = agent.call("render_board", connection="Shop", code='table "x" { sql delete from orders returning id\n}')
+            confirm("BOARD-12", "A board cannot change anything, and the agent is told which line tried", "Line 1." in refused[1] and "read-only" in refused[1] and ask("select count(*) from orders") == "1")
+            click(*BOARDS_SCREEN)
+            before = display.picture().area(330, 100, 1400, 400)
+            saved = agent.call("save_board", name="Seats", code=code)
+            time.sleep(1.2)
+            after = display.picture().area(330, 100, 1400, 400)
+            saved_again = agent.call("save_board", name="Seats", code=code.replace("ramp(c[2] / 100)", "bad"))
+            time.sleep(0.8)
+            red = display.picture().area(330, 100, 1400, 400)
+            picture("agent-board-window")
+            confirm("BOARD-13", "A board an agent saves shows in the open window, and follows every change", saved[0] and saved_again[0] and before != after and after != red)
+            click(33, 275)
             ask("create schema next; create table next.people (id int primary key, name text, age int); create table next.teams (id int primary key)")
             which = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public")
             differ = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public", with_schema="next")

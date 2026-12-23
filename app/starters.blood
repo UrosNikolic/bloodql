@@ -1,0 +1,314 @@
+/// Boards to start from. Health and slow queries ask the server about itself. Sales are found by looking for a
+/// table with a date and an amount.
+namespace bloodql.starters
+
+pub struct Column { pub schema: str = "", pub table: str = "", pub name: str = "", pub kind: str = "" }
+
+/// Where the sales are.
+@derive(Eq)
+pub struct Sales { pub schema: str = "", pub table: str = "", pub day: str = "", pub amount: str = "", pub label: str = "" }
+
+/// Asks for every column there is.
+pub fn columns_sql(kind: bloodql.db.Kind) -> str {
+    match kind {
+        .Sqlite => "select '', m.name, p.name, p.type from sqlite_master m, pragma_table_info(m.name) p where m.type = 'table' and m.name not like 'sqlite_%'"
+        .MySql => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema = database() order by table_name, ordinal_position"
+        .ClickHouse => "select database, table, name, type from system.columns where database = currentDatabase() order by table, position"
+        _ => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema not in ('pg_catalog', 'information_schema') order by table_schema, table_name, ordinal_position"
+    }
+}
+
+pub fn columns_from(done: bloodql.db.Outcome) -> Vec<Column> needs { bloodql.db.Engines } {
+    let out: Vec<Column> = []
+    for r in 0..done.rows { out.push(Column { schema: bloodql.db.cell(done.handle, r, 0) ?? "", table: bloodql.db.cell(done.handle, r, 1) ?? "", name: bloodql.db.cell(done.handle, r, 2) ?? "", kind: bloodql.db.cell(done.handle, r, 3) ?? "" }) }
+    out
+}
+
+/// How well a name fits, where the first word of the list fits best.
+priv fn fits(name: str, words: [str]) -> u64 {
+    let low = std.text.lower(name)
+    for i in 0..words.len() { if low == words[i] { return 200 - i } }
+    for i in 0..words.len() { if std.text.contains(low, words[i]) { return 100 - i } }
+    0
+}
+
+priv fn one_of(kind: str, words: [str]) -> bool {
+    let low = std.text.lower(kind)
+    for one in words { if std.text.contains(low, one) { return true } }
+    false
+}
+
+/// The table that most looks like it holds sales.
+pub fn sales_in(columns: [Column]) -> Option<Sales> {
+    let best: Option<Sales> = .None
+    let most = 0u64
+    let i = 0u64
+    while i < columns.len() {
+        let end = i
+        let (day, amount, label) = (Column {}, Column {}, Column {})
+        let (day_fit, amount_fit, label_fit) = (0u64, 0u64, 0u64)
+        while end < columns.len() && columns[end].table == columns[i].table && columns[end].schema == columns[i].schema {
+            let c: view Column = columns[end]
+            let timed = one_of(c.kind, ["date", "time"])
+            // Files often keep days as text.
+            if timed || one_of(c.kind, ["text"]) || c.kind == "" {
+                let n = fits(c.name, ["ordered_at", "sold_at", "paid_at", "created_at", "order_date", "invoice_date", "sale_date", "date", "day", "created", "_at", "time"]) + (if timed { 20 } else { 0 })
+                if n > day_fit && (timed || n > 0) { day = c.to_owned(); day_fit = n }
+            }
+            if one_of(c.kind, ["int", "num", "dec", "float", "double", "real", "money"]) || c.kind == "" {
+                let n = fits(c.name, ["total", "amount", "revenue", "total_amount", "total_price", "grand_total", "price", "paid", "value", "sum"])
+                if n > amount_fit && !std.text.ends_with(std.text.lower(c.name), "_id") { amount = c.to_owned(); amount_fit = n }
+            }
+            if one_of(c.kind, ["char", "text", "string", "enum", "user-defined"]) {
+                let n = fits(c.name, ["country", "category", "channel", "status", "region", "plan", "type", "city", "source", "product"])
+                if n > label_fit { label = c.to_owned(); label_fit = n }
+            }
+            end += 1
+        }
+        if day_fit > 0 && amount_fit > 0 {
+            let fit = fits(columns[i].table, ["orders", "sales", "invoices", "payments", "order", "sale", "invoice", "payment", "transaction", "purchase", "charge", "booking"]) * 10 + amount_fit + day_fit
+            if fit > most {
+                most = fit
+                best = .Some(Sales { schema: columns[i].schema.clone(), table: columns[i].table.clone(), day: day.name.clone(), amount: amount.name.clone(), label: if label.name == day.name { "" } else { label.name.clone() } })
+            }
+        }
+        i = end
+    }
+    best
+}
+
+pub fn sales(kind: bloodql.db.Kind, s: Sales) -> str {
+    let table = if s.schema == "" { bloodql.catalog.name_in(kind, s.table) } else { "${bloodql.catalog.name_in(kind, s.schema)}.${bloodql.catalog.name_in(kind, s.table)}" }
+    let at = bloodql.catalog.name_in(kind, s.day)
+    let cents = std.text.contains(std.text.lower(s.amount), "cents")
+    let amount = "${bloodql.catalog.name_in(kind, s.amount)}${if cents { " / 100.0" } else { "" }}"
+    let day = match kind { .Sqlite | .MySql => "date($at)", .ClickHouse => "toDate($at)", _ => "date_trunc('day', $at)::date" }
+    let month = match kind { .Sqlite => "date($at, 'start of month')", .MySql => "date_format($at, '%Y-%m-01')", .ClickHouse => "toStartOfMonth($at)", _ => "date_trunc('month', $at)::date" }
+    let out = "// The table and its columns were picked by their names. Change them here if others fit better.\nmetric sales sum($amount)\nmetric orders count(*)\n\n"
+    let newest = "(select max($at) from $table)"
+    out.push("number \"Last 30 days\" note \"up to the newest row\" {\n  sql {\n    select sum(case when $at > ${ago(kind, newest, 30)} then $amount end) as sales,\n      sum(case when $at <= ${ago(kind, newest, 30)} then $amount end) as earlier\n    from $table where $at > ${ago(kind, newest, 60)}\n  }\n}\n")
+    out.push("number \"Orders\" note \"last 30 days\" {\n  sql select {orders} as orders from $table where $at > ${ago(kind, newest, 30)}\n}\n")
+    out.push("number \"Average\" note \"last 30 days\" {\n  sql select avg($amount) as average from $table where $at > ${ago(kind, newest, 30)}\n}\n")
+    out.push("number \"All time\" {\n  sql select {sales} as sales from $table\n}\n\n")
+    out.push("line \"Each day\" width 12 {\n  sql select $day as day, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by 1 order by 1\n}\n\n")
+    out.push("bar \"Each month\" width ${if s.label == "" { "12" } else { "6" }} {\n  sql select $month as month, {sales} as sales from $table where $at > ${ago(kind, newest, 365)} group by 1 order by 1\n}\n")
+    if s.label != "" { out.push("bar \"By ${std.text.replace(std.text.replace(s.label, "_", " "), "\"", "")}\" width 6 {\n  sql select ${bloodql.catalog.name_in(kind, s.label)} as name, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by 1 order by 2 desc limit 8\n}\n") }
+    out.push("table \"The largest\" width 12 {\n  sql select * from $table where $at > ${ago(kind, newest, 30)} order by ${bloodql.catalog.name_in(kind, s.amount)} desc limit 8\n}\n")
+    out
+}
+
+priv fn ago(kind: bloodql.db.Kind, from: str, days: u64) -> str {
+    match kind {
+        .Sqlite => "date($from, '-$days days')"
+        .MySql | .ClickHouse => "$from - interval $days day"
+        _ => "$from - interval '$days days'"
+    }
+}
+
+pub fn health(kind: bloodql.db.Kind) -> str {
+    match kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => HEALTH_MYSQL.clone(), .ClickHouse => HEALTH_CLICKHOUSE.clone(), _ => HEALTH_POSTGRES.clone() }
+}
+
+/// Nothing for SQLite, which keeps no list of what it ran. Postgres only has one with an extension.
+pub fn slow(kind: bloodql.db.Kind, counted: bool) -> Option<str> {
+    match kind {
+        .Sqlite => .None
+        .MySql => .Some(SLOW_MYSQL.clone())
+        .ClickHouse => .Some(SLOW_CLICKHOUSE.clone())
+        _ => .Some(if counted { "$SLOW_POSTGRES$NOW_POSTGRES" } else { "words \"Run create extension pg_stat_statements to see which queries take the most time.\" size 14 height 48\n\n$NOW_POSTGRES" })
+    }
+}
+
+const HEALTH_POSTGRES: str = r##"board "Database health" refresh 30
+
+number "Size" format bytes {
+  sql select pg_database_size(current_database())
+}
+number "Connections" {
+  sql select count(*) from pg_stat_activity where datname = current_database()
+}
+number "Read from memory" format percent {
+  sql select round(sum(blks_hit) / nullif(sum(blks_hit) + sum(blks_read), 0), 4) from pg_stat_database where datname = current_database()
+}
+number "Longest running" format ms {
+  sql select coalesce(max(extract(epoch from now() - query_start)) * 1000, 0) from pg_stat_activity where state = 'active' and pid <> pg_backend_pid() and datname = current_database()
+}
+
+bar "Largest tables" width 6 height 300 sideways yes format bytes {
+  sql select c.relname, pg_total_relation_size(c.oid) as size from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'm') and n.nspname not in ('pg_catalog', 'information_schema') order by 2 desc limit 8
+}
+bar "What connections do" width 6 height 300 sideways yes {
+  sql select coalesce(state, 'background'), count(*) as connections from pg_stat_activity group by 1 order by 2 desc
+}
+
+table "Rows waiting to be cleaned up" {
+  sql select relname as table, n_dead_tup as dead, n_live_tup as live, coalesce(last_autovacuum, last_vacuum)::date as cleaned from pg_stat_user_tables where n_dead_tup > 0 order by n_dead_tup desc limit 8
+}
+table "Indexes nobody used" {
+  sql select s.indexrelname as index, s.relname as table, pg_size_pretty(pg_relation_size(s.indexrelid)) as size from pg_stat_user_indexes s join pg_index i on i.indexrelid = s.indexrelid where s.idx_scan = 0 and not i.indisunique order by pg_relation_size(s.indexrelid) desc limit 8
+}
+table "Who waits for whom" width 12 height 180 {
+  sql select pid, pg_blocking_pids(pid)::text as waits_for, usename as user, left(query, 120) as query from pg_stat_activity where cardinality(pg_blocking_pids(pid)) > 0
+}
+"##
+
+const SLOW_POSTGRES: str = r##"number "Time spent" format ms {
+  sql select sum(total_exec_time) from pg_stat_statements
+}
+number "Queries run" {
+  sql select sum(calls) from pg_stat_statements
+}
+number "Average" format ms {
+  sql select sum(total_exec_time) / nullif(sum(calls), 0) from pg_stat_statements
+}
+
+table "Most time in total" width 12 height 320 {
+  sql select left(regexp_replace(query, '\s+', ' ', 'g'), 160) as query, calls, round(mean_exec_time::numeric, 2) as average_ms, round(total_exec_time::numeric) as total_ms from pg_stat_statements order by total_exec_time desc limit 10
+}
+table "Slowest on average" width 12 height 320 {
+  sql select left(regexp_replace(query, '\s+', ' ', 'g'), 160) as query, calls, round(mean_exec_time::numeric, 2) as average_ms, round(max_exec_time::numeric, 2) as slowest_ms from pg_stat_statements where calls > 2 order by mean_exec_time desc limit 10
+}
+
+"##
+
+const NOW_POSTGRES: str = r##"table "Running now" width 12 height 200 {
+  sql select pid, usename as user, round(extract(epoch from now() - query_start)::numeric, 1) as seconds, left(regexp_replace(query, '\s+', ' ', 'g'), 160) as query from pg_stat_activity where state = 'active' and pid <> pg_backend_pid() order by query_start limit 6
+}
+bar "Tables read from start to end" width 12 height 280 sideways yes {
+  sql select relname, seq_tup_read as rows_read from pg_stat_user_tables where seq_tup_read > 0 order by 2 desc limit 8
+}
+"##
+
+const HEALTH_MYSQL: str = r##"board "Database health" refresh 30
+
+number "Size" format bytes {
+  sql select sum(data_length + index_length) as size from information_schema.tables where table_schema = database()
+}
+number "Connections" {
+  sql select variable_value + 0 as connections from performance_schema.global_status where variable_name = 'Threads_connected'
+}
+number "Read from memory" format percent {
+  sql select 1 - max(case when variable_name = 'Innodb_buffer_pool_reads' then variable_value + 0 end) / nullif(max(case when variable_name = 'Innodb_buffer_pool_read_requests' then variable_value + 0 end), 0) as hits from performance_schema.global_status where variable_name like 'Innodb_buffer_pool_read%'
+}
+number "Longest running" format ms {
+  sql select coalesce(max(time), 0) * 1000 as longest from information_schema.processlist where command = 'Query' and id <> connection_id()
+}
+
+bar "Largest tables" width 6 height 300 sideways yes format bytes {
+  sql select table_name as name, data_length + index_length as size from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' order by 2 desc limit 8
+}
+bar "What connections do" width 6 height 300 sideways yes {
+  sql select command as name, count(*) as connections from information_schema.processlist group by 1 order by 2 desc
+}
+
+table "Space that could be given back" {
+  sql select table_name as name, round(data_free / 1048576, 1) as free_mb, engine from information_schema.tables where table_schema = database() and data_free > 0 order by data_free desc limit 8
+}
+table "Indexes nobody used" {
+  sql select object_name as table_name, index_name from performance_schema.table_io_waits_summary_by_index_usage where object_schema = database() and index_name is not null and index_name <> 'PRIMARY' and count_star = 0 order by 1, 2 limit 8
+}
+"##
+
+const SLOW_MYSQL: str = r##"number "Time spent" format ms {
+  sql select sum(sum_timer_wait) / 1000000000 as spent from performance_schema.events_statements_summary_by_digest where schema_name = database()
+}
+number "Queries run" {
+  sql select sum(count_star) as calls from performance_schema.events_statements_summary_by_digest where schema_name = database()
+}
+number "Without an index" {
+  sql select sum(sum_no_index_used) as calls from performance_schema.events_statements_summary_by_digest where schema_name = database()
+}
+
+table "Most time in total" width 12 height 320 {
+  sql select left(digest_text, 160) as query, count_star as calls, round(avg_timer_wait / 1000000000, 2) as average_ms, round(sum_timer_wait / 1000000000) as total_ms from performance_schema.events_statements_summary_by_digest where schema_name = database() order by sum_timer_wait desc limit 10
+}
+table "Many rows read for few returned" width 12 height 320 {
+  sql select left(digest_text, 160) as query, count_star as calls, sum_rows_examined as rows_read, sum_rows_sent as rows_returned from performance_schema.events_statements_summary_by_digest where schema_name = database() and sum_rows_examined > 0 order by sum_rows_examined / (sum_rows_sent + 1) desc limit 10
+}
+table "Running now" width 12 height 200 {
+  sql select id, user, time as seconds, left(info, 160) as query from information_schema.processlist where command = 'Query' and id <> connection_id() order by time desc limit 6
+}
+"##
+
+const HEALTH_CLICKHOUSE: str = r##"board "Database health" refresh 30
+
+number "Size" format bytes {
+  sql select sum(bytes_on_disk) from system.parts where active and database = currentDatabase()
+}
+number "Rows" format compact {
+  sql select sum(rows) from system.parts where active and database = currentDatabase()
+}
+number "Parts" {
+  sql select count() from system.parts where active and database = currentDatabase()
+}
+number "Memory in use" format bytes {
+  sql select value from system.metrics where metric = 'MemoryTracking'
+}
+
+bar "Largest tables" width 6 height 300 sideways yes format bytes {
+  sql select table, sum(bytes_on_disk) as size from system.parts where active and database = currentDatabase() group by table order by size desc limit 8
+}
+bar "Parts for each table" width 6 height 300 sideways yes {
+  sql select table, count() as parts from system.parts where active and database = currentDatabase() group by table order by parts desc limit 8
+}
+
+table "How well tables are compressed" {
+  sql select table, formatReadableSize(sum(data_compressed_bytes)) as stored, round(sum(data_uncompressed_bytes) / greatest(sum(data_compressed_bytes), 1), 1) as times_smaller from system.parts where active and database = currentDatabase() group by table order by sum(data_compressed_bytes) desc limit 8
+}
+table "Being merged" {
+  sql select table, round(elapsed, 1) as seconds, round(progress * 100) as percent from system.merges where database = currentDatabase() order by elapsed desc limit 8
+}
+"##
+
+const SLOW_CLICKHOUSE: str = r##"number "Queries this week" {
+  sql select count() from system.query_log where type = 'QueryFinish' and event_date >= today() - 7
+}
+number "Average" format ms {
+  sql select avg(query_duration_ms) from system.query_log where type = 'QueryFinish' and event_date >= today() - 7
+}
+number "Failed" good down {
+  sql select count() from system.query_log where type in ('ExceptionBeforeStart', 'ExceptionWhileProcessing') and event_date >= today() - 7
+}
+
+table "Most time in total" width 12 height 320 {
+  sql select substring(replaceRegexpAll(any(query), '\\s+', ' '), 1, 160) as query, count() as calls, round(avg(query_duration_ms), 1) as average_ms, sum(query_duration_ms) as total_ms, formatReadableSize(max(memory_usage)) as memory from system.query_log where type = 'QueryFinish' and event_date >= today() - 7 group by normalized_query_hash order by total_ms desc limit 10
+}
+table "Most data read" width 12 height 320 {
+  sql select substring(replaceRegexpAll(any(query), '\\s+', ' '), 1, 160) as query, count() as calls, sum(read_rows) as rows_read, formatReadableSize(sum(read_bytes)) as data from system.query_log where type = 'QueryFinish' and event_date >= today() - 7 group by normalized_query_hash order by sum(read_bytes) desc limit 10
+}
+table "Running now" width 12 height 200 {
+  sql select user, round(elapsed, 1) as seconds, read_rows as rows_read, substring(query, 1, 160) as query from system.processes where query_id <> queryID() order by elapsed desc limit 6
+}
+"##
+
+const HEALTH_SQLITE: str = r##"number "Size" format bytes {
+  sql select page_count * page_size from pragma_page_count(), pragma_page_size()
+}
+number "Could be given back" format bytes {
+  sql select freelist_count * page_size from pragma_freelist_count(), pragma_page_size()
+}
+number "Tables" {
+  sql select count(*) from sqlite_master where type = 'table' and name not like 'sqlite_%'
+}
+number "Indexes" {
+  sql select count(*) from sqlite_master where type = 'index'
+}
+
+bar "Largest tables and indexes" width 12 height 320 sideways yes format bytes {
+  sql select name, sum(pgsize) as size from dbstat group by name order by 2 desc limit 10
+}
+table "How it is set up" width 12 height 170 {
+  sql select 'Journal' as setting, journal_mode as value from pragma_journal_mode() union all select 'Page size', page_size from pragma_page_size() union all select 'Foreign keys checked', case foreign_keys when 1 then 'yes' else 'no' end from pragma_foreign_keys()
+}
+"##
+
+test "BOARD-32 the table with the sales is found by its names" {
+    let all: Vec<Column> = []
+    for (t, n, k) in [("people", "id", "integer"), ("people", "created_at", "timestamp"), ("people", "name", "text"),
+        ("order_items", "price", "numeric"), ("order_items", "order_id", "integer"),
+        ("orders", "id", "integer"), ("orders", "total_id", "integer"), ("orders", "total", "numeric"), ("orders", "status", "text"), ("orders", "country", "text"), ("orders", "shipped_date", "date"), ("orders", "created_at", "timestamp"),
+        ("payments", "amount", "numeric"), ("payments", "paid_at", "timestamp")] { all.push(Column { table: t.clone(), name: n.clone(), kind: k.clone() }) }
+    assert sales_in(all) == .Some(Sales { table: "orders", day: "created_at", amount: "total", label: "country" })
+    assert sales_in([]) is .None
+    assert sales_in([Column { table: "logs", name: "line", kind: "text" }, Column { table: "logs", name: "at", kind: "timestamp" }]) is .None
+}

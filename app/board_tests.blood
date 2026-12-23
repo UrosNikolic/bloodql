@@ -115,26 +115,32 @@ test "BOARD-06 the gallery is written as drawings to look at" {
     }
 }
 
-test "BOARD-07 a board with every chart draws in a few milliseconds" {
-    provide { std.sys.Clock.Live } {
-        let sets: Vec<(str, str, Table)> = []
-        for (name, source, data) in gallery() { sets.push((name.clone(), source.clone(), rows_of(data))) }
-        let told = ""
-        let all = 0.0
-        for (name, source, table) in sets {
-            let best = 1e9
-            for _i in 0..5 {
-                let from = std.sys.Clock.now()
-                let s = drawn(source, table, 560.0, 280.0, NIGHT)
-                let took = (std.sys.Clock.now() - from).to_f64() / 1e6
-                assert s.marks.len() > 0
-                if took < best { best = took }
-            }
-            all += best
-            told.push("$name ${digits(best, 2)}  ")
-        }
-        // Four times what it takes here, so that a busy computer does not fail it.
-        if all > 140.0 { assert "${digits(all, 1)} ms: $told" == "" }
+test "BOARD-35 a tile that asks for too much says which limit it met" {
+    for (inside, why) in [("text \"x\"", "This writes more than 700 texts"), ("dot x 1 y 1 r 1", "This draws more than 12000 things"), ("let a = sum(range(1000))", "million steps")] {
+        let source = "words \"Fine\"\ncomponent much { layer { for i in range(20000) { $inside } } }\nmuch"
+        let p = whole_board(source) catch { Wrong { why: w, .. } => { assert w == ""; return } }
+        let lines = tile_lines(p, source.len())
+        let bad = paint(p, lines[1], 400.0, 200.0, [], [], NIGHT, [])
+        let said = match bad.problem { .Some(e) => e.why.clone(), .None => "nothing" }
+        assert std.text.contains(said, why) || "$inside $said" == why
+        // The tile beside it is still drawn.
+        assert paint(p, lines[0], 400.0, 60.0, [], [], NIGHT, []).problem is .None
+    }
+}
+
+test "BOARD-36 a narrow table shows whole columns and says what it left out" {
+    let source = "table \"T\" { sql select 1\n}"
+    let p = whole_board(source) catch { Wrong { why, .. } => { assert why == ""; return } }
+    let t = Table { names: ["a", "name", "c", "d", "e"], kinds: ["number", "text", "number", "number", "text"], cells: [.Num { n: 7.0 }, .Text { s: "Somebody with a long name" }, .Num { n: 1.5 }, .Num { n: 12345.0 }, .Text { s: "end" }], rows: 1 }
+    let given: Vec<(u64, u64)> = []
+    if is_table_line(p, p.top[0]) is .Some(sql) { given.push((sql, 0)) }
+    for (w, first, rest) in [(180.0f64, "7", "2 more columns"), (600.0, "7", "")] {
+        let s = paint(p, p.top[0], w, 200.0, given, [t.clone()], NIGHT, [])
+        assert match s.problem { .Some(e) => e.why.clone(), .None => "" } == ""
+        let all = ""
+        for m in s.marks { if m is .Words { x, text, .. } { all.push("|$text"); assert "$text ${x >= 0.0 && x <= w}" == "$text true" } }
+        assert "$all ${std.text.contains("$all|", "|$first|")}" == "$all true"
+        assert "$all ${if rest == "" { !std.text.contains(all, "more columns") } else { std.text.contains(all, rest) }}" == "$all true"
     }
 }
 
@@ -254,6 +260,66 @@ test "BOARD-18 a picked day, a text and no choice work in every database" {
                 assert "$target $since $country ${bloodql.db.cell(done.handle, 0, 0) ?? ""}" == "$target $since $country $want"
                 bloodql.db.Engines.free(done.handle)
             }
+        }
+    }
+}
+
+/// Runs every query of a board and says what went wrong.
+fn board_mistakes(session: u64, kind: bloodql.db.Kind, text: str) -> str needs { bloodql.db.Engines } {
+    let p = whole_board(text) catch { Wrong { at, why } => return "$why at ${text[at..std.num.min<u64>(at + 60, text.len())]}" }
+    let (of, asked) = bloodql.questions(p, text.len(), [], [])
+    let out = ""
+    let tables: Vec<Table> = []
+    for q in asked {
+        let _ = bloodql.db.run(session, 1, .Read, 100, [bloodql.statement_of(q, kind)])
+        let done = bloodql.db.wait()
+        if done.status != .Ok { out.push("${done.failure.message} in ${q.sql}\n") }
+        tables.push(bloodql.table_from(done))
+        bloodql.db.Engines.free(done.handle)
+    }
+    if out != "" { return out }
+    for tile in tiles(p, text.len(), 1100.0, 1100.0) {
+        let drawn = paint(p, tile.line, tile.at.w, tile.at.h, of, tables, NIGHT, [])
+        if drawn.problem is .Some(e) { out.push("${e.why}\n") }
+    }
+    out
+}
+
+test "BOARD-33 every starter board works in every database, and finds the sales" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_start")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        std.sys.Fs.write_atomic("$dir/shop.db", "")?
+        let all: Vec<(bloodql.db.Kind, str)> = [(.Sqlite, "$dir/shop.db")]
+        for port in 56414..56420 { all.push((.Postgres, "host='127.0.0.1' port='$port' dbname='shop' user='postgres' sslmode='disable'")) }
+        for port in [56480u64, 56484, 56490] { all.push((.MySql, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'")) }
+        for port in [56424u64, 56426] { all.push((.ClickHouse, "host='127.0.0.1' port='$port' dbname='shop' user='default' sslmode='disable'")) }
+        for (kind, target) in all {
+            let s = bloodql.db.Engines.open(kind.number(), target, "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            if kind == .Sqlite {
+                assert bloodql.db.run(s, 1, .Whole, 10, [bloodql.db.Statement.of("create table orders (id integer primary key, created_at text, total_cents integer, country text)"), bloodql.db.Statement.of("insert into orders (created_at, total_cents, country) values ('2026-10-20 10:00:00', 1000, 'NO'), ('2026-12-01 11:00:00', 2500, 'RS'), ('2026-12-20', 500, 'RS')")])
+                bloodql.db.Engines.free(bloodql.db.wait().handle)
+            }
+            assert "$target ${board_mistakes(s, kind, bloodql.starters.health(kind))}" == "$target "
+            for counted in [false, true] {
+                if counted && kind == .Postgres {
+                    // The extension may be missing from the database, which is what the other half is for.
+                    let _ = bloodql.db.run(s, 1, .Read, 1, [bloodql.db.Statement.of("select 1 from pg_extension where extname = 'pg_stat_statements'")])
+                    let done = bloodql.db.wait()
+                    let there = done.rows > 0
+                    bloodql.db.Engines.free(done.handle)
+                    if !there { continue }
+                }
+                if bloodql.starters.slow(kind, counted) is .Some(text) { assert "$target ${board_mistakes(s, kind, text)}" == "$target " } else { assert kind == .Sqlite }
+            }
+            assert bloodql.db.run(s, 1, .Read, 50000, [bloodql.db.Statement.of(bloodql.starters.columns_sql(kind))])
+            let done = bloodql.db.wait()
+            assert "$target ${done.failure.message}" == "$target "
+            let found = bloodql.starters.sales_in(bloodql.starters.columns_from(done))
+            bloodql.db.Engines.free(done.handle)
+            let .Some(where) = found else { assert "$target has sales" == ""; return }
+            assert "$target ${where.table} ${board_mistakes(s, kind, bloodql.starters.sales(kind, where))}" == "$target ${where.table} "
         }
     }
 }

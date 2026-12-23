@@ -67,6 +67,9 @@ pub struct Boards {
     near: Option<(u64, u64)> = .None
     /// The board fills the whole screen, with nothing around it.
     wall: bool = false
+    /// Choosing what a new board starts with, and the question that finds the sales for it.
+    choosing: bool = false
+    looking: Option<(u64, u64)> = .None
     /// Where the last export went.
     saved: str = ""
     hold: Option<HeldTile> = .None
@@ -99,6 +102,7 @@ fn open_board(mut s: State, name: str) needs { bloodql.db.Engines, std.sys.Fs } 
         return
     } }
     s.boards.saved = ""
+    s.boards.choosing = false
     s.boards.name = name.clone()
     s.boards.y = 0.0
     s.boards.set = []
@@ -110,22 +114,64 @@ fn open_board(mut s: State, name: str) needs { bloodql.db.Engines, std.sys.Fs } 
     ask_board(mut s, false)
 }
 
-fn new_board(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+/// What a new board can start with, and a few words about each.
+fn starters(s: State) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Empty board", "One tile and its code"), ("Database health", "Size, connections, memory and the largest tables")]
+    if s.current is .Some(c) { if c.kind != .Sqlite { out.push(("Slow queries", "What takes the most time, and what runs now")) } }
+    out.push(("Sales", "Finds the table with dates and amounts"))
+    out
+}
+
+fn start_board(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(c) = s.current else { return }
+    let kind = c.kind
+    let all = starters(s)
+    if i >= all.len() { return }
+    let name = all[i].0.clone()
+    s.note = ""
+    if name == "Empty board" { new_board(mut s, "Board", FIRST_BOARD, true); return }
+    if name == "Database health" { new_board(mut s, name, bloodql.starters.health(kind), false); return }
+    if name == "Slow queries" {
+        let counted = false
+        for one in s.has.objects { if one.kind == "extension" && one.name == "pg_stat_statements" { counted = true } }
+        new_board(mut s, name, bloodql.starters.slow(kind, counted) ?? FIRST_BOARD, false)
+        return
+    }
+    if s.boards.looking is .Some(_) { return }
+    let here = c.clone()
+    let session = board_session(mut s, here)
+    s.boards.tickets += 1
+    if bloodql.db.run(session, s.boards.tickets, .Read, 100_000, [bloodql.db.Statement.of(bloodql.starters.columns_sql(kind))]) { s.boards.looking = .Some((session, s.boards.tickets)) } else { s.note = "${here.name} could not be reached." }
+}
+
+/// The answer about the columns, from which the board with the sales is made.
+fn sales_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.boards.looking = .None
+    if done.status != .Ok { s.note = done.failure.message.clone(); return }
+    let .Some(c) = s.current else { return }
+    let kind = c.kind
+    match bloodql.starters.sales_in(bloodql.starters.columns_from(done)) {
+        .Some(found) => new_board(mut s, "Sales", bloodql.starters.sales(kind, found), false)
+        .None => s.note = "No table here has both dates and amounts."
+    }
+}
+
+fn new_board(mut s: State, called: str, text: str, coding: bool) needs { bloodql.db.Engines, std.sys.Fs } {
     keep_board(mut s)
     s.naming = .None
     s.note = ""
     let n = 1u64
-    let name = "Board 1"
+    let name = if called == "Board" { "Board 1" } else { called.clone() }
     loop {
         let used = false
         for one in s.boards.names { if std.text.lower(one) == std.text.lower(name) { used = true } }
         if !used { break }
         n += 1
-        name = "Board $n"
+        name = "$called $n"
     }
-    if !write_board(s, name, FIRST_BOARD) { s.note = "Boards cannot be saved in ${s.folder}."; return }
+    if !write_board(s, name, text) { s.note = "Boards cannot be saved in ${s.folder}."; return }
     s.boards.names = board_files(s)
-    s.boards.coding = true
+    s.boards.coding = coding
     open_board(mut s, name)
 }
 
@@ -327,6 +373,15 @@ priv fn named_place(p: bloodql.board.Program, line: u64) -> str {
 }
 
 /// Sends the questions that have no answer yet, or all of them again.
+/// A connection that only boards use, opened when it is first needed.
+fn board_session(mut s: State, c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } {
+    let key = if c.id == "" { c.name.clone() } else { c.id.clone() }
+    for (one, open) in s.boards.sessions { if one == key { return open } }
+    let session = bloodql.db.Engines.open(c.kind.number(), c.target(), known_password(s, c.id), c.id, c.ssh, c.ssh_key)
+    s.boards.sessions.push((move key, session))
+    session
+}
+
 fn ask_board(mut s: State, again: bool) needs { bloodql.db.Engines } {
     for i in 0..s.boards.asked.len() {
         let q = s.boards.asked[i].clone()
@@ -338,13 +393,7 @@ fn ask_board(mut s: State, again: bool) needs { bloodql.db.Engines } {
             s.boards.asked[i].problem = if q.place == "" { "" } else { "There is no connection called ${q.place}." }
             continue
         }
-        let key = if c.id == "" { c.name.clone() } else { c.id.clone() }
-        let session = 0u64
-        for (one, open) in s.boards.sessions { if one == key { session = open } }
-        if session == 0 {
-            session = bloodql.db.Engines.open(c.kind.number(), c.target(), known_password(s, c.id), c.id, c.ssh, c.ssh_key)
-            s.boards.sessions.push((move key, session))
-        }
+        let session = board_session(mut s, c)
         s.boards.tickets += 1
         s.boards.asked[i].session = session
         s.boards.asked[i].ticket = s.boards.tickets
@@ -372,6 +421,7 @@ fn boards_hold(s: State, session: u64) -> bool {
 fn close_boards(mut s: State) needs { bloodql.db.Engines } {
     for (_one, open) in s.boards.sessions { bloodql.db.Engines.close(open) }
     s.boards.sessions = []
+    s.boards.looking = .None
     // Numbers of one database must never stand under the name of another.
     s.boards.tables = []
     for i in 0..s.boards.asked.len() { s.boards.asked[i].busy = false; s.boards.asked[i].table = .None; s.boards.asked[i].problem = "" }
@@ -379,7 +429,8 @@ fn close_boards(mut s: State) needs { bloodql.db.Engines } {
 }
 
 /// Takes an answer. The caller frees it.
-fn board_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+fn board_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
+    if s.boards.looking is .Some((session, ticket)) { if done.session == session && (done.ticket == ticket || done.status == .Lost) { sales_came(mut s, done) } }
     if done.status == .Lost {
         let rest: Vec<(str, u64)> = []
         for (one, open) in s.boards.sessions { if open != done.session { rest.push((one.clone(), open)) } }

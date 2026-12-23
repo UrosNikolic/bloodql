@@ -1050,6 +1050,69 @@ def blinking_caret(display, mouse, system, env):
         confirm("CARET-01", "The caret is as tall as the letters, not the box", 14 <= tall <= 19)
 
 
+def writing_from_the_editor(display, mouse, system, env):
+    """Changes typed into the editor run only after a person confirmed them."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.6)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(sql):
+        return lab.psql("pg19", "-tAc", sql, database="window_write").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_write with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_write", database="postgres")
+    ask("create table people (id int primary key, name text); insert into people values (1, 'Ana'), (2, 'Bo')")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.4)
+        write(lab.link("pg19", "window_write"))
+        display.keys("Return")
+        time.sleep(1.5)
+        mouse.click(33, 175)
+        time.sleep(0.5)
+        write("update people set name = 'Eva'")
+        control("Return")
+        picture("write-confirm")
+        display.keys("Escape")
+        time.sleep(0.4)
+        cancelled = ask("select string_agg(name, ' ' order by id) from people")
+        control("Return")
+        display.keys("Return")
+        time.sleep(0.8)
+        picture("write-done")
+        confirm("WRITE-03", "A change typed into the editor waits for a person, and then runs", (cancelled, ask("select string_agg(name, ' ' order by id) from people")) == ("Ana Bo", "Eva Eva"))
+        control("a")
+        write("create table made (a int); insert into made values (1); insert into people values (1, 'twice')")
+        control("a")
+        control("Return")
+        picture("write-several")
+        display.keys("Return")
+        time.sleep(0.8)
+        picture("write-failed")
+        confirm("WRITE-03", "When the last of several statements fails, none of them happened", ask("select to_regclass('made') is null") == "t")
+        control("a")
+        write("vacuum people")
+        control("Return")
+        display.keys("Return")
+        time.sleep(0.8)
+        picture("write-vacuum")
+        confirm("WRITE-03", "A statement that cannot run in a transaction runs too", ask("select vacuum_count from pg_stat_user_tables where relname = 'people'") == "1")
+        confirm("WRITE-03", "The app is still running", run.alive())
+    lab.psql("pg19", "-qc", "drop database window_write with (force)", database="postgres")
+
+
 # Where to click on the Agents screen and in the windows an agent opens.
 AGENT_READS, AGENT_ASKS = (1132, 364), (1210, 364)
 AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 558), (990, 537)
@@ -1300,6 +1363,7 @@ def main():
         (None, structure_editing),
         (None, blinking_caret),
         (None, an_agent_at_work),
+        (None, writing_from_the_editor),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

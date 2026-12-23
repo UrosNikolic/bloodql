@@ -462,6 +462,8 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     bool read = (q->flags & BQL_READ_ONLY) != 0;
     if (read && !asks(st->sql)) {
         result_fail(r, BQL_ERROR, "Only reading is allowed here, and this statement does more than read.");
+        free(r->code);
+        r->code = copy_text("reading");
         return false;
     }
     for (int go = 0, waits = 0;; go++) {
@@ -509,6 +511,8 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
             char why[80];
             snprintf(why, sizeof why, "The server answered with status %u.", c->status);
             result_fail(r, BQL_ERROR, why);
+        free(r->code);
+        r->code = copy_text("reading");
         }
         free(text.data);
         return false;

@@ -1,0 +1,208 @@
+/// Statements that change something. The database itself says which ones those are, by refusing
+/// them while it only reads, and a person then reads them once more before they run.
+namespace bloodql
+
+/// Whether the database refused this because it would change something, or needs to run on its own.
+fn refused(f: bloodql.db.Failure) -> bool {
+    for code in ["25006", "25001", "reading", "1792", "164", "8"] { if f.code == code { return true } }
+    false
+}
+
+/// The words of a statement in small letters, without comments, names in quotes and texts.
+priv fn words(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.piece(sql, i)
+        if p.part == .Keyword || (p.part == .Plain && p.to - p.from > 1) { out.push(std.text.lower(sql[p.from..p.to])) }
+        i = p.to
+    }
+    out
+}
+
+/// What somebody should know before a statement runs, or nothing.
+fn warning(sql: str) -> str {
+    let all = words(sql)
+    if all.len() == 0 { return "" }
+    let where = false
+    for w in all { if w == "where" || w == "limit" { where = true } }
+    let first = all[0].clone()
+    if (first == "update" || first == "delete") && !where { return if first == "update" { "This changes every row, because it has no where." } else { "This deletes every row, because it has no where." } }
+    if first == "truncate" { return "This deletes every row." }
+    if first == "drop" { return "This cannot be undone." }
+    if first == "alter" { for i in 0..all.len() { if all[i] == "drop" && !(i + 1 < all.len() && (all[i + 1] == "default" || all[i + 1] == "not")) { return "This cannot be undone." } } }
+    ""
+}
+
+/// 1 for a statement that opens or ends a transaction by hand, and 2 for one that takes it back.
+priv fn by_hand(sql: str) -> u64 {
+    let all = words(sql)
+    if all.len() == 0 { return 0 }
+    match all[0] {
+        "begin" | "commit" => 1
+        "start" => if all.len() > 1 && all[1] == "transaction" { 1 } else { 0 }
+        "end" => if all.len() == 1 { 1 } else { 0 }
+        "rollback" | "abort" | "savepoint" => 2
+        _ => 0
+    }
+}
+
+/// Runs the selected statements, or the one under the caret.
+fn run_query(mut s: State) needs { bloodql.db.Engines } {
+    if s.screen != .Queries || s.session == 0 || s.wants_query != 0 { return }
+    let list: Vec<str> = []
+    let from: Vec<u64> = []
+    let chosen = s.code.selected()
+    if chosen == "" {
+        let .Some(one) = bloodql.editor.statement_at(s.code.text, s.code.caret) else { return }
+        list.push(s.code.text[one.from..one.to].clone())
+        from.push(one.from)
+    } else {
+        for one in bloodql.editor.statements(chosen) { list.push(chosen[one.from..one.to].clone()); from.push(s.code.from() + one.from) }
+    }
+    if list.len() == 0 { return }
+    s.said = ""
+    s.failed = false
+    let work: Vec<str> = []
+    s.ran_from = []
+    let hands = 0u64
+    for i in 0..list.len() {
+        let how = by_hand(list[i])
+        if how == 2 || (how == 1 && list.len() == 1) {
+            s.failed = true
+            s.said = "Select everything between BEGIN and COMMIT to run it together. If one statement fails, all are taken back."
+            return
+        }
+        if how == 1 { hands += 1; continue }
+        work.push(list[i].clone())
+        s.ran_from.push(from[i])
+    }
+    if work.len() == 0 { return }
+    s.running = move work
+    send_query(mut s, .Read)
+}
+
+priv fn send_query(mut s: State, mode: bloodql.db.Mode) needs { bloodql.db.Engines } {
+    let work: Vec<bloodql.db.Statement> = []
+    for sql in s.running { work.push(bloodql.db.Statement.of(sql)) }
+    s.tickets += 1
+    s.writes = mode != .Read
+    if bloodql.db.run(s.session, s.tickets, mode, s.most, work) { s.wants_query = s.tickets } else { s.failed = true; s.said = "This could not be sent. Try again." }
+}
+
+/// A person read the statements and wants them to run.
+fn run_anyway(mut s: State) needs { bloodql.db.Engines } {
+    if !s.confirm || s.wants_query != 0 { return }
+    s.confirm = false
+    let .Some(c) = s.current else { return }
+    if c.access == .ReadOnly { return }
+    // One statement needs no transaction around it, and some, such as vacuum, cannot have one.
+    send_query(mut s, if s.running.len() == 1 || c.kind == .ClickHouse { .Plain } else { .Whole })
+}
+
+/// Takes care of a refusal. Says whether there was one.
+fn asks_first(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    if s.writes || done.status == .Ok || !refused(done.failure) { return false }
+    let .Some(c) = s.current else { return false }
+    bloodql.db.Engines.free(done.handle)
+    if c.access == .ReadOnly {
+        s.failed = true
+        s.said = "${c.name} is read only, and this would change something. The settings of the connection can allow it."
+        return true
+    }
+    s.confirm = true
+    if c.access == .Open && c.label != .Production { run_anyway(mut s) }
+    true
+}
+
+/// How many lines a text takes at most in the window below.
+fn sql_lines(sql: str) -> f32 {
+    let n = 0u64
+    for one in std.text.split(sql, "\n") { n += 1 + one.len() / 78 }
+    n.to_f32()
+}
+
+fn confirm_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 18.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let block = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(14.0, 12.0) })
+    let need = 16.0f32
+    for sql in s.running { need += sql_lines(sql) * 19.0 + 42.0 + (if warning(sql) == "" { 0.0 } else { 26.0 }) }
+    let room = v.vp().h - 300.0
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("confirm", ui.Box { w: fixed(680.0), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.col("title", ui.Box { gap: 8.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 16.0 } }) { mut v =>
+                v.text("text", if s.running.len() == 1 { "Run this change?" } else { "Run these ${s.running.len()} statements?" }, title)
+                if s.current is .Some(c) {
+                    v.row("where", ui.Box { gap: 6.0, h: fixed(20.0), align: .Center }) { mut v =>
+                        v.text("name", c.name, name)
+                        v.text("label", c.label.name(), if c.label == .Production { red } else { dim })
+                    }
+                }
+            }
+            rule(mut v, "line", t.line)
+            v.scroll("all", ui.Box { h: fixed(if need < room { need } else { room }), pad: ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+                for i in 0..s.running.len() {
+                    v.col_at("one", i, ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+                        v.col("block", ui.Box { style: block }) { mut v => v.text_box("text", s.running[i], .Fill, .Hug, code) }
+                        let why = warning(s.running[i])
+                        if why != "" { v.text("warning", why, red) }
+                    }
+                }
+            }
+            rule(mut v, "foot-line", t.line)
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                if s.running.len() > 1 { v.text("together", match kind_of(s) { .ClickHouse => "They run one after another. Those before a mistake stay.", .MySql => "Changes to rows are taken back together if one fails.", _ => "If one fails, nothing changes." }, dim) }
+                v.spacer("push", .Fill, fixed(1.0))
+                button(mut v, t, "cancel", "Cancel", false, .Close)
+                button(mut v, t, "run", "Run", true, .RunAnyway)
+            }
+        }
+    }
+}
+
+test "WRITE-01 warns about what cannot be taken back" {
+    assert warning("update t set a = 1") == "This changes every row, because it has no where."
+    assert warning("-- where\nDELETE from \"where\"") == "This deletes every row, because it has no where."
+    assert warning("delete from t where a = 'x'") == ""
+    assert warning("alter table t alter column a drop not null") == ""
+    assert warning("alter table t drop column a") == "This cannot be undone."
+    assert warning("insert into t values ('drop')") == ""
+    assert "${by_hand("BEGIN")} ${by_hand("start transaction")} ${by_hand("start slave")} ${by_hand("rollback")} ${by_hand("select 1")}" == "1 1 0 2 0"
+}
+
+@tag("lab")
+test "WRITE-02 every database refuses a change while it reads, in a way that is recognised" {
+    provide { bloodql.db.Engines } {
+        for (kind, target, password) in [
+            (0u32, "postgres://postgres:lab-only@127.0.0.1:56414/postgres", ""), (0u32, "postgres://postgres:lab-only@127.0.0.1:56419/postgres", ""),
+            (3u32, "host='127.0.0.1' port='56480' dbname='mysql' user='root' sslmode='disable'", "lab-only"), (3u32, "host='127.0.0.1' port='56490' dbname='mysql' user='root' sslmode='disable'", "lab-only"),
+            (4u32, "host='127.0.0.1' port='56424' dbname='default' user='default' sslmode='disable'", "lab-only"), (4u32, "host='127.0.0.1' port='56426' dbname='default' user='default' sslmode='disable'", "lab-only"),
+            (1u32, "file:writing?mode=memory&cache=shared", "")
+        ] {
+            let s = bloodql.db.Engines.open(kind, target, password, "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let first = if kind == 4 { "create table writing_test (a Int32) engine = Memory" } else { "create table writing_test (a int)" }
+            for sql in ["drop table if exists writing_test", first, "insert into writing_test values (1)", "drop table writing_test"] {
+                assert bloodql.db.run(s, 1, .Read, 10, [bloodql.db.Statement.of(sql)])
+                let no = bloodql.db.wait()
+                // Dropping what is not there changes nothing, so SQLite lets it pass.
+                let fine = kind == 1 && std.text.starts_with(sql, "drop table if")
+                assert "$kind $sql ${no.failure.code} ${no.failure.message} ${refused(no.failure) || fine}" == "$kind $sql ${no.failure.code} ${no.failure.message} true"
+                bloodql.db.Engines.free(no.handle)
+                assert bloodql.db.run(s, 1, .Plain, 10, [bloodql.db.Statement.of(sql)])
+                let yes = bloodql.db.wait()
+                assert "$kind $sql ${yes.failure.message}" == "$kind $sql "
+                bloodql.db.Engines.free(yes.handle)
+            }
+        }
+    }
+}

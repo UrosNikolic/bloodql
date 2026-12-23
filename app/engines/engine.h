@@ -93,3 +93,6 @@ void result_fail(Result *r, uint32_t status, const char *message);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
 char *copy_text(const char *s);
+
+// Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
+const char *reaches_out(const char *sql, char engine);

@@ -53,6 +53,15 @@ def setup_checks():
     return results
 
 
+def speed_checks():
+    """What is timed inside a test. Other tests on the same processor would be measured with it."""
+    path = "app/board_speed_tests.blood"
+    ran = run("sh", "-c", f". bin/env && blood test {path}")
+    with open(os.path.join(ROOT, path)) as f:
+        named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
+    return [(name, title, ran.returncode == 0, ran.stdout + ran.stderr) for name, title in named]
+
+
 def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
     lab = run("bin/lab", "up", "pg14", "pg19", "my80", "my84", "my9", "ch24", "ch26")
@@ -98,6 +107,7 @@ def main():
         checking = pool.submit(setup_checks)
         asking = pool.submit(database_checks)
         setup = checking.result() + asking.result()
+    setup += speed_checks()
     for name in sorted(UNIT_TESTS):
         results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if tests.returncode == 0 else "FAIL", "log": tests.stdout + tests.stderr})
     for name, title, passed, log in setup:

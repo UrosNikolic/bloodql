@@ -6,4 +6,4 @@
 
 **Why it exists.** A board that draws slowly makes the window stutter.
 
-**Checked by.** `app/board_tests.blood`
+**Checked by.** `app/board_speed_tests.blood`, after all other tests have ended

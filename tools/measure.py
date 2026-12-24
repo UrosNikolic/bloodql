@@ -1136,7 +1136,7 @@ def connection_form(display, mouse, system, env):
         write("9")
         locked = picture("form-locked")
         confirm("SAFE-03", "A read only connection takes no typing, and says so", locked.area(1200, 5, 1430, 40) == opened.area(1200, 5, 1430, 40)
-                and locked.area(400, 862, 1000, 888) != opened.area(400, 862, 1000, 888))
+                and locked.area(560, 806, 880, 850) != opened.area(560, 806, 880, 850))
         control("k")
         click(105, 243)
         click(996, 399)
@@ -4369,6 +4369,204 @@ def backing(display, mouse, system, env):
     drop()
 
 
+def refusing(display, mouse, system, env):
+    """What cannot be done is said in front of the page. Nothing on it moves, and the way to allow it is one click."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def click(x, y, wait=0.3):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "shop.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, note text)")
+        db.execute("insert into orders (note) values ('first')")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{file}"\n')
+    page, toast = (320, 90, 1430, 790), (560, 806, 880, 850)
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        click(860, 525, 1.2)
+        click(1375, 73, 1)
+        mouse.move(1225, 116)
+        before = look("refuse-before")
+        mouse.click(1225, 116)
+        said = look("refuse-said")
+        confirm("NOTE-01", "What a read only connection refuses is said in front of the page", said.area(*toast) != before.area(*toast))
+        confirm("NOTE-01", "Nothing on the page moves", said.area(*page) == before.area(*page))
+        time.sleep(5.5)
+        confirm("NOTE-01", "It leaves by itself", look("refuse-gone").area(*toast) == before.area(*toast))
+        mouse.click(1225, 116)
+        time.sleep(0.4)
+        click(786, 827, 0.6)
+        asked = look("refuse-settings")
+        confirm("NOTE-02", "Its button opens what the connection may do", asked.area(*page) != before.area(*page))
+        # Changes, Review, Save.
+        click(963, 364)
+        click(971, 753, 1)
+        confirm("NOTE-02", "After that it is allowed", 'changes = "ask"' in open(os.path.join(home, "connections.toml")).read())
+
+
+def everything_scrolls(display, mouse, system, env):
+    """Whatever is longer than its place moves under the wheel, wherever the pointer is. A small window and much of everything."""
+    import json
+    import sqlite3
+
+    def look(name=None):
+        if name and os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def click(x, y, wait=0.6):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def right(x, y, wait=0.6):
+        mouse.click(x, y, RIGHT)
+        time.sleep(wait)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def scrolls(scenario, name, x, y, sideways=False):
+        """Many small steps, as fingers on a trackpad make them, there and back."""
+        mouse.move(x - 1, y)
+        mouse.move(x, y)
+        time.sleep(0.5)
+        box = (max(x - 70, 0), max(y - 50, 0), min(x + 70, 900), min(y + 50, 520))
+        before = look("scroll-" + name.replace(" ", "-"))
+        for _ in range(12):
+            mouse.wheel(5, sideways)
+            time.sleep(0.01)
+        time.sleep(0.4)
+        there = look("scroll-" + name.replace(" ", "-") + "-there")
+        for _ in range(16):
+            mouse.wheel(-5, sideways)
+            time.sleep(0.01)
+        time.sleep(0.4)
+        # What lies under a pointer that rests is only lit again once it moves.
+        mouse.move(x - 1, y)
+        mouse.move(x, y)
+        time.sleep(0.2)
+        back = look()
+        confirm(scenario, f"The wheel moves {name}", there.area(*box) != before.area(*box), "nothing moved")
+        confirm(scenario, f"The wheel brings {name} back", back.area(*box) == before.area(*box), "somewhere else")
+
+    keys = display.keys
+    home = display.env["BLOODQL_HOME"]
+    for folder in ("queries", "boards"):
+        os.makedirs(os.path.join(home, folder), exist_ok=True)
+    file = os.path.join(home, "much.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table a_first (id integer primary key, body json, note text, " + ", ".join(f"field_{i} integer default {i}" for i in range(24)) + ")")
+        many = [{"status": "rejected", "by": "licence", "number": i, "inside": {"list": [i, i + 1]}} for i in range(40)]
+        for i in range(120):
+            db.execute("insert into a_first (body, note) values (?, ?)", (json.dumps(many), "\n".join(f"line {k} of a long note" for k in range(80))))
+        for i in range(30):
+            db.execute(f"create table table_{i:02} (id integer primary key, first_id integer references a_first (id))")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        for i in range(24):
+            f.write(f'[[connection]]\nid = "c{i}"\nname = "much {i:02}"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{file}"\n\n')
+    for i in range(30):
+        with open(os.path.join(home, "queries", f"Query {i + 10}.sql"), "w") as f:
+            f.write("\n".join(f"select {k} as line_{k}, * from a_first;" for k in range(60)) if i == 0 else f"select {i}")
+    with open(os.path.join(home, "boards", "Tall.board"), "w") as f:
+        f.write("\n".join(f'row {{ text "Line {i}" }}' for i in range(40)) + "\n")
+    many_files = os.path.join(home, "files")
+    os.makedirs(many_files)
+    for i in range(40):
+        open(os.path.join(many_files, f"part {i + 10}.csv"), "w").close()
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        look("scroll-start")
+        control("k")
+        scrolls("SCROLL-05", "the list of connections", 190, 250)
+        keys("Escape")
+        click(600, 270, 1.5)
+        scrolls("SCROLL-05", "the list of tables", 190, 400)
+        scrolls("SCROLL-05", "the rows of a table", 600, 300)
+        scrolls("SCROLL-05", "the columns of a table", 600, 300, True)
+        click(500, 145)
+        keys("Return")
+        time.sleep(0.6)
+        scrolls("VALUE-03", "a long JSON value", 450, 300)
+        keys("Escape")
+        control("i")
+        scrolls("SCROLL-05", "the whole row", 750, 300)
+        control("i")
+        right(500, 300)
+        look("w1")
+        keys("Escape")
+        control("e")
+        look("w2")
+        keys("Escape")
+        click(835, 73)
+        scrolls("SCROLL-05", "the structure of a table", 600, 300)
+        click(38, 125)
+        look("w3")
+        scrolls("SCROLL-05", "the tables of the diagram", 190, 400)
+        click(38, 177)
+        scrolls("SCROLL-05", "the list of queries", 190, 400)
+        click(190, 157)
+        scrolls("SCROLL-05", "a long query", 600, 170)
+        control("Return")
+        time.sleep(1)
+        look("w4")
+        scrolls("SCROLL-05", "the rows of an answer", 600, 420)
+        click(38, 229)
+        scrolls("SCROLL-05", "a tall board", 380, 205)
+        click(860, 73, 1.5)
+        look("w0")
+        scrolls("SCROLL-05", "the code of a board", 800, 300)
+        click(860, 73)
+        click(38, 333)
+        scrolls("SCROLL-05", "the page for agents", 600, 300)
+        control("comma")
+        scrolls("SCROLL-05", "the list of themes", 500, 220)
+        keys("Escape")
+        click(38, 73)
+        # What was open stays open, so the rows come back first.
+        click(778, 73, 1)
+        click(776, 495, 1)
+        scrolls("SCROLL-05", "the columns to export", 130, 340)
+        scrolls("SCROLL-05", "the sample of an export", 400, 330, True)
+        keys("Escape")
+        click(716, 495, 1)
+        control("a")
+        write(many_files + "/")
+        scrolls("SCROLL-05", "the files to import", 300, 300)
+        keys("Escape")
+        control("k")
+        write("Add a data")
+        keys("Return")
+        time.sleep(0.6)
+        scrolls("SCROLL-05", "the sheet of connections", 400, 175)
+        click(694, 169)
+        click(312, 118)
+        scrolls("SCROLL-05", "the safety of a connection", 200, 300)
+        look("w3")
+        keys("Escape")
+        keys("Escape")
+        click(38, 177)
+        click(870, 28)
+        look("w4")
+
+
 def exporting(display, mouse, system, env):
     """Rows leave for a file from a table, from selected rows and from a query, and the window stays usable meanwhile."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -4657,6 +4855,8 @@ def main():
         (None, blinking_caret),
         (None, an_agent_at_work),
         (None, writing_from_the_editor),
+        (None, refusing),
+        ((900, 520), everything_scrolls),
         ((1000, 900), right_click_and_sideways),
         ((1000, 900), right_click_and_sideways, True),
         ((1000, 560), small_window),

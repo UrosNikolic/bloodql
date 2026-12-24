@@ -1092,13 +1092,20 @@ def connection_form(display, mouse, system, env):
             subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
         return display.picture()
 
+    def add():
+        """The sheet with every connection and the place for a new one."""
+        control("k")
+        write("Add a data")
+        display.keys("Return")
+        time.sleep(0.5)
+
     def file():
         return open(saved).read() if os.path.exists(saved) else ""
 
     sheet = (425, 180, 1015, 720)
     with Run(display, "--empty") as run:
         time.sleep(1)
-        control("k")
+        add()
         click(720, 472)
         write("postgres://postgres:wrong@127.0.0.1:56419/shop?sslmode=require")
         click(490, 517)
@@ -1125,8 +1132,7 @@ def connection_form(display, mouse, system, env):
         confirm("FORM-03", "Saving keeps everything but the password", 'encryption = "required"' in text and 'changes = "ask"' in text and "lab-only" not in text)
         opened = picture("form-opened")
         confirm("FORM-03", "The saved connection opens", max(opened.at(337, 69)) > 0 and opened.area(330, 130, 1400, 850) != refused.area(330, 130, 1400, 850))
-        control("k")
-        click(105, 243)
+        add()
         listed = picture("form-list")
         confirm("FORM-04", "The pasted link is gone after saving", max(max(listed.at(x, 494)) for x in range(620, 860)) < 0xC0)
         click(964, 399)
@@ -1140,8 +1146,7 @@ def connection_form(display, mouse, system, env):
         locked = picture("form-locked")
         confirm("SAFE-03", "A read only connection takes no typing, and says so", locked.area(1200, 5, 1430, 40) == opened.area(1200, 5, 1430, 40)
                 and locked.area(560, 806, 880, 850) != opened.area(560, 806, 880, 850))
-        control("k")
-        click(105, 243)
+        add()
         click(996, 399)
         picture("form-forget")
         still = "[[connection]]" in file()
@@ -1273,7 +1278,7 @@ def structure_editing(display, mouse, system, env):
         click((1380, 265))
         picture("structure")
         before = ask("select string_agg(attname, ' ' order by attnum) from pg_attribute where attrelid = 'items'::regclass and attnum > 0")
-        click((1368, 22))
+        click((1300, 22))
         picture("structure-review")
         click((1027, 583))
         time.sleep(1)
@@ -1289,7 +1294,7 @@ def structure_editing(display, mouse, system, env):
         write("name")
         click((1380, 196))
         picture("structure-rule")
-        click((1368, 22))
+        click((1300, 22))
         click((485, 534))
         picture("structure-cost")
         click((1027, 592))
@@ -1307,7 +1312,7 @@ def structure_editing(display, mouse, system, env):
     with Run(display, "--empty") as run:
         time.sleep(1)
         connect(file)
-        click((400, 214), (480, 297), (1380, 297), (1368, 22), (1027, 547))
+        click((400, 214), (480, 297), (1380, 297), (1300, 22), (1027, 547))
         time.sleep(1)
         with sqlite3.connect(file) as db:
             columns = [(row[1], row[3]) for row in db.execute("pragma table_info(items)")]
@@ -1348,7 +1353,7 @@ def suggestions(display, mouse, system, env):
         picture("advice")
         click((1378, 638))
         picture("advice-form")
-        click((1380, 196), (1368, 22))
+        click((1380, 196), (1300, 22))
         picture("advice-review")
         click((1027, 565))
         time.sleep(0.8)
@@ -4065,7 +4070,7 @@ def guarding(display, mouse, system, env):
         time.sleep(0.2)
 
     def copy():
-        subprocess.run(["wtype", "-M", "shift", "-k", "Down", "-k", "Right", "-m", "shift", "-s", "80", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "-M", "shift", "-k", "Down", "-k", "Right", "-m", "shift", "-s", "80", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
         time.sleep(0.3)
 
     def pasted():

@@ -203,6 +203,28 @@ def main():
                 good, said = agents[kind].tool("import_file", **{"connection": kind, "file": f"{home}/bad.csv", "table": f"{T}_no", "reason": "A test", **args})
                 if good or want not in said:
                     wrong[title] = said
+            for kind in only:
+                clean(kind)
+                tell(kind, f"create table {T}_new " + {
+                    "postgres": "(id bigint generated always as identity primary key, note text default 'x', twice bigint generated always as (n * 2) stored, n bigint not null, city text not null)",
+                    "mysql": "(id bigint auto_increment primary key, note text, twice bigint generated always as (n * 2), n bigint not null, city varchar(20) not null)",
+                    "clickhouse": "(id UInt64 default 7, note String, twice Int64 materialized n * 2, n Int64, city String) engine = MergeTree order by n",
+                    "sqlite": "(id integer primary key, note text default 'x', twice integer generated always as (n * 2), n bigint not null, city text not null)"}[kind])
+                with open(f"{home}/some.csv", "w") as f:
+                    f.write("n,twice\n1,9\n2,9\n")
+                agent = agents[kind]
+                if kind != "clickhouse":
+                    good, said = agent.tool("import_file", connection=kind, file=f"{home}/some.csv", table=f"{T}_new", reason="A test")
+                    if good or "needs a value in city" not in said:
+                        wrong[f"{kind} lacks"] = said
+                with open(f"{home}/some.csv", "w") as f:
+                    f.write("n,twice,Town\n1,9,Bor\n2,9,Ruma\n")
+                good, said = agent.tool("import_file", connection=kind, file=f"{home}/some.csv", table=f"{T}_new", columns="n = n\nTown = city", reason="A test")
+                got = agent.tool("run_query", connection=kind, sql=f"select n, twice, city from {T}_new order by n")[1].replace('"', "")
+                if not good or "[[1,2,Bor],[2,4,Ruma]]" not in got:
+                    wrong[f"{kind} worked out"] = (said, got)
+                clean(kind)
+            n += len(only)
             if len(person.seen) != n:
                 wrong["asked"] = person.seen[n:]
             person.says = False

@@ -3222,6 +3222,108 @@ def server_page(display, mouse, system, env):
         ask("drop table if exists window_server")
 
 
+def importing(display, mouse, system, env):
+    """A file with mistakes in it goes into a new table, a large one is stopped midway, and one fills a table that is there."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def key(name):
+        subprocess.run(["wtype", "-s", "150", "-k", name, "-s", "150"], env=display.env, check=True)
+
+    def until(true, seconds=15):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def ask(sql):
+        return lab.psql("pg19", "-Atqc", sql, database="window_import").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_import with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_import", database="postgres")
+    lab.psql("pg19", "-qc", "create table notes (id int primary key, title text not null, price numeric(10,2), made timestamptz default now()); insert into notes values (1, 'one', 1)", database="window_import")
+    home = display.env["BLOODQL_HOME"]
+    files = f"{home}/files"
+    os.makedirs(files, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "notes"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_import"\nuser = "postgres"\nencryption = "required"\n')
+    with open(f"{home}/settings.toml", "w") as f:
+        f.write(f'import_folder = "{files}"\n')
+    with open(f"{files}/Spring orders.csv", "w") as f:
+        f.write("Order ID,Unit Price,Ordered At\n" + "".join(f"{i},{'n/a' if i % 1000 == 500 else f'{i / 4:.2f}'},{i % 28 + 1:02}/03/2026 10:00\n" for i in range(1, 5001)))
+    with open(f"{files}/huge.csv", "w") as f:
+        f.write("id,name\n" + "".join(f"{i},name of number {i}\n" for i in range(4000000)))
+    with open(f"{files}/more.csv", "w") as f:
+        f.write("ID;Title;Price;Unknown\n2;zwei;2,50;x\n3;drei;1.003,75;y\n")
+    display.env["PGPASSWORD"] = lab.PASSWORD
+
+    def bring(name):
+        mouse.click(281, 118)
+        time.sleep(0.4)
+        mouse.click(320, 178)
+        time.sleep(0.6)
+        subprocess.run(["wtype", "-s", "150", name], env=display.env, check=True)
+        key("Return")
+        time.sleep(1.2)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(2)
+        # The name is typed with its space, and the sheet proposes everything else.
+        bring("spring orders")
+        picture("import-sheet")
+        mouse.click(1075, 747)
+        time.sleep(1.5)
+        picture("import-misfits")
+        none = ask("select count(*) from pg_tables where tablename = 'spring_orders'")
+        mouse.click(1147, 821)
+        time.sleep(0.6)
+        picture("import-list")
+        mouse.click(1034, 584)
+        until(lambda: ask("select count(*) from pg_tables where tablename = 'spring_orders'") == "1")
+        time.sleep(0.6)
+        got = ask("select count(*), sum(unit_price), min(ordered_at) from spring_orders")
+        want = sum(i * 25 for i in range(1, 5001) if i % 1000 != 500) / 100
+        confirm("IMPORT-10", "A file with mistakes changes nothing until somebody leaves those rows out", none == "0" and got == f"4995|{want:.2f}|2026-03-01 10:00:00", (none, got, want))
+        # The card of a finished import closes with its cross.
+        picture("import-done")
+        mouse.click(1404, 743)
+        time.sleep(0.4)
+        mouse.click(1404, 810)
+        time.sleep(0.4)
+        bring("huge")
+        mouse.click(1075, 747)
+        time.sleep(1.2)
+        picture("import-going")
+        mouse.click(1404, 810)
+        gone = until(lambda: ask("select count(*) from pg_stat_activity where query ilike 'copy%' and state = 'active'") == "0", 10)
+        time.sleep(0.8)
+        picture("import-stopped")
+        # The first table is open, and its own Import fills it.
+        mouse.click(1256, 876)
+        time.sleep(0.6)
+        subprocess.run(["wtype", "-s", "150", "more"], env=display.env, check=True)
+        key("Return")
+        time.sleep(1.2)
+        picture("import-into")
+        mouse.click(1075, 747)
+        until(lambda: ask("select count(*) from notes") == "3", 5)
+        got = ask("select string_agg(id || title || price || (made is not null), ',' order by id) from notes")
+        confirm("IMPORT-12", "Rows find their columns in a table that is there", got == "1one1.00true,2zwei2.50true,3drei1003.75true", got)
+        # Looked at last. A table that is still being filled cannot be seen from outside, so right after the stop this would always pass.
+        still = ask("select count(*) from pg_stat_activity where datname = 'window_import' and pid <> pg_backend_pid() and (state like 'idle in transaction%' or (state = 'active' and query ilike 'copy%'))")
+        there = ask("select count(*) from pg_tables where tablename = 'huge'")
+        confirm("IMPORT-11", "Stopping an import leaves no table behind", gone and still == "0" and there == "0" and run.alive(), (gone, still, there))
+    lab.psql("pg19", "-qc", "drop database if exists window_import with (force)", database="postgres")
+
+
 def exporting(display, mouse, system, env):
     """Rows leave for a file from a table, from selected rows and from a query, and the window stays usable meanwhile."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -3492,6 +3594,7 @@ def main():
         (None, advice_and_marks),
         (None, server_page),
         (None, exporting),
+        (None, importing),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

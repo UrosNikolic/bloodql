@@ -537,7 +537,9 @@ Source *source_from(const Statement *st) {
 }
 
 static void tell_bad(Load *l, Result *r) {
-    static const char *const names[] = { "Line", "Column", "Value", "Problem" }, *const types[] = { "bigint", "text", "text", "text" };
+    // A sheet and a Parquet file have rows and no lines.
+    const char *const names[] = { l->src->form == FORM_EXCEL || l->src->form == FORM_PARQUET ? "Row" : "Line", "Column", "Value", "Problem" };
+    static const char *const types[] = { "bigint", "text", "text", "text" };
     result_columns(r, 4);
     for (int i = 0; i < 4; i++) { r->names[i] = copy_text(names[i]); r->types[i] = copy_text(types[i]); }
     if (l->bads) qsort(l->bad, l->bads, sizeof *l->bad, by_line);

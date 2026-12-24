@@ -1,0 +1,361 @@
+/// The conditions of the open table, chosen instead of typed. They stand above its rows and write the text of the filter.
+namespace bloodql
+
+/// Conditions are counted through all groups.
+pub enum SiftDo {
+    Toggle, Close, Apply, Fresh
+    Column(u64, str), How(u64, bloodql.where.Op), Value(u64, str), To(u64, str)
+    /// Another condition after this one, which has to hold too, or a group of its own.
+    And(u64), Or, Drop(u64)
+    /// One for a column of the grid, from its menu.
+    On(u64)
+    Focus(u64)
+    Keep, Use(u64), Forget(u64), Copy, Query
+}
+
+pub struct Sift {
+    pub open: bool = false
+    pub groups: Vec<Vec<bloodql.where.Cond>> = []
+    /// The filter says more than can be chosen here.
+    pub typed: bool = false
+    /// The condition that cannot be asked as it is.
+    pub wrong: Option<u64> = .None
+    /// Filters that were kept for this table.
+    pub kept: Vec<str> = []
+}
+
+priv const SIFT_LINE: f32 = 36.0
+priv const SIFT_FOOT: f32 = 44.0
+priv const SIFT_PAD: f32 = 8.0
+/// More conditions than this scroll.
+priv const SIFT_MOST: f32 = 6.5
+
+fn sift_columns(s: State) -> Vec<bloodql.where.Column> needs { bloodql.db.Engines } {
+    let out: Vec<bloodql.where.Column> = []
+    for f in s.fields {
+        // Any question about a hidden value gives some of it away, so the server is never asked one.
+        if hides_name(s, f.name) { continue }
+        // An encrypted value is not what is shown, so only whether there is one can be asked.
+        out.push(bloodql.where.Column { name: f.name.clone(), kind: f.kind.clone(), sealed: rule_for(s, f) is .Some(_) })
+    }
+    out
+}
+
+priv fn sift_count(f: Sift) -> u64 { let n = 0u64; for g in f.groups { n += g.len() }; n }
+
+/// How much room the conditions take from the rows.
+fn sift_height(s: State) -> f32 {
+    if s.screen != .Data || !s.sift.open || s.inside { return 0.0 }
+    if s.sift.typed { return SIFT_FOOT + SIFT_PAD + 1.0 }
+    std.num.min<f32>(sift_count(s.sift).to_f32(), SIFT_MOST) * SIFT_LINE + SIFT_FOOT + SIFT_PAD + 1.0
+}
+
+/// The group of a condition, and its place there.
+priv fn sift_place(f: Sift, n: u64) -> Option<(u64, u64)> {
+    let left = n
+    for g in 0..f.groups.len() { if left < f.groups[g].len() { return .Some((g, left)) }; left -= f.groups[g].len() }
+    .None
+}
+
+priv fn sift_blank(s: State, name: str) -> bloodql.where.Cond needs { bloodql.db.Engines } {
+    let kind = kind_of(s)
+    for c in sift_columns(s) { if c.name == name { return bloodql.where.Cond { column: name.clone(), op: bloodql.where.ops(bloodql.where.sense(kind, c))[0] } } }
+    bloodql.where.Cond { column: name.clone(), op: .Is }
+}
+
+/// The column the next condition is about, which is the one that was looked at.
+priv fn sift_column(s: State) -> str needs { bloodql.db.Engines } {
+    let all = sift_columns(s)
+    if s.column < s.grid.columns.len() { for c in all { if c.name == s.grid.columns[s.column].name { return c.name.clone() } } }
+    if all.len() > 0 { all[0].name.clone() } else { "" }
+}
+
+/// Reads the text of the filter again, after somebody typed it or chose a value in the table.
+fn sift_again(mut s: State) needs { bloodql.db.Engines } {
+    if !s.sift.open { return }
+    s.sift.wrong = .None
+    let got = bloodql.where.read(kind_of(s), sift_columns(s), s.filter)
+    s.sift.typed = got is .None
+    s.sift.groups = got ?? []
+    if s.sift.groups.len() == 0 && !s.sift.typed { s.sift.groups = [[sift_blank(s, sift_column(s))]] }
+}
+
+/// Whether something was chosen that the rows do not follow yet.
+fn sift_waits(s: State) -> bool needs { bloodql.db.Engines } {
+    let some = false
+    for g in s.sift.groups { for d in g { if d.value != "" || bloodql.where.takes(d.op) == 0 { some = true } } }
+    some && bloodql.where.read(kind_of(s), sift_columns(s), s.filtered) != .Some(s.sift.groups.clone())
+}
+
+/// Whether the rows can follow at once, since nothing is left to type.
+priv fn sift_ready(s: State) -> bool needs { bloodql.db.Engines } {
+    sift_waits(s) && (try bloodql.where.sql(kind_of(s), sift_columns(s), s.sift.groups)).ok() is .Some(_)
+}
+
+/// The filter as SQL, or nothing after saying what is missing.
+priv fn sift_text(mut s: State) -> Option<str> needs { bloodql.db.Engines } {
+    s.sift.wrong = .None
+    if s.sift.typed { return .Some(std.text.trim(s.filter).clone()) }
+    let text = bloodql.where.sql(kind_of(s), sift_columns(s), s.sift.groups) catch { bloodql.where.Wrong { group, at, why } => {
+        let n = at
+        for g in 0..group { n += s.sift.groups[g].len() }
+        s.sift.wrong = .Some(n)
+        tell(mut s, why)
+        return .None
+    } }
+    .Some(text)
+}
+
+priv fn habits_file(s: State) -> str { let id = connection_id(s); if id == "" { "" } else { "${s.folder}/tables/$id.tsv" } }
+
+fn sift_kept(mut s: State) needs { std.sys.Fs } {
+    s.sift.kept = []
+    let .Some(i) = s.table else { return }
+    if habits_file(s) == "" { return }
+    let all = bloodql.habits.read(std.sys.Fs.read_text(habits_file(s)) catch { _ => return })
+    let k = bloodql.habits.at(mut all, s.has.objects[i].schema, s.has.objects[i].name)
+    s.sift.kept = all[k].filters.clone()
+}
+
+priv fn keep_sifts(mut s: State, move kept: Vec<str>) -> bool needs { std.sys.Fs } {
+    let .Some(i) = s.table else { return false }
+    if habits_file(s) == "" { return false }
+    let all = bloodql.habits.read(std.sys.Fs.read_text(habits_file(s)) catch { _ => "" })
+    let k = bloodql.habits.at(mut all, s.has.objects[i].schema, s.has.objects[i].name)
+    all[k].filters = kept.clone()
+    bloodql.store.make_folder("${s.folder}/tables")
+    if !((try std.sys.Fs.write_atomic(habits_file(s), bloodql.habits.write(all))).ok() is .Some(_)) { tell(mut s, "The filter could not be saved"); return false }
+    s.sift.kept = move kept
+    true
+}
+
+fn sift_do(mut s: State, move what: SiftDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let soon = std.time.Duration { ns: 0 }
+    match what {
+        .Toggle => {
+            s.sift.open = !s.sift.open
+            if s.sift.open { sift_again(mut s); sift_kept(mut s); if !s.sift.typed { c.after(soon, .Sift(.Focus(0))) } } else { c.after(soon, .FocusTable) }
+        }
+        .Close => { s.sift.open = false; c.after(soon, .FocusTable) }
+        .Apply => { if sift_text(mut s) is .Some(text) { s.filter = move text; c.after(soon, .Apply) } }
+        .Fresh => { c.after(soon, .ClearFilter); c.after(soon, .Sift(.Focus(0))) }
+        .Column(n, name) => if sift_place(s.sift, n) is .Some((g, i)) {
+            let old = s.sift.groups[g][i].clone()
+            let next = sift_blank(s, name)
+            // What was asked stays, as long as this column can be asked that.
+            for one in sift_columns(s) { if one.name == name { for op in bloodql.where.ops(bloodql.where.sense(kind_of(s), one)) { if op == old.op { next.op = op } } } }
+            next.value = old.value.clone()
+            next.to = old.to.clone()
+            let asks = bloodql.where.takes(next.op) > 0
+            s.sift.groups[g][i] = move next
+            s.sift.wrong = .None
+            c.after(soon, if !asks && sift_ready(s) { .Sift(.Apply) } else { .Sift(.Focus(n)) })
+        }
+        .How(n, op) => if sift_place(s.sift, n) is .Some((g, i)) { s.sift.groups[g][i].op = op; s.sift.wrong = .None; c.after(soon, if bloodql.where.takes(op) == 0 && sift_ready(s) { .Sift(.Apply) } else { .Sift(.Focus(n)) }) }
+        .Value(n, text) => if sift_place(s.sift, n) is .Some((g, i)) { s.sift.groups[g][i].value = move text; s.sift.wrong = .None }
+        .To(n, text) => if sift_place(s.sift, n) is .Some((g, i)) { s.sift.groups[g][i].to = move text; s.sift.wrong = .None }
+        .And(n) => if sift_place(s.sift, n) is .Some((g, i)) {
+            let one = sift_blank(s, s.sift.groups[g][i].column)
+            s.sift.groups[g].insert(i + 1, move one) catch { _ => return }
+            s.sift.wrong = .None
+            c.after(soon, .Sift(.Focus(n + 1)))
+        }
+        .Or => {
+            let last = sift_count(s.sift)
+            let name = match sift_place(s.sift, if last > 0 { last - 1 } else { 0 }) { .Some((g, i)) => s.sift.groups[g][i].column.clone(), .None => sift_column(s) }
+            s.sift.groups.push([sift_blank(s, name)])
+            s.sift.wrong = .None
+            c.after(soon, .Sift(.Focus(last)))
+        }
+        .Drop(n) => if sift_place(s.sift, n) is .Some((g, i)) {
+            let _ = s.sift.groups[g].remove(i) catch { _ => return }
+            if s.sift.groups[g].len() == 0 { let _ = s.sift.groups.remove(g) catch { _ => return } }
+            s.sift.wrong = .None
+            if s.sift.groups.len() > 0 && sift_ready(s) { c.after(soon, .Sift(.Apply)) }
+            if s.sift.groups.len() == 0 { s.sift.open = false; if s.filter != "" || s.filtered != "" { c.after(soon, .ClearFilter) } else { c.after(soon, .FocusTable) } }
+        }
+        .On(i) => {
+            if i >= s.grid.columns.len() { return }
+            let name = s.grid.columns[i].name.clone()
+            let was = s.sift.open
+            s.sift.open = true
+            if !was { sift_again(mut s); sift_kept(mut s) }
+            if s.sift.typed { tell(mut s, "This filter was typed by hand. Clear it to choose conditions"); return }
+            // The first empty one is used before another is added.
+            let last = s.sift.groups.len() - 1
+            let end = s.sift.groups[last].len() - 1
+            let one = s.sift.groups[last][end].clone()
+            if one.value == "" && bloodql.where.takes(one.op) > 0 { s.sift.groups[last][end] = sift_blank(s, name) } else { s.sift.groups[last].push(sift_blank(s, name)) }
+            c.after(soon, .Sift(.Focus(sift_count(s.sift) - 1)))
+        }
+        .Focus(n) => {
+            // A field that is not there yet has nothing to focus.
+            let lines = ui.key("root").child("app").child("main").child("content").child("table").child("sift").child("lines")
+            c.focus(lines.child("line").index(n).child("value").child("text"))
+        }
+        .Keep => if sift_text(mut s) is .Some(text) {
+            if text == "" { return }
+            let all = s.sift.kept.clone()
+            for one in all { if one == text { tell(mut s, "This filter is saved already"); return } }
+            all.push(move text)
+            if keep_sifts(mut s, move all) { tell(mut s, "Filter saved") }
+        }
+        .Use(k) => if k < s.sift.kept.len() { s.filter = s.sift.kept[k].clone(); sift_again(mut s); c.after(soon, .Apply) }
+        .Forget(k) => {
+            let all = s.sift.kept.clone()
+            let _ = all.remove(k) catch { _ => return }
+            if keep_sifts(mut s, move all) { tell(mut s, "Filter deleted") }
+        }
+        .Copy => if sift_text(mut s) is .Some(text) { copy_out(mut s, text, "Copied the SQL") }
+        .Query => if sift_text(mut s) is .Some(text) {
+            let .Some(i) = s.table else { return }
+            let kind = kind_of(s)
+            let o: view bloodql.catalog.Object = s.has.objects[i]
+            let path = if o.schema == "" { bloodql.catalog.easy_name(kind, o.name) } else { "${bloodql.catalog.easy_name(kind, o.schema)}.${bloodql.catalog.easy_name(kind, o.name)}" }
+            new_query(mut s, "select *\nfrom $path${if text == "" { "" } else { "\nwhere $text" }}\nlimit 1000")
+            c.after(soon, .Show(.Queries))
+        }
+    }
+}
+
+/// A choice that opens a menu under it.
+priv fn sift_choice(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, name: str, w: f32, about: Subject) {
+    let box = v.style(ui.Style { hover_bg: .Some(t.hover), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 7.0, bottom: 0.0 }, cursor: .Some(.Pointer) })
+    let look = ink(mut v, 12.5, bloodql.theme.SANS, t.ink)
+    v.row(key, ui.Box { w: fixed(w), h: fixed(28.0), align: .Center, gap: 6.0, style: box }) { mut v =>
+        line(mut v, "name", name, look)
+        bloodql.icons.draw(mut v, "icon", .Down, 11.0, t.dim)
+    }
+    v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Menu { about, x: e.rect.x, y: e.rect.y + e.rect.h + 4.0 }), _ => .Pass } }
+}
+
+priv fn sift_field(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, hint: str, value: str, wrong: bool, how: |str| -> Msg) {
+    let box = v.style(ui.Style { border: .Some(if wrong { t.red } else { t.line }), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if value == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.SANS) })
+    v.row(key, ui.Box { w: .Fill, h: fixed(28.0), align: .Center, style: box }) { mut v =>
+        v.field("text", hint, value, ui.FieldSpec { h: fixed(26.0), style: typed }) { move text => how(text) }
+        v.on_key(.Enter, ui.Mods {}, .Sift(.Apply))
+        v.on_key(.Escape, ui.Mods {}, .Sift(.Close))
+    }
+}
+
+priv fn sift_icon(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, icon: bloodql.icons.Icon, tip: str, move does: Msg) {
+    let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let text = tip.clone()
+    v.row(key, ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: round }) { mut v =>
+        v.on_click(move does)
+        bloodql.icons.draw(mut v, "icon", icon, 12.0, t.mid)
+    }
+    v.on_input { move e => match e.kind { .Move => .Send(.Tip(.Some(Tip { text: text.clone(), x: e.rect.x, y: e.rect.y + 30.0 }))), .Leave => .Send(.Tip(.None)), _ => .Pass } }
+}
+
+fn sift_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: f32) needs { bloodql.db.Engines } {
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let mid = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let kind = kind_of(s)
+    let columns = sift_columns(s)
+    let narrow = room < 640.0
+    let (name_w, how_w) = if narrow { (130.0f32, 118.0f32) } else { (200.0f32, 148.0f32) }
+    v.col("sift", ui.Box { w: .Fill, h: fixed(sift_height(s)) }) { mut v =>
+        v.spacer("top", fixed(1.0), fixed(SIFT_PAD))
+        if !s.sift.typed {
+            let n = sift_count(s.sift)
+            let part = std.num.min<f32>(n.to_f32(), SIFT_MOST) * SIFT_LINE
+            v.scroll("lines", ui.Box { w: .Fill, h: fixed(part) }) { mut v =>
+                let k = 0u64
+                for g in 0..s.sift.groups.len() { for i in 0..s.sift.groups[g].len() {
+                    let d: view bloodql.where.Cond = s.sift.groups[g][i]
+                    let which = bloodql.where.Sense.Other
+                    for c in columns { if c.name == d.column { which = bloodql.where.sense(kind, c) } }
+                    let at = k
+                    let wrong = s.sift.wrong == .Some(k)
+                    v.row_at("line", k, ui.Box { w: .Fill, h: fixed(SIFT_LINE), align: .Center, gap: 6.0, pad: ui.Insets { left: SIDE + CELL, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                        v.row("joins", ui.Box { w: fixed(44.0), h: fixed(28.0), align: .Center }) { mut v => v.text("text", if k == 0 { "Where" } else if i == 0 { "or" } else { "and" }, if i == 0 { mid } else { dim }) }
+                        sift_choice(mut v, t, "column", d.column, name_w, .SiftColumn(k))
+                        sift_choice(mut v, t, "how", bloodql.where.op_name(d.op, which), how_w, .SiftHow(k))
+                        let takes = bloodql.where.takes(d.op)
+                        if takes > 0 { sift_field(mut v, t, "value", bloodql.where.example(d.op, which), d.value, wrong) { text => .Sift(.Value(at, text.clone())) } } else { v.spacer("push", .Fill, fixed(1.0)) }
+                        if takes > 1 { v.text("until", "and", dim); sift_field(mut v, t, "to", bloodql.where.example(d.op, which), d.to, wrong) { text => .Sift(.To(at, text.clone())) } }
+                        sift_icon(mut v, t, "more", .Plus, "And another condition", .Sift(.And(k)))
+                        sift_icon(mut v, t, "drop", .Close, "Remove this condition", .Sift(.Drop(k)))
+                    }
+                    k += 1
+                } }
+            }
+        }
+        v.row("foot", ui.Box { w: .Fill, h: fixed(SIFT_FOOT), align: .Center, gap: 6.0, pad: ui.Insets { left: SIDE + CELL, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+            if s.sift.typed {
+                v.text("typed", "This filter was typed by hand and says more than can be chosen here.", mid)
+                v.spacer("push", .Fill, fixed(1.0))
+                button(mut v, t, "fresh", "Start over", false, .Sift(.Fresh))
+            } else {
+                v.spacer("under", fixed(44.0), fixed(1.0))
+                button(mut v, t, "or", "Or", false, .Sift(.Or))
+                v.spacer("push", .Fill, fixed(1.0))
+            }
+            dots_button(mut v, t, "more", .SiftMore)
+            if !s.sift.typed { button(mut v, t, "apply", "Apply", sift_waits(s), .Sift(.Apply)) }
+        }
+        rule(mut v, "line", t.line)
+    }
+}
+
+/// The columns a condition can be about.
+fn sift_menu(s: State, about: Subject) -> Vec<Item> needs { bloodql.db.Engines } {
+    let out: Vec<Item> = []
+    let kind = kind_of(s)
+    match about {
+        .SiftColumn(n) => if sift_place(s.sift, n) is .Some((g, i)) {
+            // Names that begin with what is typed come before those that only contain it.
+            let word = std.text.lower(menu_word(s, about))
+            for first in [true, false] {
+                for c in sift_columns(s) {
+                    let low = std.text.lower(c.name)
+                    if !std.text.contains(low, word) || std.text.starts_with(low, word) != first { continue }
+                    out.push(Item { name: c.name.clone(), side: short_kind(c.kind, kind), on: c.name == s.sift.groups[g][i].column, does: [.Sift(.Column(n, c.name.clone()))] })
+                }
+            }
+        }
+        .SiftHow(n) => if sift_place(s.sift, n) is .Some((g, i)) {
+            for c in sift_columns(s) { if c.name == s.sift.groups[g][i].column {
+                let which = bloodql.where.sense(kind, c)
+                let last = Option<u64>.None
+                for op in bloodql.where.ops(which) {
+                    let takes = bloodql.where.takes(op)
+                    out.push(Item { name: bloodql.where.op_name(op, which), on: op == s.sift.groups[g][i].op, apart: takes == 0 && last is .Some(l) && l != 0, does: [.Sift(.How(n, op))] })
+                    last = .Some(takes)
+                }
+                return out
+            } }
+        }
+        _ => {
+            let columns = sift_columns(s)
+            let saved = false
+            for k in 0..s.sift.kept.len() {
+                let on = s.sift.kept[k] == s.filtered
+                if on { saved = true }
+                let name = match bloodql.where.read(kind, columns, s.sift.kept[k]) { .Some(all) => bloodql.where.words(kind, columns, all), .None => s.sift.kept[k].clone() }
+                out.push(Item { name: bloodql.grid.one_line(name), on, does: [.Sift(.Use(k))] })
+            }
+            let some = out.len() > 0
+            if !saved { out.push(Item { name: "Save this filter", apart: some, does: [.Sift(.Keep)] }) }
+            out.push(Item { name: "Copy as SQL", apart: some && saved, does: [.Sift(.Copy)] })
+            out.push(Item { name: "Open as a query", does: [.Sift(.Query)] })
+            for k in 0..s.sift.kept.len() { if s.sift.kept[k] == s.filtered { out.push(Item { name: "Delete this filter", danger: true, apart: true, does: [.Sift(.Forget(k))] }) } }
+        }
+    }
+    out
+}
+
+// scenario: FILTER-12
+test "FILTER-12 a hidden column is never asked about" {
+    provide { bloodql.db.Engines } {
+        let fields: Vec<bloodql.catalog.Field> = [bloodql.catalog.Field { name: "id", kind: "int", nullable: false, primary: true, link: "" }, bloodql.catalog.Field { name: "email", kind: "text", nullable: true, primary: false, link: "" }, bloodql.catalog.Field { name: "city", kind: "text", nullable: true, primary: false, link: "" }]
+        let s = State { folder: "", screen: .Data, current: .Some(bloodql.connection.Connection { name: "live", hides: true }), fields: move fields }
+        let names: Vec<str> = []
+        for c in sift_columns(s) { names.push(c.name.clone()) }
+        assert std.text.join(names, " ") == "id city"
+        s.revealed = true
+        assert sift_columns(s).len() == 3
+    }
+}

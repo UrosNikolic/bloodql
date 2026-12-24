@@ -44,7 +44,7 @@ pub enum Msg {
     CellMenu { row: u64, column: u64, x: f32, y: f32 }
     /// Drags a column's edge. `from` is its width when the drag began.
     Resize { column: u64, by: f32, start: bool }
-    Filter(str), Apply, ClearFilter
+    Filter(str), Apply, ClearFilter, Sift(SiftDo)
     /// Copies the selected cell, or one column of the selected row.
     Copy, CopyField(u64), CopyRow
     /// Shows or hides the selected row beside the table.
@@ -267,6 +267,8 @@ pub struct State {
     /// The condition as typed, and the one the rows on screen were read with.
     filter: str = ""
     filtered: str = ""
+    /// The same filter as conditions that were chosen.
+    sift: Sift = Sift {}
     row_open: bool = false
     screen: Screen = .Data
     /// The table of the screen that is not showing.
@@ -784,7 +786,7 @@ test "TREE-05 the number of rows is rounded to what it is nearest to" {
 fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     let rows = total(s)
     let columns = s.grid.columns.len()
-    let view_h = table_height(v.vp().h - (if s.screen == .Queries { code_height(v.vp().h, s.prefs.split) + EDGE } else { 0.0 }))
+    let view_h = table_height(v.vp().h - (if s.screen == .Queries { code_height(v.vp().h, s.prefs.split) + EDGE } else { sift_height(s) }))
     let at = bloodql.scroll.clamp(s.at, rows, view_h)
     let see = bloodql.scroll.shown(at, rows, view_h)
 
@@ -865,20 +867,21 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
             if s.has.objects[open].schema != "" { v.text("schema", "${s.has.objects[open].schema} /", dim14) }
             v.text("name", s.has.objects[open].name, name14)
             v.spacer("gap", fixed(4.0), fixed(1.0))
-            if s.wants_rows != 0 {
-                v.text("rows", "Loading", dim13)
-            } else if s.problem != "" {
-                v.text("rows", "", dim13)
-            } else if s.grid.more {
-                let about = s.has.objects[open].rows ?? 0
-                v.text("rows", if s.filtered == "" && about > s.grid.rows { "About ${bloodql.data.grouped(about)} rows" } else { "More than ${bloodql.data.grouped(s.grid.rows)} rows" }, dim13)
-            } else {
-                v.text("rows", if s.grid.rows == 1 { "1 row" } else { "${bloodql.data.grouped(s.grid.rows)} rows" }, dim13)
-            }
+            let about = s.has.objects[open].rows ?? 0
+            let count = if s.wants_rows != 0 { "Loading" } else if s.problem != "" { "" } else if !s.grid.more { if s.grid.rows == 1 { "1 row" } else { "${bloodql.data.grouped(s.grid.rows)} rows" } } else if s.filtered == "" && about > s.grid.rows { "About ${bloodql.data.grouped(about)} rows" } else { "More than ${bloodql.data.grouped(s.grid.rows)} rows" }
+            // In a small window the filter needs the room more.
+            // It has the same room whatever it says, so the filter stays under the pointer while rows arrive.
+            if s.win.w >= 1000.0 { v.row("rows", ui.Box { w: if s.win.w >= 1100.0 && count.len() <= 21 { fixed(136.0) } else { .Hug } }) { mut v => v.text("text", count, dim13) } }
             v.spacer("push", fixed(14.0), fixed(1.0))
             let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 0.0) })
             let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.filter == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
             v.row("filter", ui.Box { w: .Fill, h: fixed(30.0), align: .Center, style: box }) { mut v =>
+                let chosen = v.style(if s.sift.open { ui.Style { bg: .Some(t.on), radius: 5.0 } } else { ui.Style { hover_bg: .Some(t.hover), radius: 5.0 } })
+                v.row("choose", ui.Box { w: fixed(26.0), h: fixed(24.0), align: .Center, justify: .Center, style: chosen }) { mut v =>
+                    v.on_click(.Sift(.Toggle))
+                    bloodql.icons.draw(mut v, "icon", .Filter, 14.0, if s.sift.open || s.filtered != "" { t.ink } else { t.mid })
+                }
+                v.on_input { move e => match e.kind { .Move => .Send(.Tip(.Some(Tip { text: "Choose conditions", x: e.rect.x, y: e.rect.y + 30.0 }))), .Leave => .Send(.Tip(.None)), _ => .Pass } }
                 v.field("text", "Filter, such as id > 100", s.filter, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Filter(move text) }
                 v.on_key(.Enter, ui.Mods {}, if s.prefs.vim { .ApplyBack } else { .Apply })
                 v.on_key(.Escape, ui.Mods {}, .FocusTable)
@@ -903,6 +906,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
         // A statement without an answer, such as a vacuum, leaves no empty table behind.
         let bare = s.screen == .Queries && columns == 0
         if s.screen == .Queries && !bare && s.shows.face != .Table { answer_face(s, t, mut v); return }
+        if sift_height(s) > 0.0 { sift_bar(s, t, mut v, view_w) }
         if !bare {
             v.row("columns", ui.Box { w: fixed(cols_end), h: fixed(34.0), align: .Center, justify: .End }) { mut v =>
                 for i in cols.first..cols.end {
@@ -1309,7 +1313,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         window_keys(mut v)
         return
     }
-    let view_h = table_height(v.vp().h - (if s.screen == .Queries { code_height(v.vp().h, s.prefs.split) + EDGE } else { 0.0 }))
+    let view_h = table_height(v.vp().h - (if s.screen == .Queries { code_height(v.vp().h, s.prefs.split) + EDGE } else { sift_height(s) }))
     if s.screen == .Schema && s.against.open {
         v.key(.Escape, ui.Mods {}, if s.against.sure { .CompareUnsure } else { .CompareClose })
         window_keys(mut v)

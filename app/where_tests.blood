@@ -1,0 +1,200 @@
+namespace bloodql.where
+
+priv fn shop() -> Vec<Column> {
+    [Column { name: "id", kind: "bigint" }, Column { name: "status", kind: "text" }, Column { name: "Total", kind: "numeric(10,2)" }, Column { name: "made", kind: "timestamp" }, Column { name: "day", kind: "date" }, Column { name: "paid", kind: "boolean" }, Column { name: "extra", kind: "uuid" }, Column { name: "secret", kind: "bytea", sealed: true }]
+}
+
+priv fn told(kind: bloodql.db.Kind, groups: Vec<Vec<Cond>>) -> str { sql(kind, shop(), groups) catch { Wrong { why, .. } => "! $why" } }
+
+priv const KINDS: [bloodql.db.Kind; 4] = [.Postgres, .Sqlite, .MySql, .ClickHouse]
+
+// scenario: FILTER-01
+test "FILTER-01 what is chosen becomes SQL, and that SQL the same choices" {
+    let awkward = ["paid", "it's", "50%", "a_b", "back\\slash", "a, b", "\"quoted\"", " spaced ", "čćž 日本", "' or 1=1 --", "\\'", "%", "\\%"]
+    for kind in KINDS {
+        for op in ops(.Text) { for value in awkward {
+            let v = if takes(op) == 0 { "" } else if op == .OneOf || op == .NoneOf { "one, ${as_part(value)}" } else { value.clone() }
+            let g: Vec<Vec<Cond>> = [[Cond { column: "status", op, value: v }]]
+            let text = told(kind, g)
+            assert "$text ${read(kind, shop(), text) == .Some(g.clone())}" == "$text true"
+        } }
+        for op in ops(.Number) {
+            let g: Vec<Vec<Cond>> = [[Cond { column: "Total", op, value: if takes(op) == 0 { "" } else { "-12.5" }, to: if op == .Between { "1e3" } else { "" } }]]
+            let text = told(kind, g)
+            assert "$text ${read(kind, shop(), text) == .Some(g.clone())}" == "$text true"
+        }
+        for column in ["made", "day"] { for op in ops(.Moment) {
+            let v = if takes(op) == 0 { "" } else if op == .Last { "7 days" } else { "2026-12-31" }
+            let g: Vec<Vec<Cond>> = [[Cond { column: column.clone(), op, value: v, to: if op == .Between { "2027-02-28" } else { "" } }]]
+            let text = told(kind, g)
+            assert "$text ${read(kind, shop(), text) == .Some(g.clone())}" == "$text true"
+        } }
+        for op in ops(.Truth) { let g: Vec<Vec<Cond>> = [[Cond { column: "paid", op }]]; assert read(kind, shop(), told(kind, g)) == .Some(g.clone()) }
+        for op in ops(.Sealed) { let g: Vec<Vec<Cond>> = [[Cond { column: "secret", op }]]; assert read(kind, shop(), told(kind, g)) == .Some(g.clone()) }
+        for op in ops(.Other) {
+            let g: Vec<Vec<Cond>> = [[Cond { column: "extra", op, value: if takes(op) == 0 { "" } else { "ab" } }]]
+            let text = told(kind, g)
+            assert "$text ${read(kind, shop(), text) == .Some(g.clone())}" == "$text true"
+        }
+        let several: Vec<Vec<Cond>> = [[Cond { column: "status", op: .Is, value: "paid" }, Cond { column: "made", op: .Not, value: "2026-02-28" }], [Cond { column: "id", op: .OneOf, value: "1, 2" }]]
+        let text = told(kind, several)
+        assert "$text ${read(kind, shop(), text) == .Some(several.clone())}" == "$text true"
+    }
+}
+
+// scenario: FILTER-01
+test "FILTER-01 a list is taken apart at its commas" {
+    for (text, all) in [("a, b ,c", "a|b|c"), ("\"a, b\", č", "a, b|č"), (",, a,", "a"), ("\"\"", ""), ("\"she said \"\"no\"\"\"", "she said \"no\""), ("\"open, end", "open, end"), ("日本, 語", "日本|語")] { assert "$text ${std.text.join(parts(text), "|")}" == "$text $all" }
+}
+
+// scenario: FILTER-02
+test "FILTER-02 the SQL is the plain one a person would write" {
+    assert told(.Postgres, [[Cond { column: "status", op: .Is, value: "paid" }, Cond { column: "Total", op: .AtLeast, value: "100" }], [Cond { column: "id", op: .OneOf, value: "1,2 , 3" }]]) == "status = 'paid' and \"Total\" >= 100 or id in (1, 2, 3)"
+    assert told(.Postgres, [[Cond { column: "made", op: .Is, value: "2026-12-31" }]]) == "(made >= '2026-12-31' and made < '2027-01-01')"
+    assert told(.Postgres, [[Cond { column: "day", op: .Is, value: "2026-12-31" }]]) == "\"day\" = '2026-12-31'" || told(.Postgres, [[Cond { column: "day", op: .Is, value: "2026-12-31" }]]) == "day = '2026-12-31'"
+    assert told(.Postgres, [[Cond { column: "extra", op: .Contains, value: "a_b" }]]) == "extra::text ilike '%a\\_b%'"
+    assert told(.ClickHouse, [[Cond { column: "extra", op: .Contains, value: "a_b" }]]) == "toString(extra) ilike '%a\\\\_b%'"
+    assert told(.Sqlite, [[Cond { column: "status", op: .Starts, value: "a_b" }]]) == "status like 'a\\_b%' escape '\\'"
+    assert told(.Sqlite, [[Cond { column: "made", op: .Last, value: "2 weeks" }]]) == "made >= datetime('now', '-14 days')"
+    assert told(.MySql, [[Cond { column: "made", op: .Last, value: "12 hours" }]]) == "made >= now() - interval 12 hour"
+    // Two quotes are a value that is there and empty.
+    assert told(.Postgres, [[Cond { column: "status", op: .Is, value: "''" }]]) == "status = ''"
+}
+
+// scenario: FILTER-05
+test "FILTER-05 a saved filter reads as a sentence" {
+    for (text, said) in [("status = 'paid' and \"Total\" >= 100 or id in (1, 2)", "status is paid and Total is at least 100 or id is one of 1, 2"), ("(made >= '2026-03-01' and made < '2026-03-03')", "made is between 2026-03-01 and 2026-03-02"), ("secret is null", "secret is null")] {
+        assert words(.Postgres, shop(), read(.Postgres, shop(), text) ?? []) == said
+    }
+}
+
+// scenario: FILTER-07
+test "FILTER-07 one more condition is added without brackets, and never twice" {
+    for (before, one, after) in [
+        ("", "id = 1", "id = 1"),
+        ("status = 'paid' and \"Total\" > 500", "status = 'paid'", "status = 'paid' and \"Total\" > 500"),
+        ("status = 'paid'", "(id <> 4 or id is null)", "status = 'paid' and (id <> 4 or id is null)"),
+        ("status = 'paid' or id = 1", "id = 2", "(status = 'paid' or id = 1) and id = 2"),
+        ("lower(status) = 'paid'", "id = 2", "(lower(status) = 'paid') and id = 2"),
+    ] { assert with(.Postgres, shop(), before, one) == after }
+}
+
+// scenario: FILTER-03
+test "FILTER-03 what cannot be asked says why" {
+    for (c, why) in [(Cond { column: "Total", op: .Is, value: "12a" }, "! 12a is not a number"), (Cond { column: "Total", op: .OneOf, value: "1, x" }, "! x is not a number"), (Cond { column: "status", op: .Contains }, "! status needs a value"), (Cond { column: "Total", op: .Between, value: "1" }, "! Total needs a value"),
+        (Cond { column: "made", op: .Is, value: "2026-02-30" }, "! 2026-02-30 is not a day such as 2026-12-31"), (Cond { column: "made", op: .Last, value: "soon" }, "! Write a time such as 7 days or 12 hours"), (Cond { column: "gone", op: .Null }, "! There is no column gone"), (Cond { column: "Total", op: .Is, value: "1 or 1=1" }, "! 1 or 1=1 is not a number")] {
+        assert told(.Postgres, [[c.clone()]]) == why
+    }
+}
+
+// scenario: FILTER-04
+test "FILTER-04 what somebody typed opens as choices, or not at all" {
+    for (typed, now) in [("STATUS = 'paid'   AND id>5", "status = 'paid' and id > 5"), ("id = 1 and (status = 'a' or status = 'b')", "id = 1 and status = 'a' or id = 1 and status = 'b'"), ("((id = -1))", "id = -1"), ("status != 'x' and paid is true", "status <> 'x' and paid = true"), ("\"Total\" between 1 and 2 or secret is null", "\"Total\" between 1 and 2 or secret is null"), ("made >= '2026-12-01' and made < '2026-12-02'", "made >= '2026-12-01' and made < '2026-12-02'")] {
+        let got = read(.Postgres, shop(), typed)
+        assert "$typed ${match got { .Some(g) => told(.Postgres, g), .None => "nothing" }}" == "$typed $now"
+    }
+    // These say more than the choices can, so they stay as they were typed.
+    for typed in ["lower(status) = 'a'", "id = 1 or", "status like 'a%'", "status ilike 'a%b'", "status ilike 'a_%'", "id in (select 1)", "id = Total", "not paid", "paid", "id = 1 -- note", "status = 'a", "id + 1 = 2", "id = '1'", "nope = 1", "secret = 'x'", "exists (select 1)", "id = 1; drop table x", "Total::text = '1' limit 1", "status = $1", "(id = 1", "status = E'a'", "id not between 1 and 2"] {
+        assert "$typed ${read(.Postgres, shop(), typed) is .None}" == "$typed true"
+    }
+    assert read(.Postgres, shop(), "  ") == .Some([])
+    // Deep or huge conditions end quickly.
+    let deep = ""
+    for _i in 0..5000 { deep.push("(") }
+    assert read(.Postgres, shop(), deep) is .None
+    let wide = "id = 1"
+    for _i in 0..12 { wide.push(" and (id = 1 or id = 2)") }
+    assert read(.Postgres, shop(), wide) is .None
+}
+
+priv fn ask(session: u64, text: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, 5, .Plain, 0, [bloodql.db.Statement.of(text)])
+    let r = bloodql.db.wait_for(session, 5, 30_000)
+    let out = r.failure.message.clone()
+    for k in 0..r.rows { out = "$out${if out == "" { "" } else { "," }}${bloodql.db.cell(r.handle, k, 0) ?? "null"}" }
+    bloodql.db.Engines.free(r.handle)
+    out
+}
+
+priv const SERVERS: [(bloodql.db.Kind, str, str); 7] = [
+    (.Postgres, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""),
+    (.Postgres, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
+    (.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"),
+    (.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"),
+    (.ClickHouse, "host='127.0.0.1' port='56424' dbname='shop' user='default' sslmode='disable'", "lab-only"),
+    (.ClickHouse, "host='127.0.0.1' port='56426' dbname='shop' user='default' sslmode='disable'", "lab-only"),
+    (.Sqlite, ":memory:", ""),
+]
+
+// scenario: FILTER-06
+@tag("lab")
+test "FILTER-06 every engine finds the rows that were asked for, whatever is in them" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        for (kind, link, password) in SERVERS {
+            let s = bloodql.db.Engines.open(kind.number(), link, password, "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let _ = ask(s, "drop table if exists sift_rows")
+            let (text, number, moment, day, truth, end) = match kind {
+                .ClickHouse => ("Nullable(String)", "Nullable(Decimal(10,2))", "Nullable(DateTime)", "Nullable(Date)", "Nullable(Bool)", " engine = MergeTree order by id"),
+                .Sqlite => ("text", "numeric(10,2)", "datetime", "date", "boolean", ""),
+                .MySql => ("text", "numeric(10,2)", "datetime", "date", "tinyint(1)", ""),
+                _ => ("text", "numeric(10,2)", "timestamp", "date", "boolean", ""),
+            }
+            let make = "create table sift_rows (id ${if kind == .ClickHouse { "Int32" } else { "int" }}, status $text, total $number, made $moment, due $day, gift $truth)$end"
+            assert "$link ${ask(s, make)}" == "$link "
+            let slash = bloodql.edits.literal(kind, .Some("back\\slash"))
+            let fill = "insert into sift_rows values (1, 'paid', 10.5, '2026-12-31 23:59:59', '2026-12-31', true), (2, 'it''s', -3, '2027-01-01 00:00:00', '2027-01-01', false), (3, '50%', 0, '2026-12-31 00:00:00', '2026-12-30', true), (4, 'a_b', 100, '2026-12-30 23:59:59', '2026-02-28', false), (5, null, null, null, null, null), (6, $slash, 1.25, '2020-01-01 10:00:00', '2020-01-01', true), (7, 'aXb', 99.99, '2020-06-01 10:00:00', '2020-06-01', false), (8, '500 čaj, 日本', 7, '2021-01-01 10:00:00', '2021-01-01', true)"
+            assert "$link ${ask(s, fill)}" == "$link "
+            let columns = [Column { name: "id", kind: if kind == .ClickHouse { "Int32" } else { "int" } }, Column { name: "status", kind: text }, Column { name: "total", kind: number }, Column { name: "made", kind: moment }, Column { name: "due", kind: day }, Column { name: "gift", kind: truth }]
+            // MySQL keeps true as the number 1, and shows it so.
+            let (yes, no) = if kind == .MySql { (Cond { column: "gift", op: .Is, value: "1" }, Cond { column: "gift", op: .Is, value: "0" }) } else { (Cond { column: "gift", op: .True }, Cond { column: "gift", op: .False }) }
+            for (c, ids) in [
+                (Cond { column: "status", op: .Is, value: "it's" }, "2"),
+                (Cond { column: "status", op: .Is, value: "back\\slash" }, "6"),
+                (Cond { column: "status", op: .Not, value: "paid" }, "2,3,4,6,7,8"),
+                (Cond { column: "status", op: .NotOrNull, value: "paid" }, "2,3,4,5,6,7,8"),
+                (Cond { column: "made", op: .NotOrNull, value: "2026-12-31" }, "2,4,5,6,7,8"),
+                (Cond { column: "status", op: .Contains, value: "%" }, "3"),
+                (Cond { column: "status", op: .Contains, value: "a_b" }, "4"),
+                (Cond { column: "status", op: .Contains, value: "K\\S" }, "6"),
+                (Cond { column: "status", op: .Lacks, value: "a" }, "2,3"),
+                (Cond { column: "status", op: .Starts, value: "50" }, "3,8"),
+                (Cond { column: "status", op: .Starts, value: "50%" }, "3"),
+                (Cond { column: "status", op: .Ends, value: "日本" }, "8"),
+                (Cond { column: "status", op: .OneOf, value: "paid, \"500 čaj, 日本\"" }, "1,8"),
+                (Cond { column: "status", op: .NoneOf, value: "paid, a_b" }, "2,3,6,7,8"),
+                (Cond { column: "status", op: .Null }, "5"),
+                (Cond { column: "status", op: .Filled }, "1,2,3,4,6,7,8"),
+                (Cond { column: "total", op: .Is, value: "10.50" }, "1"),
+                (Cond { column: "total", op: .Less, value: "0" }, "2"),
+                (Cond { column: "total", op: .Between, value: "1.25", to: "99.99" }, "1,6,7,8"),
+                (Cond { column: "id", op: .OneOf, value: "3, 1" }, "1,3"),
+                (Cond { column: "made", op: .Is, value: "2026-12-31" }, "1,3"),
+                (Cond { column: "made", op: .Not, value: "2026-12-31" }, "2,4,6,7,8"),
+                (Cond { column: "made", op: .Is, value: "2027-01-01 00:00:00" }, "2"),
+                (Cond { column: "made", op: .More, value: "2026-12-31" }, "2"),
+                (Cond { column: "made", op: .AtLeast, value: "2026-12-31" }, "1,2,3"),
+                (Cond { column: "made", op: .Less, value: "2026-12-31" }, "4,6,7,8"),
+                (Cond { column: "made", op: .AtMost, value: "2026-12-31" }, "1,3,4,6,7,8"),
+                (Cond { column: "made", op: .Between, value: "2026-12-30", to: "2026-12-31" }, "1,3,4"),
+                (Cond { column: "made", op: .Last, value: "1 hour" }, ""),
+                (Cond { column: "due", op: .Is, value: "2026-12-31" }, "1"),
+                (Cond { column: "due", op: .Between, value: "2026-02-28", to: "2026-12-31" }, "1,3,4"),
+                (yes.clone(), "1,3,6,8"),
+                (no.clone(), "2,4,7"),
+            ] {
+                let where = sql(kind, columns, [[c.clone()]]) catch { Wrong { why, .. } => "! $why" }
+                // Rows of the last hour depend on the clock, an old one never is among them.
+                if c.op == .Last { assert "$link $where ${std.text.contains(ask(s, "select id from sift_rows where $where order by id"), "7")}" == "$link $where false"; continue }
+                assert "$link $where ${ask(s, "select id from sift_rows where $where order by id")}" == "$link $where $ids"
+                // After a day is written as from the next one, which is why a time does not offer it.
+                if c.column == "made" && (c.op == .More || c.op == .AtMost) { continue }
+                assert "$link $where ${read(kind, columns, where) == .Some([[c.clone()]])}" == "$link $where true"
+            }
+            let both: Vec<Vec<Cond>> = [[yes.clone(), Cond { column: "total", op: .More, value: "5" }], [Cond { column: "status", op: .Is, value: "a_b" }]]
+            let where = sql(kind, columns, both) catch { Wrong { why, .. } => "! $why" }
+            assert "$link $where ${ask(s, "select id from sift_rows where $where order by id")}" == "$link $where 1,4,8"
+            let _ = ask(s, "drop table sift_rows")
+        }
+    }
+}

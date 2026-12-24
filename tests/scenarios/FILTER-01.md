@@ -1,9 +1,7 @@
-# FILTER-01 A filter changes the rows
+# FILTER-01 what is chosen becomes SQL, and that SQL the same choices
 
-**Steps.** Type a condition above the table and press Enter.
+**Steps.** Take every condition that is offered for text, numbers, days, times, true and false, hidden and other columns, on all four engines, with quotes, percent signs, backslashes, commas and other alphabets in the value. Write each as SQL and read that SQL back.
 
-**Expected.** Only matching rows show, with their count.
+**Expected.** The same choices come back every time. A list is taken apart at its commas, except inside double quotes.
 
-**Why it exists.** The database does it, so it covers every row and not only the loaded ones.
-
-**Checked by.** `bin/measure`
+**Checked by.** `app/where_tests.blood`

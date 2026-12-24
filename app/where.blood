@@ -1,0 +1,586 @@
+/// Filters made by choosing. They become the condition of a `where`, and a condition somebody typed becomes the same
+/// choices again as long as it says nothing more than they can. The text is what counts, so nothing else is saved.
+namespace bloodql.where
+
+@derive(Copy, Eq)
+pub enum Op { Is, Not, NotOrNull, Contains, Lacks, Starts, Ends, More, AtLeast, Less, AtMost, Between, OneOf, NoneOf, Last, True, False, Null, Filled }
+
+/// What a column holds, as far as it decides what can be asked about it.
+@derive(Copy, Eq)
+pub enum Sense { Text, Number, Day, Moment, Truth, Sealed, Other }
+
+@derive(Eq)
+pub struct Cond { pub column: str, pub op: Op, pub value: str = "", pub to: str = "" }
+
+/// A column as the filter knows it.
+pub struct Column { pub name: str, pub kind: str, pub sealed: bool = false }
+
+/// Why a filter cannot be asked, and the place of the condition.
+pub struct Wrong { pub group: u64, pub at: u64, pub why: str }
+
+priv fn among(name: str, list: [str]) -> bool { for one in list { if one == name { return true } }; false }
+
+pub fn sense(kind: bloodql.db.Kind, c: Column) -> Sense {
+    if c.sealed { return .Sealed }
+    let k = std.text.lower(if kind == .ClickHouse { bloodql.edits.bare(c.kind) } else { c.kind })
+    let base = bloodql.edits.plain_name(k)
+    if std.text.ends_with(k, "[]") { return .Other }
+    if base == "boolean" || base == "bool" { return .Truth }
+    if base == "date" || base == "date32" { return .Day }
+    if std.text.starts_with(base, "timestamp") || std.text.starts_with(base, "datetime") { return .Moment }
+    if among(base, ["smallint", "integer", "int", "bigint", "tinyint", "mediumint", "numeric", "decimal", "real", "double", "float", "float4", "float8", "oid", "year", "serial", "bigserial", "number"]) { return .Number }
+    if kind == .ClickHouse && (std.text.starts_with(base, "int") || std.text.starts_with(base, "uint") || std.text.starts_with(base, "float") || std.text.starts_with(base, "decimal")) { return .Number }
+    if among(base, ["text", "varchar", "character", "char", "bpchar", "citext", "name", "string", "tinytext", "mediumtext", "longtext", "nvarchar", "nchar", "clob"]) { return .Text }
+    .Other
+}
+
+/// What can be asked about a column, in the order of the menu.
+pub fn ops(which: Sense) -> Vec<Op> {
+    match which {
+        .Text => [.Is, .Not, .NotOrNull, .Contains, .Lacks, .Starts, .Ends, .OneOf, .NoneOf, .Null, .Filled]
+        .Number => [.Is, .Not, .NotOrNull, .More, .AtLeast, .Less, .AtMost, .Between, .OneOf, .NoneOf, .Null, .Filled]
+        .Day | .Moment => [.Is, .Not, .NotOrNull, .AtLeast, .Less, .Between, .Last, .Null, .Filled]
+        .Truth => [.True, .False, .Null, .Filled]
+        .Sealed => [.Null, .Filled]
+        .Other => [.Is, .Not, .NotOrNull, .Contains, .Lacks, .OneOf, .NoneOf, .Null, .Filled]
+    }
+}
+
+/// The words between the column and the value.
+pub fn op_name(op: Op, which: Sense) -> str {
+    let time = which == .Day || which == .Moment
+    match op {
+        .Is => if time { "is on" } else { "is" }
+        .Not => if time { "is not on" } else { "is not" }
+        // Rows without a value are neither equal nor different for a database, so they need a choice of their own.
+        .NotOrNull => if time { "is not on, or is null" } else { "is not, or is null" }
+        .Contains => "contains"
+        .Lacks => "does not contain"
+        .Starts => "starts with"
+        .Ends => "ends with"
+        .More => if time { "is after" } else { "is more than" }
+        .AtLeast => if time { "is from" } else { "is at least" }
+        .Less => if time { "is before" } else { "is less than" }
+        .AtMost => if time { "is until" } else { "is at most" }
+        .Between => "is between"
+        .OneOf => "is one of"
+        .NoneOf => "is none of"
+        .Last => "is in the last"
+        .True => "is true"
+        .False => "is false"
+        .Null => "is null"
+        .Filled => "is not null"
+    }
+}
+
+/// The conditions as a person would say them, for a filter that was saved.
+pub fn words(kind: bloodql.db.Kind, columns: [Column], groups: [Vec<Cond>]) -> str {
+    let out = ""
+    for g in groups {
+        for i in 0..g.len() {
+            let d: view Cond = g[i]
+            if out != "" { out.push(if i == 0 { " or " } else { " and " }) }
+            let which = Sense.Other
+            for c in columns { if c.name == d.column { which = sense(kind, c) } }
+            out.push("${d.column} ${op_name(d.op, which)}${if takes(d.op) == 0 { "" } else { " ${d.value}" }}${if takes(d.op) == 2 { " and ${d.to}" } else { "" }}")
+        }
+    }
+    out
+}
+
+/// How many values a condition takes.
+pub fn takes(op: Op) -> u64 { match op { .True | .False | .Null | .Filled => 0, .Between => 2, _ => 1 } }
+
+/// What stands in an empty field.
+pub fn example(op: Op, which: Sense) -> str {
+    if op == .OneOf || op == .NoneOf { return if which == .Number { "1, 2, 3" } else { "one, two, three" } }
+    if op == .Last { return "7 days" }
+    match which { .Day | .Moment => "2026-12-31", .Number => "100", _ => "Value" }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_number(t: str) -> bool {
+    let i = 0u64
+    if i < t.len() && (t.byte(i) == '-' || t.byte(i) == '+') { i += 1 }
+    let from = i
+    while i < t.len() && is_digit(t.byte(i)) { i += 1 }
+    let some = i > from
+    if i < t.len() && t.byte(i) == '.' { i += 1; let dot = i; while i < t.len() && is_digit(t.byte(i)) { i += 1 }; some = some || i > dot }
+    if some && i < t.len() && (t.byte(i) == 'e' || t.byte(i) == 'E') {
+        i += 1
+        if i < t.len() && (t.byte(i) == '-' || t.byte(i) == '+') { i += 1 }
+        let power = i
+        while i < t.len() && is_digit(t.byte(i)) { i += 1 }
+        if i == power { return false }
+    }
+    some && i == t.len()
+}
+
+/// The number of a day such as 2026-12-31, when it is one that exists.
+priv fn day_number(t: str) -> Option<i64> {
+    if t.len() != 10 || t.byte(4) != '-' || t.byte(7) != '-' { return .None }
+    for i in 0..10 { if i != 4 && i != 7 && !is_digit(t.byte(i)) { return .None } }
+    let y = std.num.parse_i64(t[0..4]) catch { _ => return .None }
+    let m = std.num.parse_i64(t[5..7]) catch { _ => return .None }
+    let d = std.num.parse_i64(t[8..10]) catch { _ => return .None }
+    if m < 1 || m > 12 || d < 1 { return .None }
+    let n = bloodql.board.days(y, m, d)
+    if day_text(n) == t { .Some(n) } else { .None }
+}
+
+priv fn day_text(n: i64) -> str {
+    let (y, m, d) = bloodql.board.civil(n)
+    let year = "$y"
+    while year.len() < 4 { year = "0$year" }
+    "$year-${if m < 10 { "0" } else { "" }}$m-${if d < 10 { "0" } else { "" }}$d"
+}
+
+/// A day, or a day and a time behind it.
+priv fn is_time(t: str) -> bool {
+    if t.len() < 10 || day_number(t[0..10].clone()) is .None { return false }
+    if t.len() == 10 { return true }
+    if t.len() < 16 || (t.byte(10) != ' ' && t.byte(10) != 'T') || t.byte(13) != ':' { return false }
+    for i in 11..t.len() { let b = t.byte(i); if !is_digit(b) && b != ':' && b != '.' && b != '+' && b != '-' && b != 'Z' { return false } }
+    true
+}
+
+/// The values of a list. One with a comma in it stands in double quotes.
+pub fn parts(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < t.len() {
+        while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\n' || t.byte(i) == '\t') { i += 1 }
+        if i < t.len() && t.byte(i) == '"' {
+            i += 1
+            let one = ""
+            let from = i
+            while i < t.len() {
+                if t.byte(i) != '"' { i += 1; continue }
+                one.push(t[from..i])
+                from = i + 1
+                if i + 1 < t.len() && t.byte(i + 1) == '"' { one.push("\""); i += 2; from = i; continue }
+                break
+            }
+            if i >= t.len() { one.push(t[from..t.len()]) }
+            out.push(move one)
+            // What stands between the closing quote and the comma has no meaning.
+            while i < t.len() && t.byte(i) != ',' { i += 1 }
+            i += 1
+            continue
+        }
+        let from = i
+        while i < t.len() && t.byte(i) != ',' { i += 1 }
+        let one = std.text.trim(t[from..i]).clone()
+        if one != "" { out.push(move one) }
+        i += 1
+    }
+    out
+}
+
+priv fn as_part(t: str) -> str {
+    if t == "" || std.text.contains(t, ",") || std.text.contains(t, "\"") || std.text.trim(t) != t { "\"${std.text.replace(t, "\"", "\"\"")}\"" } else { t.clone() }
+}
+
+/// A span of time such as `7 days`, as its number and the word for one of them.
+priv fn span(t: str) -> Option<(str, str)> {
+    let low = std.text.lower(std.text.trim(t))
+    let i = 0u64
+    while i < low.len() && is_digit(low.byte(i)) { i += 1 }
+    if i == 0 || i > 6 { return .None }
+    let unit = std.text.trim(low[i..low.len()]).clone()
+    for one in ["minute", "hour", "day", "week", "month", "year"] { if unit == one || unit == "${one}s" { return .Some((low[0..i].clone(), one.clone())) } }
+    if unit == "" { .Some((low[0..i].clone(), "day")) } else { .None }
+}
+
+/// A value for the statement, as the column wants it.
+priv fn value_of(kind: bloodql.db.Kind, c: Column, t: str) -> str {
+    let which = sense(kind, c)
+    if which == .Number { return t.clone() }
+    // SQLite keeps 5 and '5' apart in a column without a type.
+    if kind == .Sqlite && which == .Other && is_number(t) { return t.clone() }
+    bloodql.edits.literal(kind, .Some(t.clone()))
+}
+
+/// The column as text, for looking inside a value.
+priv fn as_text(kind: bloodql.db.Kind, c: Column, name: str) -> str {
+    if sense(kind, c) == .Text || kind == .MySql || kind == .Sqlite { return name.clone() }
+    if kind == .ClickHouse { "toString($name)" } else { "$name::text" }
+}
+
+priv fn like(kind: bloodql.db.Kind, before: str, t: str, after: str) -> str {
+    let safe = std.text.replace(std.text.replace(std.text.replace(t, "\\", "\\\\"), "%", "\\%"), "_", "\\_")
+    "${bloodql.edits.literal(kind, .Some("$before$safe$after"))}${if kind == .Sqlite && safe != t { " escape '\\'" } else { "" }}"
+}
+
+/// Two quotes stand for a value that is there and empty.
+priv fn plain(t: str) -> str { if t == "''" { "" } else { t.clone() } }
+
+/// One condition as SQL.
+priv fn one_sql(kind: bloodql.db.Kind, c: Column, d: Cond, group: u64, at: u64) -> str fails { Wrong } {
+    let which = sense(kind, c)
+    let name = bloodql.catalog.easy_name(kind, c.name)
+    match d.op {
+        .Null => return "$name is null"
+        .Filled => return "$name is not null"
+        .True => return "$name = true"
+        .False => return "$name = false"
+        _ => {}
+    }
+    if d.op == .NotOrNull {
+        let plain = one_sql(kind, c, Cond { column: d.column.clone(), op: .Not, value: d.value.clone() }, group, at)?
+        // The two ends of a day come in brackets of their own.
+        let inside = if std.text.starts_with(plain, "(") { plain[1..plain.len() - 1].clone() } else { plain }
+        return "($inside or $name is null)"
+    }
+    let a = if which == .Text { d.value.clone() } else { std.text.trim(d.value).clone() }
+    let b = std.text.trim(d.to).clone()
+    if a == "" || (d.op == .Between && b == "") { fail Wrong { group, at, why: "${c.name} needs a value" } }
+    let many = d.op == .OneOf || d.op == .NoneOf
+    let inside = d.op == .Contains || d.op == .Lacks || d.op == .Starts || d.op == .Ends
+    if d.op == .Last {
+        let .Some((n, unit)) = span(a) else { fail Wrong { group, at, why: "Write a time such as 7 days or 12 hours" } }
+        return match kind {
+            .MySql | .ClickHouse => "$name >= now() - interval $n $unit"
+            .Sqlite => if unit == "week" { "$name >= datetime('now', '-${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7} days')" } else { "$name >= datetime('now', '-$n ${unit}s')" }
+            _ => "$name >= now() - interval '$n ${unit}s'"
+        }
+    }
+    let values: Vec<str> = if many { parts(a) } else if d.op == .Between { [a.clone(), b.clone()] } else { [plain(a)] }
+    if values.len() == 0 { fail Wrong { group, at, why: "${c.name} needs a value" } }
+    if !inside {
+        for one in values {
+            if which == .Number && !is_number(one) { fail Wrong { group, at, why: "$one is not a number" } }
+            if (which == .Day || which == .Moment) && !is_time(one) { fail Wrong { group, at, why: "$one is not a day such as 2026-12-31" } }
+        }
+    }
+    // A day of a column that also has a time is everything from its start to the next one.
+    if which == .Moment && (d.op == .Is || d.op == .Not || d.op == .Between || d.op == .AtMost || d.op == .More) {
+        let last = values[values.len() - 1].clone()
+        if day_number(last) is .Some(n) {
+            let next = bloodql.edits.literal(kind, .Some(day_text(n + 1)))
+            let first = bloodql.edits.literal(kind, .Some(values[0].clone()))
+            return match d.op {
+                .Is | .Between => "($name >= $first and $name < $next)"
+                .Not => "($name < $first or $name >= $next)"
+                .AtMost => "$name < $next"
+                _ => "$name >= $next"
+            }
+        }
+    }
+    if inside {
+        let text = as_text(kind, c, name)
+        let word = if kind == .MySql || kind == .Sqlite { "like" } else { "ilike" }
+        let t = values[0].clone()
+        return match d.op {
+            .Lacks => "$text not $word ${like(kind, "%", t, "%")}"
+            .Starts => "$text $word ${like(kind, "", t, "%")}"
+            .Ends => "$text $word ${like(kind, "%", t, "")}"
+            _ => "$text $word ${like(kind, "%", t, "%")}"
+        }
+    }
+    // These have no equal sign of their own in Postgres.
+    let k = std.text.lower(c.kind)
+    let left = if kind == .Postgres && among(k, ["json", "xml", "point", "polygon"]) { "$name::text" } else { name.clone() }
+    let list = ""
+    for one in values { if list != "" { list.push(", ") }; list.push(value_of(kind, c, one)) }
+    match d.op {
+        .Not => "$left <> $list"
+        .More => "$left > $list"
+        .AtLeast => "$left >= $list"
+        .Less => "$left < $list"
+        .AtMost => "$left <= $list"
+        .Between => "$left between ${value_of(kind, c, a)} and ${value_of(kind, c, b)}"
+        .OneOf => "$left in ($list)"
+        .NoneOf => "$left not in ($list)"
+        _ => "$left = $list"
+    }
+}
+
+/// The whole filter. Conditions of one group all hold, and one group is enough.
+pub fn sql(kind: bloodql.db.Kind, columns: [Column], groups: [Vec<Cond>]) -> str fails { Wrong } {
+    let all: Vec<str> = []
+    for g in 0..groups.len {
+        let one: Vec<str> = []
+        for i in 0..groups[g].len() {
+            let d: view Cond = groups[g][i]
+            let found = false
+            for c in columns { if c.name == d.column && !found { found = true; one.push(one_sql(kind, c, d, g, i)?) } }
+            if !found { fail Wrong { group: g, at: i, why: "There is no column ${d.column}" } }
+        }
+        if one.len() > 0 { all.push(std.text.join(one, " and ")) }
+    }
+    // And binds closer than or, so no brackets are needed.
+    std.text.join(all, " or ")
+}
+
+// Reading a condition back.
+
+@derive(Eq)
+priv enum Tok { Name { s: str }, Word { s: str }, Num { s: str }, Text { s: str }, Sign { s: str } }
+
+priv struct Reader { toks: Vec<Tok>, i: u64 = 0, kind: bloodql.db.Kind, columns: Vec<Column> }
+
+priv fn toks(kind: bloodql.db.Kind, t: str) -> Option<Vec<Tok>> {
+    let out: Vec<Tok> = []
+    let slash = kind == .MySql || kind == .ClickHouse
+    let i = 0u64
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' { i += 1; continue }
+        if b == '\'' || b == '"' || b == '`' {
+            let s = ""
+            i += 1
+            let from = i
+            let shut = false
+            while i < t.len() {
+                let c = t.byte(i)
+                if c == '\\' && slash && b != '"' {
+                    if i + 1 >= t.len() { return .None }
+                    let n = t.byte(i + 1)
+                    // Any other letter behind it would mean something else.
+                    if n != '\\' && n != '\'' && n != '%' && n != '_' && n != '`' { return .None }
+                    s.push(t[from..i])
+                    if n == '%' || n == '_' { s.push("\\") }
+                    from = i + 1
+                    i += 2
+                    continue
+                }
+                if c == b {
+                    s.push(t[from..i])
+                    if i + 1 < t.len() && t.byte(i + 1) == b { from = i + 1; i += 2; continue }
+                    i += 1
+                    shut = true
+                    break
+                }
+                i += 1
+            }
+            if !shut { return .None }
+            out.push(if b == '\'' { .Text { s: move s } } else { .Name { s: move s } })
+            continue
+        }
+        let from = i
+        if is_digit(b) || (b == '-' && i + 1 < t.len() && is_digit(t.byte(i + 1)) && !after_value(out)) {
+            i += 1
+            while i < t.len() && (is_digit(t.byte(i)) || t.byte(i) == '.' || t.byte(i) == 'e' || t.byte(i) == 'E' || ((t.byte(i) == '-' || t.byte(i) == '+') && (t.byte(i - 1) == 'e' || t.byte(i - 1) == 'E'))) { i += 1 }
+            out.push(.Num { s: t[from..i].clone() })
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' {
+            while i < t.len() && ((t.byte(i) >= 'a' && t.byte(i) <= 'z') || (t.byte(i) >= 'A' && t.byte(i) <= 'Z') || t.byte(i) == '_' || is_digit(t.byte(i))) { i += 1 }
+            out.push(.Word { s: t[from..i].clone() })
+            continue
+        }
+        let two = if i + 1 < t.len() { t[i..i + 2].clone() } else { "" }
+        if among(two, ["<=", ">=", "<>", "!=", "::"]) { out.push(.Sign { s: move two }); i += 2; continue }
+        if b == '=' || b == '<' || b == '>' || b == '(' || b == ')' || b == ',' || b == '-' { out.push(.Sign { s: t[i..i + 1].clone() }); i += 1; continue }
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn after_value(out: Vec<Tok>) -> bool { if out.len() == 0 { return false }; match out[out.len() - 1] { .Num { .. } | .Text { .. } | .Name { .. } => true, .Word { s } => !among(std.text.lower(s), ["between", "and", "or", "not", "in"]), .Sign { s } => s == ")" } }
+
+priv fn Reader.sign(mut r: Reader, s: str) -> bool { if r.i < r.toks.len() { if r.toks[r.i] is .Sign { s: got } { if got == s { r.i += 1; return true } } }; false }
+priv fn Reader.word(mut r: Reader, s: str) -> bool { if r.i < r.toks.len() { if r.toks[r.i] is .Word { s: got } { if std.text.lower(got) == s { r.i += 1; return true } } }; false }
+
+/// Several words and signs right after each other, or none of them.
+priv fn Reader.run(mut r: Reader, all: [str]) -> bool {
+    let from = r.i
+    for one in all { if !r.word(one) && !r.sign(one) { r.i = from; return false } }
+    true
+}
+
+priv fn Reader.value(mut r: Reader, c: Column) -> Option<str> {
+    if r.i >= r.toks.len() { return .None }
+    let number = sense(r.kind, c) == .Number
+    let got: Option<str> = match r.toks[r.i] { .Num { s } => .Some(s.clone()), .Text { s } if !number => .Some(if s == "" { "''" } else { s.clone() }), _ => .None }
+    if got is .Some(_) { r.i += 1 }
+    got
+}
+
+priv fn Reader.column(mut r: Reader) -> Option<Column> {
+    if r.i >= r.toks.len() { return .None }
+    let (name, exact) = match r.toks[r.i] { .Name { s } => (s.clone(), true), .Word { s } => (s.clone(), false), _ => return .None }
+    for c in r.columns {
+        // A name without quotes is the same in any case, apart from ClickHouse.
+        if c.name == name || (!exact && r.kind != .ClickHouse && std.text.lower(c.name) == std.text.lower(name)) { r.i += 1; return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// What was looked for, out of a pattern with its signs.
+priv fn unlike(pattern: str) -> Option<(Op, str)> {
+    let start = pattern.len() > 0 && pattern.byte(0) == '%'
+    let i = if start { 1u64 } else { 0 }
+    // Only ever cut at a sign, which is never in the middle of a letter.
+    let from = i
+    let out = ""
+    let end = false
+    while i < pattern.len() {
+        let b = pattern.byte(i)
+        if b == '\\' { if i + 1 >= pattern.len() { return .None }; out.push(pattern[from..i]); from = i + 1; i += 2; continue }
+        if b == '_' { return .None }
+        if b == '%' { if i + 1 != pattern.len() { return .None }; end = true; break }
+        i += 1
+    }
+    out.push(pattern[from..i])
+    if out == "" { return .None }
+    if start && end { .Some((.Contains, out)) } else if end { .Some((.Starts, out)) } else if start { .Some((.Ends, out)) } else { .None }
+}
+
+priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
+    let wrapped = r.run(["toString", "("]) || r.run(["tostring", "("])
+    let c = r.column()?
+    if wrapped && !r.sign(")") { return .None }
+    let cast = r.run(["::", "text"])
+    let which = sense(r.kind, c)
+    let name = c.name.clone()
+    if r.word("is") {
+        let no = r.word("not")
+        if r.word("null") { return .Some(Cond { column: name, op: if no { .Filled } else { .Null } }) }
+        if which == .Truth && !no { if r.word("true") { return .Some(Cond { column: name, op: .True }) }; if r.word("false") { return .Some(Cond { column: name, op: .False }) } }
+        return .None
+    }
+    if which == .Sealed { return .None }
+    let no = r.word("not")
+    let small = r.word("like")
+    if small || r.word("ilike") {
+        // Postgres and ClickHouse keep capitals apart here, which the choices do not.
+        if small && (r.kind == .Postgres || r.kind == .ClickHouse) { return .None }
+        if r.i >= r.toks.len() { return .None }
+        let .Text { s } = r.toks[r.i] else { return .None }
+        let pattern = s.clone()
+        r.i += 1
+        let marked = false
+        if r.word("escape") { if r.i >= r.toks.len() { return .None }; if r.toks[r.i] is .Text { s: mark } { if mark != "\\" { return .None } } else { return .None }; r.i += 1; marked = true }
+        if r.kind == .Sqlite && !marked && std.text.contains(pattern, "\\") { return .None }
+        let (op, value) = unlike(pattern)?
+        if no && op != .Contains { return .None }
+        return .Some(Cond { column: name, op: if no { .Lacks } else { op }, value })
+    }
+    if r.word("in") {
+        if !r.sign("(") { return .None }
+        let all: Vec<str> = []
+        while true {
+            let one = r.value(c)?
+            all.push(as_part(plain(one)))
+            if r.sign(")") { break }
+            if !r.sign(",") { return .None }
+        }
+        return .Some(Cond { column: name, op: if no { .NoneOf } else { .OneOf }, value: std.text.join(all, ", ") })
+    }
+    if no { return .None }
+    if r.word("between") {
+        let a = r.value(c)?
+        if !r.word("and") { return .None }
+        let b = r.value(c)?
+        return .Some(Cond { column: name, op: .Between, value: a, to: b })
+    }
+    let op: Op = if r.sign("=") { .Is } else if r.sign("<>") || r.sign("!=") { .Not } else if r.sign(">=") { .AtLeast } else if r.sign("<=") { .AtMost } else if r.sign(">") { .More } else if r.sign("<") { .Less } else { return .None }
+    if which == .Truth { if op != .Is { return .None }; return if r.word("true") { .Some(Cond { column: name, op: .True }) } else if r.word("false") { .Some(Cond { column: name, op: .False }) } else { .None } }
+    if op == .AtLeast && (which == .Day || which == .Moment) {
+        if r.run(["now", "(", ")", "-", "interval"]) {
+            if r.i >= r.toks.len() { return .None }
+            let text = match r.toks[r.i] { .Text { s } => s.clone(), .Num { s } => { let n = s.clone(); r.i += 1; if r.i >= r.toks.len() { return .None }; match r.toks[r.i] { .Word { s: unit } => "$n ${std.text.lower(unit)}s", _ => return .None } }, _ => return .None }
+            r.i += 1
+            let _ = span(text)?
+            return .Some(Cond { column: name, op: .Last, value: text })
+        }
+        if r.run(["datetime", "("]) {
+            let now = r.value(c)?
+            if now != "now" || !r.sign(",") { return .None }
+            let back = r.value(c)?
+            if !r.sign(")") || !std.text.starts_with(back, "-") { return .None }
+            let text = back[1..back.len()].clone()
+            let _ = span(text)?
+            return .Some(Cond { column: name, op: .Last, value: text })
+        }
+    }
+    if cast && op != .Is && op != .Not { return .None }
+    let value = r.value(c)?
+    .Some(Cond { column: name, op, value })
+}
+
+/// Two ends of one day, or of several, as the one condition they were written for.
+priv fn joined(kind: bloodql.db.Kind, columns: [Column], g: [Vec<Cond>]) -> Option<Cond> {
+    if g.len == 1 && g[0].len() == 2 {
+        let (a, b) = (g[0][0].clone(), g[0][1].clone())
+        if a.column != b.column || a.op != .AtLeast || b.op != .Less || !timed(kind, columns, a.column) { return .None }
+        let end = day_number(b.value)?
+        if day_number(a.value) == .Some(end - 1) { return .Some(Cond { column: a.column, op: .Is, value: a.value }) }
+        return .Some(Cond { column: a.column, op: .Between, value: a.value, to: day_text(end - 1) })
+    }
+    // Different from something, or without a value at all.
+    if g.len >= 2 && g[g.len - 1].len() == 1 && g[g.len - 1][0].op == .Null && g[0].len() == 1 {
+        let one = if g.len == 2 { g[0][0].clone() } else { joined(kind, columns, g[0..g.len - 1])? }
+        if one.op != .Not || one.column != g[g.len - 1][0].column { return .None }
+        return .Some(Cond { column: one.column, op: .NotOrNull, value: one.value })
+    }
+    if g.len == 2 && g[0].len() == 1 && g[1].len() == 1 {
+        let (a, b) = (g[0][0].clone(), g[1][0].clone())
+        if a.column != b.column || a.op != .Less || b.op != .AtLeast || !timed(kind, columns, a.column) { return .None }
+        let from = day_number(a.value)?
+        if day_number(b.value) == .Some(from + 1) { return .Some(Cond { column: a.column, op: .Not, value: a.value }) }
+    }
+    .None
+}
+
+priv fn timed(kind: bloodql.db.Kind, columns: [Column], name: str) -> bool { for c in columns { if c.name == name { return sense(kind, c) == .Moment } }; false }
+
+/// How deep brackets may go, and how many groups they may become when they are opened.
+priv const DEEP: u64 = 12
+priv const MANY: u64 = 12
+
+/// One condition, or a bracket with more of them.
+priv fn Reader.part(mut r: Reader, deep: u64) -> Option<Vec<Vec<Cond>>> {
+    if r.sign("(") {
+        if deep >= DEEP { return .None }
+        let g = r.any(deep + 1)?
+        if !r.sign(")") { return .None }
+        if joined(r.kind, r.columns, g) is .Some(one) { return .Some([[one.clone()]]) }
+        return .Some(g)
+    }
+    let one = r.cond()?
+    .Some([[one]])
+}
+
+/// Conditions with and between them. A bracket with an or in it is multiplied out.
+priv fn Reader.every(mut r: Reader, deep: u64) -> Option<Vec<Vec<Cond>>> {
+    let out = r.part(deep)?
+    while r.word("and") {
+        let more = r.part(deep)?
+        if out.len() * more.len() > MANY { return .None }
+        let next: Vec<Vec<Cond>> = []
+        for a in out { for b in more { let both = a.clone(); for one in b { both.push(one.clone()) }; next.push(move both) } }
+        out = move next
+    }
+    .Some(out)
+}
+
+priv fn Reader.any(mut r: Reader, deep: u64) -> Option<Vec<Vec<Cond>>> {
+    let out = r.every(deep)?
+    while r.word("or") { let more = r.every(deep)?; for g in more { out.push(g.clone()) } }
+    if out.len() > MANY { .None } else { .Some(out) }
+}
+
+/// The choices behind a condition, or nothing when it says more than they can.
+pub fn read(kind: bloodql.db.Kind, columns: [Column], text: str) -> Option<Vec<Vec<Cond>>> {
+    if std.text.trim(text) == "" { return .Some([]) }
+    let all: Vec<Column> = []
+    for c in columns { all.push(c.clone()) }
+    let r = Reader { toks: toks(kind, text)?, kind, columns: move all }
+    let out = r.any(0)?
+    if r.i == r.toks.len() { .Some(out) } else { .None }
+}
+
+/// A filter with one more condition. What can be chosen stays free of brackets, and nothing is asked twice.
+pub fn with(kind: bloodql.db.Kind, columns: [Column], before: str, one: str) -> str {
+    if std.text.trim(before) == "" { return one.clone() }
+    let long = "($before) and $one"
+    let (.Some(all), .Some(more)) = (read(kind, columns, before), read(kind, columns, one)) else { return long }
+    if all.len() != 1 || more.len() != 1 { return long }
+    let g = all[0].clone()
+    for d in more[0] { let there = false; for e in g { if e == d { there = true } }; if !there { g.push(d.clone()) } }
+    sql(kind, columns, [move g]) catch { _ => long }
+}

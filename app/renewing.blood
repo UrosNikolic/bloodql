@@ -1,0 +1,234 @@
+/// Newer versions of this app. It looks for them now and then, gets one ready in the background and says so with one button.
+/// Whoever leaves the button alone has the new version the next time the app starts.
+namespace bloodql
+
+pub enum RenewDo {
+    /// Now and then by itself, or because somebody asked.
+    Look(bool)
+    /// Starts the version that waits, with everything where it was.
+    Restart
+    /// Starts the version from before.
+    Back
+    /// Shows what is new.
+    Page
+    /// Opens the page to get it from, for an app that may not change itself.
+    Site
+}
+
+/// What is going on with versions. `can` is what `renews` says about the folder of the app.
+pub struct Renewal {
+    pub home: str = ""
+    pub place: str = bloodql.news.PLACE
+    pub key: str = bloodql.news.KEY
+    pub can: u32 = 1
+    pub session: u64 = 0
+    /// What it is doing, which is nothing (0), looking (1) or getting the new version (2).
+    pub busy: u64 = 0
+    pub by_hand: bool = false
+    pub news: Option<bloodql.news.News> = .None
+    /// The version that is ready beside this one, and the one from before.
+    pub ready: str = ""
+    pub before: str = ""
+    /// How often it looked, when it did so last, and why that did not work.
+    pub looks: u64 = 0
+    pub looked: i64 = 0
+    pub problem: str = ""
+    /// The window closes to start another version, forwards (1) or back (2).
+    pub going: u64 = 0
+}
+
+/// An app from the source code, or from a system that brings its own updates, never looks.
+fn renews(s: State) -> bool { s.renew.can != 1 }
+
+/// Finds out what this app is and what lies beside it.
+fn renew_start(mut s: State, place: Option<str>, key: Option<str>) needs { bloodql.db.Engines } {
+    let r = Renewal { home: bloodql.news.home_of(s.program, std.os.macos()) }
+    if place is .Some(p) { r.place = p.clone() }
+    if key is .Some(k) { r.key = k.clone() }
+    r.can = bloodql.db.Engines.renews(r.home)
+    if r.can == 0 {
+        r.ready = bloodql.db.waits(r.home, bloodql.news.VERSION, false)
+        r.before = bloodql.db.waits(r.home, bloodql.news.VERSION, true)
+    }
+    s.renew = move r
+}
+
+/// How long until it looks again. The first time waits until the window has long been there.
+fn renew_rest(s: State) -> i64 { if s.renew.looks == 0 { 3_000 } else { 4 * 3_600_000 } }
+
+priv fn renew_ask(mut s: State, ticket: u64, address: str, move values: Vec<str>) needs { bloodql.db.Engines } {
+    if s.renew.session == 0 { s.renew.session = bloodql.db.Engines.open(bloodql.db.Kind.Renew.number(), "", "", "", "", "") }
+    s.renew.busy = ticket
+    let list: Vec<Option<str>> = []
+    for one in values { list.push(.Some(one.clone())) }
+    if !bloodql.db.run(s.renew.session, ticket, .Plain, 1, [bloodql.db.Statement { sql: address.clone(), values: move list }]) { s.renew.busy = 0; s.renew.session = 0 }
+}
+
+priv fn renew_kind() -> (str, str) { if std.os.macos() { ("macos", "arm64") } else { ("linux", "x86_64") } }
+
+fn renew_do(mut s: State, does: RenewDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match does {
+        .Look(by_hand) => {
+            if !by_hand { s.renew.looks += 1 }
+            if !renews(s) || s.renew.busy != 0 || (!by_hand && s.prefs.updates == "off") { return }
+            s.renew.by_hand = by_hand
+            s.renew.problem = ""
+            let (os, arch) = renew_kind()
+            // This and nothing else goes to the server.
+            let about = "BloodQL-Version: ${bloodql.news.VERSION} $os-$arch\r\n"
+            let place = "${s.renew.place}/releases/${s.prefs.channel}.signed"
+            let key = s.renew.key.clone()
+            renew_ask(mut s, 1, place, ["look", key, about])
+        }
+        .Restart => { if s.renew.ready != "" { s.renew.going = 1; s.settings = false; react(mut s, .Quit, mut c) } }
+        .Back => { if s.renew.before != "" { s.renew.going = 2; s.settings = false; react(mut s, .Quit, mut c) } }
+        .Page => { s.settings = true; s.set_page = .Updates; s.pop = .None; s.undone = .None }
+        .Site => { bloodql.db.Engines.visit("${s.renew.place}/download"); tell(mut s, "Opened the download page") }
+    }
+}
+
+/// An answer of the server, or the new version being ready. True when it was one of these.
+fn renew_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if done.session == 0 || done.session != s.renew.session { return false }
+    let was = s.renew.busy
+    s.renew.busy = 0
+    let by_hand = s.renew.by_hand
+    if done.status != .Ok {
+        s.renew.problem = done.failure.message.clone()
+        // Nobody asked, so a server that is away is nobody's business. It is on the page for whoever looks.
+        if by_hand { tell(mut s, s.renew.problem.clone()) }
+        s.renew.by_hand = false
+        return true
+    }
+    let said = bloodql.db.cell(done.handle, 0, 0) ?? ""
+    if was == 1 {
+        s.renew.looked = std.sys.Clock.wall().ns
+        let (os, arch) = renew_kind()
+        let found = bloodql.news.read(said, os, arch)
+        let skip = if by_hand { "" } else { s.prefs.updates_skip.clone() }
+        let wanted = match found { .Some(n) => n.wanted(bloodql.news.VERSION, skip), .None => false }
+        if !wanted {
+            s.renew.news = .None
+            s.renew.by_hand = false
+            if by_hand { tell(mut s, "This is the newest version") }
+            return true
+        }
+        let .Some(n) = found else { return true }
+        s.renew.news = .Some(n.clone())
+        bloodql.store.write_whole("${s.folder}/news.txt", "${n.version}\n${std.text.join(n.notes, "\n")}")
+        if s.renew.ready == n.version || s.renew.can != 0 || (s.prefs.updates == "tell" && !by_hand) { s.renew.by_hand = false; return true }
+        let (place, home) = (s.renew.place.clone(), s.renew.home.clone())
+        renew_ask(mut s, 2, "$place${n.url}", ["fetch", "${n.size}", n.sha256.clone(), home, n.version.clone(), bloodql.news.VERSION])
+        return true
+    }
+    s.renew.ready = said
+    s.renew.by_hand = false
+    true
+}
+
+/// The place somebody was at, written down for the version that starts next.
+fn renew_mark(s: State) -> str {
+    let screen = match s.screen { .Data => "data", .Schema => "schema", .Queries => "queries", .Boards => "boards", .Server => "server", .Agents => "agents" }
+    let table = match s.table { .Some(i) => if i < s.has.objects.len() { s.has.objects[i].name.clone() } else { "" }, .None => "" }
+    // Behind a lock somebody has to unlock it again, so nothing opens by itself.
+    let who = if s.door is .Some(_) { "" } else { connection_id(s) }
+    "$who\n$screen\n${std.text.replace(table, "\n", " ")}\n${s.win.w.to_i64()}\n${s.win.h.to_i64()}"
+}
+
+/// Goes back to that place.
+fn renew_return(mut s: State, mark: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let parts = std.text.split(mark, "\n")
+    if parts.len() < 3 || parts[0] == "" { return }
+    for i in 0..s.connections.len() {
+        if s.connections[i].id != parts[0] { continue }
+        let c = s.connections[i].clone()
+        s.screen = match parts[1] { "schema" => .Schema, "queries" => .Queries, "boards" => .Boards, "server" => .Server, "agents" => .Agents, _ => .Data }
+        enter(mut s, c, "")
+        s.first = parts[2].clone()
+        return
+    }
+}
+
+/// What this version brought, from the list that announced it.
+fn renew_notes(s: State) -> Vec<str> needs { std.sys.Fs } {
+    let lines = std.text.split(std.sys.Fs.read_text("${s.folder}/news.txt") catch { _ => return [] }, "\n")
+    let out: Vec<str> = []
+    if lines[0] != bloodql.news.VERSION { return out }
+    for i in 1..lines.len() { if lines[i] != "" { out.push(lines[i].clone()) } }
+    out
+}
+
+/// The one button at the top. Nothing else ever appears by itself.
+fn renew_button(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let ready = s.renew.ready != ""
+    let version = if ready { s.renew.ready.clone() } else { match s.renew.news { .Some(n) => n.version.clone(), .None => "" } }
+    if version == "" || s.prefs.updates == "off" && !ready { return }
+    // While it gets it, or when that did not work, there is nothing for anybody to do. Settings say more.
+    if !ready && s.renew.can == 0 && s.prefs.updates != "tell" { return }
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, hover_bg: .Some(t.hover), radius: 14.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 12.0, bottom: 0.0 }, fade_enter: true })
+    let dot = v.style(ui.Style { bg: .Some(t.blue), radius: 3.0 })
+    let name = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    v.row("renew", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, gap: 8.0, style: box }) { mut v =>
+        v.on_click(.Renew(if ready { .Restart } else { .Page }))
+        v.rect("dot", ui.Box { w: fixed(6.0), h: fixed(6.0), style: dot })
+        v.text("name", if ready { "Update ready" } else { "$version is out" }, name)
+    }
+    say_input(mut v, if ready { "Restart into $version" } else { "What is new" })
+}
+
+/// The page of Settings.
+fn renew_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let ink13 = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let how = match s.prefs.updates { "tell" => 1u64, "off" => 2u64, _ => 0u64 }
+    let r = s.renew
+    let out = match r.news { .Some(n) => n.version.clone(), .None => "" }
+    v.row("now", ui.Box { h: fixed(56.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+            v.text("version", "BloodQL ${bloodql.news.VERSION}", bright)
+            let state = if r.can == 1 { "This copy does not update itself" }
+                else if r.busy == 1 { "Looking for a new version" }
+                else if r.busy == 2 { "Getting $out" }
+                else if r.ready != "" { "${r.ready} is ready" }
+                else if r.problem != "" { r.problem.clone() }
+                else if out != "" { "$out is out" }
+                else if r.looked != 0 { "This is the newest version. Checked ${small_start(bloodql.library.ago(r.looked, s.now))}" }
+                else { "Not checked yet" }
+            line(mut v, "state", state, mid)
+        }
+        if r.ready != "" { button(mut v, t, "restart", "Restart", true, .Renew(.Restart)) }
+        else if out != "" && r.can != 0 && r.busy == 0 { button(mut v, t, "site", "Download", true, .Renew(.Site)) }
+        else if out != "" && r.busy == 0 { button(mut v, t, "get", "Get it", true, .Renew(.Look(true))) }
+        else if r.can != 1 && r.busy == 0 { button(mut v, t, "look", "Check now", false, .Renew(.Look(true))) }
+    }
+    if r.can == 2 || r.can == 3 {
+        v.text_box("why", if r.can == 2 { "BloodQL may not write in ${bloodql.store.parent(r.home)}, so a new version has to be put there by hand." } else { "There are files of your own in ${r.home}, so BloodQL leaves that folder alone." }, .Fill, .Hug, dim)
+        v.spacer("gap-why", fixed(1.0), fixed(6.0))
+    }
+    rule(mut v, "line", t.line)
+    if r.can != 1 {
+        pick(mut v, t, "updates", "New versions", ["Install", "Only tell me", "Never check"], how) { i => .TidySet("updates", match i { 1 => "tell", 2 => "off", _ => "auto" }) }
+        pick(mut v, t, "channel", "Which ones", ["Stable", "Preview"], if s.prefs.channel == "preview" { 1 } else { 0 }) { i => .TidySet("channel", if i == 1 { "preview" } else { "stable" }) }
+    }
+    if r.before != "" && r.can == 0 {
+        v.row("before", ui.Box { h: fixed(46.0), align: .Center }) { mut v =>
+            v.text("label", "Previous version", ink13)
+            v.spacer("push", .Fill, fixed(1.0))
+            button(mut v, t, "back", "Go back to ${r.before}", false, .Renew(.Back))
+        }
+    }
+    let notes = match r.news { .Some(n) => if n.notes.len() > 0 { n.notes.clone() } else { s.news.clone() }, .None => s.news.clone() }
+    if notes.len() == 0 { return }
+    if r.can != 1 { rule(mut v, "line-2", t.line) }
+    v.spacer("gap", fixed(1.0), fixed(12.0))
+    v.text("head", "New in ${if out != "" { out } else { bloodql.news.VERSION }}", bright)
+    v.spacer("gap-2", fixed(1.0), fixed(6.0))
+    v.scroll("notes", ui.Box { h: .Fill, gap: 8.0 }, { mut v => for i in 0..notes.len() { v.row_at("note", i, ui.Box { gap: 10.0 }) { mut v =>
+        v.text("dot", "•", mid)
+        v.text_box("text", notes[i], .Fill, .Hug, mid)
+    } } })
+}
+
+priv fn small_start(text: str) -> str { if text == "Just now" { "just now" } else if text == "Yesterday" { "yesterday" } else { text.clone() } }

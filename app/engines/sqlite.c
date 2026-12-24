@@ -1,5 +1,7 @@
 #include "engine.h"
 
+#include <errno.h>
+
 #define SQLITE_ENABLE_COLUMN_METADATA 1
 #include <sqlite3.h>
 #include <stdio.h>
@@ -66,7 +68,15 @@ static bool one(sqlite3 *db, Request *q, const Statement *st, Result *r) {
     }
     if (!stmt) return true;
     for (uint32_t i = 0; i < st->params; i++) {
-        if (st->values[i]) sqlite3_bind_text(stmt, (int)i + 1, st->values[i], -1, SQLITE_STATIC);
+        const char *name = sqlite3_bind_parameter_name(stmt, (int)i + 1);
+        if (st->values[i] && name && !strncmp(name, "@num", 4)) {
+            // A number is bound as one. SQLite then gives it the type of the column it stands beside.
+            char *end;
+            errno = 0;
+            long long whole = strtoll(st->values[i], &end, 10);
+            if (!*end && !errno) sqlite3_bind_int64(stmt, (int)i + 1, whole);
+            else sqlite3_bind_double(stmt, (int)i + 1, strtod(st->values[i], NULL));
+        } else if (st->values[i]) sqlite3_bind_text(stmt, (int)i + 1, st->values[i], -1, SQLITE_STATIC);
         else sqlite3_bind_null(stmt, (int)i + 1);
     }
     int columns = sqlite3_column_count(stmt);

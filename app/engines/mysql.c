@@ -492,6 +492,17 @@ static Buf fill_in(const Statement *st) {
             const char *stop = past_quote(p);
             append(&out, p, (size_t)(stop - p));
             p = stop;
+        } else if (*p == '#' || (*p == '-' && p[1] == '-' && (unsigned char)p[2] <= ' ')) {
+            // A quote or a question mark in a comment means nothing.
+            const char *stop = strchr(p, '\n');
+            if (!stop) stop = p + strlen(p);
+            append(&out, p, (size_t)(stop - p));
+            p = stop;
+        } else if (*p == '/' && p[1] == '*' && p[2] != '!' && p[2] != '+') {
+            const char *stop = strstr(p + 2, "*/");
+            stop = stop ? stop + 2 : p + strlen(p);
+            append(&out, p, (size_t)(stop - p));
+            p = stop;
         } else if (*p == '?' && (isdigit((unsigned char)p[1]) || used < st->params)) {
             // `?2` is the second value, wherever it stands, and a bare `?` the next one.
             uint32_t which = used;
@@ -501,6 +512,13 @@ static Buf fill_in(const Statement *st) {
                 p = stop - 1;
             } else used++;
             const char *v = which < st->params ? st->values[which] : NULL;
+            // `?2#` is a number that has to stand there as one, such as after `limit`.
+            if (p[1] == '#' && p > st->sql && isdigit((unsigned char)*p)) {
+                p += 2;
+                size_t n = v ? strspn(v, "-0123456789.") : 0;
+                if (n && !v[n] && !strchr(v + 1, '-')) append(&out, v, n); else append(&out, "NULL", 4);
+                continue;
+            }
             if (!v) append(&out, "NULL", 4);
             else if (!*v) append(&out, "_utf8mb4 ''", 11);
             else {

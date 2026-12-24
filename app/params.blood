@@ -1,0 +1,358 @@
+/// Names such as `:country` in a query, which get their values when it runs. The values go to the
+/// database beside the text, so nothing in one can become part of a statement.
+namespace bloodql.params
+
+@derive(Copy, Eq, Show)
+pub enum Want { Any, Text, Number, Date, Time, YesNo, List }
+
+pub fn want_named(name: str) -> Option<Want> {
+    match std.text.lower(name) {
+        "text" => .Some(.Text)
+        "number" => .Some(.Number)
+        "date" => .Some(.Date)
+        "time" => .Some(.Time)
+        "yesno" => .Some(.YesNo)
+        "list" => .Some(.List)
+        "any" => .Some(.Any)
+        _ => .None
+    }
+}
+
+pub fn Want.name(w: Want) -> str { match w { .Any => "any", .Text => "text", .Number => "number", .Date => "date", .Time => "time", .YesNo => "yesno", .List => "list" } }
+
+/// A name in the text. `kind` is only there when ClickHouse's own way of writing it gives a type.
+pub struct Hole { pub from: u64, pub to: u64, pub name: str, pub kind: str = "" }
+
+/// What a line such as `-- :country text = US` says about a name.
+pub struct Said { pub name: str, pub want: Want = .Any, pub usual: Option<str> = .None, pub from: u64 = 0, pub to: u64 = 0 }
+
+pub struct Value { pub name: str, pub want: Want = .Any, pub text: Option<str> = .None }
+
+/// A stretch of the sent text and where it was in the written one, both in bytes.
+@derive(Copy, Eq)
+pub struct Move { pub from: u64, pub to: u64, pub was: u64, pub was_to: u64 }
+
+pub struct Bound { pub statement: bloodql.db.Statement, pub moves: Vec<Move> = [] }
+
+pub struct Unfit { pub name: str, pub why: str }
+
+/// Whether a name can be in the text at all, which is quick to see even in a long one.
+pub fn may_have(sql: view str, kind: bloodql.db.Kind) -> bool {
+    for i in 0..sql.len() {
+        let b = sql.byte(i)
+        if b == ':' && bloodql.editor.hole_end(sql, i) is .Some(_) { return true }
+        if b == '{' && kind == .ClickHouse { return true }
+    }
+    false
+}
+
+/// Every name in the text, in its order. Those in comments and texts are none.
+pub fn holes(sql: str, kind: bloodql.db.Kind) -> Vec<Hole> {
+    let out: Vec<Hole> = []
+    if !may_have(sql, kind) { return out }
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.rough(sql, i, kind)
+        i = p.to
+        if p.part != .Hole { continue }
+        if sql.byte(p.from) == ':' { out.push(Hole { from: p.from, to: p.to, name: sql[p.from + 1..p.to].clone() }); continue }
+        let inside = sql[p.from + 1..p.to - 1].clone()
+        let cut = std.text.find(inside, ":") catch { _ => continue }
+        out.push(Hole { from: p.from, to: p.to, name: std.text.trim(inside[0..cut]).clone(), kind: std.text.trim(inside[cut + 1..inside.len()]).clone() })
+    }
+    out
+}
+
+/// What the comments say about the names.
+pub fn said(sql: str, kind: bloodql.db.Kind) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.rough(sql, i, kind)
+        i = p.to
+        if p.part != .Comment || !std.text.starts_with(sql[p.from..p.to], "--") { continue }
+        let line = std.text.trim(sql[p.from + 2..p.to]).clone()
+        if line.len() < 2 || line.byte(0) != ':' { continue }
+        let end = bloodql.editor.hole_end(line, 0) ?? continue
+        let one = Said { name: line[1..end].clone(), from: p.from, to: p.to }
+        let rest = std.text.trim(line[end..line.len()]).clone()
+        let cut = (try std.text.find(rest, "=")).ok()
+        let kind_text = std.text.trim(match cut { .Some(c) => rest[0..c], .None => rest[0..rest.len()] }).clone()
+        if kind_text != "" { match want_named(kind_text) { .Some(w) => one.want = w, .None => continue } }
+        if cut is .Some(c) { one.usual = .Some(std.text.trim(rest[c + 1..rest.len()]).clone()) } else if kind_text == "" { continue }
+        out.push(move one)
+    }
+    out
+}
+
+/// The line that says the same.
+pub fn line_for(name: str, want: Want, usual: Option<str>) -> str {
+    let out = "-- :$name"
+    if want != .Any { out.push(" ${want.name()}") }
+    if usual is .Some(u) { out.push(" = $u") }
+    out
+}
+
+/// The parts of a list. Quotes around one keep a comma inside it.
+pub fn parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let one = ""
+    let quoted = false
+    let was_quoted = false
+    let i = 0u64
+    while i < text.len() {
+        let to = bloodql.editor.next(text, i)
+        let c = text[i..to].clone()
+        i = to
+        if c == "\"" || (c == "'" && (quoted || std.text.trim(one) == "")) { if !quoted { one = "" }; quoted = !quoted; was_quoted = true; continue }
+        if !quoted && (c == "," || c == "\n") {
+            if was_quoted || std.text.trim(one) != "" { out.push(if was_quoted { one.clone() } else { std.text.trim(one).clone() }) }
+            one = ""
+            was_quoted = false
+            continue
+        }
+        if was_quoted && !quoted && std.text.trim(c) == "" { continue }
+        one.push(c)
+    }
+    if was_quoted || std.text.trim(one) != "" { out.push(if was_quoted { one.clone() } else { std.text.trim(one).clone() }) }
+    out
+}
+
+/// 1 for a whole number, 2 for one with a point, and 0 for everything else. `007` is not a number but a text.
+pub fn number_kind(text: str) -> u64 {
+    let i = if text.len() > 0 && text.byte(0) == '-' { 1u64 } else { 0u64 }
+    let first = i
+    let point = false
+    let digits = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '.' { if point || digits == 0 || i + 1 == text.len() { return 0 }; point = true } else if c >= '0' && c <= '9' { digits += 1 } else { return 0 }
+        i += 1
+    }
+    if digits == 0 || digits > 60 { return 0 }
+    if text.byte(first) == '0' && digits > 1 && !(first + 1 < text.len() && text.byte(first + 1) == '.') { return 0 }
+    if point { 2 } else if digits > 18 { 2 } else { 1 }
+}
+
+priv fn is_date(text: str) -> bool {
+    if text.len() != 10 { return false }
+    for i in 0..10 { let c = text.byte(i); if i == 4 || i == 7 { if c != '-' { return false } } else if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// Yes or no, however it was written.
+priv fn truth(text: str) -> Option<bool> {
+    match std.text.lower(text) { "yes" | "true" | "1" | "y" | "t" | "on" => .Some(true), "no" | "false" | "0" | "n" | "f" | "off" => .Some(false), _ => .None }
+}
+
+/// Puts one value in the list, and says how the text refers to it.
+priv fn put(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, want: Want, name: str, text: Option<str>, before_is: bool, counts: bool) -> str fails { Unfit } {
+    let n = values.len() + 1
+    let .Some(given) = text else {
+        values.push(.None)
+        return match kind { .MySql | .Sqlite => "?$n", .ClickHouse => "{p$n:Nullable(String)}", _ => if before_is { "$$$n::text" } else { "$$$n" } }
+    }
+    let v = if want == .Text || want == .Any { given.clone() } else { std.text.trim(given).clone() }
+    let number = number_kind(v)
+    if want == .Number && number == 0 { fail Unfit { name: name.clone(), why: "$name needs a number" } }
+    if want == .Date && !is_date(v) { fail Unfit { name: name.clone(), why: "$name needs a date, such as 2026-01-31" } }
+    if want == .Time && v.len() < 10 { fail Unfit { name: name.clone(), why: "$name needs a date and a time, such as 2026-01-31 08:00" } }
+    if want == .YesNo {
+        let .Some(yes) = truth(v) else { fail Unfit { name: name.clone(), why: "$name needs yes or no" } }
+        let as_number = kind == .MySql || kind == .Sqlite
+        values.push(.Some(if yes { if as_number { "1" } else { "true" } } else if as_number { "0" } else { "false" }))
+        return match kind { .MySql => "?$n#", .Sqlite => "@num$n", .ClickHouse => "{p$n:Bool}", _ => "$$$n::boolean" }
+    }
+    values.push(.Some(v.clone()))
+    let numeric = want == .Number || (want == .Any && number > 0)
+    match kind {
+        // Texts are compared with numbers the right way by both of these, but a number with a text
+        // would match `5 apples` in MySQL. So only what counts rows, or was chosen, is sent as one.
+        .MySql => if numeric && (want == .Number || counts) { "?$n#" } else if want == .Date { "cast(?$n as date)" } else if want == .Time { "cast(?$n as datetime(6))" } else { "?$n" }
+        .Sqlite => if numeric { "@num$n" } else { "?$n" }
+        .ClickHouse => if numeric { if number == 1 { "{p$n:Int64}" } else { "{p$n:Float64}" } } else if want == .Date { "{p$n:Date}" } else if want == .Time { "{p$n:DateTime64(3)}" } else { "{p$n:String}" }
+        // Postgres works out what it needs from what stands beside it, unless a type was chosen.
+        _ => match want {
+            .Text => "$$$n::text"
+            .Number => if number == 1 { "$$$n::bigint" } else { "$$$n::numeric" }
+            .Date => "$$$n::date"
+            .Time => "$$$n::timestamptz"
+            _ => if before_is { "$$$n::text" } else { "$$$n" }
+        }
+    }
+}
+
+/// Whether the text ends where a number of rows belongs.
+priv fn counts_rows(before: str) -> bool {
+    let all = std.text.trim_end(before)
+    let from = if all.len() > 40 { all.len() - 40 } else { 0 }
+    while from < all.len() && all.byte(from) & 0xc0 == 0x80 { from += 1 }
+    let last = std.text.lower(all[from..all.len()])
+    if std.text.ends_with(last, ",") { let at = std.text.find(last, "limit") catch { _ => return false }; return !std.text.contains(last[at..last.len()], "(") }
+    std.text.ends_with(last, "limit") || std.text.ends_with(last, "offset")
+}
+
+/// The statement as it is sent, with every name replaced by the place of its value.
+pub fn bound(sql: str, kind: bloodql.db.Kind, given: [Value]) -> Bound fails { Unfit } {
+    let all = holes(sql, kind)
+    if all.len() == 0 { return Bound { statement: bloodql.db.Statement.of(sql) } }
+    let out = ""
+    let values: Vec<Option<str>> = []
+    let moves: Vec<Move> = []
+    let at = 0u64
+    for h in all {
+        out.push(sql[at..h.from])
+        let from = out.len()
+        let found = false
+        for g in given {
+            if g.name != h.name { continue }
+            found = true
+            if h.kind != "" {
+                values.push(g.text.clone())
+                out.push("{p${values.len()}:${h.kind}}")
+            } else if g.want == .List && g.text is .Some(text) {
+                let items = parts(text)
+                // In ClickHouse one text among numbers makes all of them texts.
+                let numbers = items.len() > 0
+                for one in items { if number_kind(one) == 0 { numbers = false } }
+                if items.len() == 0 { out.push("null") }
+                for i in 0..items.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(put(mut values, kind, if numbers || kind != .ClickHouse { .Any } else { .Text }, h.name, .Some(items[i].clone()), false, true)?)
+                }
+            } else {
+                let next = std.text.lower(std.text.trim_start(sql[h.to..std.num.min<u64>(sql.len(), bloodql.editor.next(sql, bloodql.editor.next(sql, bloodql.editor.next(sql, bloodql.editor.next(sql, h.to)))))]))
+                let is = std.text.starts_with(next, "is ") || std.text.starts_with(next, "is\n")
+                out.push(put(mut values, kind, if g.want == .List { .Any } else { g.want }, h.name, g.text.clone(), is, counts_rows(sql[0..h.from]))?)
+            }
+            break
+        }
+        if !found { fail Unfit { name: h.name.clone(), why: "${h.name} needs a value" } }
+        moves.push(Move { from, to: out.len(), was: h.from, was_to: h.to })
+        at = h.to
+    }
+    out.push(sql[at..sql.len()])
+    Bound { statement: bloodql.db.Statement { sql: move out, values: move values }, moves: move moves }
+}
+
+/// Where a place of the sent text is in the written one.
+pub fn back(moves: [Move], at: u64) -> u64 {
+    let add = 0u64
+    let less = 0u64
+    for m in moves {
+        if at < m.from { break }
+        if at < m.to { return m.was }
+        add += m.was_to - m.was
+        less += m.to - m.from
+    }
+    at + add - less
+}
+
+/// The values for a query that nobody fills in, which are the given ones and otherwise the usual ones.
+/// `whole` is all of its text, since that is where the usual values stand.
+pub fn alone(whole: str, kind: bloodql.db.Kind, given: [(str, Option<str>)]) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let lines = said(whole, kind)
+    for h in holes(whole, kind) {
+        let had = false
+        for v in out { if v.name == h.name { had = true } }
+        if had { continue }
+        let one = Value { name: h.name.clone() }
+        let known = false
+        for l in lines { if l.name == h.name { one.want = l.want; if l.usual is .Some(u) { one.text = .Some(u.clone()); known = true } } }
+        for (name, text) in given { if name == h.name { one.text = text.clone(); known = true } }
+        if known { out.push(move one) }
+    }
+    out
+}
+
+test "PARAM-01 names are found where they are names, and nowhere else" {
+    let p = bloodql.db.Kind.Postgres
+    for (sql, kind, want) in [
+        ("select * from a where b = :country and c > :since", p, "country since"),
+        ("select a::date, ':no', b::text -- :never\n, \":nor\", x[1:n], $$$$ :body $$$$ /* :x */", p, ""),
+        ("select :a::int, (:b)", p, "a b"),
+        ("select '12:30', a:b", p, ""),
+        ("set @x := 5", .MySql, ""),
+        ("select {id:UInt64}, :day, {a}", .ClickHouse, "id day"),
+        ("select {id:UInt64}", p, ""),
+        (":é_1 :ab", p, "é_1 ab"),
+        (":", p, ""),
+    ] {
+        let names: Vec<str> = []
+        for h in holes(sql, kind) { names.push(h.name.clone()) }
+        assert "$sql ${std.text.join(names, " ")}" == "$sql $want"
+    }
+}
+
+test "PARAM-02 comments give a type and a usual value, and are written the same way" {
+    let all = said("-- :country = US\n--:since date = 2026-01-01\n-- :ids list\n-- :odd thing\n-- :just\n-- nothing\nselect ':a = 1'", .Postgres)
+    let got: Vec<str> = []
+    for one in all { got.push(line_for(one.name, one.want, one.usual)) }
+    assert std.text.join(got, "|") == "-- :country = US|-- :since date = 2026-01-01|-- :ids list"
+    assert all[1].from == 17 && all[1].to == 43
+}
+
+test "PARAM-03 lists come apart at commas, and numbers are told from texts" {
+    assert std.text.join(parts(" 1, 2 ,3"), "|") == "1|2|3"
+    assert std.text.join(parts("'a, b', \"c\", it's,\n d e ,"), "|") == "a, b|c|it's|d e"
+    assert parts("").len() == 0 && parts("''").len() == 1
+    for (text, want) in [("5", 1u64), ("-5", 1), ("0", 1), ("0.5", 2), ("-0.5", 2), ("007", 0), ("1.", 0), (".5", 0), ("1e5", 0), ("", 0), ("-", 0), ("1.2.3", 0), ("12345678901234567890", 2)] { assert "$text ${number_kind(text)}" == "$text $want" }
+}
+
+test "PARAM-04 a place in the sent text leads back to the written one" {
+    let sql = "select :a, :longer_name, oops from x"
+    let b = bound(sql, .Postgres, [Value { name: "a", want: .Number, text: .Some("5") }, Value { name: "longer_name", text: .Some("x") }])?
+    assert b.statement.sql == "select $$1::bigint, $$2, oops from x"
+    let at = std.text.find(b.statement.sql, "oops")?
+    assert back(b.moves, at) == std.text.find(sql, "oops")?
+    assert back(b.moves, 3) == 3 && back(b.moves, 9) == 7
+    let bad = try { let _ = bound("select :n", .Postgres, [Value { name: "n", want: .Number, text: .Some("1; drop table a") }])?; "" } catch { Unfit { why, .. } => why.clone() }
+    assert bad == "n needs a number"
+}
+
+@tag("lab")
+test "PARAM-05 values of every type reach every engine as what they are" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-params.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => assert false }
+        for (kind, target, password) in [
+            (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56419 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56414 user=postgres dbname=shop", "lab-only"),
+            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='reader' sslmode='require'", "lab-reader"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='reader' sslmode='require'", "lab-reader"),
+            (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56424' dbname='shop' user='reader' sslmode='disable'", "lab-reader"), (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='shop' user='reader' sslmode='disable'", "lab-reader"),
+            (bloodql.db.Kind.Sqlite, file, ""),
+        ] {
+            let session = bloodql.db.Engines.open(kind.number(), target, password, "", "", "")
+            defer bloodql.db.Engines.close(session)
+            let words = if kind == .ClickHouse { "String" } else { "char(20)" }
+            let rows = "(select 1 as id, cast('5' as $words) as code, cast('a' as $words) as name union all select 2, '5 apples', 'b' union all select 5, 'it''s', 'c') as t"
+            let day = match kind { .Sqlite => "'2026-01-31'", .ClickHouse => "toDate('2026-01-31')", _ => "date '2026-01-31'" }
+            for (sql, want, text, answer) in [
+                ("select id from $rows where id = :v", Want.Any, Option<str>.Some("5"), "5"),
+                ("select id from $rows where name = :v", .Any, .Some("b"), "2"),
+                ("select id from $rows where code = :v", .Text, .Some("5"), "1"),
+                ("select id from $rows where code = :v", .Any, .Some("it's"), "5"),
+                ("select id from $rows where code = :v", .Any, .Some("' or 1 = 1 -- "), ""),
+                ("select id from $rows where id in (:v) order by id", .List, .Some("1, 5"), "1 5"),
+                ("select id from $rows where name in (:v) order by id", .List, .Some("a, 'c'"), "1 5"),
+                ("select id from $rows where id in (:v)", .List, .Some(""), ""),
+                ("select id from $rows order by id limit :v", .Any, .Some("2"), "1 2"),
+                ("select id from $rows order by id limit :v", .Number, .Some("1"), "1"),
+                ("select id from $rows where id > :v and id < :v + 4", .Number, .Some("1"), "2"),
+                ("select count(*) from $rows having count(*) > :v", .Any, .Some("2"), "3"),
+                ("select id from $rows where :v is null or id = 1 order by id", .Any, .None, "1 2 5"),
+                ("select id from $rows where $day = :v and id = 1", .Date, .Some("2026-01-31"), "1"),
+                ("select id from $rows where (id = 1) = :v order by id", .YesNo, .Some("yes"), "1"),
+                ("-- it's ? here\nselect id from $rows /* don't ? */ where id = :v", .Any, .Some("2"), "2"),
+            ] {
+                let b = bound(sql, kind, [Value { name: "v", want, text: text.clone() }])?
+                let started = bloodql.db.run(session, 1, .Read, 100, [b.statement.clone()])
+                let done = bloodql.db.wait()
+                let got: Vec<str> = []
+                for r in 0..done.rows { got.push(bloodql.db.cell(done.handle, r, 0) ?? "null") }
+                assert "$kind $sql $started ${done.failure.message} ${std.text.join(got, " ")}" == "$kind $sql true  $answer"
+                bloodql.db.Engines.free(done.handle)
+            }
+        }
+    }
+}

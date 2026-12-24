@@ -115,7 +115,7 @@ Plug in Claude Code, Codex, Cursor or VS Code [over MCP](docs/MCP.md). They read
 
 ## It knows why your query is slow
 
-You get the reason in plain words. On PostgreSQL it even builds the missing index, times your query again and cleans up after itself.
+You get the reason in plain words. On PostgreSQL, press Try it to see how much faster an index would make it. The index is undone right after, and production is off limits.
 
 <p>
 <picture>

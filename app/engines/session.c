@@ -53,7 +53,9 @@ static void clear_rows(Result *r) {
     free(r->table_ids);
     free(r->table_columns);
     free(r->marks);
+    free(r->order);
     free(r->text.data);
+    r->order = NULL;
     r->names = r->types = r->places = NULL;
     r->type_ids = r->table_ids = r->table_columns = NULL;
     r->marks = NULL;
@@ -131,6 +133,7 @@ uint64_t bql_append(uint64_t to, uint64_t from) {
 }
 
 static void free_result(Result *r) {
+    if (r->source) free_result(r->source);
     clear_rows(r);
     free(r->error);
     free(r->code);
@@ -138,6 +141,9 @@ static void free_result(Result *r) {
     free(r->command);
     free(r);
 }
+
+void result_drop(Result *r) { free_result(r); }
+Result *result_new(void) { return must(calloc(1, sizeof(Result))); }
 
 static void free_request(Request *q) {
     if (!q) return;

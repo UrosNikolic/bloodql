@@ -40,6 +40,10 @@ typedef struct Result {
     size_t marks_cap;
     // How many values of the unfinished last row are in.
     uint32_t filled;
+    // Where each row stood before the rows were sorted, or null.
+    uint32_t *order;
+    // The answer that a comparison was made from, which it owns.
+    struct Result *source;
 } Result;
 
 typedef struct {
@@ -113,3 +117,7 @@ const char *reaches_out(const char *sql, char engine);
 bool controls(const char *sql, char engine);
 // The answer when a connection went away with a transaction that was not committed.
 void result_undone(Session *s, Result *r);
+
+// Frees an answer with everything in it.
+void result_drop(Result *r);
+Result *result_new(void);

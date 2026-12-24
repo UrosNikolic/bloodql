@@ -275,6 +275,26 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
 
 // ---- rows from a file
 
+// The statements that put a row in, look whether its key is there, and change the row that has it.
+typedef struct { sqlite3_stmt *put, *known, *change; } SqliteLoad;
+
+static void sqlite_forget(Load *l) {
+    SqliteLoad *own = l->own;
+    if (!own) return;
+    sqlite3_finalize(own->put);
+    sqlite3_finalize(own->known);
+    sqlite3_finalize(own->change);
+    free(own);
+    l->own = NULL;
+}
+
+static bool sqlite_no_load(Session *s, Load *l, Result *r) {
+    failure(s->conn, r);
+    sqlite_forget(l);
+    sqlite3_exec(s->conn, "ROLLBACK", NULL, NULL, NULL);
+    return false;
+}
+
 static bool sqlite_load_begin(Session *s, Load *l, Result *r) {
     sqlite3 *db = s->conn;
     if (!sqlite3_get_autocommit(db)) {
@@ -287,51 +307,96 @@ static bool sqlite_load_begin(Session *s, Load *l, Result *r) {
         if (!sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         return false;
     }
-    load_names(l, &l->other, "INSERT INTO ");
+    SqliteLoad *own = calloc(1, sizeof *own);
+    if (!own) abort();
+    l->own = own;
+    if (l->there == THERE_COUNT) {
+        load_make_waiting(l, &l->other);
+        buf_add(&l->other, "", 1);
+        if (sqlite3_exec(db, l->other.data, NULL, NULL, NULL) != SQLITE_OK) return sqlite_no_load(s, l, r);
+        l->other.len = 0;
+        buf_say(&l->other, "INSERT INTO ");
+        load_waiting(l, &l->other);
+    } else load_names(l, &l->other, "INSERT INTO ");
     buf_say(&l->other, " VALUES (");
     for (uint32_t i = 0; i < l->count; i++) buf_say(&l->other, i ? ", ?" : "?");
-    buf_add(&l->other, ")", 2);
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db, l->other.data, -1, &stmt, NULL) != SQLITE_OK) {
-        failure(db, r);
-        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-        return false;
+    buf_say(&l->other, ")");
+    if (l->there == THERE_STAY || l->there == THERE_PUT) {
+        // Each key is looked up, and what is there is changed by itself, so a file may leave out what a new row would need.
+        Buf ask = { 0 }, set = { 0 };
+        buf_say(&ask, "SELECT 1 FROM ");
+        buf_say(&ask, l->table);
+        buf_say(&ask, " WHERE ");
+        load_each(l, &ask, KEYS, " AND ", "@ = ?#");
+        buf_add(&ask, "", 1);
+        bool good = sqlite3_prepare_v2(db, ask.data, -1, &own->known, NULL) == SQLITE_OK;
+        ask.len = 0;
+        if (good && l->there == THERE_PUT && load_each(l, &set, OTHERS, ", ", "@ = ?#")) {
+            buf_say(&ask, "UPDATE ");
+            buf_say(&ask, l->table);
+            buf_say(&ask, " SET ");
+            buf_add(&ask, set.data, set.len);
+            buf_say(&ask, " WHERE ");
+            load_each(l, &ask, KEYS, " AND ", "@ = ?#");
+            buf_add(&ask, "", 1);
+            good = sqlite3_prepare_v2(db, ask.data, -1, &own->change, NULL) == SQLITE_OK;
+        }
+        free(ask.data);
+        free(set.data);
+        if (!good) return sqlite_no_load(s, l, r);
     }
-    l->own = stmt;
+    buf_add(&l->other, "", 1);
+    if (sqlite3_prepare_v2(db, l->other.data, -1, &own->put, NULL) != SQLITE_OK) return sqlite_no_load(s, l, r);
     return true;
+}
+
+static void sqlite_bind_one(sqlite3_stmt *stmt, int at, int as, const char *p, uint64_t n, int kind) {
+    if (as == 0) sqlite3_bind_null(stmt, at);
+    else if (as == 2) sqlite3_bind_blob64(stmt, at, p, n, SQLITE_STATIC);
+    else if (as == 1) sqlite3_bind_text64(stmt, at, p, n, SQLITE_STATIC, SQLITE_UTF8);
+    else {
+        // A number is one here, even in a column that says nothing about what it holds.
+        char small[64], *end;
+        bool whole = n < sizeof small && !memchr(p, '.', n) && !memchr(p, 'e', n) && !memchr(p, 'E', n);
+        snprintf(small, sizeof small, "%.*s", (int)(n < 63 ? n : 63), p);
+        errno = 0;
+        long long v = whole ? strtoll(small, &end, 10) : 0;
+        double real = whole && !errno ? 0 : strtod(small, &end);
+        // Digits that a number cannot keep stay a text rather than being lost.
+        if (whole && !errno) sqlite3_bind_int64(stmt, at, v);
+        else if (n < sizeof small && (kind == KIND_REAL || (n <= 16 && isfinite(real)))) sqlite3_bind_double(stmt, at, real);
+        else sqlite3_bind_text64(stmt, at, p, n, SQLITE_STATIC, SQLITE_UTF8);
+    }
+}
+
+// Values that a statement has no place for are refused by SQLite itself, and nothing else happens.
+static void sqlite_bind_row(sqlite3_stmt *stmt, const Load *l, const char *p, bool keys) {
+    for (uint32_t i = 0; i < l->count; i++) {
+        uint64_t n;
+        int as = *p++;
+        memcpy(&n, p, 8);
+        p += 8;
+        if (!keys || l->targets[i].key) sqlite_bind_one(stmt, (int)i + 1, as, p, n, l->targets[i].kind);
+        p += n;
+    }
 }
 
 static bool sqlite_load_send(Session *s, Load *l, Result *r) {
     sqlite3 *db = s->conn;
-    sqlite3_stmt *stmt = l->own;
+    SqliteLoad *own = l->own;
     for (uint32_t y = 0; y < l->many; y++) {
-        const char *p = l->rows.data + l->starts[l->from + y];
-        for (uint32_t i = 0; i < l->count; i++) {
-            uint64_t n;
-            int as = *p++;
-            memcpy(&n, p, 8);
-            p += 8;
-            int at = (int)i + 1;
-            if (as == 0) sqlite3_bind_null(stmt, at);
-            else if (as == 2) sqlite3_bind_blob64(stmt, at, p, n, SQLITE_STATIC);
-            else if (as == 1) sqlite3_bind_text64(stmt, at, p, n, SQLITE_STATIC, SQLITE_UTF8);
-            else {
-                // A number is one here, even in a column that says nothing about what it holds.
-                char small[64], *end;
-                bool whole = n < sizeof small && !memchr(p, '.', n) && !memchr(p, 'e', n) && !memchr(p, 'E', n);
-                snprintf(small, sizeof small, "%.*s", (int)(n < 63 ? n : 63), p);
-                errno = 0;
-                long long v = whole ? strtoll(small, &end, 10) : 0;
-                double real = whole && !errno ? 0 : strtod(small, &end);
-                char back[40];
-                snprintf(back, sizeof back, "%.17g", real);
-                // Digits that a number cannot keep stay a text rather than being lost.
-                if (whole && !errno) sqlite3_bind_int64(stmt, at, v);
-                else if (n < sizeof small && (l->targets[i].kind == KIND_REAL || (n <= 16 && isfinite(real)))) sqlite3_bind_double(stmt, at, real);
-                else sqlite3_bind_text64(stmt, at, p, n, SQLITE_STATIC, SQLITE_UTF8);
-            }
-            p += n;
+        const char *row = l->rows.data + l->starts[l->from + y];
+        sqlite3_stmt *stmt = own->put;
+        bool there = false;
+        if (own->known) {
+            sqlite_bind_row(own->known, l, row, true);
+            there = sqlite3_step(own->known) == SQLITE_ROW;
+            sqlite3_reset(own->known);
+            // Without a statement for it, a row that is there stays as it is.
+            if (there) stmt = own->change;
+            if (!stmt) continue;
         }
+        sqlite_bind_row(stmt, l, row, false);
         int rc = sqlite3_step(stmt);
         if (rc != SQLITE_DONE) {
             failure(db, r);
@@ -343,13 +408,14 @@ static bool sqlite_load_send(Session *s, Load *l, Result *r) {
             return false;
         }
         sqlite3_reset(stmt);
+        l->fresh += own->known && !there;
     }
     return true;
 }
 
 static bool sqlite_load_end(Session *s, Load *l, Result *r, bool keep) {
     sqlite3 *db = s->conn;
-    sqlite3_finalize(l->own);
+    sqlite_forget(l);
     if (keep && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
         failure(db, r);
         keep = false;

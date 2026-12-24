@@ -894,6 +894,70 @@ static void mysql_run(Session *s, Request *q, Result *r) {
 
 // ---- rows from a file
 
+// The statements that take the waiting rows over, which change what is there, add what is not, and empty the place.
+typedef struct { char *change, *add, *empty; } MysqlPut;
+
+static void mysql_forget(Load *l) {
+    MysqlPut *own = l->own;
+    if (!own) return;
+    free(own->change);
+    free(own->add);
+    free(own->empty);
+    free(own);
+    l->own = NULL;
+}
+
+static MysqlPut *mysql_put_words(const Load *l) {
+    MysqlPut *own = calloc(1, sizeof *own);
+    if (!own) abort();
+    Buf set = { 0 }, change = { 0 }, add = { 0 }, empty = { 0 };
+    if (l->there == THERE_PUT && load_each(l, &set, OTHERS, ", ", "bloodql_b.@ = bloodql_a.@")) {
+        // By itself, so a file may leave out columns that a new row would need.
+        buf_say(&change, "UPDATE ");
+        buf_say(&change, l->table);
+        buf_say(&change, " bloodql_b JOIN ");
+        load_waiting(l, &change);
+        buf_say(&change, " bloodql_a ON ");
+        load_each(l, &change, KEYS, " AND ", "bloodql_b.@ = bloodql_a.@");
+        buf_say(&change, " SET ");
+        buf_add(&change, set.data, set.len);
+        buf_add(&change, "", 1);
+    }
+    load_names(l, &add, "INSERT INTO ");
+    buf_say(&add, " SELECT ");
+    load_each(l, &add, EVERY, ", ", "bloodql_a.@");
+    buf_say(&add, " FROM ");
+    load_waiting(l, &add);
+    buf_say(&add, " bloodql_a WHERE NOT EXISTS (SELECT 1 FROM ");
+    buf_say(&add, l->table);
+    buf_say(&add, " bloodql_b WHERE ");
+    load_each(l, &add, KEYS, " AND ", "bloodql_b.@ = bloodql_a.@");
+    buf_add(&add, ")", 2);
+    // TRUNCATE would end the transaction.
+    buf_say(&empty, "DELETE FROM ");
+    load_waiting(l, &empty);
+    buf_add(&empty, "", 1);
+    free(set.data);
+    *own = (MysqlPut){ change.data, add.data, empty.data };
+    return own;
+}
+
+// Takes one block over. Gives the number of the mistake, or zero.
+static unsigned mysql_put(Conn *c, Load *l, Result *r) {
+    MysqlPut *own = l->own;
+    const char *const all[] = { own->change, own->add, own->empty };
+    for (int i = 0; i < 3; i++) {
+        if (!all[i]) continue;
+        if (!command(c, all[i], strlen(all[i])) || !receive(c)) { lost(c, r); return 1; }
+        if (kind(c) == 0xff) return complain(c, r, NULL);
+        Cursor p = packet(c);
+        number(&p, 1);
+        uint64_t many = counted(&p, NULL);
+        if (i == 1) l->fresh += many;
+    }
+    return 0;
+}
+
 static bool mysql_load_begin(Session *s, Load *l, Result *r) {
     Conn *c = s->conn;
     if (s->open) {
@@ -906,7 +970,24 @@ static bool mysql_load_begin(Session *s, Load *l, Result *r) {
     Result *said = result_new();
     if (one(s, &q, &ask, said) && said->rows == 1 && said->text.len > 1) l->largest = strtoull(said->text.data + 1, NULL, 10);
     result_drop(said);
-    load_names(l, &l->other, "INSERT INTO ");
+    if (l->there) {
+        // The rows wait in a table of this session. It is made before the transaction and goes away at the end.
+        Buf wait = { 0 }, make = { 0 };
+        const char *to = l->table;
+        load_make_waiting(l, &make);
+        load_waiting(l, &wait);
+        buf_add(&make, "", 1);
+        buf_add(&wait, "", 1);
+        bool ok = simple(c, r, make.data);
+        l->table = wait.data;
+        // Of rows with the same key the last one counts when it changes what is there, and otherwise the first one.
+        load_names(l, &l->other, l->there == THERE_PUT ? "REPLACE INTO " : "INSERT INTO ");
+        l->table = to;
+        free(make.data);
+        free(wait.data);
+        if (!ok) return false;
+        if (l->there != THERE_COUNT) l->own = mysql_put_words(l);
+    } else load_names(l, &l->other, "INSERT INTO ");
     buf_say(&l->other, " VALUES ");
     if (l->largest > l->other.len + 1024) l->largest -= l->other.len + 1024;
     if (*l->before && !simple(c, r, l->before)) return false;
@@ -914,6 +995,7 @@ static bool mysql_load_begin(Session *s, Load *l, Result *r) {
     // Everything is checked strictly, and a backslash always means the same.
     if (simple(c, r, "SET @bql_mode = @@SESSION.sql_mode, SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'") && simple(c, r, "START TRANSACTION")) return true;
     if (l->made && *l->undo && !c->dead) simple(c, NULL, l->undo);
+    mysql_forget(l);
     return false;
 }
 
@@ -925,18 +1007,29 @@ static bool mysql_load_send(Session *s, Load *l, Result *r) {
     buf_add(&l->space, "\3", 1);
     buf_add(&l->space, l->other.data, head);
     buf_add(&l->space, l->rows.data + from, n - 1);
+    if (l->there == THERE_STAY) {
+        buf_say(&l->space, " ON DUPLICATE KEY UPDATE ");
+        load_each(l, &l->space, KEYS, ", ", "@ = VALUES(@)");
+    }
+    if (l->own && !simple(c, r, "SAVEPOINT bloodql_load")) { l->fatal = true; return false; }
     c->next = 0;
     l->fatal = true;
     if (!transmit(c, l->space.data, l->space.len) || !receive(c)) { lost(c, r); return false; }
-    if (kind(c) != 0xff) return true;
-    unsigned code = complain(c, r, NULL);
+    if (kind(c) != 0xff && !l->own) return true;
+    // Behind the first statement the rows have another order, so their numbers say nothing.
+    bool waiting = kind(c) != 0xff;
+    unsigned code = waiting ? mysql_put(c, l, r) : complain(c, r, NULL);
+    if (!code) return true;
+    if (c->dead) return false;
+    // What came before the mistake goes back as well.
+    if (l->own && !simple(c, NULL, "ROLLBACK TO SAVEPOINT bloodql_load")) { lost(c, r); return false; }
     // What is wrong with one row, by its number in the documentation.
     static const unsigned rows[] = { 1022, 1048, 1062, 1169, 1216, 1264, 1265, 1292, 1364, 1366, 1367, 1406, 1411, 1416, 1425, 1452, 1525, 1526, 1586, 1644, 1690, 3140, 3141, 3156, 3157, 3617, 3819, 3903, 4025, 4078 };
     for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) if (rows[i] == code) l->fatal = false;
     const char *at = NULL;
     for (const char *p = r->error; (p = strstr(p, " at row ")); p += 8) at = p;
     if (at && code != 1062) {
-        l->fault = strtoll(at + 8, NULL, 10) - 1;
+        if (!waiting) l->fault = strtoll(at + 8, NULL, 10) - 1;
         // The number of the row in our block means nothing to a person.
         r->error[at - r->error] = 0;
     }
@@ -945,6 +1038,7 @@ static bool mysql_load_send(Session *s, Load *l, Result *r) {
 
 static bool mysql_load_end(Session *s, Load *l, Result *r, bool keep) {
     Conn *c = s->conn;
+    mysql_forget(l);
     if (c->dead) {
         // The server takes the rows back by itself, and a new table has to go another way.
         if (!l->made || !*l->undo) return false;
@@ -956,6 +1050,14 @@ static bool mysql_load_end(Session *s, Load *l, Result *r, bool keep) {
     }
     bool ok = simple(c, keep ? r : NULL, keep ? "COMMIT" : "ROLLBACK") || (!keep && !c->dead && simple(c, NULL, "ROLLBACK"));
     if (!c->dead) simple(c, NULL, "SET SESSION sql_mode = @bql_mode");
+    if (l->there && !c->dead) {
+        Buf drop = { 0 };
+        buf_say(&drop, "DROP TEMPORARY TABLE IF EXISTS ");
+        load_waiting(l, &drop);
+        buf_add(&drop, "", 1);
+        simple(c, NULL, drop.data);
+        free(drop.data);
+    }
     if (!(ok && keep) && l->made && *l->undo && !c->dead) simple(c, NULL, l->undo);
     return ok && keep;
 }

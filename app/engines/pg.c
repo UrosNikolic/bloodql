@@ -367,16 +367,96 @@ static void pg_run(Session *s, Request *q, Result *r) {
 
 // ---- rows from a file
 
+// Takes the waiting rows over and says how many of them were not there before. What is there is changed by itself, so a
+// file may leave out columns that a new row would need. Of rows with the same key the last one counts when it changes
+// what is there, and the first one when nothing is changed.
+static void pg_put_words(const Load *l, Buf *out) {
+    bool put = l->there == THERE_PUT;
+    buf_say(out, "WITH once AS (SELECT DISTINCT ON (");
+    load_each(l, out, KEYS, ", ", "@");
+    buf_say(out, ", CASE WHEN ");
+    load_each(l, out, KEYS, " OR ", "@ IS NULL");
+    buf_say(out, " THEN bloodql_n END) * FROM pg_temp.bloodql_rows ORDER BY ");
+    load_each(l, out, KEYS, ", ", "@");
+    buf_say(out, ", CASE WHEN ");
+    load_each(l, out, KEYS, " OR ", "@ IS NULL");
+    buf_say(out, put ? " THEN bloodql_n END, bloodql_n DESC)" : " THEN bloodql_n END, bloodql_n)");
+    Buf set = { 0 };
+    if (put && load_each(l, &set, OTHERS, ", ", "@ = bloodql_a.@")) {
+        buf_say(out, ", changed AS (UPDATE ");
+        buf_say(out, l->table);
+        buf_say(out, " bloodql_b SET ");
+        buf_add(out, set.data, set.len);
+        buf_say(out, " FROM once bloodql_a WHERE ");
+        load_each(l, out, KEYS, " AND ", "bloodql_b.@ = bloodql_a.@");
+        buf_say(out, ")");
+    }
+    free(set.data);
+    load_names(l, out, ", put AS (INSERT INTO ");
+    buf_say(out, " OVERRIDING SYSTEM VALUE SELECT ");
+    load_each(l, out, EVERY, ", ", "@");
+    // Every part of this sees the table as it was before.
+    buf_say(out, " FROM once bloodql_a WHERE NOT EXISTS (SELECT 1 FROM ");
+    buf_say(out, l->table);
+    buf_say(out, " bloodql_b WHERE ");
+    load_each(l, out, KEYS, " AND ", "bloodql_b.@ = bloodql_a.@");
+    buf_say(out, ") ORDER BY bloodql_n RETURNING 1) SELECT count(*) FROM put");
+    buf_add(out, "", 1);
+}
+
+// Values, rules and what a trigger says are about one row. Everything else is about all of them.
+static bool pg_about_all(const char *code) { return !code || (strncmp(code, "22", 2) && strncmp(code, "23", 2) && strncmp(code, "P0", 2) && strncmp(code, "44", 2)); }
+
+static bool pg_put(Session *s, Load *l, Result *r) {
+    PGresult *res = PQexec(s->conn, l->own);
+    bool ok = PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1;
+    if (ok) l->fresh += strtoull(PQgetvalue(res, 0, 0), NULL, 10);
+    else {
+        failure(s, r, res);
+        l->fatal = pg_about_all(PQresultErrorField(res, PG_DIAG_SQLSTATE));
+        const char *column = PQresultErrorField(res, PG_DIAG_COLUMN_NAME);
+        if (column) {
+            char said[200];
+            snprintf(said, sizeof said, "column %s", column);
+            free(r->hint);
+            r->hint = copy_text(said);
+        }
+    }
+    PQclear(res);
+    return ok && simple(s, r, "TRUNCATE pg_temp.bloodql_rows");
+}
+
 static bool pg_load_begin(Session *s, Load *l, Result *r) {
     if (PQtransactionStatus(s->conn) != PQTRANS_IDLE) {
         result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
         return false;
     }
-    load_names(l, &l->other, "COPY ");
+    if (l->there) {
+        // The rows wait beside the table, and each block of them goes over with one statement.
+        const char *to = l->table;
+        Buf wait = { 0 };
+        load_waiting(l, &wait);
+        buf_add(&wait, "", 1);
+        l->table = wait.data;
+        load_names(l, &l->other, "COPY ");
+        l->table = to;
+        free(wait.data);
+    } else load_names(l, &l->other, "COPY ");
     buf_add(&l->other, " FROM STDIN", 12);
     if (!simple(s, r, "BEGIN")) return false;
-    if (!*l->before || simple(s, r, l->before)) return true;
+    if (l->there) {
+        Buf make = { 0 }, put = { 0 };
+        load_make_waiting(l, &make);
+        buf_say(&make, "; ALTER TABLE pg_temp.bloodql_rows ADD bloodql_n bigint GENERATED ALWAYS AS IDENTITY");
+        buf_add(&make, "", 1);
+        bool ok = simple(s, r, make.data);
+        free(make.data);
+        pg_put_words(l, &put);
+        l->own = put.data;
+        if (ok) return true;
+    } else if (!*l->before || simple(s, r, l->before)) return true;
     simple(s, NULL, "ROLLBACK");
+    free(l->own);
     return false;
 }
 
@@ -397,8 +477,7 @@ static bool pg_load_send(Session *s, Load *l, Result *r) {
                 failure(s, r, res);
                 ok = false;
                 const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE), *where = PQresultErrorField(res, PG_DIAG_CONTEXT), *column = PQresultErrorField(res, PG_DIAG_COLUMN_NAME);
-                // Values, rules and what a trigger says are about one row. Everything else is about all of them.
-                l->fatal = !code || (strncmp(code, "22", 2) && strncmp(code, "23", 2) && strncmp(code, "P0", 2) && strncmp(code, "44", 2));
+                l->fatal = pg_about_all(code);
                 const char *line = where ? strstr(where, ", line ") : NULL;
                 if (line) {
                     l->fault = strtoll(line + 7, NULL, 10) - 1;
@@ -424,13 +503,14 @@ static bool pg_load_send(Session *s, Load *l, Result *r) {
         }
         if (!ok && r->status == BQL_OK) failure(s, r, NULL);
     }
+    if (ok && (l->there == THERE_STAY || l->there == THERE_PUT)) ok = pg_put(s, l, r);
     if (PQstatus(c) != CONNECTION_OK) return false;
     if (!ok) simple(s, NULL, "ROLLBACK TO SAVEPOINT bloodql_load");
     return simple(s, ok ? r : NULL, "RELEASE SAVEPOINT bloodql_load") && ok;
 }
 
 static bool pg_load_end(Session *s, Load *l, Result *r, bool keep) {
-    (void)l;
+    free(l->own);
     if (PQstatus(s->conn) != CONNECTION_OK) return false;
     return simple(s, keep ? r : NULL, keep ? "COMMIT" : "ROLLBACK") && keep;
 }

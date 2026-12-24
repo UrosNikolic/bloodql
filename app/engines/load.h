@@ -4,6 +4,10 @@
 
 typedef struct Load Load;
 
+// What happens to a row whose key is in the table already. It is a mistake, it stays as it is, or it takes the values of
+// the file. The last one changes nothing and only counts how many there are.
+enum { THERE_STOP, THERE_STAY, THERE_PUT, THERE_COUNT };
+
 typedef struct Loader {
     // How much goes to the server at once.
     size_t bytes;
@@ -33,6 +37,8 @@ typedef struct {
     // For whole numbers, how many bits, and whether there are ones below zero. For others, the digits.
     int bits, digits, scale;
     bool below;
+    // It is one of the columns that say which row is meant.
+    bool key;
 } Target;
 
 typedef struct { uint64_t line; uint32_t order; const char *column; char *value, *problem; } Bad;
@@ -51,6 +57,9 @@ struct Load {
     bool skip;
     // Nothing is sent. Every value is only tried.
     bool trying;
+    // One of the four above, and how many rows were not in the table before.
+    int there;
+    uint64_t fresh;
     // Rows the way the server takes them, one after another.
     Buf rows;
     size_t *starts;
@@ -75,3 +84,10 @@ Source *source_from(const Statement *st);
 void load_run(Session *s, Request *q, Result *r);
 // `insert into t (a, b)` or what else begins with these words.
 void load_names(const Load *l, Buf *out, const char *begin);
+// The columns one after another, each written like `pattern` with its name instead of `@` and its number,
+// counted from one, instead of `#`.
+enum { EVERY, KEYS, OTHERS };
+uint32_t load_each(const Load *l, Buf *out, int which, const char *between, const char *pattern);
+// Where rows wait before they meet the table, and the statement that makes it.
+void load_waiting(const Load *l, Buf *out);
+void load_make_waiting(const Load *l, Buf *out);

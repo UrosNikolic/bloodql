@@ -2198,7 +2198,7 @@ def keys_and_plans(display, mouse, system, env):
         control("e", "shift")
         time.sleep(0.5)
         picture("plan-tree")
-        mouse.click(1220, 436)
+        mouse.click(1120, 436)
         time.sleep(0.4)
         said = clipboard()
         confirm("EXPLAIN-10", "A plan is measured and copied from the window", "Join" in said and "orders o" in said and " ms" in said and "rows" in said)
@@ -2211,6 +2211,95 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(0.4)
         confirm("EXPLAIN-10", "Running it afterwards shows its rows again", clipboard().startswith("id"))
         confirm("RUN-01", "The app is still running after a plan", run.alive())
+
+
+def advice_and_marks(display, mouse, system, env):
+    """The advice beside a plan is tried and compared, and mistyped names are found and corrected."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def control(key, *more):
+        held = [x for m in more for x in ("-M", m)]
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *held, "-k", key, "-m", "ctrl", "-s", "60"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def copied():
+        mouse.click(1120, 436)
+        time.sleep(0.5)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def ask(sql):
+        done = lab.psql("pg19", "-qAtc", sql)
+        return done.stdout.strip()
+
+    ask("drop table if exists window_advice")
+    ask("create table window_advice (id int primary key, person int, status text)")
+    ask("insert into window_advice select i, i % 5000, 'done' from generate_series(1, 400000) i")
+    ask("vacuum analyze window_advice")
+    home = display.env["BLOODQL_HOME"]
+    query = f"{home}/queries/Query 1.sql"
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    with open(query, "w") as f:
+        f.write("select id from window_advice where person = 77;\n\n\n\nselect totl from orders;\n\nupdate window_advice set status = 'x';")
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1.4)
+            control("2")
+            mouse.click(130, 149)
+            time.sleep(0.6)
+            mouse.click(600, 113)
+            control("e", "shift")
+            time.sleep(1)
+            mouse.click(1074, 645)
+            for _ in range(20):
+                time.sleep(0.4)
+                said = copied()
+                if "times faster with it" in said:
+                    break
+            picture("advice-tried")
+            confirm("EXPLAIN-16", "The advice says what is slow and what helps", "Reads all 400,000 rows of window_advice to keep 80" in said and "create index concurrently window_advice_person" in said)
+            confirm("EXPLAIN-16", "Try it measures the fix", "times faster with it" in said and "Nothing was kept" in said)
+            confirm("EXPLAIN-16", "No index stays and nobody waits", ask("set lock_timeout = '1s'; select count(*) from pg_indexes where tablename = 'window_advice'").endswith("1"))
+            ask("create index window_advice_person on window_advice (person)")
+            mouse.click(1200, 436)
+            time.sleep(1.2)
+            now = copied()
+            picture("advice-compared")
+            confirm("EXPLAIN-16", "Measuring again compares both", "times faster, it took" in now and "Index" in now)
+            mouse.click(1068, 436)
+            time.sleep(0.5)
+            confirm("EXPLAIN-16", "Before shows the older plan", "Seq Scan" in copied())
+            mouse.click(600, 113)
+            display.keys("F8")
+            time.sleep(0.4)
+            picture("marks")
+            control("period")
+            time.sleep(1.5)
+            confirm("CHECK-05", "The mistyped name is found and corrected with two keys", "select total from orders;" in open(query).read())
+            mouse.click(600, 235)
+            control("Return")
+            time.sleep(1.2)
+            picture("marks-count")
+            display.keys("Escape")
+            time.sleep(0.4)
+            confirm("CHECK-05", "A change of every row asks first", ask("select count(*) from window_advice where status = 'x'") == "0")
+            control("Return")
+            time.sleep(1.0)
+            display.keys("Return")
+            time.sleep(2.5)
+            confirm("CHECK-05", "It runs after the answer", ask("select count(*) from window_advice where status = 'x'") == "400000")
+            confirm("RUN-01", "The app is still running after the advice", run.alive())
+    finally:
+        ask("drop table if exists window_advice")
 
 
 def round_corner(display, mouse, system, env):
@@ -2845,6 +2934,7 @@ def main():
         (None, query_tabs),
         (None, answers_and_fields),
         (None, keys_and_plans),
+        (None, advice_and_marks),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

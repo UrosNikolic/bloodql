@@ -63,8 +63,9 @@ static char *hex_of(const char *text) {
 }
 
 // The tool prints whatever is not plain text as digits and does not say so, so such a password is kept as digits.
+// It takes no empty one either.
 static bool is_plain(const char *text) {
-    if (!strncmp(text, "hex:", 4)) return false;
+    if (!*text || !strncmp(text, "hex:", 4)) return false;
     for (const char *p = text; *p; p++) if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7e) return false;
     return true;
 }

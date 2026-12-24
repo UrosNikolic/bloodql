@@ -97,8 +97,14 @@ class Display:
         raise SystemExit("The off-screen display did not start.")
 
     def x_display(self):
-        with open(self.wait_for("x-display")) as f:
-            return f.read().strip()
+        # The file is there a moment before its text is.
+        for _ in range(100):
+            with open(self.wait_for("x-display")) as f:
+                name = f.read().strip()
+            if name:
+                return name
+            time.sleep(0.05)
+        raise SystemExit("The off-screen display has no X11 name.")
 
     def resize(self, width, height):
         self.size = (width, height)
@@ -230,7 +236,12 @@ class Run:
         self.log.close()
 
     def alive(self):
-        return self.process.poll() is None
+        if self.process.poll() is None:
+            return True
+        with open(self.path, errors="replace") as f:
+            said = [line for line in f.read().splitlines() if " -> " not in line and "wl_" not in line]
+        print(f"      it ended with {self.process.returncode}, {' '.join(said[-3:])[:300]}")
+        return False
 
     def frames(self):
         """When each picture reached the display, in milliseconds since the app was started."""
@@ -2165,14 +2176,17 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(0.8)
         mouse.click(400, 114 + 32)
         write("/")
+        time.sleep(0.4)
         write("id > 40")
         display.keys("Return")
-        time.sleep(0.6)
+        time.sleep(1.2)
         write("jj")
         control("c")
         first = clipboard()
         write("/")
+        time.sleep(0.4)
         display.keys("Escape")
+        time.sleep(0.3)
         write("j")
         control("c")
         picture("vim-filter")

@@ -21,14 +21,14 @@
 
 ## Fast as fuck, boy
 
-If you like slow apps, this one isn’t for you. Our slowest open against DBeaver’s fastest, running here in real time.
+If you like slow apps, this one isn’t for you. Our slowest open against the fastest of three other open source apps, running here in real time.
 
 <p>
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/race-dark-phone.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/race-light-phone.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/race-dark.svg">
-  <img src="docs/pictures/race-light.svg" width="100%" alt="BloodQL opens in 70 ms at its slowest. DBeaver takes 4,458 ms at its fastest.">
+  <img src="docs/pictures/race-light.svg" width="100%" alt="BloodQL opens in 73 ms at its slowest. At their fastest, Beekeeper Studio takes 1,909 ms, DbGate takes 3,735 ms, DBeaver takes 4,364 ms.">
 </picture>
 </p>
 
@@ -37,7 +37,7 @@ If you like slow apps, this one isn’t for you. Our slowest open against DBeave
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/numbers-dark-phone.svg">
   <source media="(max-width: 600px)" srcset="docs/pictures/numbers-light-phone.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/numbers-dark.svg">
-  <img src="docs/pictures/numbers-light.svg" width="100%" alt="0 dropped frames scrolling a million rows. 99 MB of memory, where DBeaver takes 686 MB. $0 for every feature and your whole team.">
+  <img src="docs/pictures/numbers-light.svg" width="100%" alt="0 dropped frames scrolling a million rows. 104 MB of memory, where the others take 615 MB and up. $0 for every feature and your whole team.">
 </picture>
 </p>
 

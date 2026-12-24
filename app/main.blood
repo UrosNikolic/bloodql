@@ -35,6 +35,10 @@ pub enum Msg {
     Connections, Close, Connect, Use(u64), AskForget(u64), Forget(u64), Reload, Stop
     /// Selects one cell.
     Cell { row: u64, column: u64 }
+    /// Selecting several cells with the mouse or the keys.
+    SpanDown { row: u64, column: u64, keep: bool }, SpanMove { row: u64, column: u64, view_h: f32, view_w: f32 }, SpanUp, CopyNamed
+    SpanStep { down: i64, across: i64, view_h: f32, view_w: f32 }, SpanAll
+    CellKey { key: str, view_h: f32, view_w: f32 }, FocusFilter
     CellMenu { row: u64, column: u64, x: f32, y: f32 }
     /// Drags a column's edge. `from` is its width when the drag began.
     Resize { column: u64, by: f32, start: bool }
@@ -192,6 +196,17 @@ pub struct State {
     tip: Option<Tip> = .None
     hint: Option<Hint> = .None
     vim: bloodql.vim.Vim = bloodql.vim.Vim {}
+    /// Several cells that are selected, where the pointer went down for them, and keys of the table that wait for more.
+    span: Option<Span> = .None
+    /// What the selected cells come to.
+    span_said: str = ""
+    span_from: Option<(u64, u64)> = .None
+    cell_typed: str = ""
+    /// The clipboard goes into the chosen cell.
+    cell_paste: bool = false
+    /// Ctrl W was pressed, and the table has the keyboard.
+    window_key: bool = false
+    in_table: bool = false
     /// Which key Vim waits for more after.
     vim_wait: u64 = 0
     /// The page of Settings with the keys of Vim, and the lines being written there.
@@ -661,6 +676,8 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
     let clip = v.style(ui.Style { clip_children: true })
     let handle = v.style(ui.Style { hover_bg: .Some(t.line), pressed_bg: .Some(t.edge), cursor: .Some(.ResizeEW) })
     let cell_on = v.style(ui.Style { bg: .Some(t.mark), border: .Some(t.blue), border_w: 1.0, radius: 4.0, clip_children: true, cursor: .Some(.Default) })
+    let cell_in = v.style(ui.Style { bg: .Some(t.mark), clip_children: true, cursor: .Some(.Default) })
+    let span = span_of(s)
     let cell_off = v.style(ui.Style { clip_children: true, cursor: .Some(.Default) })
     let cell_edit = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.ink), border_w: 1.0, radius: 3.0, clip_children: true })
     let cell_changed = v.style(ui.Style { bg: .Some(t.changed), radius: 3.0, clip_children: true, cursor: .Some(.Default) })
@@ -759,7 +776,6 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     let act: Option<bloodql.edits.Act> = match edit { .Some(e) => .Some(s.edits[e].act), .None => .None }
                     let back = if act == .Some(.Remove) { gone } else if act == .Some(.Add) { added } else if on { picked } else { plain }
                     v.col_at("row", row, ui.Box { h: fixed(bloodql.scroll.ROW_H), style: back }) { mut v =>
-                        v.on_click(.Select(row))
                         v.row("cells", ui.Box { w: fixed(cols_end), h: fixed(bloodql.scroll.ROW_H - 1.0), align: .Center, justify: .End }) { mut v =>
                             for i in cols.first..cols.end {
                                 let value = shown(s, edit, row, i, false)
@@ -767,8 +783,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                                 let look = if text is .None || act == .Some(.Remove) { if s.grid.right[i] { dim_right } else { mono_dim } } else if s.grid.right[i] { mono_right } else { mono }
                                 let last = if s.grid.right[i] { 26.0f32 } else { 0.0 }
                                 let end = if i + 1 == columns { BAR_W } else { 0.0 }
-                                v.row_at("cell", i, ui.Box { w: fixed(widths[i]), h: .Fill, align: .Center, pad: ui.Insets { left: if i == 0 { SIDE } else { 0.0 }, top: 0.0, right: end, bottom: 0.0 }, style: cell_off }) { mut v =>
-                                    v.on_click(.Cell { row, column: i })
+                                v.row_at("cell", i, ui.Box { w: fixed(widths[i]), h: .Fill, align: .Center, pad: ui.Insets { left: if i == 0 { SIDE } else { 0.0 }, top: 0.0, right: end, bottom: 0.0 }, style: if span is .Some((r0, r1, c0, c1)) { if row >= r0 && row <= r1 && i >= c0 && i <= c1 { cell_in } else { cell_off } } else { cell_off } }) { mut v =>
                                     let chosen = on && i == s.column
                                     // The field brings its own side padding.
                                     let typing_here = chosen && s.editing
@@ -819,6 +834,9 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                         x: bloodql.scroll.clamp_x(x + across, content_w, view_w)
                     })
                 }
+                .Down { button: .Left, .. } => match cell_under(s, e.x, e.y, see, x, rows) { .Some((row, column)) if e.mods.shift => .Send(.SpanDown { row, column, keep: true }), .Some((row, column)) => .Send(.SpanDown { row, column, keep: false }), .None => .Pass }
+                .Move if s.span_from is .Some(_) => match cell_under(s, e.x, e.y, see, x, rows) { .Some((row, column)) => .Send(.SpanMove { row, column, view_h, view_w }), .None => .Pass }
+                .Up { .. } if s.span_from is .Some(_) => .Send(.SpanUp)
                 .Down { button: .Right, .. } => {
                     let row = see.first + ((e.y - see.top) / bloodql.scroll.ROW_H).to_u64()
                     if row >= rows { return .Take }
@@ -827,9 +845,19 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     while column + 1 < columns && e.x > end { column += 1; end += widths[column] }
                     .Send(.CellMenu { row, column, x: e.rect.x + e.x, y: e.rect.y + e.y })
                 }
+                .Text { text } if s.prefs.vim && !s.editing => .Send(.CellKey { key: text.clone(), view_h, view_w })
                 .Text { text } => if text == " " && !s.editing { .Take } else if s.editing || s.screen != .Data { .Pass } else { .Send(.Begin(.Some(text.clone()))) }
                 .Key { key, .. } => {
-                    if s.editing || e.mods.shift || e.mods.opt || e.mods.ctrl { return .Pass }
+                    if s.editing { return .Pass }
+                    if s.prefs.vim { let name = cell_key_name(s, key, e.mods); if name != "" { return .Send(.CellKey { key: name, view_h, view_w }) } }
+                    if e.mods.shift && !e.mods.opt && !e.mods.ctrl && !e.mods.cmd {
+                        let page = (view_h / bloodql.scroll.ROW_H).to_i64()
+                        let step: Option<(i64, i64)> = match key { .Up => .Some((-1, 0)), .Down => .Some((1, 0)), .Left => .Some((0, -1)), .Right => .Some((0, 1)), .PageUp => .Some((-page, 0)), .PageDown => .Some((page, 0)), .Home => .Some((-1_000_000_000, 0)), .End => .Some((1_000_000_000, 0)), _ => .None }
+                        return if step is .Some((down, across)) { .Send(.SpanStep { down, across, view_h, view_w }) } else { .Pass }
+                    }
+                    if key is .Escape && span is .Some(_) { return .Send(.SpanUp) }
+                    if e.mods.shift || e.mods.opt || e.mods.ctrl { return .Pass }
+                    if e.mods.cmd && key is .Char { ch: 'a' } { return .Send(.SpanAll) }
                     if e.mods.cmd { return if key is .Backspace && s.screen == .Data { .Send(.Null) } else { .Pass } }
                     match key {
                         .Enter => if s.screen == .Queries || reads_better(s) { .Send(.Read) } else { .Send(.Begin(.None)) }
@@ -851,6 +879,8 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
         v.row("foot", ui.Box { h: fixed(FOOT_H - 1.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
             if rows > 0 && s.problem == "" { v.text("range", "${bloodql.data.grouped(first_whole)} to ${bloodql.data.grouped(last_whole)} of ${bloodql.data.grouped(rows)}${if s.screen == .Data && s.grid.more { " loaded" } else { "" }}", dim13) }
             if rows > 0 && s.problem == "" && s.screen == .Data && s.grid.more { v.spacer("before-all", fixed(8.0), fixed(1.0)); word_button(mut v, t, "all", if s.every { "Stop" } else if s.stuck { "Try again" } else { "Load all" }, .LoadAll) }
+            if s.prefs.vim && rows > 0 { v.spacer("before-mode", fixed(14.0), fixed(1.0)); v.text("mode", cell_mode(s), dim13); if s.cell_typed != "" || s.window_key { v.spacer("before-keys", fixed(10.0), fixed(1.0)); v.text("keys", if s.window_key { "Ctrl W" } else { s.cell_typed }, mono_mid) } }
+            if span is .Some(_) && s.span_said != "" { v.spacer("before-span", fixed(18.0), fixed(1.0)); v.text("span", s.span_said, ink(mut v, 13.0, bloodql.theme.SANS, t.mid)) }
             if s.note != "" {
                 v.spacer("gap", fixed(18.0), fixed(1.0))
                 v.text_box("note", s.note, .Fill, .Hug, red13)
@@ -1075,7 +1105,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     if s.editing {
         v.key(.Enter, ui.Mods {}, .Done)
         v.key(.Tab, ui.Mods {}, .DoneAside)
-        v.key(.Escape, ui.Mods {}, .CancelCell)
+        // Vim keeps what was typed, and u takes it back.
+        v.key(.Escape, ui.Mods {}, if s.prefs.vim { .Done } else { .CancelCell })
     }
     if s.screen == .Data {
         v.key(.Left, ui.Mods { opt: true }, .GoBack)

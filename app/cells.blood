@@ -1,0 +1,274 @@
+/// Several cells at once, and the keys of Vim in the table.
+namespace bloodql
+
+/// Where a selection of cells started and where it ended. It is over once the cursor is anywhere else.
+@derive(Copy, Eq)
+pub struct Span { row: u64, column: u64, to_row: u64, to_column: u64, lines: bool }
+
+/// The rows and columns that are selected together, as the first and the last of both. Nothing for a single cell.
+fn span_of(s: State) -> Option<(u64, u64, u64, u64)> {
+    let .Some(p) = s.span else { return .None }
+    if p.to_row != s.selected || p.to_column != s.column || s.grid.columns.len() == 0 { return .None }
+    let (left, right) = if p.lines { (0u64, s.grid.columns.len() - 1) } else { (std.num.min<u64>(p.column, p.to_column), std.num.max<u64>(p.column, p.to_column)) }
+    .Some((std.num.min<u64>(p.row, p.to_row), std.num.max<u64>(p.row, p.to_row), left, right))
+}
+
+/// Where a column is on screen, moved as little as possible.
+fn side_x(s: State, column: u64, view_w: f32) -> f32 {
+    let left = 0.0f32
+    for i in 0..column { left += s.grid.widths[i] }
+    let right = left + s.grid.widths[column]
+    if left < s.x { left } else if right > s.x + view_w - BAR_W { right - view_w + BAR_W } else { s.x }
+}
+
+/// Moves to a cell and brings it on screen. `keep` selects everything from where it started.
+fn cell_to(mut s: State, row: i64, column: i64, keep: bool, view_h: f32, view_w: f32) needs { bloodql.db.Engines } {
+    let rows = total(s)
+    if rows == 0 || s.grid.columns.len() == 0 || !commit(mut s) { return }
+    s.note = ""
+    let start = if s.span is .Some(p) { if span_of(s) is .Some(_) { (p.row, p.column, p.lines) } else { (s.selected, s.column, false) } } else { (s.selected, s.column, false) }
+    s.selected = std.num.clamp<i64>(row, 0, rows.to_i64() - 1).to_u64()
+    s.column = std.num.clamp<i64>(column, 0, s.grid.columns.len().to_i64() - 1).to_u64()
+    s.span = if keep { .Some(Span { row: start.0, column: start.1, to_row: s.selected, to_column: s.column, lines: start.2 }) } else { .None }
+    s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h), rows, view_h)
+    s.x = side_x(s, s.column, view_w)
+    count_span(mut s)
+}
+
+/// The selected cells as lines with tabs, which every spreadsheet takes.
+fn copy_span(mut s: State, named: bool) needs { bloodql.db.Engines } {
+    let .Some((first, last, left, right)) = span_of(s) else { let at = s.column; copy_cell(mut s, at); return }
+    let out = ""
+    if named {
+        for i in left..right + 1 { if i > left { out.push("\t") }; out.push(bloodql.grid.tabbed(s.grid.columns[i].name)) }
+        out.push("\n")
+    }
+    for row in first..last + 1 {
+        if row > first { out.push("\n") }
+        let edit = edit_at(s, row)
+        for i in left..right + 1 {
+            if i > left { out.push("\t") }
+            out.push(bloodql.grid.tabbed(shown(s, edit, row, i, true).text ?? ""))
+        }
+    }
+    let (rows, columns) = (last - first + 1, right - left + 1)
+    copy_out(mut s, out, if rows == 1 && columns == 1 { "Copied the value" } else if left == 0 && right + 1 == s.grid.columns.len() { "Copied ${bloodql.data.grouped(rows)} ${if rows == 1 { "row" } else { "rows" }}" } else { "Copied ${bloodql.data.grouped(rows * columns)} values" })
+}
+
+/// Marks every selected row for deletion.
+fn remove_span(mut s: State) needs { bloodql.db.Engines } {
+    let .Some((first, last, _, _)) = span_of(s) else { remove_row(mut s); return }
+    let column = s.column
+    // From the last one up, since a new row disappears at once.
+    let n = last + 1
+    while n > first {
+        n -= 1
+        if edit_at(s, n) is .Some(e) { if s.edits[e].act == .Remove { continue } }
+        s.selected = n
+        remove_row(mut s)
+        if s.note != "" { return }
+    }
+    s.selected = std.num.min<u64>(first, if total(s) > 0 { total(s) - 1 } else { 0 })
+    s.column = column
+}
+
+/// Keys of the table that wait for more, as Vim has them. `span` is on while cells are being selected.
+priv fn cell_order(typed: str) -> Option<(u64, bool, str)> {
+    let i = 0u64
+    let count = 0u64
+    while i < typed.len() && (typed.byte(i) >= '1' && typed.byte(i) <= '9' || (typed.byte(i) == '0' && i > 0)) { count = std.num.min<u64>(count * 10 + (typed.byte(i) - '0').to_u64(), 1_000_000_000); i += 1 }
+    let rest = typed[i..typed.len()].clone()
+    if rest == "" || rest == "g" || rest == "d" || rest == "y" || rest == "z" || rest == "c" { return .None }
+    .Some((std.num.max<u64>(count, 1), count > 0, rest))
+}
+
+/// One key in the table while Vim keys are on.
+fn cell_key(mut s: State, key: str, view_h: f32, view_w: f32, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let soon = std.time.Duration { ns: 0 }
+    if s.window_key { window_step(mut s, key, mut c); return }
+    if key == "<C-w>" { if s.screen == .Queries { s.window_key = true } else { c.after(soon, .CloseThis) }; return }
+    if key == "<Esc>" { s.cell_typed = ""; s.span = .None; return }
+    s.cell_typed.push(key)
+    let selecting = span_of(s) is .Some(_) || (s.span is .Some(p) && p.to_row == s.selected && p.to_column == s.column)
+    if selecting && (s.cell_typed == "y" || s.cell_typed == "d" || s.cell_typed == "c") { s.cell_typed.push(s.cell_typed.clone()) }
+    let .Some((count, given, name)) = cell_order(s.cell_typed) else { return }
+    s.cell_typed = ""
+    let (row, column) = (s.selected.to_i64(), s.column.to_i64())
+    let by = count.to_i64()
+    let page = std.num.max<i64>((view_h / bloodql.scroll.ROW_H).to_i64(), 2)
+    let last_row = total(s).to_i64() - 1
+    let last_column = s.grid.columns.len().to_i64() - 1
+    let top = s.at / bloodql.scroll.units(bloodql.scroll.ROW_H)
+    let to: Option<(i64, i64)> = match name {
+        "h" => .Some((row, column - by))
+        "l" => .Some((row, column + by))
+        "j" => .Some((row + by, column))
+        "k" => .Some((row - by, column))
+        "w" | "e" => .Some((row, column + by))
+        "b" => .Some((row, column - by))
+        "0" | "^" => .Some((row, 0))
+        "$" => .Some((row, last_column))
+        "gg" => .Some((if given { by - 1 } else { 0 }, column))
+        "G" => .Some((if given { by - 1 } else { last_row }, column))
+        "<C-d>" => .Some((row + page / 2, column))
+        "<C-u>" => .Some((row - page / 2, column))
+        "<C-f>" => .Some((row + page, column))
+        "<C-b>" => .Some((row - page, column))
+        "H" => .Some((top, column))
+        "M" => .Some((std.num.min<i64>(top + page / 2, last_row), column))
+        "L" => .Some((std.num.min<i64>(top + page - 1, last_row), column))
+        _ => .None
+    }
+    if to is .Some((r, k)) { let keep = selecting; cell_to(mut s, r, k, keep, view_h, view_w); return }
+    match name {
+        "v" | "V" | "<C-v>" => {
+            if selecting { let same = if s.span is .Some(p) { p.lines == (name == "V") } else { false }; if same { s.span = .None; return } }
+            let from = if s.span is .Some(p) { if selecting { (p.row, p.column) } else { (s.selected, s.column) } } else { (s.selected, s.column) }
+            s.span = .Some(Span { row: from.0, column: from.1, to_row: s.selected, to_column: s.column, lines: name == "V" })
+            count_span(mut s)
+        }
+        "yy" => { if selecting { copy_span(mut s, false) } else { let last = std.num.min<u64>(s.selected + count - 1, total(s) - 1); let was = s.selected; s.span = .Some(Span { row: was, column: s.column, to_row: last, to_column: s.column, lines: true }); s.selected = last; copy_span(mut s, false); s.selected = was }; s.span = .None }
+        "yiw" | "yl" => copy_cell(mut s, s.column)
+        "dd" => if s.screen == .Data { let last = std.num.min<u64>(s.selected + count - 1, total(s) - 1); if !selecting && count > 1 { s.span = .Some(Span { row: s.selected, column: s.column, to_row: last, to_column: s.column, lines: true }); s.selected = last }; remove_span(mut s); s.span = .None }
+        "x" => if s.screen == .Data { c.after(soon, .Null) }
+        "i" | "a" | "I" | "A" => if s.screen == .Data { begin(mut s, .None, mut c) } else { tell(mut s, "Answers of a query cannot be edited") }
+        "cc" | "s" | "S" | "ciw" => if s.screen == .Data { s.span = .None; begin(mut s, .Some(""), mut c) }
+        "o" | "O" => if s.screen == .Data { c.after(soon, .AddRow) }
+        "u" => if edit_at(s, s.selected) is .Some(e) {
+            let name = s.grid.columns[s.column].name.clone()
+            let part = s.edits[e].part(name)
+            if s.edits[e].act == .Change && part is .None { return }
+            undo(mut s, e, if s.edits[e].act == .Change { part } else { .None })
+            if s.selected >= total(s) && total(s) > 0 { s.selected = total(s) - 1 }
+        }
+        "p" | "P" => if s.screen == .Data { s.cell_paste = true; s.paste = true }
+        "K" | "zo" => c.after(soon, .Read)
+        "gd" | "gf" => c.after(soon, .Follow)
+        "<C-o>" => c.after(soon, .GoBack)
+        "zz" => s.at = bloodql.scroll.clamp(bloodql.scroll.units(s.selected.to_f32() * bloodql.scroll.ROW_H - view_h / 2.0), total(s), view_h)
+        "zt" => s.at = bloodql.scroll.clamp(bloodql.scroll.units(s.selected.to_f32() * bloodql.scroll.ROW_H), total(s), view_h)
+        "zb" => s.at = bloodql.scroll.clamp(bloodql.scroll.units((s.selected + 1).to_f32() * bloodql.scroll.ROW_H - view_h), total(s), view_h)
+        "/" => if s.screen == .Data { c.after(soon, .FocusFilter) } else { tell(mut s, "Answers of a query have no filter") }
+        "gs" => c.after(soon, .Sort(s.column))
+        _ => ()
+    }
+}
+
+/// The key after Ctrl W, which moves between the editor and its answer.
+fn window_step(mut s: State, key: str, mut c: ui.Cmds<Msg>) {
+    s.window_key = false
+    let soon = std.time.Duration { ns: 0 }
+    match key {
+        "j" | "<Down>" | "<C-j>" => c.after(soon, .FocusTable)
+        "k" | "<Up>" | "<C-k>" => c.after(soon, .FocusCode)
+        "w" | "<C-w>" => c.after(soon, if s.in_table { .FocusCode } else { .FocusTable })
+        "h" | "<Left>" => c.after(soon, .NextDesk(-1))
+        "l" | "<Right>" => c.after(soon, .NextDesk(1))
+        "q" | "c" => c.after(soon, .CloseThis)
+        _ => ()
+    }
+}
+
+/// The mode of the table and the keys that wait, for the line under it.
+fn cell_mode(s: State) -> str {
+    if s.editing { return "Insert" }
+    if s.span is .Some(p) { if p.to_row == s.selected && p.to_column == s.column { return if p.lines { "Visual line" } else { "Visual" } } }
+    "Normal"
+}
+
+test "VIM-30 keys of the table wait for the rest and count" {
+    assert cell_order("1") is .None && cell_order("12g") is .None && cell_order("d") is .None
+    assert cell_order("12gg") == .Some((12, true, "gg")) && cell_order("j") == .Some((1, false, "j")) && cell_order("0") == .Some((1, false, "0")) && cell_order("10j") == .Some((10, true, "j"))
+}
+
+/// The cell under the pointer.
+fn cell_under(s: State, x: f32, y: f32, see: bloodql.scroll.Shown, from: f32, rows: u64) -> Option<(u64, u64)> {
+    if s.grid.columns.len() == 0 || rows == 0 { return .None }
+    // Above the first line is the one before it, so a selection that is pulled up scrolls.
+    let row = if y < 0.0 { if see.first > 0 { see.first - 1 } else { 0 } } else { see.first + ((y - see.top) / bloodql.scroll.ROW_H).to_u64() }
+    if row >= rows { return if s.span_from is .Some(_) { .Some((rows - 1, s.column)) } else { .None } }
+    let column = 0u64
+    let end = s.grid.widths[0] - from
+    while column + 1 < s.grid.columns.len() && x > end { column += 1; end += s.grid.widths[column] }
+    .Some((row, column))
+}
+
+/// The name Vim has for a key in the table, or nothing when the table does what it always does.
+fn cell_key_name(s: State, key: ui.KeyIn, mods: ui.Mods) -> str {
+    let mac = std.os.macos()
+    let ctrl = mods.ctrl || (!mac && mods.cmd)
+    if mac && mods.cmd { return "" }
+    if ctrl { return if key is .Char { ch } { if !mods.shift && (among_chars(ch, "uo") || (among_chars(ch, if mac { "dfbvw" } else { "dfbvw" }) && (mac || s.prefs.vim_first))) { "<C-${letter_of(ch)}>" } else { "" } } else { "" } }
+    if key is .Escape { return if s.cell_typed != "" || s.window_key || span_of(s) is .Some(_) { "<Esc>" } else { "" } }
+    if s.window_key { return match key { .Up => "<Up>", .Down => "<Down>", .Left => "<Left>", .Right => "<Right>", _ => "" } }
+    ""
+}
+
+/// Plain numbers added up without rounding, or nothing when one of them is no plain number.
+priv fn add_up(all: [str]) -> Option<str> {
+    let places = 0u64
+    for one in all { if (try std.text.find(one, ".")).ok() is .Some(at) { places = std.num.max<u64>(places, one.len() - at - 1) } }
+    if places > 12 || all.len() == 0 { return .None }
+    let sum = 0i64
+    for one in all {
+        let below = one.len() > 0 && one.byte(0) == '-'
+        let n = 0i64
+        let after = 0u64
+        let dot = false
+        let digits = 0u64
+        for i in (if below { 1u64 } else { 0u64 })..one.len() {
+            let c = one.byte(i)
+            if c == '.' && !dot { dot = true; continue }
+            if c < '0' || c > '9' || n > 90_000_000_000_000_000 { return .None }
+            n = n * 10 + (c - '0').to_i64()
+            digits += 1
+            if dot { after += 1 }
+        }
+        if digits == 0 { return .None }
+        while after < places { if n > 90_000_000_000_000_000 { return .None }; n = n * 10; after += 1 }
+        sum += if below { 0 - n } else { n }
+        if sum > 4_000_000_000_000_000_000 || sum < -4_000_000_000_000_000_000 { return .None }
+    }
+    let size = (if sum < 0 { 0 - sum } else { sum }).to_u64()
+    let unit = 1u64
+    for _i in 0..places { unit = unit * 10 }
+    let out = "${if sum < 0 { "-" } else { "" }}${bloodql.data.grouped(size / unit)}"
+    if places > 0 {
+        let rest = "${size % unit}"
+        out.push(".")
+        for _i in rest.len()..places { out.push("0") }
+        out.push(rest)
+    }
+    .Some(move out)
+}
+
+/// The most cells that are added up while selecting.
+priv const MOST_ADDED: u64 = 20_000
+
+/// What the line under the table says about the selected cells.
+fn count_span(mut s: State) needs { bloodql.db.Engines } {
+    s.span_said = ""
+    let .Some((first, last, left, right)) = span_of(s) else { return }
+    let n = (last - first + 1) * (right - left + 1)
+    if n < 2 { return }
+    s.span_said = if left == 0 && right + 1 == s.grid.columns.len() { "${bloodql.data.grouped(last - first + 1)} ${if first == last { "row" } else { "rows" }}" } else { "${bloodql.data.grouped(n)} values" }
+    if n > MOST_ADDED { return }
+    let all: Vec<str> = []
+    for i in left..right + 1 {
+        if !s.grid.right[i] { continue }
+        for row in first..last + 1 {
+            let edit = edit_at(s, row)
+            if shown(s, edit, row, i, true).text is .Some(text) { all.push(text.clone()) }
+        }
+    }
+    if all.len() < 2 { return }
+    if add_up(all) is .Some(sum) { s.span_said.push("    Sum $sum") }
+}
+
+test "GRID-01 numbers are added up exactly" {
+    assert add_up(["0.1", "0.2"]) == .Some("0.3")
+    assert add_up(["-5", "2.50", "1000000"]) == .Some("999,997.50")
+    assert add_up(["-0.05", "0.01"]) == .Some("-0.04")
+    assert add_up(["12", "a"]) is .None && add_up([""]) is .None && add_up(["1e5"]) is .None && add_up(["-"]) is .None
+    assert add_up(["90000000000000000000"]) is .None
+}

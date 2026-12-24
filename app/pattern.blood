@@ -1,0 +1,511 @@
+/// Patterns the way Vim writes them, and the way most other editors do. A pattern becomes a short program,
+/// and no place is ever tried twice, so an unlucky pattern cannot take for ever.
+namespace bloodql.pattern
+
+@derive(Copy, Eq)
+pub enum Style { Vim, Usual, Exact }
+
+/// One range of characters, by their numbers.
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+
+priv enum Do {
+    Char(u64)
+    Any
+    /// Any of the ranges, or none of them.
+    Set { but: bool, of: Vec<Range> }
+    /// Tries the first and then the second.
+    Either(u64, u64)
+    Go(u64)
+    Keep(u64)
+    LineStart
+    LineEnd
+    WordStart
+    WordEnd
+    Edge
+    Again(u64)
+    Done
+}
+
+pub struct Pattern { does: Vec<Do> = [], groups: u64 = 1, plain: bool = false, lines: bool = false, again: bool = false }
+
+/// Where it was found, and every group in it. A group that took no part has no place.
+pub struct Match { pub from: u64, pub to: u64, pub groups: Vec<Option<(u64, u64)>> = [] }
+
+pub struct Wrong { pub why: str }
+
+priv const NOWHERE: u64 = 0xffff_ffff_ffffu64
+
+/// The character at a place, and where the next one starts.
+priv fn letter(text: str, at: u64) -> (u64, u64) {
+    let b = text.byte(at).to_u64()
+    if b < 0x80 { return (b, at + 1) }
+    let to = bloodql.editor.next(text, at)
+    let n = if b >= 0xf0 { b & 0x07 } else if b >= 0xe0 { b & 0x0f } else { b & 0x1f }
+    for i in at + 1..to { n = n * 64 + (text.byte(i).to_u64() & 0x3f) }
+    (n, to)
+}
+
+priv fn word(c: u64) -> bool { (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c >= 0xc0 }
+
+/// Small letters for the common alphabets, one at a time.
+priv fn small(c: u64) -> u64 {
+    if (c >= 65 && c <= 90) || (c >= 0xc0 && c <= 0xde && c != 0xd7) || (c >= 0x391 && c <= 0x3a9) || (c >= 0x410 && c <= 0x42f) { return c + 32 }
+    if c >= 0x400 && c <= 0x40f { return c + 80 }
+    if (c >= 0x100 && c <= 0x137 || c >= 0x14a && c <= 0x177) && c % 2 == 0 { return c + 1 }
+    if (c >= 0x139 && c <= 0x148 || c >= 0x179 && c <= 0x17e) && c % 2 == 1 { return c + 1 }
+    c
+}
+
+priv fn class(c: u8) -> Option<(bool, Vec<Range>)> {
+    let digits = Range { from: 48, to: 57 }
+    match c {
+        'd' => .Some((false, [digits]))
+        'D' => .Some((true, [digits]))
+        'w' => .Some((false, [digits, Range { from: 65, to: 90 }, Range { from: 95, to: 95 }, Range { from: 97, to: 122 }]))
+        'W' => .Some((true, [digits, Range { from: 65, to: 90 }, Range { from: 95, to: 95 }, Range { from: 97, to: 122 }]))
+        's' => .Some((false, [Range { from: 32, to: 32 }, Range { from: 9, to: 9 }]))
+        'S' => .Some((true, [Range { from: 32, to: 32 }, Range { from: 9, to: 9 }, Range { from: 10, to: 10 }]))
+        'a' => .Some((false, [Range { from: 65, to: 90 }, Range { from: 97, to: 122 }]))
+        'l' => .Some((false, [Range { from: 97, to: 122 }]))
+        'u' => .Some((false, [Range { from: 65, to: 90 }]))
+        'x' => .Some((false, [digits, Range { from: 65, to: 70 }, Range { from: 97, to: 102 }]))
+        'h' => .Some((false, [Range { from: 65, to: 90 }, Range { from: 95, to: 95 }, Range { from: 97, to: 122 }]))
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Sign { Letter, Open, OpenOnly, Close, Or, Star, More, Maybe, Count, Dot, Set, Start, End, WordStart, WordEnd, Edge, Class, Group, From, To, Line, Tab, Nothing }
+
+@derive(Copy)
+priv struct Token { sign: Sign, c: u64 = 0, to: u64 }
+
+priv struct Maker { text: str, at: u64 = 0, style: Style, very: bool = false, does: Vec<Do> = [], groups: u64 = 1, plain: Option<bool> = .None, lines: bool = false, again: bool = false, deep: u64 = 0 }
+
+/// The next sign, by what the style gives a meaning.
+priv fn token(m: Maker, start: bool) -> Token {
+    let t: view str = m.text
+    let (c, to) = letter(t, m.at)
+    if m.style == .Exact { return Token { sign: .Letter, c, to } }
+    let usual = m.very || m.style == .Usual
+    if c == 92 {
+        if to >= t.len() { return Token { sign: .Letter, c, to } }
+        let (n, after) = letter(t, to)
+        let b = t.byte(to)
+        if b >= '1' && b <= '9' { return Token { sign: .Group, c: n - 48, to: after } }
+        if b == 'n' { return Token { sign: .Line, to: after } }
+        if b == 't' { return Token { sign: .Tab, to: after } }
+        if m.style == .Vim {
+            if b == 'c' || b == 'C' || b == 'v' || b == 'm' { return Token { sign: .Nothing, c: n, to: after } }
+            if b == 'z' && after < t.len() {
+                if t.byte(after) == 's' { return Token { sign: .From, to: after + 1 } }
+                if t.byte(after) == 'e' { return Token { sign: .To, to: after + 1 } }
+            }
+        } else if b == 'b' { return Token { sign: .Edge, to: after } }
+        if class(b) is .Some(_) { return Token { sign: .Class, c: n, to: after } }
+        if usual { return Token { sign: .Letter, c: n, to: after } }
+        // In the ordinary Vim way these mean something only after a backslash.
+        if b == '%' && after < t.len() && t.byte(after) == '(' { return Token { sign: .OpenOnly, to: after + 1 } }
+        let sign: Sign = match b { '(' => .Open, ')' => .Close, '|' => .Or, '+' => .More, '=' | '?' => .Maybe, '{' => .Count, '<' => .WordStart, '>' => .WordEnd, _ => .Letter }
+        return Token { sign, c: n, to: after }
+    }
+    if c == 46 { return Token { sign: .Dot, to } }
+    if c == 91 { return Token { sign: .Set, c, to } }
+    if c == 42 { return Token { sign: if start && !usual { .Letter } else { .Star }, c, to } }
+    if c == 94 { return Token { sign: if usual || start { .Start } else { .Letter }, c, to } }
+    if c == 36 {
+        let last = to >= t.len() || (to + 1 < t.len() && t.byte(to) == '\\' && (t.byte(to + 1) == '|' || t.byte(to + 1) == ')' || t.byte(to + 1) == 'n'))
+        return Token { sign: if usual || last { .End } else { .Letter }, c, to }
+    }
+    if usual {
+        if c == 40 {
+            if to + 1 < t.len() && t.byte(to) == '?' && t.byte(to + 1) == ':' { return Token { sign: .OpenOnly, to: to + 2 } }
+            return Token { sign: .Open, to }
+        }
+        if m.style == .Vim {
+            if c == 37 && to < t.len() && t.byte(to) == '(' { return Token { sign: .OpenOnly, to: to + 1 } }
+            if c == 60 { return Token { sign: .WordStart, to } }
+            if c == 62 { return Token { sign: .WordEnd, to } }
+            if c == 61 { return Token { sign: .Maybe, to } }
+        }
+        let sign: Sign = match c { 41 => .Close, 124 => .Or, 43 => .More, 63 => .Maybe, 123 => .Count, _ => .Letter }
+        return Token { sign, c, to }
+    }
+    Token { sign: .Letter, c, to }
+}
+
+/// What is between square brackets. Nothing when they never close, and then the bracket means itself.
+priv fn set_of(t: str, from: u64) -> Option<(Do, u64)> {
+    let i = from
+    let but = i < t.len() && t.byte(i) == '^'
+    if but { i += 1 }
+    let of: Vec<Range> = []
+    let first = true
+    while i < t.len() {
+        let (c, to) = letter(t, i)
+        if c == 93 && !first { if but { of.push(Range { from: 10, to: 10 }) }; return .Some((.Set { but, of: move of }, to)) }
+        first = false
+        i = to
+        if c == 91 && i < t.len() && t.byte(i) == ':' {
+            let end = i + 1
+            while end < t.len() && t.byte(end) != ':' { end += 1 }
+            if end + 1 < t.len() && t.byte(end + 1) == ']' {
+                let kind: Option<u8> = match t[i + 1..end].clone() { "alpha" => .Some('a'), "digit" => .Some('d'), "lower" => .Some('l'), "upper" => .Some('u'), "space" => .Some('s'), "xdigit" => .Some('x'), "alnum" => .Some('w'), _ => .None }
+                if kind is .Some(k) { if class(k) is .Some((_, more)) { for r in more { of.push(r) } }; i = end + 2; continue }
+            }
+        }
+        if c == 92 && i < t.len() {
+            let b = t.byte(i)
+            if class(b) is .Some((no, more)) { if !no { for r in more { of.push(r) }; i += 1; continue } }
+            let (n, after) = letter(t, i)
+            c = if b == 'n' { 10 } else if b == 't' { 9 } else { n }
+            i = after
+        }
+        if i + 1 < t.len() && t.byte(i) == '-' && t.byte(i + 1) != ']' {
+            let (last, after) = letter(t, i + 1)
+            if last >= c { of.push(Range { from: c, to: last }); i = after; continue }
+        }
+        of.push(Range { from: c, to: c })
+    }
+    .None
+}
+
+/// Moves a part of the program, so the places it goes to stay right.
+priv fn shifted(d: Do, by: u64) -> Do { match d { .Either(a, b) => .Either(a + by, b + by), .Go(a) => .Go(a + by), other => other.clone() } }
+
+/// Puts one step before everything from `at` on.
+priv fn squeeze(mut m: Maker, at: u64, move what: Do) {
+    let rest: Vec<Do> = []
+    for i in at..m.does.len() { rest.push(shifted(m.does[i], 1)) }
+    m.does.truncate(at)
+    m.does.push(move what)
+    for d in rest { m.does.push(d.clone()) }
+}
+
+priv fn copy(mut m: Maker, one: [Do], at: u64) {
+    let by = m.does.len() - at
+    for d in one { m.does.push(shifted(d, by)) }
+}
+
+priv fn repeat(mut m: Maker, at: u64, least: u64, most: Option<u64>, lazy: bool) {
+    let one: Vec<Do> = []
+    for i in at..m.does.len() { one.push(m.does[i].clone()) }
+    m.does.truncate(at)
+    for _i in 0..least { copy(mut m, one, at) }
+    let size = one.len()
+    if most is .Some(top) {
+        for _i in least..top {
+            let here = m.does.len()
+            let past = here + 1 + size
+            m.does.push(if lazy { .Either(past, here + 1) } else { .Either(here + 1, past) })
+            copy(mut m, one, at)
+        }
+    } else {
+        let here = m.does.len()
+        let past = here + size + 2
+        m.does.push(if lazy { .Either(past, here + 1) } else { .Either(here + 1, past) })
+        copy(mut m, one, at)
+        m.does.push(.Go(here))
+    }
+}
+
+/// `2,5` and the like, up to the closing bracket.
+priv fn counts(m: Maker, from: u64) -> Option<(u64, Option<u64>, bool, u64)> {
+    let t: view str = m.text
+    let i = from
+    let lazy = i < t.len() && t.byte(i) == '-'
+    if lazy { i += 1 }
+    let low: Option<u64> = .None
+    let high: Option<u64> = .None
+    let comma = false
+    while i < t.len() {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if comma { high = .Some((high ?? 0) * 10 + d) } else { low = .Some((low ?? 0) * 10 + d) }
+        } else if b == ',' && !comma { comma = true } else if b == '}' || (b == '\\' && i + 1 < t.len() && t.byte(i + 1) == '}') {
+            let to = if b == '}' { i + 1 } else { i + 2 }
+            let least = low ?? 0
+            let most: Option<u64> = if comma { high } else { low }
+            if least > 500 || (most ?? 0) > 500 { return .None }
+            return .Some((least, most, lazy, to))
+        } else { return .None }
+        i += 1
+    }
+    .None
+}
+
+priv fn choices(mut m: Maker) fails { Wrong } {
+    let from = m.does.len()
+    sequence(mut m)?
+    let ends: Vec<u64> = []
+    while m.at < m.text.len() {
+        let t = token(m, false)
+        if t.sign != .Or { break }
+        m.at = t.to
+        squeeze(mut m, from, .Either(0, 0))
+        ends.push(m.does.len())
+        m.does.push(.Go(0))
+        let second = m.does.len()
+        m.does[from] = .Either(from + 1, second)
+        // The next choice is another one inside the second.
+        from = second
+        sequence(mut m)?
+    }
+    let end = m.does.len()
+    for i in ends { m.does[i] = .Go(end) }
+}
+
+priv fn sequence(mut m: Maker) fails { Wrong } {
+    let start = true
+    while m.at < m.text.len() {
+        let t = token(m, start)
+        if t.sign == .Or { return }
+        if t.sign == .Close {
+            if m.deep > 0 { return }
+            fail Wrong { why: "A closing bracket has no opening one." }
+        }
+        m.at = t.to
+        if t.sign == .Nothing {
+            match t.c { 99 => m.plain = .Some(true), 67 => m.plain = .Some(false), 118 => m.very = true, _ => m.very = false }
+            continue
+        }
+        let at = m.does.len()
+        match t.sign {
+            .Open | .OpenOnly => {
+                let which = m.groups
+                if t.sign == .Open { m.groups += 1; m.does.push(.Keep(which * 2)) }
+                m.deep += 1
+                if m.deep > 40 { fail Wrong { why: "Too many brackets inside each other." } }
+                choices(mut m)?
+                m.deep -= 1
+                if m.at >= m.text.len() { fail Wrong { why: "A bracket is never closed." } }
+                m.at = token(m, false).to
+                if t.sign == .Open { m.does.push(.Keep(which * 2 + 1)) }
+            }
+            .Dot => m.does.push(.Any)
+            .Set => {
+                if set_of(m.text, m.at) is .Some((what, to)) {
+                    m.at = to
+                    if what is .Set { but, of } { if !but { for r in of { if r.from == 10 { m.lines = true } } } }
+                    m.does.push(move what)
+                } else { m.does.push(.Char(t.c)) }
+            }
+            .Class => { if class(t.c.to_u8()) is .Some((but, of)) { m.does.push(.Set { but, of }) } }
+            .Start => { m.does.push(.LineStart); continue }
+            .End => { m.does.push(.LineEnd); start = false; continue }
+            .WordStart => m.does.push(.WordStart)
+            .WordEnd => m.does.push(.WordEnd)
+            .Edge => m.does.push(.Edge)
+            .Group => { if t.c >= m.groups { fail Wrong { why: "There is no group ${t.c}." } }; m.again = true; m.does.push(.Again(t.c)) }
+            .From => m.does.push(.Keep(0))
+            .To => m.does.push(.Keep(1))
+            .Line => { m.lines = true; m.does.push(.Char(10)) }
+            .Tab => m.does.push(.Char(9))
+            .Star | .More | .Maybe | .Count => { if m.style == .Usual || m.very { fail Wrong { why: "There is nothing here to repeat." } }; m.does.push(.Char(t.c)) }
+            _ => m.does.push(.Char(t.c))
+        }
+        start = false
+        // How often, right after it.
+        while m.at < m.text.len() {
+            let n = token(m, false)
+            let (least, most, lazy, to) = match n.sign {
+                .Star => (0u64, Option<u64>.None, false, n.to)
+                .More => (1u64, Option<u64>.None, false, n.to)
+                .Maybe => (0u64, Option<u64>.Some(1), false, n.to)
+                .Count => match counts(m, n.to) { .Some(found) => found, .None => { if m.style == .Usual { break }; fail Wrong { why: "The number of times is not clear." } } }
+                _ => break
+            }
+            m.at = to
+            if m.style == .Usual && m.at < m.text.len() && m.text.byte(m.at) == '?' { lazy = true; m.at += 1 }
+            repeat(mut m, at, least, most, lazy)
+            if m.does.len() > 20_000 { fail Wrong { why: "This pattern is too large." } }
+        }
+    }
+}
+
+/// Reads a pattern. `plain` takes capitals and small letters for the same.
+pub fn make(text: str, style: Style, plain: bool) -> Pattern fails { Wrong } {
+    let m = Maker { text: text.clone(), style }
+    choices(mut m)?
+    m.does.push(.Done)
+    Pattern { does: std.mem.replace(mut m.does, []), groups: m.groups, plain: m.plain ?? plain, lines: m.lines, again: m.again }
+}
+
+priv struct Try { step: u64, at: u64, kept: Vec<u64> }
+
+/// Whether it fits right at `at`, in the part of the text that ends at `end`.
+priv fn fits(p: Pattern, text: str, base: u64, end: u64, at: u64, mut seen: Vec<bool>) -> Option<Match> {
+    let first: Vec<u64> = []
+    for _i in 0..p.groups * 2 { first.push(NOWHERE) }
+    let todo: Vec<Try> = [Try { step: 0, at, kept: move first }]
+    let wide = p.does.len()
+    let budget = 2_000_000u64
+    while todo.len() > 0 {
+        let t = todo.pop() catch { _ => return .None }
+        let (step, i) = (t.step, t.at)
+        let kept = std.mem.replace(mut t.kept, [])
+        while true {
+            if p.again { if budget == 0 { return .None }; budget -= 1 } else {
+                let k = (i - base) * wide + step
+                if seen[k] { break }
+                seen[k] = true
+            }
+            match p.does[step] {
+                .Char(c) => {
+                    if i >= end { break }
+                    let (n, to) = letter(text, i)
+                    if n != c && !(p.plain && small(n) == small(c)) { break }
+                    i = to
+                }
+                .Any => { if i >= end || text.byte(i) == '\n' { break }; i = bloodql.editor.next(text, i) }
+                .Set { but, of } => {
+                    if i >= end { break }
+                    let (n, to) = letter(text, i)
+                    let hit = false
+                    for r in of { if (n >= r.from && n <= r.to) || (p.plain && ((small(n) >= r.from && small(n) <= r.to) || (n >= 97 && n <= 122 && n - 32 >= r.from && n - 32 <= r.to))) { hit = true; break } }
+                    if hit == but { break }
+                    i = to
+                }
+                .Either(a, b) => { todo.push(Try { step: b, at: i, kept: kept.clone() }); step = a; continue }
+                .Go(a) => { step = a; continue }
+                .Keep(k) => kept[k] = i
+                .LineStart => if i > 0 && text.byte(i - 1) != '\n' { break }
+                .LineEnd => if i < text.len() && text.byte(i) != '\n' { break }
+                .WordStart => if !(i < text.len() && word(letter(text, i).0)) || behind(text, i) { break }
+                .WordEnd => if (i < text.len() && word(letter(text, i).0)) || !behind(text, i) { break }
+                .Edge => if (i < text.len() && word(letter(text, i).0)) == behind(text, i) { break }
+                .Again(g) => {
+                    let (a, b) = (kept[g * 2], kept[g * 2 + 1])
+                    if a != NOWHERE && b != NOWHERE {
+                        let same = i + (b - a) <= end
+                        let k = 0u64
+                        while same && k < b - a { if text.byte(a + k) != text.byte(i + k) { same = false }; k += 1 }
+                        if !same { break }
+                        i += b - a
+                    }
+                }
+                .Done => {
+                    let groups: Vec<Option<(u64, u64)>> = []
+                    for g in 0..p.groups { groups.push(if g > 0 && kept[g * 2] != NOWHERE && kept[g * 2 + 1] != NOWHERE { .Some((kept[g * 2], kept[g * 2 + 1])) } else { .None }) }
+                    let from = if kept[0] != NOWHERE { kept[0] } else { at }
+                    let to = if kept[1] != NOWHERE { kept[1] } else { i }
+                    if to < from { to = from }
+                    groups[0] = .Some((from, to))
+                    return .Some(Match { from, to, groups: move groups })
+                }
+            }
+            step += 1
+        }
+    }
+    .None
+}
+
+priv fn behind(text: str, at: u64) -> bool {
+    if at == 0 { return false }
+    let i = at - 1
+    while i > 0 && text.byte(i) & 0xc0 == 0x80 { i -= 1 }
+    word(letter(text, i).0)
+}
+
+/// The first place at or after `from`.
+pub fn Pattern.find(p: Pattern, text: str, from: u64) -> Option<Match> {
+    let only: Option<u64> = match p.does[0] { .Char(c) => if !p.plain && c < 0x80 { .Some(c) } else { .None }, _ => .None }
+    let at = from
+    while at <= text.len() {
+        // One line at a time, unless the pattern reaches over their ends.
+        let end = if p.lines { text.len() } else { bloodql.editor.line_end(text, at) }
+        let base = at
+        let seen: Vec<bool> = []
+        while at <= end {
+            if only is .Some(c) {
+                while at < end && text.byte(at).to_u64() != c { at += 1 }
+                if at >= end { break }
+            }
+            if seen.len() == 0 && !p.again { seen = std.Vec.filled((end - base + 1) * p.does.len(), false) }
+            if fits(p, text, base, end, at, mut seen) is .Some(m) { return .Some(move m) }
+            if at >= end { break }
+            at = bloodql.editor.next(text, at)
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// The last place that starts before `before`.
+pub fn Pattern.find_back(p: Pattern, text: str, before: u64) -> Option<Match> {
+    let line = bloodql.editor.line_start(text, std.num.min<u64>(before, text.len()))
+    if p.lines { line = 0 }
+    while true {
+        let found: Option<Match> = .None
+        let at = line
+        while at <= text.len() {
+            let .Some(m) = p.find(text, at) else { break }
+            if m.from >= before { break }
+            if !p.lines && m.from > bloodql.editor.line_end(text, line) { break }
+            at = if m.to > m.from { m.to } else { bloodql.editor.next(text, m.from) }
+            let stop = at >= text.len() && m.to == m.from
+            found = .Some(move m)
+            if stop { break }
+        }
+        if found is .Some(_) { return move found }
+        if line == 0 { return .None }
+        line = bloodql.editor.line_start(text, line - 1)
+    }
+    .None
+}
+
+priv fn found(pattern: str, style: Style, plain: bool, text: str) -> str {
+    let p = make(pattern, style, plain) catch { Wrong { why } => return why.clone() }
+    let out: Vec<str> = []
+    let at = 0u64
+    while at <= text.len() {
+        let .Some(m) = p.find(text, at) else { break }
+        let one = "${m.from}:${text[m.from..m.to]}"
+        for g in 1..m.groups.len() { if m.groups[g] is .Some((a, b)) { one.push("(${text[a..b]})") } else { one.push("()") } }
+        out.push(move one)
+        at = if m.to > m.from { m.to } else { m.to + 1 }
+    }
+    std.text.join(out, " ")
+}
+
+test "PATTERN-01 patterns the way Vim writes them" {
+    assert found("na*", .Vim, false, "n banana") == "0:n 4:na 6:na"
+    assert found("\\(a\\|b\\)c", .Vim, false, "ac bc cc") == "0:ac(a) 3:bc(b)"
+    assert found("\\<a\\w\\+\\>", .Vim, false, "an at_1 ban a") == "0:an 3:at_1"
+    assert found("a\\{2,3}", .Vim, false, "a aa aaaa") == "2:aa 5:aaa"
+    assert found("a\\{-1,}b", .Vim, false, "aab") == "0:aab"
+    assert found("(x)", .Vim, false, "f(x)") == "1:(x)"
+    assert found("\\v(x)+", .Vim, false, "f(xx)") == "2:xx(x)"
+    assert found("^b$", .Vim, false, "a\nb\nb c") == "2:b"
+    assert found("foo\\zsbar", .Vim, false, "bar foobar") == "7:bar"
+    assert found("\\cAB", .Vim, false, "ab aB") == "0:ab 3:aB"
+    assert found("[^a-c ]", .Vim, false, "abcd e") == "3:d 5:e"
+    assert found("a\\nb", .Vim, false, "a\nb") == "0:a\nb"
+    assert found("\\(.\\)\\1", .Vim, false, "abba") == "1:bb(b)"
+    assert found("x[", .Vim, false, "x[1]") == "0:x["
+}
+
+test "PATTERN-02 patterns the way other editors write them, and plain words" {
+    assert found("(\\w+)@(\\w+)", .Usual, false, "ana@shop bo@x") == "0:ana@shop(ana)(shop) 9:bo@x(bo)(x)"
+    assert found("a|bc|d", .Usual, false, "abcd") == "0:a 1:bc 3:d"
+    assert found("(a|b|c)x", .Usual, false, "ax bx cx") == "0:ax(a) 3:bx(b) 6:cx(c)"
+    assert found("\"(.*?)\"", .Usual, false, "\"a\" \"b\"") == "0:\"a\"(a) 4:\"b\"(b)"
+    assert found("\\bid\\b", .Usual, true, "ID paid id") == "0:ID 8:id"
+    assert found("a.c", .Exact, false, "abc a.c") == "4:a.c"
+    assert found("ČAJ", .Exact, true, "čaj") == "0:čaj"
+    assert found("(", .Usual, false, "x") == "A bracket is never closed."
+    assert found("x{2}y?", .Usual, false, "xxy xx x") == "0:xxy 4:xx"
+    // Would never end when every way was tried.
+    assert found("(a*)*b", .Usual, false, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == ""
+}
+
+test "PATTERN-03 searching backwards finds the nearest one" {
+    let p = make("a", .Vim, false) catch { _ => { assert false; return } }
+    let at = match p.find_back("a b\na a", 6) { .Some(m) => m.from, .None => 99 }
+    assert at == 4
+    let first = match p.find_back("a b\nc", 5) { .Some(m) => m.from, .None => 99 }
+    assert first == 0
+    assert p.find_back("a", 0) is .None
+}

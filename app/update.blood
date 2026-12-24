@@ -235,6 +235,8 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
         for o in s.guarded { s.has.objects.push(o.clone()) }
         s.guarded = []
         bloodql.db.Engines.free(done.handle)
+        // The editor offers columns, and those come with the diagram.
+        if s.screen == .Queries { load_map(mut s) }
         // It works, so now it is worth keeping.
         if s.trying is .Some((c, password)) {
             let keep = c.clone()
@@ -347,10 +349,11 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
 /// How many lines and letters of code fit.
 priv fn measure_code(mut s: State) {
     let room = s.win.w - RAIL_W - EDGE - NUMBERS_W - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
-    s.code_lines = ((code_height(s.win.h) - BAR_H - 18.0) / LINE_H).to_u64()
+    let strip = if s.prefs.vim { STRIP_H } else { 0.0 }
+    s.code_lines = ((code_height(s.win.h) - BAR_H - 18.0 - strip) / LINE_H).to_u64()
     if s.screen == .Boards {
         room = (room + NUMBERS_W) * 0.42 - NUMBERS_W
-        let h = s.win.h - top_h() - EDGE - BAR_H - 12.0 - (if s.boards.problem is .Some(_) { 60.0 } else { 0.0 })
+        let h = s.win.h - top_h() - EDGE - BAR_H - 12.0 - strip - (if s.boards.problem is .Some(_) { 60.0 } else { 0.0 })
         s.code_lines = std.num.max<u64>((h / LINE_H).to_u64(), 3)
     }
     s.code_letters = if room > 200.0 { (room / LETTER_W).to_u64() - 3 } else { 20u64 }
@@ -699,6 +702,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             close_form(mut s)
             s.plan = .None
             s.sheet = false
+            if s.settings && s.vim_page { s.vim_page = false; keep_settings(mut s); return }
             s.settings = false
             if s.screen == .Schema { if s.map.typing is .Some(_) { s.map.typing = .None; return }; if s.map.menu { s.map.menu = false; return }; if s.map.lasso { s.map.lasso = false; return }; if s.map.picked is .None && !s.map.only { s.map.ticks = std.Map.new() }; s.map.picked = .None }
             s.boards.menu = .None
@@ -733,7 +737,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if screen == .Boards { enter_boards(mut s) }
             if screen == .Agents { s.calls = bloodql.agents.calls(s.folder, 2000); s.setup_copied = false }
             // The editor can only take the keyboard once it has been drawn.
-            if screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+            if screen == .Queries { load_map(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         }
         .FocusCode => if s.screen == .Boards { if s.boards.coding { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("body").child("code").child("text")) } } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("text")) }
         .Key { key, mods } => {
@@ -743,22 +747,33 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
                 if key == .Enter && !mods.cmd { run_anyway(mut s) }
                 return
             }
+            if s.prefs.vim { vim_key(mut s, key, mods, mut c); return }
+            if offer_key(mut s, key, mods) { keep_soon(mut s, mut c); return }
+            let open = s.hint is .Some(_)
+            s.hint = .None
             code_key(mut s, key, mods)
+            if key == .Space || (key == .Backspace && open) { offer_now(mut s, false) }
             keep_soon(mut s, mut c)
         }
         .Typed(text) => {
             if s.confirm { return }
+            if s.prefs.vim { vim_typed(mut s, text, mut c); return }
             s.code.insert(text)
             follow(mut s)
+            offer_now(mut s, false)
             keep_soon(mut s, mut c)
         }
         .Pasted(text) => {
+            s.hint = .None
+            if s.prefs.vim { vim_paste(mut s, without_returns(text), mut c); return }
             s.code.insert(without_returns(text))
             follow(mut s)
             keep_soon(mut s, mut c)
         }
         .Press { line, letter, keep, clicks } => {
             let at = bloodql.editor.along(s.code.text, bloodql.editor.line_at(s.code.text, line), letter)
+            s.hint = .None
+            if s.prefs.vim { s.pressing = true; vim_press(mut s, at, keep, clicks); return }
             s.code.put(at, keep)
             s.pressing = true
             if clicks == 2 { s.code.select_word() }
@@ -767,7 +782,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Sized { w, h } => {
             s.win = ui.Size { w, h }
         }
-        .CodeWheel(by) => code_wheel(mut s, by)
+        .CodeWheel(by) => { s.hint = .None; code_wheel(mut s, by) }
         .Run => run_query(mut s, false)
         .RunAll => run_query(mut s, true)
         .MapDown { x, y, clicks, more } => map_down(mut s, x, y, clicks, more)
@@ -807,6 +822,24 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .OpenRun(i) => { new_query(mut s, s.runs[i].sql.clone()); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .PickAnswer(i) => pick_answer(mut s, i)
         .NextAnswer(by) => next_answer(mut s, by)
+        .VimLate(n) => if n == s.vim_wait && s.prefs.vim { let before = s.vim.changes; s.vim.time(mut s.code); vim_after(mut s, before, false, mut c) }
+        .VimPage(on) => { vim_page(mut s, on); if !on { keep_settings(mut s) } }
+        .VimFirst(on) => { s.prefs.vim_first = on; keep_settings(mut s) }
+        .VimCursor(mode) => { s.prefs.vim_cursor = if mode { "mode" } else { "line" }; keep_settings(mut s) }
+        .VimSet(which, on) => {
+            if which == 0 { vim_set(mut s, ["relativenumber", "rnu"], if on { "set relativenumber" } else { "" }) } else { vim_set(mut s, ["clipboard", "cb"], if on { "set clipboard=unnamedplus" } else { "" }) }
+            keep_settings(mut s)
+        }
+        .VimWait(n) => { vim_set(mut s, ["timeoutlen", "tm"], if n == 1000 { "" } else { "set timeoutlen=$n" }); keep_settings(mut s) }
+        .VimLine(i, text) => { vim_line(mut s, i, text); s.vim_wait += 1; c.after(std.time.millis(KEEP_MS), .VimSave(s.vim_wait)) }
+        .VimSave(n) => if n == s.vim_wait { keep_settings(mut s) }
+        .VimNext(i) => c.focus(ui.key("root").child("place").child("settings").child("vim").child("inside").child("own-line").index(i).child("box").child("text"))
+        .VimDrop(i) => { vim_drop(mut s, i); keep_settings(mut s) }
+        .VimTake => { vim_take(mut s); keep_settings(mut s) }
+        .VimOn(on) => { s.prefs.vim = on; vim_start(mut s); keep_settings(mut s) }
+        .Suggest(on) => { s.prefs.suggest = on; keep_settings(mut s) }
+        .OfferTake(i) => { let _ = offer_take(mut s, .Some(i)); keep_soon(mut s, mut c); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .OfferWheel(by) => offer_wheel(mut s, by)
         .GoOn(on) => { s.prefs.go_on = on; keep_settings(mut s) }
         .ShowDesk(i) => { show_desk(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .CloseDesk(i) => { close_desk(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
@@ -823,7 +856,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .FocusName => if s.screen == .Boards { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("title").child("naming").child("text")) } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text")) }
         .Named(name) => { s.naming = .Some(move name); s.note = "" }
         .Renamed => if s.screen == .Boards { let _ = rename_board(mut s) } else if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
-        .Settings => { s.settings = !s.settings; s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s) } }
+        .Settings => { s.settings = !s.settings; s.vim_page = false; s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s) } }
         .Theme(id) => { s.prefs.theme = move id; keep_settings(mut s) }
         .Motion(on) => { s.prefs.motion = on; keep_settings(mut s) }
         .Mascot(on) => { s.prefs.mascot = on; keep_settings(mut s) }
@@ -996,6 +1029,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     state.saves = bloodql.store.downloads(state.folder)
     state.connections = bloodql.store.load(state.folder) catch { _ => { state.unreadable = true; [] } }
     state.prefs = bloodql.settings.load(state.folder)
+    vim_start(mut state)
     state.most = state.prefs.rows
     open_library(mut state)
     state.schedules = bloodql.schedules.load(state.folder) catch { _ => [] }

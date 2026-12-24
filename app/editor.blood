@@ -15,6 +15,13 @@ pub struct Editor {
     priv redo: Vec<Step> = []
     /// Letters typed in a row are undone together.
     priv typing: bool = false
+    /// Everything until `free` is undone together. The second one says that nothing changed yet.
+    priv held: bool = false
+    priv untouched: bool = false
+    /// Somebody wants to know what was changed, as where it started, where it ended and how long it is now.
+    pub traces: bool = false
+    /// From, to, the new length, and where the line ended when all of it stayed inside one line.
+    pub trace: Vec<(u64, u64, u64, Option<u64>)> = []
 }
 
 priv fn inside(text: str, at: u64) -> bool { at < text.len() && text.byte(at) & 0xc0 == 0x80 }
@@ -35,6 +42,9 @@ priv fn after(text: str, at: u64) -> u64 {
 
 /// The place right behind the character at `at`.
 pub fn next(text: str, at: u64) -> u64 { after(text, at) }
+
+/// The place of the character before `at`.
+pub fn prev(text: str, at: u64) -> u64 { before(text, at) }
 
 pub fn line_start(text: str, at: u64) -> u64 {
     let i = at
@@ -88,11 +98,27 @@ pub fn line_of(text: str, at: u64) -> u64 {
 
 pub fn empty() -> Editor { Editor {} }
 
+/// A text that was there from the start, so it cannot be undone.
+pub fn of(text: str) -> Editor { Editor { text: text.clone() } }
+
+/// What is different, when another text took the place of the whole.
+priv fn traced(mut e: Editor, was: str) {
+    if !e.traces { return }
+    let least = std.num.min<u64>(was.len(), e.text.len())
+    let i = 0u64
+    while i < least && was.byte(i) == e.text.byte(i) { i += 1 }
+    let k = 0u64
+    while k < least - i && was.byte(was.len() - 1 - k) == e.text.byte(e.text.len() - 1 - k) { k += 1 }
+    e.trace.push((i, was.len() - k, e.text.len() - k - i, .None))
+}
+
 pub fn Editor.from(e: Editor) -> u64 { if e.caret < e.anchor { e.caret } else { e.anchor } }
 pub fn Editor.to(e: Editor) -> u64 { if e.caret > e.anchor { e.caret } else { e.anchor } }
 pub fn Editor.selected(e: Editor) -> str { e.text[e.from()..e.to()].clone() }
 
 priv fn remember(mut e: Editor, typing: bool) {
+    if e.held && !e.untouched { return }
+    e.untouched = false
     if typing && e.typing { return }
     e.undo.push(Step { text: e.text.clone(), caret: e.caret })
     if e.undo.len() > 200 { let _ = e.undo.remove(0) catch { _ => return } }
@@ -101,6 +127,12 @@ priv fn remember(mut e: Editor, typing: bool) {
 }
 
 priv fn replace(mut e: Editor, from: u64, to: u64, with: str) {
+    if e.traces {
+        let inside = !std.text.contains(with, "\n") && !std.text.contains(e.text[from..to], "\n")
+        let end = to
+        if inside { while end < e.text.len() && e.text.byte(end) != '\n' { end += 1 } }
+        e.trace.push((from, to, with.len(), if inside { .Some(end) } else { .None }))
+    }
     let out = e.text[0..from].clone()
     out.push(with)
     out.push(e.text[to..e.text.len()])
@@ -127,6 +159,20 @@ pub fn Editor.change(mut e: Editor, text: str, fresh: bool) {
     e.goal = .None
     e.typing = false
 }
+
+/// From here on all changes are one step.
+pub fn Editor.hold(mut e: Editor) { if !e.held { e.held = true; e.untouched = true; e.typing = false } }
+
+pub fn Editor.free(mut e: Editor) { e.held = false; e.untouched = false; e.typing = false }
+
+/// Puts other text in place of a part of it, as one step.
+pub fn Editor.exchange(mut e: Editor, from: u64, to: u64, with: str) {
+    remember(mut e, false)
+    replace(mut e, from, to, with)
+}
+
+/// Nothing can be done again.
+pub fn Editor.forget(mut e: Editor) { e.redo = [] }
 
 /// A new line that starts as deep as the one before it.
 pub fn Editor.enter(mut e: Editor) {
@@ -155,8 +201,10 @@ pub fn Editor.delete(mut e: Editor, word: bool) {
 
 pub fn Editor.back(mut e: Editor) {
     let step = e.undo.pop() catch { _ => return }
-    e.redo.push(Step { text: e.text.clone(), caret: e.caret })
+    let was = e.text.clone()
+    e.redo.push(Step { text: was.clone(), caret: e.caret })
     e.text = step.text.clone()
+    traced(mut e, was)
     e.caret = step.caret
     e.anchor = step.caret
     e.typing = false
@@ -164,8 +212,10 @@ pub fn Editor.back(mut e: Editor) {
 
 pub fn Editor.again(mut e: Editor) {
     let step = e.redo.pop() catch { _ => return }
-    e.undo.push(Step { text: e.text.clone(), caret: e.caret })
+    let was = e.text.clone()
+    e.undo.push(Step { text: was.clone(), caret: e.caret })
     e.text = step.text.clone()
+    traced(mut e, was)
     e.caret = step.caret
     e.anchor = step.caret
     e.typing = false

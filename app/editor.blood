@@ -369,7 +369,7 @@ pub enum Part { Plain, Keyword, Text, Number, Comment, Name }
 @derive(Copy)
 pub struct Piece { pub from: u64, pub to: u64, pub part: Part }
 
-priv const KEYWORDS: str = " all alter analyze and any as asc begin between by case cast check column commit constraint create cross current default delete desc distinct drop else end except exists explain false fetch filter first for foreign from full function group having if ilike in index inner insert intersect into is join key last lateral left like limit materialized natural not null nulls offset on only or order outer over partition primary recursive references returning right rollback rows select set table then to true truncate union unique update using values view when where window with "
+priv const KEYWORDS: str = " all alter analyze and any as asc begin between by case cast check column commit constraint create cross current default delete desc distinct drop else end except exists explain false fetch filter first for foreign from full group having if ilike in index inner insert intersect into is join key last lateral left like limit materialized natural not null nulls offset on only or order outer over partition primary recursive references returning right rollback rows select set table then to true truncate union unique update using values view when where window with trigger function procedure replace grant revoke cascade restrict temporary call show savepoint "
 
 /// Compares bytes, since `at + what.len()` may be in the middle of a character.
 priv fn starts(text: str, at: u64, what: str) -> bool {
@@ -393,40 +393,54 @@ priv fn past_quote(text: str, at: u64, quote: u8, escapes: bool) -> u64 {
 }
 
 /// The next piece of SQL. The pieces of a text cover all of it, in order.
-pub fn is_keyword(word: str) -> bool { word.len() < 14 && std.text.contains(KEYWORDS, " ${std.text.lower(word)} ") }
+pub fn is_keyword(word: str, kind: bloodql.db.Kind = .Postgres) -> bool {
+    if word.len() > 13 { return false }
+    let w = " ${std.text.lower(word)} "
+    std.text.contains(KEYWORDS, w) || std.text.contains(match kind { .Postgres => FOR_POSTGRES, .MySql => FOR_MYSQL, .ClickHouse => FOR_CLICKHOUSE, .Sqlite => FOR_SQLITE, _ => "" }, w)
+}
 
-pub fn piece(text: str, at: u64) -> Piece {
-    let p = rough(text, at)
-    if p.part == .Plain && p.to - p.from > 1 { if is_keyword(text[p.from..p.to]) { return Piece { part: .Keyword, ..p } } }
+// What only one of them has a word for. Words that are often names of columns are left out.
+priv const FOR_POSTGRES: str = " returns language declare loop elsif perform raise execute copy vacuum reindex refresh concurrently sequence extension unlogged tablesample similar "
+priv const FOR_MYSQL: str = " describe ignore duplicate straight_join regexp rlike div mod xor force unsigned auto_increment engine charset algorithm unlock lock tables databases delimiter returns declare loop leave iterate handler cursor "
+priv const FOR_CLICKHOUSE: str = " prewhere final sample settings format global any asof semi anti engine ttl codec array dictionary optimize system attach detach describe totals rollup cube interpolate projection kill mutation granularity "
+priv const FOR_SQLITE: str = " pragma glob autoincrement virtual rowid without strict indexed attach detach vacuum reindex conflict abort "
+
+
+pub fn piece(text: str, at: u64, kind: bloodql.db.Kind = .Postgres) -> Piece {
+    let p = rough(text, at, kind)
+    if p.part == .Plain && p.to - p.from > 1 { if is_keyword(text[p.from..p.to], kind) { return Piece { part: .Keyword, ..p } } }
     p
 }
 
 /// The same, but a keyword is a word like any other, which is a lot quicker to see.
-pub fn rough(text: str, at: u64) -> Piece {
+pub fn rough(text: str, at: u64, kind: bloodql.db.Kind = .Postgres) -> Piece {
     if at >= text.len() { return Piece { from: at, to: at, part: .Plain } }
     let b = text.byte(at)
     let n = text.len()
-    if starts(text, at, "--") { return Piece { from: at, to: line_end(text, at), part: .Comment } }
+    let slashes = kind == .MySql || kind == .ClickHouse
+    // Two minus signs are arithmetic in MySQL unless something empty follows.
+    if b == '#' && (kind == .MySql || (kind == .ClickHouse && (at + 1 >= n || text.byte(at + 1) == ' ' || text.byte(at + 1) == '!'))) { return Piece { from: at, to: line_end(text, at), part: .Comment } }
+    if starts(text, at, "--") && (kind != .MySql || at + 2 >= n || text.byte(at + 2) <= ' ') { return Piece { from: at, to: line_end(text, at), part: .Comment } }
     if starts(text, at, "/*") {
         let i = at + 2
         let deep = 1u64
         while i < n && deep > 0 {
-            if starts(text, i, "*/") { deep -= 1; i += 2 } else if starts(text, i, "/*") { deep += 1; i += 2 } else { i += 1 }
+            if starts(text, i, "*/") { deep -= 1; i += 2 } else if kind == .Postgres && starts(text, i, "/*") { deep += 1; i += 2 } else { i += 1 }
         }
         return Piece { from: at, to: i, part: .Comment }
     }
-    if b == '\'' { return Piece { from: at, to: past_quote(text, at, '\'', false), part: .Text } }
-    if (b == 'e' || b == 'E') && at + 1 < n && text.byte(at + 1) == '\'' {
+    if b == '\'' { return Piece { from: at, to: std.num.min<u64>(past_quote(text, at, '\'', slashes), n), part: .Text } }
+    if kind == .Postgres && (b == 'e' || b == 'E') && at + 1 < n && text.byte(at + 1) == '\'' {
         let to = past_quote(text, at + 1, '\'', true)
         return Piece { from: at, to: if to > n { n } else { to }, part: .Text }
     }
-    if b == '"' { return Piece { from: at, to: past_quote(text, at, '"', false), part: .Name } }
+    if b == '"' { return Piece { from: at, to: std.num.min<u64>(past_quote(text, at, '"', slashes), n), part: if kind == .MySql { .Text } else { .Name } } }
     if b == '`' { return Piece { from: at, to: past_quote(text, at, '`', false), part: .Name } }
     if b == '$' {
         // Postgres can quote with a word of your own between dollar signs.
         let i = at + 1
         while i < n && is_word(text.byte(i)) { i += 1 }
-        let tagged = i < n && text.byte(i) == '$' && !(at + 1 < i && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9')
+        let tagged = (kind == .Postgres || kind == .ClickHouse) && i < n && text.byte(i) == '$' && !(at + 1 < i && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9')
         if tagged {
             let tag = text[at..i + 1].clone()
             let k = i + 1
@@ -449,7 +463,7 @@ pub fn rough(text: str, at: u64) -> Piece {
 }
 
 /// Where each statement begins and ends, without its semicolon. Empty ones are left out.
-pub fn statements(text: str) -> Vec<Piece> {
+pub fn statements(text: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let from = 0u64
     let i = 0u64
@@ -462,7 +476,7 @@ pub fn statements(text: str) -> Vec<Piece> {
     let deep = 0u64
     let ended = false
     while i < text.len() {
-        let p = rough(text, i)
+        let p = rough(text, i, kind)
         let b = text.byte(i)
         // Only what starts with create can hold semicolons of its own.
         if p.part == .Plain && is_word(b) && (!begun || made) {
@@ -494,9 +508,9 @@ pub fn statements(text: str) -> Vec<Piece> {
 }
 
 /// The statement the caret is in or just behind.
-pub fn statement_at(text: str, caret: u64) -> Option<Piece> {
+pub fn statement_at(text: str, caret: u64, kind: bloodql.db.Kind = .Postgres) -> Option<Piece> {
     let found: Option<Piece> = .None
-    for s in statements(text) {
+    for s in statements(text, kind) {
         if found is .None || s.from <= caret { found = .Some(s) }
     }
     found
@@ -890,4 +904,25 @@ test "EDIT-09 lines move, indent, turn into comments and double" {
     assert e.text == "one" && e.caret == 0
     e.drop_lines()
     assert e.text == ""
+}
+
+test "EDIT-10 every engine has its own quotes and comments" {
+    assert statements("select 'it\\'s; one'; select 2", .MySql).len() == 2
+    assert statements("select 'it\\'s; one'; select 2", .ClickHouse).len() == 2
+    assert statements("select 'a\\'; select 2", .Postgres).len() == 2
+    assert statements("select 1 # no; end\n; select 2", .MySql).len() == 2
+    assert statements("select 1 # 2; select 3", .Postgres).len() == 2
+    assert statements("select 5--3; select 1", .MySql).len() == 2
+    assert statements("select 5--3; select 1", .Postgres).len() == 1
+    assert statements("select /* a /* b */ 1; select 2", .MySql).len() == 2
+    assert statements("select /* a /* b */ 1; select 2", .Postgres).len() == 1
+    assert statements("select $$$$a;b$$$$; select 2", .Postgres).len() == 2
+    assert piece("prewhere", 0, .ClickHouse).part == .Keyword && piece("prewhere", 0, .Postgres).part == .Plain
+    assert piece("\"a\"", 0, .MySql).part == .Text && piece("\"a\"", 0, .Postgres).part == .Name
+    for kind in [bloodql.db.Kind.MySql, bloodql.db.Kind.ClickHouse, bloodql.db.Kind.Sqlite] {
+        for text in ["select 'open\\", "\"\\", "'é\\é", "# é", "--", "$$x$$ é"] {
+            let i = 0u64
+            while i < text.len() { let p = piece(text, i, kind); assert p.from == i && p.to > i && p.to <= text.len(); i = p.to }
+        }
+    }
 }

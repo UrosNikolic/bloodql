@@ -1,0 +1,199 @@
+/// The lines under what stands out in a query. `check.blood` says what that is.
+namespace bloodql
+
+/// How many rows are counted at most before a change. More than that is simply a lot.
+const COUNT_MOST: u64 = 1_000_000
+
+pub struct Marks {
+    /// What stands out in the part on screen, by its place in the whole text.
+    spots: Vec<bloodql.check.Spot> = []
+    /// Statements that were looked at already, with their own places.
+    known: Vec<(str, Vec<bloodql.check.Spot>)> = []
+    /// The one whose words are on screen.
+    shows: Option<bloodql.check.Spot> = .None
+    /// The text is new, or the lines on screen are.
+    old: bool = true
+    top: u64 = 0
+    lines: u64 = 0
+    caret: u64 = 0
+    /// Somebody is still in the middle of the word.
+    typing: bool = false
+}
+
+/// The rows a change would touch, counted while somebody reads it.
+pub struct Counts { list: Vec<str> = [], found: Vec<Option<u64>> = [], at: u64 = 0, ticket: u64 = 0 }
+
+priv fn marks_on(s: State) -> bool { s.prefs.check && s.screen == .Queries && s.session != 0 && s.map.loaded && s.has.objects.len() > 0 }
+
+/// Everything that stands out in one statement, by its place in it.
+fn spots_of(s: State, sql: str) -> Vec<bloodql.check.Spot> {
+    let kind = kind_of(s)
+    let out = bloodql.check.names(kind, sql, s.code.text, s.map.whole, s.has)
+    if sql.len() <= bloodql.check.LONGEST {
+        let why = warning(sql, kind)
+        if why != "" { for w in bloodql.complete.words(sql, kind) { out.insert(0, bloodql.check.Spot { from: w.from, to: w.to, said: why.clone(), risky: true }) catch { _ => () }; break } }
+    }
+    out
+}
+
+/// Looks at the statements on screen again when something about them is new.
+fn read_marks(mut s: State) {
+    if !marks_on(s) { if s.marks.spots.len() > 0 || s.marks.shows is .Some(_) { s.marks = Marks {} }; s.marks.old = true; return }
+    if s.marks.old { s.marks.typing = s.marks.known.len() > 0 && s.code.caret != s.marks.caret } else if s.code.caret != s.marks.caret { s.marks.typing = false }
+    // The words go with the first thing somebody does in the text.
+    if s.marks.old || s.code.caret != s.marks.caret || s.marks.top != s.code_top { s.marks.shows = .None }
+    s.marks.caret = s.code.caret
+    if !s.marks.old && s.marks.top == s.code_top && s.marks.lines == s.code_lines { return }
+    s.marks.old = false
+    s.marks.top = s.code_top
+    s.marks.lines = s.code_lines
+    let from = s.layout.start(s.code_top)
+    let to = bloodql.editor.line_end(s.code.text, s.layout.start(s.layout.at_row(s.layout.row(s.code_top) + s.code_lines + 1)))
+    let known: Vec<(str, Vec<bloodql.check.Spot>)> = []
+    let spots: Vec<bloodql.check.Spot> = []
+    for one in s.layout.statements {
+        if one.to < from { continue }
+        if one.from > to { break }
+        let sql = s.code.text[one.from..one.to].clone()
+        let found: Option<Vec<bloodql.check.Spot>> = .None
+        // What stood out may be fine by now, when another statement makes the table.
+        for (text, list) in s.marks.known { if text == sql { if list.len() == 0 { found = .Some([]) }; break } }
+        let list = match found { .Some(l) => l, .None => spots_of(s, sql) }
+        for x in list { spots.push(bloodql.check.Spot { from: x.from + one.from, to: x.to + one.from, ..x.clone() }) }
+        known.push((move sql, move list))
+    }
+    s.marks.known = move known
+    s.marks.spots = move spots
+}
+
+/// Whether a line belongs under this one now. A word that is still being typed is left alone.
+fn mark_shows(s: State, one: bloodql.check.Spot) -> bool { !(s.marks.typing && s.code.caret >= one.from && s.code.caret <= one.to) }
+
+fn spot_at(s: State, at: u64) -> Option<bloodql.check.Spot> {
+    for one in s.marks.spots { if at >= one.from && at < one.to && mark_shows(s, one) { return .Some(one.clone()) } }
+    .None
+}
+
+/// The one the caret is in or right behind.
+fn spot_here(s: State) -> Option<bloodql.check.Spot> {
+    for one in s.marks.spots { if s.code.caret >= one.from && s.code.caret <= one.to { return .Some(one.clone()) } }
+    .None
+}
+
+/// Goes to the next one in the whole text, or the one before.
+fn spot_step(mut s: State, by: i64) {
+    if !marks_on(s) { return }
+    let all: Vec<bloodql.check.Spot> = []
+    for one in s.layout.statements { for x in spots_of(s, s.code.text[one.from..one.to].clone()) { all.push(bloodql.check.Spot { from: x.from + one.from, to: x.to + one.from, ..x.clone() }) } }
+    if all.len() == 0 { tell(mut s, "Nothing stands out here"); return }
+    let next = 0u64
+    // The nearest one on that side, or the first from the other end.
+    let near: Option<u64> = .None
+    let first = 0u64
+    for i in 0..all.len() {
+        let at = all[i].from
+        if by > 0 { if at < all[first].from { first = i } } else if at > all[first].from { first = i }
+        if (by > 0 && at > s.code.caret) || (by < 0 && at < s.code.caret) { match near { .None => near = .Some(i), .Some(k) => if (by > 0) == (at < all[k].from) { near = .Some(i) } } }
+    }
+    next = near ?? first
+    let _ = s.code.single()
+    s.code.put(all[next].from, false)
+    follow(mut s)
+    s.marks.typing = false
+    s.marks.caret = s.code.caret
+    s.marks.shows = .Some(all[next].clone())
+}
+
+/// Writes what was meant. Says whether there was something to write.
+fn spot_fix(mut s: State) -> bool {
+    let .Some(one) = spot_here(s) else { return false }
+    if one.fix == "" { return false }
+    let _ = s.code.single()
+    s.code.exchange(one.from, one.to, one.fix)
+    follow(mut s)
+    true
+}
+
+/// Where a box of this size stands under a word of the editor, unless the word is out of sight.
+fn under_word(s: State, from: u64, wide: f32, tall: f32, mut v: ui.View<Msg>) -> Option<(f32, f32)> {
+    let body: view str = s.code.text
+    if from > body.len() { return .None }
+    let start = bloodql.editor.line_start(body, from)
+    let shown = bloodql.editor.along(body, start, s.code_left)
+    let (row_at, first) = (s.layout.row(s.layout.line(from)), s.layout.row(s.code_top))
+    if from < shown || row_at < first || row_at >= first + s.code_lines { return .None }
+    let side = RAIL_W + 1.0 + (if s.sidebar { SIDE_W + EDGE } else { 0.0 })
+    let x = side + gutter_w(s) + v.measure_text(body[shown..from], code_font())
+    let above = top_h() + BAR_H + 9.0 + (row_at - first).to_f32() * LINE_H
+    let left = std.num.max<f32>(std.num.min<f32>(x, v.vp().w - wide - 12.0), 8.0)
+    .Some((left, if above + LINE_H + 4.0 + tall > v.vp().h - 8.0 && above - tall - 4.0 > 0.0 { above - tall - 4.0 } else { above + LINE_H + 4.0 }))
+}
+
+fn spot_box(s: State, one: bloodql.check.Spot, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let words = ink(mut v, 12.5, bloodql.theme.SANS, t.ink)
+    let wide = v.measure_text(one.said, ui.Font.sized(12.5, bloodql.theme.SANS)) + 24.0
+    let .Some((left, top)) = under_word(s, one.from, wide, 30.0, mut v) else { return }
+    let box = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 6.0) })
+    v.col("spot-place", ui.Box { h: .Fill, pad: ui.Insets { left: std.num.max<f32>(left - 11.0, 8.0), top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("spot", ui.Box { w: .Hug, h: .Hug, style: box }) { mut v => v.text("text", one.said, words) }
+    }
+}
+
+/// Counts what the waiting changes would touch, one after another. Nothing waits for it.
+fn count_changes(mut s: State) needs { bloodql.db.Engines } {
+    if !s.confirm {
+        if s.counts.ticket != 0 { bloodql.db.Engines.cancel(s.session, s.counts.ticket) }
+        if s.counts.list.len() > 0 { s.counts = Counts {} }
+        return
+    }
+    if s.counts.list == s.running { return }
+    if s.counts.ticket != 0 { bloodql.db.Engines.cancel(s.session, s.counts.ticket) }
+    s.counts = Counts { list: s.running.clone() }
+    for _one in s.running { s.counts.found.push(.None) }
+    count_next(mut s)
+}
+
+/// The query that counts one of them, or nothing when that is not possible.
+fn count_query(s: State, i: u64) -> str {
+    // Only the session with the open transaction sees what is not committed yet.
+    if s.pending > 0 && s.by_hand { return "" }
+    bloodql.check.counted(s.running[i], kind_of(s), COUNT_MOST)
+}
+
+priv fn count_next(mut s: State) needs { bloodql.db.Engines } {
+    let values = blank_values(s)
+    while s.counts.at < s.running.len() {
+        let sql = count_query(s, s.counts.at)
+        if sql != "" {
+            if (try bloodql.params.bound(sql, kind_of(s), values)).ok() is .Some(b) { s.counts.ticket = ask(mut s, b.statement.clone(), 1); return }
+        }
+        s.counts.at += 1
+    }
+}
+
+fn count_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    s.counts.ticket = 0
+    let i = s.counts.at
+    if done.status == .Ok && done.rows == 1 && i < s.counts.found.len() { if bloodql.db.cell(done.handle, 0, 0) is .Some(n) { s.counts.found[i] = (try std.num.parse_u64(n)).ok() } }
+    s.counts.at += 1
+    if s.confirm && s.counts.list == s.running { count_next(mut s) }
+}
+
+/// What the count of one change says, or nothing when it cannot be counted.
+fn count_words(s: State, i: u64) -> str {
+    if i >= s.counts.found.len() || count_query(s, i) == "" { return "" }
+    let .Some(n) = s.counts.found[i] else { return if i >= s.counts.at { "Counting the rows…" } else { "" } }
+    let does = if takes_rows(s.running[i], kind_of(s)) { "Deletes" } else { "Changes" }
+    if n == 0 { return "$does no rows" }
+    if n > COUNT_MOST { return "$does more than ${bloodql.data.grouped(COUNT_MOST)} rows" }
+    "$does ${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }}"
+}
+
+priv fn takes_rows(sql: str, kind: bloodql.db.Kind) -> bool {
+    let all = words(sql, kind)
+    if all.len() == 0 { return false }
+    if all[0] == "delete" { return true }
+    if all[0] != "alter" { return false }
+    for w in all { if w == "delete" { return true }; if w == "update" { return false } }
+    false
+}

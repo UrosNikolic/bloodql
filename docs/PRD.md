@@ -241,7 +241,8 @@ The diagram is a working view of the schema, not a picture of it. It opens alrea
 | Q8 | Results behave like the row grid, and can be edited when each row traces back to one table. | The app says why when a result cannot be edited. |
 | Q9 | Results show as a table, a chart or text. Pin a result to compare it with the next run. | A comparison marks added, removed and changed rows. |
 | Q10 | Parameters such as `:country` become fields above the result, with types, defaults and lists. | Values are sent as parameters, never pasted into the text. |
-| Q11 | A plan view for `explain` as a tree with time, rows, estimates and the slowest step marked. | PostgreSQL, MySQL, SQLite and ClickHouse each show their own plan. |
+| Q11 | A plan view for `explain` as a tree with time, rows, estimates and the slowest step marked. Above it stands, in plain words, what makes the statement slow, why, and what helps, with the biggest saving first. A fix is ready to run, such as an index, new statistics or another way to write the statement. Every step says what it does when somebody asks. | PostgreSQL, MySQL, SQLite and ClickHouse each show their own plan. Every finding is checked against a real server on which the fix is applied and the time measured again. Nothing is claimed about a plan that was not measured. |
+| Q11a | Two plans of one statement side by side, before and after a change, with what became faster and slower. | A plan can be kept, and the next one is compared with it. |
 | Q12 | Format SQL in the style you choose. Check SQL while typing for unknown names and risky statements. | Formatting never changes what a query does. |
 | Q13 | An `update` or `delete` without a `where` asks first, and shows how many rows it would touch. | Applies to people and agents alike. |
 
@@ -432,7 +433,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | --- | --- |
 | O1 | Running queries with user, time, state and what they wait for. Cancel or end a session. |
 | O2 | A lock view that shows who blocks whom, as a chain. |
-| O3 | Slow queries from `pg_stat_statements`, the MySQL performance schema and the ClickHouse query log, with total time, calls and average. |
+| O3 | A query analyzer for the whole database, from `pg_stat_statements`, the MySQL performance schema and the ClickHouse query log. The statements that cost the most stand first, with total time, share of all time, calls, average, slowest, rows read for each row given, and reads from disk. Each opens as a query with its plan and findings. When the server does not record this yet, the app says how to turn it on. |
 | O4 | Size and growth by table and index, dead rows, replication delay, merges and part counts. |
 | O5 | Users, roles and grants, viewed and edited through the review window. |
 | O6 | Vacuum, analyze, reindex, optimize and integrity check, each with a note on what it locks. |

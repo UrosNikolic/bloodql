@@ -14,7 +14,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = os.path.join(ROOT, "build", "regression")
 # These need a clean machine or a Mac. The Mac workflow on GitHub runs them for every pull request.
-ON_GITHUB = {"SETUP-01", "MAC-01"}
+ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RENEW-19"}
 ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 
@@ -69,7 +69,7 @@ def schedule_checks():
     built = run("bin/build")
     out = []
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01")]):
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/packages.py", "PACK-03")]):
             told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
             log = built.stdout[-2000:] + ran.stdout + ran.stderr
             out += [(name, title, state == "pass", log) for name, state, title in told]
@@ -83,7 +83,7 @@ def speed_checks():
     """What is timed inside a test. Other tests on the same processor would be measured with it."""
     results = []
     for path in ALONE:
-        ran = run("sh", "-c", f". bin/env && blood test {path}")
+        ran = run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
         with open(os.path.join(ROOT, path)) as f:
             named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
         results += [(name, title, ours_passed(ran), ran.stdout + ran.stderr) for name, title in named]
@@ -145,7 +145,7 @@ def database_checks():
     def test(path):
         if path == "app/secret_tests.blood":
             return path, run(sys.executable, "tools/private.py")
-        return path, run("sh", "-c", f". bin/env && blood test {path}")
+        return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
     # This one drops and makes again what others look at in the same databases, so it runs on its own.
     alone = "app/objects_tests.blood"
@@ -217,7 +217,7 @@ def main():
     for r in sorted(results, key=lambda r: (r["state"] != "FAIL", r["scenario"])):
         value = f", {r['value']} {r['unit']} against {r['limit']}".replace("  ", " ") if "value" in r else ""
         lines.append(f"| {r['scenario']} | {r['name']} | {r['state']}{value} |")
-    lines += ["", f"Not run here: {', '.join(sorted(ON_GITHUB))}. The Mac workflow on GitHub runs them."]
+    lines += ["", f"Not run here: {', '.join(sorted(ON_GITHUB))}. The workflows on GitHub run them."]
     for r in results:
         if r["state"] == "FAIL" and r.get("log"):
             lines += ["", f"## {r['scenario']}", "", "```", r["log"].strip()[-4000:], "```"]

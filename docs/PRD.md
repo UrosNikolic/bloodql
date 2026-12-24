@@ -711,11 +711,11 @@ Each of these runs on every supported version of PostgreSQL, MySQL, SQLite and C
 
 | ID | Requirement |
 | --- | --- |
-| R1 | macOS gets a signed and notarized `.dmg` and a Homebrew cask. |
-| R2 | Linux gets AppImage, `.deb`, `.rpm`, an AUR package and a tarball. |
-| R3 | Updates are signed, small, installed on the next start, and can be rolled back. Package manager installs leave updates to the package manager. |
+| R1 | macOS gets a signed and notarized `.dmg`, a zip and a Homebrew cask. One line in a terminal installs it as well. |
+| R2 | Linux gets a tarball with an installer, AppImage, `.deb`, `.rpm` and an AUR package. One line in a terminal installs it for one user, without a password. It runs on systems from 2022 on. |
+| R3 | The app looks for a new version a few seconds after it opened and every four hours. It fetches it in the background, checks the signature, tries it out, and shows one small button. A click restarts into it with the same table open. Left alone, it is there at the next start. One click goes back. A version that turned out bad can be called back from here. Package manager installs leave updates to the package manager. |
 | R4 | A release builds from a tag with one command, and lists every included library and licence. |
-| R5 | Stable and preview versions can be installed side by side. |
+| R5 | Stable and preview versions can be installed side by side, and Settings say which kind of version the app takes. |
 | R6 | Settings and project files from an older version always open in a newer one. |
 | R7 | Documentation covers every feature, works offline, and opens from the place you need it. |
 | R9 | The source is on GitHub under MIT, with a guide for contributors, a code of conduct, a way to report security problems privately, and public regression reports. |

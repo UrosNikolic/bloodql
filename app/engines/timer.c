@@ -76,6 +76,23 @@ void bql_told(const uint8_t *title, uint64_t title_len, const uint8_t *body, uin
 
 void bql_reveal(const uint8_t *path, uint64_t len) { apart(reveal_main, path, len, (const uint8_t *)"", 0); }
 
+static void *visit_main(void *arg) {
+    Words *w = arg;
+#ifdef __APPLE__
+    const char *args[] = { "/usr/bin/open", w->a, NULL };
+#else
+    const char *args[] = { "xdg-open", w->a, NULL };
+#endif
+    run_program(args, NULL, NULL);
+    free(w->a);
+    free(w->b);
+    free(w);
+    return NULL;
+}
+
+// Only a page of the web, so nothing else can be started this way.
+void bql_visit(const uint8_t *url, uint64_t len) { if (len > 8 && memcmp(url, "https://", 8) == 0) apart(visit_main, url, len, (const uint8_t *)"", 0); }
+
 uint32_t bql_is_mac(void) {
 #ifdef __APPLE__
     return 1;

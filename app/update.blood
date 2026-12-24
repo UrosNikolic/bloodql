@@ -141,6 +141,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
+        if renew_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if sweep_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if door_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if gather_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
@@ -444,12 +445,13 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
     if s.leaving is .None { if desks_lost(s, msg).len() > 0 { s.leaving = .Some(Leaving { then: msg.clone() }); s.pop = .None; return } }
     match move msg {
         .Talk(what) => asker_do(mut s, move what, mut c)
+        .Renew(does) => renew_do(mut s, does, mut c)
         .Hunt(what) => hunt_do(mut s, move what, mut c)
         .InList => in_list(mut s, mut c)
         .HandOn(on) => { s.hand = on; tell(mut s, if on { "Changes in this tab wait for a commit" } else { "Changes in this tab are kept right away" }) }
         .EndOpen(keep) => end_open(mut s, keep)
         .LeaveWith(keep) => leave_with(mut s, keep)
-        .LeaveStay => s.leaving = .None
+        .LeaveStay => { s.leaving = .None; s.renew.going = 0 }
         .Guard(level) => set_guard(mut s, level)
         .Reveal => reveal(mut s, true)
         .Conceal => reveal(mut s, false)
@@ -990,6 +992,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.boards.choosing { s.boards.choosing = false; s.note = "" }
             s.review = false
             s.quitting = false
+            s.renew.going = 0
             s.confirm = false
         }
         .Connect => connect(mut s)
@@ -1325,6 +1328,8 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Quit => {
             keep_query(mut s)
             keep_board(mut s)
+            // An update can wait for work that goes on. Nobody has to give that up for it.
+            if jobs_going(s) > 0 && s.renew.going != 0 { s.renew.going = 0; tell(mut s, "Something is still being written. The new version waits until that is done."); return }
             if jobs_going(s) > 0 && !s.quit_twice {
                 s.quit_twice = true
                 tell(mut s, unfinished(s))
@@ -1385,11 +1390,41 @@ fn sample(mut s: State, rows: u64) needs { bloodql.db.Engines } {
     list_tables(mut s)
 }
 
+/// Says once which version runs now.
+priv fn say_version(mut s: State, before: str) {
+    tell(mut s, if bloodql.news.newer(before, bloodql.news.VERSION) { "Back on ${bloodql.news.VERSION}" } else { "Updated to ${bloodql.news.VERSION}" })
+    s.greeting = s.undone_count
+    if s.news.len() > 0 { if s.undone.take() is .Some(was) { let u = was; u.news = true; s.undone = .Some(move u) } }
+}
+
+/// Starts the version that waits, when there is one. It comes back only when there is none.
+priv fn renew_first(s: State) needs { bloodql.db.Engines } {
+    if s.renew.can != 0 || s.renew.ready == "" || s.prefs.updates == "off" { return }
+    if bloodql.db.Engines.renew(s.renew.home, bloodql.news.VERSION, 0) == 1 { bloodql.db.Engines.again(s.renew.home, "") }
+}
+
+/// Puts the version that waits in place once the window is gone, and starts it when somebody asked for that.
+priv fn renew_last(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    if s.renew.can != 0 { return }
+    let going = s.renew.going
+    if going == 2 {
+        // The version that is left here stays away until there is a newer one.
+        s.prefs.updates_skip = bloodql.news.VERSION
+        let _ = bloodql.settings.save(s.folder, s.prefs)
+        let _ = bloodql.db.Engines.renew(s.renew.home, bloodql.news.VERSION, 1)
+    } else if s.renew.ready != "" && s.prefs.updates != "off" { let _ = bloodql.db.Engines.renew(s.renew.home, bloodql.news.VERSION, 0) }
+    if going == 0 { return }
+    bloodql.store.write_private("${s.folder}/resume.txt", renew_mark(s))
+    bloodql.db.Engines.finish()
+    bloodql.db.Engines.again(s.renew.home, "--resume")
+}
+
 /// `bloodql [--rows N] [--auto-scroll]`
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = 0u64
     let auto = 0i64
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "--version" { let _ = (try std.sys.Stdio.write_out(std.bytes.of_str("BloodQL ${bloodql.news.VERSION}\n").view_of())).ok(); return 0 }
     if args.len() > 1 && args[0] == "mcp" && args[1] == "--http" { return provide { bloodql.db.Engines } { bloodql.agents.listen(bloodql.store.folder(), args) } }
     if args.len() > 0 && args[0] == "mcp" {
         provide { bloodql.db.Engines, bloodql.picture.Pictures } { bloodql.agents.serve(bloodql.store.folder(), bloodql.store.downloads(bloodql.store.folder()), bloodql.store.home(), bloodql.timers.here(), args.len() > 1 && args[1] == "--gate") }
@@ -1439,14 +1474,31 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         if rows > 0 { sample(mut state, rows) }
         listen(mut state)
         state.program = bloodql.db.program()
+        renew_start(mut state, std.sys.Env.var_non_empty("BLOODQL_UPDATES"), std.sys.Env.var_non_empty("BLOODQL_UPDATES_KEY"))
+        if args.len() == 0 || args[0] == "--resume" { renew_first(state) }
+        if state.renew.can != 1 { state.news = renew_notes(state) }
+        let was = ""
+        if state.prefs.version != bloodql.news.VERSION {
+            let before = state.prefs.version.clone()
+            state.prefs.version = bloodql.news.VERSION
+            let _ = bloodql.settings.save(state.folder, state.prefs)
+            if before != "" { was = before }
+        }
+        if args.len() > 0 && args[0] == "--resume" {
+            let mark = "${state.folder}/resume.txt"
+            renew_return(mut state, std.sys.Fs.read_text(mark) catch { _ => "" })
+            std.sys.Fs.remove(mark) catch { _ => () }
+        }
+        if was != "" { say_version(mut state, was) }
         state.timers = bloodql.timers.here()
         {
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
             defer r.close()
-            r.font(bloodql.theme.SANS, "assets/fonts/IBMPlexSans-Regular.ttf")
-            r.font(bloodql.theme.SANS_MEDIUM, "assets/fonts/IBMPlexSans-Medium.ttf")
-            r.font(bloodql.theme.SANS_SEMIBOLD, "assets/fonts/IBMPlexSans-SemiBold.ttf")
-            r.font(bloodql.theme.MONO, "assets/fonts/IBMPlexMono-Regular.ttf")
+            let fonts = bloodql.picture.fonts()
+            r.font(bloodql.theme.SANS, "$fonts/IBMPlexSans-Regular.ttf")
+            r.font(bloodql.theme.SANS_MEDIUM, "$fonts/IBMPlexSans-Medium.ttf")
+            r.font(bloodql.theme.SANS_SEMIBOLD, "$fonts/IBMPlexSans-SemiBold.ttf")
+            r.font(bloodql.theme.MONO, "$fonts/IBMPlexMono-Regular.ttf")
             let buffer = std.bytes.Bytes.zeroed(1_048_576)
             let wake = bloodql.db.Engines.wake_fd()
             bloodql.db.Engines.shows_questions()
@@ -1472,6 +1524,9 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                     if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
                     if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
                     if s.current is .Some(c) { if c.lock != 0 && s.door is .None && s.session != 0 { sh.every("lock", std.time.millis(5000), .LockTick) } }
+                    // What a new version says goes away by itself, like everything that is said later.
+                    if s.undone is .Some(u) { if u.number == s.greeting { sh.every("greeting", std.time.millis(8_000), .UndoneOver(u.number)) } }
+                    if renews(s) { sh.every("renew ${s.renew.looks}", std.time.millis(renew_rest(s)), .Renew(.Look(false))) }
                     if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("jobs", std.time.millis(120), .JobStep) }
                     if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
                     if s.prefs.motion && asker_shows(s) && asker_busy(s) { sh.every("thinking", std.time.millis(160), .Talk(.Step)) }
@@ -1498,6 +1553,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
             }
             if r.open_error_count() > 0 { return 2 }
         }
+        renew_last(mut state)
         // The window is gone by now, so nobody waits for what still has to be cleared away.
         bloodql.db.Engines.finish()
     }

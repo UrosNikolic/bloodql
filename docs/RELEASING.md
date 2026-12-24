@@ -1,0 +1,20 @@
+# Releasing a version
+
+1. Set `VERSION` in `app/news.blood` and write what is new in `docs/releases/VERSION.md`, one point on each line that begins with a dash.
+2. Run `bin/regression`. Everything has to pass.
+3. Merge, then tag it with `git tag v1.2.0 && git push origin v1.2.0`. GitHub builds the packages for Linux and for a Mac.
+4. Run `bin/release publish`. It fetches those packages, puts them into the bucket, and signs the list last. From then on every app offers the update.
+
+A version with a dash, such as `1.2.0-preview.1`, only goes to people who chose Preview.
+
+If a version turns out to be bad, run `bin/release back 1.1.0`. Whoever has the bad one goes back by itself.
+
+The files of a version never change. A mistake gets a new number.
+
+## The key
+
+The app only believes a list that was signed with one key. It is in `~/.config/bloodql-release/key.pem` on the computer that releases, and nowhere else. Keep a copy somewhere safe. Without it no app that is out there would take an update again, and everybody would have to download the next version by hand. Whoever gets hold of it can send updates to everybody.
+
+## Trying it out
+
+`tools/updates.py` updates a real package from a server on this computer. `bin/release publish --local FOLDER --files build/release` fills a stand-in of the bucket that `wrangler dev --persist-to FOLDER` serves.

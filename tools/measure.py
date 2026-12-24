@@ -54,10 +54,11 @@ def check(scenario, name, value, limit, unit, for_now=None):
     print(f"{state:<5} {scenario:<10} {name:<42} {value:>7} {unit}  (at most {limit})", flush=True)
 
 
-def confirm(scenario, name, passed):
+def confirm(scenario, name, passed, saw=None):
+    """Writes down one result. `saw` is what was there instead, for when it fails."""
     state = "pass" if passed else "FAIL"
-    results.append({"scenario": scenario, "name": name, "state": state})
-    print(f"{state:<5} {scenario:<10} {name}", flush=True)
+    results.append({"scenario": scenario, "name": name, "state": state} | ({} if passed or saw is None else {"saw": repr(saw)[:400]}))
+    print(f"{state:<5} {scenario:<10} {name}" + ("" if passed or saw is None else f"\n      it saw {saw!r:.400}"), flush=True)
 
 
 class Display:
@@ -2209,7 +2210,7 @@ def keys_and_plans(display, mouse, system, env):
         write("j")
         control("c")
         picture("vim-filter")
-        confirm("VIM-31", "Enter and Escape in the filter give the keys back to the rows", first.strip() == "Customer 43" and clipboard().strip() == "Customer 44")
+        confirm("VIM-31", "Enter and Escape in the filter give the keys back to the rows", (first.strip(), clipboard().strip()) == ("Customer 43", "Customer 44"), (first, clipboard()))
         control("2")
         mouse.click(130, 149)
         time.sleep(0.6)
@@ -2619,7 +2620,7 @@ def an_agent_at_work(display, mouse, system, env):
             waits.join(3)
             confirm("AGENT-01", "A connection an agent prepared is saved once a person adds the password", bool(said) and said[0] and '"Shop"' in agent.call("list_connections")[1])
             confirm("AGENT-02", "A new connection is closed to agents", not agent.call("run_query", connection="Shop", sql="select 1")[0])
-            click(33, 275)
+            click(*AGENTS_SCREEN)
             picture("agent-page")
             # Read, then ask to change.
             click(*AGENT_READS)
@@ -2651,7 +2652,7 @@ def an_agent_at_work(display, mouse, system, env):
             red = display.picture().area(330, 100, 1400, 400)
             picture("agent-board-window")
             confirm("BOARD-13", "A board an agent saves shows in the open window, and follows every change", saved[0] and saved_again[0] and before != after and after != red)
-            click(33, 275)
+            click(*AGENTS_SCREEN)
             ask("create schema next; create table next.people (id int primary key, name text, age int); create table next.teams (id int primary key)")
             which = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public")
             differ = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public", with_schema="next")
@@ -2941,6 +2942,7 @@ def starting(display):
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
 SERVER_SCREEN = (33, 297)
+AGENTS_SCREEN = (33, 349)
 SERVER_COPY = (1202, 299)
 QUERIES_SCREEN = (33, 193)
 BOARD_EDIT = (1395, 68)

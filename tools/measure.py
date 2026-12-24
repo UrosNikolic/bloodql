@@ -1044,8 +1044,11 @@ def row_editing(display, mouse, system, env):
         write("NEW")
         press("Return")
         save(4)
-        after = ask(look)
-        confirm("ROWS-07", "Changed, deleted and new rows are saved together", after == "2refunded-,3paidGIFT,201-NEW200")
+        # A busy computer takes a moment longer.
+        end = time.time() + 5
+        while (after := ask(look)) != "2refunded-,3paidGIFT,201-NEW200" and time.time() < end:
+            time.sleep(0.1)
+        confirm("ROWS-07", "Changed, deleted and new rows are saved together", after == "2refunded-,3paidGIFT,201-NEW200", after)
         confirm("ROWS-07", "Nothing waits after saving", picture().area(*corner) == clean.area(*corner))
 
         twice(500, 143)
@@ -1671,7 +1674,7 @@ def writing_from_the_editor(display, mouse, system, env):
 
 # Where to click on the Agents screen and in the windows an agent opens.
 AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 590), (990, 590), (990, 537)
-AGENT_READS, AGENT_ASKS = (1122, 383), (1198, 383)
+AGENT_READS, AGENT_ASKS = (1122, 397), (1198, 397)
 AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
 
 

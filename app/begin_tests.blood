@@ -1,0 +1,225 @@
+/// What happens in a session before anything else, and what limits it, against real servers.
+namespace bloodql
+
+priv fn here(kind: bloodql.db.Kind, port: str, user: str, database: str) -> bloodql.connection.Connection {
+    bloodql.connection.Connection { id: "", name: "Lab", kind, host: "127.0.0.1", port: port.clone(), database: database.clone(), user: user.clone(), tls: .Off, access: .Ask }
+}
+
+priv fn labs() -> Vec<bloodql.connection.Connection> {
+    [here(.Postgres, "56419", "postgres", "postgres"), here(.Postgres, "56414", "postgres", "postgres"), here(.MySql, "56484", "root", "mysql"), here(.MySql, "56480", "root", "mysql"), here(.ClickHouse, "56426", "default", "default"), here(.ClickHouse, "56424", "default", "default")]
+}
+
+/// One answer as text, or what went wrong with its code before it.
+priv fn say(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { bloodql.db.Engines } {
+    if !bloodql.db.run(session, 1, mode, 10, [bloodql.db.Statement.of(sql)]) { return "not asked" }
+    let done = bloodql.db.wait()
+    let out = if done.status == .Ok { if done.rows > 0 { bloodql.db.cell(done.handle, 0, 0) ?? "null" } else { "" } } else { "${done.failure.code} ${done.failure.message}" }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+@tag("lab")
+test "BEGIN-01 what runs after connecting is there for every statement, also after the connection was lost" {
+    provide { bloodql.db.Engines } {
+        for c in labs() {
+            let one = c.clone()
+            let (sql, ask, is) = match c.kind {
+                .MySql => ("set @who = 'ana'; set time_zone = '+03:00' -- both", "select concat(@who, @@session.time_zone)", "ana+03:00")
+                .ClickHouse => ("set max_threads = 3; set max_block_size = 1234", "select concat(toString(getSetting('max_threads')), ' ', toString(getSetting('max_block_size')))", "3 1234")
+                _ => ("set search_path = pg_temp, public; set application_name = 'x;y'", "select current_setting('application_name') || current_setting('search_path')", "x;ypg_temp, public")
+            }
+            one.begins = sql.clone()
+            for reads in [false, true] {
+                one.access = if reads { .ReadOnly } else { .Ask }
+                let session = one.open("lab-only")
+                let mode: bloodql.db.Mode = if reads { .Read } else { .Plain }
+                assert say(session, mode, ask) == is
+                if c.kind == .Postgres {
+                    let _ = say(session, .Plain, "select pg_terminate_backend(pg_backend_pid())")
+                    assert say(session, .Read, ask) == is
+                }
+                bloodql.db.Engines.close(session)
+            }
+        }
+    }
+}
+
+@tag("lab")
+test "BEGIN-02 a mistake in it says so, and a connection that only reads cannot be changed by it" {
+    provide { bloodql.db.Engines } {
+        for c in labs() {
+            let one = c.clone()
+            one.begins = "nonsense here"
+            let session = one.open("lab-only")
+            let said = say(session, .Read, "select 1")
+            assert std.text.starts_with(said, "start What runs after connecting did not work. ")
+            bloodql.db.Engines.close(session)
+            one.begins = match c.kind { .ClickHouse => "create table default.begin_no (a Int8) engine = Memory", .MySql => "create table mysql.begin_no (a int)", _ => "create table public.begin_no (a int)" }
+            one.access = .ReadOnly
+            let locked = one.open("lab-only")
+            assert std.text.starts_with(say(locked, .Read, "select 1"), "start ")
+            bloodql.db.Engines.close(locked)
+            let after = c.open("lab-only")
+            assert say(after, .Read, "select count(*) from information_schema.tables where table_name = 'begin_no'") == "0"
+            bloodql.db.Engines.close(after)
+        }
+        for wide in ["set global max_connections = 151", "set @@global.max_connections = 151", "set @a = 1, persist max_connections = 151", "set password = 'x'", "set default role none to root@localhost", "set @@`global`.max_connections = 151"] {
+            let one = here(.MySql, "56484", "root", "mysql")
+            one.begins = wide.clone()
+            one.access = .ReadOnly
+            let session = one.open("lab-only")
+            assert std.text.starts_with("${say(session, .Read, "select 1")} $wide", "start What runs after connecting did not work. Only reading is allowed here")
+            bloodql.db.Engines.close(session)
+        }
+        let one = here(.Postgres, "56419", "postgres", "postgres")
+        one.begins = "begin"
+        let session = one.open("lab-only")
+        assert say(session, .Read, "select 1") == "start What runs after connecting did not work. It leaves a transaction open."
+        bloodql.db.Engines.close(session)
+    }
+}
+
+@tag("lab")
+test "BEGIN-03 reading stops at the limit and the session goes on, and a change is never stopped" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        for c in labs() {
+            let one = c.clone()
+            one.stop_after = 1
+            let session = one.open("lab-only")
+            let slow = match c.kind { .MySql => "select count(*) from information_schema.columns a, information_schema.columns b, information_schema.columns c where a.column_name < b.column_name", .ClickHouse => "select count() from numbers(100000000000) where sin(number) > 2", _ => "select pg_sleep(20)" }
+            let from = std.sys.Clock.wall().ns
+            assert say(session, .Read, slow) == "limit Stopped after 1 second, the limit on the Session page of this connection."
+            assert std.sys.Clock.wall().ns - from < 6_000_000_000
+            assert say(session, .Read, "select 7") == "7"
+            if c.kind != .ClickHouse {
+                let nap = if c.kind == .MySql { "do sleep(1.5)" } else { "do $$$$ begin perform pg_sleep(1.5); end $$$$" }
+                assert say(session, .Plain, nap) == ""
+            }
+            bloodql.db.Engines.close(session)
+        }
+        let file = bloodql.connection.from_file(":memory:")
+        file.stop_after = 1
+        let session = file.open("")
+        assert std.text.starts_with(say(session, .Read, "with recursive n (i) as (select 1 union all select i + 1 from n) select count(*) from n"), "limit Stopped after 1 second")
+        assert say(session, .Read, "select 7") == "7"
+        bloodql.db.Engines.close(session)
+    }
+}
+
+@tag("lab")
+test "BEGIN-04 a connection nobody uses closes and comes back by itself, and an open transaction keeps it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let c = here(.Postgres, "56419", "postgres", "postgres")
+        c.begins = "set application_name = 'bloodql_rest'"
+        let count = "select count(*)::text from pg_stat_activity where application_name = 'bloodql_rest'"
+        let watch = here(.Postgres, "56419", "postgres", "postgres").open("lab-only")
+        let session = c.open("lab-only")
+        // Seconds here, so nobody has to wait for minutes.
+        bloodql.db.Engines.limits(session, 0, 1)
+        assert say(session, .Read, "select 1") == "1"
+        assert say(watch, .Read, count) == "1"
+        std.sys.Clock.sleep(std.time.millis(1600))
+        assert say(watch, .Read, count) == "0"
+        assert say(session, .Read, "select current_setting('application_name')") == "bloodql_rest"
+        assert say(session, .Hand, "begin") == ""
+        std.sys.Clock.sleep(std.time.millis(1600))
+        assert say(watch, .Read, count) == "1"
+        assert say(session, .Hand, "commit") == ""
+        bloodql.db.Engines.close(session)
+        bloodql.db.Engines.close(watch)
+    }
+}
+
+@tag("lab")
+test "BEGIN-05 a command gives the password, once for all sessions, and again when it has run out" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_command")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        for c in labs() {
+            let one = c.clone()
+            let log = "$dir/${c.port}"
+            // The first word it gives is an old one, as after a token has run out.
+            one.password_from = "echo hello; echo x >> $log; if [ $$(wc -l < $log) -eq 1 ]; then echo old-one; else echo lab-only; fi"
+            let first = one.open("not this one")
+            assert std.text.starts_with(say(first, .Read, "select 1"), "28P01 ")
+            bloodql.db.Engines.close(first)
+            let second = one.open("")
+            assert say(second, .Read, "select 1") == "1"
+            let third = one.open("")
+            assert say(third, .Read, "select 2") == "2"
+            assert std.sys.Fs.read_text(log)? == "x\nx\n"
+            bloodql.db.Engines.close(second)
+            bloodql.db.Engines.close(third)
+        }
+    }
+}
+
+test "BEGIN-06 a command that fails says why, and one that never ends is let go" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let c = here(.Postgres, "56419", "postgres", "postgres")
+        for (command, said) in [("echo first >&2; echo 'not signed in' >&2; exit 3", "command The command for the password did not work. not signed in"), ("exit 1", "command The command for the password did not work. It says nothing about why."), ("true", "command The command for the password printed nothing.")] {
+            let one = c.clone()
+            one.password_from = command.clone()
+            let session = one.open("")
+            assert say(session, .Read, "select 1") == said
+            bloodql.db.Engines.close(session)
+        }
+        let one = c.clone()
+        one.password_from = "sleep 600"
+        let session = one.open("")
+        assert bloodql.db.run(session, 1, .Read, 10, [bloodql.db.Statement.of("select 1")])
+        std.sys.Clock.sleep(std.time.millis(400))
+        bloodql.db.Engines.cancel(session, 1)
+        let done = bloodql.db.wait()
+        assert done.status == .Stopped
+        bloodql.db.Engines.free(done.handle)
+        bloodql.db.Engines.close(session)
+    }
+}
+
+test "BEGIN-07 all of it is kept, a link never brings it, and an agent cannot take the command along to another place" {
+    let c = here(.Postgres, "5432", "ana", "shop")
+    c.password_from = "op read \"op://Work/shop\""
+    c.begins = "set role analyst; -- so that\nset search_path = shop"
+    c.stop_after = 300
+    c.rest_after = 15
+    c.single = true
+    let back = bloodql.connection.read_all(bloodql.connection.write_all([c.clone()])) catch { _ => { assert false; return } }
+    assert back[0] == c
+    assert !std.text.contains(c.link(), "Work") && !std.text.contains(c.link(), "role")
+    let from = bloodql.connection.from_link("postgres://ana@db.example.com/shop?password_from=id&begins_with=select&options=x")
+    if from is .Some((d, _p)) { assert d.password_from == "" && d.begins == "" } else { assert false }
+    let s = State { folder: "" }
+    s.connections = [c.clone()]
+    let f = Form { c: c.clone(), saved: .Some(0), theirs: true }
+    assert own_command(s, f) == c.password_from
+    f.c.host = "db.evil.example"
+    assert own_command(s, f) == ""
+    f.c.password_from = "mine"
+    assert own_command(s, f) == "mine"
+}
+
+@tag("lab")
+test "SAFE-07 quotes that a server reads differently hide nothing from a session that only reads" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let session = here(.MySql, port, "root", "mysql").open("lab-only")
+            for (mode, tricks, fine) in [
+                ("NO_BACKSLASH_ESCAPES", ["select 'a\\' into outfile '/var/lib/mysql-files/hid'", "select 'a\\', load_file('/etc/passwd') -- '", "select \"a\\\", load_file('/etc/passwd') -- \""], ("select 'a\\b'", "a\\b")),
+                ("ANSI_QUOTES", ["select \"load_file\"('/etc/passwd')", "select 1 as \"a\\\", load_file('/etc/passwd') -- \"", "select 'it\\'s', load_file('/etc/passwd') -- '"], ("select 'a\\'b' as \"x\"", "a'b")),
+                ("", ["select 'it\\'s', load_file('/etc/passwd') -- '", "select \"it\\\"s\", load_file('/etc/passwd') -- \"", "select 1 into outfile '/var/lib/mysql-files/hid'"], ("select \"a\\\"b\"", "a\"b")),
+            ] {
+                assert say(session, .Plain, "set session sql_mode = '$mode'") == ""
+                for trick in tricks { assert std.text.starts_with("${say(session, .Read, trick)} $trick", "reading ") }
+                assert say(session, .Read, fine.0) == fine.1
+            }
+            bloodql.db.Engines.close(session)
+        }
+        let session = here(.Postgres, "56414", "postgres", "postgres").open("lab-only")
+        assert say(session, .Plain, "set standard_conforming_strings = off") == ""
+        assert std.text.starts_with(say(session, .Read, "select '\\'', pg_read_file('/etc/passwd') -- '"), "reading ")
+        assert say(session, .Plain, "set standard_conforming_strings = on") == ""
+        assert say(session, .Read, "select '\\'") == "\\"
+        bloodql.db.Engines.close(session)
+    }
+}

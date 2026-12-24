@@ -1,4 +1,5 @@
 #include "backup.h"
+#include "begin.h"
 #include "cross.h"
 #include "hiding.h"
 #include "script.h"
@@ -310,6 +311,124 @@ static void one_finished(void) {
     pthread_mutex_unlock(&all);
 }
 
+static pthread_cond_t limits_changed = PTHREAD_COND_INITIALIZER;
+static void start_cancel(Session *s);
+
+// Stops statements that have had their time. It sleeps while none of them has a limit.
+static void *limits_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&all);
+    for (;;) {
+        uint64_t now = now_micros(), next = 0;
+        for (int i = 0; i < MAX_SESSIONS; i++) {
+            Session *s = sessions[i];
+            if (!s) continue;
+            pthread_mutex_lock(&s->lock);
+            if (s->busy && s->until && !s->cancelled) {
+                if (now >= s->until) { s->overdue = true; start_cancel(s); }
+                else if (!next || s->until < next) next = s->until;
+            }
+            pthread_mutex_unlock(&s->lock);
+        }
+        if (!next) { pthread_cond_wait(&limits_changed, &all); continue; }
+        struct timespec at;
+        clock_gettime(CLOCK_REALTIME, &at);
+        uint64_t left = next - now + 1000;
+        at.tv_sec += (time_t)(left / 1000000);
+        at.tv_nsec += (long)(left % 1000000) * 1000;
+        if (at.tv_nsec >= 1000000000) { at.tv_sec++; at.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(&limits_changed, &all, &at);
+    }
+    return NULL;
+}
+
+// Only what reads is ever stopped. Half an index or half an import helps nobody.
+static void limit(Session *s, const Request *q) {
+    if (!s->most || !(q->flags & BQL_READ_ONLY) || q->flags & BQL_OURS || q->flow || q->load || q->backup) return;
+    pthread_mutex_lock(&s->lock);
+    s->until = now_micros() + s->most;
+    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_lock(&all);
+    static bool runs;
+    if (!runs) {
+        pthread_t thread;
+        runs = pthread_create(&thread, NULL, limits_main, NULL) == 0;
+        if (runs) pthread_detach(thread);
+    }
+    pthread_cond_signal(&limits_changed);
+    pthread_mutex_unlock(&all);
+}
+
+static void say_limit(const Session *s, Result *r) {
+    uint64_t seconds = s->most / 1000000;
+    bool minutes = seconds >= 60 && seconds % 60 == 0;
+    unsigned long long many = minutes ? seconds / 60 : seconds;
+    char why[120];
+    snprintf(why, sizeof why, "Stopped after %llu %s%s, the limit on the Session page of this connection.", many, minutes ? "minute" : "second", many == 1 ? "" : "s");
+    result_fail(r, BQL_ERROR, why);
+    free(r->code);
+    r->code = copy_text("limit");
+}
+
+// Waits for work, with the lock held. A connection that nobody has used for long is closed meanwhile, and the next
+// request opens it again. One with an open transaction stays.
+static void wait_for_work(Session *s) {
+    while (!s->first && !s->closing) {
+        // ClickHouse forgets after an hour what was set in a session, so it begins again before that.
+        uint32_t rest = s->start && s->engine == &clickhouse_engine && (!s->rest || s->rest > 3000) ? 3000 : s->rest;
+        if (!rest || !s->conn || s->open) { pthread_cond_wait(&s->wake, &s->lock); continue; }
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += rest;
+        int why = 0;
+        while (!s->first && !s->closing && why != ETIMEDOUT) why = pthread_cond_timedwait(&s->wake, &s->lock, &until);
+        if (s->first || s->closing) return;
+        pthread_mutex_unlock(&s->lock);
+        s->engine->close(s);
+        pthread_mutex_lock(&s->lock);
+    }
+}
+
+static void no_failure(Result *r) {
+    free(r->error); free(r->code); free(r->hint);
+    r->error = r->code = r->hint = NULL;
+    r->status = BQL_OK;
+}
+
+bool session_open(Session *s, Result *r) {
+    for (bool again = false; ; again = true) {
+        bool kept = false;
+        if (s->asks) {
+            char *password = command_password(s, s->asks, again, &kept, r);
+            if (!password) return false;
+            for (volatile char *p = s->password; *p; p++) *p = 0;
+            free(s->password);
+            s->password = password;
+        }
+        if (s->engine->open(s, r)) break;
+        // A password for a short time may have run out since the last session got it.
+        if (again || !kept || !r->code || (strcmp(r->code, "28P01") && strcmp(r->code, "password"))) return false;
+        no_failure(r);
+    }
+    if (!s->start || s->starting) return true;
+    s->starting = true;
+    Result *own = must(calloc(1, sizeof *own));
+    s->engine->run(s, s->start, own);
+    s->starting = false;
+    bool ok = own->status == BQL_OK && s->conn && !s->open;
+    if (!ok) {
+        char why[1500];
+        snprintf(why, sizeof why, "What runs after connecting did not work. %.1300s", own->error ? own->error : s->open ? "It leaves a transaction open." : "The connection is gone.");
+        result_fail(r, BQL_LOST, why);
+        free(r->code);
+        r->code = copy_text("start");
+        s->open = false;
+        if (s->conn) s->engine->close(s);
+    }
+    free_result(own);
+    return ok;
+}
+
 static uint32_t engine_number(const Engine *e) { return e == &sqlite_engine ? 1 : e == &mysql_engine ? 3 : e == &clickhouse_engine ? 4 : 0; }
 
 static void *session_main(void *arg) {
@@ -318,7 +437,7 @@ static void *session_main(void *arg) {
         pthread_mutex_lock(&s->lock);
         s->busy = false;
         pthread_cond_broadcast(&s->wake);
-        while (!s->first && !s->closing) pthread_cond_wait(&s->wake, &s->lock);
+        wait_for_work(s);
         if (s->closing && !(s->engine->finishes && s->first)) {
             while (s->cancelling) pthread_cond_wait(&s->wake, &s->lock);
             break;
@@ -328,7 +447,8 @@ static void *session_main(void *arg) {
         if (!s->first) s->last = NULL;
         s->busy = true;
         s->running = q->ticket;
-        s->cancelled = false;
+        s->cancelled = s->overdue = false;
+        s->until = 0;
         pthread_mutex_unlock(&s->lock);
 
         Result *r = must(calloc(1, sizeof *r));
@@ -336,11 +456,11 @@ static void *session_main(void *arg) {
         r->ticket = q->ticket;
         r->flow = q->flow;
         s->began = now_micros();
-        if (!s->conn && !*s->password && *s->secret) {
+        if (!s->conn && !s->asks && !*s->password && *s->secret) {
             char *kept = keyring_read(s->secret);
             if (kept) { free(s->password); s->password = kept; }
         }
-        if (s->conn || s->engine->open(s, r)) {
+        if (s->conn || session_open(s, r)) {
             // An empty request only connects, which is how a connection is tested.
             const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first."
                 : q->flow && is_cross(q->flow->path) ? "Personal data is hidden here, so the copy would lack it. Show it first." : NULL;
@@ -348,6 +468,7 @@ static void *session_main(void *arg) {
             r->hides = q->hides;
             s->quiet = q->hides != NULL;
             s->seen_all = 0;
+            limit(s, q);
             if (s->listens && !q->flow && !q->load && !q->backup) s->seen_rows = 0;
             r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : engine_number(s->engine) == 3 ? 2 : 1;
             if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
@@ -361,7 +482,9 @@ static void *session_main(void *arg) {
         r->micros = now_micros() - s->began;
         r->open = s->open;
         pthread_mutex_lock(&s->lock);
-        if (s->cancelled && r->status != BQL_OK) r->status = BQL_CANCELLED;
+        s->until = 0;
+        if (s->overdue && r->status != BQL_OK) say_limit(s, r);
+        else if (s->cancelled && r->status != BQL_OK) r->status = BQL_CANCELLED;
         bool closing = s->closing;
         pthread_mutex_unlock(&s->lock);
         if (r->flow) {
@@ -395,6 +518,8 @@ static void *session_main(void *arg) {
     free(s->hides);
     free(s->ssh);
     free(s->ssh_key);
+    free(s->asks);
+    if (s->start) free_request(s->start);
     free(s->said.data);
     pthread_mutex_destroy(&s->lock);
     pthread_cond_destroy(&s->wake);
@@ -559,6 +684,46 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
     if (s) return 1;
     free_request(q);
     return 0;
+}
+
+// What runs in every session before anything else. With `reads` it may only read.
+void bql_begin_with(uint64_t id, uint32_t reads, uint32_t statements, const uint8_t *block, size_t len) {
+    Request *q = statements ? unpacked(0, statements, block, len) : NULL;
+    if (q) q->flags = reads ? BQL_READ_ONLY : 0;
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        if (!s->start) { s->start = q; q = NULL; }
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+    if (q) free_request(q);
+}
+
+// How many milliseconds reading may take, and after how many seconds without work the connection is closed.
+void bql_limits(uint64_t id, uint64_t most, uint32_t rest) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        s->most = most * 1000;
+        s->rest = rest;
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+}
+
+// The command that prints the password.
+void bql_password_from(uint64_t id, const uint8_t *command, size_t len) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s && len) {
+        pthread_mutex_lock(&s->lock);
+        if (!s->asks) s->asks = copy_bytes(command, len);
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
 }
 
 // Hides personal data in everything that is asked for from now on, or shows it when `on` is 0. With 2 it stays hidden

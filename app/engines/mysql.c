@@ -1,6 +1,7 @@
 // MySQL's own protocol, written from its public description. One statement is sent at a time, and
 // the server is never told that it may run several from one text.
 #include "backup.h"
+#include "begin.h"
 #include "load.h"
 #include "pack.h"
 #include "wire.h"
@@ -18,7 +19,7 @@ enum {
     LONG_PASSWORD = 1, FOUND_ROWS = 2, LONG_FLAG = 4, WITH_DATABASE = 8, PROTOCOL_41 = 0x200, TLS = 0x800, TRANSACTIONS = 0x2000,
     SECURE_CONNECTION = 0x8000, MULTI_RESULTS = 0x20000, PLUGIN_AUTH = 0x80000, LONG_AUTH = 0x200000, NO_EOF = 0x1000000,
 };
-enum { IN_TRANSACTION = 1, MORE_RESULTS = 8 };
+enum { IN_TRANSACTION = 1, MORE_RESULTS = 8, NO_BACKSLASHES = 0x200 };
 enum { PIECE = 0xffffff, MOST_PACKET = 1 << 30 };
 
 typedef struct {
@@ -485,24 +486,29 @@ static const char *skip(const char *p) {
     }
 }
 
-static const char *past_quote(const char *p) {
+static const char *past_quote_as(const char *p, bool slashes, bool in_double) {
     char q = *p++;
     while (*p && *p != q) {
-        if (*p == '\\' && q != '`' && p[1]) p++;
+        if (*p == '\\' && p[1] && (q == '"' ? in_double : q == '\'' && slashes)) p++;
         p++;
     }
     return *p ? p + 1 : p;
 }
 
+static const char *past_quote(const char *p) { return past_quote_as(p, true, true); }
+
 static bool word(const char *p, size_t n, const char *is) { return strlen(is) == n && strncasecmp(p, is, n) == 0; }
 
 // A read only transaction stops every change to tables. It does not stop a procedure that ends it,
 // a server setting, or a file written on the server, so those never reach the server at all.
-static const char *not_reading(const char *sql) {
+// What runs after connecting may also set something for its own session.
+static const char *not_reading(const char *sql, bool starting, bool slashes, bool in_double) {
     static const char *const fine[] = { "select", "with", "show", "explain", "describe", "desc", "table", "values", "use", "help", "checksum" };
-    bool first = true, into = false;
+    static const char *const no = "Only reading is allowed here, and this statement does more than read.";
+    bool first = true, into = false, sets = false, initial = false;
     for (const char *p = skip(sql); *p; p = skip(p)) {
-        if (*p == '\'' || *p == '"' || *p == '`') { p = past_quote(p); into = false; continue; }
+        if (sets && *p == '`') return no;
+        if (*p == '\'' || *p == '"' || *p == '`') { p = past_quote_as(p, slashes, in_double); into = false; continue; }
         if (!isalpha((unsigned char)*p) && *p != '_') { if (*p != '(') into = false; p++; continue; }
         const char *from = p;
         while (isalnum((unsigned char)*p) || *p == '_' || *p == '$') p++;
@@ -510,7 +516,14 @@ static const char *not_reading(const char *sql) {
         if (first) {
             bool ok = false;
             for (size_t i = 0; i < sizeof fine / sizeof *fine; i++) ok |= word(from, n, fine[i]);
-            if (!ok) return "Only reading is allowed here, and this statement does more than read.";
+            sets = starting && word(from, n, "set");
+            if (!ok && !sets) return no;
+        } else if (sets) {
+            // These change the server or an account and not only this session.
+            static const char *const more[] = { "global", "persist", "persist_only", "password", "resource" };
+            for (size_t i = 0; i < sizeof more / sizeof *more; i++) if (word(from, n, more[i])) return no;
+            if (initial && word(from, n, "role")) return no;
+            initial = word(from, n, "default");
         }
         if (into && (word(from, n, "outfile") || word(from, n, "dumpfile"))) return "Only reading is allowed here, and this would write a file on the server.";
         into = word(from, n, "into");
@@ -767,8 +780,16 @@ static void tell_warnings(Session *s, uint32_t many) {
 
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     Conn *c = s->conn;
-    const char *no = q->flags & BQL_READ_ONLY ? not_reading(st->sql) : NULL;
-    if (!no && q->flags & BQL_READ_ONLY) no = reaches_out(st->sql, 'm');
+    const char *no = NULL;
+    if (q->flags & BQL_READ_ONLY) {
+        // The server says with every answer whether a backslash means something. Whether a double quote begins a name it does
+        // not say, so the statement has to be harmless either way.
+        bool slashes = !(c->status & NO_BACKSLASHES);
+        for (int i = 0; i < 2 && !no; i++) {
+            no = not_reading(st->sql, s->starting, slashes, i == 0 && slashes);
+            if (!no) no = reaches_out(st->sql, 'm', slashes, i == 0 && slashes);
+        }
+    }
     if (no) {
         result_fail(r, BQL_ERROR, no);
         free(r->code);
@@ -877,7 +898,7 @@ static void mysql_run(Session *s, Request *q, Result *r) {
         c->dead = true;
         mysql_close(s);
         if (s->open) { result_undone(s, r); return; }
-        if (!mysql_open(s, r)) return;
+        if (!session_open(s, r)) return;
         fresh = true;
     }
     bool was = s->open;
@@ -889,7 +910,7 @@ static void mysql_run(Session *s, Request *q, Result *r) {
     // Reading again is always safe, writing is not.
     if (fresh || s->cancelled || r->status != BQL_LOST || !(q->flags & BQL_READ_ONLY)) return;
     r->status = BQL_OK;
-    if (mysql_open(s, r)) attempt(s, q, r);
+    if (session_open(s, r)) attempt(s, q, r);
 }
 
 // ---- rows from a file

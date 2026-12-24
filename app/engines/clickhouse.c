@@ -472,7 +472,7 @@ static bool asks(const char *p) {
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     Conn *c = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0;
-    const char *no = !read ? NULL : asks(st->sql) ? reaches_out(st->sql, 'c') : "Only reading is allowed here, and this statement does more than read.";
+    const char *no = !read ? NULL : asks(st->sql) ? reaches_out(st->sql, 'c', true, false) : "Only reading is allowed here, and this statement does more than read.";
     if (no) {
         result_fail(r, BQL_ERROR, no);
         free(r->code);

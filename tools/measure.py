@@ -995,9 +995,15 @@ def row_editing(display, mouse, system, env):
         return display.picture()
 
     def twice(x, y):
-        mouse.click(x, y)
-        time.sleep(0.05)
-        mouse.click(x, y)
+        # On a busy computer the second click can come too late to count, so then it is done again.
+        for _ in range(4):
+            began = time.time()
+            mouse.click(x, y)
+            time.sleep(0.05)
+            mouse.click(x, y)
+            if time.time() - began < 0.25:
+                break
+            time.sleep(0.6)
         time.sleep(0.35)
 
     def ask(sql):
@@ -2822,7 +2828,7 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(1.2)
         mouse.click(160, 262)
         time.sleep(0.8)
-        mouse.click(400, 114 + 32)
+        mouse.click(450, 114 + 32)
         write("/")
         time.sleep(0.4)
         write("id > 40")
@@ -3577,7 +3583,7 @@ def importing(display, mouse, system, env):
         time.sleep(0.8)
         picture("import-stopped")
         # The first table is open, and its own Import fills it.
-        mouse.click(1256, 876)
+        mouse.click(1190, 876)
         time.sleep(0.6)
         subprocess.run(["wtype", "-s", "150", "more"], env=display.env, check=True)
         key("Return")
@@ -4708,6 +4714,20 @@ def arranging(display, mouse, system, env):
         click(340, 150)
         first = copied()
         confirm("COLUMN-01", "Order, hidden columns and what stays in place come back after quitting", kept.endswith("|3") and "-id" in kept and first == "note 1" and layout() == by_agent, (kept, first, layout()))
+        seen = [c for c in by_agent.split() if c[0] not in "-|"]
+        with sqlite3.connect(file) as db:
+            want = [str(v) for v in db.execute(f"select {', '.join(seen)} from orders where id = 1").fetchone()]
+        db.close()
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+        lines = copied().split("\n")
+        look("columns-copied")
+        click(1315, 875, 0.8)
+        look("columns-export")
+        display.keys("Return")
+        time.sleep(1.2)
+        files = [os.path.join(at, name) for at, _, names in os.walk(home) for name in names if name.endswith(".csv")]
+        text = open(files[0]).read().split("\n") if files else []
+        confirm("COLUMN-09", "Copies and files follow the columns on screen", lines[0].split("\t") == want and len(lines) == 200 and text[:1] == [",".join(seen)] and text[1:2] == [",".join(want)], (seen, lines[0], len(lines), files, text[:2]))
 
 
 def hunting(display, mouse, system, env):
@@ -5160,11 +5180,11 @@ def everything_scrolls(display, mouse, system, env):
         click(38, 73)
         # What was open stays open, so the rows come back first.
         click(778, 73, 1)
-        click(776, 495, 1)
+        click(782, 501, 1)
         scrolls("SCROLL-05", "the columns to export", 130, 340)
         scrolls("SCROLL-05", "the sample of an export", 400, 330, True)
         keys("Escape")
-        click(716, 495, 1)
+        click(651, 501, 1)
         control("a")
         write(many_files + "/")
         scrolls("SCROLL-05", "the files to import", 300, 300)

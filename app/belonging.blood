@@ -1,0 +1,217 @@
+/// Which connection a board belongs to. A board says so itself, and one that does not shows where its tables are.
+namespace bloodql
+
+/// What is known about a saved board without opening it.
+pub struct Belonging {
+    text: str = ""
+    /// The connection it names, or nothing.
+    home: str = ""
+    /// What its queries read, where they do not name a connection of their own.
+    reads: Vec<str> = []
+}
+
+/// What a board says about itself. One with a mistake in it stays where it was before.
+priv fn belonging_of(text: str, before: Belonging) -> Belonging {
+    let out = Belonging { text: text.clone() }
+    let p = bloodql.board.whole_board(text) catch { _ => { out.home = before.home.clone(); out.reads = before.reads.clone(); return out } }
+    let own = text.len()
+    out.home = bloodql.board.home(p, own)
+    let none: Vec<(str, str)> = []
+    let wrong: Vec<bloodql.board.Filter> = []
+    let filters = bloodql.board.filters(p, own) catch { _ => move wrong }
+    let set = bloodql.board.picks(filters, none, 0.0)
+    let (_, asked) = questions(p, own, [], set)
+    for q in asked { if q.place == "" { let r = bloodql.board.ready(q.sql, .Postgres, set); out.reads.push(r.sql.clone()) } }
+    out
+}
+
+/// The tables that belong to one kind of database, by how their names begin.
+priv fn made_by(schema: str, name: str) -> Option<bloodql.db.Kind> {
+    let (w, n) = (std.text.lower(schema), std.text.lower(name))
+    if w == "pg_catalog" || std.text.starts_with(n, "pg_") { return .Some(.Postgres) }
+    if w == "performance_schema" || w == "sys" || w == "mysql" { return .Some(.MySql) }
+    if w == "system" { return .Some(.ClickHouse) }
+    if std.text.starts_with(n, "sqlite_") { return .Some(.Sqlite) }
+    .None
+}
+
+/// Whether a board that names no connection has something to show here. At least half of its tables have to exist.
+fn lives_here(reads: [str], kind: bloodql.db.Kind, has: bloodql.catalog.Contents) -> bool {
+    let seen: Vec<str> = []
+    let found = 0u64
+    for sql in reads { for (_, schema, name) in bloodql.check.tables(kind, sql) {
+        if made_by(schema, name) is .Some(of) { if of != kind { return false }; continue }
+        if std.text.lower(schema) == "information_schema" { continue }
+        let (w, n) = (std.text.lower(schema), std.text.lower(name))
+        let whole = "$w.$n"
+        let known = false
+        for one in seen { if one == whole { known = true } }
+        if known { continue }
+        seen.push(move whole)
+        for o in has.objects { if std.text.lower(o.name) == n && (w == "" || std.text.lower(o.schema) == w) { found += 1; break } }
+    } }
+    found * 2 >= seen.len()
+}
+
+/// Reads which boards there are. Those of this connection come first, and `here` says how many they are.
+fn list_boards(mut s: State) needs { std.sys.Fs } {
+    let all = board_files(s)
+    let mine: Vec<str> = []
+    let rest: Vec<str> = []
+    let known: std.Map<str, Belonging> = std.Map.new()
+    for name in all {
+        let text = std.sys.Fs.read_text("${s.folder}/boards/$name.board") catch { _ => "" }
+        let o = match s.boards.origins.lookup(name) { .Some(old) => if old.text == text { old.clone() } else { belonging_of(text, old) }, .None => belonging_of(text, Belonging {}) }
+        let shows = match s.current {
+            .None => true
+            .Some(c) => if o.home != "" { same_name(o.home, c.name) } else { !s.boards.waiting && lives_here(o.reads, c.kind, s.has) }
+        }
+        known.insert(name.clone(), move o)
+        if shows { mine.push(name.clone()) } else { rest.push(name.clone()) }
+    }
+    s.boards.origins = move known
+    s.boards.here = mine.len()
+    for name in rest { mine.push(name.clone()) }
+    s.boards.names = move mine
+}
+
+priv fn same_name(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+/// How many boards the list shows, with or without those of other connections.
+fn boards_shown(s: State) -> u64 { if s.boards.others { s.boards.names.len() } else { std.num.min<u64>(s.boards.here, s.boards.names.len()) } }
+
+/// The connection a saved board names, or nothing.
+fn board_home(s: State, name: str) -> str { match s.boards.origins.lookup(name) { .Some(o) => o.home.clone(), .None => "" } }
+
+/// The number of the connection the open board belongs to, when that is another one than now.
+fn board_elsewhere(s: State) -> Option<u64> {
+    let home = board_home(s, s.boards.name)
+    if home == "" { return .None }
+    if s.current is .Some(c) { if same_name(c.name, home) { return .None } }
+    for i in 0..s.connections.len() { if same_name(s.connections[i].name, home) { return .Some(i) } }
+    .None
+}
+
+/// Nothing is open any more.
+fn drop_board(mut s: State) {
+    s.boards.name = ""
+    s.boards.saved = ""
+    s.boards.program = .None
+    s.boards.problem = .None
+    s.boards.filters = []
+    s.boards.refresh = .None
+    s.boards.asked = []
+    s.boards.of = []
+    s.boards.tables = []
+    s.boards.shots = []
+    s.boards.over = .None
+    s.boards.menu = .None
+    s.boards.unkept = false
+    s.boards.coding = false
+    if s.screen == .Boards { set_code(mut s, ""); s.naming = .None } else { s.spare = bloodql.editor.empty() }
+}
+
+/// Another connection opens. The open board waits for its own to come back.
+fn leave_boards(mut s: State) needs { std.sys.Fs } {
+    keep_board(mut s)
+    if s.boards.name != "" {
+        let home = board_home(s, s.boards.name)
+        let of = if home != "" { home } else { match s.current { .Some(c) => c.name.clone(), .None => "" } }
+        if of != "" { s.boards.last.insert(std.text.lower(of), s.boards.name.clone()) }
+    }
+    drop_board(mut s)
+    s.boards.choosing = false
+    s.boards.others = false
+    s.boards.waiting = true
+    s.marked = []
+    s.retitle = .None
+}
+
+/// The tables of a connection are known, so its boards are too.
+fn settle_boards(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.boards.waiting = false
+    if s.screen != .Boards { return }
+    list_boards(mut s)
+    if s.boards.name == "" && !s.boards.choosing { first_board(mut s) }
+}
+
+/// Opens the board that was open here last, or the first one.
+fn first_board(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    if s.boards.here == 0 { return }
+    let name = s.boards.names[0].clone()
+    if s.current is .Some(c) { if s.boards.last.lookup(std.text.lower(c.name)) is .Some(was) { for i in 0..s.boards.here { if s.boards.names[i] == was { name = was.clone() } } } }
+    open_board(mut s, name)
+}
+
+/// Says in the board itself which connection it is for.
+fn board_belongs(mut s: State, i: u64, to: str) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.boards.names.len() { return }
+    let name = s.boards.names[i].clone()
+    keep_board(mut s)
+    let file = "${s.folder}/boards/$name.board"
+    let text = std.sys.Fs.read_text(file) catch { _ => { tell(mut s, "$name could not be read"); return } }
+    let .Some(next) = bloodql.board.with_home(text, to) else { tell(mut s, "$name has a mistake in it, so nothing was changed"); return }
+    if !write_board(s, name, next) { tell(mut s, "$name could not be saved"); return }
+    let open = name == s.boards.name
+    list_boards(mut s)
+    if open { open_board(mut s, name) }
+    tell(mut s, if to == "" { "It belongs to no connection now" } else { "It belongs to $to now" })
+}
+
+/// A connection got another name. What belongs to it goes along.
+fn name_changed(mut s: State, from: str, to: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if from == to || from == "" { return }
+    keep_board(mut s)
+    for name in board_files(s) {
+        let text = std.sys.Fs.read_text("${s.folder}/boards/$name.board") catch { _ => continue }
+        let p = bloodql.board.whole_board(text) catch { _ => continue }
+        if !same_name(bloodql.board.home(p, text.len()), from) { continue }
+        if bloodql.board.with_home(text, to) is .Some(next) { let _ = write_board(s, name, next) }
+    }
+    if s.boards.last.lookup(std.text.lower(from)) is .Some(was) { let one = was.clone(); s.boards.last.insert(std.text.lower(to), one) }
+    learn_queries(mut s)
+    for i in 0..s.queries.len() { if same_name(home_of(s, s.queries[i]), from) { set_head(mut s, i, "connection", to) } }
+    if s.screen == .Boards { board_changed(mut s) }
+}
+
+test "BOARD-43 a board without a connection shows where its tables are" {
+    let has = bloodql.catalog.Contents { schemas: ["public", "clinical_ai"], objects: [bloodql.catalog.Object { schema: "clinical_ai", name: "sessions" }, bloodql.catalog.Object { schema: "public", name: "users" }] }
+    let other = bloodql.catalog.Contents { schemas: ["public"], objects: [bloodql.catalog.Object { schema: "public", name: "users" }, bloodql.catalog.Object { schema: "public", name: "sessions" }] }
+    let o = belonging_of("filter since \"Since\" { dates 90 }\nnumber \"Sessions\" { sql { select count(*) from clinical_ai.sessions where at >= :since [[ and x = 1 ]] } }\ntable \"People\" { sql { with s as (select * from clinical_ai.sessions) select * from s join Users u on u.id = s.user_id } }", Belonging {})
+    assert o.home == "" && o.reads.len() == 2
+    assert lives_here(o.reads, .Postgres, has)
+    // One table of the two is here as well, but the other is in a schema that is not.
+    let gone = belonging_of("number \"Facts\" { sql { select count(*) from clinical_ai.facts } }\nnumber \"Sessions\" { sql { select count(*) from clinical_ai.sessions } }", Belonging {})
+    assert !lives_here(gone.reads, .Postgres, other)
+    // What every database has shows everywhere, and what one kind has only there.
+    assert lives_here(belonging_of("number \"Answer\" { sql { select 42 } }", Belonging {}).reads, .MySql, other)
+    let health = belonging_of("number \"Size\" { sql { select count(*) from pg_stat_activity } }", Belonging {})
+    assert lives_here(health.reads, .Postgres, other) && !lives_here(health.reads, .MySql, other)
+    // A tile that names its own connection says nothing about the board.
+    assert belonging_of("number \"A\" { connection \"Shop\"; sql { select count(*) from nowhere } }", Belonging {}).reads.len() == 0
+    // While somebody types a mistake into it, it stays where it was.
+    let broken = belonging_of("number {", o)
+    assert broken.reads.len() == 2 && broken.text == "number {"
+}
+
+test "BOARD-48 a connection with a new name keeps its boards and queries" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-names")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        bloodql.store.make_folder("$dir/boards")
+        bloodql.store.make_folder("$dir/queries")
+        std.sys.Fs.write_atomic("$dir/boards/A.board", "board connection \"Shop\"\nwords \"Hi\"\n")?
+        std.sys.Fs.write_atomic("$dir/boards/B.board", "board connection \"Main\"\nwords \"Hi\"\n")?
+        std.sys.Fs.write_atomic("$dir/boards/C.board", "words {")?
+        std.sys.Fs.write_atomic("$dir/queries/Q.sql", "-- connection: Shop\nselect 1")?
+        let s = State { folder: dir.clone(), connections: [bloodql.connection.Connection { id: "1", name: "Store" }, bloodql.connection.Connection { id: "2", name: "Main" }] }
+        name_changed(mut s, "Shop", "Store")
+        assert std.sys.Fs.read_text("$dir/boards/A.board")? == "board connection \"Store\"\nwords \"Hi\"\n"
+        assert std.sys.Fs.read_text("$dir/boards/B.board")? == "board connection \"Main\"\nwords \"Hi\"\n"
+        assert std.sys.Fs.read_text("$dir/boards/C.board")? == "words {"
+        assert std.sys.Fs.read_text("$dir/queries/Q.sql")? == "-- connection: Store\nselect 1"
+        s.current = .Some(s.connections[0].clone())
+        list_boards(mut s)
+        assert s.boards.here == 2 && s.boards.names == ["A", "C", "B"]
+    }
+}

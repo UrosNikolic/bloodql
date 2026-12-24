@@ -4417,6 +4417,110 @@ def refusing(display, mouse, system, env):
         confirm("NOTE-02", "After that it is allowed", 'changes = "ask"' in open(os.path.join(home, "connections.toml")).read())
 
 
+def boards_of_a_connection(display, mouse, system, env):
+    """A board belongs to a connection, and switching the connection switches the boards."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def click(x, y, wait=0.4):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def switch(name):
+        mouse.click(200, 68)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "100", "--", name], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.move(700, 890)
+
+    home = display.env["BLOODQL_HOME"]
+    folder = os.path.join(home, "boards")
+    os.makedirs(folder, exist_ok=True)
+    saved = ""
+    for name, table in (("clinic", "sessions"), ("store", "orders"), ("bare", "things")):
+        file = os.path.join(home, name + ".db")
+        with sqlite3.connect(file) as db:
+            db.execute(f"create table {table} (id integer primary key, kind text)")
+            db.executemany(f"insert into {table} (kind) values (?)", [("a",), ("b",), ("b",)])
+        db.close()
+        saved += f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n'
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(saved)
+
+    def write(name, text):
+        with open(os.path.join(folder, name + ".board"), "w") as f:
+            f.write(text)
+
+    write("Visits", 'board connection "clinic"\nbar "Visits" { sql { select kind, count(*) as n from sessions group by 1 } }\n')
+    write("Old visits", 'number "Old" { sql { select count(*) from sessions } }\n')
+    write("Orders", 'board connection "store"\nbar "Orders" { sql { select kind, count(*) as n from orders group by 1 } }\n')
+    shelf, page = (75, 110, 305, 860), (325, 95, 1425, 860)
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        switch("clinic")
+        click(*BOARDS_SCREEN, 1)
+        # The second one in the list.
+        click(150, 178, 0.8)
+        mouse.move(700, 890)
+        clinic = look("own-clinic")
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-s", "60", "-k", "k", "-s", "60", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+        confirm("KEY-03", "Ctrl K opens the connections on every page", look("own-keys").area(75, 90, 305, 300) != clinic.area(75, 90, 305, 300))
+        display.keys("Escape")
+        switch("store")
+        store = look("own-store")
+        confirm("BOARD-44", "The list and the page change with the connection", store.area(*shelf) != clinic.area(*shelf) and store.area(*page) != clinic.area(*page))
+        red = sum(p[i] > 200 and p[i + 1] < 120 and p[i + 2] < 130 for p in store.area(*page) for i in range(0, len(p) - 2, 3))
+        confirm("BOARD-44", "No error of the last connection is left", red == 0, f"{red} red dots")
+        switch("clinic")
+        back = look("own-back")
+        confirm("BOARD-44", "Back again, the same board is open as before", back.area(*page) == clinic.area(*page) and back.area(*shelf) == clinic.area(*shelf))
+        switch("bare")
+        bare = look("own-bare")
+        confirm("BOARD-47", "A connection without boards offers a new one", bare.area(*page) not in (store.area(*page), clinic.area(*page)))
+        # The heading stands first here, and the boards of the others below it.
+        click(150, 146)
+        others = look("own-others")
+        confirm("BOARD-45", "The boards of other connections unfold", others.area(*shelf) != bare.area(*shelf))
+        click(150, 206, 0.8)
+        mouse.move(700, 890)
+        there = look("own-there")
+        confirm("BOARD-45", "One of them opens with its own numbers", there.area(325, 120, 1425, 860) == store.area(325, 120, 1425, 860))
+        click(530, 73, 1.2)
+        mouse.move(700, 890)
+        confirm("BOARD-45", "Its button goes to its connection", look("own-gone").area(*page) == store.area(*page))
+        click(279, 118, 0.6)
+        look("own-new")
+        display.keys("Return")
+        time.sleep(0.8)
+        look("own-made")
+        with open(os.path.join(folder, "Board 1.board")) as f:
+            confirm("BOARD-46", "A new board says where it belongs", f.read().startswith('board connection "store"\n'))
+        switch("clinic")
+        confirm("BOARD-46", "It is not listed on another connection", look("own-last").area(75, 140, 305, 205) == clinic.area(75, 140, 305, 205))
+        # The first in the list names no connection yet.
+        mouse.click(150, 148, RIGHT)
+        time.sleep(0.4)
+        look("own-menu")
+        subprocess.run(["wtype", "-s", "100", "--", "belongs"], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(0.4)
+        look("own-belongs")
+        subprocess.run(["wtype", "-s", "100", "--", "store"], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(0.6)
+        look("own-moved")
+        with open(os.path.join(folder, "Old visits.board")) as f:
+            confirm("BOARD-49", "A board can be given to a connection", f.read().startswith('board connection "store"\n'))
+
+
 def everything_scrolls(display, mouse, system, env):
     """Whatever is longer than its place moves under the wheel, wherever the pointer is. A small window and much of everything."""
     import json
@@ -4850,6 +4954,7 @@ def main():
         (None, smooth_ring),
         (None, several_answers),
         (None, arranging_boards),
+        (None, boards_of_a_connection),
         (None, crowded_boards),
         (None, scheduling),
         (None, comparing_many),

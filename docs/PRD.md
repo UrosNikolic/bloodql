@@ -93,6 +93,8 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | C9 | Export and share a connection without its secrets. | The exported file contains no password, key or token. |
 | C10 | Limits per connection for statement time, idle time, rows fetched and number of open sessions. | Defaults are safe for production. |
 | C11 | Start-up SQL per connection, plus role, search path and time zone. | Runs after every reconnect. |
+| C26 | A link such as `bloodql://open?connection=Shop&table=orders` opens the app at a connection, a table and a filter. | A link from a stranger never runs a statement, and it says what it wants to open first. |
+| C27 | Open and edit a SQLite file on another computer over SSH. | The file is never damaged when the line breaks, and another program that has it open is respected. |
 
 ### SSH and private networks
 
@@ -161,9 +163,11 @@ A locked window opens with the password of your account on this computer. Where 
 | D12 | Follow a foreign key in one click, and see the rows that point back at this one. | A back button returns to the exact row. |
 | D13 | A side panel shows the selected row as a form. | Every field that is editable in the grid is editable there. |
 | D14 | Select cells, rows and columns. Copy as text, CSV, TSV, JSON, Markdown, SQL insert or an `in` list. | Pastes cleanly into a spreadsheet, and a copied insert gives the same rows in another table. |
+| D14a | Copy the selected rows as `update` statements, with the primary key in the `where`. | The copied text gives the same rows in another copy of the table. |
 | D15 | A summary of the selected cells with count, sum, average, smallest and largest. | Updates as the selection changes. |
 | D16 | Tables without a primary key can be edited when a row can still be identified. Otherwise the app says why not. | An edit can never match more than one row by accident. |
 | D17 | A connection can have rules that read columns, chosen by name or type, through any SQL, with named values of one's own. Secret values go to the keyring. Decrypting is one use. There are no rules until somebody writes one. | Works on every engine. A column that no rule can read shows as stored, with the reason. Agents get what is stored. |
+| D18 | Find a value in every table, or in the ones that were chosen. It reads one table after another, can be paused, and lists every hit with its table and column. | A hit opens the table at that row. Nothing is written, and it says beforehand how much it will read. |
 
 ### What saving means on ClickHouse
 
@@ -249,6 +253,7 @@ The diagram is a working view of the schema, not a picture of it. It opens alrea
 | Q11a | Two plans of one statement side by side, before and after a change, with what became faster and slower. | A plan can be kept, and the next one is compared with it. |
 | Q12 | Format SQL in the style you choose. Check SQL while typing for unknown names and risky statements. | Formatting never changes what a query does. |
 | Q13 | An `update` or `delete` without a `where` asks first, and shows how many rows it would touch. | Applies to people and agents alike. |
+| Q28 | What the server says while a statement runs, such as `raise notice` and warnings, stands beside the answer as it arrives. | Tested on PostgreSQL, MySQL and ClickHouse with a statement that talks for ten seconds. |
 
 ### Saving, grouping and snippets
 
@@ -273,6 +278,7 @@ The diagram is a working view of the schema, not a picture of it. It opens alrea
 | Q25 | Runs missed while the computer slept run once when it wakes, if you want that. | The history says the run was late. |
 | Q26 | A failure retries, then notifies you with the error. | A schedule never fails silently. |
 | Q27 | Scheduled runs are read only unless writing is turned on for that schedule. | Enforced in the database session. |
+| Q29 | Back up a database on a schedule and keep the last few. | An old backup is only deleted after a new one was made and checked. |
 
 A schedule runs on your computer, so a computer that is off cannot run it. The same `bloodql run` command works on a server for jobs that must never be late.
 
@@ -402,6 +408,7 @@ A board is a short text file. The code and the board sit side by side, and each 
 | B17 | An agent can build any layout, chart or number from any layer, and gets a picture of the result to check its own work. | An agent builds a seat map coloured by sales, which no component offers. |
 | B18 | A board only describes what to draw and which queries to run. It cannot reach files or the network, and its queries only read. | A board from a stranger can be opened safely, and a test tries to break out. |
 | B19 | A board that draws too much says so, and the rest of the app stays fast. | The limit is named together with the tile that crosses it. |
+| B20 | A board belongs to the connection it was made on, and the list shows only the boards of the open connection. Those of others stand below, folded. A board that names no connection shows wherever its tables are. | Switching the connection never leaves the numbers or the errors of another one on screen. |
 
 ## Search and shortcuts
 
@@ -434,8 +441,10 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | I2 | Bad rows are listed with line number and reason. Skip them or stop is a choice. | A failed import into PostgreSQL or SQLite leaves nothing behind. |
 | I3 | Export a table, a selection or a result as CSV, TSV, JSON, JSON lines, Parquet, Excel, Markdown or SQL. | 10 million rows export without memory growing. |
 | I4 | Copy a table between connections, including between engines, with a type mapping you can change. | PostgreSQL to ClickHouse and SQLite to PostgreSQL are both tested. |
+| I4a | Copy several tables or a whole database to another connection, in the order in which they refer to each other. | Rows, keys, indexes and links are all there afterwards, and the counts agree. |
 | I5 | Back up and restore with `pg_dump` and `pg_restore`, `mysqldump`, SQLite's own backup, and ClickHouse `BACKUP`. A restore makes a new database unless told otherwise. | The app checks that tool and server versions match. Stopping leaves no half file and no half database. |
 | I6 | Long jobs show progress, can be cancelled, and keep running when you switch tabs. | A notification says when they finish. |
+| I7 | An import can update the rows whose key is already there, or leave them alone. | The review says beforehand how many are new and how many change. |
 
 ## Looking after the server
 

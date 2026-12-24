@@ -2567,13 +2567,15 @@ def folders_and_versions(display, mouse, system, env):
         pick(line(2), 10)
         display.keys("Down")
         display.keys("Return")
-        time.sleep(1.8)
+        value = ""
+        until = time.time() + 10
+        while value != "window_shelf_too" and time.time() < until:
+            time.sleep(0.9)
+            mouse.click(400, 470)
+            time.sleep(0.3)
+            control("c")
+            value = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout.strip()
         picture("shelf-elsewhere")
-        control("c")
-        mouse.click(400, 470)
-        time.sleep(0.3)
-        control("c")
-        value = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout.strip()
         confirm("SAVED-10", "A query runs on another connection", value == "window_shelf_too", value)
         mouse.click(33, 83)
         time.sleep(1)
@@ -4892,6 +4894,27 @@ def pasting(display, mouse, system, env):
         look("paste-large")
         confirm("PASTE-09", "5,000 rows are pasted within two seconds, with the time to press the keys", "pasted 4999" in last and took < 2.6, (took, last[-60:]))
         confirm("PASTE-02", "The app is still running", run.alive())
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.6)
+        click(590, 182)
+        down(3)
+        paste("late")
+        display.keys("Right")
+        write("9")
+        display.keys("Return")
+        time.sleep(0.2)
+        mouse.click(781, 828)
+        look("paste-undo-late")
+        click(590, 182)
+        down(4)
+        kept = copied()
+        click(700, 182)
+        down(4)
+        numbers = copied()
+        confirm("PASTE-08", "Undo never takes back more than it says", kept.startswith("late\nlate\nlate\nlate\n") and "9" in numbers.split("\n"), (kept, numbers))
 
 
 def picking(display, mouse, system, env):

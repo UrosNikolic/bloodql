@@ -1425,7 +1425,7 @@ def writing_from_the_editor(display, mouse, system, env):
 
 # Where to click on the Agents screen and in the windows an agent opens.
 AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 590), (990, 590), (990, 537)
-AGENT_READS, AGENT_ASKS = (1122, 401), (1198, 401)
+AGENT_READS, AGENT_ASKS = (1122, 383), (1198, 383)
 AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
 
 

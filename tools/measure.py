@@ -2179,10 +2179,18 @@ def keys_and_plans(display, mouse, system, env):
     def clipboard():
         return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
 
+    # A database of its own. Tables that other checks make for a moment would move the list under the mouse.
+    lab.psql("pg19", "-qc", "drop database if exists window_keys with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_keys", database="postgres")
+    lab.psql("pg19", "-qc", """create table coupons (code text primary key);
+        create table customers (id bigint primary key, name text not null, country text);
+        create table orders (id bigint primary key, customer_id bigint not null references customers, total numeric(12,2) not null);
+        insert into customers select i, 'Customer ' || i, 'US' from generate_series(1, 500) i;
+        insert into orders select i, 1 + i % 500, i / 7.0 from generate_series(1, 10000) i; analyze""", database="window_keys")
     home = display.env["BLOODQL_HOME"]
     os.makedirs(f"{home}/queries", exist_ok=True)
     with open(f"{home}/connections.toml", "w") as f:
-        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_keys"\nuser = "postgres"\nencryption = "required"\n')
     with open(f"{home}/settings.toml", "w") as f:
         f.write("vim = true\n")
     with open(f"{home}/queries/Query 1.sql", "w") as f:
@@ -2192,7 +2200,7 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(1)
         mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
-        mouse.click(160, 294)
+        mouse.click(160, 262)
         time.sleep(0.8)
         mouse.click(400, 114 + 32)
         write("/")
@@ -2231,6 +2239,7 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(0.4)
         confirm("EXPLAIN-10", "Running it afterwards shows its rows again", clipboard().startswith("id"))
         confirm("RUN-01", "The app is still running after a plan", run.alive())
+    lab.psql("pg19", "-qc", "drop database if exists window_keys with (force)", database="postgres")
 
 
 def advice_and_marks(display, mouse, system, env):

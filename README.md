@@ -50,14 +50,14 @@ From the first row to the last in one pull. This is the real app on a real Postg
 </picture>
 </p>
 
-## Your whole schema in one click
+## 640 tables, open in 62 ms
 
-98 tables. Click one and you get it with everything it links to. The rest is gone.
+That is the slowest of 11 clicks. Zoom out and see your whole company. Dive in and every link of a table lights up.
 
 <p>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/schema-dark.webp">
-  <img src="docs/pictures/schema-light.webp" width="100%" alt="A diagram of 98 tables turns into orders and the ten tables linked to it">
+  <img src="docs/pictures/schema-light.webp" width="100%" alt="A diagram of 640 tables opens at once, zooms out to all of them and dives into orders with its links lit">
 </picture>
 </p>
 

@@ -974,6 +974,75 @@ def schema_diagram(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the diagram", run.alive())
 
 
+def large_schema(display, mouse, system, env):
+    """A company of 640 tables, opened, seen whole, and read close by."""
+    path = os.path.join(display.folder, "company.db")
+    with sqlite3.connect(path) as shop:
+        for i in range(640):
+            shop.execute(f"create table page_{i:04}_g (id integer primary key, parent int references page_{i // 3:04}_g, a text, b text)")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    grab = lambda: subprocess.run(["grim", "-t", "ppm", "-"], env=display.env, capture_output=True).stdout
+    different = lambda a, b: sum(1 for i in range(0, len(b), 997) if abs(a[i] - b[i]) > 12) / (len(b) / 997)
+    ink = lambda seen, x, y: sum(seen.at(x, y))
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", path], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.2)
+        took = []
+        for _ in range(5):
+            mouse.move(33, 75)
+            time.sleep(0.1)
+            mouse.button(1)
+            mouse.button(0)
+            time.sleep(0.4)
+            mouse.move(33, 125)
+            time.sleep(0.3)
+            shots = []
+            mouse.button(1)
+            pressed = time.time()
+            mouse.button(0)
+            while time.time() - pressed < 0.6:
+                seen = grab()
+                shots.append((time.time() - pressed, seen))
+            took.append(next(at for at, seen in shots if different(seen, shots[-1][1]) < 0.0015))
+        check("MAP-15", "From the press to all of 640 tables, slowest of five", round(max(took) * 1000), 150, "ms")
+        mouse.click(1278, 861)
+        time.sleep(0.8)
+        mouse.move(700, 20)
+        time.sleep(0.2)
+        seen = display.picture()
+        rows = [y for y in range(110, 830) if sum(1 for x in range(330, 1420, 3) if ink(seen, x, y) > 190) > 40]
+        confirm("MAP-14", "All of 640 tables stand out from the ground", len(rows) > 80)
+        # A table from the list, as close as it goes.
+        mouse.click(180, 215)
+        time.sleep(0.6)
+        mouse.move(718, 482)
+        for _ in range(12):
+            mouse.wheel(-40)
+            time.sleep(0.03)
+        time.sleep(0.7)
+        seen = display.picture()
+        lit = [y for y in range(120, 830) if any(ink(seen, x, y) > 600 for x in range(520, 1060))]
+        groups = []
+        for y in lit:
+            if groups and y - groups[-1][-1] <= 2:
+                groups[-1].append(y)
+            else:
+                groups.append([y])
+        tall = [g[-1] - g[0] + 1 for g in groups if 120 < g[0] and g[-1] < 829]
+        confirm("MAP-13", "Letters are whole at 200%, with everything below the line", bool(tall) and max(tall) >= 22)
+        if os.environ.get("KEEP"):
+            print("      heights", tall, "bars", len(rows), [round(t * 1000) for t in took])
+            subprocess.run(["grim", os.environ["KEEP"]], env=display.env)
+        confirm("RUN-01", "The app is still running after a large schema", run.alive())
+
+
 def row_editing(display, mouse, system, env):
     def write(text):
         subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
@@ -6352,6 +6421,7 @@ def main():
         (None, saved_queries),
         (None, talking),
         (None, schema_diagram),
+        (None, large_schema),
         (None, objects_and_structure),
         (None, row_editing),
         (None, connection_form),

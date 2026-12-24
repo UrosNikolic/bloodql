@@ -1,0 +1,676 @@
+/// The rows of a query as a chart or as text, and next to those of an earlier run.
+namespace bloodql
+
+@derive(Copy, Eq, Show)
+pub enum Face { Table, Chart, Text }
+
+/// How the answer of one tab shows. It stays while the query runs again.
+struct Shows {
+    face: Face = .Table
+    /// The kind of chart and the columns it draws, by name. Empty ones are picked from the rows.
+    mark: str = ""
+    across: str = ""
+    ups: Vec<str> = []
+    /// What came out of that for the rows on screen, and what it was worked out from.
+    made: str = ""
+    kinds: Vec<str> = []
+    drawn: str = ""
+    at: u64 = 0
+    up_at: Vec<u64> = []
+    scene: Option<bloodql.board.Scene> = .None
+    over: Option<u64> = .None
+    note: str = ""
+    lines: Vec<str> = []
+    /// Where the table was while something else shows.
+    rest_at: i64 = 0
+    rest_x: f32 = 0.0
+    /// The rows kept for comparing, their columns, the connection they came from and which statement gave them.
+    pin: u64 = 0
+    pin_names: Vec<str> = []
+    pin_from: str = ""
+    pin_of: u64 = 0
+    only: bool = false
+}
+
+/// How much of an earlier value shows.
+const MOST_WAS: u64 = 18
+const CHART_BAR: f32 = 46.0
+const TEXT_H: f32 = 20.0
+fn marks() -> Vec<str> { ["line", "area", "bar", "stacked", "pie", "scatter"] }
+/// More than this many points or lines are not drawn. The table still has them all.
+priv const MOST_POINTS: u64 = 3000
+priv const MOST_BARS: u64 = 120
+priv const MOST_LINES: u64 = 20_000
+priv const MOST_WIDE: u64 = 80
+
+fn mark_name(mark: str) -> str { match mark { "line" => "Line", "area" => "Area", "bar" => "Bars", "stacked" => "Stacked bars", "pie" => "Pie", _ => "Scatter" } }
+
+/// A key is a number that nobody wants to see drawn.
+priv fn is_key(name: str) -> bool { let l = std.text.lower(name); l == "id" || l == "uuid" || std.text.ends_with(l, "_id") }
+
+/// The columns and the kind of chart that fit these rows best.
+fn best_chart(names: [str], kinds: [str], rows: u64) -> (str, u64, Vec<u64>) {
+    let across: Option<u64> = .None
+    for want in ["time", "text"] { if across is .None { for i in 0..kinds.len { if across is .None && kinds[i] == want { across = .Some(i) } } } }
+    let ups: Vec<u64> = []
+    for i in 0..kinds.len { if kinds[i] == "number" && across != .Some(i) && !is_key(names[i]) { ups.push(i) } }
+    if across is .None {
+        // Only numbers. The first one, or the key, goes along the bottom.
+        for i in 0..kinds.len { if across is .None && kinds[i] == "number" && (is_key(names[i]) || ups.len() > 1) { across = .Some(i) } }
+        let left: Vec<u64> = []
+        for i in ups { if across != .Some(i) { left.push(i) } }
+        ups = move left
+    }
+    if ups.len() > 4 { ups.truncate(4) }
+    let x = across ?? 0
+    let mark = if x < kinds.len && kinds[x] == "time" { "line" } else if x < kinds.len && kinds[x] == "text" { "bar" } else if rows > 40 { "scatter" } else { "line" }
+    (mark.clone(), x, ups)
+}
+
+priv fn names_in(s: State) -> Vec<str> { let out: Vec<str> = []; for c in s.grid.columns { out.push(c.name.clone()) }; out }
+
+/// Works out the chart or the text again when the rows, the room or the choice are different.
+fn draw_answer(mut s: State) needs { bloodql.db.Engines } {
+    if s.screen != .Queries { return }
+    follow_pin(mut s)
+    if s.shows.face == .Table || s.grid.columns.len() == 0 { return }
+    let (w, h) = answer_room(s)
+    let rows = "${s.grid.handle} ${s.grid.rows} ${s.tickets} ${s.grid.order} ${s.grid.by} ${s.seen}"
+    let key = if s.shows.face == .Text { "text $rows" } else { "$rows ${w.to_i64()} ${h.to_i64()} ${s.prefs.theme} ${s.shows.mark} ${s.shows.across} ${std.text.join(s.shows.ups, "\t")}" }
+    if key == s.shows.made { return }
+    s.shows.made = move key
+    s.shows.over = .None
+    if s.shows.face == .Text { s.shows.lines = text_lines(s); return }
+    let names = names_in(s)
+    let kinds: Vec<str> = []
+    for i in 0..names.len() {
+        let some: Vec<Option<str>> = []
+        for r in 0..std.num.min<u64>(s.grid.rows, 100) { some.push(bloodql.db.cell_start(s.grid.handle, r, i)) }
+        kinds.push(board_kind(s.grid.columns[i].kind, some))
+    }
+    let (mark, at, ups) = best_chart(names, kinds, s.grid.rows)
+    for i in 0..names.len() { if s.shows.across != "" && names[i] == s.shows.across { at = i } }
+    if s.shows.ups.len() > 0 {
+        let picked: Vec<u64> = []
+        for one in s.shows.ups { for i in 0..names.len() { if names[i] == one && kinds[i] == "number" { picked.push(i); break } } }
+        if picked.len() > 0 { ups = move picked }
+    } else {
+        // Columns of another size would be flat lines beside the first one, so they wait to be picked.
+        let left: Vec<u64> = []
+        let size = 0.0
+        for i in ups {
+            if i == at { continue }
+            let most = largest(s, i)
+            if left.len() == 0 { size = most } else if most > size * 20.0 || most * 20.0 < size { continue }
+            left.push(i)
+        }
+        ups = move left
+    }
+    if s.shows.mark != "" { mark = s.shows.mark.clone() }
+    if mark == "scatter" && kinds[at] != "number" {
+        // Both sides need numbers.
+        let numbers: Vec<u64> = []
+        for i in 0..kinds.len() { if kinds[i] == "number" { numbers.push(i) } }
+        if numbers.len() > 1 { at = numbers[0]; if ups.len() == 0 || ups[0] == at { ups = [numbers[1]] } }
+    }
+    if one_only(mark) && ups.len() > 1 { ups.truncate(1) }
+    s.shows.drawn = move mark
+    s.shows.at = at
+    s.shows.up_at = move ups
+    s.shows.kinds = move kinds
+    paint_answer(mut s, w, h)
+}
+
+/// Charts that can show one column with numbers.
+priv fn one_only(mark: str) -> bool { mark == "pie" || mark == "scatter" }
+
+priv fn largest(s: State, i: u64) -> f64 needs { bloodql.db.Engines } {
+    let most = 0.0
+    for r in 0..std.num.min<u64>(s.grid.rows, 100) {
+        let .Some(text) = bloodql.db.cell_start(s.grid.handle, r, i) else { continue }
+        let n = std.num.parse_f64(text) catch { _ => continue }
+        most = std.f64.max(most, n.abs())
+    }
+    most
+}
+
+/// The rows a chart gets, with the column for the bottom first.
+priv fn chart_table(s: State, most: u64) -> bloodql.board.Table needs { bloodql.db.Engines } {
+    let which: Vec<u64> = [s.shows.at]
+    for i in s.shows.up_at { which.push(i) }
+    let out = bloodql.board.Table {}
+    for i in which { out.names.push(s.grid.columns[i].name.clone()); out.kinds.push(s.shows.kinds[i].clone()) }
+    for r in 0..s.grid.rows {
+        if out.rows >= most { break }
+        // A row that is gone belongs to the earlier run.
+        if s.grid.compared is .Some(_) && bloodql.db.cell_start(s.grid.handle, r, s.grid.columns.len()) == .Some("-") { continue }
+        for i in which {
+            out.cells.push(match bloodql.db.cell(s.grid.handle, r, i) {
+                .None => .Nothing
+                .Some(text) => if s.shows.kinds[i] == "number" { match (try std.num.parse_f64(text)).ok() { .Some(n) => .Num { n }, .None => .Text { s: text } } } else { .Text { s: text } }
+            })
+        }
+        out.rows += 1
+    }
+    out
+}
+
+priv fn paint_answer(mut s: State, w: f64, h: f64) needs { bloodql.db.Engines } {
+    s.shows.scene = .None
+    s.shows.note = ""
+    if s.grid.rows == 0 { s.shows.note = "There are no rows to draw."; return }
+    if s.shows.up_at.len() == 0 { s.shows.note = "A chart needs a column with numbers."; return }
+    if s.shows.drawn == "scatter" && s.shows.kinds[s.shows.at] != "number" { s.shows.note = "A scatter chart needs two columns with numbers."; return }
+    let most = if s.shows.drawn == "bar" || s.shows.drawn == "stacked" { MOST_BARS } else { MOST_POINTS }
+    let tables: Vec<bloodql.board.Table> = [chart_table(s, most)]
+    let text = "${s.shows.drawn} \"\" width 12 { sql { select 1 } }"
+    let p = bloodql.board.whole_board(text) catch { _ => { s.shows.note = "This chart could not be drawn."; return } }
+    let given: Vec<(u64, u64)> = []
+    for line in bloodql.board.tile_lines(p, text.len()) {
+        for k in p.lines[line].inside { if p.lines[k].name == "sql" { given.push((k, 0)) } }
+        let known = bloodql.board.names_with_colors(p, text.len(), given, tables)
+        let scene = bloodql.board.paint(p, line, w, h, given, tables, tints(s.prefs.theme), known)
+        // The frame of a tile is the pane itself here.
+        if scene.marks.len() > 0 { if scene.marks[0] is .Box { .. } { let _ = scene.marks.remove(0) catch { _ => return } } }
+        if scene.problem is .Some(e) { s.shows.note = e.why.clone(); return }
+        s.shows.scene = .Some(move scene)
+        break
+    }
+    if s.grid.rows > most { s.shows.note = "The first ${bloodql.data.grouped(most)} of ${bloodql.data.grouped(s.grid.rows)} rows" }
+}
+
+/// The rows as plain text. One column is given as it is, and several stand below each other.
+fn text_lines(s: State) -> Vec<str> needs { bloodql.db.Engines } {
+    let out: Vec<str> = []
+    let n = s.grid.columns.len()
+    if n == 1 {
+        for r in 0..s.grid.rows {
+            if out.len() >= MOST_LINES { break }
+            for one in std.text.split(bloodql.db.cell(s.grid.handle, r, 0) ?? "null", "\n") { out.push(std.text.replace(one, "\t", "    ")) }
+        }
+        return out
+    }
+    let rows = std.num.min<u64>(s.grid.rows, MOST_LINES)
+    let all: Vec<str> = []
+    let wide: Vec<u64> = []
+    for c in s.grid.columns { wide.push(std.num.min<u64>(letter_count(c.name), MOST_WIDE)) }
+    for r in 0..rows { for i in 0..n {
+        let text = bloodql.grid.start(bloodql.grid.one_line(bloodql.db.cell_start(s.grid.handle, r, i) ?? "null"), MOST_WIDE)
+        wide[i] = std.num.max<u64>(wide[i], letter_count(text))
+        all.push(move text)
+    } }
+    let head: Vec<str> = []
+    let under: Vec<str> = []
+    for i in 0..n {
+        head.push(padded(bloodql.grid.start(s.grid.columns[i].name, MOST_WIDE), wide[i], s.grid.right[i]))
+        let dashes = ""
+        for _k in 0..wide[i] { dashes.push("-") }
+        under.push(move dashes)
+    }
+    out.push(std.text.trim_end(std.text.join(head, "  ")).clone())
+    out.push(std.text.join(under, "  "))
+    for r in 0..rows {
+        let parts: Vec<str> = []
+        for i in 0..n { parts.push(padded(all[r * n + i], wide[i], s.grid.right[i])) }
+        out.push(std.text.trim_end(std.text.join(parts, "  ")).clone())
+    }
+    out
+}
+
+priv fn letter_count(text: str) -> u64 { let n = 0u64; for i in 0..text.len() { if text.byte(i) & 0xc0 != 0x80 { n += 1 } }; n }
+
+priv fn padded(text: str, wide: u64, right: bool) -> str {
+    let pad = ""
+    for _k in letter_count(text)..wide { pad.push(" ") }
+    if right { "$pad$text" } else { "$text$pad" }
+}
+
+/// The room below the line that says how many rows there are.
+fn answer_room(s: State) -> (f64, f64) {
+    let w = s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 }) - 2.0
+    let h = s.win.h - top_h() - EDGE - code_height(s.win.h) - EDGE - 48.0 - 3.0 - CHART_BAR
+    (std.f64.max(w.to_f64(), 120.0), std.f64.max(h.to_f64(), 80.0))
+}
+
+fn show_face(mut s: State, face: Face) {
+    if s.shows.face == face { return }
+    if s.shows.face == .Table { s.shows.rest_at = s.at; s.shows.rest_x = s.x }
+    s.shows.face = face
+    s.shows.made = ""
+    s.shows.over = .None
+    s.span = .None
+    let (at, x) = if face == .Table { (s.shows.rest_at, s.shows.rest_x) } else { (0i64, 0.0f32) }
+    s.at = at
+    s.x = x
+}
+
+/// Adds a column to the ones that are drawn, or takes it away. One always stays.
+fn pick_up(mut s: State, i: u64) {
+    if i >= s.grid.columns.len() { return }
+    if one_only(s.shows.drawn) { s.shows.ups = [s.grid.columns[i].name.clone()]; return }
+    let names: Vec<str> = []
+    let had = false
+    for k in s.shows.up_at { if k == i { had = true } else { names.push(s.grid.columns[k].name.clone()) } }
+    if had && names.len() == 0 { return }
+    if !had { names.push(s.grid.columns[i].name.clone()) }
+    s.shows.ups = move names
+}
+
+/// The code of a tile that draws this chart from the same query.
+fn tile_code(kind: bloodql.db.Kind, title: str, mark: str, names: [str], columns: u64, sql: str) -> str {
+    let body = std.text.trim(sql).clone()
+    while std.text.ends_with(body, ";") { body = std.text.trim_end(body[0..body.len() - 1]).clone() }
+    // The tile draws the first column along the bottom, so others have to be put in that order.
+    let same = names.len == columns
+    if !same {
+        let list: Vec<str> = []
+        for n in names { list.push(bloodql.catalog.name_in(kind, n)) }
+        body = "select ${std.text.join(list, ", ")} from (\n$body\n) as answer"
+    }
+    let inner = ""
+    for one in std.text.split(body, "\n") { inner.push("    $one\n") }
+    "$mark \"${std.text.replace(title, "\"", "'")}\" width 6 {\n  sql {\n$inner  }\n}\n"
+}
+
+/// Puts the chart on a board, which is a new one for 0 and otherwise one from the list.
+fn chart_to_board(mut s: State, which: u64) needs { std.sys.Fs } {
+    if s.shows.up_at.len() == 0 { return }
+    keep_board(mut s)
+    let names: Vec<str> = [s.grid.columns[s.shows.at].name.clone()]
+    for i in s.shows.up_at { names.push(s.grid.columns[i].name.clone()) }
+    let in_order = s.shows.at == 0
+    for k in 0..s.shows.up_at.len() { if s.shows.up_at[k] != k + 1 { in_order = false } }
+    let sql = if s.answers.len() > 0 && s.seen < s.answers.len() { s.answers[s.seen].sql.clone() } else if s.running.len() > 0 { s.running[0].clone() } else { return }
+    let code = tile_code(kind_of(s), s.prefs.query, s.shows.drawn, names, if in_order { s.grid.columns.len() } else { 0 }, sql)
+    s.boards.names = board_files(s)
+    let name = if which > 0 && which <= s.boards.names.len() { s.boards.names[which - 1].clone() } else {
+        let n = 1u64
+        loop { let used = false; for one in s.boards.names { if std.text.lower(one) == "board $n" { used = true } }; if !used { break }; n += 1 }
+        "Board $n"
+    }
+    let file = "${s.folder}/boards/$name.board"
+    let before = if which == 0 { "" } else { std.sys.Fs.read_text(file) catch { _ => { tell(mut s, "$name could not be read"); return } } }
+    let text = if before == "" { code } else { "${std.text.trim_end(before)}\n\n$code" }
+    bloodql.board.whole_board(text) catch { _ => { tell(mut s, "$name has a mistake in it, so nothing was added"); return } }
+    bloodql.store.make_folder("${s.folder}/boards")
+    let ok = try { std.sys.Fs.write_atomic(file, text)?; true } catch { _ => false }
+    if !ok { tell(mut s, "$name could not be saved"); return }
+    s.boards.names = board_files(s)
+    tell(mut s, "Added to $name")
+}
+
+/// Keeps the rows on screen, so the next run is shown next to them.
+fn pin_answer(mut s: State) needs { bloodql.db.Engines } {
+    if s.grid.handle == 0 || s.grid.columns.len() == 0 { return }
+    drop_pin(mut s)
+    s.shows.pin = bloodql.db.Engines.copy(s.grid.handle)
+    s.shows.pin_names = names_in(s)
+    s.shows.pin_from = match s.current { .Some(c) => c.name.clone(), .None => "" }
+    s.shows.pin_of = s.seen
+    s.grid.tried = true
+    tell(mut s, "Pinned. The next run shows what changed")
+}
+
+/// Forgets the pinned rows, and shows the ones of the last run alone.
+fn drop_pin(mut s: State) needs { bloodql.db.Engines } {
+    if s.shows.pin == 0 { return }
+    bloodql.db.Engines.free(s.shows.pin)
+    s.shows.pin = 0
+    s.shows.only = false
+    if s.grid.compared is .Some(_) { alone(mut s) }
+    s.grid.apart = ""
+}
+
+priv fn alone(mut s: State) needs { bloodql.db.Engines } {
+    s.grid.handle = bloodql.db.Engines.source(s.grid.handle)
+    new_rows(mut s, .None)
+}
+
+priv fn new_rows(mut s: State, counts: Option<(u64, u64, u64)>) needs { bloodql.db.Engines } {
+    s.grid.rows = bloodql.db.rows_of(s.grid.handle)
+    s.grid.compared = counts
+    s.grid.order = 0
+    if s.grid.plain.len() == s.grid.widths.len() { s.grid.widths = s.grid.plain.clone() } else { s.grid.plain = s.grid.widths.clone() }
+    if counts is .Some(_) {
+        // An earlier value stands before the new one and needs room of its own.
+        let more: Vec<f32> = []
+        for _w in s.grid.widths { more.push(0.0) }
+        for r in 0..std.num.min<u64>(s.grid.rows, 300) {
+            for (i, old) in row_past(s, r).1 { if i < more.len() { more[i] = std.f32.max(more[i], std.num.min<u64>(letter_count(old), MOST_WAS + 1).to_f32() * 7.6 + 24.0) } }
+        }
+        for i in 0..more.len() { s.grid.widths[i] = std.f32.min(s.grid.widths[i] + more[i], 420.0) }
+    }
+    s.at = 0
+    s.selected = 0
+    s.span = .None
+}
+
+fn only_changes(mut s: State, on: bool) needs { bloodql.db.Engines } {
+    s.shows.only = on
+    if s.grid.compared is .Some(_) { compare_answer(mut s) }
+}
+
+/// New rows are put next to the pinned ones as soon as they are here.
+priv fn follow_pin(mut s: State) needs { bloodql.db.Engines } {
+    if s.shows.pin == 0 || s.grid.tried || s.wants_query != 0 || s.grid.handle == 0 || s.seen != s.shows.pin_of { return }
+    s.grid.tried = true
+    if names_in(s) != s.shows.pin_names { s.grid.apart = "Not compared, because the columns differ from the pinned ones"; return }
+    compare_answer(mut s)
+}
+
+priv fn compare_answer(mut s: State) needs { bloodql.db.Engines } {
+    // The primary key tells rows apart when the query has it.
+    let keys = std.bytes.Bytes.zeroed(s.grid.columns.len())
+    if known_at(s, s.grid.origin.path) is .Some(k) {
+        for f in s.sources[k].fields { if f.primary { for i in 0..s.grid.columns.len() { if is_column(s, i, f.name) { keys.set(i, '1') } } } }
+    }
+    let both = bloodql.db.Engines.compare(s.shows.pin, s.grid.handle, keys.view_of(), if s.shows.only { 1 } else { 0 })
+    if both == s.grid.handle { return }
+    s.grid.handle = both
+    new_rows(mut s, .Some(bloodql.db.counts_of(both)))
+}
+
+/// What happened to a row since the pinned run. That is `+` for a new one, `-` for one that is gone,
+/// `~` with the earlier value of each changed column, or nothing.
+fn row_past(s: State, row: u64) -> (str, Vec<(u64, str)>) needs { bloodql.db.Engines } {
+    let none: Vec<(u64, str)> = []
+    if s.grid.compared is .None { return ("", none) }
+    let text = bloodql.db.cell(s.grid.handle, row, s.grid.columns.len()) ?? ""
+    if text == "" || text == "+" || text == "-" { return (text, none) }
+    let all = text[1..text.len()].clone()
+    for one in std.text.split(all, "\u{1f}") {
+        let parts = std.text.split(one, "\u{1e}")
+        if parts.len() < 2 { continue }
+        none.push((std.num.parse_u64(parts[0]) catch { _ => continue }, parts[1].clone()))
+    }
+    ("~", none)
+}
+
+/// What the line above the rows says about the pinned run.
+fn compared_text(s: State) -> str {
+    if s.grid.apart != "" { return s.grid.apart.clone() }
+    let .Some((new, gone, changed)) = s.grid.compared else { return "" }
+    let here = match s.current { .Some(c) => c.name.clone(), .None => "" }
+    let than = if s.shows.pin_from == here { "" } else { " compared with ${s.shows.pin_from}" }
+    if new + gone + changed == 0 { return "Nothing changed$than" }
+    let parts: Vec<str> = []
+    if new > 0 { parts.push("${bloodql.data.grouped(new)} new") }
+    if gone > 0 { parts.push("${bloodql.data.grouped(gone)} gone") }
+    if changed > 0 { parts.push("${bloodql.data.grouped(changed)} changed") }
+    "${std.text.join(parts, ", ")}$than"
+}
+
+/// Table, chart or text, as one switch.
+fn face_switch(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("face", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+        for (key, face) in [("table", Face.Table), ("chart", Face.Chart), ("text", Face.Text)] {
+            let here = s.shows.face == face
+            v.row(key, ui.Box { w: .Hug, h: fixed(24.0), align: .Center, style: if here { on } else { off } }) { mut v =>
+                v.on_click(.AnswerFace(face))
+                v.text("name", match face { .Table => "Table", .Chart => "Chart", .Text => "Text" }, if here { bright } else { quiet })
+            }
+        }
+    }
+}
+
+/// The right end of the line above an answer.
+fn answer_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    if s.grid.columns.len() == 0 { return }
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    if s.grid.compared is .Some((new, gone, changed)) { if new + gone + changed > 0 || s.shows.only {
+        v.row("only", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if s.shows.only { on } else { off } }) { mut v =>
+            v.on_click(.PinOnly(!s.shows.only))
+            v.text("name", "Only changes", if s.shows.only { bright } else { quiet })
+        }
+    } }
+    let pinned = s.shows.pin != 0
+    v.row("pin", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if pinned { on } else { off } }) { mut v =>
+        v.on_click(if pinned { .Unpin } else { .Pin })
+        v.text("name", if pinned { "Unpin" } else { "Pin" }, if pinned { bright } else { quiet })
+    }
+    v.spacer("before-face", fixed(6.0), fixed(1.0))
+    face_switch(s, t, mut v)
+}
+
+/// A choice with its value on it, which opens a menu below itself.
+priv fn chooser(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str, value: str, about: Subject) {
+    let box = v.style(ui.Style { hover_bg: .Some(t.hover), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    v.row(key, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, gap: 7.0, style: box }) { mut v =>
+        if label != "" { v.text("label", label, quiet) }
+        if value != "" { v.text("value", value, bright) }
+        bloodql.icons.draw(mut v, "open", .Down, 11.0, t.dim)
+    }
+    v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Menu { about, x: e.rect.x, y: e.rect.y + e.rect.h + 5.0 }), _ => .Pass } }
+}
+
+/// Everything below that line while the answer is no table.
+fn answer_face(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let (w, h) = answer_room(s)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    v.row("face-bar", ui.Box { h: fixed(CHART_BAR), align: .Center, gap: 8.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        if s.shows.face == .Text {
+            v.text("lines", "${bloodql.data.grouped(s.shows.lines.len())} ${if s.shows.lines.len() == 1 { "line" } else { "lines" }}", dim)
+            v.spacer("push", .Fill, fixed(1.0))
+            button(mut v, t, "copy", "Copy", false, .CopyLines)
+        } else if s.shows.drawn != "" {
+            chooser(mut v, t, "mark", "", mark_name(s.shows.drawn), .ChartMark)
+            if s.shows.at < s.grid.columns.len() { chooser(mut v, t, "across", "By", bloodql.grid.start(s.grid.columns[s.shows.at].name, 24), .ChartAcross) }
+            if s.shows.up_at.len() > 0 {
+                let first = bloodql.grid.start(s.grid.columns[std.num.min<u64>(s.shows.up_at[0], s.grid.columns.len() - 1)].name, 24)
+                chooser(mut v, t, "up", "Show", if s.shows.up_at.len() == 1 { first } else { "$first and ${s.shows.up_at.len() - 1} more" }, .ChartUp)
+            }
+            v.spacer("push", .Fill, fixed(1.0))
+            if s.shows.scene is .Some(_) {
+                if s.shows.note != "" { v.text("note", s.shows.note, dim) }
+                chooser(mut v, t, "board", "", "Add to a board", .ChartBoard)
+            }
+        }
+    }
+    rule(mut v, "face-line", t.line)
+    if s.shows.face == .Text { text_pane(s, h.to_f32(), t, mut v); return }
+    v.stack("chart", ui.Box { w: fixed(w.to_f32()), h: fixed(h.to_f32()) }) { mut v =>
+        if s.shows.scene is .Some(scene) {
+            paint_scene(scene, w, h, 1.0, mut v)
+            chart_tip(s, scene, w, h, t, mut v)
+        } else {
+            v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", s.shows.note, ink(mut v, 13.0, bloodql.theme.SANS, t.dim)) }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Move => { let now = chart_under(s, e.x.to_f64(), e.y.to_f64()); if now == s.shows.over { .Pass } else { .Send(.ChartOver(now)) } }
+            .Leave => if s.shows.over is .Some(_) { .Send(.ChartOver(.None)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn chart_under(s: State, x: f64, y: f64) -> Option<u64> {
+    let .Some(scene) = s.shows.scene else { return .None }
+    let k = scene.marks.len()
+    while k > 0 {
+        k -= 1
+        if scene.marks[k] is .Tip { at, .. } { if x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h { return .Some(k) } }
+    }
+    .None
+}
+
+priv fn chart_tip(s: State, scene: bloodql.board.Scene, w: f64, h: f64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let .Some(k) = s.shows.over else { return }
+    if k >= scene.marks.len() { return }
+    let (at, text) = match scene.marks[k] { .Tip { at, text, .. } => (at, text.clone()), _ => return }
+    tip_card(at, text, w, h, t, mut v)
+}
+
+priv fn text_pane(s: State, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let head = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let clip = v.style(ui.Style { clip_children: true })
+    let n = s.shows.lines.len()
+    // The scrollbar counts in rows of the table, so lines are counted in those.
+    let rows = (n.to_f32() * TEXT_H / bloodql.scroll.ROW_H).to_u64() + 1
+    let at = bloodql.scroll.clamp(s.at, rows, h)
+    let y = at.to_f64() / 64.0
+    let first = (y / TEXT_H.to_f64()).to_u64()
+    let end = std.num.min<u64>(first + (h / TEXT_H).to_u64() + 2, n)
+    let named = s.grid.columns.len() > 1
+    let from = std.f32.max(s.x, 0.0)
+    v.stack("text", ui.Box { h: fixed(h), style: clip }) { mut v =>
+        let window = ui.ListAt { first, end, anchor: first, top: (first.to_f64() * TEXT_H.to_f64() - y).to_f32(), sticky: .None, count: n }
+        v.list("lines", ui.Box { h: .Fill }, window) { mut v =>
+            for i in first..end {
+                v.row_at("line", i, ui.Box { h: fixed(TEXT_H), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+                    // Whole letters are left out on the left, since every one is as wide.
+                    line(mut v, "text", after_letters(s.shows.lines[i], (from / 7.5).to_u64()), if named && i < 2 { head } else { mono })
+                }
+            }
+        }
+        scrollbar(at, rows, h, s.held, t, mut v)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dx, dy, .. } => {
+                let (across, down) = if e.mods.shift { (dx + dy, 0.0f32) } else { (dx, dy) }
+                .Send(.Wheel { at: bloodql.scroll.clamp(at + bloodql.scroll.units(down), rows, h), x: std.f32.clamp(from + across, 0.0, std.f32.max(widest(s).to_f32() * 7.5 - 200.0, 0.0)) })
+            }
+            _ => .Pass
+        }
+    }
+}
+
+priv fn widest(s: State) -> u64 { let n = 0u64; for one in s.shows.lines { n = std.num.max<u64>(n, one.len()) }; n }
+
+priv fn after_letters(text: str, n: u64) -> str {
+    let i = 0u64
+    for _k in 0..n { if i >= text.len() { return "" }; i = bloodql.editor.next(text, i) }
+    let rest = text[i..text.len()].clone()
+    bloodql.grid.start(rest, 400)
+}
+
+test "ANSWER-04 the chart that fits the rows is picked" {
+    for (all, rows, want) in [
+        ("day:time orders:number sales:number", 90u64, "line 0 [1, 2]"),
+        ("id:number city:text people:number", 8, "bar 1 [2]"),
+        ("user_id:number score:number", 500, "scatter 0 [1]"),
+        ("a:number b:number", 12, "line 0 [1]"),
+        ("name:text note:text", 5, "bar 0 []"),
+    ] {
+        let names: Vec<str> = []
+        let kinds: Vec<str> = []
+        for one in std.text.split(all, " ") { let two = std.text.split(one, ":"); names.push(two[0].clone()); kinds.push(two[1].clone()) }
+        let (mark, x, ups) = best_chart(names, kinds, rows)
+        assert "$all $mark $x $ups" == "$all $want"
+    }
+}
+
+test "ANSWER-05 rows as text stand below each other, and one column is given as it is" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-shows.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => assert false }
+        let session = bloodql.db.Engines.open(1, file, "", "", "", "")
+        defer bloodql.db.Engines.close(session)
+        let s = State { folder: "/tmp/bloodql-shows", screen: .Queries }
+        s.grid = bloodql.grid.Grid.of(answer_of(session, "select 1 as id, 'Zoë' as name union all select 20, null"), [])
+        assert std.text.join(text_lines(s), "\n") == "id  name\n--  ----\n1   Zoë\n20  null"
+        bloodql.db.Engines.free(s.grid.handle)
+        s.grid = bloodql.grid.Grid.of(answer_of(session, "select 'one' || char(10) || '  two' as plan"), [])
+        assert std.text.join(text_lines(s), "\n") == "one\n  two"
+        bloodql.db.Engines.free(s.grid.handle)
+    }
+}
+
+test "PIN-02 the next run is compared with the pinned one until it is unpinned" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-pin.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => assert false }
+        let session = bloodql.db.Engines.open(1, file, "", "", "", "")
+        defer bloodql.db.Engines.close(session)
+        let s = State { folder: "/tmp/bloodql-pin", screen: .Queries }
+        s.grid = bloodql.grid.Grid.of(answer_of(session, "select * from (values (1, 'a'), (2, 'b'), (3, 'c'))"), [])
+        pin_answer(mut s)
+        draw_answer(mut s)
+        assert s.grid.compared is .None && compared_text(s) == ""
+        drop_rows(mut s)
+        s.grid = bloodql.grid.Grid.of(answer_of(session, "select * from (values (1, 'a'), (3, 'z'), (4, 'd'))"), [])
+        draw_answer(mut s)
+        assert compared_text(s) == "1 new, 1 gone, 1 changed"
+        assert s.grid.rows == 4 && s.grid.columns.len() == 2
+        assert row_past(s, 0).0 == "" && row_past(s, 1).0 == "-" && row_past(s, 2) == ("~", [(1, "c")]) && row_past(s, 3).0 == "+"
+        assert answer_locked(s) is .Some(_)
+        // Sorting takes what happened to a row along.
+        sort_answer(mut s, 0, 2)
+        assert row_past(s, 0).0 == "+" && row_past(s, 1) == ("~", [(1, "c")])
+        only_changes(mut s, true)
+        assert s.grid.rows == 3 && compared_text(s) == "1 new, 1 gone, 1 changed"
+        drop_pin(mut s)
+        assert s.grid.rows == 3 && s.grid.compared is .None && column_of(s.grid.handle, 3, 0) == "1 3 4"
+        pin_answer(mut s)
+        drop_rows(mut s)
+        s.grid = bloodql.grid.Grid.of(answer_of(session, "select 1 as other"), [])
+        draw_answer(mut s)
+        assert s.grid.compared is .None && compared_text(s) != ""
+        drop_pin(mut s)
+        drop_rows(mut s)
+    }
+}
+
+@tag("lab")
+test "ANSWER-06 a tile made from an answer asks the same on every engine" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-tile.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => assert false }
+        for (kind, target, password) in [(bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56419 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='reader' sslmode='require'", "lab-reader"), (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='shop' user='reader' sslmode='disable'", "lab-reader"), (bloodql.db.Kind.Sqlite, file, "")] {
+            let session = bloodql.db.Engines.open(kind.number(), target, password, "", "", "")
+            defer bloodql.db.Engines.close(session)
+            let code = tile_code(kind, "A \"b\"", "bar", ["name", "n"], 3, "select 5 as n, 'x' as name, 1 as other;\n")
+            let p = bloodql.board.whole_board(code)?
+            assert p.lines[p.top[0]].name == "bar"
+            let sql = "select ${bloodql.catalog.name_in(kind, "name")}, ${bloodql.catalog.name_in(kind, "n")} from (\nselect 5 as n, 'x' as name, 1 as other\n) as answer"
+            assert std.text.contains(std.text.replace(code, "    ", ""), sql)
+            let done = answer_of(session, sql)
+            assert "$kind ${column_of(done.handle, 1, 0)} ${column_of(done.handle, 1, 1)}" == "$kind x 5"
+            bloodql.db.Engines.free(done.handle)
+        }
+    }
+}
+
+test "ANSWER-07 every kind of chart is drawn from the rows of a query" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-chart.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => assert false }
+        let session = bloodql.db.Engines.open(1, file, "", "", "", "")
+        defer bloodql.db.Engines.close(session)
+        let s = State { folder: "/tmp/bloodql-chart", screen: .Queries }
+        s.grid = bloodql.grid.Grid.of(answer_of(session, "with recursive n(i) as (select 1 union all select i + 1 from n where i < 5000) select date('2020-01-01', '+' || i || ' days') as day, i % 97 as orders, i * 1.5 as sales, 'c' || (i % 7) as city from n"), [])
+        show_face(mut s, .Chart)
+        for mark in marks() {
+            s.shows.mark = mark.clone()
+            draw_answer(mut s)
+            let n = match s.shows.scene { .Some(scene) => scene.marks.len(), .None => 0 }
+            assert "$mark ${n > 3} ${s.shows.kinds}" == "$mark true [time, number, number, text]"
+        }
+        // One column can always be left out, but never the last one.
+        assert s.shows.up_at == [2] && s.shows.at == 1
+        s.shows.mark = "line"
+        s.shows.ups = ["orders", "sales"]
+        draw_answer(mut s)
+        assert s.shows.up_at == [1, 2] && s.shows.at == 0
+        pick_up(mut s, 1)
+        draw_answer(mut s)
+        assert s.shows.up_at == [2]
+        pick_up(mut s, 2)
+        draw_answer(mut s)
+        assert s.shows.up_at == [2]
+        drop_rows(mut s)
+    }
+}

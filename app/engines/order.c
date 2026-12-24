@@ -264,6 +264,28 @@ uint64_t bql_compare(uint64_t before, uint64_t after, const uint8_t *keys, size_
     return (uint64_t)(uintptr_t)out;
 }
 
+// A second copy of an answer's rows and columns, which belongs to whoever asked for it.
+uint64_t bql_copy(uint64_t handle) {
+    const Result *r = (const Result *)(uintptr_t)handle;
+    if (!r) return 0;
+    if (r->source) r = r->source;
+    Result *out = result_new();
+    result_columns(out, r->columns);
+    for (uint32_t x = 0; x < r->columns; x++) {
+        out->names[x] = copy_text(r->names[x]);
+        out->types[x] = copy_text(r->types[x]);
+    }
+    out->text.data = room(r->text.len, 1);
+    if (r->text.len) memcpy(out->text.data, r->text.data, r->text.len);
+    out->text.len = out->text.cap = r->text.len;
+    size_t marks = (size_t)((r->rows * r->columns + STEP - 1) / STEP);
+    out->marks = room(marks, sizeof *out->marks);
+    if (marks) memcpy(out->marks, r->marks, marks * sizeof *out->marks);
+    out->marks_cap = marks;
+    out->rows = r->rows;
+    return (uint64_t)(uintptr_t)out;
+}
+
 // Gives back the answer that a comparison was made from, and forgets the comparison.
 uint64_t bql_source(uint64_t handle) {
     Result *r = (Result *)(uintptr_t)handle;

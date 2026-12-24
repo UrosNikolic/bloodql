@@ -118,6 +118,9 @@ bool controls(const char *sql, char engine);
 // The answer when a connection went away with a transaction that was not committed.
 void result_undone(Session *s, Result *r);
 
+// How many values share one mark.
+enum { STEP = 32 };
+
 // Frees an answer with everything in it.
 void result_drop(Result *r);
 Result *result_new(void);

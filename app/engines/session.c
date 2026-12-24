@@ -79,8 +79,6 @@ void result_columns(Result *r, uint32_t n) {
     r->table_columns = must(calloc(slots, sizeof *r->table_columns));
 }
 
-// How many values share one mark.
-enum { STEP = 32 };
 
 // Adds the next value, going along each row and then down. `rows` counts finished rows.
 void result_value(Result *r, const char *data, size_t len, bool null) {

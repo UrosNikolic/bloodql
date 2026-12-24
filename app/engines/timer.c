@@ -176,4 +176,4 @@ static void timer_run(Session *s, Request *q, Result *r) {
 static void timer_close(Session *s) { s->conn = NULL; }
 static void timer_cancel(Session *s) { (void)s; }
 
-const Engine timer_engine = { timer_open, timer_run, timer_close, timer_cancel, true };
+const Engine timer_engine = { timer_open, timer_run, timer_close, timer_cancel, .finishes = true, .loader = NULL };

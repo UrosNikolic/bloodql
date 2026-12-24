@@ -1,0 +1,607 @@
+// Takes rows out of a file, turns every value into what its column holds, and sends them in large blocks. A row that
+// does not fit is found, by the server's own word for it or by halving, and listed with its line.
+#include "load.h"
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+// So many rows that do not fit are listed. The rest are only counted.
+enum { MOST_BAD = 100000, MOST_BAD_STOPPING = 1000, MOST_SHOWN = 300 };
+
+static void bad_row(Load *l, uint64_t line, const char *column, const char *value, size_t n, const char *problem) {
+    if (l->bads >= MOST_BAD) return;
+    if (l->bads == l->bad_room) {
+        l->bad_room = l->bad_room ? l->bad_room * 2 : 64;
+        l->bad = realloc(l->bad, l->bad_room * sizeof *l->bad);
+        if (!l->bad) abort();
+    }
+    bool cut = n > MOST_SHOWN;
+    if (cut) { n = MOST_SHOWN; while (n && ((uint8_t)value[n] & 0xC0) == 0x80) n--; }
+    char *shown = value ? malloc(n + 4) : NULL;
+    if (shown) { memcpy(shown, value, n); memcpy(shown + n, cut ? "\xE2\x80\xA6" : "", cut ? 4 : 1); }
+    l->bad[l->bads] = (Bad){ line, (uint32_t)l->bads, column, shown, copy_text(problem) };
+    l->bads++;
+}
+
+static int by_line(const void *a, const void *b) {
+    const Bad *x = a, *y = b;
+    return x->line != y->line ? x->line < y->line ? -1 : 1 : x->order < y->order ? -1 : x->order > y->order;
+}
+
+// ---- values, the way each server takes them
+
+enum { AS_NULL, AS_TEXT, AS_BYTES, AS_NUMBER };
+
+static void escaped(Buf *o, const char *p, size_t n) {
+    buf_room(o, n * 2 + 1);
+    char *to = o->data + o->len;
+    for (size_t i = 0; i < n; i++) {
+        char c = p[i], as = c == '\\' ? '\\' : c == '\n' ? 'n' : c == '\t' ? 't' : c == '\r' ? 'r' : c == 0 ? '0' : 0;
+        if (as) { *to++ = '\\'; *to++ = as; } else *to++ = c;
+    }
+    o->len = (size_t)(to - o->data);
+}
+
+static void hex(Buf *o, const char *p, size_t n) {
+    static const char letters[] = "0123456789abcdef";
+    buf_room(o, n * 2 + 1);
+    for (size_t i = 0; i < n; i++) { o->data[o->len++] = letters[(uint8_t)p[i] >> 4]; o->data[o->len++] = letters[p[i] & 15]; }
+}
+
+static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
+    Buf *o = &l->rows;
+    if (l->engine == 's') {
+        // SQLite gets the values themselves, so they are only kept until then.
+        uint8_t head[9] = { (uint8_t)as };
+        uint64_t len = n;
+        memcpy(head + 1, &len, 8);
+        buf_add(o, head, 9);
+        buf_add(o, p, n);
+        return;
+    }
+    if (l->engine == 'm') {
+        buf_add(o, at ? "," : "(", 1);
+        if (as == AS_NULL) buf_add(o, "NULL", 4);
+        else if (as == AS_NUMBER) buf_add(o, p, n);
+        else if (as == AS_BYTES) { buf_add(o, "x'", 2); hex(o, p, n); buf_add(o, "'", 1); }
+        else {
+            buf_add(o, "'", 1);
+            buf_room(o, n * 2 + 1);
+            char *to = o->data + o->len;
+            for (size_t i = 0; i < n; i++) { if (p[i] == '\'' || p[i] == '\\') *to++ = '\\'; if (p[i] == 0) { *to++ = '\\'; *to++ = '0'; } else *to++ = p[i]; }
+            o->len = (size_t)(to - o->data);
+            buf_add(o, "'", 1);
+        }
+        if (at + 1 == l->count) buf_add(o, "),", 2);
+        return;
+    }
+    if (at) buf_add(o, "\t", 1);
+    if (as == AS_NULL) buf_add(o, "\\N", 2);
+    else if (as == AS_NUMBER) buf_add(o, p, n);
+    else if (as == AS_BYTES && l->engine == 'p') { buf_add(o, "\\\\x", 3); hex(o, p, n); }
+    else escaped(o, p, n);
+    if (at + 1 == l->count) buf_add(o, "\n", 1);
+}
+
+// A list of JSON as PostgreSQL or ClickHouse writes one. Where they differ, `c` is ClickHouse.
+static const char *list_out(Buf *o, const char *p, const char *end, bool c, int deep) {
+    while (p < end && isspace((unsigned char)*p)) p++;
+    const char *stop = json_over(p, end, 0);
+    if (!stop || deep > 40) return end;
+    if (*p == '[' || (*p == '{' && c)) {
+        bool map = *p == '{', first = true;
+        buf_add(o, map ? "{" : c ? "[" : "{", 1);
+        for (p++;;) {
+            while (p < stop && (isspace((unsigned char)*p) || *p == ',' || *p == ':')) { if (*p == ':') buf_add(o, ":", 1); p++; }
+            if (p >= stop - 1) break;
+            bool after = map && o->data[o->len - 1] == ':';
+            if (!first && !after) buf_add(o, ",", 1);
+            first = false;
+            p = list_out(o, p, stop - 1, c, deep + 1);
+        }
+        buf_add(o, map ? "}" : c ? "]" : "}", 1);
+    } else if (*p == '"' || *p == '{') {
+        Buf plain = { 0 };
+        if (*p == '"') json_plain(&plain, p + 1, (size_t)(stop - p) - 2); else buf_add(&plain, p, (size_t)(stop - p));
+        char quote = c ? '\'' : '"';
+        buf_add(o, &quote, 1);
+        for (size_t i = 0; i < plain.len; i++) { if (plain.data[i] == quote || plain.data[i] == '\\') buf_add(o, "\\", 1); buf_add(o, plain.data + i, 1); }
+        buf_add(o, &quote, 1);
+        free(plain.data);
+    } else if (*p == 'n') buf_add(o, "NULL", 4);
+    else buf_add(o, p, (size_t)(stop - p));
+    return stop;
+}
+
+static int nibble(char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }
+
+static uint64_t letters_in(const char *p, size_t n) { uint64_t k = 0; for (size_t i = 0; i < n; i++) k += ((uint8_t)p[i] & 0xC0) != 0x80; return k; }
+
+static bool good_letters(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n;) {
+        if (p[i] < 0x80) { i++; continue; }
+        int more = p[i] >= 0xC2 && p[i] < 0xE0 ? 1 : p[i] >= 0xE0 && p[i] < 0xF0 ? 2 : p[i] >= 0xF0 && p[i] < 0xF5 ? 3 : 0;
+        if (!more || i + (size_t)more >= n) return false;
+        for (int k = 1; k <= more; k++) if ((p[i + (size_t)k] & 0xC0) != 0x80) return false;
+        if ((p[i] == 0xE0 && p[i + 1] < 0xA0) || (p[i] == 0xED && p[i + 1] > 0x9F) || (p[i] == 0xF0 && p[i + 1] < 0x90) || (p[i] == 0xF4 && p[i + 1] > 0x8F)) return false;
+        i += (size_t)more + 1;
+    }
+    return true;
+}
+
+// Moves a time with a zone to UTC. `text` is what `read_when` made.
+static size_t to_utc(const char *text, char *out) {
+    int64_t micros;
+    bool zone;
+    size_t n = strlen(text), dot = n;
+    // More than microseconds stay as they are, since a zone never changes them.
+    char clean[48], tail[8] = "";
+    for (size_t i = 10; i < n; i++) if (text[i] == '.') dot = i;
+    size_t end = dot;
+    if (dot < n) for (end = dot + 1; end < n && isdigit((unsigned char)text[end]); end++) {}
+    if (end > dot + 7) snprintf(tail, sizeof tail, "%.*s", (int)(end - dot - 7), text + dot + 7);
+    snprintf(clean, sizeof clean, "%.*s%s", (int)(end > dot + 7 ? dot + 7 : end), text, text + end);
+    if (!read_stamp(clean, strlen(clean), &micros, &zone)) return 0;
+    int64_t day = 86400000000, days = micros / day, part = micros % day;
+    if (part < 0) { part += day; days--; }
+    int64_t z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097, yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    int d = (int)(doy - (153 * mp + 2) / 5 + 1), m = (int)(mp < 10 ? mp + 3 : mp - 9), y = (int)(yoe + era * 400 + (m <= 2));
+    int64_t sec = part / 1000000;
+    int k = snprintf(out, 48, "%04d-%02d-%02d %02d:%02d:%02d", y, m, d, (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60));
+    if (dot < n) k += snprintf(out + k, 48 - (size_t)k, ".%06d%s", (int)(part % 1000000), tail);
+    return (size_t)k;
+}
+
+// Writes one value down for the server, or says why it does not fit.
+static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, char *why, size_t room) {
+    Source *s = l->src;
+    bool json = s->form == FORM_JSON || s->form == FORM_LINES, text = t->kind == KIND_TEXT;
+    const char *p = c ? c->data : "";
+    size_t n = c ? c->len : 0;
+    bool null = !c || c->null;
+    if (!null && !text && t->kind != KIND_BYTES) {
+        while (n && (*p == ' ' || *p == '\t')) { p++; n--; }
+        while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
+        null = n == 0;
+    }
+    if (null) {
+        if (!t->required) { put(l, at, AS_NULL, NULL, 0); return NULL; }
+        // A CSV often has no quotes around an empty text either.
+        if (c && text && (s->form == FORM_CSV || s->form == FORM_TSV)) { put(l, at, AS_TEXT, "", 0); return NULL; }
+        return "This column needs a value.";
+    }
+    char small[128];
+    switch (t->kind) {
+        case KIND_WHOLE: case KIND_EXACT: case KIND_REAL: {
+            if (n > 100) {
+                if (t->kind == KIND_EXACT && plain_number(p, n)) { put(l, at, AS_NUMBER, p, n); return NULL; }
+                return "This is not a number.";
+            }
+            size_t k = read_number(p, n, s->comma, true, small);
+            if (!k && t->kind == KIND_REAL) {
+                static const char *const words[] = { "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity" };
+                for (int i = 0; i < 7; i++) if (strlen(words[i]) == n && !strncasecmp(words[i], p, n)) {
+                    if (l->engine == 'm' || (l->engine == 's' && i == 0)) return "This database cannot keep a number like this.";
+                    if (l->engine == 's') { put(l, at, AS_NUMBER, words[i][0] == '-' ? "-9e999" : "9e999", words[i][0] == '-' ? 6 : 5); return NULL; }
+                    const char *as = i == 0 ? l->engine == 'c' ? "nan" : "NaN" : words[i][0] == '-' ? l->engine == 'c' ? "-inf" : "-Infinity" : l->engine == 'c' ? "inf" : "Infinity";
+                    put(l, at, AS_NUMBER, as, strlen(as));
+                    return NULL;
+                }
+            }
+            if (!k) {
+                int yes = read_truth(p, n, false);
+                if (yes >= 0 && t->kind == KIND_WHOLE) { put(l, at, AS_NUMBER, yes ? "1" : "0", 1); return NULL; }
+                if (t->kind == KIND_EXACT && n == 3 && !strncasecmp(p, "nan", 3) && l->engine == 'p') { put(l, at, AS_NUMBER, "NaN", 3); return NULL; }
+                return "This is not a number.";
+            }
+            if (t->kind == KIND_REAL) { put(l, at, AS_NUMBER, small, k); return NULL; }
+            const char *power = memchr(small, 'e', k) ? memchr(small, 'e', k) : memchr(small, 'E', k);
+            if (power) {
+                // A power of ten is written out, as far as the digits are exact.
+                small[k] = 0;
+                double v = strtod(small, NULL);
+                if (fabs(v) >= 1e15) { if (t->kind == KIND_WHOLE) return "This number is too large, or has lost digits."; put(l, at, AS_NUMBER, small, k); return NULL; }
+                k = (size_t)snprintf(small, sizeof small, "%.*f", 20, v);
+                if (memchr(small, '.', k)) { while (small[k - 1] == '0') k--; if (small[k - 1] == '.') k--; }
+            }
+            char *point = memchr(small, '.', k);
+            if (point && (t->kind == KIND_WHOLE || (t->digits && small + k - point - 1 > t->scale))) {
+                // Zeros at the end say nothing.
+                while (small[k - 1] == '0') k--;
+                if (small[k - 1] == '.') { k--; point = NULL; }
+            }
+            bool minus = *small == '-';
+            if (t->kind == KIND_WHOLE) {
+                if (point) return "This column only keeps whole numbers.";
+                unsigned __int128 v = 0;
+                for (size_t i = minus; i < k; i++) { if (v >> 100) return "This number is too large for the column."; v = v * 10 + (unsigned)(small[i] - '0'); }
+                if (minus && !t->below && v) return "This column keeps no numbers below zero.";
+                unsigned __int128 most = (unsigned __int128)1 << (t->below ? t->bits - 1 : t->bits);
+                if (v > (minus ? most : most - 1)) { snprintf(why, room, "This number is too %s for %s.", minus ? "small" : "large", l->engine == 'c' ? "the column" : t->type); return why; }
+            } else if (t->digits) {
+                int before = (int)(point ? point - small : (ptrdiff_t)k) - minus, after = point ? (int)(small + k - point) - 1 : 0;
+                if (before == 1 && small[minus] == '0') before = 0;
+                if (before > t->digits - t->scale) { snprintf(why, room, "This number is too large for %s.", l->engine == 'c' ? "the column" : t->type); return why; }
+                if (after > t->scale) { snprintf(why, room, "This number has %d digits after the point, and the column keeps %d.", after, t->scale); return why; }
+            }
+            put(l, at, AS_NUMBER, small, k);
+            return NULL;
+        }
+        case KIND_BOOL: {
+            int yes = read_truth(p, n, true);
+            if (yes < 0) return "This is neither true nor false.";
+            const char *as = l->engine == 'p' || l->engine == 'c' ? yes ? "true" : "false" : yes ? "1" : "0";
+            put(l, at, AS_NUMBER, as, strlen(as));
+            return NULL;
+        }
+        case KIND_DATE: case KIND_STAMP: case KIND_MOMENT: {
+            int kind;
+            char day[48], utc[48];
+            if (!read_when(p, n, t->order, &kind, day)) {
+                // Another order that fits only one way is meant that way.
+                if (t->order != ORDER_YEAR && read_when(p, n, ORDER_YEAR, &kind, day)) goto known;
+                if (l->engine == 'p' && ((n == 8 && !strncasecmp(p, "infinity", 8)) || (n == 9 && !strncasecmp(p, "-infinity", 9)))) { put(l, at, AS_TEXT, p, n); return NULL; }
+                if (n == 10 && !memcmp(p, "0000-00-00", 10)) return "This day does not exist.";
+                return t->kind == KIND_DATE ? "This is not a date." : "This is not a date and time.";
+            }
+        known:;
+            size_t k = strlen(day);
+            if (t->kind == KIND_DATE) {
+                // The time may only be left out when it says nothing.
+                if (k > 10) for (size_t i = 10; i < k && day[i] != '+' && day[i] != '-'; i++) if (day[i] >= '1' && day[i] <= '9') return "This has a time of day, and the column only keeps the date.";
+                k = 10;
+            } else if (kind == KIND_MOMENT && (t->kind == KIND_STAMP || l->engine == 's') && !(l->engine == 'm' && !strncasecmp(t->type, "timestamp", 9)) && l->engine != 'c') {
+                k = to_utc(day, utc);
+                if (!k) return "This is not a date and time.";
+                memcpy(day, utc, k + 1);
+                if (l->engine == 's' && t->kind == KIND_MOMENT) { memcpy(day + k, "+00:00", 7); k += 6; }
+            }
+            put(l, at, AS_TEXT, day, k);
+            return NULL;
+        }
+        case KIND_JSON:
+            if (json && c->raw) { put(l, at, AS_TEXT, p, n); return NULL; }
+            if (is_json(p, n) && (!json || *p == '{' || *p == '[')) { put(l, at, AS_TEXT, p, n); return NULL; }
+            if (!json) return "This is not JSON.";
+            l->space.len = 0;
+            json_text(&l->space, c->data, c->len);
+            put(l, at, AS_TEXT, l->space.data, l->space.len);
+            return NULL;
+        case KIND_NESTED:
+            if (*p == '[' && is_json(p, n)) {
+                l->space.len = 0;
+                list_out(&l->space, p, p + n, l->engine == 'c', 0);
+                put(l, at, AS_TEXT, l->space.data, l->space.len);
+            } else if (*p == '{' && l->engine == 'c' && is_json(p, n)) {
+                l->space.len = 0;
+                list_out(&l->space, p, p + n, true, 0);
+                put(l, at, AS_TEXT, l->space.data, l->space.len);
+            } else put(l, at, AS_TEXT, p, n);
+            return NULL;
+        case KIND_BYTES: {
+            // The ways in which databases write bytes. Anything else is taken as it stands.
+            size_t from = n >= 2 && (!memcmp(p, "\\x", 2) || !memcmp(p, "0x", 2)) ? 2 : 0, end = n;
+            if (n >= 3 && (*p | 32) == 'x' && p[1] == '\'' && p[n - 1] == '\'') { from = 2; end = n - 1; }
+            bool is = from && (end - from) % 2 == 0;
+            for (size_t i = from; is && i < end; i++) is = nibble(p[i]) >= 0;
+            if (is) {
+                l->space.len = 0;
+                buf_room(&l->space, n + 1);
+                for (size_t i = from; i < end; i += 2) l->space.data[l->space.len++] = (char)(nibble(p[i]) << 4 | nibble(p[i + 1]));
+                p = l->space.data;
+                n = l->space.len;
+            }
+            if (t->length && n > t->length) { snprintf(why, room, "This has %zu bytes, and the column keeps %llu.", n, (unsigned long long)t->length); return why; }
+            put(l, at, AS_BYTES, p, n);
+            return NULL;
+        }
+        case KIND_BITS:
+            for (size_t i = 0; i < n; i++) if (p[i] != '0' && p[i] != '1') return "This column only keeps the digits 0 and 1.";
+            if (l->engine != 'm') { put(l, at, AS_TEXT, p, n); return NULL; }
+            if (n > 64) return "This number is too large for the column.";
+            snprintf(small, sizeof small, "b'%.*s'", (int)n, p);
+            put(l, at, AS_NUMBER, small, n + 3);
+            return NULL;
+        default: break;
+    }
+    if (!strcasecmp(t->type, "uuid") || !strcasecmp(t->type, "Nullable(UUID)")) {
+        while (n && *p == ' ') { p++; n--; }
+        while (n && p[n - 1] == ' ') n--;
+        if (n == 38 && *p == '{') { p++; n -= 2; }
+        if (!n && !t->required) { put(l, at, AS_NULL, NULL, 0); return NULL; }
+        if (n == 32) {
+            bool is = true;
+            for (size_t i = 0; i < 32; i++) is &= nibble(p[i]) >= 0;
+            if (is) { snprintf(small, sizeof small, "%.8s-%.4s-%.4s-%.4s-%.12s", p, p + 8, p + 12, p + 16, p + 20); p = small; n = 36; }
+        }
+        if (!is_uuid(p, n)) return "This is not a UUID.";
+    }
+    if (!good_letters((const uint8_t *)p, n)) {
+        if (l->engine != 'c') return "These bytes are not text in UTF-8.";
+    }
+    if (l->engine == 'p' && memchr(p, 0, n)) return "PostgreSQL keeps no zero byte in a text.";
+    if (t->length) {
+        uint64_t k = t->in_bytes ? n : letters_in(p, n);
+        if (k > t->length && !t->in_bytes) { size_t e = n; while (e && p[e - 1] == ' ' && k > t->length) { e--; k--; } }
+        if (k > t->length) { snprintf(why, room, "This has %llu %s, and the column keeps %llu.", (unsigned long long)k, t->in_bytes ? "bytes" : "letters", (unsigned long long)t->length); return why; }
+    }
+    put(l, at, AS_TEXT, p, n);
+    return NULL;
+}
+
+// ---- sending
+
+static void forget(Result *r) {
+    free(r->error);
+    free(r->code);
+    free(r->hint);
+    r->error = r->code = r->hint = NULL;
+    r->status = BQL_OK;
+    r->position = 0;
+}
+
+// Where rows cannot be taken back, the first one that the server refuses ends it.
+static bool lasting(const Load *l) { return l->engine == 'c' && !*l->undo; }
+static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
+
+// Sends what is held. False when nothing more should follow, with the reason in the answer.
+static bool flush(Load *l) {
+    Session *s = l->s;
+    uint32_t at = 0;
+    if (!l->window) l->window = l->way->rows;
+    while (at < l->held) {
+        if (l->gone[at]) { at++; continue; }
+        if (s->cancelled) { result_fail(l->r, BQL_CANCELLED, "Stopped."); return false; }
+        uint32_t end = at;
+        while (end < l->held && end - at < l->window && !l->gone[end]) end++;
+        l->from = at;
+        l->many = end - at;
+        l->done = 0;
+        l->fault = -1;
+        l->fatal = false;
+        if (l->way->send(s, l, l->r)) {
+            l->in += l->many;
+            at = end;
+            l->window = l->window < l->way->rows / 8 ? l->window * 8 : l->way->rows;
+            s->seen_rows = l->in;
+            continue;
+        }
+        Result *r = l->r;
+        l->in += l->done;
+        at += l->done;
+        l->many -= l->done;
+        if (l->fatal || s->cancelled || r->status != BQL_ERROR) return false;
+        if (l->fault < 0 && l->many > 1) {
+            // Somewhere in here is a row that does not fit. The first half comes next.
+            l->window = l->many / 2;
+            forget(r);
+            continue;
+        }
+        uint32_t which = at + (l->fault < 0 ? 0 : (uint32_t)l->fault);
+        if (which >= l->held) which = at;
+        const char *column = NULL;
+        if (r->hint && !strncmp(r->hint, "column ", 7)) for (uint32_t i = 0; i < l->count; i++) if (!strcmp(l->targets[i].plain, r->hint + 7)) column = l->targets[i].plain;
+        bad_row(l, l->lines[which], column, NULL, 0, r->error ? r->error : "The server did not take this row.");
+        forget(r);
+        l->gone[which] = 1;
+        l->refused = true;
+        l->bad_rows++;
+        if (too_many(l)) break;
+    }
+    l->held = 0;
+    l->rows.len = 0;
+    return !too_many(l);
+}
+
+static bool take(Source *src, void *arg) {
+    Load *l = arg;
+    Session *s = l->s;
+    if (s->cancelled) { result_fail(l->r, BQL_CANCELLED, "Stopped."); return false; }
+    char why[200];
+    bool bad = false;
+    size_t from = l->rows.len;
+    bool plain = src->form == FORM_CSV || src->form == FORM_TSV;
+    if (src->odd || (plain && src->count != src->columns)) {
+        if (!src->odd) snprintf(why, sizeof why, "This line has %u %s instead of %u.", src->count, src->count == 1 ? "value" : "values", src->columns);
+        bad_row(l, src->line, NULL, src->count ? src->cells[0].data : "", src->count ? src->cells[0].len : 0, src->odd ? src->odd : why);
+        bad = true;
+    } else for (uint32_t i = 0; i < l->count; i++) {
+        const Target *t = &l->targets[i];
+        const Cell *c = t->from < src->count ? &src->cells[t->from] : NULL;
+        const char *no = fit(l, i, t, c, why, sizeof why);
+        if (no) { bad_row(l, src->line, t->plain, c && !c->null ? c->data : NULL, c ? c->len : 0, no); bad = true; }
+    }
+    if (!bad && l->largest && l->rows.len - from > l->largest) { bad_row(l, src->line, NULL, NULL, 0, "This row is larger than the server takes at once."); bad = true; }
+    if (bad || l->trying) {
+        l->rows.len = from;
+        l->bad_rows += bad;
+        return !too_many(l);
+    }
+    if (l->held + 1 >= l->room) {
+        l->room = l->room ? l->room * 2 : 4096;
+        l->starts = realloc(l->starts, (l->room + 1) * sizeof *l->starts);
+        l->lines = realloc(l->lines, l->room * sizeof *l->lines);
+        l->gone = realloc(l->gone, l->room);
+        if (!l->starts || !l->lines || !l->gone) abort();
+    }
+    l->starts[l->held] = from;
+    l->lines[l->held] = src->line;
+    l->gone[l->held++] = 0;
+    l->starts[l->held] = l->rows.len;
+    return (l->rows.len < l->way->bytes && l->held < l->way->rows) || flush(l);
+}
+
+void load_names(const Load *l, Buf *out, const char *begin) {
+    buf_say(out, begin);
+    buf_say(out, l->table);
+    buf_say(out, " (");
+    for (uint32_t i = 0; i < l->count; i++) { if (i) buf_say(out, ", "); buf_say(out, l->targets[i].name); }
+    buf_say(out, ")");
+}
+
+static void understand(Load *l, Target *t) {
+    const char *type = t->type;
+    t->kind = kind_of(type);
+    if (!strncasecmp(type, "timestamp", 9) && strcasestr(type, "with time zone")) t->kind = KIND_MOMENT;
+    if (!strncasecmp(type, "bit", 3) && l->engine != 's' && !strstr(type, "[]")) t->kind = KIND_BITS;
+    // A day in ClickHouse is a moment, and it says so by its zone.
+    const char *open = strchr(type, '(');
+    while (open && (!strncasecmp(open + 1, "Nullable(", 9) || !strncasecmp(type, "Nullable(", 9) || !strncasecmp(type, "LowCardinality(", 15))) { type = open + 1; open = strchr(type, '('); }
+    uint64_t a = open ? strtoull(open + 1, NULL, 10) : 0;
+    const char *comma = open ? strchr(open, ',') : NULL;
+    if (l->engine != 's') {
+        if (t->kind == KIND_TEXT && open) {
+            if (!strncasecmp(type, "varchar", 7) || !strncasecmp(type, "char", 4) || !strncasecmp(type, "nvarchar", 8)) t->length = a;
+            if (!strncasecmp(type, "FixedString", 11)) { t->length = a; t->in_bytes = true; }
+        }
+        if (t->kind == KIND_BYTES && open) t->length = a;
+        if (t->kind == KIND_EXACT) {
+            if (!strncasecmp(type, "decimal", 7) || !strncasecmp(type, "numeric", 7)) {
+                t->digits = (int)a;
+                t->scale = comma ? atoi(comma + 1) : 0;
+                // `Decimal64(3)` of ClickHouse only says the second number.
+                int bits = l->engine == 'c' && isdigit((unsigned char)type[7]) ? atoi(type + 7) : 0;
+                if (bits) { t->digits = bits == 32 ? 9 : bits == 64 ? 18 : bits == 128 ? 38 : 76; t->scale = (int)a; }
+                if (!t->digits && l->engine == 'm') t->digits = 10;
+            } else { t->digits = 80; t->scale = 0; }
+        }
+    }
+    t->bits = 64;
+    t->below = true;
+    if (t->kind != KIND_WHOLE || l->engine == 's') return;
+    if (l->engine == 'c') { t->below = strncasecmp(type, "U", 1) != 0; t->bits = atoi(type + (t->below ? 3 : 4)); if (t->bits < 8 || t->bits > 64) t->bits = 64; return; }
+    t->bits = !strncasecmp(type, "tinyint", 7) ? 8 : !strncasecmp(type, "small", 5) || !strcasecmp(type, "int2") ? 16 : !strncasecmp(type, "mediumint", 9) ? 24 : !strncasecmp(type, "big", 3) || !strcasecmp(type, "int8") ? 64 : 32;
+    if (strcasestr(type, "unsigned")) t->below = false;
+}
+
+// The first statement makes the table and the second one takes it away again. The third is the table with four
+// values for every column, which are the number of the value in the file, the name in SQL, the plain name, the type,
+// the order of dates, and whether it needs a value. The fourth is the file with how it is written.
+enum { EACH = 6, PLACE_VALUES = 7 };
+
+static uint32_t number(const char *v) { return v ? (uint32_t)strtoul(v, NULL, 10) : 0; }
+
+Source *source_from(const Statement *st) {
+    Source *s = calloc(1, sizeof *s);
+    if (!s) abort();
+    s->path = copy_text(st->sql);
+    s->form = number(st->values[0]);
+    s->apart = (char)number(st->values[1]);
+    s->bare = number(st->values[2]) == 1;
+    s->comma = number(st->values[3]) == 1;
+    s->code = (int)number(st->values[4]);
+    s->sheet = copy_text(st->values[5]);
+    return s;
+}
+
+static void tell_bad(Load *l, Result *r) {
+    static const char *const names[] = { "Line", "Column", "Value", "Problem" }, *const types[] = { "bigint", "text", "text", "text" };
+    result_columns(r, 4);
+    for (int i = 0; i < 4; i++) { r->names[i] = copy_text(names[i]); r->types[i] = copy_text(types[i]); }
+    if (l->bads) qsort(l->bad, l->bads, sizeof *l->bad, by_line);
+    for (uint64_t i = 0; i < l->bads; i++) {
+        const Bad *b = &l->bad[i];
+        char line[24];
+        result_value(r, line, (size_t)snprintf(line, sizeof line, "%llu", (unsigned long long)b->line), false);
+        result_value(r, b->column ? b->column : "", b->column ? strlen(b->column) : 0, !b->column);
+        result_value(r, b->value ? b->value : "", b->value ? strlen(b->value) : 0, !b->value);
+        result_value(r, b->problem, strlen(b->problem), false);
+    }
+}
+
+// The file is read again from the beginning with the names it has, so later names in JSON change nothing.
+static bool read_all(Load *l) {
+    Source *s = l->src;
+    s->row = take;
+    s->arg = l;
+    return source_read(s);
+}
+
+void load_run(Session *s, Request *q, Result *r) {
+    if (q->statements != 4 || !s->engine->loader || q->list[2].params % EACH || q->list[3].params < PLACE_VALUES) { result_fail(r, BQL_ERROR, "This cannot be imported here."); return; }
+    // A question first, since it also brings back a connection that went away.
+    Statement hello = { .sql = "SELECT 1", .expected = -1 };
+    Request ask = { .flags = BQL_READ_ONLY, .statements = 1, .max_rows = 1, .list = &hello };
+    Result *said = result_new();
+    s->engine->run(s, &ask, said);
+    bool ok = said->status == BQL_OK;
+    if (!ok) { result_fail(r, said->status, said->error); r->code = copy_text(said->code); }
+    result_drop(said);
+    if (!ok) return;
+
+    Load *l = calloc(1, sizeof *l);
+    if (!l) abort();
+    l->way = s->engine->loader;
+    l->engine = s->engine == &pg_engine ? 'p' : s->engine == &sqlite_engine ? 's' : s->engine == &mysql_engine ? 'm' : 'c';
+    l->s = s; l->q = q; l->r = r;
+    l->before = q->list[0].sql;
+    l->undo = q->list[1].sql;
+    l->table = q->list[2].sql;
+    l->count = q->list[2].params / EACH;
+    l->targets = calloc(l->count + 1, sizeof *l->targets);
+    if (!l->targets) abort();
+    for (uint32_t i = 0; i < l->count; i++) {
+        const char **v = q->list[2].values + i * EACH;
+        Target *t = &l->targets[i];
+        *t = (Target){ .from = v[0] ? number(v[0]) : UINT32_MAX, .name = v[1] ? v[1] : "", .plain = v[2] ? v[2] : "", .type = v[3] ? v[3] : "", .order = (int)number(v[4]), .required = number(v[5]) == 1 };
+        understand(l, t);
+    }
+    l->src = source_from(&q->list[3]);
+    l->skip = number(q->list[3].values[6]) == 1;
+    l->src->seen = &s->seen_bytes;
+    s->seen_rows = 0;
+    s->seen_bytes = 0;
+    // JSON has its columns named one after another as they were found while looking.
+    if (l->src->form == FORM_JSON || l->src->form == FORM_LINES) {
+        uint32_t names = q->list[3].params - PLACE_VALUES;
+        source_columns(l->src, names);
+        for (uint32_t i = 0; i < names; i++) l->src->names[i] = copy_text(q->list[3].values[PLACE_VALUES + i]);
+    }
+    // Nothing can be taken back in ClickHouse, so every value is tried before the first one goes in.
+    bool fine = true;
+    if (!l->skip && lasting(l)) {
+        l->trying = true;
+        fine = read_all(l) && !l->bad_rows && !s->cancelled;
+        l->trying = false;
+    }
+    if (fine && l->way->begin(s, l, r)) {
+        bool read = read_all(l);
+        bool whole = read && !too_many(l) && r->status == BQL_OK && flush(l) && r->status == BQL_OK && !s->cancelled;
+        bool keep = whole && (l->skip || !l->bad_rows);
+        if (!l->way->end(s, l, r, keep)) keep = false;
+        if (keep) r->affected = l->in;
+        fine = keep;
+    } else fine = false;
+    if (l->src->problem) {
+        char why[600];
+        snprintf(why, sizeof why, l->src->line > 1 ? "Line %llu. %s" : "%.0llu%s", l->src->line > 1 ? (unsigned long long)l->src->line : 0ull, l->src->problem);
+        result_fail(r, BQL_ERROR, why);
+        fine = false;
+    }
+    if (s->cancelled && !fine) result_fail(r, BQL_CANCELLED, "Stopped.");
+    if (!fine && r->status == BQL_OK && l->bad_rows) {
+        char why[200];
+        if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. ClickHouse cannot take them back.", (unsigned long long)l->in);
+        else snprintf(why, sizeof why, "%s%llu %s not fit, so nothing was imported.", l->bad_rows >= MOST_BAD_STOPPING ? "At least " : "", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do");
+        result_fail(r, BQL_ERROR, why);
+        free(r->code);
+        r->code = copy_text("rows");
+    }
+    if (!fine) r->affected = 0;
+    // Without a way back, what is in stays in, and that has to be said.
+    if (!fine && l->in && lasting(l)) r->affected = l->in;
+    r->written = l->bad_rows;
+    if (l->bads) tell_bad(l, r);
+    free(r->command);
+    r->command = copy_text("IMPORT");
+    for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); }
+    free(l->bad);
+    free(l->rows.data); free(l->space.data); free(l->other.data);
+    free(l->starts); free(l->lines); free(l->gone);
+    free(l->targets);
+    source_free(l->src);
+    free(l);
+}

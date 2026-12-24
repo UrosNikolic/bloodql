@@ -1,4 +1,4 @@
-#include "engine.h"
+#include "load.h"
 
 #include <errno.h>
 #include <math.h>
@@ -264,4 +264,93 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
     if (links) sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
 }
 
-const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel };
+// ---- rows from a file
+
+static bool sqlite_load_begin(Session *s, Load *l, Result *r) {
+    sqlite3 *db = s->conn;
+    if (!sqlite3_get_autocommit(db)) {
+        result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
+        return false;
+    }
+    sqlite3_exec(db, "PRAGMA query_only = OFF", NULL, NULL, NULL);
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK || (*l->before && sqlite3_exec(db, l->before, NULL, NULL, NULL) != SQLITE_OK)) {
+        failure(db, r);
+        if (!sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    load_names(l, &l->other, "INSERT INTO ");
+    buf_say(&l->other, " VALUES (");
+    for (uint32_t i = 0; i < l->count; i++) buf_say(&l->other, i ? ", ?" : "?");
+    buf_add(&l->other, ")", 2);
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, l->other.data, -1, &stmt, NULL) != SQLITE_OK) {
+        failure(db, r);
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    l->own = stmt;
+    return true;
+}
+
+static bool sqlite_load_send(Session *s, Load *l, Result *r) {
+    sqlite3 *db = s->conn;
+    sqlite3_stmt *stmt = l->own;
+    for (uint32_t y = 0; y < l->many; y++) {
+        const char *p = l->rows.data + l->starts[l->from + y];
+        for (uint32_t i = 0; i < l->count; i++) {
+            uint64_t n;
+            int as = *p++;
+            memcpy(&n, p, 8);
+            p += 8;
+            int at = (int)i + 1;
+            if (as == 0) sqlite3_bind_null(stmt, at);
+            else if (as == 2) sqlite3_bind_blob64(stmt, at, p, n, SQLITE_STATIC);
+            else if (as == 1) sqlite3_bind_text64(stmt, at, p, n, SQLITE_STATIC, SQLITE_UTF8);
+            else {
+                // A number is one here, even in a column that says nothing about what it holds.
+                char small[64], *end;
+                bool whole = n < sizeof small && !memchr(p, '.', n) && !memchr(p, 'e', n) && !memchr(p, 'E', n);
+                snprintf(small, sizeof small, "%.*s", (int)(n < 63 ? n : 63), p);
+                errno = 0;
+                long long v = whole ? strtoll(small, &end, 10) : 0;
+                double real = whole && !errno ? 0 : strtod(small, &end);
+                char back[40];
+                snprintf(back, sizeof back, "%.17g", real);
+                // Digits that a number cannot keep stay a text rather than being lost.
+                if (whole && !errno) sqlite3_bind_int64(stmt, at, v);
+                else if (n < sizeof small && (l->targets[i].kind == KIND_REAL || (n <= 16 && isfinite(real)))) sqlite3_bind_double(stmt, at, real);
+                else sqlite3_bind_text64(stmt, at, p, n, SQLITE_STATIC, SQLITE_UTF8);
+            }
+            p += n;
+        }
+        int rc = sqlite3_step(stmt);
+        if (rc != SQLITE_DONE) {
+            failure(db, r);
+            int why = sqlite3_errcode(db) & 255;
+            sqlite3_reset(stmt);
+            l->done = y;
+            l->fault = 0;
+            l->fatal = why != SQLITE_CONSTRAINT && why != SQLITE_MISMATCH && why != SQLITE_TOOBIG;
+            return false;
+        }
+        sqlite3_reset(stmt);
+    }
+    return true;
+}
+
+static bool sqlite_load_end(Session *s, Load *l, Result *r, bool keep) {
+    sqlite3 *db = s->conn;
+    sqlite3_finalize(l->own);
+    if (keep && sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        failure(db, r);
+        keep = false;
+    }
+    if (!keep && !sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    return keep;
+}
+
+static bool sqlite_statement(Session *s, Request *q, const Statement *st, Result *r) { return one(s->conn, q, st, r); }
+
+const Loader sqlite_loader = { 4 << 20, 50000, sqlite_load_begin, sqlite_load_send, sqlite_load_end, sqlite_statement, NULL };
+
+const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel, .loader = &sqlite_loader };

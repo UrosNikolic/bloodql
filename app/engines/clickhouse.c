@@ -1,4 +1,5 @@
 // ClickHouse over HTTP. Every value comes back as text, in the format that has names and types on top.
+#include "load.h"
 #include "wire.h"
 
 #include <ctype.h>
@@ -21,6 +22,8 @@ typedef struct {
     bool chunked, ended, broken;
     uint64_t left;
     unsigned status;
+    // The question itself when the body is only rows, as a part of the address.
+    const char *insert;
     char format[64], code[16], summary[1024];
 } Conn;
 
@@ -135,6 +138,7 @@ static bool post(Conn *c, Session *s, const Statement *st, const char *extra, bo
         say(&url, "&session_timeout=3600");
     }
     say(&url, extra);
+    if (c->insert) say(&url, c->insert);
     for (uint32_t i = 0; i < st->params; i++) {
         char name[32];
         snprintf(name, sizeof name, "&param_p%u=", i + 1);
@@ -624,4 +628,77 @@ static void clickhouse_run(Session *s, Request *q, Result *r) {
     }
 }
 
-const Engine clickhouse_engine = { clickhouse_open, clickhouse_run, clickhouse_close, clickhouse_cancel };
+// ---- rows from a file
+
+static bool clickhouse_load_begin(Session *s, Load *l, Result *r) {
+    Request q = { .flags = 0 };
+    if (*l->before) {
+        Statement make = { .sql = l->before, .expected = -1 };
+        if (!one(s, &q, &make, r)) return false;
+        l->made = true;
+    }
+    load_names(l, &l->space, "INSERT INTO ");
+    // Two files with the same rows are both wanted, so nothing is left out as a repetition.
+    buf_add(&l->space, " SETTINGS date_time_input_format = 'best_effort', insert_deduplicate = 0 FORMAT TabSeparated", 93);
+    buf_say(&l->other, "&query=");
+    Buf safe = { 0 };
+    say_encoded(&safe, l->space.data);
+    buf_add(&l->other, safe.data, safe.len + 1);
+    free(safe.data);
+    return true;
+}
+
+static bool clickhouse_load_send(Session *s, Load *l, Result *r) {
+    Conn *c = s->conn;
+    char *data = l->rows.data;
+    size_t from = l->starts[l->from], end = l->starts[l->from + l->many];
+    // The rows are the body of the question, up to a zero byte that stands here for a moment.
+    buf_room(&l->rows, 1);
+    data = l->rows.data;
+    char kept = data[end];
+    data[end] = 0;
+    Statement st = { .sql = data + from, .expected = -1 };
+    Request q = { .flags = 0 };
+    c->insert = l->other.data;
+    bool ok = one(s, &q, &st, r);
+    c->insert = NULL;
+    data[end] = kept;
+    if (ok) return true;
+    static const int rows[] = { 6, 25, 26, 27, 32, 33, 38, 41, 53, 69, 70, 72, 117, 131, 190, 321, 349, 376, 407, 441, 467, 469, 675, 676, 691 };
+    int code = r->code ? atoi(r->code) : 0;
+    l->fatal = true;
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) if (rows[i] == code) l->fatal = false;
+    char *at = r->error ? strstr(r->error, "(at row ") : NULL;
+    if (at) {
+        l->fault = strtoll(at + 8, NULL, 10) - 1;
+        while (at > r->error && (at[-1] == ' ' || at[-1] == ':' || at[-1] == '\n')) at--;
+        *at = 0;
+    }
+    // Constraint `small` for table shop.t (its number) is violated at row 5. Expression: (n < 1000). Column values: n = 5000
+    char *table = r->error ? strstr(r->error, " for table ") : NULL, *is = table ? strstr(table, " is violated") : NULL;
+    if (is) {
+        char *row = strstr(is, " at row "), *rest = strstr(is, ". ");
+        if (row && (!rest || row < rest)) l->fault = strtoll(row + 8, NULL, 10) - 1;
+        memmove(table, " is violated", 12);
+        if (rest) memmove(table + 12, rest, strlen(rest) + 1); else table[12] = 0;
+    }
+    return false;
+}
+
+static bool clickhouse_load_end(Session *s, Load *l, Result *r, bool keep) {
+    (void)r;
+    if (!keep && l->made && *l->undo) {
+        // Only the table that was made for this goes away again.
+        Request q = { .flags = 0 };
+        Statement st = { .sql = l->undo, .expected = -1 };
+        Result *said = result_new();
+        one(s, &q, &st, said);
+        result_drop(said);
+        l->in = 0;
+    }
+    return keep;
+}
+
+const Loader clickhouse_loader = { 16 << 20, 250000, clickhouse_load_begin, clickhouse_load_send, clickhouse_load_end, one, NULL };
+
+const Engine clickhouse_engine = { clickhouse_open, clickhouse_run, clickhouse_close, clickhouse_cancel, .loader = &clickhouse_loader };

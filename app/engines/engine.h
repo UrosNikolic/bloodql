@@ -70,6 +70,8 @@ typedef struct Request {
     char *block;
     // The file that the rows go to, or null.
     struct Flow *flow;
+    // The rows of a file go into a table. The statements say which, as `load.c` reads them.
+    bool load;
 } Request;
 
 typedef struct Session Session;
@@ -83,6 +85,8 @@ typedef struct {
     void (*cancel)(Session *s);
     // Work that was asked for is done even when the session is closed right after, such as saving a password.
     bool finishes;
+    // How rows of a file get in, or null.
+    const struct Loader *loader;
 } Engine;
 
 struct Session {

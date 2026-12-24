@@ -248,13 +248,11 @@ static bool byte_out(Inflate *f, uint8_t b) {
     return f->at < WINDOW || hand(f);
 }
 
-bool inflate_all(size_t (*more)(void *arg, const uint8_t **data), bool (*take)(void *arg, const uint8_t *data, size_t n), void *arg) {
-    Inflate *f = calloc(1, sizeof *f);
+static bool inflate_one(Inflate *f) {
     Codes *letters = malloc(sizeof *letters), *fars = malloc(sizeof *fars);
-    if (!f || !letters || !fars) abort();
-    f->more = more;
-    f->take = take;
-    f->arg = arg;
+    if (!letters || !fars) abort();
+    f->bad = f->wrapped = false;
+    f->at = f->given = 0;
     bool ok = true, last = false;
     while (ok && !last) {
         last = need(f, 1);
@@ -311,9 +309,61 @@ bool inflate_all(size_t (*more)(void *arg, const uint8_t **data), bool (*take)(v
         }
     }
     if (ok) ok = hand(f);
-    free(f);
     free(letters);
     free(fars);
+    return ok;
+}
+
+bool inflate_all(size_t (*more)(void *arg, const uint8_t **data), bool (*take)(void *arg, const uint8_t *data, size_t n), void *arg) {
+    Inflate *f = calloc(1, sizeof *f);
+    if (!f) abort();
+    f->more = more;
+    f->take = take;
+    f->arg = arg;
+    bool ok = inflate_one(f);
+    free(f);
+    return ok;
+}
+
+typedef struct { bool (*take)(void *arg, const uint8_t *data, size_t n); void *arg; uint32_t crc, size; } Summed;
+
+static bool summed_take(void *arg, const uint8_t *data, size_t n) {
+    Summed *s = arg;
+    s->crc = crc32_more(s->crc, data, n);
+    s->size += (uint32_t)n;
+    return s->take(s->arg, data, n);
+}
+
+typedef struct { size_t (*more)(void *arg, const uint8_t **data); Summed sum; } Gunzip;
+static size_t gunzip_more(void *arg, const uint8_t **data) { Gunzip *g = arg; return g->more(g->sum.arg, data); }
+static bool gunzip_take(void *arg, const uint8_t *data, size_t n) { return summed_take(&((Gunzip *)arg)->sum, data, n); }
+
+bool gunzip_all(size_t (*more)(void *arg, const uint8_t **data), bool (*take)(void *arg, const uint8_t *data, size_t n), void *arg) {
+    Gunzip g = { more, { take, arg, 0, 0 } };
+    Inflate *f = calloc(1, sizeof *f);
+    if (!f) abort();
+    f->more = gunzip_more;
+    f->take = gunzip_take;
+    f->arg = &g;
+    bool ok = true;
+    // A gzip file can be several of them in a row. Anything else behind the last one is only padding.
+    for (int part = 0; ok; part++) {
+        uint32_t mark = need(f, 16);
+        if (f->bad || mark != 0x8b1f) { ok = part > 0; break; }
+        uint32_t way = need(f, 8), flags = need(f, 8);
+        need(f, 32);
+        need(f, 16);
+        if (flags & 4) for (uint32_t n = need(f, 16); n-- && !f->bad;) need(f, 8);
+        for (int bit = 8; bit <= 16; bit *= 2) if (flags & (uint32_t)bit) while (need(f, 8) && !f->bad) {}
+        if (flags & 2) need(f, 16);
+        g.sum.crc = g.sum.size = 0;
+        ok = !f->bad && way == 8 && inflate_one(f);
+        if (!ok) break;
+        need(f, f->count & 7);
+        uint32_t crc = need(f, 32), size = need(f, 32);
+        ok = !f->bad && crc == g.sum.crc && size == g.sum.size;
+    }
+    free(f);
     return ok;
 }
 

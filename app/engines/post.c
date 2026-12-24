@@ -121,7 +121,7 @@ static void hook_run(Session *s, Request *q, Result *r) {
     result_fail(r, !code || code >= 500 || code == 429 ? BQL_LOST : BQL_ERROR, why);
 }
 
-const Engine hook_engine = { nothing_open, hook_run, nothing_close, nothing_cancel, true };
+const Engine hook_engine = { nothing_open, hook_run, nothing_close, nothing_cancel, .finishes = true, .loader = NULL };
 
 static void base64(Buf *b, const char *data, size_t len) {
     static const char set[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -213,4 +213,4 @@ done:
     free(user);
 }
 
-const Engine mail_engine = { nothing_open, mail_run, nothing_close, nothing_cancel, true };
+const Engine mail_engine = { nothing_open, mail_run, nothing_close, nothing_cancel, .finishes = true, .loader = NULL };

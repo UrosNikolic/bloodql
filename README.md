@@ -1,6 +1,6 @@
 # BloodQL
 
-A desktop database client for PostgreSQL, MySQL, SQLite and ClickHouse, written in [Blood](https://github.com/anomalyco/blood). It is still being built. It can take over the connections you have in TablePlus, DBeaver, DataGrip or pgAdmin. You can browse and edit rows, change tables, write SQL, see a diagram of the schema, bring files in and out, copy tables from one database into another, back up and restore, and let coding agents work with your databases while you allow every change.
+The fastest open source database GUI. PostgreSQL, MySQL, SQLite and ClickHouse on macOS and Linux, free, written in [Blood](https://github.com/anomalyco/blood). It can take over the connections you have in TablePlus, DBeaver, DataGrip or pgAdmin. You can browse and edit rows, change tables, write SQL, see a diagram of the schema, bring files in and out, copy tables from one database into another, back up and restore, and let coding agents work with your databases while you allow every change.
 
 ```sh
 bin/setup       # once, and again after pulling

@@ -2,7 +2,6 @@
 // is used. The new version is made ready beside the old one, and both change places in one step, so there is always a whole
 // app where the app is.
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE
 #endif
 #include "process.h"
 #include "web.h"

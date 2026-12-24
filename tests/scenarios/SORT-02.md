@@ -4,4 +4,4 @@
 
 **Expected.** Each takes well under a second.
 
-**Checked by.** `app/results.blood`
+**Checked by.** `app/sort_speed_tests.blood`

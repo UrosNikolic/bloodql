@@ -162,7 +162,8 @@ static bool tls_failed(Wire *w, const char *what, Result *r) {
     long check = w->ssl ? SSL_get_verify_result(w->ssl) : X509_V_OK;
     unsigned long e = ERR_peek_last_error();
     const char *why = check != X509_V_OK ? X509_verify_cert_error_string(check) : e ? ERR_reason_error_string(e) : NULL;
-    snprintf(text, sizeof text, "%s %s.", what, why ? why : "The server hung up");
+    if (why && (strstr(why, "wrong version number") || strstr(why, "packet length too long"))) snprintf(text, sizeof text, "This port does not take encrypted connections. Use the port that does, or turn encryption off for this connection.");
+    else snprintf(text, sizeof text, "%s %s.", what, why ? why : "The server hung up");
     result_fail(r, BQL_LOST, text);
     free(r->code);
     r->code = copy_text(check != X509_V_OK ? "certificate" : "tls");

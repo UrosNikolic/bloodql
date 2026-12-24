@@ -1,0 +1,364 @@
+/// How a database runs a statement. Every engine says it in its own way, and all of them become the same steps.
+namespace bloodql.explain
+
+/// One step. The steps below it, which it takes its rows from, follow it one level deeper.
+pub struct Step {
+    depth: u64
+    name: str
+    /// The table, the index or the columns it works on.
+    about: str = ""
+    notes: Vec<(str, str)> = []
+    cost: Option<f64> = .None
+    /// The rows it was expected to give, and those that it gave, over all its runs.
+    guess: Option<f64> = .None
+    rows: Option<f64> = .None
+    loops: f64 = 1.0
+    /// Milliseconds with everything below it, and without.
+    ms: Option<f64> = .None
+    own: Option<f64> = .None
+    /// The cost without that of the steps below.
+    work: f64 = 0.0
+    /// The part of all the work that happens in this step, from 0 to 1.
+    share: f64 = 0.0
+}
+
+pub struct Plan { steps: Vec<Step> = [], measured: bool = false, total: Option<f64> = .None, planning: Option<f64> = .None, slowest: Option<u64> = .None }
+
+pub struct Unread { why: str }
+
+/// Whether this engine can run a statement and time every step of it.
+pub fn can_measure(kind: bloodql.db.Kind) -> bool { kind != .Sqlite }
+
+priv fn first_word(sql: str, kind: bloodql.db.Kind) -> str {
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.piece(sql, i, kind)
+        if p.part == .Keyword || p.part == .Plain { if sql.byte(i) > 32 && sql.byte(i) != '(' { return std.text.lower(sql[p.from..p.to]) } }
+        i = p.to
+    }
+    ""
+}
+
+/// The words to put before a statement, or nothing when the statement asks for a plan itself.
+pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool) -> str {
+    let first = first_word(sql, kind)
+    if first == "explain" || first == "describe" || first == "desc" { return "" }
+    let text = match kind {
+        .Postgres => if measure { "explain (analyze, buffers, format json) " } else { "explain (format json) " }
+        .MySql => if first != "select" && first != "with" && first != "table" && first != "values" { "explain " } else if measure { "explain analyze " } else { "explain format=tree " }
+        .ClickHouse => if measure { "explain analyze " } else { "explain json = 1, indexes = 1 " }
+        _ => "explain query plan "
+    }
+    text.clone()
+}
+
+/// The steps out of the rows that came back.
+pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Plan fails { Unread } {
+    if rows.len() == 0 { fail Unread { why: "The database gave no plan." } }
+    let all = ""
+    for r in rows { if r.len() > 0 { if r[0] is .Some(x) { all.push(x); all.push("\n") } } }
+    let p = Plan {}
+    match kind {
+        .Postgres => postgres(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } }
+        .MySql => if names.len() > 1 { mysql_rows(mut p, names, rows) } else { mysql_tree(mut p, all) }
+        .ClickHouse => if std.text.starts_with(std.text.trim(all), "[") || std.text.starts_with(std.text.trim(all), "{") { clickhouse(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { clickhouse_text(mut p, all) }
+        _ => sqlite(mut p, rows)
+    }
+    if p.steps.len() == 0 { fail Unread { why: "The database gave no plan." } }
+    weigh(mut p)
+    p
+}
+
+/// What every step does itself, and which one does the most.
+priv fn weigh(mut p: Plan) {
+    let n = p.steps.len()
+    let most = 0.0f64
+    let all = 0.0f64
+    let work: Vec<f64> = []
+    for i in 0..n {
+        let below = 0.0f64
+        let k = i + 1
+        while k < n && p.steps[k].depth > p.steps[i].depth {
+            if p.steps[k].depth == p.steps[i].depth + 1 { below += if p.measured { p.steps[k].ms ?? 0.0 } else { p.steps[k].cost ?? 0.0 } }
+            k += 1
+        }
+        if p.measured && p.steps[i].own is .None { if p.steps[i].ms is .Some(ms) { p.steps[i].own = .Some(std.f64.max(ms - below, 0.0)) } }
+        let own = if p.measured { p.steps[i].own ?? 0.0 } else { std.f64.max((p.steps[i].cost ?? 0.0) - below, 0.0) }
+        work.push(own)
+        p.steps[i].work = own
+        all += own
+        if own > most { most = own; p.slowest = .Some(i) }
+    }
+    if all > 0.0 { for i in 0..n { p.steps[i].share = work[i] / all } }
+    if p.total is .None && p.measured && n > 0 { p.total = p.steps[0].ms }
+}
+
+priv fn said_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let k = c.kind()?
+    match k {
+        .Str => c.as_str()?
+        .Number => { let n = c.as_f64()?; if n == n.floor() && n.abs() < 1.0e15 { "${n.to_i64()}" } else { "$n" } }
+        .Bool => if c.as_bool()? { "yes" } else { "" }
+        .Array => {
+            let out = ""
+            let i = c.clone()
+            while i.next_elem()? is .Some(one) { let text = said_of(one)?; if text != "" { if out != "" { out.push(", ") }; out.push(text) } }
+            out
+        }
+        _ => ""
+    }
+}
+
+/// What a step of Postgres says in its title, or that says nothing to a person.
+priv const POSTGRES_KNOWN: [str; 30] = ["Node Type", "Startup Cost", "Total Cost", "Plan Rows", "Plan Width", "Actual Startup Time", "Actual Total Time", "Actual Rows", "Actual Loops", "Parallel Aware", "Async Capable", "Disabled", "Relation Name", "Schema", "Alias", "Index Name", "Parent Relationship", "Join Type", "Strategy", "Partial Mode", "Scan Direction", "Command", "Operation", "Plans", "Workers", "CTE Name", "Function Name", "Subplan Name", "Inner Unique", "Single Copy"]
+
+priv fn postgres(mut p: Plan, text: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let top = std.json.Cursor.new(bytes).index(0)?
+    p.total = top.opt_f64("Execution Time")?
+    p.planning = top.opt_f64("Planning Time")?
+    p.measured = p.total is .Some(_)
+    postgres_step(mut p, top.field("Plan")?, 0, 1.0)?
+}
+
+priv fn postgres_step(mut p: Plan, c: std.json.Cursor, depth: u64, sharing: f64) fails { std.json.Bad } {
+    let kind = c.str_or("Node Type", "Step")?
+    let strategy = c.str_or("Strategy", "")?
+    let join = c.str_or("Join Type", "")?
+    let name = if kind == "Aggregate" && strategy == "Hashed" { "Hash Aggregate" } else if kind == "Aggregate" && strategy == "Sorted" { "Group Aggregate" } else if kind == "ModifyTable" { c.str_or("Operation", "Change")? } else if join != "" && join != "Inner" { "$kind, ${std.text.lower(join)}" } else { kind.clone() }
+    let partial = c.str_or("Partial Mode", "Simple")?
+    if partial != "Simple" { name = "$partial $name" }
+    if c.bool_or("Parallel Aware", false)? { name = "Parallel $name" }
+    let table = c.str_or("Relation Name", c.str_or("CTE Name", c.str_or("Function Name", "")?)?)?
+    let alias = c.str_or("Alias", "")?
+    let index = c.str_or("Index Name", "")?
+    let about = table.clone()
+    if alias != "" && alias != table { about.push(if about == "" { alias } else { " $alias" }) }
+    if index != "" { about.push(if about == "" { index } else { " using $index" }) }
+    let sub = c.str_or("Subplan Name", "")?
+    if sub != "" { about = if about == "" { sub.clone() } else { "$about, $sub" } }
+    let s = Step { depth, name, about, cost: c.opt_f64("Total Cost")?, guess: c.opt_f64("Plan Rows")? }
+    if p.measured {
+        s.loops = c.f64_or("Actual Loops", 1.0)?
+        // Every worker counts as a run of its own, and they work at the same time.
+        if c.opt_f64("Actual Total Time")? is .Some(ms) { s.ms = .Some(ms * s.loops / sharing) }
+        if c.opt_f64("Actual Rows")? is .Some(rows) { s.rows = .Some(rows * s.loops) }
+        if s.guess is .Some(g) { s.guess = .Some(g * std.f64.max(s.loops, 1.0)) }
+        if s.loops == 0.0 { s.notes.push(("Never ran", "")) }
+    }
+    let i = c.clone()
+    while i.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let known = false
+        for k in POSTGRES_KNOWN { if k == key { known = true } }
+        if known { continue }
+        let said = said_of(f.value)?
+        if said != "" && said != "0" { s.notes.push(("${key[0..1]}${std.text.lower(key[1..key.len()])}", move said)) }
+    }
+    let workers = c.f64_or("Workers Launched", 0.0)?
+    p.steps.push(move s)
+    if c.opt_field("Plans")? is .Some(below) {
+        let k = below.clone()
+        while k.next_elem()? is .Some(one) { postgres_step(mut p, one, depth + 1, if workers > 0.0 { workers + 1.0 } else { sharing })? }
+    }
+}
+
+/// The number after a word such as `rows=`, up to a space or a bracket. Of `1..5` it is the last.
+priv fn number_after(text: str, word: str) -> Option<f64> {
+    let Some(at) = (try std.text.find(text, word)).ok() else { return .None }
+    let from = at + word.len()
+    let to = from
+    while to < text.len() && text.byte(to) != ' ' && text.byte(to) != ')' { to += 1 }
+    let part = text[from..to].clone()
+    if (try std.text.find(part, "..")).ok() is .Some(k) { part = part[k + 2..part.len()].clone() }
+    (try std.num.parse_f64(part)).ok()
+}
+
+priv fn mysql_tree(mut p: Plan, text: str) {
+    let copy = text.clone()
+    for line in std.text.split(copy, "\n") {
+        let at = 0u64
+        while at < line.len() && line.byte(at) == ' ' { at += 1 }
+        let rest = line[at..line.len()].clone()
+        if !std.text.starts_with(rest, "-> ") {
+            // A condition can hold a line break.
+            if p.steps.len() > 0 && rest != "" { let last = p.steps.len() - 1; p.steps[last].about.push(" $rest") }
+            continue
+        }
+        let body = rest[3..rest.len()].clone()
+        let s = Step { depth: at / 4, name: "" }
+        if (try std.text.find(body, "(actual time=")).ok() is .Some(k) {
+            let real = body[k..body.len()].clone()
+            p.measured = true
+            s.loops = number_after(real, "loops=") ?? 1.0
+            if number_after(real, "time=") is .Some(ms) { s.ms = .Some(ms * s.loops) }
+            if number_after(real, "rows=") is .Some(rows) { s.rows = .Some(rows * s.loops) }
+            body = std.text.trim(body[0..k]).clone()
+        } else if (try std.text.find(body, "(never executed)")).ok() is .Some(k) {
+            s.notes.push(("Never ran", ""))
+            s.loops = 0.0
+            body = std.text.trim(body[0..k]).clone()
+        }
+        if (try std.text.find(body, "(cost=")).ok() is .Some(k) {
+            let thought = body[k..body.len()].clone()
+            s.cost = number_after(thought, "cost=")
+            if number_after(thought, "rows=") is .Some(rows) { s.guess = .Some(rows * std.f64.max(s.loops, 1.0)) }
+            body = std.text.trim(body[0..k]).clone()
+        }
+        let cut = body.len()
+        let skip = 0u64
+        for (word, wide) in [(": ", 2u64), (" on ", 4), (" using ", 1), (" (", 1)] { if (try std.text.find(body, word)).ok() is .Some(k) { if k < cut { cut = k; skip = wide } } }
+        s.name = body[0..cut].clone()
+        s.about = std.text.trim(body[std.num.min<u64>(cut + skip, body.len())..body.len()]).clone()
+        p.steps.push(move s)
+    }
+}
+
+/// The rows of a plain `explain`, which MySQL still gives for statements that change something.
+priv fn mysql_rows(mut p: Plan, names: [str], rows: [Vec<Option<str>>]) {
+    for r in rows {
+        let s = Step { depth: 0, name: "Read" }
+        let how = ""
+        for i in 0..std.num.min<u64>(names.len, r.len()) {
+            let .Some(x) = r[i] else { continue }
+            match names[i] {
+                "select_type" => s.name = if x == "SIMPLE" { "Read" } else { "${x[0..1]}${std.text.lower(x[1..x.len()])}" }
+                "table" => s.about = x.clone()
+                "type" => how = x.clone()
+                "rows" => s.guess = (try std.num.parse_f64(x)).ok()
+                "id" | "possible_keys" | "key_len" => ()
+                other => if x != "" { s.notes.push((other.clone(), x.clone())) }
+            }
+        }
+        if how == "ALL" { s.notes.push(("Reads", "every row")) } else if how != "" { s.notes.push(("Reads", how)) }
+        p.steps.push(move s)
+    }
+}
+
+priv fn sqlite(mut p: Plan, rows: [Vec<Option<str>>]) {
+    let ids: Vec<(str, u64)> = []
+    for r in rows {
+        if r.len() < 4 { continue }
+        let (id, over, text) = ("", "", "")
+        if r[0] is .Some(x) { id = x.clone() }
+        if r[1] is .Some(x) { over = x.clone() }
+        if r[3] is .Some(x) { text = x.clone() }
+        let depth = 0u64
+        for (one, d) in ids { if one == over { depth = d + 1 } }
+        ids.push((id.clone(), depth))
+        let s = Step { depth, name: text.clone() }
+        for (word, name) in [("SCAN ", "Scan"), ("SEARCH ", "Search"), ("USE TEMP B-TREE FOR ", "Sort in a temporary index")] {
+            if std.text.starts_with(text, word) { s.name = name.clone(); s.about = text[word.len()..text.len()].clone() }
+        }
+        if s.name == text && text.len() > 1 { s.name = "${text[0..1]}${std.text.lower(text[1..text.len()])}" }
+        p.steps.push(move s)
+    }
+}
+
+priv fn clickhouse(mut p: Plan, text: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    clickhouse_step(mut p, std.json.Cursor.new(bytes).index(0)?.field("Plan")?, 0)?
+}
+
+priv fn clickhouse_step(mut p: Plan, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    let s = Step { depth, name: c.str_or("Node Type", "Step")?, about: bare(c.str_or("Description", "")?) }
+    if c.opt_field("Indexes")? is .Some(list) {
+        let i = list.clone()
+        while i.next_elem()? is .Some(one) {
+            let said = ""
+            if one.opt_field("Selected Granules")? is .Some(few) { said.push("${said_of(few)?} of ${said_of(one.field("Initial Granules")?)?} blocks") }
+            let why = one.str_or("Condition", "")?
+            if why != "" && why != "true" { said.push("${if said == "" { "" } else { ", " }}$why") }
+            let own = one.str_or("Name", "")?
+            s.notes.push(("${one.str_or("Type", "Index")?}${if own == "" { "" } else { " $own" }}", move said))
+        }
+    }
+    let i = c.clone()
+    while i.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        if key == "Node Type" || key == "Node Id" || key == "Description" || key == "Plans" || key == "Indexes" { continue }
+        let said = said_of(f.value)?
+        if said != "" { s.notes.push((move key, move said)) }
+    }
+    p.steps.push(move s)
+    if c.opt_field("Plans")? is .Some(below) {
+        let k = below.clone()
+        while k.next_elem()? is .Some(one) { clickhouse_step(mut p, one, depth + 1)? }
+    }
+}
+
+/// Without the brackets around all of it.
+priv fn bare(text: str) -> str { if text.len() > 2 && text.byte(0) == '(' && text.byte(text.len() - 1) == ')' { text[1..text.len() - 1].clone() } else { text.clone() } }
+
+/// Milliseconds out of `61.38 ms` or `1.55 us`.
+priv fn time_in(text: str) -> Option<f64> {
+    let parts = std.text.split(std.text.trim(text), " ")
+    if parts.len() < 2 { return .None }
+    let .Some(n) = (try std.num.parse_f64(parts[0])).ok() else { return .None }
+    match parts[1] { "ns" => .Some(n / 1.0e6), "us" => .Some(n / 1000.0), "ms" => .Some(n), "s" | "sec." | "sec" => .Some(n * 1000.0), "min" => .Some(n * 60_000.0), _ => .None }
+}
+
+/// A number the way ClickHouse writes it for people, such as `1.05 thousand`.
+priv fn count_in(text: str) -> Option<f64> {
+    let parts = std.text.split(std.text.trim(text), " ")
+    let .Some(n) = (try std.num.parse_f64(parts[0])).ok() else { return .None }
+    let times = if parts.len() < 2 { 1.0f64 } else { match parts[1] { "thousand" => 1.0e3, "million" => 1.0e6, "billion" => 1.0e9, "trillion" => 1.0e12, _ => 1.0 } }
+    .Some(n * times)
+}
+
+priv fn between(text: str, from: str, to: str) -> Option<str> {
+    let .Some(a) = (try std.text.find(text, from)).ok() else { return .None }
+    let rest = text[a + from.len()..text.len()].clone()
+    if (try std.text.find(rest, to)).ok() is .Some(b) { .Some(rest[0..b].clone()) } else { .Some(rest) }
+}
+
+priv fn clickhouse_text(mut p: Plan, text: str) {
+    p.measured = true
+    let begun = false
+    let copy = text.clone()
+    for line in std.text.split(copy, "\n") {
+        // The lines of the drawing come first, and how many there are says how deep the step is.
+        let wide = 0u64
+        let turn = false
+        let at = 0u64
+        while at < line.len() {
+            if line.byte(at) == ' ' { at += 1; wide += 1; continue }
+            if at + 3 > line.len() || line.byte(at) != 0xe2 || (line.byte(at + 1) != 0x94 && line.byte(at + 1) != 0x95) { break }
+            if line.byte(at + 1) == 0x94 && line.byte(at + 2) == 0x80 { turn = true }
+            at += 3
+            wide += 1
+        }
+        let body = std.text.trim(line[at..line.len()]).clone()
+        if body == "" { continue }
+        if !begun {
+            if std.text.starts_with(body, "Time:") {
+                if between(body, "planning ", " ·") is .Some(x) { p.planning = time_in(x) }
+                if between(body, "execution ", ")") is .Some(x) { p.total = time_in(x) }
+            }
+            if std.text.starts_with(body, "Output:") { begun = true }
+            continue
+        }
+        if turn || p.steps.len() == 0 {
+            let cut = (try std.text.find(body, " (")).ok() ?? body.len()
+            p.steps.push(Step { depth: if turn { wide / 3 } else { 0 }, name: body[0..cut].clone(), about: bare(bare(std.text.trim(body[cut..body.len()]))) })
+            continue
+        }
+        let last = p.steps.len() - 1
+        if std.text.starts_with(body, "I/O: rows ") {
+            if between(body, "→ ", " ·") is .Some(x) { p.steps[last].rows = count_in(x) }
+        } else if std.text.starts_with(body, "Time: step ") {
+            if between(body, "step ", " (") is .Some(x) { p.steps[last].own = time_in(x) }
+            if between(body, "branch ", " (") is .Some(x) { p.steps[last].ms = time_in(x) }
+        } else if std.text.starts_with(body, "Stage ") || std.text.starts_with(body, "time ") || std.text.starts_with(body, "Concurrency:") {
+            continue
+        } else if (try std.text.find(body, ": ")).ok() is .Some(k) { p.steps[last].notes.push((body[0..k].clone(), body[k + 2..body.len()].clone())) } else { p.steps[last].notes.push(("", move body)) }
+    }
+}
+
+/// How far the expected rows were from the real ones, when that is worth a look.
+pub fn Step.off(s: Step) -> Option<f64> {
+    let (.Some(g), .Some(r)) = (s.guess, s.rows) else { return .None }
+    let (a, b) = (std.f64.max(g, 1.0), std.f64.max(r, 1.0))
+    let times = if a > b { a / b } else { b / a }
+    if times >= 10.0 && std.f64.max(a, b) >= 100.0 { .Some(times) } else { .None }
+}

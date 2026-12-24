@@ -1,26 +1,48 @@
-// Passwords live in the system's own keyring. On a Mac that is the login Keychain, and on Linux it
-// is the Secret Service, reached through secret-tool so the password is never in an argument.
+// Passwords live in the system's own keyring. On a Mac that is the login Keychain, reached through security, and on Linux
+// it is the Secret Service, reached through secret-tool. The password is never in an argument.
 #include "engine.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+#include "process.h"
+
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+#include <stdio.h>
 
-static CFMutableDictionaryRef item(const char *id) {
+// The Keychain lets a program in by its signature, and without a certificate from Apple that is another one in every
+// version. The person would be asked for the password of the Mac after each update, once for every session. So the
+// system's own tool keeps the passwords, like secret-tool does on Linux, and it stays the same.
+#define TOOL "/usr/bin/security"
+#define SERVICE "BloodQL passwords"
+enum { NOT_THERE = 44, LONGEST = 4000 };
+
+static void wipe_text(char *text) {
+    for (volatile char *p = text; p && *p; p++) *p = 0;
+    free(text);
+}
+
+// What an earlier version kept under its own name.
+static CFMutableDictionaryRef old_item(const char *id) {
     CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFStringRef account = CFStringCreateWithCString(NULL, id, kCFStringEncodingUTF8);
     CFDictionarySetValue(d, kSecClass, kSecClassGenericPassword);
     CFDictionarySetValue(d, kSecAttrService, CFSTR("BloodQL"));
-    CFDictionarySetValue(d, kSecAttrAccount, account);
-    CFRelease(account);
+    if (account) { CFDictionarySetValue(d, kSecAttrAccount, account); CFRelease(account); }
     return d;
 }
 
-char *keyring_read(const char *id) {
-    CFMutableDictionaryRef d = item(id);
+static bool old_delete(const char *id) {
+    CFMutableDictionaryRef d = old_item(id);
+    OSStatus status = SecItemDelete(d);
+    CFRelease(d);
+    return status == errSecSuccess || status == errSecItemNotFound;
+}
+
+static char *old_read(const char *id) {
+    CFMutableDictionaryRef d = old_item(id);
     CFDictionarySetValue(d, kSecReturnData, kCFBooleanTrue);
     CFTypeRef found = NULL;
     OSStatus status = SecItemCopyMatching(d, &found);
@@ -33,32 +55,86 @@ char *keyring_read(const char *id) {
     return out;
 }
 
-bool keyring_delete(const char *id) {
-    CFMutableDictionaryRef d = item(id);
-    OSStatus status = SecItemDelete(d);
-    CFRelease(d);
-    return status == errSecSuccess || status == errSecItemNotFound;
+static char *hex_of(const char *text) {
+    size_t n = strlen(text);
+    char *out = calloc(1, n * 2 + 1);
+    for (size_t i = 0; out && i < n; i++) snprintf(out + i * 2, 3, "%02x", (unsigned char)text[i]);
+    return out;
+}
+
+// The tool prints whatever is not plain text as digits and does not say so, so such a password is kept as digits.
+// It takes no empty one either.
+static bool is_plain(const char *text) {
+    if (!*text || !strncmp(text, "hex:", 4)) return false;
+    for (const char *p = text; *p; p++) if ((unsigned char)*p < 0x20 || (unsigned char)*p > 0x7e) return false;
+    return true;
+}
+
+static char *tool_read(const char *id, int *code) {
+    const char *args[] = { TOOL, "find-generic-password", "-s", SERVICE, "-a", id, "-w", NULL };
+    char *out = NULL;
+    *code = run_program(args, NULL, &out);
+    if (*code != 0 || !out) { wipe_text(out); return NULL; }
+    size_t n = strlen(out);
+    if (n && out[n - 1] == '\n') out[--n] = 0;
+    if (strncmp(out, "hex:", 4)) return out;
+    char *text = calloc(1, n);
+    for (size_t i = 4, at = 0; text && i + 1 < n; i += 2) {
+        unsigned value = 0;
+        if (sscanf(out + i, "%2x", &value) != 1) break;
+        text[at++] = (char)value;
+    }
+    wipe_text(out);
+    return text;
 }
 
 bool keyring_save(const char *id, const char *password) {
-    CFMutableDictionaryRef d = item(id);
-    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)password, (CFIndex)strlen(password));
-    const void *keys[] = { kSecValueData };
-    const void *values[] = { data };
-    CFDictionaryRef change = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    OSStatus status = SecItemUpdate(d, change);
-    if (status == errSecItemNotFound) {
-        CFDictionarySetValue(d, kSecValueData, data);
-        status = SecItemAdd(d, NULL);
+    if (strpbrk(id, "\"\\\n")) return false;
+    char *kept = NULL, *digits = NULL;
+    if (is_plain(password)) kept = hex_of(password);
+    else if ((digits = hex_of(password))) {
+        size_t n = strlen(digits) + 5;
+        char *marked = calloc(1, n);
+        if (marked) { snprintf(marked, n, "hex:%s", digits); kept = hex_of(marked); }
+        wipe_text(marked);
     }
-    CFRelease(change);
-    CFRelease(data);
-    CFRelease(d);
-    return status == errSecSuccess;
+    wipe_text(digits);
+    size_t room = kept ? strlen(kept) + strlen(id) + 160 : 0;
+    // The tool cuts a longer line in two.
+    char *line = room && room < LONGEST ? calloc(1, room) : NULL;
+    if (line) snprintf(line, room, "add-generic-password -U -s \"" SERVICE "\" -l BloodQL -a \"%s\" -X %s\n", id, kept);
+    wipe_text(kept);
+    if (!line) return false;
+    // Read from its input, so that no other program sees the password among the arguments.
+    const char *args[] = { TOOL, "-i", NULL };
+    run_program(args, line, NULL);
+    wipe_text(line);
+    // It ends well even when a line did not, so what it kept is looked at.
+    int code = 0;
+    char *now = tool_read(id, &code);
+    bool same = now && !strcmp(now, password);
+    wipe_text(now);
+    if (same) old_delete(id);
+    return same;
+}
+
+char *keyring_read(const char *id) {
+    int code = 0;
+    char *out = tool_read(id, &code);
+    if (out || code != NOT_THERE) return out;
+    // Moved over the first time it is needed, which is the last time the Mac asks.
+    out = old_read(id);
+    if (out) keyring_save(id, out);
+    return out;
+}
+
+bool keyring_delete(const char *id) {
+    const char *args[] = { TOOL, "delete-generic-password", "-s", SERVICE, "-a", id, NULL };
+    int code = run_program(args, NULL, NULL);
+    return old_delete(id) && (code == 0 || code == NOT_THERE);
 }
 
 #else
-#include "process.h"
 
 char *keyring_read(const char *id) {
     const char *args[] = { "secret-tool", "lookup", "application", "bloodql", "connection", id, NULL };

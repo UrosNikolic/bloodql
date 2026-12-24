@@ -101,6 +101,60 @@ priv fn misfits_told(done: bloodql.db.Outcome, how: bloodql.intake.How) -> str n
     out
 }
 
+/// The key that was asked for, or the main one.
+priv fn matched_by(kind: bloodql.db.Kind, wanted: str, all: [Vec<str>]) -> Vec<str> fails { No } {
+    if kind == .ClickHouse { fail No { why: "ClickHouse has no keys that tell rows apart, so rows can only be added there." } }
+    if all.len == 0 { fail No { why: "The file has no column for a primary key or a unique index of this table, so nothing says which rows are there already." } }
+    if std.text.trim(wanted) == "" { return all[0].clone() }
+    let names: Vec<str> = []
+    for one in std.text.split(wanted, ",") { names.push(std.text.trim(one).clone()) }
+    for key in all {
+        let same = key.len() == names.len()
+        for one in key { if !std.Vec.contains(names, one) { same = false } }
+        if same { return key.clone() }
+    }
+    fail No { why: "No primary key or unique index of this table is made of $wanted, or the file lacks one of its columns." }
+}
+
+priv fn grouped_text(text: str) -> str { bloodql.data.grouped(std.num.parse_u64(text) catch { _ => 0u64 }) }
+
+/// How many rows are new and how many are there, for the person who decides.
+priv fn counted_rows(mut s: Server, c: bloodql.connection.Connection, l: bloodql.intake.Look, table: bloodql.intake.Table, goes: [bloodql.intake.Goes], same: bloodql.intake.Same) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let session = c.open("")
+    s.ticket += 1
+    if !bloodql.intake.count(session, s.ticket, c.kind, l, table, goes, same.keys) { bloodql.db.Engines.close(session); fail No { why: "The rows could not be counted." } }
+    let done = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
+    bloodql.db.Engines.close(session)
+    counts_told(done, same)?
+}
+
+priv fn counts_told(done: bloodql.db.Outcome, same: bloodql.intake.Same) -> str needs { bloodql.db.Engines } fails { No } {
+    let fine = done.status == .Ok && done.rows == 1
+    let fresh = if fine { bloodql.db.cell(done.handle, 0, 1) ?? "" } else { "" }
+    let there = if fine { bloodql.db.cell(done.handle, 0, 2) ?? "" } else { "" }
+    let why = done.failure.message.clone()
+    bloodql.db.Engines.free(done.handle)
+    if !fine { fail No { why } }
+    "Matched by ${std.text.join(same.keys, ", ")}. ${grouped_text(there)} rows that are there ${if same.there == .Change { "get new values" } else { "stay as they are" }}, and ${grouped_text(fresh)} are new."
+}
+
+priv fn there_wanted(args: std.json.Value) -> bloodql.intake.There fails { No } {
+    match std.text.lower(text_of(args, "rows_already_there")) { "" | "refuse" => .Refuse, "leave" => .Stay, "update" => .Change, _ => fail No { why: "rows_already_there is refuse, leave or update." } }
+}
+
+priv fn keys_of(mut s: Server, c: bloodql.connection.Connection, o: bloodql.catalog.Object) -> Vec<Vec<str>> needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    if c.kind == .ClickHouse { return [] }
+    let told = run(mut s, c, .Read, 1000, [bloodql.catalog.keys_statement(c.kind, o)])?
+    let out = bloodql.catalog.keys(told.handle, told.rows)
+    bloodql.db.Engines.free(told.handle)
+    out
+}
+
+/// What came of an import that was told what to do with rows that are there.
+priv fn known_told(n: u64, fresh: u64, name: str, there: bloodql.intake.There, left: u64) -> str {
+    "Done. ${bloodql.data.grouped(fresh)} ${if fresh == 1 { "row was" } else { "rows were" }} new in $name, and ${bloodql.data.grouped(n - std.num.min<u64>(n, fresh))} ${if there == .Change { "got new values" } else { "were there already and stay as they are" }}${if left > 0 { ". ${bloodql.data.grouped(left)} did not fit" } else { "" }}."
+}
+
 priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let c = readable(s, args)?
     if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
@@ -116,6 +170,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     let goes: Vec<bloodql.intake.Goes> = []
     let key: Option<u64> = .None
     let new = true
+    let same = bloodql.intake.Same { there: there_wanted(args)? }
     if sql {
         r.wants = "run ${parts[parts.len() - 1]}, ${much_of(l)}"
         let shown = "${l.how.path}\n"
@@ -129,6 +184,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
         table = bloodql.intake.Table { schema: home_schema(c, has.schemas), name: name.clone() }
         for one in has.schemas { if std.text.starts_with(name, "$one.") && name.len() > one.len() + 1 { table = bloodql.intake.Table { schema: one.clone(), name: name[one.len() + 1..name.len()].clone() } } }
         let fields: Vec<bloodql.catalog.Field> = []
+        let unique: Vec<Vec<str>> = []
         for o in has.objects {
             if o.form == .Other || o.schema != table.schema || o.name != table.name { continue }
             if !bloodql.rows_fit(o) { fail No { why: "${o.name} is a ${o.kind}, and rows cannot go into it." } }
@@ -136,6 +192,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
             let done = run(mut s, c, .Read, 5000, [bloodql.catalog.fields_statement(c.kind, o)])?
             fields = bloodql.catalog.fields(done.handle, done.rows)
             bloodql.db.Engines.free(done.handle)
+            if same.there != .Refuse { unique = keys_of(mut s, c, o)? }
         }
         goes = told_goes(l, if new { bloodql.intake.new_goes(c.kind, l) } else { bloodql.intake.old_goes(l, fields) }, text_of(args, "columns"), fields, new)?
         if new {
@@ -147,13 +204,15 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
                 if key is .None && wanted != "none" { fail No { why: "No column will be called $wanted, so it cannot be the key." } }
             }
         }
-        let lacks = if new { "" } else { bloodql.intake.lacking(goes, fields) }
+        if same.there != .Refuse && !new { same.keys = matched_by(c.kind, text_of(args, "matched_by"), bloodql.intake.keys_in(goes, unique))? }
+        let lacks = if new || same.there != .Refuse { "" } else { bloodql.intake.lacking(goes, fields) }
         if lacks != "" { fail No { why: "The table needs a value in $lacks, and nothing goes there." } }
         let why = bloodql.intake.wrong(c.kind, l, table, goes, new)
         if why != "" { fail No { why } }
         r.wants = "import ${parts[parts.len() - 1]} into ${if new { "a new table" } else { table.name.clone() }}"
         let shown = "${much_of(l)} from ${l.how.path}\n"
         if new { shown.push("\n${bloodql.intake.create(c.kind, l, table, goes, key)}") } else { for g in goes { if g.on { shown.push("\n${l.columns[g.from].name} goes to ${g.name}") } } }
+        if !new && same.there != .Refuse { shown.push("\n\n${counted_rows(mut s, c, l, table, goes, same)?}") }
         if skip { shown.push("\n\nRows that do not fit are left out.") }
         r.settings = move shown
     }
@@ -164,7 +223,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     // A session of its own, since a script can set things that have to go with it.
     let session = c.open("")
     s.ticket += 1
-    let started = if sql { bloodql.intake.run_script(session, s.ticket, l.how, skip) } else { bloodql.intake.start(session, s.ticket, c.kind, l, table, goes, key, new, skip) }
+    let started = if sql { bloodql.intake.run_script(session, s.ticket, l.how, skip) } else { bloodql.intake.start(session, s.ticket, c.kind, l, table, goes, key, new, skip, same) }
     if !started { bloodql.db.Engines.close(session); fail No { why: "The import could not be started." } }
     let done = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
     bloodql.db.Engines.close(session)
@@ -175,10 +234,12 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     let message = done.failure.message.clone()
     let n = done.affected
     let left = done.written
+    let fresh = bloodql.intake.fresh(done)
     bloodql.db.Engines.free(done.handle)
     if status == .Stopped { fail No { why: "This took longer than ten minutes and was stopped.${if n > 0 { " ${bloodql.data.grouped(n)} ${if sql { "statements" } else { "rows" }} are in already." } else { "" }}" } }
     if status != .Ok { fail No { why: "$message$bad" } }
     if sql { return "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "statement" } else { "statements" }} ran${if left > 0 { ", and ${bloodql.data.grouped(left)} failed" } else { "" }}.$bad" }
+    if fresh is .Some(f) { return "${known_told(n, f, full_name(table.schema, table.name), same.there, left)}$bad" }
     "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }} went into ${full_name(table.schema, table.name)}${if left > 0 { ", and ${bloodql.data.grouped(left)} did not fit" } else { "" }}.$bad"
 }
 

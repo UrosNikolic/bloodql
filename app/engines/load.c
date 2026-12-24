@@ -489,6 +489,93 @@ void load_names(const Load *l, Buf *out, const char *begin) {
     buf_say(out, ")");
 }
 
+uint32_t load_each(const Load *l, Buf *out, int which, const char *between, const char *pattern) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < l->count; i++) {
+        const Target *t = &l->targets[i];
+        if (which != EVERY && t->key != (which == KEYS)) continue;
+        if (n++) buf_say(out, between);
+        for (const char *p = pattern; *p; p++) {
+            char number[16];
+            snprintf(number, sizeof number, "%u", i + 1);
+            if (*p == '@') buf_say(out, t->name); else if (*p == '#') buf_say(out, number); else buf_add(out, p, 1);
+        }
+    }
+    return n;
+}
+
+void load_waiting(const Load *l, Buf *out) {
+    if (l->engine == 'p') buf_say(out, "pg_temp.");
+    if (l->engine == 's') buf_say(out, "temp.");
+    if (l->engine == 'm') {
+        // Beside the table, since a connection may have no database of its own.
+        const char *dot = NULL;
+        bool quoted = false;
+        for (const char *p = l->table; *p; p++) if (*p == '`') quoted = !quoted; else if (*p == '.' && !quoted) dot = p;
+        if (dot) buf_add(out, l->table, (size_t)(dot + 1 - l->table));
+    }
+    buf_say(out, "bloodql_rows");
+}
+
+void load_make_waiting(const Load *l, Buf *out) {
+    buf_say(out, "CREATE TEMPORARY TABLE ");
+    load_waiting(l, out);
+    // One of a kind there, so that a repeated key meets the row before it.
+    if (l->engine == 'm' && l->there != THERE_COUNT) { buf_say(out, " (UNIQUE KEY bloodql_key ("); load_each(l, out, KEYS, ", ", "@"); buf_say(out, "))"); }
+    buf_say(out, l->engine == 'p' ? " ON COMMIT DROP AS SELECT " : " AS SELECT ");
+    load_each(l, out, EVERY, ", ", "@");
+    buf_say(out, " FROM ");
+    buf_say(out, l->table);
+    // Not one row of it, only what kind of values the columns take.
+    buf_say(out, " WHERE 1 = 0");
+}
+
+// One number, asked for in the middle of everything.
+static bool ask_number(Load *l, const char *sql, uint64_t *out) {
+    Statement st = { .sql = sql, .expected = -1 };
+    Request q = { .statements = 1, .max_rows = 1, .list = &st };
+    Result *said = result_new();
+    bool ok = l->way->statement(l->s, &q, &st, said) && said->status == BQL_OK && said->rows == 1 && said->text.len > 1;
+    if (ok) *out = strtoull(said->text.data + 1, NULL, 10);
+    else result_fail(l->r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "The rows could not be counted.");
+    result_drop(said);
+    return ok;
+}
+
+// How many rows wait, how many keys they have, and how many of those the table has already. A key without a value is
+// never the same as another one.
+static bool count_waiting(Load *l) {
+    uint64_t rows = 0, keys = 0, empty = 0, there = 0;
+    static const char *const heads[] = { "SELECT COUNT(*) FROM ", "SELECT COUNT(*) FROM (SELECT DISTINCT ", "SELECT COUNT(*) FROM ", "SELECT COUNT(*) FROM (SELECT DISTINCT " };
+    uint64_t *const to[] = { &rows, &keys, &empty, &there };
+    Buf sql = { 0 };
+    bool ok = true;
+    for (int i = 0; ok && i < 4; i++) {
+        sql.len = 0;
+        buf_say(&sql, heads[i]);
+        if (i == 1 || i == 3) { load_each(l, &sql, KEYS, ", ", "@"); buf_say(&sql, " FROM "); }
+        load_waiting(l, &sql);
+        if (i == 1) { buf_say(&sql, " WHERE "); load_each(l, &sql, KEYS, " AND ", "@ IS NOT NULL"); buf_say(&sql, ") bloodql_a"); }
+        if (i == 2) { buf_say(&sql, " WHERE "); load_each(l, &sql, KEYS, " OR ", "@ IS NULL"); }
+        if (i == 3) { buf_say(&sql, ") bloodql_a JOIN "); buf_say(&sql, l->table); buf_say(&sql, " bloodql_b ON "); load_each(l, &sql, KEYS, " AND ", "bloodql_b.@ = bloodql_a.@"); }
+        buf_add(&sql, "", 1);
+        ok = ask_number(l, sql.data, to[i]);
+    }
+    free(sql.data);
+    if (!ok) return false;
+    Result *r = l->r;
+    const char *const names[] = { "rows", "new", "there" };
+    const uint64_t values[] = { rows, keys + empty - there, there };
+    result_columns(r, 3);
+    for (int i = 0; i < 3; i++) {
+        char text[24];
+        r->names[i] = copy_text(names[i]);
+        r->types[i] = copy_text("bigint");
+        result_value(r, text, (size_t)snprintf(text, sizeof text, "%llu", (unsigned long long)values[i]), false);
+    }
+    return true;
+}
+
 static void understand(Load *l, Target *t) {
     const char *type = t->type;
     t->kind = kind_of(type);
@@ -526,7 +613,8 @@ static void understand(Load *l, Target *t) {
 
 // The first statement makes the table and the second one takes it away again. The third is the table with four
 // values for every column, which are the number of the value in the file, the name in SQL, the plain name, the type,
-// the order of dates, and whether it needs a value. The fourth is the file with how it is written.
+// the order of dates, and whether it needs a value. The fourth is the file with how it is written. The second one may
+// have values as well, which are what happens to rows that are there already and the columns that tell, counted from zero.
 enum { EACH = 6, PLACE_VALUES = 7 };
 
 static uint32_t number(const char *v) { return v ? (uint32_t)strtoul(v, NULL, 10) : 0; }
@@ -598,8 +686,14 @@ void load_run(Session *s, Request *q, Result *r) {
         *t = (Target){ .from = v[0] ? number(v[0]) : UINT32_MAX, .name = v[1] ? v[1] : "", .plain = v[2] ? v[2] : "", .type = v[3] ? v[3] : "", .order = (int)number(v[4]), .required = number(v[5]) == 1 };
         understand(l, t);
     }
+    const Statement *same = &q->list[1];
+    l->there = same->params ? (int)number(same->values[0]) : THERE_STOP;
+    uint32_t keys = 0;
+    for (uint32_t i = 1; i < same->params; i++) { uint32_t at = number(same->values[i]); if (at < l->count) { l->targets[at].key = true; keys++; } }
+    if (l->there != THERE_STOP && (!keys || l->there > THERE_COUNT || l->engine == 'c')) { result_fail(r, BQL_ERROR, "Rows that are there already cannot be told apart here."); free(l->targets); free(l); return; }
     l->src = source_from(&q->list[3]);
-    l->skip = number(q->list[3].values[6]) == 1;
+    // What does not fit is not counted, and the import says it later.
+    l->skip = l->there == THERE_COUNT || number(q->list[3].values[6]) == 1;
     l->src->seen = &s->seen_bytes;
     if (is_cross(l->src->path)) l->src->ends = &s->cancelled;
     s->seen_rows = 0;
@@ -621,9 +715,10 @@ void load_run(Session *s, Request *q, Result *r) {
         bool read = read_all(l);
         bool whole = read && !too_many(l) && r->status == BQL_OK && flush(l) && r->status == BQL_OK && !s->cancelled;
         bool keep = whole && (l->skip || !l->bad_rows);
+        if (l->there == THERE_COUNT) { fine = keep && count_waiting(l); keep = false; }
         if (!l->way->end(s, l, r, keep)) keep = false;
         if (keep) r->affected = l->in;
-        fine = keep;
+        if (l->there != THERE_COUNT) fine = keep;
     } else fine = false;
     if (l->src->problem) {
         char why[600];
@@ -645,9 +740,11 @@ void load_run(Session *s, Request *q, Result *r) {
     // Without a way back, what is in stays in, and that has to be said.
     if (!fine && l->in && lasting(l)) r->affected = l->in;
     r->written = l->bad_rows;
-    if (l->bads) tell_bad(l, r);
+    if (l->bads && l->there != THERE_COUNT) tell_bad(l, r);
     free(r->command);
-    r->command = copy_text("IMPORT");
+    char what[40] = "IMPORT";
+    if (l->there != THERE_STOP) snprintf(what, sizeof what, "IMPORT %llu", (unsigned long long)l->fresh);
+    r->command = copy_text(what);
     for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); }
     free(l->bad);
     free(l->rows.data); free(l->space.data); free(l->other.data);

@@ -3519,6 +3519,9 @@ def server_page(display, mouse, system, env):
         ask("drop table if exists window_server")
 
 
+LEAVE_ROWS, UPDATE_ROWS = (965, 640), (1050, 640)
+
+
 def importing(display, mouse, system, env):
     """A file with mistakes in it goes into a new table, a large one is stopped midway, and one fills a table that is there."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -3619,6 +3622,72 @@ def importing(display, mouse, system, env):
         there = ask("select count(*) from pg_tables where tablename = 'huge'")
         confirm("IMPORT-11", "Stopping an import leaves no table behind", gone and still == "0" and there == "0" and run.alive(), (gone, still, there))
     lab.psql("pg19", "-qc", "drop database if exists window_import with (force)", database="postgres")
+
+
+def known_rows(display, mouse, system, env):
+    """A file with prices for rows that are partly there is imported from the open table, once for each choice."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def until(true, seconds=15):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def ask(sql):
+        return lab.psql("pg19", "-Atqc", sql, database="window_known").stdout.strip()
+
+    lab.psql("pg19", "-qc", "drop database if exists window_known with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_known", database="postgres")
+    fresh = "drop table if exists products; create table products (id int primary key, sku text not null unique, price numeric(10,2)); insert into products select i, 'S' || i, i from generate_series(1, 1000) i"
+    ask(fresh)
+    home = display.env["BLOODQL_HOME"]
+    files = f"{home}/files"
+    os.makedirs(files, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_known"\nuser = "postgres"\nencryption = "required"\n')
+    with open(f"{home}/settings.toml", "w") as f:
+        f.write(f'import_folder = "{files}"\n')
+    with open(f"{files}/prices.csv", "w") as f:
+        f.write("id,sku,price\n" + "".join(f"{i},S{i},0.5\n" for i in range(661, 1201)))
+    display.env["PGPASSWORD"] = lab.PASSWORD
+
+    def bring():
+        mouse.click(1190, 876)
+        time.sleep(0.6)
+        subprocess.run(["wtype", "-s", "150", "prices"], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "-k", "Return", "-s", "150"], env=display.env, check=True)
+        time.sleep(1.2)
+
+    look = "select count(*) || ' ' || count(*) filter (where price = 0.5) from products"
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(2)
+        got = {}
+        for name, x, want in (("leave", LEAVE_ROWS[0], "1200 200"), ("update", UPDATE_ROWS[0], "1200 540")):
+            ask("truncate products; insert into products select i, 'S' || i, i from generate_series(1, 1000) i")
+            bring()
+            picture(f"known-{name}-before")
+            mouse.click(x, LEAVE_ROWS[1])
+            time.sleep(0.8)
+            picture(f"known-{name}-counted")
+            mouse.click(1075, 747)
+            until(lambda: ask(look) == want, 5)
+            got[name] = ask(look)
+            time.sleep(0.5)
+            picture(f"known-{name}-done")
+            mouse.click(1404, 810)
+            time.sleep(0.4)
+        confirm("IMPORT-15", "One click says whether rows that are there are left alone or updated", got == {"leave": "1200 200", "update": "1200 540"} and run.alive(), got)
+    lab.psql("pg19", "-qc", "drop database if exists window_known with (force)", database="postgres")
 
 
 def crossing(display, mouse, system, env):
@@ -6243,7 +6312,7 @@ def main():
         (None, advice_and_marks),
         (None, server_page),
         (None, exporting),
-        (None, importing),
+        (None, importing), (None, known_rows),
         (None, crossing),
         (None, backing),
         (None, gather),

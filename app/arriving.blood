@@ -27,11 +27,32 @@ pub struct Bring {
     goes: Vec<bloodql.intake.Goes> = []
     key: Option<u64> = .None
     skip: bool = false
+    /// What happens to rows that are there already, everything that tells rows of the table apart, and which one is used.
+    there: bloodql.intake.There = .Refuse
+    unique: Vec<Vec<str>> = []
+    by: u64 = 0
+    wants_unique: u64 = 0
+    counts: Counted = Counted {}
     problem: str = ""
     /// The rows come from another table instead of a file.
     copy: Option<Copying> = .None
     /// The file is a backup, and what is known about bringing it back.
     back: Option<Returning> = .None
+}
+
+/// How many rows of a file are new to its table and how many are there, which a session of its own finds out.
+pub struct Counted {
+    /// The session that counts, and for a copy the one that reads.
+    session: u64 = 0
+    reads: u64 = 0
+    ticket: u64 = 0
+    /// What was counted, so the same thing is not counted twice.
+    about: str = ""
+    rows: u64 = 0
+    fresh: u64 = 0
+    there: u64 = 0
+    /// Waiting (0), known (1), or not to be had (2).
+    state: u64 = 0
 }
 
 /// What an import needs to be started again, and to show its table.
@@ -41,6 +62,9 @@ pub struct Load {
     goes: Vec<bloodql.intake.Goes> = []
     key: Option<u64> = .None
     new: bool = false
+    same: bloodql.intake.Same = bloodql.intake.Same {}
+    /// How many rows were new, when the others were left alone or changed.
+    fresh: Option<u64> = .None
     c: bloodql.connection.Connection
     /// The rows that did not fit, and how many there were.
     list: u64 = 0
@@ -52,7 +76,7 @@ pub struct Load {
 }
 
 @derive(Copy, Eq)
-pub enum BringStep { Open, Into(u64), Pick(u64), Move(i64), Wheel(f32), Enter, Up, Back, Column(u64), Kind(u64, u64), To(u64, Option<u64>), Apart(u64), Bare(bool), Comma(bool), Sheet(u64), Key(Option<u64>), Go, Focus, Show(u64), Misfits(u64), SaveMisfits, Without(u64), Copy(u64), Database(u64), Visit(u64) }
+pub enum BringStep { Open, Into(u64), Pick(u64), Move(i64), Wheel(f32), Enter, Up, Back, Column(u64), Kind(u64, u64), To(u64, Option<u64>), Apart(u64), Bare(bool), Comma(bool), Sheet(u64), Key(Option<u64>), There(u64), Unique(u64), Go, Focus, Show(u64), Misfits(u64), SaveMisfits, Without(u64), Copy(u64), Database(u64), Visit(u64) }
 
 /// The files that can be read, by their ending.
 const READS: [str; 10] = [".csv", ".tsv", ".tab", ".txt", ".json", ".jsonl", ".ndjson", ".xlsx", ".parquet", ".sql"]
@@ -232,7 +256,10 @@ priv fn bring_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
         if b.old == was && b.fields.len() > 0 { return }
         b.fields = []
         b.goes = []
+        b.unique = []
+        b.by = 0
         b.wants_fields = ask(mut s, bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i]), 5000)
+        b.wants_unique = if kind_of(s) == .ClickHouse { 0 } else { ask(mut s, bloodql.catalog.keys_statement(kind_of(s), s.has.objects[i]), 1000) }
         return
     }
     b.wants_fields = 0
@@ -246,8 +273,17 @@ priv fn bring_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
 fn bring_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
     if copy_came(mut s, done) { return true }
     let .Some(old) = s.bring else { return false }
-    if done.ticket == 0 || done.ticket != old.wants && done.ticket != old.wants_fields { return false }
+    if done.ticket != 0 && done.ticket == old.counts.ticket { counted(mut s, done); return true }
+    if done.ticket == 0 || done.ticket != old.wants && done.ticket != old.wants_fields && done.ticket != old.wants_unique { return false }
     let b = old.clone()
+    if done.ticket == old.wants_unique {
+        b.wants_unique = 0
+        // Without an answer the choice is not offered, and nothing else depends on it.
+        if done.status == .Ok { b.unique = bloodql.catalog.keys(done.handle, done.rows) }
+        s.bring = .Some(move b)
+        count_again(mut s)
+        return true
+    }
     if done.ticket == old.wants_fields {
         b.wants_fields = 0
         if done.status == .Ok {
@@ -267,6 +303,7 @@ fn bring_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db
             }
         } else { b.problem = done.failure.message.clone() }
         s.bring = .Some(move b)
+        count_again(mut s)
         return true
     }
     b.wants = 0
@@ -369,6 +406,8 @@ fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodq
         .Comma(on) => look_again(mut s) { mut h => h.comma = if on { 1 } else { 0 } }
         .Sheet(k) => { if s.bring is .Some(b) { if b.look is .Some(l) { if k < l.sheets.len() { let name = l.sheets[k].clone(); look_again(mut s) { mut h => h.sheet = name.clone(); h.bare = 2 } } } } }
         .Key(k) => { copy_key(mut s, k); change_bring(mut s) { mut b => b.key = k } }
+        .There(k) => change_bring(mut s) { mut b => b.there = match k { 0 => .Refuse, 1 => .Stay, _ => .Change } }
+        .Unique(k) => change_bring(mut s) { mut b => b.by = k }
         .Copy(i) => copy_open(mut s, i)
         .Database(i) => copy_to(mut s, i)
         .Visit(i) => { hang_up_bring(mut s); react(mut s, .Use(i), mut c) }
@@ -378,6 +417,90 @@ fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodq
         .SaveMisfits => save_misfits(mut s)
         .Without(id) => bring_without(mut s, id)
     }
+    count_again(mut s)
+}
+
+/// The keys that these rows can be matched by. ClickHouse has none, and a new table has no rows to match.
+fn bring_keys(b: Bring) -> Vec<Vec<str>> { if b.old is .None { [] } else { bloodql.intake.keys_in(b.goes, b.unique) } }
+
+fn stop_count(b: Bring) needs { bloodql.db.Engines } {
+    if b.counts.reads != 0 { bloodql.db.Engines.close(b.counts.reads) }
+    if b.counts.session != 0 { bloodql.db.Engines.close(b.counts.session) }
+}
+
+/// Counting reads every key of the table that is copied, which is too much for a very large one.
+priv const COUNT_KEYS: u64 = 3_000_000
+
+/// What is done with rows that are there, as an import is told.
+fn bring_same(b: Bring) -> bloodql.intake.Same {
+    let all = bring_keys(b)
+    if all.len() == 0 || b.there == .Refuse { return bloodql.intake.Same {} }
+    bloodql.intake.Same { there: b.there, keys: all[std.num.min<u64>(b.by, all.len() - 1)].clone() }
+}
+
+/// Counts new rows and known ones once more when something changed that matters for it.
+fn count_again(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(old) = s.bring else { return }
+    if old.wants != 0 || old.wants_fields != 0 { return }
+    let same = bring_same(old)
+    let about = ""
+    if same.there != .Refuse { if old.look is .Some(l) {
+        if old.copy is .Some(w) { about.push("${w.source.schema}\n${w.source.name}\n${w.to.id}\n") } else { for one in bloodql.intake.how_values(l.how, l.how.path) { about.push("${one ?? ""}\n") } }
+        about.push(old.to)
+        for g in old.goes { if g.on && std.Vec.contains(same.keys, g.name) { about.push("\n${g.from} ${g.name}") } }
+    } }
+    if about == old.counts.about { return }
+    stop_count(old)
+    let b = old.clone()
+    b.counts = Counted { about: about.clone() }
+    if about != "" { if s.current is .Some(c) { if b.look is .Some(l) {
+        s.tickets += 2
+        b.counts.ticket = s.tickets
+        let going = false
+        if b.copy is .Some(w) {
+            if (w.rows ?? 0) <= COUNT_KEYS {
+                b.counts.reads = session_for(s, w.from)
+                b.counts.session = session_for(s, w.to)
+                let copy = bloodql.crossing.Copy {
+                    from: w.from.kind, source: w.source.clone(), fields: w.fields.clone(), to: w.to.kind, table: copy_table_of(w, b.to), goes: b.goes.clone(), new: false, same: same.clone()
+                    one_file: w.from.kind == .Sqlite && w.to.kind == .Sqlite && w.from.file == w.to.file
+                }
+                going = b.counts.reads != 0 && b.counts.session != 0 && bloodql.crossing.count(b.counts.reads, s.tickets - 1, b.counts.session, s.tickets, copy, s.folder)
+            }
+        } else {
+            b.counts.session = session_for(s, c)
+            going = b.counts.session != 0 && bloodql.intake.count(b.counts.session, b.counts.ticket, c.kind, l, bring_table(s, b.to), b.goes, same.keys)
+        }
+        if !going { stop_count(b); b.counts = Counted { about: about.clone(), state: 2 } }
+    } } }
+    s.bring = .Some(move b)
+}
+
+priv fn counted(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let .Some(old) = s.bring else { return }
+    let b = old.clone()
+    let n: Vec<u64> = []
+    if done.status == .Ok && done.rows == 1 { for i in 0..3u64 { n.push(std.num.parse_u64(bloodql.db.cell(done.handle, 0, i) ?? "") catch { _ => 0u64 }) } }
+    stop_count(b)
+    b.counts.session = 0
+    b.counts.reads = 0
+    b.counts.ticket = 0
+    b.counts.state = if n.len() == 3 { 1 } else { 2 }
+    if n.len() == 3 { b.counts.rows = n[0]; b.counts.fresh = n[1]; b.counts.there = n[2] }
+    s.bring = .Some(move b)
+}
+
+/// What will happen to the rows, such as `Updates 340 rows and adds 12`.
+fn known_words(b: Bring) -> str {
+    let k = b.counts
+    if k.state == 0 { return "Counting what is there" }
+    if k.state == 2 { return if b.there == .Change { "Updates rows that are there" } else { "Leaves rows that are there" } }
+    let again = k.rows - std.num.min<u64>(k.rows, k.fresh + k.there)
+    let out = if k.there == 0 { "Adds ${rows_text(k.fresh)}, none is there yet" }
+        else if b.there == .Change { if k.fresh == 0 { "Updates ${rows_text(k.there)}, none is new" } else { "Updates ${rows_text(k.there)} and adds ${bloodql.data.grouped(k.fresh)}" } }
+        else { if k.fresh == 0 { "Adds nothing, every row is there" } else { "Adds ${rows_text(k.fresh)} and leaves ${bloodql.data.grouped(k.there)} alone" } }
+    if again > 0 { out.push(". ${how_many(again, "row repeats", "rows repeat")} a key") }
+    out
 }
 
 /// Starts the work on a session of its own.
@@ -385,7 +508,7 @@ priv fn start_load(mut s: State, move w: Load, skip: bool) -> str needs { bloodq
     let session = session_for(s, w.c)
     s.tickets += 1
     let ticket = s.tickets
-    let ok = session != 0 && (if w.look.how.is_sql() { bloodql.intake.run_script(session, ticket, w.look.how, skip) } else { bloodql.intake.start(session, ticket, w.c.kind, w.look, w.table, w.goes, w.key, w.new, skip) })
+    let ok = session != 0 && (if w.look.how.is_sql() { bloodql.intake.run_script(session, ticket, w.look.how, skip) } else { bloodql.intake.start(session, ticket, w.c.kind, w.look, w.table, w.goes, w.key, w.new, skip, w.same) })
     if !ok { if session != 0 { bloodql.db.Engines.close(session) }; return "This could not be started. Try again." }
     let parts = std.text.split(w.look.how.path, "/")
     add_job(mut s, session, ticket, parts[parts.len() - 1], w.look.how.path, .Some(w.look.bytes))
@@ -406,10 +529,10 @@ fn bring_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     if b.problem == "" { if b.old is .Some(i) { if !rows_fit(s.has.objects[i]) { b.problem = "${table.name} is a ${s.has.objects[i].kind}, and rows cannot go into it." } } }
     if b.problem == "" {
         let key: Option<u64> = match b.key { .Some(k) => if k < b.goes.len() && b.goes[k].on { .Some(k) } else { Option<u64>.None }, .None => .None }
-        b.problem = start_load(mut s, Load { look: l.clone(), table: move table, goes: b.goes.clone(), key, new: b.old is .None, c: c.clone() }, b.skip)
+        b.problem = start_load(mut s, Load { look: l.clone(), table: move table, goes: b.goes.clone(), key, new: b.old is .None, same: bring_same(b), c: c.clone() }, b.skip)
     }
     if b.problem != "" { s.bring = .Some(move b); return }
-    s.bring = .None
+    hang_up_bring(mut s)
 }
 
 /// The same once more, and what does not fit is left out.
@@ -430,6 +553,7 @@ fn load_came(mut s: State, mut j: Job, done: bloodql.db.Outcome) needs { bloodql
     let .Some(old) = j.load else { return }
     let w = old.clone()
     w.bad = done.written
+    w.fresh = if done.status == .Ok { bloodql.intake.fresh(done) } else { .None }
     if done.rows > 0 { w.list = bloodql.db.Engines.copy(done.handle); w.rows = done.rows }
     j.rows = done.affected
     j.state = if done.status == .Ok { .Done } else { .Failed }
@@ -482,7 +606,8 @@ fn load_words(j: Job, w: Load) -> str {
     if j.state == .Failed { return j.note.clone() }
     let much = if sql { how_many(j.rows, "statement", "statements") } else { rows_text(j.rows) }
     if j.state != .Done { return if j.rows == 0 { if w.copy is .Some(_) { "Waiting for the first rows" } else { "Reading the file" } } else { much } }
-    let out = if sql { "$much ran in ${took_long(j.micros)}" } else { if w.from is .Some(_) { "$much in ${took_long(j.micros)}" } else { "$much came in from ${j.name} in ${took_long(j.micros)}" } }
+    let changed = if w.fresh is .Some(n) { let known = j.rows - std.num.min<u64>(j.rows, n); if known == 0 { "" } else if w.same.there == .Change { if n == 0 { "${rows_text(known)} updated" } else { "${rows_text(known)} updated and ${bloodql.data.grouped(n)} added" } } else { if n == 0 { "Every row was there already" } else { "${rows_text(n)} added, ${bloodql.data.grouped(known)} left alone" } } } else { "" }
+    let out = if changed != "" { "$changed from ${j.name} in ${took_long(j.micros)}" } else if sql { "$much ran in ${took_long(j.micros)}" } else { if w.from is .Some(_) { "$much in ${took_long(j.micros)}" } else { "$much came in from ${j.name} in ${took_long(j.micros)}" } }
     if w.bad > 0 { out.push(if sql { ". ${how_many(w.bad, "statement", "statements")} failed" } else { ". ${how_many(w.bad, "row", "rows")} did not fit" }) }
     out
 }

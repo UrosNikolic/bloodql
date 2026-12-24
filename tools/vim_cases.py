@@ -77,9 +77,8 @@ LUA = """
 vim.o.shiftwidth = 2 vim.o.softtabstop = 2 vim.o.expandtab = true vim.o.swapfile = false vim.o.undofile = false
 vim.o.lines = 40 vim.o.report = 9999 vim.o.more = false vim.o.shortmess = 'aoOTIcFsWA'
 local cases = vim.json.decode(table.concat(vim.fn.readfile(IN), "\\n"))
-local out, slow = {}, {}
+local out = {}
 for i, c in ipairs(cases) do
-  local began = vim.uv.hrtime()
   vim.cmd('silent! enew!')
   vim.bo.commentstring = '-- %s'
   vim.bo.undolevels = -1
@@ -99,9 +98,7 @@ for i, c in ipairs(cases) do
   local p = vim.fn.getcharpos('.')
   out[i] = {text, p[2], p[3] - 1, mode, vim.fn.getreg('"'), vim.fn.getregtype('"'):sub(1, 1)}
   vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Esc>', true, true, true), 'tx', false)
-  if vim.uv.hrtime() - began > 1e8 then slow[#slow + 1] = c[3] end
 end
-if #slow > 0 then vim.fn.writefile(slow, '/tmp/claude-1000/s/282275305352/scratchpad/slow', 'a') end
 vim.fn.writefile({vim.json.encode(out)}, OUT)
 vim.cmd('qa!')
 """

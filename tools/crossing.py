@@ -1,0 +1,146 @@
+"""Copies tables between every two kinds of database through the program itself, and compares what came out.
+
+`--large N` does it with N rows and watches the memory."""
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import arriving
+import files
+
+T = "crossing_lab"
+KINDS = arriving.KINDS
+PAIRS = [(a, b) for a in KINDS for b in KINDS]
+
+
+def main():
+    large = int(sys.argv[sys.argv.index("--large") + 1]) if "--large" in sys.argv else 0
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
+        env = arriving.settle(home)
+        person = arriving.Person(f"{home}/config")
+        sqlite3.connect(f"{home}/lab.db").execute("create table first (a)").connection.close()
+        agent = files.Agent(env)
+
+        def tell(kind, sql):
+            if kind != "sqlite":
+                return files.server(kind, sql + ";")
+            lite = sqlite3.connect(f"{home}/lab.db", timeout=20)
+            lite.executescript(sql)
+            lite.commit()
+            lite.close()
+
+        def clean(kind):
+            for name in ("", "_there", "_back", "_all", "_few", "_other"):
+                tell(kind, f"drop table if exists {T}{name}")
+
+        def copy(a, table, b, into, **more):
+            return agent.tool("copy_table", connection=a, table=table, to=b, into=into, reason="A test", **more)
+
+        def ask(kind, sql):
+            return agent.tool("run_query", connection=kind, sql=sql)[1]
+
+        try:
+            if not large:
+                there_and_back(tell, clean, copy, ask)
+                refusals(person, agent, tell, clean, copy, ask)
+            big(agent, large or 250000, tell, clean, copy, ask)
+        finally:
+            agent.run.stdin.close()
+            agent.run.wait(20)
+            for kind in KINDS:
+                clean(kind)
+    return 1 if files.failed else 0
+
+
+def there_and_back(tell, clean, copy, ask):
+    """What went into another database and came back has to be what it was."""
+    wrong = {}
+    for a, b in PAIRS:
+        clean(a)
+        clean(b)
+        tell(a, files.CREATE[a].format(t=T))
+        tell(a, files.fill(a).replace(files.TABLE, T))
+        tell(a, files.CREATE[a].format(t=f"{T}_back"))
+        first, one = copy(a, T, b, f"{T}_there")
+        second, two = copy(b, f"{T}_there", a, f"{T}_back")
+        # SQLite keeps a time as text, and the zeros at its end mean nothing.
+        was, now = ([[re.sub(r"(:\d\d\.\d*?)0+$", r"\1", v) if isinstance(v, str) else v for v in r] for r in json.loads(ask(a, f"select * from {t} order by id"))["rows"]] for t in (T, f"{T}_back"))
+        if not first or not second or was != now or not was:
+            wrong[f"{a} and {b}"] = (one, two, [(x, y) for r, q in zip(was, now) for x, y in zip(r, q) if x != y][:4])
+        clean(a)
+        clean(b)
+    files.check("CROSS-03", "A table that went into another database and came back is what it was", not wrong, wrong)
+
+
+def refusals(person, agent, tell, clean, copy, ask):
+    wrong = {}
+    for kind in KINDS:
+        clean(kind)
+        end = " engine = MergeTree order by id" if kind == "clickhouse" else ""
+        text = "String" if kind == "clickhouse" else "varchar(20)"
+        tell(kind, f"create table {T} (id int not null, word {text} not null, extra {text} not null){end}; insert into {T} values (1, '10', 'a'), (2, 'many', 'b'), (3, '30', 'c')")
+        # Another table with other names, and a type that one of the words does not fit.
+        tell(kind, f"create table {T}_few (id int not null, amount int not null){end}")
+    seen = len(person.seen)
+    for title, args, want in (("the same table", {"to": "postgres"}, "the same table"), ("never", {"to": "shut"}, "set to never change"), ("nothing there", {"table": "nowhere"}, "has no table called nowhere"), ("no column", {"columns": "nothing = x"}, "no column called nothing"), ("nowhere", {"to": "moon"}, "")):
+        good, said = agent.tool("copy_table", **{"connection": "postgres", "table": T, "to": "mysql", "reason": "A test", **args})
+        if good or want not in said:
+            wrong[title] = said
+    if len(person.seen) != seen:
+        wrong["asked for nothing"] = person.seen[seen:]
+    person.says = False
+    good, said = copy("postgres", T, "mysql", f"{T}_other")
+    if good or "said no" not in said or f"{T}_other" in agent.tool("list_tables", connection="mysql")[1]:
+        wrong["no"] = said
+    person.says = True
+    files.check("CROSS-04", "Nothing is copied without a person, onto itself or where nothing may change", not wrong, wrong)
+
+    wrong = {}
+    for a, b in PAIRS:
+        tell(b, f"truncate table {T}_few" if b != "sqlite" else f"delete from {T}_few")
+        good, said = copy(a, T, b, f"{T}_few", columns="id = id\nword = amount")
+        count = json.loads(ask(b, f"select count(*) from {T}_few"))["rows"][0][0]
+        if good or "Row 2, amount, many" not in said and "Row 2, word, many" not in said or str(count) != "0":
+            wrong[f"{a} to {b} stops"] = (said, count)
+        good, said = copy(a, T, b, f"{T}_few", columns="id = id\nword = amount", skip_bad_rows="yes")
+        rows = json.loads(ask(b, f"select id, amount from {T}_few order by id"))["rows"]
+        if not good or "1 did not fit" not in said or [[int(v) for v in r] for r in rows] != [[1, 10], [3, 30]]:
+            wrong[f"{a} to {b} leaves out"] = (said, rows)
+    for kind in KINDS:
+        clean(kind)
+    files.check("CROSS-05", "Chosen columns go into a table that is there, and a row that does not fit stops all or stays out", not wrong, wrong)
+
+
+def big(agent, n, tell, clean, copy, ask):
+    sums = "select count(*), sum(id), {cents}, sum(case when ok then id else 0 end), count(distinct name), min(day), max(day) from "
+
+    def total(kind, table):
+        cents = "sum(cast(round(price * 100) as integer))" if kind in ("sqlite", "postgres") else "sum(toInt64(round(price * 100)))" if kind == "clickhouse" else "sum(cast(round(price * 100) as signed))"
+        row = json.loads(ask(kind, sums.format(cents=cents) + table))["rows"][0]
+        return [str(v) for v in row]
+
+    for kind in KINDS:
+        clean(kind)
+        make = arriving.many(n)[kind].replace(arriving.T, T)
+        # A table that SQLite makes from a question has no types to go by.
+        tell(kind, make if kind != "sqlite" else make.replace(" as with", " (id integer primary key, name text, price numeric(12, 2), ok boolean, day date); insert into crossing_lab_all with"))
+    for a, b in PAIRS:
+        want = total(a, f"{T}_all")
+        began = time.time()
+        good, said = copy(a, f"{T}_all", b, f"{T}_there")
+        took = time.time() - began
+        got = total(b, f"{T}_there") if good else said
+        with open(f"/proc/{agent.run.pid}/status") as f:
+            memory = int(re.search(r"VmHWM:\s+(\d+)", f.read()).group(1)) // 1024
+        files.check("CROSS-06", f"{a} to {b}, {n:,} rows in {took:.1f} s, at most {memory} MB of memory", good and got == want and memory < 250, (said, got, want))
+        tell(b, f"drop table if exists {T}_there")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

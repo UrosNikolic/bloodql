@@ -3324,6 +3324,128 @@ def importing(display, mouse, system, env):
     lab.psql("pg19", "-qc", "drop database if exists window_import with (force)", database="postgres")
 
 
+def crossing(display, mouse, system, env):
+    """A table goes into another database from its menu, a large one is stopped midway, and a database that is down says so."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import sqlite3
+
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def key(name):
+        subprocess.run(["wtype", "-s", "150", "-k", name, "-s", "150"], env=display.env, check=True)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", text, "-s", "100"], env=display.env, check=True)
+
+    def until(true, seconds=15):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def psql(sql, database="window_crossing"):
+        return lab.psql("pg19", "-Atqc", sql, database=database).stdout.strip()
+
+    psql("drop database if exists window_crossing with (force)", "postgres")
+    psql("create database window_crossing", "postgres")
+    psql("create table visits (clinic int, nr bigint, note text, amount numeric, at timestamptz, primary key (clinic, nr)); insert into visits select i % 7, i, 'it''s ' || i, i / 3.0, now() from generate_series(1, 5000) i; create table wide (id bigint primary key, note text); insert into wide select i, repeat('x', 60) from generate_series(1, 4000000) i; analyze")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    other = f"{home}/other.db"
+    sqlite3.connect(other).execute("create table first (a)").connection.close()
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_crossing"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "b"\nname = "other file"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{other}"\n')
+        f.write('[[connection]]\nid = "c"\nname = "down"\nengine = "postgres"\nlabel = "production"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "1"\ndatabase = "x"\nuser = "x"\nencryption = "off"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+
+    def lite(sql):
+        try:
+            return sqlite3.connect(f"file:{other}?mode=ro", uri=True).execute(sql).fetchall()
+        except sqlite3.Error as e:
+            return str(e)
+
+    def copy(name):
+        mouse.click(180, 118)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "50"], env=display.env, check=True)
+        write(name)
+        time.sleep(0.4)
+        mouse.click(180, 211, RIGHT)
+        # The menu takes the words as they stand there, with their spaces.
+        time.sleep(0.4)
+        write("copy to")
+        key("Return")
+        time.sleep(1)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        # The first of three.
+        mouse.click(860, 470)
+        time.sleep(2)
+        picture("crossing-tables")
+        copy("visits")
+        picture("crossing-sheet")
+        mouse.click(1081, 747)
+        until(lambda: lite("select count(*) from visits") == [(5000,)])
+        time.sleep(0.6)
+        picture("crossing-done")
+        got = lite("select count(*), sum(nr), min(note), max(length(amount)) from visits")
+        keys = lite("select group_concat(name) from (select name from pragma_table_info('visits') where pk > 0 order by pk)")
+        want = [(5000, 12502500, "it's 1", int(psql("select max(length(amount::text)) from visits")))]
+        confirm("CROSS-07", "A table goes into another database with its key and every digit", got == want and keys == [("clinic,nr",)], (got, want, keys))
+        # Its card opens it there.
+        mouse.click(1155, 820)
+        time.sleep(1.5)
+        picture("crossing-opened")
+        mouse.click(200, 68)
+        time.sleep(0.4)
+        write("clinic")
+        key("Return")
+        time.sleep(2)
+        copy("wide")
+        picture("crossing-wide")
+        mouse.click(1081, 747)
+        busy = "select count(*) from pg_stat_activity where datname = 'window_crossing' and state = 'active' and query ilike '%wide%' and pid <> pg_backend_pid()"
+        began = until(lambda: psql(busy) != "0", 10)
+        time.sleep(0.6)
+        picture("crossing-going")
+        mouse.click(1400, 806)
+        gone = until(lambda: psql(busy) == "0", 1.5)
+        time.sleep(1)
+        picture("crossing-stopped")
+        there = lite("select count(*) from sqlite_master where name = 'wide'")
+        confirm("CROSS-08", "Stopping a copy ends both sides and leaves no table behind", began and gone and there == [(0,)] and run.alive(), (began, gone, there))
+        # One that is down says so, and another choice goes on from there. The rows of before are gone from it.
+        with sqlite3.connect(other) as f:
+            f.execute("delete from visits")
+        copy("visits")
+        mouse.click(500, 155)
+        time.sleep(0.4)
+        write("down")
+        key("Return")
+        time.sleep(1)
+        picture("crossing-down")
+        mouse.click(500, 155)
+        time.sleep(0.4)
+        write("other")
+        key("Return")
+        time.sleep(1)
+        picture("crossing-there")
+        none = lite("select count(*) from visits")
+        mouse.click(1081, 747)
+        until(lambda: lite("select count(*) from visits") == [(5000,)], 5)
+        again = lite("select count(*), sum(nr), min(note), max(length(amount)) from visits")
+        confirm("CROSS-09", "After a database that is down another one can be picked, and its table is filled", none == [(0,)] and again == want and run.alive(), (none, again, want))
+    psql("drop database if exists window_crossing with (force)", "postgres")
+
+
 def exporting(display, mouse, system, env):
     """Rows leave for a file from a table, from selected rows and from a query, and the window stays usable meanwhile."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -3595,6 +3717,7 @@ def main():
         (None, server_page),
         (None, exporting),
         (None, importing),
+        (None, crossing),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

@@ -28,6 +28,8 @@ pub struct Bring {
     key: Option<u64> = .None
     skip: bool = false
     problem: str = ""
+    /// The rows come from another table instead of a file.
+    copy: Option<Copying> = .None
 }
 
 /// What an import needs to be started again, and to show its table.
@@ -42,10 +44,13 @@ pub struct Load {
     list: u64 = 0
     rows: u64 = 0
     bad: u64 = 0
+    /// What is copied and from where, when there is no file.
+    copy: Option<bloodql.crossing.Copy> = .None
+    from: Option<bloodql.connection.Connection> = .None
 }
 
 @derive(Copy, Eq)
-pub enum BringStep { Open, Into(u64), Pick(u64), Move(i64), Wheel(f32), Enter, Up, Back, Column(u64), Kind(u64, u64), To(u64, Option<u64>), Apart(u64), Bare(bool), Comma(bool), Sheet(u64), Key(Option<u64>), Go, Focus, Show(u64), Misfits(u64), SaveMisfits, Without(u64) }
+pub enum BringStep { Open, Into(u64), Pick(u64), Move(i64), Wheel(f32), Enter, Up, Back, Column(u64), Kind(u64, u64), To(u64, Option<u64>), Apart(u64), Bare(bool), Comma(bool), Sheet(u64), Key(Option<u64>), Go, Focus, Show(u64), Misfits(u64), SaveMisfits, Without(u64), Copy(u64), Database(u64), Visit(u64) }
 
 /// The files that can be read, by their ending.
 const READS: [str; 10] = [".csv", ".tsv", ".tab", ".txt", ".json", ".jsonl", ".ndjson", ".xlsx", ".parquet", ".sql"]
@@ -128,15 +133,7 @@ fn bring_table(s: State, text: str) -> bloodql.intake.Table {
 /// Tables that rows can go into.
 pub fn rows_fit(o: bloodql.catalog.Object) -> bool { o.form == .Table && !std.text.contains(o.kind, "foreign") && !std.text.contains(o.kind, "virtual") }
 
-priv fn table_there(s: State, t: bloodql.intake.Table) -> Option<u64> {
-    let loose = kind_of(s) == .Sqlite
-    for i in 0..s.has.objects.len() {
-        let o: view bloodql.catalog.Object = s.has.objects[i]
-        if o.form == .Other || o.schema != t.schema { continue }
-        if o.name == t.name || loose && std.text.lower(o.name) == std.text.lower(t.name) { return .Some(i) }
-    }
-    .None
-}
+priv fn table_there(s: State, t: bloodql.intake.Table) -> Option<u64> { table_in(kind_of(s), s.has, t) }
 
 fn bring_open(mut s: State, into: Option<u64>) needs { std.sys.Fs } {
     if !can_bring(s) { tell(mut s, if s.current is .Some(c) { if c.access == .ReadOnly { "${c.name} is set to never change anything" } else { "Wait until the tables are here" } } else { "Connect to a database first" }); return }
@@ -218,6 +215,7 @@ priv fn bring_enter(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std
 priv fn bring_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
     let .Some(l) = b.look else { return }
     if l.how.is_sql() { return }
+    if b.copy is .Some(_) { copy_places(mut s, mut b); return }
     let was = b.old
     b.old = table_there(s, bring_table(s, b.to))
     if b.old is .Some(i) {
@@ -236,6 +234,7 @@ priv fn bring_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
 
 /// Whether an answer belongs to the sheet.
 fn bring_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
+    if copy_came(mut s, done) { return true }
     let .Some(old) = s.bring else { return false }
     if done.ticket == 0 || done.ticket != old.wants && done.ticket != old.wants_fields { return false }
     let b = old.clone()
@@ -251,7 +250,7 @@ fn bring_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db
                 if b.named && fit * 2 < b.goes.len() {
                     let base = b.to.clone()
                     let n = 2u64
-                    while table_there(s, bring_table(s, "${base}_$n")) is .Some(_) { n += 1 }
+                    while (match b.copy { .Some(w) => table_in(w.to.kind, w.has, copy_table_of(w, "${base}_$n")), .None => table_there(s, bring_table(s, "${base}_$n")) }) is .Some(_) { n += 1 }
                     b.to = "${base}_$n"
                     bring_places(mut s, mut b)
                 }
@@ -344,7 +343,7 @@ fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodq
                 for k in 0..b.goes.len() { b.goes[k].on = !any && b.goes[k].name != "" }
             }
         }
-        .Kind(i, k) => { let all = bloodql.intake.types(kind_of(s)); change_bring(mut s) { mut b => if i < b.goes.len() && k < all.len() { b.goes[i].kind = all[k].clone() } } }
+        .Kind(i, k) => { let all = if s.bring is .Some(b) { bring_types(s, b, i) } else { [] }; change_bring(mut s) { mut b => if i < b.goes.len() && k < all.len() { b.goes[i].kind = all[k].clone() } } }
         .To(i, k) => change_bring(mut s) { mut b =>
             if i >= b.goes.len() { return }
             if k is .Some(k) { if k < b.fields.len() {
@@ -357,7 +356,10 @@ fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodq
         .Bare(on) => look_again(mut s) { mut h => h.bare = if on { 1 } else { 0 } }
         .Comma(on) => look_again(mut s) { mut h => h.comma = if on { 1 } else { 0 } }
         .Sheet(k) => { if s.bring is .Some(b) { if b.look is .Some(l) { if k < l.sheets.len() { let name = l.sheets[k].clone(); look_again(mut s) { mut h => h.sheet = name.clone(); h.bare = 2 } } } } }
-        .Key(k) => change_bring(mut s) { mut b => b.key = k }
+        .Key(k) => { copy_key(mut s, k); change_bring(mut s) { mut b => b.key = k } }
+        .Copy(i) => copy_open(mut s, i)
+        .Database(i) => copy_to(mut s, i)
+        .Visit(i) => { hang_up_bring(mut s); react(mut s, .Use(i), mut c) }
         .Go => bring_go(mut s)
         .Show(id) => { show_loaded(mut s, id, mut c); close_job(mut s, id) }
         .Misfits(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { s.misfits = .Some(id) } } }
@@ -382,6 +384,7 @@ priv fn start_load(mut s: State, move w: Load, skip: bool) -> str needs { bloodq
 
 fn bring_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     let .Some(old) = s.bring else { return }
+    if old.copy is .Some(_) { copy_go(mut s); return }
     let .Some(l) = old.look else { return }
     let .Some(c) = s.current else { return }
     if old.wants != 0 || old.wants_fields != 0 { return }
@@ -406,7 +409,7 @@ fn bring_without(mut s: State, id: u64) needs { bloodql.db.Engines, std.sys.Cloc
     w.bad = 0
     s.misfits = .None
     close_job(mut s, id)
-    let why = start_load(mut s, move w, true)
+    let why = if w.copy is .Some(_) { start_copy(mut s, move w, true) } else { start_load(mut s, move w, true) }
     if why != "" { tell(mut s, why) }
 }
 
@@ -432,6 +435,14 @@ fn show_loaded(mut s: State, id: u64, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
     for j in s.jobs {
         if j.id != id { continue }
         let .Some(w) = j.load else { return }
+        let here = match s.current { .Some(now) => now.id == w.c.id, .None => false }
+        if !here {
+            // The table is in another database, which opens with it.
+            let table = w.table.clone()
+            let at = place_of(s, w.c.id)
+            if at is .Some(k) { react(mut s, .Show(.Data), mut c); react(mut s, .Use(k), mut c); s.first = table.name.clone() }
+            return
+        }
         let .Some(i) = table_there(s, w.table) else { return }
         react(mut s, .Show(.Data), mut c)
         react(mut s, .OpenRows(i), mut c)
@@ -439,11 +450,17 @@ fn show_loaded(mut s: State, id: u64, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
     }
 }
 
+/// Where a connection stands in the list.
+fn place_of(s: State, id: str) -> Option<u64> { for i in 0..s.connections.len() { if s.connections[i].id == id { return .Some(i) } }; .None }
+
 /// Whether the table of an import can be opened from where somebody is now.
-priv fn can_show(s: State, w: Load) -> bool { match s.current { .Some(now) => now.id == w.c.id && !w.look.how.is_sql() && table_there(s, w.table) is .Some(_), .None => false } }
+priv fn can_show(s: State, w: Load) -> bool {
+    let here = match s.current { .Some(now) => now.id == w.c.id, .None => false }
+    if here { !w.look.how.is_sql() && table_there(s, w.table) is .Some(_) } else { w.copy is .Some(_) && place_of(s, w.c.id) is .Some(_) }
+}
 
 fn load_title(j: Job, w: Load) -> str {
-    match j.state { .Going => "Importing ${j.name}", .Stopping => "Stopping", .Done => if w.look.how.is_sql() { j.name.clone() } else { w.table.name.clone() }, .Failed => "${j.name} was not imported" }
+    match j.state { .Going => if w.copy is .Some(_) { "Copying ${j.name} to ${if j.name == w.table.name { w.c.name } else { w.table.name }}" } else { "Importing ${j.name}" }, .Stopping => "Stopping", .Done => if w.look.how.is_sql() { j.name.clone() } else if w.copy is .Some(_) { "Copied ${j.name} to ${if j.name == w.table.name { w.c.name } else { w.table.name }}" } else { w.table.name.clone() }, .Failed => if w.copy is .Some(_) { "${j.name} was not copied" } else { "${j.name} was not imported" } }
 }
 
 fn how_many(n: u64, one: str, more: str) -> str { "${bloodql.data.grouped(n)} ${if n == 1 { one } else { more }}" }
@@ -452,8 +469,8 @@ fn load_words(j: Job, w: Load) -> str {
     let sql = w.look.how.is_sql()
     if j.state == .Failed { return j.note.clone() }
     let much = if sql { how_many(j.rows, "statement", "statements") } else { rows_text(j.rows) }
-    if j.state != .Done { return if j.rows == 0 { "Reading the file" } else { much } }
-    let out = if sql { "$much ran in ${took_long(j.micros)}" } else { "$much came in from ${j.name} in ${took_long(j.micros)}" }
+    if j.state != .Done { return if j.rows == 0 { if w.copy is .Some(_) { "Waiting for the first rows" } else { "Reading the file" } } else { much } }
+    let out = if sql { "$much ran in ${took_long(j.micros)}" } else { if w.from is .Some(_) { "$much in ${took_long(j.micros)}" } else { "$much came in from ${j.name} in ${took_long(j.micros)}" } }
     if w.bad > 0 { out.push(if sql { ". ${how_many(w.bad, "statement", "statements")} failed" } else { ". ${how_many(w.bad, "row", "rows")} did not fit" }) }
     out
 }
@@ -463,7 +480,7 @@ fn load_does(s: State, j: Job, w: Load, t: bloodql.theme.Theme, mut v: ui.View<M
     let show = j.state == .Done && can_show(s, w)
     if !show && w.list == 0 { return }
     v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
-        if show { card_button(mut v, t, "show", "Open the table", .Bring(.Show(j.id))) }
+        if show { card_button(mut v, t, "show", if match s.current { .Some(now) => now.id == w.c.id, .None => false } { "Open the table" } else { "Open it in ${bloodql.grid.start(w.c.name, 20)}" }, .Bring(.Show(j.id))) }
         if w.list != 0 { card_button(mut v, t, "bad", if w.look.how.is_sql() { "Show what failed" } else if w.bad == 1 { "Show the row" } else { "Show the rows" }, .Bring(.Misfits(j.id))) }
     }
 }

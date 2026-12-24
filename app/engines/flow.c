@@ -1,3 +1,4 @@
+#include "cross.h"
 #include "read.h"
 
 #include <ctype.h>
@@ -55,7 +56,7 @@ int kind_of(const char *type) {
     if (begins(type, "bool")) return KIND_BOOL;
     if (strcmp(type, "bit") == 0) return KIND_BITS;
     if (begins(type, "json")) return KIND_JSON;
-    if (begins(type, "bytea") || begins(type, "blob") || begins(type, "varbinary") || begins(type, "binary")) return KIND_BYTES;
+    if (begins(type, "bytea") || begins(type, "blob") || begins(type, "tinyblob") || begins(type, "mediumblob") || begins(type, "longblob") || begins(type, "varbinary") || begins(type, "binary")) return KIND_BYTES;
     if (begins(type, "timestamptz") || begins(type, "timestamp with time zone")) return KIND_MOMENT;
     if (begins(type, "timestamp") || begins(type, "datetime")) return KIND_STAMP;
     if (begins(type, "date")) return KIND_DATE;
@@ -538,7 +539,8 @@ static void forget(Flow *f) {
 void flow_free(Flow *f) {
     if (!f) return;
     forget(f);
-    if (f->fd >= 0 && !f->shown) { close(f->fd); unlink(f->part); }
+    if (is_cross(f->path)) cross_wrote(f->path, "The rows were not read to their end.");
+    else if (f->fd >= 0 && !f->shown) { close(f->fd); unlink(f->part); }
     free(f->out.data);
     free(f->row.data);
     free(f->coming);
@@ -573,7 +575,7 @@ void flow_columns(Flow *f, uint32_t columns) {
     f->names = calloc(n, sizeof *f->names);
     f->types = calloc(n, sizeof *f->types);
     if (!f->cells || !f->starts || !f->kinds || !f->coming || !f->names || !f->types) abort();
-    if (f->fd >= 0 && !f->shown) close(f->fd);
+    if (f->fd >= 0 && !f->shown && !is_cross(f->path)) close(f->fd);
     f->fd = -1;
 }
 
@@ -587,7 +589,7 @@ static bool begin(Flow *f, const Result *r) {
         f->kinds[i] = (uint8_t)kind_of(f->types[i]);
     }
     if (f->shown) { f->fd = 0; return !f->form->begin || f->form->begin(f, r); }
-    f->fd = open(f->part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    f->fd = is_cross(f->path) ? cross_write(f->path) : open(f->part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
     if (f->fd < 0) {
         char why[300];
         snprintf(why, sizeof why, "The file could not be made. %s.", strerror(errno));
@@ -651,7 +653,11 @@ void flow_end(Flow *f, Result *r) {
     bool ok = r->status == BQL_OK && !f->problem;
     if (ok && !r->columns) ok = flow_fail(f, "This statement gave no rows to write.");
     ok = ok && (f->fd >= 0 || begin(f, r)) && (!f->form->end || f->form->end(f, r)) && flow_push(f);
-    if (ok && fsync(f->fd) != 0) ok = flow_fail(f, "The file could not be written to the disk.");
+    if (is_cross(f->path)) {
+        cross_wrote(f->path, ok ? NULL : r->error ? r->error : f->problem ? f->problem : "");
+        f->fd = -1;
+    }
+    if (ok && f->fd >= 0 && fsync(f->fd) != 0) ok = flow_fail(f, "The file could not be written to the disk.");
     if (f->fd >= 0) {
         close(f->fd);
         f->fd = -1;

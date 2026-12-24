@@ -1,0 +1,97 @@
+/// Copies a table from one connection into another one for an agent, once a person allowed it.
+namespace bloodql.agents
+
+/// A table by the name an agent gave it, with or without its schema.
+priv fn table_named(c: bloodql.connection.Connection, has: bloodql.catalog.Contents, name: str) -> bloodql.intake.Table {
+    for one in has.schemas { if std.text.starts_with(name, "$one.") && name.len() > one.len() + 1 { return bloodql.intake.Table { schema: one.clone(), name: name[one.len() + 1..name.len()].clone() } } }
+    bloodql.intake.Table { schema: home_schema(c, has.schemas), name: name.clone() }
+}
+
+priv fn object_of(has: bloodql.catalog.Contents, t: bloodql.intake.Table) -> Option<bloodql.catalog.Object> {
+    for o in has.objects { if o.form != .Other && o.schema == t.schema && o.name == t.name { return .Some(o.clone()) } }
+    .None
+}
+
+priv fn fields_of(mut s: Server, c: bloodql.connection.Connection, o: bloodql.catalog.Object) -> Vec<bloodql.catalog.Field> needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let done = run(mut s, c, .Read, 5000, [bloodql.catalog.fields_statement(c.kind, o)])?
+    let out = bloodql.catalog.fields(done.handle, done.rows)
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn copy_table(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let from = readable(s, args)?
+    let to = find(s, text_of(args, "to"))?
+    if to.agents == .Off { fail No { why: "Agents may not use ${to.name}. The person can allow it in BloodQL, under Agents." } }
+    if to.agents != .Ask { fail No { why: "Agents may only read ${to.name}. The person can allow more in BloodQL, under Agents." } }
+    if to.access == .ReadOnly { fail No { why: "${to.name} is set to never change. The person can change that in the settings of the connection." } }
+    let has = contents(mut s, from)?
+    let source = table_named(from, has, std.text.trim(text_of(args, "table")))
+    let .Some(o) = object_of(has, source) else { fail No { why: "${from.name} has no table called ${text_of(args, "table")}." } }
+    let fields = fields_of(mut s, from, o)?
+    let there = contents(mut s, to)?
+    let name = std.text.trim(text_of(args, "into")).clone()
+    if name == "" { name = source.name.clone() }
+    let table = table_named(to, there, name)
+    let here = from.id == to.id
+    if here && table.schema == source.schema && table.name == source.name { fail No { why: "This is the same table. Give another name with into." } }
+    let l = bloodql.crossing.look(source.name, fields, o.rows)
+    let copy = bloodql.crossing.Copy {
+        from: from.kind, source: source.clone(), fields: fields.clone(), to: to.kind, table: table.clone()
+        goes: bloodql.crossing.new_goes(from.kind, to.kind, fields, here)
+        keys: bloodql.crossing.keys(from.kind, to.kind, fields)
+        new: true
+        skip: match std.text.lower(text_of(args, "skip_bad_rows")) { "yes" | "true" => true, _ => false }
+        one_file: from.kind == .Sqlite && to.kind == .Sqlite && from.file == to.file
+    }
+    if object_of(there, table) is .Some(old) {
+        if !bloodql.rows_fit(old) { fail No { why: "${old.name} is a ${old.kind}, and rows cannot go into it." } }
+        copy.new = false
+        copy.goes = bloodql.intake.old_goes(l, fields_of(mut s, to, old)?)
+    }
+    let old_fields: Vec<bloodql.catalog.Field> = []
+    if !copy.new { if object_of(there, table) is .Some(old) { old_fields = fields_of(mut s, to, old)? } }
+    told_columns(mut copy, l, old_fields, text_of(args, "columns"))?
+    let lacks = if copy.new { "" } else { bloodql.intake.lacking(copy.goes, old_fields) }
+    if lacks != "" { fail No { why: "The table needs a value in $lacks, and nothing goes there." } }
+    let why = bloodql.intake.wrong(to.kind, l, table, copy.goes, copy.new)
+    if why != "" { fail No { why } }
+    let r = request(s, args)?
+    r.connection = to.id.clone()
+    r.wants = "copy ${source.name} from ${from.name} into ${if copy.new { "a new table" } else { table.name.clone() }}"
+    let shown = "${if o.rows is .Some(n) { "About ${bloodql.data.grouped(n)} rows" } else { "All rows" }} from ${full_name(source.schema, source.name)} in ${from.name}\n"
+    if copy.new { shown.push("\n${bloodql.crossing.create(to.kind, table, copy.goes, copy.keys)}") } else { for g in copy.goes { if g.on { shown.push("\n${fields[g.from].name} goes to ${g.name}") } } }
+    if copy.skip { shown.push("\n\nRows that do not fit are left out.") }
+    r.settings = move shown
+    allowed(s, r)?
+    let reads = bloodql.db.Engines.open(from.kind.number(), from.target(), "", from.id, from.ssh, from.ssh_key)
+    let writes = bloodql.db.Engines.open(to.kind.number(), to.target(), "", to.id, to.ssh, to.ssh_key)
+    s.ticket += 2
+    if !bloodql.crossing.start(reads, s.ticket - 1, writes, s.ticket, copy, s.folder) { bloodql.db.Engines.close(reads); bloodql.db.Engines.close(writes); fail No { why: "The copy could not be started." } }
+    let done = bloodql.db.wait_for(writes, s.ticket, LONG_PATIENCE)
+    bloodql.db.Engines.cancel(reads, s.ticket - 1)
+    bloodql.db.Engines.close(reads)
+    bloodql.db.Engines.close(writes)
+    let bad = misfits_told(done, bloodql.intake.How { path: "", form: 7 })
+    noted(s, to, "-- copied ${full_name(source.schema, source.name)} from ${from.name} into ${full_name(table.schema, table.name)}", done.micros, done.affected, done.status == .Ok, done.affected > 0)
+    let status = done.status
+    let message = done.failure.message.clone()
+    let n = done.affected
+    let left = done.written
+    bloodql.db.Engines.free(done.handle)
+    if status == .Stopped { fail No { why: "This took longer than ten minutes and was stopped.${if n > 0 { " ${bloodql.data.grouped(n)} rows are in already." } else { "" }}" } }
+    if status != .Ok { fail No { why: "$message$bad" } }
+    "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }} went into ${full_name(table.schema, table.name)} in ${to.name}${if left > 0 { ", and ${bloodql.data.grouped(left)} did not fit" } else { "" }}.$bad"
+}
+
+/// What an agent said about the columns, from lines such as `name = full_name text`. Those that are not named stay out.
+priv fn told_columns(mut copy: bloodql.crossing.Copy, l: bloodql.intake.Look, old: [bloodql.catalog.Field], text: str) fails { No } {
+    if std.text.trim(text) == "" { return }
+    copy.goes = told_goes(l, copy.goes, text, old, copy.new)?
+    if !copy.new { return }
+    let keys: Vec<u64> = []
+    for k in copy.keys { if copy.goes[k].on { keys.push(k) } }
+    // Half a key tells no rows apart.
+    if keys.len() < copy.keys.len() { keys = [] }
+    copy.keys = move keys
+}

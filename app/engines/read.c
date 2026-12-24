@@ -1,6 +1,8 @@
 // Reads CSV, TSV, JSON and JSON lines while they come from the disk, also packed with gzip, and finds out how they are written.
+#include "cross.h"
 #include "script.h"
 #include <ctype.h>
+#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -489,6 +491,8 @@ static size_t packed_more(void *arg, const uint8_t **data) {
     Packed *p = arg;
     if (p->from == p->have) {
         ssize_t n;
+        // Another database may think for minutes before its first row, and stopping must not wait for that.
+        if (p->s->ends) for (struct pollfd one = { p->fd, POLLIN, 0 }; poll(&one, 1, 100) == 0;) if (*p->s->ends) { p->s->stopped = true; return 0; }
         while ((n = read(p->fd, p->block, sizeof p->block)) < 0 && errno == EINTR) {}
         if (n < 0) { p->failed = true; return 0; }
         p->from = 0;
@@ -510,7 +514,7 @@ static bool packed_take(void *arg, const uint8_t *data, size_t n) {
 }
 
 static bool text_read(Source *s) {
-    int fd = open(s->path, O_RDONLY | O_CLOEXEC);
+    int fd = is_cross(s->path) ? cross_read(s->path) : open(s->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return source_fail(s, strerror(errno));
     Packed *p = calloc(1, sizeof *p);
     Text *t = calloc(1, sizeof *t);
@@ -534,6 +538,9 @@ static bool text_read(Source *s) {
         }
         if (p->failed) source_fail(s, strerror(errno));
     }
+    // Rows from another database can end early too, and that has to be known before any of them is kept.
+    char why[600];
+    if (is_cross(s->path) && !s->stopped && !s->problem && !cross_whole(s->path, why, sizeof why)) source_fail(s, why);
     if (!s->stopped && !s->problem) feed(t, (const uint8_t *)"", 0, true);
     close(fd);
     free(t->plain.data);
@@ -546,6 +553,7 @@ static bool text_read(Source *s) {
 
 bool source_read(Source *s) {
     struct stat about;
+    if (is_cross(s->path)) return text_read(s);
     if (stat(s->path, &about) != 0) return source_fail(s, strerror(errno));
     if (S_ISDIR(about.st_mode)) return source_fail(s, "This is a folder.");
     s->size = (uint64_t)about.st_size;

@@ -1,0 +1,108 @@
+/// Finds a value in every table. One table is read after the other, and nothing is ever written.
+namespace bloodql.comb
+
+pub struct Column { pub name: str, pub kind: str }
+
+pub struct Table { pub schema: str = "", pub name: str = "", pub rows: Option<u64> = .None, pub columns: Vec<Column> = [] }
+
+/// The statement for one table, and which column of the answer belongs to which of the table.
+pub struct Question { pub sql: str, pub columns: Vec<str> }
+
+/// How many rows of a table are listed. One more is asked for, to know whether there are others.
+pub const MOST: u64 = 50
+
+priv fn only(word: str, letters: str) -> bool {
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        let found = b >= '0' && b <= '9'
+        for k in 0..letters.len() { if letters.byte(k) == b { found = true } }
+        if !found { return false }
+    }
+    word.len() > 0
+}
+
+/// Whether a column of this type could hold it at all, so that nothing is read for no reason.
+pub fn could_hold(db: bloodql.db.Kind, kind: str, word: str) -> bool {
+    let low = std.text.lower(bloodql.edits.bare(kind))
+    // Any value may stand in any column of a SQLite table, except that nobody searches pictures.
+    if db == .Sqlite { return !std.text.contains(low, "blob") }
+    for one in ["bytea", "blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary", "bit", "bool", "geometry", "point", "polygon", "line", "aggregatefunction", "simpleaggregatefunction", "tsvector"] { if std.text.starts_with(low, one) && !std.text.starts_with(low, "linestring") { return false } }
+    if std.text.ends_with(low, "[]") || std.text.starts_with(low, "array") { return true }
+    if bloodql.copies.counts(kind) { return only(word, ".-+e") }
+    if std.text.starts_with(low, "date") || std.text.starts_with(low, "time") { return only(word, "-:. TZ+") }
+    if low == "uuid" { return only(std.text.lower(word), "abcdef-") }
+    true
+}
+
+/// `name` against names with stars in them, separated by commas. Nothing given is every one.
+pub fn chosen(schema: str, name: str, list: str) -> bool {
+    if std.text.trim(list) == "" { return true }
+    let low = std.text.lower(name)
+    let whole = std.text.lower("$schema.$name")
+    for one in std.text.split(list, ",") {
+        let want = std.text.lower(std.text.trim(one))
+        if want != "" && (starred(low, want) || starred(whole, want)) { return true }
+    }
+    false
+}
+
+priv fn starred(name: str, want: str) -> bool {
+    let parts = std.text.split(want, "*")
+    if parts.len() == 1 { return name == want }
+    if !std.text.starts_with(name, parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() - 1 {
+        if parts[i] == "" { continue }
+        let found = std.text.find(name[at..name.len()], parts[i]) catch { _ => return false }
+        at += found + parts[i].len()
+    }
+    let last = parts[parts.len() - 1].clone()
+    name.len() >= at + last.len() && std.text.ends_with(name, last)
+}
+
+/// What to ask one table, or nothing when no column could hold it.
+pub fn question(db: bloodql.db.Kind, t: Table, word: str, whole: bool) -> Option<Question> {
+    let picks: Vec<str> = []
+    let tests: Vec<str> = []
+    let names: Vec<str> = []
+    // With an exclamation mark in front a sign stands for itself, in every one of them.
+    let plain = std.text.replace(std.text.replace(std.text.replace(word, "!", "!!"), "%", "!%"), "_", "!_")
+    let like = bloodql.edits.literal(db, .Some("%$plain%"))
+    let same = bloodql.edits.literal(db, .Some(word.clone()))
+    for c in t.columns {
+        if !could_hold(db, c.kind, word) { continue }
+        let name = bloodql.catalog.easy_name(db, c.name)
+        let text = match db { .Postgres => "$name::text", .MySql => "cast($name as char)", .ClickHouse => "toString($name)", _ => "cast($name as text)" }
+        let fits = if whole { "$text = $same" } else { match db { .Postgres => "$text ilike $like escape '!'", .ClickHouse => "positionCaseInsensitiveUTF8($text, $same) > 0", _ => "$text like $like escape '!'" } }
+        let start = match db { .Postgres | .MySql => "left($text, 300)", .ClickHouse => "substringUTF8($text, 1, 300)", _ => "substr($text, 1, 300)" }
+        picks.push("case when $fits then $start end")
+        tests.push(fits)
+        names.push(c.name.clone())
+    }
+    if names.len() == 0 { return .None }
+    let from = if t.schema == "" || db == .Sqlite { bloodql.catalog.easy_name(db, t.name) } else { "${bloodql.catalog.easy_name(db, t.schema)}.${bloodql.catalog.easy_name(db, t.name)}" }
+    .Some(Question { sql: "select ${std.text.join(picks, ", ")} from $from where ${std.text.join(tests, " or ")} limit ${MOST + 1}", columns: names })
+}
+
+test "SWEEP-01 only columns that could hold a value are read" {
+    for (kind, word, yes) in [("text", "ana", true), ("bigint", "ana", false), ("bigint", "42", true), ("numeric(10,2)", "4.5", true), ("uuid", "0B5c-", true), ("uuid", "ana", false), ("date", "2026-12", true), ("timestamp with time zone", "ana", false), ("boolean", "1", false), ("bytea", "a", false), ("jsonb", "ana", true), ("integer[]", "42", true)] {
+        assert "$kind $word ${could_hold(.Postgres, kind, word)}" == "$kind $word $yes"
+    }
+    assert could_hold(.Sqlite, "INTEGER", "ana") && !could_hold(.Sqlite, "BLOB", "ana")
+    assert could_hold(.ClickHouse, "LowCardinality(Nullable(String))", "ana") && !could_hold(.ClickHouse, "Nullable(UInt64)", "ana")
+}
+
+test "SWEEP-02 one statement asks a whole table, with every sign as it was typed" {
+    let t = Table { schema: "public", name: "Order", columns: [Column { name: "id", kind: "bigint" }, Column { name: "Note", kind: "text" }] }
+    let .Some(q) = question(.Postgres, t, "50%_o'k!", false) else { assert false; return }
+    assert q.columns.len() == 1 && q.columns[0] == "Note"
+    assert q.sql == "select case when \"Note\"::text ilike '%50!%!_o''k!!%' escape '!' then left(\"Note\"::text, 300) end from public.\"Order\" where \"Note\"::text ilike '%50!%!_o''k!!%' escape '!' limit 51"
+    let .Some(w) = question(.Postgres, t, "7", true) else { assert false; return }
+    assert w.columns.len() == 2 && std.text.contains(w.sql, "id::text = '7' or \"Note\"::text = '7'")
+    t.columns = [Column { name: "id", kind: "bigint" }]
+    assert question(.Postgres, t, "ana", false) is .None
+}
+
+test "SWEEP-03 tables are chosen by name, with stars" {
+    for (list, yes) in [("", true), ("orders", true), ("order", false), ("ord*", true), ("*ers", true), ("o*d*s", true), ("x, orders", true), ("shop.*", true), ("sales.*", false), ("o*x*s", false), ("ORDERS", true)] { assert "$list ${chosen("shop", "orders", list)}" == "$list $yes" }
+}

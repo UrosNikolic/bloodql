@@ -138,6 +138,8 @@ static bool post(Conn *c, Session *s, const Statement *st, const char *extra, bo
         say(&url, "&session_timeout=3600");
     }
     say(&url, extra);
+    // How far it has come arrives in the head of the answer, for as long as the first row takes.
+    if (s->listens) say(&url, "&send_progress_in_http_headers=1&http_headers_progress_interval_ms=250");
     if (c->insert) say(&url, c->insert);
     for (uint32_t i = 0; i < st->params; i++) {
         char name[32];
@@ -206,6 +208,12 @@ static bool post(Conn *c, Session *s, const Statement *st, const char *extra, bo
         else if (strcasecmp(text, "Connection") == 0 && strcasecmp(value, "close") == 0) c->dead = true;
         else if (strcasecmp(text, "X-ClickHouse-Format") == 0) snprintf(c->format, sizeof c->format, "%s", value);
         else if (strcasecmp(text, "X-ClickHouse-Exception-Code") == 0) snprintf(c->code, sizeof c->code, "%s", value);
+        else if (strcasecmp(text, "X-ClickHouse-Progress") == 0) {
+            const char *read = strstr(value, "\"read_rows\":\""), *all = strstr(value, "\"total_rows_to_read\":\"");
+            if (read) s->seen_rows = strtoull(read + 13, NULL, 10);
+            if (all) s->seen_all = strtoull(all + 22, NULL, 10);
+            session_wake();
+        }
         else if (strcasecmp(text, "X-ClickHouse-Summary") == 0) snprintf(c->summary, sizeof c->summary, "%s", value);
     }
     return true;

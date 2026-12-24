@@ -25,7 +25,7 @@ typedef struct {
     Wire wire;
     uint8_t next;
     uint32_t thread;
-    uint16_t status;
+    uint16_t status, warnings;
     bool dead;
     // What the server calls its version, such as `9.4.0` or `5.5.5-10.11.6-MariaDB`.
     char version[64];
@@ -690,13 +690,14 @@ static bool rows(Session *s, Request *q, Result *r, const char *sql) {
             p = packet(c);
             number(&p, 1);
             if (c->len == 5) {
-                number(&p, 2);
+                c->warnings = (uint16_t)number(&p, 2);
                 c->status = (uint16_t)number(&p, 2);
                 if (first) { old = true; continue; }
             } else {
                 counted(&p, NULL);
                 counted(&p, NULL);
                 c->status = (uint16_t)number(&p, 2);
+                c->warnings = (uint16_t)number(&p, 2);
             }
             ok = true;
             break;
@@ -734,6 +735,36 @@ gone:
     return false;
 }
 
+// Reads what the server had to say about the last statement. The connection is as it was after this.
+static void tell_warnings(Session *s, uint32_t many) {
+    Conn *c = s->conn;
+    uint16_t status = c->status;
+    static const char ask[] = "SHOW WARNINGS LIMIT 100";
+    if (!command(c, ask, sizeof ask - 1) || !receive(c)) return;
+    if (kind(c) == 0xff) { complain(c, NULL, ask); return; }
+    Cursor p = packet(c);
+    uint64_t columns = counted(&p, NULL);
+    for (uint64_t i = 0; i < columns; i++) if (!receive(c)) return;
+    uint32_t told = 0;
+    for (bool first = true; receive(c); first = false) {
+        if (kind(c) == 0xff) { complain(c, NULL, ask); break; }
+        if (kind(c) == 0xfe && c->len < PIECE) { if (first && c->len == 5) continue; break; }
+        p = packet(c);
+        char *level = string(&p), *code = string(&p), *text = string(&p);
+        session_note(s, !strcasecmp(level, "Note") ? 'i' : 'w', text);
+        told++;
+        free(level);
+        free(code);
+        free(text);
+    }
+    c->status = status;
+    if (many > told && told) {
+        char more[80];
+        snprintf(more, sizeof more, "%u more like these.", many - told);
+        session_note(s, 'i', more);
+    }
+}
+
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     Conn *c = s->conn;
     const char *no = q->flags & BQL_READ_ONLY ? not_reading(st->sql) : NULL;
@@ -753,7 +784,7 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     }
     r->affected = 0;
     do {
-        c->status = 0;
+        c->status = c->warnings = 0;
         if (!receive(c)) {
             lost(c, r);
             return false;
@@ -774,6 +805,7 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
             r->affected = counted(&p, NULL);
             counted(&p, NULL);
             c->status = (uint16_t)number(&p, 2);
+            c->warnings = (uint16_t)number(&p, 2);
         } else if (!rows(s, q, r, st->sql)) return false;
     } while (c->status & MORE_RESULTS);
     const char *p = skip(st->sql);
@@ -783,6 +815,7 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     said[n] = 0;
     free(r->command);
     r->command = copy_text(said);
+    if (c->warnings && s->listens && strcmp(said, "SHOW") != 0) tell_warnings(s, c->warnings);
     return true;
 }
 

@@ -1,5 +1,6 @@
 """Runs the keyring and SSH tests with a keyring, an SSH server and keys that exist only for this run."""
 
+import contextlib
 import os
 import socket
 import subprocess
@@ -8,6 +9,8 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Opens the key that is made for one run and thrown away after it.
+PHRASE = "lab phrase"
 
 
 def free_port():
@@ -48,36 +51,57 @@ def killed_with_the_app(home):
     return began and soon(lambda: not running(f"tail -f {home}/known") and not running("bloodql-guard"))
 
 
+@contextlib.contextmanager
+def ssh_server(home):
+    """An SSH server that only this run can use, and an `ssh` of its own in `home`/bin that knows it under a few names."""
+    for key, phrase in (("host", ""), ("person", ""), ("locked", PHRASE)):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", phrase, "-f", f"{home}/{key}"], check=True)
+    port = free_port()
+    allowed = "".join(open(f"{home}/{key}.pub").read() for key in ("person", "locked"))
+    with open(f"{home}/host.pub") as f:
+        host = f.read()
+    files = {
+        "allowed": allowed,
+        "known": f"[127.0.0.1]:{port} {host}",
+        "server": f"Port {port}\nListenAddress 127.0.0.1\nHostKey {home}/host\nAuthorizedKeysFile {home}/allowed\n"
+                  f"StrictModes no\nUsePAM no\nPasswordAuthentication no\nPidFile none\nLogLevel ERROR\n",
+        "config": f"Host bloodql-lab bloodql-code\n HostName 127.0.0.1\n Port {port}\n"
+                  f"Host bloodql-refused\n HostName 127.0.0.1\n Port 1\n"
+                  f"Host bloodql-locked\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/locked\n"
+                  f"Host bloodql-new\n HostName 127.0.0.1\n Port {port}\n HostKeyAlias new.example.com\n"
+                  f"Host * !bloodql-locked\n IdentityFile {home}/person\n"
+                  f"Host *\n IdentitiesOnly yes\n IdentityAgent none\n StrictHostKeyChecking ask\n UserKnownHostsFile {home}/known\n GlobalKnownHostsFile none\n",
+    }
+    for name, text in files.items():
+        with open(f"{home}/{name}", "w") as f:
+            f.write(text)
+    os.mkdir(f"{home}/bin")
+    # A server that wants a code from a phone needs the login service of the whole computer. So this one asks for the code itself.
+    with open(f"{home}/bin/ssh", "w") as f:
+        f.write(f"""#!/bin/sh
+case "$*" in *bloodql-code)
+    for i in 1 2 3; do
+        code=$("$SSH_ASKPASS" "(ana@bloodql-code) Verification code: ") || exit 255
+        [ "$code" = 123456 ] && break
+        [ $i = 3 ] && echo "Permission denied (keyboard-interactive)." >&2 && exit 255
+    done;;
+esac
+exec /usr/bin/ssh -F {home}/config "$@"
+""")
+    os.chmod(f"{home}/bin/ssh", 0o700)
+    server = subprocess.Popen(["/usr/bin/sshd", "-D", "-e", "-f", f"{home}/server"], stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(0.5)
+        yield
+    finally:
+        server.terminate()
+        server.wait()
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         os.chmod(home, 0o700)
-        for key in ("host", "person"):
-            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{home}/{key}"], check=True)
-        port = free_port()
-        with open(f"{home}/person.pub") as f:
-            person = f.read()
-        with open(f"{home}/host.pub") as f:
-            host = f.read()
-        files = {
-            "allowed": person,
-            "known": f"[127.0.0.1]:{port} {host}",
-            "server": f"Port {port}\nListenAddress 127.0.0.1\nHostKey {home}/host\nAuthorizedKeysFile {home}/allowed\n"
-                      f"StrictModes no\nUsePAM no\nPasswordAuthentication no\nPidFile none\nLogLevel ERROR\n",
-            "config": f"Host bloodql-lab\n HostName 127.0.0.1\n Port {port}\n"
-                      f"Host bloodql-refused\n HostName 127.0.0.1\n Port 1\n"
-                      f"Host *\n IdentityFile {home}/person\n IdentitiesOnly yes\n IdentityAgent none\n UserKnownHostsFile {home}/known\n GlobalKnownHostsFile none\n",
-        }
-        for name, text in files.items():
-            with open(f"{home}/{name}", "w") as f:
-                f.write(text)
-        os.mkdir(f"{home}/bin")
-        with open(f"{home}/bin/ssh", "w") as f:
-            f.write(f'#!/bin/sh\nexec /usr/bin/ssh -F {home}/config "$@"\n')
-        os.chmod(f"{home}/bin/ssh", 0o700)
-
-        server = subprocess.Popen(["/usr/bin/sshd", "-D", "-e", "-f", f"{home}/server"], stderr=subprocess.DEVNULL)
-        try:
-            time.sleep(0.5)
+        with ssh_server(home):
             env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
                    "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home"}
             for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
@@ -86,9 +110,6 @@ def main():
                       ". bin/env; blood test app/secret_tests.blood")
             ran = subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=170)
             print("SSH-03 pass" if nothing_left(home) and killed_with_the_app(home) else "SSH-03 FAIL", flush=True)
-        finally:
-            server.terminate()
-            server.wait()
     sys.exit(ran.returncode)
 
 

@@ -1,0 +1,92 @@
+/// Backups that a schedule makes, and the old ones that go when there are enough.
+namespace bloodql
+
+/// A large database takes hours.
+priv const BACKUP_HOURS: u64 = 12 * 3600 * 1000
+
+/// Which of the files a schedule made can go, oldest first. It only ever names files from its own list.
+fn too_old(made: [str], keep: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if keep == 0 || made.len <= keep { return out }
+    for i in 0..made.len - keep { out.push(made[i].clone()) }
+    out
+}
+
+priv fn backup_step_of(session: u64, ticket: u64, work: [bloodql.db.Statement], ms: u64) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } fails { RunFailed } {
+    if !bloodql.db.backup(session, ticket, work) { fail RunFailed { why: "The backup could not be started." } }
+    let done = bloodql.db.wait_for(session, ticket, ms)
+    if done.status == .Ok { return done }
+    let why = done.failure.message.clone()
+    let again = done.status == .Lost
+    bloodql.db.Engines.free(done.handle)
+    fail RunFailed { why: if why == "" { "The backup took too long and was stopped." } else { why }, again }
+}
+
+/// Makes the backup and gives its path, its size and how many old ones went.
+fn scheduled_backup(folder: str, saves: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule, at: i64) -> (str, u64, u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
+    let c = connection_of(all, s.connection)?
+    if c.copies == .Never && s.backup != "structure" { fail RunFailed { why: "${c.name} never lets rows be copied or exported, so it cannot be backed up." } }
+    let what: bloodql.backup.What = match s.backup { "structure" => .Structure, "rows" => .Rows, _ => .All }
+    let n = 0u64
+    loop {
+        let r = try { one_backup(folder, saves, c, s, what, at)? } catch { RunFailed { why, again } => {
+            if !again || n >= s.again { fail RunFailed { why: why.clone() } }
+            n += 1
+            std.time.sleep(std.time.seconds((n * n * 5).to_i64()))
+            continue
+        } }
+        return r
+    }
+}
+
+priv fn one_backup(folder: str, saves: str, c: bloodql.connection.Connection, s: bloodql.schedules.Schedule, what: bloodql.backup.What, at: i64) -> (str, u64, u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
+    let prefs = bloodql.settings.load(folder)
+    let server = bloodql.backup.on_server(c.kind)
+    let plain = s.form == "sql"
+    let session = open_for(c)
+    defer bloodql.db.Engines.close(session)
+    let version = ""
+    if bloodql.backup.program(c.kind) != "" {
+        let done = backup_step_of(session, 1, [bloodql.backup.find(c.kind, prefs.backup_tools)], 60_000)?
+        let tool = bloodql.backup.found(done)
+        bloodql.db.Engines.free(done.handle)
+        if !tool.fits { fail RunFailed { why: bloodql.backup.missing(c.kind, tool) } }
+        version = tool.version.clone()
+    }
+    let home = if s.folder != "" { s.folder.clone() } else { place_for_backups(prefs, saves) }
+    if !server {
+        bloodql.store.make_folder(home)
+        // A disk that is not plugged in must not look like a backup.
+        if !(std.sys.Fs.exists(home) catch { _ => false }) { fail RunFailed { why: "The folder $home is not there." } }
+    }
+    let here = match bloodql.when.zone("") { .Some(z) => at + bloodql.when.offset(z, at), .None => at }
+    let time = "${two(here % 86400 / 3600)}${two(here % 3600 / 60)}"
+    let path = new_backup(home, s.database, "${today()} $time", bloodql.backup.ending(c.kind, plain), "", server)
+    let database = if many_databases(c.kind) { s.database.clone() } else { c.database.clone() }
+    let done = backup_step_of(session, 2, bloodql.backup.save(bloodql.backup.Plan { kind: c.kind, database, path: path.clone(), plain, what, tools: prefs.backup_tools.clone(), version }), BACKUP_HOURS)?
+    let size = done.written
+    bloodql.db.Engines.free(done.handle)
+    // ClickHouse keeps them on its own server, where nothing is removed from here.
+    if server { return (path, size, 0) }
+    let list = "$folder/runs/${s.id}.files"
+    let made: Vec<str> = []
+    for one in std.text.split(std.sys.Fs.read_text(list) catch { _ => "" }, "\n") {
+        // What somebody moved or removed no longer counts.
+        if std.text.starts_with(one, "/") && one != path && (std.sys.Fs.exists(one) catch { _ => false }) { made.push(one.clone()) }
+    }
+    made.push(path.clone())
+    let gone = 0u64
+    // Only now that the new one is whole can an old one go.
+    if size > 0 { for one in too_old(made, s.keep) { if try { std.sys.Fs.remove(one)?; true } catch { _ => false } { gone += 1 } } }
+    let stay: Vec<str> = []
+    for one in made { if std.sys.Fs.exists(one) catch { _ => false } { stay.push(one.clone()) } }
+    bloodql.store.make_folder("$folder/runs")
+    bloodql.store.write_private(list, std.text.join(stay, "\n"))
+    (path, size, gone)
+}
+
+test "SCHED-24 only the oldest of its own backups go, and none when all are kept" {
+    let made: Vec<str> = ["/b/1", "/b/2", "/b/3", "/b/4"]
+    assert too_old(made, 0).len() == 0 && too_old(made, 4).len() == 0 && too_old(made, 9).len() == 0
+    assert too_old(made, 3) == ["/b/1"] && too_old(made, 1) == ["/b/1", "/b/2", "/b/3"]
+}

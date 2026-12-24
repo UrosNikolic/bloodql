@@ -29,14 +29,25 @@ static char *setting(const char *target, const char *name, const char *otherwise
 // up in the middle of the encrypted greeting. That ended the whole app. An empty name means none everywhere.
 __attribute__((constructor)) static void name_no_certificate(void) { setenv("PGSSLROOTCERT", "", 0); }
 
-static void ignore_notice(void *arg, const PGresult *res) { (void)arg; (void)res; }
+// `raise notice`, warnings, and what `verbose` tells, while the statement still runs.
+static void notice(void *arg, const PGresult *res) {
+    const char *level = PQresultErrorField(res, PG_DIAG_SEVERITY_NONLOCALIZED), *text = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+    const char *more = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL), *hint = PQresultErrorField(res, PG_DIAG_MESSAGE_HINT);
+    if (!text) return;
+    size_t n = strlen(text) + (more ? strlen(more) : 0) + (hint ? strlen(hint) : 0) + 3;
+    char *all = malloc(n);
+    if (!all) abort();
+    snprintf(all, n, "%s%s%s%s%s", text, more ? "\n" : "", more ? more : "", hint ? "\n" : "", hint ? hint : "");
+    session_note(arg, !level ? 'i' : !strcmp(level, "WARNING") ? 'w' : !strncmp(level, "DEBUG", 5) ? 'd' : 'i', all);
+    free(all);
+}
 
 static bool pg_open(Session *s, Result *r) {
     Tunnel *tunnel = NULL;
     char local[8] = "";
     if (*s->ssh) {
         char *host = setting(s->target, "host", "localhost"), *port = setting(s->target, "port", "5432");
-        tunnel = tunnel_open(s->ssh, s->ssh_key, host, port, r);
+        tunnel = tunnel_open(s, host, port, r);
         free(host);
         free(port);
         if (!tunnel) return false;
@@ -53,7 +64,7 @@ static bool pg_open(Session *s, Result *r) {
     PGconn *c = PQconnectdbParams(keys, values, 1);
     bool greeted = c && PQstatus(c) == CONNECTION_OK;
     if (greeted) {
-        PQsetNoticeReceiver(c, ignore_notice, NULL);
+        PQsetNoticeReceiver(c, notice, s);
         // Dates and decimals must come back the same way whatever the server's own settings are.
         // The connection can already be gone again after this.
         PQclear(PQexec(c, "SET datestyle = 'ISO, YMD'; SET intervalstyle = 'postgres'; SET extra_float_digits = 1; SET bytea_output = 'hex'"));

@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "build", "bloodql")
@@ -2773,6 +2774,24 @@ def copy_forms(display, mouse, system, env):
         mouse.click(*first)
         shift("Down", 2)
         pick(first, 7)
+        only_key = clipboard()
+        picture("copy-update-key")
+        confirm("COPY-06", "With only the key selected nothing is copied", "update " not in only_key, only_key)
+        display.keys("Escape")
+        time.sleep(0.3)
+        mouse.click(*first)
+        shift("Down", 4)
+        shift("Right", 5)
+        time.sleep(0.3)
+        pick(first, 7)
+        text = clipboard()
+        ask("""delete from received; insert into received select id, 'stale', not paid, 0, '{}', null from notes""")
+        ask(text.replace("update public.notes", "update received"))
+        same = ask("select count(*) from (select * from notes where id <= 5 except select * from received) x"), ask("select count(*) from received where \"Full name\" = 'stale'")
+        confirm("COPY-06", "Rows copied as updates are the same in another table, and no other row changes", text.count("update public.notes") == 5 and same == ("0", "195"), (same, text))
+        mouse.click(*first)
+        shift("Down", 2)
+        pick(first, 8)
         confirm("COPY-04", "One column becomes a list for in", clipboard() == "(1, 2, 3)", clipboard())
         # With one cell chosen the forms are behind one more menu.
         mouse.click(*first)
@@ -5035,6 +5054,437 @@ def picking(display, mouse, system, env):
     sql("drop database if exists window_picking with (force)", "postgres")
 
 
+def signing_in(display, mouse, system, env):
+    """Databases behind SSH, where the key is locked or the server is new. The server and its keys exist only for this run."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+    import private
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    way = os.path.join(home, "way")
+    os.mkdir(way, 0o700)
+    with private.ssh_server(way):
+        display.env.pop("SSH_AUTH_SOCK", None)
+        display.env.update(PATH=f"{way}/bin:{display.env['PATH']}", PGPASSWORD=lab.PASSWORD)
+        saved = ""
+        for name, server in (("Behind a key", "bloodql-locked"), ("Behind a new server", "bloodql-new")):
+            saved += f'[[connection]]\nid = "{server}"\nname = "{name}"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nssh = "{server}"\n'
+        with open(os.path.join(home, "connections.toml"), "w") as f:
+            f.write(saved)
+        sheet, tables = (500, 300, 940, 600), (70, 170, 300, 400)
+        with Run(display, "--empty") as run:
+            time.sleep(0.8)
+            mouse.click(860, 497)
+            time.sleep(1.5)
+            mouse.move(700, 890)
+            first = look("sign-asked")
+            display.keys("Escape")
+            time.sleep(1.2)
+            stopped = look("sign-stopped")
+            confirm("SSH-07", "Cancelling closes the sheet and the page says so", stopped.area(*sheet) != first.area(*sheet) and run.alive())
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "r", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+            time.sleep(1.5)
+            again = look("sign-again")
+            confirm("SSH-07", "Trying again asks once more", again.area(*sheet) == first.area(*sheet))
+            # A person who looks for the phrase takes longer than ssh would wait for a server.
+            time.sleep(12)
+            write("not it")
+            dots = look("sign-typed")
+            confirm("SSH-06", "What is typed shows, and only as dots", dots.area(*sheet) != again.area(*sheet))
+            display.keys("Return")
+            time.sleep(1.2)
+            wrong = look("sign-wrong")
+            confirm("SSH-06", "A wrong phrase is said to be wrong and can be typed again", wrong.area(*sheet) not in (dots.area(*sheet), again.area(*sheet)))
+            write(private.PHRASE)
+            display.keys("Return")
+            time.sleep(2)
+            inside = look("sign-inside")
+            confirm("SSH-06", "The right one opens the tables", inside.area(*tables) != wrong.area(*tables))
+            confirm("RUN-01", "The app is still running after signing in", run.alive())
+        with Run(display, "--empty") as run:
+            time.sleep(0.8)
+            mouse.click(860, 552)
+            time.sleep(1.5)
+            mouse.move(700, 890)
+            trust = look("sign-trust")
+            with open(f"{way}/known") as f:
+                before = f.read()
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+            time.sleep(2)
+            inside = look("sign-trusted")
+            with open(f"{way}/known") as f:
+                after = f.read()
+            confirm("SSH-06", "A new server is trusted only after a person said so", "new.example.com" not in before and "new.example.com" in after and inside.area(*tables) != trust.area(*tables))
+
+
+def server_talk(display, mouse, system, env):
+    """What a server says stands under the rows while the query runs, and a value is found in every table."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def look(name):
+        time.sleep(0.3)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def control(*names):
+        for n in names:
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", n, "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+
+    def write(text, wait=0.3):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(wait)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def sql(text, database="window_talking"):
+        return lab.psql("pg19", "-tAqc", text, database=database).stdout.strip()
+
+    sql("drop database if exists window_talking with (force)", "postgres")
+    sql("create database window_talking", "postgres")
+    sql("""create table people (id int primary key, name text not null, email text, born date);
+        insert into people select i, 'Person ' || i, 'p' || i || '@clinic.example', date '1960-01-01' + i from generate_series(1, 5000) i;
+        create table letters (id int primary key, person_id int references people, body text);
+        insert into letters select i, i, repeat('Some words before it. ', 9) || case when i % 900 = 0 then 'Please write to P77@CLINIC.example soon.' else 'Bye.' end from generate_series(1, 4000) i;
+        create schema old;
+        create table old.visits (id bigint primary key, "Who came" text, facts jsonb);
+        insert into old.visits select i, 'Someone', jsonb_build_object('mail', 'p' || i || '@clinic.example') from generate_series(1, 300) i;
+        create table old.locked_away (id int, mail text);
+        create table old.many (id int, said text);
+        insert into old.many select i, repeat(md5(i::text), 12) from generate_series(1, 1500000) i;
+        analyze""")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "p"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_talking"\nuser = "postgres"\nencryption = "required"\n')
+        f.write('[[connection]]\nid = "q"\nname = "private"\nengine = "postgres"\nlabel = "local"\npersonal = "hidden"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_talking"\nuser = "postgres"\nencryption = "required"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 497)
+        time.sleep(1.8)
+        control("2", "n")
+        write("do $$ begin for i in 1..20 loop raise notice 'step % of 20', i; perform pg_sleep(0.15); end loop; raise warning 'nearly done'; end $$")
+        control("Return")
+        time.sleep(0.9)
+        look("talk-running")
+        time.sleep(3)
+        done = look("talk-done")
+        pane = (330, 715, 1420, 880)
+        mouse.move(800, 800)
+        for _ in range(12):
+            mouse.wheel(-15)
+            time.sleep(0.03)
+        top = look("talk-top")
+        confirm("TOLD-04", "The messages scroll back to the first", top.area(*pane) != done.area(*pane))
+        mouse.click(1365, 745)
+        time.sleep(0.4)
+        look("talk-copied")
+        told = clipboard().split("\n")
+        confirm("TOLD-04", "Copy takes every message, not only the ones in sight", len(told) == 21 and told[0] == "step 1 of 20" and "nearly done" in told[-1], told)
+        mouse.click(380, 745)
+        mouse.move(800, 600)
+        folded = look("talk-folded")
+        confirm("TOLD-04", "Folded, only the line with the number stays", folded.area(*pane) != top.area(*pane))
+        control("n")
+        other = look("talk-other")
+        write("select 7 as seven")
+        control("Return")
+        time.sleep(0.6)
+        look("talk-seven")
+        mouse.click(130, 27)
+        time.sleep(0.6)
+        back = look("talk-back")
+        confirm("TOLD-04", "Each tab keeps its own messages", back.area(345, 872, 450, 888) == folded.area(345, 872, 450, 888) != other.area(345, 872, 450, 888))
+        confirm("RUN-01", "The app is still running after messages", run.alive())
+        control("k")
+        write("every table")
+        display.keys("Return")
+        time.sleep(0.9)
+        look("sweep-open")
+        write("p77@clinic")
+        look("sweep-typed")
+        display.keys("Return")
+
+        def reading():
+            return int(sql("select count(*) from pg_stat_activity where state = 'active' and query ilike '%said%' and pid <> pg_backend_pid()", "postgres") or 0)
+
+        def until(what, seconds=20):
+            end = time.time() + seconds
+            while not what() and time.time() < end:
+                time.sleep(0.05)
+            return what()
+
+        until(lambda: reading() > 0, 5)
+        look("sweep-reading")
+        until(lambda: reading() == 0)
+        time.sleep(0.6)
+        look("sweep-found")
+        display.keys("Down", "Down")
+        look("sweep-chosen")
+        display.keys("Return")
+        time.sleep(1.2)
+        look("sweep-opened")
+        control("c")
+        confirm("SWEEP-06", "A find opens its rows with the value selected", "P77@CLINIC.example" in clipboard(), clipboard())
+        control("k")
+        write("every table")
+        display.keys("Return")
+        time.sleep(0.6)
+        control("a")
+        write("nobody has this")
+        display.keys("Return")
+        busy = until(lambda: reading() > 0, 5)
+        display.keys("Escape")
+        quiet = until(lambda: reading() == 0, 2)
+        time.sleep(0.4)
+        look("sweep-left")
+        # The first Escape stops the reading and keeps what was found, the second one closes.
+        display.keys("Escape")
+        time.sleep(0.5)
+        confirm("SWEEP-07", "Leaving the sheet stops the server at once", busy and quiet, (busy, quiet))
+        mouse.click(200, 68)
+        time.sleep(0.4)
+        write("private")
+        display.keys("Return")
+        time.sleep(1.5)
+        seen = []
+        for word in ("p4321@clinic", "zzzzz@clinic"):
+            control("k")
+            write("every table")
+            display.keys("Return")
+            time.sleep(0.6)
+            control("a")
+            write(word)
+            display.keys("Return")
+            until(lambda: reading() > 0, 5)
+            until(lambda: reading() == 0)
+            time.sleep(0.8)
+            seen.append(look("sweep-hidden-" + word[0]).area(350, 470, 1090, 510))
+            display.keys("Escape")
+            time.sleep(0.4)
+        confirm("SWEEP-08", "A value in a hidden column looks the same as one that is nowhere", seen[0] == seen[1])
+        confirm("RUN-01", "The app is still running after looking everywhere", run.alive())
+
+
+def planned_backups(display, mouse, system, env):
+    """Backups are put on a schedule from the sheet of a backup. The system's own timers are a stand-in here."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def everything():
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "a", "-m", "ctrl"], env=display.env, check=True)
+
+    def sheet():
+        mouse.click(200, 68)
+        time.sleep(0.4)
+        write("Back up")
+        display.keys("Return")
+        time.sleep(0.7)
+
+    def plans():
+        path = os.path.join(home, "schedules.toml")
+        if not os.path.exists(path):
+            return []
+        with open(path, "rb") as f:
+            return tomllib.load(f).get("schedule", [])
+
+    def until(what, seconds=6):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    home = display.env["BLOODQL_HOME"]
+    tools = os.path.join(home, "stand-in")
+    os.makedirs(tools, exist_ok=True)
+    told = os.path.join(home, "told")
+    for name in ("systemctl", "notify-send", "secret-tool"):
+        with open(os.path.join(tools, name), "w") as f:
+            f.write(f'#!/bin/sh\necho {name} "$@" >> {told}\n')
+        os.chmod(os.path.join(tools, name), 0o755)
+    display.env["PATH"] = tools + ":" + display.env.get("PATH", os.environ["PATH"])
+    display.env["XDG_CONFIG_HOME"] = os.path.join(home, "xdg")
+    file = os.path.join(home, "shop.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, note text)")
+        db.executemany("insert into orders (note) values (?)", [("a",)] * 500)
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nagents = "ask"\nfile = "{file}"\n')
+        f.write(f'[[connection]]\nid = "sealed"\nname = "sealed"\nengine = "sqlite"\nlabel = "local"\nagents = "ask"\ncopies = "never"\nfile = "{file}"\n')
+        f.write(f'[[connection]]\nid = "private"\nname = "private"\nengine = "sqlite"\nlabel = "local"\nagents = "ask"\npersonal = "hidden"\nfile = "{file}"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 470)
+        time.sleep(1)
+        sheet()
+        look("saves-sheet")
+        mouse.click(792, 521)
+        time.sleep(0.6)
+        look("saves-plan")
+        mouse.click(951, 481)
+        everything()
+        write("some")
+        mouse.click(980, 673)
+        look("saves-wrong")
+        confirm("SCHED-26", "A word is not a number of backups, and nothing is saved", plans() == [], plans())
+        mouse.click(951, 481)
+        everything()
+        write("2")
+        mouse.click(961, 342)
+        everything()
+        write("04:30")
+        mouse.click(980, 673)
+        until(lambda: len(plans()) == 1)
+        look("saves-saved")
+        one = plans()[0] if plans() else {}
+        good = one.get("backup") == "everything" and one.get("database") == "shop" and one.get("keep") == "2" and one.get("cron") == "30 4 * * *" and one.get("connection") == "shop"
+        confirm("SCHED-26", "Backups are scheduled from the sheet of a backup", good, one)
+        sheet()
+        look("saves-sheet-again")
+        mouse.click(760, 521)
+        time.sleep(0.6)
+        look("saves-again")
+        saved = os.path.join(home, "exports")
+        files = lambda: sorted(f for f in os.listdir(saved)) if os.path.isdir(saved) else []
+        for n in range(1, 4):
+            before = files()
+            mouse.click(575, 672)
+            until(lambda: files() != before)
+            time.sleep(0.5)
+            if n == 1:
+                look("saves-ran")
+        confirm("SCHED-26", "Run now makes a backup, and only the last two stay", len(files()) == 2, files())
+        look("saves-ran-3")
+        mouse.click(482, 672)
+        until(lambda: plans() == [])
+        look("saves-removed")
+        confirm("SCHED-26", "Taking the schedule away keeps the backups", plans() == [] and len(files()) == 2, (plans(), files()))
+        agent = Agent(display.env)
+        try:
+            take = {"backup": "everything", "cron": "0 3 * * *", "keep": "3", "reason": "You asked for a backup every night."}
+            waits, said = agent.later("create_schedule", connection="shop", **take)
+            time.sleep(1.4)
+            look("saves-agent")
+            mouse.click(995, 563)
+            waits.join(4)
+            one = plans()[0] if plans() else {}
+            confirm("SCHED-27", "An agent schedules backups once a person allows it", said[:1] == [True] and one.get("keep") == "3" and one.get("database") == "shop", (said, one))
+            twice = agent.call("create_schedule", connection="shop", **take)
+            sealed = agent.call("create_schedule", connection="sealed", **take)
+            private = agent.call("create_schedule", connection="private", **take)
+            confirm("SCHED-27", "Twice, sealed and private ones are refused without asking anybody", not twice[0] and "already has backups" in twice[1] and not sealed[0] and "never lets rows" in sealed[1] and not private[0] and "personal data" in private[1], (twice, sealed, private))
+            listed = agent.call("list_schedules")[1]
+            confirm("SCHED-27", "The list says what is backed up and when", "Backup of shop on shop. Every day at 03:00" in listed, listed)
+        finally:
+            agent.process.stdin.close()
+            agent.process.wait(5)
+        confirm("RUN-01", "The app is still running with backups", run.alive())
+
+
+def connection_folders(display, mouse, system, env):
+    """Connections get colours and folders, by right click and in the form."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def saved():
+        with open(os.path.join(home, "connections.toml"), "rb") as f:
+            return {c["id"]: c for c in tomllib.load(f)["connection"]}
+
+    def menu(x, y, *keys):
+        mouse.click(x, y, RIGHT)
+        time.sleep(0.4)
+        display.keys(*keys)
+        time.sleep(0.5)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    text = ""
+    for name, folder in (("alpha", ""), ("beta", ""), ("gamma", "Clinics"), ("delta", "clinics"), ("omega", "Work")):
+        file = os.path.join(home, name + ".db")
+        with sqlite3.connect(file) as db:
+            db.execute(f"create table {name}_things (id integer primary key, note text)")
+        db.close()
+        text += f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n' + (f'folder = "{folder}"\n' if folder else "")
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(text)
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        look("folders-start")
+        mouse.click(873, 658)
+        time.sleep(0.4)
+        first = look("folders-sheet")
+        menu(600, 285, *["Down"] * 5, "Return")
+        look("folders-colours")
+        display.keys(*["Down"] * 3, "Return")
+        time.sleep(0.5)
+        look("folders-coloured")
+        tint = saved()["alpha"].get("color", "")
+        confirm("CONN-22", "A colour from the list is written to the file", tint != "", tint)
+        menu(600, 285, *["Down"] * 6, "Return")
+        look("folders-move")
+        display.keys(*["Down"] * 2, "Return")
+        time.sleep(0.5)
+        look("folders-moved")
+        confirm("CONN-23", "A connection moves to a folder that is there", saved()["alpha"].get("folder") == "Work", saved()["alpha"])
+        mouse.move(1380, 850)
+        time.sleep(3.2)
+        whole = display.picture()
+        mouse.click(500, 325)
+        mouse.move(1380, 850)
+        time.sleep(0.6)
+        shut = look("folders-shut")
+        mouse.click(500, 325)
+        mouse.move(1380, 850)
+        time.sleep(0.6)
+        reopened = look("folders-reopened")
+        confirm("CONN-25", "The same place closes and opens a folder, and all of it is back", shut.area(420, 260, 1020, 540) != whole.area(420, 260, 1020, 540) and reopened.area(420, 260, 1020, 540) == whole.area(420, 260, 1020, 540))
+        # Beta is the first row now. New folder is the last line, and typing goes right into it.
+        menu(600, 285, *["Down"] * 6, "Return")
+        display.keys(*["Down"] * 3, "Return")
+        time.sleep(0.6)
+        subprocess.run(["wtype", "-s", "150", "Night shift"], env=display.env, check=True)
+        time.sleep(0.3)
+        look("folders-form")
+        mouse.click(971, 632)
+        time.sleep(0.6)
+        look("folders-new")
+        confirm("CONN-24", "A new folder is typed in the form and saved", saved()["beta"].get("folder") == "Night shift", saved()["beta"])
+        mouse.click(600, 405)
+        time.sleep(1.2)
+        look("folders-opened")
+        mouse.click(200, 68)
+        look("folders-switch")
+        display.keys("Escape")
+        confirm("RUN-01", "The app is still running with folders", run.alive())
+
+
 def hunting(display, mouse, system, env):
     """One search opens tables, columns, queries, boards, connections and commands, and remembers what was opened."""
     import sqlite3
@@ -5806,6 +6256,8 @@ def main():
         (None, arranging_boards),
         (None, boards_of_a_connection),
         (None, choosing_filters),
+        (None, signing_in),
+        (None, server_talk), (None, connection_folders), (None, planned_backups),
         (None, hunting),
         (None, arranging),
         (None, pasting),

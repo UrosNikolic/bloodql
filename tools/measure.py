@@ -2971,8 +2971,13 @@ def advice_and_marks(display, mouse, system, env):
             control("Return")
             time.sleep(1.0)
             display.keys("Return")
-            time.sleep(2.5)
-            confirm("CHECK-05", "It runs after the answer", ask("select count(*) from window_advice where status = 'x'") == "400000")
+            # All 400,000 rows change, which takes a while on a busy computer.
+            for _ in range(40):
+                time.sleep(0.5)
+                changed = ask("select count(*) from window_advice where status = 'x'")
+                if changed == "400000":
+                    break
+            confirm("CHECK-05", "It runs after the answer", changed == "400000")
             confirm("RUN-01", "The app is still running after the advice", run.alive())
     finally:
         ask("drop table if exists window_advice")

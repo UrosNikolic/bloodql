@@ -6,7 +6,13 @@
 </p>
 
 <p align="center">
-  Free and open source, on macOS and Linux
+  <a href="https://bloodql-landing.unikolic94.workers.dev/download/macos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/pictures/take-macos-dark.svg"><img src="docs/pictures/take-macos-light.svg" height="54" alt="Download for macOS"></picture></a>
+  &nbsp;
+  <a href="https://bloodql-landing.unikolic94.workers.dev/download/linux"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/pictures/take-linux-dark.svg"><img src="docs/pictures/take-linux-light.svg" height="54" alt="Download for Linux"></picture></a>
+</p>
+
+<p align="center">
+  Free and open source, for Macs with Apple Silicon and Linux on x86-64
 </p>
 
 <p align="center">
@@ -182,7 +188,15 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 
 ## Get it
 
-Three lines and it’s yours, on Macs with Apple Silicon and on Linux.
+One line on a Mac or on Linux, and it keeps itself up to date from there.
+
+```sh
+curl -fsSL https://bloodql-landing.unikolic94.workers.dev/install.sh | sh
+```
+
+Or take the file for [macOS](https://bloodql-landing.unikolic94.workers.dev/download/macos) or [Linux](https://bloodql-landing.unikolic94.workers.dev/download/linux). macOS double-checks every app that skips Apple’s $99 a year club, so open BloodQL once, then press Open Anyway in System Settings, under Privacy & Security. The line above skips all of that.
+
+Want to build it yourself? Three lines and it’s yours.
 
 ```sh
 git clone https://github.com/UrosNikolic/bloodql && cd bloodql

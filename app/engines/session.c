@@ -869,11 +869,12 @@ void bql_close(uint64_t id) {
     pthread_mutex_unlock(&s->lock);
 }
 
-// Waits until everything is finished what must not be lost, but never for long.
+// Waits until everything is finished that must not be lost. A busy server can take many seconds to let go of a stopped
+// restore, whose half database is dropped after that.
 void bql_finish(void) {
     struct timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_sec += 5;
+    until.tv_sec += 60;
     pthread_mutex_lock(&all);
     while (unfinished && pthread_cond_timedwait(&all_finished, &all, &until) == 0) {}
     pthread_mutex_unlock(&all);

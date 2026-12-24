@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import sqlite3
 import socket
 import statistics
@@ -1127,9 +1128,9 @@ def connection_form(display, mouse, system, env):
         confirm("FORM-04", "The pasted link is gone after saving", max(max(listed.at(x, 494)) for x in range(620, 860)) < 0xC0)
         click(964, 399)
         click(734, 313)
-        click(722, 421)
+        click(722, 364)
         picture("form-edit")
-        click(971, 696, 1.2)
+        click(971, 752, 1.2)
         confirm("FORM-04", "Editing changes the saved connection, not a copy", 'changes = "never"' in file() and file().count("[[connection]]") == 1)
         click(460, 175)
         write("9")
@@ -3456,7 +3457,7 @@ def server_page(display, mouse, system, env):
             time.sleep(1.2)
             mouse.move(900, 20)
             picture("server-costly")
-            mouse.click(1000, 78)
+            mouse.click(1180, 68)
             subprocess.run(["wtype", "-s", "150", "window_server person"], env=display.env, check=True)
             time.sleep(0.6)
             mouse.click(600, 143)
@@ -4286,7 +4287,7 @@ def backing(display, mouse, system, env):
         key("Return")
         began = until(lambda: psql(busy) != "0", 5)
         mouse.click(1400, 806)
-        ended = until(lambda: psql(busy) == "0" and len(glob.glob(f"{home}/exports/*")) == 1, 3)
+        ended = until(lambda: psql(busy) == "0" and len(glob.glob(f"{home}/exports/*")) == 1, 20)
         time.sleep(0.4)
         picture("backing-stopped")
         choose("restore")
@@ -4297,7 +4298,7 @@ def backing(display, mouse, system, env):
         halfway = until(lambda: psql("select count(*) from pg_database where datname = 'window_stop'") == "1", 5)
         time.sleep(0.3)
         mouse.click(1400, 806)
-        gone = until(lambda: psql("select count(*) from pg_database where datname = 'window_stop'") == "0", 5)
+        gone = until(lambda: psql("select count(*) from pg_database where datname = 'window_stop'") == "0", 20)
         time.sleep(0.5)
         picture("backing-gone")
         confirm("BACKUP-18", "Stopping leaves neither half a file nor half a database", began and ended and halfway and gone and run.alive(), (began, ended, halfway, gone, os.listdir(f"{home}/exports")))
@@ -4351,10 +4352,20 @@ def backing(display, mouse, system, env):
         key("Return")
         halfway = until(lambda: psql("select count(*) from pg_database where datname = 'window_stop'") == "1", 5)
         time.sleep(0.2)
+        # The server is made slow, so what is left to do takes longer than anybody waits for a window to close.
+        slow = threading.Thread(target=psql, args=("begin; lock table pg_database in share mode; select pg_sleep(8); commit",))
+        slow.start()
+        time.sleep(0.3)
         for _ in range(2):
             subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "q", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
-        ended = until(lambda: not run.alive(), 6)
-        confirm("BACKUP-21", "Quitting in the middle of a restore takes the half database away", halfway and ended and psql("select count(*) from pg_database where datname = 'window_stop'") == "0", (halfway, ended))
+        time.sleep(0.5)
+        picture("backing-quit")
+        bare = display.picture()
+        closed = len({bare.at(x, y) for x in range(20, 1430, 40) for y in range(20, 890, 40)}) == 1
+        # A server with a busy disk takes its time to stop, and the app waits for that without its window.
+        ended = until(lambda: not run.alive(), 65)
+        slow.join()
+        confirm("BACKUP-21", "Quitting in the middle of a restore takes the half database away", halfway and closed and ended and psql("select count(*) from pg_database where datname = 'window_stop'") == "0", (halfway, closed, ended))
     drop()
 
 

@@ -292,6 +292,7 @@ static bool sqlite_no_load(Session *s, Load *l, Result *r) {
     failure(s->conn, r);
     sqlite_forget(l);
     sqlite3_exec(s->conn, "ROLLBACK", NULL, NULL, NULL);
+    sqlite3_exec(s->conn, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
     return false;
 }
 
@@ -302,9 +303,12 @@ static bool sqlite_load_begin(Session *s, Load *l, Result *r) {
         return false;
     }
     sqlite3_exec(db, "PRAGMA query_only = OFF", NULL, NULL, NULL);
+    // A new table may point at one that is made after it. Whoever makes several looks at the links at the end.
+    if (*l->before) sqlite3_exec(db, "PRAGMA foreign_keys = OFF", NULL, NULL, NULL);
     if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK || (*l->before && sqlite3_exec(db, l->before, NULL, NULL, NULL) != SQLITE_OK)) {
         failure(db, r);
         if (!sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
         return false;
     }
     SqliteLoad *own = calloc(1, sizeof *own);
@@ -421,6 +425,7 @@ static bool sqlite_load_end(Session *s, Load *l, Result *r, bool keep) {
         keep = false;
     }
     if (!keep && !sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
     return keep;
 }
 

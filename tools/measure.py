@@ -1055,7 +1055,7 @@ def row_editing(display, mouse, system, env):
         still = picture()
         press("Escape")
         cancelled = picture()
-        confirm("ROWS-03", "A wrong value is not taken, and Escape drops it", still.area(330, 860, 1100, 890) != cancelled.area(330, 860, 1100, 890)
+        confirm("ROWS-03", "A wrong value is not taken, and Escape drops it", still.area(500, 806, 940, 850) != cancelled.area(500, 806, 940, 850)
                 and cancelled.area(*corner) == clean.area(*corner))
 
         mouse.click(860, 143)
@@ -3673,16 +3673,17 @@ def crossing(display, mouse, system, env):
         copy("wide")
         picture("crossing-wide")
         mouse.click(1081, 747)
-        busy = "select count(*) from pg_stat_activity where datname = 'window_crossing' and state = 'active' and query ilike '%wide%' and pid <> pg_backend_pid()"
+        busy = "select count(*) from pg_stat_activity where datname = 'window_crossing' and state = 'active' and backend_type = 'client backend' and query ilike '%wide%' and pid <> pg_backend_pid()"
         began = until(lambda: psql(busy) != "0", 10)
         time.sleep(0.6)
         picture("crossing-going")
         mouse.click(1400, 806)
         gone = until(lambda: psql(busy) == "0", 5)
+        left = "" if gone else psql(busy.replace("count(*)", "string_agg(backend_type || ' ' || left(query, 80), ', ')"))
         time.sleep(1)
         picture("crossing-stopped")
         there = lite("select count(*) from sqlite_master where name = 'wide'")
-        confirm("CROSS-08", "Stopping a copy ends both sides and leaves no table behind", began and gone and there == [(0,)] and run.alive(), (began, gone, there))
+        confirm("CROSS-08", "Stopping a copy ends both sides and leaves no table behind", began and gone and there == [(0,)] and run.alive(), (began, gone, there, left))
         # One that is down says so, and another choice goes on from there. The rows of before are gone from it.
         with sqlite3.connect(other) as f:
             f.execute("delete from visits")

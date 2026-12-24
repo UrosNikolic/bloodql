@@ -57,22 +57,28 @@ class Person(threading.Thread):
                 os.replace(f"{path}.new", f"{path}.answer")
 
 
+def settle(home):
+    """A home of its own with a connection to every kind of database, and the environment to use it in."""
+    env = dict(os.environ, BLOODQL_HOME=f"{home}/config", XDG_CONFIG_HOME=f"{home}/xdg", HOME=home, PATH=f"{home}/bin:{os.environ['PATH']}")
+    os.makedirs(f"{home}/config")
+    os.mkdir(f"{home}/bin")
+    with open(f"{home}/bin/secret-tool", "w") as f:
+        f.write(f"#!/bin/sh\nprintf %s {lab.PASSWORD}\n")
+    os.chmod(f"{home}/bin/secret-tool", 0o755)
+    with open(f"{home}/config/connections.toml", "w") as f:
+        for kind, port, user in (("postgres", 56419, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
+            f.write(f'[[connection]]\nid = "{kind}"\nname = "{kind}"\nengine = "{kind}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{"default" if kind == "clickhouse" else "shop"}"\nuser = "{user}"\nencryption = "off"\n')
+        f.write(f'[[connection]]\nid = "sqlite"\nname = "sqlite"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nfile = "{home}/lab.db"\n')
+        f.write(f'[[connection]]\nid = "shut"\nname = "shut"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nagents = "ask"\nfile = "{home}/lab.db"\n')
+    return env
+
+
 def main():
     large = int(sys.argv[sys.argv.index("--large") + 1]) if "--large" in sys.argv else 0
     only = [k for k in KINDS if k in sys.argv] or list(KINDS)
     check = files.check
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
-        env = dict(os.environ, BLOODQL_HOME=f"{home}/config", XDG_CONFIG_HOME=f"{home}/xdg", HOME=home, PATH=f"{home}/bin:{os.environ['PATH']}")
-        os.makedirs(f"{home}/config")
-        os.mkdir(f"{home}/bin")
-        with open(f"{home}/bin/secret-tool", "w") as f:
-            f.write(f"#!/bin/sh\nprintf %s {lab.PASSWORD}\n")
-        os.chmod(f"{home}/bin/secret-tool", 0o755)
-        with open(f"{home}/config/connections.toml", "w") as f:
-            for kind, port, user in (("postgres", 56419, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
-                f.write(f'[[connection]]\nid = "{kind}"\nname = "{kind}"\nengine = "{kind}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{"default" if kind == "clickhouse" else "shop"}"\nuser = "{user}"\nencryption = "off"\n')
-            f.write(f'[[connection]]\nid = "sqlite"\nname = "sqlite"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nfile = "{home}/lab.db"\n')
-            f.write(f'[[connection]]\nid = "shut"\nname = "shut"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nagents = "ask"\nfile = "{home}/lab.db"\n')
+        env = settle(home)
         person = Person(f"{home}/config")
 
         def tell(kind, sql):
@@ -256,14 +262,18 @@ def main():
     return 1 if files.failed else 0
 
 
-def big(agents, kinds, n, tell, export, clean, forms=FORMS):
-    """ALL-14, with as many rows as somebody has patience for."""
-    make = {
+def many(n):
+    """How each database makes n rows of a table by itself."""
+    return {
         "postgres": f"create table {T}_all as select i::bigint as id, 'name ' || i as name, ((i * 7 % 100000)::numeric / 100)::numeric(12, 2) as price, i % 3 = 0 as ok, date '2020-01-01' + (i % 2000)::int as day from generate_series(1, {n}) i",
         "mysql": f"set session cte_max_recursion_depth = {n + 1}; create table {T}_all (id bigint primary key, name text, price decimal(18, 2), ok boolean, day date) as with recursive g(i) as (select 1 union all select i + 1 from g where i < {n}) select i as id, concat('name ', i) as name, (i * 7 % 100000) / 100 as price, i % 3 = 0 as ok, date_add('2020-01-01', interval i % 2000 day) as day from g",
         "clickhouse": f"create table {T}_all engine = MergeTree order by id as select toInt64(number + 1) as id, concat('name ', toString(id)) as name, toDecimal64(id * 7 % 100000, 2) / 100 as price, (id % 3 = 0)::Bool as ok, toDate32('2020-01-01') + id % 2000 as day from numbers({n})",
         "sqlite": f"create table {T}_all as with recursive g(i) as (select 1 union all select i + 1 from g where i < {n}) select i as id, 'name ' || i as name, (i * 7 % 100000) / 100.0 as price, i % 3 = 0 as ok, date('2020-01-01', (i % 2000) || ' days') as day from g",
     }
+
+
+def big(agents, kinds, n, tell, export, clean, forms=FORMS):
+    """ALL-14, with as many rows as somebody has patience for."""
 
     def plain(said):
         """The rows without the time it took, and 5.00 the same as 5."""
@@ -273,7 +283,7 @@ def big(agents, kinds, n, tell, export, clean, forms=FORMS):
     for kind in kinds:
         agent = agents[kind]
         clean(kind)
-        tell(kind, make[kind])
+        tell(kind, many(n)[kind])
         # A sum of real numbers in SQLite differs in its last digits with the order, so cents are counted there.
         ask = sums.replace("sum(price)", "sum(cast(round(price * 100) as integer))") if kind == "sqlite" else sums
         want = agent.tool("run_query", connection=kind, sql=ask + f"{T}_all")[1]

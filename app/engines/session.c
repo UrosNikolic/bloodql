@@ -1,3 +1,4 @@
+#include "cross.h"
 #include "script.h"
 
 #include <errno.h>
@@ -147,6 +148,8 @@ Result *result_new(void) { return must(calloc(1, sizeof(Result))); }
 
 static void free_request(Request *q) {
     if (!q) return;
+    // Whatever became of it, nobody waits for rows that were to go through here.
+    if (q->load) for (uint32_t i = 0; i < q->statements; i++) cross_done(q->list[i].sql);
     for (uint32_t i = 0; i < q->statements; i++) free(q->list[i].values);
     free(q->list);
     free(q->block);

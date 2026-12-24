@@ -1,0 +1,402 @@
+/// Decides what becomes of a table that is copied into another database, for the window and for agents alike. The
+/// rows go from one session straight into another one, through `engines/cross.c`.
+namespace bloodql.crossing
+
+/// What a column holds, whatever its database calls it.
+@derive(Eq)
+priv enum Holds {
+    /// How many bits, and whether nothing is below zero.
+    Whole(u64, bool)
+    /// All digits and those after the point, or zeros when any number fits.
+    Exact(u64, u64)
+    Small
+    Real
+    Truth
+    Day
+    Stamp
+    Moment
+    Time
+    /// How many letters, or zero for any number.
+    Text(u64)
+    Bytes
+    Uuid
+    Json
+    Bits(u64)
+    /// A list of what is named here.
+    List(str)
+    Other
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(std.text.trim(text)) catch { _ => 0u64 } }
+
+/// What stands inside the first pair of brackets, such as `10, 2`.
+priv fn inside(type_: str) -> str {
+    let open = std.text.find(type_, "(") catch { _ => return "" }
+    let deep = 0u64
+    for i in open..type_.len() {
+        if type_.byte(i) == '(' { deep += 1 }
+        if type_.byte(i) == ')' { deep -= 1; if deep == 0 { return type_[open + 1..i].clone() } }
+    }
+    ""
+}
+
+priv fn joined(all: [str]) -> str { let out = ""; for one in all { if out != "" { out.push(", ") }; out.push(one) }; out }
+
+/// The type of ClickHouse without what only says how it is kept.
+priv fn bare(type_: str) -> str {
+    let out = std.text.trim(type_).clone()
+    while std.text.starts_with(out, "Nullable(") || std.text.starts_with(out, "LowCardinality(") || std.text.starts_with(out, "SimpleAggregateFunction(") {
+        let next = inside(out)
+        if std.text.starts_with(out, "Simple") { let cut = std.text.find(next, ", ") catch { _ => return next }; next = next[cut + 2..next.len()].clone() }
+        out = move next
+    }
+    out
+}
+
+priv fn any_of(text: str, starts: [str]) -> bool { for one in starts { if std.text.starts_with(text, one) { return true } }; false }
+
+priv fn holds(kind: bloodql.db.Kind, type_: str) -> Holds {
+    if kind == .ClickHouse { return holds_clickhouse(bare(type_)) }
+    let t = std.text.lower(std.text.trim(type_))
+    let within = std.text.split(inside(t), ",")
+    let first = number(within[0])
+    let second = if within.len() > 1 { number(within[1]) } else { 0u64 }
+    if std.text.ends_with(t, "[]") { return .List(std.text.trim(type_)[0..t.len() - 2].clone()) }
+    if any_of(t, ["bool", "tinyint(1)"]) { return .Truth }
+    let below = std.text.contains(t, "unsigned")
+    if any_of(t, ["bigint", "int8", "bigserial", "serial8"]) { return .Whole(64, below) }
+    if any_of(t, ["smallint", "int2", "smallserial", "year"]) { return .Whole(16, below) }
+    if std.text.starts_with(t, "tinyint") { return .Whole(8, below) }
+    if std.text.starts_with(t, "mediumint") { return .Whole(24, below) }
+    if std.text.starts_with(t, "interval") { return .Other }
+    // SQLite keeps 64 bits in every column of whole numbers, whatever it is called.
+    if any_of(t, ["int", "serial"]) { return .Whole(if kind == .Sqlite { 64 } else { 32 }, below) }
+    if any_of(t, ["numeric", "decimal"]) { return if kind == .Sqlite && first == 0 { .Exact(0, 0) } else if kind == .MySql && first == 0 { .Exact(10, 0) } else { .Exact(first, second) } }
+    if t == "real" && kind != .Sqlite || t == "float4" || t == "float" && kind == .MySql { return .Small }
+    if any_of(t, ["real", "double", "float"]) { return .Real }
+    if any_of(t, ["timestamptz", "timestamp with time zone"]) || std.text.starts_with(t, "timestamp") && std.text.ends_with(t, "with time zone") && !std.text.contains(t, "without") { return .Moment }
+    if any_of(t, ["timestamp", "datetime"]) { return .Stamp }
+    if t == "date" { return .Day }
+    if std.text.starts_with(t, "time") { return if std.text.ends_with(t, "with time zone") && !std.text.contains(t, "without") || std.text.starts_with(t, "timetz") { .Other } else { .Time } }
+    // SQLite does not hold anybody to a length.
+    if any_of(t, ["character varying", "varchar", "character", "char", "bpchar", "nvarchar", "nchar"]) && t != "\"char\"" { return .Text(if kind == .Sqlite { 0 } else { first }) }
+    if any_of(t, ["text", "tinytext", "mediumtext", "longtext", "clob"]) || t == "name" { return .Text(0) }
+    if any_of(t, ["enum", "set("]) && kind == .MySql { return .Text(255) }
+    if any_of(t, ["bytea", "blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary"]) { return .Bytes }
+    if t == "uuid" { return .Uuid }
+    if any_of(t, ["json"]) { return .Json }
+    if t == "bit" || any_of(t, ["bit(", "bit varying", "varbit"]) { return if t == "bit(1)" { .Truth } else { .Bits(first) } }
+    if t == "" { return .Text(0) }
+    .Other
+}
+
+priv fn holds_clickhouse(t: str) -> Holds {
+    let within = std.text.split(inside(t), ",")
+    if std.text.starts_with(t, "Array(") { return .List(inside(t)) }
+    if any_of(t, ["UInt", "Int"]) && !std.text.starts_with(t, "Interval") {
+        let less = std.text.starts_with(t, "U")
+        let bits = number(t[if less { 4 } else { 3 }..t.len()])
+        return if bits > 64 { .Exact(0, 0) } else { .Whole(bits, less) }
+    }
+    if std.text.starts_with(t, "Decimal") {
+        // `Decimal64(3)` only says the second number.
+        if within.len() < 2 { let bits = number(t[7..std.text.find(t, "(") catch { _ => t.len() }]); return .Exact(if bits == 32 { 9 } else if bits == 64 { 18 } else if bits == 128 { 38 } else { 76 }, number(within[0])) }
+        return .Exact(number(within[0]), number(within[1]))
+    }
+    if t == "Float32" || t == "BFloat16" { return .Small }
+    if t == "Float64" { return .Real }
+    if t == "Bool" { return .Truth }
+    if t == "Date" || t == "Date32" { return .Day }
+    if std.text.starts_with(t, "DateTime") { return .Stamp }
+    if t == "UUID" { return .Uuid }
+    if any_of(t, ["Tuple(", "Map(", "Nested(", "JSON", "Object("]) { return .Json }
+    if any_of(t, ["String", "Enum"]) { return .Text(0) }
+    if std.text.starts_with(t, "FixedString(") { return .Text(0) }
+    .Other
+}
+
+/// The types PostgreSQL always has. Others come from the database itself and may be missing in another one.
+priv const POSTGRES_OWN: [str; 22] = ["interval", "inet", "cidr", "macaddr", "money", "xml", "tsvector", "tsquery", "int4range", "int8range", "numrange", "tsrange", "tstzrange", "daterange", "point", "line", "lseg", "box", "path", "polygon", "circle", "time"]
+
+/// The name of a type in another database that holds the same. `key` says that rows are told apart by it.
+priv fn name_of(h: Holds, from: bloodql.db.Kind, to: bloodql.db.Kind, key: bool) -> str {
+    match to {
+        .ClickHouse => match h {
+            .Whole(bits, less) => "${if less { "UInt" } else { "Int" }}${if bits == 24 { 32u64 } else { bits }}"
+            .Exact(all, after) => if all == 0 { "Decimal(76, 38)" } else { "Decimal(${std.num.min<u64>(all, 76)}, ${std.num.min<u64>(after, all)})" }
+            .Small => "Float32"
+            .Real => "Float64"
+            .Truth => "Bool"
+            .Day => "Date32"
+            .Stamp => "DateTime64(6)"
+            .Moment => "DateTime64(6, 'UTC')"
+            .Uuid => "UUID"
+            .List(of) => { let one = holds(from, of); let deep = match one { .List(_) => true, _ => false }; let name = name_of(one, from, to, false); if deep { "Array($name)" } else { "Array(Nullable($name))" } }
+            _ => "String"
+        }
+        .MySql => match h {
+            .Whole(bits, less) => "${if bits == 8 { "tinyint" } else if bits == 16 { "smallint" } else if bits == 24 { "mediumint" } else if bits == 32 { "int" } else { "bigint" }}${if less { " unsigned" } else { "" }}"
+            .Exact(all, after) => if all == 0 { "decimal(65, 30)" } else { "decimal(${std.num.min<u64>(all, 65)}, ${std.num.min<u64>(after, 30)})" }
+            .Small | .Real => "double"
+            .Truth => "boolean"
+            .Day => "date"
+            .Stamp | .Moment => "datetime(6)"
+            .Time => "time(6)"
+            .Text(n) => if key { "varchar(${if n == 0 || n > 700 { 255u64 } else { n }})" } else if n == 0 || n > 1000 { "longtext" } else { "varchar($n)" }
+            .Bytes => if key { "varbinary(255)" } else { "longblob" }
+            .Uuid => "char(36)"
+            .Json | .List(_) => "json"
+            .Bits(n) => if n > 0 && n <= 64 { "bit($n)" } else { "longtext" }
+            .Other => if key { "varchar(255)" } else { "longtext" }
+        }
+        .Sqlite => match h {
+            .Whole(_, _) => "integer"
+            // More digits than these would be rounded there.
+            .Exact(all, after) => if all == 0 || all > 15 { "text" } else { "numeric($all, $after)" }
+            .Small | .Real => "real"
+            .Truth => "boolean"
+            .Day => "date"
+            .Stamp | .Moment => "datetime"
+            .Bytes => "blob"
+            _ => "text"
+        }
+        _ => match h {
+            .Whole(bits, less) => if bits < 16 || bits == 16 && !less { "smallint" } else if bits < 32 || bits == 32 && !less { "integer" } else if bits < 64 || !less { "bigint" } else { "numeric(20, 0)" }
+            .Exact(all, after) => if all == 0 { "numeric" } else { "numeric($all, $after)" }
+            .Small => "real"
+            .Real => "double precision"
+            .Truth => "boolean"
+            .Day => "date"
+            .Stamp => "timestamp"
+            .Moment => "timestamptz"
+            .Time => "time"
+            .Text(n) => if n == 0 { "text" } else { "varchar($n)" }
+            .Bytes => "bytea"
+            .Uuid => "uuid"
+            .Json => "jsonb"
+            .Bits(n) => if n == 0 { "varbit" } else { "varbit($n)" }
+            .List(of) => { let one = holds(from, of); match one { .List(_) | .Json => "jsonb", _ => "${name_of(one, from, to, false)}[]" } }
+            .Other => "text"
+        }
+    }
+}
+
+/// The type a column gets in the other database. With `here` it is the same database, which knows all of its own types.
+pub fn kind_in(from: bloodql.db.Kind, type_: str, to: bloodql.db.Kind, key: bool, nullable: bool, here: bool) -> str {
+    if from == to {
+        if here || from != .Postgres { return if type_ == "" { "text" } else { type_.clone() } }
+        let whole = std.text.lower(type_)
+        let one = if std.text.ends_with(whole, "[]") { whole[0..whole.len() - 2].clone() } else { whole.clone() }
+        if holds(from, one) != .Other { return type_.clone() }
+        for own in POSTGRES_OWN { if one == own || std.text.starts_with(one, "$own(") || std.text.starts_with(one, "$own ") { return type_.clone() } }
+        return if one != whole { "text[]" } else { "text" }
+    }
+    let h = holds(from, type_)
+    let name = name_of(h, from, to, key)
+    if to == .ClickHouse && nullable && !key && !std.text.starts_with(name, "Array(") { "Nullable($name)" } else { name }
+}
+
+/// How the loader has to read the values. ClickHouse keeps bytes as text, and only the first database says which they are.
+pub fn read_as(from: bloodql.db.Kind, type_: str, to: bloodql.db.Kind, kind: str) -> str {
+    if to == .ClickHouse && from != .ClickHouse && holds(from, type_) == .Bytes && holds(to, kind) == .Text(0) { "bytea" } else { kind.clone() }
+}
+
+/// The columns that tell rows apart. ClickHouse only sorts by its key and can hold the same one twice.
+pub fn keys(from: bloodql.db.Kind, to: bloodql.db.Kind, fields: [bloodql.catalog.Field]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if from == .ClickHouse && to != .ClickHouse { return out }
+    for i in 0..fields.len { if fields[i].primary { out.push(i) } }
+    out
+}
+
+/// The table as something that is read, so that the sheet and the loader treat it like a file.
+pub fn look(name: str, fields: [bloodql.catalog.Field], rows: Option<u64>) -> bloodql.intake.Look {
+    let out = bloodql.intake.Look { how: bloodql.intake.How { path: name.clone(), form: 3 }, rows: rows ?? 0, all: true }
+    for f in fields { out.columns.push(bloodql.intake.Found { name: f.name.clone(), word: "text", sample: f.kind.clone() }) }
+    out
+}
+
+/// A new table with the same columns.
+pub fn new_goes(from: bloodql.db.Kind, to: bloodql.db.Kind, fields: [bloodql.catalog.Field], here: bool) -> Vec<bloodql.intake.Goes> {
+    let key = keys(from, to, fields)
+    let out: Vec<bloodql.intake.Goes> = []
+    for i in 0..fields.len {
+        let f: view bloodql.catalog.Field = fields[i]
+        let is_key = std.Vec.contains(key, i)
+        out.push(bloodql.intake.Goes { from: i, name: f.name.clone(), kind: kind_in(from, f.kind, to, is_key, f.nullable, here), needs: !f.nullable || is_key })
+    }
+    out
+}
+
+/// Makes the new table. Defaults, links and indexes stay where they are, since they often mean something only there.
+pub fn create(to: bloodql.db.Kind, table: bloodql.intake.Table, goes: [bloodql.intake.Goes], keys: [u64]) -> str {
+    let out = "create table ${bloodql.intake.path(to, table)} (\n"
+    let by: Vec<str> = []
+    let first = true
+    for g in goes {
+        if !g.on { continue }
+        let name = bloodql.catalog.name_in(to, g.name)
+        let is_key = false
+        for k in keys { if k == g.from { is_key = true } }
+        if !first { out.push(",\n") }
+        first = false
+        // ClickHouse has no nulls unless its type says so.
+        let kind = if to != .ClickHouse || g.needs || is_key || any_of(g.kind, ["Nullable(", "Array(", "Map(", "Tuple(", "LowCardinality(Nullable("]) { g.kind.clone() } else if std.text.starts_with(g.kind, "LowCardinality(") { "LowCardinality(Nullable(${inside(g.kind)}))" } else { "Nullable(${g.kind})" }
+        out.push("    $name $kind${if to != .ClickHouse && (g.needs || is_key) { " not null" } else { "" }}")
+        if is_key { by.push(move name) }
+    }
+    if by.len() > 0 && to != .ClickHouse { out.push(",\n    primary key (${joined(by)})") }
+    out.push("\n)")
+    if to == .ClickHouse { out.push(" engine = MergeTree order by ${if by.len() == 0 { "tuple()" } else { "(${joined(by)})" }}") }
+    out
+}
+
+/// What is asked of the first database.
+pub fn select(from: bloodql.db.Kind, table: bloodql.intake.Table, columns: [str]) -> str {
+    let names: Vec<str> = []
+    for c in columns { names.push(bloodql.catalog.name_in(from, c)) }
+    "select ${joined(names)} from ${bloodql.intake.path(from, table)}"
+}
+
+/// One copy, with everything it needs.
+pub struct Copy {
+    pub from: bloodql.db.Kind
+    pub source: bloodql.intake.Table
+    pub fields: Vec<bloodql.catalog.Field>
+    pub to: bloodql.db.Kind
+    pub table: bloodql.intake.Table
+    pub goes: Vec<bloodql.intake.Goes>
+    pub keys: Vec<u64> = []
+    pub new: bool
+    pub skip: bool = false
+    /// Both are one file of SQLite, where nothing can be kept while somebody still reads.
+    pub one_file: bool = false
+}
+
+/// Starts both sides. `folder` is where rows wait when they have to be read twice.
+pub fn start(reads: u64, read_ticket: u64, writes: u64, write_ticket: u64, c: Copy, folder: str) -> bool needs { bloodql.db.Engines } {
+    // Nothing can be taken back in a table of ClickHouse that is there already, so every value is tried first.
+    let twice = c.one_file || c.to == .ClickHouse && !c.new && !c.skip
+    let id = bloodql.db.Engines.cross(if twice { 1 } else { 0 }, folder)
+    if id == 0 { return false }
+    let names: Vec<str> = []
+    let values: Vec<Option<str>> = []
+    for g in c.goes {
+        if !g.on { continue }
+        values.push(.Some("${names.len()}"))
+        values.push(.Some(bloodql.catalog.name_in(c.to, g.name)))
+        values.push(.Some(g.name.clone()))
+        values.push(.Some(read_as(c.from, c.fields[g.from].kind, c.to, g.kind)))
+        values.push(.Some("0"))
+        values.push(.Some(if g.needs { "1" } else { "0" }))
+        names.push(c.fields[g.from].name.clone())
+    }
+    let to = bloodql.intake.path(c.to, c.table)
+    let path = "cross:$id"
+    let file: Vec<Option<str>> = [.Some("3"), .Some("0"), .Some("0"), .Some("0"), .Some("0"), .Some(""), .Some(if c.skip { "1" } else { "0" })]
+    for one in names { file.push(.Some(one.clone())) }
+    let ok = bloodql.db.run_to(reads, read_ticket, bloodql.db.Statement.of(select(c.from, c.source, names)), path, bloodql.db.Look { form: .Lines, kind: c.from })
+    ok = ok && bloodql.db.load(writes, write_ticket, [
+        bloodql.db.Statement.of(if c.new { create(c.to, c.table, c.goes, c.keys) } else { "" })
+        bloodql.db.Statement.of(if c.new { "drop table if exists $to" } else { "" })
+        bloodql.db.Statement { sql: move to, values: move values }
+        bloodql.db.Statement { sql: move path, values: move file }
+    ])
+    if !ok { bloodql.db.Engines.cross_drop(id) }
+    ok
+}
+
+test "CROSS-01 every type has one that holds the same in each other database" {
+    let p = bloodql.db.Kind.Postgres
+    let m = bloodql.db.Kind.MySql
+    let c = bloodql.db.Kind.ClickHouse
+    let l = bloodql.db.Kind.Sqlite
+    let cases: Vec<(bloodql.db.Kind, str, str, str, str)> = [
+        // From PostgreSQL to MySQL, ClickHouse and SQLite.
+        (p, "bigint", "bigint", "Int64", "integer")
+        (p, "integer", "int", "Int32", "integer")
+        (p, "numeric(12,2)", "decimal(12, 2)", "Decimal(12, 2)", "numeric(12, 2)")
+        (p, "numeric(20,4)", "decimal(20, 4)", "Decimal(20, 4)", "text")
+        (p, "numeric", "decimal(65, 30)", "Decimal(76, 38)", "text")
+        (p, "real", "double", "Float32", "real")
+        (p, "timestamp with time zone", "datetime(6)", "DateTime64(6, 'UTC')", "datetime")
+        (p, "timestamp(3) without time zone", "datetime(6)", "DateTime64(6)", "datetime")
+        (p, "time without time zone", "time(6)", "String", "text")
+        (p, "character varying(80)", "varchar(80)", "String", "text")
+        (p, "text", "longtext", "String", "text")
+        (p, "bytea", "longblob", "String", "blob")
+        (p, "uuid", "char(36)", "UUID", "text")
+        (p, "jsonb", "json", "String", "text")
+        (p, "boolean", "boolean", "Bool", "boolean")
+        (p, "integer[]", "json", "Array(Nullable(Int32))", "text")
+        (p, "interval", "longtext", "String", "text")
+        (p, "order_status", "longtext", "String", "text")
+    ]
+    for (from, type_, my, ch, lite) in cases {
+        assert kind_in(from, type_, m, false, false, false) == my
+        assert kind_in(from, type_, c, false, false, false) == ch
+        assert kind_in(from, type_, l, false, false, false) == lite
+    }
+    let back: Vec<(bloodql.db.Kind, str, str)> = [
+        (m, "bigint unsigned", "numeric(20, 0)")
+        (m, "int unsigned", "bigint")
+        (m, "smallint unsigned", "integer")
+        (m, "tinyint(1)", "boolean")
+        (m, "tinyint", "smallint")
+        (m, "bit(1)", "boolean")
+        (m, "bit(8)", "varbit(8)")
+        (m, "year", "smallint")
+        (m, "enum('new','paid')", "varchar(255)")
+        (m, "decimal(10,0)", "numeric(10, 0)")
+        (m, "datetime(6)", "timestamp")
+        (m, "mediumtext", "text")
+        (c, "LowCardinality(Nullable(String))", "text")
+        (c, "Nullable(Decimal(20, 4))", "numeric(20, 4)")
+        (c, "Decimal64(3)", "numeric(18, 3)")
+        (c, "UInt64", "numeric(20, 0)")
+        (c, "Int256", "numeric")
+        (c, "UInt8", "smallint")
+        (c, "Array(Nullable(Int32))", "integer[]")
+        (c, "Array(Array(Int8))", "jsonb")
+        (c, "Map(String, UInt64)", "jsonb")
+        (c, "Enum8('a' = 1)", "text")
+        (c, "DateTime64(3, 'UTC')", "timestamp")
+        (l, "integer", "bigint")
+        (l, "varchar(20)", "text")
+        (l, "decimal(10,2)", "numeric(10, 2)")
+        (l, "", "text")
+        (l, "blob", "bytea")
+        (l, "datetime", "timestamp")
+    ]
+    for (from, type_, want) in back { assert kind_in(from, type_, p, false, false, false) == want }
+    // Nulls have to be allowed in ClickHouse, and never in what sorts it or in a list.
+    assert kind_in(p, "text", c, false, true, false) == "Nullable(String)"
+    assert kind_in(p, "text", c, true, true, false) == "String"
+    assert kind_in(p, "text[]", c, false, true, false) == "Array(Nullable(String))"
+    // A key of MySQL needs a length.
+    assert kind_in(p, "text", m, true, false, false) == "varchar(255)"
+    // The same kind of database keeps the type, and only a type that somebody made may be missing there.
+    assert kind_in(p, "character varying(80)", p, false, false, false) == "character varying(80)"
+    assert kind_in(p, "order_status", p, false, false, false) == "text"
+    assert kind_in(p, "order_status", p, false, false, true) == "order_status"
+    assert kind_in(p, "order_status[]", p, false, false, false) == "text[]"
+    assert kind_in(p, "interval", p, false, false, false) == "interval"
+    assert kind_in(c, "LowCardinality(String)", c, false, false, false) == "LowCardinality(String)"
+}
+
+test "CROSS-02 a copied table keeps its keys, and ClickHouse gives none away" {
+    let fields = [
+        bloodql.catalog.Field { name: "clinic", kind: "integer", nullable: false, primary: true, link: "" }
+        bloodql.catalog.Field { name: "Nr", kind: "bigint", nullable: false, primary: true, link: "" }
+        bloodql.catalog.Field { name: "note", kind: "text", nullable: true, primary: false, link: "" }
+    ]
+    let goes = new_goes(.Postgres, .ClickHouse, fields, false)
+    assert create(.ClickHouse, bloodql.intake.Table { name: "visits" }, goes, keys(.Postgres, .ClickHouse, fields)) == "create table `visits` (\n    `clinic` Int32,\n    `Nr` Int64,\n    `note` Nullable(String)\n) engine = MergeTree order by (`clinic`, `Nr`)"
+    let same = new_goes(.Postgres, .MySql, fields, false)
+    assert create(.MySql, bloodql.intake.Table { name: "visits" }, same, keys(.Postgres, .MySql, fields)) == "create table `visits` (\n    `clinic` int not null,\n    `Nr` bigint not null,\n    `note` longtext,\n    primary key (`clinic`, `Nr`)\n)"
+    assert keys(.ClickHouse, .Postgres, fields).len() == 0
+    assert keys(.ClickHouse, .ClickHouse, fields).len() == 2
+    assert select(.Postgres, bloodql.intake.Table { schema: "public", name: "visits" }, ["Nr", "note"]) == "select \"Nr\", \"note\" from \"public\".\"visits\""
+    assert read_as(.Postgres, "bytea", .ClickHouse, "Nullable(String)") == "bytea"
+    assert read_as(.Postgres, "text", .ClickHouse, "String") == "String"
+}

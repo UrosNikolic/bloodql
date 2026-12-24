@@ -1,6 +1,7 @@
 // Takes rows out of a file, turns every value into what its column holds, and sends them in large blocks. A row that
 // does not fit is found, by the server's own word for it or by halving, and listed with its line.
 #include "load.h"
+#include "cross.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -268,7 +269,14 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
                 int before = (int)(point ? point - small : (ptrdiff_t)k) - minus, after = point ? (int)(small + k - point) - 1 : 0;
                 if (before == 1 && small[minus] == '0') before = 0;
                 if (before > t->digits - t->scale) { snprintf(why, room, "This number is too large for %s.", l->engine == 'c' ? "the column" : t->type); return why; }
-                if (after > t->scale) { snprintf(why, room, "This number has %d digits after the point, and the column keeps %d.", after, t->scale); return why; }
+                if (after > t->scale) { snprintf(why, room, "The column keeps %d of the %d digits after the point.", t->scale, after); return why; }
+            }
+            // SQLite has no exact numbers with a point, only ones that are the same up to some digit.
+            if (l->engine == 's' && t->kind == KIND_EXACT && (point || k - minus > 18)) {
+                char back[400];
+                small[k] = 0;
+                snprintf(back, sizeof back, "%.*f", point ? (int)(small + k - point) - 1 : 0, strtod(small, NULL));
+                if (strcmp(back, small)) return "SQLite would round this. A text column does not.";
             }
             put(l, at, AS_NUMBER, small, k);
             return NULL;
@@ -537,8 +545,8 @@ Source *source_from(const Statement *st) {
 }
 
 static void tell_bad(Load *l, Result *r) {
-    // A sheet and a Parquet file have rows and no lines.
-    const char *const names[] = { l->src->form == FORM_EXCEL || l->src->form == FORM_PARQUET ? "Row" : "Line", "Column", "Value", "Problem" };
+    // A sheet, a Parquet file and another table have rows and no lines.
+    const char *const names[] = { is_cross(l->src->path) || l->src->form == FORM_EXCEL || l->src->form == FORM_PARQUET ? "Row" : "Line", "Column", "Value", "Problem" };
     static const char *const types[] = { "bigint", "text", "text", "text" };
     result_columns(r, 4);
     for (int i = 0; i < 4; i++) { r->names[i] = copy_text(names[i]); r->types[i] = copy_text(types[i]); }
@@ -593,6 +601,7 @@ void load_run(Session *s, Request *q, Result *r) {
     l->src = source_from(&q->list[3]);
     l->skip = number(q->list[3].values[6]) == 1;
     l->src->seen = &s->seen_bytes;
+    if (is_cross(l->src->path)) l->src->ends = &s->cancelled;
     s->seen_rows = 0;
     s->seen_bytes = 0;
     // JSON has its columns named one after another as they were found while looking.
@@ -618,7 +627,7 @@ void load_run(Session *s, Request *q, Result *r) {
     } else fine = false;
     if (l->src->problem) {
         char why[600];
-        snprintf(why, sizeof why, l->src->line > 1 ? "Line %llu. %s" : "%.0llu%s", l->src->line > 1 ? (unsigned long long)l->src->line : 0ull, l->src->problem);
+        snprintf(why, sizeof why, l->src->line > 1 && !is_cross(l->src->path) ? "Line %llu. %s" : "%.0llu%s", l->src->line > 1 && !is_cross(l->src->path) ? (unsigned long long)l->src->line : 0ull, l->src->problem);
         result_fail(r, BQL_ERROR, why);
         fine = false;
     }
@@ -626,8 +635,8 @@ void load_run(Session *s, Request *q, Result *r) {
     if (!fine && r->status == BQL_OK && l->bad_rows) {
         char why[200];
         if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. ClickHouse cannot take them back.", (unsigned long long)l->in);
-        else if (l->bad_rows >= MOST_BAD_STOPPING) snprintf(why, sizeof why, "At least 1,000 rows do not fit, so nothing was imported.");
-        else snprintf(why, sizeof why, "%llu %s not fit, so nothing was imported.", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do");
+        else if (l->bad_rows >= MOST_BAD_STOPPING) snprintf(why, sizeof why, "At least 1,000 rows do not fit, so nothing was %s.", is_cross(l->src->path) ? "copied" : "imported");
+        else snprintf(why, sizeof why, "%llu %s not fit, so nothing was %s.", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do", is_cross(l->src->path) ? "copied" : "imported");
         result_fail(r, BQL_ERROR, why);
         free(r->code);
         r->code = copy_text("rows");

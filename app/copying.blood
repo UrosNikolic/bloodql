@@ -1,0 +1,254 @@
+/// Copies a table into another database. It is the sheet of an import, with a table where the file would be.
+namespace bloodql
+
+pub struct Copying {
+    /// Where the rows come from.
+    from: bloodql.connection.Connection
+    source: bloodql.intake.Table
+    fields: Vec<bloodql.catalog.Field> = []
+    rows: Option<u64> = .None
+    wants_source: u64 = 0
+    /// Where they go, with what is there already.
+    to: bloodql.connection.Connection
+    has: bloodql.catalog.Contents = bloodql.catalog.Contents {}
+    session: u64 = 0
+    wants_there: u64 = 0
+    /// Why one of the two databases could not be read, and whether its password is what is missing.
+    lost: str = ""
+    locked: bool = false
+    /// The columns that tell rows apart in a new table.
+    keys: Vec<u64> = []
+}
+
+/// Which engine the rows go to.
+fn bring_kind(s: State, b: Bring) -> bloodql.db.Kind { match b.copy { .Some(w) => w.to.kind, .None => kind_of(s) } }
+
+/// The schema a table goes to when nobody names one.
+priv fn usual_schema(c: bloodql.connection.Connection, all: [str], like: str) -> str {
+    if all.len == 0 { return "" }
+    // Tables stay in a schema of the same name, as `sales` or `audit` mean the same everywhere.
+    for one in all { if one == like { return one.clone() } }
+    let wanted = if c.kind == .Postgres { "public" } else { c.database.clone() }
+    for one in all { if one == wanted { return one.clone() } }
+    all[0].clone()
+}
+
+fn copy_table_of(w: Copying, text: str) -> bloodql.intake.Table {
+    let name = std.text.trim(text)
+    for one in w.has.schemas { if name.len() > one.len() + 1 && std.text.starts_with(name, "$one.") { return bloodql.intake.Table { schema: one.clone(), name: name[one.len() + 1..name.len()].clone() } } }
+    bloodql.intake.Table { schema: usual_schema(w.to, w.has.schemas, w.source.schema), name: name.clone() }
+}
+
+/// The place of a table in a list of them.
+fn table_in(kind: bloodql.db.Kind, has: bloodql.catalog.Contents, t: bloodql.intake.Table) -> Option<u64> {
+    let loose = kind == .Sqlite
+    for i in 0..has.objects.len() {
+        let o: view bloodql.catalog.Object = has.objects[i]
+        if o.form == .Other || o.schema != t.schema { continue }
+        if o.name == t.name || loose && std.text.lower(o.name) == std.text.lower(t.name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Connections that take rows, by their place in the list.
+fn copy_targets(s: State) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..s.connections.len() { if s.connections[i].access != .ReadOnly { out.push(i) } }; out }
+
+/// The one somebody copied to before, or else another one that is not production.
+priv fn likely_target(s: State, from: str) -> Option<u64> {
+    let all = copy_targets(s)
+    for i in all { if s.connections[i].id == s.copied_to { return .Some(i) } }
+    for i in all { if s.connections[i].id != from && s.connections[i].label != .Production { return .Some(i) } }
+    for i in all { if s.connections[i].label != .Production { return .Some(i) } }
+    if all.len() > 0 { .Some(all[0]) } else { .None }
+}
+
+fn copy_open(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    let .Some(from) = s.current else { return }
+    if i >= s.has.objects.len() || s.session == 0 { return }
+    let o = s.has.objects[i].clone()
+    let .Some(to) = likely_target(s, from.id) else { tell(mut s, "Every connection is set to never change anything"); return }
+    hang_up_bring(mut s)
+    s.pop = .None
+    let source = bloodql.intake.Table { schema: o.schema.clone(), name: o.name.clone() }
+    let wants_source = ask(mut s, bloodql.catalog.fields_statement(from.kind, o), 5000)
+    let work = Copying { from: from.clone(), source: source.clone(), rows: o.rows, wants_source, to: s.connections[to].clone() }
+    s.bring = .Some(Bring { path: "", to: source.name.clone(), named: true, look: .Some(bloodql.crossing.look(source.name, [], o.rows)), copy: .Some(move work) })
+    copy_to(mut s, to)
+}
+
+/// Another database to copy to. What is there has to be read again.
+fn copy_to(mut s: State, at: u64) needs { bloodql.db.Engines } {
+    let .Some(old) = s.bring else { return }
+    let b = old.clone()
+    let .Some(was) = b.copy else { return }
+    if at >= s.connections.len() { return }
+    let w = was.clone()
+    if w.session != 0 { bloodql.db.Engines.close(w.session) }
+    w.to = s.connections[at].clone()
+    w.has = bloodql.catalog.Contents {}
+    w.session = session_for(s, w.to)
+    s.tickets += 1
+    w.wants_there = s.tickets
+    let _ = bloodql.db.run(w.session, w.wants_there, .Read, 50_000, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(w.to.kind))])
+    s.copied_to = w.to.id.clone()
+    if w.fields.len() > 0 || w.wants_source != 0 { w.lost = "" }
+    w.locked = false
+    b.problem = ""
+    b.old = .None
+    b.fields = []
+    b.goes = []
+    b.wants_fields = 0
+    if b.named { b.to = w.source.name.clone() }
+    b.copy = .Some(move w)
+    s.bring = .Some(move b)
+}
+
+/// Whether both ends are the same database, which knows all of its own types.
+priv fn at_home(w: Copying) -> bool { w.from.id == w.to.id }
+
+/// Works out where the columns go once everything is known.
+fn copy_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
+    let .Some(old) = b.copy else { return }
+    let w = old.clone()
+    if w.fields.len() == 0 || w.wants_there != 0 || w.lost != "" { return }
+    // A copy beside the table it comes from needs a name of its own.
+    if b.named && at_home(w) && b.to == w.source.name {
+        b.to = "${w.source.name}_copy"
+        let n = 2u64
+        while table_in(w.to.kind, w.has, copy_table_of(w, b.to)) is .Some(_) { b.to = "${w.source.name}_copy_$n"; n += 1 }
+    }
+    let was = b.old
+    b.old = table_in(w.to.kind, w.has, copy_table_of(w, b.to))
+    if b.old is .Some(i) {
+        if b.old == was && (b.fields.len() > 0 || b.wants_fields != 0) { return }
+        b.fields = []
+        b.goes = []
+        s.tickets += 1
+        b.wants_fields = s.tickets
+        let _ = bloodql.db.run(w.session, b.wants_fields, .Read, 5000, [bloodql.catalog.fields_statement(w.to.kind, w.has.objects[i])])
+        return
+    }
+    b.wants_fields = 0
+    b.fields = []
+    if was is .None && b.goes.len() > 0 { return }
+    b.goes = bloodql.crossing.new_goes(w.from.kind, w.to.kind, w.fields, at_home(w))
+    w.keys = bloodql.crossing.keys(w.from.kind, w.to.kind, w.fields)
+    b.copy = .Some(move w)
+}
+
+/// Answers about the two databases. True when this one was for the sheet.
+fn copy_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    let .Some(old) = s.bring else { return false }
+    let .Some(was) = old.copy else { return false }
+    if done.ticket == 0 || done.ticket != was.wants_source && done.ticket != was.wants_there { return false }
+    let b = old.clone()
+    let w = was.clone()
+    if done.ticket == was.wants_source {
+        w.wants_source = 0
+        if done.status == .Ok {
+            w.fields = bloodql.catalog.fields(done.handle, done.rows)
+            let l = bloodql.crossing.look(w.source.name, w.fields, w.rows)
+            for k in 0..l.columns.len() { l.columns[k].sample = short_kind(w.fields[k].kind, w.from.kind) }
+            b.look = .Some(move l)
+        } else { w.lost = done.failure.message.clone() }
+    } else {
+        w.wants_there = 0
+        if done.status == .Ok { w.has = bloodql.catalog.contents(done.handle, done.rows) } else { w.locked = asks_password(done.failure.message); w.lost = if w.locked { "${w.to.name} needs its password.\nOpen it once and type it there." } else { "${w.to.name} did not answer.\n${done.failure.message}" } }
+    }
+    let fine = done.status == .Ok
+    b.copy = .Some(move w)
+    if fine { copy_places(mut s, mut b) }
+    s.bring = .Some(move b)
+    true
+}
+
+priv fn asks_password(why: str) -> bool { std.text.contains(why, "password") || std.text.contains(why, "Access denied") || std.text.contains(why, "Authentication failed") }
+
+/// The types a column can get, with the one that fits its old type first when it is not a usual one.
+fn bring_types(s: State, b: Bring, i: u64) -> Vec<str> {
+    let all = bloodql.intake.types(bring_kind(s, b))
+    if b.copy is .Some(w) { if i < w.fields.len() {
+        let key = std.Vec.contains(w.keys, i)
+        let fits = bloodql.crossing.kind_in(w.from.kind, w.fields[i].kind, w.to.kind, key, w.fields[i].nullable, at_home(w))
+        if !std.Vec.contains(all, fits) { let out: Vec<str> = [move fits]; for one in all { out.push(one.clone()) }; return out }
+    } }
+    all
+}
+
+fn copy_key(mut s: State, k: Option<u64>) {
+    let .Some(old) = s.bring else { return }
+    let b = old.clone()
+    if b.copy is .Some(was) { let w = was.clone(); w.keys = if k is .Some(one) { [one] } else { [] }; b.copy = .Some(move w) }
+    s.bring = .Some(move b)
+}
+
+/// The columns of the key by the names they will have, such as `clinic_id, nr`.
+fn key_words(b: Bring, w: Copying) -> str {
+    let out = ""
+    for k in w.keys { if k >= b.goes.len() || !b.goes[k].on { return "None" }; if out != "" { out.push(", ") }; out.push(b.goes[k].name) }
+    if out == "" { "None" } else { bloodql.grid.start(out, 24) }
+}
+
+fn copy_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(old) = s.bring else { return }
+    let .Some(w) = old.copy else { return }
+    let .Some(l) = old.look else { return }
+    if w.lost != "" || w.wants_source != 0 || w.wants_there != 0 || old.wants_fields != 0 || old.goes.len() == 0 { return }
+    let b = old.clone()
+    let table = copy_table_of(w, b.to)
+    b.problem = bloodql.intake.wrong(w.to.kind, l, table, b.goes, b.old is .None)
+    if b.problem == "" { if b.old is .Some(i) { let o: view bloodql.catalog.Object = w.has.objects[i]; if !rows_fit(o) { b.problem = "${table.name} is a ${o.kind}, and rows cannot go into it." } } }
+    if b.problem == "" && at_home(w) && table.schema == w.source.schema && table.name == w.source.name { b.problem = "This is the same table. Give the copy another name." }
+    if b.problem == "" && b.old is .Some(_) { let lacks = bloodql.intake.lacking(b.goes, b.fields); if lacks != "" { b.problem = "$lacks needs a value, and nothing goes there." } }
+    if b.problem == "" {
+        let keys = w.keys.clone()
+        // Half a key tells no rows apart.
+        for k in w.keys { if !b.goes[k].on { keys = [] } }
+        let copy = bloodql.crossing.Copy {
+            from: w.from.kind, source: w.source.clone(), fields: w.fields.clone(), to: w.to.kind, table: table.clone(), goes: b.goes.clone(), keys: move keys, new: b.old is .None, skip: b.skip
+            one_file: w.from.kind == .Sqlite && w.to.kind == .Sqlite && w.from.file == w.to.file
+        }
+        b.problem = start_copy(mut s, Load { look: l.clone(), table: move table, goes: b.goes.clone(), new: b.old is .None, c: w.to.clone(), copy: .Some(move copy), from: .Some(w.from.clone()) }, b.skip)
+    }
+    if b.problem != "" { s.bring = .Some(move b); return }
+    hang_up_bring(mut s)
+}
+
+/// Starts the two sessions of a copy.
+fn start_copy(mut s: State, move w: Load, skip: bool) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(old) = w.copy else { return "" }
+    let .Some(from) = w.from else { return "" }
+    let copy = old.clone()
+    copy.skip = skip
+    let reads = session_for(s, from)
+    let writes = session_for(s, w.c)
+    s.tickets += 2
+    if reads == 0 || writes == 0 || !bloodql.crossing.start(reads, s.tickets - 1, writes, s.tickets, copy, s.folder) {
+        if reads != 0 { bloodql.db.Engines.close(reads) }
+        if writes != 0 { bloodql.db.Engines.close(writes) }
+        return "This could not be started. Try again."
+    }
+    add_job(mut s, writes, s.tickets, copy.source.name, copy.source.name, w.look.rows_guess())
+    let at = s.jobs.len() - 1
+    s.jobs[at].reads = reads
+    s.jobs[at].load = .Some(move w)
+    ""
+}
+
+/// Closes the sheet, and the session that only looked for it.
+fn hang_up_bring(mut s: State) needs { bloodql.db.Engines } {
+    if s.bring is .Some(b) { if b.copy is .Some(w) { if w.session != 0 { bloodql.db.Engines.close(w.session) } } }
+    s.bring = .None
+}
+
+/// What stands where the columns would be when one of the databases could not be read.
+fn copy_lost(s: State, w: Copying, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mid = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.sized(13.0, bloodql.theme.SANS), text_align: .Some(.Center) })
+    v.col("lost", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        v.col("why", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            let parts = std.text.split(std.text.replace(w.lost, "\t", " "), "\n")
+            for i in 0..std.num.min<u64>(parts.len(), 6) { if parts[i].len() > 72 { v.row_at("long", i, ui.Box { w: fixed(460.0), h: .Hug }) { mut v => v.text_box("text", std.text.trim(parts[i]), .Fill, .Hug, mid) } } else { v.row_at("line", i, ui.Box { w: .Hug, h: .Hug }) { mut v => v.text("text", std.text.trim(parts[i]), mid) } } }
+        }
+        if place_of(s, w.to.id) is .Some(i) { if w.locked { button(mut v, t, "open", "Open ${bloodql.grid.start(w.to.name, 28)}", false, .Bring(.Visit(i))) } else { button(mut v, t, "again", "Try again", false, .Bring(.Database(i))) } }
+    }
+}

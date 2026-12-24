@@ -37,6 +37,8 @@ struct Source {
     // How many rows there are, for a file that says so.
     uint64_t total;
     _Atomic uint64_t *seen;
+    // Turns true when somebody stops the work, for rows that can take long to arrive.
+    const volatile bool *ends;
     bool stopped;
     Buf text;
     void *own;

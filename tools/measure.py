@@ -3446,6 +3446,185 @@ def crossing(display, mouse, system, env):
     psql("drop database if exists window_crossing with (force)", "postgres")
 
 
+def backing(display, mouse, system, env):
+    """A database is backed up and brought back beside itself, over itself, and a large one is stopped midway."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import glob
+    import sqlite3
+
+    import backing as backups
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def key(name):
+        subprocess.run(["wtype", "-s", "150", "-k", name, "-s", "150"], env=display.env, check=True)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", text, "-s", "100"], env=display.env, check=True)
+
+    def until(true, seconds=15):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def choose(words):
+        """Something in the menu of the open database."""
+        mouse.click(200, 68)
+        time.sleep(0.4)
+        write(words)
+        key("Return")
+        time.sleep(0.6)
+
+    server = f"pg{backups.newest()}"
+
+    def psql(sql, database="postgres"):
+        return lab.psql(server, "-Atqc", sql, database=database).stdout.strip()
+
+    def drop():
+        for name in ("window_backing", "window_back", "window_stop"):
+            psql(f"drop database if exists {name} with (force)")
+
+    drop()
+    psql("create database window_backing")
+    psql("create table visits (nr bigint primary key, note text); insert into visits select i, 'note ' || i from generate_series(1, 3000) i; create table wide (id bigint primary key, note text); insert into wide select i, repeat(md5(i::text), 4) from generate_series(1, 2500000) i; analyze", "window_backing")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    shop = f"{home}/shop.db"
+    base = sqlite3.connect(shop)
+    base.executescript("create table notes (note text, id integer primary key); insert into notes values ('as it was', 1), ('b', 2);")
+    base.close()
+
+    def lite(path):
+        try:
+            return sqlite3.connect(f"file:{path}?mode=ro", uri=True).execute("select note from notes order by id").fetchall()
+        except sqlite3.Error as e:
+            return str(e)
+
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{56400 + backups.newest()}"\ndatabase = "window_backing"\nuser = "postgres"\nencryption = "required"\n')
+        f.write(f'[[connection]]\nid = "b"\nname = "shop file"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{shop}"\n')
+        f.write(f'[[connection]]\nid = "c"\nname = "closed file"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{shop}"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    busy = "select count(*) from pg_stat_activity where datname in ('window_backing', 'window_stop') and state = 'active' and pid <> pg_backend_pid()"
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        # The first of three.
+        mouse.click(860, 470)
+        time.sleep(2)
+        choose("back up")
+        picture("backing-sheet")
+        key("Return")
+        until(lambda: glob.glob(f"{home}/exports/window_backing *.dump"))
+        time.sleep(0.5)
+        picture("backing-done")
+        choose("restore")
+        picture("backing-files")
+        key("Return")
+        time.sleep(0.8)
+        # The name is selected, so typing replaces it.
+        write("window_back")
+        picture("backing-into")
+        key("Return")
+        there = "select count(*) from pg_stat_user_tables"
+        until(lambda: psql("select count(*) from pg_database where datname = 'window_back'") == "1")
+        until(lambda: psql(there, "window_back") == "2" and psql("select count(*) from pg_stat_activity where datname = 'window_back' and state <> 'idle'") == "0")
+        time.sleep(1)
+        same = "select (select count(*) from wide), (select sum(nr) from visits), (select count(*) from pg_indexes where schemaname = 'public')"
+        got, want = psql(same, "window_back"), psql(same, "window_backing")
+        picture("backing-restored")
+        # Its card opens it, as a connection of its own.
+        mouse.click(1127, 824)
+        time.sleep(2)
+        picture("backing-opened")
+        with open(f"{home}/connections.toml") as f:
+            saved = f.read()
+        confirm("BACKUP-17", "A backup comes back beside its database, and its card opens it", got == want and saved.count("[[connection]]") == 4 and 'database = "window_back"' in saved, (got, want, saved[-300:]))
+
+        choose("clinic")
+        time.sleep(1.5)
+        choose("back up")
+        key("Return")
+        began = until(lambda: psql(busy) != "0", 5)
+        mouse.click(1400, 806)
+        ended = until(lambda: psql(busy) == "0" and len(glob.glob(f"{home}/exports/*")) == 1, 3)
+        time.sleep(0.4)
+        picture("backing-stopped")
+        choose("restore")
+        key("Return")
+        time.sleep(0.8)
+        write("window_stop")
+        key("Return")
+        halfway = until(lambda: psql("select count(*) from pg_database where datname = 'window_stop'") == "1", 5)
+        time.sleep(0.3)
+        mouse.click(1400, 806)
+        gone = until(lambda: psql("select count(*) from pg_database where datname = 'window_stop'") == "0", 5)
+        time.sleep(0.5)
+        picture("backing-gone")
+        confirm("BACKUP-18", "Stopping leaves neither half a file nor half a database", began and ended and halfway and gone and run.alive(), (began, ended, halfway, gone, os.listdir(f"{home}/exports")))
+
+        choose("shop file")
+        time.sleep(1)
+        choose("back up")
+        key("Return")
+        until(lambda: glob.glob(f"{home}/exports/shop *.db"))
+        time.sleep(0.5)
+        with sqlite3.connect(shop) as f:
+            f.execute("update notes set note = 'changed'")
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "r", "-m", "ctrl", "-s", "50"], env=display.env, check=True)
+        time.sleep(0.6)
+        choose("restore")
+        key("Return")
+        time.sleep(0.8)
+        write(shop)
+        key("Return")
+        picture("backing-sure")
+        still = lite(shop)
+        key("Return")
+        until(lambda: lite(shop)[0] == ("as it was",))
+        time.sleep(1)
+        picture("backing-replaced")
+        mouse.click(400, 150)
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+        shown = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+        confirm("BACKUP-19", "Replacing asks once more, keeps what was there, and the open table shows the old rows", still[0] == ("changed",) and lite(shop)[0] == ("as it was",) and lite(shop + ".before")[0] == ("changed",) and shown == "as it was", (still, lite(shop), lite(shop + ".before"), shown))
+
+        # A connection that never changes offers a backup and no restore.
+        choose("closed file")
+        time.sleep(1)
+        choose("restore")
+        # Its menu has no such entry, so nothing opened and the menu waits.
+        key("Escape")
+        picture("backing-closed")
+        choose("back up")
+        key("Return")
+        until(lambda: len(glob.glob(f"{home}/exports/shop *.db")) == 2)
+        confirm("BACKUP-20", "What never changes can be backed up", len(glob.glob(f"{home}/exports/shop *.db")) == 2 and run.alive(), os.listdir(f"{home}/exports"))
+
+        choose("clinic")
+        time.sleep(1.5)
+        choose("restore")
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "50"], env=display.env, check=True)
+        write(glob.glob(f"{home}/exports/*.dump")[0])
+        key("Return")
+        time.sleep(0.8)
+        write("window_stop")
+        key("Return")
+        halfway = until(lambda: psql("select count(*) from pg_database where datname = 'window_stop'") == "1", 5)
+        time.sleep(0.2)
+        for _ in range(2):
+            subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "q", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        ended = until(lambda: not run.alive(), 6)
+        confirm("BACKUP-21", "Quitting in the middle of a restore takes the half database away", halfway and ended and psql("select count(*) from pg_database where datname = 'window_stop'") == "0", (halfway, ended))
+    drop()
+
+
 def exporting(display, mouse, system, env):
     """Rows leave for a file from a table, from selected rows and from a query, and the window stays usable meanwhile."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -3718,6 +3897,7 @@ def main():
         (None, exporting),
         (None, importing),
         (None, crossing),
+        (None, backing),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

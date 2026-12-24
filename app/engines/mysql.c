@@ -1,6 +1,8 @@
 // MySQL's own protocol, written from its public description. One statement is sent at a time, and
 // the server is never told that it may run several from one text.
+#include "backup.h"
 #include "load.h"
+#include "pack.h"
 #include "wire.h"
 
 #include <ctype.h>
@@ -25,6 +27,8 @@ typedef struct {
     uint32_t thread;
     uint16_t status;
     bool dead;
+    // What the server calls its version, such as `9.4.0` or `5.5.5-10.11.6-MariaDB`.
+    char version[64];
     char *packet;
     size_t len, cap;
 } Conn;
@@ -238,7 +242,7 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
         return false;
     }
     if (version != 10) return refuse(r, "This is not a MySQL server, or it is too old.");
-    zero_ended(&p);
+    snprintf(c->version, sizeof c->version, "%s", zero_ended(&p));
     c->thread = (uint32_t)number(&p, 4);
     uint8_t salt[21] = { 0 };
     memcpy(salt, bytes(&p, 8), p.bad ? 0 : 8);
@@ -403,6 +407,48 @@ static void mysql_close(Session *s) {
         transmit(c, "\1", 1);
     }
     hang_up(c);
+}
+
+static void option(Buf *b, const char *name, const char *value) {
+    buf_say(b, name);
+    buf_say(b, "=\"");
+    for (const char *p = value; *p; p++) {
+        if (*p == '"' || *p == '\\') buf_add(b, "\\", 1);
+        if (*p == '\n') buf_add(b, "\\n", 2); else buf_add(b, p, 1);
+    }
+    buf_say(b, "\"\n");
+}
+
+void mysql_reach(Session *s, Reach *to) {
+    Conn *c = s->conn;
+    // MariaDB puts an old version of MySQL before its own.
+    const char *v = strncmp(c->version, "5.5.5-", 6) ? c->version : c->version + 6;
+    sscanf(v, "%d.%d", &to->major, &to->minor);
+    snprintf(to->named, sizeof to->named, "%s", v);
+    char *host = wire_setting(s->target, "host", "localhost"), *port = wire_setting(s->target, "port", "3306"), *user = wire_setting(s->target, "user", "");
+    char *mode = wire_setting(s->target, "sslmode", "require"), *root = wire_setting(s->target, "sslrootcert", ""), *cert = wire_setting(s->target, "sslcert", ""), *key = wire_setting(s->target, "sslkey", "");
+    char local[8];
+    if (c->wire.tunnel) snprintf(local, sizeof local, "%d", tunnel_port(c->wire.tunnel));
+    Buf *b = &to->options;
+    buf_say(b, "[client]\nprotocol=TCP\n");
+    option(b, "host", c->wire.tunnel ? "127.0.0.1" : host);
+    option(b, "port", c->wire.tunnel ? local : port);
+    option(b, "user", user);
+    if (s->password && *s->password) option(b, "password", s->password);
+    // Behind a tunnel the server has another name than its certificate.
+    const char *how = !strcmp(mode, "disable") ? "DISABLED" : !strcmp(mode, "verify-ca") || (!strcmp(mode, "verify-full") && c->wire.tunnel) ? "VERIFY_CA" : !strcmp(mode, "verify-full") ? "VERIFY_IDENTITY" : "REQUIRED";
+    if (strstr(c->version, "MariaDB")) {
+        // Its programs know other words. `loose` lets each kind pass over what it does not know.
+        buf_say(b, !strcmp(how, "DISABLED") ? "loose-skip-ssl\n" : !strcmp(how, "REQUIRED") ? "loose-ssl\nloose-skip-ssl-verify-server-cert\n" : "loose-ssl\nloose-ssl-verify-server-cert\n");
+    } else {
+        option(b, "loose-ssl-mode", how);
+        if (!strcmp(how, "DISABLED")) buf_say(b, "loose-get-server-public-key\n");
+    }
+    if (*root && strcmp(root, "system")) option(b, "ssl-ca", root);
+    if (*cert) option(b, "ssl-cert", cert);
+    if (*key) option(b, "ssl-key", key);
+    buf_add(b, "", 1);
+    free(host); free(port); free(user); free(mode); free(root); free(cert); free(key);
 }
 
 // The protocol has no way to stop a statement, so a second connection asks for it.

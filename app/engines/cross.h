@@ -7,6 +7,10 @@
 
 // A path such as `cross:7` stands for one of these.
 bool is_cross(const char *path);
+// Makes one and returns its number, or zero.
+uint64_t bql_cross(uint32_t twice, const uint8_t *folder, size_t folder_len);
+// Ends both sides of one that was never used.
+void bql_cross_drop(uint64_t id);
 // The end that is written to. The caller hands it back with `cross_wrote`, which closes it.
 int cross_write(const char *path);
 // Nothing more will be written. `why` says what went wrong, or is null when everything is there. A second call does nothing.

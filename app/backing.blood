@@ -1,0 +1,587 @@
+/// Backs up the open database and brings backups back. The sheet for a restore begins as the one of an import, which
+/// already knows how to find a file. What takes time is a job like an export.
+namespace bloodql
+
+@derive(Copy, Eq)
+pub enum BackStep { Open, Restore, Database(u64), Go, Enter, Focus, FocusTools, FocusInto, Sure, Show(u64), Failed(u64) }
+
+pub struct Backing {
+    c: bloodql.connection.Connection
+    /// The session that finds the program, and later does the work.
+    session: u64 = 0
+    wants: u64 = 0
+    tool: Option<bloodql.backup.Tool> = .None
+    /// The databases of this server, where one connection sees them all.
+    names: Vec<str> = []
+    database: str = ""
+    path: str
+    /// Somebody typed the path, so it stays as it is.
+    typed: bool = false
+    plain: bool = false
+    what: u64 = 0
+    tools: str = ""
+    problem: str = ""
+}
+
+/// What a restore knows beside the file.
+pub struct Returning {
+    c: bloodql.connection.Connection
+    session: u64 = 0
+    wants_names: u64 = 0
+    names: Vec<str> = []
+    inside: Option<bloodql.backup.Inside> = .None
+    path: str = ""
+    bare: bool = false
+    /// Somebody chose about owners, so nothing else does.
+    owned: bool = false
+    /// The first press on the button that replaces something.
+    sure: bool = false
+}
+
+/// What a card has to know about a backup that is made or comes back.
+pub struct Rescue {
+    restore: bool
+    c: bloodql.connection.Connection
+    database: str
+    new: bool = true
+    tables: Option<u64> = .None
+    /// The bytes that are read, for a file of SQL.
+    whole: u64 = 0
+    list: u64 = 0
+    rows: u64 = 0
+    bad: u64 = 0
+    kept: str = ""
+}
+
+fn can_back_up(s: State) -> bool { s.current is .Some(_) && s.session != 0 && s.wants_tables == 0 && s.problem == "" }
+
+fn can_restore(s: State) -> bool { match s.current { .Some(c) => c.access != .ReadOnly, .None => false } }
+
+fn many_databases(kind: bloodql.db.Kind) -> bool { kind == .MySql || kind == .ClickHouse }
+
+/// What the menu calls it.
+fn backed_name(s: State) -> str { match s.current { .Some(c) => bloodql.grid.start(if many_databases(c.kind) || c.database == "" { c.name.clone() } else { c.database.clone() }, 18), .None => "" } }
+
+fn stem(path: str) -> str { let name = last_part(path); let cut = name.len(); for i in 1..name.len() { if name.byte(i) == '.' { cut = i } }; name[0..cut].clone() }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The day it is here, as `2026-12-24`, which also sorts files by their age.
+fn today() -> str needs { std.sys.Clock, std.sys.Fs } {
+    let at = std.sys.Clock.wall().ns / 1_000_000_000
+    let here = match bloodql.when.zone("") { .Some(z) => at + bloodql.when.offset(z, at), .None => at }
+    let (y, m, d) = bloodql.board.civil(here / 86400)
+    "$y-${two(m)}-${two(d)}"
+}
+
+/// A name with the day in it that no file has yet.
+fn new_backup(folder: str, name: str, day: str, ending: str, home: str, server: bool) -> str needs { std.sys.Fs } {
+    let base = "${bloodql.board.file_name(name)} $day"
+    if server { "$base.$ending" } else { short_path(new_file(folder, base, ending), home) }
+}
+
+/// The first of `x.db`, `x 2.db` and so on that is not there yet.
+fn new_file(folder: str, base: str, ending: str) -> str needs { std.sys.Fs } {
+    let out = "$folder/$base.$ending"
+    let n = 2u64
+    while std.sys.Fs.exists(out) catch { _ => false } { out = "$folder/$base $n.$ending"; n += 1 }
+    out
+}
+
+/// The folder that was used last, as long as it exists.
+fn place_for_backups(p: bloodql.settings.Settings, saves: str) -> str needs { std.sys.Fs } { if p.backup_folder != "" && (std.sys.Fs.exists(p.backup_folder) catch { _ => false }) { p.backup_folder.clone() } else { saves.clone() } }
+
+/// Gives the file a new name after something about it changed, unless somebody wrote it.
+priv fn name_backup(s: State, mut b: Backing) needs { std.sys.Clock, std.sys.Fs } {
+    if b.typed { return }
+    let name = if b.c.kind == .Sqlite { stem(b.c.file) } else if b.database != "" { b.database.clone() } else { b.c.name.clone() }
+    b.path = new_backup(place_for_backups(s.prefs, s.saves), name, today(), bloodql.backup.ending(b.c.kind, b.plain), s.home, bloodql.backup.on_server(b.c.kind))
+}
+
+priv fn change_backup(mut s: State, change: |mut Backing| -> ()) {
+    let .Some(old) = s.backing else { return }
+    let b = old.clone()
+    b.problem = ""
+    change(mut b)
+    s.backing = .Some(move b)
+}
+
+fn change_back(mut s: State, change: |mut Returning| -> ()) {
+    let .Some(old) = s.bring else { return }
+    let .Some(was) = old.back else { return }
+    let b = old.clone()
+    let r = was.clone()
+    change(mut r)
+    b.problem = ""
+    b.back = .Some(move r)
+    s.bring = .Some(move b)
+}
+
+fn hang_up_backup(mut s: State) needs { bloodql.db.Engines } {
+    if s.backing is .Some(b) { if b.session != 0 { bloodql.db.Engines.close(b.session) } }
+    s.backing = .None
+}
+
+/// Looks for the program again, after somebody said where it is.
+priv fn find_tool(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(old) = s.backing else { return }
+    if bloodql.backup.program(old.c.kind) == "" { return }
+    s.tickets += 1
+    let b = old.clone()
+    b.wants = s.tickets
+    b.problem = ""
+    let _ = bloodql.db.backup(b.session, b.wants, [bloodql.backup.find(b.c.kind, whole_path(s, b.tools))])
+    s.backing = .Some(move b)
+}
+
+priv fn open_backup(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if !can_back_up(s) { tell(mut s, if s.current is .Some(_) { "Wait until the tables are here" } else { "Connect to a database first" }); return }
+    let .Some(c) = s.current else { return }
+    s.pop = .None
+    hang_up_backup(mut s)
+    let b = Backing { c: c.clone(), path: "", tools: s.prefs.backup_tools.clone(), database: c.database.clone() }
+    if many_databases(c.kind) {
+        for one in s.has.schemas { b.names.push(one.clone()) }
+        // The database of the table on screen is the one somebody looks at.
+        if s.table is .Some(i) { if i < s.has.objects.len() { b.database = s.has.objects[i].schema.clone() } }
+        if !std.Vec.contains(b.names, b.database) && b.names.len() > 0 { b.database = b.names[0].clone() }
+    }
+    b.session = session_for(s, c)
+    name_backup(s, mut b)
+    s.backing = .Some(move b)
+    find_tool(mut s)
+}
+
+fn backup_filled(mut s: State, slot: Slot, text: str) {
+    match slot {
+        .BackPath => change_backup(mut s) { mut b => b.path = pasted_path(text); b.typed = true }
+        .BackTools => change_backup(mut s) { mut b => b.tools = pasted_path(text) }
+        _ => ()
+    }
+}
+
+fn backup_chosen(mut s: State, what: Choice, at: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.backing else { return }
+    let b = old.clone()
+    b.problem = ""
+    match what {
+        .BackForm => {
+            let was = ".${bloodql.backup.ending(b.c.kind, b.plain)}"
+            b.plain = at == 1
+            if b.typed && std.text.ends_with(b.path, was) { b.path = "${b.path[0..b.path.len() - was.len()]}.${bloodql.backup.ending(b.c.kind, b.plain)}" }
+        }
+        .BackWhat => b.what = at
+        _ => ()
+    }
+    name_backup(s, mut b)
+    s.backing = .Some(move b)
+}
+
+/// How many tables of a database have rows to save.
+priv fn tables_of(s: State, c: bloodql.connection.Connection, database: str) -> Option<u64> {
+    if connection_id(s) != c.id { return .None }
+    let n = 0u64
+    for o in s.has.objects { if rows_fit(o) && (!many_databases(c.kind) || o.schema == database) { n += 1 } }
+    .Some(n)
+}
+
+priv fn go_backup(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.backing else { return }
+    let b = old.clone()
+    let kind = b.c.kind
+    let server = bloodql.backup.on_server(kind)
+    let version = ""
+    if bloodql.backup.program(kind) != "" {
+        let .Some(tool) = b.tool else { return }
+        if !tool.fits { return }
+        version = tool.version.clone()
+    }
+    let path = if server { std.text.trim(b.path).clone() } else { whole_path(s, b.path) }
+    let folder = bloodql.store.parent(path)
+    if !server && folder == s.saves { bloodql.store.make_folder(folder) }
+    b.problem = if server { if path == "" { "Give the backup a name." } else { "" } } else if !std.text.starts_with(path, "/") || std.text.ends_with(path, "/") { "Write where the file goes, such as ~/Downloads/${bloodql.board.file_name(if b.database == "" { b.c.name } else { b.database })}.${bloodql.backup.ending(kind, b.plain)}." } else if !(std.sys.Fs.exists(folder) catch { _ => false }) { "There is no folder ${short_path(folder, s.home)}." } else if std.sys.Fs.exists(path) catch { _ => false } { "There is a file with this name already. Choose another one." } else { "" }
+    if b.problem != "" { s.backing = .Some(move b); return }
+    let whats = bloodql.backup.whats(kind)
+    let what = whats[std.num.min<u64>(b.what, whats.len() - 1)]
+    let work = bloodql.backup.save(bloodql.backup.Plan { kind, database: b.database.clone(), path: path.clone(), plain: b.plain, what, tools: whole_path(s, b.tools), version })
+    s.tickets += 1
+    let ticket = s.tickets
+    if b.session == 0 || !bloodql.db.backup(b.session, ticket, work) { b.problem = "This could not be started. Try again."; s.backing = .Some(move b); return }
+    let name = if b.database != "" { b.database.clone() } else if kind == .Sqlite { last_part(b.c.file) } else { b.c.name.clone() }
+    let tables = if what == .Structure { Option<u64>.None } else { tables_of(s, b.c, b.database) }
+    add_job(mut s, b.session, ticket, name, path, .None)
+    s.jobs[s.jobs.len() - 1].back = .Some(Rescue { restore: false, c: b.c.clone(), database: name.clone(), tables })
+    // The session belongs to the job now.
+    s.backing = .None
+    let home = if server { s.prefs.backup_folder.clone() } else if folder == s.saves { "" } else { folder.clone() }
+    let tools = whole_path(s, b.tools)
+    if home != s.prefs.backup_folder || tools != s.prefs.backup_tools { s.prefs.backup_folder = move home; s.prefs.backup_tools = move tools; let _ = bloodql.settings.save(s.folder, s.prefs) }
+}
+
+/// Files that can be a backup of such a database.
+fn can_return(kind: bloodql.db.Kind, name: str) -> bool {
+    let low = std.text.lower(name)
+    let ends: Vec<str> = match kind { .Postgres => [".dump", ".backup", ".pgdump", ".tar", ".bak", ".sql", ".sql.gz"], .MySql => [".sql", ".sql.gz", ".dump"], .Sqlite => [".db", ".sqlite", ".sqlite3", ".db3", ".bak", ".sql", ".sql.gz"], _ => [".zip"] }
+    for one in ends { if std.text.ends_with(low, one) { return true } }
+    // What a restore left beside a SQLite database, as `shop.db.before2`.
+    kind == .Sqlite && std.text.contains(low, ".before")
+}
+
+priv fn open_restore(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    if !can_back_up(s) || !can_restore(s) { tell(mut s, if s.current is .Some(c) { if c.access == .ReadOnly { "${c.name} is set to never change anything" } else { "Wait until the tables are here" } } else { "Connect to a database first" }); return }
+    let .Some(c) = s.current else { return }
+    s.pop = .None
+    hang_up_bring(mut s)
+    let session = session_for(s, c)
+    let r = Returning { c: c.clone(), session }
+    let sql = bloodql.backup.databases_sql(c.kind)
+    if sql != "" {
+        s.tickets += 1
+        r.wants_names = s.tickets
+        let _ = bloodql.db.run(session, r.wants_names, .Read, 10_000, [bloodql.db.Statement.of(sql)])
+    }
+    if bloodql.backup.on_server(c.kind) {
+        // Its list comes from the server, with a ticket right behind the other one.
+        s.tickets += 1
+        let _ = bloodql.db.run(session, s.tickets, .Read, 1000, [bloodql.db.Statement.of(bloodql.backup.SERVER_BACKUPS)])
+        s.bring = .Some(Bring { path: "", back: .Some(move r) })
+        return
+    }
+    let folder = place_for_backups(s.prefs, s.saves)
+    if !(std.sys.Fs.exists(folder) catch { _ => false }) { folder = s.home.clone() }
+    s.bring = .Some(Bring { path: if folder == s.home { "~/" } else { "${short_path(folder, s.home)}/" }, folder: folder.clone(), listed: list_folder(folder, .Some(c.kind)), back: .Some(move r) })
+}
+
+/// Reads what is in a backup before anybody decides about it.
+fn back_look(mut s: State, path: str) needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(old) = s.bring else { return }
+    let .Some(r) = old.back else { return }
+    let new = r.clone()
+    new.path = path.clone()
+    if bloodql.backup.on_server(r.c.kind) {
+        // Only the server can look into it, so its name has to do.
+        new.inside = .Some(bloodql.backup.Inside { kind: "server", database: bloodql.backup.named_after(path) })
+        let b = old.clone()
+        b.back = .Some(move new)
+        s.bring = .Some(move b)
+        name_return(mut s)
+        return
+    }
+    let b = old.clone()
+    b.back = .Some(move new)
+    s.tickets += 1
+    b.wants = s.tickets
+    b.problem = ""
+    if !bloodql.db.backup(r.session, b.wants, [bloodql.backup.look(path, s.prefs.backup_tools)]) { b.wants = 0; b.problem = "The file could not be read." }
+    s.bring = .Some(move b)
+}
+
+/// The database it goes into, until somebody writes another one.
+priv fn name_return(mut s: State) needs { std.sys.Fs } {
+    let .Some(old) = s.bring else { return }
+    let .Some(r) = old.back else { return }
+    let .Some(i) = r.inside else { return }
+    let b = old.clone()
+    b.named = true
+    b.to = if r.c.kind == .Sqlite {
+        let folder = bloodql.store.parent(r.c.file)
+        short_path(new_file(folder, "${bloodql.backup.named_after(r.path)} restored", "db"), s.home)
+    } else { bloodql.backup.free_name(if i.database != "" { i.database.clone() } else { bloodql.backup.named_after(r.path) }, r.names) }
+    s.into_box = ui.TextField {}
+    s.into_box.set(b.to)
+    s.into_box.select_all()
+    s.into_new = true
+    s.bring = .Some(move b)
+}
+
+/// Whether what is typed names something that is there already.
+fn back_there(s: State, b: Bring, r: Returning) -> bool {
+    let to = std.text.trim(b.to).clone()
+    if r.c.kind == .Sqlite { whole_path(s, to) == r.c.file } else if r.c.kind == .Postgres { std.Vec.contains(r.names, to) } else { bloodql.backup.there(to, r.names) }
+}
+
+/// Answers for one of the two sheets, and passwords that were copied.
+fn backup_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if s.opening is .Some((ring, c)) { if done.session == ring {
+        let next = c.clone()
+        bloodql.db.Engines.close(ring)
+        s.opening = .None
+        enter(mut s, next, "")
+        return true
+    } }
+    if s.backing is .Some(old) { if done.session == old.session && old.session != 0 && done.ticket == old.wants {
+        let b = old.clone()
+        b.wants = 0
+        if done.status == .Ok { b.tool = .Some(bloodql.backup.found(done)) } else { b.tool = .None; b.problem = done.failure.message.clone() }
+        // The next thing to say is where the program is.
+        if b.tool is .Some(one) { if !one.fits { s.into_new = true } }
+        s.backing = .Some(move b)
+        return true
+    } }
+    let .Some(old) = s.bring else { return false }
+    let .Some(was) = old.back else { return false }
+    if done.session != was.session || was.session == 0 { return false }
+    if done.ticket == was.wants_names || (done.ticket == was.wants_names + 1 && bloodql.backup.on_server(was.c.kind) && old.listed.len() == 0) {
+        let b = old.clone()
+        let r = was.clone()
+        let zone = bloodql.when.zone("")
+        if done.status != .Ok { b.problem = done.failure.message.clone() } else if done.ticket == was.wants_names { for i in 0..done.rows { r.names.push(bloodql.db.cell(done.handle, i, 0) ?? "") } } else {
+            for i in 0..done.rows {
+                let at = std.num.parse_i64(bloodql.db.cell(done.handle, i, 1) ?? "") catch { _ => 0 }
+                let when = if zone is .Some(z) { day_and_time(at + bloodql.when.offset(z, at)) } else { "" }
+                b.listed.push(Listed { name: bloodql.backup.server_name(bloodql.db.cell(done.handle, i, 0) ?? ""), folder: false, size: size_text(std.num.parse_u64(bloodql.db.cell(done.handle, i, 2) ?? "0") catch { _ => 0 }), when })
+            }
+        }
+        if done.ticket != was.wants_names || !bloodql.backup.on_server(was.c.kind) { r.wants_names = 0 }
+        let named = b.named
+        b.back = .Some(move r)
+        s.bring = .Some(move b)
+        // The names came after the file, so the one that was proposed may be taken.
+        if named { name_return(mut s) }
+        return true
+    }
+    if done.ticket != old.wants { return true }
+    let b = old.clone()
+    let r = was.clone()
+    b.wants = 0
+    if done.status != .Ok { b.problem = done.failure.message.clone(); s.bring = .Some(move b); return true }
+    let i = bloodql.backup.looked(done)
+    let no = bloodql.backup.wrong(r.c.kind, i)
+    if no != "" { b.problem = no; s.bring = .Some(move b); return true }
+    if !r.owned { r.bare = i.strangers != "" }
+    r.sure = false
+    r.inside = .Some(move i)
+    b.back = .Some(move r)
+    s.bring = .Some(move b)
+    name_return(mut s)
+    true
+}
+
+priv fn go_restore(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.bring else { return }
+    let .Some(was) = old.back.clone() else { return }
+    let .Some(i) = was.inside.clone() else { return }
+    let r = move was
+    let b = old.clone()
+    let kind = r.c.kind
+    let to = if kind == .Sqlite { whole_path(s, b.to) } else { std.text.trim(b.to).clone() }
+    let there = back_there(s, b, r)
+    let own = i.chooses != ""
+    b.problem = if own { "" } else if to == "" { if kind == .Sqlite { "Write where the new file goes." } else { "Give the database a name." } } else if kind == .ClickHouse && there { "There is a database called $to already. ClickHouse brings a backup back into a new one." } else if kind == .ClickHouse && std.text.trim(i.database) == "" { "Write which database is in the backup." } else if kind == .Sqlite && !there && (std.sys.Fs.exists(to) catch { _ => false }) { "There is a file with this name already. Choose another one." } else if kind == .Sqlite && !(std.sys.Fs.exists(bloodql.store.parent(to)) catch { _ => false }) { "There is no folder ${short_path(bloodql.store.parent(to), s.home)}." } else { "" }
+    if b.problem != "" { s.bring = .Some(move b); return }
+    if (there || own) && !r.sure { change_back(mut s) { mut r => r.sure = true }; return }
+    s.tickets += 1
+    let ticket = s.tickets
+    let work = bloodql.backup.restore(bloodql.backup.Back { kind, path: r.path.clone(), inside: i.clone(), database: to.clone(), new: !there && !own, bare: r.bare, tools: s.prefs.backup_tools.clone() })
+    if r.session == 0 || !bloodql.db.backup(r.session, ticket, work) { b.problem = "This could not be started. Try again."; s.bring = .Some(move b); return }
+    let whole = if i.kind == "sql" { (std.sys.Fs.stat(r.path) catch { _ => { add_held(mut s, r, i, to, there || own, ticket, 0); return } }).len } else { 0u64 }
+    add_held(mut s, r, i, to, there || own, ticket, whole)
+}
+
+priv fn add_held(mut s: State, r: Returning, i: bloodql.backup.Inside, to: str, old: bool, ticket: u64, whole: u64) needs { std.sys.Clock } {
+    let name = if i.chooses != "" { i.chooses.clone() } else if r.c.kind == .Sqlite { last_part(to) } else { to.clone() }
+    let made = Rescue { restore: true, c: r.c.clone(), database: if r.c.kind == .Sqlite { to.clone() } else { name.clone() }, new: !old, tables: i.tables, whole }
+    let session = r.session
+    let path = r.path.clone()
+    s.bring = .None
+    add_job(mut s, session, ticket, name, path, .None)
+    s.jobs[s.jobs.len() - 1].back = .Some(move made)
+}
+
+fn backup_step(mut s: State, step: BackStep, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let now = std.time.Duration { ns: 0 }
+    match step {
+        .Open => { open_backup(mut s); c.after(now, .Backup(.Focus)) }
+        .Restore => { open_restore(mut s); c.after(now, .Bring(.Focus)) }
+        .Focus => { if s.backing is .Some(_) { c.focus(ui.key("root").child("backup-place").child("backup").child("rows").child("path").child("box").child("text")) } }
+        .FocusTools => { if s.backing is .Some(_) { c.focus(ui.key("root").child("backup-place").child("backup").child("rows").child("lack").child("tools").child("box").child("text")) } }
+        .FocusInto => { if s.bring is .Some(_) { c.focus(ui.key("root").child("back-place").child("back").child("rows").child("into").child("box").child("text")) } }
+        .Database(k) => {
+            if s.backing is .Some(old) { if k < old.names.len() {
+                let b = old.clone()
+                b.database = b.names[k].clone()
+                name_backup(s, mut b)
+                b.problem = ""
+                s.backing = .Some(move b)
+            } }
+        }
+        .Go => { if s.backing is .Some(_) { go_backup(mut s) } else { go_restore(mut s) } }
+        .Enter => {
+            if s.backing is .Some(b) {
+                // The folder that was just typed is looked at first.
+                if b.wants != 0 { return }
+                let lacks = match b.tool { .Some(t) => !t.fits, .None => bloodql.backup.program(b.c.kind) != "" }
+                if lacks { find_tool(mut s) } else { go_backup(mut s) }
+            } else { go_restore(mut s) }
+        }
+        .Sure => change_back(mut s) { mut r => r.sure = false }
+        .Show(id) => show_held(mut s, id, mut c)
+        .Failed(id) => { for j in s.jobs { if j.id == id { s.misfits = .Some(id); return } } }
+    }
+}
+
+/// What came of it.
+fn held_came(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let j = s.jobs[i].clone()
+    let .Some(old) = j.back else { return }
+    let h = old.clone()
+    if done.status == .Stopped {
+        let _ = s.jobs.remove(i) catch { _ => return }
+        tell(mut s, if !h.restore { "Stopped, and nothing is left of the backup" } else if h.new { "Stopped, and nothing is left of ${j.name}" } else if h.c.kind == .MySql { "Stopped. Some tables of ${j.name} are replaced already" } else { "Stopped, and ${j.name} is as it was" })
+        return
+    }
+    if done.rows > 0 && done.columns.len() == 3 { h.list = bloodql.db.Engines.copy(done.handle); h.rows = done.rows; h.bad = done.written }
+    j.rows = done.affected
+    if !h.restore { j.bytes = done.written }
+    j.state = if done.status == .Ok { .Done } else { .Failed }
+    if h.c.kind == .Sqlite && h.restore && !h.new { h.kept = done.command.clone() }
+    let ok = done.status == .Ok
+    if !ok { j.note = done.failure.message.clone() }
+    let here = connection_id(s) == h.c.id && s.session != 0
+    let restored = h.restore
+    j.back = .Some(move h)
+    let title = job_title(j)
+    let words = job_words(j)
+    s.jobs[i] = move j
+    if done.micros > LONG_JOB { bloodql.db.Engines.told(title, words) }
+    // The open database may be the one that changed.
+    if restored && ok && here { read_anew(mut s) }
+}
+
+/// Reads the list and the open table again, columns included, because a backup may have brought other ones.
+priv fn read_anew(mut s: State) needs { bloodql.db.Engines } {
+    s.map.loaded = false
+    list_tables(mut s)
+    let .Some(i) = s.table else { return }
+    if s.screen != .Data { s.remade = true; return }
+    // What somebody typed is not thrown away.
+    if s.editing || s.edits.len() > 0 || is_other(s) { return }
+    s.fields = []
+    let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i])
+    s.wants_fields = ask(mut s, move work, 5000)
+}
+
+/// What the list of statements that failed needs to know.
+fn back_load(j: Job, h: Rescue) -> Load {
+    Load { look: bloodql.intake.Look { how: bloodql.intake.How { path: j.path.clone(), form: 5 } }, table: bloodql.intake.Table { schema: "", name: j.name.clone() }, c: h.c.clone(), list: h.list, rows: h.rows, bad: h.bad }
+}
+
+/// The way to the database that came back.
+priv fn restored_place(h: Rescue) -> bloodql.connection.Connection {
+    let goal = h.c.clone()
+    if h.c.kind == .Sqlite { goal.file = h.database.clone() } else if !many_databases(h.c.kind) { goal.database = h.database.clone() }
+    goal
+}
+
+/// Whether somebody looks at that database already.
+priv fn is_open(s: State, h: Rescue) -> bool { let goal = restored_place(h); match s.current { .Some(c) => c.kind == goal.kind && c.target() == goal.target() && c.ssh == goal.ssh, .None => false } }
+
+/// Opens the database that came back. One connection of MySQL and ClickHouse sees every database, and the others get
+/// a connection of their own for it, with the same password.
+priv fn show_held(mut s: State, id: u64, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let held: Option<Rescue> = .None
+    for j in s.jobs { if j.id == id { held = j.back.clone() } }
+    let .Some(h) = held else { return }
+    close_job(mut s, id)
+    let goal = restored_place(h)
+    for i in 0..s.connections.len() {
+        if s.connections[i].target() != goal.target() || s.connections[i].kind != goal.kind || s.connections[i].ssh != goal.ssh { continue }
+        react(mut s, .Show(.Data), mut c)
+        if connection_id(s) != s.connections[i].id { react(mut s, .Use(i), mut c) } else { tell(mut s, "${h.database} is in the list of tables") }
+        return
+    }
+    if s.unreadable { tell(mut s, "Your saved connections could not be read, so none is added"); return }
+    goal.id = "${std.Uuid.v4() catch { _ => return }}"
+    goal.name = if h.c.kind == .Sqlite { stem(h.database) } else { h.database.clone() }
+    let list = s.connections.clone()
+    list.push(goal.clone())
+    if !bloodql.store.save(s.folder, list) { tell(mut s, "The connection could not be saved in ${s.folder}"); return }
+    s.connections = move list
+    react(mut s, .Show(.Data), mut c)
+    tell(mut s, "Added ${goal.name} to your databases")
+    let password = known_password(s, h.c.id)
+    if h.c.kind == .Sqlite { enter(mut s, goal, ""); return }
+    if password != "" { keep_password(goal.id, password); enter(mut s, goal, password); return }
+    let ring = bloodql.db.Engines.open(bloodql.db.Kind.Keyring.number(), goal.id, "", "", "", "")
+    s.opening = .Some((ring, goal.clone()))
+    let _ = bloodql.db.run(ring, 1, .Plain, 0, [bloodql.db.Statement { sql: "copy", values: [.Some(h.c.id.clone())] }])
+}
+
+fn held_title(j: Job, h: Rescue) -> str {
+    match j.state { .Going => "${if h.restore { "Restoring" } else { "Backing up" }} ${j.name}", .Stopping => "Stopping", .Done => if h.restore { "Restored ${j.name}" } else if bloodql.backup.on_server(h.c.kind) { "Backed up ${j.name}" } else { last_part(j.path) }, .Failed => "${j.name} was not ${if h.restore { "restored" } else { "backed up" }}" }
+}
+
+fn held_words(j: Job, h: Rescue) -> str {
+    if j.state == .Failed { return j.note.clone() }
+    let lite = h.c.kind == .Sqlite && h.whole == 0
+    let size = if j.bytes > 0 { size_text(j.bytes) } else { "" }
+    if j.state != .Done {
+        if lite || bloodql.backup.on_server(h.c.kind) { return if size == "" { if h.restore { "Reading the backup" } else { "Waiting for the server" } } else { size } }
+        let much = match h.tables { .Some(n) => if j.rows == 0 || n == 0 { "" } else { "${bloodql.data.grouped(std.num.min<u64>(j.rows, n))} of ${how_many(n, "table", "tables")}" }, .None => if j.rows == 0 { "" } else { how_many(j.rows, "table", "tables") } }
+        return if much != "" && size != "" && !h.restore { "$much, $size" } else if much != "" { much } else if size != "" { size } else if h.restore { "Reading the backup" } else { "Reading the structure" }
+    }
+    let much = if j.rows > 0 && !lite { how_many(j.rows, "table", "tables") } else { "" }
+    let all = if h.restore { much } else if much == "" { size } else { "$much, $size" }
+    let out = if all == "" { "Done in ${took_long(j.micros)}" } else { "$all in ${took_long(j.micros)}" }
+    if h.bad > 0 { out.push(". ${how_many(h.bad, "statement", "statements")} failed") }
+    if h.kept != "" && h.restore { out.push(". What was there before is in ${last_part(h.kept)}") }
+    out
+}
+
+fn held_part(j: Job, h: Rescue) -> Option<f32> {
+    if j.state != .Going || j.rows == 0 && j.bytes == 0 { return .None }
+
+    let (a, b) = if h.whole > 0 { (j.bytes, h.whole) } else if h.c.kind == .Sqlite { (j.rows, 1000u64) } else { match h.tables { .Some(n) => (j.rows, n), .None => (0u64, 0u64) } }
+    if b == 0 || a == 0 { return .None }
+    .Some(std.num.min<f32>(a.to_f32() / b.to_f32(), 0.97))
+}
+
+/// What somebody can do once it is over.
+fn held_does(s: State, j: Job, h: Rescue, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let done = j.state == .Done
+    if !done && h.list == 0 { return }
+    let server = bloodql.backup.on_server(h.c.kind)
+    if done && server && !h.restore { return }
+    let opens = done && h.restore && !is_open(s, h)
+    if done && h.restore && !opens && h.list == 0 { return }
+    let id = j.id
+    v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
+        if opens { card_button(mut v, t, "open", "Open it", .Backup(.Show(id))) }
+        if done && !h.restore {
+            card_button(mut v, t, "show", "Show the file", .JobShow(id))
+            card_button(mut v, t, "copy", "Copy path", .JobPath(id))
+        }
+        if h.list != 0 { card_button(mut v, t, "bad", "Show what failed", .Backup(.Failed(id))) }
+    }
+}
+
+test "BACKUP-05 a card says how far a backup is and what came of it" {
+    let c = bloodql.connection.Connection { kind: .Postgres, name: "Shop", host: "localhost", database: "shop" }
+    let h = Rescue { restore: false, c: c.clone(), database: "shop", tables: .Some(42) }
+    let j = Job { id: 1, session: 3, ticket: 2, name: "shop", path: "/home/me/Downloads/shop 2026-12-24.dump", began: 0, back: .Some(h.clone()) }
+    assert job_title(j) == "Backing up shop" && job_words(j) == "Reading the structure" && job_part(j) is .None
+    j.rows = 21
+    j.bytes = 340_000_000
+    assert job_words(j) == "21 of 42 tables, 340 MB" && job_part(j) == .Some(0.5)
+    j.rows = 42
+    assert job_part(j) == .Some(0.97)
+    j.state = .Done
+    j.micros = 1_700_000
+    assert job_title(j) == "shop 2026-12-24.dump" && job_words(j) == "42 tables, 340 MB in 1.7 s"
+    let r = Rescue { restore: true, c: c.clone(), database: "shop_restored", tables: .Some(42), bad: 3 }
+    let k = Job { id: 2, session: 3, ticket: 2, name: "shop_restored", path: "/x/shop.dump", began: 0, back: .Some(r) }
+    assert job_title(k) == "Restoring shop_restored" && job_words(k) == "Reading the backup"
+    k.rows = 42
+    k.state = .Done
+    k.micros = 3_200_000
+    assert job_title(k) == "Restored shop_restored" && job_words(k) == "42 tables in 3.2 s. 3 statements failed"
+    k.state = .Failed
+    k.note = "role \"ana\" does not exist"
+    assert job_title(k) == "shop_restored was not restored" && job_words(k) == "role \"ana\" does not exist"
+}
+
+test "BACKUP-06 only files that can be a backup of this database are listed" {
+    assert can_return(.Postgres, "a.dump") && can_return(.Postgres, "a.SQL.gz") && !can_return(.Postgres, "a.csv") && !can_return(.Postgres, "a.db")
+    assert can_return(.Sqlite, "a.db.before2") && can_return(.Sqlite, "a.sqlite3") && can_return(.MySql, "a.sql") && !can_return(.MySql, "a.db") && can_return(.ClickHouse, "a.zip")
+    assert stem("/x/shop.v2.db") == "shop.v2" && stem(".hidden") == ".hidden" && stem("/x/shop") == "shop"
+}

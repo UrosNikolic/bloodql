@@ -1,0 +1,242 @@
+/// Plans a backup and how it comes back, for the window and for agents. PostgreSQL and MySQL have programs for it,
+/// SQLite copies its file, and ClickHouse does it on its own server. `engines/backup.c` does the work.
+namespace bloodql.backup
+
+@derive(Copy, Eq, Show)
+pub enum What { All, Structure, Rows }
+
+pub fn What.name(w: What) -> str { match w { .All => "Everything", .Structure => "Only the structure", .Rows => "Only the rows" } }
+
+/// What can be left out of a backup of this database.
+pub fn whats(kind: bloodql.db.Kind) -> Vec<What> { match kind { .Postgres | .MySql => [.All, .Structure, .Rows], .ClickHouse => [.All, .Structure], _ => [.All] } }
+
+pub struct Plan {
+    pub kind: bloodql.db.Kind
+    pub database: str
+    pub path: str
+    /// PostgreSQL can write SQL that anybody can read, instead of its smaller archive.
+    pub plain: bool = false
+    pub what: What = .All
+    /// The folder of the programs, or empty to look where they usually are.
+    pub tools: str = ""
+    /// The program that was found, whose version decides what it can be told.
+    pub version: str = ""
+}
+
+/// The program that a server needs, and how both sides call themselves.
+pub struct Tool { pub path: str = "", pub version: str = "", pub server: str = "", pub fits: bool = false }
+
+/// What is known about a file before it is brought back.
+pub struct Inside {
+    pub kind: str = ""
+    pub database: str = ""
+    pub version: str = ""
+    pub tables: Option<u64> = .None
+    pub made: str = ""
+    /// The last line of the program that wrote it is missing.
+    pub cut: bool = false
+    /// A database that the file chooses by itself.
+    pub chooses: str = ""
+    /// Owners that this server does not have.
+    pub strangers: str = ""
+}
+
+pub struct Back {
+    pub kind: bloodql.db.Kind
+    pub path: str
+    pub inside: Inside
+    pub database: str
+    pub new: bool = true
+    /// Owners and rights are left out.
+    pub bare: bool = false
+    pub tools: str = ""
+}
+
+fn values(list: [str]) -> Vec<Option<str>> { let out: Vec<Option<str>> = []; for one in list { out.push(.Some(one.clone())) }; out }
+
+fn command(name: str, list: [str]) -> bloodql.db.Statement { bloodql.db.Statement { sql: name.clone(), values: values(list) } }
+
+/// What a backup of this database is called at its end.
+pub fn ending(kind: bloodql.db.Kind, plain: bool) -> str { match kind { .Postgres => if plain { "sql" } else { "dump" }, .MySql => "sql", .ClickHouse => "zip", _ => "db" } }
+
+/// Whether the server keeps the backup itself, so that its place is no file here.
+pub fn on_server(kind: bloodql.db.Kind) -> bool { kind == .ClickHouse }
+
+/// The program that makes backups of this server, and its name elsewhere.
+pub fn program(kind: bloodql.db.Kind) -> str { match kind { .Postgres => "pg_dump", .MySql => "mysqldump", _ => "" } }
+
+/// Asks which program there is for this server. Only for those that need one.
+pub fn find(kind: bloodql.db.Kind, tools: str) -> bloodql.db.Statement { command("find", [tools.clone(), program(kind), if kind == .MySql { "mariadb-dump" } else { "" }]) }
+
+pub fn found(done: bloodql.db.Outcome) -> Tool needs { bloodql.db.Engines } {
+    Tool { path: bloodql.db.cell(done.handle, 0, 0) ?? "", version: bloodql.db.cell(done.handle, 0, 1) ?? "", server: bloodql.db.cell(done.handle, 0, 2) ?? "", fits: bloodql.db.cell(done.handle, 0, 3) == .Some("yes") }
+}
+
+/// Why this program cannot back up that server, in words, or nothing.
+pub fn missing(kind: bloodql.db.Kind, t: Tool) -> str {
+    let name = program(kind)
+    if t.fits { return "" }
+    let whole = std.text.split(t.server, ".")[0].clone()
+    if t.path == "" { "There is no $name on this computer. Install ${if kind == .Postgres { "the PostgreSQL $whole client" } else { "the MySQL client" }}, or say where it is." } else { "$name ${t.version} is older than the server, which is ${t.server}. A backup needs $name ${if kind == .Postgres { whole } else { t.server }} or newer." }
+}
+
+/// The first number of a version.
+fn major(version: str) -> u64 { std.num.parse_u64(std.text.split(version, ".")[0]) catch { _ => 0 } }
+
+fn ticks(name: str) -> str { "`${std.text.replace(std.text.replace(name, "\\", "\\\\"), "`", "\\`")}`" }
+
+fn quoted(text: str) -> str { "'${std.text.replace(std.text.replace(text, "\\", "\\\\"), "'", "\\'")}'" }
+
+/// Where ClickHouse puts it. A bucket or a disk is written out, and anything else is a file in its folder.
+pub fn place(path: str) -> str {
+    let p = std.text.trim(path)
+    for one in ["S3(", "Disk(", "AzureBlobStorage(", "File("] { if std.text.starts_with(p, one) && std.text.ends_with(p, ")") { return p.clone() } }
+    "File(${quoted(p)})"
+}
+
+pub fn save(p: Plan) -> Vec<bloodql.db.Statement> {
+    match p.kind {
+        .Postgres => {
+            let list: Vec<str> = [p.path.clone(), p.tools.clone(), "pg_dump", "", "dumping contents of table", if p.plain { "--format=plain" } else { "--format=custom" }, "--verbose", "--no-password"]
+            if p.what == .Structure { list.push("--schema-only") }
+            if p.what == .Rows { list.push("--data-only") }
+            // Six times faster than the usual way, and what it writes is as small.
+            if !p.plain && major(p.version) >= 16 { list.push("--compress=zstd:3") }
+            list.push("--file=%")
+            [command("save", list)]
+        }
+        .MySql => {
+            let list: Vec<str> = [p.path.clone(), p.tools.clone(), "mysqldump", "mariadb-dump", "Sending SELECT query", "--single-transaction", "--quick", "--hex-blob", "--verbose", "--no-tablespaces", "--loose-set-gtid-purged=OFF", "--loose-column-statistics=0"]
+            if p.what == .Structure { list.push("--no-data") }
+            if p.what == .Rows { list.push("--no-create-info"); list.push("--skip-triggers") } else { list.push("--routines"); list.push("--events"); list.push("--triggers") }
+            for one in ["--result-file=%", "--", p.database.clone()] { list.push(one.clone()) }
+            [command("save", list)]
+        }
+        .ClickHouse => [command("save", []), bloodql.db.Statement.of("backup database ${ticks(p.database)} to ${place(p.path)} settings structure_only=${p.what == .Structure}")]
+        _ => [command("save", [p.path.clone()])]
+    }
+}
+
+pub fn look(path: str, tools: str) -> bloodql.db.Statement { command("look", [path.clone(), tools.clone()]) }
+
+pub fn looked(done: bloodql.db.Outcome) -> Inside needs { bloodql.db.Engines } {
+    Inside {
+        kind: bloodql.db.cell(done.handle, 0, 0) ?? "", database: bloodql.db.cell(done.handle, 0, 1) ?? "", version: bloodql.db.cell(done.handle, 0, 2) ?? ""
+        tables: match bloodql.db.cell(done.handle, 0, 3) { .Some(n) => if n == "" { .None } else { .Some(std.num.parse_u64(n) catch { _ => 0 }) }, .None => .None }
+        made: bloodql.db.cell(done.handle, 0, 4) ?? "", cut: bloodql.db.cell(done.handle, 0, 5) == .Some("no"), chooses: bloodql.db.cell(done.handle, 0, 6) ?? "", strangers: bloodql.db.cell(done.handle, 0, 7) ?? ""
+    }
+}
+
+/// Why this file cannot go into that kind of database, or nothing.
+pub fn wrong(kind: bloodql.db.Kind, i: Inside) -> str {
+    let archive = i.kind == "archive"
+    if archive && kind != .Postgres { return "This is a backup of PostgreSQL." }
+    if i.kind == "sqlite" && kind != .Sqlite { return "This is a SQLite database. Open it as one, and copy its tables from there." }
+    if kind == .Postgres && i.chooses != "" { return "This file makes the database ${i.chooses} and connects to it by itself, which only psql can do. Leave out --create when it is made." }
+    ""
+}
+
+pub fn restore(b: Back) -> Vec<bloodql.db.Statement> {
+    let new = if b.new { "new" } else { "old" }
+    if b.kind == .ClickHouse {
+        // Every table gets the name of the new database, in views too.
+        let from = b.inside.database
+        return [command("restore", []), bloodql.db.Statement.of("restore database ${ticks(from)}${if from == b.database { "" } else { " as ${ticks(b.database)}" }} from ${place(b.path)} settings structure_only=false")]
+    }
+    let own = b.inside.chooses != ""
+    let list: Vec<str> = [b.path.clone(), b.tools.clone(), if own { "" } else { b.database.clone() }, new, if b.bare { "yes" } else { "" }]
+    if b.inside.kind == "sqlite" { return [command("restore", list)] }
+    if b.inside.kind == "archive" {
+        list.push("--file=-")
+        if !b.new { list.push("--clean"); list.push("--if-exists") }
+    }
+    // A new database can keep what fits, as nothing in it was there before. An old one changes as a whole or not at all.
+    [command("restore", list), bloodql.db.Statement { sql: b.path.clone(), values: bloodql.intake.how_values(bloodql.intake.How { path: b.path.clone(), form: 5 }, if b.new { "1" } else { "0" }) }]
+}
+
+/// The databases on a server, or the backups it knows, newest first.
+pub fn databases_sql(kind: bloodql.db.Kind) -> str {
+    match kind {
+        .Postgres => "select datname from pg_database where not datistemplate and datallowconn order by datname"
+        .MySql => "select schema_name from information_schema.schemata where schema_name not in ('information_schema', 'performance_schema', 'sys', 'mysql') order by schema_name"
+        .ClickHouse => "select name from system.databases where lower(name) not in ('information_schema', 'system') order by name"
+        _ => ""
+    }
+}
+
+pub const SERVER_BACKUPS: str = "select name, toUnixTimestamp(max(end_time)) as made, max(compressed_size) from merge('system', '^(backups|backup_log)$$') where status = 'BACKUP_CREATED' group by name order by made desc limit 300"
+
+/// `File('orders.zip')` as somebody would type it.
+pub fn server_name(name: str) -> str {
+    if !std.text.starts_with(name, "File('") || !std.text.ends_with(name, "')") { return name.clone() }
+    let bare = name[6..name.len() - 2].clone()
+    std.text.replace(std.text.replace(bare, "\\'", "'"), "\\\\", "\\")
+}
+
+/// The database a backup was made of, from the name this app gives it, such as `shop 2026-12-24 2.zip`.
+pub fn named_after(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    let name = parts[parts.len() - 1].clone()
+    let cut = name.len()
+    for i in 0..name.len() { if name.byte(i) == '.' { cut = i } }
+    let stem = name[0..cut].clone()
+    for i in 0..stem.len() {
+        if i + 11 > stem.len() || stem.byte(i) != ' ' { continue }
+        let day = true
+        for k in 0..10u64 { let c = stem.byte(i + 1 + k); if (k == 4 || k == 7) != (c == '-') || c != '-' && (c < '0' || c > '9') { day = false } }
+        if day { return stem[0..i].clone() }
+    }
+    stem
+}
+
+pub fn there(name: str, all: [str]) -> bool { for one in all { if std.text.lower(one) == std.text.lower(name) { return true } }; false }
+
+/// A name that is still free, for a database that comes back beside the one it was made of.
+pub fn free_name(want: str, taken: [str]) -> str {
+    if want != "" && !there(want, taken) { return want.clone() }
+    let base = "${if want == "" { "restored" } else { "${want}_restored" }}"
+    let out = base.clone()
+    let n = 2u64
+    while there(out, taken) { out = "${base}_$n"; n += 1 }
+    out
+}
+
+test "BACKUP-01 each database is backed up in its own way" {
+    let one = save(Plan { kind: .Postgres, database: "shop", path: "/x/shop.dump", version: "18.7" })
+    assert one.len() == 1 && one[0].sql == "save" && std.Vec.contains(one[0].values, .Some("--compress=zstd:3")) && std.Vec.contains(one[0].values, .Some("--format=custom"))
+    let old = save(Plan { kind: .Postgres, database: "shop", path: "/x/shop.sql", version: "15.2", plain: true, what: .Structure })
+    assert !std.Vec.contains(old[0].values, .Some("--compress=zstd:3")) && std.Vec.contains(old[0].values, .Some("--schema-only")) && std.Vec.contains(old[0].values, .Some("--format=plain"))
+    let my = save(Plan { kind: .MySql, database: "-shop", path: "/x/shop.sql", what: .Rows })
+    let last = my[0].values.len() - 1
+    // A name that begins like an option stays a name.
+    assert my[0].values[last] == .Some("-shop") && my[0].values[last - 1] == .Some("--") && std.Vec.contains(my[0].values, .Some("--no-create-info")) && !std.Vec.contains(my[0].values, .Some("--routines"))
+    assert save(Plan { kind: .ClickHouse, database: "a`b", path: "o'k.zip" })[1].sql == "backup database `a\\`b` to File('o\\'k.zip') settings structure_only=false"
+    assert place("S3('https://x/y', 'k', 's')") == "S3('https://x/y', 'k', 's')" && place("Disk notes.zip") == "File('Disk notes.zip')"
+    assert save(Plan { kind: .Sqlite, database: "", path: "/x/a.db" })[0].values.len() == 1
+}
+
+test "BACKUP-02 a program that is too old or missing is said in words" {
+    assert missing(.Postgres, Tool { path: "/usr/bin/pg_dump", version: "18.7", server: "18.2", fits: true }) == ""
+    assert missing(.Postgres, Tool { path: "/usr/bin/pg_dump", version: "18.7", server: "19.0" }) == "pg_dump 18.7 is older than the server, which is 19.0. A backup needs pg_dump 19 or newer."
+    assert missing(.Postgres, Tool { server: "17.2" }) == "There is no pg_dump on this computer. Install the PostgreSQL 17 client, or say where it is."
+    assert missing(.MySql, Tool { server: "9.7.4" }) == "There is no mysqldump on this computer. Install the MySQL client, or say where it is."
+}
+
+test "BACKUP-03 a restore goes into a new database, or replaces the old one as a whole" {
+    let from = Inside { kind: "archive", database: "shop" }
+    let new = restore(Back { kind: .Postgres, path: "/x/shop.dump", inside: from.clone(), database: "shop_restored", bare: true })
+    assert new.len() == 2 && new[0].values[3] == .Some("new") && new[0].values[4] == .Some("yes") && !std.Vec.contains(new[0].values, .Some("--clean")) && new[1].values[6] == .Some("1")
+    let old = restore(Back { kind: .Postgres, path: "/x/shop.dump", inside: from.clone(), database: "shop", new: false })
+    assert old[0].values[3] == .Some("old") && std.Vec.contains(old[0].values, .Some("--clean")) && old[1].values[6] == .Some("0")
+    // A file of all databases says itself where everything goes.
+    assert restore(Back { kind: .MySql, path: "/x/all.sql", inside: Inside { kind: "sql", chooses: "shop" }, database: "shop" })[0].values[2] == .Some("")
+    assert restore(Back { kind: .ClickHouse, path: "shop.zip", inside: Inside { database: "shop" }, database: "shop2" })[1].sql == "restore database `shop` as `shop2` from File('shop.zip') settings structure_only=false"
+    assert restore(Back { kind: .Sqlite, path: "/x/a.db", inside: Inside { kind: "sqlite" }, database: "/x/b.db" }).len() == 1
+    assert wrong(.MySql, from) != "" && wrong(.Postgres, from) == "" && wrong(.Postgres, Inside { kind: "sql", chooses: "shop" }) != "" && wrong(.Postgres, Inside { kind: "sqlite" }) != ""
+}
+
+test "BACKUP-04 names of backups and of databases that come back" {
+    assert named_after("/x/shop 2026-12-24.dump") == "shop" && named_after("my shop 2026-12-24 2.zip") == "my shop" && named_after("shop.v2.zip") == "shop.v2" && named_after("a 12.zip") == "a 12"
+    assert free_name("shop", ["other"]) == "shop" && free_name("shop", ["Shop"]) == "shop_restored" && free_name("shop", ["shop", "shop_restored"]) == "shop_restored_2" && free_name("", []) == "restored"
+    assert server_name("File('a b.zip')") == "a b.zip" && server_name("S3('x')") == "S3('x')"
+}

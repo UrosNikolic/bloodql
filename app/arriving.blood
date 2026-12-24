@@ -30,6 +30,8 @@ pub struct Bring {
     problem: str = ""
     /// The rows come from another table instead of a file.
     copy: Option<Copying> = .None
+    /// The file is a backup, and what is known about bringing it back.
+    back: Option<Returning> = .None
 }
 
 /// What an import needs to be started again, and to show its table.
@@ -72,7 +74,8 @@ pub fn can_read(name: str) -> bool {
 }
 
 /// The files of a folder that can be read, the newest first, and then the folders in it.
-priv fn list_folder(folder: str) -> Vec<Listed> needs { std.sys.Fs } {
+/// The files of a folder that can be imported, or those that can be a backup of one kind of database.
+fn list_folder(folder: str, backup: Option<bloodql.db.Kind>) -> Vec<Listed> needs { std.sys.Fs } {
     let files: Vec<Listed> = []
     let folders: Vec<Listed> = []
     let all = std.sys.Fs.list(if folder == "" { "/" } else { folder.clone() }) catch { _ => return [] }
@@ -80,7 +83,7 @@ priv fn list_folder(folder: str) -> Vec<Listed> needs { std.sys.Fs } {
     for e in all {
         if std.text.starts_with(e.name, ".") { continue }
         if e.kind == .Dir { folders.push(Listed { name: e.name.clone(), folder: true }); continue }
-        let known = can_read(e.name)
+        let known = match backup { .Some(kind) => can_return(kind, e.name), .None => can_read(e.name) }
         // A link can lead to a folder, and only a look at it says so.
         if !known && e.kind == .File { continue }
         let is = std.sys.Fs.stat("$folder/${e.name}") catch { _ => continue }
@@ -96,7 +99,7 @@ priv fn list_folder(folder: str) -> Vec<Listed> needs { std.sys.Fs } {
 }
 
 /// The part of a path up to its last line, and what stands behind that.
-priv fn cut_path(path: str) -> (str, str) {
+fn cut_path(path: str) -> (str, str) {
     let at = path.len()
     while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
     if at == 0 { return ("", path.clone()) }
@@ -141,7 +144,7 @@ fn bring_open(mut s: State, into: Option<u64>) needs { std.sys.Fs } {
     let to = ""
     if into is .Some(i) { if i < s.has.objects.len() { let o: view bloodql.catalog.Object = s.has.objects[i]; to = if o.schema == "" || o.schema == first_schema(s) { o.name.clone() } else { "${o.schema}.${o.name}" } } }
     s.pop = .None
-    s.bring = .Some(Bring { path: "${short_path(folder, s.home)}/", folder: folder.clone(), listed: list_folder(folder), to: to.clone(), asked: to != "" })
+    s.bring = .Some(Bring { path: "${short_path(folder, s.home)}/", folder: folder.clone(), listed: list_folder(folder, .None), to: to.clone(), asked: to != "" })
 }
 
 /// Lists another folder once the path leads there.
@@ -166,7 +169,9 @@ fn bring_path(mut s: State, text: str) needs { std.sys.Fs } {
     b.top = 0.0
     b.problem = ""
     let folder = cut_path(whole_path(s, b.path)).0
-    if folder != b.folder { b.listed = list_folder(folder); b.folder = move folder }
+    // A server lists its own backups, and there are no folders to go through.
+    let kind: Option<bloodql.db.Kind> = match b.back { .Some(r) => .Some(r.c.kind), .None => .None }
+    if folder != b.folder && !(match kind { .Some(k) => bloodql.backup.on_server(k), .None => false }) { b.listed = list_folder(folder, kind); b.folder = move folder }
     s.bring = .Some(move b)
 }
 
@@ -183,7 +188,9 @@ priv fn bring_look(mut s: State, how: bloodql.intake.How) needs { bloodql.db.Eng
 /// Goes into a folder or takes a file.
 priv fn bring_pick(mut s: State, name: str, folder: bool) needs { bloodql.db.Engines, std.sys.Fs } {
     let .Some(b) = s.bring else { return }
+    if b.back is .Some(r) { if bloodql.backup.on_server(r.c.kind) { bring_path(mut s, name); back_look(mut s, name); return } }
     let path = "${b.folder}/$name"
+    if b.back is .Some(_) && (!folder || (std.sys.Fs.exists("$path/toc.dat") catch { _ => false })) { bring_path(mut s, short_path(path, s.home)); back_look(mut s, path); return }
     if folder { bring_path(mut s, "${short_path(path, s.home)}/"); return }
     bring_path(mut s, short_path(path, s.home))
     bring_look(mut s, bloodql.intake.How { path: move path })
@@ -198,14 +205,17 @@ priv fn bring_enter(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std
     let .Some(b) = s.bring else { return }
     if b.look is .Some(_) { bring_go(mut s); return }
     if b.wants != 0 { return }
+    if b.back is .Some(r) { if r.inside is .Some(_) { return }; if bloodql.backup.on_server(r.c.kind) { let now = listed_now(s, b); let name = if b.at < now.len() { now[b.at].name.clone() } else { std.text.trim(b.path).clone() }; if name != "" { back_look(mut s, name) }; return } }
     let path = whole_path(s, b.path)
     // A whole path wins over the first line of the list.
     if cut_path(path).1 != "" { if is_folder(path) is .Some(folder) {
-        if folder { let to = "${short_path(path, s.home)}/"; bring_path(mut s, to) } else { bring_look(mut s, bloodql.intake.How { path: path.clone() }) }
+        if folder { let to = "${short_path(path, s.home)}/"; bring_path(mut s, to) } else if b.back is .Some(_) { back_look(mut s, path) } else { bring_look(mut s, bloodql.intake.How { path: path.clone() }) }
         return
     } }
     let now = listed_now(s, b)
     if b.at < now.len() { let one = now[b.at].clone(); bring_pick(mut s, one.name, one.folder); return }
+    // An empty folder says so itself.
+    if cut_path(path).1 == "" { return }
     let new = b.clone()
     new.problem = "There is no file ${short_path(path, s.home)}."
     s.bring = .Some(move new)
@@ -286,7 +296,9 @@ fn change_bring(mut s: State, change: |mut Bring| -> ()) {
 fn bring_filled(mut s: State, slot: Slot, text: str) needs { bloodql.db.Engines, std.sys.Fs } {
     match slot {
         .BringPath => bring_path(mut s, text)
+        .BackFrom => change_back(mut s) { mut r => if r.inside is .Some(i) { let j = i.clone(); j.database = text.clone(); r.inside = .Some(move j) } }
         .BringTable => {
+            if s.bring is .Some(b) { if b.back is .Some(_) { change_bring(mut s) { mut b => b.to = text.clone(); b.named = false }; change_back(mut s) { mut r => r.sure = false }; return } }
             let .Some(old) = s.bring else { return }
             let b = old.clone()
             b.to = text.clone()
@@ -313,7 +325,7 @@ fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodq
     match step {
         .Open => { bring_open(mut s, .None); c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
         .Into(i) => { bring_open(mut s, .Some(i)); c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
-        .Focus => { if s.bring is .Some(b) { if b.look is .None { c.focus(ui.key("root").child("bring-place").child("bring").child("file").child("path").child("box").child("text")) } } }
+        .Focus => { if s.bring is .Some(b) { if b.look is .None && (match b.back { .Some(r) => r.inside is .None, .None => true }) { c.focus(ui.key("root").child("bring-place").child("bring").child("file").child("path").child("box").child("text")) } } }
         .Pick(i) => { if s.bring is .Some(b) { let now = listed_now(s, b); if i < now.len() { let one = now[i].clone(); bring_pick(mut s, one.name, one.folder) } }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
         .Move(by) => {
             let .Some(b) = s.bring else { return }
@@ -332,7 +344,7 @@ fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodq
         .Wheel(by) => { if s.bring is .Some(b) { let n = listed_now(s, b).len(); let fit = bring_rows(s.win.h); change_bring(mut s) { mut b => b.top = std.f32.clamp(b.top + by / FILE_ROW, 0.0, if n > fit { (n - fit).to_f32() } else { 0.0 }) } } }
         .Enter => bring_enter(mut s)
         .Up => { if s.bring is .Some(b) { let up = cut_path(b.folder).0; let to = "${short_path(up, s.home)}/"; bring_path(mut s, to) }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
-        .Back => { change_bring(mut s) { mut b => b.look = .None; b.wants = 0; b.wants_fields = 0; b.old = .None; b.goes = []; if !b.asked { b.to = "" }; b.path = "${short_path(b.folder, "")}/" }; if s.bring is .Some(b) { let to = "${short_path(b.folder, s.home)}/"; bring_path(mut s, to) }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
+        .Back => { change_bring(mut s) { mut b => b.look = .None; b.wants = 0; b.wants_fields = 0; b.old = .None; b.goes = []; if !b.asked { b.to = "" }; b.path = "${short_path(b.folder, "")}/" }; change_back(mut s) { mut r => r.inside = .None; r.sure = false; r.owned = false; r.bare = false }; if s.bring is .Some(b) { let to = "${short_path(b.folder, s.home)}/"; bring_path(mut s, to) }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
         .Column(i) => change_bring(mut s) { mut b =>
             if i < b.goes.len() {
                 // For a table that is there, taking a column in means saying where it goes.
@@ -485,7 +497,7 @@ fn load_does(s: State, j: Job, w: Load, t: bloodql.theme.Theme, mut v: ui.View<M
     }
 }
 
-fn load_of(s: State, id: u64) -> Option<(Job, Load)> { for j in s.jobs { if j.id == id { if j.load is .Some(w) { return .Some((j.clone(), w.clone())) } } }; .None }
+fn load_of(s: State, id: u64) -> Option<(Job, Load)> { for j in s.jobs { if j.id == id { if j.back is .Some(h) { return .Some((j.clone(), back_load(j, h))) }; if j.load is .Some(w) { return .Some((j.clone(), w.clone())) } } }; .None }
 
 fn save_misfits(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     let .Some(id) = s.misfits else { return }

@@ -99,7 +99,7 @@ pub enum Msg {
     Follow, FollowField(u64), GoBack, Tip(Option<Tip>)
     Menu { about: Subject, x: f32, y: f32 }, MenuPick(u64), MenuStep(i64), MenuWheel(f32), MenuType(str), MenuEnter, MenuClose, FocusMenu, Switcher
     Mark(bool, u64, bool), DeleteMarked, OpenMarked, DeleteOne(bool, u64), Duplicate(bool, u64), CopyQuery(u64), Put(str), NewWith(str), ForgetRun(u64), ClearHistory
-    Versions(u64), GoneOpen, PastShow(u64), PastStep(i64), PastBack, PastCopy, PastFocus, Belongs(u64, str), RunOn(u64, u64), NoteOf(u64), ExportQuery(u64), SendOpen, SendColumn(u64), SendGo, SendWheel(f32, f32), JobStep, JobStop(u64), JobClose(u64), JobShow(u64), JobPath(u64), JobOver(u64), Bring(BringStep)
+    Versions(u64), GoneOpen, PastShow(u64), PastStep(i64), PastBack, PastCopy, PastFocus, Belongs(u64, str), RunOn(u64, u64), NoteOf(u64), ExportQuery(u64), SendOpen, SendColumn(u64), SendGo, SendWheel(f32, f32), JobStep, JobStop(u64), JobClose(u64), JobShow(u64), JobPath(u64), JobOver(u64), Bring(BringStep), Backup(BackStep), IntoTyped(ui.FieldChange)
     Folder(u64), FolderName(u64), FolderNew(Option<u64>), FolderQuery(u64), FolderGone(u64), Seek(str), SeekFocus, ShelfHold(u64, f32), ShelfDrag(f32), ShelfDrop, ShelfLet, MoveTo(u64, Option<u64>), MoveNew(u64)
     Retitle(bool, u64), NameTyped(ui.FieldChange), SnippetNew(bool), SnippetPut(u64), RetitleDone, RetitleStop, FocusRetitle, TakeBack, UndoneOver(u64), OnlyValue(bool), Narrow(str), SortBy(u64, Sort), GoColumn(u64), CloseOthers(u64, bool), CodeBoard
     /// The tabs of open queries.
@@ -305,6 +305,9 @@ pub struct State {
     /// How rows leave for a file, while it is being decided, and the work that goes on by itself.
     send: Option<Send> = .None
     bring: Option<Bring> = .None
+    backing: Option<Backing> = .None
+    /// A connection that opens as soon as the keyring has its password.
+    opening: Option<(u64, bloodql.connection.Connection)> = .None
     /// The connection somebody last copied a table to.
     copied_to: str = ""
     /// The import whose rows that did not fit are shown.
@@ -343,6 +346,8 @@ pub struct State {
     /// Where the table of a query stood before its rows were read again.
     back_to: Option<(i64, f32, u64, u64, u32, u64)> = .None
     stale: bool = false
+    /// The database behind the open table was replaced while somebody was elsewhere.
+    remade: bool = false
     paste: bool = false
     /// Changes that wait for review, of every connection.
     edits: Vec<bloodql.edits.Edit> = []
@@ -412,6 +417,9 @@ pub struct State {
     carried: Option<Held> = .None
     /// The name that is being changed, with its own selection.
     name_box: ui.TextField = ui.TextField {}
+    /// The name a backup comes back under. It is selected when it first shows, so typing replaces it.
+    into_box: ui.TextField = ui.TextField {}
+    into_new: bool = false
     /// Earlier versions or deleted queries, while they are looked at.
     rewind: Option<Rewind> = .None
     runs: Vec<bloodql.library.Run> = []
@@ -1161,7 +1169,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         if s.round && !s.boards.wall { round_corner(t, mut v) }
         if s.reading is .Some(r) { reading_sheet(s, r, t, mut v) }
         if s.hint is .Some(h) { if s.screen == .Queries && !covered(s) { offer_box(s, h, t, mut v) } }
-        if s.pop is .Some(p) { if s.bring is .None { menu(s, p, t, mut v) } }
+        if s.pop is .Some(p) { if s.bring is .None && s.backing is .None { menu(s, p, t, mut v) } }
         if s.tip is .Some(tip) { if s.pop is .None { tip_box(tip, t, mut v) } }
         if s.marks.shows is .Some(one) { if s.screen == .Queries && s.pop is .None && s.hint is .None && !covered(s) { spot_box(s, one, t, mut v) } }
         if covered(s) {
@@ -1171,6 +1179,10 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         }
         if s.rewind is .Some(r) { past_sheet(s, r, t, mut v) }
         if s.send is .Some(m) { send_sheet(s, m, t, mut v) }
+        if s.backing is .Some(b) {
+            backup_sheet(s, b, t, mut v)
+            if s.pop is .Some(p) { menu(s, p, t, mut v) }
+        }
         if s.misfits is .Some(id) { misfit_sheet(s, id, t, mut v) }
         if s.bring is .Some(b) {
             bring_sheet(s, b, t, mut v)
@@ -1189,7 +1201,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         v.key(.Up, ui.Mods {}, .MenuStep(-1))
         return
     }
-    if s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.misfits is .Some(_) {
+    if s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.misfits is .Some(_) {
         v.key(.Escape, ui.Mods {}, .Close)
         return
     }
@@ -1366,7 +1378,7 @@ priv fn message(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
 }
 
 /// Whether a sheet lies over the window.
-fn covered(s: State) -> bool { s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.misfits is .Some(_) || s.settings || s.review || s.form is .Some(_) || s.plan is .Some(_) || s.sheet || s.confirm || asks_now(s) }
+fn covered(s: State) -> bool { s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.misfits is .Some(_) || s.settings || s.review || s.form is .Some(_) || s.plan is .Some(_) || s.sheet || s.confirm || asks_now(s) }
 
 /// The icon of a button, by what it does. Buttons that only say yes or no have none.
 fn button_icon(name: str) -> Option<bloodql.icons.Icon> {

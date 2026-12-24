@@ -424,7 +424,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | I2 | Bad rows are listed with line number and reason. Skip them or stop is a choice. | A failed import into PostgreSQL or SQLite leaves nothing behind. |
 | I3 | Export a table, a selection or a result as CSV, TSV, JSON, JSON lines, Parquet, Excel, Markdown or SQL. | 10 million rows export without memory growing. |
 | I4 | Copy a table between connections, including between engines, with a type mapping you can change. | PostgreSQL to ClickHouse and SQLite to PostgreSQL are both tested. |
-| I5 | Back up and restore with `pg_dump` and `pg_restore`, `mysqldump`, SQLite's own backup, and ClickHouse `BACKUP`. | The app checks that tool and server versions match. |
+| I5 | Back up and restore with `pg_dump` and `pg_restore`, `mysqldump`, SQLite's own backup, and ClickHouse `BACKUP`. A restore makes a new database unless told otherwise. | The app checks that tool and server versions match. Stopping leaves no half file and no half database. |
 | I6 | Long jobs show progress, can be cancelled, and keep running when you switch tabs. | A notification says when they finish. |
 
 ## Looking after the server

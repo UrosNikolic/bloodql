@@ -1,5 +1,6 @@
 // Takes a file of SQL apart and runs it. It knows quotes, comments, the bodies of functions and triggers, the
 // delimiters of MySQL, and the rows that pg_dump writes between statements.
+#include "cross.h"
 #include "script.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -55,6 +56,12 @@ static size_t take_rows(Script *c, char *data, size_t n, bool last) {
         }
         c->line++;
         p = stop + 1;
+    }
+    if (last && c->engine == 'p') {
+        // Without that line nobody knows how many rows are missing.
+        source_fail(c->src, "The file ends in the middle of the rows of a table, so its end is missing.");
+        c->src->line = c->line;
+        return n;
     }
     if (p > data || last) if (!c->data(c, data, (size_t)(p - data), last)) c->src->stopped = true;
     if (last) c->copying = false;
@@ -202,7 +209,7 @@ typedef struct {
     char engine;
     // Everything goes in together, or each statement for itself with what fails left out.
     bool skip, open;
-    uint64_t done, bads, failed;
+    uint64_t done, bads, failed, tables;
     Buf list;
     bool dead;
 } Run;
@@ -237,17 +244,49 @@ static bool failed(Run *u, const char *sql, size_t n, uint64_t line) {
     return true;
 }
 
+static bool about_people(const char *sql, size_t n) {
+    if (is_word(sql, "grant") || is_word(sql, "revoke") || is_word(sql, "alter default privileges")) return true;
+    if (!is_word(sql, "alter")) return false;
+    // It stands at the very end, where no name in quotes can be mistaken for it.
+    const char *own = NULL;
+    for (const char *p = sql; (p = strcasestr(p, " owner to ")); p++) own = p;
+    return own && !memchr(own, ';', n - (size_t)(own - sql));
+}
+
+// A newer pg_dump turns off what this server does not have. Then it is off already.
+static bool turns_off_unknown(Run *u, const char *sql) {
+    char name[64];
+    const char *p = sql + 3;
+    while (isspace((unsigned char)*p)) p++;
+    size_t n = 0;
+    while (n < sizeof name - 1 && letter(p[n])) { name[n] = p[n]; n++; }
+    name[n] = 0;
+    for (p += n; *p == ' ' || *p == '='; p++) {}
+    if (!n || (strcmp(p, "0") && strcasecmp(p, "off") && strcasecmp(p, "false"))) return false;
+    char ask[160];
+    snprintf(ask, sizeof ask, "select 1 where current_setting('%s', true) is null", name);
+    Statement st = { .sql = ask, .expected = -1 };
+    Request q = { .max_rows = 1 };
+    Result *r = result_new();
+    u->s->engine->loader->statement(u->s, &q, &st, r);
+    bool unknown = r->status == BQL_OK && r->rows == 1;
+    result_drop(r);
+    return unknown;
+}
+
 static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
     Run *u = c->arg;
     Session *s = u->s;
     if (s->cancelled) return false;
-    s->seen_rows = u->done;
+    s->seen_rows = u->q->backup ? u->tables : u->done;
     if (*sql == '\\') {
         static const char *const fine[] = { "\\restrict", "\\unrestrict", "\\encoding", "\\echo", "\\pset", "\\timing", "\\set", "\\unset", "\\qecho" };
         for (size_t i = 0; i < sizeof fine / sizeof *fine; i++) if (!strncmp(sql, fine[i], strlen(fine[i]))) return true;
         result_fail(u->r, BQL_ERROR, "This line is a command for psql, and not SQL.");
         return failed(u, sql, n, line);
     }
+    if (u->q->bare && about_people(sql, n)) return true;
+    if (u->engine == 'p' && is_word(sql, "set") && turns_off_unknown(u, sql)) return true;
     bool ours = !u->skip && (u->engine == 'p' || u->engine == 's');
     if (ours) {
         // It all stays one transaction, also where the file has its own. SQLite only listens to a PRAGMA outside of one.
@@ -274,6 +313,7 @@ static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
     }
     if (!raw_run(u, sql)) return failed(u, sql, n, line);
     u->done++;
+    if (u->engine != 'p' && is_word(sql, "create")) { const char *p = sql + 6; while (isspace((unsigned char)*p)) p++; u->tables += is_word(p, "table"); }
     return true;
 }
 
@@ -281,7 +321,7 @@ static bool some_rows(Script *c, const char *data, size_t n, bool done) {
     Run *u = c->arg;
     if (u->s->cancelled) return false;
     if (u->dead) { if (done) u->dead = false; return true; }
-    if (u->s->engine->loader->copied(u->s, data, n, done, false, u->r)) { if (done) u->done++; return true; }
+    if (u->s->engine->loader->copied(u->s, data, n, done, false, u->r)) { if (done) { u->done++; u->tables++; } return true; }
     u->dead = !done;
     return failed(u, "COPY", 4, c->first);
 }
@@ -308,7 +348,9 @@ void script_run(Session *s, Request *q, Result *r) {
     }
     if (src->problem) {
         char why[600];
-        snprintf(why, sizeof why, "Line %llu. %s", (unsigned long long)(src->line ? src->line : 1), src->problem);
+        // The lines of a backup that is read through a pipe are no lines of a file somebody could open.
+        if (is_cross(src->path)) snprintf(why, sizeof why, "%s", src->problem);
+        else snprintf(why, sizeof why, "Line %llu. %s", (unsigned long long)(src->line ? src->line : 1), src->problem);
         result_fail(r, BQL_ERROR, why);
         ok = false;
     }

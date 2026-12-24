@@ -1,0 +1,474 @@
+/// The sheet that brings a file into a table. First it asks which file, then it shows what is in it and where it goes.
+namespace bloodql
+
+/// One line of a folder.
+pub struct Listed { pub name: str, pub folder: bool, pub size: str = "", pub when: str = "", pub at: i64 = 0 }
+
+pub struct Bring {
+    /// What stands in the field, and the folder whose content is listed.
+    path: str
+    folder: str = ""
+    listed: Vec<Listed> = []
+    at: u64 = 0
+    /// The first line of the list that is in view.
+    top: f32 = 0.0
+    /// The answer that is waited for, and what it said.
+    wants: u64 = 0
+    look: Option<bloodql.intake.Look> = .None
+    /// Where the rows go, as typed. A name that is not there yet makes a new table.
+    to: str = ""
+    /// A table somebody asked for before choosing the file.
+    asked: bool = false
+    /// The name of the table came from the file and nobody has touched it.
+    named: bool = false
+    old: Option<u64> = .None
+    fields: Vec<bloodql.catalog.Field> = []
+    wants_fields: u64 = 0
+    goes: Vec<bloodql.intake.Goes> = []
+    key: Option<u64> = .None
+    skip: bool = false
+    problem: str = ""
+}
+
+/// What an import needs to be started again, and to show its table.
+pub struct Load {
+    look: bloodql.intake.Look
+    table: bloodql.intake.Table
+    goes: Vec<bloodql.intake.Goes> = []
+    key: Option<u64> = .None
+    new: bool = false
+    c: bloodql.connection.Connection
+    /// The rows that did not fit, and how many there were.
+    list: u64 = 0
+    rows: u64 = 0
+    bad: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum BringStep { Open, Into(u64), Pick(u64), Move(i64), Wheel(f32), Enter, Up, Back, Column(u64), Kind(u64, u64), To(u64, Option<u64>), Apart(u64), Bare(bool), Comma(bool), Sheet(u64), Key(Option<u64>), Go, Focus, Show(u64), Misfits(u64), SaveMisfits, Without(u64) }
+
+/// The files that can be read, by their ending.
+const READS: [str; 10] = [".csv", ".tsv", ".tab", ".txt", ".json", ".jsonl", ".ndjson", ".xlsx", ".parquet", ".sql"]
+
+/// How many lines of a folder are shown. Typing finds the others.
+const LISTED: u64 = 300
+
+const BRING_W: f32 = 820.0
+const FILE_ROW: f32 = 32.0
+
+/// The first line that is shown.
+fn bring_top(b: Bring, n: u64, fit: u64) -> u64 { if n <= fit { 0 } else { std.num.min<u64>(b.top.to_u64(), n - fit) } }
+
+pub fn can_read(name: str) -> bool {
+    let low = std.text.lower(name)
+    if std.text.ends_with(low, ".gz") { low = low[0..low.len() - 3].clone() }
+    for one in READS { if std.text.ends_with(low, one) { return true } }
+    std.text.ends_with(low, ".xlsm")
+}
+
+/// The files of a folder that can be read, the newest first, and then the folders in it.
+priv fn list_folder(folder: str) -> Vec<Listed> needs { std.sys.Fs } {
+    let files: Vec<Listed> = []
+    let folders: Vec<Listed> = []
+    let all = std.sys.Fs.list(if folder == "" { "/" } else { folder.clone() }) catch { _ => return [] }
+    let zone = bloodql.when.zone("")
+    for e in all {
+        if std.text.starts_with(e.name, ".") { continue }
+        if e.kind == .Dir { folders.push(Listed { name: e.name.clone(), folder: true }); continue }
+        let known = can_read(e.name)
+        // A link can lead to a folder, and only a look at it says so.
+        if !known && e.kind == .File { continue }
+        let is = std.sys.Fs.stat("$folder/${e.name}") catch { _ => continue }
+        if is.kind == .Dir { folders.push(Listed { name: e.name.clone(), folder: true }); continue }
+        if !known { continue }
+        let seconds = is.modified.ns / 1_000_000_000
+        files.push(Listed { name: e.name.clone(), folder: false, size: size_text(is.len), when: if zone is .Some(z) { day_and_time(seconds + bloodql.when.offset(z, seconds)) } else { "" }, at: is.modified.ns })
+    }
+    std.sort.sort_by_key(mut files) { f => -f.at }
+    std.sort.sort_by_key(mut folders) { f => std.text.lower(f.name) }
+    for f in folders { files.push(f.clone()) }
+    files
+}
+
+/// The part of a path up to its last line, and what stands behind that.
+priv fn cut_path(path: str) -> (str, str) {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    if at == 0 { return ("", path.clone()) }
+    (path[0..at - 1].clone(), path[at..path.len()].clone())
+}
+
+/// The lines that fit what is typed.
+fn listed_now(s: State, b: Bring) -> Vec<Listed> {
+    let word = std.text.lower(cut_path(whole_path(s, b.path)).1)
+    let out: Vec<Listed> = []
+    for one in b.listed { if out.len() < LISTED && (word == "" || std.text.contains(std.text.lower(one.name), word)) { out.push(one.clone()) } }
+    out
+}
+
+/// Whether files can come into this database, and why not.
+fn can_bring(s: State) -> bool { may_change(s) && s.wants_tables == 0 }
+
+/// Where new tables go when nobody names a schema.
+priv fn first_schema(s: State) -> str {
+    let .Some(c) = s.current else { return "" }
+    if s.has.schemas.len() == 0 { return "" }
+    if s.table is .Some(i) { if i < s.has.objects.len() && s.has.objects[i].schema != "" { return s.has.objects[i].schema.clone() } }
+    let wanted = if c.kind == .Postgres { "public" } else { c.database.clone() }
+    if std.Vec.contains(s.has.schemas, wanted) { wanted } else { s.has.schemas[0].clone() }
+}
+
+/// Reads what is typed as a table, with its schema when there is one in front.
+fn bring_table(s: State, text: str) -> bloodql.intake.Table {
+    let name = std.text.trim(text)
+    for one in s.has.schemas { if name.len() > one.len() + 1 && std.text.starts_with(name, "$one.") { return bloodql.intake.Table { schema: one.clone(), name: name[one.len() + 1..name.len()].clone() } } }
+    bloodql.intake.Table { schema: first_schema(s), name: name.clone() }
+}
+
+/// Tables that rows can go into.
+pub fn rows_fit(o: bloodql.catalog.Object) -> bool { o.form == .Table && !std.text.contains(o.kind, "foreign") && !std.text.contains(o.kind, "virtual") }
+
+priv fn table_there(s: State, t: bloodql.intake.Table) -> Option<u64> {
+    let loose = kind_of(s) == .Sqlite
+    for i in 0..s.has.objects.len() {
+        let o: view bloodql.catalog.Object = s.has.objects[i]
+        if o.form == .Other || o.schema != t.schema { continue }
+        if o.name == t.name || loose && std.text.lower(o.name) == std.text.lower(t.name) { return .Some(i) }
+    }
+    .None
+}
+
+fn bring_open(mut s: State, into: Option<u64>) needs { std.sys.Fs } {
+    if !can_bring(s) { tell(mut s, if s.current is .Some(c) { if c.access == .ReadOnly { "${c.name} is set to never change anything" } else { "Wait until the tables are here" } } else { "Connect to a database first" }); return }
+    let folder = if s.prefs.import_folder != "" && (std.sys.Fs.exists(s.prefs.import_folder) catch { _ => false }) { s.prefs.import_folder.clone() } else if std.sys.Fs.exists(s.saves) catch { _ => false } { s.saves.clone() } else { s.home.clone() }
+    let to = ""
+    if into is .Some(i) { if i < s.has.objects.len() { let o: view bloodql.catalog.Object = s.has.objects[i]; to = if o.schema == "" || o.schema == first_schema(s) { o.name.clone() } else { "${o.schema}.${o.name}" } } }
+    s.pop = .None
+    s.bring = .Some(Bring { path: "${short_path(folder, s.home)}/", folder: folder.clone(), listed: list_folder(folder), to: to.clone(), asked: to != "" })
+}
+
+/// Lists another folder once the path leads there.
+fn bring_path(mut s: State, text: str) needs { std.sys.Fs } {
+    let .Some(old) = s.bring else { return }
+    let b = old.clone()
+    // A path that was dropped here or pasted can come as a link or in quotes.
+    let clean = std.text.trim(text).clone()
+    if std.text.starts_with(clean, "file://") { clean = clean[7..clean.len()].clone() }
+    if clean.len() > 1 && (clean.byte(0) == '\'' || clean.byte(0) == '"') && clean.byte(clean.len() - 1) == clean.byte(0) { clean = clean[1..clean.len() - 1].clone() }
+    b.path = move clean
+    b.at = 0
+    b.top = 0.0
+    b.problem = ""
+    let folder = cut_path(whole_path(s, b.path)).0
+    if folder != b.folder { b.listed = list_folder(folder); b.folder = move folder }
+    s.bring = .Some(move b)
+}
+
+priv fn bring_look(mut s: State, how: bloodql.intake.How) needs { bloodql.db.Engines } {
+    let .Some(old) = s.bring else { return }
+    let b = old.clone()
+    s.tickets += 1
+    b.wants = s.tickets
+    b.problem = ""
+    if !bloodql.intake.look(b.wants, how, kind_of(s)) { b.wants = 0; b.problem = "The file could not be read." }
+    s.bring = .Some(move b)
+}
+
+/// Goes into a folder or takes a file.
+priv fn bring_pick(mut s: State, name: str, folder: bool) needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(b) = s.bring else { return }
+    let path = "${b.folder}/$name"
+    if folder { bring_path(mut s, "${short_path(path, s.home)}/"); return }
+    bring_path(mut s, short_path(path, s.home))
+    bring_look(mut s, bloodql.intake.How { path: move path })
+}
+
+priv fn is_folder(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let is = std.sys.Fs.stat(path) catch { _ => return .None }
+    .Some(is.kind == .Dir)
+}
+
+priv fn bring_enter(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(b) = s.bring else { return }
+    if b.look is .Some(_) { bring_go(mut s); return }
+    if b.wants != 0 { return }
+    let path = whole_path(s, b.path)
+    // A whole path wins over the first line of the list.
+    if cut_path(path).1 != "" { if is_folder(path) is .Some(folder) {
+        if folder { let to = "${short_path(path, s.home)}/"; bring_path(mut s, to) } else { bring_look(mut s, bloodql.intake.How { path: path.clone() }) }
+        return
+    } }
+    let now = listed_now(s, b)
+    if b.at < now.len() { let one = now[b.at].clone(); bring_pick(mut s, one.name, one.folder); return }
+    let new = b.clone()
+    new.problem = "There is no file ${short_path(path, s.home)}."
+    s.bring = .Some(move new)
+}
+
+/// Works out where the columns go, once the file and the table are known.
+priv fn bring_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
+    let .Some(l) = b.look else { return }
+    if l.how.is_sql() { return }
+    let was = b.old
+    b.old = table_there(s, bring_table(s, b.to))
+    if b.old is .Some(i) {
+        if b.old == was && b.fields.len() > 0 { return }
+        b.fields = []
+        b.goes = []
+        b.wants_fields = ask(mut s, bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i]), 5000)
+        return
+    }
+    b.wants_fields = 0
+    b.fields = []
+    if was is .None && b.goes.len() > 0 { return }
+    b.goes = bloodql.intake.new_goes(kind_of(s), l)
+    b.key = bloodql.intake.key_of(l)
+}
+
+/// Whether an answer belongs to the sheet.
+fn bring_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(old) = s.bring else { return false }
+    if done.ticket == 0 || done.ticket != old.wants && done.ticket != old.wants_fields { return false }
+    let b = old.clone()
+    if done.ticket == old.wants_fields {
+        b.wants_fields = 0
+        if done.status == .Ok {
+            b.fields = bloodql.catalog.fields(done.handle, done.rows)
+            if b.look is .Some(l) {
+                b.goes = bloodql.intake.old_goes(l, b.fields)
+                let fit = 0u64
+                for g in b.goes { if g.on { fit += 1 } }
+                // A table that only happens to have the same name is left alone.
+                if b.named && fit * 2 < b.goes.len() {
+                    let base = b.to.clone()
+                    let n = 2u64
+                    while table_there(s, bring_table(s, "${base}_$n")) is .Some(_) { n += 1 }
+                    b.to = "${base}_$n"
+                    bring_places(mut s, mut b)
+                }
+            }
+        } else { b.problem = done.failure.message.clone() }
+        s.bring = .Some(move b)
+        return true
+    }
+    b.wants = 0
+    let l = bloodql.intake.looked(match b.look { .Some(l) => l.how.clone(), .None => bloodql.intake.How { path: whole_path(s, b.path) } }, done)
+    if l.problem != "" { b.problem = l.problem.clone(); s.bring = .Some(move b); return true }
+    if !l.how.is_sql() && l.columns.len() == 0 { b.problem = "There is nothing in this file."; s.bring = .Some(move b); return true }
+    if b.to == "" { b.to = bloodql.intake.table_name(l.how.path); b.named = true }
+    b.look = .Some(move l)
+    b.old = .None
+    b.fields = []
+    b.goes = []
+    bring_places(mut s, mut b)
+    s.bring = .Some(move b)
+    // The next file is likely beside this one.
+    if s.bring is .Some(now) { let folder = if now.folder == s.saves { "" } else { now.folder.clone() }; if folder != s.prefs.import_folder { s.prefs.import_folder = move folder; let _ = bloodql.settings.save(s.folder, s.prefs) } }
+    true
+}
+
+fn change_bring(mut s: State, change: |mut Bring| -> ()) {
+    let .Some(old) = s.bring else { return }
+    let b = old.clone()
+    b.problem = ""
+    change(mut b)
+    s.bring = .Some(move b)
+}
+
+fn bring_filled(mut s: State, slot: Slot, text: str) needs { bloodql.db.Engines, std.sys.Fs } {
+    match slot {
+        .BringPath => bring_path(mut s, text)
+        .BringTable => {
+            let .Some(old) = s.bring else { return }
+            let b = old.clone()
+            b.to = text.clone()
+            b.named = false
+            b.problem = ""
+            bring_places(mut s, mut b)
+            s.bring = .Some(move b)
+        }
+        .BringName(i) => change_bring(mut s) { mut b => if i < b.goes.len() { b.goes[i].name = text.clone() } }
+        _ => ()
+    }
+}
+
+/// Reads the file again after somebody said how it is written.
+priv fn look_again(mut s: State, change: |mut bloodql.intake.How| -> ()) needs { bloodql.db.Engines } {
+    let .Some(b) = s.bring else { return }
+    let .Some(l) = b.look else { return }
+    let how = l.how.clone()
+    change(mut how)
+    bring_look(mut s, how)
+}
+
+fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match step {
+        .Open => { bring_open(mut s, .None); c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
+        .Into(i) => { bring_open(mut s, .Some(i)); c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
+        .Focus => { if s.bring is .Some(b) { if b.look is .None { c.focus(ui.key("root").child("bring-place").child("bring").child("file").child("path").child("box").child("text")) } } }
+        .Pick(i) => { if s.bring is .Some(b) { let now = listed_now(s, b); if i < now.len() { let one = now[i].clone(); bring_pick(mut s, one.name, one.folder) } }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
+        .Move(by) => {
+            let .Some(b) = s.bring else { return }
+            let n = listed_now(s, b).len()
+            let at = b.at.to_i64() + by
+            if b.look is .None && at >= 0 && at < n.to_i64() {
+                let fit = bring_rows(s.win.h)
+                change_bring(mut s) { mut b =>
+                    b.at = at.to_u64()
+                    let first = bring_top(b, n, fit)
+                    // The chosen line stays in view.
+                    if b.at < first { b.top = b.at.to_f32() } else if fit > 0 && b.at >= first + fit { b.top = (b.at + 1 - fit).to_f32() }
+                }
+            }
+        }
+        .Wheel(by) => { if s.bring is .Some(b) { let n = listed_now(s, b).len(); let fit = bring_rows(s.win.h); change_bring(mut s) { mut b => b.top = std.f32.clamp(b.top + by / FILE_ROW, 0.0, if n > fit { (n - fit).to_f32() } else { 0.0 }) } } }
+        .Enter => bring_enter(mut s)
+        .Up => { if s.bring is .Some(b) { let up = cut_path(b.folder).0; let to = "${short_path(up, s.home)}/"; bring_path(mut s, to) }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
+        .Back => { change_bring(mut s) { mut b => b.look = .None; b.wants = 0; b.wants_fields = 0; b.old = .None; b.goes = []; if !b.asked { b.to = "" }; b.path = "${short_path(b.folder, "")}/" }; if s.bring is .Some(b) { let to = "${short_path(b.folder, s.home)}/"; bring_path(mut s, to) }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
+        .Column(i) => change_bring(mut s) { mut b =>
+            if i < b.goes.len() {
+                // For a table that is there, taking a column in means saying where it goes.
+                if b.goes[i].name != "" { b.goes[i].on = !b.goes[i].on }
+            } else {
+                let any = false
+                for g in b.goes { if g.on { any = true } }
+                for k in 0..b.goes.len() { b.goes[k].on = !any && b.goes[k].name != "" }
+            }
+        }
+        .Kind(i, k) => { let all = bloodql.intake.types(kind_of(s)); change_bring(mut s) { mut b => if i < b.goes.len() && k < all.len() { b.goes[i].kind = all[k].clone() } } }
+        .To(i, k) => change_bring(mut s) { mut b =>
+            if i >= b.goes.len() { return }
+            if k is .Some(k) { if k < b.fields.len() {
+                // Two columns cannot go to one place, so the other one leaves it.
+                for n in 0..b.goes.len() { if n != i && b.goes[n].name == b.fields[k].name { b.goes[n].name = ""; b.goes[n].kind = ""; b.goes[n].on = false } }
+                b.goes[i] = bloodql.intake.Goes { from: i, name: b.fields[k].name.clone(), kind: b.fields[k].kind.clone(), needs: !b.fields[k].nullable }
+            } } else { b.goes[i] = bloodql.intake.Goes { from: i, on: false, name: "", kind: "" } }
+        }
+        .Apart(k) => look_again(mut s) { mut h => if k < SEPARATORS.len { h.apart = SEPARATORS[k].1.to_u32() } }
+        .Bare(on) => look_again(mut s) { mut h => h.bare = if on { 1 } else { 0 } }
+        .Comma(on) => look_again(mut s) { mut h => h.comma = if on { 1 } else { 0 } }
+        .Sheet(k) => { if s.bring is .Some(b) { if b.look is .Some(l) { if k < l.sheets.len() { let name = l.sheets[k].clone(); look_again(mut s) { mut h => h.sheet = name.clone(); h.bare = 2 } } } } }
+        .Key(k) => change_bring(mut s) { mut b => b.key = k }
+        .Go => bring_go(mut s)
+        .Show(id) => { show_loaded(mut s, id, mut c); close_job(mut s, id) }
+        .Misfits(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { s.misfits = .Some(id) } } }
+        .SaveMisfits => save_misfits(mut s)
+        .Without(id) => bring_without(mut s, id)
+    }
+}
+
+/// Starts the work on a session of its own.
+priv fn start_load(mut s: State, move w: Load, skip: bool) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let session = session_for(s, w.c)
+    s.tickets += 1
+    let ticket = s.tickets
+    let ok = session != 0 && (if w.look.how.is_sql() { bloodql.intake.run_script(session, ticket, w.look.how, skip) } else { bloodql.intake.start(session, ticket, w.c.kind, w.look, w.table, w.goes, w.key, w.new, skip) })
+    if !ok { if session != 0 { bloodql.db.Engines.close(session) }; return "This could not be started. Try again." }
+    let parts = std.text.split(w.look.how.path, "/")
+    add_job(mut s, session, ticket, parts[parts.len() - 1], w.look.how.path, .Some(w.look.bytes))
+    let at = s.jobs.len() - 1
+    s.jobs[at].load = .Some(move w)
+    ""
+}
+
+fn bring_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(old) = s.bring else { return }
+    let .Some(l) = old.look else { return }
+    let .Some(c) = s.current else { return }
+    if old.wants != 0 || old.wants_fields != 0 { return }
+    let b = old.clone()
+    let table = bring_table(s, b.to)
+    b.problem = if l.how.is_sql() { "" } else { bloodql.intake.wrong(c.kind, l, table, b.goes, b.old is .None) }
+    if b.problem == "" { if b.old is .Some(i) { if !rows_fit(s.has.objects[i]) { b.problem = "${table.name} is a ${s.has.objects[i].kind}, and rows cannot go into it." } } }
+    if b.problem == "" {
+        let key: Option<u64> = match b.key { .Some(k) => if k < b.goes.len() && b.goes[k].on { .Some(k) } else { Option<u64>.None }, .None => .None }
+        b.problem = start_load(mut s, Load { look: l.clone(), table: move table, goes: b.goes.clone(), key, new: b.old is .None, c: c.clone() }, b.skip)
+    }
+    if b.problem != "" { s.bring = .Some(move b); return }
+    s.bring = .None
+}
+
+/// The same once more, and what does not fit is left out.
+fn bring_without(mut s: State, id: u64) needs { bloodql.db.Engines, std.sys.Clock } {
+    let again: Option<Load> = .None
+    for j in s.jobs { if j.id == id { again = j.load.clone() } }
+    let .Some(w) = again else { return }
+    w.list = 0
+    w.bad = 0
+    s.misfits = .None
+    close_job(mut s, id)
+    let why = start_load(mut s, move w, true)
+    if why != "" { tell(mut s, why) }
+}
+
+/// An answer to an import. The rows that did not fit are kept, so somebody can look at them.
+fn load_came(mut s: State, mut j: Job, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let .Some(old) = j.load else { return }
+    let w = old.clone()
+    w.bad = done.written
+    if done.rows > 0 { w.list = bloodql.db.Engines.copy(done.handle); w.rows = done.rows }
+    j.rows = done.affected
+    j.state = if done.status == .Ok { .Done } else { .Failed }
+    if done.status != .Ok { j.note = done.failure.message.clone() }
+    j.load = .Some(move w)
+    if s.current is .Some(now) { if j.load is .Some(w) { if now.id == w.c.id && now.id != "" && s.session != 0 && (done.affected > 0 || w.look.how.is_sql()) {
+        // The list has a new table or more rows, and an open table shows them.
+        s.map.loaded = false
+        list_tables(mut s)
+        if s.screen == .Data && s.table is .Some(i) { if s.has.objects[i].name == w.table.name && s.has.objects[i].schema == w.table.schema && s.fields.len() > 0 && s.edits.len() == 0 { load_rows(mut s) } }
+    } } }
+}
+
+fn show_loaded(mut s: State, id: u64, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    for j in s.jobs {
+        if j.id != id { continue }
+        let .Some(w) = j.load else { return }
+        let .Some(i) = table_there(s, w.table) else { return }
+        react(mut s, .Show(.Data), mut c)
+        react(mut s, .OpenRows(i), mut c)
+        return
+    }
+}
+
+/// Whether the table of an import can be opened from where somebody is now.
+priv fn can_show(s: State, w: Load) -> bool { match s.current { .Some(now) => now.id == w.c.id && !w.look.how.is_sql() && table_there(s, w.table) is .Some(_), .None => false } }
+
+fn load_title(j: Job, w: Load) -> str {
+    match j.state { .Going => "Importing ${j.name}", .Stopping => "Stopping", .Done => if w.look.how.is_sql() { j.name.clone() } else { w.table.name.clone() }, .Failed => "${j.name} was not imported" }
+}
+
+fn how_many(n: u64, one: str, more: str) -> str { "${bloodql.data.grouped(n)} ${if n == 1 { one } else { more }}" }
+
+fn load_words(j: Job, w: Load) -> str {
+    let sql = w.look.how.is_sql()
+    if j.state == .Failed { return j.note.clone() }
+    let much = if sql { how_many(j.rows, "statement", "statements") } else { rows_text(j.rows) }
+    if j.state != .Done { return if j.rows == 0 { "Reading the file" } else { much } }
+    let out = if sql { "$much ran in ${took_long(j.micros)}" } else { "$much came in from ${j.name} in ${took_long(j.micros)}" }
+    if w.bad > 0 { out.push(if sql { ". ${how_many(w.bad, "statement", "statements")} failed" } else { ". ${how_many(w.bad, "row", "rows")} did not fit" }) }
+    out
+}
+
+/// What somebody can do once it is over.
+fn load_does(s: State, j: Job, w: Load, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let show = j.state == .Done && can_show(s, w)
+    if !show && w.list == 0 { return }
+    v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
+        if show { card_button(mut v, t, "show", "Open the table", .Bring(.Show(j.id))) }
+        if w.list != 0 { card_button(mut v, t, "bad", if w.look.how.is_sql() { "Show what failed" } else if w.bad == 1 { "Show the row" } else { "Show the rows" }, .Bring(.Misfits(j.id))) }
+    }
+}
+
+fn load_of(s: State, id: u64) -> Option<(Job, Load)> { for j in s.jobs { if j.id == id { if j.load is .Some(w) { return .Some((j.clone(), w.clone())) } } }; .None }
+
+fn save_misfits(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(id) = s.misfits else { return }
+    let .Some((j, w)) = load_of(s, id) else { return }
+    bloodql.store.make_folder(s.saves)
+    let path = "${s.saves}/${bloodql.board.file_name("${j.name} problems")}.csv"
+    s.tickets += 1
+    if !bloodql.db.write(w.list, s.tickets, path, bloodql.db.Look { form: .Csv, name: j.name.clone() }, []) { tell(mut s, "The list could not be saved"); return }
+    // The import stays, so its rows can still be brought in without these.
+    s.misfits = .None
+    add_job(mut s, 0, s.tickets, "the list", path, .None)
+}

@@ -637,13 +637,15 @@ static bool clickhouse_load_begin(Session *s, Load *l, Result *r) {
         if (!one(s, &q, &make, r)) return false;
         l->made = true;
     }
-    load_names(l, &l->space, "INSERT INTO ");
+    Buf insert = { 0 }, safe = { 0 };
+    load_names(l, &insert, "INSERT INTO ");
     // Two files with the same rows are both wanted, so nothing is left out as a repetition.
-    buf_add(&l->space, " SETTINGS date_time_input_format = 'best_effort', insert_deduplicate = 0 FORMAT TabSeparated", 93);
+    buf_say(&insert, " SETTINGS date_time_input_format = 'best_effort', insert_deduplicate = 0 FORMAT TabSeparated");
+    buf_add(&insert, "", 1);
     buf_say(&l->other, "&query=");
-    Buf safe = { 0 };
-    say_encoded(&safe, l->space.data);
+    say_encoded(&safe, insert.data);
     buf_add(&l->other, safe.data, safe.len + 1);
+    free(insert.data);
     free(safe.data);
     return true;
 }

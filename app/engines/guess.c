@@ -201,6 +201,15 @@ void guess_add(Guess *g, const Source *s, uint32_t column) {
                 else {
                     if (digits > g->digits) g->digits = digits;
                     if (scale > g->scale) g->scale = scale;
+                    if (scale >= 13) {
+                        // Zeros at the end say nothing, and no number a program works with has more than 17 digits.
+                        int short_scale = scale, said = 0;
+                        while (short_scale && small[n - 1 - (size_t)(scale - short_scale)] == '0') short_scale--;
+                        for (const char *d = small; d < small + n - (scale - short_scale); d++) said += isdigit((unsigned char)*d) && (said || *d != '0');
+                        if (said > 17) g->fine = true;
+                        scale = short_scale;
+                    }
+                    if (scale > g->said) g->said = scale;
                     if (point) g->exact++; else g->whole++;
                 }
                 return;
@@ -230,7 +239,8 @@ void guess_word(const Guess *g, char *out, size_t room, uint64_t *misfits) {
     if (FITS(g->truth)) { snprintf(out, room, "bool"); return; }
     if (FITS(g->whole)) { if (g->digits > 18) snprintf(out, room, "exact %d 0", g->digits); else snprintf(out, room, "whole"); return; }
     // So many digits after the point come from a number that a program worked out. Exactly 18 is how money on a chain is written.
-    if (FITS(g->whole + g->exact) && (g->scale < 13 || g->scale == 18)) { snprintf(out, room, "exact %d %d", g->digits + g->scale, g->scale); return; }
+    int scale = g->scale < 13 ? g->scale : g->said;
+    if (FITS(g->whole + g->exact) && (scale < 13 || scale == 18 || g->fine)) { snprintf(out, room, "exact %d %d", g->digits + scale, scale); return; }
     if (FITS(g->whole + g->exact + g->real)) { snprintf(out, room, "real"); return; }
     static const int slashes[] = { 0, 2, 1 }, points[] = { 0, 1, 2 };
     for (int i = 0; i < 3; i++) {

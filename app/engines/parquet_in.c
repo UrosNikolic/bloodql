@@ -316,7 +316,8 @@ static void time_text(Buf *o, int64_t part, int unit) {
     int n = snprintf(out, sizeof out, "%02d:%02d:%02d", (int)(s / 3600), (int)(s / 60 % 60), (int)(s % 60));
     if (f) {
         n += snprintf(out + n, sizeof out - (size_t)n, ".%0*lld", unit, (long long)f);
-        while (out[n - 1] == '0') n--;
+        // Thousandths, millionths or billionths, whichever says it all.
+        while (!memcmp(out + n - 3, "000", 3)) n -= 3;
     }
     buf_add(o, out, (size_t)n);
 }

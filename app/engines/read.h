@@ -69,7 +69,8 @@ void json_plain(Buf *o, const char *p, size_t n);
 // What each column seems to hold, for the table that the rows could go into.
 typedef struct {
     uint64_t values, nulls, whole, exact, real, truth, dates[3], stamps[3], moments[3], json, list, uuid, bytes, longest;
-    int digits, scale;
+    int digits, scale, said;
+    bool fine;
     // The numbers begin with zeros, as a code or a phone number does.
     bool zeros, twins;
     // Every value so far, to see whether it could be the key.

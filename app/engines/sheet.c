@@ -17,7 +17,7 @@ typedef struct {
     Buf xml;
     Deflate deflate;
     uint64_t row, cut;
-    bool rounded, moved, open;
+    bool moved, open;
 } Sheet;
 
 static void put16(Buf *b, uint32_t v) { uint8_t x[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; buf_add(b, x, 2); }
@@ -154,15 +154,10 @@ static bool excel_day(const Cell *c, int kind, Sheet *s, char out[40]) {
     if (!read_stamp(c->data, n, &micros, &zone)) return false;
     int64_t days = micros / 86400000000, rest = micros % 86400000000;
     if (rest < 0) { rest += 86400000000; days--; }
-    if (rest % 1000) {
-        s->rounded = true;
-        rest = (rest + 500) / 1000 * 1000;
-        if (rest == 86400000000) { rest = 0; days++; }
-    }
     // Before March 1900 Excel counts a day that never was, and after 9999 it stops.
     if (days + 25569 < 61 || days + 25569 > 2958465) return false;
-    // Eleven digits of a day are finer than a microsecond.
-    if (rest) snprintf(out, 40, "%lld.%011lld", (long long)days + 25569, (long long)((rest * 100000 + 43200) / 86400));
+    // Twelve digits of a day are finer than a microsecond, and a number in Excel still holds them.
+    if (rest) snprintf(out, 40, "%lld.%012lld", (long long)days + 25569, (long long)(((__int128)rest * 1000000 + 43200) / 86400));
     else snprintf(out, 40, "%lld", (long long)days + 25569);
     return true;
 }
@@ -275,12 +270,11 @@ static bool excel_end(Flow *f, const Result *r) {
     put64(z, s->count); put64(z, s->count); put64(z, end - from); put64(z, from);
     put32(z, 0x07064b50); put32(z, 0); put64(z, end); put32(z, 1);
     put32(z, 0x06054b50); put16(z, 0); put16(z, 0); put16(z, 0xffff); put16(z, 0xffff); put32(z, 0xffffffff); put32(z, 0xffffffff); put16(z, 0);
-    if (s->cut || s->moved || s->rounded) {
+    if (s->cut || s->moved) {
         char note[300] = "";
         size_t k = 0;
         if (s->cut) k += (size_t)snprintf(note, sizeof note, "%llu %s longer than the 32,767 letters Excel allows and cut there.", (unsigned long long)s->cut, s->cut == 1 ? "text was" : "texts were");
         if (s->moved) k += (size_t)snprintf(note + k, sizeof note - k, "%sExcel has no time zones, so times are the ones the database shows.", k ? " " : "");
-        if (s->rounded) snprintf(note + k, sizeof note - k, "%sTimes are rounded to a thousandth of a second.", k ? " " : "");
         free(f->note);
         f->note = copy_text(note);
     }

@@ -1,0 +1,185 @@
+/// What agents can do with a file on this computer. Looking at one is free, and bringing it in takes a person.
+namespace bloodql.agents
+
+/// How many statements of an SQL file the person reads before allowing it.
+const SCRIPT_SHOWN: u64 = 40
+
+/// The file an agent named, and how it says the file is written.
+priv fn file_of(s: Server, args: std.json.Value) -> bloodql.intake.How needs { std.sys.Fs } fails { No } {
+    let path = std.text.trim(text_of(args, "file")).clone()
+    if path == "" { fail No { why: "file is missing." } }
+    if !std.text.starts_with(path, "/") { fail No { why: "Give the whole path of the file, beginning with /." } }
+    if !bloodql.can_read(path) { fail No { why: "BloodQL imports csv, tsv, txt, json, jsonl, xlsx, parquet and sql files, also with .gz behind that." } }
+    let is = std.sys.Fs.stat(path) catch { _ => fail No { why: "There is no file $path." } }
+    if is.kind == .Dir { fail No { why: "$path is a folder." } }
+    let how = bloodql.intake.How { path: move path, sheet: text_of(args, "sheet") }
+    match text_of(args, "separator") { "" => (), "tab" => how.apart = 9, one => { if one.len() != 1 { fail No { why: "separator is one letter, or tab." } }; how.apart = one.byte(0).to_u32() } }
+    match std.text.lower(text_of(args, "names_on_top")) { "" => (), "no" | "false" => how.bare = 1, _ => how.bare = 0 }
+    how
+}
+
+priv fn look_at_file(mut s: Server, c: bloodql.connection.Connection, how: bloodql.intake.How) -> bloodql.intake.Look needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    s.ticket += 1
+    if !bloodql.intake.look(s.ticket, how, c.kind) { fail No { why: "The file could not be read." } }
+    let done = bloodql.db.wait_for(0, s.ticket, LONG_PATIENCE)
+    let l = bloodql.intake.looked(how, done)
+    bloodql.db.Engines.free(done.handle)
+    if l.problem != "" { fail No { why: l.problem.clone() } }
+    if !l.how.is_sql() && l.columns.len() == 0 { fail No { why: "There is nothing in this file." } }
+    l
+}
+
+priv fn form_name(l: bloodql.intake.Look) -> str { for f in bloodql.db.FILES { if f.number() == l.how.form { return f.name().clone() } }; "SQL" }
+
+priv fn much_of(l: bloodql.intake.Look) -> str {
+    let what = if l.how.is_sql() { "statement" } else { "row" }
+    "${if l.all { "" } else { "more than " }}${bloodql.data.grouped(l.rows)} $what${if l.rows == 1 { "" } else { "s" }}"
+}
+
+/// What a file holds, with the type each column would get.
+priv fn look_told(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let l = look_at_file(mut s, c, file_of(s, args)?)?
+    let out = "${form_name(l)}, ${bloodql.size_text(l.bytes)}, ${much_of(l)}\n"
+    if l.sheets.len() > 1 { out.push("Sheets: "); for i in 0..l.sheets.len() { out.push("${if i > 0 { ", " } else { "" }}${l.sheets[i]}") }; out.push("\n") }
+    if l.odd > 0 { out.push("${l.odd} lines have more or fewer values than the others\n") }
+    if l.how.is_sql() {
+        for i in 0..std.num.min<u64>(l.statements.len(), SCRIPT_SHOWN) { out.push("Line ${l.statements[i].0}: ${bloodql.grid.start(l.statements[i].1, 200)}\n") }
+        return out
+    }
+    let goes = bloodql.intake.new_goes(c.kind, l)
+    for i in 0..l.columns.len() {
+        if out.len() > MOST_TEXT { break }
+        let f: view bloodql.intake.Found = l.columns[i]
+        out.push("${if f.name == "" { "Column ${i + 1}" } else { f.name.clone() }}, ${goes[i].kind}${if f.nulls > 0 { ", ${f.nulls} empty" } else { "" }}${if f.misfits > 0 { ", ${bloodql.intake.misfit_words(f)}" } else { "" }}${if f.sample == "" { "" } else { ", such as ${f.sample}" }}\n")
+    }
+    out
+}
+
+/// Where the columns go, from lines such as `Order ID = order_id bigint`. Columns that are not named stay out.
+priv fn told_goes(l: bloodql.intake.Look, kind: bloodql.db.Kind, text: str, fields: [bloodql.catalog.Field], new: bool) -> Vec<bloodql.intake.Goes> fails { No } {
+    let out = if new { bloodql.intake.new_goes(kind, l) } else { bloodql.intake.old_goes(l, fields) }
+    if std.text.trim(text) == "" { return out }
+    for i in 0..out.len() { out[i].on = false }
+    for line in std.text.split(text, "\n") {
+        if std.text.trim(line) == "" { continue }
+        let cut = std.text.find(line, "=") catch { _ => fail No { why: "columns has one line for each column, as in Order ID = order_id." } }
+        let from = std.text.trim(line[0..cut]).clone()
+        let to = std.text.trim(line[cut + 1..line.len()]).clone()
+        let at: Option<u64> = .None
+        for i in 0..l.columns.len() { if at is .None && l.columns[i].name == from { at = .Some(i) } }
+        let .Some(i) = at else { fail No { why: "The file has no column called $from. look_at_file shows them." } }
+        if l.columns[i].word == "nothing" { fail No { why: "$from holds lists inside lists, which cannot be read." } }
+        if new {
+            // A type can follow the name after a space.
+            let space = std.text.find(to, " ") catch { _ => to.len() }
+            out[i].name = to[0..space].clone()
+            if space < to.len() { out[i].kind = std.text.trim(to[space..to.len()]).clone() }
+            out[i].on = true
+            continue
+        }
+        let found = false
+        for f in fields { if f.name == to { out[i] = bloodql.intake.Goes { from: i, name: f.name.clone(), kind: f.kind.clone(), needs: !f.nullable }; found = true } }
+        if !found { fail No { why: "The table has no column called $to." } }
+    }
+    out
+}
+
+/// A few of the rows that did not fit.
+priv fn misfits_told(done: bloodql.db.Outcome, sql: bool) -> str needs { bloodql.db.Engines } {
+    let out = ""
+    for r in 0..std.num.min<u64>(done.rows, 10) {
+        let line = bloodql.db.cell(done.handle, r, 0) ?? ""
+        let second = bloodql.db.cell(done.handle, r, 1) ?? ""
+        if sql { out.push("\nLine $line, ${bloodql.grid.start(second, 120)}. ${bloodql.db.cell(done.handle, r, 2) ?? ""}") } else { out.push("\nLine $line${if second == "" { "" } else { ", $second" }}${match bloodql.db.cell(done.handle, r, 2) { .Some(value) => ", ${bloodql.grid.start(value, 80)}", .None => "" }}. ${bloodql.db.cell(done.handle, r, 3) ?? ""}") }
+    }
+    if done.rows > 10 { out.push("\nand ${bloodql.data.grouped(done.rows - 10)} more") }
+    out
+}
+
+priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let c = readable(s, args)?
+    if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
+    if c.access == .ReadOnly { fail No { why: "${c.name} is set to never change. The person can change that in the settings of the connection." } }
+    let l = look_at_file(mut s, c, file_of(s, args)?)?
+    let was = std.sys.Fs.stat(l.how.path) catch { _ => fail No { why: "The file is gone." } }
+    let sql = l.how.is_sql()
+    let skip = match std.text.lower(text_of(args, "skip_bad_rows")) { "yes" | "true" => true, _ => false }
+    let parts = std.text.split(l.how.path, "/")
+    let r = request(s, args)?
+    r.connection = c.id.clone()
+    let table = bloodql.intake.Table { name: "" }
+    let goes: Vec<bloodql.intake.Goes> = []
+    let key: Option<u64> = .None
+    let new = true
+    if sql {
+        r.wants = "run ${parts[parts.len() - 1]}, ${much_of(l)}"
+        let shown = "${l.how.path}\n"
+        for i in 0..std.num.min<u64>(l.statements.len(), SCRIPT_SHOWN) { shown.push("\n${bloodql.grid.start(l.statements[i].1, 300)};") }
+        if !l.all || l.rows > SCRIPT_SHOWN { shown.push("\n\nThese are the first $SCRIPT_SHOWN. The file has ${much_of(l)}.") }
+        r.settings = move shown
+    } else {
+        let has = contents(mut s, c)?
+        let name = std.text.trim(text_of(args, "table")).clone()
+        if name == "" { name = bloodql.intake.table_name(l.how.path) }
+        table = bloodql.intake.Table { schema: home_schema(c, has.schemas), name: name.clone() }
+        for one in has.schemas { if std.text.starts_with(name, "$one.") && name.len() > one.len() + 1 { table = bloodql.intake.Table { schema: one.clone(), name: name[one.len() + 1..name.len()].clone() } } }
+        let fields: Vec<bloodql.catalog.Field> = []
+        for o in has.objects {
+            if o.form == .Other || o.schema != table.schema || o.name != table.name { continue }
+            if !bloodql.rows_fit(o) { fail No { why: "${o.name} is a ${o.kind}, and rows cannot go into it." } }
+            new = false
+            let done = run(mut s, c, .Read, 5000, [bloodql.catalog.fields_statement(c.kind, o)])?
+            fields = bloodql.catalog.fields(done.handle, done.rows)
+            bloodql.db.Engines.free(done.handle)
+        }
+        goes = told_goes(l, c.kind, text_of(args, "columns"), fields, new)?
+        if new {
+            key = bloodql.intake.key_of(l)
+            let wanted = text_of(args, "key")
+            if wanted != "" {
+                key = .None
+                for g in goes { if g.on && g.name == wanted { key = .Some(g.from) } }
+                if key is .None && wanted != "none" { fail No { why: "No column will be called $wanted, so it cannot be the key." } }
+            }
+        }
+        let why = bloodql.intake.wrong(c.kind, l, table, goes, new)
+        if why != "" { fail No { why } }
+        r.wants = "import ${parts[parts.len() - 1]} into ${if new { "a new table" } else { table.name.clone() }}"
+        let shown = "${much_of(l)} from ${l.how.path}\n"
+        if new { shown.push("\n${bloodql.intake.create(c.kind, l, table, goes, key)}") } else { for g in goes { if g.on { shown.push("\n${l.columns[g.from].name} goes to ${g.name}") } } }
+        if skip { shown.push("\n\nRows that do not fit are left out.") }
+        r.settings = move shown
+    }
+    allowed(s, r)?
+    // The person allowed this file and no other.
+    let is = std.sys.Fs.stat(l.how.path) catch { _ => fail No { why: "The file is gone." } }
+    if is.len != was.len || is.modified.ns != was.modified.ns { fail No { why: "The file changed while the person was deciding, so nothing was imported. Ask again." } }
+    // A session of its own, since a script can set things that have to go with it.
+    let session = bloodql.db.Engines.open(c.kind.number(), c.target(), "", c.id, c.ssh, c.ssh_key)
+    s.ticket += 1
+    let started = if sql { bloodql.intake.run_script(session, s.ticket, l.how, skip) } else { bloodql.intake.start(session, s.ticket, c.kind, l, table, goes, key, new, skip) }
+    if !started { bloodql.db.Engines.close(session); fail No { why: "The import could not be started." } }
+    let done = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
+    bloodql.db.Engines.close(session)
+    let bad = misfits_told(done, sql)
+    let what = if sql { "-- ran ${l.how.path}" } else { "-- imported ${l.how.path} into ${full_name(table.schema, table.name)}" }
+    noted(s, c, what, done.micros, done.affected, done.status == .Ok, done.affected > 0)
+    let status = done.status
+    let message = done.failure.message.clone()
+    let n = done.affected
+    let left = done.written
+    bloodql.db.Engines.free(done.handle)
+    if status == .Stopped { fail No { why: "This took longer than ten minutes and was stopped.${if n > 0 { " ${bloodql.data.grouped(n)} ${if sql { "statements" } else { "rows" }} are in already." } else { "" }}" } }
+    if status != .Ok { fail No { why: "$message$bad" } }
+    if sql { return "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "statement" } else { "statements" }} ran${if left > 0 { ", and ${bloodql.data.grouped(left)} failed" } else { "" }}.$bad" }
+    "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }} went into ${full_name(table.schema, table.name)}${if left > 0 { ", and ${bloodql.data.grouped(left)} did not fit" } else { "" }}.$bad"
+}
+
+/// Where a table goes when nobody names a schema.
+priv fn home_schema(c: bloodql.connection.Connection, all: [str]) -> str {
+    if all.len == 0 { return "" }
+    let wanted = if c.kind == .Postgres { "public" } else { c.database.clone() }
+    for one in all { if one == wanted { return wanted } }
+    all[0].clone()
+}

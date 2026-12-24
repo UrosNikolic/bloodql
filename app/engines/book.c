@@ -337,19 +337,29 @@ static void sheet_open(void *arg, const char *name, const char *tag, const char 
 
 static void sheet_said(void *arg, const char *p, size_t n) { plain_letters(&((Book *)arg)->said_text, p, n); }
 
+static size_t clock_text(int64_t sec, int64_t part, char *out) {
+    int n = snprintf(out, 20, "%02d:%02d:%02d", (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60));
+    if (part % 1000) n += snprintf(out + n, 20, ".%06d", (int)part);
+    else if (part) n += snprintf(out + n, 20, ".%03d", (int)(part / 1000));
+    return (size_t)n;
+}
+
 // Days since the last day of 1899, or since 1904 on old Macs. Excel believes that 1900 had a 29 February.
 static size_t date_text(double v, bool since1904, char *out) {
     if (since1904) v += 1462;
     if (!(v >= 0 && v < 2958466)) return 0;
-    int64_t day = (int64_t)floor(v), micros = llround((v - floor(v)) * 86400000.0) * 1000;
+    int64_t day = (int64_t)floor(v), micros = llround((v - floor(v)) * 86400000000.0);
+    // Times that Excel worked out are a few millionths beside the second they mean.
+    int64_t beside = micros % 1000000;
+    if (beside <= 3) micros -= beside; else if (beside >= 999997) micros += 1000000 - beside;
     if (micros >= 86400000000) { micros -= 86400000000; day++; }
-    int64_t sec = micros / 1000000, part = micros % 1000000 / 1000;
-    if (day == 0) return (size_t)snprintf(out, 40, part ? "%02d:%02d:%02d.%03d" : "%02d:%02d:%02d", (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60), (int)part);
+    int64_t sec = micros / 1000000, part = micros % 1000000;
+    if (day == 0) return clock_text(sec, part, out);
     if (day < 60) day++;
     int64_t z = day - 25569 + 719468, era = z / 146097, doe = z - era * 146097, yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
     int d = (int)(doy - (153 * mp + 2) / 5 + 1), m = (int)(mp < 10 ? mp + 3 : mp - 9), y = (int)(yoe + era * 400 + (m <= 2));
     int n = snprintf(out, 40, "%04d-%02d-%02d", y, m, d);
-    if (micros) n += snprintf(out + n, 40 - (size_t)n, part ? " %02d:%02d:%02d.%03d" : " %02d:%02d:%02d", (int)(sec / 3600), (int)(sec / 60 % 60), (int)(sec % 60), (int)part);
+    if (micros) { out[n++] = ' '; n += (int)clock_text(sec, part, out + n); }
     return (size_t)n;
 }
 

@@ -33,7 +33,7 @@ static int by_line(const void *a, const void *b) {
 
 // ---- values, the way each server takes them
 
-enum { AS_NULL, AS_TEXT, AS_BYTES, AS_NUMBER };
+enum { AS_NULL, AS_TEXT, AS_BYTES, AS_NUMBER, AS_LIST };
 
 static void escaped(Buf *o, const char *p, size_t n) {
     buf_room(o, n * 2 + 1);
@@ -43,6 +43,14 @@ static void escaped(Buf *o, const char *p, size_t n) {
         if (as) { *to++ = '\\'; *to++ = as; } else *to++ = c;
     }
     o->len = (size_t)(to - o->data);
+}
+
+// ClickHouse reads a list by its own rules, in which a backslash already means what it says.
+static void on_one_line(Buf *o, const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const char *as = p[i] == '\n' ? "\\n" : p[i] == '\t' ? "\\t" : p[i] == '\r' ? "\\r" : p[i] == 0 ? "\\0" : NULL;
+        if (as) buf_add(o, as, 2); else buf_add(o, p + i, 1);
+    }
 }
 
 static void hex(Buf *o, const char *p, size_t n) {
@@ -82,34 +90,69 @@ static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
     if (as == AS_NULL) buf_add(o, "\\N", 2);
     else if (as == AS_NUMBER) buf_add(o, p, n);
     else if (as == AS_BYTES && l->engine == 'p') { buf_add(o, "\\\\x", 3); hex(o, p, n); }
+    else if (as == AS_LIST && l->engine == 'c') on_one_line(o, p, n);
     else escaped(o, p, n);
     if (at + 1 == l->count) buf_add(o, "\n", 1);
 }
 
-// A list of JSON as PostgreSQL or ClickHouse writes one. Where they differ, `c` is ClickHouse.
-static const char *list_out(Buf *o, const char *p, const char *end, bool c, int deep) {
+typedef struct { const char *p; size_t n; } Part;
+
+// The type inside another one of ClickHouse, such as `String` in `Array(String)`. Names inside a tuple are left out.
+static Part inside(Part of, uint32_t at) {
+    const char *p = memchr(of.p, '(', of.n), *end = of.p + of.n;
+    if (!p) return (Part){ "", 0 };
+    const char *from = ++p;
+    int deep = 0;
+    for (; p < end; p++) {
+        if (*p == '(') deep++;
+        else if ((*p == ')' && deep-- == 0) || (*p == ',' && !deep)) {
+            if (at-- == 0) break;
+            from = p + 1;
+            if (*p == ')') return (Part){ "", 0 };
+        }
+    }
+    while (from < p && *from == ' ') from++;
+    if (of.n > 5 && !strncmp(of.p, "Tuple", 5)) for (const char *q = from; q < p && *q != '('; q++) if (*q == ' ') { from = q + 1; break; }
+    return (Part){ from, (size_t)(p - from) };
+}
+
+// A list of JSON as PostgreSQL or ClickHouse writes one. Where they differ, `c` is ClickHouse, whose types tell a tuple from a list.
+static const char *list_out(Buf *o, const char *p, const char *end, bool c, Part type, int deep) {
     while (p < end && isspace((unsigned char)*p)) p++;
     const char *stop = json_over(p, end, 0);
     if (!stop || deep > 40) return end;
-    if (*p == '[' || (*p == '{' && c)) {
-        bool map = *p == '{', first = true;
-        buf_add(o, map ? "{" : c ? "[" : "{", 1);
+    while (c && (!strncmp(type.p, "Nullable(", 9) || !strncmp(type.p, "LowCardinality(", 15))) type = inside(type, 0);
+    bool tuple = c && !strncmp(type.p, "Tuple", 5), written = c && !strncmp(type.p, "String", 6);
+    if (!written && (*p == '[' || (*p == '{' && c))) {
+        bool map = *p == '{' && !tuple;
+        const char *marks = tuple ? "()" : map || !c ? "{}" : "[]";
+        uint32_t at = 0;
+        bool names = *p == '{';
+        buf_add(o, marks, 1);
         for (p++;;) {
-            while (p < stop && (isspace((unsigned char)*p) || *p == ',' || *p == ':')) { if (*p == ':') buf_add(o, ":", 1); p++; }
+            while (p < stop && (isspace((unsigned char)*p) || *p == ',')) p++;
             if (p >= stop - 1) break;
-            bool after = map && o->data[o->len - 1] == ':';
-            if (!first && !after) buf_add(o, ",", 1);
-            first = false;
-            p = list_out(o, p, stop - 1, c, deep + 1);
+            if (at) buf_add(o, ",", 1);
+            if (names) {
+                if (map) p = list_out(o, p, stop - 1, c, inside(type, 0), deep + 1); else p = json_over(p, stop - 1, 0);
+                while (p && p < stop && (isspace((unsigned char)*p) || *p == ':')) p++;
+                if (!p) return end;
+                if (map) buf_add(o, ":", 1);
+            }
+            p = list_out(o, p, stop - 1, c, c ? inside(type, map ? 1 : tuple ? at : 0) : type, deep + 1);
+            at++;
         }
-        buf_add(o, map ? "}" : c ? "]" : "}", 1);
-    } else if (*p == '"' || *p == '{') {
+        if (tuple && at == 1) buf_add(o, ",", 1);
+        buf_add(o, marks + 1, 1);
+    } else if (*p == '"' || *p == '{' || *p == '[') {
         Buf plain = { 0 };
         if (*p == '"') json_plain(&plain, p + 1, (size_t)(stop - p) - 2); else buf_add(&plain, p, (size_t)(stop - p));
+        // Names in a map of JSON always have quotes, also when they are numbers.
+        bool number = c && type.n && (!strncmp(type.p, "Int", 3) || !strncmp(type.p, "UInt", 4) || !strncmp(type.p, "Float", 5) || !strncmp(type.p, "Dec", 3) || !strncmp(type.p, "Bool", 4));
         char quote = c ? '\'' : '"';
-        buf_add(o, &quote, 1);
+        if (!number) buf_add(o, &quote, 1);
         for (size_t i = 0; i < plain.len; i++) { if (plain.data[i] == quote || plain.data[i] == '\\') buf_add(o, "\\", 1); buf_add(o, plain.data + i, 1); }
-        buf_add(o, &quote, 1);
+        if (!number) buf_add(o, &quote, 1);
         free(plain.data);
     } else if (*p == 'n') buf_add(o, "NULL", 4);
     else buf_add(o, p, (size_t)(stop - p));
@@ -271,15 +314,11 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             put(l, at, AS_TEXT, l->space.data, l->space.len);
             return NULL;
         case KIND_NESTED:
-            if (*p == '[' && is_json(p, n)) {
+            if ((*p == '[' || (*p == '{' && l->engine == 'c')) && is_json(p, n)) {
                 l->space.len = 0;
-                list_out(&l->space, p, p + n, l->engine == 'c', 0);
-                put(l, at, AS_TEXT, l->space.data, l->space.len);
-            } else if (*p == '{' && l->engine == 'c' && is_json(p, n)) {
-                l->space.len = 0;
-                list_out(&l->space, p, p + n, true, 0);
-                put(l, at, AS_TEXT, l->space.data, l->space.len);
-            } else put(l, at, AS_TEXT, p, n);
+                list_out(&l->space, p, p + n, l->engine == 'c', (Part){ t->type, strlen(t->type) }, 0);
+                put(l, at, AS_LIST, l->space.data, l->space.len);
+            } else put(l, at, AS_LIST, p, n);
             return NULL;
         case KIND_BYTES: {
             // The ways in which databases write bytes. Anything else is taken as it stands.
@@ -585,7 +624,8 @@ void load_run(Session *s, Request *q, Result *r) {
     if (!fine && r->status == BQL_OK && l->bad_rows) {
         char why[200];
         if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. ClickHouse cannot take them back.", (unsigned long long)l->in);
-        else snprintf(why, sizeof why, "%s%llu %s not fit, so nothing was imported.", l->bad_rows >= MOST_BAD_STOPPING ? "At least " : "", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do");
+        else if (l->bad_rows >= MOST_BAD_STOPPING) snprintf(why, sizeof why, "At least 1,000 rows do not fit, so nothing was imported.");
+        else snprintf(why, sizeof why, "%llu %s not fit, so nothing was imported.", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do");
         result_fail(r, BQL_ERROR, why);
         free(r->code);
         r->code = copy_text("rows");

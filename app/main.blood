@@ -51,7 +51,7 @@ pub enum Msg {
     Row
     Show(Screen)
     Key { key: ui.KeyIn, mods: ui.Mods }
-    Typed(str), Pasted(str)
+    Typed(str), Pasted(str), PasteHere, FillDown, Pasting(PasteDo), Pick(PickDo)
     /// A press in the editor, at a line and a letter of it.
     Press { line: u64, letter: u64, keep: bool, clicks: u32, add: bool }
     CodeWheel(f32), Let
@@ -226,6 +226,10 @@ pub struct State {
     cell_typed: str = ""
     /// The clipboard goes into the chosen cell.
     cell_paste: bool = false
+    pasting: Option<Paste> = .None
+    pick: Option<Pick> = .None
+    /// The words of enums that Postgres was asked for, by connection and type.
+    enums: Vec<(str, str, Vec<str>)> = []
     /// Ctrl W was pressed, and the table has the keyboard.
     window_key: bool = false
     in_table: bool = false
@@ -753,9 +757,19 @@ fn icon_of(o: bloodql.catalog.Object) -> bloodql.icons.Icon {
     }
 }
 
-/// A column type as people say it.
-/// A type in few letters, for narrow places.
+/// A type in few letters, for narrow places. A long one of somebody's own would push the column's name away.
 fn short_kind(kind: str, engine: bloodql.db.Kind) -> str {
+    let one = kind_word(kind, engine)
+    bloodql.grid.start(one, 18)
+}
+
+test "TYPE-01 a type is told in few letters" {
+    assert short_kind("timestamp(6) without time zone", .Postgres) == "timestamp(6)" && short_kind("timestamp(3) with time zone", .Postgres) == "timestamptz(3)" && short_kind("time(0) without time zone", .Postgres) == "time(0)"
+    assert short_kind("\"Main Office\".\"Visit State\"", .Postgres) == "Visit State" && short_kind("sales.mood[]", .Postgres) == "mood[]" && short_kind("character varying(40)", .Postgres) == "varchar(40)"
+    assert short_kind("numeric(12,2)", .Postgres) == "numeric(12,2)" && short_kind("a_type_with_a_very_long_name", .Postgres) == "a_type_with_a_very…"
+}
+
+priv fn kind_word(kind: str, engine: bloodql.db.Kind) -> str {
     // The words an enum allows can go on for lines, and would push the column's name away.
     if std.text.starts_with(kind, "enum(") { return "enum" }
     if std.text.starts_with(kind, "set(") { return "set" }
@@ -774,6 +788,16 @@ fn short_kind(kind: str, engine: bloodql.db.Kind) -> str {
     if kind == "boolean" { return "bool" }
     if kind == "time without time zone" { return "time" }
     if kind == "time with time zone" { return "timetz" }
+    for word in ["timestamp", "time"] {
+        if !std.text.starts_with(kind, "$word(") { continue }
+        let size = std.text.split(kind[word.len()..kind.len()].clone(), " ")[0].clone()
+        return "$word${if std.text.ends_with(kind, " with time zone") { "tz" } else { "" }}$size"
+    }
+    if std.text.contains(kind, ".") && !std.text.contains(kind, "(") {
+        let from = 0u64
+        for i in 0..kind.len() { if kind.byte(i) == '.' { from = i + 1 } }
+        return std.text.replace(kind[from..kind.len()].clone(), "\"", "")
+    }
     if std.text.starts_with(kind, "character(") { return "char${kind[9..kind.len()]}" }
     if std.text.starts_with(kind, "bit varying") { return "varbit${kind[11..kind.len()]}" }
     if std.text.starts_with(kind, "character varying(") { return "varchar${kind[17..kind.len()]}" }
@@ -837,6 +861,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
     let cell_on = v.style(ui.Style { bg: .Some(t.mark), border: .Some(t.blue), border_w: 1.0, radius: 4.0, clip_children: true, cursor: .Some(.Default) })
     let cell_in = v.style(ui.Style { bg: .Some(t.mark), clip_children: true, cursor: .Some(.Default) })
     let span = span_of(s)
+    let under = covered(s)
     let hiding = is_hiding(s)
     let cell_off = v.style(ui.Style { clip_children: true, cursor: .Some(.Default) })
     let cell_edit = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.ink), border_w: 1.0, radius: 3.0, clip_children: true })
@@ -1059,6 +1084,8 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     if row >= rows { return .Take }
                     .Send(.CellMenu { row, column: bloodql.scroll.column_at(e.x, x, widths.view_of(), held), x: e.rect.x + e.x, y: e.rect.y + e.y })
                 }
+                // What is typed while a sheet lies over the rows is not meant for them.
+                .Text { .. } | .Key { .. } if under => .Pass
                 .Text { text } if s.prefs.vim && !s.editing => .Send(.CellKey { key: text.clone(), view_h, view_w })
                 .Text { text } => if text == " " && !s.editing { .Take } else if s.editing || s.grid.columns.len() == 0 { .Pass } else { .Send(.Begin(.Some(text.clone()))) }
                 .Key { key, .. } => {
@@ -1072,6 +1099,8 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     if key is .Escape && span is .Some(_) { return .Send(.SpanUp) }
                     if e.mods.shift || e.mods.opt || e.mods.ctrl { return .Pass }
                     if e.mods.cmd && key is .Char { ch: 'a' } { return .Send(.SpanAll) }
+                    if e.mods.cmd && key is .Char { ch: 'v' } { return .Send(.PasteHere) }
+                    if e.mods.cmd && key is .Char { ch: 'd' } { return .Send(.FillDown) }
                     if e.mods.cmd { return if key is .Backspace { .Send(.Null) } else { .Pass } }
                     match key {
                         .Enter => if (s.screen == .Queries && locked(s) is .Some(_)) || reads_better(s) { .Send(.Read) } else { .Send(.Begin(.None)) }
@@ -1097,8 +1126,9 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
             if rows > 0 && s.problem == "" { v.text("range", "${bloodql.data.grouped(first_whole)} to ${bloodql.data.grouped(last_whole)} of ${bloodql.data.grouped(rows)}${if s.screen == .Data && s.grid.more { " loaded" } else { "" }}", dim13) }
             if rows > 0 && s.problem == "" && s.screen == .Data && s.grid.more { v.spacer("before-all", fixed(8.0), fixed(1.0)); word_button(mut v, t, "all", if s.every { "Stop" } else if s.stuck { "Try again" } else { "Load all" }, .LoadAll) }
             if s.prefs.vim && rows > 0 { v.spacer("before-mode", fixed(14.0), fixed(1.0)); v.text("mode", cell_mode(s), dim13); if s.cell_typed != "" || s.window_key { v.spacer("before-keys", fixed(10.0), fixed(1.0)); v.text("keys", if s.window_key { "Ctrl W" } else { s.cell_typed }, mono_mid) } }
-            if span is .Some(_) && s.span_said != "" { v.spacer("before-span", fixed(18.0), fixed(1.0)); v.row("span", ui.Box { w: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "text", s.span_said, ink(mut v, 13.0, bloodql.theme.SANS, t.mid)) } }
-            if span is .None || s.span_said == "" {
+            let said = if s.editing && is_block(s) { "Return sets every selected value" } else { s.span_said.clone() }
+            if span is .Some(_) && said != "" { v.spacer("before-span", fixed(18.0), fixed(1.0)); v.row("span", ui.Box { w: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "text", said, ink(mut v, 13.0, bloodql.theme.SANS, t.mid)) } }
+            if span is .None || said == "" {
                 v.spacer("push", .Fill, fixed(1.0))
             }
             if s.screen == .Data && s.problem == "" && can_bring(s) { if s.table is .Some(i) { if rows_fit(s.has.objects[i]) {
@@ -1294,7 +1324,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         if s.round && !s.boards.wall { round_corner(t, mut v) }
         if s.reading is .Some(r) { reading_sheet(s, r, t, mut v) }
         if s.hint is .Some(h) { if s.screen == .Queries && !covered(s) { offer_box(s, h, t, mut v) } }
-        if s.pop is .Some(p) { if s.bring is .None && s.backing is .None && !s.sheet { menu(s, p, t, mut v) } }
+        if s.pop is .Some(p) { if s.pasting is .None && s.bring is .None && s.backing is .None && !s.sheet { menu(s, p, t, mut v) } }
+        if picks_now(s) && !covered(s) { if s.pick is .Some(p) { pick_box(s, p, t, mut v) } }
         if s.tip is .Some(tip) { if s.pop is .None { tip_box(tip, t, mut v) } }
         if s.marks.shows is .Some(one) { if s.screen == .Queries && s.pop is .None && s.hint is .None && !covered(s) { spot_box(s, one, t, mut v) } }
         if covered(s) {
@@ -1312,6 +1343,10 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         if s.bring is .Some(b) {
             bring_sheet(s, b, t, mut v)
             // Its choices open in front of it.
+            if s.pop is .Some(p) { menu(s, p, t, mut v) }
+        }
+        if s.pasting is .Some(p) {
+            paste_sheet(s, p, t, mut v)
             if s.pop is .Some(p) { menu(s, p, t, mut v) }
         }
         if s.gather is .Some(g) { gather_sheet(s, g, t, mut v) }
@@ -1337,7 +1372,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         v.key(.Up, ui.Mods {}, .MenuStep(-1))
         return
     }
-    if s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.gather is .Some(_) || s.misfits is .Some(_) {
+    if s.pasting is .Some(_) || s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.gather is .Some(_) || s.misfits is .Some(_) {
         v.key(.Escape, ui.Mods {}, .Close)
         return
     }
@@ -1389,10 +1424,18 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         return
     }
     let page_rows = (view_h / bloodql.scroll.ROW_H).to_i64()
-    v.key(.Down, ui.Mods {}, .Move { by: 1, view_h })
-    v.key(.Up, ui.Mods {}, .Move { by: -1, view_h })
-    v.key(.PageDown, ui.Mods {}, .Move { by: page_rows, view_h })
-    v.key(.PageUp, ui.Mods {}, .Move { by: 0 - page_rows, view_h })
+    if pick_keys(s) {
+        let days = match s.pick { .Some(p) => p.sort == .Days, .None => false }
+        v.key(.Down, ui.Mods {}, .Pick(.Step(1)))
+        v.key(.Up, ui.Mods {}, .Pick(.Step(-1)))
+        v.key(.PageDown, ui.Mods {}, .Pick(if days { .Month(1) } else { .Step(9) }))
+        v.key(.PageUp, ui.Mods {}, .Pick(if days { .Month(-1) } else { .Step(-9) }))
+    } else {
+        v.key(.Down, ui.Mods {}, .Move { by: 1, view_h })
+        v.key(.Up, ui.Mods {}, .Move { by: -1, view_h })
+        v.key(.PageDown, ui.Mods {}, .Move { by: page_rows, view_h })
+        v.key(.PageUp, ui.Mods {}, .Move { by: 0 - page_rows, view_h })
+    }
     if s.screen == .Data {
         // In a query these belong to the text and the fields, so there only the table itself takes them.
         v.key(.Home, ui.Mods {}, .Move { by: -1_000_000_000, view_h })
@@ -1401,8 +1444,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Copy)
     v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Row)
     if s.editing {
-        v.key(.Enter, ui.Mods {}, .Done)
-        v.key(.Tab, ui.Mods {}, .DoneAside)
+        v.key(.Enter, ui.Mods {}, if pick_keys(s) { .Pick(.Enter) } else { .Done })
+        v.key(.Tab, ui.Mods {}, if pick_keys(s) { .Pick(.Aside) } else { .DoneAside })
         // Vim keeps what was typed, and u takes it back.
         v.key(.Escape, ui.Mods {}, if s.prefs.vim { .Done } else { .CancelCell })
     }
@@ -1535,7 +1578,7 @@ fn message(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
 }
 
 /// Whether a sheet lies over the window.
-fn covered(s: State) -> bool { s.hunt.open || s.cols.open || s.proof is .Some(_) || s.door is .Some(_) || s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.gather is .Some(_) || s.misfits is .Some(_) || s.settings || s.review || s.form is .Some(_) || s.plan is .Some(_) || s.sheet || s.confirm || asks_now(s) }
+fn covered(s: State) -> bool { s.pasting is .Some(_) || s.hunt.open || s.cols.open || s.proof is .Some(_) || s.door is .Some(_) || s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.gather is .Some(_) || s.misfits is .Some(_) || s.settings || s.review || s.form is .Some(_) || s.plan is .Some(_) || s.sheet || s.confirm || asks_now(s) }
 
 /// The icon of a button, by what it does. Buttons that only say yes or no have none.
 fn button_icon(name: str) -> Option<bloodql.icons.Icon> {

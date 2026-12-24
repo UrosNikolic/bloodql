@@ -1,0 +1,465 @@
+/// Blocks of values from a spreadsheet, one value for many cells, and filling down. Everything here only
+/// prepares edits, which wait for review like any other.
+namespace bloodql
+
+pub enum PasteDo { To(u64, Option<u64>), Tick(u64), Go }
+
+/// A block that was pasted, until it is clear where it goes.
+pub struct Paste {
+    rows: Vec<Vec<str>>
+    wide: u64
+    /// The first line has the names of the columns.
+    names: bool = false
+    /// The lines become new rows. Otherwise they go over the rows that are there.
+    new: bool = false
+    /// Where a block that goes over others starts.
+    row: u64 = 0
+    column: u64 = 0
+    /// The column of the table for each one of the block.
+    goes: Vec<Option<u64>> = []
+    problem: str = ""
+}
+
+/// More lines than this are better imported as a file, which does not prepare every row first.
+priv const MOST_PASTED: u64 = 10_000
+priv const PASTE_W: f32 = 620.0
+priv const PASTE_ROW: f32 = 46.0
+
+/// The lines of a block, as spreadsheets copy them. Tabs stand between values, and a value with a tab, a quote
+/// or a line break in it stands in quotes.
+fn block_of(text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let line: Vec<str> = []
+    let n = text.len()
+    let i = 0u64
+    while i <= n {
+        let value = ""
+        let quoted = false
+        if i < n && text.byte(i) == '"' {
+            let k = i + 1
+            let from = k
+            while k < n {
+                if text.byte(k) != '"' { k += 1; continue }
+                if k + 1 < n && text.byte(k + 1) == '"' { value.push(text[from..k + 1]); k += 2; from = k; continue }
+                break
+            }
+            // A quote that does not end where the value ends was only part of the text.
+            if k < n && (k + 1 == n || text.byte(k + 1) == '\t' || text.byte(k + 1) == '\n') { value.push(text[from..k]); quoted = true; i = k + 1 } else { value = "" }
+        }
+        if !quoted {
+            let from = i
+            while i < n && text.byte(i) != '\t' && text.byte(i) != '\n' { i += 1 }
+            value = text[from..i].clone()
+        }
+        line.push(move value)
+        if i >= n || text.byte(i) == '\n' {
+            // The last line ends with a line break of its own, which is no empty row.
+            if !(i >= n && line.len() == 1 && line[0] == "" && out.len() > 0) { out.push(std.mem.replace(mut line, [])) }
+            if i >= n { break }
+        }
+        i += 1
+    }
+    out
+}
+
+test "PASTE-01 a block is read the way spreadsheets write it" {
+    assert block_of("a\tb\n1\t2\n") == [["a", "b"], ["1", "2"]]
+    assert block_of("one") == [["one"]]
+    assert block_of("\"two\nlines\"\t\"say \"\"hi\"\"\"\n\tx") == [["two\nlines", "say \"hi\""], ["", "x"]]
+    assert block_of("\"quoted\" word\tb") == [["\"quoted\" word", "b"]]
+    assert block_of("\"open\tb") == [["\"open", "b"]]
+    assert block_of("a\n\nb") == [["a"], [""], ["b"]]
+    assert block_of("é\tž") == [["é", "ž"]]
+}
+
+/// The cells that take a value together. Nobody means to write the same into every column, so with whole rows selected it is
+/// only the marked one.
+priv fn chosen_cells(s: State) -> (u64, u64, u64, u64) {
+    let one = (s.selected, s.selected, s.column, s.column)
+    if whole_rows(s) { one } else { span_of(s) ?? one }
+}
+
+priv fn whole_rows(s: State) -> bool { match s.span { .Some(p) => p.lines, .None => false } }
+
+/// Whether several cells are selected.
+fn is_block(s: State) -> bool { !whole_rows(s) && match span_of(s) { .Some((first, last, left, right)) => first != last || left != right, .None => false } }
+
+priv fn cells_text(n: u64) -> str { "${bloodql.data.grouped(n)} ${if n == 1 { "value" } else { "values" }}" }
+
+/// Why nothing can be put into a column, or nothing when it can. `new` is for a row that is not saved yet.
+priv fn cannot_take(s: State, column: u64, new: bool) -> Option<str> needs { bloodql.db.Engines } {
+    let .Some(f) = field_of(s, column) else { return .Some(worked_out(s)) }
+    if bloodql.edits.refused(kind_of(s), f.kind) is .Some(why) { return .Some("${f.name} cannot be filled. $why") }
+    if f.filled == "g" { return .Some("${f.name} is worked out by the database.") }
+    kept_as(s, f, !new)
+}
+
+/// What a pasted text becomes in a column. An empty one is null where that is possible.
+priv fn pasted_value(kind: bloodql.db.Kind, f: bloodql.catalog.Field, text: str) -> Option<str> {
+    if f.nullable && (text == "" || (std.text.lower(text) == "null" && bloodql.edits.wrong(kind, f.kind, text) is .Some(_))) { return .None }
+    .Some(text.clone())
+}
+
+/// Puts values into many rows at once and says how many changed. Each row comes once.
+priv fn put_rows(mut s: State, work: [(u64, Vec<(u64, Option<str>)>)]) -> u64 needs { bloodql.db.Engines } {
+    let (id, path, kind) = (connection_id(s), open_path(s), kind_of(s))
+    let there: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..s.edits.len() { let e: view bloodql.edits.Edit = s.edits[i]; if e.act != .Add && e.connection == id && e.path == path { there.insert(key_words_of(e.keys), i) } }
+    let new = adds(s)
+    let n = 0u64
+    for one in work {
+        let row = one.0
+        let e = s.edits.len()
+        if row < s.grid.rows {
+            let keys = keys_at(s, row)
+            let known = key_words_of(keys)
+            if there.get_cloned(known) is .Some(i) { e = i } else {
+                let edit = blank(s, .Change)
+                edit.keys = move keys
+                s.edits.push(move edit)
+                there.insert(move known, e)
+            }
+        } else { if row - s.grid.rows >= new.len() { continue }; e = new[row - s.grid.rows] }
+        if s.edits[e].act == .Remove { continue }
+        for cell in one.1 {
+            let name = column_name(s, cell.0)
+            let old: Option<str> = if row < s.grid.rows { value_at(s, row, cell.0) } else { .None }
+            let was: Option<str> = if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].new.clone() } else { old.clone() }
+            if was != cell.1 || (row >= s.grid.rows && s.edits[e].part(name) is .None) { n += 1 }
+            s.edits[e].set(name, old, cell.1)
+            if kind == .ClickHouse { if field_of(s, cell.0) is .Some(f) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
+        }
+    }
+    // What was set back to its old value is no edit any more.
+    let left: Vec<bloodql.edits.Edit> = []
+    for e in std.mem.replace(mut s.edits, []) { if e.act != .Change || e.parts.len() > 0 { left.push(e.clone()) } }
+    s.edits = move left
+    n
+}
+
+priv fn key_words_of(keys: [bloodql.edits.Part]) -> str { let out = ""; for k in keys { out.push(if k.old is .Some(v) { "${v.len()}:$v," } else { "-," }) }; out }
+
+/// Says what was done and lets it be taken back at once.
+priv fn say_edits(mut s: State, text: str, move was: Vec<bloodql.edits.Edit>) {
+    say_gone(mut s, text, [])
+    let now = s.edits.clone()
+    if s.undone.take() is .Some(u) { let one = u; one.edits = .Some((move was, move now)); s.undone = .Some(move one) }
+}
+
+/// Takes back what `say_edits` told about. Anything edited or saved since then is not touched.
+fn edits_back(mut s: State, move was: Vec<bloodql.edits.Edit>, then: [bloodql.edits.Edit]) needs { bloodql.db.Engines } {
+    if s.edits != then || s.wants_save != 0 { tell(mut s, "The edits have changed since. Take them back in the review"); return }
+    let same = adds(s)
+    s.edits = move was
+    // The cells stay selected, unless rows went away with it.
+    if adds(s) != same { s.span = .None; s.span_said = "" }
+    if s.selected >= total(s) { s.selected = if total(s) > 0 { total(s) - 1 } else { 0 } }
+}
+
+/// Puts one value into every selected cell. Returns false when one of them cannot take it.
+fn set_cells(mut s: State, value: Option<str>) -> bool needs { bloodql.db.Engines } {
+    let (first, last, left, right) = chosen_cells(s)
+    if last >= total(s) { return false }
+    if locked(s) is .Some(why) { s.note = why.clone(); return false }
+    for i in left..right + 1 {
+        if cannot_take(s, i, first >= s.grid.rows) is .Some(why) { s.note = why.clone(); return false }
+        let .Some(f) = field_of(s, i) else { return false }
+        match value {
+            .Some(text) => if bloodql.edits.wrong(kind_of(s), f.kind, text) is .Some(why) { s.note = if left == right { why.clone() } else { "${f.name} does not take this. $why" }; return false }
+            .None => if !f.nullable { s.note = "${f.name} cannot be null."; return false }
+        }
+    }
+    let was = s.edits.clone()
+    let work: Vec<(u64, Vec<(u64, Option<str>)>)> = []
+    for row in first..last + 1 {
+        let cells: Vec<(u64, Option<str>)> = []
+        for i in left..right + 1 { cells.push((i, value.clone())) }
+        work.push((row, move cells))
+    }
+    let n = put_rows(mut s, work)
+    if n > 1 || first != last || left != right { say_edits(mut s, if n == 0 { "They have that value already" } else { "Changed ${cells_text(n)}" }, move was) }
+    true
+}
+
+/// Copies the first selected row over the others, or the row above when only one is selected.
+fn fill_down(mut s: State) needs { bloodql.db.Engines } {
+    if !commit(mut s) { return }
+    s.note = ""
+    let (first, last, left, right) = chosen_cells(s)
+    if last >= total(s) { return }
+    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    let from = if first < last { first } else if first > 0 { first - 1 } else { tell(mut s, "There is no row above to copy from"); return }
+    let to = if first < last { first + 1 } else { first }
+    let above = edit_at(s, from)
+    let cells: Vec<(u64, Option<str>)> = []
+    for i in left..right + 1 {
+        if cannot_take(s, i, to >= s.grid.rows) is .Some(why) { s.note = why.clone(); return }
+        let one = shown(s, above, from, i, true)
+        if is_hiding(s) && !one.changed && one.text == .Some(HIDDEN.clone()) { s.note = "This value is hidden. Show personal data to copy it."; return }
+        if one.unset { continue }
+        cells.push((i, one.text.clone()))
+    }
+    let was = s.edits.clone()
+    let work: Vec<(u64, Vec<(u64, Option<str>)>)> = []
+    for row in to..last + 1 { work.push((row, cells.clone())) }
+    let n = put_rows(mut s, work)
+    say_edits(mut s, if n == 0 { "They have that value already" } else { "Filled ${cells_text(n)}" }, move was)
+}
+
+// ---- A block ----
+
+/// Something was pasted while the table has the keyboard.
+fn paste_cells(mut s: State, text: str) needs { bloodql.db.Engines } {
+    if s.editing || covered(s) || s.grid.columns.len() == 0 { return }
+    s.note = ""
+    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    let rows = block_of(text)
+    if rows.len() == 0 { return }
+    if rows.len() > MOST_PASTED + 1 { tell(mut s, "Up to ${bloodql.data.grouped(MOST_PASTED)} rows can be pasted. Import a file for more"); return }
+    let wide = 0u64
+    for line in rows { wide = std.num.max<u64>(wide, line.len()) }
+    if rows.len() == 1 && wide == 1 && total(s) > 0 {
+        let .Some(f) = field_of(s, s.column) else { s.note = worked_out(s); return }
+        let one = rows[0][0].clone()
+        let value = if one == "" { pasted_value(kind_of(s), f, one) } else { Option<str>.Some(move one) }
+        let _ = set_cells(mut s, value)
+        return
+    }
+    let (first, last, left, _) = span_of(s) ?? chosen_cells(s)
+    let p = Paste { rows: move rows, wide, row: first, column: left }
+    p.names = has_names(s, p)
+    // One line goes into every selected row, as in a spreadsheet.
+    if p.rows.len() == 1 && last > first { let line = p.rows[0].clone(); for _i in first..last { p.rows.push(line.clone()) } }
+    p.new = s.screen == .Data && (total(s) == 0 || p.names || (wide > 1 && wide >= s.grid.seen()))
+    guess_goes(s, mut p)
+    s.pasting = .Some(move p)
+}
+
+priv fn paste_lines(p: Paste) -> u64 { p.rows.len() - (if p.names { 1 } else { 0 }) }
+
+/// The column that a name in the first line means.
+priv fn named_column(s: State, name: str) -> Option<u64> {
+    if name == "" { return .None }
+    for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == name { return .Some(i) } }
+    for i in 0..s.grid.columns.len() { if bloodql.intake.bones(s.grid.columns[i].name) == bloodql.intake.bones(name) { return .Some(i) } }
+    .None
+}
+
+priv fn has_names(s: State, p: Paste) -> bool {
+    if p.rows.len() < 2 { return false }
+    for one in p.rows[0] { if named_column(s, one) is .None { return false } }
+    true
+}
+
+/// Decides where every column goes, until a person says otherwise.
+priv fn guess_goes(s: State, mut p: Paste) needs { bloodql.db.Engines } {
+    let goes: Vec<Option<u64>> = []
+    let from = if p.new && p.wide >= s.grid.seen() { 0 } else { p.column }
+    for i in 0..p.wide {
+        let to: Option<u64> = if p.names { if i < p.rows[0].len() { named_column(s, p.rows[0][i]) } else { .None } } else if from + i < s.grid.seen() { .Some(from + i) } else { .None }
+        if to is .Some(k) { if cannot_take(s, k, p.new) is .Some(_) || std.Vec.contains(goes, to) || (p.new && is_taken(s, p, i, k)) { to = .None } }
+        goes.push(to)
+    }
+    p.goes = move goes
+    paste_check(s, mut p)
+}
+
+/// Whether a key that the database would fill in is there already, as when rows are copied and pasted again.
+priv fn is_taken(s: State, p: Paste, from: u64, column: u64) -> bool needs { bloodql.db.Engines } {
+    let .Some(f) = field_of(s, column) else { return false }
+    if !f.primary || f.filled == "" { return false }
+    let there: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for row in 0..s.grid.rows { if value_at(s, row, column) is .Some(v) { there.insert(v.clone(), row) } }
+    for y in (if p.names { 1u64 } else { 0u64 })..p.rows.len() { if from < p.rows[y].len() { if there.contains(p.rows[y][from]) { return true } } }
+    false
+}
+
+/// Looks for the first value that cannot be right.
+priv fn paste_check(s: State, mut p: Paste) needs { bloodql.db.Engines } {
+    p.problem = ""
+    let any = false
+    let from = if p.names { 1u64 } else { 0u64 }
+    for i in 0..p.goes.len() {
+        let .Some(k) = p.goes[i] else { continue }
+        any = true
+        let .Some(f) = field_of(s, k) else { continue }
+        for y in from..p.rows.len() {
+            if i >= p.rows[y].len() { continue }
+            let text = p.rows[y][i].clone()
+            if p.new && text == "" && f.filled != "" { continue }
+            if pasted_value(kind_of(s), f, text) is .Some(value) { if bloodql.edits.wrong(kind_of(s), f.kind, value) is .Some(why) {
+                p.problem = "${if text == "" { "Line ${y + 1} has nothing for ${f.name}" } else { "Line ${y + 1} has ${bloodql.grid.start(in_line(text), 30)} for ${f.name}" }}. $why"
+                return
+            } }
+        }
+    }
+    if !any { p.problem = "Choose where at least one column goes."; return }
+    if !p.new { return }
+    for i in 0..s.grid.columns.len() {
+        let .Some(f) = field_of(s, i) else { continue }
+        if !f.nullable && f.filled == "" && !std.Vec.contains(p.goes, .Some(i)) { p.problem = "${f.name} needs a value."; return }
+    }
+}
+
+priv fn in_line(text: str) -> str { std.text.replace(std.text.replace(text, "\n", " "), "\t", " ") }
+
+fn paste_do(mut s: State, what: PasteDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    let .Some(old) = s.pasting else { return }
+    let p = old.clone()
+    match what {
+        .To(i, to) => if i < p.goes.len() {
+            // Two columns cannot go into the same one, so the other gives way.
+            if to is .Some(_) { for k in 0..p.goes.len() { if p.goes[k] == to { p.goes[k] = .None } } }
+            p.goes[i] = to
+        }
+        .Tick(i) => if i < p.goes.len() {
+            if p.goes[i] is .Some(_) { p.goes[i] = .None } else {
+                let fresh = p.clone()
+                guess_goes(s, mut fresh)
+                let to = fresh.goes[i]
+                if to is .None { for k in 0..s.grid.seen() { if to is .None && cannot_take(s, k, p.new) is .None && !std.Vec.contains(p.goes, .Some(k)) { to = .Some(k) } } }
+                if to is .Some(_) { for k in 0..p.goes.len() { if p.goes[k] == to { p.goes[k] = .None } } }
+                p.goes[i] = to
+            }
+        }
+        .Go => { paste_go(mut s, p, mut c); return }
+    }
+    paste_check(s, mut p)
+    s.pasting = .Some(move p)
+}
+
+fn paste_chosen(mut s: State, what: Choice, at: u64) needs { bloodql.db.Engines } {
+    let .Some(old) = s.pasting else { return }
+    let p = old.clone()
+    if what == .PasteAs { p.new = at == 0 } else { p.names = at == 1 }
+    guess_goes(s, mut p)
+    s.pasting = .Some(move p)
+}
+
+priv fn paste_go(mut s: State, p: Paste, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    if p.problem != "" || paste_lines(p) == 0 { return }
+    if locked(s) is .Some(why) { s.pasting = .None; s.note = why.clone(); return }
+    let was = s.edits.clone()
+    let first = if p.new { total(s) } else { p.row }
+    let lines = paste_lines(p)
+    // A query has no place for new rows, so what goes past its end is left out.
+    if s.screen == .Data { while total(s) < first + lines { let new = blank(s, .Add); s.edits.push(move new) } }
+    let skip = if p.names { 1u64 } else { 0u64 }
+    let work: Vec<(u64, Vec<(u64, Option<str>)>)> = []
+    let fields: Vec<Option<bloodql.catalog.Field>> = []
+    for to in p.goes { fields.push(match to { .Some(k) => field_of(s, k), .None => .None }) }
+    for y in 0..lines {
+        let row = first + y
+        if row >= total(s) { break }
+        let cells: Vec<(u64, Option<str>)> = []
+        for i in 0..p.goes.len() {
+            let .Some(k) = p.goes[i] else { continue }
+            let .Some(f) = fields[i] else { continue }
+            if i >= p.rows[y + skip].len() { continue }
+            let text = p.rows[y + skip][i].clone()
+            if row >= s.grid.rows && text == "" && f.filled != "" { continue }
+            cells.push((k, pasted_value(kind_of(s), f, text)))
+        }
+        work.push((row, move cells))
+    }
+    let n = put_rows(mut s, work)
+    s.pasting = .None
+    let (left, right) = (s.grid.columns.len(), 0u64)
+    for to in p.goes { if to is .Some(k) { if k < s.grid.seen() { left = std.num.min<u64>(left, k); right = std.num.max<u64>(right, k) } } }
+    if left <= right && total(s) > 0 {
+        s.selected = std.num.min<u64>(first + lines, total(s)) - 1
+        s.column = right
+        s.span = .Some(Span { row: first, column: left, to_row: s.selected, to_column: right, lines: false })
+        count_span(mut s)
+    }
+    if p.new { s.at = std.i64.MAX / 2 }
+    say_edits(mut s, if p.new { "Added ${rows_text(lines)}" } else if n == 0 { "They have those values already" } else { "Changed ${cells_text(n)}" }, move was)
+    c.after(std.time.Duration { ns: 0 }, .FocusTable)
+}
+
+/// The columns something can go into, for the menu of one of the block.
+fn paste_places(s: State, p: Paste) -> Vec<u64> needs { bloodql.db.Engines } {
+    let out: Vec<u64> = []
+    for i in 0..s.grid.columns.len() { if cannot_take(s, i, p.new) is .None { out.push(i) } }
+    out
+}
+
+fn paste_sheet(s: State, p: Paste, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let gone = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let row = v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 12.0, bottom: 0.0 }, clip_children: true })
+    let wide = std.num.min<f32>(PASTE_W, v.vp().w - 40.0)
+    let left = wide - 44.0 - 20.0 - 28.0 - 190.0 - 10.0
+    let lines = paste_lines(p)
+    // Every line that is there takes its room from the list, which scrolls.
+    let others = 60.0 + 88.0 + 34.0 + 10.0 + 66.0 + (if p.problem != "" { 48.0 } else { 0.0 })
+    let tall = std.num.max<f32>(std.num.min<f32>(p.wide.to_f32() * PASTE_ROW + 8.0, std.num.min<f32>(v.vp().h - 40.0, 660.0) - others), PASTE_ROW)
+    v.stack("paste-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("paste-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("paste", ui.Box { w: fixed(wide), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("title", ui.Box { h: fixed(60.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                v.text("text", bloodql.board.fit("Paste ${rows_text(lines)} into ${table_name(s)}", (wide - 200.0).to_f64(), 17.0, 1), title)
+                v.spacer("push", .Fill, fixed(1.0))
+                let past = if !p.new && p.row + lines > total(s) { p.row + lines - total(s) } else { 0 }
+                if past > 0 { v.text("past", if s.screen == .Data { "${rows_text(past)} will be new" } else { "${rows_text(past)} past the end" }, dim) }
+            }
+            v.col("how", ui.Box { h: fixed(88.0), pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                if s.screen == .Data && total(s) > 0 { choice_row(mut v, t, "as", "Goes", ["Into new rows", "Over rows from ${bloodql.data.grouped(p.row + 1)}"], if p.new { 0 } else { 1 }, .PasteAs) } else { choice_row(mut v, t, "as", "Goes", [if p.new { "Into new rows" } else { "Over rows from ${bloodql.data.grouped(p.row + 1)}" }], 0, .PasteOnly) }
+                choice_row(mut v, t, "names", "First line", ["Values", "Names of columns"], if p.names { 1 } else { 0 }, .PasteNames)
+            }
+            v.col("what", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 10.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+                v.col("box", ui.Box { h: .Hug, style: box }) { mut v =>
+                    v.row("head", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0, style: row }) { mut v =>
+                        v.row("from", ui.Box { w: fixed(left + 28.0), pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.text("text", how_many(p.wide, "column", "columns"), dim) }
+                        v.text("to", "Goes to", dim)
+                    }
+                    rule(mut v, "line", t.line)
+                    v.scroll("list", ui.Box { h: fixed(tall), pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                        for i in 0..p.wide {
+                            let on = i < p.goes.len() && p.goes[i] is .Some(_)
+                            v.row_at("column", i, ui.Box { h: fixed(PASTE_ROW), align: .Center, gap: 8.0, style: row }) { mut v =>
+                                tick_box(mut v, t, if on { 2 } else { 0 }, .Pasting(.Tick(i)))
+                                v.col("words", ui.Box { w: fixed(left), h: .Hug, gap: 3.0 }) { mut v =>
+                                    v.on_click(.Pasting(.Tick(i)))
+                                    line(mut v, "name", bloodql.board.fit(if p.names && i < p.rows[0].len() { in_line(p.rows[0][i]) } else { "Column ${i + 1}" }, left.to_f64(), 13.0, 1), if on { name } else { gone })
+                                    line(mut v, "sample", bloodql.board.fit(sample_of(p, i), left.to_f64(), 12.0, 1), dim)
+                                }
+                                let to = if on { if p.goes[i] is .Some(k) { bloodql.grid.start(column_name(s, k), 20) } else { "" } } else { "Left out" }
+                                v.row("to", ui.Box { w: fixed(190.0), align: .Center }) { mut v => chooser(mut v, t, "place", "", to, .PasteTo(i)) }
+                            }
+                        }
+                    }
+                }
+            }
+            if p.problem != "" { v.col("problem", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 12.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", p.problem, .Fill, .Hug, red) } }
+            v.row("foot", ui.Box { h: fixed(66.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                v.spacer("push", .Fill, fixed(1.0))
+                button(mut v, t, "cancel", "Cancel", false, .Close)
+                button(mut v, t, "go", "Paste", p.problem == "", .Pasting(.Go))
+            }
+        }
+    }
+    if s.pop is .None { v.key(.Enter, ui.Mods {}, .Pasting(.Go)) }
+}
+
+/// The first values of a column, so a person recognises it.
+priv fn sample_of(p: Paste, i: u64) -> str {
+    let out = ""
+    let n = 0u64
+    for y in (if p.names { 1u64 } else { 0u64 })..p.rows.len() {
+        if i >= p.rows[y].len() || p.rows[y][i] == "" { continue }
+        if out != "" { out.push(", ") }
+        out.push(bloodql.grid.start(in_line(p.rows[y][i]), 40))
+        n += 1
+        if n == 4 { break }
+    }
+    if out == "" { "Empty" } else { out }
+}

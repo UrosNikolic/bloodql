@@ -467,7 +467,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | L13 | Themes are small text files that reload when saved, and can be shared, imported, or made by an agent. A connection can have its own theme, so Production never looks like Local. |
 | L15 | Themes of Ghostty, kitty, Alacritty, iTerm2, Vim and base16 can be added from a file, those of Ghostty also by name, and Neovim's with one click. |
 | L16 | While something takes a moment, grey shapes stand where it will be. Boards have a `skeleton` piece for this, which anybody can use in a tile. A fast answer never flashes grey. |
-| L14 | Count Star, the mascot, appears where there is nothing to show, when a long job finishes and when a connection is lost. Never in the way of data, and it can be turned off. |
+| L14 | Count Starcula, the mascot, appears where there is nothing to show, when a long job finishes and when a connection is lost. Never in the way of data, and it can be turned off. |
 | L2 | IBM Plex Sans for the interface and IBM Plex Mono for data and code. Both can be changed, along with size and row height. |
 | L3 | Sidebar and panels can be resized, hidden and split. The app remembers the layout per connection. |
 | L4 | The accent is for the main action. Red always means Production. Yellow is for unsaved changes. Colour is never the only sign. |

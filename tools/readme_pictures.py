@@ -12,7 +12,9 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "docs", "pictures")
-OURS, THEIRS = 70, 4458
+# Our slowest start, and the fastest of each of the others in the order they arrive. docs/SPEED.md has the runs.
+OURS, RIVALS = 73, [("Beekeeper Studio", 1909), ("DbGate", 3735), ("DBeaver", 4364)]
+MEMORY = "104 MB", "the others take 615 MB and up"
 
 BODY = "M115 17C122 19 122 27 122 34C123 46 138 53 151 64C170 80 181 100 181 123C181 160 147 182 100 182C53 182 19 160 19 123C19 97 36 76 60 63C80 52 92 43 100 28C105 19 109 15 115 17z"
 LOOKS = {
@@ -108,18 +110,22 @@ def hero(letters, phone=False):
 
 
 def race(letters, look, phone=False):
-    """Both bars run on real time. Theirs takes as long here as it took on the computer it was measured on."""
-    c, w, h, whole = LOOKS[look], 720 if phone else 1280, 410 if phone else 330, 8.0
+    """Every bar runs on real time. The others take as long here as they took on the computer they were measured on."""
+    first, down = (84, 150) if phone else (78, 106)
+    c, w, whole = LOOKS[look], 720 if phone else 1280, 8.0
+    h = first + down * len(RIVALS) + (132 if phone else 92)
     left, right = 36 if phone else 48, 684 if phone else 1232
-    end = THEIRS / 1000 / whole * 100
+    last = max(t for _, t in RIVALS)
+    end = last / 1000 / whole * 100
     fast = OURS / 1000 / whole * 100
     style = (f".a{{animation:a {whole}s linear infinite}}@keyframes a{{0%{{transform:translateX(-30px)}}{fast:.2f}%,97%{{transform:none}}100%{{transform:translateX(-30px)}}}}"
-             f".b{{animation:b {whole}s linear infinite}}@keyframes b{{0%{{transform:translateX({left - right}px)}}{end:.2f}%,97%{{transform:none}}100%{{transform:translateX({left - right}px)}}}}"
-             f".n{{animation:n {whole}s infinite}}@keyframes n{{0%{{opacity:0}}{fast:.2f}%,97%{{opacity:1}}100%{{opacity:0}}}}"
-             f".m{{animation:m {whole}s infinite}}@keyframes m{{0%,{end:.2f}%{{opacity:0}}{end + .6:.2f}%,97%{{opacity:1}}100%{{opacity:0}}}}"
-             f".o{{opacity:0;animation:o {whole}s infinite}}@keyframes o{{0%{{opacity:0}}1.5%,{end:.2f}%{{opacity:1}}{end + .6:.2f}%,100%{{opacity:0}}}}")
-    ours = max(26 if phone else 20, (right - left) * OURS / THEIRS)
-    # The Count is in the moment we are open. He hops, then falls asleep waiting, and wakes up when they arrive.
+             f".n{{animation:n {whole}s infinite}}@keyframes n{{0%{{opacity:0}}{fast:.2f}%,97%{{opacity:1}}100%{{opacity:0}}}}")
+    for i, (_, took) in enumerate(RIVALS, 1):
+        there, away = took / 1000 / whole * 100, -(right - left) * took / last
+        style += (f".b{i}{{animation:b{i} {whole}s linear infinite}}@keyframes b{i}{{0%{{transform:translateX({away:.1f}px)}}{there:.2f}%,97%{{transform:none}}100%{{transform:translateX({away:.1f}px)}}}}"
+                  f".m{i}{{animation:m{i} {whole}s infinite}}@keyframes m{i}{{0%,{there:.2f}%{{opacity:0}}{there + .6:.2f}%,97%{{opacity:1}}100%{{opacity:0}}}}"
+                  f".o{i}{{opacity:0;animation:o{i} {whole}s infinite}}@keyframes o{i}{{0%{{opacity:0}}1.5%,{there:.2f}%{{opacity:1}}{there + .6:.2f}%,100%{{opacity:0}}}}")
+    # The Count is in the moment we are open. He hops, then falls asleep waiting, and wakes up when the last one arrives.
     nap = end * .52
     style += (f".c{{animation:n {whole}s infinite}}"
               f".up{{animation:up {whole}s infinite}}@keyframes up{{0%,{nap:.2f}%{{opacity:1}}{nap + .3:.2f}%,{end:.2f}%{{opacity:0}}{end + .3:.2f}%,100%{{opacity:1}}}}"
@@ -128,30 +134,32 @@ def race(letters, look, phone=False):
               ".z{opacity:0;animation:z 1.6s linear infinite}@keyframes z{0%{opacity:0;transform:translate(0,14px)}40%{opacity:1}100%{opacity:0;transform:translate(16px,-26px)}}")
     body = [f'<rect x="1" y="1" width="{w - 2}" height="{h - 2}" rx="18" fill="{c["bg"]}" stroke="{c["line"]}" stroke-width="2"/>']
     big, small, value = (34, 27, 56) if phone else (30, 21, 46)
-    thick, down = (26, 190) if phone else (20, 138)
-    for i, (name, which, at) in enumerate([("BloodQL", "slowest open", 84 if phone else 78), ("DBeaver", "fastest open", (84 if phone else 78) + down)]):
+    thick = 26 if phone else 20
+    for i, (name, took) in enumerate([("BloodQL", OURS), *RIVALS]):
+        at, which = first + down * i, "fastest open" if i else "slowest open"
         body.append(letters(left, at, name, big, c["ink"], 600))
-        body.append(letters(left, at + 38, which, small, c["mid"], 400) if phone else letters(left + 138, at, which, small, c["mid"], 400))
-        bar = at + (62 if phone else 26)
+        body.append(letters(left, at + 38, which, small, c["mid"], 400) if phone else letters(left + 27 + 15.9 * len(name), at, which, small, c["mid"], 400))
+        bar, long = at + (62 if phone else 26), max(26 if phone else 20, (right - left) * took / last)
         body.append(f'<clipPath id="k{i}"><rect x="{left}" y="{bar}" width="{right - left}" height="{thick}" rx="{thick / 2}"/></clipPath>'
                     f'<rect x="{left}" y="{bar}" width="{right - left}" height="{thick}" rx="{thick / 2}" fill="{c["track"]}"/>')
         if i:
-            body.append(letters(right, at + 6, f"{THEIRS:,} ms", value, c["ink"], 600, "end", more=' class="m"'))
-            body.append(letters(right, at, "still opening", small + 3, c["mid"], 400, "end", more=' class="o"'))
-            body.append(f'<g clip-path="url(#k{i})"><rect class="b" x="{left}" y="{bar}" width="{right - left}" height="{thick}" rx="{thick / 2}" fill="{c["slow"]}"/></g>')
+            body.append(letters(right, at + 6, f"{took:,} ms", value, c["ink"], 600, "end", more=f' class="m{i}"'))
+            body.append(letters(right, at, "still opening", small + 3, c["mid"], 400, "end", more=f' class="o{i}"'))
+            body.append(f'<g clip-path="url(#k{i})"><rect class="b{i}" x="{left}" y="{bar}" width="{long:.1f}" height="{thick}" rx="{thick / 2}" fill="{c["slow"]}"/></g>')
         else:
             body.append(letters(right, at + 6, f"{OURS} ms", value, RED, 600, "end", more=' class="n"'))
             tall = 84 if phone else 62
             size = tall / 172
             body.append(f'<g transform="translate({(330 if phone else 880)} {bar - 182 * size:.1f}) scale({size:.3f})"><g class="c"><g class="hop"><g class="up">{star()}</g><g class="nap">{sleeper()}<g class="z">'
                         f'<path d="M168 40h26l-26 32h26" fill="none" stroke="{c["mid"]}" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></g></g></g></g></g>')
-            body.append(f'<g clip-path="url(#k{i})"><rect class="a" x="{left}" y="{bar}" width="{ours:.1f}" height="{thick}" rx="{thick / 2}" fill="{RED}"/></g>')
-    save(f"race-{look}{'-phone' if phone else ''}.svg", w, h, f"BloodQL opens in {OURS} ms at its slowest, DBeaver in {THEIRS:,} ms at its fastest", BLINK + style, "".join(body))
+            body.append(f'<g clip-path="url(#k{i})"><rect class="a" x="{left}" y="{bar}" width="{long:.1f}" height="{thick}" rx="{thick / 2}" fill="{RED}"/></g>')
+    others = ", ".join(f"{name} in {took:,} ms" for name, took in RIVALS)
+    save(f"race-{look}{'-phone' if phone else ''}.svg", w, h, f"BloodQL opens in {OURS} ms at its slowest, {others} at the fastest", BLINK + style, "".join(body))
 
 
 def numbers(letters, look, phone=False):
     c, air = LOOKS[look], 0
-    cards = [("0", "dropped frames", "scrolling a million rows"), ("99 MB", "of memory", "DBeaver takes 686 MB"), ("$0", "for every feature", "and for your whole team")]
+    cards = [("0", "dropped frames", "scrolling a million rows"), (MEMORY[0], "of memory", MEMORY[1]), ("$0", "for every feature", "and for your whole team")]
     body = []
     if phone:
         w, h = 720, 3 * 170 + 2 * 16 + air
@@ -169,7 +177,7 @@ def numbers(letters, look, phone=False):
             body.append(letters(x + 34, air + 106, big, 82, RED if i == 0 else c["ink"], 600))
             body.append(letters(x + 36, air + 160, first, 25, c["ink"]))
             body.append(letters(x + 36, air + 194, second, 22, c["mid"], 400))
-    save(f"numbers-{look}{'-phone' if phone else ''}.svg", w, h, "0 dropped frames scrolling a million rows, 99 MB of memory where DBeaver takes 686 MB, $0 for every feature", "", "".join(body))
+    save(f"numbers-{look}{'-phone' if phone else ''}.svg", w, h, f"0 dropped frames scrolling a million rows, {MEMORY[0]} of memory where {MEMORY[1]}, $0 for every feature", "", "".join(body))
 
 
 MARKS = {

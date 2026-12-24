@@ -4532,6 +4532,116 @@ def setting_up_agents(display, mouse, system, env):
         confirm("AGENT-15", "Without it the old password is thrown away, so it never goes to the new address", bool(said) and said[0] and "elsewhere.test" in read(there) and not os.path.exists(kept), os.listdir(ring))
 
 
+def choosing_filters(display, mouse, system, env):
+    """Conditions are chosen, corrected, saved and taken away with the mouse and the keyboard, and the SQL is always there."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def click(x, y, wait=0.45):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def write(text, *keys):
+        subprocess.run(["wtype", "-s", "120", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+        if keys:
+            display.keys(*keys)
+            time.sleep(0.5)
+
+    def copied():
+        """The filter as the menu of the builder copies it."""
+        time.sleep(0.3)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "sift.db")
+    more = ", ".join(f"extra_{i:03} text" for i in range(300))
+    with sqlite3.connect(file) as db:
+        db.execute(f"create table orders (id integer primary key, status text, total numeric, made datetime, gift boolean, {more})")
+        db.executemany("insert into orders (id, status, total, made, gift) values (?, ?, ?, ?, ?)", [(i, ("paid", "open", "it's", None)[i % 4], i / 2, f"2026-{1 + i % 12:02}-10 12:00:00", i % 2) for i in range(1, 2001)])
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "sift"\nname = "sift"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n')
+    # The place of the button that opens the builder, and of the first line in it.
+    funnel, column, add, drop = (563, 69), (480, 124), (1374, 124), (1404, 124)
+    rows, bar = (325, 240, 1400, 840), (325, 100, 1400, 215)
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        click(860, 525, 1.6)
+        mouse.move(700, 890)
+        before = look("sift-before")
+        click(*funnel)
+        opened = look("sift-open")
+        confirm("FILTER-08", "The button in the filter opens the conditions", opened.area(*bar) != before.area(*bar))
+        click(*column)
+        columns = look("sift-columns")
+        write("29", "Down", "Up")
+        narrow = look("sift-narrow")
+        confirm("MENU-05", "Typing narrows a long list of columns, which stays in its place", narrow.area(400, 155, 600, 480) != columns.area(400, 155, 600, 480) and narrow.area(388, 148, 412, 170) == columns.area(388, 148, 412, 170))
+        display.keys("BackSpace", "BackSpace")
+        write("stat", "Return")
+        write("it's", "Return")
+        mouse.move(700, 890)
+        first = look("sift-first")
+        confirm("FILTER-08", "Enter shows the rows that were asked for", first.area(*rows) != before.area(*rows))
+        click(*add)
+        click(480, 160)
+        write("total", "Return")
+        write("12a", "Return")
+        wrong = look("sift-wrong")
+        red = sum(p[i] > 180 and p[i + 1] < 120 and p[i + 2] < 130 for p in wrong.area(745, 140, 1365, 180) for i in range(0, len(p) - 2, 3))
+        confirm("FILTER-09", "A value that is no number is marked, and the rows stay", red > 100 and wrong.area(325, 280, 1400, 780) != opened.area(325, 280, 1400, 780), f"{red} red dots")
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        write("7", "Return")
+        # Copy, save, copy again from the longer menu.
+        click(1338, 195)
+        look("sift-menu")
+        write("copy as", "Return")
+        text = copied()
+        confirm("FILTER-10", "The SQL behind the choices is copied", text == "status = 'it''s' and total = 7", text)
+        click(1338, 195)
+        write("save this", "Return")
+        look("sift-saved")
+        kept = os.path.join(home, "tables", "sift.tsv")
+        said = open(kept).read() if os.path.exists(kept) else "no file"
+        confirm("FILTER-10", "A saved filter is in a file of its own", "status = 'it''s' and total = 7" in said, said)
+        # Without the first condition the rows follow at once.
+        click(*drop, 0.9)
+        click(1338, 160)
+        look("sift-longer")
+        write("copy as", "Return")
+        text = copied()
+        confirm("FILTER-08", "Taking a condition away changes the filter at once", text == "total = 7", text)
+        click(1338, 160)
+        write("status is", "Return")
+        time.sleep(0.6)
+        click(1338, 195)
+        write("copy as", "Return")
+        text = copied()
+        confirm("FILTER-10", "Choosing a saved filter brings it back", text == "status = 'it''s' and total = 7", text)
+        again = look("sift-again")
+        # What is typed by hand and says more than can be chosen.
+        click(1000, 69)
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        write("id % 2 = 0", "Return")
+        typed = look("sift-typed")
+        confirm("FILTER-11", "Typed SQL stays, and the conditions say so", typed.area(*rows) != again.area(*rows) and typed.area(325, 100, 800, 150) != again.area(325, 100, 800, 150) and typed.area(325, 160, 800, 190) != opened.area(325, 160, 800, 190))
+        click(1335, 124, 0.9)
+        fresh = look("sift-fresh")
+        confirm("FILTER-11", "Starting over shows all rows and an empty condition", fresh.area(325, 100, 700, 215) == opened.area(325, 100, 700, 215) and fresh.area(*rows) == opened.area(*rows))
+        display.keys("Escape")
+        time.sleep(0.6)
+        mouse.move(700, 890)
+        look("sift-closed")
+        confirm("FILTER-08", "The app is still there", run.alive())
+
+
 def boards_of_a_connection(display, mouse, system, env):
     """A board belongs to a connection, and switching the connection switches the boards."""
     import sqlite3
@@ -5075,6 +5185,7 @@ def main():
         (None, several_answers),
         (None, arranging_boards),
         (None, boards_of_a_connection),
+        (None, choosing_filters),
         (None, crowded_boards),
         (None, scheduling),
         (None, comparing_many),

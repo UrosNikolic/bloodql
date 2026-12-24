@@ -1,9 +1,7 @@
-# FILTER-02 A broken filter can be fixed
+# FILTER-02 the SQL is the plain one a person would write
 
-**Steps.** Enter a filter that tries to add a second statement, then correct it.
+**Steps.** Compare the SQL of common conditions with the text that is expected for each engine.
 
-**Expected.** The error shows in place of the rows, nothing runs, and the filter stays to be corrected.
+**Expected.** No needless brackets, casts or quotes. A day on a column with a time covers the whole day.
 
-**Why it exists.** The error once hid the filter. SQLite also ran the first statement and silently skipped the rest.
-
-**Checked by.** `bin/measure`
+**Checked by.** `app/where_tests.blood`

@@ -1,54 +1,204 @@
-# BloodQL
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
+    <img src="docs/pictures/hero.svg" width="100%" alt="BloodQL, the fastest open source database GUI. PostgreSQL, MySQL, SQLite and ClickHouse. Count Starcula, a small red star drop with fangs, floats over a city at night.">
+  </picture>
+</p>
 
-The fastest open source database GUI. PostgreSQL, MySQL, SQLite and ClickHouse on macOS and Linux, free, written in [Blood](https://github.com/anomalyco/blood). It can take over the connections you have in TablePlus, DBeaver, DataGrip or pgAdmin. You can browse and edit rows, change tables, write SQL, see a diagram of the schema, bring files in and out, copy tables from one database into another, back up and restore, and let coding agents work with your databases while you allow every change.
+<p align="center">
+  Free and open source, on macOS and Linux
+</p>
 
-```sh
-bin/setup       # once, and again after pulling
-bin/run         # builds and opens the app
-bin/test        # unit tests
-bin/regression  # every scenario in tests/scenarios, on Linux
-bin/measure     # only speed, memory and mouse checks, on Linux
+<p align="center">
+  <a href="#get-it"><b>Get it</b></a> &nbsp;&nbsp; <a href="#turn-any-query-into-any-dashboard">Dashboards</a> &nbsp;&nbsp; <a href="#give-your-agent-the-wheel-and-keep-the-brakes">Agents</a> &nbsp;&nbsp; <a href="#go-on-compare-us">Compare</a>
+</p>
+
+## Fast as fuck, boy
+
+If you like slow apps, this one isn’t for you. Our slowest open against DBeaver’s fastest, running here in real time.
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/race-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="docs/pictures/race-light-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/race-dark.svg">
+  <img src="docs/pictures/race-light.svg" width="100%" alt="BloodQL opens in 70 ms at its slowest. DBeaver takes 4,458 ms at its fastest.">
+</picture>
+</p>
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/numbers-dark-phone.svg">
+  <source media="(max-width: 600px)" srcset="docs/pictures/numbers-light-phone.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/numbers-dark.svg">
+  <img src="docs/pictures/numbers-light.svg" width="100%" alt="0 dropped frames scrolling a million rows. 99 MB of memory, where DBeaver takes 686 MB. $0 for every feature and your whole team.">
+</picture>
+</p>
+
+[How we measured](docs/SPEED.md), so you can check it yourself.
+
+## Fling a million rows
+
+From the first row to the last in one pull. This is the real app on a real PostgreSQL table.
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/million-dark-phone.webp">
+  <source media="(max-width: 600px)" srcset="docs/pictures/million-light-phone.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/million-dark.webp">
+  <img src="docs/pictures/million-light.webp" width="100%" alt="Scrolling through a table with a million orders, down to the last row">
+</picture>
+</p>
+
+## Your whole schema in one click
+
+98 tables. Click one and you get it with everything it links to. The rest is gone.
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/schema-dark.webp">
+  <img src="docs/pictures/schema-light.webp" width="100%" alt="A diagram of 98 tables turns into orders and the ten tables linked to it">
+</picture>
+</p>
+
+## Turn any query into any dashboard
+
+Type a few lines, get a chart. Or tell Claude what you want and watch it land in your open window.
+
+```
+number "Revenue" {
+  format usd
+  sql select date(created_at), sum(total) from orders group by 1 order by 1
+}
+bar "Orders by country" {
+  width 8
+  sql select country, count(*) as orders from orders group by 1 order by 2 desc limit 10
+}
 ```
 
-To connect Claude Code, open Agents in the app and copy the line it shows, or run this from the project folder.
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/board-dark-phone.webp">
+  <source media="(max-width: 600px)" srcset="docs/pictures/board-light-phone.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/board-dark.webp">
+  <img src="docs/pictures/board-light.webp" width="100%" alt="A dashboard with revenue, orders, returns, a line chart, a ring and a table">
+</picture>
+</p>
+
+### Yes, this is a dashboard too
+
+Every window is an order. The light goes on when it ships, and the moon is the day’s revenue. The whole city is one text file.
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/night-dark-phone.webp">
+  <source media="(max-width: 600px)" srcset="docs/pictures/night-light-phone.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/night-dark.webp">
+  <img src="docs/pictures/night-light.webp" width="100%" alt="A dashboard that draws a city at night, where every lit window is a shipped order">
+</picture>
+</p>
+
+## Give your agent the wheel and keep the brakes
+
+Plug in Claude Code, Codex, Cursor or VS Code [over MCP](docs/MCP.md). They read your schema, write the query and build the board. Before they change a row, they ask you.
+
+<p align="center">
+  <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/approve-dark.webp">
+    <img src="docs/pictures/approve-light.webp" width="640" alt="Claude Code wants to change something. The app shows the SQL, says it changes 2 rows, and offers Deny and Allow once.">
+  </picture>
+</p>
+
+## It knows why your query is slow
+
+You get the reason in plain words. On PostgreSQL it even builds the missing index, times your query again and cleans up after itself.
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/plan-dark-phone.webp">
+  <source media="(max-width: 600px)" srcset="docs/pictures/plan-light-phone.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/plan-dark.webp">
+  <img src="docs/pictures/plan-light.webp" width="100%" alt="A query plan. It says that all 222,527 rows of orders are read to keep 863, writes the missing index, tries it and shows how much faster the query gets.">
+</picture>
+</p>
+
+## Paranoid mode for the scary database
+
+Emails and phone numbers stay hidden. Changing a row takes typing the name of the connection. Walk away for five minutes and [it locks itself](docs/PROTECTION.md).
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/hidden-dark-phone.webp">
+  <source media="(max-width: 600px)" srcset="docs/pictures/hidden-light-phone.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/hidden-dark.webp">
+  <img src="docs/pictures/hidden-light.webp" width="100%" alt="A customers table in production, with every email shown as dots">
+</picture>
+</p>
+
+## Staging drifted, here’s the SQL
+
+Put two schemas side by side and get the SQL that makes them match. If something would get lost, it tells you first.
+
+<p>
+<picture>
+  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/pictures/compare-dark-phone.webp">
+  <source media="(max-width: 600px)" srcset="docs/pictures/compare-light-phone.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pictures/compare-dark.webp">
+  <img src="docs/pictures/compare-light.webp" width="100%" alt="Two schemas compared, with the differences on the left and the SQL on the right">
+</picture>
+</p>
+
+## 41 themes and zero ugly ones
+
+Or [bring your own](docs/THEMES.md) from Ghostty, kitty, iTerm2, Vim or Neovim.
+
+<img src="docs/pictures/themes.webp" width="100%" alt="The same query in Tokyo Night, Dark red, Gruvbox, Rosé Pine Dawn, Catppuccin Mocha, Sky, Nord and Light">
+
+## Go on, compare us
+
+We read their docs so you don’t have to. [Every source is here](docs/COMPARED.md).
+
+| | **BloodQL** | DBeaver | TablePlus | DataGrip |
+|---|---|---|---|---|
+| **Price** | **$0** | Community is free. PRO is $113 to $510 a year | $99 for one computer, $129 for two | €109 for the first year. Free for non-commercial use |
+| **Licence** | **Open source, MIT** | Community is open source, Apache 2.0 | Proprietary | Proprietary |
+| **Dashboards** | **Charts, or any UI you can draw in code** | Server charts from SQL. Charts of a result need PRO | Charts, tables and form fields on a canvas | A chart of one result |
+| **AI agents over MCP** | **Locked out until you let them in, and changes wait for your yes** | PRO only. A database you share is open to changes by default | Can read and write by default. Changes ask first | Asks before it reads or changes |
+| **Slow queries** | **Says why, tries the index, shows you the new time** | Draws the plan and marks the costly path | Plans as a picture, requested in 2018 and still open | Draws the plan as a tree or a flame graph |
+| **SQL that makes two schemas match** | **Yes** | From Enterprise, $255 a year | Requested in September 2026, still open | Yes |
+
+## Oh, and all this shit too
+
+- **Spreadsheet editing** where fat fingers are welcome, since you see every change and its SQL before you save
+- **Vim keys** in the editor and in the table, with your own `.vimrc`
+- **Encrypted columns** read through any SQL function, with the key in your keyring
+- **SSH and jump hosts** from the OpenSSH settings you already have
+- **Your old connections** pulled over from DBeaver, DataGrip, pgAdmin and TablePlus
+- **Any database into any other**, so PostgreSQL to ClickHouse is one table and one press on Copy
+- **Reports while you sleep** by email or webhook, from a query or a dashboard
+- **Backups** made with each database’s own tools, restored where nothing gets hurt
+- **Parquet, Excel, CSV and JSON** in and out, without a converter in between
+- **Your own AI model** in [a side panel](docs/ASSISTANT.md), and it sees nothing until you pick one
+
+## Get it
+
+Three lines and it’s yours, on Macs with Apple Silicon and on Linux.
 
 ```sh
-claude mcp add --scope user bloodql -- "$PWD/build/bloodql" mcp
-codex mcp add bloodql -- "$PWD/build/bloodql" mcp
+git clone https://github.com/UrosNikolic/bloodql && cd bloodql
+bin/setup
+bin/run
 ```
 
-Then ask it to add a connection. BloodQL opens the filled in form, and you type the password and save. New connections are closed to agents until you allow them under Agents.
+[Setup and requirements](docs/SETUP.md) &nbsp; [Connect an agent](docs/MCP.md) &nbsp; [Protect a database](docs/PROTECTION.md) &nbsp; [Make a theme](docs/THEMES.md)
 
-The app can write this for you. Choose the agent under Agents and press "Add it for me". It shows the lines first, changes nothing else in that file, and can be undone.
+## Free means free
 
-An agent that needs an address instead of a program gets one from this.
+MIT. Every feature, your whole team, and nobody sees an invoice. Written in [Blood](https://github.com/anomalyco/blood), which is why it’s this quick and this small.
 
-```sh
-build/bloodql mcp --http
-```
-
-It listens on this computer only, at `http://127.0.0.1:7717/mcp`, and says what to enter. The token is in `agents.token` in the config folder. Another port goes behind `--port`.
-
-## Protecting a database
-
-The lock beside the name of a connection has three levels. Careful asks once before rows are copied. Paranoid hides personal data until you ask for it, wants the name of the connection before anything is changed, copied or exported, and locks after five minutes. Every part can be set by itself under All protection settings. What was copied or exported is listed in Settings under Safety. Agents follow the same rules, and can only protect a database more by themselves.
-
-## Asking the assistant
-
-Press `Cmd J`, or `Ctrl J` on Linux. Choose a model in Settings under Assistant, from Anthropic, OpenAI, Ollama or any server that speaks like OpenAI. You bring your own key, and it stays in your keyring. Without a model it still answers where a column is and how two tables connect.
-
-It sees the names and types of tables, and no rows unless the connection allows it. That choice, and the tables and columns it must never hear about, are in the connection under Safety. The eye above the conversation shows every request word for word. SQL it writes opens as a query and never runs by itself.
-
-What we are building is in [docs/PRD.md](docs/PRD.md).
-
-Setup fetches Blood 0.0.19 into the project folder, so you do not install it yourself.
-
-`bin/regression` and `bin/measure` open the app on a private off-screen display, so they never touch your desktop. They need `sway`, `grim`, `wtype` and Python 3.
-
-On a Mac it needs Apple Silicon, macOS 15 or newer and Xcode's command line tools (`xcode-select --install`). `bin/run` makes `build/BloodQL.app`, which you can also double-click or drag to Applications.
-
-On Linux x86_64 it needs clang and Rust (to build the graphics library), plus the usual desktop libraries (Wayland, XCB, xkbcommon, HarfBuzz, FreeType, Fontconfig, Vulkan).
-
-`pkg/` is Blood's own window toolkit, fetched at the 0.0.19 release, with our fixes from `patches/`. It is built as part of this project because [Blood cannot yet build it on Linux as an outside package](https://github.com/anomalyco/blood/issues/229).
-
-BloodQL is released under the MIT license. The IBM Plex fonts are under the SIL Open Font License, in `assets/fonts/OFL.txt`.
+<p align="center">
+  <br>
+  <img src="docs/pictures/count.svg" width="120" alt="Count Starcula, asleep">
+  <br>
+  Count Starcula has counted all your rows
+</p>

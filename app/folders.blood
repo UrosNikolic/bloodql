@@ -1,0 +1,326 @@
+/// The list of saved queries beside the editor, with their folders, a search over them and the history.
+namespace bloodql
+
+const QUERY_ROW: f32 = 28.0
+
+/// One line of the list. A number points at `queries` or `folders`.
+@derive(Copy, Eq)
+pub enum ShelfLine { Folder { at: u64, deep: u64, shut: bool, count: u64 }, Query { at: u64, deep: u64 } }
+
+/// A line that is held with the mouse.
+@derive(Copy, Eq)
+pub struct Held { line: u64, y: f32, going: bool, over: Option<u64> }
+
+/// What is on screen of the list, from the top down.
+fn shelf_lines(s: State) -> Vec<ShelfLine> {
+    let out: Vec<ShelfLine> = []
+    if s.seek != "" {
+        // What is found shows without its folders, which stand behind the name.
+        for i in 0..s.queries.len() { if s.sought.contains(s.queries[i]) { out.push(.Query { at: i, deep: 0 }) } }
+        return out
+    }
+    branch(s, "", 0, mut out)
+    out
+}
+
+priv fn branch(s: State, inside: str, deep: u64, mut out: Vec<ShelfLine>) {
+    for i in 0..s.folders.len() {
+        let name = s.folders[i].clone()
+        if bloodql.library.split_name(name).0 != inside { continue }
+        let shut = s.shut.contains(name)
+        let count = 0u64
+        for q in s.queries { if std.text.starts_with(q, "$name/") { count += 1 } }
+        out.push(.Folder { at: i, deep, shut, count })
+        if !shut { branch(s, name, deep + 1, mut out) }
+    }
+    for i in 0..s.queries.len() { if bloodql.library.split_name(s.queries[i]).0 == inside { out.push(.Query { at: i, deep }) } }
+}
+
+/// The folder a line belongs to, which is where something dropped on it goes.
+priv fn folder_at(s: State, line: ShelfLine) -> str {
+    match line { .Folder { at, .. } => s.folders[at].clone(), .Query { at, .. } => bloodql.library.split_name(s.queries[at]).0 }
+}
+
+fn flip_folder(mut s: State, i: u64) needs { std.sys.Fs } {
+    if i >= s.folders.len() { return }
+    let name = s.folders[i].clone()
+    if s.shut.contains(name) { let _ = s.shut.remove(name) } else { s.shut.insert(name) }
+    keep_shut(s)
+}
+
+priv fn keep_shut(s: State) needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for one in s.folders { if s.shut.contains(one) { all.push(one.clone()) } }
+    std.sys.Fs.write_atomic("${s.folder}/closed_folders", std.text.join(all, "\n")) catch { _ => () }
+}
+
+fn read_shut(mut s: State) needs { std.sys.Fs } {
+    s.shut = std.Set.new()
+    for one in std.text.split(std.sys.Fs.read_text("${s.folder}/closed_folders") catch { _ => return }, "\n") { if one != "" { s.shut.insert(one.clone()) } }
+}
+
+/// Looks for words in the names, tags, notes and text of the queries, and in the whole history.
+fn seek(mut s: State, text: str) needs { std.sys.Fs } {
+    s.seek = text.clone()
+    s.sought = std.Set.new()
+    if text == "" { s.texts = std.Map.new(); s.past = []; s.runs = bloodql.library.history(s.folder, RUNS); return }
+    if s.texts.len() == 0 {
+        // Read once, and thrown away when the search is over.
+        for name in s.queries { s.texts.insert(name.clone(), bloodql.library.read(s.folder, name) ?? "") }
+        s.past = bloodql.library.history(s.folder, 200_000)
+    }
+    for name in s.queries { if bloodql.library.fits(text, "$name\n${s.texts.lookup(name) ?? ""}") { s.sought.insert(name.clone()) } }
+    let out: Vec<bloodql.library.Run> = []
+    for r in s.past { if out.len() < RUNS && bloodql.library.fits(text, "${r.connection}\n${r.who}\n${r.sql}") { out.push(r.clone()) } }
+    s.runs = move out
+}
+
+/// Tells everything that knows a query by its name about the new one.
+priv fn now_called(mut s: State, from: str, to: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    schedules_follow(mut s, false, from, to)
+    for k in 0..s.desks.len() { if k != s.desk && s.desks[k].query == from { s.desks[k].query = to.clone() } }
+    for i in 0..s.closed.len() { if s.closed[i] == from { s.closed[i] = to.clone() } }
+    if s.prefs.query == from { s.prefs.query = to.clone() }
+}
+
+/// Gives a query another name or another folder. Says why when it cannot have it.
+fn call_query(mut s: State, from: str, to: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if from == to { return "" }
+    if bloodql.library.wrong_path(to) is .Some(why) { return why.clone() }
+    keep_query(mut s)
+    if !bloodql.library.rename(s.folder, from, to) { return "${bloodql.library.split_name(to).1} is taken" }
+    now_called(mut s, from, to)
+    keep_settings(mut s)
+    keep_desks(s)
+    learn_queries(mut s)
+    ""
+}
+
+/// The same for a folder with everything in it.
+fn call_folder(mut s: State, from: str, to: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if from == to { return "" }
+    if bloodql.library.wrong_path(to) is .Some(why) { return why.clone() }
+    if std.text.starts_with(to, "$from/") { return "A folder cannot go into itself." }
+    if std.text.lower(from) != std.text.lower(to) && (std.sys.Fs.exists("${s.folder}/queries/$to") catch { _ => true }) { return "${bloodql.library.split_name(to).1} is taken" }
+    keep_query(mut s)
+    bloodql.store.make_folder("${s.folder}/queries/${bloodql.library.split_name(to).0}")
+    let done = try { std.sys.Fs.rename("${s.folder}/queries/$from", "${s.folder}/queries/$to")?; true } catch { _ => false }
+    if !done { return "The folder could not be renamed." }
+    if std.sys.Fs.exists("${s.folder}/versions/$from") catch { _ => false } {
+        bloodql.store.make_folder("${s.folder}/versions/${bloodql.library.split_name(to).0}")
+        std.sys.Fs.rename("${s.folder}/versions/$from", "${s.folder}/versions/$to") catch { _ => () }
+    }
+    let all = s.queries.clone()
+    for name in all { if std.text.starts_with(name, "$from/") { now_called(mut s, name, "$to${name[from.len()..name.len()]}") } }
+    if s.shut.contains(from) { let _ = s.shut.remove(from); s.shut.insert(to.clone()) }
+    keep_settings(mut s)
+    keep_desks(s)
+    learn_queries(mut s)
+    keep_shut(s)
+    ""
+}
+
+/// Puts queries into a folder, or beside the folders when it is empty.
+fn move_queries(mut s: State, names: Vec<str>, folder: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let moved = 0u64
+    let why = ""
+    for name in names {
+        let to = bloodql.library.joined(folder, bloodql.library.split_name(name).1)
+        if to == name { continue }
+        let said = call_query(mut s, name, to)
+        if said == "" { moved += 1 } else { why = "$said in ${if folder == "" { "the list" } else { folder.clone() }}" }
+    }
+    s.marked = []
+    if folder != "" { let _ = s.shut.remove(folder); keep_shut(s) }
+    if why != "" { tell(mut s, why) } else if moved > 0 { tell(mut s, "Moved ${if moved == 1 { bloodql.library.split_name(names[0]).1 } else { "$moved queries" }} ${if folder == "" { "out of its folder" } else { "to $folder" }}") }
+}
+
+/// A new folder with a name that is typed right away.
+fn new_folder(mut s: State, inside: str) -> str needs { std.sys.Fs } {
+    let name = bloodql.library.joined(inside, "New folder")
+    let n = 2u64
+    while std.sys.Fs.exists("${s.folder}/queries/$name") catch { _ => false } { name = bloodql.library.joined(inside, "New folder $n"); n += 1 }
+    bloodql.store.make_folder("${s.folder}/queries/$name")
+    if inside != "" { let _ = s.shut.remove(inside) }
+    learn_queries(mut s)
+    name
+}
+
+/// Deletes a folder. Its queries can be brought back like any other.
+fn delete_folder(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if i >= s.folders.len() { return }
+    let name = s.folders[i].clone()
+    let all: Vec<str> = []
+    for q in s.queries { if std.text.starts_with(q, "$name/") { all.push(q.clone()) } }
+    if all.len() > 0 { delete_saved(mut s, false, all) }
+    // Only what is empty goes away, since somebody may keep other files there.
+    let place = "${s.folder}/queries/$name"
+    if bloodql.library.under(place, "").len() == 0 { std.sys.Fs.remove_tree(place) catch { _ => () } }
+    learn_queries(mut s)
+    if all.len() == 0 { tell(mut s, "Deleted $name") } else if s.undone is .Some(u) { let next = u.clone(); next.text = "Deleted $name and ${all.len()} ${if all.len() == 1 { "query" } else { "queries" }}"; s.undone = .Some(move next) }
+}
+
+/// Follows the mouse with a line of the list. It only goes once the mouse went some way.
+fn hold_shelf(mut s: State, y: f32) {
+    let .Some(h) = s.carried else { return }
+    let lines = shelf_lines(s)
+    let away = y - h.y
+    let going = h.going || away > 6.0 || away < -6.0
+    // All lines have one height, so the one under the mouse is a matter of counting.
+    let to = h.line.to_i64() + (y / QUERY_ROW).floor().to_i64()
+    let over: Option<u64> = if !going || to < 0 { .None } else if to >= lines.len().to_i64() { .Some(lines.len()) } else { .Some(to.to_u64()) }
+    s.carried = .Some(Held { line: h.line, y: h.y, going, over })
+}
+
+fn drop_shelf(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(h) = s.carried.take() else { return }
+    if !h.going { return }
+    let lines = shelf_lines(s)
+    let .Some(over) = h.over else { return }
+    if h.line >= lines.len() { return }
+    let to = if over >= lines.len() { "" } else { folder_at(s, lines[over]) }
+    match lines[h.line] {
+        .Query { at, .. } => {
+            let name = s.queries[at].clone()
+            move_queries(mut s, if is_marked(s, name) { s.marked.clone() } else { [move name] }, to)
+        }
+        .Folder { at, .. } => {
+            let from = s.folders[at].clone()
+            let into = if over == h.line { return } else { to }
+            let why = call_folder(mut s, from, bloodql.library.joined(into, bloodql.library.split_name(from).1))
+            if why != "" { tell(mut s, why) }
+        }
+    }
+}
+
+/// What a line does when it was pressed and not moved.
+fn pressed_line(s: State) -> Option<Msg> {
+    let .Some(h) = s.carried else { return .None }
+    let lines = shelf_lines(s)
+    if h.going || h.line >= lines.len() { return .None }
+    .Some(match lines[h.line] { .Folder { at, .. } => .Folder(at), .Query { at, .. } => .OpenQuery(at) })
+}
+
+/// Whether a line lights up because what is held would go there.
+priv fn takes_it(s: State, lines: [ShelfLine], n: u64) -> bool {
+    let .Some(h) = s.carried else { return false }
+    if !h.going { return false }
+    let .Some(over) = h.over else { return false }
+    if over >= lines.len { return false }
+    let to = folder_at(s, lines[over])
+    if to == "" { return false }
+    if lines[n] is .Folder { at, .. } { return s.folders[at] == to }
+    false
+}
+
+/// What a press on a line of the list does, beside opening it.
+priv fn shelf_input(mut v: ui.View<Msg>, line: u64, what: ShelfLine, held: bool) {
+    let about: Subject = match what { .Folder { at, .. } => .Folder(at), .Query { at, .. } => .Query(at) }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(.Menu { about, x: e.rect.x + e.x, y: e.rect.y + e.y })
+            .Down { button: .Left, clicks } => {
+                let more = e.mods.cmd || e.mods.ctrl
+                match about {
+                    .Query(i) => if more || e.mods.shift { .Send(.Mark(false, i, e.mods.shift)) } else if clicks == 2 { .Send(.Retitle(false, i)) } else { .Send(.ShelfHold(line, e.y)) }
+                    .Folder(i) => if clicks == 2 { .Send(.FolderName(i)) } else { .Send(.ShelfHold(line, e.y)) }
+                    _ => .Pass
+                }
+            }
+            .Move if held => .Send(.ShelfDrag(e.y))
+            .Up { button: .Left } if held => .Send(.ShelfDrop)
+            .Cancel if held => .Send(.ShelfLet)
+            _ => .Pass
+        }
+    }
+}
+
+fn shelf(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let dim12 = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let dim = ink(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 11.5, bloodql.theme.SANS, t.red)
+    let count = right(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let name_on = ink(mut v, 13.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let sql = ink(mut v, 12.0, bloodql.theme.MONO, t.mid)
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true, cursor: .Some(.Pointer) })
+    let row_on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true, cursor: .Some(.Pointer) })
+    let row_lit = v.style(ui.Style { bg: .Some(t.mark), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), clip_children: true })
+    let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.seek == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    let search = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 3.0, bottom: 0.0 } })
+    let lines = shelf_lines(s)
+    v.col("shelf", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        v.row("search", ui.Box { h: fixed(30.0), align: .Center, style: search }) { mut v =>
+            bloodql.icons.draw(mut v, "icon", .Search, 14.0, t.dim)
+            v.stack("box", ui.Box { h: fixed(28.0) }) { mut v =>
+                v.field("text", "Search queries and history", s.seek, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Seek(move text) }
+                v.on_key(.Escape, ui.Mods {}, .Seek(""))
+            }
+            let mine = s.aside
+            v.on_input { move e => match e.kind { .Down { button: .Left, .. } if !mine && e.x < SIDE_W - 50.0 => .Send(.SeekFocus), _ => .Pass } }
+            if s.seek == "" { icon_button(mut v, small, "new", .Plus, t.mid, .Menu { about: .Shelf, x: RAIL_W + SIDE_W - MENU_W - 8.0, y: top_h() + 96.0 }) } else { icon_button(mut v, small, "clear", .Close, t.mid, .Seek("")) }
+        }
+        v.spacer("gap", fixed(1.0), fixed(6.0))
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            for n in 0..lines.len() {
+                let what = lines[n]
+                let mine = if s.carried is .Some(h) { h.line == n } else { false }
+                match what {
+                    .Folder { at, deep, shut, count: inside } => {
+                        let whole = s.folders[at].clone()
+                        if s.retitle is .Some(r) { if r.folder && r.from == whole { v.col_at("folder-name", at, ui.Box { h: .Hug }) { mut v => retitle_row(mut v, t, r, s.name_box) }; continue } }
+                        v.row_at("folder", at, ui.Box { h: fixed(QUERY_ROW), align: .Center, gap: 8.0, style: if takes_it(s, lines, n) { row_lit } else { row } }) { mut v =>
+                            if deep > 0 { v.spacer("in", fixed(deep.to_f32() * 14.0 - 8.0), fixed(1.0)) }
+                            v.row("arrow", ui.Box { w: fixed(14.0), justify: .Center }) { mut v => bloodql.icons.draw(mut v, "icon", if shut { .Right } else { .Down }, 12.0, t.mid) }
+                            line(mut v, "name", bloodql.library.split_name(whole).1, name)
+                            if shut || inside == 0 { v.text("count", if inside == 0 { "empty" } else { bloodql.data.grouped(inside) }, count) }
+                        }
+                    }
+                    .Query { at: i, deep } => {
+                        let whole = s.queries[i].clone()
+                        let (folder, short) = bloodql.library.split_name(whole)
+                        let on = whole == s.prefs.query
+                        if s.retitle is .Some(r) { if !r.board && !r.folder && r.from == whole { v.col_at("query-name", i, ui.Box { h: .Hug }) { mut v => retitle_row(mut v, t, r, s.name_box) }; continue } }
+                        let lit = is_marked(s, whole)
+                        let hint = if s.seek != "" && folder != "" { folder } else { s.hints.lookup(whole) ?? "" }
+                        v.row_at("query", i, ui.Box { h: fixed(QUERY_ROW), align: .Center, gap: 8.0, style: if lit { row_lit } else if on { row_on } else { row } }) { mut v =>
+                            if deep > 0 { v.spacer("in", fixed(deep.to_f32() * 14.0 - 8.0), fixed(1.0)) }
+                            bloodql.icons.draw(mut v, "icon", .Query, 14.0, t.dim)
+                            if hint == "" || hint == short { line(mut v, "name", short, if on { name_on } else { name }) } else {
+                                v.text("name", short, if on { name_on } else { name })
+                                line(mut v, "hint", hint, dim)
+                            }
+                            if on && !lit { more_button(mut v, t, .Query(i)) }
+                        }
+                    }
+                }
+                shelf_input(mut v, n, what, mine)
+            }
+            if s.seek != "" && lines.len() == 0 { v.row("none", ui.Box { h: fixed(QUERY_ROW), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => v.text("text", "No query has these words", dim12) } }
+            if s.runs.len() > 0 {
+                v.row("history-heading", ui.Box { h: fixed(38.0), align: .Center, pad: ui.Insets { left: 9.0, top: 8.0, right: 9.0, bottom: 0.0 } }) { mut v => v.text("text", "History", dim12) }
+            }
+            for i in 0..s.runs.len() {
+                let r: view bloodql.library.Run = s.runs[i]
+                v.col_at("run", i, ui.Box { h: fixed(46.0), justify: .Center, gap: 3.0, style: row }) { mut v =>
+                    v.on_click(.OpenRun(i))
+                    line(mut v, "sql", bloodql.grid.one_line(r.sql), sql)
+                    let by = if r.by() == "" { "" } else { " ${r.by()}" }
+                    if r.ok {
+                        line(mut v, "about", "${bloodql.library.ago(r.at, s.now)}$by${if r.counted { ", ${bloodql.data.grouped(r.rows)} ${if r.rows == 1 { "row" } else { "rows" }}" } else { "" }}", dim)
+                    } else { line(mut v, "about", "${bloodql.library.ago(r.at, s.now)}$by, failed", red) }
+                }
+                list_input(mut v, .Run(i))
+            }
+            v.spacer("end", fixed(1.0), fixed(8.0))
+        }
+    }
+}
+
+priv fn icon_button(mut v: ui.View<Msg>, look: ui.StyleId, key: str, icon: bloodql.icons.Icon, color: ui.Color, does: Msg) {
+    v.row(key, ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(does.clone())
+        bloodql.icons.draw(mut v, "icon", icon, 14.0, color)
+    }
+}

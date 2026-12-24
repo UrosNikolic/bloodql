@@ -70,6 +70,11 @@ fn connection_of(all: [bloodql.connection.Connection], id: str) -> bloodql.conne
     fail RunFailed { why: "Its connection is gone." }
 }
 
+/// Writes into the history what a schedule ran.
+priv fn ran_by_itself(folder: str, c: bloodql.connection.Connection, sql: str, micros: u64, rows: u64, ok: bool, counted: bool) needs { std.sys.Clock, std.sys.Fs } {
+    bloodql.library.remember(folder, bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: c.name.clone(), micros, rows, ok, sql: sql.clone(), counted, who: "schedule" })
+}
+
 fn result_of_query(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule) -> Result needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
     let .Some(sql) = bloodql.library.read(folder, s.query) else { fail RunFailed { why: "There is no saved query called ${s.query}." } }
     let c = connection_of(all, s.connection)?
@@ -77,8 +82,9 @@ fn result_of_query(folder: str, all: [bloodql.connection.Connection], s: bloodql
     if s.writes && c.access == .ReadOnly { fail RunFailed { why: "${c.name} never allows changes, so this schedule may not make any." } }
     let session = open_for(c)
     defer bloodql.db.Engines.close(session)
-    let done = ask_once(c, session, 1, if s.writes { .Whole } else { .Read }, RUN_ROWS, (bloodql.params.bound(sql, c.kind, bloodql.params.alone(sql, c.kind, [])) catch { bloodql.params.Unfit { name, .. } => fail RunFailed { why: "$name needs a usual value, since nobody is there to fill it in. Open the query and keep one." } }).statement.clone())?
+    let done = ask_once(c, session, 1, if s.writes { .Whole } else { .Read }, RUN_ROWS, (bloodql.params.bound(sql, c.kind, bloodql.params.alone(sql, c.kind, [])) catch { bloodql.params.Unfit { name, .. } => fail RunFailed { why: "$name needs a usual value, since nobody is there to fill it in. Open the query and keep one." } }).statement.clone()) catch { RunFailed { why, again } => { ran_by_itself(folder, c, sql, 0, 0, false, true); fail RunFailed { why: why.clone(), again } } }
     defer bloodql.db.Engines.free(done.handle)
+    ran_by_itself(folder, c, sql, done.micros, if done.columns.len() == 0 { done.affected } else { done.rows }, true, done.columns.len() > 0 || done.affected > 0)
     if done.truncated { fail RunFailed { why: "This gives more than a million rows. Group them in the SQL, or add a limit." } }
     let plain = csv_of(done)
     let text = if s.form == "json" { json_of(done) } else { plain.clone() }
@@ -108,13 +114,13 @@ fn csv_cell(text: str) -> str {
     if plain { text.clone() } else { "\"${std.text.replace(text, "\"", "\"\"")}\"" }
 }
 
-/// A list of objects. Every value is a text, exactly as the database wrote it, or null.
+/// A list of objects. Numbers keep every digit, and JSON inside stays JSON.
 fn json_of(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
     let out = "["
     for r in 0..done.rows {
         out.push(if r > 0 { ",\n{" } else { "\n{" })
         for i in 0..done.columns.len() {
-            let value = match bloodql.db.cell(done.handle, r, i) { .Some(text) => std.json.encode(text), .None => "null" }
+            let value = bloodql.copies.json_value(done.columns[i].kind, bloodql.db.cell(done.handle, r, i))
             out.push("${if i > 0 { "," } else { "" }}${std.json.encode(done.columns[i].name.clone())}:$value")
         }
         out.push("}")

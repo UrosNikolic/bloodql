@@ -57,7 +57,7 @@ uint32_t bql_watched(void) {
 }
 
 // Holds a lock for as long as this program runs, or asks whether another program holds it. The system
-// lets go of it even after a crash.
+// lets go of it even after a crash. With 2 only one program can hold it.
 uint32_t bql_present(const uint8_t *path, size_t len, uint32_t hold) {
     char *name = malloc(len + 1);
     if (!name) return 0;
@@ -66,6 +66,8 @@ uint32_t bql_present(const uint8_t *path, size_t len, uint32_t hold) {
     int file = open(name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     free(name);
     if (file < 0) return 0;
+    if (hold == 2 && flock(file, LOCK_EX | LOCK_NB) != 0) { close(file); return 0; }
+    if (hold == 2) return 1;
     if (hold) return flock(file, LOCK_SH | LOCK_NB) == 0;
     uint32_t held = flock(file, LOCK_EX | LOCK_NB) != 0;
     close(file);

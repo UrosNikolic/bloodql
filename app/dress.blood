@@ -7,14 +7,83 @@ fn load_themes(mut s: State) needs { std.sys.Fs } {
     s.own_themes = []
     for name in bloodql.library.names_of("${s.folder}/themes", ".toml") {
         let text = std.sys.Fs.read_text("${s.folder}/themes/$name.toml") catch { _ => continue }
-        if bloodql.palettes.read(text) is .Some(line) { s.own_themes.push((line, name.clone())) }
+        if bloodql.palettes.read(text) is .Some(line) { s.own_themes.push(("$line @$name", name.clone())) }
     }
+}
+
+/// Which theme the page of themes changes.
+@derive(Copy, Eq)
+pub enum Wears { All, Light, Dark, Here }
+
+/// The theme on screen. While somebody chooses one, it is that one, so it can be looked at.
+fn look(s: State) -> str {
+    if s.settings && s.set_page == .Look { return worn(s) }
+    if s.current is .Some(c) { if c.theme != "" { return c.theme.clone() } }
+    s.prefs.look()
+}
+
+/// The theme that is being chosen.
+priv fn worn(s: State) -> str {
+    match s.wears { .All => s.prefs.theme.clone(), .Light => s.prefs.theme_light.clone(), .Dark => s.prefs.theme_dark.clone(), .Here => if s.current is .Some(c) { if c.theme != "" { c.theme.clone() } else { s.prefs.look() } } else { s.prefs.look() } }
+}
+
+/// The one to change first is the one in use.
+fn wears_now(s: State) -> Wears {
+    if s.current is .Some(c) { if c.theme != "" { return .Here } }
+    if !s.prefs.follow { .All } else if s.prefs.was_dark { .Dark } else { .Light }
+}
+
+/// Puts a theme on, for everything or for the open connection.
+fn wear(mut s: State, id: str) needs { std.sys.Fs } {
+    match s.wears {
+        .All => s.prefs.theme = id.clone()
+        .Light => s.prefs.theme_light = id.clone()
+        .Dark => s.prefs.theme_dark = id.clone()
+        .Here => { dress_connection(mut s, id); return }
+    }
+    keep_settings(mut s)
+}
+
+/// Gives the open connection a theme of its own, or takes it away with an empty one.
+priv fn dress_connection(mut s: State, id: str) needs { std.sys.Fs } {
+    let .Some(c) = s.current.clone() else { return }
+    if s.unreadable { return }
+    let list = s.connections.clone()
+    for i in 0..list.len() { if list[i].id == c.id { list[i].theme = id.clone() } }
+    if !bloodql.store.save(s.folder, list) { s.theme_problem = "The connection could not be saved."; return }
+    s.connections = move list
+    c.theme = id.clone()
+    s.current = .Some(move c)
+}
+
+/// Themes that came from a file follow it.
+fn freshen(mut s: State) needs { std.sys.Fs } {
+    if s.settings { load_themes(mut s) }
+    if s.current.clone() is .Some(c) { if c.theme != "" { c.theme = bloodql.palettes.fresh(s.folder, c.theme); s.current = .Some(move c) } }
+}
+
+/// Asks the computer whether it is light or dark. The window does not wait for the answer.
+fn ask_dark(mut s: State) needs { bloodql.db.Engines } {
+    if !s.prefs.follow || s.dark_asked != 0 { return }
+    s.dark_asked = tell_system("", "dark", "")
+}
+
+fn dark_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.dark_asked = 0
+    bloodql.db.Engines.close(done.session)
+    if done.status != .Ok { return }
+    let dark = done.affected != 0
+    if dark == s.prefs.was_dark { return }
+    s.prefs.was_dark = dark
+    if s.settings && (s.wears == .Light || s.wears == .Dark) { s.wears = if dark { .Dark } else { .Light } }
+    keep_settings(mut s)
 }
 
 /// The name of the theme in use, or nothing when it is only colours.
 fn theme_name(s: State) -> str {
-    for (id, name) in bloodql.theme.list() { if id == s.prefs.theme { return name.clone() } }
-    for (id, name) in s.own_themes { if id == s.prefs.theme { return name.clone() } }
+    let id = worn(s)
+    for (one, name) in bloodql.theme.list() { if one == id { return name.clone() } }
+    for (one, name) in s.own_themes { if one == id { return name.clone() } }
     "Your own colours"
 }
 
@@ -27,8 +96,7 @@ priv fn keep_theme(mut s: State, name: str, line: str) needs { std.sys.Fs } {
     load_themes(mut s)
     s.theme_text = ""
     s.theme_problem = ""
-    s.prefs.theme = line.clone()
-    keep_settings(mut s)
+    wear(mut s, "$line @$plain")
     tell(mut s, "Added $plain")
 }
 
@@ -51,7 +119,7 @@ fn add_theme(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     let low = std.text.lower(typed)
     let has: Vec<(str, str)> = bloodql.theme.list()
     for one in s.own_themes { has.push(one.clone()) }
-    for (id, name) in has { if std.text.lower(name) == low || id == low { s.theme_text = ""; s.prefs.theme = id.clone(); keep_settings(mut s); return } }
+    for (id, name) in has { if std.text.lower(name) == low || id == low { s.theme_text = ""; wear(mut s, id); return } }
     if bloodql.theme.colors_in(low) is .Some(_) { keep_theme(mut s, "My theme", low); return }
     let path = if std.text.starts_with(typed, "~/") { "${s.home}${typed[1..typed.len()]}" } else if std.text.starts_with(typed, "file://") { typed[7..typed.len()].clone() } else { typed.clone() }
     let name = typed.clone()
@@ -98,7 +166,16 @@ fn drop_theme(mut s: State, name: str) needs { std.sys.Clock, std.sys.Fs } {
     let to = "${s.folder}/themes/deleted/$name ${std.sys.Clock.wall().ns}.toml"
     bloodql.store.make_folder("${s.folder}/themes/deleted")
     std.sys.Fs.rename(from, to) catch { _ => { s.theme_problem = "The theme could not be removed."; return } }
-    for (id, one) in s.own_themes { if one == name && id == s.prefs.theme { s.prefs.theme = "dark"; keep_settings(mut s); break } }
+    let gone = ""
+    for (id, one) in s.own_themes { if one == name { gone = id.clone() } }
+    // Whatever wore it goes back to the usual one.
+    if s.prefs.theme == gone || s.prefs.theme_dark == gone || s.prefs.theme_light == gone {
+        if s.prefs.theme == gone { s.prefs.theme = "dark" }
+        if s.prefs.theme_dark == gone { s.prefs.theme_dark = "dark" }
+        if s.prefs.theme_light == gone { s.prefs.theme_light = "light" }
+        keep_settings(mut s)
+    }
+    if s.current.clone() is .Some(c) { if c.theme == gone && gone != "" { dress_connection(mut s, "") } }
     load_themes(mut s)
     say_gone(mut s, "Removed $name", [(to, from)])
 }
@@ -108,7 +185,7 @@ priv fn theme_card(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, n: u64
     let label = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
     let label_on = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
     let look = bloodql.theme.find(id)
-    let on = id == s.prefs.theme
+    let on = id == worn(s)
     let card = v.style(ui.Style { bg: .Some(look.bg), border: .Some(if on { t.ink } else { t.line }), hover_border: .Some(if on { t.ink } else { t.edge }), border_w: if on { 2.0 } else { 1.0 }, radius: 8.0, pad: ui.Insets.xy(12.0, 0.0) })
     let sample = v.style(ui.Style { color: .Some(look.ink), font: ui.Font.sized(17.0, bloodql.theme.SANS_MEDIUM) })
     let faint = v.style(ui.Style { bg: .Some(look.dim), radius: 2.0 })
@@ -148,13 +225,30 @@ fn themes_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let all: Vec<(str, str, bool)> = []
     for (id, name) in s.own_themes { all.push((id.clone(), name.clone(), true)) }
     for (id, name) in bloodql.theme.list() { all.push((id.clone(), name.clone(), false)) }
+    pick(mut v, t, "follow", "Theme", ["Always the same", "Light and dark like the computer"], if s.prefs.follow { 1 } else { 0 }) { i => .FollowSystem(i == 1) }
     v.row("theme-title", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
-        v.text("label", "Theme", label)
-        v.text_box("name", theme_name(s), .Fill, .Hug, quiet)
+        let here = if s.current is .Some(c) { "Only ${c.name}" } else { "" }
+        if s.prefs.follow || here != "" {
+            let chosen = v.style(ui.Style { bg: .Some(t.on), radius: 5.0, pad: ui.Insets.xy(11.0, 0.0) })
+            let other = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(11.0, 0.0) })
+            let places: Vec<(Wears, str)> = if s.prefs.follow { [(.Light, "Light"), (.Dark, "Dark")] } else { [(.All, "Everywhere")] }
+            if here != "" { places.push((.Here, bloodql.grid.start(here, 40))) }
+            for i in 0..places.len() {
+                let (one, name) = places[i].clone()
+                v.row_at("place", i, ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: if s.wears == one { chosen } else { other } }) { mut v =>
+                    v.on_click(.WearFor(one))
+                    v.text("name", name, if s.wears == one { label } else { quiet })
+                }
+            }
+        }
+        // The marked card says it, unless there is none.
+        let name = theme_name(s)
+        v.text_box("name", if name == "Your own colours" || !s.prefs.follow && here == "" { name } else { "" }, .Fill, .Hug, quiet)
+        if s.wears == .Here { if s.current is .Some(c) { if c.theme != "" { button(mut v, t, "same", "Same as everywhere", false, .WearSame) } } }
         button(mut v, t, "nvim", if s.theme_asked != 0 { "Asking Neovim" } else { "Use Neovim's" }, false, .NvimTheme)
     }
     v.spacer("under-title", fixed(1.0), fixed(4.0))
-    let high = std.num.clamp<f32>(settings_h(s) - 252.0, 104.0, 552.0)
+    let high = std.num.clamp<f32>(settings_h(s) - 298.0, 104.0, 506.0)
     v.scroll("themes", ui.Box { h: fixed(high) }) { mut v =>
         for line in 0..(all.len() + 3) / 4 {
             v.row_at("themes", line, ui.Box { gap: 12.0, h: fixed(104.0), pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>

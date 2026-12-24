@@ -630,7 +630,7 @@ def saved_queries(display, mouse, system, env):
         control("comma")
         time.sleep(0.4)
         drawn = len(run.frames())
-        click(725, 223)
+        click(725, 271)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
         click(1074, 673)
@@ -852,13 +852,9 @@ def row_editing(display, mouse, system, env):
         write("ZZ")
         press("Return")
         control("q")
-        asked = picture()
-        confirm("ROWS-08", "Quitting with unsaved edits asks first", run.alive() and asked.area(400, 280, 1000, 600) != cancelled.area(400, 280, 1000, 600))
-        press("Escape")
-        press("Delete", "Delete")
-        control("q")
         time.sleep(0.8)
-        confirm("ROWS-08", "Quitting without edits just quits", not run.alive())
+        # What waited is there the next time, which coming_back looks at.
+        confirm("ROWS-08", "Quitting quits, also with an edit waiting", not run.alive())
 
 
 def connection_form(display, mouse, system, env):
@@ -1851,11 +1847,43 @@ def scheduling(display, mouse, system, env):
         title_menu(display, mouse, 6)
         time.sleep(0.6)
         picture("plan-again")
+        mouse.click(646, 667)
+        tried = until(lambda: "This is a test from BloodQL" in read(told))
+        time.sleep(0.4)
+        picture("plan-tried")
+        confirm("SCHED-20", "A test is sent the way that is chosen", tried)
+        with open(told, "w") as f:
+            f.write("enable bloodql- restart bloodql-\n")
         mouse.click(550, 667)
         ran = until(lambda: "notify-send --app-name=BloodQL -- Late orders 1 row" in read(told))
         time.sleep(0.4)
         picture("plan-ran")
         confirm("SCHED-16", "Run now runs it once", ran and read(told).count("notify-send") == 1)
+        # The next run meets a mistake in the SQL. The newest stands first, in red.
+        late = os.path.join(home, "queries", "Late orders.sql")
+        good_sql = read(late)
+        with open(late, "w") as f:
+            f.write("select nothing_like_this")
+        mouse.click(550, 685)
+        failed = until(lambda: read(told).count("notify-send") == 2)
+        with open(late, "w") as f:
+            f.write(good_sql)
+        time.sleep(0.4)
+        picture("plan-failed")
+        mouse.click(955, 638)
+        time.sleep(0.5)
+        picture("plan-runs")
+        runs = display.picture()
+        def red_in(top, bottom):
+            return any(r > 150 and r > g + 60 for x in range(545, 760) for y in range(top, bottom) for r, g, b in [runs.at(x, y)])
+        mouse.click(468, 660)
+        time.sleep(0.5)
+        picture("plan-back")
+        confirm("SCHED-22", "The newest run stands first and says why it failed, and Back returns", failed and red_in(282, 304) and not red_in(320, 345), (failed, red_in(282, 304), red_in(320, 345)))
+        display.keys("Escape")
+        time.sleep(0.4)
+        title_menu(display, mouse, 6)
+        time.sleep(0.5)
         mouse.click(470, 680)
         gone = until(lambda: "disable --now" in read(told))
         picture("plan-gone")
@@ -1934,6 +1962,29 @@ def scheduling(display, mouse, system, env):
         finally:
             agent.process.stdin.close()
             agent.process.wait(5)
+
+    # The program itself, the way the system starts it.
+    import zipfile
+
+    with sqlite3.connect(file) as db:
+        db.execute("create table if not exists goods (id integer, name text, price real)")
+        db.executemany("insert into goods values (?, ?, ?)", [(1, "tea", 2.5), (2, "", None), (3, "a, b", 9.75)])
+    with open(os.path.join(home, "queries", "Goods.sql"), "w") as f:
+        f.write("select * from goods order by id")
+    shop_id = re.search(r'id = "([^"]+)"', read(saved)).group(1)
+    with open(plans, "w") as f:
+        for form in ("xlsx", "parquet"):
+            f.write(f'[[schedule]]\nid = "to{form}"\nquery = "Goods"\nconnection = "{shop_id}"\ncron = "0 9 * * *"\nthen = "keep"\nform = "{form}"\n\n')
+    ends = [subprocess.run([APP, "run", f"to{form}"], env=display.env, capture_output=True, text=True, timeout=20) for form in ("xlsx", "parquet")]
+    made = os.path.join(home, "results")
+    names = sorted(os.listdir(made)) if os.path.isdir(made) else []
+    sheet = ""
+    if "Goods.xlsx" in names:
+        with zipfile.ZipFile(os.path.join(made, "Goods.xlsx")) as z:
+            sheet = "".join(z.read(n).decode() for n in z.namelist() if n.endswith(".xml"))
+    packed = open(os.path.join(made, "Goods.parquet"), "rb").read() if "Goods.parquet" in names else b""
+    left = [n for n in os.listdir(os.path.join(home, "runs")) if n.endswith(".part")]
+    confirm("SCHED-21", "A schedule keeps Excel and Parquet files", all(e.returncode == 0 for e in ends) and "a, b" in sheet and "9.75" in sheet and packed[:4] == packed[-4:] == b"PAR1" and not left, ([e.stdout for e in ends], names, left))
 
 
 def query_tabs(display, mouse, system, env):
@@ -3567,6 +3618,193 @@ def gather(display, mouse, system, env):
         confirm("OTHERS-13", "What is saved already is not added a second time", len(saved()) == count + 1 and "Storefront" in saved() and "Billing 2" not in saved(), (count, len(saved())))
 
 
+def coming_back(display, mouse, system, env):
+    """An edit that waits is still there after the app was killed, in one window only, and can be saved then."""
+    import sqlite3
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    base = sqlite3.connect(f"{home}/shop.db")
+    base.executescript("create table notes (id integer primary key, note text); insert into notes values (1, 'as it was'), (2, 'b');")
+    base.close()
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{home}/shop.db"\n')
+        f.write(f'[[connection]]\nid = "b"\nname = "other"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{home}/shop.db"\n')
+    waits = f"{home}/waiting.json"
+
+    def rows():
+        with sqlite3.connect(f"file:{home}/shop.db?mode=ro", uri=True) as b:
+            return b.execute("select note from notes order by id").fetchall()
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def key(name):
+        subprocess.run(["wtype", "-s", "150", "-k", name, "-s", "150"], env=display.env, check=True)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def control(name):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", name, "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+
+    def open_shop():
+        """The first of two."""
+        time.sleep(0.8)
+        mouse.click(860, 497)
+        time.sleep(1)
+
+    with Run(display, "--empty") as run:
+        open_shop()
+        mouse.click(480, 143)
+        write("not lost")
+        key("Return")
+        time.sleep(0.3)
+        kept = os.path.exists(waits) and "not lost" in open(waits).read()
+        run.process.kill()
+        run.process.wait()
+    confirm("EDIT-12", "An edit that waits is in a file at once, which only its owner can read", kept and os.stat(waits).st_mode & 0o077 == 0 and rows()[0] == ("as it was",), kept)
+    with Run(display, "--empty") as run:
+        open_shop()
+        picture("back")
+        with Run(display, "--empty") as second:
+            time.sleep(0.8)
+            quiet = os.path.exists(waits)
+            confirm("EDIT-12", "A second window leaves it to the first", second.alive() and quiet)
+        control("s")
+        time.sleep(0.4)
+        picture("back-review")
+        control("Return")
+        time.sleep(0.8)
+        confirm("EDIT-12", "It is saved after a restart, and the file is gone", rows()[0] == ("not lost",) and not os.path.exists(waits), (rows(), os.path.exists(waits)))
+    # As if it had ended in the middle of saving.
+    with Run(display, "--empty") as run:
+        open_shop()
+        mouse.click(480, 143)
+        write("half way")
+        key("Return")
+        control("q")
+        time.sleep(0.8)
+        confirm("EDIT-12", "Quitting keeps it as well", not run.alive() and os.path.exists(waits))
+    with open(waits) as f:
+        text = f.read()
+    with open(waits, "w") as f:
+        f.write(text.replace('"sent":""', '"sent":"a"'))
+    with Run(display, "--empty") as run:
+        open_shop()
+        picture("back-sent")
+        confirm("EDIT-12", "Changes that were on their way are not sent again by themselves", rows()[0] == ("not lost",) and run.alive(), rows())
+
+
+def dressing(display, mouse, system, env):
+    """Themes that follow the computer, a file, and one connection only. What the computer says is a stand-in here."""
+    import sqlite3
+
+    home = display.env["BLOODQL_HOME"]
+    person = os.path.join(home, "person")
+    tools = os.path.join(home, "stand-in")
+    for folder in (tools, os.path.join(home, "themes"), os.path.join(person, ".config", "dconf")):
+        os.makedirs(folder, exist_ok=True)
+    says = os.path.join(home, "says")
+    for name, body in (("dbus-send", "exit 1"), ("gsettings", f"cat {says}")):
+        with open(os.path.join(tools, name), "w") as f:
+            f.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(os.path.join(tools, name), 0o755)
+    display.env["PATH"] = tools + ":" + display.env.get("PATH", os.environ["PATH"])
+    display.env["HOME"] = person
+    base = sqlite3.connect(f"{home}/shop.db")
+    base.executescript("create table notes (id integer primary key, note text); insert into notes values (1, 'a');")
+    base.close()
+    with open(f"{home}/connections.toml", "w") as f:
+        for one in ("shop", "other"):
+            f.write(f'[[connection]]\nid = "{one}"\nname = "{one}"\nengine = "sqlite"\nlabel = "local"\nagents = "ask"\nfile = "{home}/shop.db"\n')
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def computer(how):
+        """The desktop writes its own file when somebody changes this."""
+        with open(says, "w") as f:
+            f.write(f"'{how}'\n")
+        with open(os.path.join(person, ".config", "dconf", "user"), "w") as f:
+            f.write(how)
+        time.sleep(0.8)
+
+    def ground():
+        """The colour behind everything, away from any text."""
+        return display.picture().at(1200, 700)
+
+    def theme(text):
+        with open(os.path.join(home, "themes", "Mine.toml"), "w") as f:
+            f.write(text)
+        time.sleep(0.6)
+
+    def settings(text):
+        with open(f"{home}/settings.toml", "w") as f:
+            f.write(text)
+
+    settings('follow = true\ntheme_light = "light"\ntheme_dark = "moss"\n')
+    computer("prefer-dark")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        dark = ground()
+        computer("default")
+        light = ground()
+        picture("follow-light")
+        computer("prefer-dark")
+        again = ground()
+        confirm("THEME-04", "The window follows the computer both ways", max(dark) < 0x40 and min(light) > 0xd0 and again == dark, (dark, light, again))
+        computer("default")
+    with Run(display, "--empty") as run:
+        time.sleep(0.6)
+        confirm("THEME-04", "The next start knows it from its first picture", ground() == light and "was_dark = false" in open(f"{home}/settings.toml").read())
+    theme('background = "#203040"\ntext = "#ffffff"\naccent = "#74b0ff"\n')
+    settings('theme = "#203040 #ffffff #74b0ff @Mine"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        first = ground()
+        theme('background = "#402030"\ntext = "#ffffff"\naccent = "#74b0ff"\n')
+        second = ground()
+        confirm("THEME-03", "A theme that is changed in its file changes in the window", first == (0x20, 0x30, 0x40) and second == (0x40, 0x20, 0x30), (first, second))
+    theme('background = "#204030"\ntext = "#ffffff"\naccent = "#74b0ff"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        confirm("THEME-03", "Also when BloodQL was closed", ground() == (0x20, 0x40, 0x30), ground())
+    settings('theme = "dark"\nagents = "yes"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        usual = ground()
+        mouse.click(860, 497)
+        time.sleep(1)
+        mouse.click(33, 860)
+        time.sleep(0.6)
+        picture("theme-page")
+        mouse.click(618, 203)
+        time.sleep(0.4)
+        picture("theme-here")
+        mouse.click(869, 275)
+        time.sleep(0.4)
+        picture("theme-chosen")
+        display.keys("Escape")
+        time.sleep(0.4)
+        own = ground()
+        kept = open(f"{home}/connections.toml").read()
+        confirm("THEME-05", "One connection gets a theme of its own", own != usual and kept.count("theme = ") == 1 and 'theme = "dark"' in open(f"{home}/settings.toml").read(), (usual, own))
+        agent = Agent(display.env)
+        try:
+            said = agent.call("change_setting", name="theme", value="light", only_for="shop", reason="You asked for it.")
+            time.sleep(0.6)
+            confirm("THEME-05", "An agent can do the same, and the window follows", said[0] and min(ground()) > 0xd0, said)
+            said = agent.call("change_setting", name="theme", value="usual", only_for="shop", reason="You asked for it.")
+            time.sleep(0.6)
+            confirm("THEME-05", "And give the usual one back", said[0] and ground() == usual and "theme = " not in open(f"{home}/connections.toml").read(), said)
+        finally:
+            agent.process.kill()
+
+
 def guarding(display, mouse, system, env):
     """What a protected connection hides, asks and writes down, and a window that locks itself."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -4186,6 +4424,8 @@ def main():
         (None, backing),
         (None, gather),
         (None, guarding),
+        (None, coming_back),
+        (None, dressing),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

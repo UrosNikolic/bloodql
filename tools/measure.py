@@ -1092,13 +1092,20 @@ def connection_form(display, mouse, system, env):
             subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
         return display.picture()
 
+    def add():
+        """The sheet with every connection and the place for a new one."""
+        control("k")
+        write("Add a data")
+        display.keys("Return")
+        time.sleep(0.5)
+
     def file():
         return open(saved).read() if os.path.exists(saved) else ""
 
     sheet = (425, 180, 1015, 720)
     with Run(display, "--empty") as run:
         time.sleep(1)
-        control("k")
+        add()
         click(720, 472)
         write("postgres://postgres:wrong@127.0.0.1:56419/shop?sslmode=require")
         click(490, 517)
@@ -1125,8 +1132,7 @@ def connection_form(display, mouse, system, env):
         confirm("FORM-03", "Saving keeps everything but the password", 'encryption = "required"' in text and 'changes = "ask"' in text and "lab-only" not in text)
         opened = picture("form-opened")
         confirm("FORM-03", "The saved connection opens", max(opened.at(337, 69)) > 0 and opened.area(330, 130, 1400, 850) != refused.area(330, 130, 1400, 850))
-        control("k")
-        click(105, 243)
+        add()
         listed = picture("form-list")
         confirm("FORM-04", "The pasted link is gone after saving", max(max(listed.at(x, 494)) for x in range(620, 860)) < 0xC0)
         click(964, 399)
@@ -1140,8 +1146,7 @@ def connection_form(display, mouse, system, env):
         locked = picture("form-locked")
         confirm("SAFE-03", "A read only connection takes no typing, and says so", locked.area(1200, 5, 1430, 40) == opened.area(1200, 5, 1430, 40)
                 and locked.area(560, 806, 880, 850) != opened.area(560, 806, 880, 850))
-        control("k")
-        click(105, 243)
+        add()
         click(996, 399)
         picture("form-forget")
         still = "[[connection]]" in file()
@@ -1273,7 +1278,7 @@ def structure_editing(display, mouse, system, env):
         click((1380, 265))
         picture("structure")
         before = ask("select string_agg(attname, ' ' order by attnum) from pg_attribute where attrelid = 'items'::regclass and attnum > 0")
-        click((1368, 22))
+        click((1300, 22))
         picture("structure-review")
         click((1027, 583))
         time.sleep(1)
@@ -1289,7 +1294,7 @@ def structure_editing(display, mouse, system, env):
         write("name")
         click((1380, 196))
         picture("structure-rule")
-        click((1368, 22))
+        click((1300, 22))
         click((485, 534))
         picture("structure-cost")
         click((1027, 592))
@@ -1307,7 +1312,7 @@ def structure_editing(display, mouse, system, env):
     with Run(display, "--empty") as run:
         time.sleep(1)
         connect(file)
-        click((400, 214), (480, 297), (1380, 297), (1368, 22), (1027, 547))
+        click((400, 214), (480, 297), (1380, 297), (1300, 22), (1027, 547))
         time.sleep(1)
         with sqlite3.connect(file) as db:
             columns = [(row[1], row[3]) for row in db.execute("pragma table_info(items)")]
@@ -1348,7 +1353,7 @@ def suggestions(display, mouse, system, env):
         picture("advice")
         click((1378, 638))
         picture("advice-form")
-        click((1380, 196), (1368, 22))
+        click((1380, 196), (1300, 22))
         picture("advice-review")
         click((1027, 565))
         time.sleep(0.8)
@@ -4065,7 +4070,7 @@ def guarding(display, mouse, system, env):
         time.sleep(0.2)
 
     def copy():
-        subprocess.run(["wtype", "-M", "shift", "-k", "Down", "-k", "Right", "-m", "shift", "-s", "80", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "-M", "shift", "-k", "Down", "-k", "Right", "-m", "shift", "-s", "80", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
         time.sleep(0.3)
 
     def pasted():
@@ -4533,6 +4538,111 @@ def setting_up_agents(display, mouse, system, env):
         confirm("AGENT-15", "Without it the old password is thrown away, so it never goes to the new address", bool(said) and said[0] and "elsewhere.test" in read(there) and not os.path.exists(kept), os.listdir(ring))
 
 
+def hunting(display, mouse, system, env):
+    """One search opens tables, columns, queries, boards, connections and commands, and remembers what was opened."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def search(text, *keys, wait=0.9):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "250"], env=display.env, check=True)
+        if text:
+            subprocess.run(["wtype", "-s", "60", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+        if keys:
+            display.keys(*keys)
+            time.sleep(wait)
+
+    def copied():
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(os.path.join(home, "boards"), exist_ok=True)
+    os.makedirs(os.path.join(home, "queries"), exist_ok=True)
+    saved = ""
+    for name in ("clinic", "store"):
+        file = os.path.join(home, name + ".db")
+        with sqlite3.connect(file) as db:
+            for i in range(120):
+                db.execute(f"create table {name}_part_{i:03} (id integer primary key, note text)")
+            wide = ", ".join(f"field_{i:02} text" for i in range(40))
+            db.execute(f"create table {name}_customers (id integer primary key, {wide}, loyalty text)")
+            db.execute(f"insert into {name}_customers (loyalty, field_00) values ('gold {name}', 'first {name}')")
+        db.close()
+        saved += f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n'
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(saved)
+    with open(os.path.join(home, "boards", "Morning.board"), "w") as f:
+        f.write('board connection "clinic"\nnumber "Customers" { sql { select count(*) from clinic_customers } }\n')
+    with open(os.path.join(home, "queries", "Weekly visits.sql"), "w") as f:
+        f.write("select 'weekly' as word;\n")
+    page, sheet = (325, 95, 1425, 860), (405, 130, 1035, 600)
+    used = os.path.join(home, "used.tsv")
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 497)
+        time.sleep(1.6)
+        mouse.move(700, 890)
+        still = look("hunt-before")
+        search("")
+        empty = look("hunt-empty")
+        confirm("HUNT-05", "Nothing typed lists other connections and what there is to do", empty.area(*sheet) != still.area(*sheet))
+        display.keys("Escape")
+        time.sleep(0.4)
+        confirm("HUNT-06", "Escape closes the search and nothing else", look("hunt-gone").area(*page) == still.area(*page))
+        search("custmers", "Return", wait=1.2)
+        look("hunt-table")
+        first = copied()
+        confirm("HUNT-04", "A table opens although a letter is missing, and has the keyboard", first == "1", first)
+        search("customers.loyalty", "Return", wait=1.2)
+        look("hunt-column")
+        text = copied()
+        confirm("HUNT-04", "A column opens with its table and is selected", text == "gold clinic", text)
+        search("morning", "Return", wait=1.4)
+        board = look("hunt-board")
+        search("weekly", "Return", wait=1.2)
+        query = look("hunt-query")
+        confirm("HUNT-04", "A board opens, and a query", board.area(38, 240, 60, 255) != still.area(38, 240, 60, 255) and query.area(38, 185, 60, 200) != still.area(38, 185, 60, 200))
+        with open(used) as f:
+            lines = f.read()
+        confirm("HUNT-04", "What was opened is remembered", all(w in lines for w in ("clinic_customers", "loyalty", "Morning", "Weekly visits")), lines)
+        down = look("hunt-list-top")
+        search("part 117", "Return", wait=1.2)
+        far = look("hunt-list-far")
+        lit = [y for y in range(150, 850, 4) if min(far.at(290, y)) - min(far.at(290, 146)) > 8]
+        confirm("HUNT-07", "The list on the left scrolls to the table that was opened", bool(lit) and far.area(90, 300, 280, 800) != down.area(90, 300, 280, 800), f"lit at {lit}")
+        search("part")
+        top = look("hunt-many")
+        display.keys(*["Down"] * 14)
+        down = look("hunt-down")
+        confirm("HUNT-06", "The list follows the lit line", down.area(*sheet) != top.area(*sheet))
+        display.keys("Escape")
+        time.sleep(0.3)
+        search("store", "Return", wait=1.6)
+        search("loyalty", "Return", wait=1.4)
+        look("hunt-store")
+        text = copied()
+        confirm("HUNT-04", "A connection opens, and the search is about that one", text == "gold store", text)
+        search("clinic", "Return", wait=1.6)
+        search("customers", "Return", wait=1.2)
+        search("part 007", "Return", wait=1.2)
+        search("", "Return", wait=1.2)
+        look("hunt-again")
+        display.keys("Right")
+        text = copied()
+        confirm("HUNT-05", "Ctrl K and Enter goes back to where one was before", text == "first clinic", text)
+        search("")
+        shown = look("hunt-again-list")
+        mouse.click(1250, 700)
+        time.sleep(0.4)
+        confirm("HUNT-06", "A click beside it closes it", look("hunt-beside").area(*sheet) != shown.area(*sheet))
+
+
 def choosing_filters(display, mouse, system, env):
     """Conditions are chosen, corrected, saved and taken away with the mouse and the keyboard, and the SQL is always there."""
     import sqlite3
@@ -4703,7 +4813,7 @@ def boards_of_a_connection(display, mouse, system, env):
         clinic = look("own-clinic")
         subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-s", "60", "-k", "k", "-s", "60", "-m", "ctrl"], env=display.env, check=True)
         time.sleep(0.5)
-        confirm("KEY-03", "Ctrl K opens the connections on every page", look("own-keys").area(75, 90, 305, 300) != clinic.area(75, 90, 305, 300))
+        confirm("KEY-03", "Ctrl K opens the search on every page", look("own-keys").area(405, 130, 1035, 400) != clinic.area(405, 130, 1035, 400))
         display.keys("Escape")
         switch("store")
         store = look("own-store")
@@ -5187,6 +5297,7 @@ def main():
         (None, arranging_boards),
         (None, boards_of_a_connection),
         (None, choosing_filters),
+        (None, hunting),
         (None, crowded_boards),
         (None, scheduling),
         (None, comparing_many),

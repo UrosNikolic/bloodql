@@ -2,6 +2,6 @@
 
 **Steps.** Press Ctrl K while a board is open.
 
-**Expected.** The list of connections opens.
+**Expected.** The search for everything opens.
 
 **Checked by.** `tools/measure.py`

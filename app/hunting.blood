@@ -1,0 +1,397 @@
+/// One search for everything there is to open or do.
+namespace bloodql
+
+pub enum HuntDo { Reveal, Open, Typed(str), Step(i64), Go, Pick(u64), Wheel(f32), Focus, Close, Column { schema: str, table: str, name: str } }
+
+@derive(Copy, Eq)
+priv enum What { Thing(u64), Column { node: u64, field: u64 }, Query(u64), Board(u64), Place(u64), Does(u64) }
+
+/// Something that can be found. `low` and `place` are what is compared, in small letters, and `key` is what it is remembered by.
+struct Goal { name: str, low: str, place: str, side: str, what: What, icon: bloodql.icons.Icon, key: str, live: bool = false }
+
+pub struct Hunt {
+    open: bool = false
+    typed: str = ""
+    goals: Vec<Goal> = []
+    /// What there is to do, which some of the goals point at.
+    does: Vec<Item> = []
+    /// The places of what fits, best first, and which one is lit.
+    hits: Vec<u64> = []
+    at: u64 = 0
+    top: f32 = 0.0
+    /// How many tables and columns were known when the list was made.
+    knew: u64 = 0
+    mapped: bool = false
+}
+
+priv const HUNT_W: f32 = 640.0
+priv const HUNT_ROW: f32 = 36.0
+priv const HUNT_FIELD: f32 = 52.0
+priv const MOST_HITS: u64 = 100
+
+priv fn hunt_y(h: f32) -> f32 { std.num.clamp<f32>(h * 0.14, 36.0, 130.0) }
+
+/// How many lines fit into a window this tall.
+priv fn hunt_rows(h: f32) -> u64 { std.num.clamp<u64>(((h - hunt_y(h) - HUNT_FIELD - 40.0) / HUNT_ROW).to_u64(), 3, 11) }
+
+priv fn chord(keys: str) -> str {
+    if std.os.macos() { std.text.replace(std.text.replace(keys, "Ctrl ", "⌘"), "Shift ", "⇧") } else { keys.clone() }
+}
+
+/// Everything there is to do right now. What cannot be done here is not in it.
+priv fn hunt_commands(s: State) -> Vec<Item> needs { bloodql.db.Engines } {
+    let out: Vec<Item> = []
+    let open = s.current is .Some(_) && s.problem == ""
+    if open {
+        out.push(keyed(item("New query", [.Show(.Queries), .NewQuery]), chord("Ctrl N")))
+        out.push(item("New board", [.Show(.Boards), .NewBoard]))
+        if s.screen == .Queries {
+            out.push(keyed(item("Run the statement", [.Run]), chord("Ctrl Enter")))
+            out.push(keyed(item("Run every statement", [.RunAll]), chord("Ctrl Shift Enter")))
+            out.push(keyed(item("Explain the query", [.Explain(false)]), chord("Ctrl E")))
+            out.push(item("Format the SQL", [.Tidy]))
+            out.push(item("Schedule this query", [.PlanOpen]))
+        }
+        if s.closed.len() > 0 { out.push(keyed(item("Reopen the closed query", [.Show(.Queries), .Reopen]), chord("Ctrl Shift T"))) }
+        if waiting(s) > 0 { out.push(keyed(item("Review the changes", [.Review]), chord("Ctrl S"))) }
+        out.push(item("Import a file", [.Bring(.Open)]))
+        if s.screen == .Data && s.table is .Some(_) && s.grid.rows > 0 { out.push(item("Export these rows", [.SendOpen])) }
+        out.push(keyed(item("Data", [.Show(.Data)]), chord("Ctrl 1")))
+        out.push(keyed(item("Queries", [.Show(.Queries)]), chord("Ctrl 2")))
+        out.push(keyed(item("Schema diagram", [.Show(.Schema)]), chord("Ctrl 3")))
+        out.push(keyed(item("Boards", [.Show(.Boards)]), chord("Ctrl 4")))
+        out.push(keyed(item("Server activity", [.Show(.Server)]), chord("Ctrl 5")))
+        out.push(item("Compare with another schema", [.Show(.Schema), .Compare]))
+        if can_back_up(s) {
+            out.push(item("Back up ${backed_name(s)}", [.Backup(.Open)]))
+            if can_restore(s) { out.push(item("Restore a backup", [.Backup(.Restore)])) }
+        }
+        out.push(keyed(item("Read everything again", [.Reload]), chord("Ctrl R")))
+        out.push(keyed(item("Ask the assistant", [.Talk(.Summon)]), chord("Ctrl J")))
+        if is_hiding(s) { out.push(item("Show personal data", [.Reveal])) }
+    }
+    out.push(item("Agents", [.Show(.Agents)]))
+    out.push(item("Add a database", [.Connections]))
+    out.push(item("Import from another app", [.Connections, .Gather(.Open)]))
+    out.push(keyed(item("Settings", [.Settings]), chord("Ctrl ,")))
+    out.push(item("Vim keys", [.Settings, .SettingsPage(.Vim)]))
+    out.push(item("Assistant settings", [.Settings, .SettingsPage(.Assistant)]))
+    out.push(item("Safety settings", [.Settings, .SettingsPage(.Safety)]))
+    out.push(keyed(item(if s.sidebar { "Hide the sidebar" } else { "Show the sidebar" }, [.Sidebar]), chord("Ctrl B")))
+    let now = worn(s)
+    for (id, name) in bloodql.theme.list() { if id != now { out.push(Item { name: name.clone(), side: "Theme", does: [.Theme(id.clone())] }) } }
+    for (id, name) in s.own_themes { if id != now { out.push(Item { name: name.clone(), side: "Theme", does: [.Theme(id.clone())] }) } }
+    out
+}
+
+/// A kind as the start of a line, such as `Function`.
+priv fn capital(kind: str) -> str {
+    if kind == "" { return "Table" }
+    if kind.byte(0) >= 'a' && kind.byte(0) <= 'z' { "${std.text.upper(kind[0..1])}${kind[1..kind.len()]}" } else { kind.clone() }
+}
+
+// What a thing is remembered by. Queries and boards are remembered for each database they were opened on.
+priv fn thing_key(s: State, i: u64) -> str { let o: view bloodql.catalog.Object = s.has.objects[i]; "${connection_id(s)}|thing|${o.schema}|${o.name}|${o.detail}" }
+priv fn query_key(s: State, i: u64) -> str { "${connection_id(s)}|query|${s.queries[i]}" }
+priv fn board_key(s: State, i: u64) -> str { "${connection_id(s)}|board|${s.boards.names[i]}" }
+priv fn place_key(s: State, i: u64) -> str { "|place|${s.connections[i].id}" }
+
+/// Counts what somebody opens, from wherever they open it.
+fn note_opened(mut s: State, msg: Msg) needs { std.sys.Fs } {
+    let key = match msg {
+        .Table(i) | .OpenRows(i) => if i < s.has.objects.len() && s.table != .Some(i) { thing_key(s, i) } else { "" }
+        .OpenQuery(i) => if i < s.queries.len() { query_key(s, i) } else { "" }
+        .OpenBoard(i) => if i < s.boards.names.len() { board_key(s, i) } else { "" }
+        .Use(i) => if i < s.connections.len() { place_key(s, i) } else { "" }
+        _ => ""
+    }
+    if key == "" { return }
+    // Where somebody is now is where they may want to go back to.
+    let here = if msg is .Use(_) { if connection_id(s) == "" { "" } else { "|place|${connection_id(s)}" } } else { hunt_here(s) }
+    if here != "" { bloodql.hunt.leave(mut s.used, here, s.now / 1_000_000_000) }
+    note_used(mut s, key)
+}
+
+/// What is on screen now, which nobody has to look for.
+priv fn hunt_here(s: State) -> str {
+    match s.screen {
+        .Data => if s.table is .Some(i) { return thing_key(s, i) }
+        .Queries => for i in 0..s.queries.len() { if s.queries[i] == s.prefs.query { return query_key(s, i) } }
+        .Boards => for i in 0..s.boards.names.len() { if s.boards.names[i] == s.boards.name { return board_key(s, i) } }
+        _ => {}
+    }
+    ""
+}
+
+priv fn hunt_goals(s: State, does: [Item]) -> Vec<Goal> {
+    let out: Vec<Goal> = []
+    let home = connection_id(s)
+    let several = s.has.schemas.len() > 1
+    if s.current is .Some(_) && s.problem == "" {
+        for i in 0..s.has.objects.len() {
+            let o: view bloodql.catalog.Object = s.has.objects[i]
+            let kind = capital(o.kind)
+            out.push(Goal { name: "${o.name}${if o.detail == "" { "" } else { " ${o.detail}" }}", low: std.text.lower(o.name), place: std.text.lower(o.schema), side: if several && o.schema != "" { "$kind in ${o.schema}" } else { kind.clone() }, what: .Thing(i), icon: icon_of(o), key: thing_key(s, i) })
+        }
+        if s.map.loaded {
+            for n in 0..s.map.whole.nodes.len() {
+                let node: view bloodql.diagram.Node = s.map.whole.nodes[n]
+                let place = std.text.lower("${node.schema}.${node.name}")
+                let side = if several { "Column of ${node.schema}.${node.name}" } else { "Column of ${node.name}" }
+                for f in 0..node.fields.len() { out.push(Goal { name: node.fields[f].name.clone(), low: std.text.lower(node.fields[f].name), place: place.clone(), side: side.clone(), what: .Column { node: n, field: f }, icon: .Panel, key: "$home|column|${node.schema}|${node.name}|${node.fields[f].name}" }) }
+            }
+        }
+        for i in 0..s.queries.len() {
+            let snip = is_snippet(s.queries[i])
+            let whole = if snip { s.queries[i][SNIPPETS.len() + 1..s.queries[i].len()].clone() } else { s.queries[i].clone() }
+            let parts = std.text.split(whole, "/")
+            let name = parts[parts.len() - 1].clone()
+            let folder = if parts.len() > 1 { whole[0..whole.len() - name.len() - 1].clone() } else { "" }
+            out.push(Goal { name: name.clone(), low: std.text.lower(name), place: std.text.lower(folder), side: if snip { "Snippet" } else if folder != "" { "Query in $folder" } else { "Query" }, what: .Query(i), icon: if snip { .Code } else { .Query }, key: query_key(s, i) })
+        }
+        for i in 0..s.boards.names.len() {
+            let of = if i < s.boards.here { "" } else { board_home(s, s.boards.names[i]) }
+            out.push(Goal { name: s.boards.names[i].clone(), low: std.text.lower(s.boards.names[i]), place: std.text.lower(of), side: if of == "" { "Board" } else { "Board of $of" }, what: .Board(i), icon: .Board, key: board_key(s, i) })
+        }
+    }
+    for i in 0..s.connections.len() {
+        let c: view bloodql.connection.Connection = s.connections[i]
+        if c.id == home && home != "" && s.problem == "" { continue }
+        out.push(Goal { name: c.name.clone(), low: std.text.lower(c.name), place: std.text.lower(c.label.name()), side: c.label.name(), what: .Place(i), icon: .Server, key: place_key(s, i), live: c.label == .Production })
+    }
+    for i in 0..does.len() {
+        let theme = does[i].side == "Theme"
+        out.push(Goal { name: does[i].name.clone(), low: std.text.lower(does[i].name), place: if theme { "theme" } else { "" }, side: does[i].side.clone(), what: .Does(i), icon: if theme { .Sliders } else { .Right }, key: "|does|${does[i].name}" })
+    }
+    out
+}
+
+/// Something of a kind is wanted more often than something of another when both fit equally well.
+priv fn leaning(what: What) -> u64 { match what { .Thing(_) => 40, .Query(_) | .Board(_) => 34, .Place(_) => 30, .Does(_) => 24, .Column { .. } => 0 } }
+
+priv fn hunt_find(mut s: State) {
+    let words = bloodql.hunt.words(s.hunt.typed)
+    let known: std.Map<str, u64> = std.Map.new()
+    let now = s.now / 1_000_000_000
+    let when: std.Map<str, u64> = std.Map.new()
+    for u in s.used { known.insert(u.key.clone(), bloodql.hunt.worth(u, now)); when.insert(u.key.clone(), std.num.max<i64>(u.last, 0).to_u64()) }
+    let marks: Vec<(u64, u64)> = []
+    let goals: view Vec<Goal> = s.hunt.goals
+    if words.len() == 0 {
+        // Nothing is typed yet, so what was opened last from here, then the other databases, then what there is to do.
+        let here = hunt_here(s)
+        for i in 0..goals.len() {
+            if goals[i].key == here { continue }
+            let last = when.lookup(goals[i].key) ?? 0
+            if last > 0 { marks.push((last + 1000, i)) } else if goals[i].what is .Place(_) { marks.push((500, i)) } else if goals[i].what is .Does(_) && goals[i].side != "Theme" { marks.push((1, i)) }
+        }
+    } else {
+        for loose in [false, true] {
+            for i in 0..goals.len() {
+                let one = bloodql.hunt.fits(goals[i].low, goals[i].place, words, loose)
+                if one > 0 { marks.push((one + leaning(goals[i].what) + (known.lookup(goals[i].key) ?? 0), i)) }
+            }
+            // Slips are only looked for when nothing is written the way it was typed.
+            if marks.len() > 0 { break }
+        }
+    }
+    marks.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let hits: Vec<u64> = []
+    for (_m, i) in marks { if hits.len() < MOST_HITS { hits.push(i) } }
+    s.hunt.hits = move hits
+}
+
+/// Lists everything again, because something new is known.
+fn hunt_again(mut s: State) needs { bloodql.db.Engines } {
+    if !s.hunt.open { return }
+    let knows = s.has.objects.len()
+    if s.hunt.knew == knows && s.hunt.mapped == s.map.loaded { return }
+    s.hunt.knew = knows
+    s.hunt.mapped = s.map.loaded
+    s.hunt.does = hunt_commands(s)
+    s.hunt.goals = hunt_goals(s, s.hunt.does)
+    hunt_find(mut s)
+    if s.hunt.at >= s.hunt.hits.len() { s.hunt.at = 0; s.hunt.top = 0.0 }
+}
+
+/// The place of a table in the list.
+priv fn thing_at(s: State, schema: str, name: str) -> Option<u64> {
+    for i in 0..s.has.objects.len() { if s.has.objects[i].name == name && s.has.objects[i].schema == schema { return .Some(i) } }
+    .None
+}
+
+/// What opening it comes to.
+priv fn hunt_does(s: State, g: Goal) -> Vec<Msg> {
+    match g.what {
+        .Thing(i) => if s.table == .Some(i) && s.problem == "" { [.Show(.Data), .FocusTable] } else { [.OpenRows(i), .FocusTable, .InList] }
+        .Column { node, field } => {
+            let n: view bloodql.diagram.Node = s.map.whole.nodes[node]
+            [.Hunt(.Column { schema: n.schema.clone(), table: n.name.clone(), name: n.fields[field].name.clone() })]
+        }
+        .Query(i) => [.Show(.Queries), .OpenQuery(i)]
+        .Board(i) => [.Show(.Boards), .OpenBoard(i)]
+        .Place(i) => [.Use(i)]
+        .Does(i) => s.hunt.does[i].does.clone()
+    }
+}
+
+/// Counts that it was opened, for what comes first next time.
+fn note_used(mut s: State, key: str) needs { std.sys.Fs } {
+    bloodql.hunt.use(mut s.used, key, s.now / 1_000_000_000)
+    bloodql.store.write_private("${s.folder}/used.tsv", bloodql.hunt.write(s.used))
+}
+
+/// Selects the column that somebody looked for, once its table has come.
+fn hunt_column(mut s: State) needs { bloodql.db.Engines } {
+    if s.looked_for == "" { return }
+    let name = s.looked_for.clone()
+    s.looked_for = ""
+    for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == name { s.column = i; column_in_view(mut s); return } }
+}
+
+/// Opens a closed heading in the list, or closes an open one.
+fn flip(mut s: State, key: str) {
+    for i in 0..s.flipped.len() { if s.flipped[i] == key { let _ = s.flipped.remove(i) catch { _ => "" }; return } }
+    s.flipped.push(key.clone())
+}
+
+/// Shows the open table in the list, which may be long or have its heading closed.
+fn in_list(mut s: State, mut c: ui.Cmds<Msg>) {
+    let .Some(i) = s.table else { return }
+    if i >= s.has.objects.len() { return }
+    let o: view bloodql.catalog.Object = s.has.objects[i]
+    // What the words in the list's own search leave out would not show at all, and neither would what is under a closed heading.
+    for _round in 0..4 {
+        let there = false
+        let shut = ""
+        for one in bloodql.catalog.lines(s.has, s.flipped, s.search, false) {
+            match one {
+                .Object(at) => if at == i { there = true }
+                .Schema { name, open, .. } => if name == o.schema && !open && shut == "" { shut = bloodql.catalog.key(name, "") }
+                .Section { schema, name, open, .. } => if schema == o.schema && name == o.section && !open && shut == "" { shut = bloodql.catalog.key(schema, name) }
+            }
+        }
+        if there { break }
+        if s.search != "" { s.search = ""; continue }
+        if shut != "" { flip(mut s, shut) }
+    }
+    c.after(std.time.millis(30), .Hunt(.Reveal))
+}
+
+fn hunt_do(mut s: State, move what: HuntDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match move what {
+        .Open => {
+            if s.hunt.open { hunt_do(mut s, .Close, mut c); return }
+            s.pop = .None
+            s.tip = .None
+            s.hint = .None
+            if s.current is .Some(_) { load_map(mut s); list_boards(mut s) }
+            s.hunt = Hunt { open: true, knew: 0xffff_ffffu64 }
+            hunt_again(mut s)
+            c.after(std.time.Duration { ns: 0 }, .Hunt(.Focus))
+        }
+        .Typed(text) => {
+            s.hunt.typed = move text
+            s.hunt.at = 0
+            s.hunt.top = 0.0
+            hunt_find(mut s)
+        }
+        .Step(by) => {
+            let n = s.hunt.hits.len()
+            if n == 0 { return }
+            let at = s.hunt.at
+            // One step past an end comes back at the other, and a page stops there.
+            let next = if by == 1 && at + 1 == n { 0u64 } else if by == -1 && at == 0 { n - 1 } else { std.num.clamp<i64>(at.to_i64() + by, 0, n.to_i64() - 1).to_u64() }
+            s.hunt.at = next
+            let fit = hunt_rows(s.win.h)
+            let first = s.hunt.top.to_u64()
+            if next < first { s.hunt.top = next.to_f32() } else if next >= first + fit { s.hunt.top = (next + 1 - fit).to_f32() }
+        }
+        .Wheel(dy) => {
+            let fit = hunt_rows(s.win.h)
+            let most = if s.hunt.hits.len() > fit { (s.hunt.hits.len() - fit).to_f32() } else { 0.0f32 }
+            s.hunt.top = std.num.clamp<f32>(s.hunt.top + dy / HUNT_ROW, 0.0, most)
+        }
+        .Go => { let at = s.hunt.at; hunt_do(mut s, .Pick(at), mut c) }
+        .Pick(i) => {
+            if !s.hunt.open || i >= s.hunt.hits.len() { return }
+            let g = s.hunt.goals[s.hunt.hits[i]].clone()
+            let all = hunt_does(s, g)
+            s.hunt = Hunt {}
+            // The others are counted as they open.
+            if g.what is .Column { .. } | .Does(_) { note_used(mut s, g.key) }
+            back_to_work(s, mut c)
+            for one in all { react(mut s, one.clone(), mut c) }
+        }
+        .Reveal => if s.table is .Some(i) {
+            let list = ui.key("root").child("app").child("main").child("side").child("body").child("tables")
+            c.reveal(list, list.child("table").index(i))
+        }
+        .Focus => c.focus(ui.key("root").child("hunt-place").child("hunt").child("find").child("box").child("text"))
+        .Close => { s.hunt = Hunt {}; back_to_work(s, mut c) }
+        .Column { schema, table, name } => {
+            let .Some(i) = thing_at(s, schema, table) else { tell(mut s, "$table is not there any more"); return }
+            s.looked_for = move name
+            if s.table == .Some(i) && s.problem == "" && s.wants_rows == 0 && s.wants_fields == 0 { show(mut s, .Data); if !s.inside { hunt_column(mut s) } } else { react(mut s, .OpenRows(i), mut c) }
+            c.after(std.time.Duration { ns: 0 }, .FocusTable)
+            in_list(mut s, mut c)
+        }
+    }
+}
+
+fn hunt_sheet(s: State, h: Hunt, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.4)), cursor: .Some(.Default), fade_enter: true })
+    let float = v.style(ui.Style { fade_enter: true, enter_dy: -6.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 12.0, clip_children: true, cursor: .Some(.Default) })
+    let typed = v.style(ui.Style { bg: .Some(t.raised), hover_bg: .Some(t.raised), pressed_bg: .Some(t.raised), color: .Some(if h.typed == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(15.0, bloodql.theme.SANS) })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+    let lit = v.style(ui.Style { bg: .Some(t.lift()), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let side = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let warn = ink(mut v, 12.0, bloodql.theme.SANS, t.red)
+    let wide = std.num.min<f32>(HUNT_W, v.vp().w - 40.0)
+    let fit = hunt_rows(v.vp().h)
+    let shown = std.num.min<u64>(h.hits.len(), fit)
+    let first = std.num.min<u64>(h.top.to_u64(), h.hits.len() - shown)
+    v.stack("hunt-shade", ui.Box { h: .Fill, style: shade }) { mut _v => }
+    v.on_input { move e => match e.kind { .Down { .. } => .Send(.Hunt(.Close)), .Wheel { dy, .. } => .Send(.Hunt(.Wheel(dy))), .Move => .Take, _ => .Pass } }
+    v.col("hunt-place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: hunt_y(v.vp().h), right: 0.0, bottom: 0.0 }, style: float }) { mut v =>
+        v.col("hunt", ui.Box { w: fixed(wide), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("find", ui.Box { h: fixed(HUNT_FIELD), align: .Center, gap: 0.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+                bloodql.icons.draw(mut v, "icon", .Search, 16.0, t.dim)
+                v.stack("box", ui.Box { h: fixed(36.0) }) { mut v =>
+                    v.field("text", "Search for anything", h.typed, ui.FieldSpec { h: fixed(36.0), style: typed }) { move text => .Hunt(.Typed(move text)) }
+                    v.on_key(.Enter, ui.Mods {}, .Hunt(.Go))
+                    v.on_key(.Down, ui.Mods {}, .Hunt(.Step(1)))
+                    v.on_key(.Up, ui.Mods {}, .Hunt(.Step(-1)))
+                    v.on_key(.PageDown, ui.Mods {}, .Hunt(.Step(fit.to_i64())))
+                    v.on_key(.PageUp, ui.Mods {}, .Hunt(.Step(-fit.to_i64())))
+                    v.on_key(.Escape, ui.Mods {}, .Hunt(.Close))
+                }
+            }
+            if h.typed != "" && shown == 0 || shown > 0 { rule(mut v, "line", t.line) }
+            if h.typed != "" && shown == 0 {
+                v.row("none", ui.Box { h: fixed(56.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v => v.text("text", if s.wants_map != 0 { "Reading the columns" } else { "Nothing has that name" }, ink(mut v, 13.0, bloodql.theme.SANS, t.dim)) }
+            }
+            if shown > 0 {
+                let tall = shown.to_f32() * HUNT_ROW
+                v.stack("found", ui.Box { h: fixed(tall + 12.0) }) { mut v =>
+                    v.col("list", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, top: 6.0, right: if h.hits.len() > fit { 12.0 } else { 8.0 }, bottom: 6.0 } }) { mut v =>
+                        for k in first..first + shown {
+                            let g: view Goal = h.goals[h.hits[k]]
+                            v.row_at("hit", k, ui.Box { h: fixed(HUNT_ROW), align: .Center, gap: 10.0, style: if k == h.at { lit } else { row } }) { mut v =>
+                                v.on_click(.Hunt(.Pick(k)))
+                                bloodql.icons.draw(mut v, "icon", g.icon, 14.0, t.dim)
+                                line(mut v, "name", g.name, name)
+                                if g.side != "" { v.text("side", bloodql.grid.start(g.side, 44), if g.live { warn } else { side }) }
+                            }
+                        }
+                    }
+                    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Hunt(.Wheel(dy))), _ => .Pass } }
+                    list_thumb(mut v, t, first, h.hits.len(), fit, tall)
+                }
+            }
+        }
+    }
+}

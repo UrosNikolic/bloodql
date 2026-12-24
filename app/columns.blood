@@ -1,0 +1,394 @@
+/// The columns of a table the way somebody wants them. They can be moved, hidden, kept in place and made wider.
+namespace bloodql
+
+/// What can be done with the columns. `Hold`, `Drag`, `Tick` and `Drop` move one with the mouse.
+pub enum ColumnsDo { Hold(u64, f32), Drag(f32), Tick, Drop(bool), Hide(u64), Freeze(u64), First(u64), Fit(u64), Usual, Open, Close, Focus, Typed(str), Step(i64), Go, Pick(u64), All(bool), Wheel(f32) }
+
+/// The column in the hand, and the list of all of them.
+pub struct Cols {
+    held: Option<u64> = .None
+    from_x: f32 = 0.0
+    x: f32 = 0.0
+    going: bool = false
+    ticking: bool = false
+    /// The gap it would go to, counted from the left.
+    over: u64 = 0
+    open: bool = false
+    typed: str = ""
+    at: u64 = 0
+    top: f32 = 0.0
+}
+
+/// The columns and how many stay in place, for taking a change back.
+pub struct Spread { pub handle: u64, pub seen: Vec<u64>, pub frozen: u64 }
+
+const COLS_W: f32 = 420.0
+const COLS_ROW: f32 = 30.0
+/// How close to an edge the mouse has to be for the table to move along.
+const NEAR: f32 = 44.0
+
+/// How wide the table is on screen.
+fn table_w(s: State) -> f32 { work_w(s) - RAIL_W - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - EDGE - (if s.row_open { ROW_W + EDGE } else { 0.0 }) }
+
+/// How wide every column is on screen. The side padding belongs to the first and the last one, so it scrolls with them.
+fn table_widths(s: State) -> Vec<f32> {
+    let n = s.grid.seen()
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n { out.push(s.grid.widths[i] + (if i == 0 { SIDE } else { 0.0 }) + (if i + 1 == n { BAR_W } else { 0.0 })) }
+    out
+}
+
+/// Where the table has to stand for a column to be seen, moved as little as possible.
+fn side_x(s: State, column: u64, view_w: f32) -> f32 {
+    let widths = table_widths(s)
+    bloodql.scroll.reveal_x(s.x, column, widths.view_of(), bloodql.scroll.columns_held(widths.view_of(), s.grid.frozen, view_w), view_w)
+}
+
+/// Moves the table sideways until the chosen column is on screen.
+fn column_in_view(mut s: State) { if s.column < s.grid.seen() { s.x = side_x(s, s.column, table_w(s)) } }
+
+/// Whether the columns can be moved. Two answers side by side need every column where it was.
+fn can_arrange(s: State) -> bool { s.grid.columns.len() > 0 && s.grid.compared is .None && s.wants_save == 0 }
+
+/// The columns on screen, by where the table itself has them.
+priv fn seen_now(g: bloodql.grid.Grid) -> Vec<u64> { let out: Vec<u64> = []; for i in 0..g.seen() { out.push(g.home(i)) }; out }
+
+/// Shows these columns in this order and hides all others.
+priv fn arrange_to(mut s: State, seen: Vec<u64>, frozen: u64) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
+    if !can_arrange(s) { tell(mut s, "Leave the comparison before you change the columns"); return false }
+    if seen.len() == 0 || !commit(mut s) { return false }
+    let n = s.grid.columns.len()
+    let at: Vec<u64> = std.Vec.filled(n, 0)
+    for i in 0..n { at[s.grid.home(i)] = i }
+    let there: Vec<bool> = std.Vec.filled(n, false)
+    let order = Vec.with_capacity<u64>(n)
+    for home in seen { if home < n && !there[home] { there[home] = true; order.push(at[home]) } }
+    let shown = order.len()
+    for home in 0..n { if !there[home] { order.push(at[home]) } }
+    let mine = if s.column < n { s.grid.home(s.column) } else { 0u64 }
+    forget_full(mut s)
+    s.grid.arrange(order.view_of(), n - shown)
+    s.grid.frozen = std.num.min<u64>(frozen, shown)
+    s.span = .None
+    s.column = std.num.min<u64>(s.column, shown - 1)
+    for i in 0..shown { if s.grid.home(i) == mine { s.column = i } }
+    keep_layout(mut s)
+    true
+}
+
+/// Puts a hidden column back, behind the one that comes before it in the table.
+priv fn put_back(mut seen: Vec<u64>, home: u64, mut frozen: u64) {
+    if std.Vec.contains(seen, home) { return }
+    let to = 0u64
+    let best: Option<u64> = .None
+    for i in 0..seen.len() { if seen[i] < home && (best is .None || best is .Some(b) && seen[i] > b) { best = .Some(seen[i]); to = i + 1 } }
+    if to < frozen { frozen += 1 }
+    seen.insert(to, home) catch { _ => () }
+}
+
+priv fn take_out(mut seen: Vec<u64>, home: u64, mut frozen: u64) {
+    for i in 0..seen.len() { if seen[i] == home { let _ = seen.remove(i) catch { _ => 0 }; if i < frozen { frozen -= 1 }; return } }
+}
+
+/// Shows a column that is hidden, and says where it is now.
+fn show_column(mut s: State, i: u64) -> u64 needs { bloodql.db.Engines, std.sys.Fs } {
+    if i < s.grid.seen() || i >= s.grid.columns.len() { return i }
+    let home = s.grid.home(i)
+    let seen = seen_now(s.grid)
+    let frozen = s.grid.frozen
+    put_back(mut seen, home, mut frozen)
+    if !arrange_to(mut s, seen, frozen) { return i }
+    for k in 0..s.grid.seen() { if s.grid.home(k) == home { return k } }
+    i
+}
+
+/// Remembers how the columns of this table are.
+fn keep_layout(mut s: State) needs { std.sys.Fs } {
+    if s.screen != .Data { return }
+    let now = s.grid.laid()
+    let _ = change_habit(mut s, "The columns could not be remembered") { mut h => h.layout = now.clone() }
+}
+
+/// How the columns of the open table were left.
+fn kept_layout(s: State) -> bloodql.habits.Layout needs { std.sys.Fs } { if habit_of(s) is .Some(h) { h.layout.clone() } else { bloodql.habits.Layout {} } }
+
+priv fn say_undo(mut s: State, text: str, move was: Spread) { say_gone(mut s, text, []); if s.undone.take() is .Some(u) { let one = u; one.laid = .Some(move was); s.undone = .Some(move one) } }
+
+fn columns_back(mut s: State, was: Spread) needs { bloodql.db.Engines, std.sys.Fs } { if was.handle == s.grid.handle { let _ = arrange_to(mut s, was.seen, was.frozen) } }
+
+/// The gap between two columns that is nearest to `px`.
+priv fn gap_at(s: State, px: f32) -> u64 {
+    let widths = table_widths(s)
+    let view_w = table_w(s)
+    let held = bloodql.scroll.columns_held(widths.view_of(), s.grid.frozen, view_w)
+    let i = bloodql.scroll.column_at(px, s.x, widths.view_of(), held)
+    if px > bloodql.scroll.column_x(i, s.x, widths.view_of(), held) + widths[i] / 2.0 { i + 1 } else { i }
+}
+
+/// How far the table should move while a column is held near one of its edges.
+priv fn pull(s: State) -> f32 {
+    let widths = table_widths(s)
+    let view_w = table_w(s)
+    let left = bloodql.scroll.held_w(widths.view_of(), bloodql.scroll.columns_held(widths.view_of(), s.grid.frozen, view_w))
+    let into = if s.cols.x > view_w - NEAR { s.cols.x - view_w + NEAR } else if s.cols.x < left + NEAR && s.cols.x > left - NEAR { s.cols.x - left - NEAR } else { 0.0f32 }
+    // The further out, the faster.
+    into * 0.9
+}
+
+fn columns_do(mut s: State, move what: ColumnsDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let soon = std.time.Duration { ns: 0 }
+    let was = Spread { handle: s.grid.handle, seen: seen_now(s.grid), frozen: s.grid.frozen }
+    match move what {
+        .Hold(i, x) => { s.cols.held = .Some(i); s.cols.from_x = x; s.cols.x = x; s.cols.going = false; s.cols.over = i; s.tip = .None }
+        .Drag(x) => {
+            if s.cols.held is .None { return }
+            s.cols.x = x
+            if !s.cols.going {
+                if std.f32.abs(x - s.cols.from_x) < 6.0 || !can_arrange(s) || s.grid.seen() < 2 { return }
+                s.cols.going = true
+            }
+            s.cols.over = gap_at(s, x)
+            if pull(s) != 0.0 && !s.cols.ticking { s.cols.ticking = true; c.after(std.time.millis(16), .Columns(.Tick)) }
+        }
+        .Tick => {
+            s.cols.ticking = false
+            let by = pull(s)
+            if s.cols.held is .None || !s.cols.going || by == 0.0 { return }
+            let all = 0.0f32
+            for w in table_widths(s) { all += w }
+            s.x = bloodql.scroll.clamp_x(s.x + by, all, table_w(s))
+            s.cols.over = gap_at(s, s.cols.x)
+            s.cols.ticking = true
+            c.after(std.time.millis(16), .Columns(.Tick))
+        }
+        .Drop(more) => {
+            let .Some(i) = s.cols.held else { return }
+            s.cols.held = .None
+            if !s.cols.going { react(mut s, if more { .SortMore(i) } else { .Sort(i) }, mut c); return }
+            s.cols.going = false
+            let over = s.cols.over
+            if over == i || over == i + 1 || i >= was.seen.len() { return }
+            let seen = was.seen.clone()
+            let home = seen.remove(i) catch { _ => return }
+            seen.insert(if over > i { over - 1 } else { over }, home) catch { _ => return }
+            // A column that is put among those that stay in place stays as well, and one that is taken away does not.
+            let frozen = if i < was.frozen && over > was.frozen { was.frozen - 1 } else if i >= was.frozen && over < was.frozen { was.frozen + 1 } else { was.frozen }
+            let _ = arrange_to(mut s, seen, frozen)
+        }
+        .Hide(i) => {
+            if was.seen.len() < 2 { tell(mut s, "One column has to stay"); return }
+            if i >= was.seen.len() { return }
+            let name = s.grid.columns[i].name.clone()
+            let seen = was.seen.clone()
+            let frozen = was.frozen
+            take_out(mut seen, was.seen[i], mut frozen)
+            if arrange_to(mut s, seen, frozen) { say_undo(mut s, "$name is hidden", move was) }
+        }
+        .Freeze(n) => {
+            if !can_arrange(s) { tell(mut s, "Leave the comparison before you change the columns"); return }
+            s.grid.frozen = std.num.min<u64>(n, s.grid.seen())
+            keep_layout(mut s)
+            tell(mut s, if n == 0 { "All columns scroll again" } else if n == 1 { "${s.grid.columns[0].name} stays in place" } else { "The first $n columns stay in place" })
+        }
+        .First(i) => {
+            if i >= was.seen.len() { return }
+            let seen = was.seen.clone()
+            let home = seen.remove(i) catch { _ => return }
+            seen.insert(0, home) catch { _ => return }
+            if arrange_to(mut s, seen, if i >= was.frozen && was.frozen > 0 { was.frozen + 1 } else { was.frozen }) { s.x = 0.0 }
+        }
+        .Fit(i) => {
+            if i >= s.grid.columns.len() { return }
+            let longest = bloodql.grid.letters(s.grid.columns[i].name) + 2
+            // Those on screen and those around them, since reading a million would take too long.
+            let first = (s.at / bloodql.scroll.units(bloodql.scroll.ROW_H)).to_u64()
+            let from = if first > 500 { first - 500 } else { 0u64 }
+            for r in from..std.num.min<u64>(s.grid.rows, from + 1500) { longest = std.num.max<u64>(longest, bloodql.grid.letters(bloodql.db.cell_start(s.grid.handle, r, i) ?? "null")) }
+            s.grid.wide(i, std.f32.clamp(longest.to_f32() * 7.6 + (if s.grid.right[i] { 40.0 } else { 28.0 }), 64.0, 900.0))
+            keep_layout(mut s)
+        }
+        .Usual => {
+            let seen: Vec<u64> = []
+            for i in 0..s.grid.columns.len() { seen.push(i) }
+            s.grid.set = []
+            if arrange_to(mut s, seen, 0) { say_undo(mut s, "The columns are as the table has them", move was) }
+        }
+        .Open => {
+            if s.grid.columns.len() == 0 || !can_arrange(s) { return }
+            s.cols = Cols { open: true }
+            s.pop = .None
+            c.after(soon, .Columns(.Focus))
+        }
+        .Close => { s.cols = Cols {}; back_to_work(s, mut c) }
+        .Focus => c.focus(ui.key("root").child("cols-place").child("cols").child("find").child("box").child("text"))
+        .Typed(text) => { s.cols.typed = move text; s.cols.at = 0; s.cols.top = 0.0 }
+        .Step(by) => {
+            let n = cols_found(s).len()
+            if n == 0 { return }
+            s.cols.at = std.num.clamp<i64>(s.cols.at.to_i64() + by, 0, n.to_i64() - 1).to_u64()
+            let fit = cols_fit(s.win.h)
+            if s.cols.at < s.cols.top.to_u64() { s.cols.top = s.cols.at.to_f32() } else if s.cols.at >= s.cols.top.to_u64() + fit { s.cols.top = (s.cols.at + 1 - fit).to_f32() }
+        }
+        .Go => { let found = cols_found(s); if s.cols.at < found.len() { let home = found[s.cols.at]; tick_column(mut s, home) } }
+        .Pick(k) => { let found = cols_found(s); if k < found.len() { s.cols.at = k; let home = found[k]; tick_column(mut s, home) } }
+        .All(on) => {
+            let found = cols_found(s)
+            let seen = was.seen.clone()
+            let frozen = was.frozen
+            for home in found { if on { put_back(mut seen, home, mut frozen) } else { take_out(mut seen, home, mut frozen) } }
+            // Something has to stay, and the first one says most often which row it is.
+            if seen.len() == 0 { seen.push(was.seen[0]); tell(mut s, "One column has to stay") }
+            let _ = arrange_to(mut s, seen, frozen)
+        }
+        .Wheel(dy) => {
+            let n = cols_found(s).len()
+            let fit = std.num.min<u64>(n, cols_fit(s.win.h))
+            s.cols.top = std.f32.clamp(s.cols.top + dy / COLS_ROW, 0.0, (n - fit).to_f32())
+        }
+    }
+}
+
+priv fn tick_column(mut s: State, home: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    let seen = seen_now(s.grid)
+    let frozen = s.grid.frozen
+    if std.Vec.contains(seen, home) {
+        if seen.len() < 2 { tell(mut s, "One column has to stay"); return }
+        take_out(mut seen, home, mut frozen)
+    } else { put_back(mut seen, home, mut frozen) }
+    let _ = arrange_to(mut s, seen, frozen)
+}
+
+/// Which columns have what is typed in their name, in the order of the table.
+fn cols_found(s: State) -> Vec<u64> {
+    let n = s.grid.columns.len()
+    let at: Vec<u64> = std.Vec.filled(n, 0)
+    for i in 0..n { at[s.grid.home(i)] = i }
+    let want = std.text.lower(std.text.trim(s.cols.typed))
+    let out: Vec<u64> = []
+    for home in 0..n { if want == "" || std.text.contains(std.text.lower(s.grid.columns[at[home]].name), want) { out.push(home) } }
+    out
+}
+
+priv fn cols_fit(high: f32) -> u64 { std.num.max<f32>(std.num.min<f32>((high - 260.0) / COLS_ROW, 14.0), 3.0).to_u64() }
+
+/// How many of the columns are hidden, for the button that opens the list.
+fn cols_words(s: State) -> str { if s.grid.hidden == 0 { "Columns" } else { "${s.grid.hidden} hidden" } }
+
+fn cols_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.4)), cursor: .Some(.Default), fade_enter: true })
+    let float = v.style(ui.Style { fade_enter: true, enter_dy: -6.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 12.0, clip_children: true, cursor: .Some(.Default) })
+    let typed = v.style(ui.Style { bg: .Some(t.raised), hover_bg: .Some(t.raised), pressed_bg: .Some(t.raised), color: .Some(if s.cols.typed == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(14.0, bloodql.theme.SANS) })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), cursor: .Some(.Pointer) })
+    let lit = v.style(ui.Style { bg: .Some(t.lift()), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), cursor: .Some(.Pointer) })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let gone = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let kind = ink(mut v, 11.5, bloodql.theme.MONO, t.dim)
+    let small = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let n = s.grid.columns.len()
+    let at: Vec<u64> = std.Vec.filled(n, 0)
+    for i in 0..n { at[s.grid.home(i)] = i }
+    let found = cols_found(s)
+    let fit = cols_fit(v.vp().h)
+    let shown = std.num.min<u64>(found.len(), fit)
+    let first = std.num.min<u64>(s.cols.top.to_u64(), found.len() - shown)
+    let on = 0u64
+    for home in found { if at[home] < s.grid.seen() { on += 1 } }
+    v.stack("cols-shade", ui.Box { h: .Fill, style: shade }) { mut _v => }
+    v.on_input { move e => match e.kind { .Down { .. } => .Send(.Columns(.Close)), .Wheel { dy, .. } => .Send(.Columns(.Wheel(dy))), .Move => .Take, _ => .Pass } }
+    v.col("cols-place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: std.f32.max((v.vp().h - 620.0) / 3.0, 40.0), right: 0.0, bottom: 0.0 }, style: float }) { mut v =>
+        v.col("cols", ui.Box { w: fixed(std.num.min<f32>(COLS_W, v.vp().w - 40.0)), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("find", ui.Box { h: fixed(48.0), align: .Center, pad: ui.Insets { left: 18.0, top: 0.0, right: 16.0, bottom: 0.0 } }) { mut v =>
+                bloodql.icons.draw(mut v, "icon", .Search, 15.0, t.dim)
+                v.stack("box", ui.Box { h: fixed(34.0) }) { mut v =>
+                    v.field("text", "Find a column", s.cols.typed, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .Columns(.Typed(move text)) }
+                    v.on_key(.Enter, ui.Mods {}, .Columns(.Go))
+                    v.on_key(.Down, ui.Mods {}, .Columns(.Step(1)))
+                    v.on_key(.Up, ui.Mods {}, .Columns(.Step(-1)))
+                    v.on_key(.PageDown, ui.Mods {}, .Columns(.Step(fit.to_i64())))
+                    v.on_key(.PageUp, ui.Mods {}, .Columns(.Step(-fit.to_i64())))
+                    v.on_key(.Escape, ui.Mods {}, .Columns(.Close))
+                }
+            }
+            rule(mut v, "line", t.lift())
+            if shown == 0 { v.row("none", ui.Box { h: fixed(52.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v => v.text("text", "No column has that name", small) } }
+            if shown > 0 {
+                let tall = shown.to_f32() * COLS_ROW
+                v.stack("found", ui.Box { h: fixed(tall + 12.0) }) { mut v =>
+                    v.col("list", ui.Box { h: .Fill, pad: ui.Insets { left: 8.0, top: 6.0, right: if found.len() > fit { 12.0 } else { 8.0 }, bottom: 6.0 } }) { mut v =>
+                        for k in first..first + shown {
+                            let i = at[found[k]]
+                            let here = i < s.grid.seen()
+                            v.row_at("one", k, ui.Box { h: fixed(COLS_ROW), align: .Center, gap: 8.0, style: if k == s.cols.at { lit } else { row } }) { mut v =>
+                                v.on_click(.Columns(.Pick(k)))
+                                tick_box(mut v, t, if here { 2 } else { 0 }, .Columns(.Pick(k)))
+                                line(mut v, "name", s.grid.columns[i].name, if here { name } else { gone })
+                                v.text("kind", bloodql.grid.start(s.grid.columns[i].kind, 22), kind)
+                            }
+                        }
+                    }
+                    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Columns(.Wheel(dy))), _ => .Pass } }
+                    list_thumb(mut v, t, first, found.len(), fit, tall)
+                }
+            }
+            rule(mut v, "end", t.lift())
+            v.row("foot", ui.Box { h: fixed(44.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                line(mut v, "count", if on == found.len() { "${bloodql.data.grouped(on)} shown" } else { "${bloodql.data.grouped(on)} of ${bloodql.data.grouped(found.len())} shown" }, small)
+                if s.grid.laid() != (bloodql.habits.Layout {}) && s.cols.typed == "" { word_button(mut v, t, "usual", "Reset", .Columns(.Usual)) }
+                if on > 0 { word_button(mut v, t, "less", if s.cols.typed == "" { "Hide all" } else { "Hide these" }, .Columns(.All(false))) }
+                if on < found.len() { word_button(mut v, t, "more", if s.cols.typed == "" { "Show all" } else { "Show these" }, .Columns(.All(true))) }
+            }
+        }
+    }
+}
+
+/// The line where a held column would go, and its name under the mouse.
+fn held_line(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, widths: [f32], held: u64, view_w: f32, x: f32, named: bool) {
+    if !s.cols.going { return }
+    let .Some(i) = s.cols.held else { return }
+    if i >= widths.len { return }
+    let over = std.num.min<u64>(s.cols.over, widths.len)
+    let at = if over < widths.len { bloodql.scroll.column_x(over, x, widths, held) } else { bloodql.scroll.column_x(over - 1, x, widths, held) + widths[over - 1] - BAR_W }
+    let mark = v.style(ui.Style { bg: .Some(t.blue) })
+    let stays = over == i || over == i + 1
+    if !stays && at >= 0.0 && at <= view_w { v.row("drop", ui.Box { h: .Fill, pad: ui.Insets { left: std.f32.max(at - 1.0, 0.0), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.row("mark", ui.Box { w: fixed(2.0), h: .Fill, style: mark }) { mut _v => } } }
+    if !named { return }
+    let chip = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Default) })
+    let word = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    v.row("held", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: std.f32.clamp(s.cols.x - 20.0, 0.0, std.f32.max(view_w - 60.0, 0.0)), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("chip", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: chip }) { mut v => v.text("name", bloodql.grid.start(s.grid.columns[i].name, 40), word) }
+    }
+}
+
+priv fn row_text(s: State, r: u64) -> str needs { bloodql.db.Engines } { let out: Vec<str> = []; for i in 0..s.grid.seen() { out.push("${s.grid.columns[i].name}=${bloodql.db.cell(s.grid.handle, r, i) ?? "null"}") }; std.text.join(out, " ") }
+
+// scenario: COLUMN-02
+test "COLUMN-02 moving, hiding and freezing columns changes what is seen and nothing else" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-columns.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => assert false }
+        let session = bloodql.db.Engines.open(1, file, "", "", "", "")
+        defer bloodql.db.Engines.close(session)
+        let s = State { folder: "/tmp/bloodql-columns", screen: .Queries }
+        s.grid = bloodql.grid.Grid.of(answer_of(session, "select 1 as a, 'x' as b, null as c, 'four' as d union all select 2, 'y', 'z', ''"), [])
+        s.column = 1
+        assert arrange_to(mut s, [3, 1, 0], 2)
+        assert row_text(s, 0) == "d=four b=x a=1" && row_text(s, 1) == "d= b=y a=2"
+        // The chosen column stays chosen, and the hidden one is still there for whoever needs it.
+        assert s.column == 1 && s.grid.hidden == 1 && s.grid.frozen == 2 && s.grid.columns[3].name == "c" && bloodql.db.cell(s.grid.handle, 1, 3) == .Some("z")
+        // Rows that come later are put in the same order.
+        let more = answer_of(session, "select 3, 'q', 'r', 's'")
+        s.grid.like(more.handle)
+        assert bloodql.db.cell(more.handle, 0, 0) == .Some("s") && bloodql.db.cell(more.handle, 0, 3) == .Some("r")
+        bloodql.db.Engines.free(more.handle)
+        assert show_column(mut s, 3) == 2 && row_text(s, 1) == "d= b=y c=z a=2"
+        // The next answer with the same names gets the same order.
+        let l = s.grid.laid()
+        let next = bloodql.grid.Grid.of(answer_of(session, "select 1 as a, 'x' as b, null as c, 'four' as d"), [])
+        next.lay(l)
+        assert next.columns[0].name == "d" && next.columns[3].name == "a" && next.frozen == 2
+        bloodql.db.Engines.free(next.handle)
+        bloodql.db.Engines.free(s.grid.handle)
+    }
+}

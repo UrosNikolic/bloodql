@@ -88,6 +88,83 @@ priv fn save_theme(s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     "Saved. To put it on, call change_setting with name theme and value $line @$name"
 }
 
+/// How the columns of a table stand in the window, after the changes that were asked for.
+priv fn arrange_columns(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let wanted = text_of(args, "table")
+    let has = contents(mut s, c)?
+    let found: Option<u64> = .None
+    for i in 0..has.objects.len() { if found is .None && is_called(has.objects[i].schema, has.objects[i].name, wanted) { found = .Some(i) } }
+    let .Some(i) = found else { fail No { why: "There is no table called $wanted. list_tables shows them." } }
+    let o = has.objects[i].clone()
+    let done = run(mut s, c, .Read, 20_000, [bloodql.catalog.fields_statement(c.kind, o)])?
+    let names: Vec<str> = []
+    for f in bloodql.catalog.fields(done.handle, done.rows) { names.push(f.name.clone()) }
+    bloodql.db.Engines.free(done.handle)
+    if names.len() == 0 { fail No { why: "$wanted has no columns." } }
+    let path = "${s.folder}/tables/${c.id}.tsv"
+    let all = bloodql.habits.read(std.sys.Fs.read_text(path) catch { _ => "" })
+    let k = bloodql.habits.at(mut all, o.schema, o.name)
+    let old = all[k].layout.clone()
+    let now = placed(old, names, args)?
+    if now != old {
+        if bloodql.settings.load(s.folder).agents == "never" { fail No { why: "The person does not let agents change settings." } }
+        all[k].layout = now.clone()
+        bloodql.store.make_folder("${s.folder}/tables")
+        std.sys.Fs.write_atomic(path, bloodql.habits.write(all)) catch { _ => fail No { why: "This could not be saved." } }
+    }
+    let (order, hidden) = now.order(names)
+    let seen: Vec<str> = []
+    let gone: Vec<str> = []
+    for n in 0..order.len() { if n + hidden < order.len() { seen.push(names[order[n]].clone()) } else { gone.push(names[order[n]].clone()) } }
+    "From the left they are ${std.text.join(seen, ", ")}.${if hidden > 0 { " Hidden are ${std.text.join(gone, ", ")}." } else { "" }}${if now.frozen > 0 { " The first ${now.frozen} stay in place." } else { "" }}"
+}
+
+/// A layout with what an agent asked for.
+priv fn placed(old: bloodql.habits.Layout, names: [str], args: std.json.Value) -> bloodql.habits.Layout fails { No } {
+    let from = if text_of(args, "reset") == "yes" { bloodql.habits.Layout {} } else { old.clone() }
+    let asked = false
+    for key in ["first", "hide", "show", "freeze"] { if text_of(args, key) != "" { asked = true } }
+    if !asked { return from }
+    let (order, hidden) = from.order(names)
+    let first = named_columns(names, text_of(args, "first"))?
+    let others = text_of(args, "hide") == "others"
+    if others && first.len() == 0 { fail No { why: "hide others needs first, with the columns that stay." } }
+    let hide = if others { let none: Vec<u64> = []; none } else { named_columns(names, text_of(args, "hide"))? }
+    let every = text_of(args, "show") == "all"
+    let show = if every { let none: Vec<u64> = []; none } else { named_columns(names, text_of(args, "show"))? }
+    let frozen = if text_of(args, "freeze") == "" { from.frozen } else { std.num.parse_u64(text_of(args, "freeze")) catch { _ => fail No { why: "freeze is a number, such as 1." } } }
+    let widths: std.Map<str, u64> = std.Map.new()
+    for one in from.spots { widths.insert(one.name.clone(), one.width) }
+    let out = bloodql.habits.Layout {}
+    let left = 0u64
+    let line: Vec<u64> = first.clone()
+    for i in order { if !std.Vec.contains(first, i) { line.push(i) } }
+    for i in line {
+        let was = false
+        for n in order.len() - hidden..order.len() { if order[n] == i { was = true } }
+        let mine = std.Vec.contains(first, i)
+        let gone = std.Vec.contains(hide, i) || !mine && (others || was && !every && !std.Vec.contains(show, i))
+        if !gone { left += 1 }
+        out.spots.push(bloodql.habits.Spot { name: names[i].clone(), width: widths.lookup(names[i]) ?? 0, hidden: gone })
+    }
+    if left == 0 { fail No { why: "One column has to stay." } }
+    out.frozen = std.num.min<u64>(frozen, left)
+    out
+}
+
+priv fn named_columns(names: [str], list: str) -> Vec<u64> fails { No } {
+    let out: Vec<u64> = []
+    for one in std.text.split(list, ",") {
+        let w = std.text.trim(one)
+        if w == "" { continue }
+        let found = false
+        for i in 0..names.len { if names[i] == w { found = true; if !std.Vec.contains(out, i) { out.push(i) } } }
+        if !found { fail No { why: "There is no column called $w." } }
+    }
+    out
+}
+
 /// The tables somebody named, or all of them.
 priv fn asked_part(d: bloodql.diagram.Diagram, only: str, how: bloodql.diagram.Columns) -> bloodql.diagram.Diagram fails { No } {
     let wanted = Vec.with_capacity<bool>(d.nodes.len())

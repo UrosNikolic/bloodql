@@ -1,0 +1,232 @@
+/// Changes that somebody commits or takes back themselves. A tab turns this on for itself, or opens a
+/// transaction by running `begin`. Reading never opens one, so nothing on the server waits for nothing.
+namespace bloodql
+
+/// What waits until the open transactions are over, such as closing a tab.
+pub struct Leaving { pub then: Msg, pub going: bool = false, pub keeps: bool = false }
+
+/// What a statement does to a transaction.
+@derive(Copy, Eq, Show)
+enum Turn { None, Begin, Commit, Back, Mark }
+
+fn has_transactions(kind: bloodql.db.Kind) -> bool { kind != .ClickHouse }
+
+fn step_of(sql: str, kind: bloodql.db.Kind) -> Turn {
+    let all = words(sql, kind)
+    if all.len() == 0 { return .None }
+    let second = if all.len() > 1 { all[1].clone() } else { "" }
+    match all[0] {
+        "begin" => .Begin
+        "start" => if second == "transaction" { .Begin } else { .None }
+        "commit" => if second == "prepared" { .None } else { .Commit }
+        "end" => .Commit
+        "abort" => .Back
+        "rollback" => { if second == "prepared" { return .None }; for w in all { if w == "to" || w == "savepoint" { return .Mark } }; .Back }
+        "savepoint" | "release" => .Mark
+        _ => .None
+    }
+}
+
+/// Whether a statement may have changed something, for the count beside Commit.
+fn changes_something(sql: str, kind: bloodql.db.Kind) -> bool {
+    let all = words(sql, kind)
+    if all.len() == 0 || step_of(sql, kind) != .None { return false }
+    for w in ["select", "show", "explain", "describe", "desc", "pragma", "set", "reset", "table", "values", "use", "fetch", "declare", "close", "lock", "analyze"] { if all[0] == w { return false } }
+    if all[0] == "with" { for w in all { if w == "insert" || w == "update" || w == "delete" || w == "merge" { return true } }; return false }
+    true
+}
+
+/// MySQL commits by itself when a table or a user changes, together with everything before it.
+fn commits_itself(sql: str, kind: bloodql.db.Kind) -> bool {
+    if kind != .MySql { return false }
+    let all = words(sql, kind)
+    if all.len() == 0 { return false }
+    if all.len() > 1 && all[1] == "temporary" { return false }
+    for w in ["create", "alter", "drop", "truncate", "rename", "grant", "revoke", "analyze", "optimize", "repair", "flush", "install", "uninstall"] { if all[0] == w { return true } }
+    false
+}
+
+/// How the statements somebody chose have to run.
+@derive(Copy, Eq, Show)
+enum Way {
+    /// As always. The database says whether they change something.
+    Ask
+    /// In the transaction that is open, or in a new one.
+    Hand
+    /// The same, after a person read them, because a commit is among them.
+    HandAsk
+    /// All between a begin and a commit, which are left out.
+    Together
+    Commit
+    Back
+    /// There is nothing to commit or to go back to.
+    Nothing
+}
+
+fn way_of(list: [str], kind: bloodql.db.Kind, open: bool) -> Way {
+    let (begins, commits, others, work) = (0u64, 0u64, 0u64, 0u64)
+    for sql in list { match step_of(sql, kind) { .Begin => begins += 1, .Commit => commits += 1, .None => work += 1, _ => others += 1 } }
+    if begins + commits + others == 0 { return if open { .Hand } else { .Ask } }
+    let first = step_of(list[0], kind)
+    if list.len == 1 { return if first == .Begin { .Hand } else if !open { .Nothing } else { match first { .Commit => .Commit, .Back => .Back, _ => .Hand } } }
+    if first != .Begin && !open { return if begins == 0 { .Nothing } else { .HandAsk } }
+    if !open && others == 0 && begins == 1 && commits == 1 && step_of(list[list.len - 1], kind) == .Commit { return .Together }
+    if commits > 0 && work > 0 { .HandAsk } else { .Hand }
+}
+
+/// Remembers what an answer means for the transaction. `ended` is whether a statement was meant to end it.
+fn hand_came(mut s: State, done: bloodql.db.Outcome) {
+    let kind = kind_of(s)
+    let which = s.base + (if done.more || done.status != .Ok { done.failure.statement } else { s.running.len() - 1 - s.base })
+    let sql = if which < s.running.len() { s.running[which].clone() } else { "" }
+    let was = s.uncommitted
+    s.uncommitted = done.open
+    let step = step_of(sql, kind)
+    if !s.uncommitted || step == .Begin { s.pending = 0 }
+    if s.uncommitted && done.status == .Ok && changes_something(sql, kind) { s.pending += 1 }
+    if s.uncommitted || !was || done.more { return }
+    if done.status == .Ok && commits_itself(sql, kind) { tell(mut s, "MySQL committed everything with this statement") }
+}
+
+/// Whether a transaction went away without anybody asking for it.
+fn taken_away(was: bool, done: bloodql.db.Outcome) -> bool { was && !done.open && done.status != .Ok && done.status != .Lost }
+
+/// Commits what is open in the tab on screen, or takes it back.
+fn end_open(mut s: State, keep: bool) needs { bloodql.db.Engines } {
+    if !s.uncommitted || s.own == 0 { return }
+    if s.wants_query != 0 {
+        if keep { return }
+        bloodql.db.Engines.cancel(s.own, s.wants_query)
+    }
+    s.tickets += 1
+    s.confirm = false
+    if bloodql.db.run(s.own, s.tickets, .Hand, 0, [bloodql.db.Statement.of(if keep { "commit" } else { "rollback" })]) { s.wants_query = s.tickets; s.ending = if keep { 1 } else { 2 } }
+}
+
+/// The answer to that. Rows on screen stay, unless something went wrong.
+fn end_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let (kept, count) = (s.ending == 1, s.pending)
+    s.ending = 0
+    s.uncommitted = done.open
+    bloodql.db.Engines.free(done.handle)
+    if done.status == .Ok || (!kept && !done.open) {
+        s.pending = 0
+        tell(mut s, if kept { "Committed" } else { "Rolled back" })
+        if s.leaving is .None && count > 0 { s.map.loaded = false; s.stale = true; list_tables(mut s) }
+        return
+    }
+    if !s.uncommitted { s.pending = 0 }
+    s.leaving = .None
+    drop_answers(mut s)
+    let away = s.screen != .Queries
+    if away { swap(mut s) }
+    drop_rows(mut s)
+    if away { swap(mut s) }
+    s.failed = true
+    s.said = if s.uncommitted || done.status == .Lost { done.failure.message.clone() } else { "${done.failure.message} Nothing was kept." }
+}
+
+fn desk_open(s: State, i: u64) -> bool { if i == s.desk { s.uncommitted } else { s.desks[i].uncommitted } }
+
+/// The tabs with something open that a message would close.
+fn desks_lost(s: State, msg: Msg) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.desks.len() {
+        if !desk_open(s, i) { continue }
+        let gone = match msg {
+            .CloseDesk(k) => k == i
+            .CloseThis | .DeleteQuery => i == s.desk
+            .CloseOthers(k, right) => i > k || (i < k && !right)
+            .Use(_) | .Unlock | .Connect | .Quit => true
+            .SaveForm => match s.form { .Some(f) => f.saved is .None || (match s.current { .Some(now) => now.id == f.c.id && !same_server(now, f.c), .None => false }), .None => false }
+            .Forget(k) => if k < s.connections.len() { s.connections[k].id == connection_id(s) } else { false }
+            .DeleteOne(board, k) => !board && k < s.queries.len() && s.queries[k] == desk_name(s, i)
+            .DeleteMarked => s.screen != .Boards && is_marked(s, desk_name(s, i))
+            _ => false
+        }
+        if gone { out.push(i) }
+    }
+    out
+}
+
+/// A person said what happens to the open ones. The message goes on when all of them are over.
+fn leave_with(mut s: State, keep: bool) needs { bloodql.db.Engines } {
+    let .Some(l) = s.leaving else { return }
+    let then = l.then.clone()
+    let on = s.desk
+    s.leaving = .Some(Leaving { then: then.clone(), going: true, keeps: keep })
+    for i in desks_lost(s, then) {
+        turn_to(mut s, i)
+        end_open(mut s, keep)
+        turn_to(mut s, on)
+    }
+}
+
+fn open_text(s: State) -> str { if s.pending == 0 { "Transaction open" } else if s.pending == 1 { "1 change not committed" } else { "${s.pending} changes not committed" } }
+
+fn leaving_sheet(s: State, l: Leaving, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let all = desks_lost(s, l.then)
+    let busy = false
+    for i in all { if (if i == s.desk { s.wants_query } else { s.desks[i].wants }) != 0 { busy = true } }
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("leaving", ui.Box { w: fixed(460.0), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.col("words", ui.Box { gap: 10.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 20.0 } }) { mut v =>
+                v.text("title", "Commit before you go?", title)
+                v.text_box("about", if busy { "A statement is still running. Stop it, or roll back." } else { "Without a commit the database forgets these changes." }, .Fill, .Hug, mid)
+                for n in 0..std.num.min<u64>(all.len(), 6) {
+                    let i = all[n]
+                    let count = if i == s.desk { s.pending } else { s.desks[i].pending }
+                    v.row_at("tab", n, ui.Box { h: fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+                        bloodql.icons.draw(mut v, "icon", .Query, 14.0, t.mid)
+                        line(mut v, "name", if desk_name(s, i) == "" { "New query" } else { desk_name(s, i) }, name)
+                        v.text("count", if count == 0 { "Transaction open" } else { "$count ${if count == 1 { "change" } else { "changes" }}" }, mid)
+                    }
+                }
+                if all.len() > 6 { v.text("more", "and ${all.len() - 6} more", mid) }
+            }
+            rule(mut v, "line", t.line)
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                button(mut v, t, "stay", "Cancel", false, .LeaveStay)
+                v.spacer("push", .Fill, fixed(1.0))
+                if l.going { v.text("busy", if l.keeps { "Committing" } else { "Rolling back" }, mid) } else {
+                    button(mut v, t, "back", "Roll back", false, .LeaveWith(false))
+                    if !busy { button(mut v, t, "commit", "Commit", true, .LeaveWith(true)) }
+                }
+            }
+        }
+    }
+}
+
+test "HAND-03 what begin, commit and the words between them do" {
+    let p = bloodql.db.Kind.Postgres
+    for (sql, want) in [("begin", "Begin"), ("Start transaction read only", "Begin"), ("commit and chain", "Commit"), ("end", "Commit"), ("rollback", "Back"), ("rollback work", "Back"), ("rollback to a", "Mark"), ("savepoint a", "Mark"), ("-- x\nabort", "Back"), ("commit prepared 'a'", "None"), ("select 'commit'", "None")] { assert "$sql ${step_of(sql, p)}" == "$sql Turn.$want" }
+    let list: Vec<(Vec<str>, bool, str)> = [
+        (["select 1"], false, "Ask"), (["update a"], true, "Hand"), (["begin"], false, "Hand"), (["commit"], false, "Nothing"), (["commit"], true, "Commit"), (["rollback"], true, "Back"),
+        (["begin", "update a", "commit"], false, "Together"), (["begin", "update a"], false, "Hand"), (["begin", "update a", "savepoint b", "commit"], false, "HandAsk"),
+        (["update a", "commit"], true, "HandAsk"), (["update a", "rollback"], true, "Hand"), (["savepoint a"], false, "Nothing"), (["update a", "commit"], false, "Nothing"),
+    ]
+    for (sql, open, want) in list { assert "${std.text.join(sql, "; ")} $open ${way_of(sql, p, open)}" == "${std.text.join(sql, "; ")} $open Way.$want" }
+    assert changes_something("with a as (delete from b returning *) select * from a", p) && !changes_something("with a as (select 1) select * from a", p) && changes_something("call x()", p)
+    assert commits_itself("alter table a add b int", .MySql) && !commits_itself("alter table a add b int", p) && !commits_itself("create temporary table a (b int)", .MySql)
+}
+
+test "HAND-04 only what would lose an open transaction asks about it" {
+    let s = State { folder: "", screen: .Queries, desks: [Desk {}, Desk { query: "b", uncommitted: true, pending: 2 }, Desk { query: "c" }], queries: ["a", "b", "c"] }
+    s.prefs.query = "a"
+    assert desks_lost(s, .CloseDesk(0)).len() == 0 && desks_lost(s, .CloseDesk(1)) == [1u64] && desks_lost(s, .CloseDesk(2)).len() == 0
+    assert desks_lost(s, .Quit) == [1u64] && desks_lost(s, .Use(0)) == [1u64] && desks_lost(s, .Run).len() == 0
+    assert desks_lost(s, .CloseOthers(1, false)).len() == 0 && desks_lost(s, .CloseOthers(0, true)) == [1u64]
+    assert desks_lost(s, .DeleteOne(false, 1)) == [1u64] && desks_lost(s, .DeleteOne(true, 1)).len() == 0
+    s.uncommitted = true
+    assert desks_lost(s, .Quit) == [0u64, 1] && desks_lost(s, .CloseThis) == [0u64]
+    turn_to(mut s, 1)
+    assert s.uncommitted && s.pending == 2 && s.desks[0].uncommitted && s.desks[0].pending == 0
+}

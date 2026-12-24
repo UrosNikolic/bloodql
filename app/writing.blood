@@ -9,7 +9,7 @@ fn refused(f: bloodql.db.Failure) -> bool {
 }
 
 /// The words of a statement in small letters, without comments, names in quotes and texts.
-priv fn words(sql: str, kind: bloodql.db.Kind) -> Vec<str> {
+fn words(sql: str, kind: bloodql.db.Kind) -> Vec<str> {
     let out: Vec<str> = []
     let i = 0u64
     while i < sql.len() {
@@ -34,19 +34,6 @@ fn warning(sql: str, kind: bloodql.db.Kind = .Postgres) -> str {
     ""
 }
 
-/// 1 for a statement that opens or ends a transaction by hand, and 2 for one that takes it back.
-priv fn by_hand(sql: str, kind: bloodql.db.Kind = .Postgres) -> u64 {
-    let all = words(sql, kind)
-    if all.len() == 0 { return 0 }
-    match all[0] {
-        "begin" | "commit" => 1
-        "start" => if all.len() > 1 && all[1] == "transaction" { 1 } else { 0 }
-        "end" => if all.len() == 1 { 1 } else { 0 }
-        "rollback" | "abort" | "savepoint" => 2
-        _ => 0
-    }
-}
-
 /// Runs the selected statements, or the one under the caret.
 fn run_query(mut s: State, all: bool) needs { bloodql.db.Engines } {
     if s.screen != .Queries || s.session == 0 || s.wants_query != 0 { return }
@@ -65,25 +52,30 @@ fn run_query(mut s: State, all: bool) needs { bloodql.db.Engines } {
         for one in bloodql.editor.statements(chosen, kind_of(s)) { list.push(chosen[one.from..one.to].clone()); from.push(code_selected_from(s) + one.from) }
     }
     if list.len() == 0 { return }
+    let .Some(c) = s.current else { return }
+    let way = way_of(list, c.kind, s.uncommitted)
+    if way == .Commit || way == .Back { end_open(mut s, way == .Commit); return }
+    let no = if way == .Ask { "" } else if !has_transactions(c.kind) { "ClickHouse has no transactions here. Every statement is kept right away." } else if way == .Nothing { "No transaction is open. Run begin first, or choose Commit by hand in the menu above." } else if c.access == .ReadOnly && !s.uncommitted { "${c.name} is read only, so there is nothing to commit." } else { "" }
+    if no != "" { drop_answers(mut s); drop_rows(mut s); s.failed = true; s.said = no; return }
     s.said = ""
     s.failed = false
     let work: Vec<str> = []
     s.ran_from = []
-    let hands = 0u64
     for i in 0..list.len() {
-        let how = by_hand(list[i], kind_of(s))
-        if how == 2 || (how == 1 && list.len() == 1) {
-            s.failed = true
-            s.said = "Select everything between BEGIN and COMMIT to run it together. If one statement fails, all are taken back."
-            return
-        }
-        if how == 1 { hands += 1; continue }
+        if way == .Together && step_of(list[i], c.kind) != .None { continue }
         work.push(list[i].clone())
         s.ran_from.push(from[i])
     }
     if work.len() == 0 { return }
     s.running = move work
     s.base = 0
+    if way == .Hand || way == .HandAsk {
+        s.by_hand = true
+        let asks = way == .HandAsk && (c.access != .Open || c.label == .Production)
+        for one in s.running { if commits_itself(one, c.kind) && s.pending > 0 { asks = true } }
+        if asks { s.confirm = true } else { send_query(mut s, .Hand) }
+        return
+    }
     send_query(mut s, .Read)
 }
 
@@ -93,6 +85,7 @@ priv fn send_query(mut s: State, mode: bloodql.db.Mode) needs { bloodql.db.Engin
     s.tickets += 1
     s.writes = mode != .Read
     s.whole = mode == .Whole
+    s.by_hand = mode == .Hand
     if s.base == 0 { s.begun = false; s.spent = 0 }
     if bloodql.db.run_each(own_session(mut s), s.tickets, mode, s.most, work) { s.wants_query = s.tickets } else { s.failed = true; s.said = "This could not be sent. Try again." }
 }
@@ -111,6 +104,7 @@ fn run_anyway(mut s: State) needs { bloodql.db.Engines } {
     let .Some(c) = s.current else { return }
     if c.access == .ReadOnly { return }
     s.base = 0
+    if s.by_hand { send_query(mut s, .Hand); return }
     // One statement needs no transaction around it, and some, such as vacuum, cannot have one.
     send_query(mut s, if s.running.len() == 1 || c.kind == .ClickHouse { .Plain } else { .Whole })
 }
@@ -125,7 +119,14 @@ fn asks_first(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db
         s.said = "${c.name} is read only, and this would change something. The settings of the connection can allow it."
         return true
     }
+    if s.hand && has_transactions(c.kind) && done.failure.code != "25001" {
+        let own = false
+        for one in s.running { if commits_itself(one, c.kind) { own = true } }
+        // Nothing is kept before the commit, so there is nothing to ask yet.
+        if !own { send_query(mut s, .Hand); return true }
+    }
     s.confirm = true
+    if s.hand { return true }
     if c.access == .Open && c.label != .Production { run_anyway(mut s) }
     true
 }
@@ -134,7 +135,7 @@ fn asks_first(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db
 fn go_on(mut s: State, failed: u64) -> bool needs { bloodql.db.Engines } {
     if !s.prefs.go_on || s.whole || failed + 1 >= s.running.len() { return false }
     s.base = failed + 1
-    send_query(mut s, if s.writes { .Plain } else { .Read })
+    send_query(mut s, if s.by_hand { .Hand } else if s.writes { .Plain } else { .Read })
     s.wants_query != 0
 }
 
@@ -198,14 +199,14 @@ fn confirm_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 for i in 0..s.running.len() {
                     v.col_at("one", i, ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
                         v.col("block", ui.Box { style: block }) { mut v => v.text_box("text", s.running[i], .Fill, .Hug, code) }
-                        let why = warning(s.running[i], kind_of(s))
+                        let why = if (s.by_hand || s.hand) && commits_itself(s.running[i], kind_of(s)) { "MySQL commits by itself here, together with everything before it." } else { warning(s.running[i], kind_of(s)) }
                         if why != "" { v.text("warning", why, red) }
                     }
                 }
             }
             rule(mut v, "foot-line", t.line)
             v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
-                if s.running.len() > 1 { v.text("together", match kind_of(s) { .ClickHouse => "They run one after another. Those before a mistake stay.", .MySql => "Changes to rows are taken back together if one fails.", _ => "If one fails, nothing changes." }, dim) }
+                if s.running.len() > 1 { v.text("together", if s.by_hand { "They run in the open transaction, up to the commit." } else { match kind_of(s) { .ClickHouse => "They run one after another. Those before a mistake stay.", .MySql => "Changes to rows are taken back together if one fails.", _ => "If one fails, nothing changes." } }, dim) }
                 v.spacer("push", .Fill, fixed(1.0))
                 button(mut v, t, "cancel", "Cancel", false, .Close)
                 button(mut v, t, "run", "Run", true, .RunAnyway)
@@ -221,7 +222,6 @@ test "WRITE-01 warns about what cannot be taken back" {
     assert warning("alter table t alter column a drop not null") == ""
     assert warning("alter table t drop column a") == "This cannot be undone."
     assert warning("insert into t values ('drop')") == ""
-    assert "${by_hand("BEGIN")} ${by_hand("start transaction")} ${by_hand("start slave")} ${by_hand("rollback")} ${by_hand("select 1")}" == "1 1 0 2 0"
 }
 
 @tag("lab")

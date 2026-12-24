@@ -1,11 +1,12 @@
 /// Every advice is taken on a real server, and the statement is measured again. Advice that does not make it faster is no advice.
 namespace bloodql.explain
 
-priv fn done(session: u64, mode: bloodql.db.Mode, sql: str) needs { bloodql.db.Engines } {
+priv fn done(session: u64, mode: bloodql.db.Mode, sql: str) needs { bloodql.db.Engines, std.sys.Stdio } {
     assert bloodql.db.run(session, 3, mode, 0, [bloodql.db.Statement.of(sql)])
     let r = bloodql.db.wait()
     bloodql.db.Engines.free(r.handle)
-    assert "$sql ${r.failure.message}" == "$sql "
+    if r.failure.message != "" { std.sys.Stdio.eprintln("$sql ${r.failure.message}") }
+    assert r.failure.message == ""
 }
 
 /// The fastest of three, since the first run may read from disk.
@@ -18,7 +19,7 @@ priv fn best_of(kind: bloodql.db.Kind, session: u64, sql: str) -> Plan needs { b
 priv fn titles(list: [Finding]) -> str { let out: Vec<str> = []; for f in list { out.push("${f.title} | ${f.why} | ${f.help} | ${f.sql}") }; std.text.join(out, "\n") }
 
 /// The statement, how its first finding begins, what the fix says, and how many times faster it has to get.
-priv fn proven(kind: bloodql.db.Kind, session: u64, sql: str, title: str, fix: str, times: f64, mut log: str) needs { bloodql.db.Engines } {
+priv fn proven(kind: bloodql.db.Kind, session: u64, sql: str, title: str, fix: str, times: f64, mut log: str) needs { bloodql.db.Engines, std.sys.Stdio } {
     let before = best_of(kind, session, sql)
     let list = findings(kind, before, sql)
     log.push("== $sql\n${titles(list)}\n")
@@ -38,7 +39,7 @@ priv fn proven(kind: bloodql.db.Kind, session: u64, sql: str, title: str, fix: s
 
 @tag("lab")
 test "ADVISE-01 on PostgreSQL every advice makes the statement faster" {
-    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
         for port in ["56419", "56414"] {
             let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/shop", "", "", "", "")
             defer bloodql.db.Engines.close(s)
@@ -74,5 +75,73 @@ test "ADVISE-01 on PostgreSQL every advice makes the statement faster" {
             assert titles(findings(.Postgres, best_of(.Postgres, s, sql), sql)) == ""
             done(s, .Plain, "drop schema advise_test cascade")
         }
+    }
+}
+
+@tag("lab")
+test "ADVISE-02 on MySQL every advice makes the statement faster" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        for port in ["56480", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in [
+                "drop database if exists advise_test", "create database advise_test", "set session cte_max_recursion_depth = 1000000",
+                "create table advise_test.people (id int primary key, name varchar(50), email varchar(50), city varchar(50))",
+                "insert into advise_test.people with recursive n(i) as (select 1 union all select i + 1 from n where i < 20000) select i, concat('Person ', i), concat('P', i, '@example.com'), concat('city ', i % 200) from n",
+                "create table advise_test.visits (id int primary key, person int, status varchar(10), total int, note varchar(50), at datetime)",
+                "insert into advise_test.visits with recursive n(i) as (select 1 union all select i + 1 from n where i < 100000) select i, (i * 7919) % 20000 + 1, if(i % 50 = 0, 'open', 'done'), i % 1000, left(sha2(i, 256), 32), date_add('2024-01-01', interval (i * 7919) % 100000 minute) from n",
+                "analyze table advise_test.people", "analyze table advise_test.visits",
+            ] { done(s, .Plain, sql) }
+            let log = ""
+            proven(.MySql, s, "select id, person from advise_test.visits where person = 77", "Reads all 100,000 rows of visits to keep 5", "create index visits_person on advise_test.visits (person)", 10.0, mut log)
+            proven(.MySql, s, "select v.id from advise_test.visits v where v.status = 'open' and v.total > 940", "Reads all 100,000 rows of visits to keep 100", "create index visits_status_total on advise_test.visits (status, total)", 5.0, mut log)
+            proven(.MySql, s, "select id from advise_test.people where lower(email) = 'p77@example.com'", "Reads all 20,000 rows of people to keep 1", "create index people_lower_email on advise_test.people ((lower(email)))", 5.0, mut log)
+            proven(.MySql, s, "select id, at from advise_test.visits order by at desc limit 20", "Sorts 100,000 rows to give the first 20", "create index visits_at on advise_test.visits (at)", 10.0, mut log)
+            proven(.MySql, s, "select id from advise_test.visits order by id limit 10 offset 80000", "Reads 80,000 rows only to skip them", "", 1.0, mut log)
+            proven(.MySql, s, "select p.name, (select count(*) from advise_test.visits v where v.total = p.id) from advise_test.people p where p.id < 20", "Reads all of visits again 19 times", "create index visits_total on advise_test.visits (total)", 5.0, mut log)
+            std.sys.Fs.write_atomic("/tmp/bloodql-advise-$port.txt", log) catch { _ => () }
+            assert !std.text.contains(log, "WRONG")
+            let sql = "select id from advise_test.people where id = 77"
+            assert titles(findings(.MySql, best_of(.MySql, s, sql), sql)) == ""
+            done(s, .Plain, "drop database advise_test")
+        }
+    }
+}
+
+@tag("lab")
+test "ADVISE-03 on ClickHouse every advice makes the statement read less" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let s = bloodql.db.Engines.open(4, "host='127.0.0.1' port='56426' dbname='shop' user='default' sslmode='disable'", "lab-only", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        for sql in ["drop database if exists advise_test", "create database advise_test", "create table advise_test.visits (id UInt64, person UInt32, status LowCardinality(String), total UInt32, note String) engine = MergeTree order by id",
+            "insert into advise_test.visits select number, cityHash64(number) % 100000, if(number % 50 = 0, 'open', 'done'), number % 1000, toString(cityHash64(number)) from numbers(3000000)", "optimize table advise_test.visits final"] { done(s, .Plain, sql) }
+        let log = ""
+        proven(.ClickHouse, s, "select id, note from advise_test.visits where person = 77 settings use_query_condition_cache = 0", "Reads 367 of 367 blocks of visits to keep", "alter table advise_test.visits add projection visits_person (select * order by person);\nalter table advise_test.visits materialize projection visits_person", 2.0, mut log)
+        std.sys.Fs.write_atomic("/tmp/bloodql-advise-56426.txt", log) catch { _ => () }
+        assert !std.text.contains(log, "WRONG")
+        let sql = "select note from advise_test.visits where id = 77"
+        assert titles(findings(.ClickHouse, best_of(.ClickHouse, s, sql), sql)) == ""
+        done(s, .Plain, "drop database advise_test")
+    }
+}
+
+@tag("lab")
+test "ADVISE-04 on SQLite every advice changes the way to the rows" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio } {
+        let s = bloodql.db.Engines.open(1, "file:bloodql-findings?mode=memory&cache=shared", "", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        for sql in ["create table visits (id integer primary key, person int, status text, total int)", "create table people (id integer primary key, name text)"] { done(s, .Plain, sql) }
+        for (sql, title, fix) in [
+            ("select id from visits where person = 77 and total > 5 order by id", "Reads every row of visits", "create index visits_person_total on visits (person, total)"),
+            ("select p.name from people p join visits v on p.id = v.person where v.status = 'open'", "Reads every row of visits", "create index visits_status on visits (status)"),
+        ] {
+            let list = findings(.Sqlite, asked(.Sqlite, s, sql, false), sql)
+            assert list.len() == 1
+            assert "${list[0].title} | ${list[0].sql}" == "$title | $fix"
+            done(s, .Plain, fix)
+            assert titles(findings(.Sqlite, asked(.Sqlite, s, sql, false), sql)) == ""
+        }
+        let sql = "select name from people where id = 7"
+        assert titles(findings(.Sqlite, asked(.Sqlite, s, sql, false), sql)) == ""
     }
 }

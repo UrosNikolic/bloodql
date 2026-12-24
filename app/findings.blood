@@ -295,8 +295,7 @@ priv fn alias_of(s: Step) -> str {
 priv fn filter_of(p: Plan, i: u64) -> str {
     let own = note(p.steps[i], "filter")
     if own != "" { return own }
-    let more = note(p.steps[i], "index cond")
-    if more != "" { return more }
+    for name in ["index cond", "recheck cond"] { let more = note(p.steps[i], name); if more != "" { return more } }
     if parent_of(p, i) is .Some(k) { if p.steps[k].name == "Filter" { return p.steps[k].about.clone() } }
     ""
 }
@@ -310,11 +309,12 @@ priv fn misjudged(mut w: Work, p: Plan) {
     let far = 10.0f64
     for i in 0..p.steps.len() {
         let s: view Step = p.steps[i]
-        let leaf = i + 1 >= p.steps.len() || p.steps[i + 1].depth <= s.depth
-        if !leaf || s.loops == 0.0 { continue }
+        if s.loops == 0.0 { continue }
         if s.off() is .Some(times) { if times > far && named_as(w.tables, alias_of(s)) is .Some(_) { far = times; best = .Some(i) } }
     }
     let .Some(i) = best else { return }
+    // Another way to these rows makes the guess for this one pointless.
+    for f in w.out { if f.step == i || (i > 0 && f.step == i - 1 && p.steps[i - 1].name == "Filter") { return } }
     let .Some(on) = named_as(w.tables, alias_of(p.steps[i])) else { return }
     let s: view Step = p.steps[i]
     // A limit stops a step early, which is no mistake.
@@ -324,7 +324,9 @@ priv fn misjudged(mut w: Work, p: Plan) {
     for c in clauses(filter_of(p, i), on.alias, on.table) { if c.how == .Same && c.column != "" && !has_text(same, c.column) { same.push(c.column.clone()) } }
     let together = w.kind == .Postgres && same.len() > 1
     let sql = match w.kind { .Postgres => "analyze ${on.path}", .MySql => "analyze table ${on.path}", _ => "" }
-    if together { let quoted: Vec<str> = []; for c in same { quoted.push(bloodql.complete.written(w.kind, c)) }; sql = "create statistics on ${std.text.join(quoted, ", ")} from ${on.path};\n$sql" }
+    if together { let quoted: Vec<str> = []; for c in same { quoted.push(bloodql.complete.written(w.kind, c)) }; let name = letters_of(on.table); for c in same { name.push("_${letters_of(c)}") }; let at = std.text.split(on.path, "."); if at.len() > 1 { name = "${at[0]}.$name" }
+        // With the usual number of values it only knows the most common ones, and guesses the others like before.
+        sql = "create statistics ${name}_together on ${std.text.join(quoted, ", ")} from ${on.path};\nalter statistics ${name}_together set statistics 1000;\n$sql" }
     w.out.push(Finding { step: i, title: "Expected ${rows_text(s.guess ?? 0.0)} from ${on.table} and got ${many(s.rows ?? 0.0)}", why: "The database chose how to run this for another number of rows, so a different plan may be faster.", help: if together { "It takes ${listed(same)} for unrelated. Statistics on them together correct that." } else { "Fresh statistics help it choose." }, sql, part: std.f64.min(part_of(p, i), 0.3) })
 }
 
@@ -346,7 +348,7 @@ priv fn postgres_findings(mut w: Work, p: Plan, sql: str) {
         }
         if name == "CTE Scan" && removed >= 1000.0 && kept <= removed * 0.2 && part >= 0.05 { w.out.push(Finding { step: i, title: "Makes ${rows_text(kept + removed)} in ${alias_of(s)} to keep ${many(kept)}", why: "The part in with runs completely before anything is left out.", help: "Write as not materialized after its name, so the conditions reach into it.", part }) }
         let disk = note(s, "sort space type") == "Disk"
-        if disk { let kb = figure(s, "sort space used"); w.out.push(Finding { step: i, title: "Sorts ${size_text(kb)} on disk", why: "The rows do not fit into the memory one step may use.", help: if memory_for(kb * 3.0) is .Some(_) { "With more memory for this session they stay there." } else { "Sort fewer rows or fewer columns, since this is too much to keep in memory." }, sql: if memory_for(kb * 3.0) is .Some(m) { "set work_mem = '$m'" } else { "" }, part: s.share }) }
+        if disk { let kb = figure(s, "sort space used"); w.out.push(Finding { step: i, title: "Sorts ${size_text(kb)} on disk", why: "The rows do not fit into the memory one step may use.", help: if memory_for(kb * 3.0) is .Some(_) { "With more memory for this session they stay there. It helps most when the disk is slow or busy." } else { "Sort fewer rows or fewer columns, since this is too much to keep in memory." }, sql: if memory_for(kb * 3.0) is .Some(m) { "set work_mem = '$m'" } else { "" }, part: s.share * 0.3 }) }
         let batches = std.f64.max(figure(s, "hash batches"), figure(s, "hashagg batches"))
         if batches > 1.0 { let kb = std.f64.max(figure(s, "peak memory usage") * batches, figure(s, "disk usage") * 2.0); w.out.push(Finding { step: i, title: "Splits its work into ${many(batches)} parts on disk", why: "The table it builds does not fit into the memory one step may use.", help: if memory_for(kb * 1.5) is .Some(_) { "With more memory for this session it stays there." } else { "" }, sql: if memory_for(kb * 1.5) is .Some(m) { "set work_mem = '$m'" } else { "" }, part: std.f64.max(s.share, if parent_of(p, i) is .Some(k) { p.steps[k].share } else { 0.0 }) * 0.6 }) }
         let lossy = figure(s, "lossy heap blocks")
@@ -418,7 +420,45 @@ priv fn mysql_findings(mut w: Work, p: Plan) {
     misjudged(mut w, p)
 }
 
-priv fn clickhouse_findings(mut w: Work, p: Plan) { let _ = w; let _ = p }
+priv fn clickhouse_findings(mut w: Work, p: Plan) {
+    for i in 0..p.steps.len() {
+        let s: view Step = p.steps[i]
+        let part = part_of(p, i)
+        if std.text.starts_with(s.name, "ReadFrom") {
+            let parts = std.text.split(alias_of(s), ".")
+            let .Some(on) = named_as(w.tables, parts[parts.len() - 1]) else { continue }
+            // The condition is in the reading itself, or in the step above.
+            let condition = note(s, "prewhere filter column")
+            let kept = s.rows ?? 0.0
+            let up = parent_of(p, i)
+            if up is .Some(k) { let more = note(p.steps[k], "filter column"); if more != "" { condition = if condition == "" { more } else { "$condition AND $more" }; kept = p.steps[k].rows ?? kept } }
+            let blocks = std.text.split(note(s, "granules"), "/")
+            if condition == "" || blocks.len() < 2 { continue }
+            let chosen = (try std.num.parse_f64(blocks[0])).ok() ?? 0.0
+            let there = (try std.num.parse_f64(blocks[1])).ok() ?? 0.0
+            // A block has 8,192 rows unless somebody changed that.
+            if there < 8.0 || chosen < there * 0.5 || kept > chosen * 8192.0 * 0.1 { continue }
+            let columns = index_for(clauses(condition, on.alias, on.table))
+            let title = "Reads ${many(chosen)} of ${many(there)} blocks of ${on.table} to keep ${rows_text(kept)}"
+            if columns.len() == 0 { w.out.push(Finding { step: i, title, why: "The order of the table does not help with this condition, so every block is looked at.", part: std.f64.max(part, 0.3) }); continue }
+            let name = letters_of(on.table)
+            let order: Vec<str> = []
+            for c in columns { name.push("_${letters_of(c)}"); order.push(if is_plain(c) { bloodql.complete.written(.ClickHouse, c) } else { c.clone() }) }
+            w.out.push(Finding { step: i, title, why: "The table is sorted by something else, so rows with this ${listed(columns)} are spread over all of it.", help: "A projection keeps a second copy sorted by ${listed(columns)}, and ClickHouse takes it by itself. It needs about as much space again.", sql: "alter table ${on.path} add projection $name (select * order by ${std.text.join(order, ", ")});\nalter table ${on.path} materialize projection $name", part: std.f64.max(part, 0.3) })
+        }
+        if s.name == "Join" {
+            let left = joined_rows(note(s, "left"))
+            let right = joined_rows(note(s, "right"))
+            if right >= 100_000.0 && right > left * 4.0 { w.out.push(Finding { step: i, title: "Keeps ${rows_text(right)} in memory for a join", why: "The table on the right is the one that is kept, and it is larger than the ${many(left)} rows on the left.", help: "Write the smaller table on the right side of the join.", part: std.f64.max(part_of(p, i) * 0.7, 0.2) }) }
+        }
+    }
+}
+
+/// The real rows out of `rows estimated 61.00 · rows 72.00 · …`.
+priv fn joined_rows(text: str) -> f64 {
+    for one in std.text.split(text, " · ") { let t = std.text.trim(one); if std.text.starts_with(t, "rows ") && !std.text.starts_with(t, "rows estimated") { return count_in(t[5..t.len()]) ?? 0.0 } }
+    0.0
+}
 
 /// SQLite measures nothing, so this is only about how it goes through a table.
 priv fn sqlite_findings(mut w: Work, p: Plan, sql: str) {

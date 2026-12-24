@@ -1,0 +1,78 @@
+/// Every advice is taken on a real server, and the statement is measured again. Advice that does not make it faster is no advice.
+namespace bloodql.explain
+
+priv fn done(session: u64, mode: bloodql.db.Mode, sql: str) needs { bloodql.db.Engines } {
+    assert bloodql.db.run(session, 3, mode, 0, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait()
+    bloodql.db.Engines.free(r.handle)
+    assert "$sql ${r.failure.message}" == "$sql "
+}
+
+/// The fastest of three, since the first run may read from disk.
+priv fn best_of(kind: bloodql.db.Kind, session: u64, sql: str) -> Plan needs { bloodql.db.Engines } {
+    let best = asked(kind, session, sql, true)
+    for _ in 0..2 { let p = asked(kind, session, sql, true); if (p.total ?? 1.0e9) < (best.total ?? 1.0e9) { best = move p } }
+    best
+}
+
+priv fn titles(list: [Finding]) -> str { let out: Vec<str> = []; for f in list { out.push("${f.title} | ${f.why} | ${f.help} | ${f.sql}") }; std.text.join(out, "\n") }
+
+/// The statement, how its first finding begins, what the fix says, and how many times faster it has to get.
+priv fn proven(kind: bloodql.db.Kind, session: u64, sql: str, title: str, fix: str, times: f64, mut log: str) needs { bloodql.db.Engines } {
+    let before = best_of(kind, session, sql)
+    let list = findings(kind, before, sql)
+    log.push("== $sql\n${titles(list)}\n")
+    if list.len() == 0 { log.push("WRONG nothing found, wanted $title\n"); return }
+    if !std.text.starts_with(list[0].title, title) || list[0].sql != fix { log.push("WRONG wanted $title | $fix\n"); return }
+    if fix == "" { return }
+    for one in std.text.split(fix, ";\n") { done(session, .Plain, one) }
+    if kind == .Postgres && std.text.starts_with(fix, "create index") { let words = std.text.split(fix, " on "); done(session, .Plain, "analyze ${std.text.split(words[1], " ")[0]}") }
+    let after = best_of(kind, session, sql)
+    let still = findings(kind, after, sql)
+    let gone = true
+    for f in still { if f.title == list[0].title { gone = false } }
+    let faster = (before.total ?? 0.0) / std.f64.max(after.total ?? 1.0e9, 0.001)
+    log.push("-> ${time_text(before.total ?? 0.0)} before, ${time_text(after.total ?? 0.0)} after\n")
+    if !gone || faster < times { log.push("WRONG gone $gone, faster $faster\n") }
+}
+
+@tag("lab")
+test "ADVISE-01 on PostgreSQL every advice makes the statement faster" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        for port in ["56419", "56414"] {
+            let s = bloodql.db.Engines.open(0, "postgres://postgres:lab-only@127.0.0.1:$port/shop", "", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in [
+                "drop schema if exists advise_test cascade", "create schema advise_test",
+                "create table advise_test.people (id int primary key, name text, email text, city text, region text) with (autovacuum_enabled = false)",
+                "insert into advise_test.people select i, 'Person ' || i, 'P' || i || '@example.com', 'city ' || i % 200, 'region ' || i % 200 / 10 from generate_series(1, 40000) i",
+                "create table advise_test.visits (id int primary key, person int, status text, total numeric, note text, at timestamptz) with (autovacuum_enabled = false)",
+                "insert into advise_test.visits select i, (i * 7919) % 40000 + 1, case when i % 50 = 0 then 'open' else 'done' end, i % 1000, md5(i::text), '2024-01-01'::timestamptz + (i * 7919 % 200000) * interval '1 minute' from generate_series(1, 200000) i",
+                "analyze advise_test.people", "analyze advise_test.visits", "set max_parallel_workers_per_gather = 0", "set jit = off",
+            ] { done(s, .Plain, sql) }
+            let log = ""
+            let c = "create index concurrently"
+            proven(.Postgres, s, "select id, person from advise_test.visits where person = 77", "Reads all 200,000 rows of visits to keep 5", "$c visits_person on advise_test.visits (person)", 10.0, mut log)
+            proven(.Postgres, s, "select v.id from advise_test.visits v where v.status = 'open' and v.total > 940", "Reads all 200,000 rows of visits to keep 200", "$c visits_status_total on advise_test.visits (status, total)", 5.0, mut log)
+            proven(.Postgres, s, "select id from advise_test.people where lower(email) = 'p77@example.com'", "Reads all 40,000 rows of people to keep 1", "$c people_lower_email on advise_test.people ((lower(email)))", 10.0, mut log)
+            proven(.Postgres, s, "select id from advise_test.visits where note like '%abcde%'", "Reads all 200,000 rows of visits to keep", "create extension if not exists pg_trgm;\n$c visits_note_words on advise_test.visits using gin (note gin_trgm_ops)", 5.0, mut log)
+            proven(.Postgres, s, "select id, at from advise_test.visits order by at desc limit 20", "Sorts 200,000 rows to give the first 20", "$c visits_at on advise_test.visits (at)", 10.0, mut log)
+            proven(.Postgres, s, "select id from advise_test.people where city = 'city 77' and region = 'region 7'", "Reads all 40,000 rows of people to keep 200", "$c people_city_region on advise_test.people (city, region)", 5.0, mut log)
+            proven(.Postgres, s, "select id from advise_test.people where city = 'city 77' and region = 'region 7'", "Expected 10 rows from people and got 200", "create statistics advise_test.people_city_region_together on city, region from advise_test.people;\nalter statistics advise_test.people_city_region_together set statistics 1000;\nanalyze advise_test.people", 0.3, mut log)
+            proven(.Postgres, s, "select * from advise_test.visits order by note, id", "Sorts ", "set work_mem = '64MB'", 0.6, mut log)
+            proven(.Postgres, s, "select id from advise_test.visits order by id offset 150000 limit 10", "Reads 150,000 rows only to skip them", "", 1.0, mut log)
+            done(s, .Plain, "drop index advise_test.visits_status_total")
+            proven(.Postgres, s, "select p.name, (select count(*) from advise_test.visits v where v.total = p.id) from advise_test.people p where p.id < 20", "Reads all of visits again 19 times", "$c visits_total on advise_test.visits (total)", 5.0, mut log)
+            for sql in ["vacuum analyze advise_test.visits", "update advise_test.visits set note = note", "set enable_bitmapscan = off", "set enable_seqscan = off"] { done(s, .Plain, sql) }
+            // An index that has everything, but cannot say which rows are still valid.
+            proven(.Postgres, s, "select count(person) from advise_test.visits where person between 1 and 6000", "Goes back to visits for", "vacuum advise_test.visits", 1.0, mut log)
+            for sql in ["reset enable_bitmapscan", "reset enable_seqscan"] { done(s, .Plain, sql) }
+            std.sys.Fs.write_atomic("/tmp/bloodql-advise-$port.txt", log) catch { _ => () }
+            assert !std.text.contains(log, "WRONG")
+            // Nothing is said about what is fine.
+            let sql = "select id from advise_test.people where id = 77"
+            assert titles(findings(.Postgres, best_of(.Postgres, s, sql), sql)) == ""
+            done(s, .Plain, "drop schema advise_test cascade")
+        }
+    }
+}

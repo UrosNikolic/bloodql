@@ -91,7 +91,7 @@ bar "Orders by country" {
 
 ### Yes, this is a dashboard too
 
-Every window is an order. The light goes on when it ships, and the moon is the day’s revenue. The whole city is one text file.
+You can build anything here, the way you would build a landing page. Boxes, shapes, text and colours are all there, and each of them can show your data. Just tell your agent what to build. We asked for a city at night.
 
 <p>
 <picture>

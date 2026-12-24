@@ -2793,6 +2793,73 @@ def ask_for_a_password(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after asking for a password", run.alive())
 
 
+def server_page(display, mouse, system, env):
+    """The costliest statements and what runs now, on a server where one session keeps another waiting."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(sql):
+        return lab.psql("pg19", "-qAtc", sql).stdout.strip()
+
+    ask("drop table if exists window_server")
+    ask("create extension if not exists pg_stat_statements")
+    ask("create table window_server (id int primary key, person int, status text)")
+    ask("insert into window_server select i, i % 5000, 'done' from generate_series(1, 300000) i")
+    ask("vacuum analyze window_server")
+    ask("select pg_stat_statements_reset()")
+    for i in range(12):
+        ask(f"select id from window_server where person = {i}")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    held = []
+
+    def session(sql):
+        one = subprocess.Popen(["docker", "exec", lab.ours("pg19"), "psql", "-XqU", "postgres", "-d", "shop", "-c", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        held.append(one)
+        return one
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1.2)
+            mouse.click(*SERVER_SCREEN)
+            time.sleep(1.2)
+            mouse.move(900, 20)
+            picture("server-costly")
+            mouse.click(1000, 78)
+            subprocess.run(["wtype", "-s", "150", "window_server person"], env=display.env, check=True)
+            time.sleep(0.6)
+            mouse.click(600, 143)
+            time.sleep(1)
+            picture("server-open")
+            # The advice has a statement of its own, and it is copied with a click.
+            subprocess.run(["wl-copy", "nothing"], env=display.env, check=True)
+            mouse.click(*SERVER_COPY)
+            time.sleep(0.5)
+            said = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+            confirm("SERVER-04", "The statement of an open entry is copied", "window_server where person = $1" in said)
+            session("begin; update window_server set status = 'x' where id = 1; select pg_sleep(60)")
+            time.sleep(0.5)
+            session("update window_server set status = 'y' where id = 1")
+            mouse.click(150, 152)
+            time.sleep(1.5)
+            picture("server-running")
+            confirm("SERVER-04", "The app is still running with the server page", run.alive())
+    finally:
+        for one in held:
+            one.kill()
+        ask("select pg_terminate_backend(pid) from pg_stat_activity where query like '%window_server%' and pid <> pg_backend_pid()")
+        ask("drop table if exists window_server")
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -2873,6 +2940,8 @@ def starting(display):
 
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
+SERVER_SCREEN = (33, 297)
+SERVER_COPY = (1202, 299)
 QUERIES_SCREEN = (33, 193)
 BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
@@ -2958,6 +3027,7 @@ def main():
         (None, answers_and_fields),
         (None, keys_and_plans),
         (None, advice_and_marks),
+        (None, server_page),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

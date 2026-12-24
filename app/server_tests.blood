@@ -1,0 +1,152 @@
+namespace bloodql.server
+
+priv fn tell_all(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, 3, mode, 0, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait_for(session, 3, 30_000)
+    bloodql.db.Engines.free(r.handle)
+    r.failure.message.clone()
+}
+
+priv fn table(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Stdio } {
+    assert bloodql.db.run(session, 3, .Read, EVERYTHING, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait()
+    if r.failure.message != "" { std.sys.Stdio.eprintln("$sql ${r.failure.message}") }
+    assert r.status == .Ok
+    let rows: Vec<Vec<Option<str>>> = []
+    for k in 0..r.rows { let row: Vec<Option<str>> = []; for i in 0..r.columns.len() { row.push(bloodql.db.cell(r.handle, k, i)) }; rows.push(move row) }
+    bloodql.db.Engines.free(r.handle)
+    rows
+}
+
+priv fn found(all: Loads, words: str) -> Option<Load> { for one in all.list { if std.text.contains(std.text.lower(one.sql), words) { return .Some(one.clone()) } }; .None }
+
+priv const LAB: [(bloodql.db.Kind, u32, str, str); 6] = [
+    (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
+    (.MySql, 3, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"), (.MySql, 3, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"),
+    (.ClickHouse, 4, "host='127.0.0.1' port='56424' dbname='shop' user='default' sslmode='disable'", "lab-only"), (.ClickHouse, 4, "host='127.0.0.1' port='56426' dbname='shop' user='default' sslmode='disable'", "lab-only"),
+]
+
+@tag("lab")
+test "SERVER-01 the costliest statements are counted right on every server" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for (kind, engine, link, password) in LAB {
+            let s = bloodql.db.Engines.open(engine, link, password, "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let (schema, version) = ("", 0u64)
+            if kind == .Postgres {
+                assert tell_all(s, .Plain, "create extension if not exists pg_stat_statements") == ""
+                let facts = table(s, probe())
+                schema = facts[0][0].clone() ?? ""
+                version = (try std.num.parse_u64(facts[0][1].clone() ?? "")).ok() ?? 0
+                assert off(schema, (facts[0][2].clone() ?? "0") != "0", facts[0][3].clone() ?? "?") is .None
+            }
+            let ask = costliest(kind, schema, version, 0, EVERYTHING)
+            let before = loads(table(s, ask))
+            // Nobody else asks this, and one of the runs is much slower.
+            for i in 0..7 { assert tell_all(s, .Read, "select id, total from orders where customer_id = ${i + 1} and total > -4171 order by id") == "" }
+            if kind == .ClickHouse { assert tell_all(s, .Plain, "system flush logs") == "" }
+            let now = loads(table(s, ask))
+            let fresh = since(now, before)
+            let .Some(one) = (if kind == .Postgres { found(fresh, "from orders where customer_id") } else { found(fresh, "4171") }) else { assert "$link has it" == ""; return }
+            assert "$link ${one.calls.to_u64()}" == "$link 7"
+            assert one.total > 0.0 || kind == .ClickHouse
+            assert one.slowest <= now.all && now.all > 0.0 && one.rows > 0.0
+            if kind != .Postgres { assert (one.looked ?? 0.0) >= one.rows } else { assert (one.bytes ?? 0.0) >= 8192.0 }
+            assert (now.over ?? 0.0) > 0.0
+            // It can be planned as it was recorded, though PostgreSQL has no values any more.
+            let steps = plan_steps(kind, one.sql)
+            let work: Vec<bloodql.db.Statement> = []
+            for sql in steps { work.push(bloodql.db.Statement.of(sql)) }
+            assert bloodql.db.run(s, 3, .Read, 0, work)
+            let r = bloodql.db.wait()
+            let p = bloodql.plan_of(r, kind)
+            bloodql.db.Engines.free(r.handle)
+            if r.failure.message != "" { std.sys.Stdio.eprintln("$link ${r.failure.message}") }
+            assert p is .Some(_)
+        }
+    }
+}
+
+@tag("lab")
+test "SERVER-02 what runs right now shows who keeps whom waiting, and can be stopped" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for (kind, engine, link, password) in LAB {
+            let look = bloodql.db.Engines.open(engine, link, password, "", "", "")
+            let first = bloodql.db.Engines.open(engine, link, password, "", "", "")
+            let second = bloodql.db.Engines.open(engine, link, password, "", "", "")
+            defer bloodql.db.Engines.close(look)
+            defer bloodql.db.Engines.close(first)
+            defer bloodql.db.Engines.close(second)
+            if kind == .ClickHouse {
+                assert bloodql.db.run(first, 7, .Read, 0, [bloodql.db.Statement.of("select count() from numbers(100000000000) where sipHash64(number) = 5117")])
+            } else {
+                assert tell_all(look, .Plain, "drop table if exists wait_test") == "" && tell_all(look, .Plain, "create table wait_test (id int primary key, n int)") == "" && tell_all(look, .Plain, "insert into wait_test values (1, 1)") == ""
+                for sql in ["begin", "update wait_test set n = 2 where id = 1"] { assert tell_all(first, .Hand, sql) == "" }
+                assert bloodql.db.run(second, 7, .Plain, 0, [bloodql.db.Statement.of("update wait_test set n = 3 where id = 1")])
+            }
+            let list: Vec<Busy> = []
+            for _ in 0..50 {
+                // Other tests are busy on the same server.
+                list = []
+                for one in busy(table(look, running(kind))) { if one.holds == "wait_test" || std.text.contains(one.sql, "wait_test") || std.text.contains(one.sql, "5117") { list.push(one.clone()) } }
+                let waiting = 0u64
+                for one in list { waiting += one.behind.len() }
+                if kind == .ClickHouse && list.len() > 0 || waiting > 0 { break }
+                bloodql.db.Engines.free(0)
+                let _ = tell_all(look, .Read, if kind == .MySql { "select sleep(0.1)" } else if kind == .Postgres { "select pg_sleep(0.1)" } else { "select sleep(0.1)" })
+            }
+            let order = chains(list)
+            if kind == .ClickHouse {
+                assert list.len() == 1 && std.text.contains(list[0].sql, "5117") && list[0].ms > 0.0
+                assert bloodql.db.run(look, 9, .Plain, 0, [bloodql.db.Statement.of(stop(kind, list[0].id, false))])
+            } else {
+                assert list.len() == 2 && order[0].1 == 0 && order[1].1 == 1
+                let (holder, waiter) = (list[order[0].0].clone(), list[order[1].0].clone())
+                assert std.text.starts_with(holder.state, "idle in transaction") && waiter.behind == [holder.id.clone()] && std.text.contains(waiter.sql, "n = 3")
+                assert holder.holds == "wait_test" && holder.open is .Some(_)
+                assert bloodql.db.run(look, 9, .Plain, 0, [bloodql.db.Statement.of(stop(kind, waiter.id, false))])
+            }
+            let r = bloodql.db.wait_for(if kind == .ClickHouse { first } else { second }, 7, 10_000)
+            assert r.ticket == 7 && r.status != .Ok
+            bloodql.db.Engines.free(r.handle)
+            if kind != .ClickHouse {
+                // To end the session takes back what it did.
+                assert tell_all(look, .Plain, stop(kind, list[order[0].0].id, true)) == ""
+                assert (table(look, "select n from wait_test")[0][0] ?? "") == "1"
+                assert tell_all(look, .Plain, "drop table wait_test") == ""
+            }
+        }
+    }
+}
+
+priv fn row(id: str, sql: str, calls: str, total: str, rows: str) -> Vec<Option<str>> {
+    [.Some(id.clone()), .Some(sql.clone()), .Some(calls.clone()), .Some(total.clone()), .Some("900"), .Some(rows.clone()), .Some("500000"), .Some("90000000"), .Some("40000000"), .Some("ana"), .Some("2000"), .Some("3600")]
+}
+
+test "SERVER-03 remarks, sums and sessions in a ring" {
+    let old = loads([row("a", "select 1", "5", "500", "5"), row("b", "<insufficient privilege>", "1", "1", "1")])
+    let now = loads([row("a", "select 1", "10", "1500", "10"), row("c", "delete from x", "2", "10", "0")])
+    assert old.hidden && old.list.len() == 1
+    let fresh = since(now, old)
+    assert fresh.list.len() == 2 && fresh.list[0].calls == 5.0 && fresh.list[0].total == 1000.0 && fresh.list[0].mean() == 200.0
+    assert ranked(now, .Total, "") == [0, 1] && ranked(now, .Rows, "") == [0, 1] && ranked(now, .Calls, "DELETE x") == [1]
+    assert std.text.join(remarks(now.list[0], now.all), " ") == "It takes 75% of the time of all statements here. It looks at 50,000 rows for each one it gives. Its plan shows whether something leads there faster. It goes through 8.6 MB every time, for 1 row. 3.8 MB of that comes from disk each time, so more memory for the server would help."
+    // A sum has to look at everything, so nothing better is promised.
+    let sum = loads([row("s", "select sum(total) from orders", "10", "1500", "10")])
+    assert std.text.contains(std.text.join(remarks(sum.list[0], sum.all), " "), "It looks at 50,000 rows every time to give 1 row.")
+    assert to_fill(.Postgres, "select * from a where b = $$1 and c > $$12 and d = '$$1'") == "select * from a where b = :value_1 and c > :value_12 and d = '$$1'"
+    assert to_fill(.MySql, "select 1") == "select 1"
+    let ring = [Busy { id: "1", sql: "", behind: ["2"] }, Busy { id: "2", sql: "", behind: ["1"] }, Busy { id: "3", sql: "" }]
+    assert chains(ring) == [(2, 0), (0, 0), (1, 1)]
+    // The first one ended and a new one came. The rest stays where it was.
+    let later = in_place(ring, [Busy { id: "9", sql: "" }, Busy { id: "3", sql: "" }, Busy { id: "2", sql: "" }], 9)
+    let places = ""
+    for one in later { places.push("${one.id}${if one.gone > 0 { " gone" } else { "" }} ") }
+    assert places == "1 gone 2 3 9 "
+    assert in_place(later, [], 5_000_000_000).len() == 3 && in_place(later, [], 10).len() == 4
+    assert stop(.Postgres, "12", false) == "select pg_cancel_backend(12)" && stop(.Postgres, "12); drop table a", true) == ""
+    assert off("public", true, "a, pg_stat_statements") is .None
+    let words = ""
+    for (schema, there, libraries) in [("", false, ""), ("", true, ""), ("", true, "auto_explain"), ("", true, "?")] { if off(schema, there, libraries) is .Some(o) { words.push("${o.sql}|") } }
+    assert words == "|alter system set shared_preload_libraries = 'pg_stat_statements'|alter system set shared_preload_libraries = 'auto_explain, pg_stat_statements'|create extension pg_stat_statements|"
+}

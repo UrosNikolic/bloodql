@@ -41,6 +41,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
     if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
     s.through = Through {}
     close_boards(mut s)
+    leave_server(mut s)
     s.current = .None
     s.has = bloodql.catalog.Contents {}
     s.fields = []
@@ -62,7 +63,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
 }
 
 /// Opens a connection. Without a password, the one in the system keyring is used.
-fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { bloodql.db.Engines } {
+fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { bloodql.db.Engines, std.sys.Clock } {
     leave(mut s)
     s.answer = ""
     s.trail = []
@@ -74,6 +75,7 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
     ask_secrets(mut s)
     list_tables(mut s)
     if s.screen == .Boards { ask_board(mut s, false) }
+    if s.screen == .Server { enter_server(mut s) }
 }
 
 fn kind_of(s: State) -> bloodql.db.Kind { match s.current { .Some(c) => c.kind, .None => .Postgres } }
@@ -156,6 +158,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
             continue
         }
+        if ticket == s.server.ticket { server_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if known_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if ticket >= s.guarded_from && ticket < s.wants_tables {
             if done.status == .Ok { for o in bloodql.catalog.contents(done.handle, done.rows).objects { s.guarded.push(o.clone()) } }
@@ -319,7 +322,7 @@ fn forget_password(id: str) needs { bloodql.db.Engines } {
     bloodql.db.Engines.close(ring)
 }
 
-fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Random } {
+fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Random } {
     if s.trying is .Some(_) { return }
     s.link_problem = ""
     let .Some((c, password)) = bloodql.connection.from_link(s.link) else {
@@ -796,6 +799,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if screen == .Data && s.stale { s.stale = false; load_rows(mut s) }
             if screen == .Schema { load_map(mut s) }
             if screen == .Boards { enter_boards(mut s) }
+            if screen == .Server { enter_server(mut s) }
             if screen == .Agents { s.calls = bloodql.agents.calls(s.folder, 2000); s.setup_copied = false }
             // The editor can only take the keyboard once it has been drawn.
             if screen == .Queries { load_map(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
@@ -929,6 +933,18 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .BlankGo(i) => if i < s.blanks.len() { c.focus(blank_id(s, i)) }
         .Explain(measure) => { explain_query(mut s, measure); if s.blank_at is .Some(i) { c.focus(blank_id(s, i)) } }
         .PlanStep(i) => { let (w, _h) = answer_room(s); s.shows.how_at = if s.shows.how_at == .Some(i) && advice_width(w.to_f32()) == 0.0 { .None } else { .Some(i) }; show_step(mut s, i) }
+        .ServerPage(page) => { s.server.page = page; s.server.ending = ""; s.server.problem = ""; enter_server(mut s) }
+        .ServerBy(by) => { s.server.by = by; s.server.at = 0; rank_loads(mut s) }
+        .ServerFind(text) => { s.server.find = move text; s.server.at = 0; rank_loads(mut s) }
+        .ServerLoad(id) => open_load_at(mut s, id)
+        .ServerOpen(sql) => { react(mut s, .Show(.Queries), mut c); new_query(mut s, sql); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .ServerCopy(sql) => copy_out(mut s, sql, "Copied the statement")
+        .ServerAgain => server_again(mut s)
+        .ServerWheel(at) => s.server.at = at
+        .ServerStop { id, all } => end_session(mut s, id, all)
+        .ServerSpan(span) => { s.server.span = span; s.server.from = .None; s.server.at = 0; ask_loads(mut s) }
+        .ServerFrom(on) => count_from_now(mut s, on)
+        .ServerTime => busy_again(mut s)
         .PlanShow(i) => { s.shows.advice = false; s.shows.how_at = .Some(i); show_step(mut s, i) }
         .PlanAdvice(on) => s.shows.advice = on
         .TurnPlan => turn_plan(mut s)
@@ -998,6 +1014,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Reload => {
             s.again = s.screen != .Queries
             if s.screen == .Boards { ask_board(mut s, true); return }
+            if s.screen == .Server { server_again(mut s); return }
             if s.session == 0 { return }
             if s.screen == .Queries { run_query(mut s, false); return }
             if s.has.objects.len() == 0 || s.table is .None { list_tables(mut s); if s.screen == .Data { return } }
@@ -1198,6 +1215,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                     sh.every("caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
                 }
                 if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(n) { sh.every("board ${s.boards.name} $n", std.time.millis(n.to_i64() * 1000), .BoardTime) } }
+                if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
                 if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
                 if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
                 if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }

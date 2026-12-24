@@ -7,6 +7,7 @@ sends, and memory from the kernel, so the app cannot flatter itself.
 import datetime
 import glob
 import concurrent.futures
+import fcntl
 import base64
 import zlib
 import json
@@ -82,10 +83,22 @@ class Display:
         for name in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK"):
             self.env.pop(name, None)
         self.log = open(os.path.join(folder, "sway.log"), "w")
-        self.process = subprocess.Popen(["sway", "-c", config], env=self.env, stdout=self.log, stderr=self.log)
-        self.socket = self.wait_for("wayland-?")
+        # Two that start at the same moment can want the same X11 name, and then one goes without. So one at a time.
+        with open(os.path.join(tempfile.gettempdir(), f"bloodql-display-{os.getuid()}.lock"), "w") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
+            for again in range(4):
+                self.process = subprocess.Popen(["sway", "-c", config], env=self.env, stdout=self.log, stderr=self.log)
+                self.socket = self.wait_for("wayland-?")
+                talk = self.wait_for("sway-ipc*")
+                if again == 3 or self.x_name():
+                    break
+                self.process.terminate()
+                self.process.wait()
+                for left in glob.glob(os.path.join(folder, "wayland-*")) + glob.glob(os.path.join(folder, "sway-ipc*")) + [os.path.join(folder, "x-display")]:
+                    if os.path.exists(left):
+                        os.remove(left)
         self.env["WAYLAND_DISPLAY"] = os.path.basename(self.socket)
-        self.env["SWAYSOCK"] = self.wait_for("sway-ipc*")
+        self.env["SWAYSOCK"] = talk
         time.sleep(0.3)
 
     def wait_for(self, pattern):
@@ -94,17 +107,23 @@ class Display:
             if found:
                 return found[0]
             time.sleep(0.05)
-        raise SystemExit("The off-screen display did not start.")
+        raise RuntimeError("The off-screen display did not start.")
 
-    def x_display(self):
+    def x_name(self):
         # The file is there a moment before its text is.
-        for _ in range(100):
+        for _ in range(40):
             with open(self.wait_for("x-display")) as f:
                 name = f.read().strip()
             if name:
                 return name
             time.sleep(0.05)
-        raise SystemExit("The off-screen display has no X11 name.")
+        return ""
+
+    def x_display(self):
+        name = self.x_name()
+        if not name:
+            raise RuntimeError("The off-screen display has no X11 name.")
+        return name
 
     def resize(self, width, height):
         self.size = (width, height)
@@ -2179,14 +2198,14 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(0.4)
         write("id > 40")
         display.keys("Return")
-        time.sleep(1.2)
+        time.sleep(2.5)
         write("jj")
         control("c")
         first = clipboard()
         write("/")
-        time.sleep(0.4)
+        time.sleep(1)
         display.keys("Escape")
-        time.sleep(0.3)
+        time.sleep(1)
         write("j")
         control("c")
         picture("vim-filter")
@@ -2198,7 +2217,7 @@ def keys_and_plans(display, mouse, system, env):
         control("e", "shift")
         time.sleep(0.5)
         picture("plan-tree")
-        mouse.click(1220, 436)
+        mouse.click(1120, 436)
         time.sleep(0.4)
         said = clipboard()
         confirm("EXPLAIN-10", "A plan is measured and copied from the window", "Join" in said and "orders o" in said and " ms" in said and "rows" in said)
@@ -2211,6 +2230,95 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(0.4)
         confirm("EXPLAIN-10", "Running it afterwards shows its rows again", clipboard().startswith("id"))
         confirm("RUN-01", "The app is still running after a plan", run.alive())
+
+
+def advice_and_marks(display, mouse, system, env):
+    """The advice beside a plan is tried and compared, and mistyped names are found and corrected."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def control(key, *more):
+        held = [x for m in more for x in ("-M", m)]
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *held, "-k", key, "-m", "ctrl", "-s", "60"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def copied():
+        mouse.click(1120, 436)
+        time.sleep(0.5)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def ask(sql):
+        done = lab.psql("pg19", "-qAtc", sql)
+        return done.stdout.strip()
+
+    ask("drop table if exists window_advice")
+    ask("create table window_advice (id int primary key, person int, status text)")
+    ask("insert into window_advice select i, i % 5000, 'done' from generate_series(1, 400000) i")
+    ask("vacuum analyze window_advice")
+    home = display.env["BLOODQL_HOME"]
+    query = f"{home}/queries/Query 1.sql"
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    with open(query, "w") as f:
+        f.write("select id from window_advice where person = 77;\n\n\n\nselect totl from orders;\n\nupdate window_advice set status = 'x';")
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1.4)
+            control("2")
+            mouse.click(130, 149)
+            time.sleep(0.6)
+            mouse.click(600, 113)
+            control("e", "shift")
+            time.sleep(1)
+            mouse.click(1074, 645)
+            for _ in range(20):
+                time.sleep(0.4)
+                said = copied()
+                if "times faster with it" in said:
+                    break
+            picture("advice-tried")
+            confirm("EXPLAIN-16", "The advice says what is slow and what helps", "Reads all 400,000 rows of window_advice to keep 80" in said and "create index concurrently window_advice_person" in said)
+            confirm("EXPLAIN-16", "Try it measures the fix", "times faster with it" in said and "Nothing was kept" in said)
+            confirm("EXPLAIN-16", "No index stays and nobody waits", ask("set lock_timeout = '1s'; select count(*) from pg_indexes where tablename = 'window_advice'").endswith("1"))
+            ask("create index window_advice_person on window_advice (person)")
+            mouse.click(1200, 436)
+            time.sleep(1.2)
+            now = copied()
+            picture("advice-compared")
+            confirm("EXPLAIN-16", "Measuring again compares both", "times faster, it took" in now and "Index" in now)
+            mouse.click(1068, 436)
+            time.sleep(0.5)
+            confirm("EXPLAIN-16", "Before shows the older plan", "Seq Scan" in copied())
+            mouse.click(600, 113)
+            display.keys("F8")
+            time.sleep(0.4)
+            picture("marks")
+            control("period")
+            time.sleep(1.5)
+            confirm("CHECK-05", "The mistyped name is found and corrected with two keys", "select total from orders;" in open(query).read())
+            mouse.click(600, 235)
+            control("Return")
+            time.sleep(1.2)
+            picture("marks-count")
+            display.keys("Escape")
+            time.sleep(0.4)
+            confirm("CHECK-05", "A change of every row asks first", ask("select count(*) from window_advice where status = 'x'") == "0")
+            control("Return")
+            time.sleep(1.0)
+            display.keys("Return")
+            time.sleep(2.5)
+            confirm("CHECK-05", "It runs after the answer", ask("select count(*) from window_advice where status = 'x'") == "400000")
+            confirm("RUN-01", "The app is still running after the advice", run.alive())
+    finally:
+        ask("drop table if exists window_advice")
 
 
 def round_corner(display, mouse, system, env):
@@ -2689,7 +2797,11 @@ def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
-        display = Display(folder)
+        try:
+            display = Display(folder)
+        except RuntimeError as error:
+            confirm("RUN-01", f"{body.__name__} on {system} did not begin, {error}", False)
+            return
         try:
             env = None
             if x11:
@@ -2845,6 +2957,7 @@ def main():
         (None, query_tabs),
         (None, answers_and_fields),
         (None, keys_and_plans),
+        (None, advice_and_marks),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),
@@ -2862,6 +2975,15 @@ def main():
     ]
     with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
         list(pool.map(lambda job: on_its_own_display(*job), jobs))
+
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import hangup
+
+    count, bad = hangup.check(APP)
+    for one in bad:
+        print(f"      {one}")
+    confirm("CONN-05", f"A server that hangs up at {count} places of the greeting is told apart from a wrong password", not bad)
+    check("CONN-06", "A server that never answers is given up", round(hangup.silent(APP)), 12, "s")
 
     if len(sys.argv) > 1:
         with open(sys.argv[1], "w") as f:

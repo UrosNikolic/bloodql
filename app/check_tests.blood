@@ -1,0 +1,159 @@
+/// The databases themselves say whether a mark is right. Whatever they accept must stay unmarked.
+namespace bloodql.check
+
+priv fn shop() -> (bloodql.diagram.Diagram, bloodql.catalog.Contents) {
+    let d = bloodql.diagram.Diagram {}
+    let has = bloodql.catalog.Contents { schemas: ["public", "audit"] }
+    for (schema, name, columns) in [("public", "customers", "id name email created_at"), ("public", "orders", "id customer_id total status created_at"), ("audit", "changes", "id who at")] {
+        let fields: Vec<bloodql.diagram.Field> = []
+        for one in std.text.split(columns, " ") { fields.push(bloodql.diagram.Field { name: one.clone(), kind: "text", nullable: true, primary: false, unique: false, linked: false }) }
+        d.nodes.push(bloodql.diagram.Node { schema: schema.clone(), name: name.clone(), fields })
+        has.objects.push(bloodql.catalog.Object { schema: schema.clone(), name: name.clone(), form: .Table })
+    }
+    has.objects.push(bloodql.catalog.Object { schema: "public", name: "totals", form: .View })
+    (move d, move has)
+}
+
+priv fn told(sql: str, kind: bloodql.db.Kind = .Postgres) -> str {
+    let (d, has) = shop()
+    let out: Vec<str> = []
+    for one in names(kind, sql, sql, d, has) { out.push("${sql[one.from..one.to]}, ${one.said}${if one.fix != "" { " [${one.fix}]" } else { "" }}") }
+    std.text.join(out, "\n")
+}
+
+test "CHECK-01 a name that is not there is marked, with what was probably meant" {
+    for (sql, want) in [
+        ("select * from ordres", "ordres, There is no table ordres. Did you mean orders? [orders]"),
+        ("select * from invoices", "invoices, There is no table invoices."),
+        ("select * from audti.changes", "audti, There is no schema audti. Did you mean audit? [audit]"),
+        ("select * from audit.orders", "orders, audit has no table orders."),
+        ("select o.totl from orders o", "totl, o has no column totl. Did you mean total? [total]"),
+        ("select nmae, email from customers", "nmae, customers has no column nmae. Did you mean name? [name]"),
+        ("select x.id from orders o", "x, Nothing here is called x."),
+        ("select 1 from orders o join customers c on c.id = o.custmer_id where toatl > 5", "custmer_id, o has no column custmer_id. Did you mean customer_id? [customer_id]\ntoatl, No table here has a column toatl. Did you mean total? [total]"),
+        ("update orders set stauts = 'paid' where id = 1", "stauts, orders has no column stauts. Did you mean status? [status]"),
+        ("delete from customers where emial is null", "emial, customers has no column emial. Did you mean email? [email]"),
+        ("insert into orders (id, totl) values (1, 2)", "totl, orders has no column totl. Did you mean total? [total]"),
+        ("select id from orders where customer_id in (select idd from customers)", ""),
+        ("select id from customers order by nam", "nam, customers has no column nam. Did you mean name? [name]"),
+    ] { let got = told(sql); assert "$sql\n$got" == "$sql\n$want" }
+}
+
+test "CHECK-02 what a statement makes up itself stays unmarked" {
+    for sql in [
+        "with recent as (select * from orders) select r.anything, recent.other from recent r", "with a (x, y) as (select 1, 2), b as (select x from a) select * from a, b",
+        "select extract(year from created_at), trim(both from name), substring(name from 2 for 3) from customers", "select id from customers where name is distinct from email",
+        "select g, g.g from generate_series(1, 3) g", "select count(*) total_rows, sum(total) as money from orders group by status having sum(total) > 3 order by money, total_rows",
+        "select d.k from (select id as k from orders) d", "select t.a from orders as t(a, b)", "select * from pg_class where relname = 'x'", "select * from information_schema.tables",
+        "insert into orders (id) values (1) on conflict (id) do update set total = excluded.total returning id", "create temp table seen as select 1 as x; select x from seen", "vacuum ordres", "copy ordres from stdin",
+        "select created_at::timestamp, cast(total as numeric), date '2024-01-01', interval '1 day' from orders", "select row_number() over (partition by status order by id rows between unbounded preceding and current row) from orders",
+        "select orders from orders", "select o.id from orders o for update of o skip locked", "", "select", "select from", "select * from", "select a. from orders a", "from orders", "select * from other.db.table1", "select x from totals",
+        "with moved as (delete from orders returning *) insert into orders select * from moved", "select 'ordres' from orders -- from ordres", "select now() at time zone 'UTC', created_at at time zone 'UTC' from orders", "select \"id\" from \"orders\"",
+        "select id, (select max(whatever) from totals) from orders", "select * from customers c, lateral (select * from orders o where o.customer_id = c.id) x where x.id > 1", "select case when total > 1 then 'a' else status end kind from orders order by kind",
+    ] { let got = told(sql); assert "$sql\n$got" == "$sql\n" }
+    for sql in ["select id from orders final where total > 1 settings max_threads = 1", "select id from orders format JSONEachRow", "select arrayMap(x -> x + 1, [id]) from orders"] { let got = told(sql, .ClickHouse); assert "$sql\n$got" == "$sql\n" }
+}
+
+test "CHECK-03 a change is counted by the rows it would touch" {
+    for (sql, kind, want) in [
+        ("update orders set total = 1", bloodql.db.Kind.Postgres, "orders limit 11"), ("delete from orders", .Postgres, "orders limit 11"),
+        ("update only orders as o set total = (select 1 from x where y), status = 'where' where o.id in (select 1 from b) returning *;", .Postgres, "only orders as o where o.id in (select 1 from b) limit 11"),
+        ("DELETE FROM audit.\"Changes\" WHERE a is distinct from b", .Postgres, "audit.\"Changes\" WHERE a is distinct from b limit 11"),
+        ("delete from orders where id = :id", .Postgres, "orders where id = :id limit 11"),
+        ("delete from orders where a = 1 order by id limit 5", .MySql, "orders where a = 1 order by id limit 5"),
+        ("update low_priority ignore orders set a = 1 where b = 2", .MySql, "orders where b = 2 limit 11"), ("update or ignore orders set a = 1", .Sqlite, "orders limit 11"),
+        ("alter table shop.orders delete where id = 1", .ClickHouse, "shop.orders where id = 1 limit 11"), ("alter table orders on cluster x update a = 1 where b = 2 settings mutations_sync = 1", .ClickHouse, "orders where b = 2 limit 11"),
+        ("delete from orders where id = 1", .ClickHouse, "orders where id = 1 limit 11"),
+        ("update a set x = b.x from b where a.id = b.id", .Postgres, ""), ("delete from a using b where a.id = b.id", .Postgres, ""), ("update a join b on a.id = b.id set a.x = 1", .MySql, ""), ("update a, b set a.x = 1", .MySql, ""),
+        ("delete a from a join b on a.id = b.id", .MySql, ""), ("insert into a values (1)", .Postgres, ""), ("alter table a drop column b", .ClickHouse, ""), ("truncate a", .Postgres, ""), ("delete from a where current of c", .Postgres, ""),
+        ("with x as (select 1) delete from a", .Postgres, ""), ("update a", .Postgres, ""), ("", .Postgres, ""),
+    ] {
+        let got = counted(sql, kind, 10)
+        assert "$sql\n$got" == "$sql\n${if want == "" { "" } else { "select count(*) from (select 1 as one from $want) as counted" }}"
+    }
+}
+
+/// Every place where a name could be mistyped, once with two letters the wrong way round and once with one more.
+priv fn wrong_ones(sql: str, kind: bloodql.db.Kind) -> Vec<str> {
+    let out: Vec<str> = [sql.clone()]
+    for w in bloodql.complete.words(sql, kind) {
+        if !bloodql.complete.is_name(w) || w.to - w.from < 2 { continue }
+        let name = sql[w.from..w.to].clone()
+        let quoted = w.part == .Name
+        let end = if quoted { name.len() - 1 } else { name.len() }
+        for changed in ["${name[0..end]}x${name[end..name.len()]}", "${name[0..end - 1]}${name[end..name.len()]}"] { out.push("${sql[0..w.from]}$changed${sql[w.to..sql.len()]}") }
+    }
+    out
+}
+
+@tag("lab")
+test "CHECK-04 the databases agree with every mark, in right queries and in mistyped ones" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-check.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => assert false }
+        let both: Vec<str> = [
+            "select * from orders", "select id, total from orders where status = 'paid' order by created_at desc limit 5", "select o.id, c.name from orders o join customers c on c.id = o.customer_id where o.total > 10",
+            "select c.country, count(*) as many, sum(o.total) money from customers c left join orders o on o.customer_id = c.id group by c.country having count(*) > 1 order by money", "select customers.name, orders.total from customers, orders where orders.customer_id = customers.id limit 1",
+            "select name from customers where id in (select customer_id from orders where total > 5)", "with big as (select customer_id, sum(total) as s from orders group by customer_id) select c.name, b.s from big b join customers c on c.id = b.customer_id order by b.s limit 3",
+            "select status, max(total) best, min(total) from orders group by status order by best", "select case when total > 5 then 'much' else country end kind, count(*) from orders group by kind", "select x.n from (select name as n, country from customers) x where x.country = 'DE'",
+            "select id from orders union all select id from customers", "select distinct country from paid_orders where total between 1 and 9 and coupon is not null", "select a.id, b.id from orders a join orders b using (customer_id) where a.id < b.id limit 2",
+            "select code, percent from coupons where code like 'W%' or not (percent = 3)", "select id, row_number() over (partition by status order by total desc) place from orders limit 4", "select coalesce(coupon, 'none') coupon, lower(country) from orders order by coupon limit 3",
+            "select o.id + 1 as later, o.total * 2 twice from orders as o where o.id % 2 = 0 order by twice, later limit 2", "select count(distinct customer_id) from orders where created_at > '2024-01-01'", "select id from customers c where exists (select 1 from orders o where o.customer_id = c.id and c.country = o.country)",
+            "select t.* from orders t cross join coupons k where t.coupon = k.code and k.percent > 1 limit 1",
+        ]
+        let pg: Vec<str> = ["select id::text, created_at::date, extract(year from created_at) from orders limit 1", "select o.ctid, xmin from orders o limit 1", "select a_jsonb ->> 'a', a_text_array[1], an_int_array from every_type", "select date_trunc('month', created_at) at time zone 'UTC' as m, count(*) filter (where total > 3) from orders group by m",
+            "select distinct on (customer_id) customer_id, total from orders order by customer_id, total desc", "select n, s.n from generate_series(1, 3) as s(n)", "select c.id, x.total from customers c cross join lateral (select total from orders where customer_id = c.id limit 1) x limit 1", "update orders set total = total + 1 where status = 'paid'",
+            "update orders o set country = 'b' from customers c where c.id = o.customer_id and c.country = 'DE'", "delete from orders using customers where customers.id = orders.customer_id and customers.name = 'x'", "delete from orders where created_at < now() - interval '9 years' returning id", "insert into coupons (code, percent) values ('a', 1) on conflict (code) do update set percent = excluded.percent",
+            "insert into coupons select name, id from customers", "select customers from customers limit 1", "select \"id\", \"total\" from public.\"orders\" limit 1", "select orders.total, public.orders.id from public.orders limit 1", "select relname from pg_class limit 1", "select table_name from information_schema.tables limit 1", "select percentile_cont(0.5) within group (order by total) from orders",
+            "with gone as (delete from orders where id = 0 returning id) select id from gone", "select name || ' ' || email who from customers order by who limit 1", "select array_agg(id order by total) from orders where country = any(array['DE', 'FR'])", "select total, lag(total) over w from orders window w as (order by id) limit 1", "select id from orders for update of orders skip locked"]
+        let my: Vec<str> = ["select date_format(created_at, '%Y') y, count(*) from orders group by y", "select `id`, `total` from `orders` limit 1", "select id from shop.orders where created_at > now() - interval 3 day limit 1", "select timestampdiff(day, created_at, now()) d from orders limit 1", "select group_concat(name order by id separator ', ') from customers", "select cast(id as unsigned), convert(name using utf8mb4) from customers limit 1", "select id div 2, id mod 2 from orders limit 1", "select sql_no_cache id from orders use index (primary) limit 1", "select a_json -> '$$.a', a_json ->> '$$.b' from every_type", "select shop.orders.id from orders limit 1", "select 1 from dual", "select id from orders where status rlike 'p' limit 1", "select table_name from information_schema.tables limit 1"]
+        let ch: Vec<str> = ["select toStartOfMonth(created_at) as m, uniq(customer_id) from orders group by m order by m", "select a_nested.k, an_array, a_map['x'] from every_type limit 1", "select id, total as t, t * 2 as u from orders where u > 3 limit 1", "select arrayMap(x -> x + 1, [id]) from orders limit 1", "select id from shop.orders prewhere total > 1 where status = 'paid' limit 1", "select number from numbers(3)", "select n from (select number as n from numbers(3)) array join [1, 2] as k", "with 5 as least_much select id from orders where total > least_much limit 1", "select _part, id from orders limit 1", "select o.id from orders o any left join customers c on c.id = o.customer_id limit 1", "select name from system.tables limit 1", "select id from orders limit 1 by status format TSV"]
+        let lite: Vec<str> = ["select rowid, id from orders limit 1", "select strftime('%Y', created_at) y from orders group by y", "update orders set total = 1 where id = 3", "update or ignore orders set total = 1", "delete from orders where id = 0", "insert or replace into coupons (code, percent) values ('a', 1)", "select \"id\" from \"orders\"", "select main.orders.id, orders.total from main.orders", "select name from sqlite_master", "select group_concat(name, ',') from customers where name glob 'a*'", "insert into coupons (code) values ('b') on conflict (code) do nothing", "select [id] from [orders]"]
+        let all_bad: Vec<str> = []
+        for (kind, target, password) in [
+            (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56419 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56414 user=postgres dbname=shop", "lab-only"),
+            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='reader' sslmode='require'", "lab-reader"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='reader' sslmode='require'", "lab-reader"),
+            (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='shop' user='reader' sslmode='disable'", "lab-reader"), (bloodql.db.Kind.Sqlite, file, ""),
+        ] {
+            let session = bloodql.db.Engines.open(kind.number(), target, password, "", "", "")
+            defer bloodql.db.Engines.close(session)
+            if kind == .Sqlite {
+                let make: Vec<bloodql.db.Statement> = []
+                for sql in ["create table customers (id integer primary key, name text, email text, country text, created_at text)", "create table orders (id integer primary key, customer_id int references customers (id), status text, total real, country text, coupon text, created_at text)", "create table coupons (code text primary key, percent int)", "create view paid_orders as select * from orders where status = 'paid'"] { make.push(bloodql.db.Statement.of(sql)) }
+                assert bloodql.db.run(session, 1, .Whole, 0, make)
+                let r = bloodql.db.wait()
+                assert r.failure.message == ""
+                bloodql.db.Engines.free(r.handle)
+            }
+            let _ = bloodql.db.run(session, 1, .Read, 100_000, [bloodql.diagram.statement(kind)])
+            let map = bloodql.db.wait()
+            let d = bloodql.diagram.read(map.handle, map.rows)
+            bloodql.db.Engines.free(map.handle)
+            let _ = bloodql.db.run(session, 1, .Read, 100_000, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind))])
+            let list = bloodql.db.wait()
+            let has = bloodql.catalog.contents(list.handle, list.rows)
+            bloodql.db.Engines.free(list.handle)
+            assert "${kind.number()} ${d.nodes.len() > 2} ${has.objects.len() > 3}" == "${kind.number()} true true"
+            let bad: Vec<str> = []
+            let (right, caught, missed) = (0u64, 0u64, 0u64)
+            let group = both.clone()
+            for one in match kind { .Postgres => pg, .MySql => my, .ClickHouse => ch, _ => lite } { group.push(one.clone()) }
+            for sql in group { let first = true; for one in wrong_ones(sql, kind) {
+                let _ = bloodql.db.run(session, 2, .Read, 5, [bloodql.db.Statement.of("${if kind == .Sqlite { "explain query plan " } else if kind == .MySql && !std.text.starts_with(one, "with") { "" } else { "explain " }}$one")])
+                let r = bloodql.db.wait()
+                bloodql.db.Engines.free(r.handle)
+                let marks = names(kind, one, one, d, has)
+                if first && r.failure.message != "" { bad.push("not valid here, $one, ${r.failure.message}") }
+                first = false
+                if r.failure.message == "" { right += 1; if marks.len() > 0 { bad.push("${kind.number()} $one | ${one[marks[0].from..marks[0].to]} | ${marks[0].said}") } } else if marks.len() > 0 { caught += 1 } else { missed += 1 }
+            } }
+            let all = std.text.join(bad, "\n")
+            std.sys.Fs.write_atomic("/tmp/bloodql-check-${kind.number()}.txt", "$right $caught $missed\n$all") catch { _ => () }
+            for one in bad { all_bad.push(one.clone()) }
+            // Most of the mistakes are seen before the database is asked.
+            let share = caught * 100 / (caught + missed)
+            assert "$target $right $caught $missed ${share >= 50}" == "$target $right $caught $missed true"
+        }
+        for one in all_bad { assert one == "" }
+    }
+}

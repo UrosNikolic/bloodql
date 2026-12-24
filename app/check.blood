@@ -1,0 +1,364 @@
+/// What stands out in a query before it runs, such as a table that is not there. A line under something
+/// that is right would be worse than none, so whatever is not understood completely stays unmarked.
+namespace bloodql.check
+
+/// A part of a statement, what is the matter with it, and what may have been meant.
+@derive(Eq)
+pub struct Spot { pub from: u64, pub to: u64, pub said: str, pub fix: str = "", pub risky: bool = false }
+
+pub const LONGEST: u64 = 40_000
+priv const MOST: u64 = 20
+
+/// A table that is read. Nothing is known about the columns of one without a node.
+priv struct Source { node: Option<u64>, schema: str, table: str, alias: str }
+
+/// The statement in words, with what was found out about them.
+priv struct Seen {
+    all: Vec<bloodql.complete.Word>
+    /// The word before the bracket that each word stands in.
+    owner: Vec<str> = []
+    /// Words that name a table, or give it another name.
+    used: Vec<bool> = []
+    sources: Vec<Source> = []
+    /// Names that the statement makes up itself.
+    own: Vec<str> = []
+    /// Whether every source is a table with known columns.
+    whole: bool = true
+    /// The words of tables, as the schema, the name, and where they are.
+    tables: Vec<(Option<u64>, u64)> = []
+}
+
+priv fn low(s: Seen, i: u64) -> str { if i < s.all.len() { std.text.lower(s.all[i].text) } else { "" } }
+priv fn at(s: Seen, i: u64, text: str) -> bool { i < s.all.len() && s.all[i].text == text }
+priv fn named(s: Seen, i: u64) -> bool { i < s.all.len() && bloodql.complete.is_name(s.all[i]) }
+priv fn one_of(word: str, list: str) -> bool { word != "" && std.text.contains(list, " $word ") }
+priv fn has_name(list: [str], name: str) -> bool { for one in list { if bloodql.complete.same(one, name) { return true } }; false }
+
+// Words after a table that are not another name for it.
+priv const NOT_ALIAS: str = " final sample prewhere settings format global asof semi anti any paste straight_join force use ignore tablesample qualify array with fetch for lock set values partition indexed not natural returning window on using where "
+// Words that stand alone and are no column.
+priv const PLAIN: str = " current_date current_time current_timestamp current_user current_role current_schema current_catalog session_user system_user user localtime localtimestamp unbounded preceding following current row rows range groups year month day hour minute second week quarter microsecond microseconds millisecond milliseconds epoch dow doy isodow isoyear century decade millennium julian timezone interval zone time at both leading trailing nothing do conflict duplicate locked nowait skip ties only within group ordinality separator binary signed unsigned char precision ctid xmin xmax cmin cmax tableoid oid rowid _rowid_ unknown default ignore respect exclude others mode share boolean language expansion level read write temp temporary overriding generated always identity utc_date utc_time utc_timestamp array value escape of collate isnull notnull operator normalized variadic dual sql_calc_found_rows sql_no_cache sql_small_result sql_big_result sql_buffer_result high_priority low_priority quick delayed regexp rlike match against div mod xor outfile dumpfile "
+
+priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Option<Seen> {
+    let s = Seen { all: bloodql.complete.words(sql, kind) }
+    let n = s.all.len()
+    let start = 0u64
+    if low(s, 0) == "explain" { while start < n && !one_of(low(s, start), " select with insert update delete replace ") { start += 1 } }
+    if !one_of(low(s, start), " select with insert update delete replace ") { return .None }
+    let open: Vec<str> = []
+    for i in 0..n {
+        s.used.push(i < start)
+        s.owner.push(if open.len() > 0 { open[open.len() - 1].clone() } else { "" })
+        if at(s, i, "(") { open.push(if i > 0 { low(s, i - 1) } else { "" }) }
+        if at(s, i, ")") && open.len() > 0 { open.truncate(open.len() - 1) }
+        // Names from `with`, and those after a bracket or `as`. A few too many do no harm.
+        if named(s, i) && i > 0 {
+            let before = low(s, i - 1)
+            let after = low(s, i + 1)
+            if before == "as" || before == ")" || ((before == "with" || before == "recursive" || before == "window" || before == ",") && (after == "as" || after == "(")) { s.own.push(bloodql.complete.bare(s.all[i].text)) }
+        }
+    }
+    let i = start
+    let listing = false
+    let deep = 0i64
+    let list_deep = 0i64
+    while i < n {
+        let w = low(s, i)
+        let before = if i > 0 { low(s, i - 1) } else { "" }
+        if w == "(" { deep += 1 }
+        if w == ")" { deep -= 1; if listing && deep < list_deep { listing = false } }
+        let starts = match w {
+            "from" => !one_of(s.owner[i], " extract substring trim overlay position ") && !(before == "distinct" && i >= 2 && one_of(low(s, i - 2), " is not "))
+            "join" | "straight_join" => before != "array"
+            "into" => one_of(before, " insert replace ignore overwrite low_priority delayed high_priority ") || (i >= 3 && low(s, i - 2) == "or")
+            "update" => i == start || before == "(" || before == ")"
+            "using" => s.owner[i] != "convert" && low(s, i + 1) != "("
+            _ => false
+        }
+        if starts && (w == "from" || w == "using") { listing = true; list_deep = deep }
+        let more = listing && w == "," && deep == list_deep
+        if !starts && !more {
+            if listing && deep == list_deep && s.all[i].part == .Keyword && !one_of(w, " as only lateral join on inner left right full outer cross natural using ") { listing = false }
+            i += 1
+            continue
+        }
+        i += 1
+        while i < n && one_of(low(s, i), " only lateral table low_priority ignore quick ") { i += 1 }
+        if i < n && low(s, i) == "or" && w == "update" { i += 2 }
+        if !named(s, i) || low(s, i) == "function" { s.whole = false; continue }
+        let first = i
+        let last = i
+        while at(s, last + 1, ".") && named(s, last + 2) { last += 2 }
+        if at(s, last + 1, ".") { s.whole = false; i = last + 2; continue }
+        for k in first..last + 1 { s.used[k] = true }
+        i = last + 1
+        let is_call = at(s, i, "(") && w != "into"
+        if is_call {
+            s.whole = false
+            let inside = 1i64
+            // What stands in the brackets is read like everything else.
+            let k = i + 1
+            while k < n && inside > 0 { if at(s, k, "(") { inside += 1 }; if at(s, k, ")") { inside -= 1 }; k += 1 }
+            if low(s, k) == "as" { k += 1 }
+            if named(s, k) && !one_of(low(s, k), NOT_ALIAS) { s.own.push(bloodql.complete.bare(s.all[k].text)); s.used[k] = true }
+            continue
+        }
+        let alias = ""
+        if low(s, i) == "as" { i += 1 }
+        if named(s, i) && !one_of(low(s, i), NOT_ALIAS) && w != "into" { alias = bloodql.complete.bare(s.all[i].text); s.used[i] = true; i += 1 }
+        let schema = if last > first { bloodql.complete.bare(s.all[last - 2].text) } else { "" }
+        let table = bloodql.complete.bare(s.all[last].text)
+        // A list of names after the alias gives the columns other names.
+        let renamed = alias != "" && at(s, i, "(")
+        let node = if renamed || (schema == "" && has_name(s.own, table)) { Option<u64>.None } else { bloodql.complete.node_of(d, schema, table) }
+        if node is .Some(k) { if d.nodes[k].fields.len() == 0 { node = .None } }
+        // The same name in two schemas could be either of them.
+        if schema == "" { if node is .Some(k) { for m in k + 1..d.nodes.len() { if bloodql.complete.same(d.nodes[m].name, table) { node = .None; break } } } }
+        if node is .None { s.whole = false }
+        s.sources.push(Source { node, schema, table, alias })
+        s.tables.push((if last > first { .Some(last - 2) } else { .None }, last))
+    }
+    .Some(move s)
+}
+
+/// Every table that a statement reads, as its other name, its schema and its name.
+pub fn tables(kind: bloodql.db.Kind, sql: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let .Some(s) = read(sql, kind, bloodql.diagram.Diagram {}) else { return move out }
+    for one in s.sources { if !(one.schema == "" && has_name(s.own, one.table)) { out.push((one.alias.clone(), one.schema.clone(), one.table.clone())) } }
+    out
+}
+
+/// What the first `where` of a statement asks for, up to where it ends.
+pub fn condition(kind: bloodql.db.Kind, sql: str) -> str {
+    let all = bloodql.complete.words(sql, kind)
+    let from: Option<u64> = .None
+    let deep = 0i64
+    for w in all {
+        let word = std.text.lower(w.text)
+        if word == "(" { deep += 1 }
+        if word == ")" { deep -= 1 }
+        if from is .Some(at) { if deep < 0 || (deep == 0 && one_of(word, " group order limit having union window returning ; ")) { return std.text.trim(sql[at..w.from]).clone() } } else if word == "where" { from = .Some(w.to); deep = 0 }
+    }
+    match from { .Some(at) => std.text.trim(sql[at..sql.len()]).clone(), .None => "" }
+}
+
+priv fn inside_engine(schema: str) -> bool {
+    let w = std.text.lower(schema)
+    one_of(w, " pg_catalog pg_toast information_schema system mysql performance_schema sys temp main pg_temp ") || std.text.starts_with(w, "pg_temp")
+}
+
+/// How many letters have to change to make one of the other, up to three.
+fn apart(a: str, b: str) -> u64 {
+    let x = std.text.lower(a)
+    let y = std.text.lower(b)
+    if x.len() > y.len() + 2 || y.len() > x.len() + 2 { return 3 }
+    let before: Vec<u64> = []
+    let row: Vec<u64> = []
+    for k in 0..y.len() + 1 { row.push(k) }
+    for i in 0..x.len() {
+        let next: Vec<u64> = [i + 1]
+        for k in 0..y.len() {
+            let cost = if x.byte(i) == y.byte(k) { 0u64 } else { 1u64 }
+            let best = std.num.min<u64>(std.num.min<u64>(next[k] + 1, row[k + 1] + 1), row[k] + cost)
+            // Two letters the wrong way round are one mistake.
+            if i > 0 && k > 0 && x.byte(i) == y.byte(k - 1) && x.byte(i - 1) == y.byte(k) { best = std.num.min<u64>(best, before[k - 1] + 1) }
+            next.push(best)
+        }
+        before = std.mem.replace(mut row, move next)
+    }
+    std.num.min<u64>(row[y.len()], 3)
+}
+
+priv struct Guess { name: str = "", far: u64 = 3 }
+
+priv fn consider(mut g: Guess, typed: str, name: str) {
+    let far = apart(typed, name)
+    let most = if typed.len() < 3 { 0u64 } else if typed.len() < 6 { 1u64 } else { 2u64 }
+    if far <= most && far < g.far { g.far = far; g.name = name.clone() }
+}
+
+priv fn spot(s: Seen, i: u64, move said: str, g: Guess, kind: bloodql.db.Kind) -> Spot {
+    let text = if g.name != "" { "$said Did you mean ${g.name}?" } else { said }
+    Spot { from: s.all[i].from, to: s.all[i].to, said: move text, fix: if g.name != "" { bloodql.complete.written(kind, g.name) } else { "" } }
+}
+
+priv fn column_of(d: bloodql.diagram.Diagram, node: u64, name: str, kind: bloodql.db.Kind) -> bool {
+    for f in d.nodes[node].fields {
+        if bloodql.complete.same(f.name, name) { return true }
+        // Parts of a nested column are columns of their own.
+        if kind == .ClickHouse && std.text.starts_with(f.name, "$name.") { return true }
+    }
+    let w = std.text.lower(name)
+    match kind {
+        .Postgres => one_of(w, " ctid xmin xmax cmin cmax tableoid oid ")
+        .Sqlite => one_of(w, " rowid _rowid_ oid ")
+        .ClickHouse => name.byte(0) == '_'
+        _ => false
+    }
+}
+
+/// The names in one statement that the database does not have. `text` is everything around it, which may make tables itself.
+pub fn names(kind: bloodql.db.Kind, sql: str, text: str, d: bloodql.diagram.Diagram, has: bloodql.catalog.Contents) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    if sql.len() > LONGEST || has.objects.len() == 0 { return move out }
+    let .Some(s) = read(sql, kind, d) else { return move out }
+    let n = s.all.len()
+    for (schema_at, i) in s.tables {
+        if out.len() >= MOST { return move out }
+        let table = bloodql.complete.bare(s.all[i].text)
+        let schema = ""
+        if schema_at is .Some(k) {
+            schema = bloodql.complete.bare(s.all[k].text)
+            // One more name before the schema is another database.
+            if inside_engine(schema) || (k >= 1 && at(s, k - 1, ".")) { continue }
+            if !has_name(has.schemas, schema) {
+                if kind == .Postgres && !made(text, schema) {
+                    let g = Guess {}
+                    for one in has.schemas { consider(mut g, schema, one) }
+                    out.push(spot(s, k, "There is no schema $schema.", g, kind))
+                }
+                continue
+            }
+        } else if has_name(s.own, table) || one_of(std.text.lower(table), " dual ") || std.text.starts_with(std.text.lower(table), "pg_") || std.text.starts_with(std.text.lower(table), "sqlite_") { continue }
+        let there = bloodql.complete.node_of(d, schema, table) is .Some(_)
+        if !there { for o in has.objects { if bloodql.complete.same(o.name, table) && (schema == "" || bloodql.complete.same(o.schema, schema)) { there = true; break } } }
+        if there || made(text, table) { continue }
+        let g = Guess {}
+        for o in has.objects { if o.form != .Other && (schema == "" || bloodql.complete.same(o.schema, schema)) { consider(mut g, table, o.name) } }
+        out.push(spot(s, i, if schema == "" { "There is no table $table." } else { "$schema has no table $table." }, g, kind))
+    }
+    // Only a statement that reads nothing else can be judged by its bare names.
+    let selects = 0u64
+    for i in 0..n { if low(s, i) == "select" { selects += 1 } }
+    let bare_too = s.whole && s.sources.len() > 0 && selects <= 1 && !one_of(low(s, 0), " with ") && !(kind == .ClickHouse && std.text.contains(sql, "->"))
+    let quiet = false
+    for i in 0..n {
+        if out.len() >= MOST { return move out }
+        let w = low(s, i)
+        if kind == .ClickHouse && one_of(w, " settings format ") { quiet = true }
+        if s.used[i] || !named(s, i) || (i > 0 && at(s, i - 1, ".")) { continue }
+        let owner = bloodql.complete.bare(s.all[i].text)
+        if at(s, i + 1, ".") {
+            if !named(s, i + 2) || at(s, i + 3, "(") || at(s, i + 3, ".") { continue }
+            let column = bloodql.complete.bare(s.all[i + 2].text)
+            if has_name(s.own, owner) { continue }
+            let mine = 0u64
+            let fine = false
+            let g = Guess {}
+            for one in s.sources {
+                if !bloodql.complete.same(if one.alias != "" { one.alias } else { one.table }, owner) { continue }
+                mine += 1
+                if one.node is .Some(k) {
+                    if column_of(d, k, column, kind) { fine = true } else { for f in d.nodes[k].fields { consider(mut g, column, f.name) } }
+                } else { fine = true }
+            }
+            if mine > 0 {
+                if !fine { out.push(spot(s, i + 2, "$owner has no column $column.", g, kind)) }
+                continue
+            }
+            // A name in front of a point that nothing here has.
+            if kind == .ClickHouse || s.sources.len() == 0 || one_of(std.text.lower(owner), " excluded new old inserted deleted ") || has_name(has.schemas, owner) || inside_engine(owner) { continue }
+            let elsewhere = false
+            for k in 0..n { if k != i && named(s, k) && !at(s, k + 1, ".") && !(k > 0 && at(s, k - 1, ".")) && bloodql.complete.same(bloodql.complete.bare(s.all[k].text), owner) { elsewhere = true; break } }
+            if elsewhere { continue }
+            for one in s.sources { consider(mut g, owner, if one.alias != "" { one.alias } else { one.table }) }
+            out.push(spot(s, i, "Nothing here is called $owner.", g, kind))
+            continue
+        }
+        if !bare_too || quiet || at(s, i + 1, "(") || one_of(w, PLAIN) || i == 0 { continue }
+        if kind == .Sqlite && s.all[i].part == .Name { continue }
+        let p: view bloodql.complete.Word = s.all[i - 1]
+        let before = low(s, i - 1)
+        // A cast, a kind before its text, a variable, and another name for what is before it.
+        if std.text.starts_with(p.text, ":") || std.text.starts_with(p.text, "@") || std.text.starts_with(p.text, "$$") || one_of(before, " as collate over using ") || (before == "(" && s.owner[i] == "extract") { continue }
+        if i + 1 < n && s.all[i + 1].part == .Text { continue }
+        if named(s, i - 1) || p.part == .Text || p.part == .Number || p.part == .Hole || p.text == ")" || p.text == "]" || one_of(before, " end null true false ") { continue }
+        if has_name(s.own, owner) { continue }
+        let fine = false
+        let g = Guess {}
+        for one in s.sources {
+            if bloodql.complete.same(one.alias, owner) || bloodql.complete.same(one.table, owner) { fine = true }
+            if one.node is .Some(k) { if column_of(d, k, owner, kind) { fine = true } else { for f in d.nodes[k].fields { consider(mut g, owner, f.name) } } }
+        }
+        if !fine { for k in 1..n { if k != i && !s.used[k] && gives(s, k) && bloodql.complete.same(bloodql.complete.bare(s.all[k].text), owner) { fine = true; break } } }
+        if !fine { out.push(spot(s, i, if s.sources.len() == 1 { "${s.sources[0].table} has no column $owner." } else { "No table here has a column $owner." }, g, kind)) }
+    }
+    out
+}
+
+/// Whether a word gives a name to what is before it, without `as`.
+priv fn gives(s: Seen, k: u64) -> bool {
+    if !named(s, k) { return false }
+    let p: view bloodql.complete.Word = s.all[k - 1]
+    named(s, k - 1) || p.part == .Text || p.part == .Number || p.part == .Hole || p.text == ")" || p.text == "]" || one_of(low(s, k - 1), " end null true false ")
+}
+
+/// Whether the text makes something with this name, in this statement or in another one.
+priv fn made(text: str, name: str) -> bool {
+    let all = std.text.lower(text)
+    if !std.text.contains(all, "create ") && !std.text.contains(all, "into ") && !std.text.contains(all, "attach ") && !std.text.contains(all, "rename ") { return false }
+    let small = std.text.lower(name)
+    for before in ["table ", "view ", "exists ", "into ", "schema ", "dictionary ", "sequence ", "as ", "to ", "\"", "`", "."] { if std.text.contains(all, "$before$small") { return true } }
+    false
+}
+
+/// The rows a change would touch, as a query that counts them. It stops at `most`, since more than that is simply a lot.
+/// Nothing when the change is not simple enough to be sure.
+pub fn counted(sql: str, kind: bloodql.db.Kind, most: u64) -> str {
+    let all = bloodql.complete.words(sql, kind)
+    let n = all.len()
+    if n < 3 { return "" }
+    let w: Vec<str> = []
+    for one in all { w.push(std.text.lower(one.text)) }
+    let from = 0u64
+    // The table, and the first word after it.
+    let (table, after) = (0u64, 0u64)
+    let limited = false
+    let stop = n
+    let deep = 0i64
+    let where = 0u64
+    let set = 0u64
+    let i = 1u64
+    if w[0] == "alter" {
+        // How ClickHouse writes it.
+        if kind != .ClickHouse || w[1] != "table" { return "" }
+        from = 2
+        while i < n && w[i] != "update" && w[i] != "delete" { i += 1 }
+        after = std.num.min<u64>(i, n)
+        let k = 3u64
+        while k < after { if w[k] == "on" { after = k }; k += 1 }
+        if i >= n { return "" }
+    } else if w[0] == "delete" {
+        if w[1] != "from" { return "" }
+        from = 2
+    } else if w[0] == "update" {
+        from = 1
+        while from < n && one_of(w[from], " low_priority ignore ") { from += 1 }
+        if w[from] == "or" { from += 2 }
+    } else { return "" }
+    table = from
+    let _ = table
+    while i < n {
+        if w[i] == "(" { deep += 1 }
+        if w[i] == ")" { deep -= 1 }
+        if deep == 0 {
+            if w[i] == "returning" || w[i] == ";" || w[i] == "settings" { stop = i; break }
+            if where == 0 && one_of(w[i], " join using ") { return "" }
+            if w[i] == "from" && i > 1 && where == 0 && !(i >= 2 && w[i - 1] == "distinct") { return "" }
+            if w[i] == "," && set == 0 && where == 0 && w[0] != "alter" { return "" }
+            if w[i] == "set" && set == 0 { set = i }
+            if w[i] == "where" && where == 0 { where = i }
+            if w[i] == "limit" { limited = true }
+        }
+        i += 1
+    }
+    if deep != 0 { return "" }
+    if w[0] == "update" { if set == 0 { return "" }; after = set } else if w[0] == "delete" { after = if where != 0 { where } else { stop } }
+    if from >= after { return "" }
+    // A cursor is a place in a session, and nothing to count with.
+    if where != 0 && where + 1 < n && w[where + 1] == "current" { return "" }
+    let tail = if where != 0 && where < stop { " ${sql[all[where].from..all[stop - 1].to]}" } else if w[0] == "delete" && limited { return "" } else { "" }
+    let source = sql[all[from].from..all[after - 1].to].clone()
+    "select count(*) from (select 1 as one from $source$tail${if limited { "" } else { " limit ${most + 1}" }}) as counted"
+}

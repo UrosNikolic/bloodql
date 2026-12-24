@@ -1,0 +1,54 @@
+namespace bloodql.explain
+
+/// Real plans of many shapes, and every step in them must have words.
+@tag("lab")
+test "EXPLAIN-11 every step of real plans is explained" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio } {
+        let common: Vec<str> = [
+            "select * from orders where id = 7", "select id from orders where id between 5 and 9", "select count(*) from orders", "select customer_id, count(*), sum(total) from orders group by customer_id order by 2 desc limit 5",
+            "select distinct status from orders", "select o.id, c.name from orders o join customers c on c.id = o.customer_id where c.country = 'DE'", "select o.id, c.name from orders o left join customers c on c.id = o.customer_id order by o.total limit 9",
+            "select name from customers c where exists (select 1 from orders o where o.customer_id = c.id)", "select name from customers c where not exists (select 1 from orders o where o.customer_id = c.id)", "select name from customers where id in (select customer_id from orders where total > 100)",
+            "select id, row_number() over (partition by customer_id order by total) from orders", "select id from orders union select id from customers", "select id from orders union all select id from customers limit 5",
+            "select id from orders except select id from customers", "select id from orders intersect select id from customers", "select 1", "select * from (select customer_id, count(*) n from orders group by customer_id) x where n > 3", "select id from orders order by id limit 5 offset 100",
+            "select max(id), min(total) from orders", "select a.id from orders a join orders b on a.id = b.id + 1", "select * from orders where id = 1 or id = 9 or total = 3",
+        ]
+        let more: Vec<str> = ["with recursive n(i) as (select 1 union all select i + 1 from n where i < 9) select * from n", "with x as (select * from orders where total > 5) select count(*) from x a join x b on a.id = b.id"]
+        let missing: Vec<str> = []
+        let seen = 0u64
+        for (kind, engine, link, password) in [
+            (bloodql.db.Kind.Postgres, 0u32, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
+            (.MySql, 3, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"), (.MySql, 3, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"),
+            (.ClickHouse, 4, "host='127.0.0.1' port='56424' dbname='shop' user='default' sslmode='disable'", "lab-only"), (.ClickHouse, 4, "host='127.0.0.1' port='56426' dbname='shop' user='default' sslmode='disable'", "lab-only"),
+            (.Sqlite, 1, "file:bloodql-steps?mode=memory&cache=shared", ""),
+        ] {
+            let s = bloodql.db.Engines.open(engine, link, password, "", "", "")
+            defer bloodql.db.Engines.close(s)
+            if kind == .Sqlite { for sql in ["create table customers (id integer primary key, name text, country text)", "create table orders (id integer primary key, customer_id int, status text, total int)"] { done(s, .Plain, sql) } }
+            let list = common.clone()
+            if kind != .ClickHouse { for one in more { list.push(one.clone()) } }
+            if kind == .ClickHouse { for one in ["select customer_id, count() from orders group by customer_id with totals", "select id from orders limit 1 by customer_id", "select arrayJoin([1, 2, 3])", "select number from numbers(5) order by number with fill"] { list.push(one.clone()) } }
+            if kind == .Postgres { for one in ["insert into orders select * from orders where false", "update orders set total = 1 where id = 1", "delete from orders where id = 1", "select * from generate_series(1, 5) i", "select unnest(array[1, 2])", "select * from (values (1), (2)) v", "select * from orders where id = 1 for update", "select customer_id, status, count(*) from orders group by grouping sets ((customer_id), (status))"] { list.push(one.clone()) } }
+            for sql in list {
+                // Older ones know no inner query that depends on the outer row, and all want to hear which union it is.
+                if kind == .ClickHouse && (has(sql, "exists") || has(sql, "union select")) { continue }
+                assert bloodql.db.run(s, 3, .Read, 0, [bloodql.db.Statement.of("${before(sql, kind, false)}$sql")])
+                let r = bloodql.db.wait()
+                let p = bloodql.plan_of(r, kind)
+                bloodql.db.Engines.free(r.handle)
+                let .Some(p) = p else { missing.push("$link NO PLAN $sql ${r.failure.message}"); continue }
+                for one in p.steps { seen += 1; let said = what_is(kind, one); if said == "" { missing.push("$engine ${one.name} | ${one.about}") } else { assert said.ends_with(".") } }
+            }
+        }
+        for one in missing { std.sys.Stdio.eprintln(one) }
+        assert missing.len() == 0 && seen > 400
+    }
+}
+
+test "EXPLAIN-12 a step is explained with its own table and index" {
+    let all = ""
+    for (kind, name, about) in [
+        (bloodql.db.Kind.Postgres, "Parallel Seq Scan", "orders o"), (.Postgres, "Index Scan", "orders o using orders_pkey"), (.Postgres, "Hash Join, anti", ""), (.Postgres, "Something New", ""),
+        (.MySql, "Table scan", "orders"), (.MySql, "Table scan", "<temporary>"), (.MySql, "Nested loop left join", ""), (.ClickHouse, "ReadFromMergeTree", "shop.orders"), (.Sqlite, "Search", "orders USING INTEGER PRIMARY KEY (rowid=?)"),
+    ] { all.push("${what_is(kind, Step { depth: 0, name: name.clone(), about: about.clone() })}\n") }
+    assert all == "Reads orders from start to end and keeps the rows that fit. Several workers share this.\nFinds places in orders_pkey and fetches each row from orders.\nPuts the rows of one side into a table in memory, then looks up every row of the other side in it. Only keeps rows that have no partner.\n\nReads orders from start to end.\nReads the rows that a step below kept for a moment.\nRuns the second step below once for every row of the first. Quick for few rows, slow for many. Rows of the first side stay even without a partner.\nReads the needed columns of shop.orders, in blocks of usually 8,192 rows. The order of the table decides which blocks can be left out.\nGoes straight to the rows of orders by their key.\n"
+}

@@ -1,4 +1,4 @@
-#include "flow.h"
+#include "read.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -192,7 +192,7 @@ static bool csv_row(Flow *f, const Result *r) {
     return true;
 }
 
-static void json_text(Buf *o, const char *p, size_t n) {
+void json_text(Buf *o, const char *p, size_t n) {
     static const char hex[] = "0123456789abcdef";
     buf_add(o, "\"", 1);
     size_t from = 0;
@@ -214,7 +214,7 @@ static void json_text(Buf *o, const char *p, size_t n) {
 }
 
 // Steps over one JSON value, or returns NULL when it is none.
-static const char *json_over(const char *p, const char *end, int deep) {
+const char *json_over(const char *p, const char *end, int deep) {
     while (p < end && isspace((unsigned char)*p)) p++;
     if (p >= end || deep > 200) return NULL;
     if (*p == '"') {
@@ -247,7 +247,7 @@ static const char *json_over(const char *p, const char *end, int deep) {
     return plain_number(from, (size_t)(p - from)) ? p : NULL;
 }
 
-static bool is_json(const char *p, size_t n) {
+bool is_json(const char *p, size_t n) {
     const char *stop = json_over(p, p + n, 0);
     while (stop && stop < p + n && isspace((unsigned char)*stop)) stop++;
     return stop == p + n;

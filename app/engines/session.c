@@ -1,4 +1,4 @@
-#include "flow.h"
+#include "script.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -234,6 +234,8 @@ static void *session_main(void *arg) {
         if (s->conn || s->engine->open(s, r)) {
             // An empty request only connects, which is how a connection is tested.
             if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            else if (q->load && q->statements == 1) script_run(s, q, r);
+            else if (q->load) load_run(s, q, r);
             else if (q->statements) s->engine->run(s, q, r);
         }
         r->micros = now_micros() - s->began;
@@ -356,12 +358,9 @@ static uint32_t read_u32(const char *p) {
 // `block` holds the statements one after another, in little-endian. Each has its length, its SQL
 // and a zero byte, how many rows it must change (-1 for any), how many values it takes, and for
 // each value its length (-1 for null), its text and a zero byte.
-static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len, Flow *flow) {
+static Request *unpacked(uint64_t ticket, uint32_t statements, const uint8_t *block, size_t len) {
     Request *q = must(calloc(1, sizeof *q));
-    q->flow = flow;
     q->ticket = ticket;
-    q->flags = flags;
-    q->max_rows = max_rows;
     q->statements = statements;
     q->block = copy_bytes(block, len);
     q->list = must(calloc(statements ? statements : 1, sizeof *q->list));
@@ -389,10 +388,24 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
             p += (size_t)size + 1;
         }
     }
+    return q;
+bad:
+    free_request(q);
+    return NULL;
+}
+
+static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len, Flow *flow, bool load) {
+    Request *q = unpacked(ticket, statements, block, len);
+    if (!q) { if (flow) flow_free(flow); return 0; }
+    q->flow = flow;
+    q->load = load;
+    q->flags = flags;
+    q->max_rows = max_rows;
     pthread_mutex_lock(&all);
     Session *s = find(id);
     if (s) {
         pthread_mutex_lock(&s->lock);
+        if (load) s->seen_rows = s->seen_bytes = 0;
         if (flow) {
             flow->seen_rows = &s->seen_rows;
             flow->seen_bytes = &s->seen_bytes;
@@ -406,13 +419,12 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
     }
     pthread_mutex_unlock(&all);
     if (s) return 1;
-bad:
     free_request(q);
     return 0;
 }
 
 uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len) {
-    return request(id, ticket, flags, max_rows, statements, block, len, NULL);
+    return request(id, ticket, flags, max_rows, statements, block, len, NULL, false);
 }
 
 // `look` is the letter between the values of a CSV, or zero for the usual one, and 256 more for one without a header.
@@ -435,7 +447,37 @@ static Flow *made(uint32_t form, uint32_t engine, const uint8_t *path, size_t pa
 uint32_t bql_run_to(uint64_t id, uint64_t ticket, const uint8_t *block, size_t len, uint32_t form, uint32_t engine,
                     const uint8_t *path, size_t path_len, const uint8_t *name, size_t name_len, const uint32_t *columns, size_t wide, uint32_t look, const uint8_t *head, size_t head_len) {
     Flow *flow = made(form, engine, path, path_len, name, name_len, columns, wide, look, head, head_len);
-    return flow ? request(id, ticket, BQL_READ_ONLY, 0, 1, block, len, flow) : 0;
+    return flow ? request(id, ticket, BQL_READ_ONLY, 0, 1, block, len, flow, false) : 0;
+}
+
+// Brings the rows of a file into a table, with the four statements that are described in `load.c`, or runs a file of
+// SQL, with one that says which.
+uint32_t bql_load(uint64_t id, uint64_t ticket, uint32_t statements, const uint8_t *block, size_t len) {
+    return request(id, ticket, 0, 0, statements, block, len, NULL, true);
+}
+
+static void *look_main(void *arg) {
+    Request *q = arg;
+    uint64_t began = now_micros();
+    Result *r = look_at(&q->list[0]);
+    r->ticket = q->ticket;
+    r->micros = now_micros() - began;
+    free_request(q);
+    deliver(r);
+    return NULL;
+}
+
+// Looks at a file without any database. The answer comes with session 0.
+uint32_t bql_look(uint64_t ticket, const uint8_t *block, size_t len) {
+    Request *q = unpacked(ticket, 1, block, len);
+    if (!q) return 0;
+    pthread_t thread;
+    if (q->list[0].params < 7 || pthread_create(&thread, NULL, look_main, q) != 0) {
+        free_request(q);
+        return 0;
+    }
+    pthread_detach(thread);
+    return 1;
 }
 
 // How many rows and bytes a file has so far.

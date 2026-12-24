@@ -1,5 +1,6 @@
 // MySQL's own protocol, written from its public description. One statement is sent at a time, and
 // the server is never told that it may run several from one text.
+#include "load.h"
 #include "wire.h"
 
 #include <ctype.h>
@@ -812,4 +813,74 @@ static void mysql_run(Session *s, Request *q, Result *r) {
     if (mysql_open(s, r)) attempt(s, q, r);
 }
 
-const Engine mysql_engine = { mysql_open, mysql_run, mysql_close, mysql_cancel };
+// ---- rows from a file
+
+static bool mysql_load_begin(Session *s, Load *l, Result *r) {
+    Conn *c = s->conn;
+    if (s->open) {
+        result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
+        return false;
+    }
+    // A single command may not be longer than the server says.
+    Statement ask = { .sql = "SELECT @@max_allowed_packet", .expected = -1 };
+    Request q = { .flags = BQL_READ_ONLY };
+    Result *said = result_new();
+    if (one(s, &q, &ask, said) && said->rows == 1 && said->text.len > 1) l->largest = strtoull(said->text.data + 1, NULL, 10);
+    result_drop(said);
+    load_names(l, &l->other, "INSERT INTO ");
+    buf_say(&l->other, " VALUES ");
+    if (l->largest > l->other.len + 1024) l->largest -= l->other.len + 1024;
+    if (*l->before && !simple(c, r, l->before)) return false;
+    l->made = *l->before;
+    // Everything is checked strictly, and a backslash always means the same.
+    if (simple(c, r, "SET @bql_mode = @@SESSION.sql_mode, SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'") && simple(c, r, "START TRANSACTION")) return true;
+    if (l->made && *l->undo && !c->dead) simple(c, NULL, l->undo);
+    return false;
+}
+
+static bool mysql_load_send(Session *s, Load *l, Result *r) {
+    Conn *c = s->conn;
+    size_t head = l->other.len, from = l->starts[l->from], n = l->starts[l->from + l->many] - from;
+    // The packet of a command begins with one byte that says what it is. The comma after the last row stays away.
+    l->space.len = 0;
+    buf_add(&l->space, "\3", 1);
+    buf_add(&l->space, l->other.data, head);
+    buf_add(&l->space, l->rows.data + from, n - 1);
+    c->next = 0;
+    l->fatal = true;
+    if (!transmit(c, l->space.data, l->space.len) || !receive(c)) { lost(c, r); return false; }
+    if (kind(c) != 0xff) return true;
+    unsigned code = complain(c, r, NULL);
+    // What is wrong with one row, by its number in the documentation.
+    static const unsigned rows[] = { 1022, 1048, 1062, 1169, 1216, 1264, 1265, 1292, 1364, 1366, 1367, 1406, 1411, 1416, 1425, 1452, 1525, 1526, 1586, 1644, 1690, 3140, 3141, 3156, 3157, 3617, 3819, 3903, 4025, 4078 };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) if (rows[i] == code) l->fatal = false;
+    const char *at = NULL;
+    for (const char *p = r->error; (p = strstr(p, " at row ")); p += 8) at = p;
+    if (at && code != 1062) {
+        l->fault = strtoll(at + 8, NULL, 10) - 1;
+        // The number of the row in our block means nothing to a person.
+        r->error[at - r->error] = 0;
+    }
+    return false;
+}
+
+static bool mysql_load_end(Session *s, Load *l, Result *r, bool keep) {
+    Conn *c = s->conn;
+    if (c->dead) {
+        // The server takes the rows back by itself, and a new table has to go another way.
+        if (!l->made || !*l->undo) return false;
+        Result *said = result_new();
+        mysql_close(s);
+        if (mysql_open(s, said)) simple(s->conn, NULL, l->undo);
+        result_drop(said);
+        return false;
+    }
+    bool ok = simple(c, keep ? r : NULL, keep ? "COMMIT" : "ROLLBACK") || (!keep && !c->dead && simple(c, NULL, "ROLLBACK"));
+    if (!c->dead) simple(c, NULL, "SET SESSION sql_mode = @bql_mode");
+    if (!(ok && keep) && l->made && *l->undo && !c->dead) simple(c, NULL, l->undo);
+    return ok && keep;
+}
+
+const Loader mysql_loader = { 4 << 20, 100000, mysql_load_begin, mysql_load_send, mysql_load_end, one, NULL };
+
+const Engine mysql_engine = { mysql_open, mysql_run, mysql_close, mysql_cancel, .loader = &mysql_loader };

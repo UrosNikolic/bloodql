@@ -75,8 +75,8 @@ const char *reaches_out(const char *sql, char engine) {
             p = over_quote(p, engine == 'c');
             from++;
             n = p > from ? (size_t)(p - from) - 1 : 0;
-            // A name spelled with codes instead of letters has no business in a query that only reads.
-            if (engine == 'c' && memchr(from, '\\', n)) return no;
+            // Spelled with codes instead of letters, the name of a function could be any of them.
+            if (engine == 'c' && memchr(from, '\\', n) && *over_space(p, engine) == '(') return no;
         } else if (*p == '$' && engine != 'm') {
             const char *mark = p + 1;
             while (letter(*mark) || isdigit((unsigned char)*mark)) mark++;

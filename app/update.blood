@@ -136,6 +136,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
+        if bring_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if job_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if desk_waiting(s, done.session, ticket) is .Some(i) {
             // A tab behind this one gets its answer as if it were on screen.
@@ -363,7 +364,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     fit_reading(mut s)
     if s.again && !still_reading(s) { s.again = false; if s.problem == "" { tell(mut s, "Up to date") } }
     // What was over quickly was watched, so its card leaves by itself. The others wait for somebody to come back.
-    for i in 0..s.jobs.len() { if s.jobs[i].state == .Done && !s.jobs[i].leaves && s.jobs[i].micros < LONG_JOB { s.jobs[i].leaves = true; c.after(std.time.millis(12_000), .JobOver(s.jobs[i].id)) } }
+    for i in 0..s.jobs.len() { if s.jobs[i].state == .Done && !s.jobs[i].leaves && !keeps_list(s.jobs[i]) && s.jobs[i].micros < LONG_JOB { s.jobs[i].leaves = true; c.after(std.time.millis(12_000), .JobOver(s.jobs[i].id)) } }
     // Long enough to read, and longer when it can be taken back.
     if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else { 2_400 }), .UndoneOver(u.number)) } }
     // The slowest step may be further down than what fits.
@@ -510,8 +511,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Test => test_form(mut s)
         .SaveForm => save_form(mut s)
-        .Fill { slot, text } => if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
-        .Choose { what, at } => if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
+        .Fill { slot, text } => if s.bring is .Some(_) { bring_filled(mut s, slot, text) } else if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
+        .Choose { what, at } => if s.bring is .Some(_) { change_bring(mut s) { mut b => b.skip = at == 1 } } else if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
         .PlanOpen => { open_plan(mut s); know_mail(mut s); told_times(mut s) }
         .PlanSave => save_plan(mut s)
         .PlanGone => drop_plan(mut s)
@@ -695,6 +696,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Switcher => if s.connections.len() == 0 { react(mut s, .Connections, mut c) } else { open_switcher(mut s); c.after(std.time.Duration { ns: 0 }, .FocusMenu) }
         .MenuClose => { close_menu(mut s, mut c) }
         .MenuStep(by) => menu_move(mut s, by)
+        .MenuWheel(by) => menu_wheel(mut s, by)
+        .MenuType(text) => menu_type(mut s, text)
         .MenuEnter => { if s.pop is .Some(p) { if p.at is .Some(i) { react(mut s, .MenuPick(i), mut c) } } }
         .MenuPick(i) => {
             let .Some(p) = s.pop else { return }
@@ -749,6 +752,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .SendColumn(i) => send_column(mut s, i)
         .SendGo => send_go(mut s)
         .SendWheel(dx, dy) => send_wheel(mut s, dx, dy)
+        .Bring(step) => bring_step(mut s, step, mut c)
         .JobOver(id) => close_job(mut s, id)
         .JobStep => look_at_jobs(mut s)
         .JobStop(id) => stop_job(mut s, id)
@@ -841,6 +845,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Close => {
             if s.leaving is .Some(l) { if !l.going { s.leaving = .None }; return }
             if s.rewind is .Some(_) { s.rewind = .None; c.after(std.time.Duration { ns: 0 }, .FocusCode); return }
+            if s.misfits is .Some(_) { s.misfits = .None; return }
+            if s.bring is .Some(_) { s.bring = .None; c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
             if s.send is .Some(_) { s.send = .None; c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
             if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
@@ -1188,8 +1194,10 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
 
 /// Gives the keyboard back to where it was.
 priv fn close_menu(mut s: State, mut c: ui.Cmds<Msg>) {
-    let .Some(p) = s.pop else { return }
+    let .Some(p) = s.pop.clone() else { return }
     s.pop = .None
+    // What lies behind a sheet must not be typed into.
+    if covered(s) { return }
     if s.screen == .Data { c.after(std.time.Duration { ns: 0 }, .FocusTable) } else if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, if p.about == .Cell || p.about == .CopyForm { .FocusTable } else { .FocusCode }) }
 }
 

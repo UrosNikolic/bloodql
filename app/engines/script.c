@@ -1,0 +1,339 @@
+// Takes a file of SQL apart and runs it. It knows quotes, comments, the bodies of functions and triggers, the
+// delimiters of MySQL, and the rows that pg_dump writes between statements.
+#include "script.h"
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+enum { M_PLAIN, M_LINE = '-', M_BLOCK = '*', M_TAG = '$' };
+
+static bool letter(char c) { return isalnum((unsigned char)c) || c == '_' || (unsigned char)c >= 128; }
+
+bool is_word(const char *p, const char *word) { size_t n = strlen(word); return !strncasecmp(p, word, n) && !letter(p[n]); }
+
+static void afresh(Script *c) {
+    c->at = c->begin = c->letters = 0;
+    c->mode = M_PLAIN;
+    c->deep = c->parens = c->blocks = c->words = 0;
+    c->slash = c->solid = c->trigger = c->routine = c->ended = false;
+    *c->word = 0;
+}
+
+// The word that just ended, which can open or close the body of a routine.
+static void word_over(Script *c) {
+    if (!c->letters) return;
+    c->word[c->letters < sizeof c->word ? c->letters : sizeof c->word - 1] = 0;
+    c->letters = 0;
+    c->words++;
+    const char *w = c->word;
+    if (c->words == 1) c->begun = !strcasecmp(w, "create");
+    else if (c->begun && c->words <= 6) {
+        if (c->engine == 's' && !strcasecmp(w, "trigger")) c->trigger = true;
+        if (c->engine == 'p' && (!strcasecmp(w, "function") || !strcasecmp(w, "procedure"))) c->routine = true;
+    }
+    c->ended = !strcasecmp(w, "end");
+    if (!c->routine) return;
+    if (!strcasecmp(w, "begin") || (c->blocks && !strcasecmp(w, "case"))) c->blocks++;
+    else if (c->ended && c->blocks) c->blocks--;
+}
+
+// What stands between the rows of a COPY and the next statement.
+static size_t take_rows(Script *c, char *data, size_t n, bool last) {
+    // The rows end with a line that is only a backslash and a point.
+    char *p = data, *end = data + n;
+    while (p < end) {
+        char *stop = memchr(p, '\n', (size_t)(end - p));
+        if (!stop) { if (!last) break; stop = end - 1; }
+        size_t len = (size_t)(stop - p) + 1;
+        if (p[0] == '\\' && len >= 2 && p[1] == '.' && (len <= 3 || (len == 4 && p[2] == '\r'))) {
+            if (!c->data(c, data, (size_t)(p - data), true)) c->src->stopped = true;
+            c->copying = false;
+            c->line++;
+            return (size_t)(stop + 1 - data);
+        }
+        c->line++;
+        p = stop + 1;
+    }
+    if (p > data || last) if (!c->data(c, data, (size_t)(p - data), last)) c->src->stopped = true;
+    if (last) c->copying = false;
+    return (size_t)(p - data);
+}
+
+static bool hand(Script *c, char *data, size_t from, size_t to) {
+    while (to > from && isspace((unsigned char)data[to - 1])) to--;
+    char kept = data[to];
+    data[to] = 0;
+    bool more = c->statement(c, data + from, to - from, c->first);
+    data[to] = kept;
+    if (!more) c->src->stopped = true;
+    return more;
+}
+
+size_t script_take(Script *c, char *data, size_t n, bool last) {
+    size_t used = 0;
+    if (!*c->ends) { strcpy(c->ends, ";"); c->line = 1; }
+    while (used < n && !c->src->stopped) {
+        if (c->copying) {
+            size_t k = take_rows(c, data + used, n - used, last);
+            used += k;
+            if (c->copying) return used;
+            afresh(c);
+            continue;
+        }
+        char *from = data + used;
+        size_t left = n - used, i = c->at;
+        bool found = false;
+        // A few letters ahead are looked at, so the last ones wait for what follows them.
+        size_t ahead = last ? 0 : 80;
+        for (; i + ahead < left; i++) {
+            char p = from[i], q = i + 1 < left ? from[i + 1] : 0;
+            if (p == '\n') c->line++;
+            if (c->mode == M_LINE) { if (p == '\n') c->mode = M_PLAIN; continue; }
+            if (c->mode == M_BLOCK) {
+                if (p == '*' && q == '/') { i++; if (!--c->deep) c->mode = M_PLAIN; }
+                else if (p == '/' && q == '*' && c->engine == 'p') { i++; c->deep++; }
+                continue;
+            }
+            if (c->mode == M_TAG) {
+                size_t k = strlen(c->tag);
+                if (p == '$' && i + k <= left && !memcmp(from + i, c->tag, k)) { i += k - 1; c->mode = M_PLAIN; }
+                continue;
+            }
+            if (c->mode) {
+                if (p == '\\' && c->slash) { if (q == '\n') c->line++; i++; }
+                else if (p == c->mode) c->mode = M_PLAIN;
+                continue;
+            }
+            bool fresh = !c->solid;
+            if (fresh) {
+                if (isspace((unsigned char)p)) continue;
+                // These lines are for the program that usually reads the file.
+                bool meta = (c->engine == 'p' && p == '\\') || (c->engine == 'm' && !strncasecmp(from + i, "delimiter", 9 < left - i ? 9 : left - i) && left - i > 9 && isblank((unsigned char)from[i + 9]));
+                if (meta) {
+                    char *stop = memchr(from + i, '\n', left - i);
+                    if (!stop) { if (!last) break; stop = from + left; }
+                    size_t len = (size_t)(stop - from) - i;
+                    c->first = c->line;
+                    if (c->engine == 'm') {
+                        char *w = from + i + 9;
+                        while (w < stop && isspace((unsigned char)*w)) w++;
+                        size_t k = 0;
+                        for (; w < stop && !isspace((unsigned char)*w) && k < sizeof c->ends - 1; w++) c->ends[k++] = *w;
+                        c->ends[k] = 0;
+                        if (!k) strcpy(c->ends, ";");
+                    } else if (!hand(c, from, i, i + len)) return used;
+                    used += i + len;
+                    afresh(c);
+                    found = true;
+                    break;
+                }
+            }
+            if (letter(p)) {
+                if (fresh) { c->solid = true; c->begin = i; c->first = c->line; }
+                if (c->letters < sizeof c->word - 1) c->word[c->letters] = p;
+                c->letters++;
+                continue;
+            }
+            char before = c->letters == 1 ? c->word[0] : 0;
+            word_over(c);
+            if ((p == '-' && q == '-' && (c->engine != 'm' || i + 2 >= left || (unsigned char)from[i + 2] <= ' ')) || (p == '#' && (c->engine == 'm' || (c->engine == 'c' && (q == ' ' || q == '!'))))) { c->mode = M_LINE; i += p == '-'; continue; }
+            if (p == '/' && q == '*') {
+                // What MySQL keeps in such a comment is run.
+                if (c->engine == 'm' && i + 2 < left && from[i + 2] == '!' && fresh) { c->solid = true; c->begin = i; c->first = c->line; }
+                c->mode = M_BLOCK;
+                c->deep = 1;
+                i++;
+                continue;
+            }
+            size_t k = strlen(c->ends);
+            bool open = c->parens > 0 || c->blocks > 0 || (c->trigger && !c->ended);
+            if (p == *c->ends && i + k <= left && !memcmp(from + i, c->ends, k) && !open) {
+                if (c->solid && !hand(c, from, c->begin, i)) return used;
+                used += i + k;
+                bool rows = c->copying;
+                afresh(c);
+                if (rows) {
+                    // The rows begin on the next line.
+                    while (used < n && data[used] != '\n') used++;
+                    if (used < n) { used++; c->line++; }
+                }
+                found = true;
+                break;
+            }
+            if (isspace((unsigned char)p)) continue;
+            if (fresh) { c->solid = true; c->begin = i; c->first = c->line; }
+            if (p != ';') c->ended = false;
+            if (c->engine == 'p') { if (p == '(') c->parens++; else if (p == ')' && c->parens) c->parens--; }
+            if (p == '\'' || p == '"' || (p == '`' && c->engine != 'p')) {
+                c->mode = p;
+                c->slash = c->engine == 'm' || c->engine == 'c' ? p != '`' || c->engine == 'c' : c->engine == 'p' && p == '\'' && (before | 32) == 'e';
+            } else if (p == '$' && (c->engine == 'p' || c->engine == 'c')) {
+                size_t e = i + 1;
+                while (e < left && e - i < sizeof c->tag - 2 && letter(from[e])) e++;
+                if (e < left && from[e] == '$' && !isdigit((unsigned char)q)) {
+                    memcpy(c->tag, from + i, e - i + 1);
+                    c->tag[e - i + 1] = 0;
+                    c->mode = M_TAG;
+                    i = e;
+                }
+            }
+        }
+        if (found) continue;
+        c->at = i;
+        if (!last) return used;
+        word_over(c);
+        // The last statement may do without its end.
+        if (c->mode == M_BLOCK || (c->mode && c->mode != M_LINE)) source_fail(c->src, "A quote or a comment that begins in this statement is never closed.");
+        if (c->src->problem) { c->src->line = c->first; return used; }
+        if (c->solid) hand(c, from, c->begin, left);
+        used = n;
+    }
+    return used;
+}
+
+// ---- running it
+
+typedef struct {
+    Session *s;
+    Request *q;
+    Result *r;
+    char engine;
+    // Everything goes in together, or each statement for itself with what fails left out.
+    bool skip, open;
+    uint64_t done, bads, failed;
+    Buf list;
+    bool dead;
+} Run;
+
+static bool raw_run(Run *u, const char *sql) {
+    Statement st = { .sql = sql, .expected = -1 };
+    // A script may ask for rows, which nobody looks at here.
+    Request q = { .max_rows = 1 };
+    return u->s->engine->loader->statement(u->s, &q, &st, u->r);
+}
+
+static bool failed(Run *u, const char *sql, size_t n, uint64_t line) {
+    Result *r = u->r;
+    if (r->status == BQL_LOST || r->status == BQL_CANCELLED || u->s->cancelled) return false;
+    u->failed++;
+    if (u->bads < 10000) {
+        u->bads++;
+        // Kept as texts that end with a zero byte, until everything is over.
+        char at[24];
+        buf_add(&u->list, at, (size_t)snprintf(at, sizeof at, "%llu", (unsigned long long)line) + 1);
+        size_t k = n > 300 ? 300 : n;
+        while (k && k < n && ((uint8_t)sql[k] & 0xC0) == 0x80) k--;
+        buf_add(&u->list, sql, k);
+        buf_add(&u->list, "", 1);
+        const char *why = r->error ? r->error : "This statement failed.";
+        buf_add(&u->list, why, strlen(why) + 1);
+    }
+    if (!u->skip) return false;
+    free(r->error);
+    r->error = NULL;
+    r->status = BQL_OK;
+    return true;
+}
+
+static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
+    Run *u = c->arg;
+    Session *s = u->s;
+    if (s->cancelled) return false;
+    s->seen_rows = u->done;
+    if (*sql == '\\') {
+        static const char *const fine[] = { "\\restrict", "\\unrestrict", "\\encoding", "\\echo", "\\pset", "\\timing", "\\set", "\\unset", "\\qecho" };
+        for (size_t i = 0; i < sizeof fine / sizeof *fine; i++) if (!strncmp(sql, fine[i], strlen(fine[i]))) return true;
+        result_fail(u->r, BQL_ERROR, "This line is a command for psql, and not SQL.");
+        return failed(u, sql, n, line);
+    }
+    bool ours = !u->skip && (u->engine == 'p' || u->engine == 's');
+    if (ours) {
+        // It all stays one transaction, also where the file has its own. SQLite only listens to a PRAGMA outside of one.
+        if (is_word(sql, "begin") || is_word(sql, "commit") || is_word(sql, "start transaction") || (is_word(sql, "end") && n < 20)) return true;
+        if (!u->open && !(u->engine == 's' && is_word(sql, "pragma"))) {
+            if (!raw_run(u, u->engine == 's' ? "BEGIN IMMEDIATE" : "BEGIN")) return false;
+            u->open = true;
+        }
+    }
+    bool rows = false;
+    if (u->engine == 'p' && is_word(sql, "copy")) {
+        const char *p = strcasestr(sql, "from stdin");
+        rows = p && !letter(p[10]);
+    }
+    if (rows) {
+        if (!s->engine->loader->copied(s, sql, 0, false, true, u->r)) {
+            // The rows of a table that is not there are read over.
+            if (!failed(u, sql, n, line)) return false;
+            u->dead = true;
+        }
+        c->copying = true;
+        c->first = line;
+        return true;
+    }
+    if (!raw_run(u, sql)) return failed(u, sql, n, line);
+    u->done++;
+    return true;
+}
+
+static bool some_rows(Script *c, const char *data, size_t n, bool done) {
+    Run *u = c->arg;
+    if (u->s->cancelled) return false;
+    if (u->dead) { if (done) u->dead = false; return true; }
+    if (u->s->engine->loader->copied(u->s, data, n, done, false, u->r)) { if (done) u->done++; return true; }
+    u->dead = !done;
+    return failed(u, "COPY", 4, c->first);
+}
+
+void script_run(Session *s, Request *q, Result *r) {
+    if (q->list[0].params < 6 || !s->engine->loader) { result_fail(r, BQL_ERROR, "This cannot be imported here."); return; }
+    if (s->open) { result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first."); return; }
+    Run u = { .s = s, .q = q, .r = r, .engine = s->engine == &pg_engine ? 'p' : s->engine == &sqlite_engine ? 's' : s->engine == &mysql_engine ? 'm' : 'c' };
+    u.skip = q->list[0].values[6] && *q->list[0].values[6] == '1';
+    Source *src = source_from(&q->list[0]);
+    Script c = { .engine = u.engine, .statement = one_statement, .data = some_rows, .arg = &u, .src = src };
+    src->form = FORM_SQL;
+    src->script = &c;
+    src->seen = &s->seen_bytes;
+    s->seen_rows = s->seen_bytes = 0;
+    bool read = source_read(src), ok = read && r->status == BQL_OK && !s->cancelled;
+    if (u.open) {
+        char *why = r->error ? copy_text(r->error) : NULL;
+        uint32_t status = r->status;
+        // A script can end the transaction on its own, and then there is nothing left to take back.
+        if (!raw_run(&u, ok ? "COMMIT" : "ROLLBACK") && ok) ok = false;
+        else if (why) { result_fail(r, status, why); }
+        free(why);
+    }
+    if (src->problem) {
+        char why[600];
+        snprintf(why, sizeof why, "Line %llu. %s", (unsigned long long)(src->line ? src->line : 1), src->problem);
+        result_fail(r, BQL_ERROR, why);
+        ok = false;
+    }
+    if (s->cancelled && !ok) result_fail(r, BQL_CANCELLED, "Stopped.");
+    bool kept = u.skip || u.engine == 'm' || u.engine == 'c';
+    r->affected = ok || kept ? u.done : 0;
+    r->written = u.failed;
+    // What the script set for the session, such as a search path, must not stay.
+    char *error = r->error, *code = r->code;
+    uint32_t status = r->status;
+    r->error = r->code = NULL;
+    if (s->conn) s->engine->close(s);
+    r->error = error;
+    r->code = code;
+    r->status = status;
+    s->open = false;
+    result_columns(r, 0);
+    if (u.bads) {
+        static const char *const names[] = { "Line", "Statement", "Problem" }, *const types[] = { "bigint", "text", "text" };
+        result_columns(r, 3);
+        for (int i = 0; i < 3; i++) { r->names[i] = copy_text(names[i]); r->types[i] = copy_text(types[i]); }
+        for (const char *p = u.list.data, *end = p + u.list.len; p < end; p += strlen(p) + 1) result_value(r, p, strlen(p), false);
+    }
+    free(u.list.data);
+    free(r->command);
+    r->command = copy_text("SCRIPT");
+    source_free(src);
+}

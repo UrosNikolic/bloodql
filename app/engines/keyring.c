@@ -106,4 +106,4 @@ static void ring_run(Session *s, Request *q, Result *r) {
 static void ring_close(Session *s) { s->conn = NULL; }
 static void ring_cancel(Session *s) { (void)s; }
 
-const Engine keyring_engine = { ring_open, ring_run, ring_close, ring_cancel, true };
+const Engine keyring_engine = { ring_open, ring_run, ring_close, ring_cancel, .finishes = true, .loader = NULL };

@@ -1,3 +1,4 @@
+#include "load.h"
 #include "engine.h"
 #include "tunnel.h"
 
@@ -333,4 +334,107 @@ static void pg_run(Session *s, Request *q, Result *r) {
     if (pg_open(s, r)) attempt(s, q, r);
 }
 
-const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel };
+// ---- rows from a file
+
+static bool pg_load_begin(Session *s, Load *l, Result *r) {
+    if (PQtransactionStatus(s->conn) != PQTRANS_IDLE) {
+        result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
+        return false;
+    }
+    load_names(l, &l->other, "COPY ");
+    buf_add(&l->other, " FROM STDIN", 12);
+    if (!simple(s, r, "BEGIN")) return false;
+    if (!*l->before || simple(s, r, l->before)) return true;
+    simple(s, NULL, "ROLLBACK");
+    return false;
+}
+
+static bool pg_load_send(Session *s, Load *l, Result *r) {
+    PGconn *c = s->conn;
+    l->fatal = true;
+    if (!simple(s, r, "SAVEPOINT bloodql_load")) return false;
+    PGresult *res = PQexec(c, l->other.data);
+    bool ok = PQresultStatus(res) == PGRES_COPY_IN;
+    if (!ok) failure(s, r, res);
+    PQclear(res);
+    if (ok) {
+        size_t at = l->starts[l->from], end = l->starts[l->from + l->many];
+        for (; ok && at < end; at += 1 << 20) ok = PQputCopyData(c, l->rows.data + at, (int)(end - at < 1 << 20 ? end - at : 1 << 20)) == 1;
+        if (PQputCopyEnd(c, NULL) != 1) ok = false;
+        while ((res = PQgetResult(c))) {
+            if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+                failure(s, r, res);
+                ok = false;
+                const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE), *where = PQresultErrorField(res, PG_DIAG_CONTEXT), *column = PQresultErrorField(res, PG_DIAG_COLUMN_NAME);
+                // Values, rules and what a trigger says are about one row. Everything else is about all of them.
+                l->fatal = !code || (strncmp(code, "22", 2) && strncmp(code, "23", 2) && strncmp(code, "P0", 2) && strncmp(code, "44", 2));
+                const char *line = where ? strstr(where, ", line ") : NULL;
+                if (line) {
+                    l->fault = strtoll(line + 7, NULL, 10) - 1;
+                    const char *named = strstr(line, ", column ");
+                    char said[200];
+                    if (!column && named) {
+                        named += 9;
+                        size_t n = strcspn(named, "\n");
+                        const char *stop = memchr(named, ':', n);
+                        snprintf(said, sizeof said, "column %.*s", (int)(stop ? stop - named : (ptrdiff_t)n), named);
+                        free(r->hint);
+                        r->hint = copy_text(said);
+                    }
+                }
+                if (column) {
+                    char said[200];
+                    snprintf(said, sizeof said, "column %s", column);
+                    free(r->hint);
+                    r->hint = copy_text(said);
+                }
+            }
+            PQclear(res);
+        }
+        if (!ok && r->status == BQL_OK) failure(s, r, NULL);
+    }
+    if (PQstatus(c) != CONNECTION_OK) return false;
+    if (!ok) simple(s, NULL, "ROLLBACK TO SAVEPOINT bloodql_load");
+    return simple(s, ok ? r : NULL, "RELEASE SAVEPOINT bloodql_load") && ok;
+}
+
+static bool pg_load_end(Session *s, Load *l, Result *r, bool keep) {
+    (void)l;
+    if (PQstatus(s->conn) != CONNECTION_OK) return false;
+    return simple(s, keep ? r : NULL, keep ? "COMMIT" : "ROLLBACK") && keep;
+}
+
+// Statements go without values, so one of them may be several, as in a script that ends without a semicolon.
+static bool pg_script_rows(Session *s, const char *data, size_t n, bool done, bool begin, Result *r) {
+    PGconn *c = s->conn;
+    if (begin) {
+        PGresult *res = PQexec(c, data);
+        bool ok = PQresultStatus(res) == PGRES_COPY_IN;
+        if (!ok) failure(s, r, res);
+        PQclear(res);
+        return ok;
+    }
+    bool ok = true;
+    for (size_t at = 0; ok && at < n; at += 1 << 20) ok = PQputCopyData(c, data + at, (int)(n - at < 1 << 20 ? n - at : 1 << 20)) == 1;
+    if (ok && !done) return true;
+    if (ok) ok = PQputCopyEnd(c, NULL) == 1;
+    if (!ok) failure(s, r, NULL);
+    for (PGresult *res; (res = PQgetResult(c)); PQclear(res)) if (PQresultStatus(res) != PGRES_COMMAND_OK) {
+        failure(s, r, res);
+        const char *where = PQresultErrorField(res, PG_DIAG_CONTEXT);
+        if (where && r->error) {
+            // Which of the rows it was stands only here.
+            char *both = malloc(strlen(r->error) + strlen(where) + 4);
+            if (!both) abort();
+            sprintf(both, "%s. %s", r->error, where);
+            result_fail(r, r->status, both);
+            free(both);
+        }
+        ok = false;
+    }
+    return ok;
+}
+
+const Loader pg_loader = { 8 << 20, 100000, pg_load_begin, pg_load_send, pg_load_end, one, pg_script_rows };
+
+const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel, .loader = &pg_loader };

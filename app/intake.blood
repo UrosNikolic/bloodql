@@ -1,0 +1,422 @@
+/// Decides what becomes of a file that is read into a table, for the window and for agents alike. What the file
+/// holds comes from `engines/look.c`, and `engines/load.c` does the work.
+namespace bloodql.intake
+
+/// How a file is written.
+pub struct How {
+    pub path: str
+    /// The number of the form as in `File.number`, or 255 while nobody knows.
+    pub form: u32 = 255
+    /// The letter between values, or 0 to find out. For the next two 2 means the same.
+    pub apart: u32 = 0
+    /// The first line is a row already.
+    pub bare: u32 = 2
+    /// Numbers have a comma where others have a point.
+    pub comma: u32 = 2
+    pub code: u32 = 0
+    /// Which sheet of an Excel file.
+    pub sheet: str = ""
+}
+
+/// One column of the file, with what its values are.
+pub struct Found {
+    pub name: str
+    /// Such as `whole`, `exact 12 2` or `date 1`.
+    pub word: str
+    /// How many of the values looked at do not fit that.
+    pub misfits: u64 = 0
+    /// No value came twice, and none was missing.
+    pub key: bool = false
+    pub longest: u64 = 0
+    pub nulls: u64 = 0
+    /// Some values, for a person to recognise the column.
+    pub sample: str = ""
+}
+
+/// Everything a first look found.
+pub struct Look {
+    pub how: How
+    pub columns: Vec<Found> = []
+    pub sheets: Vec<str> = []
+    /// How many rows were looked at, and whether that was all of them.
+    pub rows: u64 = 0
+    pub all: bool = true
+    /// The file itself says how many rows it has, so `rows` is right also when not all were looked at.
+    pub counted: bool = false
+    pub bytes: u64 = 0
+    /// Lines that are no rows.
+    pub odd: u64 = 0
+    /// The first statements of an SQL file, with their lines.
+    pub statements: Vec<(str, str)> = []
+    pub problem: str = ""
+}
+
+/// Where a column of the file goes.
+pub struct Goes {
+    pub from: u64
+    pub on: bool = true
+    pub name: str
+    /// The type in the words of the database.
+    pub kind: str
+    pub needs: bool = false
+}
+
+/// The schema and the name of a table. A database without schemas has none.
+pub struct Table { pub schema: str = "", pub name: str }
+
+pub fn How.is_sql(h: How) -> bool { h.form == 5 }
+
+priv fn how_values(h: How, last: str) -> Vec<Option<str>> {
+    [.Some("${h.form}"), .Some("${h.apart}"), .Some("${h.bare}"), .Some("${h.comma}"), .Some("${h.code}"), .Some(h.sheet.clone()), .Some(last.clone())]
+}
+
+/// The letter that stands for an engine when statements are told apart.
+priv fn letter(kind: bloodql.db.Kind) -> str { match kind { .Sqlite => "s", .MySql => "m", .ClickHouse => "c", _ => "p" } }
+
+/// Reads the start of a file. The answer comes with session 0.
+pub fn look(ticket: u64, how: How, kind: bloodql.db.Kind) -> bool needs { bloodql.db.Engines } {
+    let values = how_values(how, "0")
+    values.push(.Some(letter(kind)))
+    bloodql.db.look(ticket, bloodql.db.Statement { sql: how.path.clone(), values: move values })
+}
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) catch { _ => 0u64 } }
+
+/// Some values next to each other, short enough for one line.
+priv fn some_values(handle: u64, rows: u64, column: u64) -> str needs { bloodql.db.Engines } {
+    let out = ""
+    let seen: Vec<str> = []
+    for r in 0..std.num.min<u64>(rows, 40) {
+        let .Some(one) = bloodql.db.cell_start(handle, r, column) else { continue }
+        if one == "" || std.Vec.contains(seen, one) { continue }
+        if out != "" { out.push(", ") }
+        for c in one.chars() { if c == '\n' || c == '\r' || c == '\t' { out.push(" ") } else { out.push_char(c) } }
+        seen.push(move one)
+        if out.len() > 90 { break }
+    }
+    out
+}
+
+/// What the answer of `look` says. The answer itself still has the first rows.
+pub fn looked(how: How, done: bloodql.db.Outcome) -> Look needs { bloodql.db.Engines } {
+    let out = Look { how: how.clone(), rows: done.affected, all: !done.truncated, bytes: done.written, odd: done.failure.position.to_u64() }
+    if done.status != .Ok { out.problem = done.failure.message.clone(); return out }
+    let is = std.text.split(done.command, " ")
+    if is.len() == 6 {
+        out.how.form = number(is[0]).to_u32()
+        out.how.apart = number(is[1]).to_u32()
+        out.how.bare = number(is[2]).to_u32()
+        out.how.comma = number(is[3]).to_u32()
+        out.how.code = number(is[4]).to_u32()
+        if number(is[5]) > 0 { out.rows = number(is[5]); out.counted = true }
+    }
+    if out.how.is_sql() {
+        for r in 0..done.rows { out.statements.push((bloodql.db.cell(done.handle, r, 0) ?? "", bloodql.db.cell_start(done.handle, r, 1) ?? "")) }
+        return out
+    }
+    for one in std.text.split(done.failure.hint, "\n") { if one != "" { out.sheets.push(one.clone()) } }
+    for i in 0..done.columns.len() {
+        let c: view bloodql.db.Column = done.columns[i]
+        let more = std.text.split(c.place, " ")
+        let found = Found { name: c.name.clone(), word: c.kind.clone(), sample: some_values(done.handle, done.rows, i) }
+        if more.len() == 4 { found.misfits = number(more[0]); found.key = more[1] == "1"; found.longest = number(more[2]); found.nulls = number(more[3]) }
+        out.columns.push(move found)
+    }
+    out
+}
+
+/// Whether a name has only letters, digits and lines below in it.
+priv fn is_plain(name: str) -> bool {
+    if name == "" { return false }
+    // PostgreSQL would want quotes around `Clinic` for ever. Capitals further in, as in `createdAt`, were meant.
+    if name.byte(0) >= 'A' && name.byte(0) <= 'Z' { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= 0x80 || i > 0 && b >= '0' && b <= '9') { return false } }
+    true
+}
+
+/// Signs that never belong in a name.
+priv const SIGNS: str = " -./():,;#%&'\"\\\t\n\r?!*+[]{}@$$=<>|`~^"
+
+priv fn is_sign(c: std.text.Char) -> bool { for one in SIGNS.chars() { if one == c { return true } }; false }
+
+/// A name a database takes without quotes, such as `order_id` from `Order ID` or `orderId`.
+pub fn easy(name: str) -> str {
+    let out = ""
+    let gap = false
+    let small = false
+    for c in name.chars() {
+        if is_sign(c) { gap = out != ""; small = false; continue }
+        let big = c >= 'A' && c <= 'Z'
+        if gap || big && small { out.push("_") }
+        gap = false
+        small = c >= 'a' && c <= 'z'
+        if out == "" && c >= '0' && c <= '9' { out.push("_") }
+        out.push_char(c)
+    }
+    if out == "" { "column" } else { std.text.lower(out) }
+}
+
+/// Such names for all columns, each only once.
+pub fn easy_names(all: [Found]) -> Vec<str> {
+    let out: Vec<str> = []
+    let known: Vec<str> = []
+    // Names that all work stay as they are. Otherwise they are all written the same way.
+    let keep = true
+    for one in all { if !is_plain(one.name) { keep = false } }
+    for one in all {
+        let base = if keep { one.name.clone() } else { easy(one.name) }
+        let name = base.clone()
+        let n = 2u64
+        // Databases that do not tell capitals apart would refuse the second one.
+        while std.Vec.contains(known, std.text.lower(name)) { name = "${base}_$n"; n += 1 }
+        known.push(std.text.lower(name))
+        out.push(move name)
+    }
+    out
+}
+
+/// The name for a new table. A workbook with several sheets says more with the name of the sheet.
+pub fn new_name(l: Look) -> str {
+    if l.sheets.len() < 2 { return table_name(l.how.path) }
+    easy(if l.how.sheet == "" { l.sheets[0] } else { l.how.sheet })
+}
+
+/// The name of a file without the folder and what kind it is, such as `Orders 2026`.
+pub fn stem(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    let name = parts[parts.len() - 1].clone()
+    for end in [".gz", ".csv", ".tsv", ".tab", ".txt", ".jsonl", ".ndjson", ".json", ".xlsx", ".xlsm", ".parquet", ".sql"] { if std.text.ends_with(std.text.lower(name), end) { name = name[0..name.len() - end.len()].clone() } }
+    name
+}
+
+/// The name a table gets from a file, such as `orders_2026` from `Orders 2026.csv.gz`.
+pub fn table_name(path: str) -> str {
+    let name = stem(path)
+    let out = std.text.lower(easy(name))
+    if out == "column" { "imported" } else { out }
+}
+
+/// The type a new column gets. `all` says that every row was looked at.
+pub fn type_for(kind: bloodql.db.Kind, f: Found, all: bool) -> str {
+    let parts = std.text.split(f.word, " ")
+    match parts[0] {
+        "whole" => match kind { .Sqlite => "integer", .ClickHouse => "Int64", _ => "bigint" }
+        "exact" => {
+            let digits = if parts.len() > 1 { number(parts[1]) } else { 18u64 }
+            let scale = if parts.len() > 2 { number(parts[2]) } else { 0u64 }
+            // Later values can be larger than those that were looked at.
+            match kind {
+                .MySql => "decimal(${std.num.min<u64>(std.num.max<u64>(digits + 6, 18), 65)}, ${std.num.min<u64>(scale, 30)})"
+                .ClickHouse => "Decimal(${std.num.min<u64>(std.num.max<u64>(digits + 6, 18), 76)}, $scale)"
+                _ => "numeric"
+            }
+        }
+        "real" => match kind { .MySql => "double", .ClickHouse => "Float64", .Sqlite => "real", _ => "double precision" }
+        "bool" => if kind == .ClickHouse { "Bool" } else { "boolean" }
+        "date" => if kind == .ClickHouse { "Date32" } else { "date" }
+        "stamp" => match kind { .MySql => "datetime(6)", .ClickHouse => "DateTime64(6)", .Sqlite => "datetime", _ => "timestamp" }
+        "moment" => match kind { .MySql => "datetime(6)", .ClickHouse => "DateTime64(6, 'UTC')", .Sqlite => "datetime", _ => "timestamptz" }
+        "uuid" => match kind { .MySql => "char(36)", .ClickHouse => "UUID", .Sqlite => "text", _ => "uuid" }
+        "list" | "json" => match kind { .MySql => "json", .ClickHouse => "String", .Sqlite => "text", _ => "jsonb" }
+        _ => match kind { .ClickHouse => "String", .MySql => if !all || f.longest > 16_000 { "longtext" } else { "text" }, _ => "text" }
+    }
+}
+
+/// The types a person can choose from. An agent can write any other.
+pub fn types(kind: bloodql.db.Kind) -> Vec<str> {
+    match kind {
+        .MySql => ["text", "varchar(255)", "bigint", "int", "decimal(18, 2)", "double", "boolean", "date", "datetime(6)", "time(6)", "char(36)", "json", "longtext"]
+        .ClickHouse => ["String", "LowCardinality(String)", "Int64", "Int32", "UInt64", "Decimal(18, 2)", "Float64", "Bool", "Date32", "DateTime64(6)", "DateTime64(6, 'UTC')", "UUID"]
+        .Sqlite => ["text", "integer", "real", "numeric", "boolean", "date", "datetime", "blob"]
+        _ => ["text", "bigint", "integer", "numeric", "double precision", "boolean", "date", "timestamp", "timestamptz", "time", "uuid", "jsonb", "bytea"]
+    }
+}
+
+/// The column that tells rows apart, when the file has one called id.
+pub fn key_of(l: Look) -> Option<u64> {
+    for i in 0..l.columns.len() { if l.columns[i].key && std.text.lower(l.columns[i].name) == "id" { return .Some(i) } }
+    // With every row seen, a first column such as `Order ID` is one for sure.
+    if l.all && l.columns.len() > 0 && l.columns[0].key && std.text.ends_with(easy(l.columns[0].name), "_id") { return .Some(0) }
+    .None
+}
+
+/// What is wrong with the values that are not like the others, such as `13 values are not numbers`.
+pub fn misfit_words(f: Found) -> str {
+    let one = f.misfits == 1
+    let what = match std.text.split(f.word, " ")[0] {
+        "whole" | "exact" | "real" => if one { "is not a number" } else { "are not numbers" }
+        "date" | "stamp" | "moment" => if one { "is not a date" } else { "are not dates" }
+        "bool" => if one { "is not yes or no" } else { "are not yes or no" }
+        "uuid" => if one { "is not a uuid" } else { "are not uuids" }
+        _ => if one { "is not like the others" } else { "are not like the others" }
+    }
+    "${bloodql.data.grouped(f.misfits)} ${if one { "value" } else { "values" }} $what"
+}
+
+/// A new table with a column for each column of the file.
+pub fn new_goes(kind: bloodql.db.Kind, l: Look) -> Vec<Goes> {
+    let names = easy_names(l.columns)
+    let key = key_of(l)
+    let out: Vec<Goes> = []
+    for i in 0..l.columns.len() {
+        let type_ = type_for(kind, l.columns[i], l.all)
+        // MySQL has no keys on text of any length.
+        if key == .Some(i) && kind == .MySql && (type_ == "text" || type_ == "longtext") { type_ = "varchar(255)" }
+        out.push(Goes { from: i, on: l.columns[i].word != "nothing", name: names[i].clone(), kind: move type_, needs: key == .Some(i) })
+    }
+    out
+}
+
+/// Letters and digits only, so `Order ID` finds `order_id`.
+priv fn bones(name: str) -> str { let out = ""; for c in std.text.lower(name).chars() { if c != '_' && c != ' ' && c != '-' && c != '.' { out.push_char(c) } }; out }
+
+/// A table that is there gets the columns with the same names. The others stay out until somebody says where they go.
+pub fn old_goes(l: Look, fields: [bloodql.catalog.Field]) -> Vec<Goes> {
+    let out: Vec<Goes> = []
+    let taken: Vec<str> = []
+    for i in 0..l.columns.len() {
+        let c: view Found = l.columns[i]
+        let to: Option<u64> = .None
+        // The same name wins over one that is only alike.
+        for k in 0..fields.len { if to is .None && fields[k].filled != "g" && fields[k].name == c.name { to = .Some(k) } }
+        for k in 0..fields.len { if to is .None && fields[k].filled != "g" && bones(fields[k].name) == bones(c.name) { to = .Some(k) } }
+        // A file without names on top goes in from left to right.
+        if to is .None && l.how.bare == 1 && (l.how.form == 0 || l.how.form == 1 || l.how.form == 6) && i < fields.len && fields[i].filled != "g" { to = .Some(i) }
+        let goes = Goes { from: i, on: false, name: "", kind: "" }
+        if to is .Some(k) { if !std.Vec.contains(taken, fields[k].name) && c.word != "nothing" {
+            taken.push(fields[k].name.clone())
+            goes = Goes { from: i, name: fields[k].name.clone(), kind: fields[k].kind.clone(), needs: !fields[k].nullable }
+        } }
+        out.push(move goes)
+    }
+    out
+}
+
+/// The columns a new table has, one below the other.
+pub fn create(kind: bloodql.db.Kind, l: Look, table: Table, goes: [Goes], key: Option<u64>) -> str {
+    let out = "create table ${path(kind, table)} (\n"
+    let first = true
+    let by = ""
+    for g in goes {
+        if !g.on { continue }
+        let name = bloodql.catalog.name_in(kind, g.name)
+        let is_key = key == .Some(g.from)
+        if !first { out.push(",\n") }
+        first = false
+        // ClickHouse keeps nulls apart and slowly, so only columns that need them can hold them.
+        let kind_text = if kind == .ClickHouse && !is_key && (l.columns[g.from].nulls > 0 || !l.all) && !std.text.starts_with(g.kind, "Nullable(") { if g.kind == "LowCardinality(String)" { "LowCardinality(Nullable(String))" } else { "Nullable(${g.kind})" } } else { g.kind.clone() }
+        out.push("    $name $kind_text")
+        if is_key { by = name.clone(); if kind != .ClickHouse { out.push(" primary key") } }
+    }
+    out.push("\n)")
+    if kind == .ClickHouse { out.push(" engine = MergeTree order by ${if by == "" { "tuple()" } else { by }}") }
+    out
+}
+
+pub fn path(kind: bloodql.db.Kind, t: Table) -> str { if t.schema == "" { bloodql.catalog.name_in(kind, t.name) } else { "${bloodql.catalog.name_in(kind, t.schema)}.${bloodql.catalog.name_in(kind, t.name)}" } }
+
+/// Why it cannot start like this, or nothing.
+pub fn wrong(kind: bloodql.db.Kind, l: Look, table: Table, goes: [Goes], new: bool) -> str {
+    if std.text.trim(table.name) == "" { return "Write which table the rows go to." }
+    let names: Vec<str> = []
+    for g in goes {
+        if !g.on { continue }
+        if std.text.trim(g.name) == "" { return "The column ${l.columns[g.from].name} needs a name." }
+        let same = if kind == .Postgres || kind == .ClickHouse { g.name.clone() } else { std.text.lower(g.name) }
+        if std.Vec.contains(names, same) { return if new { "Two columns are called ${g.name}." } else { "Two columns go to ${g.name}." } }
+        names.push(move same)
+    }
+    if names.len() == 0 { return "Choose at least one column." }
+    ""
+}
+
+/// A column of the table that wants a value and gets none from the file.
+pub fn lacking(goes: [Goes], fields: [bloodql.catalog.Field]) -> str {
+    for f in fields {
+        let has = f.nullable || f.filled != ""
+        for g in goes { if g.on && g.name == f.name { has = true } }
+        if !has { return f.name.clone() }
+    }
+    ""
+}
+
+/// Starts it. A new table goes away again when nothing came of it.
+pub fn start(session: u64, ticket: u64, kind: bloodql.db.Kind, l: Look, table: Table, goes: [Goes], key: Option<u64>, new: bool, skip: bool) -> bool needs { bloodql.db.Engines } {
+    let to = path(kind, table)
+    let values: Vec<Option<str>> = []
+    for g in goes {
+        if !g.on { continue }
+        let word = std.text.split(l.columns[g.from].word, " ")
+        // Which way round day and month are is known from the whole column, and a value alone does not say it.
+        let order = if (word[0] == "date" || word[0] == "stamp" || word[0] == "moment") && word.len() > 1 { word[1].clone() } else { "0" }
+        values.push(.Some("${g.from}"))
+        values.push(.Some(bloodql.catalog.name_in(kind, g.name)))
+        values.push(.Some(g.name.clone()))
+        values.push(.Some(g.kind.clone()))
+        values.push(.Some(move order))
+        values.push(.Some(if g.needs || new && key == .Some(g.from) { "1" } else { "0" }))
+    }
+    let file = how_values(l.how, if skip { "1" } else { "0" })
+    if l.how.form == 2 || l.how.form == 3 { for c in l.columns { file.push(.Some(c.name.clone())) } }
+    bloodql.db.load(session, ticket, [
+        bloodql.db.Statement.of(if new { create(kind, l, table, goes, key) } else { "" })
+        bloodql.db.Statement.of(if new { "drop table if exists $to" } else { "" })
+        bloodql.db.Statement { sql: to.clone(), values: move values }
+        bloodql.db.Statement { sql: l.how.path.clone(), values: move file }
+    ])
+}
+
+/// Runs the statements of an SQL file.
+pub fn run_script(session: u64, ticket: u64, how: How, skip: bool) -> bool needs { bloodql.db.Engines } {
+    bloodql.db.load(session, ticket, [bloodql.db.Statement { sql: how.path.clone(), values: how_values(how, if skip { "1" } else { "0" }) }])
+}
+
+test "IMPORT-01 names from a file become names a database takes" {
+    assert easy("Order ID") == "order_id" && easy("createdAt") == "created_at" && easy("ID") == "id" && easy("productSKU") == "product_sku" && easy("Umsatz (€)") == "umsatz_€" && easy("2nd street") == "_2nd_street" && easy("  ") == "column" && easy("größe") == "größe"
+    let names = easy_names([Found { name: "A b", word: "text" }, Found { name: "a_b", word: "text" }, Found { name: "", word: "text" }, Found { name: "A_B", word: "text" }])
+    assert names[0] == "a_b" && names[1] == "a_b_2" && names[2] == "column" && names[3] == "a_b_3"
+    let kept = easy_names([Found { name: "createdAt", word: "text" }, Found { name: "qty", word: "text" }])
+    assert kept[0] == "createdAt" && kept[1] == "qty"
+    let changed = easy_names([Found { name: "createdAt", word: "text" }, Found { name: "Qty", word: "text" }])
+    assert changed[0] == "created_at" && changed[1] == "qty"
+    assert new_name(Look { how: How { path: "/x/Plan 1.xlsx", sheet: "Notes & ideas" }, sheets: ["Q1", "Notes & ideas"] }) == "notes_ideas" && new_name(Look { how: How { path: "/x/Plan 1.xlsx" }, sheets: ["Q1"] }) == "plan_1"
+    assert misfit_words(Found { name: "a", word: "exact 8 2", misfits: 1300 }) == "1,300 values are not numbers" && misfit_words(Found { name: "a", word: "date 1", misfits: 1 }) == "1 value is not a date"
+    assert table_name("/home/me/Orders 2026.csv.gz") == "orders_2026" && table_name("/x/shop.tar.json") == "shop_tar" && table_name("/x/.csv") == "imported"
+}
+
+priv fn made(l: Look, kind: bloodql.db.Kind) -> str { create(kind, l, Table { schema: "public", name: "orders" }, new_goes(kind, l), key_of(l)) }
+
+priv fn a_field(name: str) -> bloodql.catalog.Field { bloodql.catalog.Field { name: name.clone(), kind: "text", nullable: true, primary: false, link: "" } }
+
+test "IMPORT-02 every kind of value gets a type in each database" {
+    let l = Look { how: How { path: "/x/o.csv", form: 0 }, columns: [Found { name: "id", word: "whole", key: true }, Found { name: "price", word: "exact 8 2", nulls: 3 }, Found { name: "at", word: "moment 0" }, Found { name: "note", word: "text", longest: 40 }] }
+    assert made(l, .Postgres) == "create table \"public\".\"orders\" (\n    \"id\" bigint primary key,\n    \"price\" numeric,\n    \"at\" timestamptz,\n    \"note\" text\n)"
+    assert made(l, .MySql) == "create table `public`.`orders` (\n    `id` bigint primary key,\n    `price` decimal(18, 2),\n    `at` datetime(6),\n    `note` text\n)"
+    assert made(l, .ClickHouse) == "create table `public`.`orders` (\n    `id` Int64,\n    `price` Nullable(Decimal(18, 2)),\n    `at` DateTime64(6, 'UTC'),\n    `note` String\n) engine = MergeTree order by `id`"
+    // Rows nobody looked at yet can miss a value or hold longer ones.
+    l.all = false
+    assert std.text.contains(made(l, .ClickHouse), "`note` Nullable(String)") && std.text.contains(made(l, .ClickHouse), "`id` Int64,") && std.text.contains(made(l, .MySql), "`note` longtext")
+}
+
+test "IMPORT-03 columns find their place in a table that is there" {
+    let fields = [a_field("order_id"), a_field("Total"), a_field("note")]
+    let l = Look { how: How { path: "/x/o.csv", form: 0, bare: 0 }, columns: [Found { name: "Order ID", word: "whole" }, Found { name: "note", word: "text" }, Found { name: "colour", word: "text" }, Found { name: "orderid", word: "whole" }] }
+    let goes = old_goes(l, fields)
+    assert goes[0].name == "order_id" && goes[1].name == "note" && !goes[2].on && !goes[3].on
+    assert wrong(.Postgres, l, Table { name: "o" }, goes, false) == "" && wrong(.Postgres, l, Table { name: " " }, goes, false) == "Write which table the rows go to."
+    assert lacking(goes, fields) == ""
+    fields[1].nullable = false
+    assert lacking(goes, fields) == "Total"
+    fields[1].filled = "d"
+    assert lacking(goes, fields) == ""
+    // Nothing can go where the database works the value out.
+    fields[2].filled = "g"
+    assert !old_goes(l, fields)[1].on
+    fields[2].filled = ""
+    goes[3] = Goes { from: 3, name: "order_id", kind: "text" }
+    assert wrong(.Postgres, l, Table { name: "o" }, goes, false) == "Two columns go to order_id."
+    // Without names on top the first value goes to the first column.
+    l.how.bare = 1
+    let by_place = old_goes(l, fields)
+    assert by_place[2].name == "" && by_place[0].name == "order_id" && by_place[1].name == "note"
+}

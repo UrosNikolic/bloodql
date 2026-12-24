@@ -1,0 +1,358 @@
+/// What a whole server is busy with, the statements that cost it the most and the ones that run right now.
+namespace bloodql.server
+
+const MOST: u64 = 300
+/// Counting from one moment needs everything, since what is new can be far down in the sum of a year.
+const EVERYTHING: u64 = 10_000
+
+/// How long back the numbers go. PostgreSQL and MySQL only count from one moment on.
+@derive(Copy, Eq, Show)
+pub enum Span { All, Hour, Day, Week }
+
+/// In seconds, where nothing means everything.
+pub fn Span.seconds(s: Span) -> u64 { match s { .All => 0, .Hour => 3600, .Day => 86400, .Week => 604800 } }
+
+/// One statement with everything it cost, over all its runs.
+@derive(Eq)
+pub struct Load {
+    pub id: str
+    pub sql: str
+    pub calls: f64 = 0.0
+    /// Milliseconds of all runs, and of the slowest.
+    pub total: f64 = 0.0
+    pub slowest: f64 = 0.0
+    /// Rows it gave, and those it had to look at when the server counts them.
+    pub rows: f64 = 0.0
+    pub looked: Option<f64> = .None
+    /// Bytes it went through, and those that came from disk.
+    pub bytes: Option<f64> = .None
+    pub disk: Option<f64> = .None
+    pub user: str = ""
+}
+
+pub struct Loads {
+    pub list: Vec<Load> = []
+    /// The time of every statement together, also of those that are not listed.
+    pub all: f64 = 0.0
+    /// For how many seconds the server has counted, by its own clock.
+    pub over: Option<f64> = .None
+    /// Whether some belong to others and their text is kept secret.
+    pub hidden: bool = false
+}
+
+/// What stands in the way of the numbers, and what the person can do.
+@derive(Eq)
+pub struct Off {
+    pub title: str
+    pub why: str
+    /// The statement that turns it on, when one is enough.
+    pub sql: str = ""
+}
+
+/// Where PostgreSQL keeps its numbers, since the extension may be in any schema or not there at all.
+pub fn probe() -> str {
+    "select coalesce((select n.nspname from pg_extension e join pg_namespace n on n.oid = e.extnamespace where e.extname = 'pg_stat_statements'), ''), current_setting('server_version_num'), (select count(*) from pg_available_extensions where name = 'pg_stat_statements'), coalesce((select setting from pg_settings where name = 'shared_preload_libraries'), '?')"
+}
+
+/// What the probe means, when it means that nothing can be shown.
+pub fn off(schema: str, available: bool, libraries: str) -> Option<Off> {
+    let loaded = libraries == "?" || std.text.contains(libraries, "pg_stat_statements")
+    if !available { return .Some(Off { title: "This server cannot count its statements", why: "PostgreSQL does that with pg_stat_statements, which is not installed on it. It comes with the package named postgresql-contrib." }) }
+    if !loaded {
+        let list = if libraries == "" { "pg_stat_statements" } else { "$libraries, pg_stat_statements" }
+        return .Some(Off { title: "This server does not count its statements yet", why: "Run this, restart the server, and come back here.", sql: "alter system set shared_preload_libraries = '${std.text.replace(list, "'", "''")}'" })
+    }
+    if schema == "" { return .Some(Off { title: "This database does not show its statements yet", why: "One statement turns it on. Nothing has to restart.", sql: "create extension pg_stat_statements" }) }
+    .None
+}
+
+/// The query for the costliest statements of the database that is open. Only ClickHouse can look back so many seconds.
+pub fn costliest(kind: bloodql.db.Kind, schema: str, version: u64, back: u64, most: u64) -> str {
+    match kind {
+        .Postgres => {
+            let at = bloodql.catalog.name_in(.Postgres, schema)
+            // The names changed in version 13, and since 14 the server says when it began to count.
+            let (total, slowest) = if version >= 130_000 { ("total_exec_time", "max_exec_time") } else { ("total_time", "max_time") }
+            let since = if version >= 140_000 { "(select extract(epoch from now() - stats_reset)::float8 from $at.pg_stat_statements_info)" } else { "null" }
+            let page = "current_setting('block_size')::int8"
+// The same words count apart for every user and for a table that was made anew. Here they are one.
+            "select md5(s.query), s.query, sum(s.calls), sum(s.$total), max(s.$slowest), sum(s.rows), null, sum(s.shared_blks_hit + s.shared_blks_read) * $page, sum(s.shared_blks_read) * $page, string_agg(distinct r.rolname, ', '), sum(sum(s.$total)) over (), $since from $at.pg_stat_statements s left join pg_roles r on r.oid = s.userid where s.dbid = (select oid from pg_database where datname = current_database()) and s.query not like '%pg_stat_statements%' group by s.query order by sum(s.$total) desc limit $most"
+        }
+        .MySql => "select digest, coalesce(query_sample_text, digest_text), count_star, sum_timer_wait / 1e9, max_timer_wait / 1e9, sum_rows_sent + sum_rows_affected, sum_rows_examined, null, null, '', sum(sum_timer_wait / 1e9) over (), timestampdiff(second, min(first_seen) over (), now()), digest_text from performance_schema.events_statements_summary_by_digest where schema_name = database() and digest_text not like '%events_statements_summary_by_digest%' order by sum_timer_wait desc limit $most"
+        .ClickHouse => {
+            let recent = if back == 0 { "" } else { " and event_time > now() - $back and event_date >= toDate(now() - $back)" }
+            "select toString(normalized_query_hash) as h, any(query), count(), sum(query_duration_ms) as t, max(query_duration_ms), sum(result_rows + written_rows), sum(read_rows), sum(read_bytes), null, any(user), sum(sum(query_duration_ms)) over (), dateDiff('second', min(min(event_time)) over (), now()) from system.query_log where type != 'QueryStart' and is_initial_query and current_database = currentDatabase() and query not like '%system.query_log%'$recent group by h order by t desc limit $most"
+        }
+        _ => ""
+    }
+}
+
+priv fn number(x: Option<str>) -> Option<f64> { match x { .Some(t) => (try std.num.parse_f64(t)).ok(), .None => .None } }
+
+/// The rows of the query above.
+pub fn loads(rows: [Vec<Option<str>>]) -> Loads {
+    let out = Loads {}
+    for r in rows {
+        if r.len() < 12 { continue }
+        let sql = r[1].clone() ?? ""
+        // MySQL cuts long samples in the middle of a word, and then only its own short form is whole.
+        if r.len() > 12 && std.text.ends_with(sql, "...") { sql = r[12].clone() ?? sql }
+        if r.len() > 12 { sql = unspaced(sql) }
+        // The question for where the numbers are is only asked by this page.
+        if sql == "" || std.text.starts_with(sql, "select coalesce((select n.nspname from pg_extension e") { continue }
+        if std.text.starts_with(sql, "<insufficient privilege>") { out.hidden = true; continue }
+        out.all = number(r[10]) ?? 0.0
+        out.over = number(r[11])
+        // Settings and the ends of transactions are only worth a look when they take long.
+        if housekeeping(sql) && (number(r[3]) ?? 0.0) < out.all * 0.01 { continue }
+        out.list.push(Load { id: r[0].clone() ?? "", sql: std.text.trim(sql).clone(), calls: number(r[2]) ?? 0.0, total: number(r[3]) ?? 0.0, slowest: number(r[4]) ?? 0.0, rows: number(r[5]) ?? 0.0, looked: number(r[6]), bytes: number(r[7]), disk: number(r[8]), user: r[9].clone() ?? "" })
+    }
+    out
+}
+
+/// The short form of MySQL has a space around every sign.
+priv fn unspaced(sql: str) -> str {
+    if !std.text.contains(sql, "` . `") && !std.text.contains(sql, "` ,") { return sql.clone() }
+    let out = sql.clone()
+    for (a, b) in [("` . `", "`.`"), (" , ", ", "), (" ( ", " ("), ("( ", "("), (" )", ")")] { out = std.text.replace(out, a, b) }
+    out
+}
+
+priv fn housekeeping(sql: str) -> bool {
+    let word = std.text.lower(std.text.trim(sql))
+    let to = 0u64
+    while to < word.len() && word.byte(to) >= 'a' && word.byte(to) <= 'z' { to += 1 }
+    for one in ["set", "begin", "commit", "rollback", "start", "savepoint", "release", "deallocate", "reset", "show", "discard", "use"] { if word[0..to] == one { return true } }
+    word == "select $$1" || word == "select 1"
+}
+
+/// What happened since an earlier look. The slowest run of the time between is not known, so it stays the slowest of all.
+pub fn since(now: Loads, then: Loads) -> Loads {
+    let out = Loads { hidden: now.hidden, all: std.f64.max(now.all - then.all, 0.0) }
+    for one in now.list {
+        let fresh = one.clone()
+        for old in then.list {
+            if old.id != one.id { continue }
+            // Counted from the start again, for example after a restart.
+            if old.calls > one.calls { break }
+            fresh.calls = one.calls - old.calls
+            fresh.total = std.f64.max(one.total - old.total, 0.0)
+            fresh.rows = std.f64.max(one.rows - old.rows, 0.0)
+            fresh.looked = less(one.looked, old.looked)
+            fresh.bytes = less(one.bytes, old.bytes)
+            fresh.disk = less(one.disk, old.disk)
+            break
+        }
+        if fresh.calls > 0.0 { out.list.push(move fresh) }
+    }
+    if out.all == 0.0 { for one in out.list { out.all += one.total } }
+    out
+}
+
+priv fn less(a: Option<f64>, b: Option<f64>) -> Option<f64> { match a { .Some(x) => .Some(std.f64.max(x - (b ?? 0.0), 0.0)), .None => .None } }
+
+/// What the list can be sorted by.
+@derive(Copy, Eq, Show)
+pub enum By { Total, Calls, Mean, Slowest, Rows }
+
+pub fn Load.mean(l: Load) -> f64 { l.total / std.f64.max(l.calls, 1.0) }
+
+priv fn weight(l: Load, by: By) -> f64 { match by { .Total => l.total, .Calls => l.calls, .Mean => l.mean(), .Slowest => l.slowest, .Rows => l.rows / std.f64.max(l.calls, 1.0) } }
+
+/// The places of the statements that hold the searched words, with the most first.
+pub fn ranked(all: Loads, by: By, find: str) -> Vec<u64> {
+    let keys: Vec<(f64, u64)> = []
+    let words = std.text.split(std.text.lower(std.text.trim(find)), " ")
+    for i in 0..all.list.len() {
+        let text = std.text.lower(all.list[i].sql)
+        let fits = true
+        for w in words { if w != "" && !std.text.contains(text, w) { fits = false } }
+        if fits { keys.push((weight(all.list[i], by), i)) }
+    }
+    // Whole thousandths, and turned around so the most comes first.
+    std.sort.sort_by_key(mut keys) { k => (18_000_000_000_000_000_000u64 - (std.f64.min(k.0, 1.0e15) * 1000.0).to_u64(), k.1) }
+    let out: Vec<u64> = []
+    for (_k, i) in keys { out.push(i) }
+    out
+}
+
+/// What stands out about one statement, in whole sentences.
+pub fn remarks(l: Load, all: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    let calls = std.f64.max(l.calls, 1.0)
+    let share = if all > 0.0 { l.total / all } else { 0.0 }
+    if share >= 0.01 { out.push("It takes ${(share * 100.0 + 0.5).to_u64()}% of the time of all statements here.") }
+    if l.looked is .Some(looked) {
+        let each = looked / std.f64.max(l.rows, 1.0)
+        if looked / calls >= 1000.0 && each >= 20.0 { out.push(if gathers(l.sql) { "It looks at ${bloodql.explain.many(looked / calls)} rows every time to give ${rows_text(l.rows / calls)}." } else { "It looks at ${bloodql.explain.many(each)} rows for each one it gives. Its plan shows whether something leads there faster." }) }
+    }
+    // To make an index or a table is meant to go through a lot, and gives no rows.
+    let about_rows = changes_rows(l.sql) || reads(l.sql)
+    if about_rows { if l.bytes is .Some(bytes) {
+        let much = bytes / calls >= 8.0e6 && l.rows / calls < 1000.0
+        if bytes / calls >= 8.0e6 && l.rows / calls < 1000.0 { out.push("It goes through ${size(bytes / calls)} every time, for ${rows_text(l.rows / calls)}.") }
+        if l.disk is .Some(disk) { if disk >= bytes * 0.2 && disk / calls >= 1.0e6 { out.push(if much { "${size(disk / calls)} of that comes from disk each time, so more memory for the server would help." } else { "It reads ${size(disk / calls)} from disk every time, so more memory for the server would help." }) } }
+    } }
+    let mean = l.mean()
+    if l.slowest >= mean * 10.0 && l.slowest >= 100.0 && l.calls >= 5.0 { out.push("The slowest run took ${bloodql.ms_text(l.slowest)}, though most are near ${bloodql.ms_text(mean)}. It may have waited for a lock${if about_rows { ", or some values have far more rows" } else { "" }}.") }
+    if l.calls >= 1000.0 && mean < 5.0 && share >= 0.1 { out.push("Every run is quick, but there are ${bloodql.explain.many(l.calls)} of them. Asking for many rows at once saves more than an index.") }
+    out
+}
+
+pub fn rows_text(n: f64) -> str { if n > 0.0 && n < 0.95 { "less than one row" } else { let k = (n + 0.5).to_u64(); "${bloodql.data.grouped(k)} ${if k == 1 { "row" } else { "rows" }}" } }
+
+pub fn size(bytes: f64) -> str {
+    let (n, unit) = if bytes < 1024.0 { (bytes, "B") } else if bytes < 1_048_576.0 { (bytes / 1024.0, "kB") } else if bytes < 1_073_741_824.0 { (bytes / 1_048_576.0, "MB") } else if bytes < 1_099_511_627_776.0 { (bytes / 1_073_741_824.0, "GB") } else { (bytes / 1_099_511_627_776.0, "TB") }
+    if n >= 10.0 || unit == "B" { "${bloodql.data.grouped((n + 0.5).to_u64())} $unit" } else { let tenths = (n * 10.0 + 0.5).to_u64(); "${tenths / 10}.${tenths % 10} $unit" }
+}
+
+/// The statement with names where PostgreSQL put numbers, so it can be opened and filled in.
+pub fn to_fill(kind: bloodql.db.Kind, sql: str) -> str {
+    if kind != .Postgres { return sql.clone() }
+    let out = ""
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.piece(sql, i, kind)
+        let from = i
+        if sql.byte(from) == '$' && from + 1 < sql.len() && sql.byte(from + 1) >= '0' && sql.byte(from + 1) <= '9' {
+            let to = from + 1
+            while to < sql.len() && sql.byte(to) >= '0' && sql.byte(to) <= '9' { to += 1 }
+            out.push(":value_${sql[from + 1..to]}")
+            i = to
+            continue
+        }
+        // A text or a comment is taken as a whole, since a $1 in it means nothing.
+        let to = if p.part == .Text || p.part == .Comment { p.to } else { bloodql.editor.next(sql, i) }
+        out.push(sql[from..to])
+        i = to
+    }
+    out
+}
+
+/// How many values the statement waits for.
+priv fn holes(sql: str) -> u64 {
+    let most = 0u64
+    for i in 0..sql.len() { if sql.byte(i) == '$' { let to = i + 1; while to < sql.len() && sql.byte(to) >= '0' && sql.byte(to) <= '9' { to += 1 }; if to > i + 1 { most = std.num.max<u64>(most, (try std.num.parse_u64(sql[i + 1..to])).ok() ?? 0) } } }
+    most
+}
+
+/// Whether it makes few rows out of many on purpose, which no index changes.
+priv fn gathers(sql: str) -> bool {
+    let l = std.text.lower(sql)
+    for w in ["count(", "count (", "sum(", "sum (", "avg(", "avg (", "min(", "min (", "max(", "max (", "group by", "distinct"] { if std.text.contains(l, w) { return true } }
+    false
+}
+
+priv fn changes_rows(sql: str) -> bool { let l = std.text.lower(std.text.trim(sql)); for w in ["update", "delete", "merge"] { if std.text.starts_with(l, w) { return true } }; false }
+
+/// Whether a statement only reads, by its first word.
+pub fn reads(sql: str) -> bool {
+    let l = std.text.lower(std.text.trim(sql))
+    for w in ["select", "with", "table ", "values"] { if std.text.starts_with(l, w) { return true } }
+    false
+}
+
+/// The statements that ask for the plan of a recorded one. Nothing of it runs, and the values are not needed.
+pub fn plan_steps(kind: bloodql.db.Kind, sql: str) -> Vec<str> {
+    if !reads(sql) { return [] }
+    match kind {
+        .Postgres => {
+            let n = holes(sql)
+            if n == 0 { return ["explain (format json) $sql"] }
+            let nulls: Vec<str> = []
+            for _i in 0..n { nulls.push("null") }
+            // Each step has a transaction of its own that can only read, so the setting is for the connection.
+            ["deallocate all", "set plan_cache_mode = force_generic_plan", "prepare bloodql_look as $sql", "explain (format json) execute bloodql_look(${std.text.join(nulls, ", ")})"]
+        }
+        _ => ["${bloodql.explain.before(sql, kind, false)}$sql"]
+    }
+}
+
+/// One statement that runs right now, or a session that keeps others waiting.
+@derive(Eq)
+pub struct Busy {
+    pub id: str
+    pub sql: str
+    pub user: str = ""
+    /// The program and where it runs.
+    pub program: str = ""
+    pub from: str = ""
+    pub state: str = ""
+    pub waits: str = ""
+    pub ms: f64 = 0.0
+    /// How long its transaction is open.
+    pub open: Option<f64> = .None
+    /// The tables it has locked for writing.
+    pub holds: str = ""
+    /// The sessions it waits for.
+    pub behind: Vec<str> = []
+    /// It was here a moment ago. It keeps its place for a moment more, so nothing moves under the pointer.
+    pub gone: i64 = 0
+}
+
+/// What runs now in the order of the list before, where those that ended stay for a moment.
+pub fn in_place(before: [Busy], now: [Busy], at: i64) -> Vec<Busy> {
+    let out: Vec<Busy> = []
+    for old in before {
+        let still = false
+        for one in now { if one.id == old.id { out.push(one.clone()); still = true } }
+        if !still && (old.gone == 0 || at - old.gone < 1_500_000_000) { let last = old.clone(); if last.gone == 0 { last.gone = at }; last.behind = []; last.holds = ""; out.push(move last) }
+    }
+    for one in now { let known = false; for old in before { if old.id == one.id { known = true } }; if !known { out.push(one.clone()) } }
+    out
+}
+
+/// Everything that is busy or holds something, but not this connection itself.
+pub fn running(kind: bloodql.db.Kind) -> str {
+    match kind {
+        .Postgres => "select a.pid::text, a.query, a.usename, a.application_name, coalesce(host(a.client_addr), 'this computer'), a.state, case when a.wait_event_type in ('Lock', 'LWLock', 'IO') then a.wait_event_type || ' ' || a.wait_event else '' end, (extract(epoch from clock_timestamp() - case when a.state = 'active' then a.query_start else a.state_change end) * 1000)::float8, (extract(epoch from clock_timestamp() - a.xact_start) * 1000)::float8, array_to_string(pg_blocking_pids(a.pid), ','), (select string_agg(distinct c.relname, ', ') from pg_locks l join pg_class c on c.oid = l.relation where l.pid = a.pid and l.granted and l.locktype = 'relation' and l.database = (select oid from pg_database where datname = current_database()) and c.relkind in ('r', 'p', 'm') and l.mode not in ('AccessShareLock', 'RowShareLock')) from pg_stat_activity a where a.pid <> pg_backend_pid() and a.datname = current_database() and a.state <> 'idle' and a.backend_type = 'client backend' order by a.query_start"
+        .MySql => "select p.id, coalesce(p.info, (select h.sql_text from performance_schema.events_statements_current h join performance_schema.threads t on t.thread_id = h.thread_id where t.processlist_id = p.id order by h.event_id desc limit 1)), p.user, '', p.host, if(p.command = 'Sleep', 'idle in transaction', 'active'), coalesce(p.state, ''), p.time * 1000, timestampdiff(microsecond, x.trx_started, now(6)) / 1000, (select group_concat(distinct b.processlist_id) from performance_schema.data_lock_waits w join performance_schema.threads r on r.thread_id = w.requesting_thread_id join performance_schema.threads b on b.thread_id = w.blocking_thread_id where r.processlist_id = p.id), (select group_concat(distinct l.object_name) from performance_schema.data_locks l join performance_schema.threads r on r.thread_id = l.thread_id where r.processlist_id = p.id and l.lock_status = 'GRANTED' and l.lock_mode like '%X%') from information_schema.processlist p left join information_schema.innodb_trx x on x.trx_mysql_thread_id = p.id where p.id <> connection_id() and p.command not in ('Daemon', 'Binlog Dump') and (p.command <> 'Sleep' or x.trx_id is not null) and (p.db = database() or p.db is null) order by p.time desc"
+        .ClickHouse => "select query_id, query, user, client_name, IPv6NumToString(address), 'active', '', elapsed * 1000, null, '', '' from system.processes where is_initial_query and query_id != queryID() order by elapsed desc"
+        _ => ""
+    }
+}
+
+pub fn busy(rows: [Vec<Option<str>>]) -> Vec<Busy> {
+    let out: Vec<Busy> = []
+    for r in rows {
+        if r.len() < 11 { continue }
+        let behind: Vec<str> = []
+        for one in std.text.split(r[9].clone() ?? "", ",") { if one != "" && one != "0" { behind.push(one.clone()) } }
+        out.push(Busy { id: r[0].clone() ?? "", sql: std.text.trim(r[1].clone() ?? "").clone(), user: r[2].clone() ?? "", program: r[3].clone() ?? "", from: r[4].clone() ?? "", state: r[5].clone() ?? "", waits: r[6].clone() ?? "", ms: number(r[7]) ?? 0.0, open: number(r[8]), holds: r[10].clone() ?? "", behind: move behind })
+    }
+    out
+}
+
+/// The order in which who waits stands below who is waited for, and how deep.
+pub fn chains(list: [Busy]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let done: Vec<bool> = []
+    for _one in list { done.push(false) }
+    for i in 0..list.len {
+        let held = false
+        for id in list[i].behind { for one in list { if one.id == id { held = true } } }
+        if !held { below(list, i, 0, mut done, mut out) }
+    }
+    // Sessions that wait for each other in a ring have no first one.
+    for i in 0..list.len { if !done[i] { below(list, i, 0, mut done, mut out) } }
+    out
+}
+
+priv fn below(list: [Busy], i: u64, depth: u64, mut done: Vec<bool>, mut out: Vec<(u64, u64)>) {
+    if done[i] { return }
+    done[i] = true
+    out.push((i, depth))
+    for k in 0..list.len { let waits = false; for id in list[k].behind { if id == list[i].id { waits = true } }; if waits && depth < 20 { below(list, k, depth + 1, mut done, mut out) } }
+}
+
+/// Stops what a session runs, or ends the session with everything it has open.
+pub fn stop(kind: bloodql.db.Kind, id: str, all: bool) -> str {
+    // The id came from the server, but it goes into a statement.
+    for i in 0..id.len() { let c = id.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '_') { return "" } }
+    match kind {
+        .Postgres => if all { "select pg_terminate_backend($id)" } else { "select pg_cancel_backend($id)" }
+        .MySql => if all { "kill $id" } else { "kill query $id" }
+        .ClickHouse => "kill query where query_id = '$id' async"
+        _ => ""
+    }
+}

@@ -54,10 +54,11 @@ def check(scenario, name, value, limit, unit, for_now=None):
     print(f"{state:<5} {scenario:<10} {name:<42} {value:>7} {unit}  (at most {limit})", flush=True)
 
 
-def confirm(scenario, name, passed):
+def confirm(scenario, name, passed, saw=None):
+    """Writes down one result. `saw` is what was there instead, for when it fails."""
     state = "pass" if passed else "FAIL"
-    results.append({"scenario": scenario, "name": name, "state": state})
-    print(f"{state:<5} {scenario:<10} {name}", flush=True)
+    results.append({"scenario": scenario, "name": name, "state": state} | ({} if passed or saw is None else {"saw": repr(saw)[:400]}))
+    print(f"{state:<5} {scenario:<10} {name}" + ("" if passed or saw is None else f"\n      it saw {saw!r:.400}"), flush=True)
 
 
 class Display:
@@ -2178,10 +2179,18 @@ def keys_and_plans(display, mouse, system, env):
     def clipboard():
         return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
 
+    # A database of its own. Tables that other checks make for a moment would move the list under the mouse.
+    lab.psql("pg19", "-qc", "drop database if exists window_keys with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_keys", database="postgres")
+    lab.psql("pg19", "-qc", """create table coupons (code text primary key);
+        create table customers (id bigint primary key, name text not null, country text);
+        create table orders (id bigint primary key, customer_id bigint not null references customers, total numeric(12,2) not null);
+        insert into customers select i, 'Customer ' || i, 'US' from generate_series(1, 500) i;
+        insert into orders select i, 1 + i % 500, i / 7.0 from generate_series(1, 10000) i; analyze""", database="window_keys")
     home = display.env["BLOODQL_HOME"]
     os.makedirs(f"{home}/queries", exist_ok=True)
     with open(f"{home}/connections.toml", "w") as f:
-        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_keys"\nuser = "postgres"\nencryption = "required"\n')
     with open(f"{home}/settings.toml", "w") as f:
         f.write("vim = true\n")
     with open(f"{home}/queries/Query 1.sql", "w") as f:
@@ -2191,7 +2200,7 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(1)
         mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
-        mouse.click(160, 294)
+        mouse.click(160, 262)
         time.sleep(0.8)
         mouse.click(400, 114 + 32)
         write("/")
@@ -2209,7 +2218,7 @@ def keys_and_plans(display, mouse, system, env):
         write("j")
         control("c")
         picture("vim-filter")
-        confirm("VIM-31", "Enter and Escape in the filter give the keys back to the rows", first.strip() == "Customer 43" and clipboard().strip() == "Customer 44")
+        confirm("VIM-31", "Enter and Escape in the filter give the keys back to the rows", (first.strip(), clipboard().strip()) == ("Customer 43", "Customer 44"), (first, clipboard()))
         control("2")
         mouse.click(130, 149)
         time.sleep(0.6)
@@ -2230,6 +2239,7 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(0.4)
         confirm("EXPLAIN-10", "Running it afterwards shows its rows again", clipboard().startswith("id"))
         confirm("RUN-01", "The app is still running after a plan", run.alive())
+    lab.psql("pg19", "-qc", "drop database if exists window_keys with (force)", database="postgres")
 
 
 def advice_and_marks(display, mouse, system, env):
@@ -2619,7 +2629,7 @@ def an_agent_at_work(display, mouse, system, env):
             waits.join(3)
             confirm("AGENT-01", "A connection an agent prepared is saved once a person adds the password", bool(said) and said[0] and '"Shop"' in agent.call("list_connections")[1])
             confirm("AGENT-02", "A new connection is closed to agents", not agent.call("run_query", connection="Shop", sql="select 1")[0])
-            click(33, 275)
+            click(*AGENTS_SCREEN)
             picture("agent-page")
             # Read, then ask to change.
             click(*AGENT_READS)
@@ -2651,7 +2661,7 @@ def an_agent_at_work(display, mouse, system, env):
             red = display.picture().area(330, 100, 1400, 400)
             picture("agent-board-window")
             confirm("BOARD-13", "A board an agent saves shows in the open window, and follows every change", saved[0] and saved_again[0] and before != after and after != red)
-            click(33, 275)
+            click(*AGENTS_SCREEN)
             ask("create schema next; create table next.people (id int primary key, name text, age int); create table next.teams (id int primary key)")
             which = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public")
             differ = agent.call("compare_schemas", connection="Shop", **{"with": "Shop"}, schema="public", with_schema="next")
@@ -2793,6 +2803,73 @@ def ask_for_a_password(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after asking for a password", run.alive())
 
 
+def server_page(display, mouse, system, env):
+    """The costliest statements and what runs now, on a server where one session keeps another waiting."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(sql):
+        return lab.psql("pg19", "-qAtc", sql).stdout.strip()
+
+    ask("drop table if exists window_server")
+    ask("create extension if not exists pg_stat_statements")
+    ask("create table window_server (id int primary key, person int, status text)")
+    ask("insert into window_server select i, i % 5000, 'done' from generate_series(1, 300000) i")
+    ask("vacuum analyze window_server")
+    ask("select pg_stat_statements_reset()")
+    for i in range(12):
+        ask(f"select id from window_server where person = {i}")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    held = []
+
+    def session(sql):
+        one = subprocess.Popen(["docker", "exec", lab.ours("pg19"), "psql", "-XqU", "postgres", "-d", "shop", "-c", sql], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        held.append(one)
+        return one
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1.2)
+            mouse.click(*SERVER_SCREEN)
+            time.sleep(1.2)
+            mouse.move(900, 20)
+            picture("server-costly")
+            mouse.click(1000, 78)
+            subprocess.run(["wtype", "-s", "150", "window_server person"], env=display.env, check=True)
+            time.sleep(0.6)
+            mouse.click(600, 143)
+            time.sleep(1)
+            picture("server-open")
+            # The advice has a statement of its own, and it is copied with a click.
+            subprocess.run(["wl-copy", "nothing"], env=display.env, check=True)
+            mouse.click(*SERVER_COPY)
+            time.sleep(0.5)
+            said = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+            confirm("SERVER-04", "The statement of an open entry is copied", "window_server where person = $1" in said)
+            session("begin; update window_server set status = 'x' where id = 1; select pg_sleep(60)")
+            time.sleep(0.5)
+            session("update window_server set status = 'y' where id = 1")
+            mouse.click(150, 152)
+            time.sleep(1.5)
+            picture("server-running")
+            confirm("SERVER-04", "The app is still running with the server page", run.alive())
+    finally:
+        for one in held:
+            one.kill()
+        ask("select pg_terminate_backend(pid) from pg_stat_activity where query like '%window_server%' and pid <> pg_backend_pid()")
+        ask("drop table if exists window_server")
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -2873,6 +2950,9 @@ def starting(display):
 
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
+SERVER_SCREEN = (33, 297)
+AGENTS_SCREEN = (33, 349)
+SERVER_COPY = (1202, 299)
 QUERIES_SCREEN = (33, 193)
 BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
@@ -2958,6 +3038,7 @@ def main():
         (None, answers_and_fields),
         (None, keys_and_plans),
         (None, advice_and_marks),
+        (None, server_page),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

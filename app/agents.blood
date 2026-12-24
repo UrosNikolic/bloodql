@@ -77,7 +77,8 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "create_schedule", about: "Runs a saved query or a saved board by itself, also while BloodQL is closed. The person allows it first. It only ever reads. For a webhook the person has to set it up, since its address is a secret.", takes: [on.clone(), ("cron", "Minute, hour, day, month and weekday, such as 0 9 * * 1-5"), ("query", "Name of a saved query"), ("board", "Name of a saved board, in place of a query"), ("zone", "Time zone such as Europe/Belgrade. Leave it out for the clock of this computer"), ("tell", "always, rows when it should only tell if rows come back, changed when the result has to differ from the last one, above or below when a number crosses line, or moved when it changes by line percent. The number is the last value of the first row"), ("line", "The number or percentage for above, below and moved"), ("tile", "For a board, the tile that shows the number"), ("then", "keep, file to save it in the folder for downloads, notify, or email"), ("format", "csv or json for a query, and pdf, png or html for a board"), ("to", "Who gets the email"), why.clone()], needs: 2, reads: false },
         Tool { name: "remove_schedule", about: "Ends a schedule. The person allows it first.", takes: [("id", "Its id from list_schedules"), why.clone()], needs: 1, reads: false },
         Tool { name: "get_run", about: "The last runs of a schedule, newest first, with their time, rows and what went wrong.", takes: [("id", "Its id from list_schedules")], needs: 1, reads: true },
-        Tool { name: "get_activity", about: "What the server is doing right now.", takes: [on.clone()], needs: 1, reads: true },
+        Tool { name: "costly_queries", about: "The statements that cost the server the most, with their share of all time, runs, average, slowest, rows, what stands out, and what to do about it. Says how to turn the counting on when the server does not do it.", takes: [on.clone(), ("rows", "How many, 10 unless said, never over 50"), ("hours", "Only the last hours, for ClickHouse")], needs: 1, reads: true },
+        Tool { name: "get_activity", about: "What the server is doing right now, for how long, and which session keeps which one waiting.", takes: [on.clone()], needs: 1, reads: true },
         Tool { name: "get_settings", about: "Every setting of the app, with what it can be.", takes: [], needs: 0, reads: true },
         Tool { name: "change_setting", about: "Changes a setting. The open window follows at once.", takes: [("name", "Such as theme"), ("value", "The new value"), why.clone()], needs: 2, reads: false },
     ]
@@ -725,13 +726,62 @@ priv fn render(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     "${shots.len()} tiles.${if wrong == "" { " No mistakes." } else { " These are wrong.$wrong" }}"
 }
 
-priv fn activity_sql(kind: bloodql.db.Kind) -> str {
-    match kind {
-        .Postgres => "select pid, usename as user, state, wait_event_type as waits_for, now() - query_start as running_for, left(query, 500) as query from pg_stat_activity where pid <> pg_backend_pid() and state is not null order by query_start"
-        .MySql => "select id, user, command, time as seconds, state, left(info, 500) as query from information_schema.processlist where id <> connection_id() order by time desc"
-        .ClickHouse => "select query_id, user, elapsed as seconds, read_rows, formatReadableSize(memory_usage) as memory, substring(query, 1, 500) as query from system.processes where query_id <> queryID() order by elapsed desc"
-        _ => ""
+priv fn told_rows(mut s: Server, c: bloodql.connection.Connection, sql: str, most: u64) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let done = run(mut s, c, .Read, most, [bloodql.db.Statement.of(sql)])?
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in 0..done.rows { let row: Vec<Option<str>> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i)) }; rows.push(move row) }
+    bloodql.db.Engines.free(done.handle)
+    rows
+}
+
+/// The costliest statements, each with its findings, as long as the server counts them.
+priv fn costly(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    if c.kind == .Sqlite { return "SQLite is a file, so there is no server that counts." }
+    let (schema, version) = ("", 0u64)
+    if c.kind == .Postgres {
+        let facts = told_rows(mut s, c, bloodql.server.probe(), 1)?
+        if facts.len() == 0 { fail No { why: "The server did not say what it counts." } }
+        schema = facts[0][0].clone() ?? ""
+        version = (try std.num.parse_u64(facts[0][1].clone() ?? "")).ok() ?? 0
+        if bloodql.server.off(schema, (facts[0][2].clone() ?? "0") != "0", facts[0][3].clone() ?? "?") is .Some(o) { return "${o.title}. ${o.why}${if o.sql == "" { "" } else { "\n${o.sql};" }}" }
     }
+    let hours = number_of(args, "hours", 0, 24 * 7)
+    let all = bloodql.server.loads(told_rows(mut s, c, bloodql.server.costliest(c.kind, schema, version, hours * 3600, bloodql.server.MOST), bloodql.server.MOST)?)
+    if all.list.len() == 0 { return "Nothing was counted yet." }
+    let most = number_of(args, "rows", 10, 50)
+    let out = "${bloodql.ms_text(all.all)} in all${if all.over is .Some(x) { " in ${bloodql.time_text(x)}" } else { "" }}, the costliest first.\n"
+    let shown = 0u64
+    for one in all.list {
+        if shown >= most || out.len() > MOST_TEXT { break }
+        shown += 1
+        out.push("\n$shown. ${bloodql.ms_text(one.total)} together, ${bloodql.explain.many(one.calls)} runs, ${bloodql.ms_text(one.mean())} on average, ${bloodql.ms_text(one.slowest)} at most, ${bloodql.server.rows_text(one.rows / std.f64.max(one.calls, 1.0))} each time${if one.user == "" { "" } else { ", by ${one.user}" }}\n${one.sql}\n")
+        for words in bloodql.server.remarks(one, all.all) { out.push("$words\n") }
+        let steps: Vec<bloodql.db.Statement> = []
+        for sql in bloodql.server.plan_steps(c.kind, one.sql) { steps.push(bloodql.db.Statement.of(sql)) }
+        if steps.len() == 0 { continue }
+        // Some recorded statements can no longer be planned, for example when a table is gone.
+        let .Some(done) = (try run(mut s, c, .Read, MOST_ROWS, steps)).ok() else { continue }
+        if bloodql.plan_of(done, c.kind) is .Some(p) { for tip in bloodql.explain.findings(c.kind, p, one.sql) { out.push("${tip.title} ${tip.why} ${tip.help}\n"); if tip.sql != "" { out.push("${tip.sql};\n") } } }
+        bloodql.db.Engines.free(done.handle)
+    }
+    out
+}
+
+/// What runs now, with who waits standing below who is waited for.
+priv fn activity(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    if c.kind == .Sqlite { return "SQLite is a file, so there is no server to ask." }
+    let list = bloodql.server.busy(told_rows(mut s, c, bloodql.server.running(c.kind), 200)?)
+    if list.len() == 0 { return "Nothing runs right now." }
+    let out = ""
+    for (i, depth) in bloodql.server.chains(list) {
+        let one: view bloodql.server.Busy = list[i]
+        let lead = ""
+        for _k in 0..depth { lead.push("  ") }
+        out.push("$lead${one.id}, ${one.user}, ${one.state} for ${bloodql.ms_text(one.ms)}${if one.behind.len() > 0 { ", waits for ${std.text.join(one.behind, ", ")}" } else { "" }}${if one.holds == "" { "" } else { ", holds ${one.holds}" }}. ${bloodql.grid.one_line(bloodql.grid.start(one.sql, 500))}\n")
+    }
+    out
 }
 
 priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
@@ -857,10 +907,8 @@ let measure = text_of(args, "measure") == "yes"
         "starter_board" => starter(mut s, args)?
         "export_board" => export(mut s, args)?
         "save_board" => save_board(s, args)?
-        "get_activity" => {
-            let c = readable(s, args)?
-            if c.kind == .Sqlite { "SQLite is a file, so there is no server to ask." } else { read_rows(mut s, c, bloodql.db.Statement.of(activity_sql(c.kind)), 200)? }
-        }
+        "costly_queries" => costly(mut s, args)?
+        "get_activity" => activity(mut s, args)?
         "get_settings" => bloodql.settings.told(bloodql.settings.load(s.folder))
         "change_setting" => setting(s, args)?
         _ => fail No { why: "There is no tool called $name." }
@@ -1019,6 +1067,7 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
             ("starter_board", "\"about\":\"sales\"", "both dates and amounts"),
             ("export_board", "\"format\":\"svg\",\"tile\":\"Nobody\",\"name\":\"People\"", "no tile called Nobody"),
             ("get_activity", "", "no server to ask"),
+            ("costly_queries", "", "no server that counts"),
             ("get_settings", "", "theme"),
             // These wait for a person, and no window is open.
             ("add_connection", "\"link\":\"/tmp/x.db\",\"reason\":\"r\"", "not open"),

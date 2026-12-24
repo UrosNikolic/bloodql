@@ -1,0 +1,501 @@
+/// The page about a server. What cost it the most, and what it does right now.
+namespace bloodql
+
+@derive(Copy, Eq, Show)
+pub enum ServerView { Costly, Running }
+
+@derive(Copy, Eq)
+priv enum Asked { Nothing, Probe, Loads, From, Busy, Plan, Quiet }
+
+struct Server {
+    page: ServerView = .Costly
+    /// What was asked last, and what the answer is for.
+    ticket: u64 = 0
+    asked: Asked = .Nothing
+    schema: str = ""
+    version: u64 = 0
+    off: Option<bloodql.server.Off> = .None
+    problem: str = ""
+    loads: Option<bloodql.server.Loads> = .None
+    /// The numbers when the person chose to count from now on, and when that was.
+    from: Option<bloodql.server.Loads> = .None
+    from_at: i64 = 0
+    span: bloodql.server.Span = .Day
+    by: bloodql.server.By = .Total
+    find: str = ""
+    order: Vec<u64> = []
+    /// The statement that is open, by its id, since the order changes.
+    open: str = ""
+    tips: Vec<bloodql.explain.Finding> = []
+    planned: bool = false
+    busy: Option<Vec<bloodql.server.Busy>> = .None
+    chain: Vec<(u64, u64)> = []
+    /// The session that is about to be ended, which takes a second click.
+    ending: str = ""
+    at: i64 = 0
+}
+
+priv const LOAD_H: f32 = 34.0
+priv const BUSY_H: f32 = 52.0
+const BUSY_EVERY: i64 = 2000
+const LOADS_EVERY: i64 = 4000
+
+fn has_server(kind: bloodql.db.Kind) -> bool { kind == .Postgres || kind == .MySql || kind == .ClickHouse }
+
+fn enter_server(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    if s.session == 0 || !has_server(kind_of(s)) { return }
+    if s.server.page == .Costly { if s.server.loads is .None { ask_loads(mut s) } } else { ask_busy(mut s) }
+}
+
+fn leave_server(mut s: State) { s.server = Server { page: s.server.page, span: s.server.span, by: s.server.by } }
+
+/// PostgreSQL has to say first where its numbers are.
+fn ask_loads(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    s.server.problem = ""
+    let kind = kind_of(s)
+    if kind == .Postgres && s.server.schema == "" { s.server.ticket = ask(mut s, bloodql.db.Statement.of(bloodql.server.probe()), 1); s.server.asked = .Probe; return }
+    // ClickHouse keeps every run with its time, so nothing has to be compared there.
+    let back = if s.server.from is .Some(_) { std.num.max<i64>((std.sys.Clock.wall().ns - s.server.from_at) / 1_000_000_000, 1).to_u64() } else { s.server.span.seconds() }
+    let most = if s.server.from is .Some(_) { bloodql.server.EVERYTHING } else { bloodql.server.MOST }
+    let sql = bloodql.server.costliest(kind, s.server.schema, s.server.version, back, most)
+    s.server.ticket = ask(mut s, bloodql.db.Statement.of(sql), most)
+    s.server.asked = .Loads
+}
+
+fn ask_busy(mut s: State) needs { bloodql.db.Engines } {
+    s.server.ticket = ask(mut s, bloodql.db.Statement.of(bloodql.server.running(kind_of(s))), 500)
+    s.server.asked = .Busy
+}
+
+fn server_again(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    if s.session == 0 || !has_server(kind_of(s)) { return }
+    if s.server.page == .Costly { s.server.schema = ""; ask_loads(mut s) } else { ask_busy(mut s) }
+}
+
+/// Every few seconds, unless the last answer is still on its way.
+fn busy_again(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } { if s.session != 0 && s.server.ticket == 0 { if s.server.page == .Running { ask_busy(mut s) } else { ask_loads(mut s) } } }
+
+priv fn answer_rows(done: bloodql.db.Outcome) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines } {
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in 0..done.rows { let row: Vec<Option<str>> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i)) }; rows.push(move row) }
+    rows
+}
+
+fn server_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock } {
+    let asked = s.server.asked
+    s.server.ticket = 0
+    s.server.asked = .Nothing
+    let kind = kind_of(s)
+    if asked == .Quiet { if done.status != .Ok { let why = done.failure.message.clone(); tell(mut s, why) } else { ask_busy(mut s) }; return }
+    if asked == .Plan {
+        if s.server.page != .Costly { return }
+        s.server.planned = true
+        if done.status == .Ok { if plan_of(done, kind) is .Some(p) { let sql = open_sql(s); s.server.tips = bloodql.explain.findings(kind, p, sql) } }
+        return
+    }
+    if done.status != .Ok {
+        s.server.problem = done.failure.message.clone()
+        s.server.off = refusal(kind, done.failure.message)
+        return
+    }
+    let rows = answer_rows(done)
+    match asked {
+        .Probe => {
+            if rows.len() == 0 { return }
+            let schema = rows[0][0].clone() ?? ""
+            s.server.version = (try std.num.parse_u64(rows[0][1].clone() ?? "")).ok() ?? 0
+            s.server.off = bloodql.server.off(schema, (rows[0][2].clone() ?? "0") != "0", rows[0][3].clone() ?? "?")
+            if s.server.off is .None { s.server.schema = move schema; ask_loads(mut s) }
+        }
+        .From => {
+            let all = bloodql.server.loads(rows)
+            s.server.from = .Some(all.clone())
+            s.server.loads = .Some(move all)
+            rank_loads(mut s)
+        }
+        .Loads => {
+            s.server.off = .None
+            s.server.loads = .Some(bloodql.server.loads(rows))
+            rank_loads(mut s)
+        }
+        .Busy => {
+            s.server.problem = ""
+            let now = bloodql.server.busy(rows)
+            let list = if s.server.busy is .Some(before) { bloodql.server.in_place(before, now, std.sys.Clock.wall().ns) } else { now.clone() }
+            s.server.chain = bloodql.server.chains(list)
+            s.server.busy = .Some(move list)
+        }
+        _ => ()
+    }
+}
+
+/// A refusal in words that say what to do.
+priv fn refusal(kind: bloodql.db.Kind, why: str) -> Option<bloodql.server.Off> {
+    let l = std.text.lower(why)
+    if kind == .Postgres && std.text.contains(l, "shared_preload_libraries") { return bloodql.server.off("public", true, "") }
+    if kind == .MySql && std.text.contains(l, "denied") { return .Some(bloodql.server.Off { title: "This user may not see what the server counts", why: "Somebody with more rights can run this for the user of this connection.", sql: "grant select on performance_schema.* to 'user'@'host'" }) }
+    if kind == .ClickHouse && std.text.contains(l, "query_log") { return .Some(bloodql.server.Off { title: "This server keeps no log of its queries yet", why: "The log begins with the first query that is written down. This turns it on for a user.", sql: "alter user default settings log_queries = 1" }) }
+    .None
+}
+
+/// The numbers that show, which are those since a moment when the person chose one.
+fn shown_loads(s: State) -> bloodql.server.Loads {
+    let .Some(now) = s.server.loads.clone() else { return bloodql.server.Loads {} }
+    if s.server.from is .Some(then) { bloodql.server.since(now, then) } else { now }
+}
+
+fn rank_loads(mut s: State) { let all = shown_loads(s); s.server.order = bloodql.server.ranked(all, s.server.by, s.server.find) }
+
+priv fn open_load(s: State) -> Option<bloodql.server.Load> { for one in shown_loads(s).list { if one.id == s.server.open { return .Some(one.clone()) } }; .None }
+
+priv fn open_sql(s: State) -> str { let o = open_load(s); match o { .Some(l) => l.sql.clone(), .None => "" } }
+
+/// Opens the details of a statement and asks how the database would run it.
+fn open_load_at(mut s: State, id: str) needs { bloodql.db.Engines } {
+    if s.server.open == id { s.server.open = ""; return }
+    s.server.open = id.clone()
+    s.server.tips = []
+    s.server.planned = false
+    let .Some(one) = open_load(s) else { return }
+    s.tickets += 1
+    let steps = bloodql.server.plan_steps(kind_of(s), one.sql)
+    if steps.len() == 0 { s.server.planned = true; return }
+    let work: Vec<bloodql.db.Statement> = []
+    for sql in steps { work.push(bloodql.db.Statement.of(sql)) }
+    if s.server.ticket != 0 { bloodql.db.Engines.cancel(s.session, s.server.ticket) }
+    let ticket = s.tickets
+    if bloodql.db.run(s.session, ticket, .Read, 0, work) { s.server.ticket = ticket; s.server.asked = .Plan }
+}
+
+/// Counts only what happens from this moment on.
+fn count_from_now(mut s: State, on: bool) needs { bloodql.db.Engines, std.sys.Clock } {
+    s.server.open = ""
+    s.server.at = 0
+    s.server.from_at = std.sys.Clock.wall().ns
+    s.server.from = if on { .Some(bloodql.server.Loads {}) } else { .None }
+    ask_loads(mut s)
+    // The next answer is what everything after it is compared with.
+    if on && s.server.asked == .Loads && kind_of(s) != .ClickHouse { s.server.asked = .From }
+}
+
+fn end_session(mut s: State, id: str, all: bool) needs { bloodql.db.Engines } {
+    let .Some(c) = s.current else { return }
+    if c.access == .ReadOnly { tell(mut s, "${c.name} is read only, so nothing can be stopped from here"); return }
+    if all && s.server.ending != id { s.server.ending = id.clone(); return }
+    s.server.ending = ""
+    let sql = bloodql.server.stop(c.kind, id, all)
+    if sql == "" { return }
+    s.tickets += 1
+    let ticket = s.tickets
+    if bloodql.db.run(s.session, ticket, .Plain, 1, [bloodql.db.Statement.of(sql)]) { s.server.ticket = ticket; s.server.asked = .Quiet; tell(mut s, if all { "Ended the session" } else { "Stopped the statement" }) }
+}
+
+/// The sidebar of this page.
+fn server_list(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let name_on = ink(mut v, 13.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let row_on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+    v.col("body", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+        for (key, label, page, icon) in [("costly", "Costliest statements", ServerView.Costly, bloodql.icons.Icon.Clock), ("running", "Running now", ServerView.Running, bloodql.icons.Icon.Play)] {
+            let on = s.server.page == page
+            v.row(key, ui.Box { h: fixed(30.0), align: .Center, gap: 9.0, style: if on { row_on } else { row } }) { mut v =>
+                v.on_click(.ServerPage(page))
+                bloodql.icons.draw(mut v, "icon", icon, 14.0, if on { t.ink } else { t.dim })
+                v.text("name", label, if on { name_on } else { name })
+            }
+        }
+    }
+}
+
+fn server_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let title = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let (w, h) = server_room(s)
+    v.col("server", ui.Box { h: .Fill, style: panel }) { mut v =>
+        v.row("head", ui.Box { h: fixed(48.0), align: .Center, gap: 10.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            v.text("title", if s.server.page == .Costly { "Costliest statements" } else { "Running now" }, title)
+            v.row("said", ui.Box { w: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "t", server_words(s), dim) }
+            if s.server.page == .Costly && s.server.off is .None && has_server(kind_of(s)) {
+                search_box(s, t, mut v)
+                chooser(mut v, t, "span", "", span_words(s), .ServerSpan)
+                let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0 })
+                v.row("again", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: small }) { mut v => v.on_click(.ServerAgain); bloodql.icons.draw(mut v, "icon", .Again, 14.0, t.mid) }
+            }
+        }
+        rule(mut v, "line", t.line)
+        if !has_server(kind_of(s)) { nothing_here(mut v, t, "SQLite has no server", "It is a file, so there is nothing that runs beside BloodQL.", "") } else if s.server.off is .Some(off) { nothing_here(mut v, t, off.title, off.why, off.sql) } else if s.server.problem != "" { nothing_here(mut v, t, "This could not be read", s.server.problem, "") } else if s.server.page == .Costly { loads_table(s, w, h, t, mut v) } else { busy_table(s, w, h, t, mut v) }
+    }
+}
+
+priv fn server_room(s: State) -> (f32, f32) {
+    let w = s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - 2.0
+    (std.f32.max(w, 120.0), std.f32.max(s.win.h - top_h() - EDGE - 51.0, 80.0))
+}
+
+priv fn server_words(s: State) -> str {
+    if s.server.page == .Running {
+        let .Some(list) = s.server.busy else { return "" }
+        let (held, live) = (0u64, 0u64)
+        for one in list { if one.behind.len() > 0 { held += 1 }; if one.gone == 0 { live += 1 } }
+        return if live == 0 { "" } else if held > 0 { "$live, and $held of them ${if held == 1 { "waits" } else { "wait" }} for another" } else { "$live" }
+    }
+    if s.server.loads is .None || s.server.off is .Some(_) { return "" }
+    let all = shown_loads(s)
+    let over: Option<f64> = if s.server.from is .Some(_) { .Some((s.now - s.server.from_at).to_f64() / 1.0e9) } else { all.over }
+    "${ms_text(all.all)} of work${if over is .Some(x) { " in ${time_text(x)}" } else { "" }}${if all.hidden { ", without those of other users" } else { "" }}"
+}
+
+/// A length of time in the one unit that fits.
+fn time_text(seconds: f64) -> str {
+    let (n, unit) = if seconds < 90.0 { (seconds, "second") } else if seconds < 5400.0 { (seconds / 60.0, "minute") } else if seconds < 129_600.0 { (seconds / 3600.0, "hour") } else { (seconds / 86400.0, "day") }
+    let k = (n + 0.5).to_u64()
+    if k == 1 { "1 $unit" } else { "$k ${unit}s" }
+}
+
+fn span_words(s: State) -> str {
+    if s.server.from is .Some(_) { return "From now on" }
+    if kind_of(s) != .ClickHouse { return "Everything" }
+    match s.server.span { .Hour => "Last hour", .Day => "Last day", .Week => "Last week", .All => "Everything" }
+}
+
+priv fn search_box(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.server.find == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 3.0, bottom: 0.0 } })
+    v.row("search", ui.Box { w: fixed(if server_room(s).0 > 760.0 { 190.0 } else { 130.0 }), h: fixed(28.0), align: .Center, style: box }) { mut v =>
+        bloodql.icons.draw(mut v, "icon", .Search, 14.0, t.dim)
+        v.stack("box", ui.Box { h: fixed(26.0) }) { mut v => v.field("find", "Search", s.server.find, ui.FieldSpec { h: fixed(26.0), style: typed }) { move text => .ServerFind(move text) } }
+    }
+}
+
+/// A page without anything to show, and what helps.
+priv fn nothing_here(mut v: ui.View<Msg>, t: bloodql.theme.Theme, head: str, why: str, sql: str) {
+    let title = ink(mut v, 15.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let text = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) })
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    v.col("nothing", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(40.0, 0.0) }) { mut v =>
+        v.text("title", head, title)
+        v.text_box("why", why, fixed(460.0), .Hug, text)
+        if sql != "" {
+            v.spacer("gap", fixed(1.0), fixed(6.0))
+            v.col("box", ui.Box { w: fixed(520.0), style: box, pad: ui.Insets { left: 2.0, top: 7.0, right: 8.0, bottom: 7.0 } }) { mut v => script_lines(sql, 60, t, mut v) }
+            v.spacer("gap-2", fixed(1.0), fixed(4.0))
+            v.row("do", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+                button(mut v, t, "open", "Open as a query", false, .ServerOpen(sql.clone()))
+                button(mut v, t, "again", "Look again", false, .ServerAgain)
+            }
+        }
+    }
+}
+
+priv fn loads_table(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    if s.server.loads is .None { waiting_rows(mut v, t); return }
+    let side = if s.server.open == "" { 0.0 } else { advice_width(w) }
+    let all = shown_loads(s)
+    v.row("both", ui.Box { h: .Fill }) { mut v =>
+        // Without room for both the details take the place of the list.
+        if s.server.open == "" || side > 0.0 { v.col("list", ui.Box { w: .Fill, h: .Fill }) { mut v => loads_list(s, all, w - (if side > 0.0 { side + 1.0 } else { 0.0 }), h, t, mut v) } }
+        if s.server.open != "" {
+            if side > 0.0 { v.rect("between", ui.Box { w: fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.line) }) }) }
+            v.col("details", ui.Box { w: if side > 0.0 { fixed(side) } else { .Fill }, h: .Fill }) { mut v => for one in all.list { if one.id == s.server.open { load_details(s, one, all.all, if side > 0.0 { side } else { w }, t, mut v) } } }
+        }
+    }
+}
+
+priv fn waiting_rows(mut v: ui.View<Msg>, t: bloodql.theme.Theme) {
+    let bone = v.style(ui.Style { bg: .Some(t.hair), radius: 4.0 })
+    v.col("bones", ui.Box { h: .Fill, gap: 20.0, pad: ui.Insets.xy(18.0, 24.0) }) { mut v => for i in 0..8 { v.row_at("bone", i, ui.Box { h: fixed(12.0), gap: 24.0 }) { mut v => v.rect("a", ui.Box { w: .Fill, h: .Fill, style: bone }); v.rect("b", ui.Box { w: fixed(80.0), h: .Fill, style: bone }); v.rect("c", ui.Box { w: fixed(60.0), h: .Fill, style: bone }) } } }
+}
+
+priv fn loads_list(s: State, all: bloodql.server.Loads, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let head = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let head_on = ink(mut v, 12.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let number = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let strong = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let here = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, cursor: .Some(.Pointer) })
+    let there = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, cursor: .Some(.Pointer) })
+    let click = v.style(ui.Style { cursor: .Some(.Pointer) })
+    let track = v.style(ui.Style { bg: .Some(t.line), radius: 2.0 })
+    let fill = v.style(ui.Style { bg: .Some(t.blue), radius: 2.0 })
+    let clip = v.style(ui.Style { clip_children: true })
+    let columns: Vec<(str, bloodql.server.By, f32)> = [("Time", bloodql.server.By.Total, 170.0f32), ("Runs", .Calls, 74.0), ("Average", .Mean, 84.0), ("Slowest", .Slowest, 84.0), ("Rows", .Rows, 70.0)]
+    // The last ones go first when it gets narrow.
+    let room = if w > 900.0 { 5u64 } else if w > 780.0 { 4 } else if w > 600.0 { 3 } else { 2 }
+    columns.truncate(room)
+    v.row("loads-head", ui.Box { h: fixed(30.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+        v.row("a", ui.Box { w: .Fill }) { mut v => v.text("t", "Statement", head) }
+        for (name, by, wide) in columns { v.row(name, ui.Box { w: fixed(wide), h: .Fill, align: .Center, justify: .End, style: click }) { mut v => v.on_click(.ServerBy(by)); v.text("t", name, if s.server.by == by { head_on } else { head }) } }
+    }
+    rule(mut v, "head-line", t.line)
+    let n = s.server.order.len()
+    if n == 0 { v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", if s.server.find != "" { "No statement has these words" } else if s.server.from is .Some(_) { "What runs from now on shows here" } else { "Nothing ran yet" }, mid) }; return }
+    let tall = h - 31.0
+    let rows = ((n.to_f32() * LOAD_H + 18.0) / bloodql.scroll.ROW_H).to_u64() + 1
+    let at = bloodql.scroll.clamp(s.server.at, rows, tall)
+    let y = (at.to_f64() / 64.0).to_f32()
+    let first = std.num.min<u64>((y / LOAD_H).to_u64(), n - 1)
+    let end = std.num.min<u64>(first + (tall / LOAD_H).to_u64() + 2, n)
+    v.stack("loads", ui.Box { h: fixed(tall), style: clip }) { mut v =>
+        v.list("rows", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: first.to_f32() * LOAD_H - y + 6.0, sticky: .None, count: n }) { mut v =>
+            for i in first..end {
+                let one: view bloodql.server.Load = all.list[s.server.order[i]]
+                let share = if all.all > 0.0 { one.total / all.all } else { 0.0 }
+                v.col_at("item", i, ui.Box { h: fixed(LOAD_H), pad: ui.Insets { left: 8.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                    v.row("row", ui.Box { h: .Fill, align: .Center, gap: 12.0, style: if one.id == s.server.open { here } else { there }, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+                        v.on_click(.ServerLoad(one.id.clone()))
+                        v.row("sql", ui.Box { w: .Fill, h: .Fill, align: .Center, style: clip }) { mut v => line(mut v, "t", one_line(one.sql, 200), mono) }
+                        for k in 0..columns.len() {
+                            let (_name, by, wide) = columns[k]
+                            v.row_at("c", k, ui.Box { w: fixed(wide), align: .Center, justify: .End, gap: 10.0 }) { mut v =>
+                                if by == .Total { v.row("track", ui.Box { w: fixed(60.0), h: fixed(4.0), style: track }) { mut v => let long = 60.0 * share.to_f32(); if long >= 1.0 { v.rect("fill", ui.Box { w: fixed(long), h: .Fill, style: fill }) } } }
+                                v.row("n", ui.Box { w: fixed(if by == .Total { 84.0 } else { wide }), justify: .End }) { mut v => v.text("t", match by { .Total => ms_text(one.total), .Calls => bloodql.explain.many(one.calls), .Mean => ms_text(one.mean()), .Slowest => ms_text(one.slowest), .Rows => few_text(one.rows / std.f64.max(one.calls, 1.0)) }, if by == s.server.by { strong } else { number }) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scrollbar(at, rows, tall, s.held, t, mut v)
+    }
+    v.on_input { move e => match e.kind { .Wheel { dx: _, dy, .. } => .Send(.ServerWheel(bloodql.scroll.clamp(at + bloodql.scroll.units(dy), rows, tall))), _ => .Pass } }
+}
+
+priv fn few_text(n: f64) -> str { if n > 0.0 && n < 9.95 && n != n.floor() { let k = (n * 10.0 + 0.5).to_u64(); "${k / 10}.${k % 10}" } else { bloodql.explain.many(n) } }
+
+/// The beginning of a statement without line breaks.
+priv fn one_line(sql: str, most: u64) -> str {
+    let out = ""
+    let gap = false
+    let i = 0u64
+    while i < sql.len() && out.len() < most {
+        let c = sql.byte(i)
+        let to = bloodql.editor.next(sql, i)
+        if c <= 32 { gap = out != "" } else { if gap { out.push(" "); gap = false }; out.push(sql[i..to]) }
+        i = to
+    }
+    if i < sql.len() { out.push("…") }
+    out
+}
+
+/// As much of a script as fits in so many lines. Opened or copied it is whole.
+priv fn beginning(sql: str, letters: u64, most: u64) -> str {
+    let lines = 1u64
+    let wide = 0u64
+    let i = 0u64
+    while i < sql.len() {
+        wide += 1
+        if sql.byte(i) == '\n' || wide > letters { lines += 1; wide = 0 }
+        if lines > most { return "${sql[0..i]}…" }
+        i = bloodql.editor.next(sql, i)
+    }
+    sql.clone()
+}
+
+/// One statement from the list, with what stands out and what helps.
+priv fn load_details(s: State, one: bloodql.server.Load, all: f64, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let strong = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let room = w - 36.0
+    let kind = kind_of(s)
+    let letters = ((room - 24.0) / LETTER_W).to_u64()
+    v.scroll("load", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        if advice_width(server_room(s).0) == 0.0 { v.row("back", ui.Box { h: fixed(40.0) }) { mut v => button(mut v, t, "back", "Back to the list", false, .ServerLoad(one.id.clone())) } }
+        if advice_width(server_room(s).0) > 0.0 {
+            v.row("top", ui.Box { h: fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("name", "${bloodql.explain.many(one.calls)} ${if one.calls == 1.0 { "run" } else { "runs" }}, ${ms_text(one.mean())} on average", dim)
+                let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0 })
+                v.row("close", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v => v.on_click(.ServerLoad(one.id.clone())); bloodql.icons.draw(mut v, "icon", .Close, 14.0, t.mid) }
+            }
+            v.spacer("top-gap", fixed(1.0), fixed(6.0))
+        }
+        let n = 0u64
+        for words in bloodql.server.remarks(one, all) { v.col_at("remark", n, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v => prose(mut v, "t", words, room, if n == 0 { strong } else { mid }) }; n += 1 }
+        v.col("sql", ui.Box { style: box, pad: ui.Insets { left: 2.0, top: 7.0, right: 8.0, bottom: 7.0 } }) { mut v => script_lines(beginning(bloodql.tidy.laid(one.sql, tidy_style(s)), letters, 16), letters, t, mut v) }
+        v.row("do", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0 }) { mut v =>
+            button(mut v, t, "open", "Open as a query", false, .ServerOpen(bloodql.server.to_fill(kind, one.sql)))
+            button(mut v, t, "copy", "Copy", false, .ServerCopy(one.sql.clone()))
+        }
+        if s.server.tips.len() > 0 { v.spacer("gap", fixed(1.0), fixed(10.0)) }
+        for i in 0..s.server.tips.len() {
+            let tip: view bloodql.explain.Finding = s.server.tips[i]
+            v.col_at("tip", i, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { mut v =>
+                prose(mut v, "title", tip.title, room, strong)
+                prose(mut v, "why", if tip.help == "" { tip.why.clone() } else { "${tip.why} ${tip.help}" }, room, mid)
+                if tip.sql != "" {
+                    v.spacer("gap", fixed(1.0), fixed(8.0))
+                    v.col("box", ui.Box { style: box, pad: ui.Insets { left: 2.0, top: 7.0, right: 8.0, bottom: 7.0 } }) { mut v => script_lines(tip.sql, letters, t, mut v) }
+                    v.row("do", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0 }) { mut v => button(mut v, t, "open", "Open", false, .ServerOpen("${tip.sql};")); button(mut v, t, "copy", "Copy", false, .ServerCopy(tip.sql.clone())) }
+                }
+            }
+        }
+        rule(mut v, "line", t.line)
+        v.spacer("gap-2", fixed(1.0), fixed(12.0))
+        let calls = std.f64.max(one.calls, 1.0)
+        let facts: Vec<(str, str)> = [("All runs together", ms_text(one.total)), ("Runs", bloodql.explain.many(one.calls)), ("Average", ms_text(one.mean())), ("Slowest", ms_text(one.slowest)), ("Rows each time", few_text(one.rows / calls))]
+        if one.looked is .Some(x) { facts.push(("Rows looked at each time", few_text(x / calls))) }
+        if one.bytes is .Some(x) { facts.push(("Read each time", bloodql.server.size(x / calls))) }
+        if one.disk is .Some(x) { facts.push(("From disk each time", bloodql.server.size(x / calls))) }
+        if one.user != "" { facts.push(("User", one.user.clone())) }
+        for i in 0..facts.len() { v.row_at("fact", i, ui.Box { h: fixed(28.0), align: .Center, justify: .SpaceBetween }) { mut v => v.text("name", facts[i].0, dim); v.text("text", facts[i].1, mono) } }
+        v.spacer("end", fixed(1.0), fixed(18.0))
+    }
+}
+
+priv fn busy_table(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let _ = h
+    let .Some(list) = s.server.busy else { waiting_rows(mut v, t); return }
+    if list.len() == 0 { nothing_here(mut v, t, "Nothing runs right now", "Statements show up here as soon as they start.", ""); return }
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let faint = ink(mut v, 12.5, bloodql.theme.MONO, t.dim)
+    let red = ink(mut v, 12.0, bloodql.theme.SANS_MEDIUM, t.red)
+    let number = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let clip = v.style(ui.Style { clip_children: true })
+    let guide = v.style(ui.Style { bg: .Some(t.edge) })
+    v.scroll("busy", ui.Box { h: .Fill, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        for k in 0..s.server.chain.len() {
+            let (i, depth) = s.server.chain[k]
+            if i >= list.len() { continue }
+            let one: view bloodql.server.Busy = list[i]
+            let holds = 0u64
+            for other in list { for id in other.behind { if id == one.id { holds += 1 } } }
+            v.row_at("session", k, ui.Box { h: fixed(BUSY_H + 8.0), align: .Center, gap: 12.0 }) { mut v =>
+                if depth > 0 { v.row("in", ui.Box { w: fixed(depth.to_f32() * 22.0), h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: 8.0, right: 8.0, bottom: 8.0 } }) { mut v => v.rect("g", ui.Box { w: fixed(1.0), h: .Fill, style: guide }) } }
+                v.col("what", ui.Box { w: .Fill, gap: 4.0, style: clip }) { mut v =>
+                    line(mut v, "sql", if one.sql == "" { "Its text is not shown to this user" } else { one_line(one.sql, 240) }, if one.gone > 0 { faint } else { mono })
+                    v.row("facts", ui.Box { gap: 8.0, h: fixed(18.0), align: .Center }) { mut v =>
+                        if one.behind.len() > 0 { v.text("behind", "Waits for ${std.text.join(one.behind, ", ")}", red) }
+                        if holds > 0 && one.holds != "" { v.text("table", "Holds ${one.holds}", dim) }
+                        if holds > 0 { v.text("holds", if holds == 1 { "Keeps 1 waiting" } else { "Keeps $holds waiting" }, red) }
+                        line(mut v, "rest", if one.gone > 0 { "Finished" } else { busy_words(one) }, dim)
+                    }
+                }
+                v.row("ms", ui.Box { w: fixed(90.0), justify: .End }) { mut v => if one.gone == 0 { v.text("t", ms_text(one.ms), number) } }
+                v.row("do", ui.Box { w: fixed(if w > 700.0 { 190.0 } else { 150.0 }), justify: .End, gap: 8.0 }) { mut v =>
+                    if one.gone > 0 { return }
+                    if one.state == "active" { button(mut v, t, "stop", "Stop", false, .ServerStop { id: one.id.clone(), all: false }) }
+                    if kind_of(s) != .ClickHouse { button(mut v, t, "end", if s.server.ending == one.id { "Really end" } else { "End" }, s.server.ending == one.id, .ServerStop { id: one.id.clone(), all: true }) }
+                }
+            }
+            v.col_at("under", k, ui.Box {}) { mut v => rule(mut v, "line", t.hair) }
+        }
+        v.spacer("end", fixed(1.0), fixed(18.0))
+    }
+}
+
+priv fn busy_words(one: bloodql.server.Busy) -> str {
+    let out: Vec<str> = [one.id.clone()]
+    if one.user != "" { out.push(one.user.clone()) }
+    if one.program != "" { out.push(one.program.clone()) }
+    if one.from != "" { out.push(one.from.clone()) }
+    if std.text.starts_with(one.state, "idle in transaction") { out.push("does nothing, but its transaction is open") }
+    if one.waits != "" && one.behind.len() == 0 { out.push(one.waits.clone()) }
+    if one.open is .Some(ms) { if ms > one.ms * 1.5 && ms > 1000.0 { out.push("open for ${ms_text(ms)}") } }
+    std.text.join(out, ", ")
+}

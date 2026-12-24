@@ -117,7 +117,7 @@ def main():
             # A key without a value never is the same as another one.
             empty = write(kind, "empty", "sku,name\n,nobody\n,nobody\nS5,five\n")
             good, said, seen = bring(kind, empty, rows_already_there="update")
-            want("keys without a value", good and "1 rows that are there get new values, and 2 are new" in seen and rows(kind, f"select count(*) from {T} where name = 'nobody'") == "[[2]]", said, seen)
+            want("keys without a value", good and "1 row that is there gets new values, and 2 are new" in seen and rows(kind, f"select count(*) from {T} where name = 'nobody'") == "[[2]]", said, seen)
 
             # Two columns, odd names, and a table that holds nothing else.
             q = "`" if kind == "mysql" else '"'

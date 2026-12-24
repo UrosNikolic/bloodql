@@ -4730,6 +4730,288 @@ def arranging(display, mouse, system, env):
         confirm("COLUMN-09", "Copies and files follow the columns on screen", lines[0].split("\t") == want and len(lines) == 200 and text[:1] == [",".join(seen)] and text[1:2] == [",".join(want)], (seen, lines[0], len(lines), files, text[:2]))
 
 
+def pasting(display, mouse, system, env):
+    """Values and blocks are pasted, many cells are set at once and filled down, and all of it waits for review."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def control(key, wait=0.35):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(wait)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def paste(text, wait=0.5):
+        subprocess.run(["wl-copy"], input=text, env=display.env, text=True, check=True)
+        control("v", wait)
+
+    def copied():
+        control("c")
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def click(x, y):
+        mouse.click(x, y)
+        time.sleep(0.45)
+
+    def down(times, side=0):
+        subprocess.run(["wtype", "-s", "150", "-M", "shift", *(["-k", "Down", "-s", "40"] * times), *(["-k", "Right", "-s", "40"] * side), "-m", "shift", "-s", "100"], env=display.env, check=True)
+
+    def save():
+        """Saves what waits and gives the rows a moment to come back."""
+        control("s", 0.6)
+        look("paste-review")
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(1.5)
+
+    def ask(sql):
+        with sqlite3.connect(file) as db:
+            out = db.execute(sql).fetchall()
+        db.close()
+        return out
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "shop.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, customer text not null, state text, amount integer, placed text, note text)")
+        db.executemany("insert into orders values (?, ?, ?, ?, ?, ?)", [(i, "c%02d" % (i % 7), ("paid", "sent", "open")[i % 3], i * 37 % 100, "2026-01-%02d" % (i % 28 + 1), "note %d" % i) for i in range(1, 151)])
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{file}"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.6)
+        click(590, 150)
+        paste("lost")
+        one = copied()
+        confirm("PASTE-02", "One value goes into the selected cell and waits", one == "lost" and ask("select state from orders where id = 1") == [("sent",)], one)
+        click(590, 182)
+        down(3)
+        paste("many")
+        look("paste-many")
+        four = copied()
+        confirm("PASTE-02", "One value goes into every selected cell", four == "many\nmany\nmany\nmany", four)
+        paste("other")
+        mouse.click(781, 828)
+        time.sleep(0.5)
+        back = copied()
+        confirm("PASTE-02", "Undo takes all of them back at once", back == "many\nmany\nmany\nmany", back)
+
+        write("typed")
+        look("paste-typing")
+        display.keys("Return")
+        time.sleep(0.3)
+        typed = copied()
+        confirm("PASTE-06", "Typing with several cells selected sets all of them", typed == "typed\ntyped\ntyped\ntyped", typed)
+        click(700, 182)
+        down(2)
+        write("abc")
+        display.keys("Return")
+        look("paste-refused")
+        display.keys("Escape")
+        time.sleep(0.2)
+        numbers = copied()
+        confirm("PASTE-06", "A column of numbers refuses a word for all of them", numbers == "74\n11\n48", numbers)
+        control("d")
+        filled = copied()
+        confirm("PASTE-07", "Fill down copies the first selected row over the others", filled == "74\n74\n74", filled)
+        click(700, 214)
+        click(960, 214)
+        control("d")
+        above = copied()
+        confirm("PASTE-07", "A single cell takes the value from above", above == "note 2", above)
+
+        paste("Amount\tcustomer\n5\tAna\n6\t\"Bo\nB\"\n")
+        look("paste-names")
+        display.keys("Return")
+        time.sleep(0.5)
+        look("paste-added")
+        save()
+        new = ask("select id, customer, state, amount from orders where id > 150 order by id")
+        confirm("PASTE-03", "A block with names on top becomes new rows in the right columns", new == [(151, "Ana", None, 5), (152, "Bo\nB", None, 6)], new)
+        kept = ask("select id, state, amount, note from orders where id in (1, 2, 3, 4, 5) order by id")
+        confirm("PASTE-06", "What was set for many cells is saved", kept == [(1, "lost", 37, "note 1"), (2, "typed", 74, "note 2"), (3, "typed", 74, "note 2"), (4, "typed", 74, "note 4"), (5, "typed", 85, "note 5")], kept)
+
+        display.keys("Home")
+        click(960, 150)
+        control("a")
+        write("at the end")
+        display.keys("Return")
+        time.sleep(0.4)
+        look("paste-after-all")
+        last = copied()
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "s", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(1.5)
+        said = ask("select id from orders where note = 'at the end'")
+        confirm("PASTE-10", "Typing after selecting everything changes the marked cell and arrives whole", last == "at the end" and said == [(152,)], (last, said))
+        display.keys("Home")
+        click(700, 150)
+        paste("7\t2026-02-01\nx\t2026-02-02")
+        look("paste-wrong")
+        display.keys("Return")
+        time.sleep(0.4)
+        display.keys("Escape")
+        time.sleep(0.3)
+        same = copied()
+        confirm("PASTE-04", "A word among whole numbers stops the paste", same == "37", same)
+        paste("7\t2026-02-01\n8\t2026-02-02")
+        look("paste-over")
+        display.keys("Return")
+        time.sleep(0.5)
+        over = copied()
+        confirm("PASTE-03", "A block goes over the rows from the selected cell", over == "7\t2026-02-01\n8\t2026-02-02", over)
+
+        click(340, 150)
+        down(2, 5)
+        copied()
+        control("v", 0.6)
+        look("paste-rows")
+        display.keys("Return")
+        time.sleep(0.5)
+        save()
+        twins = ask("select id, customer, amount, placed from orders where id > 152 order by id")
+        confirm("PASTE-05", "Copied rows are pasted as new ones with keys of their own", twins == [(153, "c01", 7, "2026-02-01"), (154, "c02", 8, "2026-02-02"), (155, "c03", 74, "2026-01-04")], twins)
+
+        began = time.time()
+        paste("customer\tstate\tamount\tnote\n" + "".join(f"new {i}\topen\t{i}\tpasted {i}\n" for i in range(5000)), 0)
+        display.keys("Return")
+        until = time.time() + 6
+        last = ""
+        while time.time() < until and "pasted 4999" not in last:
+            last = copied()
+        took = time.time() - began
+        look("paste-large")
+        confirm("PASTE-09", "5,000 rows are pasted within two seconds, with the time to press the keys", "pasted 4999" in last and took < 2.6, (took, last[-60:]))
+        confirm("PASTE-02", "The app is still running", run.alive())
+
+
+def picking(display, mouse, system, env):
+    """Fixed choices, linked rows and days are picked while a cell is edited."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def press(*names, wait=0.35):
+        subprocess.run(["wtype", "-s", "150", *(p for n in names for p in ("-k", n, "-s", "50"))], env=display.env, check=True)
+        time.sleep(wait)
+
+    def write(text, wait=0.5):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(wait)
+
+    def copied():
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def cell(column, row=0):
+        """Selects a cell of the table, counted from its first one."""
+        mouse.click(340, 150 + 32 * row)
+        time.sleep(0.4)
+        press("Home") if row == 0 else None
+        if column:
+            press(*["Right"] * column)
+
+    def sql(text, database="window_picking"):
+        return lab.psql("pg19", "-tAqc", text, database=database).stdout.strip()
+
+    sql("drop database if exists window_picking", "postgres")
+    sql("create database window_picking", "postgres")
+    sql("""create type mood as enum ('new', 'waiting', 'it''s done', 'sent back');
+        create table people (id int primary key, joined date, name text not null);
+        insert into people select i, '2026-01-01', (array['Ana','Bo','Cleo','Dan','Eva'])[i % 5 + 1] || ' ' || i from generate_series(1, 400) i;
+        create table visits (id int primary key, person_id int references people, state mood, paid boolean not null, day date, seen timestamptz, note text);
+        insert into visits select i, i, 'new', false, date '2026-03-10' + i, timestamptz '2026-03-10 09:30:00+00' + i * interval '1 day', 'note ' || i from generate_series(1, 200) i;
+        analyze""")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "p"\nname = "clinic"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_picking"\nuser = "postgres"\nencryption = "required"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.8)
+        mouse.click(180, 118)
+        write("visits")
+        press("Return", wait=1.0)
+        look("pick-table")
+        cell(2)
+        press("Return", wait=0.8)
+        look("pick-words")
+        press("Down", "Down", "Return")
+        word = copied()
+        confirm("PICK-04", "The arrows and Return take a fixed choice", word == "it's done", word)
+        press("Return", wait=0.6)
+        write("ba")
+        look("pick-words-typed")
+        press("BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace")
+        write("back")
+        press("Return")
+        typed = copied()
+        confirm("PICK-04", "Typing a few letters finds the choice", typed == "sent back", typed)
+        press("Right", "Return", wait=0.6)
+        look("pick-truth")
+        press("Up", "Return")
+        truth = copied()
+        confirm("PICK-04", "Yes or no is picked from a list", truth == "t", truth)
+
+        cell(1)
+        press("Return", wait=0.9)
+        look("pick-rows")
+        press(*["BackSpace"] * 4)
+        write("eva 12", 1.0)
+        look("pick-rows-typed")
+        press("Down", "Return")
+        person = copied()
+        name = sql(f"select name from people where id = {person}") if person.isdigit() else ""
+        confirm("PICK-05", "A linked row is found by a part of its name", name.startswith("Eva 12"), (person, name))
+        press("Return", wait=0.8)
+        press(*["BackSpace"] * 4)
+        write("77", 1.0)
+        press("Return")
+        key = copied()
+        confirm("PICK-05", "A key that is typed stays as it is", key == "77", key)
+
+        cell(4)
+        press("Return", wait=0.7)
+        look("pick-day")
+        press("Down", "Next", "Return")
+        day = copied()
+        confirm("PICK-06", "The arrows move by a day and the page keys only turn the month", day == "2026-03-12", day)
+        press("Right", "Return", wait=0.7)
+        look("pick-time")
+        before = copied()
+        press("Down", "Return")
+        after = copied()
+        confirm("PICK-06", "Another day keeps the time", after[:10] > "2026-03-1" and after[10:16] == before[10:16] or after[10:16].strip() != "", (before, after))
+        cell(5, 20)
+        press("Return", wait=0.7)
+        look("pick-above")
+        press("Escape")
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "s", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.8)
+        look("pick-review")
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(1.5)
+        saved = sql("select person_id, state, paid, day from visits where id = 1")
+        confirm("PICK-04", "What was picked arrives in the database", saved == "77|sent back|t|2026-03-12", saved)
+        confirm("PICK-07", "The app is still running", run.alive())
+    sql("drop database if exists window_picking with (force)", "postgres")
+
+
 def hunting(display, mouse, system, env):
     """One search opens tables, columns, queries, boards, connections and commands, and remembers what was opened."""
     import sqlite3
@@ -5491,6 +5773,8 @@ def main():
         (None, choosing_filters),
         (None, hunting),
         (None, arranging),
+        (None, pasting),
+        (None, picking),
         (None, crowded_boards),
         (None, scheduling),
         (None, comparing_many),

@@ -245,6 +245,11 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 bloodql.db.Engines.free(done.handle)
                 continue
             }
+            if s.pick is .Some(p) { if ticket == p.wants && ticket != 0 {
+                pick_came(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            } }
             if ticket == s.wants_full && ticket != 0 {
                 s.wants_full = 0
                 full_came(mut s, done)
@@ -537,17 +542,20 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             s.column = column
             if twice && reads_better(s) { c.send(.Read) } else if twice { c.send(.Begin(.None)) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         }
-        .Begin(first) => begin(mut s, first, mut c)
+        .Begin(first) => { begin(mut s, first, mut c); pick_open(mut s) }
+        .Pick(what) => pick_do(mut s, what, mut c)
         .Draft(text) => {
             s.draft = move text
             s.touched = true
             s.note = ""
+            pick_typed(mut s)
         }
         .FocusCell => { let widths = table_widths(s); c.focus(cell_id(s.selected, s.column, s.screen == .Queries, s.column < bloodql.scroll.columns_held(widths.view_of(), s.grid.frozen, table_w(s)))) }
         .FocusTable => { s.in_table = true; c.focus(if s.screen == .Data { view_id() } else { ui.key("root").child("app").child("main").child("content").child("queries").child("table").child("view") }) }
         .Done => if commit(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         .DoneAside => if commit(mut s) {
             if s.column + 1 < s.grid.seen() { s.column += 1 }
+            cell_in_view(mut s)
             c.after(std.time.Duration { ns: 0 }, .FocusTable)
         }
         .CancelCell => {
@@ -556,6 +564,9 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             c.after(std.time.Duration { ns: 0 }, .FocusTable)
         }
         .Null => set_null(mut s)
+        .PasteHere => { s.cell_paste = true; s.paste = true }
+        .FillDown => fill_down(mut s)
+        .Pasting(what) => paste_do(mut s, what, mut c)
         .Answer(text) => s.answer = unmask(s.answer, text)
         .AnswerUser(text) => s.answer_user = move text
         .Unlock => {
@@ -580,7 +591,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Test => test_form(mut s)
         .SaveForm => save_form(mut s)
         .Fill { slot, text } => if asker_filled(mut s, slot, text) { return } else if s.gather is .Some(old) { let g = old.clone(); g.path = pasted_path(text); g.said = ""; s.gather = .Some(move g) } else if s.backing is .Some(_) { backup_filled(mut s, slot, text) } else if s.bring is .Some(_) { bring_filled(mut s, slot, text) } else if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
-        .Choose { what, at } => if s.backing is .Some(_) { backup_chosen(mut s, what, at) } else if s.bring is .Some(_) { if what == .BackOwners { change_back(mut s) { mut r => r.bare = at == 1; r.owned = true } } else { change_bring(mut s) { mut b => b.skip = at == 1 } } } else if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
+        .Choose { what, at } => if s.pasting is .Some(_) { paste_chosen(mut s, what, at) } else if s.backing is .Some(_) { backup_chosen(mut s, what, at) } else if s.bring is .Some(_) { if what == .BackOwners { change_back(mut s) { mut r => r.bare = at == 1; r.owned = true } } else { change_bring(mut s) { mut b => b.skip = at == 1 } } } else if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
         .PlanOpen => { open_plan(mut s); know_mail(mut s); told_times(mut s) }
         .PlanSave => save_plan(mut s)
         .PlanGone => drop_plan(mut s)
@@ -884,7 +895,11 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             for k in 0..s.folders.len() { if s.folders[k] == name { react(mut s, .FolderName(k), mut c); break } }
         }
         .RetitleStop => s.retitle = .None
-        .TakeBack => take_back(mut s)
+        .TakeBack => {
+            take_back(mut s)
+            // The rows have the keyboard again, so the next word typed goes into them.
+            if s.screen == .Data && s.table is .Some(_) && !covered(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+        }
         .UndoneOver(n) => { if s.undone is .Some(u) { if u.number == n { s.undone = .None } } }
         .OnlyValue(yes) => { only_value(mut s, yes); react(mut s, .Apply, mut c) }
         .Narrow(one) => { narrow(mut s, one); react(mut s, .Apply, mut c) }
@@ -943,6 +958,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.leaving is .Some(l) { if !l.going { s.leaving = .None }; return }
             if s.rewind is .Some(_) { s.rewind = .None; c.after(std.time.Duration { ns: 0 }, .FocusCode); return }
             if s.misfits is .Some(_) { s.misfits = .None; return }
+            if s.pasting is .Some(_) { s.pasting = .None; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
             if s.gather is .Some(_) { hang_up_gather(mut s); s.sheet = true; c.after(std.time.Duration { ns: 0 }, .FocusLink); return }
             if s.backing is .Some(_) { hang_up_backup(mut s); c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
             if s.bring is .Some(_) { hang_up_bring(mut s); c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
@@ -1029,7 +1045,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         }
         .Pasted(text) => {
             if s.asker.paste { s.asker.paste = false; s.asker.words.insert(without_returns(text)); return }
-            if s.cell_paste { s.cell_paste = false; begin(mut s, .Some(std.text.trim_end(without_returns(text)).clone()), mut c); return }
+            if s.cell_paste { s.cell_paste = false; paste_cells(mut s, without_returns(text)); return }
             s.hint = .None
             if s.prefs.vim { vim_paste(mut s, without_returns(text), mut c); return }
             put_text(mut s, without_returns(text))
@@ -1458,7 +1474,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                 if state.paste {
                     state.paste = false
                     let n = ui.WindowHost.clipboard_read(r.window_handle(ui.app.Main {}), mut buffer.slice_mut(0, buffer.len()))
-                    let size = if n > buffer.len() { buffer.len() } else { n }
+                    // Something large is read again, with room for all of it.
+                    if n > buffer.len() && n <= 67_108_864 { buffer = std.bytes.Bytes.zeroed(n); let _ = ui.WindowHost.clipboard_read(r.window_handle(ui.app.Main {}), mut buffer.slice_mut(0, buffer.len())) }
+                    let size = if n > buffer.len() { 0 } else { n }
+                    if n > buffer.len() { tell(mut state, "This is too large to paste") }
                     if size > 0 { r.send(mut state, ui.app.Main {}, .Pasted(std.text.from_utf8_lossy(buffer.view_of()[0..size])), { mut s, move m, mut c => on(mut s, m, mut c) }) }
                 }
             }

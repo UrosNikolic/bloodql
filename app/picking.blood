@@ -1,0 +1,457 @@
+/// What helps while a value is typed into a cell. Fixed choices and linked rows come as a list to pick from,
+/// and dates as a calendar. Typing always goes on in the cell itself.
+namespace bloodql
+
+@derive(Copy, Eq)
+pub enum PickSort { Words, Rows, Days }
+
+pub enum PickDo { Step(i64), Month(i64), Take(u64), Day(i64), Today, Null, Enter, Aside, Wheel(f32) }
+
+pub struct Pick {
+    sort: PickSort
+    /// The values with a few words about each. Nothing as a value means null.
+    all: Vec<(Option<str>, str)> = []
+    /// The place of the marked one among those that fit what was typed.
+    at: Option<u64> = .None
+    top: f32 = 0.0
+    /// The question that is on its way, and the words it was about.
+    wants: u64 = 0
+    asked: str = ""
+    /// The column of the linked table that says more than its key.
+    label: str = ""
+    /// Any day of the month on screen, and whether a time belongs to the value.
+    day: i64 = 0
+    timed: bool = false
+    /// How many seconds the clock here is ahead of UTC.
+    ahead: i64 = 0
+}
+
+priv const PICK_ROW: f32 = 28.0
+priv const PICK_FIT: u64 = 9
+priv const PICK_W: f32 = 280.0
+priv const DAY_W: f32 = 32.0
+priv const DAY_H: f32 = 28.0
+/// Larger tables are only searched by their key, which has an index.
+priv const MOST_SEARCHED: u64 = 1_000_000
+
+/// The words between quotes in a type such as `enum('a','b')` or `Enum8('a' = 1)`.
+fn words_of(kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    let one = ""
+    let inside = false
+    let from = 0u64
+    while i < kind.len() {
+        let b = kind.byte(i)
+        if !inside { if b == '\'' { inside = true; one = ""; from = i + 1 }; i += 1; continue }
+        if b == '\\' && i + 1 < kind.len() { one.push(kind[from..i]); from = i + 1; i += 2; continue }
+        if b == '\'' {
+            one.push(kind[from..i])
+            if i + 1 < kind.len() && kind.byte(i + 1) == '\'' { one.push("'"); i += 2; from = i; continue }
+            out.push(one.clone())
+            inside = false
+        }
+        i += 1
+    }
+    out
+}
+
+test "PICK-01 the choices of an enum are read from its type" {
+    assert words_of("enum('new','it''s','a,b')") == ["new", "it's", "a,b"]
+    assert words_of("Enum8('ok' = 1, 'don\\'t' = 2)") == ["ok", "don't"]
+    assert words_of("integer") == []
+}
+
+/// Types that every Postgres has. Any other one may be an enum, which is asked for.
+priv const PLAIN_KINDS: [str; 34] = ["smallint", "integer", "bigint", "numeric", "real", "double precision", "money", "text", "character", "bytea", "uuid", "json", "jsonb", "xml", "inet", "cidr", "macaddr", "macaddr8", "interval", "time", "point", "line", "lseg", "box", "path", "polygon", "circle", "bit", "tsvector", "tsquery", "oid", "name", "hstore", "vector"]
+
+/// Whether a column holds days, and whether a time belongs to them.
+priv fn day_kind(kind: bloodql.db.Kind, name: str) -> Option<bool> {
+    let k = std.text.lower(if kind == .ClickHouse { bloodql.edits.bare(name) } else { name.clone() })
+    if std.text.ends_with(k, "[]") { return .None }
+    if std.text.starts_with(k, "timestamp") || std.text.starts_with(k, "datetime") { return .Some(true) }
+    if k == "date" || k == "date32" { return .Some(false) }
+    .None
+}
+
+test "PICK-02 days are known by their type in all four databases" {
+    assert day_kind(.Postgres, "timestamp with time zone") == .Some(true) && day_kind(.Postgres, "date") == .Some(false) && day_kind(.Postgres, "date[]") is .None && day_kind(.Postgres, "daterange") is .None
+    assert day_kind(.MySql, "datetime(6)") == .Some(true) && day_kind(.ClickHouse, "Nullable(DateTime64(3, 'UTC'))") == .Some(true) && day_kind(.ClickHouse, "Date32") == .Some(false)
+    assert day_kind(.Sqlite, "TIMESTAMP") == .Some(true) && day_kind(.MySql, "time") is .None
+}
+
+/// Opens what fits the column that is being edited, or nothing.
+fn pick_open(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    s.pick = .None
+    if !s.editing { return }
+    let .Some(f) = field_of(s, s.column) else { return }
+    let kind = kind_of(s)
+    if f.link != "" && f.link_column != "" {
+        s.pick = .Some(Pick { sort: .Rows })
+        pick_ask(mut s, f)
+        return
+    }
+    let lower = std.text.lower(f.kind)
+    let bare = if kind == .ClickHouse { std.text.lower(bloodql.edits.bare(f.kind)) } else { lower.clone() }
+    let words: Vec<str> = if lower == "boolean" || bare == "bool" { ["true", "false"] } else if (kind == .MySql && std.text.starts_with(lower, "enum(")) || (kind == .ClickHouse && std.text.starts_with(bare, "enum")) { words_of(f.kind) } else { [] }
+    if words.len() > 0 { pick_words(mut s, words, f.nullable); return }
+    if day_kind(kind, f.kind) is .Some(timed) {
+        let at = std.sys.Clock.wall().ns / 1_000_000_000
+        let ahead = match bloodql.when.zone("") { .Some(z) => bloodql.when.offset(z, at), .None => 0 }
+        s.pick = .Some(Pick { sort: .Days, day: bloodql.where.day_number(first_letters(s.draft, 10)) ?? ((at + ahead) / 86400), timed, ahead })
+        return
+    }
+    if kind != .Postgres || std.text.contains(lower, "[") || one_in(PLAIN_KINDS, bloodql.edits.plain_name(lower)) || one_in(PLAIN_KINDS, lower) { return }
+    let id = connection_id(s)
+    for (from, of, known) in s.enums { if from == id && of == f.kind { if known.len() > 0 { let all = known.clone(); pick_words(mut s, all, f.nullable) }; return } }
+    let ticket = ask(mut s, bloodql.db.Statement { sql: "select enumlabel from pg_catalog.pg_enum where enumtypid = pg_catalog.to_regtype($$1) order by enumsortorder", values: [.Some(f.kind.clone())] }, 2000)
+    s.pick = .Some(Pick { sort: .Words, wants: ticket })
+}
+
+priv fn pick_words(mut s: State, words: [str], nullable: bool) needs { bloodql.db.Engines } {
+    let p = Pick { sort: .Words }
+    for w in words { p.all.push((.Some(w.clone()), "")) }
+    if nullable { p.all.push((.None, "")) }
+    // Postgres writes `t` where people say true.
+    let now = std.text.lower(s.draft)
+    for i in 0..p.all.len() { if p.all[i].0 is .Some(w) { if w == s.draft || (words.len == 2 && words[0] == "true" && (now == first_letters(w, 1) || now == w || now == (if w == "true" { "1" } else { "0" }))) { p.at = .Some(i) } } }
+    if p.at is .Some(i) { if i >= PICK_FIT { p.top = (i - PICK_FIT / 2).to_f32() } }
+    s.pick = .Some(move p)
+}
+
+priv fn local_seconds(s: State, p: Pick) -> i64 { s.now / 1_000_000_000 + p.ahead }
+
+/// The first letters of a text and nothing else.
+priv fn first_letters(text: str, most: u64) -> str {
+    let end = 0u64
+    let n = 0u64
+    while end < text.len() && n < most { end = bloodql.editor.next(text, end); n += 1 }
+    text[0..end].clone()
+}
+
+priv fn one_in(all: [str], one: str) -> bool { for x in all { if x == one { return true } }; false }
+
+/// Asks for rows of the linked table that fit what was typed.
+priv fn pick_ask(mut s: State, f: bloodql.catalog.Field) needs { bloodql.db.Engines } {
+    let .Some(old) = s.pick else { return }
+    if old.wants != 0 { return }
+    let kind = kind_of(s)
+    let to = table_named(s, f.link_schema, f.link)
+    let path = match to { .Some(i) => s.has.objects[i].path(kind), .None => if f.link_schema == "" { bloodql.catalog.name_in(kind, f.link) } else { "${bloodql.catalog.name_in(kind, f.link_schema)}.${bloodql.catalog.name_in(kind, f.link)}" } }
+    let key = bloodql.catalog.name_in(kind, f.link_column)
+    let typed = if s.touched { std.text.trim(s.draft).clone() } else { "" }
+    let large = match to { .Some(i) => (s.has.objects[i].rows ?? 0) > MOST_SEARCHED, .None => false }
+    let only = ""
+    if typed != "" {
+        if large {
+            only = if bloodql.edits.wrong(kind, f.kind, typed) is .None { " where $key = ${bloodql.edits.literal(kind, .Some(typed.clone()))}" } else { " where 1 = 0" }
+        } else {
+            only = " where ${starts(kind, key, typed)} = 1"
+            if old.label != "" { only.push(" or ${starts(kind, bloodql.catalog.name_in(kind, old.label), typed)} > 0") }
+        }
+    }
+    // Before anything is typed the list begins at the row the cell points at now, which an index finds at once.
+    if typed == "" && s.draft != "" && !s.touched { only = " where $key >= ${bloodql.edits.literal(kind, .Some(s.draft.clone()))}" }
+    let what = if old.label == "" { "*" } else { "$key, ${bloodql.catalog.name_in(kind, old.label)}" }
+    let ticket = ask(mut s, bloodql.db.Statement { sql: "select $what from $path$only order by $key limit 50", values: [] }, 50)
+    let p = old.clone()
+    p.wants = ticket
+    p.asked = move typed
+    s.pick = .Some(move p)
+}
+
+/// Where a text starts in a column, counted from 1, whatever the case of its letters.
+priv fn starts(kind: bloodql.db.Kind, column: str, text: str) -> str {
+    let one = bloodql.edits.literal(kind, .Some(std.text.lower(text)))
+    match kind {
+        .MySql => "locate($one, lower(cast($column as char)))"
+        .Sqlite => "instr(lower(cast($column as text)), $one)"
+        .ClickHouse => "positionUTF8(lowerUTF8(toString($column)), $one)"
+        _ => "position($one in lower($column::text))"
+    }
+}
+
+/// The column that tells people which row it is. A name wins over any other text.
+priv fn label_among(names: [str], kinds: [str], key: str) -> str {
+    for want in ["name", "title", "label", "email", "username", "full_name", "code", "slug", "description"] { for i in 0..names.len { if std.text.lower(names[i]) == want && names[i] != key { return names[i].clone() } } }
+    for i in 0..names.len { let n = std.text.lower(names[i]); if names[i] != key && (std.text.ends_with(n, "name") || std.text.ends_with(n, "title")) { return names[i].clone() } }
+    for i in 0..names.len { let k = std.text.lower(kinds[i]); if names[i] != key && (std.text.contains(k, "text") || std.text.contains(k, "char") || std.text.contains(k, "string")) { return names[i].clone() } }
+    ""
+}
+
+test "PICK-03 a linked row is told by its name" {
+    assert label_among(["id", "note", "Name"], ["int4", "text", "text"], "id") == "Name"
+    assert label_among(["id", "created", "last_name"], ["int4", "date", "text"], "id") == "last_name"
+    assert label_among(["id", "n", "memo"], ["int4", "int4", "varchar"], "id") == "memo"
+    assert label_among(["id", "n"], ["int4", "int4"], "id") == ""
+}
+
+/// An answer for the open list.
+fn pick_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let .Some(old) = s.pick else { return }
+    let p = old.clone()
+    p.wants = 0
+    let .Some(f) = field_of(s, s.column) else { s.pick = .None; return }
+    if !s.editing || done.status != .Ok { s.pick = .None; return }
+    if p.sort == .Words {
+        let words: Vec<str> = []
+        for y in 0..done.rows { words.push(bloodql.db.cell(done.handle, y, 0) ?? "") }
+        s.enums.push((connection_id(s), f.kind.clone(), words.clone()))
+        if words.len() == 0 { s.pick = .None } else { pick_words(mut s, words, f.nullable) }
+        if s.touched { pick_typed(mut s) }
+        return
+    }
+    let names: Vec<str> = []
+    let kinds: Vec<str> = []
+    for c in done.columns { names.push(c.name.clone()); kinds.push(c.kind.clone()) }
+    if p.label == "" { p.label = label_among(names, kinds, f.link_column) }
+    let (key, label) = (place_among(names, f.link_column), place_among(names, p.label))
+    p.all = []
+    let .Some(k) = key else { s.pick = .None; return }
+    for y in 0..done.rows {
+        let about = match label { .Some(l) => bloodql.db.cell_start(done.handle, y, l) ?? "", .None => "" }
+        p.all.push((bloodql.db.cell(done.handle, y, k), bloodql.grid.one_line(about)))
+    }
+    if f.nullable && p.asked == "" { p.all.push((.None, "")) }
+    p.top = 0.0
+    p.at = .None
+    for i in 0..p.all.len() { if p.all[i].0 == .Some(s.draft.clone()) { p.at = .Some(i) } }
+    // Words that cannot be a key can only mean the row that was found.
+    if p.at is .None && s.touched && p.all.len() > 0 && s.draft != "" { if bloodql.edits.wrong(kind_of(s), f.kind, s.draft) is .Some(_) { p.at = .Some(0) } }
+    let again = p.asked != (if s.touched { std.text.trim(s.draft).clone() } else { "" })
+    s.pick = .Some(move p)
+    if again { pick_ask(mut s, f) }
+}
+
+priv fn place_among(names: [str], name: str) -> Option<u64> { if name == "" { return .None }; for i in 0..names.len { if names[i] == name { return .Some(i) } }; .None }
+
+/// The ones that fit what was typed, by their place among all.
+fn pick_found(s: State, p: Pick) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let typed = if s.touched && p.sort == .Words { std.text.lower(std.text.trim(s.draft)) } else { "" }
+    for i in 0..p.all.len() { if typed == "" || std.text.contains(std.text.lower(p.all[i].0 ?? "null"), typed) { out.push(i) } }
+    out
+}
+
+/// Something was typed into the cell.
+fn pick_typed(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(old) = s.pick else { return }
+    match old.sort {
+        .Rows => { if field_of(s, s.column) is .Some(f) { pick_ask(mut s, f) } }
+        .Days => if bloodql.where.day_number(first_letters(s.draft, 10)) is .Some(day) { let p = old.clone(); p.day = day; s.pick = .Some(move p) }
+        .Words => {
+            let p = old.clone()
+            let found = pick_found(s, p)
+            p.top = 0.0
+            p.at = if s.draft == "" || found.len() == 0 { .None } else { .Some(0) }
+            for k in 0..found.len() { if std.text.lower(p.all[found[k]].0 ?? "null") == std.text.lower(s.draft) { p.at = .Some(k) } }
+            s.pick = .Some(move p)
+        }
+    }
+}
+
+/// Puts the marked choice into the cell. Returns false when the cell already has its value and is closed.
+priv fn pick_take(mut s: State, i: u64) -> bool needs { bloodql.db.Engines } {
+    let .Some(p) = s.pick else { return true }
+    let found = pick_found(s, p)
+    if i >= found.len() { return true }
+    match p.all[found[i]].0 {
+        .Some(v) => {
+            // Postgres shows these as one letter, so what was picked looks like the rows around it.
+            let short = kind_of(s) == .Postgres && p.all[0].0 == .Some("true")
+            let now = if short { first_letters(v, 1) } else { v.clone() }
+            s.touched = s.touched || now != s.draft
+            s.draft = move now
+            true
+        }
+        .None => { s.editing = false; s.pick = .None; set_null(mut s); false }
+    }
+}
+
+fn pick_do(mut s: State, what: PickDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(open) = s.pick else { return }
+    let old = open.clone()
+    let soon = std.time.Duration { ns: 0 }
+    match what {
+        .Enter | .Aside => {
+            let after: Msg = if what is .Enter { .Done } else { .DoneAside }
+            if old.sort != .Days { if old.at is .Some(i) { if !pick_take(mut s, i) { c.after(soon, .FocusTable); return } } }
+            c.send(move after)
+        }
+        .Take(i) => if pick_take(mut s, i) { c.send(.Done) } else { c.after(soon, .FocusTable) }
+        .Null => { s.editing = false; s.pick = .None; set_null(mut s); c.after(soon, .FocusTable) }
+        .Step(by) => {
+            let p = old.clone()
+            if p.sort == .Days { pick_day(mut s, (bloodql.where.day_number(first_letters(s.draft, 10)) ?? (p.day - by)) + by); return }
+            let n = pick_found(s, p).len()
+            if n == 0 { return }
+            let now = match p.at { .Some(i) => i.to_i64(), .None => if by > 0 { -1 } else { n.to_i64() } }
+            let to = std.num.clamp<i64>(now + by, 0, n.to_i64() - 1).to_u64()
+            p.at = .Some(to)
+            if to.to_f32() < p.top { p.top = to.to_f32() }
+            if to >= p.top.to_u64() + PICK_FIT { p.top = (to + 1 - PICK_FIT).to_f32() }
+            s.pick = .Some(move p)
+        }
+        .Month(by) => {
+            let p = old.clone()
+            let (y, m, d) = bloodql.board.civil(p.day)
+            let n = y * 12 + m - 1 + by
+            let (year, month) = (n / 12, n % 12 + 1)
+            p.day = bloodql.board.days(year, month, std.num.min<i64>(d, month_length(year, month)))
+            s.pick = .Some(move p)
+        }
+        .Day(n) => { pick_day(mut s, n); if !old.timed { c.send(.Done) } else { c.after(soon, .FocusCell) } }
+        .Today => {
+            pick_day(mut s, local_seconds(s, old) / 86400)
+            if old.timed {
+                let rest = local_seconds(s, old) % 86400
+                s.draft = "${first_letters(s.draft, 10)} ${two(rest / 3600)}:${two(rest % 3600 / 60)}:${two(rest % 60)}${pick_zone(s, old)}"
+            }
+            c.send(.Done)
+        }
+        .Wheel(by) => {
+            let p = old.clone()
+            let n = pick_found(s, p).len()
+            p.top = std.f32.clamp(p.top + by / PICK_ROW, 0.0, if n > PICK_FIT { (n - PICK_FIT).to_f32() } else { 0.0 })
+            s.pick = .Some(move p)
+        }
+    }
+}
+
+/// The offset from UTC, for a column that keeps it. Without one the database would read the time in its own zone.
+priv fn pick_zone(s: State, p: Pick) -> str {
+    let .Some(f) = field_of(s, s.column) else { return "" }
+    let lower = std.text.lower(f.kind)
+    if kind_of(s) != .Postgres || !std.text.contains(lower, "with time zone") { return "" }
+    let by = p.ahead
+    let size = if by < 0 { 0 - by } else { by }
+    "${if by < 0 { "-" } else { "+" }}${two(size / 3600)}:${two(size % 3600 / 60)}"
+}
+
+priv fn month_length(year: i64, month: i64) -> i64 { let next = if month == 12 { bloodql.board.days(year + 1, 1, 1) } else { bloodql.board.days(year, month + 1, 1) }; next - bloodql.board.days(year, month, 1) }
+
+/// Puts a day into the cell and keeps the time that was there.
+priv fn pick_day(mut s: State, n: i64) {
+    let .Some(old) = s.pick else { return }
+    let p = old.clone()
+    let rest = if bloodql.where.day_number(first_letters(s.draft, 10)) is .Some(_) { s.draft[10..s.draft.len()].clone() } else { "" }
+    if p.timed && rest == "" { rest = " 00:00:00" }
+    s.draft = "${bloodql.where.day_text(n)}${if p.timed { rest } else { "" }}"
+    s.touched = true
+    s.note = ""
+    p.day = n
+    s.pick = .Some(move p)
+}
+
+/// Why what was typed cannot be saved, when every choice is known.
+fn pick_refuses(s: State, text: str) -> Option<str> {
+    let .Some(p) = s.pick else { return .None }
+    if p.sort != .Words || p.wants != 0 || p.all.len() == 0 { return .None }
+    let named = ""
+    let n = 0u64
+    for (value, _) in p.all { if value is .Some(v) { if v == text { return .None }; if n < 6 { if n > 0 { named.push(", ") }; named.push(v) }; n += 1 } }
+    let first = std.text.lower(text)
+    if p.all[0].0 == .Some("true") && one_in(["t", "f", "1", "0", "true", "false", "yes", "no", "on", "off"], first) { return .None }
+    .Some("This column only takes $named${if n > 6 { " and ${n - 6} more" } else { "" }}.")
+}
+
+/// Whether the list or the calendar is on screen.
+fn picks_now(s: State) -> bool { s.editing && (match s.pick { .Some(p) => p.sort == .Days || p.all.len() > 0, .None => false }) }
+
+/// Draws it below the cell, or above where there is no room.
+fn pick_box(s: State, p: Pick, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
+    let high = rows_height(s)
+    let widths = table_widths(s)
+    if s.column >= widths.len() { return }
+    let content = 0.0f32
+    for w in widths { content += w }
+    let view_w = table_w(s)
+    let x = bloodql.scroll.clamp_x(s.x, content, view_w)
+    let held = bloodql.scroll.columns_held(widths.view_of(), s.grid.frozen, view_w)
+    let rows = total(s)
+    let see = bloodql.scroll.shown(bloodql.scroll.clamp(s.at, rows, high), rows, high)
+    if s.selected < see.first || s.selected >= see.end { return }
+    let side = RAIL_W + 1.0 + (if s.sidebar { SIDE_W + EDGE } else { 0.0 })
+    // The table ends where its last line begins, so its rows are counted from there.
+    let base = v.vp().h - EDGE - FOOT_H - high
+    let line_top = base + see.top + (s.selected - see.first).to_f32() * bloodql.scroll.ROW_H
+    let days = p.sort == .Days
+    let found = pick_found(s, p)
+    let first = std.num.min<u64>(p.top.to_u64(), if found.len() > PICK_FIT { found.len() - PICK_FIT } else { 0 })
+    let shown = std.num.min<u64>(found.len(), PICK_FIT)
+    if !days && shown == 0 { return }
+    let (wide, tall) = if days { (DAY_W * 7.0 + 18.0, 34.0 + 22.0 + DAY_H * 6.0 + 40.0 + 12.0) } else { (std.num.max<f32>(if p.sort == .Rows { PICK_W } else { 160.0 }, std.num.min<f32>(widths[s.column], 340.0)), shown.to_f32() * PICK_ROW + 12.0) }
+    let left = std.num.max<f32>(std.num.min<f32>(side + bloodql.scroll.column_x(s.column, x, widths.view_of(), held) + (if s.column == 0 { SIDE } else { 0.0 }), v.vp().w - wide - 12.0), 8.0)
+    let below = line_top + bloodql.scroll.ROW_H + 2.0
+    let top = if below + tall > v.vp().h - 8.0 && line_top - tall - 4.0 > 0.0 { line_top - tall - 4.0 } else { below }
+    let box = v.style(ui.Style { overlay: true, bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(5.0, 5.0), cursor: .Some(.Default) })
+    v.col("pick-place", ui.Box { h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("pick", ui.Box { w: fixed(wide), h: fixed(tall), style: box }) { mut v =>
+            v.on_click(.Nothing)
+            if days { pick_calendar(s, p, t, mut v) } else {
+                let row = v.style(ui.Style { hover_bg: .Some(t.lift()), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer), clip_children: true })
+                let lit = v.style(ui.Style { bg: .Some(t.lift()), radius: 5.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer), clip_children: true })
+                let name = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+                let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+                let none = ink(mut v, 12.5, bloodql.theme.MONO, t.dim)
+                for k in first..first + shown {
+                    let one = p.all[found[k]].clone()
+                    let word = one.0.clone() ?? "null"
+                    v.row_at("item", k - first, ui.Box { h: fixed(PICK_ROW), align: .Center, gap: 12.0, style: if p.at == .Some(k) { lit } else { row } }) { mut v =>
+                        v.on_click(.Pick(.Take(k)))
+                        let room = wide - 32.0
+                        let value = bloodql.grid.start(bloodql.grid.one_line(word), ((if one.1 == "" { room } else { room * 0.6 }) / 7.55).to_u64() - 1)
+                        v.text("name", value, if one.0 is .Some(_) { name } else { none })
+                        if one.1 != "" {
+                            let left_over = room - 12.0 - v.measure_text(value, ui.Font.sized(12.5, bloodql.theme.MONO))
+                            v.text_box("about", bloodql.board.fit(one.1, left_over.to_f64(), 12.5, 1), .Fill, .Hug, quiet)
+                        }
+                    }
+                }
+            }
+        }
+        if !days { v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Pick(.Wheel(dy))), _ => .Pass } } } else { v.on_input { move e => match e.kind { .Wheel { dy, .. } => if dy > 0.0 { .Send(.Pick(.Month(1))) } else if dy < 0.0 { .Send(.Pick(.Month(-1))) } else { .Pass }, _ => .Pass } } }
+    }
+}
+
+priv fn pick_calendar(s: State, p: Pick, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let title = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = v.style(ui.Style { color: .Some(t.dim), font: ui.Font.aligned(11.5, bloodql.theme.SANS, .Center) })
+    let day = v.style(ui.Style { color: .Some(t.ink), font: ui.Font.aligned(12.5, bloodql.theme.SANS, .Center) })
+    let other = v.style(ui.Style { color: .Some(t.dim), font: ui.Font.aligned(12.5, bloodql.theme.SANS, .Center) })
+    let bright = v.style(ui.Style { color: .Some(t.bg), font: ui.Font.aligned(12.5, bloodql.theme.SANS_MEDIUM, .Center) })
+    let plain = v.style(ui.Style { hover_bg: .Some(t.lift()), radius: 6.0, cursor: .Some(.Pointer) })
+    let now = v.style(ui.Style { hover_bg: .Some(t.lift()), border: .Some(t.edge), border_w: 1.0, radius: 6.0, cursor: .Some(.Pointer) })
+    let on = v.style(ui.Style { bg: .Some(t.ink), radius: 6.0, cursor: .Some(.Pointer) })
+    let small = v.style(ui.Style { hover_bg: .Some(t.lift()), radius: 5.0, cursor: .Some(.Pointer) })
+    let (year, month, _) = bloodql.board.civil(p.day)
+    let start = bloodql.board.days(year, month, 1)
+    // Weeks start on Monday. The first of January 1970 was a Thursday.
+    let from = start - ((start + 3) % 7 + 7) % 7
+    let today = local_seconds(s, p) / 86400
+    let chosen = bloodql.where.day_number(first_letters(s.draft, 10))
+    let names: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    v.row("month", ui.Box { h: fixed(34.0), align: .Center, pad: ui.Insets { left: 9.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+        v.text("name", "${names[(month - 1).to_u64()]} $year", title)
+        v.spacer("push", .Fill, fixed(1.0))
+        v.row("before", ui.Box { w: fixed(28.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v => v.on_click(.Pick(.Month(-1))); bloodql.icons.draw(mut v, "icon", .Left, 13.0, t.mid) }
+        v.row("after", ui.Box { w: fixed(28.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v => v.on_click(.Pick(.Month(1))); bloodql.icons.draw(mut v, "icon", .Right, 13.0, t.mid) }
+    }
+    v.row("week", ui.Box { h: fixed(22.0), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => for i in 0..7 { v.text_box("day-$i", ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"][i], fixed(DAY_W), .Hug, quiet) } }
+    for w in 0..6 {
+        v.row_at("days", w, ui.Box { h: fixed(DAY_H), align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => for i in 0..7 {
+            let n = from + (w * 7 + i).to_i64()
+            let (_, m, d) = bloodql.board.civil(n)
+            let is_on = chosen == .Some(n)
+            v.row_at("day", i, ui.Box { w: fixed(DAY_W), h: fixed(DAY_H - 2.0), align: .Center, justify: .Center, style: if is_on { on } else if n == today { now } else { plain } }) { mut v =>
+                v.on_click(.Pick(.Day(n)))
+                v.text_box("text", "$d", .Fill, .Hug, if is_on { bright } else if m == month { day } else { other })
+            }
+        } }
+    }
+    v.row("end", ui.Box { h: fixed(40.0), align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        word_button(mut v, t, "today", if p.timed { "Now" } else { "Today" }, .Pick(.Today))
+        v.spacer("push", .Fill, fixed(1.0))
+        if field_of(s, s.column) is .Some(f) { if f.nullable { word_button(mut v, t, "null", "Null", .Pick(.Null)) } }
+    }
+}

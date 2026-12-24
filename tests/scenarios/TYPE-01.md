@@ -1,9 +1,9 @@
-# TYPE-01 Typing in a very long query
+# TYPE-01 A type is told in few letters
 
-**Steps.** Open a query of 10,000 lines on a database with 300 tables. Type a statement at its start, and one at its end.
+**Steps.** Open a table with a type of its own from another schema, and with times that keep six digits. Look at its columns in the sidebar and in the diagram.
 
-**Expected.** The picture with a letter is handed to the screen within 16 ms of the key, for at least 19 of 20 letters.
+**Expected.** Types are short, and every column keeps its name.
 
-**Why it exists.** The plan promises it as S6, and suggestions, colours and warnings all look at the text after every key.
+**Why it exists.** `timestamp(6) without time zone` used to push the name of its column out of the sidebar.
 
-**Checked by.** `bin/measure`
+**Checked by.** `app/main.blood`

@@ -1,0 +1,89 @@
+/// What left a database through this window, and when personal data was shown. One line each in a file of its own, which
+/// only its owner can read and which nobody else ever gets.
+namespace bloodql.taken
+
+@derive(Eq, Show)
+pub struct Taken { pub at: i64, pub connection: str, pub what: str, pub sql: str }
+
+priv fn packed(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(text, "\\", "\\\\"), "\n", "\\n"), "\t", "\\t") }
+
+priv fn unpacked(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let slash = text.byte(i) == '\\' && i + 1 < text.len()
+        if slash { let b = text.byte(i + 1); out.push(if b == 'n' { "\n" } else if b == 't' { "\t" } else { "\\" }); i += 2; continue }
+        let from = i
+        while i < text.len() && !(text.byte(i) == '\\' && i + 1 < text.len()) { i += 1 }
+        out.push(text[from..i])
+    }
+    out
+}
+
+pub fn Taken.line(t: Taken) -> str { "${t.at}\t${packed(t.connection)}\t${packed(t.what)}\t${packed(t.sql)}\n" }
+
+/// Every whole line, the newest first.
+pub fn read(text: str) -> Vec<Taken> {
+    let out: Vec<Taken> = []
+    for line in std.text.split(text, "\n") {
+        let parts = std.text.split(line, "\t")
+        if parts.len() != 4 { continue }
+        let at = std.num.parse_i64(parts[0]) catch { _ => continue }
+        out.push(Taken { at, connection: unpacked(parts[1]), what: unpacked(parts[2]), sql: unpacked(parts[3]) })
+    }
+    std.Vec.reverse(mut out)
+    out
+}
+
+fn path(folder: str) -> str { "$folder/taken.tsv" }
+
+pub fn load(folder: str) -> Vec<Taken> needs { std.sys.Fs } { read((try std.sys.Fs.read_text(path(folder))).ok() ?? "") }
+
+pub fn note(folder: str, connection: str, what: str, sql: str) needs { std.sys.Clock, std.sys.Fs } {
+    bloodql.store.make_folder(folder)
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path(folder)), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, Taken { at: std.sys.Clock.wall().ns, connection: connection.clone(), what: what.clone(), sql: sql.clone() }.line())?
+    } catch { _ => () }
+}
+
+/// Leaves out what is older than this many days. Zero keeps everything.
+pub fn prune(folder: str, days: u64, now: i64) needs { std.sys.Fs } {
+    if days == 0 { return }
+    let all = load(folder)
+    let kept = ""
+    let gone = false
+    let i = all.len()
+    while i > 0 { i -= 1; if now - all[i].at > days.to_i64() * 86_400_000_000_000 { gone = true } else { kept.push(all[i].line()) } }
+    if gone { bloodql.store.write_whole(path(folder), kept) }
+}
+
+/// The same as a table for a spreadsheet.
+pub fn sheet(all: [Taken]) -> str {
+    let out = "time,connection,what,statement\n"
+    for t in all { out.push("${bloodql.when.shown(t.at / 1_000_000_000, bloodql.when.Zone {})},${quoted(t.connection)},${quoted(t.what)},${quoted(t.sql)}\n") }
+    out
+}
+
+priv fn quoted(text: str) -> str { "\"${std.text.replace(text, "\"", "\"\"")}\"" }
+
+test "GUARD-04 the log keeps what was taken, and forgets what is too old" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-taken") catch { _ => { assert false; return } }
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        note(dir, "Shop", "Copied 12 rows", "select *\nfrom a\twhere b = '\\n'")
+        note(dir, "A, \"b\"", "Showed personal data", "")
+        let all = load(dir)
+        assert all.len() == 2 && all[0].connection == "A, \"b\"" && all[1].sql == "select *\nfrom a\twhere b = '\\n'"
+        assert std.text.contains(sheet(all), "\"A, \"\"b\"\"\",\"Showed personal data\",\"\"")
+        let day = 86_400_000_000_000i64
+        prune(dir, 30, all[0].at + 29 * day)
+        assert load(dir).len() == 2
+        prune(dir, 30, all[1].at + 30 * day + 1)
+        assert load(dir).len() <= 1
+        prune(dir, 0, all[0].at + 9000 * day)
+        prune(dir, 30, all[0].at + 40 * day)
+        assert load(dir).len() == 0
+    }
+}

@@ -1,0 +1,493 @@
+/// What a connection is protected by, while somebody works with it. Copying, exporting, saving and showing personal
+/// data all pass one gate here, before anything else looks at what was clicked.
+namespace bloodql
+
+/// The ticket of the question whether a password is that of this account.
+const DOOR: u64 = 999_997
+
+/// Something that waits until a person confirms it. `name` is what has to be typed, or empty when a click is enough.
+pub struct Proof { pub title: str, pub about: str, pub button: str, pub name: str = "", pub typed: str = "", pub then: Msg, pub once: str = "" }
+
+/// A window that locked itself.
+pub struct Door { pub typed: str = "", pub said: str = "", pub session: u64 = 0, pub by_name: bool = false }
+
+enum Gate { Pass, Ask { proof: Proof }, Refuse { why: str } }
+
+/// The connection a message is about, which is not always the open one.
+priv fn aim_of(s: State, msg: Msg) -> Option<bloodql.connection.Connection> {
+    match msg {
+        .Bring(.Go) => if s.bring is .Some(b) { if b.copy is .Some(w) { return .Some(w.to.clone()) } }
+        .Decide(_) => {
+            if s.asked.len() == 0 { return .None }
+            for c in s.connections { if c.name == s.asked[0].connection || c.id == s.asked[0].connection { return .Some(c.clone()) } }
+            return .None
+        }
+        _ => ()
+    }
+    s.current.clone()
+}
+
+/// How many rows a click would copy, and nothing when it copies no rows, or only one value.
+priv fn copies_rows(s: State, msg: Msg) -> Option<u64> {
+    match msg {
+        .Copy | .CopyNamed => if span_of(s) is .Some((a, b, left, right)) { if a == b && left == right { .None } else { .Some(b - a + 1) } } else { .None }
+        .CopyAs(_) => if span_of(s) is .Some((a, b, _l, _r)) { .Some(b - a + 1) } else { .Some(1) }
+        .CopyRow => .Some(1)
+        .CopyLines => .Some(s.shows.lines.len())
+        _ => .None
+    }
+}
+
+/// Whether a click sends rows somewhere else than the clipboard.
+priv fn sends_rows(s: State, msg: Msg) -> bool {
+    match msg {
+        .SendGo | .BoardSave(_) => true
+        .Bring(.Go) => if s.bring is .Some(b) { b.copy is .Some(_) } else { false }
+        .Backup(.Go) => s.backing is .Some(_)
+        _ => false
+    }
+}
+
+/// Whether a click changes something in the database.
+priv fn saves(s: State, msg: Msg) -> bool {
+    match msg {
+        .Save => s.review && s.wants_save == 0
+        .RunAnyway => s.confirm && s.wants_query == 0
+        .CompareApply | .UseFix(_) => true
+        .Bring(.Go) => s.bring is .Some(_)
+        .Backup(.Go) => s.backing is .None
+        .EndOpen(keep) => keep && s.pending > 0
+        .LeaveWith(keep) => keep
+        .Decide(yes) => yes && s.asked.len() > 0 && s.asked[0].changes.len() > 0
+        _ => false
+    }
+}
+
+priv fn place_words(c: bloodql.connection.Connection) -> str { "${c.name} is ${match c.label { .Local => "a local", .Staging => "a staging", .Production => "a production" }} database" }
+
+/// What is about to change, in a few words.
+priv fn change_words(s: State, msg: Msg) -> str {
+    match msg {
+        .Save => {
+            let tables: Vec<str> = []
+            for e in s.edits { if e.connection == connection_id(s) && !std.Vec.contains(tables, e.table) { tables.push(e.table.clone()) } }
+            for e in s.changes { if e.connection == connection_id(s) && !std.Vec.contains(tables, e.table) { tables.push(e.table.clone()) } }
+            let n = s.edits.len() + s.changes.len()
+            let where_to = if tables.len() == 0 { "" } else if tables.len() <= 3 { " in ${std.text.join(tables, ", ")}" } else { " in ${tables.len()} tables" }
+            "${how_many(n, "change", "changes")}$where_to"
+        }
+        .RunAnyway => how_many(s.running.len(), "statement", "statements")
+        .Decide(_) => how_many(s.asked[0].changes.len(), "statement from ${s.asked[0].agent}", "statements from ${s.asked[0].agent}")
+        .Backup(_) => "A restored backup"
+        .Bring(_) => "New rows"
+        .EndOpen(_) | .LeaveWith(_) => how_many(s.pending, "change", "changes")
+        _ => "This change"
+    }
+}
+
+/// What a click has to pass before it does anything.
+fn gate(s: State, msg: Msg) -> Gate {
+    // Protecting less is asked about once, on a database that matters.
+    let next: Option<bloodql.connection.Connection> = match msg {
+        .Guard(level) => if s.current is .Some(c) { let n = c.clone(); n.guard(level); .Some(move n) } else { .None }
+        .SaveForm => if s.form is .Some(f) { if f.saved is .Some(_) { .Some(f.c.clone()) } else { .None } } else { .None }
+        _ => .None
+    }
+    if next is .Some(n) {
+        let was: Option<bloodql.connection.Connection> = .None
+        for c in s.connections { if c.id == n.id { was = .Some(c.clone()) } }
+        let .Some(old) = was else { return .Pass }
+        let strict = old.access == .Name || old.copies == .Name || old.copies == .Never
+        if !bloodql.connection.is_looser(old, n) || !(strict || old.label == .Production) { return .Pass }
+        return .Ask { proof: Proof { title: "Protect ${old.name} less?", about: "${place_words(old)}. ${looser_words(old, n)}", button: "Protect less", name: if strict { old.name.clone() } else { "" }, then: msg.clone() } }
+    }
+    if msg is .Reveal {
+        let .Some(c) = s.current else { return .Pass }
+        if c.copies == .Open || c.copies == .Ask && c.label != .Production { return .Pass }
+        return .Ask { proof: Proof { title: "Show personal data?", about: "${place_words(c)}. It stays visible until you hide it, leave this database or it locks. This is written to the log.", button: "Show it", name: if c.copies == .Ask { "" } else { c.name.clone() }, then: msg.clone() } }
+    }
+    let rows = copies_rows(s, msg)
+    let sends = sends_rows(s, msg)
+    if rows is .Some(_) || sends {
+        // What leaves is protected by where it comes from.
+        if s.current is .Some(c) {
+            let what = if rows is .Some(n) { rows_text(n) } else { "Rows" }
+            match c.copies {
+                .Never => return .Refuse { why: "${c.name} never lets rows be copied or exported" }
+                .Name => return .Ask { proof: Proof { title: if sends { "Take rows out?" } else { "Copy ${std.text.lower(what)}?" }, about: "${place_words(c)}. This is written to the log.", button: if sends { "Go on" } else { "Copy" }, name: c.name.clone(), then: msg.clone() } }
+                // A sheet with a button that says so has been read already.
+                .Ask => if !sends && !std.Vec.contains(s.may_copy, c.id) { return .Ask { proof: Proof { title: "Copy ${std.text.lower(what)}?", about: "${place_words(c)}. You are asked once until you leave this database.", button: "Copy", then: msg.clone(), once: c.id.clone() } } }
+                .Open => ()
+            }
+        }
+    }
+    if saves(s, msg) {
+        let .Some(c) = aim_of(s, msg) else { return .Pass }
+        if c.access == .Name { return .Ask { proof: Proof { title: "Change ${c.name}?", about: "${place_words(c)}. ${change_words(s, msg)} will be saved.", button: "Save", name: c.name.clone(), then: msg.clone() } } }
+    }
+    .Pass
+}
+
+/// What somebody gives up, in words.
+priv fn looser_words(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> str {
+    let out: Vec<str> = []
+    if a.access == .ReadOnly && b.access != .ReadOnly { out.push("It can be changed then.") } else if a.access == .Name && b.access != .Name && b.access != .ReadOnly { out.push("Changes no longer ask for its name.") }
+    if a.hides && !b.hides { out.push("Personal data is visible then.") } else if a.hides && b.hides && b.own_names() != a.own_names() { out.push("Other columns are hidden then.") }
+    if a.copies != b.copies { let c = copies_words(b); if c != "" { out.push(c) } }
+    if a.lock != 0 && b.lock != a.lock { out.push(if b.lock == 0 { "It no longer locks." } else { "It locks later." }) }
+    if a.agents != b.agents && b.agents != .Off { out.push(if b.agents == .Ask { "Agents may ask to change it." } else { "Agents may read it." }) }
+    std.text.join(out, " ")
+}
+
+priv fn copies_words(b: bloodql.connection.Connection) -> str { match b.copies { .Open => "Rows can be copied freely.", .Ask => "Copying asks only once.", .Name => "Rows can be copied with its name.", .Never => "" } }
+
+/// Holds a click back when it has to be confirmed. Says whether it did.
+fn held_back(mut s: State, msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
+    if s.passed { return false }
+    match gate(s, msg) {
+        .Pass => false
+        .Refuse { why } => { tell(mut s, why); true }
+        .Ask { proof } => {
+            s.pop = .None
+            if proof.name != "" { c.after(std.time.Duration { ns: 0 }, .FocusProof) }
+            s.proof = .Some(proof.clone())
+            true
+        }
+    }
+}
+
+/// Whether what was typed is the name that was asked for.
+fn is_proven(p: Proof) -> bool { p.name == "" || std.text.trim(p.typed) == std.text.trim(p.name) }
+
+/// Which columns on screen are hidden.
+fn hides_column(s: State, column: u64) -> bool needs { bloodql.db.Engines } {
+    let .Some(c) = s.current else { return false }
+    c.hides && !s.revealed && column < s.grid.columns.len() && c.is_hidden(s.grid.columns[column].name)
+}
+
+fn hides_name(s: State, name: str) -> bool needs { bloodql.db.Engines } { match s.current { .Some(c) => !s.revealed && c.is_hidden(name), .None => false } }
+
+/// What stands where a value is hidden, the same as in `engines/hiding.h`.
+const HIDDEN: str = "••••••"
+
+fn is_hiding(s: State) -> bool { match s.current { .Some(c) => c.hides && !s.revealed, .None => false } }
+
+/// Lets go of every row that is held, wherever it is.
+fn forget_rows(mut s: State) needs { bloodql.db.Engines } {
+    forget_full(mut s)
+    stop_more(mut s)
+    if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows); s.wants_rows = 0 }
+    s.reading = .None
+    s.editing = false
+    s.trail = []
+    let (at, x, selected, column) = (s.at, s.x, s.selected, s.column)
+    drop_rows(mut s)
+    if s.screen == .Data { s.at = at; s.x = x; s.selected = selected; s.column = column }
+    swap(mut s)
+    drop_rows(mut s)
+    swap(mut s)
+    drop_answers(mut s)
+    if s.shows.pin != 0 { bloodql.db.Engines.free(s.shows.pin) }
+    s.shows = Shows {}
+    for i in 0..s.desks.len() {
+        if i == s.desk { continue }
+        let d = std.mem.replace(mut s.desks[i], Desk {})
+        if d.pane.grid.handle != 0 { bloodql.db.Engines.free(d.pane.grid.handle) }
+        free_answers(d.answers)
+        if d.shows.pin != 0 { bloodql.db.Engines.free(d.shows.pin) }
+        d.answers = []
+        d.seen = 0
+        d.pane = Pane {}
+        d.shows = Shows {}
+        d.said = ""
+        s.desks[i] = move d
+    }
+}
+
+/// Reads what is on screen anew. A query that changed something is not run a second time.
+priv fn show_anew(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    let ran = s.answers.len() > 0 || s.grid.handle != 0
+    let answered = s.screen == .Queries && ran && !s.writes && !s.failed && s.wants_query == 0 && !s.uncommitted && s.explaining == .No && s.running.len() > 0
+    forget_rows(mut s)
+    s.boards.tables = []
+    if s.session == 0 { return }
+    if s.screen == .Data && s.table is .Some(_) && !is_other(s) { load_rows(mut s) }
+    if s.screen == .Boards { ask_board(mut s, true) }
+    if s.screen == .Queries { s.said = ""; s.failed = false; s.base = 0; if answered { send_query(mut s, .Read) } }
+}
+
+/// Shows personal data, or hides it again.
+fn reveal(mut s: State, on: bool) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(now) = s.current else { return }
+    if !now.hides || s.revealed == on { return }
+    if bloodql.db.Engines.unveil(now.id, if on { 1 } else { 0 }) != 1 { tell(mut s, "This did not work. Try again."); return }
+    s.revealed = on
+    s.note = ""
+    if on { bloodql.taken.note(s.folder, now.name, "Showed personal data", "") }
+    show_anew(mut s)
+    tell(mut s, if on { "Personal data is visible" } else { "Personal data is hidden" })
+}
+
+/// Forgets what was allowed on a connection that is left behind.
+fn end_guard(mut s: State) needs { bloodql.db.Engines } {
+    if s.revealed { if s.current is .Some(c) { let _ = bloodql.db.Engines.unveil(c.id, 0) } }
+    s.revealed = false
+    s.may_copy = []
+    s.proof = .None
+}
+
+/// Changes how the open connection is protected, at once and in its file.
+fn set_guard(mut s: State, level: bloodql.connection.Level) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(now) = s.current else { return }
+    if s.unreadable || now.level() == level { return }
+    let c = now.clone()
+    c.guard(level)
+    let list = s.connections.clone()
+    for i in 0..list.len() { if list[i].id == c.id { list[i].guard(level) } }
+    if !bloodql.store.save(s.folder, list) { tell(mut s, "This could not be saved"); return }
+    s.connections = move list
+    take_guard(mut s, c)
+    tell(mut s, "${c.name} is ${std.text.lower(level.name())} now")
+}
+
+/// The open connection has other settings now, with nothing else about it changed.
+fn take_guard(mut s: State, c: bloodql.connection.Connection) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(now) = s.current else { return }
+    let hid = now.hides && !s.revealed
+    let names = now.own_names() != c.own_names()
+    if now.hides && !c.hides && s.revealed { let _ = bloodql.db.Engines.unveil(c.id, 0); s.revealed = false }
+    for session in sessions_of(s) { bloodql.db.Engines.hide(session, if c.hides { 1 } else { 0 }, c.own_names()) }
+    s.current = .Some(c.clone())
+    if hid != (c.hides && !s.revealed) || hid && names { show_anew(mut s) }
+}
+
+/// Every session that belongs to the open connection.
+priv fn sessions_of(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.session != 0 { out.push(s.session) }
+    if s.own != 0 && s.own != s.session { out.push(s.own) }
+    for i in 0..s.desks.len() { if i != s.desk && s.desks[i].session != 0 { out.push(s.desks[i].session) } }
+    for (one, open) in s.boards.sessions { if one == connection_id(s) { out.push(open) } }
+    out
+}
+
+/// Whether the open table has something hidden, or would have it.
+fn hides_here(s: State) -> bool needs { bloodql.db.Engines } {
+    let .Some(c) = s.current else { return false }
+    if !c.hides || s.screen != .Data { return false }
+    if s.revealed { return true }
+    for column in s.grid.columns { if c.is_hidden(column.name) { return true } }
+    // A value may be hidden for what it looks like, in a column with a plain name.
+    for row in 0..std.num.min<u64>(s.grid.rows, 20) { for i in 0..s.grid.columns.len() { if bloodql.db.cell_start(s.grid.handle, row, i) == .Some(HIDDEN.clone()) { return true } } }
+    false
+}
+
+/// Writes down what a click is about to take out of a database.
+fn note_taken(s: State, msg: Msg) needs { std.sys.Clock, std.sys.Fs } {
+    let what = if copies_rows(s, msg) is .Some(n) { "Copied ${rows_text(n)}" } else if sends_rows(s, msg) { match msg { .Backup(_) => "Made a backup", .Bring(_) => "Copied a table to another database", .BoardSave(_) => "Exported a board", _ => "Exported rows" } } else { return }
+    let .Some(c) = s.current else { return }
+    let sql = if s.screen == .Queries { std.text.join(s.running, ";\n") } else if s.screen == .Data && s.table is .Some(_) { "select * from ${open_path(s)}${if s.filtered == "" { "" } else { " where ${s.filtered}" }}" } else { "" }
+    bloodql.taken.note(s.folder, c.name, what, sql)
+}
+
+/// The keyboard goes where it was before a question.
+fn back_to_work(s: State, mut c: ui.Cmds<Msg>) {
+    if covered(s) { return }
+    if s.screen == .Data { c.after(std.time.Duration { ns: 0 }, .FocusTable) } else if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+}
+
+/// A connection to production starts with the level that Settings say.
+fn start_guard(s: State, mut c: bloodql.connection.Connection) { if c.label == .Production { c.guard(s.prefs.level()) } }
+
+// ---- Locking ----
+
+/// Whether a message comes from a person, and not from a timer or a database.
+priv fn is_touch(msg: Msg) -> bool {
+    match msg { .Woke | .Tick | .Beat | .WaitStep | .JobStep | .JobOver(_) | .UndoneOver(_) | .BoardTime | .Changed | .LockTick | .MapStep | .Sized { .. } | .Tip(_) | .Keep | .VimLate(_) => false, _ => true }
+}
+
+/// Notes that somebody is here.
+fn note_touch(mut s: State, msg: Msg) { if is_touch(msg) { s.touched_at = s.now } }
+
+/// Whether a message may go on while the window is locked. Everything that is not named here waits outside.
+fn passes_door(msg: Msg) -> bool {
+    match msg { .Woke | .Sized { .. } | .DoorTyped(_) | .DoorGo | .FocusDoor | .LockTick | .Nothing | .Quit | .QuitNow | .UndoneOver(_) | .JobStep | .JobOver(_) | .Keep | .Changed => true, _ => false }
+}
+
+fn lock_now(mut s: State, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    if s.door is .Some(_) { return }
+    let .Some(now) = s.current else { return }
+    if s.revealed { let _ = bloodql.db.Engines.unveil(now.id, 0); s.revealed = false }
+    s.may_copy = []
+    s.proof = .None
+    s.pop = .None
+    s.tip = .None
+    s.reading = .None
+    s.door = .Some(Door {})
+    c.after(std.time.Duration { ns: 0 }, .FocusDoor)
+}
+
+fn lock_tick(mut s: State, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    let .Some(now) = s.current else { return }
+    if now.lock == 0 || s.door is .Some(_) || s.session == 0 { return }
+    // A clock that was set back counts from now.
+    if s.now < s.touched_at { s.touched_at = s.now }
+    if s.now - s.touched_at >= now.lock.to_i64() * 60_000_000_000 { lock_now(mut s, mut c) }
+}
+
+fn try_door(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(d) = s.door else { return }
+    if d.session != 0 || d.typed == "" { return }
+    let next = d.clone()
+    if d.by_name {
+        let .Some(c) = s.current else { s.door = .None; return }
+        if std.text.trim(d.typed) == std.text.trim(c.name) { open_door(mut s); return }
+        next.said = "The name is not the same."
+        s.door = .Some(move next)
+        return
+    }
+    next.session = bloodql.db.Engines.open(bloodql.db.Kind.Door.number(), "", "", "", "", "")
+    next.said = ""
+    let _ = bloodql.db.run(next.session, DOOR, .Plain, 0, [bloodql.db.Statement { sql: "open", values: [.Some(d.typed.clone())] }])
+    next.typed = ""
+    s.door = .Some(move next)
+}
+
+/// The rows from before were let go of, so they are read again.
+priv fn open_door(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    s.door = .None
+    s.touched_at = s.now
+    let .Some(c) = s.current else { return }
+    if c.hides { show_anew(mut s) }
+}
+
+/// Takes the answer whether the password was right. The caller frees it.
+fn door_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(d) = s.door else { return false }
+    if d.session == 0 || done.session != d.session { return false }
+    bloodql.db.Engines.close(d.session)
+    if done.status == .Ok { open_door(mut s); return true }
+    s.door = .Some(Door { by_name: done.failure.code == "NODOOR", said: if done.failure.code == "NODOOR" { "" } else { done.failure.message.clone() } })
+    true
+}
+
+// ---- What it looks like ----
+
+/// The lock beside the name of a connection says how well it is looked after.
+fn guard_items(s: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let .Some(c) = s.current else { return out }
+    let now = c.level()
+    for level in [bloodql.connection.Level.Open, .Careful, .Paranoid] { out.push(Item { name: level.name(), side: match level { .Open => "", .Careful => "Asks before copying", _ => "Hides and asks" }, on: now == level, does: [if now == level { Msg.Nothing } else { .Guard(level) }] }) }
+    if c.hides { out.push(Item { name: if s.revealed { "Hide personal data" } else { "Show personal data" }, apart: true, does: [if s.revealed { Msg.Conceal } else { .Reveal }] }) }
+    out.push(Item { name: "Lock now", apart: !c.hides, does: [.LockNow] })
+    for i in 0..s.connections.len() { if s.connections[i].id == c.id { out.push(Item { name: "All protection settings", does: [.SetUp(.Some(i)), .Turn(.Safety)] }) } }
+    out
+}
+
+fn guard_words(c: bloodql.connection.Connection) -> str {
+    let level = c.level()
+    let first = if level == .Custom { "Protected in your own way" } else { level.name() }
+    if c.access == .ReadOnly { "$first, read only" } else { first }
+}
+
+/// Asks somebody to mean it. A name has to be typed, so a key that is held or pressed twice passes nothing.
+fn proof_sheet(s: State, p: Proof, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if p.typed == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    let idle = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0), cursor: .Some(.Default) })
+    let faint = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.dim)
+    v.stack("proof-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.ProofStop) }
+    v.col("proof-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("proof", ui.Box { w: fixed(440.0), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.col("words", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 20.0 } }) { mut v =>
+                v.text_box("title", p.title, .Fill, .Hug, title)
+                v.text_box("about", p.about, .Fill, .Hug, mid)
+                if p.name != "" {
+                    v.spacer("gap", fixed(1.0), fixed(2.0))
+                    v.text_box("ask", "Type ${p.name} to go on.", .Fill, .Hug, mid)
+                    v.row("box", ui.Box { h: fixed(36.0), align: .Center, style: box }) { mut v =>
+                        v.field("text", "", p.typed, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .ProofTyped(move text) }
+                        v.on_key(.Enter, ui.Mods {}, .ProofGo)
+                    }
+                }
+            }
+            rule(mut v, "line", t.line)
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                button(mut v, t, "stay", "Cancel", false, .ProofStop)
+                if is_proven(p) { button(mut v, t, "go", p.button, true, .ProofGo) } else {
+                    v.row("go", ui.Box { w: .Hug, h: fixed(32.0), align: .Center, style: idle }) { mut v => v.text("name", p.button, faint) }
+                }
+            }
+        }
+    }
+}
+
+/// Stands in the place of everything else, so nothing of a database is even drawn.
+fn door_page(s: State, d: Door, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) })
+    let red = v.style(ui.Style { color: .Some(t.red), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) })
+    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if d.typed == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    let page = v.style(ui.Style { bg: .Some(t.frame), cursor: .Some(.Default) })
+    v.col("door", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, style: page }) { mut v =>
+        v.on_click(.FocusDoor)
+        bloodql.icons.draw(mut v, "icon", .Lock, 22.0, t.mid)
+        v.spacer("gap", fixed(1.0), fixed(2.0))
+        v.text("title", "${match s.current { .Some(c) => c.name.clone(), .None => "BloodQL" }} is locked", title)
+        v.text_box("about", if d.by_name { "This computer cannot check your password here. Type the name of the connection to open it." } else { "Type the password of your account on this computer to open it." }, fixed(380.0), .Hug, mid)
+        v.spacer("gap-2", fixed(1.0), fixed(4.0))
+        v.row("box", ui.Box { w: fixed(320.0), h: fixed(36.0), align: .Center, style: field }) { mut v =>
+            v.field("text", if d.by_name { "Name" } else { "Password" }, if d.by_name { d.typed.clone() } else { dots(d.typed) }, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .DoorTyped(move text) }
+            v.on_key(.Enter, ui.Mods {}, .DoorGo)
+        }
+        v.spacer("gap-3", fixed(1.0), fixed(2.0))
+        if d.session != 0 { v.row("busy", ui.Box { w: .Hug, h: fixed(32.0), align: .Center }) { mut v => v.text("text", "Checking", mid) } } else { button(mut v, t, "open", "Unlock", true, .DoorGo) }
+        v.row("said", ui.Box { w: fixed(380.0), h: fixed(20.0), justify: .Center }) { mut v => v.text_box("text", d.said, .Fill, .Hug, red) }
+    }
+}
+
+/// How new connections start, and what was taken out so far.
+fn safety_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let names: [str; 3] = ["open", "careful", "paranoid"]
+    let level = 1u64
+    for i in 0..3 { if names[i] == s.prefs.guard { level = i } }
+    pick(mut v, t, "guard", "New connections to production are", ["Open", "Careful", "Paranoid"], level) { i => .TidySet("guard", match i { 0 => "open", 1 => "careful", _ => "paranoid" }) }
+    let days = [30u64, 90, 365, 0]
+    let kept = 9u64
+    for i in 0..4 { if days[i] == s.prefs.log_days { kept = i } }
+    pick(mut v, t, "days", "Keep the log of copied rows for", ["30 days", "90 days", "1 year", "Ever"], kept) { i => .TidySet("log_days", "${days[i]}") }
+    v.spacer("gap", fixed(1.0), fixed(8.0))
+    rule(mut v, "line", t.line)
+    let ink13 = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    if s.taken.len() == 0 {
+        v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", "Nothing was copied or exported yet.", mid) }
+        return
+    }
+    v.scroll("log", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+        for i in 0..std.num.min<u64>(s.taken.len(), 200) {
+            let one = s.taken[i].clone()
+            v.row_at("taken", i, ui.Box { h: fixed(30.0), align: .Center, gap: 10.0 }) { mut v =>
+                v.row("what", ui.Box { w: fixed(250.0), h: .Hug, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "text", one.what, ink13) }
+                line(mut v, "where", one.connection, mid)
+                v.spacer("push", .Fill, fixed(1.0))
+                v.text("when", bloodql.library.ago(one.at, s.now), dim)
+            }
+        }
+    } }
+    rule(mut v, "foot-line", t.line)
+    v.row("foot", ui.Box { h: fixed(46.0), align: .End, gap: 8.0 }) { mut v =>
+        v.spacer("push", .Fill, fixed(1.0))
+        button(mut v, t, "show", "Show the file", false, .LogShow)
+        button(mut v, t, "copy", "Copy as CSV", false, .LogCopy)
+    }
+}

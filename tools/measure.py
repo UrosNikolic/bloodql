@@ -2283,7 +2283,7 @@ def folders_and_versions(display, mouse, system, env):
         confirm("SAVED-09", "A deleted query comes back later", (gone, read("Alpha")) == (None, base), (gone, read("Alpha")))
         # Belongs to, then the second connection.
         pick(line(2), 9)
-        for _ in range(3):
+        for _ in range(2):
             display.keys("Down")
         display.keys("Return")
         time.sleep(0.6)

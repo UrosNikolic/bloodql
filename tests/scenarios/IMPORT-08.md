@@ -6,4 +6,4 @@
 
 **Why it exists.** A file is never held in memory. Parquet needs the most, since it comes in groups of rows.
 
-**Checked by.** `tools/arriving.py --large`, by hand since it takes long
+**Checked by.** `tools/arriving.py` with 250,000 rows as CSV and Parquet. `--large` runs the full size, which takes some minutes

@@ -245,6 +245,8 @@ def main():
                     wrong[f"{kind} late"] = (looked[:80], said, got)
                 clean(kind)
             check("IMPORT-07", "Nothing comes in without a person or where nothing may change, and what comes late in a file still fits", not wrong, wrong)
+            # Enough rows to see memory grow, if it did. The full size is for `--large`.
+            big(agents, only, 250000, tell, export, clean, ("csv", "parquet"))
         finally:
             for one in agents.values():
                 one.run.stdin.close()
@@ -254,7 +256,7 @@ def main():
     return 1 if files.failed else 0
 
 
-def big(agents, kinds, n, tell, export, clean):
+def big(agents, kinds, n, tell, export, clean, forms=FORMS):
     """ALL-14, with as many rows as somebody has patience for."""
     make = {
         "postgres": f"create table {T}_all as select i::bigint as id, 'name ' || i as name, ((i * 7 % 100000)::numeric / 100)::numeric(12, 2) as price, i % 3 = 0 as ok, date '2020-01-01' + (i % 2000)::int as day from generate_series(1, {n}) i",
@@ -275,7 +277,7 @@ def big(agents, kinds, n, tell, export, clean):
         # A sum of real numbers in SQLite differs in its last digits with the order, so cents are counted there.
         ask = sums.replace("sum(price)", "sum(cast(round(price * 100) as integer))") if kind == "sqlite" else sums
         want = agent.tool("run_query", connection=kind, sql=ask + f"{T}_all")[1]
-        for form in FORMS:
+        for form in forms:
             if form == "xlsx" and n > 1048575:
                 continue
             began = time.time()

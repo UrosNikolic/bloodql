@@ -1,0 +1,279 @@
+/// What happens when somebody does something with the assistant, and the page of Settings that says whose model it is.
+namespace bloodql
+
+/// Where the keys go while somebody writes to the assistant.
+fn asker_place(s: State) -> ui.Id {
+    let root = ui.key("root")
+    (if asker_floats(s) { root.child("asker-place") } else { root.child("app").child("main") }).child("asker").child("field").child("box").child("words")
+}
+
+fn asker_do(mut s: State, move what: AskDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let now = std.time.Duration { ns: 0 }
+    match move what {
+        .Toggle => {
+            s.asker.open = !s.asker.open
+            asker_changed(mut s)
+            if s.asker.open { s.asker.follows = true; c.after(now, .Talk(.Focus)) } else { s.asker.typing = false; back_to_work(s, mut c) }
+        }
+        .Summon => if s.asker.open && s.asker.typing { asker_do(mut s, .Toggle, mut c) } else { s.asker.open = true; s.asker.face = .Talk; asker_changed(mut s); c.after(now, .Talk(.Focus)) }
+        .Focus => if asker_shows(s) && s.asker.face == .Talk { c.focus(asker_place(s)) }
+        .Typing(on) => { s.asker.typing = on; if on { s.aside = true } }
+        .Leave => back_to_work(s, mut c)
+        .Step => s.asker.step += 1
+        .Key { key, mods } => if words_key(mut s, key, mods) is .Some(next) { asker_do(mut s, move next, mut c) }
+        .Typed(text) => s.asker.words.insert(text)
+        .Press { at, keep, clicks } => {
+            if clicks == 2 { { s.asker.words.put(at, false); s.asker.words.select_word() } } else if clicks > 2 { s.asker.words.select_all() } else { s.asker.words.put(at, keep) }
+            s.asker.holding = true
+        }
+        .Let => s.asker.holding = false
+        .Send => { let text = s.asker.words.text.clone(); asker_ask(mut s, text) }
+        .Say(text) => { asker_ask(mut s, text); c.after(now, .Talk(.Focus)) }
+        .Stop => { s.asker.queued = false; asker_halt(mut s, false); c.after(now, .Talk(.Focus)) }
+        .Again => {
+            // The answer that broke off leaves, and the question is asked once more.
+            while s.asker.talk.turns.len() > 0 && s.asker.talk.turns[s.asker.talk.turns.len() - 1].stop == "broken" { let _ = s.asker.talk.turns.pop() catch { _ => break } }
+            if s.asker.talk.turns.len() == 0 { return }
+            s.asker.rounds = 0
+            s.asker.follows = true
+            if s.asker.talk.turns[s.asker.talk.turns.len() - 1].waits() { s.asker.problem = ""; asker_calls(mut s) } else { asker_go(mut s) }
+            asker_changed(mut s)
+        }
+        .Fresh => { asker_keep(mut s); asker_fresh(mut s); c.after(now, .Talk(.Focus)) }
+        .Attach => { if asker_query(s) is .Some(sql) { asker_along(mut s, query_title(s), sql) }; c.after(now, .Talk(.Focus)) }
+        .About { title, text, ask } => {
+            s.asker.open = true
+            s.asker.face = .Talk
+            asker_along(mut s, title, text)
+            asker_changed(mut s)
+            if ask != "" && !asker_busy(s) && s.asker.allow is .None { asker_ask(mut s, ask) }
+            c.after(now, .Talk(.Focus))
+        }
+        .Why { error, sql } => {
+            s.plan = .None
+            s.review = false
+            // What a server repeats from a row stays here, and what the person wrote goes along.
+            let said = bloodql.asking.without_values(error, sql, s.map.whole)
+            asker_do(mut s, .About { title: "The error", text: "${if sql == "" { "" } else { "This was run.\n$sql\n\n" }}The database said this.\n$said", ask: "What does this error mean, and how do I fix it?" }, mut c)
+        }
+        .Replace { turn, call } => {
+            let one = s.asker.talk.turns[turn].calls[call].clone()
+            let board = one.name == "show_board"
+            if s.screen != (if board { .Boards } else { .Queries }) { return }
+            let _ = s.code.single()
+            s.code.select_all()
+            s.code.insert(bloodql.asking.arg(one.args, if board { "code" } else { "sql" }))
+            keep_soon(mut s, mut c)
+            if board { read_board(mut s); ask_board(mut s, false) }
+            tell(mut s, if board { "Changed the board" } else { "Changed the query" })
+        }
+        .Drop(i) => { if i < s.asker.extras.len() { let _ = s.asker.extras.remove(i) catch { _ => return } } }
+        .Answered(how) => { asker_allowed(mut s, how); c.after(now, .Talk(.Focus)) }
+        .Face(face) => {
+            s.asker.face = face
+            if face == .Past { asker_past(mut s) }
+            asker_changed(mut s)
+            if face == .Talk { c.after(now, .Talk(.Focus)) }
+        }
+        .Pick(i) => { asker_pick(mut s, i); c.after(now, .Talk(.Focus)) }
+        .Forget(i) => asker_forget(mut s, i)
+        .Wheel(by) => asker_wheel(mut s, by)
+        .Drag { x, done } => {
+            s.prefs.assistant_wide = std.num.max<f32>(std.num.min<f32>(s.win.w - EDGE - x, ASK_MOST), ASK_LEAST).to_u64()
+            if done { keep_settings(mut s) }
+        }
+        .Go(name) => {
+            let (at, column) = match bloodql.asking.look_up(s.map.whole, name) { .Table { at } => (at, false), .Column { at, .. } => (at, true), _ => return }
+            let (schema, table) = (s.map.whole.nodes[at].schema.clone(), s.map.whole.nodes[at].name.clone())
+            for i in 0..s.has.objects.len() {
+                if s.has.objects[i].schema != schema || s.has.objects[i].name != table { continue }
+                c.after(now, .Show(.Data))
+                c.after(now, .OpenRows(i))
+                c.after(now, .Inside(column))
+                return
+            }
+        }
+        .Light(turn) => {
+            let tables = asker_tables(s, turn)
+            if tables.len() == 0 { return }
+            s.map.ticks = std.Map.new()
+            s.map.said = std.Map.new()
+            s.map.columns = .None
+            for i in tables { tick(mut s, table_key(s.map.whole.nodes[i].schema, s.map.whole.nodes[i].name), true) }
+            show_only(mut s)
+            c.after(now, .Show(.Schema))
+        }
+        .Copy(turn) => if turn < s.asker.talk.turns.len() { let text = s.asker.talk.turns[turn].said(); copy_out(mut s, text, "Copied the answer") }
+        .Take { turn, call } => {
+            let one = s.asker.talk.turns[turn].calls[call].clone()
+            if one.name == "show_board" {
+                let title = std.text.trim(bloodql.asking.arg(one.args, "title")).clone()
+                if title == "" || bloodql.library.wrong(title) is .Some(_) { title = "Board" }
+                c.after(now, .Show(.Boards))
+                new_board(mut s, title, bloodql.asking.arg(one.args, "code"), false)
+                if s.note == "" { tell(mut s, "Saved as ${s.boards.name}") }
+            } else { asker_do(mut s, .OpenText(bloodql.asking.arg(one.args, "sql")), mut c) }
+        }
+        .OpenText(text) => { c.after(now, .Show(.Queries)); c.after(now, .NewWith(text)) }
+        .CopySql { turn, call } => { let one = s.asker.talk.turns[turn].calls[call].clone(); let board = one.name == "show_board"; copy_out(mut s, bloodql.asking.arg(one.args, if board { "code" } else { "sql" }), if board { "Copied the board" } else { "Copied the SQL" }) }
+        .CopyText(text) => copy_out(mut s, text, "Copied the SQL")
+        .ShowSent(i) => {
+            let text = asker_sent(s, i)
+            let r = Reading { name: "Sent to ${s.asker.talk.to[i].host()}", kind: "json", size: text.len(), laid: lay_out(text), letters: letters_in(s.win.w), loose: true }
+            r.break_up()
+            s.reading = .Some(move r)
+        }
+        .Allow => {
+            let id = connection_id(s)
+            for i in 0..s.connections.len() { if s.connections[i].id == id { c.after(now, .SetUp(.Some(i))); c.after(now, .Turn(.Safety)) } }
+        }
+        .Set => { s.set_page = .Assistant; if !s.settings { c.after(now, .Settings) } }
+        .Hide { table, on } => asker_hide(mut s, table, on)
+        // ---- Settings ----
+        .Maker(i) => {
+            let maker = bloodql.asking.MAKERS[std.num.min<u64>(i, 4)]
+            if maker.word() == s.prefs.assistant { return }
+            asker_halt(mut s, false)
+            s.prefs.assistant = maker.word()
+            s.prefs.assistant_address = ""
+            s.prefs.assistant_effort = ""
+            // The others name their own models, which their server lists.
+            s.prefs.assistant_model = if maker == .Anthropic { bloodql.asking.USUAL.clone() } else { "" }
+            s.asker.key = ""
+            s.asker.found = []
+            s.asker.tried = ""
+            asker_changed(mut s)
+            keep_settings(mut s)
+        }
+        .Effort(i) => { s.prefs.assistant_effort = match i { 1 => "low", 2 => "medium", 3 => "high", _ => "" }; keep_settings(mut s) }
+        .Named(name) => { s.prefs.assistant_model = move name; asker_changed(mut s); keep_settings(mut s) }
+        .Try => asker_try(mut s)
+        .Unkey => {
+            let id = asks_model(s).secret()
+            forget_password(id)
+            let rest: Vec<(str, str)> = []
+            for (one, old) in s.known { if one != id { rest.push((one.clone(), old.clone())) } }
+            s.known = move rest
+            s.asker.key = ""
+            s.asker.tried = ""
+            s.asker.works = false
+            s.asker.found = []
+            tell(mut s, "The key is gone from this computer")
+        }
+    }
+}
+
+/// What goes along with the next question.
+priv fn asker_along(mut s: State, title: str, text: str) {
+    if text == "" { return }
+    let rest: Vec<bloodql.asking.Extra> = []
+    for e in s.asker.extras { if e.title != title { rest.push(e.clone()) } }
+    rest.push(bloodql.asking.Extra { title: title.clone(), text: bloodql.grid.start(text, 40_000) })
+    s.asker.extras = move rest
+}
+
+/// Everything about the assistant that follows from something else having changed.
+fn asker_step(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if s.asker.of != asker_id(s) { asker_follow(mut s) }
+    if s.asker.wants_map && (s.map.loaded || s.map.problem != "" || s.session == 0) { asker_go(mut s) }
+    // Its suggestions and links need the names.
+    if s.asker.open && !s.map.loaded && s.map.problem == "" && s.wants_map == 0 && s.has.objects.len() > 0 { load_map(mut s) }
+    if s.asker.open && s.map.loaded != s.asker.knows { s.asker.knows = s.map.loaded; asker_changed(mut s) }
+    if s.asker.queued && !asker_busy(s) && s.asker.allow is .None && s.asker.problem == "" { let text = s.asker.words.text.clone(); asker_ask(mut s, text) }
+    lay_asker(mut s)
+}
+
+/// Takes a key somebody typed, and asks the server which models it has. That costs nothing.
+priv fn asker_try(mut s: State) needs { bloodql.db.Engines } {
+    let m = asks_model(s)
+    if m.base() == "" || s.asker.trying != 0 { return }
+    if s.asker.key != "" {
+        keep_password(m.secret(), s.asker.key)
+        remember_password(mut s, m.secret(), s.asker.key)
+        s.asker.key = ""
+    }
+    s.asker.tried = ""
+    s.asker.trying = bloodql.db.Engines.open(bloodql.db.Kind.Mind.number(), m.host(), known_password(s, m.secret()), m.secret(), "", "")
+    if !bloodql.db.run(s.asker.trying, 1, .Plain, 0, [bloodql.db.Statement { sql: m.list(), values: [.Some(m.way()), .Some(m.headers()), .None] }]) { bloodql.db.Engines.close(s.asker.trying); s.asker.trying = 0; s.asker.tried = "It could not be asked."; s.asker.works = false }
+}
+
+fn asker_listed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.asker.tried.clear()
+    if done.status == .Ok { for i in 0..done.rows { if bloodql.db.cell(done.handle, i, 0) is .Some(text) { s.asker.listing.push(text) } } }
+    if done.more { return }
+    bloodql.db.Engines.close(done.session)
+    s.asker.trying = 0
+    let text = std.mem.replace(mut s.asker.listing, "")
+    let m = asks_model(s)
+    if done.status != .Ok {
+        s.asker.works = false
+        s.asker.found = []
+        s.asker.tried = bloodql.asking.trouble(m, done.failure.code, done.failure.message, done.failure.hint)
+        return
+    }
+    s.asker.found = bloodql.asking.models(text)
+    s.asker.works = s.asker.found.len() > 0
+    s.asker.tried = if s.asker.works { "Connected. It has ${how_many(s.asker.found.len(), "model", "models")}." } else { "It answered, but named no models." }
+    // With one model there is nothing to choose.
+    if s.prefs.assistant_model == "" && s.asker.found.len() == 1 { s.prefs.assistant_model = s.asker.found[0].0.clone(); keep_settings(mut s) }
+    asker_changed(mut s)
+}
+
+/// Whether a field belongs to the assistant, and what typing into it does.
+fn asker_filled(mut s: State, slot: Slot, text: str) -> bool needs { std.sys.Fs } {
+    match slot {
+        .AskKey => s.asker.key = unmask(s.asker.key, text)
+        .AskAddress => { s.prefs.assistant_address = std.text.trim(text).clone(); s.asker.found = []; s.asker.tried = ""; keep_settings(mut s) }
+        .AskModel => { s.prefs.assistant_model = std.text.trim(text).clone(); keep_settings(mut s) }
+        _ => return false
+    }
+    asker_changed(mut s)
+    true
+}
+
+fn assistant_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let m = asks_model(s)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let ink13 = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let green = ink(mut v, 13.0, bloodql.theme.SANS, t.quote)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let names: Vec<str> = []
+    let chosen = 0u64
+    for i in 0..5 { names.push(bloodql.asking.MAKERS[i].name()); if bloodql.asking.MAKERS[i] == m.maker { chosen = i } }
+    pick(mut v, t, "maker", "Model from", names, chosen) { i => .Talk(.Maker(i)) }
+    if m.maker == .Nobody {
+        v.text_box("about", "Without a model the assistant still finds tables and columns, and how they are connected. That happens on this computer.", .Fill, .Hug, mid)
+        return
+    }
+    v.spacer("gap", fixed(1.0), fixed(4.0))
+    let keyed = m.maker != .Ollama
+    v.row("where", ui.Box { gap: 12.0, h: .Hug, align: .End }) { mut v =>
+        if m.maker == .Ollama || m.maker == .Other { entry(mut v, t, "address", "Address", if m.maker == .Ollama { "http://localhost:11434/v1" } else { "https://example.com/v1" }, s.prefs.assistant_address, .Fill, .AskAddress) }
+        if keyed { entry(mut v, t, "key", "Key", if known_password(s, m.secret()) != "" || s.asker.works { "In your keyring" } else { "Paste it here" }, dots(s.asker.key), .Fill, .AskKey) }
+        v.col("try-place", ui.Box { w: .Hug, h: fixed(36.0), justify: .Center }) { mut v => button(mut v, t, "try", if s.asker.trying != 0 { "Connecting" } else if s.asker.key != "" { "Save and connect" } else { "Connect" }, s.asker.key != "", .Talk(.Try)) }
+    }
+    if s.asker.tried != "" { v.text_box("tried", s.asker.tried, .Fill, .Hug, if s.asker.works { green } else { red }) }
+    v.spacer("gap-2", fixed(1.0), fixed(4.0))
+    entry(mut v, t, "model", "Model", if m.maker == .Ollama { "qwen3" } else { "" }, s.prefs.assistant_model, .Fill, .AskModel)
+    if s.asker.found.len() > 0 {
+        let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+        let on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+        v.scroll("found", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { h: .Hug, gap: 1.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            for i in 0..std.num.min<u64>(s.asker.found.len(), 300) {
+                let (id, name) = s.asker.found[i]
+                v.row_at("one", i, ui.Box { h: fixed(30.0), align: .Center, gap: 10.0, style: if id == s.prefs.assistant_model { on } else { row } }) { mut v =>
+                    v.on_click(.Talk(.Named(id.clone())))
+                    line(mut v, "name", name, ink13)
+                    if name != id { v.text("id", id, dim) }
+                }
+            }
+        } }
+    } else { v.spacer("push", fixed(1.0), .Fill) }
+    rule(mut v, "line", t.line)
+    pick(mut v, t, "effort", "How hard it thinks", ["As usual", "Low", "Medium", "High"], match s.prefs.assistant_effort { "low" => 1, "medium" => 2, "high" => 3, _ => 0 }) { i => .Talk(.Effort(i)) }
+    v.row("foot", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+        v.text_box("goes", "Your questions and the names of tables and columns go to ${if m.host() == "" { "this server" } else { m.host() }}. Rows only when the connection allows it.", .Fill, .Hug, mid)
+        if keyed && known_password(s, m.secret()) != "" { word_button(mut v, t, "unkey", "Forget the key", .Talk(.Unkey)) }
+    }
+}

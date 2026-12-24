@@ -90,6 +90,42 @@ def speed_checks():
     return results
 
 
+def misplaced_handlers():
+    """The ui library gives `on_input` to the element just closed. Written before any element it is silently lost."""
+    lost = []
+    for path in sorted(glob.glob(os.path.join(ROOT, "app", "*.blood"))):
+        with open(path) as f:
+            lines = f.read().split("\n")
+        for i, line in enumerate(lines):
+            found = re.search(r"v\.on_input\b|\blist_input\(mut v, ", line)
+            if not found or "fn " in line:
+                continue
+            before = line[:found.start()].strip()
+            k = i - 1
+            while not before and k >= 0:
+                before = "" if lines[k].strip().startswith("//") else lines[k].strip()
+                k -= 1
+            # The functions that only add a handler to what their caller has drawn begin this way.
+            if before.endswith(("{", "=>")) and not re.match(r"(priv )?fn \w+\(mut v", before):
+                lost.append(f"{os.path.relpath(path, ROOT)}:{i + 1}")
+    return [("SCROLL-06", "Every handler of the wheel belongs to an element", not lost, "\n".join(lost))]
+
+
+def ending_with_threads():
+    """Ends a small program, with the same library and the app's own `ending.c`, while its threads end too."""
+    import concurrent.futures, random
+    vendor, program = os.path.join(ROOT, "app", "vendor"), os.path.join(ROOT, "build", "quit")
+    system = [] if sys.platform == "darwin" else ["-ldl", "-lm"]
+    made = subprocess.run(["cc", "-O2", "-I", vendor + "/include", os.path.join(ROOT, "tools", "quit.c"), os.path.join(ROOT, "app", "engines", "ending.c"),
+                           "-o", program, vendor + "/lib/libssl.a", vendor + "/lib/libcrypto.a", "-lpthread", *system], capture_output=True, text=True)
+    if made.returncode:
+        return [("QUIT-01", "Ending with connections at work never crashes", False, made.stderr[-600:])]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        codes = list(pool.map(lambda _: subprocess.run([program, str(random.randrange(4000))], preexec_fn=lambda: __import__("resource").setrlimit(__import__("resource").RLIMIT_CORE, (0, 0))).returncode, range(600)))
+    bad = sum(code != 0 for code in codes)
+    return [("QUIT-01", "Ending with connections at work never crashes", bad == 0, f"{bad} of {len(codes)} crashed")]
+
+
 def files_with_tests():
     """Every file with a numbered test, so a new one can never be forgotten. What is timed runs on its own."""
     found = []
@@ -145,6 +181,8 @@ def main():
         checking = pool.submit(setup_checks)
         asking = pool.submit(database_checks)
         setup = checking.result() + asking.result()
+    setup += misplaced_handlers()
+    setup += ending_with_threads()
     setup += speed_checks()
     setup += schedule_checks()
     for name in sorted(UNIT_TESTS):

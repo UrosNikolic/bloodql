@@ -33,7 +33,16 @@ pub struct HeldTile {
 }
 
 pub struct Boards {
+    /// Every saved board, those of this connection first.
     names: Vec<str> = []
+    here: u64 = 0
+    /// Those of other connections are listed as well.
+    others: bool = false
+    origins: std.Map<str, Belonging> = std.Map.new()
+    /// Which board was open last on each connection, and how far down.
+    last: std.Map<str, (str, f64)> = std.Map.new()
+    /// The tables of this connection are not known yet.
+    waiting: bool = false
     name: str = ""
     /// The code stands beside the board.
     coding: bool = false
@@ -99,7 +108,7 @@ fn open_board(mut s: State, name: str) needs { bloodql.db.Engines, std.sys.Fs } 
     s.naming = .None
     s.note = ""
     let text = std.sys.Fs.read_text("${s.folder}/boards/$name.board") catch { _ => {
-        s.boards.names = board_files(s)
+        list_boards(mut s)
         s.note = "$name is no longer there."
         return
     } }
@@ -171,13 +180,15 @@ fn new_board(mut s: State, called: str, text: str, coding: bool) needs { bloodql
         n += 1
         name = "$called $n"
     }
-    if !write_board(s, name, text) { s.note = "Boards cannot be saved in ${s.folder}."; return }
-    s.boards.names = board_files(s)
+    // What it asks was written for this database.
+    let whole = match s.current { .Some(c) => bloodql.board.with_home(text, c.name) ?? text.clone(), .None => text.clone() }
+    if !write_board(s, name, whole) { s.note = "Boards cannot be saved in ${s.folder}."; return }
+    list_boards(mut s)
     s.boards.coding = coding
     open_board(mut s, name)
 }
 
-priv fn write_board(s: State, name: str, text: str) -> bool needs { std.sys.Fs } {
+fn write_board(s: State, name: str, text: str) -> bool needs { std.sys.Fs } {
     if bloodql.library.wrong(name) is .Some(_) { return false }
     bloodql.store.make_folder("${s.folder}/boards")
     try { std.sys.Fs.write_atomic("${s.folder}/boards/$name.board", text)?; true } catch { _ => false }
@@ -211,7 +222,7 @@ fn rename_board(mut s: State) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
         let from = s.boards.name.clone()
         schedules_follow(mut s, true, from, name)
         s.boards.name = move name
-        s.boards.names = board_files(s)
+        list_boards(mut s)
     }
     s.naming = .None
     s.note = ""
@@ -220,17 +231,17 @@ fn rename_board(mut s: State) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
 
 /// The Boards screen shows. The first board opens by itself.
 fn enter_boards(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
-    s.boards.names = board_files(s)
-    if s.boards.name == "" && s.boards.names.len() > 0 { let first = s.boards.names[0].clone(); open_board(mut s, first); return }
+    list_boards(mut s)
+    if s.boards.name == "" { if !s.boards.waiting { first_board(mut s) }; return }
     // The file may have been written while another screen showed.
-    if s.boards.name != "" { board_changed(mut s); ask_board(mut s, false) }
+    board_changed(mut s)
+    ask_board(mut s, false)
 }
 
 /// An agent, or another program, wrote a board. The open one follows, unless the person is typing in it.
 fn board_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
-    let names = board_files(s)
-    if names != s.boards.names { s.boards.names = move names }
-    if s.boards.name == "" { if s.boards.names.len() > 0 { let first = s.boards.names[0].clone(); open_board(mut s, first) }; return }
+    list_boards(mut s)
+    if s.boards.name == "" { if !s.boards.waiting && !s.boards.choosing { first_board(mut s) }; return }
     if s.boards.unkept { return }
     let text = std.sys.Fs.read_text("${s.folder}/boards/${s.boards.name}.board") catch { _ => return }
     if text == s.code.text { return }
@@ -360,8 +371,7 @@ priv fn named_place(p: bloodql.board.Program, line: u64) -> str {
     // In from "Shop" { } the name stands right there.
     let l: view bloodql.board.Line = p.lines[line]
     if l.name == "from" && l.values.len() == 1 { return p.exprs[l.values[0]].text.clone() }
-    if at is .None { for i in p.top { if p.lines[i].name == "board" { at = bloodql.board.setting(p, i, "connection") } } }
-    let .Some(k) = at else { return "" }
+    let .Some(k) = at else { return bloodql.board.home(p, p.text.len()) }
     if p.lines[k].values.len() != 1 { return "" }
     p.exprs[p.lines[k].values[0]].text.clone()
 }
@@ -397,7 +407,8 @@ fn ask_board(mut s: State, again: bool) needs { bloodql.db.Engines } {
         if q.busy || (!again && !q.stale && (q.table is .Some(_) || q.problem != "")) { continue }
         let place: Option<bloodql.connection.Connection> = .None
         if q.place == "" { if s.current is .Some(c) { place = .Some(c.clone()) } }
-        for c in s.connections { if q.place != "" && c.name == q.place { place = .Some(c.clone()) } }
+        for c in s.connections { if q.place != "" && std.text.lower(c.name) == std.text.lower(q.place) { place = .Some(c.clone()) } }
+        if s.current is .Some(c) { if std.text.lower(c.name) == std.text.lower(q.place) { place = .Some(c.clone()) } }
         let .Some(c) = place else {
             s.boards.asked[i].problem = if q.place == "" { "" } else { "There is no connection called ${q.place}." }
             continue
@@ -514,13 +525,13 @@ fn table_from(done: bloodql.db.Outcome) -> bloodql.board.Table needs { bloodql.d
 /// How wide the board is when its code is closed.
 fn full_room(s: State) -> f64 {
     if s.boards.wall { return s.win.w.to_f64() }
-    (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64() - 2.0
+    (work_w(s) - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64() - 2.0
 }
 
 /// Where the board lies in the window, and how much of it shows.
 fn board_room(s: State) -> (f64, f64) {
     if s.boards.wall { return (s.win.w.to_f64(), s.win.h.to_f64()) }
-    let w = (s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64()
+    let w = (work_w(s) - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 })).to_f64()
     let h = (s.win.h - top_h() - EDGE).to_f64() - BOARD_BAR - filters_h(s)
     ((if s.boards.coding { w * 0.58 } else { w }) - 2.0, h)
 }

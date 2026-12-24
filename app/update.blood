@@ -19,7 +19,7 @@ fn drop_rows(mut s: State) needs { bloodql.db.Engines } {
     s.selected = 0
 }
 
-fn leave(mut s: State) needs { bloodql.db.Engines } {
+fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     end_guard(mut s)
     // Edits stay, and come back with their connection.
     s.editing = false
@@ -42,6 +42,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
     s.session = 0
     if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
     s.through = Through {}
+    leave_boards(mut s)
     close_boards(mut s)
     leave_server(mut s)
     s.current = .None
@@ -65,7 +66,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
 }
 
 /// Opens a connection. Without a password, the one in the system keyring is used.
-fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { bloodql.db.Engines, std.sys.Clock } {
+fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     leave(mut s)
     s.answer = ""
     s.answer_user = ""
@@ -77,7 +78,7 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
     s.arriving = true
     ask_secrets(mut s)
     list_tables(mut s)
-    if s.screen == .Boards { ask_board(mut s, false) }
+    if s.screen == .Boards { list_boards(mut s) }
     if s.screen == .Server { enter_server(mut s) }
 }
 
@@ -144,6 +145,9 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
         if backup_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if bring_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if job_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
+        if done.session != 0 && done.session == s.asker.mind { mind_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
+        if done.session != 0 && done.session == s.asker.data { errand_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
+        if done.session != 0 && done.session == s.asker.trying { asker_listed(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if desk_waiting(s, done.session, ticket) is .Some(i) {
             // A tab behind this one gets its answer as if it were on screen.
             let on = s.desk
@@ -274,6 +278,7 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
         for o in s.guarded { s.has.objects.push(o.clone()) }
         s.guarded = []
         bloodql.db.Engines.free(done.handle)
+        settle_boards(mut s)
         // The editor offers columns, and those come with the diagram.
         if s.screen == .Queries { load_map(mut s) }
         // It works, so now it is worth keeping.
@@ -339,7 +344,7 @@ fn forget_password(id: str) needs { bloodql.db.Engines } {
     bloodql.db.Engines.close(ring)
 }
 
-fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Random } {
+fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if s.trying is .Some(_) { return }
     s.link_problem = ""
     let .Some((c, password)) = bloodql.connection.from_link(s.link) else {
@@ -359,6 +364,7 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Rand
 
 /// Takes a message, and then brings up to date what depends on the size and the text.
 fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let wrote = s.editing
     let before = s.undone_count
     // A tip belongs to where the pointer rests, and goes with the first thing somebody does.
     if s.tip is .Some(_) { match msg { .Tip(_) | .Woke | .Tick | .Beat | .WaitStep | .UndoneOver(_) => (), _ => s.tip = .None } }
@@ -377,8 +383,13 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     if s.again && !still_reading(s) { s.again = false; if s.problem == "" { tell(mut s, "Up to date") } }
     // What was over quickly was watched, so its card leaves by itself. The others wait for somebody to come back.
     for i in 0..s.jobs.len() { if s.jobs[i].state == .Done && !s.jobs[i].leaves && !keeps_list(s.jobs[i]) && s.jobs[i].micros < LONG_JOB { s.jobs[i].leaves = true; c.after(std.time.millis(12_000), .JobOver(s.jobs[i].id)) } }
+    // What was refused is said in front of the page, so nothing on it moves.
+    if s.note != "" { say_refused(mut s) } else if wrote && !s.editing && s.undone_count == before {
+        // What was wrong with a value goes away together with it.
+        if s.undone is .Some(u) { if u.refused { s.undone = .None } }
+    }
     // Long enough to read, and longer when it can be taken back.
-    if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else { 2_400 }), .UndoneOver(u.number)) } }
+    if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else if u.refused { 4_000 + u.text.len().to_i64() * 40 } else { 2_400 }), .UndoneOver(u.number)) } }
     // The slowest step may be further down than what fits.
     if s.shows.how_new && s.screen == .Queries { s.shows.how_new = false; if s.shows.how_at is .Some(i) { show_step(mut s, i) } }
     read_blanks(mut s)
@@ -389,12 +400,13 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     read_finds(mut s)
     draw_boards(mut s)
     draw_answer(mut s)
+    asker_step(mut s)
     if s.waited != 0 && !wait_shows(s) { s.waited = 0 }
 }
 
 /// How many lines and letters of code fit.
 priv fn measure_code(mut s: State) {
-    let room = s.win.w - RAIL_W - EDGE - gutter_w(s) - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
+    let room = work_w(s) - RAIL_W - EDGE - gutter_w(s) - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
     let strip = if s.prefs.vim { STRIP_H } else { 0.0 }
     s.code_lines = ((code_height(s.win.h, s.prefs.split) - BAR_H - 18.0 - strip - (if s.find is .Some(_) { FIND_H } else { 0.0 }) - blanks_h(s)) / LINE_H).to_u64()
     if s.screen == .Boards {
@@ -410,7 +422,7 @@ priv fn focus_code(mut s: State, mut c: ui.Cmds<Msg>) { if s.screen == .Boards {
 priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = total(s)
     s.now = std.sys.Clock.wall().ns
-    if (s.screen == .Queries || s.screen == .Boards) && !(msg is .Beat | .WaitStep) { s.beat = 0; s.beats += 1 }
+    if (s.screen == .Queries || s.screen == .Boards || s.asker.typing) && !(msg is .Beat | .WaitStep | .Talk(.Step)) { s.beat = 0; s.beats += 1 }
     // Only one place shows a caret, and that is where the keys go.
     if msg is .SeekFocus | .Seek(_) | .FindTo(_) | .FindText(_) | .FindWith(_) | .NameTyped(_) | .FocusName | .FocusRetitle { s.aside = true }
     note_touch(mut s, msg)
@@ -419,6 +431,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
     note_taken(s, msg)
     if s.leaving is .None { if desks_lost(s, msg).len() > 0 { s.leaving = .Some(Leaving { then: msg.clone() }); s.pop = .None; return } }
     match move msg {
+        .Talk(what) => asker_do(mut s, move what, mut c)
         .HandOn(on) => { s.hand = on; tell(mut s, if on { "Changes in this tab wait for a commit" } else { "Changes in this tab are kept right away" }) }
         .EndOpen(keep) => end_open(mut s, keep)
         .LeaveWith(keep) => leave_with(mut s, keep)
@@ -550,13 +563,14 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if password != "" { keep_password(chosen.id, password) }
         }
         .SetUp(saved) => open_form(mut s, saved)
+        .Allow(i) => if i < s.connections.len() { s.undone = .None; open_form(mut s, .Some(i)); change_form(mut s) { mut f => f.page = .Safety } }
         .Back => {
             close_form(mut s)
             s.sheet = true
         }
         .Test => test_form(mut s)
         .SaveForm => save_form(mut s)
-        .Fill { slot, text } => if s.gather is .Some(old) { let g = old.clone(); g.path = pasted_path(text); g.said = ""; s.gather = .Some(move g) } else if s.backing is .Some(_) { backup_filled(mut s, slot, text) } else if s.bring is .Some(_) { bring_filled(mut s, slot, text) } else if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
+        .Fill { slot, text } => if asker_filled(mut s, slot, text) { return } else if s.gather is .Some(old) { let g = old.clone(); g.path = pasted_path(text); g.said = ""; s.gather = .Some(move g) } else if s.backing is .Some(_) { backup_filled(mut s, slot, text) } else if s.bring is .Some(_) { bring_filled(mut s, slot, text) } else if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
         .Choose { what, at } => if s.backing is .Some(_) { backup_chosen(mut s, what, at) } else if s.bring is .Some(_) { if what == .BackOwners { change_back(mut s) { mut r => r.bare = at == 1; r.owned = true } } else { change_bring(mut s) { mut b => b.skip = at == 1 } } } else if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
         .PlanOpen => { open_plan(mut s); know_mail(mut s); told_times(mut s) }
         .PlanSave => save_plan(mut s)
@@ -720,6 +734,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .ReadFoldAll => { let h = s.win.h; change_reading(mut s) { mut r => fold_all(mut r, h) } }
         .ReadFold(line) => { let h = s.win.h; change_reading(mut s) { mut r => if !r.folded.remove(line) { let _ = r.folded.insert(line) }; r.break_up(); r.hold(h) }; c.after(std.time.Duration { ns: 0 }, .ReadFocus) }
         .ReadScroll(by) => { let h = s.win.h; change_reading(mut s) { mut r => r.at += by; r.hold(h) } }
+        .ReadTo { y, held } => { let h = s.win.h; change_reading(mut s) { mut r => read_to(mut r, y, held, h) } }
         .ReadFind(text) => { let h = s.win.h; change_reading(mut s) { mut r => r.find = text.clone(); r.search(); r.reveal(h) } }
         .ReadNext(by) => { let h = s.win.h; change_reading(mut s) { mut r => if r.found.len() > 0 { let n = r.found.len().to_i64(); r.on = ((r.on.to_i64() + by + n) % n).to_u64(); r.reveal(h) } } }
         .ReadStep(by) => {
@@ -870,7 +885,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             }
             copy_out(mut s, out, "Copied the row")
         }
-        .Row => s.row_open = !s.row_open
+        // Without a database there is no row, and the panel would only push the start page aside.
+        .Row => if s.current is .Some(_) || s.grid.rows > 0 { s.row_open = !s.row_open }
         .Search(text) => s.search = move text
         .Link(text) => {
             s.link = move text
@@ -989,6 +1005,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             keep_soon(mut s, mut c)
         }
         .Pasted(text) => {
+            if s.asker.paste { s.asker.paste = false; s.asker.words.insert(without_returns(text)); return }
             if s.cell_paste { s.cell_paste = false; begin(mut s, .Some(std.text.trim_end(without_returns(text)).clone()), mut c); return }
             s.hint = .None
             if s.prefs.vim { vim_paste(mut s, without_returns(text), mut c); return }
@@ -1202,6 +1219,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if s.wants_query != 0 { bloodql.db.Engines.cancel(s.own, s.wants_query) }
         }
         .OpenBoard(i) => { let name = s.boards.names[i].clone(); open_board(mut s, name) }
+        .BoardBelongs(i, to) => board_belongs(mut s, i, to)
+        .OtherBoards => s.boards.others = !s.boards.others
         .NewBoard => { s.boards.choosing = s.boards.name == "" || !s.boards.choosing; s.note = "" }
         .StartBoard(i) => { start_board(mut s, i); if s.boards.coding && !s.boards.choosing { c.after(std.time.Duration { ns: 0 }, .FocusCode) } }
         .DeleteBoard => { delete_board(mut s) }
@@ -1367,57 +1386,61 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         listen(mut state)
         state.program = bloodql.db.program()
         state.timers = bloodql.timers.here()
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
-        r.font(bloodql.theme.SANS, "assets/fonts/IBMPlexSans-Regular.ttf")
-        r.font(bloodql.theme.SANS_MEDIUM, "assets/fonts/IBMPlexSans-Medium.ttf")
-        r.font(bloodql.theme.SANS_SEMIBOLD, "assets/fonts/IBMPlexSans-SemiBold.ttf")
-        r.font(bloodql.theme.MONO, "assets/fonts/IBMPlexMono-Regular.ttf")
-        let buffer = std.bytes.Bytes.zeroed(1_048_576)
-        let wake = bloodql.db.Engines.wake_fd()
-        while r.next(
-            mut state,
-            { s, mut sh =>
-                sh.window_with(ui.app.Main {}, "BloodQL", ui.app.WindowSpec {
-                    kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {}, close: .Ask }
-                    motion: if s.prefs.motion { .Full } else { .Instant }
-                    capacity: 2048
-                })
-                sh.on_change { info => .Sized { w: info.w, h: info.h, here: info.focused } }
-                sh.on_close(.Quit)
-                sh.on_quit(.Quit)
-                sh.fd(wake, .Woke)
-                if s.changed_fd >= 0 { sh.fd(s.changed_fd, .Changed) }
-                // It rests after half a minute, so an idle window can sleep.
-                if (s.screen == .Queries && s.session != 0 || s.screen == .Boards && s.boards.coding) && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_) || s.plan is .Some(_)) {
-                    let step = s.beat % 8
-                    sh.every("caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
+        {
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            r.font(bloodql.theme.SANS, "assets/fonts/IBMPlexSans-Regular.ttf")
+            r.font(bloodql.theme.SANS_MEDIUM, "assets/fonts/IBMPlexSans-Medium.ttf")
+            r.font(bloodql.theme.SANS_SEMIBOLD, "assets/fonts/IBMPlexSans-SemiBold.ttf")
+            r.font(bloodql.theme.MONO, "assets/fonts/IBMPlexMono-Regular.ttf")
+            let buffer = std.bytes.Bytes.zeroed(1_048_576)
+            let wake = bloodql.db.Engines.wake_fd()
+            while r.next(
+                mut state,
+                { s, mut sh =>
+                    sh.window_with(ui.app.Main {}, "BloodQL", ui.app.WindowSpec {
+                        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {}, close: .Ask }
+                        motion: if s.prefs.motion { .Full } else { .Instant }
+                        capacity: 2048
+                    })
+                    sh.on_change { info => .Sized { w: info.w, h: info.h, here: info.focused } }
+                    sh.on_close(.Quit)
+                    sh.on_quit(.Quit)
+                    sh.fd(wake, .Woke)
+                    if s.changed_fd >= 0 { sh.fd(s.changed_fd, .Changed) }
+                    // It rests after half a minute, so an idle window can sleep.
+                    if (s.screen == .Queries && s.session != 0 || s.screen == .Boards && s.boards.coding || s.asker.typing) && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_) || s.plan is .Some(_)) {
+                        let step = s.beat % 8
+                        sh.every("caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
+                    }
+                    if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(n) { sh.every("board ${s.boards.name} $n", std.time.millis(n.to_i64() * 1000), .BoardTime) } }
+                    if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
+                    if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
+                    if s.current is .Some(c) { if c.lock != 0 && s.door is .None && s.session != 0 { sh.every("lock", std.time.millis(5000), .LockTick) } }
+                    if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("jobs", std.time.millis(120), .JobStep) }
+                    if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
+                    if s.prefs.motion && asker_shows(s) && asker_busy(s) { sh.every("thinking", std.time.millis(160), .Talk(.Step)) }
+                    if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
+                },
+                { _w, s, mut v => draw(s, mut v) },
+                { mut s, move m, mut c => on(mut s, m, mut c) },
+            ) {
+                // Without a display there is nothing to wait for.
+                if r.open_error_count() > 0 { return 2 }
+                if state.copied is .Some(text) {
+                    let _ = ui.WindowHost.clipboard_write(r.window_handle(ui.app.Main {}), text)
+                    state.copied = .None
                 }
-                if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(n) { sh.every("board ${s.boards.name} $n", std.time.millis(n.to_i64() * 1000), .BoardTime) } }
-                if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
-                if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
-                if s.current is .Some(c) { if c.lock != 0 && s.door is .None && s.session != 0 { sh.every("lock", std.time.millis(5000), .LockTick) } }
-                if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("jobs", std.time.millis(120), .JobStep) }
-                if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
-                if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
-            },
-            { _w, s, mut v => draw(s, mut v) },
-            { mut s, move m, mut c => on(mut s, m, mut c) },
-        ) {
-            // Without a display there is nothing to wait for.
+                if state.paste {
+                    state.paste = false
+                    let n = ui.WindowHost.clipboard_read(r.window_handle(ui.app.Main {}), mut buffer.slice_mut(0, buffer.len()))
+                    let size = if n > buffer.len() { buffer.len() } else { n }
+                    if size > 0 { r.send(mut state, ui.app.Main {}, .Pasted(std.text.from_utf8_lossy(buffer.view_of()[0..size])), { mut s, move m, mut c => on(mut s, m, mut c) }) }
+                }
+            }
             if r.open_error_count() > 0 { return 2 }
-            if state.copied is .Some(text) {
-                let _ = ui.WindowHost.clipboard_write(r.window_handle(ui.app.Main {}), text)
-                state.copied = .None
-            }
-            if state.paste {
-                state.paste = false
-                let n = ui.WindowHost.clipboard_read(r.window_handle(ui.app.Main {}), mut buffer.slice_mut(0, buffer.len()))
-                let size = if n > buffer.len() { buffer.len() } else { n }
-                if size > 0 { r.send(mut state, ui.app.Main {}, .Pasted(std.text.from_utf8_lossy(buffer.view_of()[0..size])), { mut s, move m, mut c => on(mut s, m, mut c) }) }
-            }
         }
-        if r.open_error_count() > 0 { return 2 }
+        // The window is gone by now, so nobody waits for what still has to be cleared away.
         bloodql.db.Engines.finish()
     }
     0

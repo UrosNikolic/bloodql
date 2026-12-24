@@ -26,6 +26,10 @@ bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunne
 bool wire_encrypt(Wire *w, Session *s, Result *r);
 // Until this is called, a silent server is given up on after ten seconds.
 void wire_be_patient(Wire *w);
+// Gives up on a silent server after so many seconds.
+void wire_patience(Wire *w, int seconds);
+// Ends whatever another thread waits for on this connection.
+void wire_stop(Wire *w);
 void wire_close(Wire *w);
 // Whether the server has hung up while nothing was asked of it.
 bool wire_gone(Wire *w);

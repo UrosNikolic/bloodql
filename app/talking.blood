@@ -1,0 +1,629 @@
+/// The assistant beside the work. What it finds out for the model, in which order, and what the person allows.
+namespace bloodql
+
+@derive(Copy, Eq)
+pub enum AskFace { Talk, Past, Sent }
+
+/// What a person does with the assistant.
+pub enum AskDo {
+    Toggle, Summon, Focus, Typing(bool), Leave, Step, Key { key: ui.KeyIn, mods: ui.Mods }, Typed(str), Press { at: u64, keep: bool, clicks: u32 }, Let
+    Send, Stop, Again, Fresh, Say(str), Attach, Drop(u64), Answered(u64)
+    Face(AskFace), Pick(u64), Forget(u64), Wheel(f32), Drag { x: f32, done: bool }
+    Go(str), Light(u64), Copy(u64), Take { turn: u64, call: u64 }, CopySql { turn: u64, call: u64 }, OpenText(str), CopyText(str)
+    ShowSent(u64), Set, About { title: str, text: str, ask: str }, Hide { table: str, on: bool }
+    /// Explains an error where it shows, with what was run.
+    Why { error: str, sql: str }, Replace { turn: u64, call: u64 }
+    /// The page of the connection that says what the assistant may see.
+    Allow
+    Maker(u64), Effort(u64), Named(str), Try, Unkey
+}
+
+/// What is being asked of the database for one call of the model.
+struct Errand { call: u64, name: str, at: u64 = 0, tables: Vec<bloodql.catalog.Object> = [], list: Vec<bloodql.db.Statement> = [], got: str = "", ticket: u64 = 0 }
+
+pub struct Asker {
+    open: bool = false
+    /// How many times the dots have moved while something goes on.
+    step: u64 = 0
+    /// The page of Settings. A key that is not saved yet, and what the server said about its models.
+    key: str = ""
+    trying: u64 = 0
+    tried: str = ""
+    works: bool = false
+    found: Vec<(str, str)> = []
+    listing: str = ""
+    /// What was hidden when the session with the database was opened.
+    veil: str = ""
+    /// How wide a person made it.
+    face: AskFace = .Talk
+    /// The question being written, and whether the keys go there.
+    words: bloodql.editor.Editor = bloodql.editor.empty()
+    typing: bool = false
+    holding: bool = false
+    queued: bool = false
+    paste: bool = false
+    extras: Vec<bloodql.asking.Extra> = []
+    /// The conversation and the connection it is about.
+    talk: bloodql.asking.Talk = bloodql.asking.Talk {}
+    of: str = ""
+    past: Vec<bloodql.asking.Talk> = []
+    /// The answer that arrives, and the sessions with the model and with the database.
+    hearing: Option<bloodql.asking.Hearing> = .None
+    mind: u64 = 0
+    data: u64 = 0
+    tickets: u64 = 0
+    errand: Option<Errand> = .None
+    /// The call that waits for the person.
+    allow: Option<u64> = .None
+    rounds: u64 = 0
+    /// The schema has to be read before the first question can go out.
+    wants_map: bool = false
+    /// Whether the lines on screen were made with the names of the schema.
+    knows: bool = false
+    problem: str = ""
+    /// How far down it is scrolled, and whether it follows what arrives.
+    y: f32 = 0.0
+    follows: bool = true
+    /// The lines on screen, and what they were made from.
+    rows: Vec<AskRow> = []
+    tall: f32 = 0.0
+    changes: u64 = 0
+    /// Pieces of the answer that arrives. They only change the last lines, from the row `settled` on.
+    heard: u64 = 0
+    drawn: u64 = 0
+    settled: u64 = 0
+    made: Option<(u64, f32)> = .None
+}
+
+/// More rounds than this are no longer about one question.
+priv const MOST_ROUNDS: u64 = 24
+priv const MOST_READ: u64 = 50
+
+fn asks_model(s: State) -> bloodql.asking.Model { s.prefs.model() }
+
+fn asker_may(s: State) -> bloodql.asking.May { match s.current { .Some(c) => c.assistant, .None => .Names } }
+
+fn asker_hides(s: State) -> Vec<str> { match s.current { .Some(c) => c.kept_from.clone(), .None => [] } }
+
+/// The schema without what is hidden from the assistant.
+fn asker_sees(s: State) -> bloodql.diagram.Diagram { let list = asker_hides(s); bloodql.asking.seen_part(s.map.whole, list) }
+
+fn asker_busy(s: State) -> bool { s.asker.mind != 0 || s.asker.errand is .Some(_) || s.asker.wants_map }
+
+/// What the model may know. Another answer means another conversation, since what was said before stays in it.
+priv fn asker_sight(s: State) -> str { "${asker_may(s).word()} ${std.text.join(asker_hides(s), ",")}" }
+
+fn asker_changed(mut s: State) { s.asker.changes += 1 }
+
+/// The connection a conversation belongs to. One that is not saved has no id, and its conversations are not kept.
+fn asker_id(s: State) -> str { match s.current { .Some(c) => if c.id == "" { "?${c.name}" } else { c.id.clone() }, .None => "" } }
+
+priv fn keeps_talks(s: State) -> bool { s.asker.of != "" && !std.text.starts_with(s.asker.of, "?") }
+
+fn asker_folder(s: State) -> str { "${s.folder}/assistant/${s.asker.of}" }
+
+/// Follows the open connection. Its last conversation is not opened again by itself.
+fn asker_follow(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    let id = asker_id(s)
+    asker_halt(mut s, true)
+    s.asker.of = move id
+    asker_fresh(mut s)
+    s.asker.past = []
+    s.asker.extras = []
+}
+
+fn asker_fresh(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    asker_halt(mut s, false)
+    s.asker.queued = false
+    s.asker.talk = bloodql.asking.Talk {}
+    s.asker.face = .Talk
+    s.asker.problem = ""
+    s.asker.rounds = 0
+    s.asker.y = 0.0
+    s.asker.follows = true
+    asker_changed(mut s)
+}
+
+/// Ends what is going on. What has arrived stays.
+fn asker_halt(mut s: State, all: bool) needs { bloodql.db.Engines, std.sys.Fs } {
+    let was = asker_busy(s) || s.asker.allow is .Some(_)
+    if s.asker.mind != 0 {
+        bloodql.db.Engines.cancel(s.asker.mind, s.asker.tickets)
+        bloodql.db.Engines.close(s.asker.mind)
+        s.asker.mind = 0
+    }
+    if s.asker.hearing.clone() is .Some(h) {
+        let t = h.turn(false)
+        t.stop = "stopped"
+        if t.bits.len() > 0 { s.asker.talk.turns.push(move t) }
+        s.asker.hearing = .None
+    }
+    if s.asker.errand is .Some(e) { bloodql.db.Engines.cancel(s.asker.data, e.ticket) }
+    s.asker.errand = .None
+    s.asker.allow = .None
+    s.asker.wants_map = false
+    if all && s.asker.data != 0 { bloodql.db.Engines.close(s.asker.data); s.asker.data = 0 }
+    if was { asker_keep(mut s); asker_changed(mut s) }
+}
+
+/// Asks what is written, or this.
+fn asker_ask(mut s: State, text: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let words = std.text.trim(text).clone()
+    if words == "" { return }
+    // Written while the last answer is still on its way. It goes out by itself afterwards.
+    if asker_busy(s) || s.asker.allow is .Some(_) { s.asker.queued = !s.asker.queued; return }
+    s.asker.queued = false
+    s.asker.problem = ""
+    let hidden = asker_hides(s)
+    let all = words.clone()
+    for e in s.asker.extras { all.push("\n${e.text}") }
+    if bloodql.asking.gives_away(all, hidden, s.map.whole) is .Some(name) {
+        s.asker.problem = "$name is hidden from the assistant, so nothing was sent."
+        asker_changed(mut s)
+        return
+    }
+    let sight = asker_sight(s)
+    if s.asker.talk.turns.len() > 0 && s.asker.talk.sees != sight {
+        asker_fresh(mut s)
+        tell(mut s, "What the assistant may see has changed, so this is a new conversation")
+    }
+    if s.asker.talk.turns.len() == 0 {
+        let now = std.sys.Clock.wall().ns
+        s.asker.talk = bloodql.asking.Talk { id: "$now", at: now, sees: move sight, title: bloodql.grid.start(bloodql.grid.one_line(words), 60) }
+    }
+    s.asker.talk.turns.push(bloodql.asking.Turn { asks: true, text: move words, extras: s.asker.extras.clone() })
+    s.asker.extras = []
+    s.asker.words = bloodql.editor.empty()
+    s.asker.face = .Talk
+    s.asker.rounds = 0
+    s.asker.follows = true
+    asker_changed(mut s)
+    asker_go(mut s)
+}
+
+/// The question goes out once the schema is known.
+fn asker_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    s.asker.problem = ""
+    if !s.map.loaded && s.map.problem == "" && s.session != 0 && s.problem == "" {
+        s.asker.wants_map = true
+        load_map(mut s)
+        return
+    }
+    s.asker.wants_map = false
+    let m = asks_model(s)
+    if !m.ready() || asker_may(s) == .Nothing {
+        let last = s.asker.talk.turns.len() - 1
+        let own = bloodql.asking.own_answer(s.map.whole, s.has, kind_of(s), s.asker.talk.turns[last].text)
+        if own is .Some(turn) { s.asker.talk.turns.push(turn.clone()); asker_keep(mut s) } else {
+            s.asker.problem = if m.ready() { "The assistant is off for this connection. Only questions about names and links are answered." } else { "Only a model can answer this." }
+        }
+        asker_changed(mut s)
+        return
+    }
+    asker_think(mut s)
+}
+
+/// Sends everything so far to the model.
+priv fn asker_think(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let m = asks_model(s)
+    if s.asker.talk.system == "" {
+        let engine = kind_of(s).name()
+        s.asker.talk.system = bloodql.asking.system(engine, "", asker_sees(s))
+    }
+    let upto = s.asker.talk.turns.len()
+    let text = bloodql.asking.body(s.asker.talk, m, upto)
+    s.asker.talk.sent.push(bloodql.asking.Sent { at: std.sys.Clock.wall().ns, upto, bytes: text.len() })
+    s.asker.talk.to.push(m.clone())
+    s.asker.hearing = .Some(bloodql.asking.Hearing { maker: m.maker })
+    s.asker.tickets += 1
+    s.asker.mind = bloodql.db.Engines.open(bloodql.db.Kind.Mind.number(), m.host(), "", m.secret(), "", "")
+    let sent = bloodql.db.run(s.asker.mind, s.asker.tickets, .Plain, 0, [bloodql.db.Statement { sql: m.chat(), values: [.Some(m.way()), .Some(m.headers()), .Some(move text)] }])
+    if !sent { bloodql.db.Engines.close(s.asker.mind); s.asker.mind = 0; s.asker.hearing = .None; s.asker.problem = "The question could not be sent." }
+    asker_changed(mut s)
+    asker_keep(mut s)
+}
+
+/// A piece of the answer, or its end.
+fn mind_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = std.mem.replace(mut s.asker.hearing, Option<bloodql.asking.Hearing>.None) else { return }
+    let h = move old
+    for i in 0..done.rows { if bloodql.db.cell(done.handle, i, 0) is .Some(event) { h.hear(event) } }
+    if done.more { s.asker.hearing = .Some(move h); s.asker.heard += 1; return }
+    asker_changed(mut s)
+    bloodql.db.Engines.close(done.session)
+    s.asker.mind = 0
+    let m = asks_model(s)
+    let whole = h.over || h.stop != ""
+    let last = s.asker.talk.sent.len()
+    if last > 0 { s.asker.talk.sent[last - 1].took = h.took; s.asker.talk.sent[last - 1].gave = h.gave }
+    if done.status != .Ok { s.asker.problem = bloodql.asking.trouble(m, done.failure.code, done.failure.message, done.failure.hint) } else if h.wrong != "" { s.asker.problem = h.wrong.clone() } else if !whole { s.asker.problem = "The answer broke off." }
+    let t = h.turn(whole && s.asker.problem == "")
+    if s.asker.problem != "" { t.stop = "broken" }
+    // A server that found nothing to say has still answered.
+    if t.bits.len() == 0 && s.asker.problem == "" && bloodql.asking.stop_text(t.stop, t.model) == "" { s.asker.problem = "The model sent an empty answer." }
+    if t.bits.len() > 0 || (s.asker.problem == "" && t.stop != "") { s.asker.talk.turns.push(t.clone()) }
+    if t.waits() { asker_calls(mut s) } else { asker_keep(mut s) }
+}
+
+priv fn call_done(mut s: State, call: u64, result: str, wrong: bool) {
+    let last = s.asker.talk.turns.len() - 1
+    s.asker.talk.turns[last].calls[call].result = .Some(result.clone())
+    s.asker.talk.turns[last].calls[call].wrong = wrong
+    asker_changed(mut s)
+}
+
+/// Does what the model asked for, one after another. What the database has to answer goes on when its answer is here.
+fn asker_calls(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let last = s.asker.talk.turns.len() - 1
+        let next: Option<u64> = .None
+        for i in 0..s.asker.talk.turns[last].calls.len() { if next is .None && s.asker.talk.turns[last].calls[i].result is .None { next = .Some(i) } }
+        let .Some(i) = next else { break }
+        let call = s.asker.talk.turns[last].calls[i].clone()
+        if !asker_call(mut s, i, call) { asker_changed(mut s); return }
+    }
+    s.asker.rounds += 1
+    if s.asker.rounds >= MOST_ROUNDS { s.asker.problem = "This took too many steps, so it was stopped."; asker_keep(mut s); asker_changed(mut s); return }
+    asker_think(mut s)
+}
+
+/// Whether a statement can be checked by asking for its plan.
+fn can_check(kind: bloodql.db.Kind, sql: str) -> bool {
+    let word = ""
+    let at = 0u64
+    while at < sql.len() && word == "" {
+        let p = bloodql.editor.piece(sql, at, kind)
+        if p.part != .Comment { for (_a, _b, w) in bloodql.asking.names_in(sql[p.from..p.to]) { if word == "" { word = w.clone() } } }
+        at = p.to
+    }
+    match kind {
+        .Sqlite => word != "explain" && word != "pragma"
+        .ClickHouse => word == "select" || word == "with"
+        .MySql => word == "select" || word == "with" || word == "insert" || word == "update" || word == "delete" || word == "replace" || word == "table"
+        _ => word == "select" || word == "with" || word == "insert" || word == "update" || word == "delete" || word == "merge" || word == "values" || word == "table"
+    }
+}
+
+const SHOWN: str = "The person sees it now, and the database accepts it. It has not run."
+const UNSURE: str = "The person sees it now. The database cannot check this kind of statement without running it, so say that it is not checked."
+
+/// One call. False when its answer comes later.
+priv fn asker_call(mut s: State, i: u64, call: bloodql.asking.Call) -> bool needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let kind = kind_of(s)
+    let hidden = asker_hides(s)
+    // It was never told these names, so to it they do not exist.
+    if bloodql.asking.gives_away(call.args, hidden, s.map.whole) is .Some(name) { call_done(mut s, i, "There is nothing called $name.", true); return true }
+    match call.name {
+        "search_schema" => { let text = bloodql.asking.search_text(asker_sees(s), bloodql.asking.arg(call.args, "text")); call_done(mut s, i, text, false); true }
+        "find_path" => {
+            let d = asker_sees(s)
+            let (from, to) = (bloodql.asking.arg(call.args, "from"), bloodql.asking.arg(call.args, "to"))
+            let .Some(a) = bloodql.asking.find_table(d, from) else { call_done(mut s, i, "There is no table called $from.", true); return true }
+            let .Some(b) = bloodql.asking.find_table(d, to) else { call_done(mut s, i, "There is no table called $to.", true); return true }
+            let text = match bloodql.asking.path(d, a, b) { .Some(steps) => bloodql.asking.path_sql(d, kind, a, steps), .None => "No foreign keys connect them." }
+            call_done(mut s, i, text, false)
+            true
+        }
+        "board_guide" => {
+            let part = std.text.trim(bloodql.asking.arg(call.args, "part")).clone()
+            let text = if part == "" { bloodql.board.GUIDE.clone() } else { bloodql.board.part(part) ?? "There is no part called $part. There are ${bloodql.board.part_names()}." }
+            call_done(mut s, i, text, false)
+            true
+        }
+        "describe_tables" => {
+            let e = Errand { call: i, name: call.name.clone() }
+            for one in std.text.split(bloodql.asking.arg(call.args, "tables"), ",") {
+                let name = std.text.lower(std.text.replace(std.text.replace(std.text.trim(one), "\"", ""), "`", ""))
+                if name == "" || e.tables.len() >= 10 { continue }
+                let found: Option<u64> = .None
+                for k in 0..s.has.objects.len() {
+                    let o: view bloodql.catalog.Object = s.has.objects[k]
+                    if o.form == .Other || bloodql.asking.hides_table(hidden, o.schema, o.name) { continue }
+                    if std.text.lower("${o.schema}.${o.name}") == name || (found is .None && std.text.lower(o.name) == name) { found = .Some(k) }
+                }
+                if found is .Some(k) { e.tables.push(s.has.objects[k].clone()); e.list.push(bloodql.catalog.inside_statement(kind, s.has.objects[k])) } else { e.got.push("There is nothing called $name.\n") }
+            }
+            if e.list.len() == 0 { call_done(mut s, i, if e.got == "" { "Say which tables." } else { e.got.clone() }, true); return true }
+            errand_go(mut s, move e)
+        }
+        "measure_schema" => {
+            let what = bloodql.asking.arg(call.args, "about")
+            let .Some(sql) = measure_sql(kind, what == "unused") else {
+                call_done(mut s, i, if what == "unused" { "${kind.name()} does not count this." } else { size_guess(s, hidden) }, false)
+                return true
+            }
+            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of(sql)] })
+        }
+        "explain_query" => {
+            let sql = bloodql.asking.arg(call.args, "sql")
+            if !can_check(kind, sql) { call_done(mut s, i, "The database has no plan for this kind of statement.", true); return true }
+            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of("${bloodql.explain.before(sql, kind, false)}$sql")] })
+        }
+        "show_query" => {
+            let sql = bloodql.asking.arg(call.args, "sql")
+            let all = bloodql.editor.statements(sql, kind)
+            if all.len() == 0 { call_done(mut s, i, "There is no statement in it.", true); return true }
+            if all.len() > 1 || !can_check(kind, sql) || s.session == 0 || s.problem != "" { call_done(mut s, i, UNSURE, false); return true }
+            let one = sql[all[0].from..all[0].to].clone()
+            errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of("${bloodql.explain.before(one, kind, false)}$one")] })
+        }
+        "show_board" => {
+            let code = bloodql.asking.arg(call.args, "code")
+            let p = bloodql.board.whole_board(code) catch { bloodql.board.Wrong { at, why } => {
+                let line = 1u64
+                for k in 0..std.num.min<u64>(at, code.len()) { if code.byte(k) == '\n' { line += 1 } }
+                call_done(mut s, i, "Line $line. $why", true)
+                return true
+            } }
+            let e = Errand { call: i, name: call.name.clone() }
+            let (_, asked) = questions(p, code.len(), [], [])
+            for one in asked {
+                if one.place != "" { continue }
+                let ready = statement_of(one, kind)
+                if !can_check(kind, ready.sql) { call_done(mut s, i, "A board only reads. This does not: ${ready.sql}", true); return true }
+                ready.sql = "${bloodql.explain.before(ready.sql, kind, false)}${ready.sql}"
+                e.list.push(move ready)
+            }
+            if e.list.len() == 0 { call_done(mut s, i, SHOWN, false); return true }
+            errand_go(mut s, move e)
+        }
+        "read_rows" => {
+            let veil = match s.current { .Some(c) => asker_veil(c), .None => "" }
+            if veil != "" && asker_may(s) != .Names && bloodql.db.Engines.gives_away(kind.number(), veil, bloodql.asking.arg(call.args, "sql")) == 1 { call_done(mut s, i, "This would show personal data in another form. Name the columns and leave those out.", true); return true }
+            match asker_may(s) {
+                .Always => { errand_go(mut s, Errand { call: i, name: call.name.clone(), list: [bloodql.db.Statement.of(bloodql.asking.arg(call.args, "sql"))] }) }
+                .Ask => { s.asker.allow = .Some(i); s.asker.follows = true; false }
+                _ => { call_done(mut s, i, "The person does not let you read rows of this connection. Answer from names and types, or show the query so they can run it.", true); true }
+            }
+        }
+        _ => { call_done(mut s, i, "There is no tool called ${call.name}.", true); true }
+    }
+}
+
+/// What the database counted about sizes, or about what nobody uses. Nothing when it has no such numbers.
+priv fn measure_sql(kind: bloodql.db.Kind, unused: bool) -> Option<str> {
+    match (kind, unused) {
+        (.Postgres, false) => .Some("select n.nspname || '.' || c.relname as \"table\", pg_size_pretty(pg_total_relation_size(c.oid)) as size, greatest(c.reltuples, 0)::bigint as about_rows from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'm') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_t%' order by pg_total_relation_size(c.oid) desc limit 25")
+        (.Postgres, true) => .Some("(select 'index ' || s.indexrelname || ' on ' || s.schemaname || '.' || s.relname as unused, pg_size_pretty(pg_relation_size(s.indexrelid)) as size from pg_stat_user_indexes s join pg_index i on i.indexrelid = s.indexrelid where s.idx_scan = 0 and not i.indisunique order by pg_relation_size(s.indexrelid) desc limit 25) union all (select 'table ' || schemaname || '.' || relname, pg_size_pretty(pg_total_relation_size(relid)) from pg_stat_user_tables where seq_scan + coalesce(idx_scan, 0) = 0 order by pg_total_relation_size(relid) desc limit 25)")
+        (.MySql, false) => .Some("select table_name, if(data_length + index_length < 1048576, concat(round((data_length + index_length) / 1024), ' kB'), concat(round((data_length + index_length) / 1048576, 1), ' MB')) as size, table_rows as about_rows from information_schema.tables where table_schema = database() and table_type = 'BASE TABLE' order by data_length + index_length desc limit 25")
+        (.MySql, true) => .Some("select concat('index ', index_name, ' on ', object_name) as unused from performance_schema.table_io_waits_summary_by_index_usage where object_schema = database() and index_name is not null and index_name <> 'PRIMARY' and count_star = 0 order by object_name, index_name limit 40")
+        (.ClickHouse, false) => .Some("select table, formatReadableSize(sum(bytes_on_disk)) as size, sum(rows) as about_rows from system.parts where active and database = currentDatabase() group by table order by sum(bytes_on_disk) desc limit 25")
+        // Not every SQLite can tell. Then the guess below is all there is.
+        (.Sqlite, false) => .Some("select m.tbl_name as \"table\", (sum(d.pgsize) / 1024) || ' kB' as size from dbstat d join sqlite_master m on m.name = d.name group by 1 order by sum(d.pgsize) desc limit 25")
+        _ => .None
+    }
+}
+
+/// How many rows the tables have, where that is all the database tells.
+priv fn size_guess(s: State, hidden: [str]) -> str {
+    let list: Vec<(u64, str)> = []
+    for o in s.has.objects { if o.rows is .Some(n) { if !bloodql.asking.hides_table(hidden, o.schema, o.name) { list.push((n, o.name.clone())) } } }
+    if list.len() == 0 { return "This database does not count its rows." }
+    list.sort_by { a, b => b.0.cmp(a.0) }
+    let out = "table | about rows\n"
+    for i in 0..std.num.min<u64>(list.len(), 25) { out.push("${list[i].1} | ${list[i].0}\n") }
+    out
+}
+
+/// The session the assistant looks things up in. It never holds up the work of the person, and what is hidden from the
+/// assistant is hidden in it, also when the person looks at it.
+priv fn asker_session(mut s: State) -> u64 needs { bloodql.db.Engines } {
+    let .Some(c) = s.current else { return 0 }
+    let one = c.clone()
+    let veil = asker_veil(one)
+    if s.asker.data != 0 && s.asker.veil == veil { return s.asker.data }
+    if s.asker.data != 0 { bloodql.db.Engines.close(s.asker.data) }
+    s.asker.data = one.open(known_password(s, one.id))
+    if veil != "" && s.asker.data != 0 { bloodql.db.Engines.hide(s.asker.data, 2, veil) }
+    s.asker.veil = move veil
+    s.asker.data
+}
+
+/// The names of columns whose values stay hidden from the assistant, or nothing when none do.
+priv fn asker_veil(c: bloodql.connection.Connection) -> str {
+    let own = if c.hides { c.own_names() } else { "" }
+    let first = ""
+    for hidden in c.kept_from { let parts = std.text.split(hidden, "."); if parts.len() > 1 { first.push("+${parts[parts.len() - 1]}\n") } }
+    // Without anything else to hide, all other names show.
+    if c.hides { "$first${if own == "" { "\n" } else { own }}" } else if first == "" { "" } else { "$first-*\n" }
+}
+
+/// Asks the database the next question of an errand. Always false, since the answer comes later.
+priv fn errand_go(mut s: State, move e: Errand) -> bool needs { bloodql.db.Engines } {
+    let session = asker_session(mut s)
+    s.asker.tickets += 1
+    e.ticket = s.asker.tickets
+    let one = e.list[e.at].clone()
+    let most = if e.name == "read_rows" { MOST_READ } else { 5000u64 }
+    let sent = bloodql.db.run(session, e.ticket, .Read, most, [move one])
+    if !sent { let call = e.call; call_done(mut s, call, "The database cannot be reached.", true); return true }
+    s.asker.errand = .Some(move e)
+    false
+}
+
+/// Rows as text, for a model.
+priv fn rows_plain(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
+    let out = ""
+    for i in 0..done.columns.len() { out.push("${if i > 0 { " | " } else { "" }}${done.columns[i].name}") }
+    out.push("\n")
+    for r in 0..done.rows {
+        for i in 0..done.columns.len() {
+            if i > 0 { out.push(" | ") }
+            out.push(match bloodql.db.cell(done.handle, r, i) { .Some(text) => bloodql.grid.start(bloodql.grid.one_line(text), 200), .None => "null" })
+        }
+        out.push("\n")
+        if out.len() > 16_000 { out.push("(the rest is left out)\n"); return out }
+    }
+    if done.rows == 0 { out.push("(no rows)\n") } else if done.truncated { out.push("(there are more rows)\n") }
+    out
+}
+
+/// The database answered something the model wanted to know.
+fn errand_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.asker.errand.clone() else { return }
+    if done.ticket != old.ticket { return }
+    let e = old.clone()
+    s.asker.errand = .None
+    let hidden = asker_hides(s)
+    let kind = kind_of(s)
+    let last = s.asker.talk.turns.len() - 1
+    let args = s.asker.talk.turns[last].calls[e.call].args.clone()
+    let sql = bloodql.asking.arg(args, "sql")
+    if done.status != .Ok {
+        if done.status == .Lost { bloodql.db.Engines.close(s.asker.data); s.asker.data = 0 }
+        if e.name == "measure_schema" && kind == .Sqlite && done.status != .Lost { let text = size_guess(s, hidden); call_done(mut s, e.call, text, false); asker_calls(mut s); return }
+        let known = "$sql ${bloodql.asking.arg(args, "code")}"
+        let why = bloodql.asking.without_names(bloodql.asking.without_values("${done.failure.message}${if done.failure.hint == "" { "" } else { "\n${done.failure.hint}" }}", known, s.map.whole), hidden, s.map.whole)
+        let what = if e.name == "show_board" { "This query of the board is wrong.\n${e.list[e.at].sql}\n" } else { "" }
+        call_done(mut s, e.call, "$what$why", true)
+        asker_calls(mut s)
+        return
+    }
+    match e.name {
+        "describe_tables" => {
+            let o = e.tables[e.at].clone()
+            e.got.push("${if o.schema == "" { o.name.clone() } else { "${o.schema}.${o.name}" }}, ${o.kind}${if o.rows is .Some(n) { ", about $n rows" } else { "" }}\n")
+            let section = ""
+            for f in bloodql.catalog.facts(done.handle, done.rows) {
+                if bloodql.asking.hides_column(hidden, o.schema, o.name, f.name) { continue }
+                if f.section != section { e.got.push("${f.section}\n"); section = f.section.clone() }
+                let line = " "
+                for one in [f.name.clone(), f.kind.clone(), f.detail.clone(), bloodql.grid.start(f.value, 2000), f.note.clone()] { if one != "" { line.push(" $one") } }
+                e.got.push("$line\n")
+            }
+            e.got.push("\n")
+        }
+        "explain_query" => {
+            e.got = match plan_of(done, kind) { .Some(p) => bloodql.asking.without_values("${plan_text(p)}${tips_text(kind, p, sql)}", sql, s.map.whole), .None => rows_plain(done) }
+        }
+        "read_rows" => {
+            e.got = rows_plain(done)
+            if s.current is .Some(c) { bloodql.taken.note(s.folder, c.name, "the assistant read ${rows_text(done.rows)}", sql) }
+        }
+        "measure_schema" => e.got = rows_plain(done)
+        _ => e.got = SHOWN.clone()
+    }
+    e.at += 1
+    if e.at < e.list.len() { let _ = errand_go(mut s, move e); return }
+    let text = bloodql.asking.without_names(e.got, hidden, s.map.whole)
+    call_done(mut s, e.call, text, false)
+    asker_calls(mut s)
+}
+
+/// The person says whether rows may be read. 0 is no, 1 once, and 2 always on this connection.
+fn asker_allowed(mut s: State, how: u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(i) = s.asker.allow else { return }
+    s.asker.allow = .None
+    let last = s.asker.talk.turns.len() - 1
+    if how == 0 {
+        call_done(mut s, i, "The person said no. Answer without the rows.", true)
+        asker_calls(mut s)
+        return
+    }
+    if how == 2 { asker_grant(mut s, .Always); s.asker.talk.sees = asker_sight(s) }
+    let sql = bloodql.asking.arg(s.asker.talk.turns[last].calls[i].args, "sql")
+    if errand_go(mut s, Errand { call: i, name: "read_rows", list: [bloodql.db.Statement.of(sql)] }) { asker_calls(mut s) }
+    asker_changed(mut s)
+}
+
+/// Changes what the assistant may do on the open connection.
+fn asker_grant(mut s: State, may: bloodql.asking.May) needs { std.sys.Fs } {
+    let id = connection_id(s)
+    if s.current.clone() is .Some(c) { let next = c; next.assistant = may; s.current = .Some(move next) }
+    for i in 0..s.connections.len() { if s.connections[i].id == id { s.connections[i].assistant = may } }
+    if id != "" { if !bloodql.store.save(s.folder, s.connections) { s.note = "Connections could not be saved in ${s.folder}." } }
+}
+
+/// Hides a table from the assistant, or shows it again. What was said about it before leaves with its conversation.
+fn asker_hide(mut s: State, table: str, on: bool) needs { bloodql.db.Engines, std.sys.Fs } {
+    let id = connection_id(s)
+    let .Some(c) = s.current.clone() else { return }
+    let next = c
+    let kept: Vec<str> = []
+    for one in next.kept_from { if std.text.lower(one) != std.text.lower(table) { kept.push(one.clone()) } }
+    if on { kept.push(table.clone()) }
+    next.kept_from = move kept
+    for i in 0..s.connections.len() { if s.connections[i].id == id { s.connections[i].kept_from = next.kept_from.clone() } }
+    s.current = .Some(move next)
+    if id != "" { if !bloodql.store.save(s.folder, s.connections) { s.note = "Connections could not be saved in ${s.folder}." } }
+    asker_halt(mut s, true)
+    tell(mut s, if on { "$table is hidden from the assistant" } else { "The assistant sees $table again" })
+}
+
+/// Writes the conversation to its file, which only its owner can read.
+fn asker_keep(mut s: State) needs { std.sys.Fs } {
+    if !keeps_talks(s) || s.asker.talk.turns.len() == 0 { return }
+    bloodql.store.make_folder("${s.folder}/assistant")
+    let folder = asker_folder(s)
+    bloodql.store.make_folder(folder)
+    bloodql.store.write_private("$folder/${s.asker.talk.id}.json", std.json.encode(s.asker.talk))
+}
+
+/// The conversations of this connection, the newest first.
+fn asker_past(mut s: State) needs { std.sys.Fs } {
+    s.asker.past = []
+    if !keeps_talks(s) { return }
+    let names = bloodql.library.names_of(asker_folder(s), ".json")
+    std.sort.sort_by_key(mut names) { n => n.clone() }
+    let i = names.len()
+    while i > 0 && s.asker.past.len() < 200 {
+        i -= 1
+        let text = std.sys.Fs.read_text("${asker_folder(s)}/${names[i]}.json") catch { _ => continue }
+        // One that cannot be read is left alone.
+        let t = std.json.decode<bloodql.asking.Talk>(text) catch { _ => continue }
+        s.asker.past.push(move t)
+    }
+}
+
+fn asker_pick(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.asker.past.len() { return }
+    let t = s.asker.past[i].clone()
+    asker_fresh(mut s)
+    s.asker.talk = move t
+}
+
+fn asker_forget(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if i >= s.asker.past.len() { return }
+    let id = s.asker.past[i].id.clone()
+    if id == s.asker.talk.id { let face = s.asker.face; asker_fresh(mut s); s.asker.face = face }
+    let path = "${asker_folder(s)}/$id.json"
+    let was = std.sys.Fs.read_text(path) catch { _ => "" }
+    let gone = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    if !gone { tell(mut s, "The conversation could not be deleted"); return }
+    asker_past(mut s)
+    asker_changed(mut s)
+    tell(mut s, "Deleted the conversation")
+    // The file is gone. Only this window still has it, for as long as it offers to take it back.
+    if was != "" { if s.undone is .Some(u) { s.undone = .Some(Undone { text: u.text.clone(), number: u.number, talk: .Some((move path, move was)) }) } }
+}
+
+/// Everything that went out with one request, word for word.
+fn asker_sent(s: State, i: u64) -> str {
+    let t: view bloodql.asking.Talk = s.asker.talk
+    if i >= t.sent.len() { return "" }
+    bloodql.asking.body(t, t.to[i], t.sent[i].upto)
+}
+
+priv fn add_once(mut list: Vec<u64>, one: u64) { for x in list { if x == one { return } }; list.push(one) }
+
+/// The tables an answer is about, and those on the way between them.
+fn asker_tables(s: State, turn: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if turn >= s.asker.talk.turns.len() { return found }
+    let d: view bloodql.diagram.Diagram = s.map.whole
+    for (text, code) in bloodql.asking.spans(s.asker.talk.turns[turn].said()) {
+        if !code { continue }
+        match bloodql.asking.look_up(d, text) { .Table { at } => add_once(mut found, at), .Column { at, .. } => add_once(mut found, at), _ => () }
+    }
+    for c in s.asker.talk.turns[turn].calls {
+        if c.name != "show_query" || c.wrong { continue }
+        let sql = bloodql.asking.arg(c.args, "sql")
+        for (_a, _b, w) in bloodql.asking.names_in(sql) { if bloodql.asking.find_table(d, w) is .Some(at) { add_once(mut found, at) } }
+    }
+    let first = found.clone()
+    for i in 1..std.num.max<u64>(first.len(), 1) {
+        let .Some(steps) = bloodql.asking.path(d, first[i - 1], first[i]) else { continue }
+        if steps.len() <= 4 { for k in steps { add_once(mut found, d.links[k].from); add_once(mut found, d.links[k].to) } }
+    }
+    found
+}

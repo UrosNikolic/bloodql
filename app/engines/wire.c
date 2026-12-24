@@ -211,6 +211,8 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
 }
 
 void wire_be_patient(Wire *w) { timeouts(w->fd, 0); }
+void wire_patience(Wire *w, int seconds) { timeouts(w->fd, seconds); }
+void wire_stop(Wire *w) { if (w->fd >= 0) shutdown(w->fd, SHUT_RDWR); }
 
 void wire_close(Wire *w) {
     if (w->ssl) {

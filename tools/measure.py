@@ -1043,6 +1043,54 @@ def large_schema(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after a large schema", run.alive())
 
 
+def links_into_the_app(display, mouse, system, env):
+    """Links that somebody clicked in a browser or a chat."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(path) as shop:
+        shop.execute("create table customers (id integer primary key, name text)")
+        shop.execute("create table orders (id integer primary key, city text, total int)")
+        shop.executemany("insert into orders (city, total) values (?, ?)", [(c, i * 10) for i in range(60) for c in ("Oslo", "Graz")])
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    clipboard = lambda: subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def copied():
+        """The chosen cell, which is the first of whatever is on screen."""
+        mouse.click(380, 134)
+        time.sleep(0.3)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.3)
+        return clipboard()
+
+    with Run(display, "bloodql://open?connection=shop&table=orders&filter=total%20%3E%20500") as run:
+        time.sleep(1.2)
+        reads = [os.readlink(f"/proc/{run.process.pid}/fd/{n}") for n in os.listdir(f"/proc/{run.process.pid}/fd") if os.path.exists(f"/proc/{run.process.pid}/fd/{n}")]
+        confirm("DEEP-03", "A link opens no database before somebody says so", path not in reads)
+        display.keys("Return")
+        time.sleep(1.2)
+        waits = copied()
+        mouse.click(700, 68)
+        display.keys("Return")
+        time.sleep(0.8)
+        after = copied()
+        confirm("DEEP-03", "Then it opens the table, and its filter waits for Enter", waits == "1" and after == "103")
+        mouse.click(150, 208, code=0x111)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "copy link", "-s", "150", "-k", "Return"], env=display.env, check=True)
+        time.sleep(0.4)
+        confirm("DEEP-04", "Copy link gives the table with its filter", clipboard() == "bloodql://open?connection=Shop&table=orders&filter=total%20%3E%20500")
+        confirm("DEEP-03", "The app is still running", run.alive())
+    for link, what in (("bloodql://open?connection=Bank&table=orders", "a connection that is not there"), ("bloodql://run?connection=Shop&sql=drop", "something that is no link of ours")):
+        with Run(display, link) as run:
+            time.sleep(1)
+            display.keys("Return")
+            time.sleep(0.6)
+            reads = [os.readlink(f"/proc/{run.process.pid}/fd/{n}") for n in os.listdir(f"/proc/{run.process.pid}/fd") if os.path.exists(f"/proc/{run.process.pid}/fd/{n}")]
+            confirm("DEEP-05", f"A link to {what} opens nothing", run.alive() and path not in reads)
+
+
 def row_editing(display, mouse, system, env):
     def write(text):
         subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
@@ -3361,6 +3409,8 @@ def an_agent_at_work(display, mouse, system, env):
             confirm("AGENT-02", "Reading does not allow asking for changes", not agent.call("propose_change", connection="Shop", reason="x", changes=[{"sql": "drop table orders"}])[0])
             path = agent.call("find_path", connection="Shop", **{"from": "orders", "to": "people"})
             confirm("AGENT-03", "An agent finds how tables join, and what they look like", path[0] and "join" in path[1] and "foreign key" in agent.call("describe_table", connection="Shop", table="orders")[1])
+            link = agent.call("make_link", connection="Shop", table="public.orders", filter="id > 1")
+            confirm("DEEP-04", "An agent makes a link to a table, and none with a filter alone", link[0] and link[1].strip() == "bloodql://open?connection=Shop&table=public.orders&filter=id%20%3E%201" and not agent.call("make_link", connection="Shop", filter="id > 1")[0])
             # A board, from nothing to the window.
             code = ('card "Seats" {\n  width 12\n  height 300\n  sql select r, s, (r * 37 + s * 23) % 100 as sold from generate_series(1, 6) r, generate_series(1, 20) s order by 1, 2\n'
                     '  layer {\n    for g, i in group(rows, 0) {\n      for c in g { box x (c[1] * 34) y (i * 34) w 30 h 30 radius 5 fill ramp(c[2] / 100) }\n    }\n  }\n}\n')
@@ -6422,6 +6472,7 @@ def main():
         (None, talking),
         (None, schema_diagram),
         (None, large_schema),
+        (None, links_into_the_app),
         (None, objects_and_structure),
         (None, row_editing),
         (None, connection_form),

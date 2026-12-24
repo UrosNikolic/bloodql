@@ -1,0 +1,211 @@
+/// What was. Earlier versions of a query, and the queries that were deleted, with a way back to each.
+namespace bloodql
+
+struct Rewind {
+    /// The query whose versions are shown, or nothing for the deleted queries.
+    query: str = ""
+    times: Vec<i64> = []
+    gone: Vec<bloodql.library.Gone> = []
+    at: u64 = 0
+    /// What the chosen one says, and how that differs from what is there now.
+    text: str = ""
+    lines: Vec<Told> = []
+    zone: bloodql.when.Zone = bloodql.when.Zone {}
+}
+
+/// A line of the comparison. `skipped` stands for that many lines that did not change.
+struct Told { side: bloodql.library.Side, text: str, skipped: u64 = 0 }
+
+/// How many unchanged lines stay around a change.
+const AROUND: u64 = 3
+
+/// Leaves out what is the same for long, and says how much that is.
+fn shortened(all: [(bloodql.library.Side, str)]) -> Vec<Told> {
+    let out: Vec<Told> = []
+    let any = false
+    for (side, _) in all { if side != .Same { any = true } }
+    if !any {
+        for (side, text) in all { out.push(Told { side, text: text.clone() }) }
+        return out
+    }
+    // How far each line is from the nearest change.
+    let near: Vec<bool> = std.Vec.filled(all.len, false)
+    for i in 0..all.len {
+        if all[i].0 == .Same { continue }
+        for k in (if i > AROUND { i - AROUND } else { 0 })..std.num.min<u64>(i + AROUND + 1, all.len) { near[k] = true }
+    }
+    let i = 0u64
+    while i < all.len {
+        if near[i] { out.push(Told { side: all[i].0, text: all[i].1.clone() }); i += 1; continue }
+        let from = i
+        while i < all.len && !near[i] { i += 1 }
+        if i - from == 1 { out.push(Told { side: .Same, text: all[from].1.clone() }) } else { out.push(Told { side: .Same, text: "", skipped: i - from }) }
+    }
+    out
+}
+
+fn open_versions(mut s: State, i: u64) needs { std.sys.Clock, std.sys.Fs } {
+    if i >= s.queries.len() { return }
+    keep_query(mut s)
+    let name = s.queries[i].clone()
+    let r = Rewind { query: name.clone(), times: bloodql.library.versions(s.folder, name), zone: bloodql.when.zone("") ?? bloodql.when.Zone {} }
+    s.now = std.sys.Clock.wall().ns
+    s.rewind = .Some(move r)
+    show_past(mut s, 0)
+}
+
+fn open_gone(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
+    s.now = std.sys.Clock.wall().ns
+    s.rewind = .Some(Rewind { gone: bloodql.library.gone(s.folder), zone: bloodql.when.zone("") ?? bloodql.when.Zone {} })
+    show_past(mut s, 0)
+}
+
+priv fn changed(r: Rewind) -> bool { for one in r.lines { if one.side != .Same { return true } }; false }
+
+fn past_count(r: Rewind) -> u64 { if r.query == "" { r.gone.len() } else { r.times.len() } }
+
+fn show_past(mut s: State, at: u64) needs { std.sys.Fs } {
+    let .Some(old) = s.rewind.take() else { return }
+    let r = old.clone()
+    r.at = if past_count(r) == 0 { 0 } else { std.num.min<u64>(at, past_count(r) - 1) }
+    r.text = ""
+    r.lines = []
+    if r.query == "" {
+        if r.at < r.gone.len() {
+            r.text = std.sys.Fs.read_text(r.gone[r.at].file) catch { _ => "" }
+            for line in std.text.split(r.text, "\n") { r.lines.push(Told { side: .Same, text: line.clone() }) }
+        }
+    } else if r.at < r.times.len() {
+        r.text = bloodql.library.version(s.folder, r.query, r.times[r.at]) ?? ""
+        r.lines = shortened(bloodql.library.differences(r.text, bloodql.library.read(s.folder, r.query) ?? ""))
+    }
+    s.rewind = .Some(move r)
+}
+
+/// Brings the chosen one back. What is there now stays among the versions.
+fn bring_past(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(r) = s.rewind.take() else { return }
+    if r.at >= past_count(r) { return }
+    if r.query == "" {
+        let .Some(name) = bloodql.library.bring_back(s.folder, r.gone[r.at]) else { tell(mut s, "It could not be brought back"); return }
+        learn_queries(mut s)
+        for i in 0..s.queries.len() { if s.queries[i] == name { open_query(mut s, i); s.fresh = false; break } }
+        tell(mut s, "Brought back ${bloodql.library.split_name(name).1}")
+        return
+    }
+    keep_query(mut s)
+    bloodql.library.keep_version(s.folder, r.query, r.text, std.sys.Clock.wall().ns, true)
+    for i in 0..s.queries.len() { if s.queries[i] == r.query { open_query(mut s, i); s.fresh = false; break } }
+    if s.prefs.query != r.query { return }
+    // Written over everything in one step, so undo takes it back too.
+    s.code.more = []
+    s.code.select_all()
+    s.code.insert(r.text)
+    s.code.put(0, false)
+    s.code_top = 0
+    s.unkept = true
+    keep_query(mut s)
+    tell(mut s, "Brought back the version of ${day_and_time(r.times[r.at] / 1_000_000_000 + bloodql.when.offset(r.zone, r.times[r.at] / 1_000_000_000))}")
+}
+
+const PAST_W: f32 = 920.0
+
+fn past_sheet(s: State, r: Rewind, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 15.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let words = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), clip_children: true })
+    let row_on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), clip_children: true })
+    let same = v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0), clip_children: true })
+    let old = v.style(ui.Style { bg: .Some(t.gone), pad: ui.Insets.xy(16.0, 0.0), clip_children: true })
+    let new = v.style(ui.Style { bg: .Some(t.added), pad: ui.Insets.xy(16.0, 0.0), clip_children: true })
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.MONO, t.dim)
+    let count = past_count(r)
+    let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
+    v.col("past-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("past", ui.Box { w: fixed(std.num.min<f32>(PAST_W, v.vp().w - 60.0)), h: fixed(std.num.min<f32>(620.0, v.vp().h - 60.0)), style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("title", ui.Box { h: fixed(52.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+                line(mut v, "text", if r.query == "" { "Deleted queries" } else { "Versions of ${bloodql.library.split_name(r.query).1}" }, title)
+                if count > 0 {
+                    button(mut v, t, "copy", "Copy", false, .PastCopy)
+                    button(mut v, t, "back", if r.query == "" { "Bring back" } else { "Bring this one back" }, true, .PastBack)
+                }
+                v.row("close", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                    v.on_click(.Close)
+                    bloodql.icons.draw(mut v, "icon", .Close, 13.0, t.mid)
+                }
+            }
+            rule(mut v, "line", t.line)
+            if count == 0 {
+                v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                    v.text("text", if r.query == "" { "Nothing was deleted in the last 30 days" } else { "There is no earlier version yet" }, words)
+                }
+                return
+            }
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                v.scroll("list", ui.Box { w: fixed(250.0), h: .Fill, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+                    for i in 0..count {
+                        let at = if r.query == "" { r.gone[i].at } else { r.times[i] }
+                        let when = day_and_time(at / 1_000_000_000 + bloodql.when.offset(r.zone, at / 1_000_000_000))
+                        v.col_at("one", i, ui.Box { h: fixed(if r.query == "" { 46.0 } else { 32.0 }), justify: .Center, gap: 3.0, style: if i == r.at { row_on } else { row } }) { mut v =>
+                            v.on_click(.PastShow(i))
+                            if r.query == "" {
+                                line(mut v, "name", bloodql.library.split_name(r.gone[i].name).1, name)
+                                line(mut v, "when", when, dim)
+                            } else { line(mut v, "when", when, if i == r.at { name } else { mid }) }
+                        }
+                    }
+                }
+                v.rect("between", ui.Box { w: fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(t.line) }) })
+                v.scroll("text", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                    if r.query != "" { v.row("since", ui.Box { h: fixed(28.0), pad: ui.Insets { left: 16.0, top: 0.0, right: 0.0, bottom: 6.0 }, align: .Center }) { mut v => v.text("text", if changed(r) { "What changed since then" } else { "The same as now" }, dim) } }
+                    for i in 0..std.num.min<u64>(r.lines.len(), 1500) {
+                        let one = r.lines[i]
+                        v.row_at("line", i, ui.Box { h: fixed(20.0), align: .Center, gap: 10.0, style: match one.side { .Same => same, .Old => old, .New => new } }) { mut v =>
+                            if one.skipped > 0 { v.text("skipped", "${one.skipped} lines are the same", dim) } else {
+                                if r.query != "" { v.text("mark", match one.side { .Same => " ", .Old => "-", .New => "+" }, quiet) }
+                                line(mut v, "text", if one.text == "" { " " } else { one.text }, mono)
+                            }
+                        }
+                    }
+                    if r.lines.len() > 1500 { v.row("more", ui.Box { h: fixed(30.0), align: .Center, style: same }) { mut v => v.text("text", "${bloodql.data.grouped(r.lines.len() - 1500)} more lines", dim) } }
+                }
+            }
+        }
+        hold_keys(mut v)
+    }
+}
+
+/// The window has the keyboard, so nothing behind it is typed into.
+priv fn hold_keys(mut v: ui.View<Msg>) {
+    v.on_input { move e =>
+        match e.kind {
+            .Key { key, .. } => {
+                if e.mods.cmd || e.mods.ctrl { return if key is .Char { ch: 'c' } { .Send(.PastCopy) } else { .Take } }
+                match key { .Down => .Send(.PastStep(1)), .Up => .Send(.PastStep(-1)), .Enter => .Send(.PastBack), .Escape => .Send(.Close), _ => .Take }
+            }
+            .Text { .. } => .Take
+            .Down { .. } => .Send(.PastFocus)
+            _ => .Pass
+        }
+    }
+}
+
+test "LIB-07 a comparison leaves out what stays the same for long" {
+    let old = ""
+    let new = ""
+    for i in 0..40 { old.push("line $i\n"); new.push(if i == 20 { "changed\n" } else { "line $i\n" }) }
+    let all = shortened(bloodql.library.differences(old, new))
+    let out = ""
+    for one in all { out.push(if one.skipped > 0 { "(${one.skipped})" } else { match one.side { .Same => ".", .Old => "-", .New => "+" } }) }
+    assert out == "(17)...-+...(17)"
+    assert shortened(bloodql.library.differences("a\nb", "a\nb")).len() == 2
+}

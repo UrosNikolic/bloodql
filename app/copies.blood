@@ -1,0 +1,169 @@
+/// Cells written down for another program, as CSV, JSON, Markdown, SQL or a list for `in`.
+namespace bloodql.copies
+
+@derive(Copy, Eq, Show)
+pub enum Form { Csv, Json, Markdown, Insert, List }
+
+pub fn Form.name(f: Form) -> str { match f { .Csv => "CSV", .Json => "JSON", .Markdown => "Markdown", .Insert => "SQL insert", .List => "list for in" } }
+
+/// Selected cells, one row after the other.
+pub struct Block {
+    pub kind: bloodql.db.Kind = .Postgres
+    /// The table as it is written in SQL.
+    pub table: str = ""
+    pub names: Vec<str> = []
+    pub kinds: Vec<str> = []
+    pub cells: Vec<Option<str>> = []
+}
+
+/// Whether a column holds plain numbers, whole ones too.
+pub fn counts(kind: str) -> bool {
+    let k = std.text.lower(kind)
+    for wrap in ["nullable(", "lowcardinality(", "nullable("] { if std.text.starts_with(k, wrap) { let rest = k[wrap.len()..k.len()].clone(); k = move rest } }
+    if std.text.contains(k, "range") || std.text.contains(k, "[") || std.text.starts_with(k, "interval") { return false }
+    for name in ["int", "uint", "smallint", "bigint", "tinyint", "mediumint", "smallserial", "serial", "bigserial", "numeric", "decimal", "real", "float", "double"] { if std.text.starts_with(k, name) { return true } }
+    false
+}
+
+/// Whether a text is a number the way JSON and SQL write one. `007`, `NaN` and `1,5` are not.
+pub fn plain_number(t: str) -> bool {
+    let i = 0u64
+    if i < t.len() && t.byte(i) == '-' { i += 1 }
+    let from = i
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+    if i == from || i - from > 1 && t.byte(from) == '0' { return false }
+    if i < t.len() && t.byte(i) == '.' {
+        i += 1
+        let part = i
+        while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+        if i == part { return false }
+    }
+    if i < t.len() && (t.byte(i) == 'e' || t.byte(i) == 'E') {
+        i += 1
+        if i < t.len() && (t.byte(i) == '+' || t.byte(i) == '-') { i += 1 }
+        let power = i
+        while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' { i += 1 }
+        if i == power { return false }
+    }
+    i == t.len()
+}
+
+/// One value the way JSON means it. Numbers keep every digit, and JSON inside stays JSON.
+pub fn json_value(kind: str, value: Option<str>) -> str {
+    let .Some(text) = value else { return "null" }
+    if counts(kind) && plain_number(text) { return text.clone() }
+    let k = std.text.lower(kind)
+    if std.text.starts_with(k, "bool") || k == "nullable(bool)" {
+        if text == "t" || text == "true" { return "true" }
+        if text == "f" || text == "false" { return "false" }
+    }
+    if std.text.starts_with(k, "json") { if (try std.json.Value.parse(text)).ok() is .Some(_) { return text.clone() } }
+    std.json.encode(text.clone())
+}
+
+fn csv_value(value: Option<str>) -> str {
+    let .Some(text) = value else { return "" }
+    // Nothing at all is null, and two quotes are an empty text.
+    if text == "" { return "\"\"" }
+    for i in 0..text.len() { let b = text.byte(i); if b == ',' || b == '"' || b == '\n' || b == '\r' { return "\"${std.text.replace(text, "\"", "\"\"")}\"" } }
+    text.clone()
+}
+
+fn sql_value(kind: bloodql.db.Kind, column: str, value: Option<str>) -> str {
+    if value is .Some(text) { if counts(column) && plain_number(text) { return text.clone() } }
+    bloodql.edits.literal(kind, value)
+}
+
+fn markdown_value(value: Option<str>) -> str {
+    let .Some(text) = value else { return "" }
+    std.text.replace(std.text.replace(std.text.replace(std.text.replace(text, "\\", "\\\\"), "|", "\\|"), "\r\n", "<br>"), "\n", "<br>")
+}
+
+pub fn written(b: Block, form: Form) -> str {
+    let wide = b.names.len()
+    if wide == 0 { return "" }
+    let rows = b.cells.len() / wide
+    let out = ""
+    match form {
+        .Csv => {
+            for i in 0..wide { out.push("${if i > 0 { "," } else { "" }}${csv_value(.Some(b.names[i].clone()))}") }
+            for r in 0..rows { out.push("\n"); for i in 0..wide { if i > 0 { out.push(",") }; out.push(csv_value(b.cells[r * wide + i])) } }
+        }
+        .Json => {
+            out.push("[")
+            for r in 0..rows {
+                out.push(if r > 0 { ",\n  {" } else { "\n  {" })
+                for i in 0..wide { out.push("${if i > 0 { ", " } else { " " }}${std.json.encode(b.names[i].clone())}: ${json_value(b.kinds[i], b.cells[r * wide + i])}") }
+                out.push(" }")
+            }
+            out.push("\n]")
+        }
+        .Markdown => {
+            for i in 0..wide { out.push("| ${markdown_value(.Some(b.names[i].clone()))} ") }
+            out.push("|\n")
+            for i in 0..wide { out.push(if counts(b.kinds[i]) { "| ---: " } else { "| --- " }) }
+            out.push("|")
+            for r in 0..rows { out.push("\n"); for i in 0..wide { out.push("| ${markdown_value(b.cells[r * wide + i])} ") }; out.push("|") }
+        }
+        .Insert => {
+            out.push("insert into ${b.table} (")
+            for i in 0..wide { out.push("${if i > 0 { ", " } else { "" }}${bloodql.catalog.easy_name(b.kind, b.names[i])}") }
+            out.push(") values")
+            for r in 0..rows {
+                out.push(if r > 0 { ",\n  (" } else { "\n  (" })
+                for i in 0..wide { if i > 0 { out.push(", ") }; out.push(sql_value(b.kind, b.kinds[i], b.cells[r * wide + i])) }
+                out.push(")")
+            }
+            out.push(";")
+        }
+        .List => {
+            // A value counts once, and null is never in a list.
+            let seen: std.Set<str> = std.Set.new()
+            out.push("(")
+            for k in 0..b.cells.len() {
+                if b.cells[k] is .None { continue }
+                let one = sql_value(b.kind, b.kinds[k % wide], b.cells[k])
+                if seen.contains(one) { continue }
+                if out.len() > 1 { out.push(", ") }
+                out.push(one)
+                seen.insert(move one)
+            }
+            out.push(")")
+        }
+    }
+    out
+}
+
+/// Sum, average, smallest and largest of numbers, or nothing when one of them is no number.
+pub fn figures(all: [str]) -> Option<(f64, str, str)> {
+    if all.len == 0 { return .None }
+    let sum = 0.0f64
+    let (least, most) = (0u64, 0u64)
+    let numbers: Vec<f64> = []
+    for i in 0..all.len {
+        if !plain_number(all[i]) { return .None }
+        let n = (try std.num.parse_f64(all[i])).ok() ?? 0.0
+        sum += n
+        numbers.push(n)
+        if n < numbers[least] { least = i }
+        if n > numbers[most] { most = i }
+    }
+    .Some((sum / all.len.to_f64(), all[least].clone(), all[most].clone()))
+}
+
+test "COPY-03 cells are written for other programs without losing anything" {
+    let b = Block { table: "\"shop\".\"orders\"", names: ["id", "Full name", "ok", "extra"], kinds: ["bigint", "text", "boolean", "jsonb"], cells: [
+        .Some("9007199254740993"), .Some("O'Hara, \"Al\" | \\ é"), .Some("t"), .Some("{\"a\": [1, 2]}"),
+        .Some("-3"), .Some(""), .None, .Some("two\nlines"),
+    ] }
+    assert written(b, .Csv) == "id,Full name,ok,extra\n9007199254740993,\"O'Hara, \"\"Al\"\" | \\ é\",t,\"{\"\"a\"\": [1, 2]}\"\n-3,\"\",,\"two\nlines\""
+    assert written(b, .Json) == "[\n  { \"id\": 9007199254740993, \"Full name\": \"O'Hara, \\\"Al\\\" | \\\\ é\", \"ok\": true, \"extra\": {\"a\": [1, 2]} },\n  { \"id\": -3, \"Full name\": \"\", \"ok\": null, \"extra\": \"two\\nlines\" }\n]"
+    assert written(b, .Markdown) == "| id | Full name | ok | extra |\n| ---: | --- | --- | --- |\n| 9007199254740993 | O'Hara, \"Al\" \\| \\\\ é | t | {\"a\": [1, 2]} |\n| -3 |  |  | two<br>lines |"
+    assert written(b, .Insert) == "insert into \"shop\".\"orders\" (id, \"Full name\", ok, extra) values\n  (9007199254740993, 'O''Hara, \"Al\" | \\ é', 't', '{\"a\": [1, 2]}'),\n  (-3, '', null, 'two\nlines');"
+    let one = Block { names: ["status"], kinds: ["text"], cells: [.Some("paid"), .None, .Some("it's"), .Some("paid")] }
+    assert written(one, .List) == "('paid', 'it''s')"
+    let ids = Block { kind: .ClickHouse, names: ["id"], kinds: ["Nullable(UInt64)"], cells: [.Some("7"), .Some("7"), .Some("12")] }
+    assert written(ids, .List) == "(7, 12)"
+    for (text, yes) in [("0", true), ("-0.5", true), ("1e-9", true), ("007", false), ("NaN", false), ("", false), ("-", false), ("1.", false), (".5", false), ("1,5", false)] { assert "$text ${plain_number(text)}" == "$text $yes" }
+    for (kind, yes) in [("int4range", false), ("interval", false), ("integer[]", false), ("bigint unsigned", true), ("Decimal(10, 2)", true), ("LowCardinality(Nullable(Float64))", true), ("text", false)] { assert "$kind ${counts(kind)}" == "$kind $yes" }
+}

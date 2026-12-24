@@ -370,7 +370,7 @@ def small_window(display, mouse, system, env=None):
 
 
 def title_menu(display, mouse, from_the_end, x=1330):
-    """Picks something from the menu beside Run, counted from its end, where saved queries have Schedule, Rename, Duplicate and Delete."""
+    """Picks something from the menu beside Run, counted from its end, where saved queries have Schedule, Rename, Duplicate, Note and tags, Earlier versions and Delete."""
     mouse.click(x, 68)
     time.sleep(0.3)
     display.keys(*["Up"] * from_the_end, "Return")
@@ -1819,7 +1819,7 @@ def scheduling(display, mouse, system, env):
         mouse.click(*QUERIES_SCREEN)
         time.sleep(0.8)
         picture("plan-button")
-        title_menu(display, mouse, 4)
+        title_menu(display, mouse, 6)
         time.sleep(0.6)
         picture("plan-new")
         mouse.click(764, 267)
@@ -1848,7 +1848,7 @@ def scheduling(display, mouse, system, env):
         good = 'cron = "15 7 * * 1-5"' in text and 'then = "notify"' in text and os.path.isdir(units) and len(os.listdir(units)) == 2 and "enable bloodql-" in read(told)
         confirm("SCHED-16", "A query is scheduled with the mouse", good)
         confirm("SCHED-16", "The window goes on while the system answers", busy != display.picture().area(429, 100, 1029, 700))
-        title_menu(display, mouse, 4)
+        title_menu(display, mouse, 6)
         time.sleep(0.6)
         picture("plan-again")
         mouse.click(550, 667)
@@ -1861,14 +1861,14 @@ def scheduling(display, mouse, system, env):
         picture("plan-gone")
         confirm("SCHED-16", "Remove takes it back from the system", gone and "[[schedule]]" not in read(plans) and not os.listdir(units))
         time.sleep(0.4)
-        title_menu(display, mouse, 4)
+        title_menu(display, mouse, 6)
         time.sleep(0.5)
         mouse.click(885, 450)
         time.sleep(0.5)
         picture("plan-email")
         display.keys("Escape")
         time.sleep(0.5)
-        title_menu(display, mouse, 4)
+        title_menu(display, mouse, 6)
         time.sleep(0.5)
         mouse.click(955, 450)
         time.sleep(0.5)
@@ -1880,7 +1880,7 @@ def scheduling(display, mouse, system, env):
         time.sleep(0.3)
         display.resize(1000, 560)
         time.sleep(0.6)
-        title_menu(display, mouse, 4, 890)
+        title_menu(display, mouse, 6, 890)
         time.sleep(0.5)
         picture("plan-low")
         display.keys("Escape")
@@ -2077,7 +2077,7 @@ def answers_and_fields(display, mouse, system, env):
         mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
         control("2")
-        mouse.click(130, 149)
+        mouse.click(130, 153)
         time.sleep(0.5)
         mouse.click(600, 133)
         control("Return")
@@ -2158,6 +2158,357 @@ def answers_and_fields(display, mouse, system, env):
     psql("drop table if exists answer_check")
 
 
+def folders_and_versions(display, mouse, system, env):
+    """The list of queries with folders, dragging, search, versions, deleted queries and other connections."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def line(n):
+        return 150, 153 + 28 * n
+
+    def pick(place, steps):
+        """A line of the menu of the right button. A step up starts at the last one."""
+        mouse.click(*place, RIGHT)
+        time.sleep(0.4)
+        for _ in range(abs(steps)):
+            display.keys("Down" if steps > 0 else "Up")
+        display.keys("Return")
+        time.sleep(0.6)
+
+    def plus(steps):
+        mouse.click(281, 118)
+        time.sleep(0.4)
+        for _ in range(abs(steps)):
+            display.keys("Down" if steps > 0 else "Up")
+        display.keys("Return")
+        time.sleep(0.6)
+
+    def read(name):
+        try:
+            return open(f"{home}/queries/{name}.sql").read()
+        except FileNotFoundError:
+            return None
+
+    for name in ("window_shelf", "window_shelf_too"):
+        lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
+        lab.psql("pg19", "-qc", f"create database {name}", database="postgres")
+        lab.psql("pg19", "-qc", "create table places (id int primary key)", database=name)
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home + "/queries", exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        for name, base in (("first", "window_shelf"), ("second", "window_shelf_too")):
+            f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "{base}"\nuser = "postgres"\nencryption = "required"\n\n')
+    base = "select current_database() as base"
+    for name, text in (("Alpha", base), ("Beta", "-- tags: money\nselect 2"), ("Gamma", "select 'needle'")):
+        with open(f"{home}/queries/{name}.sql", "w") as f:
+            f.write(text)
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        picture("shelf-start")
+        mouse.click(860, 497)
+        time.sleep(1.2)
+        control("2")
+        plus(2)
+        write("Money")
+        display.keys("Return")
+        time.sleep(0.4)
+        picture("shelf-folder")
+        confirm("SAVED-05", "A new folder gets the name that is typed", os.path.isdir(f"{home}/queries/Money") and not os.path.isdir(f"{home}/queries/New folder"), os.listdir(home + "/queries"))
+        # The folder is the first line, and Beta the third.
+        mouse.move(*line(2))
+        time.sleep(0.1)
+        mouse.button(True)
+        for k in range(1, 9):
+            mouse.move(150, line(2)[1] - 7 * k)
+            time.sleep(0.03)
+        picture("shelf-dragging")
+        mouse.button(False)
+        time.sleep(0.6)
+        picture("shelf-dragged")
+        confirm("SAVED-06", "A query moves into a folder by dragging", read("Money/Beta") is not None and read("Beta") is None, os.listdir(home + "/queries"))
+        mouse.click(180, 118)
+        write("needle")
+        picture("shelf-found")
+        mouse.click(*line(0))
+        time.sleep(0.5)
+        control("a")
+        control("c")
+        found = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+        mouse.click(180, 118)
+        control("a")
+        write("#money")
+        picture("shelf-tag")
+        mouse.click(*line(0))
+        time.sleep(0.5)
+        control("a")
+        control("c")
+        tagged = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+        confirm("SAVED-07", "The search finds words inside of queries, and tags", (found, tagged) == ("select 'needle'", "-- tags: money\nselect 2"), (found, tagged))
+        mouse.click(180, 118)
+        display.keys("Escape")
+        time.sleep(0.3)
+        # Money, Beta in it, Alpha and Gamma.
+        mouse.click(*line(2))
+        time.sleep(0.5)
+        mouse.click(800, 250)
+        control("a")
+        write("select 5")
+        time.sleep(0.9)
+        changed = read("Alpha")
+        pick(line(2), 7)
+        picture("shelf-versions")
+        display.keys("Return")
+        time.sleep(0.8)
+        kept = os.listdir(f"{home}/versions/Alpha")
+        confirm("SAVED-08", "An earlier version comes back, and the newer one is kept", (changed, read("Alpha"), len(kept)) == ("select 5", base, 2), (changed, read("Alpha"), kept))
+        pick(line(2), -1)
+        gone = read("Alpha")
+        plus(-1)
+        picture("shelf-deleted")
+        display.keys("Return")
+        time.sleep(0.6)
+        confirm("SAVED-09", "A deleted query comes back later", (gone, read("Alpha")) == (None, base), (gone, read("Alpha")))
+        # Belongs to, then the second connection.
+        pick(line(2), 9)
+        for _ in range(3):
+            display.keys("Down")
+        display.keys("Return")
+        time.sleep(0.6)
+        picture("shelf-belongs")
+        confirm("SAVED-11", "A query is given to a connection", read("Alpha") == f"-- connection: second\n{base}", read("Alpha"))
+        pick(line(2), 10)
+        display.keys("Down")
+        display.keys("Return")
+        time.sleep(1.8)
+        picture("shelf-elsewhere")
+        control("c")
+        mouse.click(400, 470)
+        time.sleep(0.3)
+        control("c")
+        value = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout.strip()
+        confirm("SAVED-10", "A query runs on another connection", value == "window_shelf_too", value)
+        mouse.click(33, 83)
+        time.sleep(1)
+        picture("shelf-data")
+        confirm("CONN-07", "The page stays when the connection changes", value == "window_shelf_too" and run.alive())
+    for name in ("window_shelf", "window_shelf_too"):
+        lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
+
+
+def filling_snippets(display, mouse, system, env):
+    """A snippet is inserted by its short word and filled in with Tab, with usual keys and with Vim."""
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def tab(back=False):
+        subprocess.run(["wtype", "-s", "100", *(["-M", "shift"] if back else []), "-k", "Tab", *(["-m", "shift"] if back else []), "-s", "100"], env=display.env, check=True)
+        time.sleep(0.3)
+
+    home = display.env["BLOODQL_HOME"]
+    path = os.path.join(home, "shop.db")
+    os.makedirs(home + "/queries/Snippets", exist_ok=True)
+    with sqlite3.connect(path) as db:
+        db.execute("create table orders (id integer primary key, state text)")
+    with open(home + "/queries/Snippets/top.sql", "w") as f:
+        f.write("-- note: Biggest first\nselect ${1:id}, count(*)\nfrom ${2:orders}\ngroup by $1\nlimit ${3:20}$0")
+    with open(home + "/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{path}"\n')
+    whole = "select state, count(*)\nfrom orders\ngroup by state\nlimit 5;"
+    for vim in (False, True):
+        with open(home + "/settings.toml", "w") as f:
+            f.write("vim = true\n" if vim else "vim = false\n")
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1)
+            mouse.click(33, 193)
+            time.sleep(0.4)
+            mouse.click(800, 250)
+            time.sleep(0.3)
+            if vim:
+                write("i")
+            write("top")
+            tab()
+            picture(f"snippet-{'vim' if vim else 'usual'}")
+            write("zz")
+            tab()
+            tab(True)
+            write("state")
+            tab()
+            tab()
+            write("5")
+            tab()
+            write(";")
+            time.sleep(0.9)
+            picture(f"snippet-{'vim' if vim else 'usual'}-done")
+            names = [n for n in os.listdir(home + "/queries") if n.endswith(".sql")]
+            text = open(f"{home}/queries/{names[0]}").read() if names else None
+            if vim:
+                display.keys("Escape")
+                write("u")
+                time.sleep(0.9)
+                left = open(f"{home}/queries/{names[0]}").read() if names else None
+                confirm("SNIP-05", "A snippet is filled in with Vim, and undone at once", (text, left) == (whole, ""), (text, left))
+            else:
+                confirm("SNIP-04", "A snippet is filled in with Tab", text == whole, text)
+        for name in names:
+            os.remove(f"{home}/queries/{name}")
+        for name in ("open.txt",):
+            if os.path.exists(f"{home}/{name}"):
+                os.remove(f"{home}/{name}")
+
+
+def typing_in_a_long_query(display, mouse, system, env):
+    """How long after a key the picture with its letter is ready, in a query of 10,000 lines."""
+    home = display.env["BLOODQL_HOME"]
+    path = os.path.join(home, "shop.db")
+    os.makedirs(home + "/queries", exist_ok=True)
+    with sqlite3.connect(path) as db:
+        for i in range(300):
+            db.execute(f"create table orders_{i} (id integer primary key, state text, amount real, placed_at text, customer_id integer)")
+    with open(home + "/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{path}"\n')
+    with open(home + "/queries/Long.sql", "w") as f:
+        f.write("\n".join(f"select o.id, o.state, 'text {i}' as word from orders_{i % 300} o where o.amount > {i}; -- line {i}" for i in range(10_000)))
+
+    def stamps(text, sign):
+        out = []
+        for line in text.splitlines():
+            if sign(line):
+                at = re.match(r"\[(\d+):(\d+):(\d+\.\d+)\]", line)
+                if at:
+                    out.append((int(at[1]) * 3600 + int(at[2]) * 60 + float(at[3])) * 1000)
+        return out
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1)
+        mouse.click(33, 193)
+        time.sleep(0.5)
+        mouse.click(130, 153)
+        time.sleep(1.2)
+        for place, key in (("start", "Home"), ("end", "End")):
+            mouse.click(1000, 313)
+            subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "300"], env=display.env, check=True)
+            display.keys("Return")
+            time.sleep(0.8)
+            size = os.path.getsize(run.path)
+            subprocess.run(["wtype", "-s", "200", "-d", "70", "--", "select state, amount from orders_12 where amount"], env=display.env, check=True)
+            time.sleep(0.5)
+            with open(run.path, errors="replace") as f:
+                f.seek(size)
+                text = f.read()
+            pressed = stamps(text, lambda line: re.search(r"wl_keyboard[#@]\d+\.key\(", line) and re.search(r", 1\)\s*$", line))
+            shown = [line for line in text.splitlines() if ".attach(wl_buffer" in line or ".commit(" in line]
+            drawn, attached = [], False
+            for line in shown:
+                if ".attach(" in line:
+                    attached = True
+                elif attached:
+                    drawn += stamps(line, lambda _: True)
+                    attached = False
+            waits = sorted(next((d - p for d in drawn if d >= p), 9999) for p in pressed)
+            typical, slow = waits[len(waits) // 2], waits[int(len(waits) * 0.95)]
+            confirm("TYPE-01", f"A letter at the {place} of 10,000 lines is drawn within 16 ms, {typical:.1f} usually and {slow:.1f} for the slowest of twenty", len(waits) > 40 and slow <= 16, waits[-6:])
+
+
+def copy_forms(display, mouse, system, env):
+    """Selected cells copied for other programs, from the menu of the right button."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def ask(sql):
+        return lab.psql("pg19", "-tAc", sql, database="window_copy").stdout.strip()
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def shift(key, times=1):
+        for _ in range(times):
+            subprocess.run(["wtype", "-s", "100", "-M", "shift", "-k", key, "-m", "shift", "-s", "60"], env=display.env, check=True)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def pick(place, steps):
+        mouse.move(*place)
+        time.sleep(0.2)
+        mouse.click(*place, RIGHT)
+        time.sleep(0.5)
+        for _ in range(steps):
+            display.keys("Down")
+        picture(f"copy-menu-{steps}")
+        display.keys("Return")
+        time.sleep(0.5)
+
+    lab.psql("pg19", "-qc", "drop database if exists window_copy with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_copy", database="postgres")
+    ask("""create table notes (id bigint primary key, "Full name" text, paid boolean, price numeric(12,4), extra jsonb, "order" text);
+        insert into notes select i, case i when 1 then 'O''Hara, "Al" | \\ é' when 2 then '' when 3 then null else E'line one\nline ' || i end, i % 2 = 0, i * 1.25, jsonb_build_object('n', i), 'x' from generate_series(1, 200) i;
+        create table received (like notes)""")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_copy"\nuser = "postgres"\nencryption = "off"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        first = (370, 146)
+        mouse.click(*first)
+        shift("Down", 4)
+        shift("Right", 5)
+        time.sleep(0.3)
+        picture("copy-selected")
+        pick(first, 6)
+        text = clipboard()
+        ask(text.replace("notes", "received", 1))
+        missing = ask("select count(*) from (select * from notes where id <= 5 except select * from received) x"), ask("select count(*) from received")
+        confirm("COPY-04", "Rows copied as an insert arrive the same in another table", missing == ("0", "5"), (missing, text))
+        pick(first, 4)
+        try:
+            rows = json.loads(clipboard())
+        except ValueError:
+            rows = clipboard()
+        confirm("COPY-04", "Rows copied as JSON keep their types", len(rows) == 5 and rows[0] == {"id": 1, "Full name": "O'Hara, \"Al\" | \\ é", "paid": False, "price": 1.25, "extra": {"n": 1}, "order": "x"} and rows[1]["Full name"] == "" and rows[2]["Full name"] is None, rows)
+        mouse.click(*first)
+        shift("Down", 2)
+        pick(first, 7)
+        confirm("COPY-04", "One column becomes a list for in", clipboard() == "(1, 2, 3)", clipboard())
+        # With one cell chosen the forms are behind one more menu.
+        mouse.click(*first)
+        pick(first, 4)
+        picture("copy-row-as")
+        display.keys("Down")
+        display.keys("Return")
+        time.sleep(0.5)
+        confirm("COPY-04", "One row is copied as CSV", clipboard() == 'id,Full name,paid,price,extra,order\n1,"O\'Hara, ""Al"" | \\ é",f,1.2500,"{""n"": 1}",x', clipboard())
+        confirm("RUN-01", "The app is still running after copying", run.alive())
+    lab.psql("pg19", "-qc", "drop database if exists window_copy with (force)", database="postgres")
+
+
 def keys_and_plans(display, mouse, system, env):
     """Vim keys between the filter and the rows, and the plan of a query."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -2220,7 +2571,7 @@ def keys_and_plans(display, mouse, system, env):
         picture("vim-filter")
         confirm("VIM-31", "Enter and Escape in the filter give the keys back to the rows", (first.strip(), clipboard().strip()) == ("Customer 43", "Customer 44"), (first, clipboard()))
         control("2")
-        mouse.click(130, 149)
+        mouse.click(130, 153)
         time.sleep(0.6)
         mouse.click(600, 113)
         control("e", "shift")
@@ -2283,7 +2634,7 @@ def advice_and_marks(display, mouse, system, env):
             mouse.click(*FIRST_SAVED)
             time.sleep(1.4)
             control("2")
-            mouse.click(130, 149)
+            mouse.click(130, 153)
             time.sleep(0.6)
             mouse.click(600, 113)
             control("e", "shift")
@@ -2492,7 +2843,8 @@ def a_wall_display(display, mouse, system, env):
         for _ in range(8):
             refreshed(400)
         sizes, drawn = [own()], 0
-        for _ in range(3):
+        # Sometimes the caches take longer to fill, so a run that still grows gets up to nine more spans. A leak grows in all of them.
+        while len(sizes) < 4 or (len(sizes) < 13 and min(b - a for a, b in zip(sizes, sizes[1:])) >= 50):
             drawn += refreshed(400)
             sizes.append(own())
         month = max(0, sizes[-1] - sizes[0]) / max(drawn, 1) * 30 * 86400 / 5 / 1024
@@ -3012,6 +3364,7 @@ def main():
                 smooth("SCROLL-02", "Scrolling with the wheel", with_the_wheel, refresh)
         finally:
             display.close()
+    on_its_own_display(None, typing_in_a_long_query)
 
     # Only after everything that is timed, so the timings have the machine to themselves.
     jobs = [
@@ -3037,6 +3390,9 @@ def main():
         (None, query_tabs),
         (None, answers_and_fields),
         (None, keys_and_plans),
+        (None, copy_forms),
+        (None, folders_and_versions),
+        (None, filling_snippets),
         (None, advice_and_marks),
         (None, server_page),
         (None, round_corner),

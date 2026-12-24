@@ -90,6 +90,19 @@ fn list_tables(mut s: State) needs { bloodql.db.Engines } {
     s.wants_tables = ask(mut s, move work, 50_000)
 }
 
+/// The table that was open before a reload, or the first one.
+fn open_first(mut s: State) needs { bloodql.db.Engines } {
+    let first: Option<u64> = .None
+    for i in 0..s.has.objects.len() {
+        if s.has.objects[i].form == .Other { continue }
+        if first is .None || s.has.objects[i].name == s.first { first = .Some(i) }
+    }
+    if first is .Some(i) {
+        for heading in bloodql.catalog.way_to(s.has, s.flipped, s.has.objects[i]) { s.flipped.push(heading.clone()) }
+        open_table(mut s, i)
+    }
+}
+
 fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     if !commit(mut s) { return }
     s.note = ""
@@ -279,16 +292,9 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
             return
         }
         if s.has.objects.len() > 0 && s.problem == "" {
-            // The table that was open before a reload, or the first one.
-            let first: Option<u64> = .None
-            for i in 0..s.has.objects.len() {
-                if s.has.objects[i].form == .Other { continue }
-                if first is .None || s.has.objects[i].name == s.first { first = .Some(i) }
-            }
-            if first is .Some(i) {
-                for heading in bloodql.catalog.way_to(s.has, s.flipped, s.has.objects[i]) { s.flipped.push(heading.clone()) }
-                open_table(mut s, i)
-            }
+            // Somebody at a query or a board stays there. The table opens once they go to the data.
+            if s.screen == .Data { open_first(mut s) }
+            if s.screen == .Schema || s.screen == .Queries { load_map(mut s) }
         }
     } else {
         let why = done.failure.message.clone()
@@ -388,6 +394,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
     let rows = total(s)
     s.now = std.sys.Clock.wall().ns
     if (s.screen == .Queries || s.screen == .Boards) && !(msg is .Beat | .WaitStep) { s.beat = 0; s.beats += 1 }
+    // Only one place shows a caret, and that is where the keys go.
+    if msg is .SeekFocus | .Seek(_) | .FindTo(_) | .FindText(_) | .FindWith(_) | .NameTyped(_) | .FocusName | .FocusRetitle { s.aside = true }
     if s.leaving is .None { if desks_lost(s, msg).len() > 0 { s.leaving = .Some(Leaving { then: msg.clone() }); s.pop = .None; return } }
     match move msg {
         .HandOn(on) => { s.hand = on; tell(mut s, if on { "Changes in this tab wait for a commit" } else { "Changes in this tab are kept right away" }) }
@@ -641,6 +649,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .CopyScript => { let text = script(s); if text != "" { copy_out(mut s, text, "Copied the script") } }
         .Copy => if span_of(s) is .Some(_) { copy_span(mut s, false) } else { copy_cell(mut s, s.column) }
         .CopyNamed => copy_span(mut s, true)
+        .CopyAs(form) => copy_as(mut s, form)
         .CopyField(i) => copy_cell(mut s, i)
         .CellMenu { row, column, x, y } => {
             if s.editing { if !commit(mut s) { return } }
@@ -704,17 +713,73 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Retitle(board, i) => {
             let name = if board { s.boards.names[i].clone() } else { s.queries[i].clone() }
             s.marked = []
-            s.retitle = .Some(Retitle { board, from: name.clone(), text: move name })
+            s.retitle = .Some(Retitle { board, from: name.clone(), text: if board { name } else { bloodql.library.split_name(name).1 } })
+            if s.retitle is .Some(r) { let text = r.text.clone(); name_from(mut s, text) }
             c.after(std.time.Duration { ns: 0 }, .FocusRetitle)
         }
         .FocusRetitle => {
             let .Some(r) = s.retitle else { return }
             let list = ui.key("root").child("app").child("main").child("side").child("shelf").child("list")
-            let names: [str] = if r.board { s.boards.names } else { s.queries }
-            for i in 0..names.len { if names[i] == r.from { c.focus(list.child(if r.board { "board-name" } else { "query-name" }).index(i).child("retitle").child("box").child("text")) } }
+            let names: [str] = if r.board { s.boards.names } else if r.folder { s.folders } else { s.queries }
+            for i in 0..names.len { if names[i] == r.from { c.focus(list.child(if r.board { "board-name" } else if r.folder { "folder-name" } else { "query-name" }).index(i).child("retitle").child("box").child("text")) } }
         }
-        .RetitleText(text) => { if s.retitle is .Some(r) { s.retitle = .Some(Retitle { board: r.board, from: r.from.clone(), text: move text }) } }
+        .NameTyped(change) => {
+            let _ = s.name_box.apply_change(change)
+            let text = s.name_box.value.clone()
+            if s.retitle is .Some(r) { s.retitle = .Some(Retitle { board: r.board, folder: r.folder, from: r.from.clone(), text: move text }) } else if s.naming is .Some(_) { s.naming = .Some(move text); s.note = "" }
+        }
         .RetitleDone => retitle(mut s)
+        .Folder(i) => flip_folder(mut s, i)
+        .Versions(i) => { open_versions(mut s, i); c.after(std.time.Duration { ns: 0 }, .PastFocus) }
+        .GoneOpen => { open_gone(mut s); c.after(std.time.Duration { ns: 0 }, .PastFocus) }
+        .PastFocus => if s.rewind is .Some(_) { c.focus(ui.key("root").child("past-place").child("past")) }
+        .PastShow(i) => show_past(mut s, i)
+        .PastStep(by) => { if s.rewind is .Some(r) { let to = r.at.to_i64() + by; if to >= 0 { show_past(mut s, to.to_u64()) } } }
+        .PastBack => { bring_past(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .PastCopy => { if s.rewind is .Some(r) { let text = r.text.clone(); copy_out(mut s, text, "Copied the SQL") } }
+        .Belongs(i, to) => belong(mut s, i, to)
+        .RunOn(i, k) => { if i < s.queries.len() && k < s.connections.len() { let name = s.queries[i].clone(); react(mut s, .Use(k), mut c); if s.prefs.query != name { open_query(mut s, i) }; s.fresh = false; react(mut s, .RunAll, mut c) } }
+        .NoteOf(i) => { note_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .ExportQuery(i) => export_query(mut s, i)
+        .FolderName(i) => { if i >= s.folders.len() { return }; let name = s.folders[i].clone(); s.marked = []; s.carried = .None; s.retitle = .Some(Retitle { board: false, folder: true, from: name.clone(), text: bloodql.library.split_name(name).1 }); let short = bloodql.library.split_name(name).1; name_from(mut s, short); c.after(std.time.Duration { ns: 0 }, .FocusRetitle) }
+        .FolderNew(at) => {
+            let inside = match at { .Some(i) => s.folders[i].clone(), .None => "" }
+            let name = new_folder(mut s, inside)
+            for i in 0..s.folders.len() { if s.folders[i] == name { react(mut s, .FolderName(i), mut c); break } }
+        }
+        .SnippetNew(selected) => {
+            let text = if selected { "${bloodql.snippets.escaped(code_selected(s))}\n" } else { FIRST_SNIPPET.clone() }
+            let name = new_snippet(mut s, text)
+            if name == "" { return }
+            s.sidebar = true
+            s.seek = ""
+            for i in 0..s.queries.len() { if s.queries[i] == name { if !selected { react(mut s, .OpenQuery(i), mut c) }; react(mut s, .Retitle(false, i), mut c); break } }
+        }
+        .SnippetPut(i) => {
+            if i >= s.queries.len() || s.confirm { return }
+            if s.screen != .Queries { react(mut s, .Show(.Queries), mut c) }
+            let body = bloodql.library.without_head(bloodql.library.read(s.folder, s.queries[i]) ?? "")
+            if s.prefs.vim && !s.vim.typing() { vim_keys(mut s, ["i"], mut c) }
+            let from = s.code.from()
+            put_snippet(mut s, body, from)
+            keep_soon(mut s, mut c)
+            c.after(std.time.Duration { ns: 0 }, .FocusCode)
+        }
+        .FolderQuery(i) => { let name = s.folders[i].clone(); react(mut s, .NewQuery, mut c); s.into = move name }
+        .FolderGone(i) => delete_folder(mut s, i)
+        .Seek(text) => seek(mut s, text)
+        .SeekFocus => c.focus(ui.key("root").child("app").child("main").child("side").child("shelf").child("search").child("box").child("text"))
+        .ShelfHold(line, y) => s.carried = .Some(Held { line, y, going: false, over: .None })
+        .ShelfDrag(y) => hold_shelf(mut s, y)
+        .ShelfDrop => if pressed_line(s) is .Some(does) { s.carried = .None; react(mut s, does.clone(), mut c) } else { drop_shelf(mut s) }
+        .ShelfLet => s.carried = .None
+        .MoveTo(i, to) => { let folder = match to { .Some(k) => s.folders[k].clone(), .None => "" }; let all: Vec<str> = if is_marked(s, s.queries[i]) { s.marked.clone() } else { [s.queries[i].clone()] }; move_queries(mut s, all, folder) }
+        .MoveNew(i) => {
+            let all: Vec<str> = if is_marked(s, s.queries[i]) { s.marked.clone() } else { [s.queries[i].clone()] }
+            let name = new_folder(mut s, "")
+            move_queries(mut s, all, name)
+            for k in 0..s.folders.len() { if s.folders[k] == name { react(mut s, .FolderName(k), mut c); break } }
+        }
         .RetitleStop => s.retitle = .None
         .TakeBack => take_back(mut s)
         .UndoneOver(n) => { if s.undone is .Some(u) { if u.number == n { s.undone = .None } } }
@@ -761,6 +826,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Close => {
             if s.leaving is .Some(l) { if !l.going { s.leaving = .None }; return }
+            if s.rewind is .Some(_) { s.rewind = .None; c.after(std.time.Duration { ns: 0 }, .FocusCode); return }
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
             if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
             if s.wants_save != 0 { return }
@@ -797,6 +863,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if s.boards.wall && screen != .Boards { s.boards.wall = false; c.fullscreen() }
             show(mut s, screen)
             if screen == .Data && s.stale { s.stale = false; load_rows(mut s) }
+            if screen == .Data && s.table is .None && s.problem == "" { open_first(mut s) }
             if screen == .Schema { load_map(mut s) }
             if screen == .Boards { enter_boards(mut s) }
             if screen == .Server { enter_server(mut s) }
@@ -804,7 +871,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             // The editor can only take the keyboard once it has been drawn.
             if screen == .Queries { load_map(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         }
-        .FocusCode => { s.in_table = false; focus_code(mut s, mut c) }
+        .FocusCode => { if s.rewind is .Some(_) { react(mut s, .PastFocus, mut c); return }; s.in_table = false; s.aside = false; focus_code(mut s, mut c) }
         .Key { key, mods } => {
             // The editor still has the keyboard while a window waits in front of it.
             if s.confirm {
@@ -817,6 +884,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             let open = s.hint is .Some(_)
             s.hint = .None
             code_key(mut s, key, mods)
+            follow_field(mut s)
             if key == .Space || (key == .Backspace && open) { offer_now(mut s, false) }
             keep_soon(mut s, mut c)
         }
@@ -824,6 +892,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if s.confirm { return }
             if s.prefs.vim { vim_typed(mut s, text, mut c); return }
             s.code.each { mut e => e.insert(text) }
+            follow_field(mut s)
             follow(mut s)
             offer_now(mut s, false)
             keep_soon(mut s, mut c)
@@ -833,6 +902,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.hint = .None
             if s.prefs.vim { vim_paste(mut s, without_returns(text), mut c); return }
             put_text(mut s, without_returns(text))
+            follow_field(mut s)
             follow(mut s)
             keep_soon(mut s, mut c)
         }
@@ -859,6 +929,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .PressLine { line, keep } => {
             s.hint = .None
             s.in_table = false
+            s.aside = false
             let _ = s.code.single()
             let (from, to) = (s.layout.start(line), std.num.min<u64>(bloodql.editor.line_end(s.code.text, s.layout.start(line)) + 1, s.code.text.len()))
             if s.prefs.vim { vim_press(mut s, from, keep, 3); return }
@@ -870,6 +941,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             let at = bloodql.editor.along(s.code.text, s.layout.start(line), letter)
             s.hint = .None
             s.in_table = false
+            s.aside = false
             if s.prefs.vim { s.pressing = true; vim_press(mut s, at, keep, clicks); return }
             if add { s.code.add(at, at); return }
             if !keep { let _ = s.code.single() }
@@ -998,12 +1070,13 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .DeleteQuery => { delete_query(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .Rename => {
             if s.screen == .Boards { keep_board(mut s) } else { keep_query(mut s) }
-            s.naming = .Some(if s.screen == .Boards { s.boards.name.clone() } else { s.prefs.query.clone() })
+            let old = if s.screen == .Boards { s.boards.name.clone() } else { s.prefs.query.clone() }
+            name_from(mut s, old)
+            s.naming = .Some(move old)
             c.after(std.time.Duration { ns: 0 }, .FocusName)
         }
         .FocusLink => c.focus(ui.key("root").child("place").child("sheet").child("add").child("link").child("box").child("text"))
         .FocusName => if s.screen == .Boards { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("title").child("naming").child("text")) } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text")) }
-        .Named(name) => { s.naming = .Some(move name); s.note = "" }
         .Renamed => if s.screen == .Boards { let _ = rename_board(mut s) } else if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .Settings => { s.settings = !s.settings; vim_page(mut s); s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s) } }
         .Theme(id) => { s.prefs.theme = move id; keep_settings(mut s) }
@@ -1096,7 +1169,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
 priv fn close_menu(mut s: State, mut c: ui.Cmds<Msg>) {
     let .Some(p) = s.pop else { return }
     s.pop = .None
-    if s.screen == .Data { c.after(std.time.Duration { ns: 0 }, .FocusTable) } else if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, if p.about == .Cell { .FocusTable } else { .FocusCode }) }
+    if s.screen == .Data { c.after(std.time.Duration { ns: 0 }, .FocusTable) } else if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, if p.about == .Cell || p.about == .CopyForm { .FocusTable } else { .FocusCode }) }
 }
 
 fn copy_cell(mut s: State, column: u64) needs { bloodql.db.Engines } {

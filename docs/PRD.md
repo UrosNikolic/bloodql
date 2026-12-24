@@ -156,7 +156,7 @@ Looking at a local test file and looking at live customer data are different job
 | D11 | Sort by several columns. Resize, reorder, hide and freeze columns. The layout is remembered per table. | Works with 500 columns. |
 | D12 | Follow a foreign key in one click, and see the rows that point back at this one. | A back button returns to the exact row. |
 | D13 | A side panel shows the selected row as a form. | Every field that is editable in the grid is editable there. |
-| D14 | Select cells, rows and columns. Copy as text, CSV, TSV, JSON, Markdown, SQL insert or an `in` list. | Pastes cleanly into a spreadsheet. |
+| D14 | Select cells, rows and columns. Copy as text, CSV, TSV, JSON, Markdown, SQL insert or an `in` list. | Pastes cleanly into a spreadsheet, and a copied insert gives the same rows in another table. |
 | D15 | A summary of the selected cells with count, sum, average, smallest and largest. | Updates as the selection changes. |
 | D16 | Tables without a primary key can be edited when a row can still be identified. Otherwise the app says why not. | An edit can never match more than one row by accident. |
 | D17 | A connection can have rules that read columns, chosen by name or type, through any SQL, with named values of one's own. Secret values go to the keyring. Decrypting is one use. There are no rules until somebody writes one. | Works on every engine. A column that no rule can read shows as stored, with the reason. Agents get what is stored. |
@@ -250,13 +250,13 @@ The diagram is a working view of the schema, not a picture of it. It opens alrea
 
 | ID | Requirement |
 | --- | --- |
-| Q14 | Queries are saved as `.sql` files, with name, folder, tags and note in a short header. Folders nest, and queries move by dragging. |
+| Q14 | Queries are saved as `.sql` files. The file name and its folder are the name, and the note, tags and connection are comments at the top, such as `-- note: Paid orders`. Folders nest, and queries move by dragging. |
 | Q15 | A new query is kept as a draft from the first character. Nothing is lost on a crash. |
 | Q16 | Open, rename, duplicate, copy, export and delete, with deleted queries kept for 30 days. |
 | Q17 | A query belongs to one connection, one engine or a project, and can be run against another connection from a menu. |
-| Q18 | Snippets are inserted at the cursor from the list, by search or by a short word and Tab. They can have fields to fill in. |
+| Q18 | Snippets are inserted at the cursor from the list, by search or by a short word and Tab. They can have fields to fill in, written as `${1:table}`, `$1` for the same words again and `$0` for the end. A saved query in the folder `Snippets` is a snippet, and its name is the short word. |
 | Q19 | History keeps every statement that ran, with time, connection, duration, rows and who ran it, which is you, a schedule or an agent. It is searchable and stays on this computer. |
-| Q20 | Earlier versions of a saved query can be compared and restored. |
+| Q20 | Earlier versions of a saved query can be compared and restored. One is kept for every ten minutes in which it changed, up to 50. |
 
 ### Schedules
 

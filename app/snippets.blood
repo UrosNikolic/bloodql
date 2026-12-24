@@ -1,0 +1,149 @@
+/// Short texts with fields to fill in, such as `select * from ${1:table}`. Knows nothing about the screen.
+namespace bloodql.snippets
+
+/// A place to fill in. The same number at several places is one field, and 0 is where the caret ends.
+@derive(Copy, Eq, Show)
+pub struct Field { pub number: u64, pub from: u64, pub to: u64 }
+
+pub struct Filled { pub text: str = "", pub fields: Vec<Field> = [] }
+
+priv struct Bit { text: str, number: Option<u64> = .None }
+
+priv fn digits(text: view str, at: u64) -> (u64, u64) {
+    let i = at
+    let n = 0u64
+    while i < text.len() && i < at + 3 && text.byte(i) >= '0' && text.byte(i) <= '9' { n = n * 10 + (text.byte(i) - '0').to_u64(); i += 1 }
+    (n, i)
+}
+
+/// The text of a snippet as it is inserted, and where its fields are. Lines after the first start as deep as `indent`.
+pub fn filled(body: str, indent: str = "") -> Filled {
+    let bits: Vec<Bit> = []
+    let plain = ""
+    let n = body.len()
+    let i = 0u64
+    while i < n {
+        let c = body.byte(i)
+        if c == '\\' && i + 1 < n && body.byte(i + 1) == '$' { plain.push("$"); i += 2; continue }
+        if c == '$' && i + 1 < n {
+            let braced = body.byte(i + 1) == '{'
+            let from = if braced { i + 2 } else { i + 1 }
+            let (number, to) = digits(body, from)
+            let end: Option<u64> = if to == from { .None } else if !braced { .Some(to) } else {
+                let k = to
+                if k < n && (body.byte(k) == ':' || body.byte(k) == '}') { while k < n && body.byte(k) != '}' { k += 1 } }
+                if k < n && body.byte(k) == '}' { .Some(k) } else { .None }
+            }
+            if end is .Some(stop) {
+                if plain != "" { bits.push(Bit { text: std.mem.replace(mut plain, "") }) }
+                let usual = if braced && stop > to { body[to + 1..stop].clone() } else { "" }
+                bits.push(Bit { text: move usual, number: .Some(number) })
+                i = if braced { stop + 1 } else { stop }
+                continue
+            }
+        }
+        let next = bloodql.editor.next(body, i)
+        plain.push(body[i..next])
+        if c == '\n' { plain.push(indent) }
+        i = next
+    }
+    if plain != "" { bits.push(Bit { text: move plain }) }
+    let out = Filled {}
+    for bit in bits {
+        let text = bit.text.clone()
+        if bit.number is .Some(number) {
+            // A field without words takes those of its twin.
+            if text == "" { for other in bits { if other.number == bit.number && other.text != "" { text = other.text.clone(); break } } }
+            out.fields.push(Field { number, from: out.text.len(), to: out.text.len() + text.len() })
+        }
+        out.text.push(text)
+    }
+    out
+}
+
+/// A text the way a snippet has to be written so that all of it is taken as it is.
+pub fn escaped(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let to = bloodql.editor.next(text, i)
+        if text.byte(i) == '$' && to < text.len() {
+            let c = text.byte(to)
+            if c >= '0' && c <= '9' || c == '{' { out.push("\\") }
+        }
+        out.push(text[i..to])
+        i = to
+    }
+    out
+}
+
+/// The numbers in the order they are filled in. The end comes last.
+pub fn order(fields: [Field]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in fields { let known = f.number == 0; for n in out { if n == f.number { known = true } }; if !known { out.push(f.number) } }
+    std.sort.sort_by_key(mut out) { n => n }
+    out.push(0)
+    out
+}
+
+/// Where the fields are after somebody typed in those that `changed` names. Nothing means that something else was changed.
+pub fn moved(old: view str, new: view str, fields: [Field], changed: [u64]) -> Option<Vec<Field>> {
+    let places = changed.len().to_i64()
+    let grown = new.len().to_i64() - old.len().to_i64()
+    if places == 0 || grown % places != 0 { return if grown == 0 && old == new { .Some(fields.to_vec()) } else { .None } }
+    let each = grown / places
+    let out: Vec<Field> = []
+    let (before, now) = (0u64, 0u64)
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.from < before { return .None }
+        let gap = f.from - before
+        if now + gap > new.len() || old[before..f.from] != new[now..now + gap] { return .None }
+        let size = (f.to - f.from).to_i64()
+        for k in changed { if k == i { size += each } }
+        if size < 0 { return .None }
+        let from = now + gap
+        let to = from + size.to_u64()
+        if to > new.len() { return .None }
+        out.push(Field { number: f.number, from, to })
+        before = f.to
+        now = to
+    }
+    if old[before..old.len()] != new[now..new.len()] { return .None }
+    .Some(move out)
+}
+
+test "SNIP-01 a snippet is written out with its fields in place" {
+    let one = filled("select *\nfrom $${1:table}\nwhere $${2:id} = $$1.id\n$$0")
+    assert one.text == "select *\nfrom table\nwhere id = table.id\n"
+    let seen = ""
+    for f in one.fields { seen.push("${f.number}:${one.text[f.from..f.to]} ") }
+    assert seen == "1:table 2:id 1:table 0: "
+    assert order(one.fields) == [1u64, 2, 0]
+    // The lines after the first go as deep as the one it is put in.
+    assert filled("a\nb", "    ").text == "a\n    b"
+    // A dollar sign that is no field stays what it is.
+    for same in ["do $$$$ begin end $$$$", "'5 $$'", "$${name}", "$${1", "cost$$"] { assert filled(same).text == same; assert filled(same).fields.len() == 0 }
+    assert filled("where id = \\$$1").text == "where id = $$1"
+    for hard in ["where id = $$1 and x = '$${2:a}'", "čaj $$9", "\\ $$"] { assert filled(escaped(hard)).text == hard; assert filled(escaped(hard)).fields.len() == 0 }
+}
+
+test "SNIP-02 the fields follow what is typed in them" {
+    let one = filled("from $${1:table} t where $$1.x = $${2:0}")
+    let typed = "from orders t where orders.x = 0"
+    let now = moved(one.text, typed, one.fields, [0u64, 1]) ?? []
+    let seen = ""
+    for f in now { seen.push("${f.number}:${typed[f.from..f.to]} ") }
+    assert seen == "1:orders 1:orders 2:0 "
+    // An emptied field is still there.
+    let bare = "from  t where .x = 0"
+    assert (moved(one.text, bare, one.fields, [0u64, 1]) ?? []).len() == 3
+    // Only the first of them, as Vim does it before the others follow.
+    let half = "from orders t where table.x = 0"
+    assert (moved(one.text, half, one.fields, [0u64]) ?? []).len() == 3
+    // A change anywhere else ends it.
+    assert moved(one.text, "select from table t where table.x = 0", one.fields, [0u64, 1]) is .None
+    assert moved(one.text, "x${one.text}", one.fields, [2u64]) is .None
+    // Right behind the last letter is still in the field.
+    assert moved(one.text, "${one.text}5", one.fields, [2u64]) is .Some(_)
+}

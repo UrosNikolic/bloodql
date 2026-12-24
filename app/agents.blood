@@ -62,9 +62,9 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "explain_query", about: "How the database would run a statement, as steps with their rows, then what is slow, why, and the statement that helps. Without measure nothing runs.", takes: [on.clone(), ("sql", "The statement"), ("measure", "yes to run it and time every step. A statement that changes something is refused"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "propose_change", about: "Changes rows or tables, once the person has read the exact SQL and allowed it. All statements succeed together or none does, where the database can do that. Waits up to five minutes for the answer.", takes: [on.clone(), ("changes", "A list of {sql, rows}. rows is how many rows the statement has to change, and any other number changes nothing. Leave it out for changes to tables"), why.clone()], needs: 3, reads: false },
-        Tool { name: "list_queries", about: "The saved queries.", takes: [], needs: 0, reads: true },
+        Tool { name: "list_queries", about: "The saved queries with their notes and tags. A name holds its folders, as in Reports/Paid orders.", takes: [("search", "Only those with these words in their name, note, tags or SQL")], needs: 0, reads: true },
         Tool { name: "read_query", about: "The SQL of a saved query.", takes: [("name", "Its name")], needs: 1, reads: true },
-        Tool { name: "save_query", about: "Saves a query under a name, for the person and for later.", takes: [("name", "Its name"), ("sql", "The SQL")], needs: 2, reads: false },
+        Tool { name: "save_query", about: "Saves a query under a name, for the person and for later. Lines at its top such as -- note: What it answers and -- tags: sales, weekly describe it. Queries in the folder Snippets are snippets, which people insert by typing their name and Tab, with fields such as $${1:table}.", takes: [("name", "Its name, with folders if wanted, as in Reports/Paid orders"), ("sql", "The SQL")], needs: 2, reads: false },
         Tool { name: "run_saved_query", about: "Runs a saved query that only reads.", takes: [on.clone(), ("name", "Its name"), ("rows", "Rows to return at most"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "board_guide", about: "How to write a board, which is a dashboard as text. It has layouts, shapes, text, loops and ready-made charts, and anything can be built from them. Read this before the first board. With part it gives the full code of one ready-made chart, to copy and change.", takes: [("part", "Such as line, bar, number, table or card")], needs: 0, reads: true },
         Tool { name: "list_boards", about: "The saved boards.", takes: [], needs: 0, reads: true },
@@ -153,6 +153,11 @@ priv fn run(mut s: Server, c: bloodql.connection.Connection, mode: bloodql.db.Mo
     fail No { why }
 }
 
+/// Writes into the history what an agent ran, beside what the person ran.
+priv fn noted(s: Server, c: bloodql.connection.Connection, sql: str, micros: u64, rows: u64, ok: bool, counted: bool) needs { std.sys.Clock, std.sys.Fs } {
+    bloodql.library.remember(s.folder, bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: c.name.clone(), micros, rows, ok, sql: sql.clone(), counted, who: "agent ${s.agent}" })
+}
+
 /// Rows as compact JSON, cut before they fill the agent's memory.
 priv fn rows_json(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
     let out = "{\"columns\":["
@@ -199,8 +204,10 @@ priv fn with_values(c: bloodql.connection.Connection, sql: str, args: std.json.V
     sent.statement.clone()
 }
 
-priv fn read_rows(mut s: Server, c: bloodql.connection.Connection, move one: bloodql.db.Statement, most: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
-    let done = run(mut s, c, .Read, most, [move one])?
+priv fn read_rows(mut s: Server, c: bloodql.connection.Connection, move one: bloodql.db.Statement, most: u64) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let sql = one.sql.clone()
+    let done = run(mut s, c, .Read, most, [move one]) catch { No { why } => { noted(s, c, sql, 0, 0, false, true); fail No { why: why.clone() } } }
+    noted(s, c, sql, done.micros, done.rows, true, true)
     let out = rows_json(done)
     bloodql.db.Engines.free(done.handle)
     out
@@ -447,8 +454,11 @@ priv fn propose(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
     }
     if work.len() == 0 { fail No { why: "Say what to change." } }
     allowed(s, r)?
-    let done = run(mut s, c, .Whole, 0, work)?
+    let all = ""
+    for one in work { all.push("${if all == "" { "" } else { "\n" }}${one.sql}${if std.text.ends_with(std.text.trim(one.sql), ";") { "" } else { ";" }}") }
+    let done = run(mut s, c, .Whole, 0, work) catch { No { why } => { noted(s, c, all, 0, 0, false, false); fail No { why: why.clone() } } }
     let n = done.affected
+    noted(s, c, all, done.micros, n, true, n > 0)
     bloodql.db.Engines.free(done.handle)
     "Done. The person allowed it${if n > 0 { ", and the last statement changed $n ${if n == 1 { "row" } else { "rows" }}" } else { "" }}."
 }
@@ -864,13 +874,20 @@ let measure = text_of(args, "measure") == "yes"
         }
         "propose_change" => propose(mut s, args)?
         "list_queries" => {
-            let out = std.text.join(bloodql.library.names(s.folder), "\n")
-            if out == "" { "No saved queries yet." } else { out }
+            let wanted = std.text.trim(text_of(args, "search")).clone()
+            let out = ""
+            for name in bloodql.library.names(s.folder) {
+                let sql = bloodql.library.read(s.folder, name) ?? ""
+                if !bloodql.library.fits(wanted, "$name\n$sql") { continue }
+                let h = bloodql.library.head(sql)
+                out.push("$name${if h.note == "" { "" } else { ". ${h.note}" }}${if h.tags.len() == 0 { "" } else { " (${std.text.join(h.tags, ", ")})" }}\n")
+            }
+            if out == "" { if wanted == "" { "No saved queries yet." } else { "No saved query has these words." } } else { std.text.trim(out).clone() }
         }
         "read_query" => match bloodql.library.read(s.folder, text_of(args, "name")) { .Some(sql) => sql.clone(), .None => fail No { why: "There is no saved query with this name." } }
         "save_query" => {
             let title = text_of(args, "name")
-            if bloodql.library.wrong(title) is .Some(why) { fail No { why: why.clone() } }
+            if bloodql.library.wrong_path(title) is .Some(why) { fail No { why: why.clone() } }
             if bloodql.library.read(s.folder, title) is .Some(_) { fail No { why: "A query called $title exists already. Choose another name, so the person's work stays." } }
             still_theirs(s, args, title, "", text_of(args, "sql"))?
             if !bloodql.library.write(s.folder, title, text_of(args, "sql")) { fail No { why: "The query could not be saved." } }

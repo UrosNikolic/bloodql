@@ -1,0 +1,159 @@
+/// Snippets in the editor. A saved query in the folder `Snippets` is one, and its name is the short word for it.
+namespace bloodql
+
+const SNIPPETS: str = "Snippets"
+const FIRST_SNIPPET: str = "select *\nfrom $${1:table}\nwhere $${2:column} = $${3:value}\nlimit 100\n"
+
+/// A snippet whose fields are being filled in.
+pub struct Filling {
+    /// The text that the places belong to.
+    text: str
+    fields: Vec<bloodql.snippets.Field>
+    /// Which field it is.
+    number: u64
+    /// Nothing was typed in it yet, so the first letter replaces what is there.
+    fresh: bool = true
+}
+
+fn is_snippet(name: str) -> bool { std.text.starts_with(name, "$SNIPPETS/") }
+
+/// Reads the snippets, as they are offered while typing.
+fn learn_snippets(mut s: State) needs { std.sys.Fs } {
+    s.snippets = []
+    for name in s.queries {
+        if !is_snippet(name) || s.snippets.len() >= 300 { continue }
+        let text = bloodql.library.read(s.folder, name) ?? ""
+        let note = bloodql.library.head(text).note
+        s.snippets.push(bloodql.complete.Item { name: bloodql.library.split_name(name).1, text: bloodql.library.without_head(text), about: if note == "" { "snippet" } else { note.clone() }, sort: .Snippet })
+    }
+}
+
+/// The places of one field, as numbers in the list of all of them. Vim types in the first, and the others follow.
+priv fn typed_in(s: State, f: Filling) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..f.fields.len() { if f.fields[i].number == f.number && (out.len() == 0 || !s.prefs.vim) { out.push(i) } }
+    out
+}
+
+/// Puts a snippet in place of what stands between `from` and the caret, and goes to its first field.
+fn put_snippet(mut s: State, body: str, from: u64) {
+    let start = bloodql.editor.line_start(s.code.text, from)
+    let deep = start
+    while deep < from && s.code.text.byte(deep) == ' ' { deep += 1 }
+    let one = bloodql.snippets.filled(std.text.trim_end(body), std.text.repeat(" ", deep - start))
+    let _ = s.code.single()
+    s.hint = .None
+    let to = s.code.to()
+    s.code.exchange(std.num.min<u64>(from, to), to, one.text)
+    let fields: Vec<bloodql.snippets.Field> = []
+    let ends = false
+    for f in one.fields { fields.push(bloodql.snippets.Field { number: f.number, from: f.from + from, to: f.to + from }); if f.number == 0 { ends = true } }
+    if !ends { fields.push(bloodql.snippets.Field { number: 0, from: from + one.text.len(), to: from + one.text.len() }) }
+    let first = bloodql.snippets.order(fields)[0]
+    s.fill = .Some(Filling { text: s.code.text.clone(), fields: move fields, number: first })
+    go_field(mut s, first)
+}
+
+/// Goes to a field and selects what is in it, at all of its places. The end is no field to stay in.
+priv fn go_field(mut s: State, number: u64) {
+    let .Some(was) = s.fill else { return }
+    let f = was.clone()
+    let _ = s.code.single()
+    let main = true
+    for one in f.fields {
+        if one.number != number { continue }
+        if main {
+            s.code.put(one.to, false)
+            if !s.prefs.vim { s.code.anchor = one.from }
+            main = false
+        } else if !s.prefs.vim { s.code.more.push((one.to, one.from)) }
+    }
+    f.number = number
+    f.fresh = true
+    s.fill = if number == 0 && !(s.prefs.vim && held_field(f) is .Some(_)) { .None } else { .Some(move f) }
+    follow(mut s)
+}
+
+/// The place that the next letter replaces, in Vim, which has no selection while typing.
+priv fn held_field(f: Filling) -> Option<bloodql.snippets.Field> {
+    if !f.fresh { return .None }
+    for one in f.fields { if one.number == f.number { return if one.to > one.from { .Some(one) } else { .None } } }
+    .None
+}
+
+/// Tab and Shift Tab. Says whether there was a field to go to.
+fn step_field(mut s: State, by: i64) -> bool {
+    follow_field(mut s)
+    let .Some(f) = s.fill else { return false }
+    let all = bloodql.snippets.order(f.fields)
+    let at = 0u64
+    for i in 0..all.len() { if all[i] == f.number { at = i } }
+    if by < 0 && at == 0 { return true }
+    if by > 0 && at + 1 >= all.len() { s.fill = .None; return false }
+    go_field(mut s, all[if by > 0 { at + 1 } else { at - 1 }])
+    true
+}
+
+/// Before a letter is typed or taken away in Vim. Says whether something went away.
+fn clear_field(mut s: State) -> bool {
+    if !s.prefs.vim { return false }
+    let .Some(f) = s.fill else { return false }
+    let .Some(one) = held_field(f) else { return false }
+    if s.code.caret != one.to || s.code.text != f.text { return false }
+    s.code.exchange(one.from, one.to, "")
+    follow_field(mut s)
+    true
+}
+
+/// After a change. The fields move along with the text, and the ones with the same number get the same words.
+fn follow_field(mut s: State) {
+    let .Some(was) = s.fill else { return }
+    if was.text == s.code.text { return }
+    let f = was.clone()
+    let mine = typed_in(s, f)
+    let .Some(now) = bloodql.snippets.moved(f.text, s.code.text, f.fields, mine) else { s.fill = .None; return }
+    f.fields = move now
+    f.fresh = false
+    if s.prefs.vim && mine.len() == 1 {
+        let own = f.fields[mine[0]]
+        let words = s.code.text[own.from..own.to].clone()
+        let caret = s.code.caret
+        // From the back, so the places before a change stay where they are.
+        for back in 0..f.fields.len() {
+            let i = f.fields.len() - 1 - back
+            let one = f.fields[i]
+            if one.number != f.number || i == mine[0] || s.code.text[one.from..one.to] == words { continue }
+            s.code.exchange(one.from, one.to, words)
+            let (old, new) = (one.to - one.from, words.len())
+            f.fields[i].to = one.from + new
+            for k in i + 1..f.fields.len() { f.fields[k].from = f.fields[k].from + new - old; f.fields[k].to = f.fields[k].to + new - old }
+        }
+        s.code.put(caret, false)
+    }
+    f.text = s.code.text.clone()
+    s.fill = .Some(move f)
+}
+
+/// The snippet that the word before the caret stands for, and where that word starts.
+fn snippet_here(s: State) -> Option<(u64, u64)> {
+    if s.screen != .Queries || s.code.caret != s.code.anchor || s.code.more.len() > 0 { return .None }
+    let from = s.code.caret
+    while from > 0 && bloodql.editor.is_word(s.code.text.byte(from - 1)) { from -= 1 }
+    if from == s.code.caret { return .None }
+    if from > 0 && s.code.text.byte(from - 1) == '.' { return .None }
+    let word: view str = s.code.text[from..s.code.caret]
+    for i in 0..s.snippets.len() { if s.snippets[i].name == word { return .Some((i, from)) } }
+    .None
+}
+
+/// A new snippet with this text. Gives its full name.
+fn new_snippet(mut s: State, text: str) -> str needs { std.sys.Fs } {
+    let name = "$SNIPPETS/snippet"
+    let n = 2u64
+    while std.sys.Fs.exists("${s.folder}/queries/$name.sql") catch { _ => false } { name = "$SNIPPETS/snippet$n"; n += 1 }
+    bloodql.store.make_folder("${s.folder}/queries/$SNIPPETS")
+    if !bloodql.library.write(s.folder, name, text) { tell(mut s, "The snippet could not be saved"); return "" }
+    let _ = s.shut.remove(SNIPPETS)
+    learn_queries(mut s)
+    name
+}

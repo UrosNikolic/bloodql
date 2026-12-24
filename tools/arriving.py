@@ -39,7 +39,12 @@ class Person(threading.Thread):
     def run(self):
         while True:
             time.sleep(0.02)
-            for name in os.listdir(f"{self.folder}/requests"):
+            try:
+                names = os.listdir(f"{self.folder}/requests")
+            except FileNotFoundError:
+                # The test is over, and its folder is gone.
+                return
+            for name in names:
                 if not name.endswith(".toml"):
                     continue
                 path = f"{self.folder}/requests/{name[:-5]}"

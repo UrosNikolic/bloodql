@@ -4,4 +4,4 @@
 
 **Expected.** The rows are filtered and the selection moves down two. Escape leaves the filter as it was, and j moves again.
 
-**Checked by.** By hand
+**Checked by.** `bin/measure`

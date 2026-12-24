@@ -338,6 +338,14 @@ def small_window(display, mouse, system, env=None):
         confirm("RUN-01", f"The app is still running in a small window on {system}", run.alive())
 
 
+def title_menu(display, mouse, from_the_end, x=1330):
+    """Picks something from the menu beside Run, counted from its end, where saved queries have Schedule, Rename, Duplicate and Delete."""
+    mouse.click(x, 68)
+    time.sleep(0.3)
+    display.keys(*["Up"] * from_the_end, "Return")
+    time.sleep(0.3)
+
+
 def full_window(display, mouse, system, env):
     with Run(display) as run:
         time.sleep(1.2)
@@ -401,7 +409,7 @@ def connect_from_the_window(display, mouse, system, env):
         kept = open(saved).read() if os.path.exists(saved) else ""
         confirm("CONN-03", "A wrong password saves nothing", refused)
         confirm("CONN-03", "Connecting saves the connection without its password", 'port = "56419"' in kept and "lab-only" not in kept)
-        mouse.click(180, 326)
+        mouse.click(160, 350)
         time.sleep(0.8)
         plain = display.picture()
         mouse.click(620, 111)
@@ -591,10 +599,10 @@ def saved_queries(display, mouse, system, env):
         control("comma")
         time.sleep(0.4)
         drawn = len(run.frames())
-        click(646, 220)
+        click(725, 223)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(987, 627)
+        click(1074, 673)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -610,7 +618,8 @@ def saved_queries(display, mouse, system, env):
         control("c")
         copied = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
         confirm("SAVED-01", "The query that was open comes back after a restart", copied == "select 2")
-        click(1328, 68)
+        title_menu(display, mouse, 1)
+        time.sleep(0.4)
         confirm("SAVED-04", "A deleted query is kept aside", queries() == ["Late orders.sql"] and len(os.listdir(f"{home}/queries/deleted")) == 1)
         confirm("RUN-01", "The app is still running after using saved queries", run.alive())
 
@@ -1779,7 +1788,7 @@ def scheduling(display, mouse, system, env):
         mouse.click(*QUERIES_SCREEN)
         time.sleep(0.8)
         picture("plan-button")
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.6)
         picture("plan-new")
         mouse.click(764, 267)
@@ -1808,7 +1817,7 @@ def scheduling(display, mouse, system, env):
         good = 'cron = "15 7 * * 1-5"' in text and 'then = "notify"' in text and os.path.isdir(units) and len(os.listdir(units)) == 2 and "enable bloodql-" in read(told)
         confirm("SCHED-16", "A query is scheduled with the mouse", good)
         confirm("SCHED-16", "The window goes on while the system answers", busy != display.picture().area(429, 100, 1029, 700))
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.6)
         picture("plan-again")
         mouse.click(550, 667)
@@ -1821,14 +1830,14 @@ def scheduling(display, mouse, system, env):
         picture("plan-gone")
         confirm("SCHED-16", "Remove takes it back from the system", gone and "[[schedule]]" not in read(plans) and not os.listdir(units))
         time.sleep(0.4)
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.5)
         mouse.click(885, 450)
         time.sleep(0.5)
         picture("plan-email")
         display.keys("Escape")
         time.sleep(0.5)
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.5)
         mouse.click(955, 450)
         time.sleep(0.5)
@@ -1840,7 +1849,7 @@ def scheduling(display, mouse, system, env):
         time.sleep(0.3)
         display.resize(1000, 560)
         time.sleep(0.6)
-        mouse.click(800, 68)
+        title_menu(display, mouse, 4, 890)
         time.sleep(0.5)
         picture("plan-low")
         display.keys("Escape")
@@ -1889,7 +1898,7 @@ def scheduling(display, mouse, system, env):
             display.keys("Return")
             moved = until(lambda: 'query = "Early orders"' in read(plans))
             confirm("SCHED-19", "A schedule follows a query to its new name", moved and "Late orders" not in read(plans) and len(os.listdir(units)) == 2)
-            mouse.click(1328, 68)
+            title_menu(display, mouse, 1)
             confirm("SCHED-19", "And ends with it", until(lambda: "[[schedule]]" not in read(plans) and not os.listdir(units)))
         finally:
             agent.process.stdin.close()
@@ -2116,6 +2125,78 @@ def answers_and_fields(display, mouse, system, env):
         confirm("SPLIT-01", "The line above the rows follows the mouse and is kept", len(split) == 1 and int(split[0].split("=")[1]) < 25)
         confirm("RUN-01", "The app is still running after working with answers", run.alive())
     psql("drop table if exists answer_check")
+
+
+def keys_and_plans(display, mouse, system, env):
+    """Vim keys between the filter and the rows, and the plan of a query."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(key, *more):
+        held = [x for m in more for x in ("-M", m)]
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *held, "-k", key, "-m", "ctrl", "-s", "60"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    with open(f"{home}/settings.toml", "w") as f:
+        f.write("vim = true\n")
+    with open(f"{home}/queries/Query 1.sql", "w") as f:
+        f.write("select c.id, count(*) from customers c join orders o on o.customer_id = c.id where o.id > 100 group by 1 order by 2 desc")
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(160, 294)
+        time.sleep(0.8)
+        mouse.click(400, 114 + 32)
+        write("/")
+        write("id > 40")
+        display.keys("Return")
+        time.sleep(0.6)
+        write("jj")
+        control("c")
+        first = clipboard()
+        write("/")
+        display.keys("Escape")
+        write("j")
+        control("c")
+        picture("vim-filter")
+        confirm("VIM-31", "Enter and Escape in the filter give the keys back to the rows", first.strip() == "Customer 43" and clipboard().strip() == "Customer 44")
+        control("2")
+        mouse.click(130, 149)
+        time.sleep(0.6)
+        mouse.click(600, 113)
+        control("e", "shift")
+        time.sleep(0.5)
+        picture("plan-tree")
+        mouse.click(1220, 436)
+        time.sleep(0.4)
+        said = clipboard()
+        confirm("EXPLAIN-10", "A plan is measured and copied from the window", "Join" in said and "orders o" in said and " ms" in said and "rows" in said)
+        mouse.click(1385, 68)
+        time.sleep(0.6)
+        picture("plan-rows")
+        mouse.click(1392, 436)
+        time.sleep(0.3)
+        mouse.click(1370, 486)
+        time.sleep(0.4)
+        confirm("EXPLAIN-10", "Running it afterwards shows its rows again", clipboard().startswith("id"))
+        confirm("RUN-01", "The app is still running after a plan", run.alive())
 
 
 def round_corner(display, mouse, system, env):
@@ -2667,7 +2748,6 @@ def starting(display):
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
 QUERIES_SCREEN = (33, 193)
-SCHEDULE_BUTTON = (1240, 68)
 BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
 COMPARE_OTHER = (460, 122)
@@ -2750,6 +2830,7 @@ def main():
         (None, a_wall_display),
         (None, query_tabs),
         (None, answers_and_fields),
+        (None, keys_and_plans),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

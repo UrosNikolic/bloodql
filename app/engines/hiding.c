@@ -271,6 +271,8 @@ const char *gives_away(const char *own, const char *sql, char engine) {
         else if (any(&t[i], sets) && !sign(&t[i - 1], '*') && !sign(&t[i - 1], '.')) joined = true;
         if (is(&t[i], "select")) selects = true;
         if (any(&t[i], moves)) moved = true;
+        // MySQL says there what a statement became, with values that it already looked up.
+        if (engine == 'm' && looks && is(&t[i], "warnings")) why = SHOW_FIRST;
         if (is(&t[i], "natural")) why = SHOW_FIRST;
         if (is_name(&t[i]) && one_of(t[i].p, t[i].n, sources)) why = SHOW_FIRST;
         if (is_name(&t[i]) && sign(&t[i + 1], '(') && named(t[i].p, t[i].n, calls)) why = SHOW_FIRST;

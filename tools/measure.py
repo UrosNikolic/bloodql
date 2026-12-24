@@ -3567,6 +3567,171 @@ def gather(display, mouse, system, env):
         confirm("OTHERS-13", "What is saved already is not added a second time", len(saved()) == count + 1 and "Storefront" in saved() and "Billing 2" not in saved(), (count, len(saved())))
 
 
+def guarding(display, mouse, system, env):
+    """What a protected connection hides, asks and writes down, and a window that locks itself."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import tomllib
+
+    import lab
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+
+    def psql(sql, database="postgres"):
+        return lab.psql("pg18", "-Atqc", sql, database=database).stdout.strip()
+
+    psql("drop database if exists window_guard with (force)")
+    psql("create database window_guard")
+    psql("create table people (id int primary key, first_name text, email text, city text, note text); insert into people select i, 'Ann' || i, 'ann' || i || '@secret.example', 'Oslo', 'calls back' from generate_series(1, 300) i; analyze", "window_guard")
+    one = '[[connection]]\nid = "%s"\nname = "%s"\nengine = "postgres"\nlabel = "%s"\nchanges = "%s"\nhost = "127.0.0.1"\nport = "' + str(lab.SERVERS["pg18"][0]) + '"\ndatabase = "window_guard"\nuser = "postgres"\nencryption = "required"\n%s\n'
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(one % ("a", "shop staging", "staging", "ask", 'agents = "ask"\ncopies = "ask"\n'))
+        f.write(one % ("b", "shop live", "production", "name", 'agents = "read"\ncopies = "name"\npersonal = "hidden"\nlock = 1\n'))
+        f.write(one % ("c", "shop other", "staging", "never", ""))
+    # The password of nobody's account. The real one is never asked for here.
+    rules = f"{home}/pam"
+    os.makedirs(rules)
+    with open(f"{rules}/check", "w") as f:
+        f.write('#!/bin/sh\nread -r p\n[ "$p" = "lab-door" ]\n')
+    os.chmod(f"{rules}/check", 0o755)
+    with open(f"{rules}/bloodql", "w") as f:
+        f.write(f"auth required pam_exec.so quiet expose_authtok {rules}/check\naccount required pam_permit.so\n")
+    display.env.update(PGPASSWORD=lab.PASSWORD, BLOODQL_PAM=rules)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def key(name, times=1):
+        for _ in range(times):
+            subprocess.run(["wtype", "-s", "60", "-k", name, "-s", "40"], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def copy():
+        subprocess.run(["wtype", "-M", "shift", "-k", "Down", "-k", "Right", "-m", "shift", "-s", "80", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def pasted():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def log():
+        try:
+            with open(f"{home}/taken.tsv") as f:
+                return [line.split("\t")[1:3] for line in f if line.count("\t") == 3]
+        except FileNotFoundError:
+            return []
+
+    def saved(name):
+        with open(f"{home}/connections.toml", "rb") as f:
+            return next(c for c in tomllib.load(f)["connection"] if c["name"] == name)
+
+    def until(true, seconds=8):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def seen():
+        """How much is lit where the first columns are. A locked window has nothing there."""
+        shot = display.picture()
+        return sum(1 for y in range(150, 840, 3) for x in range(330, 530, 3) if max(shot.at(x, y)) > 120)
+
+    subprocess.run(["wl-copy", "before"], env=display.env)
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        # The first of three asks once.
+        mouse.click(860, 470)
+        time.sleep(1.5)
+        mouse.click(480, 150)
+        copy()
+        picture("guard-ask")
+        held = pasted()
+        key("Return", 20)
+        confirm("GUARD-10", "Copying rows asks first, and a held Enter does not answer", held == "before" and pasted() == "before" and log() == [], (held, pasted()))
+        # Copy, on the right of the sheet that asks.
+        mouse.click(896, 517)
+        time.sleep(0.4)
+        first = pasted()
+        mouse.click(480, 150)
+        copy()
+        confirm("GUARD-10", "One yes is enough until the database is left", "ann1@secret.example" in first and len(log()) == 2 and log()[0] == ["shop staging", "Copied 2 rows"], (first, log()))
+        mouse.click(200, 68)
+        write("shop live")
+        key("Return")
+        time.sleep(1.5)
+        picture("guard-hidden")
+        subprocess.run(["wl-copy", "before"], env=display.env)
+        mouse.click(480, 150)
+        copy()
+        write("shop liv")
+        key("Return", 5)
+        short = pasted()
+        write("e")
+        picture("guard-name")
+        key("Return")
+        time.sleep(0.3)
+        dots = pasted()
+        confirm("GUARD-11", "The whole name has to be typed, and what is hidden is hidden in the clipboard", short == "before" and "\u2022" in dots and "Ann" not in dots and "secret" not in dots, (short, dots))
+        # Show personal data.
+        mouse.click(1210, 74)
+        write("shop live")
+        key("Return")
+        time.sleep(0.8)
+        picture("guard-shown")
+        mouse.click(480, 150)
+        copy()
+        write("shop live")
+        key("Return")
+        time.sleep(0.3)
+        confirm("GUARD-11", "Shown once it is asked for, and written down", "Ann1" in pasted() and ["shop live", "Showed personal data"] in log(), (pasted(), log()))
+        # An edit has to be meant as well.
+        lit = seen()
+        time.sleep(66)
+        dark = seen()
+        picture("guard-locked")
+        confirm("GUARD-12", "Nothing of the database is left in a window that locked itself", dark * 20 < lit, (lit, dark))
+        write("not it")
+        key("Return")
+        time.sleep(1)
+        still = seen()
+        write("lab-door")
+        key("Return")
+        time.sleep(1.2)
+        picture("guard-open")
+        mouse.click(480, 150)
+        copy()
+        write("shop live")
+        key("Return")
+        time.sleep(0.3)
+        confirm("GUARD-12", "Only the right password opens it, and personal data is hidden again", still * 20 < lit and seen() * 3 > lit and "Ann" not in pasted(), (still, seen(), pasted()))
+        # An agent protects more by itself.
+        agent = Agent(display.env)
+        said = agent.call("protect_connection", connection="shop staging", level="paranoid", reason="It has real people in it")
+        confirm("GUARD-13", "An agent protects more by itself", said[0] and saved("shop staging").get("personal") == "hidden", said)
+        thread, later = agent.later("protect_connection", connection="shop live", copies="allow", reason="The export takes too long")
+        time.sleep(1.5)
+        picture("guard-agent")
+        waiting = saved("shop live")["copies"]
+        # Allow once, then its name.
+        mouse.click(996, 557)
+        time.sleep(0.5)
+        picture("guard-agent-name")
+        asks = saved("shop live")["copies"]
+        write("shop live")
+        key("Return")
+        thread.join(8)
+        confirm("GUARD-13", "Less of it waits for a person, who types its name", waiting == asks == "name" and saved("shop live").get("copies", "allow") == "allow" and later and later[0], (waiting, asks, later))
+        agent.process.kill()
+        confirm("GUARD-13", "It goes on running", run.alive())
+    psql("drop database if exists window_guard with (force)")
+
+
 def backing(display, mouse, system, env):
     """A database is backed up and brought back beside itself, over itself, and a large one is stopped midway."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -4020,6 +4185,7 @@ def main():
         (None, crossing),
         (None, backing),
         (None, gather),
+        (None, guarding),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

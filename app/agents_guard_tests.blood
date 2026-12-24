@@ -1,0 +1,85 @@
+/// Agents and protection. More of it at any time, less of it only with a person.
+namespace bloodql.agents
+
+priv fn arguments(pairs: [(str, str)]) -> std.json.Value {
+    let out = "{\"connection\":\"Shop\",\"reason\":\"r\""
+    for i in 0..pairs.len { out.push(",\"${pairs[i].0}\":\"${pairs[i].1}\"") }
+    std.json.Value.parse("$out}") catch { _ => std.json.Value.Null }
+}
+
+/// What a tool answers, or why it did not.
+priv fn said(mut s: Server, tool: str, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random } { call(mut s, tool, args) catch { No { why } => why.clone() } }
+
+@tag("sqlite")
+test "GUARD-08 an agent protects more by itself, and less only with a person, for every setting in every order" {
+    provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-guard")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = Server { folder: "$dir", saves: "$dir/exports", home: "$dir", timers: bloodql.timers.Place {} }
+        // Every list goes from the least to the most protected.
+        let all: Vec<(str, Vec<str>)> = [("level", ["open", "careful", "paranoid"]), ("changes", ["ask", "name", "never"]), ("copies", ["allow", "ask", "name", "never"]), ("personal", ["visible", "hidden"]), ("agents", ["ask", "read", "off"]), ("lock", ["0", "60", "15", "5"])]
+        let start = bloodql.connection.Connection { id: "s", name: "Shop", kind: .Sqlite, file: "$dir/shop.db", label: .Production, access: .Ask, agents: .Ask }
+        for (name, steps) in all {
+            for a in 0..steps.len() { for b in 0..steps.len() {
+                let from = protected(start, arguments([(name.clone(), steps[a].clone())]))?
+                assert bloodql.store.save(s.folder, [from.clone()])
+                let before = bloodql.store.load(s.folder)?
+                let said = call(mut s, "protect_connection", arguments([(name.clone(), steps[b].clone())])) catch { No { why } => why.clone() }
+                let now = bloodql.store.load(s.folder)?
+                let want = if b < a { "BloodQL is not open" } else if b == a { "protected like that already" } else { "Done" }
+                assert "$name ${steps[a]} ${steps[b]} ${std.text.contains(said, want)} ${(now[0] == before[0]) == (b <= a)}" == "$name ${steps[a]} ${steps[b]} true true"
+            } }
+        }
+        // Names of columns.
+        let shy = start.clone()
+        shy.guard(.Paranoid)
+        assert bloodql.store.save(s.folder, [shy.clone()])
+        assert std.text.contains(call(mut s, "protect_connection", arguments([("hide", "badge, note_*")]))?, "Done")
+        assert bloodql.store.load(s.folder)?[0].hidden == ["badge", "note_*"]
+        assert std.text.contains(call(mut s, "protect_connection", arguments([("show", "email")])) catch { No { why } => why.clone() }, "not open")
+        // One that is stricter does not hide another that is looser.
+        assert std.text.contains(call(mut s, "protect_connection", arguments([("changes", "never"), ("lock", "0")])) catch { No { why } => why.clone() }, "not open")
+        for (name, value) in [("level", "strict"), ("changes", "maybe"), ("copies", "yes"), ("personal", "no"), ("agents", "on"), ("lock", "-1"), ("lock", "9999")] {
+            assert (try call(mut s, "protect_connection", arguments([(name.clone(), value.clone())]))).ok() is .None
+        }
+        // The level that new connections start with is guarded as well.
+        assert std.text.contains(call(mut s, "change_setting", arguments([("name", "guard"), ("value", "open")])) catch { No { why } => why.clone() }, "not open")
+    }
+}
+
+@tag("sqlite")
+test "GUARD-09 rows leave through an agent only where they may, and are written down" {
+    provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql-guard")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let file = "$dir/shop.db"
+        std.sys.Fs.write_atomic(file, "")?
+        let made = bloodql.db.Engines.open(1, file, "", "", "", "")
+        assert bloodql.db.run(made, 1, .Whole, 10, [bloodql.db.Statement.of("create table people (id integer primary key, email text, city text)"), bloodql.db.Statement.of("insert into people values (1, 'ann@secret.example', 'Oslo')")])
+        bloodql.db.Engines.free(bloodql.db.wait_for(made, 1, 10_000).handle)
+        bloodql.db.Engines.close(made)
+        let s = Server { folder: "$dir", saves: "$dir/exports", home: "$dir", timers: bloodql.timers.Place {} }
+        let c = bloodql.connection.Connection { id: "s", name: "Shop", kind: .Sqlite, file: move file, label: .Production, access: .Ask, agents: .Ask }
+        let rows: Vec<(str, str)> = [("sql", "select * from people"), ("format", "csv"), ("name", "People")]
+        assert bloodql.store.save(s.folder, [c.clone()])
+        assert std.text.contains(said(mut s, "run_query", arguments(rows)), "ann@secret.example")
+        assert std.text.contains(said(mut s, "export_rows", arguments(rows)), "Saved 1 row")
+        assert bloodql.taken.load(s.folder).len() == 1 && std.text.contains(bloodql.taken.load(s.folder)[0].what, "exported 1 row")
+        // The session from before follows what the connection hides from now on.
+        c.guard(.Paranoid)
+        assert bloodql.store.save(s.folder, [c.clone()])
+        let got = said(mut s, "run_query", arguments(rows))
+        assert !std.text.contains(got, "secret") && std.text.contains(got, "Oslo")
+        assert std.text.contains(said(mut s, "run_query", arguments([("sql", "select upper(email) as x from people")])), "Personal data is hidden here")
+        for (tool, extra) in [("export_rows", ("sql", "select * from people")), ("back_up", ("what", "everything")), ("export_board", ("code", "table \\\"T\\\" { sql select city from people\\n}")), ("copy_table", ("table", "people"))] {
+            let pairs: Vec<(str, str)> = [extra.clone(), ("format", if tool == "export_board" { "pdf" } else if tool == "back_up" { "" } else { "csv" }), ("to", "Shop"), ("into", "copied")]
+            let why = said(mut s, tool, arguments(pairs))
+            assert "$tool ${std.text.contains(why, "BloodQL is not open") || std.text.contains(why, "only the person") || std.text.contains(why, "may only read")}" == "$tool true"
+        }
+        c.copies = .Never
+        assert bloodql.store.save(s.folder, [c.clone()])
+        assert std.text.contains(said(mut s, "export_rows", arguments(rows)), "never lets rows")
+        assert bloodql.taken.load(s.folder).len() == 1
+        for (_, session) in s.sessions { bloodql.db.Engines.close(session) }
+    }
+}

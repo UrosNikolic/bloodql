@@ -58,9 +58,22 @@ priv fn saves(s: State, msg: Msg) -> bool {
         .Backup(.Go) => s.backing is .None
         .EndOpen(keep) => keep && s.pending > 0
         .LeaveWith(keep) => keep
-        .Decide(yes) => yes && s.asked.len() > 0 && s.asked[0].changes.len() > 0
+        .Decide(yes) => yes && s.asked.len() > 0 && s.asked[0].connection != "" && s.asked[0].guards == ""
         _ => false
     }
+}
+
+/// Where the rows come from. A board can ask several databases, and the strictest of them decides.
+priv fn rows_from(s: State, msg: Msg) -> Option<bloodql.connection.Connection> {
+    if msg is .BoardSave(_) {
+        let out = s.current.clone()
+        for (id, _session) in s.boards.sessions { for c in s.connections { if c.id == id {
+            let strict = match out { .Some(o) => bloodql.connection.copies_rank(c.copies) < bloodql.connection.copies_rank(o.copies), .None => true }
+            if strict { out = .Some(c.clone()) }
+        } } }
+        return out
+    }
+    s.current.clone()
 }
 
 priv fn place_words(c: bloodql.connection.Connection) -> str { "${c.name} is ${match c.label { .Local => "a local", .Staging => "a staging", .Production => "a production" }} database" }
@@ -77,7 +90,7 @@ priv fn change_words(s: State, msg: Msg) -> str {
             "${how_many(n, "change", "changes")}$where_to"
         }
         .RunAnyway => how_many(s.running.len(), "statement", "statements")
-        .Decide(_) => how_many(s.asked[0].changes.len(), "statement from ${s.asked[0].agent}", "statements from ${s.asked[0].agent}")
+        .Decide(_) => if s.asked[0].changes.len() == 0 { "What ${s.asked[0].agent} asked for" } else { how_many(s.asked[0].changes.len(), "statement from ${s.asked[0].agent}", "statements from ${s.asked[0].agent}") }
         .Backup(_) => "A restored backup"
         .Bring(_) => "New rows"
         .EndOpen(_) | .LeaveWith(_) => how_many(s.pending, "change", "changes")
@@ -101,6 +114,13 @@ fn gate(s: State, msg: Msg) -> Gate {
         if !bloodql.connection.is_looser(old, n) || !(strict || old.label == .Production) { return .Pass }
         return .Ask { proof: Proof { title: "Protect ${old.name} less?", about: "${place_words(old)}. ${looser_words(old, n)}", button: "Protect less", name: if strict { old.name.clone() } else { "" }, then: msg.clone() } }
     }
+    // An agent asks to take rows out, or to protect something less.
+    if msg is .Decide(yes) { if yes && s.asked.len() > 0 { if s.asked[0].guards != "" {
+        let .Some(c) = aim_of(s, msg) else { return .Pass }
+        let less = s.asked[0].guards == "loosen"
+        if c.copies != .Name && !(less && c.access == .Name) { return .Pass }
+        return .Ask { proof: Proof { title: if less { "Protect ${c.name} less?" } else { "Let rows out?" }, about: "${place_words(c)}. ${if less { s.asked[0].settings.clone() } else { "${s.asked[0].agent} takes them. This is written to the log." }}", button: "Allow", name: c.name.clone(), then: msg.clone() } }
+    } } }
     if msg is .Reveal {
         let .Some(c) = s.current else { return .Pass }
         if c.copies == .Open || c.copies == .Ask && c.label != .Production { return .Pass }
@@ -110,7 +130,7 @@ fn gate(s: State, msg: Msg) -> Gate {
     let sends = sends_rows(s, msg)
     if rows is .Some(_) || sends {
         // What leaves is protected by where it comes from.
-        if s.current is .Some(c) {
+        if rows_from(s, msg) is .Some(c) {
             let what = if rows is .Some(n) { rows_text(n) } else { "Rows" }
             match c.copies {
                 .Never => return .Refuse { why: "${c.name} never lets rows be copied or exported" }
@@ -129,7 +149,7 @@ fn gate(s: State, msg: Msg) -> Gate {
 }
 
 /// What somebody gives up, in words.
-priv fn looser_words(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> str {
+fn looser_words(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> str {
     let out: Vec<str> = []
     if a.access == .ReadOnly && b.access != .ReadOnly { out.push("It can be changed then.") } else if a.access == .Name && b.access != .Name && b.access != .ReadOnly { out.push("Changes no longer ask for its name.") }
     if a.hides && !b.hides { out.push("Personal data is visible then.") } else if a.hides && b.hides && b.own_names() != a.own_names() { out.push("Other columns are hidden then.") }
@@ -163,6 +183,15 @@ fn is_proven(p: Proof) -> bool { p.name == "" || std.text.trim(p.typed) == std.t
 fn hides_column(s: State, column: u64) -> bool needs { bloodql.db.Engines } {
     let .Some(c) = s.current else { return false }
     c.hides && !s.revealed && column < s.grid.columns.len() && c.is_hidden(s.grid.columns[column].name)
+}
+
+/// Whether the chosen value is hidden, and whether anything in its row is.
+fn veiled_cell(s: State) -> bool needs { bloodql.db.Engines } { is_hiding(s) && s.selected < s.grid.rows && s.column < s.grid.columns.len() && bloodql.db.cell_start(s.grid.handle, s.selected, s.column) == .Some(HIDDEN.clone()) }
+
+fn veiled_row(s: State) -> bool needs { bloodql.db.Engines } {
+    if !is_hiding(s) || s.selected >= s.grid.rows { return false }
+    for i in 0..s.grid.columns.len() { if bloodql.db.cell_start(s.grid.handle, s.selected, i) == .Some(HIDDEN.clone()) { return true } }
+    false
 }
 
 fn hides_name(s: State, name: str) -> bool needs { bloodql.db.Engines } { match s.current { .Some(c) => !s.revealed && c.is_hidden(name), .None => false } }
@@ -207,7 +236,8 @@ fn forget_rows(mut s: State) needs { bloodql.db.Engines } {
 /// Reads what is on screen anew. A query that changed something is not run a second time.
 priv fn show_anew(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     let ran = s.answers.len() > 0 || s.grid.handle != 0
-    let answered = s.screen == .Queries && ran && !s.writes && !s.failed && s.wants_query == 0 && !s.uncommitted && s.explaining == .No && s.running.len() > 0
+    let refused = s.failed && is_refused(s)
+    let answered = s.screen == .Queries && (ran && !s.failed || refused) && !s.writes && s.wants_query == 0 && !s.uncommitted && s.explaining == .No && s.running.len() > 0
     forget_rows(mut s)
     s.boards.tables = []
     if s.session == 0 { return }
@@ -271,10 +301,14 @@ priv fn sessions_of(s: State) -> Vec<u64> {
     out
 }
 
+/// Whether the last query was turned down because of what it would tell.
+fn is_refused(s: State) -> bool { std.text.starts_with(s.said, "Personal data is hidden here") }
+
 /// Whether the open table has something hidden, or would have it.
 fn hides_here(s: State) -> bool needs { bloodql.db.Engines } {
     let .Some(c) = s.current else { return false }
-    if !c.hides || s.screen != .Data { return false }
+    if !c.hides || s.screen != .Data && s.screen != .Queries { return false }
+    if s.screen == .Queries && s.failed && is_refused(s) { return true }
     if s.revealed { return true }
     for column in s.grid.columns { if c.is_hidden(column.name) { return true } }
     // A value may be hidden for what it looks like, in a column with a plain name.
@@ -285,7 +319,7 @@ fn hides_here(s: State) -> bool needs { bloodql.db.Engines } {
 /// Writes down what a click is about to take out of a database.
 fn note_taken(s: State, msg: Msg) needs { std.sys.Clock, std.sys.Fs } {
     let what = if copies_rows(s, msg) is .Some(n) { "Copied ${rows_text(n)}" } else if sends_rows(s, msg) { match msg { .Backup(_) => "Made a backup", .Bring(_) => "Copied a table to another database", .BoardSave(_) => "Exported a board", _ => "Exported rows" } } else { return }
-    let .Some(c) = s.current else { return }
+    let .Some(c) = rows_from(s, msg) else { return }
     let sql = if s.screen == .Queries { std.text.join(s.running, ";\n") } else if s.screen == .Data && s.table is .Some(_) { "select * from ${open_path(s)}${if s.filtered == "" { "" } else { " where ${s.filtered}" }}" } else { "" }
     bloodql.taken.note(s.folder, c.name, what, sql)
 }
@@ -463,7 +497,7 @@ fn safety_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let days = [30u64, 90, 365, 0]
     let kept = 9u64
     for i in 0..4 { if days[i] == s.prefs.log_days { kept = i } }
-    pick(mut v, t, "days", "Keep the log of copied rows for", ["30 days", "90 days", "1 year", "Ever"], kept) { i => .TidySet("log_days", "${days[i]}") }
+    pick(mut v, t, "days", "Keep the log of copied rows for", ["30 days", "90 days", "1 year", "Forever"], kept) { i => .TidySet("log_days", "${days[i]}") }
     v.spacer("gap", fixed(1.0), fixed(8.0))
     rule(mut v, "line", t.line)
     let ink13 = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
@@ -477,10 +511,14 @@ fn safety_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         for i in 0..std.num.min<u64>(s.taken.len(), 200) {
             let one = s.taken[i].clone()
             v.row_at("taken", i, ui.Box { h: fixed(30.0), align: .Center, gap: 10.0 }) { mut v =>
-                v.row("what", ui.Box { w: fixed(250.0), h: .Hug, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "text", one.what, ink13) }
+                v.row("what", ui.Box { w: fixed(330.0), h: .Hug, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "text", one.what, ink13) }
                 line(mut v, "where", one.connection, mid)
                 v.spacer("push", .Fill, fixed(1.0))
                 v.text("when", bloodql.library.ago(one.at, s.now), dim)
+            }
+            if one.sql != "" {
+                let words = bloodql.grid.start(bloodql.grid.one_line(one.sql), 110)
+                v.on_input { move e => match e.kind { .Move => .Send(.Tip(.Some(Tip { text: words.clone(), x: e.rect.x, y: e.rect.y + 29.0 }))), .Leave => .Send(.Tip(.None)), _ => .Pass } }
             }
         }
     } }

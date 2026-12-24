@@ -11,7 +11,9 @@ enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH =
        // Runs in a transaction that is always taken back.
        BQL_TRIAL = 32u,
        // The app wrote these statements itself, to see what there is. They read no rows of a person.
-       BQL_OURS = 64u };
+       BQL_OURS = 64u,
+       // The app asks for statements of other people, whose texts are left out when personal data is hidden.
+       BQL_LOOKS = 128u };
 enum { BQL_OK = 0u, BQL_ERROR = 1u, BQL_CANCELLED = 2u, BQL_LOST = 3u };
 
 typedef struct {
@@ -51,6 +53,8 @@ typedef struct Result {
     // Where the values go instead of into `text`, and whether the next one is written in SQL as it is.
     struct Flow *flow;
     bool raw;
+    // Texts in quotes are left out of every value. With 2 those in double quotes are texts as well.
+    uint8_t blurs;
     // How many bytes a file got.
     uint64_t written;
     // Personal data is taken out, with these names of a person's own, and which columns are hidden as a whole.

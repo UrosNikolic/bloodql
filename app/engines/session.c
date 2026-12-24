@@ -124,8 +124,53 @@ static void quiet_failure(Result *r) {
     if (r->hint && personal_value(r->hint, strlen(r->hint), true)) { free(r->hint); r->hint = NULL; }
 }
 
+// How long the mark is that opens a text at `p`, such as ' or $body$, and 0 when none does.
+static size_t opens(const char *p, size_t n, bool both) {
+    if (*p == '\'' || (both && *p == '"')) return 1;
+    if (*p != '$') return 0;
+    size_t i = 1;
+    while (i < n && (p[i] == '_' || (p[i] >= 'a' && p[i] <= 'z') || (p[i] >= 'A' && p[i] <= 'Z') || (i > 1 && p[i] >= '0' && p[i] <= '9'))) i++;
+    return i < n && p[i] == '$' ? i + 1 : 0;
+}
+
+// The same statement with nothing between its quotes. One that was cut short stays open to its end.
+static char *blurred(const char *p, size_t n, bool both, size_t *len) {
+    if (n && (*p == '{' || *p == '[')) both = false;
+    size_t marks = 0;
+    for (size_t i = 0; i < n; i++) marks += opens(p + i, n - i, both) != 0;
+    char *out = must(malloc(n + marks * sizeof HIDDEN + 1)), *to = out;
+    for (size_t i = 0; i < n; ) {
+        size_t wide = opens(p + i, n - i, both);
+        if (!wide) { *to++ = p[i++]; continue; }
+        const char *mark = p + i;
+        memcpy(to, mark, wide);
+        to += wide;
+        for (i += wide; i < n; i++) {
+            if (wide == 1 && p[i] == '\\' && i + 1 < n) { i++; continue; }
+            if (n - i < wide || memcmp(p + i, mark, wide) != 0) continue;
+            if (wide == 1 && i + 1 < n && p[i + 1] == *mark) { i++; continue; }
+            break;
+        }
+        memcpy(to, HIDDEN, sizeof HIDDEN - 1);
+        to += sizeof HIDDEN - 1;
+        if (i < n) { memcpy(to, mark, wide); to += wide; i += wide; }
+    }
+    *to = 0;
+    *len = (size_t)(to - out);
+    return out;
+}
+
 // Adds the next value, going along each row and then down. `rows` counts finished rows.
 void result_value(Result *r, const char *data, size_t len, bool null) {
+    if (r->blurs && !null && (memchr(data, '\'', len) || memchr(data, '$', len) || memchr(data, '"', len))) {
+        uint8_t how = r->blurs;
+        r->blurs = 0;
+        char *text = blurred(data, len, how == 2, &len);
+        result_value(r, text, len, false);
+        free(text);
+        r->blurs = how;
+        return;
+    }
     if (r->hides && !null) {
         if (!r->veiled) veil(r);
         uint8_t how = r->veiled[r->filled];
@@ -289,9 +334,11 @@ static void *session_main(void *arg) {
         }
         if (s->conn || s->engine->open(s, r)) {
             // An empty request only connects, which is how a connection is tested.
-            const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first." : NULL;
-            for (uint32_t i = 0; i < q->statements && q->hides && !tells; i++) tells = gives_away(q->hides, q->list[i].sql, "pskmc"[engine_number(s->engine)]);
+            const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first."
+                : q->flow && is_cross(q->flow->path) ? "Personal data is hidden here, so the copy would lack it. Show it first." : NULL;
+            for (uint32_t i = 0; i < q->statements && q->hides && !tells && !(q->flags & BQL_LOOKS); i++) tells = gives_away(q->hides, q->list[i].sql, "pskmc"[engine_number(s->engine)]);
             r->hides = q->hides;
+            r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : engine_number(s->engine) == 3 ? 2 : 1;
             if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
             else if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
             else if (q->backup) backup_run(s, q, r);
@@ -312,6 +359,7 @@ static void *session_main(void *arg) {
             r->micros = now_micros() - s->began;
         }
         r->hides = NULL;
+        r->blurs = 0;
         // A restore that was stopped still has to take away the half it made.
         bool waited = s->engine->finishes || q->backup;
         free_request(q);

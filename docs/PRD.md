@@ -133,11 +133,15 @@ Looking at a local test file and looking at live customer data are different job
 | K1 | Three ready levels, and every setting in the table can also be set by itself, including Never for edits and exports. A mix shows as Custom. | Changing one setting never changes another. |
 | K2 | New remote connections labelled Production start as Careful. The starting level can be changed in Settings. | An imported connection follows the same rule. |
 | K3 | With edits set to Never, nothing can be typed into a cell or a structure field, and the database session is read only. | A write sent straight through the MCP server is refused by the database itself. |
-| K4 | Personal data is found by column name and by looking at a sample of values on this computer. You can add or remove columns. | Hidden values never reach the screen, the clipboard, an export, the assistant or an agent. A filter cannot be used to guess them. |
+| K4 | Personal data is found by column name, and by looking at every value as it arrives, on this computer. Emails, phone numbers, cards and account numbers are found in any text. You can add or remove columns. | Hidden values never reach the screen, the clipboard, an export, the assistant or an agent. A filter cannot be used to guess them. |
 | K5 | Showing hidden data, exporting, and copying more than one cell each count as an export, and are written to a local log with the time and the query. | The log can be opened and exported, and is kept for as long as you choose. |
 | K6 | The confirmation names the environment, the number of rows and the tables. It cannot be passed by pressing Enter twice. | Tested with a held Enter key. |
 | K7 | Every part can be turned off for your own machine. Turning protection down on Production asks once. | One place to do it, on the lock. |
 | K8 | An agent can raise a level by itself. Lowering one always waits for you. | Tested for every setting and every order of changes. |
+
+Hiding works on what a statement asks for, before it is sent. A statement that would tell something about a hidden column is refused with a way to show it, and never quietly changed. Two things are not caught. A function of your own that returns a hidden column under another name, and personal data inside JSON or binary values that looks like nothing in particular. Add those columns by name.
+
+A locked window opens with the password of your account on this computer. Where the system offers no way to check it, the name of the connection is asked for.
 
 ## Rows
 
@@ -335,6 +339,7 @@ BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and othe
 | `list_connections`, `get_connection` | Names, engine, label and access level | Nothing |
 | `find_connections` | Connections that other apps have saved, without passwords | Nothing |
 | `add_connection`, `update_connection`, `test_connection` | Prepares a connection for your review | Your approval |
+| `protect_connection` | Changes the level or single settings of a connection | Your approval, only to protect it less |
 | `list_tables`, `describe_table`, `search_schema` | Columns, indexes, links, sizes, notes | Read |
 | `find_path`, `get_diagram` | The joins between tables, and a diagram as Mermaid or SVG | Read |
 | `run_query`, `explain_query` | Rows in pages, or the plan | Read |

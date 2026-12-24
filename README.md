@@ -192,7 +192,7 @@ One line on a Mac or on Linux, and it keeps itself up to date from there.
 curl -fsSL https://bloodql-landing.unikolic94.workers.dev/install.sh | sh
 ```
 
-On a Mac, press Command and Space, type Terminal, press Return and paste it there. BloodQL lands in Applications and opens.
+On a Mac, paste it into Terminal, then open BloodQL from Applications.
 
 Or take the file for [Linux](https://bloodql-landing.unikolic94.workers.dev/download/linux) or [macOS](https://bloodql-landing.unikolic94.workers.dev/download/macos). macOS blocks the file at first, since we skip Apple’s $99 a year club. Open BloodQL once and press Done, then press Open Anyway in System Settings, at the bottom of Privacy & Security. The line above needs none of that.
 

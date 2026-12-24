@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH = 8u };
+enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH = 8u, BQL_HAND = 16u };
 enum { BQL_OK = 0u, BQL_ERROR = 1u, BQL_CANCELLED = 2u, BQL_LOST = 3u };
 
 typedef struct {
@@ -22,6 +22,8 @@ typedef struct Result {
     uint32_t status, columns;
     uint64_t rows, affected, micros;
     bool truncated;
+    // A transaction is still open on the session after this.
+    bool open;
     // The answers of later statements follow, with the same ticket.
     bool more;
     // Which statement of a batch failed, counted from zero.
@@ -29,7 +31,8 @@ typedef struct Result {
     // How far into the statement the error is, counted in characters from one. Zero when unknown.
     uint32_t position;
     char *error, *code, *hint, *command;
-    char **names, **types;
+    // `places` holds the schema, table and column a value comes from, one on each line, where the server names them.
+    char **names, **types, **places;
     uint32_t *type_ids, *table_ids, *table_columns;
     Buf text;
     // Where every 32nd value starts, so any value is at most 31 short steps away.
@@ -37,6 +40,10 @@ typedef struct Result {
     size_t marks_cap;
     // How many values of the unfinished last row are in.
     uint32_t filled;
+    // Where each row stood before the rows were sorted, or null.
+    uint32_t *order;
+    // The answer that a comparison was made from, which it owns.
+    struct Result *source;
 } Result;
 
 typedef struct {
@@ -83,6 +90,8 @@ struct Session {
     pthread_cond_t wake;
     Request *first, *last;
     bool closing, busy, cancelled;
+    // A transaction was left open by the last request. Only its own thread uses this.
+    bool open;
     // Threads that are cancelling this session's work, which must finish before it is freed.
     uint32_t cancelling;
     uint64_t running;
@@ -104,3 +113,14 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
 const char *reaches_out(const char *sql, char engine);
+// Whether a statement opens, ends or marks a transaction itself. In `reading.c`.
+bool controls(const char *sql, char engine);
+// The answer when a connection went away with a transaction that was not committed.
+void result_undone(Session *s, Result *r);
+
+// How many values share one mark.
+enum { STEP = 32 };
+
+// Frees an answer with everything in it.
+void result_drop(Result *r);
+Result *result_new(void);

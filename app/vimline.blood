@@ -1,0 +1,377 @@
+/// What is typed after a colon in Vim mode, and the file with somebody's own keys.
+namespace bloodql.vim
+
+/// Ex commands name lines by number, a dot, a dollar sign, a mark or a pattern.
+priv fn address(mut v: Vim, e: bloodql.editor.Editor, line: str, at: u64) -> Option<(u64, u64)> {
+    let i = at
+    let last = bloodql.editor.line_of(e.text, e.text.len())
+    let found: Option<u64> = .None
+    if i >= line.len() { return .None }
+    let b = line.byte(i)
+    if b == '.' { found = .Some(bloodql.editor.line_of(e.text, e.caret)); i += 1 } else if b == '$' { found = .Some(last); i += 1 } else if b >= '0' && b <= '9' {
+        let n = 0u64
+        while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { n = std.num.min<u64>(n * 10 + (line.byte(i) - '0').to_u64(), 1_000_000); i += 1 }
+        found = .Some(if n > 0 { n - 1 } else { 0 })
+    } else if b == '\'' && i + 1 < line.len() {
+        let to = next(line, i + 1)
+        if v.marks.lookup(line[i + 1..to]) is .Some(place) { found = .Some(bloodql.editor.line_of(e.text, std.num.min<u64>(place, e.text.len()))) } else { v.said = "There is no mark ${line[i + 1..to]}." }
+        i = to
+    } else if b == '/' || b == '?' {
+        let (text, to) = part(line, i + 1, b)
+        let from = if b == '/' { ends(e.text, e.caret) } else { starts(e.text, e.caret) }
+        let t = e.text.clone()
+        if look(mut v, t, from, if text == "" { v.search.clone() } else { text.clone() }, b == '?', 1) is .Some(place) { found = .Some(bloodql.editor.line_of(t, place)) }
+        i = to
+    } else if b == '+' || b == '-' { found = .Some(bloodql.editor.line_of(e.text, e.caret)) }
+    let .Some(n) = found else { return .None }
+    while i < line.len() && (line.byte(i) == '+' || line.byte(i) == '-') {
+        let more = line.byte(i) == '+'
+        i += 1
+        let by = 0u64
+        let given = false
+        while i < line.len() && line.byte(i) >= '0' && line.byte(i) <= '9' { by = std.num.min<u64>(by * 10 + (line.byte(i) - '0').to_u64(), 1_000_000); given = true; i += 1 }
+        if !given { by = 1 }
+        n = if more { n + by } else if n > by { n - by } else { 0 }
+    }
+    .Some((n, i))
+}
+
+/// Text up to the next mark of its kind. One after a backslash belongs to the text.
+priv fn part(line: str, from: u64, mark: u8) -> (str, u64) {
+    let out = ""
+    let i = from
+    while i < line.len() && line.byte(i) != mark {
+        if line.byte(i) == '\\' && i + 1 < line.len() {
+            if line.byte(i + 1) == mark { out.push(line[i + 1..i + 2]); i += 2; continue }
+            let to = next(line, i + 1)
+            out.push(line[i..to])
+            i = to
+            continue
+        }
+        let to = next(line, i)
+        out.push(line[i..to])
+        i = to
+    }
+    (move out, if i < line.len() { i + 1 } else { i })
+}
+
+priv fn add_cased(mut out: str, mut once: u64, stay: u64, text: str) {
+    if text == "" { return }
+    let whole = match stay { 3 => std.text.lower(text), 4 => std.text.upper(text), _ => text.clone() }
+    if once == 0 { out.push(whole); return }
+    let to = next(whole, 0)
+    let one = whole[0..to].clone()
+    out.push(if once == 1 { std.text.lower(one) } else { std.text.upper(one) })
+    out.push(whole[to..whole.len()])
+    once = 0
+}
+
+/// What a match becomes. `&` and `\1` stand for what was found.
+priv fn filled(with: str, t: str, m: bloodql.pattern.Match) -> str {
+    let out = ""
+    // 1 and 2 for one letter, 3 and 4 until the end, small and large.
+    let once = 0u64
+    let stay = 0u64
+    let i = 0u64
+    while i < with.len() {
+        let b = with.byte(i)
+        if b == '\\' && i + 1 < with.len() {
+            let n = with.byte(i + 1)
+            i += 2
+            if n >= '0' && n <= '9' { let g = (n - '0').to_u64(); if g < m.groups.len() { if m.groups[g] is .Some((x, y)) { add_cased(mut out, mut once, stay, t[x..y]) } }; continue }
+            match n { 'u' => once = 2, 'l' => once = 1, 'U' => stay = 4, 'L' => stay = 3, 'e' | 'E' => stay = 0, 'r' | 'n' => out.push("\n"), 't' => out.push("\t"), _ => { let from = i - 1; i = next(with, from); add_cased(mut out, mut once, stay, with[from..i]) } }
+            continue
+        }
+        if b == '&' { add_cased(mut out, mut once, stay, t[m.from..m.to]); i += 1; continue }
+        let to = next(with, i)
+        add_cased(mut out, mut once, stay, with[i..to])
+        i = to
+    }
+    out
+}
+
+priv fn exchange_all(mut v: Vim, mut e: bloodql.editor.Editor, first: u64, last: u64, rest_of: str) {
+    let what = ""
+    let with = ""
+    let flags = ""
+    if rest_of != "" {
+        let mark = rest_of.byte(0)
+        if mark == '\\' || (mark >= 'a' && mark <= 'z') { v.said = "Write it as s/old/new/."; stuck(mut v); return }
+        let (a, i) = part(rest_of, 1, mark)
+        let (b, k) = part(rest_of, i, mark)
+        what = a
+        with = b
+        flags = std.text.trim(rest_of[k..rest_of.len()]).clone()
+    } else { with = "~" }
+    if with == "~" { with = v.changed_to.clone() } else { v.changed_to = with.clone() }
+    if what == "" { what = v.search.clone() } else { v.search = what.clone() }
+    if what == "" { v.said = "There is nothing to look for yet."; stuck(mut v); return }
+    let plain = if std.text.contains(flags, "i") { true } else if std.text.contains(flags, "I") { false } else { v.plain_case(what) }
+    let p = bloodql.pattern.make(what, .Vim, plain) catch { bloodql.pattern.Wrong { why } => { v.said = why.clone(); stuck(mut v); return } }
+    v.lit = true
+    v.back = false
+    let every = std.text.contains(flags, "g")
+    let count_only = std.text.contains(flags, "n")
+    let t = e.text.clone()
+    let out = ""
+    let (from, end) = (bloodql.editor.line_at(t, first), ends(t, bloodql.editor.line_at(t, last)))
+    let at = from
+    let copied = from
+    let n = 0u64
+    let lines = 0u64
+    let seen = FAR
+    let ended = FAR
+    let place = 0u64
+    while at <= end {
+        let .Some(m) = p.find(t, at) else { break }
+        if m.from > end { break }
+        // Nothing fits once more right behind what was just found.
+        if m.from == m.to && m.from == ended && n > 0 { if m.from >= end { break }; at = next(t, m.from); continue }
+        ended = m.to
+        let line = starts(t, m.from)
+        if line != seen { lines += 1; seen = line }
+        n += 1
+        out.push(t[copied..m.from])
+        out.push(filled(with, t, m))
+        place = out.len()
+        // Text found over several lines may end behind the last one.
+        copied = m.to
+        // A line that was read to its end is done, even when nothing at all would fit there once more.
+        let stop_here = ends(t, m.to)
+        at = if !every { stop_here + 1 } else if m.to > m.from { m.to } else { next(t, m.to) }
+        if every && !p.lines && at >= stop_here { at = stop_here + 1 }
+    }
+    if n == 0 { if !std.text.contains(flags, "e") { v.said = "$what was not found."; stuck(mut v) }; return }
+    if count_only { v.said = "$n ${if n == 1 { "match" } else { "matches" }} on $lines ${if lines == 1 { "line" } else { "lines" }}."; return }
+    let stop = std.num.max<u64>(copied, end)
+    if copied < end { out.push(t[copied..end]) }
+    e.put(from, false)
+    e.exchange(from, stop, out)
+    let there = std.num.min<u64>(from + place, e.text.len())
+    e.put(rest(e.text, there), false)
+    if n > 1 { v.said = "$n changes on $lines ${if lines == 1 { "line" } else { "lines" }}." }
+}
+
+/// Does something on every line that fits, or on every other one.
+priv fn everywhere(mut v: Vim, mut e: bloodql.editor.Editor, first: u64, last: u64, rest_of: str, other: bool) {
+    if rest_of == "" { v.said = "Write it as g/what/command."; stuck(mut v); return }
+    let (what, i) = part(rest_of, 1, rest_of.byte(0))
+    if what == "" { what = v.search.clone() } else { v.search = what.clone() }
+    let what_then = rest_of[i..rest_of.len()].clone()
+    let p = bloodql.pattern.make(what, .Vim, v.plain_case(what)) catch { bloodql.pattern.Wrong { why } => { v.said = why.clone(); stuck(mut v); return } }
+    let visits: Vec<u64> = []
+    let at = bloodql.editor.line_at(e.text, first)
+    for _n in first..last + 1 {
+        let hit = match p.find(e.text, at) { .Some(m) => m.from <= ends(e.text, at) && !(m.from == ends(e.text, at) && m.to > m.from && false), .None => false }
+        if hit != other { visits.push(at) }
+        let end = ends(e.text, at)
+        if end >= e.text.len() { break }
+        at = end + 1
+    }
+    if visits.len() == 0 { v.said = "$what was not found."; stuck(mut v); return }
+    if e.trace.len() > 0 { follow(mut v, mut e) }
+    let want = v.want
+    v.visits = move visits
+    v.lit = true
+    let guard = 0u64
+    while v.visits.len() > 0 && guard < 1_000_000 {
+        guard += 1
+        let to = v.visits.remove(0) catch { _ => break }
+        let line = starts(e.text, std.num.min<u64>(to, e.text.len()))
+        e.put(line, false)
+        v.goal = .Some(want)
+        command(mut v, mut e, what_then)
+        if v.typing() { leave_all(mut v, mut e) }
+        if e.trace.len() > 0 { follow(mut v, mut e) }
+    }
+}
+
+priv fn leave_all(mut v: Vim, mut e: bloodql.editor.Editor) { typing(mut v, mut e, "<Esc>"); e.hold() }
+
+priv fn first_number(s: str) -> i64 {
+    let i = 0u64
+    while i < s.len() && !(s.byte(i) >= '0' && s.byte(i) <= '9') { i += 1 }
+    let to = i
+    while to < s.len() && s.byte(to) >= '0' && s.byte(to) <= '9' && to - i < 18 { to += 1 }
+    let n = std.num.parse_i64(s[i..to]) catch { _ => -1 }
+    if i > 0 && s.byte(i - 1) == '-' && n > 0 { -n } else { n }
+}
+
+priv fn order_lines(mut v: Vim, mut e: bloodql.editor.Editor, first: u64, last: u64, how: str) {
+    let (from, to) = (bloodql.editor.line_at(e.text, first), ends(e.text, bloodql.editor.line_at(e.text, last)))
+    let whole = e.text[from..to].clone()
+    let list = std.text.split(whole, "\n")
+    let by_number = std.text.contains(how, "n")
+    let plain = std.text.contains(how, "i")
+    let keyed: Vec<(i64, str, u64)> = []
+    for i in 0..list.len() { keyed.push((if by_number { first_number(list[i]) } else { 0 }, if by_number { "" } else if plain { std.text.lower(list[i]) } else { list[i].clone() }, i)) }
+    keyed.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } })
+    let out: Vec<str> = []
+    let down = std.text.contains(how, "!")
+    let once = std.text.contains(how, "u")
+    for k in 0..keyed.len() {
+        let one = list[keyed[if down { keyed.len() - 1 - k } else { k }].2].clone()
+        if once && out.len() > 0 { let was = out[out.len() - 1].clone(); if was == one || (plain && std.text.lower(was) == std.text.lower(one)) { continue } }
+        out.push(move one)
+    }
+    e.exchange(from, to, std.text.join(out, "\n"))
+    e.put(rest(e.text, from), false)
+    let _ = v.goal
+}
+
+/// Runs one line that was typed after a colon.
+/// Words for the rest of BloodQL.
+const APP: str = " tables data queries diagram schema boards agents settings sidebar reload find switch new enew tabnew tabe bn bnext tabn tabnext bp bprevious tabp tabprevious reopen stop "
+
+priv fn command(mut v: Vim, mut e: bloodql.editor.Editor, text: str) {
+    let line = std.text.trim_start(text).clone()
+    while std.text.starts_with(line, ":") { line = std.text.trim_start(line[1..line.len()]).clone() }
+    let i = 0u64
+    let here = bloodql.editor.line_of(e.text, e.caret)
+    let end = bloodql.editor.line_of(e.text, e.text.len())
+    let (first, last, given) = (here, here, 0u64)
+    if line.len() > 0 && line.byte(0) == '%' { first = 0; last = end; given = 2; i = 1 } else {
+        while true {
+            if address(mut v, e, line, i) is .Some((n, to)) { first = last; last = n; if given == 0 { first = n }; given += 1; i = to } else if v.said != "" { stuck(mut v); return }
+            if i < line.len() && (line.byte(i) == ',' || line.byte(i) == ';') { if given == 0 { given = 1 }; first = last; i += 1 } else { break }
+        }
+    }
+    if last > end || first > end {
+        // A number that is too large goes to the end, and nothing else can.
+        if i < line.len() && std.text.trim(line[i..line.len()]) != "" { v.said = "There is no line ${std.num.max<u64>(first, last) + 1}."; stuck(mut v); return }
+        last = end
+        first = std.num.min<u64>(first, end)
+    }
+    if first > last { let n = first; first = last; last = n }
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    let to = i
+    while to < line.len() && ((line.byte(to) >= 'a' && line.byte(to) <= 'z') || (line.byte(to) >= 'A' && line.byte(to) <= 'Z')) { to += 1 }
+    let name = line[i..to].clone()
+    // A pattern may follow right after one letter.
+    if to == i && i < line.len() && (line.byte(i) == '>' || line.byte(i) == '<' || line.byte(i) == '&') { to = i + 1; name = line[i..to].clone() }
+    let rest_of = line[to..line.len()].clone()
+    let word = std.text.trim(rest_of).clone()
+    let from = bloodql.editor.line_at(e.text, first)
+    let stop = ends(e.text, bloodql.editor.line_at(e.text, last))
+    e.hold()
+    v.want = v.goal ?? column(e.text, e.caret)
+    match name {
+        "" => { if given > 0 { jumped(mut v, e.caret); e.put(level(e.text, bloodql.editor.line_at(e.text, last), v.want), false) } else if word != "" { v.said = "$word is not a command here."; stuck(mut v) } }
+        "w" | "write" | "up" | "update" => v.effects.push(.Save)
+        "q" | "quit" | "close" | "clo" => v.effects.push(.Close)
+        "wq" | "x" | "xit" => { v.effects.push(.Save); v.effects.push(.Close) }
+        "run" => v.effects.push(.Run)
+        "runall" => v.effects.push(.RunAll)
+        "s" | "substitute" | "su" => exchange_all(mut v, mut e, first, last, rest_of)
+        "&" => exchange_all(mut v, mut e, first, last, "")
+        "g" | "global" => if std.text.starts_with(rest_of, "!") { everywhere(mut v, mut e, if given > 0 { first } else { 0 }, if given > 0 { last } else { end }, rest_of[1..rest_of.len()].clone(), true) } else { everywhere(mut v, mut e, if given > 0 { first } else { 0 }, if given > 0 { last } else { end }, rest_of, false) }
+        "v" | "vglobal" => everywhere(mut v, mut e, if given > 0 { first } else { 0 }, if given > 0 { last } else { end }, rest_of, true)
+        "d" | "delete" | "y" | "yank" => {
+            let what = e.text[from..stop].clone()
+            keep(mut v, word, what, .Lines, name == "d" || name == "delete")
+            // Taking it back goes to where the lines were.
+            if name == "d" || name == "delete" { e.put(level(e.text, from, v.want), false); cut_lines(mut e, from, stop, 0); e.put(rest(e.text, e.caret), false) }
+        }
+        "j" | "join" => { e.put(from, false); join(mut e, std.num.max<u64>(last - first, 1), !std.text.starts_with(word, "!")); e.put(rest(e.text, e.caret), false) }
+        ">" | "<" => { let by = 1u64; for k in 0..word.len() { if word.byte(k) == name.byte(0) { by += 1 } }; shift(mut v, mut e, from, stop, by, name == "<"); e.put(rest(e.text, bloodql.editor.line_at(e.text, last)), false) }
+        "m" | "move" | "t" | "co" | "copy" => {
+            let (target, top) = match address(mut v, e, word, 0) { .Some((n, _)) => (std.num.min<u64>(n, end), word == "0"), .None => { v.said = "Say after which line."; stuck(mut v); return } }
+            let what = e.text[from..stop].clone()
+            let copy = name == "t" || name == "co" || name == "copy"
+            let after = if top { 0 } else { ends(e.text, bloodql.editor.line_at(e.text, target)) }
+            if !copy && !top && target >= first && target <= last { if target != last { v.said = "Lines cannot move into themselves."; stuck(mut v) } ; return }
+            if copy {
+                if top { e.exchange(0, 0, "$what\n"); e.put(level(e.text, bloodql.editor.line_at(e.text, last - first), v.want), false) } else { e.exchange(after, after, "\n$what"); e.put(level(e.text, e.caret, v.want), false) }
+                return
+            }
+            let size = last - first + 1
+            let line_to = if top { 0 } else if target > last { target + 1 - size } else { target + 1 }
+            // Out first and then in again, so everything that remembers a place can follow.
+            if stop < e.text.len() { e.exchange(from, stop + 1, "") } else if from > 0 { e.exchange(from - 1, stop, "") } else { return }
+            if line_to > bloodql.editor.line_of(e.text, e.text.len()) { let end = e.text.len(); e.exchange(end, end, "\n$what") } else { let at = bloodql.editor.line_at(e.text, line_to); e.exchange(at, at, "$what\n") }
+            e.put(level(e.text, bloodql.editor.line_at(e.text, line_to + size - 1), v.want), false)
+        }
+        "norm" | "normal" => {
+            let keys = split_keys(if std.text.starts_with(rest_of, "!") { rest_of[1..rest_of.len()].clone() } else { rest_of.clone() }, "<leader>")
+            if keys.len() > 0 { if keys[0] == " " { let _ = keys.remove(0) catch { _ => return } } }
+            let marks: Vec<u64> = []
+            if given > 0 { let at = from; for _n in first..last + 1 { marks.push(at); at = std.num.min<u64>(ends(e.text, at) + 1, e.text.len()) } } else { marks.push(e.caret) }
+            // Its own lines first, and then the ones that wait outside.
+            let outer = v.visits.len()
+            for at in v.visits { marks.push(at) }
+            v.visits = move marks
+            while v.visits.len() > outer {
+                let at = v.visits.remove(0) catch { _ => break }
+                e.put(std.num.min<u64>(at, e.text.len()), false)
+                let all = keys.clone()
+                v.depth += 1
+                v.broke = false
+                for k in all { if v.broke { break }; press(mut v, mut e, k); e.hold() }
+                if v.typing() { press(mut v, mut e, "<Esc>"); e.hold() }
+                v.keys = []
+                v.depth -= 1
+            }
+            v.broke = false
+        }
+        "noh" | "nohlsearch" => v.lit = false
+        "u" | "undo" => { e.free(); let was = e.text.clone(); e.back(); landed(mut e, was, v.want) }
+        "red" | "redo" => { e.free(); let was = e.text.clone(); e.again(); landed(mut e, was, v.want) }
+        "sor" | "sort" => order_lines(mut v, mut e, if given > 0 { first } else { 0 }, if given > 0 { last } else { end }, word)
+        "k" | "mark" => { if word != "" { v.marks.insert(word.clone(), from) } }
+        "set" | "se" => { let why = set(mut v.options, word); if why != "" { v.said = why; stuck(mut v) } else { v.effects.push(.Changed) } }
+        _ => if among(APP, name) { v.effects.push(.App(name)) } else { v.said = "$name is not a command here."; stuck(mut v) }
+    }
+}
+
+/// Changes a setting the way Vim writes it. Gives back what is wrong, if anything.
+priv fn set(mut o: Options, text: str) -> str {
+    for one in std.text.split(text, " ") {
+        if one == "" { continue }
+        let (name, value) = match (try std.text.find(one, "=")).ok() { .Some(at) => (one[0..at].clone(), one[at + 1..one.len()].clone()), .None => (one.clone(), "") }
+        let on = !std.text.starts_with(name, "no")
+        let bare = if on { name.clone() } else { name[2..name.len()].clone() }
+        match bare {
+            "ignorecase" | "ic" => o.ignore_case = on
+            "smartcase" | "scs" => o.smart_case = on
+            "relativenumber" | "rnu" => o.relative = on
+            "clipboard" | "cb" => o.share = std.text.contains(value, "unnamed")
+            "timeoutlen" | "tm" => { let n = std.num.parse_u64(value) catch { _ => return "timeoutlen needs a number." }; o.wait = std.num.min<u64>(std.num.max<u64>(n, 50), 10_000) }
+            "shiftwidth" | "sw" | "tabstop" | "ts" | "softtabstop" | "sts" => { let n = std.num.parse_u64(value) catch { _ => return "$bare needs a number." }; if n >= 1 && n <= 16 { o.shift = n } }
+            // These are always so here.
+            "number" | "nu" | "hlsearch" | "hls" | "incsearch" | "is" | "expandtab" | "et" | "autoindent" | "ai" | "smartindent" | "si" | "compatible" | "cp" | "wrap" | "timeout" | "to" => ()
+            _ => return "$bare is not a setting here."
+        }
+    }
+    ""
+}
+
+/// Reads somebody's own keys and settings, written like a `.vimrc`. Gives back the lines it does not understand.
+pub fn read_file(text: str) -> (Options, Vec<(u64, str)>) {
+    let o = Options {}
+    let wrong: Vec<(u64, str)> = []
+    let lines = std.text.split(text, "\n")
+    for i in 0..lines.len() {
+        let line = std.text.trim(lines[i]).clone()
+        if line == "" || std.text.starts_with(line, "\"") { continue }
+        let words: Vec<str> = []
+        for w in std.text.split(line, " ") { if w != "" { words.push(w.clone()) } }
+        let name = words[0].clone()
+        if name == "set" { let why = set(mut o, line[3..line.len()]); if why != "" { wrong.push((i + 1, why)) }; continue }
+        if name == "let" {
+            let quoted = std.text.split(std.text.replace(line, "'", "\""), "\"")
+            if std.text.contains(line, "mapleader") && quoted.len() == 3 && quoted[1] != "" { let keys = split_keys(std.text.replace(quoted[1], "\\<", "<"), " "); o.leader = keys[0].clone(); continue }
+            wrong.push((i + 1, "Only mapleader can be set with let."))
+            continue
+        }
+        let modes: str = match name { "map" | "noremap" => "nv", "nmap" | "nnoremap" | "nn" | "nm" => "n", "imap" | "inoremap" | "ino" | "im" => "i", "vmap" | "vnoremap" | "xmap" | "xnoremap" | "vn" | "vm" => "v", _ => "" }
+        if modes == "" { wrong.push((i + 1, "$name is not known here.")); continue }
+        while words.len() > 1 && (words[1] == "<silent>" || words[1] == "<buffer>" || words[1] == "<nowait>") { let _ = words.remove(1) catch { _ => break } }
+        if words.len() < 3 { wrong.push((i + 1, "A key and what it does are both needed.")); continue }
+        // What it does may have spaces of its own.
+        let at = std.text.find(line, words[2]) catch { _ => 0 }
+        let first = std.text.find(line, words[1]) catch { _ => 0 }
+        let does = line[std.num.max<u64>(at, first + words[1].len() + 1)..line.len()].clone()
+        o.maps.push(Map { modes, keys: split_keys(words[1], o.leader), to: split_keys(std.text.trim_start(does), o.leader) })
+    }
+    (move o, move wrong)
+}

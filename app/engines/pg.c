@@ -229,10 +229,31 @@ static bool begin_read_only(Session *s, Result *r) {
     return ok;
 }
 
+// Runs a statement in the transaction that is open, or opens one. When it fails only it is undone.
+static bool by_hand(Session *s, Request *q, const Statement *st, Result *r) {
+    PGconn *c = s->conn;
+    bool control = controls(st->sql, 'p'), ours = !control && PQtransactionStatus(c) == PQTRANS_IDLE;
+    if (ours && !simple(s, r, "BEGIN")) return false;
+    bool marked = !ours && PQtransactionStatus(c) == PQTRANS_INTRANS;
+    if (marked && !simple(s, r, "SAVEPOINT bloodql")) return false;
+    bool ok = one(s, q, st, r);
+    if (PQstatus(c) != CONNECTION_OK) return ok;
+    PGTransactionStatusType state = PQtransactionStatus(c);
+    if (ours && !ok) simple(s, NULL, "ROLLBACK");
+    else if (marked && state == PQTRANS_INERROR) simple(s, NULL, "ROLLBACK TO SAVEPOINT bloodql");
+    // One of these may have taken the mark with it, or set another one after it.
+    if (marked && !control && state != PQTRANS_IDLE) simple(s, NULL, "RELEASE SAVEPOINT bloodql");
+    return ok;
+}
+
 static void attempt(Session *s, Request *q, Result *r) {
     PGconn *c = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0;
     bool wrapped = (q->flags & (BQL_READ_ONLY | BQL_ALL_OR_NOTHING)) != 0;
+    if (PQtransactionStatus(c) != PQTRANS_IDLE && !(q->flags & BQL_HAND)) {
+        result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
+        return;
+    }
     if (read ? !begin_read_only(s, r) : wrapped && !simple(s, r, "BEGIN")) return;
     bool ok = true;
     uint32_t i = 0;
@@ -247,7 +268,8 @@ static void attempt(Session *s, Request *q, Result *r) {
                 break;
             }
         }
-        ok = one(s, q, st, r);
+        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r) : one(s, q, st, r);
+        s->open = PQstatus(c) == CONNECTION_OK && PQtransactionStatus(c) != PQTRANS_IDLE && !wrapped;
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[160];
             snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
@@ -277,12 +299,15 @@ static void pg_run(Session *s, Request *q, Result *r) {
     bool fresh = false;
     if (PQstatus(s->conn) != CONNECTION_OK) {
         pg_close(s);
+        if (s->open) { result_undone(s, r); return; }
         if (!pg_open(s, r)) return;
         fresh = true;
     }
+    bool was = s->open;
     attempt(s, q, r);
     if (r->status != BQL_LOST) return;
     pg_close(s);
+    if (was || q->flags & BQL_HAND) { result_undone(s, r); return; }
     // A server that restarted closes idle connections. Reading again is always safe, writing is not.
     if (fresh || s->cancelled || !(q->flags & BQL_READ_ONLY)) return;
     r->status = BQL_OK;

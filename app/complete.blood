@@ -1,0 +1,388 @@
+/// What could come next in a query. It knows the tables, their columns and how they are linked, and reads
+/// the statement around the caret to say which of them fit there.
+namespace bloodql.complete
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Column, Table, View, Schema, Function, Keyword, Join, Alias }
+
+pub struct Item {
+    /// What is shown, what is written, and a few words beside it.
+    pub name: str
+    pub text: str
+    pub about: str = ""
+    pub sort: Sort = .Column
+}
+
+/// The words before the caret that an item replaces, and the items, best first.
+pub struct Offer { pub from: u64 = 0, pub items: Vec<Item> = [] }
+
+pub const MOST: u64 = 60
+
+/// A table that the statement reads, and the name it has there.
+priv struct Source { node: Option<u64>, table: str, alias: str }
+
+priv struct Word { text: str, from: u64, to: u64, part: bloodql.editor.Part }
+
+/// The words of a statement without its spaces and comments.
+priv fn words(sql: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.piece(sql, i, kind)
+        i = p.to
+        if p.part == .Comment || (p.part == .Plain && std.text.trim(sql[p.from..p.to]) == "") { continue }
+        out.push(Word { text: sql[p.from..p.to].clone(), from: p.from, to: p.to, part: p.part })
+    }
+    out
+}
+
+priv fn bare(name: str) -> str {
+    let n = name.len()
+    if n >= 2 && (name.byte(0) == '"' || name.byte(0) == '`') { name[1..n - 1].clone() } else { name.clone() }
+}
+
+priv fn is_name(w: Word) -> bool {
+    if w.part == .Name { return true }
+    if w.part != .Plain || w.text == "" { return false }
+    let c = w.text.byte(0)
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80
+}
+
+priv fn same(a: str, b: str) -> bool { a == b || std.text.lower(a) == std.text.lower(b) }
+
+priv fn is_word(w: Word, list: str) -> bool { w.part != .Name && w.part != .Text && std.text.contains(list, " ${std.text.lower(w.text)} ") }
+
+priv fn node_of(d: bloodql.diagram.Diagram, schema: str, name: str) -> Option<u64> {
+    for i in 0..d.nodes.len() { if same(d.nodes[i].name, name) && (schema == "" || same(d.nodes[i].schema, schema)) { return .Some(i) } }
+    .None
+}
+
+/// Every table after from, join, into and update, with its other name.
+priv fn sources(all: [Word], d: bloodql.diagram.Diagram) -> Vec<Source> {
+    let out: Vec<Source> = []
+    let i = 0u64
+    // In a from list a comma brings the next table.
+    let listing = false
+    while i < all.len {
+        let starts = is_word(all[i], " from join into update ")
+        if starts { listing = is_word(all[i], " from ") }
+        let more = listing && all[i].text == ","
+        if !starts && !more {
+            if all[i].part == .Keyword && !is_word(all[i], " as only lateral ") { listing = false }
+            i += 1
+            continue
+        }
+        i += 1
+        while i < all.len && is_word(all[i], " only lateral ") { i += 1 }
+        if i >= all.len || !is_name(all[i]) { continue }
+        let schema = ""
+        let table = bare(all[i].text)
+        while i + 2 < all.len && all[i + 1].text == "." && is_name(all[i + 2]) {
+            schema = move table
+            table = bare(all[i + 2].text)
+            i += 2
+        }
+        i += 1
+        let alias = ""
+        if i < all.len && is_word(all[i], " as ") { i += 1 }
+        if i < all.len && is_name(all[i]) { alias = bare(all[i].text); i += 1 }
+        out.push(Source { node: node_of(d, schema, table), table, alias })
+    }
+    out
+}
+
+/// How well a name fits what was typed. Nothing means that it does not. Lower is better.
+fn fits(name: str, typed: str) -> Option<u64> {
+    if typed == "" { return .Some(1) }
+    let n = std.text.lower(name)
+    if n == typed { return .Some(0) }
+    if std.text.starts_with(n, typed) { return .Some(1) }
+    // The start of a later word, so `date` finds `created_date`.
+    if std.text.contains(n, "_$typed") { return .Some(2) }
+    if typed.len() >= 2 && std.text.contains(n, typed) { return .Some(3) }
+    // First letters, so `ci` finds `customer_id`.
+    if typed.len() >= 2 {
+        let firsts = ""
+        for part in std.text.split(n, "_") { if part != "" { firsts.push(part[0..bloodql.editor.next(part, 0)]) } }
+        if std.text.starts_with(firsts, typed) { return .Some(4) }
+    }
+    .None
+}
+
+/// A name the way it has to be written. Only names that need it get quotes.
+fn written(kind: bloodql.db.Kind, name: str) -> str {
+    let plain = name != "" && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = c >= 'a' && c <= 'z' || c == '_' || c >= '0' && c <= '9' || (kind != .Postgres && c >= 'A' && c <= 'Z')
+        if !ok { plain = false }
+    }
+    if plain && bloodql.editor.piece(name, 0, kind).part != .Keyword { name.clone() } else { bloodql.catalog.name_in(kind, name) }
+}
+
+priv struct Found { score: u64, at: u64, item: Item }
+
+priv fn add(mut out: Vec<Found>, typed: str, group: u64, move item: Item) {
+    let .Some(score) = fits(item.name, typed) else { return }
+    for f in out { if f.item.sort == item.sort && f.item.text == item.text { return } }
+    out.push(Found { score: score * 100 + group * 10, at: out.len() + (if typed != "" && (item.sort == .Table || item.sort == .View) { std.text.char_count(item.name) * 100_000 } else { 0 }), item: move item })
+}
+
+const FUNCTIONS: str = "count sum avg min max coalesce nullif lower upper length trim substring replace concat round floor ceil abs now cast row_number rank dense_rank lag lead first_value last_value"
+const PG: str = "date_trunc to_char extract string_agg array_agg jsonb_agg json_build_object jsonb_build_object generate_series unnest greatest least split_part regexp_replace age percentile_cont gen_random_uuid"
+const MYSQL: str = "date_format date_add date_sub datediff group_concat ifnull json_extract json_arrayagg json_object greatest least curdate str_to_date timestampdiff substring_index"
+const SQLITE: str = "strftime date datetime julianday group_concat ifnull iif json_extract json_group_array printf instr random total"
+const CLICKHOUSE: str = "toDate toDateTime toStartOfDay toStartOfHour toStartOfMonth uniq uniqExact countIf sumIf avgIf quantile argMax argMin groupArray arrayJoin toString toInt64 formatDateTime dateDiff any topK if multiIf"
+const WORDS: str = "select from where join left inner on group by order having limit offset as and or not in is null like between exists distinct union all with case when then else end asc desc insert into values update set delete create table view index drop alter returning explain true false"
+
+/// Everything that fits at the caret. `asked` is when somebody pressed the keys for it, which also offers things when nothing was typed yet.
+pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagram, has: bloodql.catalog.Contents, asked: bool) -> Offer {
+    let empty = Offer { from: caret }
+    // Only the statement around the caret counts, and what is typed after it as well.
+    let (start, stop) = around(text, caret, kind)
+    let sql = text[start..stop].clone()
+    let here = caret - start
+    let all = words(sql, kind)
+    let before: Vec<Word> = []
+    for w in all {
+        if w.from < here && here <= w.to && (w.part == .Text || w.part == .Number) && !(here == w.to && w.part == .Number && false) { return move empty }
+        if w.to <= here || (w.from < here && w.to > here) { before.push(w.clone()) }
+    }
+    if in_comment(sql, here, kind) { return move empty }
+    // What was typed of the word at the caret.
+    let from = here
+    let typed = ""
+    if before.len() > 0 {
+        let last: view Word = before[before.len() - 1]
+        if last.from < here && last.to >= here && (is_name(last) || last.part == .Keyword) {
+            from = last.from
+            typed = std.text.lower(sql[last.from..here])
+            if last.part == .Name { typed = typed[1..typed.len()].clone() }
+            let _ = before.remove(before.len() - 1) catch { _ => return move empty }
+        }
+    }
+    let n = before.len()
+    let found: Vec<Found> = []
+    let read = sources(all, d)
+
+    if n > 0 && before[n - 1].text == "." {
+        // After a point come the columns of a table, or the tables of a schema.
+        if n < 2 || !is_name(before[n - 2]) { return move empty }
+        let owner = bare(before[n - 2].text)
+        let node: Option<u64> = .None
+        for s in read { if node is .None && same(s.alias, owner) { node = s.node } }
+        for s in read { if node is .None && same(s.table, owner) { node = s.node } }
+        if node is .None { node = node_of(d, "", owner) }
+        for o in has.objects { if o.form != .Other && same(o.schema, owner) { add(mut found, typed, 1, table_item(kind, o, false)) } }
+        if node is .Some(i) {
+            for f in d.nodes[i].fields { add(mut found, typed, 0, Item { name: f.name.clone(), text: written(kind, f.name), about: f.kind.clone() }) }
+        }
+        return sorted(move found, start + from)
+    }
+    if typed == "" && !asked { return move empty }
+
+    // The last word that says what belongs here.
+    let place = ""
+    let deep = 0i64
+    for back in 0..n {
+        let w: view Word = before[n - 1 - back]
+        if w.text == ")" { deep += 1; continue }
+        if w.text == "(" { if deep > 0 { deep -= 1 }; continue }
+        if deep > 0 { continue }
+        if is_word(w, " from join into update table on select where by having set and or using limit offset values returning view as when then else case ") { place = std.text.lower(w.text); break }
+    }
+    let just_after = n > 0 && std.text.lower(before[n - 1].text) == place
+    let comma = n > 0 && before[n - 1].text == ","
+    if just_after && place == "as" { return move empty }
+    if (place == "from" || place == "join" || place == "into" || place == "update" || place == "table" || place == "view") && (just_after || comma && place == "from") {
+        // Tables that are linked to the ones already here come first after a join.
+        for o in has.objects {
+            if o.form == .Other { continue }
+            let near = false
+            if place == "join" { if node_of(d, o.schema, o.name) is .Some(i) { near = linked(d, read, i) } }
+            add(mut found, typed, if near { 0 } else { 1 }, table_item(kind, o, true))
+        }
+        for schema in has.schemas { add(mut found, typed, 2, Item { name: schema.clone(), text: written(kind, schema), about: "schema", sort: .Schema }) }
+        for i in 0..all.len() {
+            // Names given in `with`.
+            if i + 1 < all.len() && is_name(all[i]) && is_word(all[i + 1], " as ") && i > 0 && (is_word(all[i - 1], " with recursive ") || (all[i - 1].text == "," && i + 2 < all.len() && all[i + 2].text == "(")) {
+                add(mut found, typed, 0, Item { name: bare(all[i].text), text: all[i].text.clone(), about: "with", sort: .Table })
+            }
+        }
+        if typed != "" { for w in ["select", "lateral", "only"] { add(mut found, typed, 5, Item { name: w.clone(), text: w.clone(), sort: .Keyword }) } }
+        return sorted(move found, start + from)
+    }
+    if place == "on" && just_after { joins(kind, d, read, all, typed, mut found) }
+    let several = read.len() > 1
+    for s in read {
+        let owner = if s.alias != "" { s.alias.clone() } else { s.table.clone() }
+        if s.node is .Some(i) {
+            for f in d.nodes[i].fields {
+                // The name of its table is written too when another table has the same column.
+                let twice = false
+                if several { for o in read { if o.node is .Some(k) { if k != i { for g in d.nodes[k].fields { if g.name == f.name { twice = true } } } } } }
+                let name = written(kind, f.name)
+                add(mut found, typed, 1, Item { name: f.name.clone(), text: if twice || (several && place == "on") { "${written(kind, owner)}.$name" } else { name.clone() }, about: if several { "$owner, ${f.kind}" } else { f.kind.clone() } })
+            }
+        }
+        if several || s.alias != "" { add(mut found, typed, 2, Item { name: owner.clone(), text: written(kind, owner), about: if s.alias != "" { s.table.clone() } else { "" }, sort: .Alias }) }
+    }
+    if typed != "" || asked {
+        for name in std.text.split("$FUNCTIONS ${match kind { .MySql => MYSQL, .Sqlite => SQLITE, .ClickHouse => CLICKHOUSE, _ => PG }}", " ") {
+            add(mut found, typed, 3, Item { name: name.clone(), text: "$name(", sort: .Function })
+        }
+        for o in has.objects { if o.kind == "function" || o.kind == "aggregate" { add(mut found, typed, 4, Item { name: o.name.clone(), text: "${written(kind, o.name)}(", about: o.detail.clone(), sort: .Function }) } }
+        for w in std.text.split(WORDS, " ") { add(mut found, typed, 3, Item { name: w.clone(), text: w.clone(), sort: .Keyword }) }
+        // With no table chosen yet, every column there is may be meant.
+        if read.len() == 0 && typed.len() >= 2 {
+            for o in has.objects { if o.form != .Other { add(mut found, typed, 5, table_item(kind, o, true)) } }
+            for i in 0..d.nodes.len() { for f in d.nodes[i].fields { if found.len() < 400 { add(mut found, typed, 5, Item { name: f.name.clone(), text: written(kind, f.name), about: d.nodes[i].name.clone() }) } } }
+        }
+    }
+    let out = sorted(move found, start + from)
+    // Nothing to offer when the word is already complete.
+    if out.items.len() == 1 && std.text.lower(out.items[0].text) == typed { return move empty }
+    if !asked && out.items.len() > 0 && out.items[0].sort == .Keyword && out.items[0].name == typed { return move empty }
+    out
+}
+
+/// The statement the caret is in. It reaches to the semicolon after it, or the end.
+priv fn around(text: str, caret: u64, kind: bloodql.db.Kind) -> (u64, u64) {
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let p = bloodql.editor.rough(text, i, kind)
+        i = p.to
+        if p.part == .Plain && text.byte(p.from) == ';' { if p.from >= caret { return (start, p.from) } else { start = p.to } }
+    }
+    (start, text.len())
+}
+
+priv fn in_comment(sql: str, here: u64, kind: bloodql.db.Kind) -> bool {
+    let i = 0u64
+    while i < here {
+        let p = bloodql.editor.rough(sql, i, kind)
+        if p.part == .Comment && p.from < here && (here < p.to || (here == p.to && (p.to == sql.len() || sql.byte(p.from) == '-'))) { return true }
+        i = p.to
+    }
+    false
+}
+
+priv fn table_item(kind: bloodql.db.Kind, o: bloodql.catalog.Object, whole: bool) -> Item {
+    // The usual schema needs no name before it.
+    let usual = !whole || o.schema == "" || o.schema == "public"
+    let name = written(kind, o.name)
+    Item { name: o.name.clone(), text: if usual { name.clone() } else { "${written(kind, o.schema)}.$name" }, about: if usual { "" } else { o.schema.clone() }, sort: if o.form == .View { .View } else { .Table } }
+}
+
+priv fn linked(d: bloodql.diagram.Diagram, read: [Source], node: u64) -> bool {
+    for l in d.links { for s in read { if s.node is .Some(k) { if (l.from == node && l.to == k) || (l.to == node && l.from == k) { return true } } } }
+    false
+}
+
+/// Whole conditions for a join, from the foreign keys between its table and the ones before.
+priv fn joins(kind: bloodql.db.Kind, d: bloodql.diagram.Diagram, read: [Source], all: [Word], typed: str, mut found: Vec<Found>) {
+    let _ = all
+    for b in 1..read.len {
+        for a in 0..b {
+            let .Some(right) = read[b].node else { continue }
+            let .Some(left) = read[a].node else { continue }
+            for l in d.links {
+                let (from, to) = if l.from == right && l.to == left { (b, a) } else if l.from == left && l.to == right { (a, b) } else { continue }
+                let one = owner_of(kind, read[from], d.nodes[l.from].fields[l.field].name)
+                let two = owner_of(kind, read[to], d.nodes[l.to].fields[l.target].name)
+                let whole = "$one = $two"
+                add(mut found, typed, 0, Item { name: whole.clone(), text: whole.clone(), sort: .Join })
+            }
+        }
+    }
+}
+
+priv fn owner_of(kind: bloodql.db.Kind, s: Source, column: str) -> str { "${written(kind, if s.alias != "" { s.alias } else { s.table })}.${written(kind, column)}" }
+
+priv fn sorted(move found: Vec<Found>, from: u64) -> Offer {
+    let out = Offer { from }
+    // A few hundred at most, so picking the best again and again is quick.
+    let scores: Vec<(u64, u64, u64)> = []
+    for i in 0..found.len() { scores.push((found[i].score, found[i].at, i)) }
+    while out.items.len() < MOST && scores.len() > 0 {
+        let best = 0u64
+        for i in 1..scores.len() { if scores[i].0 < scores[best].0 || (scores[i].0 == scores[best].0 && scores[i].1 < scores[best].1) { best = i } }
+        out.items.push(found[scores[best].2].item.clone())
+        let _ = scores.remove(best) catch { _ => break }
+    }
+    out
+}
+
+priv fn field(name: str, kind: str, primary: bool) -> bloodql.diagram.Field { bloodql.diagram.Field { name: name.clone(), kind: kind.clone(), nullable: false, primary, unique: false, linked: false } }
+
+priv fn shop() -> (bloodql.diagram.Diagram, bloodql.catalog.Contents) {
+    let d = bloodql.diagram.Diagram {}
+    d.nodes.push(bloodql.diagram.Node { schema: "public", name: "customers", fields: [field("id", "int8", true), field("name", "text", false), field("created_at", "date", false)] })
+    d.nodes.push(bloodql.diagram.Node { schema: "public", name: "orders", fields: [field("id", "int8", true), field("customer_id", "int8", false), field("total", "numeric", false), field("Odd Name", "text", false)] })
+    d.nodes.push(bloodql.diagram.Node { schema: "audit", name: "changes", fields: [field("id", "int8", true), field("who", "text", false)] })
+    d.links.push(bloodql.diagram.Link { from: 1, field: 1, to: 0, target: 0 })
+    let has = bloodql.catalog.Contents { schemas: ["public", "audit"] }
+    for (schema, name) in [("public", "coupons"), ("public", "customers"), ("public", "orders"), ("audit", "changes")] { has.objects.push(bloodql.catalog.Object { schema: schema.clone(), name: name.clone(), kind: "table" }) }
+    (move d, move has)
+}
+
+/// The first things offered where the bar is.
+priv fn offered(marked: str, asked: bool, most: u64) -> str {
+    let (d, has) = shop()
+    let caret = std.text.find(marked, "|") catch { _ => marked.len() }
+    let text = "${marked[0..caret]}${if caret < marked.len() { marked[caret + 1..marked.len()] } else { "" }}"
+    let o = at(.Postgres, text, caret, d, has, asked)
+    let names: Vec<str> = []
+    for i in 0..o.items.len() { if i < most { names.push(o.items[i].text.clone()) } }
+    std.text.join(names, ", ")
+}
+
+test "COMPLETE-01 tables come after from and columns after select" {
+    assert offered("select * from |", true, 9) == "coupons, customers, orders, audit.changes, public, audit"
+    assert offered("select * from cu|", false, 3) == "customers"
+    assert offered("select na| from customers", false, 1) == "name"
+    assert offered("select id, | from customers", true, 3) == "id, name, created_at"
+    assert offered("select * from customers where cr|", false, 1) == "created_at"
+    assert offered("select * from customers c where c.|", false, 9) == "id, name, created_at"
+    assert offered("select * from customers c where c.n|", false, 9) == "name"
+    assert offered("select o.| from customers c join orders o on true", false, 9) == "id, customer_id, total, \"Odd Name\""
+    assert offered("select * from audit.|", false, 9) == "changes"
+    assert offered("select * from audit.changes where w|", false, 1) == "who"
+    assert offered("insert into or|", false, 1) == "orders"
+    assert offered("update customers set na|", false, 1) == "name"
+    assert offered("select * from customers, or|", false, 1) == "orders"
+    assert offered("with late as (select 1) select * from la|", false, 1) == "late"
+}
+
+test "COMPLETE-02 a join offers its linked tables first and writes its condition" {
+    assert offered("select * from customers c join |", true, 2) == "orders, coupons"
+    assert offered("select * from customers c join orders o on |", true, 1) == "o.customer_id = c.id"
+    assert offered("select * from orders join customers on |", true, 1) == "orders.customer_id = customers.id"
+    assert offered("select * from customers c join orders o on o.|", false, 2) == "id, customer_id"
+    // A column both tables have is written with its table.
+    assert offered("select i| from customers c join orders o on true", false, 2) == "c.id, o.id"
+}
+
+test "COMPLETE-03 nothing is offered inside texts and comments, or when nothing was typed" {
+    for text in ["select 'na| from customers", "select 1 -- na|", "select /* na| */ 1", "select |", "select * from customers;|", "|", "select 12|", "select name as |", "x.|"] { assert "$text ${offered(text, false, 3)}" == "$text " }
+}
+
+test "COMPLETE-04 parts of names and first letters find them too" {
+    assert offered("select * from customers where at|", false, 1) == "created_at"
+    assert offered("select * from orders where ci|", false, 1) == "customer_id"
+    assert offered("select * from orders where odd|", false, 1) == "\"Odd Name\""
+    assert offered("select 1; select to| from orders; select 2", false, 1) == "total"
+    assert offered("sel|", false, 1) == "select"
+    assert offered("select cou| from orders", false, 1) == "count("
+}
+
+test "COMPLETE-05 a large database answers in a moment" {
+    let (d, has) = shop()
+    for i in 0..5000 {
+        d.nodes.push(bloodql.diagram.Node { schema: "public", name: "table_$i", fields: [field("id", "int8", true), field("column_$i", "text", false)] })
+        has.objects.push(bloodql.catalog.Object { schema: "public", name: "table_$i", kind: "table" })
+    }
+    let o = at(.Postgres, "select * from table_49", 22, d, has, false)
+    assert o.items.len() == MOST && o.items[0].text == "table_49"
+}

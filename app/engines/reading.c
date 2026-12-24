@@ -107,3 +107,14 @@ const char *reaches_out(const char *sql, char engine) {
     }
     return NULL;
 }
+
+bool controls(const char *sql, char engine) {
+    static const char *const words[] = { "begin", "commit", "end", "rollback", "abort", "savepoint", "release", "start", NULL };
+    const char *p = over_space(sql, engine);
+    size_t n = 0;
+    while (inner(p[n])) n++;
+    if (!named(p, n, words)) return false;
+    if (n != 5 || strncasecmp(p, "start", 5) != 0) return true;
+    p = over_space(p + n, engine);
+    return strncasecmp(p, "transaction", 11) == 0;
+}

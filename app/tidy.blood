@@ -1,0 +1,396 @@
+/// Lays SQL out in lines. It only ever changes spaces, line breaks, and the letters of keywords when somebody
+/// wants that, and gives the text back as it was when anything else would come out different.
+namespace bloodql.tidy
+
+@derive(Copy, Eq)
+pub enum Case { Keep, Small, Capital }
+
+pub struct Style {
+    pub case: Case = .Keep
+    pub indent: u64 = 2
+    /// How long a line may be before it is broken up.
+    pub wide: u64 = 80
+    /// Commas at the start of a line, instead of at the end.
+    pub before: bool = false
+    pub kind: bloodql.db.Kind = .Postgres
+}
+
+/// One word, sign or text, and how it stood in the original.
+priv struct Tok { text: str, part: bloodql.editor.Part, spaced: bool, breaks: u64, low: str }
+
+priv fn is_sign(b: u8) -> bool { b == '<' || b == '>' || b == '=' || b == '!' || b == '|' || b == '&' || b == '+' || b == '-' || b == '/' || b == '*' || b == '%' || b == '^' || b == '~' || b == '@' || b == '#' || b == '?' || b == ':' }
+
+priv fn tokens(sql: str, kind: bloodql.db.Kind) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i = 0u64
+    let spaced = false
+    let breaks = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.piece(sql, i, kind)
+        let b = sql.byte(i)
+        let to = p.to
+        if p.part == .Plain && b <= ' ' { if b == '\n' { breaks += 1 }; spaced = true; i = to; continue }
+        if p.part == .Plain && is_sign(b) {
+            while to < sql.len() && is_sign(sql.byte(to)) && bloodql.editor.piece(sql, to, kind).part == .Plain { to += 1 }
+            // The minus of `= -1` is a sign of its own.
+            if to - i > 1 && (sql.byte(to - 1) == '-' || sql.byte(to - 1) == '+') {
+                let odd = false
+                for k in i..to { let c = sql.byte(k); if !(c == '=' || c == '<' || c == '>' || c == '+' || c == '-' || c == '*' || c == '/') { odd = true } }
+                if !odd { to -= 1 }
+            }
+            // A name for a value that is sent along, like :day or @day, is one word with its sign.
+            if (b == ':' || b == '@') && to < sql.len() && bloodql.editor.is_word(sql.byte(to)) && !(b == ':' && to - i == 2) && (spaced || i == 0 || !bloodql.editor.is_word(sql.byte(i - 1))) && !(i > 0 && (sql.byte(i - 1) == ']' || sql.byte(i - 1) == '[')) { to = bloodql.editor.rough(sql, to, kind).to }
+        }
+        // ClickHouse writes values that are sent along as {name:Type}, and whole objects the same way.
+        if p.part == .Plain && b == '{' { let k = to; while k < sql.len() && sql.byte(k) != '}' && sql.byte(k) != '\'' && sql.byte(k) != '\n' { k += 1 }; if k < sql.len() && sql.byte(k) == '}' { to = k + 1 } }
+        let text = std.text.trim_end(sql[i..to]).clone()
+        let low = if p.part == .Keyword || p.part == .Plain { std.text.lower(text) } else { "" }
+        out.push(Tok { text: move text, part: p.part, spaced, breaks, low: move low })
+        spaced = false
+        breaks = 0
+        i = to
+    }
+    out
+}
+
+priv fn among(list: str, w: str) -> bool { w != "" && std.text.contains(list, " $w ") }
+
+/// Words that start a new line of a statement.
+priv const CLAUSES: str = " select from where group order having limit offset union intersect except window set values returning on join left right inner full cross natural prewhere settings format qualify fetch insert update delete with using sample "
+priv const JOINS: str = " join left right inner full cross natural asof straight_join global semi anti any array outer "
+
+/// Whether a space belongs between two neighbours.
+priv fn gap(all: [Tok], i: u64) -> bool {
+    if i == 0 { return false }
+    let a: view Tok = all[i - 1]
+    let b: view Tok = all[i]
+    let x: view str = a.text
+    let y: view str = b.text
+    if y == "," || y == ";" || y == ")" || y == "]" || x == "(" || x == "[" { return false }
+    if x == "." || y == "." || x == "::" || y == "::" { return false }
+    if x == "," || x == ";" { return true }
+    if y == "[" || y == "{" { return b.spaced }
+    if y == "(" {
+        if a.part == .Keyword && among(" in and or not where on as select from by values when then else having exists any all over filter using union except intersect case between like ilike join is set with returning limit ", a.low) { return true }
+        return b.spaced
+    }
+    let sign_x = a.part == .Plain && is_sign(x.byte(0)) && x.len() < 4
+    let sign_y = b.part == .Plain && is_sign(y.byte(0)) && y.len() < 4
+    if sign_x || sign_y {
+        let s: view str = if sign_y { y } else { x }
+        // These can mean something else when a space moves, or are read easier the way they were written.
+        let plain = s == "=" || s == "<" || s == ">" || s == "<=" || s == ">=" || s == "<>" || s == "!=" || s == "||" || s == "+" || s == "-" || s == "*" || s == "/" || s == ":="
+        if !plain { return b.spaced }
+        if sign_y {
+            // A star right after its bracket or a keyword, as in count(*) and select *.
+            return true
+        }
+        if s == "-" || s == "+" {
+            // It belongs to the number when it follows another sign, a comma, a bracket or a keyword.
+            let first = i < 2 || all[i - 2].text == "(" || all[i - 2].text == "," || all[i - 2].text == "[" || all[i - 2].part == .Keyword || (all[i - 2].part == .Plain && is_sign(all[i - 2].text.byte(0)))
+            if first || (a.spaced && !b.spaced) { return b.spaced }
+        }
+        return true
+    }
+    if a.part == .Comment || b.part == .Comment { return true }
+    // Two pieces that stood together, such as N'text' or 5e3, stay together.
+    b.spaced || (a.part == .Keyword && b.part == .Keyword)
+}
+
+priv fn word(t: Tok, s: Style) -> str { if t.part != .Keyword { t.text.clone() } else { match s.case { .Keep => t.text.clone(), .Small => t.low.clone(), .Capital => std.text.upper(t.text) } } }
+
+priv fn is_line(t: Tok) -> bool { t.part == .Comment && !std.text.starts_with(t.text, "/*") }
+
+/// All of a part in one line, or nothing when a comment does not allow it or it is too long.
+priv fn flat(all: [Tok], from: u64, to: u64, s: Style, room: u64) -> Option<str> {
+    let out = ""
+    for i in from..to {
+        if is_line(all[i]) || std.text.contains(all[i].text, "\n") { return .None }
+        if i > from && gap(all, i) { out.push(" ") }
+        out.push(word(all[i], s))
+        if out.len() > room { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn pad(n: u64) -> str { let out = ""; for _i in 0..n { out.push(" ") }; out }
+
+/// Where the bracket that opens at `at` closes, or the end.
+priv fn close_of(all: [Tok], at: u64, to: u64) -> u64 {
+    let deep = 0u64
+    for i in at..to {
+        if all[i].part != .Plain { continue }
+        let t: view str = all[i].text
+        if t == "(" || t == "[" { deep += 1 }
+        if t == ")" || t == "]" { if deep <= 1 { return i }; deep -= 1 }
+    }
+    to
+}
+
+priv struct Out { text: str = "", column: u64 = 0 }
+
+priv fn Out.add(mut o: Out, text: str) {
+    o.text.push(text)
+    let k = text.len()
+    while k > 0 && text.byte(k - 1) != '\n' { k -= 1 }
+    let n = bloodql.editor.letters(text, k, text.len())
+    o.column = if k > 0 { n } else { o.column + n }
+}
+
+priv fn Out.line(mut o: Out, deep: u64) {
+    // Never more than one break in a row, and no spaces at the end of a line.
+    while std.text.ends_with(o.text, " ") { let kept = o.text[0..o.text.len() - 1].clone(); o.text = move kept }
+    if o.text != "" && !std.text.ends_with(o.text, "\n") { o.text.push("\n") }
+    o.text.push(pad(deep))
+    o.column = deep
+}
+
+/// Writes neighbours one after the other. Brackets that do not fit are opened up.
+priv fn run(mut o: Out, all: [Tok], from: u64, to: u64, deep: u64, s: Style) {
+    let i = from
+    let forced = false
+    while i < to {
+        let t: view Tok = all[i]
+        if forced { o.line(deep + s.indent) } else if i > from && gap(all, i) { o.add(" ") }
+        forced = false
+        if t.part == .Plain && (t.text == "(" || t.text == "[") {
+            let end = close_of(all, i, to)
+            let room = if o.column + 2 < s.wide { s.wide - o.column } else { 0 }
+            if flat(all, i, std.num.min<u64>(end + 1, to), s, room) is .Some(line) { o.add(line); i = end + 1; continue }
+            if end >= to || end == i + 1 { o.add(t.text); i += 1; continue }
+            o.add(t.text)
+            inside(mut o, all, i + 1, end, deep + s.indent, s)
+            o.line(deep)
+            o.add(all[end].text)
+            i = end + 1
+            continue
+        }
+        if t.low == "case" && t.part == .Keyword {
+            let end = case_end(all, i, to)
+            let room = if o.column + 2 < s.wide { s.wide - o.column } else { 0 }
+            if end < to && flat(all, i, end + 1, s, room) is .None {
+                o.add(word(t, s))
+                let k = i + 1
+                let start = k
+                let level = 0u64
+                while k < end {
+                    if all[k].low == "case" { level += 1 }
+                    if all[k].low == "end" && level > 0 { level -= 1 }
+                    if level == 0 && k > start && (all[k].low == "when" || all[k].low == "else") && plain_level(all, i + 1, k) { if start > i + 1 { o.line(deep + s.indent) } else if !(all[start].low == "when") { o.add(" ") } else { o.line(deep + s.indent) }; run(mut o, all, start, k, deep + s.indent, s); start = k }
+                    k += 1
+                }
+                if start < end { o.line(deep + s.indent); run(mut o, all, start, end, deep + s.indent, s) }
+                o.line(deep)
+                o.add(word(all[end], s))
+                i = end + 1
+                continue
+            }
+        }
+        o.add(word(t, s))
+        if is_line(t) { forced = i + 1 < to }
+        i += 1
+    }
+}
+
+/// Whether no bracket is open between two places.
+priv fn plain_level(all: [Tok], from: u64, to: u64) -> bool {
+    let deep = 0i64
+    for i in from..to { if all[i].part == .Plain { if all[i].text == "(" || all[i].text == "[" { deep += 1 }; if all[i].text == ")" || all[i].text == "]" { deep -= 1 } } }
+    deep == 0
+}
+
+priv fn case_end(all: [Tok], at: u64, to: u64) -> u64 {
+    let deep = 0u64
+    for i in at..to { if all[i].part == .Keyword { if all[i].low == "case" { deep += 1 }; if all[i].low == "end" { deep -= std.num.min<u64>(deep, 1); if deep == 0 { return i } } } }
+    to
+}
+
+/// What stands between brackets that did not fit on one line.
+priv fn inside(mut o: Out, all: [Tok], from: u64, to: u64, deep: u64, s: Style) {
+    let k = from
+    while k < to && all[k].part == .Comment { k += 1 }
+    if k < to && all[k].part == .Keyword && among(" select with insert update delete ", all[k].low) { statement(mut o, all, from, to, deep, s) } else { o.line(deep); list(mut o, all, from, to, deep, s) }
+}
+
+/// Parts between commas, each on a line of its own.
+priv fn list(mut o: Out, all: [Tok], from: u64, to: u64, deep: u64, s: Style) {
+    let i = from
+    let first = true
+    while i < to {
+        let k = i
+        while k < to && !(all[k].part == .Plain && all[k].text == ",") { k = if all[k].part == .Plain && (all[k].text == "(" || all[k].text == "[") { close_of(all, k, to) + 1 } else { k + 1 } }
+        k = std.num.min<u64>(k, to)
+        if !first { o.line(deep) }
+        if s.before && !first { o.add(", ") }
+        conditions(mut o, all, i, k, deep, s)
+        // A comment behind the comma belongs to what stands before it.
+        let next = k + 1
+        if k < to && !s.before { o.add(",") }
+        while next < to && all[next].part == .Comment && all[next].breaks == 0 && !s.before { o.add(" "); o.add(all[next].text); next += 1 }
+        i = next
+        first = false
+    }
+}
+
+/// Breaks before every `and` and `or` when it is too long for one line.
+priv fn conditions(mut o: Out, all: [Tok], from: u64, to: u64, deep: u64, s: Style) {
+    if flat(all, from, to, s, if o.column < s.wide { s.wide - o.column } else { 0 }) is .Some(line) { o.add(line); return }
+    let i = from
+    let start = from
+    let between = false
+    let level = 0u64
+    while i < to {
+        let t: view Tok = all[i]
+        if t.part == .Plain && (t.text == "(" || t.text == "[") { i = close_of(all, i, to) + 1; continue }
+        if t.part == .Keyword {
+            if t.low == "case" { level += 1 }
+            if t.low == "end" && level > 0 { level -= 1 }
+            if t.low == "between" { between = true }
+            if level == 0 && (t.low == "and" || t.low == "or") {
+                if t.low == "and" && between { between = false } else if i > start { run(mut o, all, start, i, deep, s); o.line(deep + s.indent); start = i }
+            }
+        }
+        i += 1
+    }
+    run(mut o, all, start, to, deep, s)
+}
+
+/// The words a clause starts with, such as `group by` and `left outer join`, as where they end.
+priv fn opening(all: [Tok], at: u64, to: u64) -> u64 {
+    let w = all[at].low.clone()
+    let i = at + 1
+    let more = match w {
+        "group" | "order" => " by "
+        "union" | "intersect" | "except" => " all distinct "
+        "insert" => " into overwrite ignore or replace "
+        "delete" => " from "
+        "with" => " recursive totals "
+        "select" => " distinct all "
+        "fetch" => " first next "
+        _ => ""
+    }
+    if among(JOINS, w) { while i < to && all[i].part == .Keyword && (among(JOINS, all[i].low) || all[i].low == "lateral") { i += 1 }; return i }
+    while i < to && among(more, all[i].low) { i += 1 }
+    i
+}
+
+/// Whether a clause starts here, and not a function such as left() or the from inside of extract().
+priv fn starts_clause(all: [Tok], i: u64, from: u64, to: u64, change: bool) -> bool {
+    let t: view Tok = all[i]
+    if t.part != .Keyword || !(among(CLAUSES, t.low) || among(JOINS, t.low)) { return false }
+    if i > from { if all[i - 1].text == "." { return false } }
+    let next = if i + 1 < to { all[i + 1].text.clone() } else { "" }
+    let before = if i > from { all[i - 1].low.clone() } else { "" }
+    if (t.low == "left" || t.low == "right" || t.low == "any" || t.low == "array" || t.low == "format" || t.low == "full" || t.low == "global" || t.low == "outer" || t.low == "semi" || t.low == "anti" || t.low == "asof") {
+        let k = i + 1
+        while k < to && all[k].part == .Keyword && among(JOINS, all[k].low) && all[k].low != "join" { k += 1 }
+        if t.low == "format" { return i > from && i + 2 >= to }
+        return k < to && all[k].low == "join"
+    }
+    if t.low == "from" && before == "distinct" && i >= from + 2 { return all[i - 2].low != "is" && all[i - 2].low != "not" }
+    if t.low == "from" && before == "delete" { return false }
+    if t.low == "on" && among(" distinct delete update conflict ", before) { return false }
+    if (t.low == "update" || t.low == "delete") && among(" for do on key then no ", before) { return false }
+    if t.low == "set" && among(" do default null ", before) { return false }
+    if t.low == "with" { return i == from || next != "time" && !among(" timestamp time ", before) && (before == "" || all[i - 1].text == ")" || !change && among(" as ", before)) }
+    if t.low == "values" { return next == "(" }
+    if t.low == "using" { return change && next != "(" }
+    if t.low == "set" { return change || i == from }
+    true
+}
+
+/// A whole statement, one clause to a line.
+priv fn statement(mut o: Out, all: [Tok], from: u64, to: u64, deep: u64, s: Style) {
+    let change = from < to && among(" update insert delete merge ", all[from].low)
+    let i = from
+    while i < to {
+        // Comments between clauses keep a line of their own.
+        if all[i].part == .Comment {
+            let apart = i == from || all[i].breaks > 0
+            if apart { o.line(deep) } else { o.add(" ") }
+            o.add(all[i].text)
+            i += 1
+            continue
+        }
+        let end = if starts_clause(all, i, from, to, change) { opening(all, i, to) } else { i }
+        // Where the next clause starts.
+        let k = std.num.max<u64>(end, i + 1)
+        if end == i && all[i].part == .Plain && (all[i].text == "(" || all[i].text == "[") { k = std.num.min<u64>(close_of(all, i, to) + 1, to) }
+        while k < to {
+            if all[k].part == .Plain && (all[k].text == "(" || all[k].text == "[") { k = std.num.min<u64>(close_of(all, k, to) + 1, to); continue }
+            if all[k].low == "case" { k = std.num.min<u64>(case_end(all, k, to) + 1, to); continue }
+            if starts_clause(all, k, from, to, change) { break }
+            // A comment with a line of its own before the next clause belongs to that clause.
+            if all[k].part == .Comment && all[k].breaks > 0 { let n = k; while n < to && all[n].part == .Comment { n += 1 }; if n == to || starts_clause(all, n, from, to, change) { break } }
+            k += 1
+        }
+        let first = all[i].low.clone()
+        if first == "on" && i + 1 < to { if all[i + 1].low == "conflict" || all[i + 1].low == "duplicate" { first = "" } }
+        // The condition of a join stands behind it when there is room.
+        let joined = first == "on" && flat(all, i, k, s, if o.column + 1 < s.wide { s.wide - o.column - 1 } else { 0 }) is .Some(_)
+        if joined { o.add(" ") } else { o.line(if first == "on" { deep + s.indent } else { deep }) }
+        if flat(all, i, k, s, if o.column < s.wide { s.wide - o.column } else { 0 }) is .Some(line) { o.add(line); i = k; continue }
+        if end == i { conditions(mut o, all, i, k, deep, s); i = k; continue }
+        run(mut o, all, i, end, deep, s)
+        if first == "select" && end < k && all[end].low == "on" { let past = close_of(all, end, k) + 1; o.add(" "); run(mut o, all, end, std.num.min<u64>(past, k), deep, s); end = std.num.min<u64>(past, k) }
+        if among(" select group order set returning values window ", first) { if end < k { o.line(deep + s.indent); list(mut o, all, end, k, deep + s.indent, s) } } else if first == "with" { if end < k { o.add(" "); tables(mut o, all, end, k, deep, s) } } else if end < k {
+            o.add(" ")
+            conditions(mut o, all, end, k, deep, s)
+        }
+        i = k
+    }
+}
+
+/// The tables of a `with`, each starting on a line of its own.
+priv fn tables(mut o: Out, all: [Tok], from: u64, to: u64, deep: u64, s: Style) { list(mut o, all, from, to, deep, s) }
+
+/// Everything that has to stay the same, without spaces and in small letters where letters do not count.
+priv fn essence(sql: str, kind: bloodql.db.Kind) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tokens(sql, kind) { out.push(if t.part == .Keyword { t.low.clone() } else { t.text.clone() }) }
+    out
+}
+
+/// One statement in lines. The text as it was when it holds something that is not understood.
+priv fn one(sql: str, s: Style) -> str {
+    let all = tokens(sql, s.kind)
+    if all.len() == 0 { return sql.clone() }
+    let k = 0u64
+    while k < all.len() && all[k].part == .Comment { k += 1 }
+    // Procedures, triggers and scripts have an order of their own.
+    if k == all.len() || !among(" select with insert update delete values explain merge replace ( ", if all[k].text == "(" { "(" } else { all[k].low }) { return sql.clone() }
+    let o = Out {}
+    statement(mut o, all, 0, all.len(), 0, s)
+    let out = std.text.trim(o.text).clone()
+    if essence(out, s.kind) == essence(sql, s.kind) { out } else { sql.clone() }
+}
+
+/// Lays out every statement of a text. What stands between them stays.
+pub fn laid(text: str, s: Style) -> str {
+    let out = ""
+    let at = 0u64
+    let all = bloodql.editor.statements(text, s.kind)
+    for p in all {
+        // Comments above a statement stay where they are, and one empty line is enough.
+        out.push(between(text[at..p.from], at == 0))
+        out.push(one(text[p.from..p.to].clone(), s))
+        at = p.to
+    }
+    out.push(between(text[at..text.len()], at == 0))
+    out
+}
+
+priv fn between(text: str, first: bool) -> str {
+    let out = ""
+    let breaks = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\n' { breaks += 1; if breaks > 2 { continue } } else if b != ' ' && b != '\t' && b != '\r' { breaks = 0 }
+        let to = i + 1
+        if b & 0xc0 == 0x80 { continue }
+        while to < text.len() && text.byte(to) & 0xc0 == 0x80 { to += 1 }
+        out.push(text[i..to])
+    }
+    let _ = first
+    out
+}

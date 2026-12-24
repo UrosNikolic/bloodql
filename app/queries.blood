@@ -8,25 +8,37 @@ const NUMBERS_W: f32 = 52.0
 const BAR_H: f32 = 48.0
 
 /// The editor's height in a window `h` points tall.
-fn code_height(h: f32) -> f32 {
-    let half = (h - top_h()) * 0.42
-    if half < 170.0 { 170.0 } else { half }
+fn code_height(h: f32, split: u64) -> f32 {
+    let all = h - top_h()
+    // Both sides always keep enough to work with.
+    std.f32.max(std.f32.min(all * split.to_f32() / 100.0, all - 240.0), 130.0)
+}
+
+/// The share of the height that puts the line between the two at `y` in the window.
+fn split_at(h: f32, y: f32) -> u64 {
+    let share = ((y - top_h()) / std.f32.max(h - top_h(), 1.0) * 100.0 + 0.5).to_i64()
+    std.num.clamp<i64>(share, 10, 90).to_u64()
 }
 
 fn code_font() -> ui.Font { ui.Font.sized(13.0, bloodql.theme.MONO) }
 
 fn queries(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
-    v.col("queries", ui.Box { h: .Fill, gap: EDGE }) { mut v =>
+    v.col("queries", ui.Box { h: .Fill }) { mut v =>
         code(s, t, mut v)
+        // The gap between the two can be pulled up and down.
+        let pull = v.style(ui.Style { cursor: .Some(.ResizeNS), pad: ui.Insets.xy(0.0, 3.0) })
+        let shown = v.style(ui.Style { hover_bg: .Some(t.edge), pressed_bg: .Some(t.mid), radius: 1.0, cursor: .Some(.ResizeNS) })
+        v.col("split", ui.Box { h: fixed(EDGE), style: pull }) { mut v => v.rect("line", ui.Box { h: fixed(2.0), style: shown }) }
+        v.on_drag { e => .Some(Msg.Split { y: e.y, done: e.kind is .End || e.kind is .Cancel }) }
         table(s, t, mut v)
     }
 }
 
 fn code(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
-    let h = code_height(v.vp().h)
+    let h = code_height(v.vp().h, s.prefs.split)
     let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
     let title = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
-    let fit = ((h - BAR_H - 18.0) / LINE_H).to_u64()
+    let fit = ((h - BAR_H - 18.0 - (if s.prefs.vim { STRIP_H } else { 0.0 }) - (if s.find is .Some(_) { FIND_H } else { 0.0 }) - blanks_h(s)) / LINE_H).to_u64()
 
     v.col("code", ui.Box { h: fixed(h), style: panel }) { mut v =>
         v.row("title", ui.Box { h: fixed(BAR_H - 1.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
@@ -48,12 +60,23 @@ fn code(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             v.spacer("push", .Fill, fixed(1.0))
             if s.note != "" { v.text("note", s.note, ink(mut v, 13.0, bloodql.theme.SANS, t.red)) }
             // Its name changes with the schedule, so it stands first and moves nothing else.
-            if s.prefs.query != "" && s.current is .Some(_) { button(mut v, t, "schedule", plan_name(s), false, .PlanOpen) }
-            if s.prefs.query != "" { button(mut v, t, "delete", "Delete", false, .DeleteQuery) }
-            if s.wants_query != 0 { button(mut v, t, "stop", "Stop", false, .Stop) } else { if has_several(s.code.text) && s.code.selected() == "" { button(mut v, t, "all", "Run all", false, .RunAll) }; button(mut v, t, "run", "Run", true, .Run) }
+            if s.prefs.query != "" && planned(s) is .Some(_) { button(mut v, t, "schedule", plan_name(s), false, .PlanOpen) }
+            if s.uncommitted {
+                v.text("open", open_text(s), ink(mut v, 13.0, bloodql.theme.SANS, t.number))
+                button(mut v, t, "back", "Roll back", false, .EndOpen(false))
+                if s.wants_query == 0 { button(mut v, t, "commit", "Commit", false, .EndOpen(true)) }
+            } else if s.hand { v.text("hand", "Commits by hand", ink(mut v, 13.0, bloodql.theme.SANS, t.dim)) }
+            dots_button(mut v, t, "more", .Title)
+            if s.wants_query != 0 { button(mut v, t, "stop", "Stop", false, .Stop) } else {
+                if has_several(s.code.text) && code_selected(s) == "" && !s.uncommitted { button(mut v, t, "all", "Run all", false, .RunAll) }
+                button(mut v, t, "run", "Run", true, .Run)
+            }
         }
         rule(mut v, "line", t.line)
+        if s.find is .Some(f) { find_row(s, f, v.vp().w - RAIL_W - (if s.sidebar { SIDE_W } else { 0.0 }) - (if s.row_open { ROW_W } else { 0.0 }), t, mut v) }
         code_text(s, t, fit, mut v)
+        if s.blanks.len() > 0 { blanks_bar(s, t, mut v) }
+        if s.prefs.vim { vim_strip(s, t, mut v) }
     }
 }
 
@@ -62,7 +85,7 @@ priv fn tone_at(text: str, p: bloodql.editor.Piece) -> u8 {
     match p.part {
         .Keyword => 1
         .Text => 2
-        .Number => 3
+        .Number | .Hole => 3
         .Comment => 4
         .Plain => if p.to < text.len() && p.to > p.from && text.byte(p.to) == '(' && letter_at(text, p.from) { 5 } else { 0 }
         _ => 0
@@ -70,6 +93,17 @@ priv fn tone_at(text: str, p: bloodql.editor.Piece) -> u8 {
 }
 
 priv fn letter_at(text: str, at: u64) -> bool { let c = text.byte(at); c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+
+/// A colour behind a part of one line. `more` goes on past the end of it.
+priv fn mark_at(mut v: ui.View<Msg>, body: str, key: str, n: u64, gutter: f32, shown: u64, end: u64, a: u64, b: u64, look: ui.StyleId, h: f32, more: f32) {
+    let from = std.num.max<u64>(a, shown)
+    let to = std.num.min<u64>(b, end)
+    if to < from || (to == from && more == 0.0) { return }
+    v.row_at(key, n, ui.Box { h: .Fill, align: .Center }) { mut v =>
+        v.spacer("before", fixed(gutter + v.measure_text(body[shown..from], code_font())), fixed(1.0))
+        v.rect("mark", ui.Box { w: fixed(v.measure_text(body[from..to], code_font()) + more), h: fixed(h), style: look })
+    }
+}
 
 /// The text itself, with its colours, the selection and the caret. `fit` is how many lines there is room for.
 fn code_text(s: State, t: bloodql.theme.Theme, fit: u64, mut v: ui.View<Msg>) {
@@ -84,46 +118,59 @@ fn code_text(s: State, t: bloodql.theme.Theme, fit: u64, mut v: ui.View<Msg>) {
     let mark = v.style(ui.Style { bg: .Some(t.mark) })
     // The same rhythm as the caret in every other field.
     let strength = match s.beat % 8 { 0 => 1.0f32, 1 | 7 => 0.75, 2 | 6 => 0.5, 3 | 5 => 0.25, _ => 0.0 }
-    let caret = v.style(ui.Style { bg: .Some(ui.Color { a: strength, ..t.ink }) })
+    let shape = caret_of(s)
+    // A block does not blink, since the letter in it has to stay readable.
+    let caret = v.style(ui.Style { bg: .Some(ui.Color { a: if shape == .Line { strength } else { 1.0 }, ..t.ink }) })
+    let held = v.style(ui.Style { color: .Some(t.bg), font: code_font() })
+    let found = v.style(ui.Style { bg: .Some(bloodql.theme.blend(t.bg, t.mark, 0.6)), radius: 2.0 })
+    let lay: view Layout = s.layout
+    let gutter = gutter_w(s)
+    let here = lay.line(s.code.caret)
+    let relative = s.prefs.vim && s.vim.options.relative
+    let marked: Vec<(u64, u64)> = if s.prefs.vim { s.vim.parts(s.code) } else { [(s.code.from(), s.code.to())] }
+    if !s.prefs.vim { for (a, b) in s.code.more { marked.push((std.num.min<u64>(a, b), std.num.max<u64>(a, b))) } }
     let body: view str = s.code.text
-    let top = s.code_top
     let left = s.code_left
+    let runs = will_run(s)
+    let running = v.style(ui.Style { bg: .Some(bloodql.theme.blend(t.bg, t.blue, 0.55)), radius: 1.0 })
+    let twin = v.style(ui.Style { bg: .Some(t.on), radius: 2.0 })
+    let shut = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.line), border_w: 1.0, radius: 4.0, hover_bg: .Some(t.on), cursor: .Some(.Default), pad: ui.Insets.xy(6.0, 0.0) })
+    let shut_text = ink(mut v, 11.5, bloodql.theme.SANS, t.mid)
+    let hit_now = v.style(ui.Style { bg: .Some(bloodql.theme.blend(t.bg, t.number, 0.42)), radius: 2.0 })
+    let finds = finds_in_view(s, fit)
     v.col("text", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 }, style: text }) { mut v =>
-        let start = bloodql.editor.line_at(body, top)
-        let total = bloodql.editor.line_of(body, body.len()) + 1
-        // Colours depend on everything before, since a quote or comment may still be open.
-        let i = 0u64
-        let p = bloodql.editor.Piece { from: 0, to: 0, part: .Plain }
-        while i < start {
-            p = code_piece(s, i)
-            i = p.to
-        }
-        let line = top
-        while line < total && line < top + fit {
+        let total = lay.starts.len()
+        let line = std.num.min<u64>(s.code_top, total - 1)
+        if lay.hides(line) is .Some((_, b)) { line = std.num.min<u64>(b + 1, total - 1) }
+        let row = 0u64
+        while line < total && row < fit {
+            let start = lay.starts[line]
             let end = bloodql.editor.line_end(body, start)
             let shown = bloodql.editor.along(body, start, left)
-            v.stack_at("line", line - top, ui.Box { h: fixed(LINE_H) }) { mut v =>
-                let from = s.code.from()
-                let to = s.code.to()
-                if from != to && from <= end && to >= start {
-                    let a = if from > shown { from } else { shown }
-                    let b = if to < end { to } else { end }
-                    if b >= a {
-                        let x = NUMBERS_W + v.measure_text(body[shown..a], code_font())
-                        let w = v.measure_text(body[a..b], code_font()) + (if to > end { LETTER_W } else { 0.0 })
-                        v.row("marked", ui.Box { h: .Fill }) { mut v =>
-                            v.spacer("before", fixed(x), fixed(1.0))
-                            v.rect("mark", ui.Box { w: fixed(w), h: .Fill, style: mark })
-                        }
+            let folded: Option<u64> = if lay.fold_at(line) is .Some(last) { if lay.hides(line + 1) is .Some((a, _)) { if a == line + 1 { .Some(last - line) } else { .None } } else { .None } } else { .None }
+            v.stack_at("line", row, ui.Box { h: fixed(LINE_H) }) { mut v =>
+                if runs is .Some((a, b)) { if line >= a && line <= b {
+                    v.row("runs", ui.Box { h: .Fill, align: if a == b { .Center } else if line == a { .End } else { .Start } }) { mut v =>
+                        v.spacer("before", fixed(gutter - 7.0), fixed(1.0))
+                        v.rect("bar", ui.Box { w: fixed(2.0), h: fixed(if a == b { 15.0 } else if line == a || line == b { LINE_H - 3.0 } else { LINE_H }), style: running })
                     }
-                }
+                } }
+                let n = 0u64
+                for (a, b) in vim_marks(s, body[start..end]) { mark_at(mut v, body, "hit", n, gutter, shown, end, a + start, b + start, found, LINE_H - 2.0, 0.0); n += 1 }
+                for (a, b, now) in finds { if a <= end && b > start { mark_at(mut v, body, "find", n, gutter, shown, end, a, b, if now { hit_now } else { found }, LINE_H - 2.0, 0.0); n += 1 } }
+                if lay.pair is .Some((a, b)) { for at in [a, b] { if at >= start && at < end { mark_at(mut v, body, "twin", n, gutter, shown, end, at, at + 1, twin, LINE_H - 3.0, 0.0); n += 1 } } }
+                for (from, to) in marked { if from != to && from <= end && to >= start { mark_at(mut v, body, "marked", n, gutter, shown, end, from, to, mark, LINE_H, if to > end { LETTER_W } else { 0.0 }); n += 1 } }
                 // What is wider than the panel is cut at its edge. A row as wide as its text never squeezes it.
                 let edge = std.num.min<u64>(end, bloodql.editor.along(body, shown, s.code_letters + 8))
-                v.row("words", ui.Box { w: fixed(NUMBERS_W + (s.code_letters + 12).to_f32() * LETTER_W), h: .Fill, align: .Center }) { mut v =>
-                    v.text_box("number", "${line + 1}", fixed(NUMBERS_W - 18.0), .Hug, number)
-                    v.spacer("gap", fixed(18.0), fixed(1.0))
+                v.row("words", ui.Box { w: fixed(gutter + (s.code_letters + 40).to_f32() * LETTER_W), h: .Fill, align: .Center }) { mut v =>
+                    v.text_box("number", "${if relative && line != here { if line > here { lay.row(line) - lay.row(here) } else { lay.row(here) - lay.row(line) } } else { line + 1 }}", fixed(gutter - 21.0), .Hug, number)
+                    v.row("fold", ui.Box { w: fixed(21.0), h: .Fill, align: .Center, pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        if folded is .Some(_) { bloodql.icons.draw(mut v, "icon", .Right, 11.0, t.mid) } else if s.gutter && lay.fold_at(line) is .Some(_) { bloodql.icons.draw(mut v, "icon", .Down, 11.0, t.dim) }
+                    }
                     let at = shown
                     let k = 0u64
+                    // Colours depend on what came before, since a quote or comment may still be open.
+                    let p = code_piece(s, std.num.min<u64>(lay.heads[line], if body.len() > 0 { body.len() - 1 } else { 0 }))
                     while at < edge {
                         if p.to <= at { p = code_piece(s, p.to); continue }
                         // Neighbours of one colour are drawn together.
@@ -140,37 +187,121 @@ fn code_text(s: State, t: bloodql.theme.Theme, fit: u64, mut v: ui.View<Msg>) {
                         k += 1
                         at = stop
                     }
+                    if folded is .Some(n) {
+                        v.spacer("before-shut", fixed(8.0), fixed(1.0))
+                        v.row("shut", ui.Box { w: .Hug, h: fixed(17.0), align: .Center, style: shut }) { mut v =>
+                            v.on_click(.FoldLine(line))
+                            v.text("text", "${bloodql.data.grouped(n)} ${if n == 1 { "line" } else { "lines" }}", shut_text)
+                        }
+                    }
                 }
+                if !s.prefs.vim { for i in 0..s.code.more.len() {
+                    let at = s.code.more[i].0
+                    if at >= shown && at <= end {
+                        v.row_at("also", i, ui.Box { h: .Fill, align: .Center }) { mut v =>
+                            v.spacer("before", fixed(gutter + v.measure_text(body[shown..at], code_font())), fixed(1.0))
+                            v.rect("caret", ui.Box { w: fixed(1.0), h: fixed(17.0), style: caret })
+                        }
+                    }
+                } }
                 if s.code.caret >= shown && s.code.caret <= end {
-                    let x = NUMBERS_W + v.measure_text(body[shown..s.code.caret], code_font())
+                    let x = gutter + v.measure_text(body[shown..s.code.caret], code_font())
                     v.row("typing", ui.Box { h: .Fill, align: .Center }) { mut v =>
                         v.spacer("before", fixed(x), fixed(1.0))
-                        v.rect("caret", ui.Box { w: fixed(1.0), h: fixed(17.0), style: caret })
+                        if shape == .Line { v.rect("caret", ui.Box { w: fixed(1.0), h: fixed(17.0), style: caret }) } else {
+                            let letter = body[s.code.caret..std.num.min<u64>(bloodql.editor.next(body, s.code.caret), end)].clone()
+                            let wide = if letter == "" { LETTER_W } else { v.measure_text(letter, code_font()) }
+                            if shape == .Under { v.col("under", ui.Box { w: fixed(wide), h: .Fill, justify: .End }) { mut v => v.rect("caret", ui.Box { w: fixed(wide), h: fixed(2.0), style: caret }) } } else { v.row("block", ui.Box { w: fixed(wide), h: fixed(LINE_H - 2.0), align: .Center, style: caret }) { mut v => if letter != "" { v.text("letter", letter, held) } } }
+                        }
                     }
                 }
             }
+            row += 1
             line += 1
-            start = end + 1
+            if lay.hides(line) is .Some((_, b)) { line = b + 1 }
         }
     }
     v.on_input { move e =>
         let y = if e.y < 8.0 { 0.0f32 } else { e.y - 8.0 }
-        let line = top + (y / LINE_H).to_u64()
-        let x = if e.x < NUMBERS_W { 0.0f32 } else { e.x - NUMBERS_W + LETTER_W / 2.0 }
+        let line = s.layout.at_row(s.layout.row(s.code_top) + (y / LINE_H).to_u64())
+        let gutter = gutter_w(s)
+        let x = if e.x < gutter { 0.0f32 } else { e.x - gutter + LETTER_W / 2.0 }
         let letter = left + (x / LETTER_W).to_u64()
+        let beside = e.x < gutter
         match e.kind {
-            .Down { button: .Left, clicks } => .Send(.Press { line, letter, keep: e.mods.shift, clicks })
-            .Move => if s.pressing { .Send(.Press { line, letter, keep: true, clicks: 1 }) } else { .Pass }
+            .Down { button: .Left, .. } if beside && e.x > gutter - 24.0 && s.layout.fold_at(line) is .Some(_) => .Send(.FoldLine(line))
+            .Down { button: .Left, .. } if beside => .Send(.PressLine { line, keep: e.mods.shift })
+            .Down { button: .Left, clicks } => .Send(.Press { line, letter, keep: e.mods.shift, clicks, add: e.mods.opt })
+            .Down { button: .Right, .. } => .Send(.CodeMenu { line, letter, x: e.rect.x + e.x, y: e.rect.y + e.y })
+            .Move => if s.pressing { .Send(.Press { line, letter, keep: true, clicks: 1, add: false }) } else if s.gutter != beside { .Send(.Gutter(beside)) } else { .Pass }
+            .Leave => if s.gutter { .Send(.Gutter(false)) } else { .Pass }
             .Up { .. } => .Send(.Let)
             .Wheel { dy, .. } => .Send(.CodeWheel(dy))
             .Text { text } => .Send(.Typed(text.clone()))
-            .Key { key, .. } => if code_takes(key, e.mods) { .Send(.Key { key, mods: e.mods }) } else { .Pass }
+            .Key { key, .. } => if code_extra(s, key, e.mods) is .Some(msg) { .Send(msg) } else if s.prefs.vim { if vim_name_of(s, key, e.mods) != "" || (key is .Char { .. } && code_takes(key, e.mods)) { .Send(.Key { key, mods: e.mods }) } else { .Pass } } else if code_takes(key, e.mods) || (key is .Space && s.screen == .Queries) || (key is .Escape && (s.hint is .Some(_) || s.code.more.len() > 0)) { .Send(.Key { key, mods: e.mods }) } else { .Pass }
             _ => .Pass
         }
     }
 }
 
-priv fn code_piece(s: State, at: u64) -> bloodql.editor.Piece { if s.screen == .Boards { board_piece(s.code.text, at) } else { bloodql.editor.piece(s.code.text, at) } }
+/// How wide the line numbers are.
+fn gutter_w(s: State) -> f32 { if s.layout.starts.len() < 10_000 { NUMBERS_W } else { NUMBERS_W + 8.0 } }
+
+/// The lines that Run would run, when there is more than one statement to choose from.
+priv fn will_run(s: State) -> Option<(u64, u64)> {
+    if s.screen != .Queries || s.layout.statements.len() < 2 || code_selected(s) != "" { return .None }
+    let found: Option<bloodql.editor.Piece> = .None
+    for one in s.layout.statements { if found is .None || one.from <= s.code.caret { found = .Some(one) } else { break } }
+    let .Some(one) = found else { return .None }
+    .Some((s.layout.line(one.from), s.layout.line(one.to)))
+}
+
+/// Shortcuts that do the same with and without Vim keys.
+fn code_extra(s: State, key: ui.KeyIn, mods: ui.Mods) -> Option<Msg> {
+    let main = mods.cmd
+    let sql = s.screen == .Queries
+    match key {
+        .Char { ch } => {
+            if !main { return .None }
+            if ch == '/' || (ch == '7' && mods.shift) { return .Some(.CodeDo(.Quiet)) }
+            if ch == 'f' && !mods.shift && !mods.opt && (!s.prefs.vim || std.os.macos() || !s.prefs.vim_first) { return .Some(.FindOpen(false)) }
+            if ch == 'h' && !std.os.macos() && !mods.shift { return .Some(.FindOpen(true)) }
+            if ch == 'f' && mods.opt { return .Some(.FindOpen(true)) }
+            if ch == 'g' { return .Some(.FindStep(if mods.shift { -1 } else { 1 })) }
+            if (ch == '[' || ch == '{') && mods.shift { return .Some(.Folds(.Close)) }
+            if (ch == ']' || ch == '}') && mods.shift { return .Some(.Folds(.Open)) }
+            if ch == 'f' && mods.shift && sql { return .Some(.Tidy) }
+            if s.prefs.vim { return .None }
+            if ch == 'd' && !mods.shift { return .Some(.CodeDo(.Same)) }
+            if ch == 'k' && mods.shift { return .Some(.CodeDo(.DropLines)) }
+        }
+        .F { n: 3 } => return .Some(.FindStep(if mods.shift { -1 } else { 1 }))
+        .Up | .Down if mods.opt && !s.prefs.vim => return .Some(.CodeDo(if mods.cmd || mods.ctrl { if key == .Up { .Above } else { .Below } } else if mods.shift { if key == .Up { .TwiceUp } else { .Twice } } else if key == .Up { .CarryUp } else { .CarryDown }))
+        _ => ()
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum CodeWork { Quiet, Same, DropLines, Above, Below, Twice, TwiceUp, CarryUp, CarryDown }
+
+fn code_work(mut s: State, what: CodeWork) {
+    let mark = if s.screen == .Boards { "//" } else { "--" }
+    match what {
+        .Quiet => { let more = s.code.more.clone(); let _ = more; s.code.quiet(mark) }
+        .Same => if !s.code.same() { tell(mut s, "Every place is selected") }
+        .DropLines => s.code.drop_lines()
+        .Above => s.code.beside(false)
+        .Below => s.code.beside(true)
+        .Twice => s.code.twice()
+        .TwiceUp => { let (a, b) = (s.code.caret, s.code.anchor); s.code.twice(); s.code.caret = a; s.code.anchor = b }
+        .CarryUp => s.code.carry(false)
+        .CarryDown => s.code.carry(true)
+    }
+    follow(mut s)
+}
+
+priv fn code_piece(s: State, at: u64) -> bloodql.editor.Piece { if s.screen == .Boards { board_piece(s.code.text, at) } else { bloodql.editor.piece(s.code.text, at, s.layout.kind) } }
 
 /// Whether the editor does something with a key. Letters arrive as text instead.
 fn code_takes(key: ui.KeyIn, mods: ui.Mods) -> bool {
@@ -178,7 +309,7 @@ fn code_takes(key: ui.KeyIn, mods: ui.Mods) -> bool {
         .Enter => !mods.cmd
         // The space bar comes as a key, unlike the letters.
         .Space => !mods.cmd && !mods.ctrl
-        .Tab | .PageUp | .PageDown => !mods.cmd && !mods.ctrl
+        .Tab | .PageUp | .PageDown => !mods.cmd && !mods.ctrl && !mods.opt
         .Backspace | .Delete | .Home | .End | .Left | .Right | .Up | .Down => true
         .Char { ch } => mods.cmd && (ch == 'a' || ch == 'c' || ch == 'x' || ch == 'v' || ch == 'z' || ch == 'y')
         _ => false
@@ -192,29 +323,47 @@ fn code_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) {
     let far = mac && mods.cmd
     let keep = mods.shift
     match key {
-        .Left => s.code.go(if far { .LineStart } else if word { .WordLeft } else { .Left }, keep)
-        .Right => s.code.go(if far { .LineEnd } else if word { .WordRight } else { .Right }, keep)
-        .Up => s.code.go(if far { .Start } else { .Up }, keep)
-        .Down => s.code.go(if far { .End } else { .Down }, keep)
-        .Home => s.code.go(if word { .Start } else { .LineStart }, keep)
-        .End => s.code.go(if word { .End } else { .LineEnd }, keep)
-        .PageUp => { for _i in 0..s.code_lines { s.code.go(.Up, keep) } }
-        .PageDown => { for _i in 0..s.code_lines { s.code.go(.Down, keep) } }
-        .Enter => s.code.enter()
-        .Space => s.code.insert(" ")
-        .Tab => s.code.insert("  ")
-        .Backspace => s.code.backspace(word)
-        .Delete => s.code.delete(word)
+        .Left | .Right | .Home | .End | .Up | .Down => {
+            let go: bloodql.editor.Go = match key {
+                .Left => if far { .LineStart } else if word { .WordLeft } else { .Left }
+                .Right => if far { .LineEnd } else if word { .WordRight } else { .Right }
+                .Up => if far { .Start } else { .Up }
+                .Down => if far { .End } else { .Down }
+                .Home => if word { .Start } else { .LineStart }
+                _ => if word { .End } else { .LineEnd }
+            }
+            s.code.each { mut e => e.go(go, keep) }
+            if go == .Up || go == .Down { step_over(mut s, go == .Down, keep) }
+        }
+        .PageUp | .PageDown => { s.code.more = []; for _i in 0..s.code_lines { s.code.go(if key == .PageUp { .Up } else { .Down }, keep); step_over(mut s, key == .PageDown, keep) } }
+        .Enter => s.code.each { mut e => e.enter() }
+        .Space => s.code.each { mut e => e.insert(" ") }
+        .Tab => {
+            let lines = s.code.caret != s.code.anchor && std.text.contains(s.code.selected(), "\n")
+            if mods.shift { s.code.each { mut e => e.shift(false) } } else if lines { s.code.each { mut e => e.shift(true) } } else { s.code.each { mut e => e.insert("  ") } }
+        }
+        .Backspace => s.code.each { mut e => e.backspace(word) }
+        .Delete => s.code.each { mut e => e.delete(word) }
+        .Escape => { let _ = s.code.single() }
         .Char { ch } => {
-            if ch == 'a' { s.code.select_all(); return }
+            if ch == 'a' { s.code.more = []; s.code.select_all(); return }
             if ch == 'v' { s.paste = true; return }
             if ch == 'z' { if mods.shift { s.code.again() } else { s.code.back() } }
             if ch == 'y' { s.code.again() }
             if ch == 'c' || ch == 'x' {
-                if s.code.caret == s.code.anchor { return }
-                s.copied = .Some(s.code.selected())
+                let parts: Vec<str> = []
+                s.code.each { mut e => if e.caret != e.anchor { parts.push(e.selected()) } }
+                // Nothing selected means the whole line, as everywhere else.
+                if parts.len() == 0 {
+                    let (a, b) = (bloodql.editor.line_start(s.code.text, s.code.caret), bloodql.editor.line_end(s.code.text, s.code.caret))
+                    if a == b { return }
+                    s.copied = .Some("${s.code.text[a..b]}\n")
+                    if ch == 'x' { s.code.drop_lines(); follow(mut s) }
+                    return
+                }
+                s.copied = .Some(std.text.join(parts, "\n"))
                 if ch == 'c' { return }
-                s.code.backspace(false)
+                s.code.each { mut e => if e.caret != e.anchor { e.backspace(false) } }
             }
         }
         _ => ()
@@ -224,9 +373,12 @@ fn code_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) {
 
 /// Keeps the caret on screen.
 fn follow(mut s: State) {
-    let line = bloodql.editor.line_of(s.code.text, s.code.caret)
-    if line < s.code_top { s.code_top = line }
-    if line >= s.code_top + s.code_lines { s.code_top = line + 1 - s.code_lines }
+    read_layout(mut s)
+    reveal_caret(mut s)
+    let line = s.layout.line(s.code.caret)
+    let (row, top) = (s.layout.row(line), s.layout.row(s.code_top))
+    if row < top { s.code_top = line }
+    if row >= top + s.code_lines { s.code_top = s.layout.at_row(row + 1 - s.code_lines) }
     let letter = bloodql.editor.letters(s.code.text, bloodql.editor.line_start(s.code.text, s.code.caret), s.code.caret)
     if letter < s.code_left { s.code_left = if letter > 10 { letter - 10 } else { 0 } }
     if letter > s.code_left + s.code_letters { s.code_left = letter - s.code_letters + 10 }
@@ -236,9 +388,18 @@ fn code_wheel(mut s: State, by: f32) {
     s.code_rest += by / LINE_H
     let lines = s.code_rest.to_i64()
     s.code_rest -= lines.to_f32()
-    let last = bloodql.editor.line_of(s.code.text, s.code.text.len()).to_i64()
-    let to = s.code_top.to_i64() + lines
-    s.code_top = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
+    let last = s.layout.rows().to_i64() - 1
+    let to = s.layout.row(s.code_top).to_i64() + lines
+    s.code_top = s.layout.at_row((if to < 0 { 0 } else if to > last { last } else { to }).to_u64())
+}
+
+/// Puts text at every place there is. As many lines as places give one to each.
+fn put_text(mut s: State, text: str) {
+    let lines = std.text.split(std.text.trim_end(text), "\n")
+    if s.code.more.len() > 0 && lines.len() == s.code.more.len() + 1 {
+        let i = 0u64
+        s.code.each { mut e => e.insert(lines[i]); i += 1 }
+    } else { s.code.each { mut e => e.insert(text) } }
 }
 
 /// Text from Windows ends its lines with two characters, and one of them would show as a box.
@@ -257,10 +418,12 @@ fn swap(mut s: State) {
 
 fn show(mut s: State, screen: Screen) {
     if s.screen == screen { return }
+    s.hint = .None
     // The diagram has no table of its own, so it borrows the one of the data screen.
     if (s.screen == .Queries) != (screen == .Queries) { swap(mut s) }
     // Both kinds of code use one editor, which holds the text of the screen that shows.
     if (s.screen == .Boards) != (screen == .Boards) {
+        vim_fresh(mut s)
         let now = std.mem.replace(mut s.code, bloodql.editor.empty())
         s.code = std.mem.replace(mut s.spare, move now)
         let top = s.code_top
@@ -274,7 +437,10 @@ fn show(mut s: State, screen: Screen) {
 }
 
 fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if s.ending != 0 { end_came(mut s, done); return }
     if !done.more && asks_first(mut s, done) { return }
+    let was = s.uncommitted
+    if s.by_hand { hand_came(mut s, done) }
     s.spent += done.micros
     let away = s.screen != .Queries
     if done.more {
@@ -284,8 +450,11 @@ fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.En
         if away { swap(mut s) }
         return
     }
-    let run = bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: match s.current { .Some(c) => c.name.clone(), .None => "" }, micros: s.spent, rows: if s.writes { done.affected } else { done.rows }, ok: done.status == .Ok, sql: std.text.join(s.running, ";\n"), counted: done.columns.len() > 0 || done.affected > 0 }
+    let explained = s.explaining
+    s.explaining = .No
+    let run = bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: match s.current { .Some(c) => c.name.clone(), .None => "" }, micros: s.spent, rows: if s.writes && done.columns.len() == 0 { done.affected } else { done.rows }, ok: done.status == .Ok, sql: std.text.join(s.running, ";\n"), counted: explained == .No && (done.columns.len() > 0 || done.affected > 0) }
     let which = s.base + done.failure.statement
+    let gone = taken_away(was, done)
     let (status, position) = (done.status, done.failure.position)
     if away { swap(mut s) }
     if s.running.len() > 1 {
@@ -295,19 +464,36 @@ fn query_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.En
         // Older rows under a new error would look like its answer.
         drop_answers(mut s)
         drop_rows(mut s)
+        drop_course(mut s)
         s.failed = status != .Ok && status != .Stopped
         s.said = outcome_text(done, s.writes)
-        if status == .Ok { s.grid = bloodql.grid.Grid.of(move done, []) } else { bloodql.db.Engines.free(done.handle) }
+        // Older ones stop right after the words that ask for a measured plan.
+        if explained == .Measure && s.failed && kind_of(s) == .ClickHouse && done.failure.code == "62" && position == bloodql.explain.before(s.running[0], .ClickHouse, true).len().to_u32() + 1 { s.said = "This ClickHouse is too old to measure a plan. Explain shows the one it would use." }
+        if status == .Ok && explained != .No { course_came(mut s, done); s.grid = bloodql.grid.Grid.of(move done, []) } else if status == .Ok { let sql = s.running[0].clone(); let origin = origin_of(mut s, done, sql); s.grid = bloodql.grid.Grid.of(move done, []); s.grid.origin = move origin; stand_back(mut s) } else { bloodql.db.Engines.free(done.handle) }
     }
+    if gone { s.failed = true; s.said = "${s.said} Everything since the last commit was taken back." }
     if away { swap(mut s) }
     if status == .Error && go_on(mut s, which) { return }
-    bloodql.library.remember(s.folder, run)
-    s.runs.insert(0, move run) catch { _ => () }
-    if s.runs.len() > RUNS { s.runs.truncate(RUNS) }
+    // Asking for a plan runs nothing.
+    if explained != .Show {
+        bloodql.library.remember(s.folder, run)
+        s.runs.insert(0, move run) catch { _ => () }
+        if s.runs.len() > RUNS { s.runs.truncate(RUNS) }
+    }
     if status != .Ok && position > 0 && s.screen != .Boards {
         // The database counts characters from 1, from the start of the statement.
         let at = if which < s.ran_from.len() { s.ran_from[which] } else { 0u64 }
-        for _i in 1..position.to_u64() { at = bloodql.editor.next(s.code.text, at) }
+        let sent = if which < s.running.len() { bloodql.params.bound(s.running[which], kind_of(s), blank_values(s)) catch { _ => bloodql.params.Bound { statement: bloodql.db.Statement.of("") } } } else { bloodql.params.Bound { statement: bloodql.db.Statement.of("") } }
+        if explained != .No && which < s.running.len() {
+            let more = bloodql.explain.before(s.running[which], kind_of(s), explained == .Measure).len()
+            position -= std.num.min<u64>(more, position.to_u64() - 1).to_u32()
+        }
+        if sent.moves.len() > 0 {
+            // It read the text with the places of the values in it.
+            let k = 0u64
+            for _i in 1..position.to_u64() { k = bloodql.editor.next(sent.statement.sql, k) }
+            at = std.num.min<u64>(at + bloodql.params.back(sent.moves, k), s.code.text.len())
+        } else { for _i in 1..position.to_u64() { at = bloodql.editor.next(s.code.text, at) } }
         s.code.put(at, false)
         follow(mut s)
     }

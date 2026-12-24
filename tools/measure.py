@@ -97,8 +97,14 @@ class Display:
         raise SystemExit("The off-screen display did not start.")
 
     def x_display(self):
-        with open(self.wait_for("x-display")) as f:
-            return f.read().strip()
+        # The file is there a moment before its text is.
+        for _ in range(100):
+            with open(self.wait_for("x-display")) as f:
+                name = f.read().strip()
+            if name:
+                return name
+            time.sleep(0.05)
+        raise SystemExit("The off-screen display has no X11 name.")
 
     def resize(self, width, height):
         self.size = (width, height)
@@ -230,7 +236,12 @@ class Run:
         self.log.close()
 
     def alive(self):
-        return self.process.poll() is None
+        if self.process.poll() is None:
+            return True
+        with open(self.path, errors="replace") as f:
+            said = [line for line in f.read().splitlines() if " -> " not in line and "wl_" not in line]
+        print(f"      it ended with {self.process.returncode}, {' '.join(said[-3:])[:300]}")
+        return False
 
     def frames(self):
         """When each picture reached the display, in milliseconds since the app was started."""
@@ -338,6 +349,14 @@ def small_window(display, mouse, system, env=None):
         confirm("RUN-01", f"The app is still running in a small window on {system}", run.alive())
 
 
+def title_menu(display, mouse, from_the_end, x=1330):
+    """Picks something from the menu beside Run, counted from its end, where saved queries have Schedule, Rename, Duplicate and Delete."""
+    mouse.click(x, 68)
+    time.sleep(0.3)
+    display.keys(*["Up"] * from_the_end, "Return")
+    time.sleep(0.3)
+
+
 def full_window(display, mouse, system, env):
     with Run(display) as run:
         time.sleep(1.2)
@@ -401,7 +420,7 @@ def connect_from_the_window(display, mouse, system, env):
         kept = open(saved).read() if os.path.exists(saved) else ""
         confirm("CONN-03", "A wrong password saves nothing", refused)
         confirm("CONN-03", "Connecting saves the connection without its password", 'port = "56419"' in kept and "lab-only" not in kept)
-        mouse.click(180, 326)
+        mouse.click(160, 350)
         time.sleep(0.8)
         plain = display.picture()
         mouse.click(620, 111)
@@ -591,10 +610,10 @@ def saved_queries(display, mouse, system, env):
         control("comma")
         time.sleep(0.4)
         drawn = len(run.frames())
-        click(646, 220)
+        click(725, 223)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(987, 627)
+        click(1074, 673)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -610,7 +629,8 @@ def saved_queries(display, mouse, system, env):
         control("c")
         copied = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
         confirm("SAVED-01", "The query that was open comes back after a restart", copied == "select 2")
-        click(1328, 68)
+        title_menu(display, mouse, 1)
+        time.sleep(0.4)
         confirm("SAVED-04", "A deleted query is kept aside", queries() == ["Late orders.sql"] and len(os.listdir(f"{home}/queries/deleted")) == 1)
         confirm("RUN-01", "The app is still running after using saved queries", run.alive())
 
@@ -1779,7 +1799,7 @@ def scheduling(display, mouse, system, env):
         mouse.click(*QUERIES_SCREEN)
         time.sleep(0.8)
         picture("plan-button")
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.6)
         picture("plan-new")
         mouse.click(764, 267)
@@ -1808,7 +1828,7 @@ def scheduling(display, mouse, system, env):
         good = 'cron = "15 7 * * 1-5"' in text and 'then = "notify"' in text and os.path.isdir(units) and len(os.listdir(units)) == 2 and "enable bloodql-" in read(told)
         confirm("SCHED-16", "A query is scheduled with the mouse", good)
         confirm("SCHED-16", "The window goes on while the system answers", busy != display.picture().area(429, 100, 1029, 700))
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.6)
         picture("plan-again")
         mouse.click(550, 667)
@@ -1821,14 +1841,14 @@ def scheduling(display, mouse, system, env):
         picture("plan-gone")
         confirm("SCHED-16", "Remove takes it back from the system", gone and "[[schedule]]" not in read(plans) and not os.listdir(units))
         time.sleep(0.4)
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.5)
         mouse.click(885, 450)
         time.sleep(0.5)
         picture("plan-email")
         display.keys("Escape")
         time.sleep(0.5)
-        mouse.click(*SCHEDULE_BUTTON)
+        title_menu(display, mouse, 4)
         time.sleep(0.5)
         mouse.click(955, 450)
         time.sleep(0.5)
@@ -1840,7 +1860,7 @@ def scheduling(display, mouse, system, env):
         time.sleep(0.3)
         display.resize(1000, 560)
         time.sleep(0.6)
-        mouse.click(800, 68)
+        title_menu(display, mouse, 4, 890)
         time.sleep(0.5)
         picture("plan-low")
         display.keys("Escape")
@@ -1889,7 +1909,7 @@ def scheduling(display, mouse, system, env):
             display.keys("Return")
             moved = until(lambda: 'query = "Early orders"' in read(plans))
             confirm("SCHED-19", "A schedule follows a query to its new name", moved and "Late orders" not in read(plans) and len(os.listdir(units)) == 2)
-            mouse.click(1328, 68)
+            title_menu(display, mouse, 1)
             confirm("SCHED-19", "And ends with it", until(lambda: "[[schedule]]" not in read(plans) and not os.listdir(units)))
         finally:
             agent.process.stdin.close()
@@ -1988,6 +2008,209 @@ def query_tabs(display, mouse, system, env):
         first = copied()
         control("Tab")
         confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first == "select 8" and copied().startswith("select"))
+
+
+def answers_and_fields(display, mouse, system, env):
+    """The rows of a query sorted, as text and as a chart, pinned, edited and asked for with values."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "60"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def psql(sql):
+        return lab.psql("pg19", "-tAc", sql, database="shop").stdout.strip()
+
+    def as_text():
+        mouse.click(1392, 436)
+        time.sleep(0.3)
+        mouse.click(1370, 486)
+        time.sleep(0.4)
+        said = clipboard().splitlines()
+        mouse.click(1275, 436)
+        time.sleep(0.3)
+        return [" ".join(line.split()) for line in said[2:]]
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    psql("drop table if exists answer_check; create table answer_check (id int primary key, name text, amount int); insert into answer_check select g, 'n' || g, g * 7 % 11 from generate_series(1, 9) g")
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with open(f"{home}/queries/Query 1.sql", "w") as f:
+        f.write("-- :least number = 7\nselect id, name, amount from answer_check where id >= :least order by id")
+    file = lambda: open(f"{home}/queries/Query 1.sql").read()
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        control("2")
+        mouse.click(130, 149)
+        time.sleep(0.5)
+        mouse.click(600, 133)
+        control("Return")
+        time.sleep(0.5)
+        confirm("PARAM-10", "A field without a value takes the usual one", as_text() == ["7 n7 5", "8 n8 1", "9 n9 8"])
+        mouse.click(420, 383)
+        write("four")
+        display.keys("Return")
+        time.sleep(0.4)
+        picture("fields-wrong")
+        control("a")
+        write("4")
+        display.keys("Return")
+        time.sleep(0.6)
+        rows = ["4 n4 6", "5 n5 2", "6 n6 9", "7 n7 5", "8 n8 1", "9 n9 8"]
+        confirm("PARAM-10", "A typed value runs with Enter", as_text() == rows)
+        # The header of the third column, once for up and once more for down.
+        mouse.click(555, 484)
+        time.sleep(0.3)
+        up = as_text()
+        picture("answer-sorted")
+        confirm("SORT-10", "A click on a header sorts what is there", up == sorted(rows, key=lambda r: int(r.split()[2])))
+        mouse.click(555, 484)
+        time.sleep(0.2)
+        mouse.click(555, 484)
+        time.sleep(0.2)
+        confirm("SORT-10", "The third click brings the first order back", as_text() == rows)
+        mouse.click(1215, 436)
+        time.sleep(0.3)
+        psql("update answer_check set amount = 100 where id = 5; delete from answer_check where id = 8; insert into answer_check values (10, 'n10', 3)")
+        control("Return")
+        time.sleep(0.6)
+        picture("answer-compared")
+        mouse.click(1140, 436)
+        time.sleep(0.4)
+        only = as_text()
+        confirm("PIN-10", "The next run shows only what is new, gone and changed", only == ["5 n5 100", "8 n8 1", "10 n10 3"])
+        mouse.click(1215, 436)
+        time.sleep(0.4)
+        confirm("PIN-10", "Without the pin the rows are plain again", len(as_text()) == 6)
+        mouse.click(1335, 436)
+        time.sleep(0.5)
+        picture("answer-chart")
+        mouse.click(1360, 486)
+        time.sleep(0.3)
+        display.keys("Up", "Return")
+        time.sleep(0.5)
+        refused = not os.path.exists(f"{home}/boards/Board 1.board")
+        mouse.click(1275, 436)
+        # A row that comes from one table is edited where it stands.
+        mouse.click(480, 520)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(0.2)
+        control("a")
+        write("Renamed")
+        display.keys("Return")
+        time.sleep(0.3)
+        control("s")
+        picture("answer-edited")
+        control("Return")
+        time.sleep(0.8)
+        confirm("ORIGIN-10", "A value of a query is edited and saved in its table", psql("select name from answer_check where id = 4") == "Renamed")
+        confirm("ANSWER-10", "A chart that needs a value is not put on a board", refused)
+        # The line between the editor and the rows.
+        mouse.move(800, 407)
+        time.sleep(0.1)
+        mouse.button(1)
+        for k in range(1, 9):
+            mouse.move(800, 407 - 25 * k)
+            time.sleep(0.02)
+        mouse.button(0)
+        time.sleep(0.4)
+        picture("answer-split")
+        split = [line for line in open(f"{home}/settings.toml") if line.startswith("split")]
+        confirm("SPLIT-01", "The line above the rows follows the mouse and is kept", len(split) == 1 and int(split[0].split("=")[1]) < 25)
+        confirm("RUN-01", "The app is still running after working with answers", run.alive())
+    psql("drop table if exists answer_check")
+
+
+def keys_and_plans(display, mouse, system, env):
+    """Vim keys between the filter and the rows, and the plan of a query."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(key, *more):
+        held = [x for m in more for x in ("-M", m)]
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *held, "-k", key, "-m", "ctrl", "-s", "60"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def clipboard():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    with open(f"{home}/settings.toml", "w") as f:
+        f.write("vim = true\n")
+    with open(f"{home}/queries/Query 1.sql", "w") as f:
+        f.write("select c.id, count(*) from customers c join orders o on o.customer_id = c.id where o.id > 100 group by 1 order by 2 desc")
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(160, 294)
+        time.sleep(0.8)
+        mouse.click(400, 114 + 32)
+        write("/")
+        time.sleep(0.4)
+        write("id > 40")
+        display.keys("Return")
+        time.sleep(1.2)
+        write("jj")
+        control("c")
+        first = clipboard()
+        write("/")
+        time.sleep(0.4)
+        display.keys("Escape")
+        time.sleep(0.3)
+        write("j")
+        control("c")
+        picture("vim-filter")
+        confirm("VIM-31", "Enter and Escape in the filter give the keys back to the rows", first.strip() == "Customer 43" and clipboard().strip() == "Customer 44")
+        control("2")
+        mouse.click(130, 149)
+        time.sleep(0.6)
+        mouse.click(600, 113)
+        control("e", "shift")
+        time.sleep(0.5)
+        picture("plan-tree")
+        mouse.click(1220, 436)
+        time.sleep(0.4)
+        said = clipboard()
+        confirm("EXPLAIN-10", "A plan is measured and copied from the window", "Join" in said and "orders o" in said and " ms" in said and "rows" in said)
+        mouse.click(1385, 68)
+        time.sleep(0.6)
+        picture("plan-rows")
+        mouse.click(1392, 436)
+        time.sleep(0.3)
+        mouse.click(1370, 486)
+        time.sleep(0.4)
+        confirm("EXPLAIN-10", "Running it afterwards shows its rows again", clipboard().startswith("id"))
+        confirm("RUN-01", "The app is still running after a plan", run.alive())
 
 
 def round_corner(display, mouse, system, env):
@@ -2539,7 +2762,6 @@ def starting(display):
 COMPARE_SCREEN = (33, 141)
 BOARDS_SCREEN = (33, 245)
 QUERIES_SCREEN = (33, 193)
-SCHEDULE_BUTTON = (1240, 68)
 BOARD_EDIT = (1395, 68)
 COMPARE_OPEN = (1380, 860)
 COMPARE_OTHER = (460, 122)
@@ -2621,6 +2843,8 @@ def main():
         (None, filtering_boards),
         (None, a_wall_display),
         (None, query_tabs),
+        (None, answers_and_fields),
+        (None, keys_and_plans),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

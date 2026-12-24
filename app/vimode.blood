@@ -1,0 +1,270 @@
+/// Vim keys in the window. `vim.blood` does the editing, and this gives it the keys and shows how it stands.
+namespace bloodql
+
+const STRIP_H: f32 = 27.0
+fn vim_says(s: State) -> (bloodql.vim.Options, Vec<(u64, str)>) { bloodql.vim.read_file(s.prefs.vim_keys) }
+
+fn vim_start(mut s: State) {
+    let (options, _) = vim_says(s)
+    s.vim.options = move options
+    vim_fresh(mut s)
+}
+
+/// Another text is on screen now, so places in the old one mean nothing.
+fn vim_fresh(mut s: State) {
+    s.code.free()
+    s.vim.fresh()
+}
+
+/// The text that is selected, whichever way it was.
+fn code_selected(s: State) -> str { if s.prefs.vim { s.vim.selected(s.code) } else { s.code.selected() } }
+
+fn code_selected_from(s: State) -> u64 {
+    if s.prefs.vim { let parts = s.vim.parts(s.code); if parts.len() > 0 { return parts[0].0 } }
+    s.code.from()
+}
+
+/// Whether Vim gets a key that BloodQL has a use for as well.
+priv fn vim_ctrl(s: State, ch: u32) -> bool {
+    // In every other mode Ctrl D and the like only move around.
+    if s.vim.typing() { return among_chars(ch, if s.prefs.vim_first { "wuthornpc" } else { "uthopnc" }) }
+    among_chars(ch, if s.prefs.vim_first { "abdefiouvrxycw" } else { "defouc" })
+}
+
+priv fn letter_of(ch: u32) -> str { let out = ""; if std.text.Char.check(ch) is .Some(c) { std.text.push_char(mut out, c) }; out }
+
+priv fn among_chars(ch: u32, all: str) -> bool { let one = letter_of(ch); one != "" && std.text.contains(all, one) }
+
+/// The name Vim has for a key, or nothing when the key is not for Vim.
+fn vim_name_of(s: State, key: ui.KeyIn, mods: ui.Mods) -> str {
+    let mac = std.os.macos()
+    let ctrl = mods.ctrl || (!mac && mods.cmd)
+    if mac && mods.cmd { return "" }
+    match key {
+        .Char { ch } => if ctrl && !mods.shift && vim_ctrl(s, ch) { "<C-${letter_of(ch)}>" } else { "" }
+        _ if ctrl => match key { .Backspace if s.vim.typing() => "<C-w>", _ => "" }
+        .Space => " "
+        .Escape => if s.vim.mode == .Normal && s.vim.keys.len() == 0 && s.hint is .None && !s.vim.lit && !s.window_key { "" } else { "<Esc>" }
+        .Enter => "<CR>"
+        .Tab => if mods.shift { "" } else { "<Tab>" }
+        .Backspace => "<BS>"
+        .Delete => "<Del>"
+        .Left => "<Left>"
+        .Right => "<Right>"
+        .Up => "<Up>"
+        .Down => "<Down>"
+        .Home => "<Home>"
+        .End => "<End>"
+        .PageUp => "<PageUp>"
+        .PageDown => "<PageDown>"
+        _ => ""
+    }
+}
+
+/// What the usual keys of the computer mean in Vim mode.
+priv fn vim_usual(mut s: State, ch: u32, shift: bool, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    match ch {
+        'c' | 'x' => {
+            let text = code_selected(s)
+            if text == "" { return }
+            s.copied = .Some(text)
+            vim_keys(mut s, if ch == 'x' { ["d"] } else { ["y"] }, mut c)
+        }
+        'v' => s.paste = true
+        'a' => { if s.vim.typing() || s.vim.visual() { vim_keys(mut s, ["<Esc>"], mut c) }; vim_keys(mut s, ["g", "g", "V", "G"], mut c) }
+        'z' | 'y' => { if s.vim.mode != .Normal { vim_keys(mut s, ["<Esc>"], mut c) }; vim_keys(mut s, if ch == 'y' || shift { ["<C-r>"] } else { ["u"] }, mut c) }
+        _ => ()
+    }
+}
+
+fn vim_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let name = vim_name_of(s, key, mods)
+    if name == "" {
+        if key is .Char { ch } { vim_usual(mut s, ch, mods.shift, mut c) }
+        return
+    }
+    if s.window_key { window_step(mut s, name, mut c); return }
+    if name == "<C-w>" && !s.vim.typing() { s.window_key = true; return }
+    if s.hint is .Some(_) && s.vim.typing() {
+        if name == "<C-n>" { offer_step(mut s, 1); return }
+        if name == "<C-p>" { offer_step(mut s, -1); return }
+        if name != "<Esc>" && offer_key(mut s, key, mods) { keep_soon(mut s, mut c); return }
+    }
+    if s.vim.typing() && key == .Space && (mods.ctrl || mods.cmd) { offer_now(mut s, true); return }
+    // Ctrl C copies what is selected, and ends everything else.
+    if name == "<C-c>" && s.vim.visual() { vim_usual(mut s, 'c', false, mut c); return }
+    let open = s.hint is .Some(_)
+    s.hint = .None
+    // The first Escape in quiet moments takes the marks of a search away.
+    if name == "<Esc>" && s.vim.mode == .Normal && s.vim.keys.len() == 0 { s.vim.lit = false }
+    vim_keys(mut s, [name.clone()], mut c)
+    if s.vim.typing() && (name == " " || (name == "<BS>" && open)) { offer_now(mut s, false) }
+}
+
+fn vim_typed(mut s: State, text: str, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if s.window_key { window_step(mut s, text, mut c); return }
+    let keys: Vec<str> = []
+    let i = 0u64
+    while i < text.len() { let to = bloodql.editor.next(text, i); keys.push(text[i..to].clone()); i = to }
+    s.hint = .None
+    vim_keys(mut s, keys, mut c)
+    if s.vim.typing() { offer_now(mut s, false) }
+}
+
+/// Presses keys and does what Vim cannot do by itself.
+fn vim_keys(mut s: State, keys: [str], mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let before = s.vim.changes
+    s.vim.top = s.code_top
+    s.vim.fit = std.num.max<u64>(s.code_lines, 1)
+    let waits = false
+    s.vim_walk = if s.code.folds.len() > 0 && !s.vim.typing() && keys.len() == 1 && (keys[0] == "j" || keys[0] == "<Down>") { 1 } else if s.code.folds.len() > 0 && !s.vim.typing() && keys.len() == 1 && (keys[0] == "k" || keys[0] == "<Up>") { -1 } else { 0 }
+    for k in keys { waits = s.vim.key(mut s.code, k) }
+    vim_after(mut s, before, waits, mut c)
+}
+
+fn vim_after(mut s: State, before: u64, waits: bool, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    s.vim_wait += 1
+    let walked = s.vim_walk
+    s.vim_walk = 0
+    if waits { c.after(std.time.millis(s.vim.options.wait.to_i64()), .VimLate(s.vim_wait)) }
+    s.code_top = s.vim.top
+    if walked != 0 { step_over(mut s, walked > 0, s.vim.visual()) }
+    follow(mut s)
+    if s.vim.changes != before { keep_soon(mut s, mut c) }
+    for one in std.mem.replace(mut s.vim.effects, []) {
+        match one {
+            .Run => vim_do(mut s, .Run, mut c)
+            .RunAll => vim_do(mut s, .RunAll, mut c)
+            .Save => { if s.screen == .Boards { vim_do(mut s, .KeepBoard, mut c) } else { s.unkept = true; vim_do(mut s, .Keep, mut c) }; tell(mut s, "Saved") }
+            .Close => if s.screen == .Queries { vim_do(mut s, .CloseThis, mut c) }
+            .Table(name) => vim_table(mut s, name, false, mut c)
+            .Details(name) => vim_table(mut s, name, true, mut c)
+            .Copy(text) => s.copied = .Some(text.clone())
+            .Paste => s.paste = true
+            .Format { from, to } => vim_tidy(mut s, from, to, mut c)
+            .Changed => ()
+            .Fold(name) => fold_code(mut s, match name { "zc" | "zC" => .Close, "zo" | "zO" | "zv" => .Open, "zR" => .None, "zM" => .All, _ => .Here })
+            .App(name) => if app_word(name) is .Some(msg) { vim_do(mut s, msg, mut c) }
+        }
+    }
+}
+
+/// After the keys that are on their way, since some of these change the text on screen.
+priv fn vim_do(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) { let _ = s.now; c.after(std.time.Duration { ns: 0 }, move msg) }
+
+/// Everything else in BloodQL that a colon can reach.
+priv fn app_word(name: str) -> Option<Msg> {
+    let msg: Msg = match name {
+        "tables" | "data" => .Show(.Data)
+        "queries" => .Show(.Queries)
+        "diagram" | "schema" => .Show(.Schema)
+        "boards" => .Show(.Boards)
+        "agents" => .Show(.Agents)
+        "settings" => .Settings
+        "sidebar" => .Sidebar
+        "reload" => .Reload
+        "find" | "switch" => .Switcher
+        "new" | "enew" | "tabnew" | "tabe" => .NewQuery
+        "bn" | "bnext" | "tabn" | "tabnext" => .NextDesk(1)
+        "bp" | "bprevious" | "tabp" | "tabprevious" => .NextDesk(-1)
+        "reopen" => .Reopen
+        "stop" => .Stop
+        _ => return .None
+    }
+    .Some(msg)
+}
+
+/// Opens the table a name in the query stands for.
+priv fn vim_table(mut s: State, name: str, inside: bool, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let low = std.text.lower(name)
+    for i in 0..s.has.objects.len() {
+        if std.text.lower(s.has.objects[i].name) != low { continue }
+        vim_do(mut s, .Show(.Data), mut c)
+        vim_do(mut s, .Table(i), mut c)
+        if inside { vim_do(mut s, .Inside(true), mut c) }
+        return
+    }
+    s.vim.said = "There is no table $name."
+}
+
+/// Text from the clipboard, for a command that asked for it or in place of typing.
+fn vim_paste(mut s: State, text: str, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let before = s.vim.changes
+    if s.vim.pasting() { s.vim.clipboard(mut s.code, text) } else { s.vim.insert(mut s.code, text) }
+    s.vim.top = s.code_top
+    vim_after(mut s, before, false, mut c)
+}
+
+fn vim_press(mut s: State, at: u64, keep: bool, clicks: u32) {
+    s.vim.point(mut s.code, at, keep)
+    if clicks == 2 { for k in ["v", "i", "w"] { let _ = s.vim.key(mut s.code, k) } }
+    if clicks == 3 { for k in ["<Esc>", "V"] { let _ = s.vim.key(mut s.code, k) } }
+}
+
+/// Where the search marks go in one line.
+fn vim_marks(s: State, line: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if !s.prefs.vim { return out }
+    let asking = s.vim.mode == .Search || s.vim.mode == .SearchBack
+    let what = if asking { s.vim.line.clone() } else { s.vim.search.clone() }
+    if what == "" || (!asking && !s.vim.lit) { return out }
+    let p = bloodql.pattern.make(what, .Vim, s.vim.plain_case(what)) catch { _ => return out }
+    let at = 0u64
+    while out.len() < 200 {
+        let .Some(m) = p.find(line, at) else { break }
+        if m.to > m.from { out.push((m.from, m.to)) }
+        at = if m.to > m.from { m.to } else { m.to + 1 }
+        while at < line.len() && line.byte(at) & 0xc0 == 0x80 { at += 1 }
+        if at > line.len() { break }
+    }
+    out
+}
+
+@derive(Eq, Copy)
+pub enum Caret { Line, Block, Under }
+
+fn caret_of(s: State) -> Caret {
+    if !s.prefs.vim || s.prefs.vim_cursor == "line" { return .Line }
+    match s.vim.mode { .Insert => .Line, .Replace => .Under, .Normal => if s.vim.keys.len() > 0 { .Under } else { .Block }, _ => .Block }
+}
+
+/// The line under the text with the mode, the keys so far and the place of the cursor.
+fn vim_strip(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mode = ink(mut v, 12.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let typed = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let keys = ink(mut v, 12.0, bloodql.theme.MONO, t.mid)
+    rule(mut v, "strip-line", t.line)
+    v.row("strip", ui.Box { h: fixed(STRIP_H - 1.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        if s.vim.asking() {
+            v.row("asking", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                v.text("text", "${match s.vim.mode { .Command => ":", .Search => "/", _ => "?" }}${s.vim.line}", typed)
+                v.rect("caret", ui.Box { w: fixed(1.0), h: fixed(14.0), style: v.style(ui.Style { bg: .Some(t.ink) }) })
+            }
+        } else {
+            v.text("mode", s.vim.name(), mode)
+            if s.vim.recording != "" { v.text("recording", "Recording ${s.vim.recording}", quiet) }
+            if s.vim.said != "" { v.text("said", bloodql.grid.start(s.vim.said, 90), quiet) }
+        }
+        v.spacer("push", .Fill, fixed(1.0))
+        if s.window_key { v.text("window", "Ctrl W", keys) }
+        if s.vim.keys.len() > 0 && !s.vim.asking() { v.text("keys", std.text.join(s.vim.keys, ""), keys) }
+        let line = bloodql.editor.line_of(s.code.text, s.code.caret)
+        let column = bloodql.editor.letters(s.code.text, bloodql.editor.line_start(s.code.text, s.code.caret), s.code.caret)
+        v.text("place", "${line + 1}, ${column + 1}", quiet)
+    }
+}
+
+/// Lays out the lines that Vim's `=` was given. The statements they are part of are laid out whole.
+priv fn vim_tidy(mut s: State, from: u64, to: u64, mut c: ui.Cmds<Msg>) {
+    if s.screen != .Queries { return }
+    read_layout(mut s)
+    let (a, b) = (from, std.num.min<u64>(to, s.code.text.len()))
+    for one in s.layout.statements { if one.from < b && one.to > a { a = std.num.min<u64>(a, one.from); b = std.num.max<u64>(b, one.to) } }
+    let new = bloodql.tidy.laid(s.code.text[a..b].clone(), tidy_style(s))
+    if new == s.code.text[a..b] { return }
+    s.code.exchange(a, b, new)
+    s.code.put(a, false)
+    follow(mut s)
+    keep_soon(mut s, mut c)
+}

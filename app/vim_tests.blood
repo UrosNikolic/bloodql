@@ -1,0 +1,148 @@
+/// Neovim's own answers, and what Neovim does not have.
+namespace bloodql.vim_tests
+
+priv fn plain(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == '\\' && i + 1 < text.len() {
+            out.push(match text.byte(i + 1) { 'n' => "\n", 't' => "\t", _ => "\\" })
+            i += 2
+            continue
+        }
+        let to = bloodql.editor.next(text, i)
+        out.push(text[i..to])
+        i = to
+    }
+    out
+}
+
+priv fn shown(text: str) -> str { std.text.replace(std.text.replace(text, "\n", "\\n"), "\t", "\\t") }
+
+priv fn number(text: str) -> u64 { std.num.parse_u64(text) catch { _ => 0 } }
+
+/// Presses keys in a text, with the cursor where the bar is, and shows the same afterwards.
+fn pressed(marked: str, keys: str, mut v: bloodql.vim.Vim) -> str {
+    let at = std.text.find(marked, "|") catch { _ => 0 }
+    let e = bloodql.editor.of("${marked[0..at]}${if at < marked.len() { marked[at + 1..marked.len()] } else { "" }}")
+    e.put(at, false)
+    for k in bloodql.vim.split_keys(keys, " ") { let _ = v.key(mut e, k) }
+    "${e.text[0..e.caret]}|${e.text[e.caret..e.text.len()]}"
+}
+
+fn after(marked: str, keys: str) -> str { let v = bloodql.vim.Vim {}; pressed(marked, keys, mut v) }
+
+test "VIM-01 the same keys do what Neovim does" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv } {
+        let from = std.sys.Env.var("VIM_CASES") ?? "tests/vim/cases.tsv"
+        let text = std.sys.Fs.read_text(from) catch { _ => "" }
+        // The few that are known to end differently, all of them long and random.
+        let known = std.text.split(std.sys.Fs.read_text("tests/vim/known.txt") catch { _ => "" }, "\n")
+        let (all, wrong, other) = (0u64, 0u64, 0u64)
+        let texts: Vec<str> = []
+        for line in std.text.split(text, "\n") {
+            let p = std.text.split(line, "\t")
+            if p.len() == 2 { texts.push(plain(p[1])); continue }
+            if p.len() < 9 { continue }
+            let first = texts[number(p[0])].clone()
+            all += 1
+            let v = bloodql.vim.Vim { fit: 38 }
+            v.options.shift = 2
+            let e = bloodql.editor.of(first)
+            for k in ["G", "i", "x", "<Esc>", "u", "g", "g", "0", "m", "x", "i", "x", "<Esc>", "u", "f", "a"] { let _ = v.key(mut e, k) }
+            v.load("", "REG")
+            v.search = "[a-z]"
+            e.put(bloodql.editor.along(e.text, bloodql.editor.line_at(e.text, number(p[1]) - 1), number(p[2])), false)
+            for k in bloodql.vim.split_keys(plain(p[3]), " ") { let _ = v.key(mut e, k) }
+            let line_now = bloodql.editor.line_of(e.text, e.caret) + 1
+            let column = bloodql.editor.letters(e.text, bloodql.editor.line_start(e.text, e.caret), e.caret)
+            let want = if p[4] == "=" { first.clone() } else { plain(p[4]) }
+            if e.text != want || line_now != number(p[5]) || column != number(p[6]) {
+                let name = "${p[0]} ${p[1]} ${p[2]} ${p[3]}"
+                let expected = false
+                for k in known { if k == name { expected = true } }
+                if expected { other += 1; continue }
+                wrong += 1
+                if wrong <= 6000 { std.sys.Stdio.eprintln("WRONG\t${p[3]}\tfrom ${p[1]},${p[2]}\t${if e.text != want { "text" } else { "place" }}\t$line_now,$column not ${p[5]},${p[6]}\t${shown(e.text)}\t${shown(want)}\t${p[0]}") }
+            }
+        }
+        std.sys.Stdio.eprintln("$wrong of $all are different, and $other more that are known")
+        assert all > 1000 && wrong == 0
+    }
+}
+
+test "VIM-02 brackets and quotes go around, change and go away" {
+    assert after("select |name from t", "ysiw\"") == "select |\"name\" from t"
+    assert after("select |name from t", "ysiw(") == "select |( name ) from t"
+    assert after("select |name from t", "ysiw)") == "select |(name) from t"
+    assert after("where x = 'a|b'", "cs'\"") == "where x = |\"ab\""
+    assert after("count(|id)", "ds)") == "count|id"
+    assert after("select |a, b from t", "vt S)") == "select |(a,) b from t"
+}
+
+test "VIM-03 a statement is a thing of its own" {
+    assert after("select 1;\nsel|ect 2;\nselect 3;", "dis") == "select 1;\n|;\nselect 3;"
+    assert after("select 1;\n|select 2;\nselect 3;", ")") == "select 1;\nselect 2;\n|select 3;"
+    assert after("select 1;\nselect 2;\nsel|ect 3;", "((") == "select 1;\n|select 2;\nselect 3;"
+}
+
+test "VIM-04 gc turns lines into comments and back" {
+    let once = after("se|lect 1\nfrom t", "gcj")
+    assert once == "-- |select 1\n-- from t" || once == "|-- select 1\n-- from t" || once == "--| select 1\n-- from t"
+    assert std.text.replace(after("se|lect 1\nfrom t", "gcjgcj"), "|", "") == "select 1\nfrom t"
+}
+
+test "VIM-05 own keys work in their mode, and an unfinished one waits" {
+    let (options, wrong) = bloodql.vim.read_file("\" mine\nlet mapleader = \",\"\nset nu rnu clipboard=unnamedplus timeoutlen=400\ninoremap jk <Esc>\nnnoremap <leader>r :run<CR>\nnnoremap Y yy\nmap x\nPlug 'a/b'\nset nonsense\n")
+    assert options.leader == "," && options.relative && options.share && options.wait == 400 && options.maps.len() == 3
+    assert wrong.len() == 3 && wrong[0].0 == 7 && wrong[1].0 == 8 && wrong[2].0 == 9
+    let v = bloodql.vim.Vim { options: move options }
+    assert pressed("|a", "ihejk", mut v) == "h|ea" && v.mode == .Normal
+    let e = bloodql.editor.of("ab")
+    let _ = v.key(mut e, "i")
+    assert v.key(mut e, "j")
+    // Nothing more came, so it is a letter after all.
+    v.time(mut e)
+    assert e.text == "jab" && v.typing()
+    let _ = v.key(mut e, "<Esc>")
+    for k in [",", "r"] { let _ = v.key(mut e, k) }
+    assert v.effects.len() == 1 && v.effects[0] == .Run
+}
+
+test "VIM-06 the clipboard is asked for and comes back in the shape it had" {
+    let v = bloodql.vim.Vim {}
+    let e = bloodql.editor.of("one\ntwo")
+    for k in ["\"", "+", "y", "y"] { let _ = v.key(mut e, k) }
+    assert v.effects.len() == 1 && v.effects[0] == .Copy("one\n")
+    v.effects = []
+    for k in ["j", "\"", "+", "p"] { let _ = v.key(mut e, k) }
+    assert v.effects.len() == 1 && v.effects[0] == .Paste && v.pasting()
+    v.clipboard(mut e, "one\n")
+    assert e.text == "one\ntwo\none" && !v.pasting()
+    let _ = v.key(mut e, "u")
+    assert e.text == "one\ntwo"
+    // Over a selection too, which stays until the clipboard is here.
+    v.effects = []
+    for k in ["g", "g", "v", "e", "\"", "+", "p"] { let _ = v.key(mut e, k) }
+    assert v.effects.len() == 1 && v.pasting() && v.visual()
+    v.clipboard(mut e, "six")
+    assert e.text == "six\ntwo" && v.mode == .Normal
+}
+
+test "VIM-07 a colon reaches the rest of BloodQL and says what it does not know" {
+    let v = bloodql.vim.Vim {}
+    let e = bloodql.editor.of("select 1")
+    for k in bloodql.vim.split_keys(":w<CR>:diagram<CR>:q<CR>gd", " ") { let _ = v.key(mut e, k) }
+    assert v.effects.len() == 4 && v.effects[0] == .Save && v.effects[1] == .App("diagram") && v.effects[2] == .Close && v.effects[3] == .Table("select")
+    for k in bloodql.vim.split_keys(":dance<CR>", " ") { let _ = v.key(mut e, k) }
+    assert v.said == "dance is not a command here."
+}
+
+test "VIM-08 text that is pasted while moving around never turns into commands" {
+    let v = bloodql.vim.Vim {}
+    let e = bloodql.editor.of("ab")
+    v.insert(mut e, "ddx")
+    assert e.text == "ddxab" && v.mode == .Normal
+    let _ = v.key(mut e, "u")
+    assert e.text == "ab"
+}

@@ -32,6 +32,14 @@ extern service Engines {
     fn column_number(result: u64, column: u32, what: u32) -> u32 = "bql_column_number"
     fn text(result: u64, what: u32, mut out: [u8]) -> i64 = "bql_text"
     fn column_text(result: u64, column: u32, what: u32, mut out: [u8]) -> i64 = "bql_column_text"
+    /// Sorts the rows of an answer. `how` is 0 for the order they came in, 1 for up and 2 for down.
+    fn sort(result: u64, column: u32, how: u32, numbers: u32) = "bql_sort"
+    /// Puts two answers together, with a last column that says what happened to each row. The later one belongs to it then.
+    fn compare(before: u64, after: u64, keys: [u8], only: u32) -> u64 = "bql_compare"
+    /// Another copy of the rows, for keeping.
+    fn copy(result: u64) -> u64 = "bql_copy"
+    /// The answer a comparison was made from, which is forgotten.
+    fn source(result: u64) -> u64 = "bql_source"
     fn cell(result: u64, row: u64, column: u32, mut out: [u8]) -> i64 = "bql_cell"
 }
 
@@ -43,8 +51,9 @@ pub fn Kind.number(k: Kind) -> u32 { match k { .Postgres => 0, .Sqlite => 1, .Ke
 /// How a batch of statements runs. `Read` is refused every write by the database itself.
 /// `Whole` changes everything or nothing. `Rebuild` is the same for SQLite, where a `create table` with two
 /// values, the table and the name in the script, takes the place of that table with everything in it. `Plain` runs statements one by one, as written.
+/// `Hand` runs them in a transaction that stays open until somebody commits it or takes it back.
 @derive(Copy, Eq, Show)
-pub enum Mode { Read, Whole, Plain, Rebuild }
+pub enum Mode { Read, Whole, Plain, Rebuild, Hand }
 
 @derive(Copy, Eq, Show)
 pub enum Status { Ok, Error, Stopped, Lost }
@@ -58,7 +67,10 @@ pub struct Statement {
 
 pub fn Statement.of(sql: str) -> Statement { Statement { sql: sql.clone() } }
 
-pub struct Column { pub name: str, pub kind: str, pub kind_id: u32, pub table_id: u32, pub table_column: u32 }
+pub struct Column { pub name: str, pub kind: str, pub kind_id: u32, pub table_id: u32, pub table_column: u32
+    /// The schema, table and column it comes from, one on each line, where the server names them. Postgres gives numbers.
+    pub place: str = ""
+}
 
 pub struct Failure { pub message: str, pub code: str, pub hint: str, pub position: u32, pub statement: u64 }
 
@@ -73,6 +85,8 @@ pub struct Outcome {
     pub affected: u64
     pub micros: u64
     pub truncated: bool
+    /// A transaction is still open on the session after this.
+    pub open: bool = false
     /// The answers of later statements follow. Its place is `failure.statement`.
     pub more: bool
     pub command: str
@@ -105,13 +119,13 @@ priv fn pack(list: [Statement]) -> Vec<u8> {
 }
 
 pub fn run(session: u64, ticket: u64, mode: Mode, max_rows: u64, list: [Statement]) -> bool needs { Engines } {
-    let flags = match mode { .Read => 1u32, .Whole => 2u32, .Plain => 0u32, .Rebuild => 6u32 }
+    let flags = match mode { .Read => 1u32, .Whole => 2u32, .Plain => 0u32, .Rebuild => 6u32, .Hand => 16u32 }
     Engines.run(session, ticket, flags, max_rows, list.len.to_u32(), pack(list)) == 1
 }
 
 /// The same, with an answer for every statement. All of them carry the ticket, and all but the last say that more follow.
 pub fn run_each(session: u64, ticket: u64, mode: Mode, max_rows: u64, list: [Statement]) -> bool needs { Engines } {
-    let flags = match mode { .Read => 9u32, .Whole => 10u32, .Plain => 8u32, .Rebuild => 6u32 }
+    let flags = match mode { .Read => 9u32, .Whole => 10u32, .Plain => 8u32, .Rebuild => 6u32, .Hand => 24u32 }
     Engines.run(session, ticket, flags, max_rows, list.len.to_u32(), pack(list)) == 1
 }
 
@@ -155,6 +169,16 @@ pub fn cell_size(result: u64, row: u64, column: u64) -> u64 needs { Engines } {
     if n < 0 { 0 } else { n.to_u64() }
 }
 
+/// How many rows an answer holds.
+pub fn rows_of(result: u64) -> u64 needs { Engines } { Engines.number(result, 4) }
+
+/// How many rows of a comparison are new, gone and changed.
+pub fn counts_of(result: u64) -> (u64, u64, u64) needs { Engines } {
+    let parts = std.text.split(text { mut out => Engines.text(result, 3, mut out) }, " ")
+    if parts.len() != 3 { return (0, 0, 0) }
+    (std.num.parse_u64(parts[0]) catch { _ => 0 }, std.num.parse_u64(parts[1]) catch { _ => 0 }, std.num.parse_u64(parts[2]) catch { _ => 0 })
+}
+
 /// Takes the next finished piece of work.
 pub fn take() -> Option<Outcome> needs { Engines } {
     let h = Engines.take()
@@ -165,6 +189,7 @@ pub fn take() -> Option<Outcome> needs { Engines } {
         columns.push(Column {
             name: text { mut out => Engines.column_text(h, at, 0, mut out) }
             kind: text { mut out => Engines.column_text(h, at, 1, mut out) }
+            place: text { mut out => Engines.column_text(h, at, 2, mut out) }
             kind_id: Engines.column_number(h, at, 0)
             table_id: Engines.column_number(h, at, 1)
             table_column: Engines.column_number(h, at, 2)
@@ -186,6 +211,7 @@ pub fn take() -> Option<Outcome> needs { Engines } {
         affected: Engines.number(h, 5)
         micros: Engines.number(h, 6)
         truncated: Engines.number(h, 7) == 1
+        open: Engines.number(h, 12) == 1
         more: Engines.number(h, 11) == 1
         command: text { mut out => Engines.text(h, 3, mut out) }
         handle: h

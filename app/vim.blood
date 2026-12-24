@@ -1,0 +1,1917 @@
+/// Vim's way of editing. It takes keys and changes an `Editor`, and knows nothing about the screen.
+/// `tests/vim/cases.tsv` holds what Neovim itself does with the same keys.
+namespace bloodql.vim
+
+const FAR: u64 = 0xffff_ffffu64
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Normal, Insert, Replace, Visual, VisualLine, VisualBlock, Command, Search, SearchBack }
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Chars, Lines, Block }
+
+pub struct Register { pub text: str = "", pub shape: Shape = .Chars }
+
+/// What the app has to do, since the text alone cannot.
+@derive(Eq)
+pub enum Effect { Run, RunAll, Save, Close, Table(str), Details(str), Copy(str), Paste, Format { from: u64, to: u64 }, Changed, App(str), Fold(str) }
+
+/// What somebody can set, in the app or in a file.
+pub struct Options {
+    pub leader: str = " "
+    /// How long an unfinished key of your own waits, in milliseconds.
+    pub wait: u64 = 1000
+    /// Everything that is copied goes to the computer's clipboard too.
+    pub share: bool = false
+    pub ignore_case: bool = false
+    pub smart_case: bool = false
+    pub shift: u64 = 2
+    pub relative: bool = false
+    pub maps: Vec<Map> = []
+}
+
+pub struct Map { pub modes: str, pub keys: Vec<str> = [], pub to: Vec<str> = [] }
+
+/// The last change, so a point can do it again.
+priv struct Change { keys: Vec<str> = [], count: u64 = 1, given: bool = false, reg: str = "", text: str = "", over: Option<Over> = .None }
+
+/// How much was selected, since a repeated change takes as much from the cursor on.
+@derive(Copy)
+priv struct Over { mode: Mode, lines: u64, letters: u64 }
+
+pub struct Vim {
+    pub mode: Mode = .Normal
+    /// The keys of a command that is not complete.
+    pub keys: Vec<str> = []
+    /// The other end of a selection.
+    pub start: u64 = 0
+    /// What is typed after a colon or a slash.
+    pub line: str = ""
+    /// A mistake, or something worth telling.
+    pub said: str = ""
+    pub search: str = ""
+    /// Everything that was searched for is marked.
+    pub lit: bool = false
+    pub recording: str = ""
+    pub effects: Vec<Effect> = []
+    pub options: Options = Options {}
+    /// The first line on screen, and how many there are.
+    pub top: u64 = 0
+    pub fit: u64 = 20
+    registers: std.Map<str, Register> = std.Map.new()
+    marks: std.Map<str, u64> = std.Map.new()
+    jumps: Vec<u64> = []
+    jump: u64 = 0
+    /// The last search on one line, such as `f` and what it looked for.
+    seek: Option<(str, str)> = .None
+    back: bool = false
+    goal: Option<u64> = .None
+    last: Change = Change {}
+    replaying: bool = false
+    tape: Vec<str> = []
+    played: str = ""
+    depth: u64 = 0
+    broke: bool = false
+    /// Where the text that is being typed starts, how often it is wanted, and the lines of a block it goes to as well.
+    typed: u64 = 0
+    times: u64 = 1
+    rows: Vec<(u64, u64)> = []
+    /// Where the cursor goes back to after typing in a block.
+    home: Option<u64> = .None
+    /// How wide a block is while a change to one is repeated.
+    wide: Option<u64> = .None
+    indented: bool = false
+    /// What replace mode wrote over.
+    under: Vec<str> = []
+    before: Option<(Mode, u64, u64)> = .None
+    /// Keys that may become one of your own.
+    held: Vec<str> = []
+    told: Vec<str> = []
+    told_at: u64 = 0
+    waits: Option<(str, str, u64, bool)> = .None
+    /// The clipboard was just read.
+    fresh_clip: bool = false
+    /// What the last `:s` put in.
+    changed_to: str = ""
+    /// The mode to go back to after a colon or a slash.
+    waiting: Option<Mode> = .None
+    /// The column the cursor had before a command.
+    want: u64 = 0
+    /// Lines that a command for many lines still has to visit.
+    visits: Vec<u64> = []
+    /// Goes up with every change to the text.
+    pub changes: u64 = 0
+}
+
+/// Another text starts. What was copied, searched for and recorded stays.
+pub fn Vim.fresh(mut v: Vim) {
+    v.mode = .Normal
+    v.keys = []
+    v.held = []
+    v.line = ""
+    v.said = ""
+    v.lit = false
+    v.marks = std.Map.new()
+    v.jumps = []
+    v.jump = 0
+    v.goal = .None
+    v.rows = []
+    v.before = .None
+    v.waits = .None
+    v.waiting = .None
+    v.visits = []
+}
+
+/// Whether a command waits for the clipboard.
+pub fn Vim.pasting(v: Vim) -> bool { v.waits is .Some(_) }
+
+/// Puts text in as if it was typed, without looking for commands in it.
+pub fn Vim.insert(mut v: Vim, mut e: bloodql.editor.Editor, text: str) {
+    e.traces = true
+    if v.asking() { v.line.push(std.text.replace(text, "\n", " ")); return }
+    if v.typing() { type_in(mut v, mut e, text) } else {
+        e.hold()
+        if v.visual() {
+            let parts = v.parts(e)
+            done_looking(mut v, e)
+            for n in 0..parts.len() { let (x, y) = parts[parts.len() - 1 - n]; if y > x { e.exchange(x, y, "") } }
+            e.put(parts[0].0, false)
+        }
+        e.insert(text)
+        e.free()
+        let last = tail(e.text, e.caret)
+        if e.caret > last { e.put(last, false) }
+    }
+    if e.trace.len() > 0 { follow(mut v, mut e) }
+}
+
+pub fn Vim.visual(v: Vim) -> bool { v.mode == .Visual || v.mode == .VisualLine || v.mode == .VisualBlock }
+pub fn Vim.typing(v: Vim) -> bool { v.mode == .Insert || v.mode == .Replace }
+pub fn Vim.asking(v: Vim) -> bool { v.mode == .Command || v.mode == .Search || v.mode == .SearchBack }
+
+pub fn Vim.name(v: Vim) -> str { match v.mode { .Normal => "Normal", .Insert => "Insert", .Replace => "Replace", .Visual => "Visual", .VisualLine => "Visual line", .VisualBlock => "Visual block", .Command => "Command", _ => "Search" } }
+
+/// Splits `jk<Esc>` into its keys.
+pub fn split_keys(text: str, leader: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == '<' {
+            let to = i + 1
+            while to < text.len() && text.byte(to) != '>' && text.byte(to) != '<' && text.byte(to) != ' ' { to += 1 }
+            if to < text.len() && text.byte(to) == '>' && to > i + 1 {
+                let name = std.text.lower(text[i + 1..to])
+                let known: str = match name { "esc" => "<Esc>", "cr" | "enter" | "return" => "<CR>", "bs" => "<BS>", "del" => "<Del>", "tab" => "<Tab>", "space" => " ", "lt" => "<", "bar" => "|", "bslash" => "\\", "leader" => leader.clone(), "left" => "<Left>", "right" => "<Right>", "up" => "<Up>", "down" => "<Down>", "home" => "<Home>", "end" => "<End>", "pageup" => "<PageUp>", "pagedown" => "<PageDown>", _ => if name.len() == 3 && std.text.starts_with(name, "c-") { "<C-${name[2..3]}>" } else { "" } }
+                if known != "" { out.push(known); i = to + 1; continue }
+            }
+        }
+        let to = bloodql.editor.next(text, i)
+        out.push(if text.byte(i) == '\n' { "<CR>" } else { text[i..to].clone() })
+        i = to
+    }
+    out
+}
+
+priv fn starts(t: str, at: u64) -> u64 { bloodql.editor.line_start(t, at) }
+priv fn ends(t: str, at: u64) -> u64 { bloodql.editor.line_end(t, at) }
+priv fn next(t: str, at: u64) -> u64 { bloodql.editor.next(t, at) }
+priv fn prev(t: str, at: u64) -> u64 { bloodql.editor.prev(t, at) }
+
+/// The last letter of a line, or its start when it is empty.
+priv fn tail(t: str, at: u64) -> u64 { let end = ends(t, at); if end == starts(t, at) { end } else { prev(t, end) } }
+
+/// The first letter of a line that is not a space.
+priv fn head(t: str, at: u64) -> u64 {
+    let i = starts(t, at)
+    while i < t.len() && (t.byte(i) == ' ' || t.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn rest(t: str, at: u64) -> u64 { let last = tail(t, at); let first = head(t, at); if first > last { last } else { first } }
+
+priv fn blank(t: str, from: u64, to: u64) -> bool { for i in from..to { let b = t.byte(i); if b != ' ' && b != '\t' { return false } }; true }
+
+priv fn column(t: str, at: u64) -> u64 { bloodql.editor.letters(t, starts(t, at), at) }
+
+/// The same column on another line, as far as that line goes.
+priv fn level(t: str, line: u64, want: u64) -> u64 {
+    if want >= FAR { return tail(t, line) }
+    std.num.min<u64>(bloodql.editor.along(t, starts(t, line), want), tail(t, line))
+}
+
+/// The same while selecting, where the cursor can also stand behind the last letter of a shorter line.
+priv fn reach(v: Vim, t: str, line: u64, want: u64) -> u64 { if v.visual() { if want >= FAR { ends(t, line) } else { std.num.min<u64>(bloodql.editor.along(t, starts(t, line), want), ends(t, line)) } } else { level(t, line, want) } }
+
+/// Down or up by whole lines, as far as there are any.
+priv fn down(t: str, at: u64, count: u64) -> u64 {
+    let i = starts(t, at)
+    for _n in 0..count { let end = ends(t, i); if end == t.len() { break }; i = end + 1 }
+    i
+}
+
+priv fn up(t: str, at: u64, count: u64) -> u64 {
+    let i = starts(t, at)
+    for _n in 0..count { if i == 0 { break }; i = starts(t, i - 1) }
+    i
+}
+
+/// The number of the letter at a place that takes three bytes. Zero for any other.
+priv fn letter_code(t: str, at: u64) -> u64 {
+    if at + 2 >= t.len() || t.byte(at) < 0xe0 || t.byte(at) > 0xef { return 0 }
+    (t.byte(at).to_u64() - 0xe0) * 4096 + (t.byte(at + 1).to_u64() - 0x80) * 64 + t.byte(at + 2).to_u64() - 0x80
+}
+
+/// 0 for spaces, 1 for signs and 2 for the letters of words.
+priv fn sort_of(t: str, at: u64, big: bool) -> u64 {
+    if at >= t.len() { return 0 }
+    let b = t.byte(at)
+    if b == ' ' || b == '\t' || b == '\n' { return 0 }
+    if b >= 0xe3 && !big {
+        // Characters that are words of their own kind.
+        let c = letter_code(t, at)
+        if c >= 0x3001 && c <= 0x303f { return 1 }
+        if c >= 0x3040 && c <= 0x309f { return 3 }
+        if c >= 0x30a0 && c <= 0x30ff { return 4 }
+        if c >= 0x4e00 && c <= 0x9fff { return 5 }
+        if c >= 0xac00 && c <= 0xd7a3 { return 6 }
+    }
+    if big || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 { 2 } else { 1 }
+}
+
+priv fn empty_line(t: str, at: u64) -> bool { (at == 0 || t.byte(at - 1) == '\n') && (at >= t.len() || t.byte(at) == '\n') }
+
+priv fn word_next(t: str, at: u64, big: bool) -> u64 {
+    let i = at
+    let c = sort_of(t, i, big)
+    if c != 0 { while i < t.len() && sort_of(t, i, big) == c { i = next(t, i) } } else if i < t.len() && empty_line(t, i) { i += 1; if i < t.len() && empty_line(t, i) { return i } }
+    while i < t.len() && sort_of(t, i, big) == 0 {
+        i += 1
+        if i < t.len() && empty_line(t, i) { return i }
+    }
+    i
+}
+
+/// The end of a word. `stay` counts the word the cursor is on even at its last letter.
+priv fn word_end(t: str, at: u64, big: bool, stay: bool) -> u64 {
+    let i = if stay { at } else { next(t, at) }
+    while i < t.len() && sort_of(t, i, big) == 0 { i += 1 }
+    if i >= t.len() { return if t.len() == 0 { 0 } else { tail(t, t.len()) } }
+    let c = sort_of(t, i, big)
+    while next(t, i) < t.len() && sort_of(t, next(t, i), big) == c { i = next(t, i) }
+    i
+}
+
+priv fn word_back(t: str, at: u64, big: bool) -> u64 {
+    if at == 0 { return 0 }
+    let i = prev(t, at)
+    while i > 0 && sort_of(t, i, big) == 0 { if empty_line(t, i) { return i }; i = prev(t, i) }
+    let c = sort_of(t, i, big)
+    if c == 0 { return i }
+    while i > 0 && sort_of(t, prev(t, i), big) == c { i = prev(t, i) }
+    i
+}
+
+/// The end of the word before.
+priv fn word_tail(t: str, at: u64, big: bool) -> u64 {
+    if at == 0 { return 0 }
+    let c = sort_of(t, at, big)
+    let i = prev(t, at)
+    if c != 0 { while i > 0 && sort_of(t, i, big) == c { i = prev(t, i) }; if sort_of(t, i, big) == c { return 0 } }
+    while i > 0 && sort_of(t, i, big) == 0 { if empty_line(t, i) { return i }; i = prev(t, i) }
+    i
+}
+
+priv fn mirror(b: u8) -> Option<(u8, bool)> { match b { '(' => .Some((')', true)), '[' => .Some((']', true)), '{' => .Some(('}', true)), ')' => .Some(('(', false)), ']' => .Some(('[', false)), '}' => .Some(('{', false)), _ => .None } }
+
+/// The bracket that belongs to the one at `at`.
+priv fn other_end(t: str, at: u64) -> Option<u64> {
+    let .Some((want, ahead)) = mirror(t.byte(at)) else { return .None }
+    let own = t.byte(at)
+    let deep = 0u64
+    let i = at
+    while true {
+        if ahead { i += 1; if i >= t.len() { return .None } } else { if i == 0 { return .None }; i -= 1 }
+        if t.byte(i) == own { deep += 1 } else if t.byte(i) == want { if deep == 0 { return .Some(i) }; deep -= 1 }
+    }
+    .None
+}
+
+/// The brackets around a place, or the ones it stands on.
+priv fn around(t: str, at: u64, open: u8, count: u64) -> Option<(u64, u64)> {
+    if at >= t.len() && at == 0 { return .None }
+    let .Some((close, _)) = mirror(open) else { return .None }
+    let from: Option<u64> = .None
+    if at < t.len() && t.byte(at) == open { from = .Some(at) } else if at < t.len() && t.byte(at) == close { from = other_end(t, at) } else {
+        let deep = 0u64
+        let i = at
+        while i > 0 {
+            i -= 1
+            if t.byte(i) == close { deep += 1 } else if t.byte(i) == open { if deep == 0 { from = .Some(i); break }; deep -= 1 }
+        }
+    }
+    for _n in 1..count {
+        let .Some(f) = from else { return .None }
+        from = .None
+        let deep = 0u64
+        let i = f
+        while i > 0 {
+            i -= 1
+            if t.byte(i) == close { deep += 1 } else if t.byte(i) == open { if deep == 0 { from = .Some(i); break }; deep -= 1 }
+        }
+    }
+    if from is .None {
+        // The next ones will do when there are none around it.
+        let i = at
+        while i < t.len() && t.byte(i) != open { i += 1 }
+        if i < t.len() && count == 1 { from = .Some(i) }
+    }
+    let .Some(f) = from else { return .None }
+    let .Some(to) = other_end(t, f) else { return .None }
+    .Some((f, to))
+}
+
+/// The quotes around a place on its line, or the next ones after it.
+priv fn quotes(t: str, at: u64, q: u8) -> Option<(u64, u64)> {
+    let end = ends(t, at)
+    let i = starts(t, at)
+    while i < end {
+        while i < end && t.byte(i) != q { i += if t.byte(i) == '\\' { 2 } else { 1 } }
+        if i >= end { return .None }
+        let from = i
+        i += 1
+        while i < end && t.byte(i) != q { i += if t.byte(i) == '\\' { 2 } else { 1 } }
+        if i >= end { return .None }
+        if at <= i { return .Some((from, i)) }
+        i += 1
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum How { Before, On, Lines }
+
+/// Where a command goes. `from` is set by those that also choose where they start.
+@derive(Copy)
+priv struct Way { at: u64, how: How = .Before, from: Option<u64> = .None }
+
+@derive(Copy, Eq)
+priv enum Stage { More, Ask, Bad, Done }
+
+priv struct Order { stage: Stage, reg: str = "", count: u64 = 1, given: bool = false, op: str = "", name: str = "", arg: str = "", skip: u64 = 0, force: str = "" }
+
+priv fn among(list: str, name: str) -> bool { std.text.contains(list, " $name ") }
+
+priv const MOTIONS: str = " h j k l <Left> <Right> <Up> <Down> <BS> <CR> <C-h> <C-j> <C-m> <C-n> <C-p> <Home> <End> + - _ 0 ^ $ | w W b B e E G gg ge gE g_ gj gk g0 g^ g$ ; , % { } ( ) H M L * # g* g# n N "
+priv const WITH_ARG: str = " f F t T ' ` "
+
+priv fn finish(mut o: Order, name: str, arg: str) { o.stage = .Done; o.name = name.clone(); o.arg = arg.clone() }
+
+/// Reads the keys so far. They are read again from the start with every key, which keeps this simple.
+priv fn read(keys: [str], visual: bool) -> Order {
+    let o = Order { stage: .More }
+    let i = 0u64
+    while i < keys.len {
+        let k: view str = keys[i]
+        if k == "\"" { if i + 1 >= keys.len { return o }; o.reg = keys[i + 1].clone(); i += 2; continue }
+        if k.len() == 1 && (k.byte(0) >= '1' && k.byte(0) <= '9' || (k == "0" && o.given)) {
+            o.count = (if o.given { o.count * 10 } else { 0 }) + (k.byte(0) - '0').to_u64()
+            if o.count > 100_000 { o.count = 100_000 }
+            o.given = true
+            i += 1
+            continue
+        }
+        break
+    }
+    o.skip = i
+    if i >= keys.len { return o }
+    let k = keys[i].clone()
+    i += 1
+    if among(" g z Z [ ] ", k) {
+        if i >= keys.len { return o }
+        k = "$k${keys[i]}"
+        i += 1
+    }
+    if visual || !among(" d c y < > = gu gU g~ gc ", k) {
+        if among(" m q @ r f F t T ' ` ", k) || (visual && among(" i a S ", k)) {
+            if k == "q" && !visual && false { return o }
+            if i >= keys.len { return o }
+            finish(mut o, k, keys[i])
+            return o
+        }
+        if k == "/" || k == "?" || k == ":" { o.stage = .Ask; o.name = k; return o }
+        if k.len() > 1 && (k.byte(0) == '/' || k.byte(0) == '?') { finish(mut o, k[0..1].clone(), k[1..k.len()].clone()); return o }
+        finish(mut o, k, "")
+        return o
+    }
+    o.op = k.clone()
+    // A second number multiplies the first.
+    let more = 0u64
+    while i < keys.len {
+        let n: view str = keys[i]
+        if n.len() == 1 && (n.byte(0) >= '1' && n.byte(0) <= '9' || (n == "0" && more > 0)) { more = more * 10 + (n.byte(0) - '0').to_u64(); i += 1 } else { break }
+    }
+    if more > 0 { o.count = std.num.min<u64>(o.count * more, 100_000); o.given = true }
+    if i >= keys.len { return o }
+    let n = keys[i].clone()
+    i += 1
+    if n == "v" || n == "V" {
+        // The next motion counts by letters, or by lines.
+        o.force = n
+        if i >= keys.len { return o }
+        n = keys[i].clone()
+        i += 1
+    }
+    if n == "s" && (k == "y" || k == "d" || k == "c") {
+        // Brackets and quotes around something, as the surround plugin does it.
+        if k == "d" { if i >= keys.len { return o }; o.op = "ds"; finish(mut o, "", keys[i]); return o }
+        if k == "c" { if i + 1 >= keys.len { return o }; o.op = "cs"; finish(mut o, keys[i], keys[i + 1]); return o }
+        o.op = "ys"
+        if i >= keys.len { return o }
+        n = keys[i].clone()
+        i += 1
+        if n == "s" { if i >= keys.len { return o }; o.reg = keys[i].clone(); finish(mut o, "line", ""); return o }
+    }
+    if n == k || (k.len() == 2 && n == k[1..2]) { finish(mut o, "line", ""); return o }
+    if n == "g" {
+        if i >= keys.len { return o }
+        n = "g${keys[i]}"
+        i += 1
+        if n == k { finish(mut o, "line", ""); return o }
+    }
+    if n == "i" || n == "a" || among(WITH_ARG, n) {
+        if i >= keys.len { return o }
+        finish(mut o, n, keys[i])
+        i += 1
+    } else if n == "/" || n == "?" { o.stage = .Ask; o.name = n; return o } else if n.len() > 1 && (n.byte(0) == '/' || n.byte(0) == '?') { finish(mut o, n[0..1].clone(), n[1..n.len()].clone()) } else if n == " " || among(MOTIONS, n) { finish(mut o, n, "") } else { o.stage = .Bad; return o }
+    if o.op == "ys" { if i >= keys.len { o.stage = .More; return o }; o.reg = keys[i].clone() }
+    o
+}
+
+priv fn stuck(mut v: Vim) { v.broke = true }
+
+/// What to look for, from the word under the cursor.
+priv fn under(t: str, at: u64) -> str {
+    let i = at
+    let end = ends(t, at)
+    while i < end && sort_of(t, i, false) != 2 { i = next(t, i) }
+    if i >= end { return "" }
+    while i > 0 && sort_of(t, prev(t, i), false) == 2 { i = prev(t, i) }
+    let to = i
+    while to < end && sort_of(t, to, false) == 2 { to = next(t, to) }
+    t[i..to].clone()
+}
+
+pub fn Vim.plain_case(v: Vim, text: str) -> bool {
+    if !v.options.ignore_case { return false }
+    if !v.options.smart_case { return true }
+    for i in 0..text.len() { let b = text.byte(i); if b >= 'A' && b <= 'Z' && !(i > 0 && text.byte(i - 1) == '\\') { return false } }
+    true
+}
+
+priv fn look(mut v: Vim, t: str, at: u64, text: str, back: bool, count: u64) -> Option<u64> {
+    let p = bloodql.pattern.make(text, .Vim, v.plain_case(text)) catch { bloodql.pattern.Wrong { why } => { v.said = why.clone(); return .None } }
+    let here = at
+    for _i in 0..count {
+        // Past the end it goes on from the other side.
+        let first = if back { p.find_back(t, here) } else { p.find(t, if here < t.len() { next(t, here) } else { t.len() }) }
+        if first is .None { first = if back { p.find_back(t, t.len() + 1) } else { p.find(t, 0) } }
+        let m: Option<u64> = match first { .Some(m) => .Some(m.from), .None => .None }
+        let .Some(to) = m else { v.said = "$text was not found."; return .None }
+        here = to
+    }
+    .Some(here)
+}
+
+/// The start of the statement before or after a place.
+priv fn statement_step(t: str, at: u64, ahead: bool) -> u64 {
+    let found = if ahead { if t.len() == 0 { 0 } else { tail(t, t.len()) } } else { 0u64 }
+    for s in bloodql.editor.statements(t) {
+        if ahead && s.from > at { return s.from }
+        if !ahead && s.from < at { found = s.from }
+    }
+    found
+}
+
+/// Where a motion leads. Nothing when it cannot be done.
+priv fn way(mut v: Vim, t: str, at: u64, name: str, arg: str, count: u64, given: bool, op: str) -> Option<Way> {
+    let doing = op != ""
+    let kept = v.goal
+    v.goal = .None
+    match name {
+        "h" | "<Left>" | "<C-h>" => {
+            let i = at
+            for _n in 0..count { if i == starts(t, at) { break }; i = prev(t, i) }
+            if i == at && !doing { return .None }
+            .Some(Way { at: i })
+        }
+        "l" | "<Right>" => {
+            let i = at
+            let end = if doing || v.visual() { ends(t, at) } else { tail(t, at) }
+            for _n in 0..count { if i >= end { break }; i = next(t, i) }
+            if i == at && !doing { return .None }
+            .Some(Way { at: i })
+        }
+        " " | "<BS>" => {
+            let i = at
+            for _n in 0..count {
+                if name == " " {
+                    i = next(t, i)
+                    if i < t.len() && t.byte(i) == '\n' && !empty_line(t, i) && !doing { i += 1 }
+                } else {
+                    if i == 0 { break }
+                    i = prev(t, i)
+                    if t.byte(i) == '\n' && !empty_line(t, i) && !doing { i = prev(t, i) }
+                }
+            }
+            .Some(Way { at: if !doing && i >= t.len() { tail(t, t.len()) } else { i } })
+        }
+        "j" | "k" | "<Down>" | "<Up>" | "<C-j>" | "<C-n>" | "<C-p>" | "gj" | "gk" => {
+            let below = !(name == "k" || name == "<Up>" || name == "<C-p>" || name == "gk")
+            let want = kept ?? column(t, at)
+            let line = if below { down(t, at, count) } else { up(t, at, count) }
+            if line == starts(t, at) { v.goal = kept; return .None }
+            v.goal = .Some(want)
+            .Some(Way { at: reach(v, t, line, want), how: .Lines })
+        }
+        "0" | "<Home>" | "g0" => .Some(Way { at: starts(t, at) })
+        "^" | "g^" => .Some(Way { at: rest(t, at) })
+        "$" | "<End>" | "g$" => { v.goal = .Some(FAR); let line = down(t, at, count - 1); .Some(Way { at: if v.visual() { ends(t, line) } else { tail(t, line) }, how: .On }) }
+        "g_" => {
+            let line = down(t, at, count - 1)
+            let i = tail(t, line)
+            while i > line && (t.byte(i) == ' ' || t.byte(i) == '\t') { i = prev(t, i) }
+            .Some(Way { at: i, how: .On })
+        }
+        "|" => .Some(Way { at: std.num.min<u64>(bloodql.editor.along(t, starts(t, at), count - 1), if doing { ends(t, at) } else { tail(t, at) }) })
+        "+" | "<CR>" | "<C-m>" => { let line = down(t, at, count); if line == starts(t, at) { return .None }; .Some(Way { at: rest(t, line), how: .Lines }) }
+        "-" => { let line = up(t, at, count); if line == starts(t, at) { return .None }; .Some(Way { at: rest(t, line), how: .Lines }) }
+        "_" => { if count > 1 && ends(t, at) == t.len() { return .None }; .Some(Way { at: rest(t, down(t, at, count - 1)), how: .Lines }) }
+        "w" | "W" => {
+            let big = name == "W"
+            let i = at
+            if op == "c" && sort_of(t, at, big) != 0 {
+                for n in 0..count { i = word_end(t, i, big, n == 0) }
+                return .Some(Way { at: i, how: .On })
+            }
+            let from = i
+            for _n in 0..count { from = i; i = word_next(t, i, big) }
+            // An empty line is a word, and it ends where the next line starts.
+            if doing && empty_line(t, from) && from < t.len() { i = from + 1 }
+            if doing && i > ends(t, from) {
+                // The last word of a line does not reach into the next one.
+                let k = from
+                let c = sort_of(t, k, big)
+                if c != 0 { while k < t.len() && sort_of(t, k, big) == c { k = next(t, k) } }
+                if blank(t, k, ends(t, k)) && !empty_line(t, from) { i = ends(t, k) }
+            }
+            if !doing && i >= t.len() && !v.visual() { i = tail(t, t.len()); if i == at { return .None } }
+            .Some(Way { at: i })
+        }
+        "e" | "E" => { let i = at; for _n in 0..count { i = word_end(t, i, name == "E", false) }; if v.visual() && next(t, i) >= t.len() && i == at { i = t.len() }; if i == at && !doing { return .None }; .Some(Way { at: i, how: .On }) }
+        "b" | "B" => { if at == 0 { return .None }; let i = at; for _n in 0..count { i = word_back(t, i, name == "B") }; .Some(Way { at: i }) }
+        "ge" | "gE" => { if at == 0 { return .None }; let i = at; for _n in 0..count { i = word_tail(t, i, name == "gE") }; .Some(Way { at: i, how: .On }) }
+        "G" | "gg" => {
+            let line = if given { bloodql.editor.line_at(t, count - 1) } else if name == "G" { starts(t, t.len()) } else { 0 }
+            jumped(mut v, at)
+            let want = kept ?? column(t, at)
+            v.goal = .Some(want)
+            .Some(Way { at: reach(v, t, line, want), how: .Lines })
+        }
+        "%" => {
+            jumped(mut v, at)
+            if given {
+                let all = bloodql.editor.line_of(t, t.len()) + 1
+                return .Some(Way { at: level(t, bloodql.editor.line_at(t, (count * all + 99) / 100 - 1), kept ?? column(t, at)), how: .Lines })
+            }
+            let i = at
+            while i < ends(t, at) && mirror(t.byte(i)) is .None { i += 1 }
+            if i >= ends(t, at) { return .None }
+            match other_end(t, i) { .Some(to) => .Some(Way { at: to, how: .On }), .None => .None }
+        }
+        "f" | "t" | "F" | "T" | ";" | "," => {
+            let kind = name.clone()
+            let want = arg.clone()
+            if name == ";" || name == "," {
+                let .Some((k, w)) = v.seek else { return .None }
+                kind = if name == ";" { k.clone() } else { match k { "f" => "F", "F" => "f", "t" => "T", _ => "t" } }
+                want = w.clone()
+            } else { v.seek = .Some((name.clone(), arg.clone())) }
+            if want == "<Esc>" { return .None }
+            let ahead = kind == "f" || kind == "t"
+            let short = kind == "t" || kind == "T"
+            let i = at
+            let left = count
+            // Otherwise it would stay in front of the same letter.
+            if short && (name == ";" || name == ",") && count == 1 { let beside = if ahead { next(t, i) } else if i > 0 { prev(t, i) } else { i }; if beside < ends(t, at) && beside >= starts(t, at) && t[beside..next(t, beside)] == want { i = beside } }
+            while left > 0 {
+                if ahead {
+                    i = next(t, i)
+                    if i >= ends(t, at) { return .None }
+                } else {
+                    if i <= starts(t, at) { return .None }
+                    i = prev(t, i)
+                }
+                if t[i..next(t, i)] == want { left -= 1 }
+            }
+            if short { i = if ahead { prev(t, i) } else { next(t, i) } }
+            .Some(Way { at: i, how: if ahead { .On } else { .Before } })
+        }
+        "}" | "{" => {
+            jumped(mut v, at)
+            let i = starts(t, at)
+            for n in 0..count {
+                let last = n + 1 == count
+                if name == "}" {
+                    while i < t.len() && empty_line(t, i) { let to = down(t, i, 1); if to == i { break }; i = to }
+                    while !empty_line(t, i) { let to = down(t, i, 1); if to == i { if !last { return .None }; return .Some(if doing { Way { at: ends(t, i) } } else { Way { at: tail(t, i) } }) }; i = to }
+                } else {
+                    if i == 0 && n > 0 { return .None }
+                    while i > 0 && empty_line(t, i) { i = up(t, i, 1) }
+                    while i > 0 && !empty_line(t, i) { i = up(t, i, 1) }
+                }
+            }
+            .Some(Way { at: i })
+        }
+        ")" | "(" => { jumped(mut v, at); let i = at; for _n in 0..count { i = statement_step(t, i, name == ")") }; .Some(Way { at: i }) }
+        "H" | "M" | "L" => {
+            jumped(mut v, at)
+            let first = v.top
+            let last = std.num.min<u64>(v.top + v.fit - 1, bloodql.editor.line_of(t, t.len()))
+            let line = match name { "H" => std.num.min<u64>(first + count - 1, last), "M" => (first + last) / 2, _ => if last + 1 >= first + count { last + 1 - count } else { first } }
+            let want = kept ?? column(t, at)
+            v.goal = .Some(want)
+            .Some(Way { at: reach(v, t, bloodql.editor.line_at(t, line), want), how: .Lines })
+        }
+        "*" | "#" | "g*" | "g#" => {
+            let word = under(t, at)
+            if word == "" { return .None }
+            v.search = if std.text.starts_with(name, "g") { word } else { "\\<$word\\>" }
+            v.back = std.text.ends_with(name, "#")
+            v.lit = true
+            jumped(mut v, at)
+            let from = at
+            // From the start of the word, so searching backwards does not find the same one.
+            if v.back { while from > 0 && sort_of(t, prev(t, from), false) == 2 && sort_of(t, from, false) == 2 { from = prev(t, from) } }
+            let (what, back) = (v.search.clone(), v.back)
+            match look(mut v, t, from, what, back, count) { .Some(to) => .Some(Way { at: to }), .None => .None }
+        }
+        "/" | "?" | "n" | "N" => {
+            if name == "/" || name == "?" { v.back = name == "?"; if arg != "" { v.search = arg.clone() } }
+            if v.search == "" { return .None }
+            v.lit = true
+            jumped(mut v, at)
+            let (what, back) = (v.search.clone(), if name == "N" { !v.back } else { v.back })
+            match look(mut v, t, at, what, back, count) { .Some(to) => .Some(Way { at: to }), .None => .None }
+        }
+        "'" | "`" => {
+            let to: Option<u64> = if arg == "'" || arg == "`" { if v.jumps.len() > 0 { .Some(v.jumps[v.jumps.len() - 1]) } else { .Some(0) } } else { v.marks.lookup(arg) }
+            let .Some(place) = to else { v.said = "There is no mark $arg."; return .None }
+            jumped(mut v, at)
+            let i = std.num.min<u64>(place, t.len())
+            if name == "'" { .Some(Way { at: rest(t, i), how: .Lines }) } else { .Some(Way { at: std.num.min<u64>(i, tail(t, i)) }) }
+        }
+        _ => .None
+    }
+}
+
+/// Remembers where a jump started.
+priv fn jumped(mut v: Vim, at: u64) {
+    v.jumps.push(at)
+    if v.jumps.len() > 100 { let _ = v.jumps.remove(0) catch { _ => return } }
+    v.jump = v.jumps.len()
+}
+
+/// Words with the spaces around them, or without. The counting is Vim's, where spaces are a word of their own for `iw`.
+priv fn some_words(t: str, at: u64, inner: bool, big: bool, count: u64) -> Option<(u64, u64, bool)> {
+    let c = sort_of(t, at, big)
+    let from = at
+    while from > starts(t, at) && sort_of(t, prev(t, from), big) == c { from = prev(t, from) }
+    if inner && count == 1 && empty_line(t, at) { return .Some((at, at, false)) }
+    let last = at
+    if (c == 0) != inner {
+        if !inner { let i = at; while i < t.len() && sort_of(t, i, big) == 0 { i += 1; if i < t.len() && empty_line(t, i) { break } }; if i >= t.len() { return .None } }
+        last = word_from_space(t, at, big)
+    } else {
+        let to = past_run(t, at, big)
+        if !inner && sort_of(t, to, big) == 0 { to = past_run(t, to, big) }
+        last = if to > at { prev(t, to) } else { at }
+    }
+    for _n in 1..count { let to = word_more(t, last, inner, big); if to == last { return .None }; last = to }
+    if !inner && c != 0 && sort_of(t, last, big) != 0 {
+        // Without spaces after it, those before it belong to it. At the start of a line they are the indentation.
+        let i = from
+        while i > starts(t, at) && sort_of(t, prev(t, i), big) == 0 { i = prev(t, i) }
+        if i > starts(t, at) { from = i }
+    }
+    .Some((from, if last < t.len() { next(t, last) } else { last }, false))
+}
+
+/// The end of the word after some spaces. An empty line on the way is a word too.
+priv fn word_from_space(t: str, at: u64, big: bool) -> u64 {
+    let i = at
+    while i < t.len() && sort_of(t, i, big) == 0 { i += 1; if i < t.len() && empty_line(t, i) { return i } }
+    word_end(t, std.num.min<u64>(i, t.len()), big, true)
+}
+
+/// The last letter once one more word is taken.
+priv fn word_more(t: str, last: u64, inner: bool, big: bool) -> u64 {
+    let i = if last < t.len() { next(t, last) } else { return last }
+    if i < t.len() && t.byte(i) == '\n' && !empty_line(t, i) { i += 1 }
+    if i >= t.len() { return last }
+    if empty_line(t, i) { return i }
+    if !inner {
+        if sort_of(t, i, big) == 0 { return word_from_space(t, i, big) }
+        let to = past_run(t, i, big)
+        if sort_of(t, i, big) != 0 && sort_of(t, to, big) == 0 { to = past_run(t, to, big) }
+        return prev(t, to)
+    }
+    if sort_of(t, i, big) == 0 { prev(t, past_run(t, i, big)) } else { word_end(t, i, big, true) }
+}
+
+/// The end of the letters of one kind.
+priv fn past_run(t: str, at: u64, big: bool) -> u64 {
+    let k = sort_of(t, at, big)
+    let i = at
+    while i < ends(t, at) && sort_of(t, i, big) == k { i = next(t, i) }
+    i
+}
+
+priv fn bare(t: str, at: u64) -> bool { blank(t, starts(t, at), ends(t, at)) }
+
+/// The last line of a paragraph, or of the empty lines between two.
+priv fn past_part(t: str, at: u64) -> u64 {
+    let k = bare(t, at)
+    let i = at
+    while true { let n = down(t, i, 1); if n == i || bare(t, n) != k { break }; i = n }
+    i
+}
+
+/// The part of the text that `iw`, `a"` and the like stand for, and whether it is whole lines.
+priv fn object(t: str, at: u64, inner: bool, arg: str, count: u64) -> Option<(u64, u64, bool)> {
+    match arg {
+        "w" | "W" => some_words(t, at, inner, arg == "W", count)
+        "\"" | "'" | "`" => {
+            let .Some((from, to)) = quotes(t, at, arg.byte(0)) else { return .None }
+            if inner { return .Some((from + 1, to, false)) }
+            let end = to + 1
+            while end < ends(t, at) && (t.byte(end) == ' ' || t.byte(end) == '\t') { end += 1 }
+            if end == to + 1 { while from > starts(t, at) && (t.byte(from - 1) == ' ' || t.byte(from - 1) == '\t') { from -= 1 } }
+            .Some((from, end, false))
+        }
+        "(" | ")" | "b" | "[" | "]" | "{" | "}" | "B" => {
+            let open: u8 = match arg { "(" | ")" | "b" => '(', "[" | "]" => '[', _ => '{' }
+            let .Some((from, to)) = around(t, at, open, count) else { return .None }
+            if !inner { return .Some((from, to + 1, false)) }
+            let a = from + 1
+            let b = to
+            // Brackets on lines of their own keep them.
+            if a < b && t.byte(a) == '\n' { a += 1; if blank(t, starts(t, b), b) && starts(t, b) > a { return .Some((a, starts(t, b) - 1, true)) } }
+            .Some((a, b, false))
+        }
+        "p" => {
+            let from = starts(t, at)
+            let kind = bare(t, at)
+            while from > 0 && bare(t, from - 1) == kind { from = up(t, from, 1) }
+            let to = past_part(t, from)
+            // With `a` every one of them has two parts, the lines and the empty ones after them.
+            for n in 1..if inner { count } else { count * 2 } {
+                let on = down(t, to, 1)
+                if on == to {
+                    if inner || n + 1 < count * 2 { return .None }
+                    // At the end the empty lines before it are taken instead.
+                    if kind { return .None }
+                    while from > 0 && bare(t, from - 1) { from = up(t, from, 1) }
+                    break
+                }
+                to = past_part(t, on)
+            }
+            .Some((from, ends(t, to), true))
+        }
+        "s" => {
+            let .Some(s) = bloodql.editor.statement_at(t, at) else { return .None }
+            if inner { return .Some((s.from, s.to, false)) }
+            let to = s.to
+            while to < t.len() && t.byte(to) <= ' ' { to += 1 }
+            if to < t.len() && t.byte(to) == ';' { to += 1 } else { to = s.to }
+            while to < t.len() && t.byte(to) <= ' ' { to += 1 }
+            .Some((s.from, to, false))
+        }
+        _ => .None
+    }
+}
+
+priv fn keep(mut v: Vim, reg: str, text: str, shape: Shape, cut: bool) {
+    if reg == "_" { return }
+    let one = Register { text: text.clone(), shape }
+    let name = std.text.lower(reg)
+    if reg != "" && reg != "\"" {
+        if name != reg {
+            // A capital adds to what is there.
+            if v.registers.get_cloned(name) is .Some(was) {
+                let lines = was.shape == .Lines || shape == .Lines
+                one = Register { text: if lines { "${was.text}\n$text" } else { "${was.text}$text" }, shape: if lines { .Lines } else { was.shape } }
+            }
+        }
+        v.registers.insert(name.clone(), one.clone())
+    } else if cut {
+        if shape == .Chars && !std.text.contains(text, "\n") { v.registers.insert("-", one.clone()) } else {
+            for n in 0..8 { if v.registers.get_cloned("${8 - n}") is .Some(was) { v.registers.insert("${9 - n}", was.clone()) } }
+            v.registers.insert("1", one.clone())
+        }
+    } else { v.registers.insert("0", one.clone()) }
+    if name == "+" || name == "*" || (reg == "" && v.options.share) { v.effects.push(.Copy(if one.shape == .Lines { "${one.text}\n" } else { one.text.clone() })) }
+    v.registers.insert("", move one)
+}
+
+/// Puts text in a register by itself.
+pub fn Vim.load(mut v: Vim, name: str, text: str) { v.registers.insert(name.clone(), Register { text: text.clone() }) }
+
+/// The clipboard, when it was asked for.
+pub fn Vim.clipboard(mut v: Vim, mut e: bloodql.editor.Editor, text: str) {
+    let whole = std.text.ends_with(text, "\n")
+    let was = v.registers.get_cloned("")
+    // What was cut here last keeps its shape.
+    let shape: Shape = if whole { .Lines } else { .Chars }
+    if was is .Some(w) { if w.text == text { shape = w.shape } }
+    v.registers.insert("+", Register { text: if whole { text[0..text.len() - 1].clone() } else { text.clone() }, shape })
+    if v.waits.take() is .Some((name, _, count, given)) {
+        let o = Order { stage: .Done, reg: "+", count, given, name: name.clone() }
+        v.fresh_clip = true
+        if v.typing() { type_in(mut v, mut e, text) } else if v.visual() { visual(mut v, mut e, o) } else { put(mut v, mut e, o) }
+        v.fresh_clip = false
+        if !v.typing() { e.free() }
+        if e.trace.len() > 0 { follow(mut v, mut e) }
+    }
+}
+
+/// Takes whole lines out, with the line end that belongs to them.
+priv fn cut_lines(mut e: bloodql.editor.Editor, from: u64, to: u64, want: u64) {
+    if to < e.text.len() { e.exchange(from, to + 1, "") } else if from > 0 { e.exchange(from - 1, to, "") } else { e.exchange(from, to, "") }
+    let at = std.num.min<u64>(from, e.text.len())
+    e.put(level(e.text, at, want), false)
+}
+
+priv fn shift(mut v: Vim, mut e: bloodql.editor.Editor, from: u64, to: u64, by: u64, left: bool) {
+    let out = ""
+    let i = starts(e.text, from)
+    let first = i
+    let end = ends(e.text, to)
+    let step = by * v.options.shift
+    while true {
+        let stop = ends(e.text, i)
+        let start = head(e.text, i)
+        let depth = start - i
+        if i == stop { () } else {
+            let deep = if left { if depth > step { depth - step } else { 0 } } else { depth + step }
+            out.push(std.text.repeat(" ", deep))
+            out.push(e.text[start..stop])
+        }
+        if stop >= end { break }
+        out.push("\n")
+        i = stop + 1
+    }
+    // Nothing to redo once something was tried.
+    e.forget()
+    if out != e.text[first..end] {
+        let was = e.text[first..end].clone()
+        e.exchange(first, end, out)
+        if e.traces && std.text.contains(was, "\n") {
+            // Line by line for the marks, which stay in their own.
+            let _ = e.trace.pop() catch { _ => return }
+            let now = std.text.split(out, "\n")
+            let at = first
+            let n = 0u64
+            for old in std.text.split(was, "\n") {
+                e.trace.push((at, at + old.len(), now[n].len(), .Some(at + old.len())))
+                at += now[n].len() + 1
+                n += 1
+            }
+        }
+    }
+    e.put(level(e.text, first, v.want), false)
+}
+
+priv fn cased(text: str, how: str) -> str {
+    match how {
+        "gu" => std.text.lower(text)
+        "gU" => std.text.upper(text)
+        _ => {
+            let out = ""
+            let i = 0u64
+            while i < text.len() {
+                let to = next(text, i)
+                let one: view str = text[i..to]
+                let low = std.text.lower(one)
+                out.push(if low == one { std.text.upper(one) } else { low })
+                i = to
+            }
+            out
+        }
+    }
+}
+
+/// Turns lines into comments, or back when all of them are.
+priv fn comment(mut e: bloodql.editor.Editor, from: u64, to: u64) {
+    let first = starts(e.text, from)
+    let end = ends(e.text, to)
+    let all = true
+    let least = FAR
+    let i = first
+    while true {
+        let at = head(e.text, i)
+        let stop = ends(e.text, i)
+        if at < stop {
+            least = std.num.min<u64>(least, at - i)
+            if !(at + 1 < stop && e.text[at..at + 2] == "--") { all = false }
+        }
+        if stop >= end { break }
+        i = stop + 1
+    }
+    if least == FAR { return }
+    let out = ""
+    i = first
+    while true {
+        let at = head(e.text, i)
+        let stop = ends(e.text, i)
+        if at >= stop { if all || stop > i { out.push(e.text[i..stop]) } else { out.push("${std.text.repeat(" ", least)}--") } } else if all {
+            out.push(e.text[i..at])
+            let past = at + 2
+            if past < stop && e.text.byte(past) == ' ' { past += 1 }
+            out.push(e.text[past..stop])
+        } else {
+            out.push(e.text[i..i + least])
+            out.push("-- ")
+            out.push(e.text[i + least..stop])
+        }
+        if stop >= end { break }
+        out.push("\n")
+        i = stop + 1
+    }
+    e.exchange(first, end, out)
+}
+
+priv fn pair_of(key: str) -> Option<(str, str)> {
+    match key {
+        "(" => .Some(("( ", " )"))
+        ")" | "b" => .Some(("(", ")"))
+        "[" => .Some(("[ ", " ]"))
+        "]" | "r" => .Some(("[", "]"))
+        "{" => .Some(("{ ", " }"))
+        "}" | "B" => .Some(("{", "}"))
+        "\"" | "'" | "`" | "%" | "$" | "*" | "_" | "|" => .Some((key.clone(), key.clone()))
+        _ => .None
+    }
+}
+
+/// Removes or changes the brackets or quotes around the cursor.
+priv fn surround(mut v: Vim, mut e: bloodql.editor.Editor, was: str, now: str) {
+    let at = e.caret
+    let place: Option<(u64, u64)> = match was {
+        "(" | ")" | "b" => around(e.text, at, '(', 1)
+        "[" | "]" | "r" => around(e.text, at, '[', 1)
+        "{" | "}" | "B" => around(e.text, at, '{', 1)
+        "\"" | "'" | "`" => quotes(e.text, at, was.byte(0))
+        _ => .None
+    }
+    let .Some((from, to)) = place else { stuck(mut v); return }
+    let (a, b) = (from + 1, to)
+    // The opening bracket takes the spaces inside with it.
+    if was == "(" || was == "[" || was == "{" {
+        while a < b && e.text.byte(a) == ' ' { a += 1 }
+        while b > a && e.text.byte(b - 1) == ' ' { b -= 1 }
+    }
+    let (open, close) = if now == "" { ("", "") } else { match pair_of(now) { .Some(p) => p, .None => { stuck(mut v); return } } }
+    let text = "$open${e.text[a..b]}$close"
+    e.exchange(from, to + 1, text)
+    e.put(from, false)
+}
+
+/// Does something to a part of the text. `b` is right behind it, and for whole lines at the end of the last one.
+priv fn apply(mut v: Vim, mut e: bloodql.editor.Editor, o: Order, a: u64, b: u64, lines: bool, low: u64) {
+    if o.name != "line" { e.put(low, false) }
+    match o.op {
+        "y" => { let text = e.text[a..b].clone(); keep(mut v, o.reg, text, if lines { .Lines } else { .Chars }, false); e.put(low, false) }
+        "d" => {
+            let text = e.text[a..b].clone()
+            keep(mut v, o.reg, text, if lines { .Lines } else { .Chars }, true)
+            if lines { cut_lines(mut e, a, b, v.want) } else { if a != b { e.exchange(a, b, "") }; e.put(std.num.min<u64>(a, tail(e.text, a)), false) }
+        }
+        "c" => {
+            let text = e.text[a..b].clone()
+            if a != b || lines { keep(mut v, o.reg, text, if lines { .Lines } else { .Chars }, true) }
+            let from = if lines { std.num.min<u64>(head(e.text, a), b) } else { a }
+            if from != b { e.exchange(from, b, "") }
+            e.put(from, false)
+            v.indented = lines && from > a
+            write(mut v, mut e, .Insert, 1)
+        }
+        ">" | "<" => shift(mut v, mut e, a, b, 1, o.op == "<")
+        "gu" | "gU" | "g~" => {
+            let text = cased(e.text[a..b], o.op)
+            if a != b { e.exchange(a, b, text) }
+            e.put(low, false)
+        }
+        "gc" => { comment(mut e, a, b); e.put(std.num.min<u64>(low, tail(e.text, low)), false) }
+        "=" => { v.effects.push(.Format { from: a, to: b }); e.put(rest(e.text, a), false) }
+        "ys" => {
+            let .Some((open, close)) = pair_of(o.reg) else { stuck(mut v); return }
+            let from = if lines { std.num.min<u64>(head(e.text, a), b) } else { a }
+            let to = b
+            // Spaces behind it stay outside.
+            while to > from && (e.text.byte(to - 1) == ' ' || e.text.byte(to - 1) == '\n') { to -= 1 }
+            let text = "$open${e.text[from..to]}$close"
+            e.exchange(from, to, text)
+            e.put(from, false)
+        }
+        _ => stuck(mut v)
+    }
+}
+
+/// An operator with its motion, such as `dw`.
+priv fn operate(mut v: Vim, mut e: bloodql.editor.Editor, o: Order) {
+    let at = e.caret
+    if o.op == "ds" { surround(mut v, mut e, o.arg, ""); return }
+    if o.op == "cs" { surround(mut v, mut e, o.name, o.arg); return }
+    if o.name == "line" {
+        if o.count > 1 && ends(e.text, at) == e.text.len() { stuck(mut v); return }
+        let last = down(e.text, at, o.count - 1)
+        // Only copying leaves the cursor where it is.
+        let low = if o.op != "y" && starts(e.text, at) == last { std.num.min<u64>(at, rest(e.text, at)) } else { at }
+        apply(mut v, mut e, o, starts(e.text, at), ends(e.text, last), true, low)
+        return
+    }
+    if o.name == "i" || o.name == "a" {
+        let .Some((a, b, lines)) = object(e.text, at, o.name == "i", o.arg, o.count) else { stuck(mut v); return }
+        if a == b && o.op != "c" && o.op != "ys" && !lines { e.put(a, false); return }
+        apply(mut v, mut e, o, a, b, lines, a)
+        return
+    }
+    let t = e.text.clone()
+    let .Some(w) = way(mut v, t, at, o.name, o.arg, o.count, o.given, o.op) else { stuck(mut v); return }
+    v.goal = .None
+    if o.force == "V" { w.how = .Lines } else if o.force == "v" { w.how = match w.how { .On => .Before, .Before => .On, .Lines => .Before } }
+    let from = std.num.min<u64>(at, w.at)
+    let to = std.num.max<u64>(at, w.at)
+    if w.how == .Lines { apply(mut v, mut e, o, starts(t, from), ends(t, to), true, from); return }
+    if o.op != ">" && o.op != "<" { v.want = column(t, from); v.goal = .None } else if o.name == "$" { v.want = FAR; v.goal = .Some(FAR) }
+    if w.how == .On {
+        if to < ends(t, to) { to = next(t, to) }
+    } else if to > from && to == starts(t, to) && from < starts(t, to) && o.name != "h" {
+        // Ending at the start of a line means ending at the end of the one before.
+        if from <= head(t, from) && (!(o.name == "w" || o.name == "W") || empty_line(t, from)) {
+            apply(mut v, mut e, o, starts(t, from), to - 1, true, from)
+            return
+        }
+        to -= 1
+    }
+    if from == to && o.op == "d" { return }
+    // Several lines with nothing left over are deleted as lines.
+    if o.op == "d" && starts(t, from) != starts(t, to) && blank(t, starts(t, from), from) && blank(t, to, ends(t, to)) {
+        apply(mut v, mut e, o, starts(t, from), ends(t, to), true, from)
+        return
+    }
+    apply(mut v, mut e, o, from, to, false, from)
+}
+
+/// Starts typing.
+priv fn write(mut v: Vim, mut e: bloodql.editor.Editor, mode: Mode, count: u64) {
+    v.mode = mode
+    v.typed = e.caret
+    v.times = count
+    v.under = []
+    v.rows = []
+    v.goal = .None
+}
+
+priv fn type_in(mut v: Vim, mut e: bloodql.editor.Editor, text: str) {
+    if v.mode == .Replace && text != "\n" {
+        let i = 0u64
+        while i < text.len() {
+            let to = next(text, i)
+            let at = e.caret
+            let end = if at < ends(e.text, at) { next(e.text, at) } else { at }
+            v.under.push(e.text[at..end].clone())
+            e.exchange(at, end, text[i..to])
+            i = to
+        }
+        return
+    }
+    e.insert(text)
+    if text != "" { v.indented = false }
+}
+
+/// A new line as deep as the one on screen, below or above it.
+priv fn open(mut v: Vim, mut e: bloodql.editor.Editor, above: bool, count: u64) {
+    let from = starts(e.text, e.caret)
+    let deep = e.text[from..std.num.min<u64>(head(e.text, from), ends(e.text, from))].clone()
+    if above { e.exchange(from, from, "$deep\n"); e.put(from + deep.len(), false) } else { let end = ends(e.text, from); e.exchange(end, end, "\n$deep") }
+    write(mut v, mut e, .Insert, count)
+    v.indented = deep != ""
+}
+
+/// Back to moving around.
+priv fn leave(mut v: Vim, mut e: bloodql.editor.Editor) {
+    let from = v.typed
+    let text = if e.caret >= from { e.text[from..e.caret].clone() } else { "" }
+    if !v.replaying { v.last.text = text.clone() }
+    if v.mode == .Insert && v.rows.len() > 0 {
+        // The other lines of a block, from the last one up, so their places stay right.
+        if !std.text.contains(text, "\n") && text != "" {
+            let grown = text.len()
+            let at = e.caret
+            for n in 0..v.rows.len() {
+                let (place, pad) = v.rows[v.rows.len() - 1 - n]
+                let to = if place >= from { place + grown } else { place }
+                e.exchange(to, to, "${std.text.repeat(" ", pad)}$text")
+                if to < at { at += grown + pad }
+            }
+            e.put(at, false)
+        }
+    } else if v.times > 1 && text != "" {
+        // A new line comes with it when the first one opened a line.
+        let lined = v.last.keys.len() > 0 && (v.last.keys[0] == "o" || v.last.keys[0] == "O")
+        for _n in 1..v.times { let deep = e.text[starts(e.text, e.caret)..head(e.text, e.caret)].clone(); type_in(mut v, mut e, if lined { "\n$deep$text" } else { text.clone() }) }
+    }
+    if v.indented && blank(e.text, starts(e.text, e.caret), ends(e.text, e.caret)) && ends(e.text, e.caret) > starts(e.text, e.caret) {
+        let (a, b) = (starts(e.text, e.caret), ends(e.text, e.caret))
+        e.exchange(a, b, "")
+    }
+    v.indented = false
+    v.marks.insert("^", e.caret)
+    if e.caret > starts(e.text, e.caret) { let to = prev(e.text, e.caret); e.put(to, false) }
+    if v.home.take() is .Some(to) { e.put(std.num.min<u64>(to, tail(e.text, to)), false) }
+    v.mode = .Normal
+    v.rows = []
+    e.free()
+}
+
+/// The parts of a selection, one for each line of a block and otherwise only one.
+pub fn Vim.parts(v: Vim, e: bloodql.editor.Editor) -> Vec<(u64, u64)> {
+    let t: view str = e.text
+    let a = std.num.min<u64>(v.start, e.caret)
+    let b = std.num.max<u64>(v.start, e.caret)
+    match v.mode {
+        .Visual => [(a, if b < t.len() { next(t, b) } else { b })]
+        .VisualLine => [(starts(t, a), ends(t, b))]
+        .VisualBlock => {
+            let (left, right) = sides(v, e)
+            let out: Vec<(u64, u64)> = []
+            let i = starts(t, a)
+            while true {
+                out.push((bloodql.editor.along(t, i, left), if right >= FAR { ends(t, i) } else { bloodql.editor.along(t, i, right + 1) }))
+                let end = ends(t, i)
+                if end >= b { break }
+                i = end + 1
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+/// The first and last column of a block.
+priv fn sides(v: Vim, e: bloodql.editor.Editor) -> (u64, u64) {
+    let one = column(e.text, v.start)
+    let two = column(e.text, e.caret)
+    (std.num.min<u64>(one, two), if v.goal == .Some(FAR) { FAR } else if v.wide is .Some(n) { std.num.min<u64>(one, two) + n } else { std.num.max<u64>(one, two) })
+}
+
+pub fn Vim.selected(v: Vim, e: bloodql.editor.Editor) -> str {
+    let out: Vec<str> = []
+    for (a, b) in v.parts(e) { out.push(e.text[a..b].clone()) }
+    std.text.join(out, "\n")
+}
+
+priv fn done_looking(mut v: Vim, e: bloodql.editor.Editor) {
+    v.before = .Some((v.mode, v.start, e.caret))
+    v.marks.insert("<", std.num.min<u64>(v.start, e.caret))
+    v.marks.insert(">", std.num.max<u64>(v.start, e.caret))
+    v.mode = .Normal
+}
+
+/// Changes each part of a selection, from the last one up, so the places of the others stay right.
+priv fn through(mut e: bloodql.editor.Editor, parts: [(u64, u64)], change: |str| -> str) {
+    for n in 0..parts.len {
+        let (x, y) = parts[parts.len - 1 - n]
+        let was = e.text[x..y].clone()
+        let now = change(was)
+        if now != was { e.exchange(x, y, now) }
+    }
+}
+
+/// A command while something is selected.
+priv fn visual(mut v: Vim, mut e: bloodql.editor.Editor, o: Order) {
+    let how = v.mode
+    let shape: Shape = match how { .VisualLine => .Lines, .VisualBlock => .Block, _ => .Chars }
+    match o.name {
+        "v" | "V" | "<C-v>" | "<C-q>" => {
+            let to: Mode = match o.name { "v" => .Visual, "V" => .VisualLine, _ => .VisualBlock }
+            if to == how { done_looking(mut v, e); e.put(std.num.min<u64>(e.caret, tail(e.text, e.caret)), false) } else { v.mode = to }
+            return
+        }
+        "o" => { let at = v.start; v.start = e.caret; e.put(at, false); return }
+        "O" => {
+            if how != .VisualBlock { let at = v.start; v.start = e.caret; e.put(at, false); return }
+            let (one, two) = (column(e.text, v.start), column(e.text, e.caret))
+            let (a, b) = (starts(e.text, v.start), starts(e.text, e.caret))
+            v.start = bloodql.editor.along(e.text, a, two)
+            e.put(bloodql.editor.along(e.text, b, one), false)
+            return
+        }
+        "i" | "a" => {
+            if v.start != e.caret && (o.arg == "w" || o.arg == "W") {
+                // It grows by one more.
+                let last = e.caret
+                for _n in 0..o.count { last = word_more(e.text, last, o.name == "i", o.arg == "W") }
+                e.put(last, false)
+                return
+            }
+            let .Some((a, b, lines)) = object(e.text, std.num.max<u64>(e.caret, v.start), o.name == "i", o.arg, o.count) else { stuck(mut v); return }
+            if v.start == e.caret || !lines { v.start = a }
+            if lines { v.mode = .VisualLine; e.put(starts(e.text, b), false) } else { e.put(if b > a { prev(e.text, b) } else { a }, false) }
+            return
+        }
+        "gv" => { swap(mut v, mut e); return }
+        "*" | "#" => {
+            let text = v.selected(e)
+            done_looking(mut v, e)
+            v.search = std.text.replace(std.text.replace(std.text.replace(std.text.replace(std.text.replace(text, "\\", "\\\\"), "*", "\\*"), ".", "\\."), "[", "\\["), "\n", "\\n")
+            v.back = o.name == "#"
+            v.lit = true
+            let (what, back, t) = (v.search.clone(), v.back, e.text.clone())
+            if look(mut v, t, std.num.min<u64>(v.start, e.caret), what, back, o.count) is .Some(to) { e.put(to, false) }
+            return
+        }
+        _ => ()
+    }
+    if o.name == " " || among(MOTIONS, o.name) || among(WITH_ARG, o.name) || o.name == "/" || o.name == "?" {
+        let t = e.text.clone()
+        let .Some(w) = way(mut v, t, e.caret, o.name, o.arg, o.count, o.given, "") else { stuck(mut v); return }
+        // The end of a line can be selected too.
+        e.put(w.at, false)
+        return
+    }
+    if (o.name == "p" || o.name == "P") && !v.fresh_clip && !v.replaying && (o.reg == "+" || o.reg == "*" || (o.reg == "" && v.options.share)) {
+        // The selection stays until the clipboard is here.
+        let _ = register(mut v, o, o.name)
+        return
+    }
+    // Everything below changes something, or copies it, and ends the selection.
+    let a = std.num.min<u64>(v.start, e.caret)
+    let b = std.num.max<u64>(v.start, e.caret)
+    let first = starts(e.text, a)
+    let last = ends(e.text, b)
+    let parts = v.parts(e)
+    let (left, right) = sides(v, e)
+    let text = if how == .VisualBlock { block_text(e.text, parts, left, right) } else { v.selected(e) }
+    // As many lines, and on the last one as many letters.
+    let over = Over { mode: how, lines: bloodql.editor.line_of(e.text, b) - bloodql.editor.line_of(e.text, a), letters: if how == .VisualBlock { if right >= FAR { FAR } else { right - left } } else if starts(e.text, a) == starts(e.text, b) { bloodql.editor.letters(e.text, a, b) } else { column(e.text, b) } }
+    let order = Order { stage: .Done, reg: o.reg.clone(), count: o.count, given: o.given, op: "" }
+    done_looking(mut v, e)
+    if !v.replaying { v.last.over = .Some(over) }
+    match o.name {
+        "y" | "Y" => {
+            if o.name == "Y" && how != .VisualBlock { let whole = e.text[first..last].clone(); keep(mut v, o.reg, whole, .Lines, false); e.put(first, false); return }
+            keep(mut v, o.reg, text, shape, false)
+            e.put(if shape == .Lines { a } else if shape == .Block { parts[0].0 } else { a }, false)
+            if shape == .Lines { e.put(first, false) }
+        }
+        "d" | "x" | "<Del>" | "X" | "D" | "<BS>" => {
+            if shape == .Lines || (o.name == "X" && shape != .Block) || (o.name == "D" && shape == .Chars) {
+                let whole = e.text[first..last].clone()
+                keep(mut v, o.reg, whole, .Lines, true)
+                cut_lines(mut e, first, last, v.want)
+                return
+            }
+            if shape == .Block {
+                keep(mut v, o.reg, text, .Block, true)
+                let far = o.name == "D"
+                for n in 0..parts.len() { let (x, y) = parts[parts.len() - 1 - n]; let end = if far { ends(e.text, x) } else { y }; if end > x { e.exchange(x, end, "") } }
+                let at = parts[0].0
+                e.put(std.num.min<u64>(at, tail(e.text, at)), false)
+                return
+            }
+            let (x, y) = parts[0]
+            // The end of a line counts when the cursor stood on it.
+            order.op = "d"
+            apply(mut v, mut e, order, x, y, false, x)
+        }
+        "c" | "s" | "C" | "R" => {
+            if shape == .Block {
+                keep(mut v, o.reg, text, .Block, true)
+                let far = o.name == "C"
+                for n in 0..parts.len() { let (x, y) = parts[parts.len() - 1 - n]; let end = if far { ends(e.text, x) } else { y }; if end > x { e.exchange(x, end, "") } }
+                e.put(parts[0].0, false)
+                write(mut v, mut e, .Insert, 1)
+                v.rows = below(e.text, first, over.lines, left, false)
+                return
+            }
+            order.op = "c"
+            if shape == .Lines || o.name == "C" || o.name == "R" { apply(mut v, mut e, order, first, last, true, first) } else { let (x, y) = parts[0]; apply(mut v, mut e, order, x, y, false, x) }
+        }
+        "I" | "A" => {
+            if shape != .Block {
+                if o.name == "I" { e.put(if shape == .Lines { first } else { a }, false) } else { e.put(if shape == .Lines { last } else { parts[0].1 }, false) }
+                write(mut v, mut e, .Insert, 1)
+                return
+            }
+            if o.name == "I" {
+                e.put(parts[0].0, false)
+                write(mut v, mut e, .Insert, 1)
+                v.home = .Some(parts[0].0)
+                v.rows = below(e.text, first, over.lines, left, false)
+            } else {
+                // A short first line is filled up to the block.
+                let to = if right >= FAR { ends(e.text, first) } else { bloodql.editor.along(e.text, first, right + 1) }
+                let have = column(e.text, to)
+                if right < FAR && have < right + 1 { e.exchange(to, to, std.text.repeat(" ", right + 1 - have)); to = e.caret }
+                e.put(to, false)
+                write(mut v, mut e, .Insert, 1)
+                v.home = .Some(parts[0].0)
+                v.rows = if right >= FAR { below(e.text, first, over.lines, FAR, true) } else { below(e.text, first, over.lines, right + 1, true) }
+            }
+        }
+        ">" | "<" => {
+            if shape != .Block { shift(mut v, mut e, first, last, o.count, o.name == "<"); return }
+            // A block moves only what is right of its first column.
+            let wide = o.count * v.options.shift
+            for n in 0..parts.len() {
+                let (x, _) = parts[parts.len() - 1 - n]
+                if column(e.text, x) < left || empty_line(e.text, x) { continue }
+                let to = x
+                if o.name == ">" { e.exchange(x, x, std.text.repeat(" ", wide)) } else { while to < ends(e.text, x) && e.text.byte(to) == ' ' && to - x < wide { to += 1 }; if to > x { e.exchange(x, to, "") } }
+            }
+            e.put(std.num.min<u64>(parts[0].0, tail(e.text, parts[0].0)), false)
+        }
+        "u" | "gu" => { through(mut e, parts, { s => cased(s, "gu") }); e.put(if shape == .Lines { first } else { parts[0].0 }, false) }
+        "U" | "gU" => { through(mut e, parts, { s => cased(s, "gU") }); e.put(if shape == .Lines { first } else { parts[0].0 }, false) }
+        "~" | "g~" => { through(mut e, parts, { s => cased(s, "g~") }); e.put(if shape == .Lines { first } else { parts[0].0 }, false) }
+        "gc" => { comment(mut e, first, last); e.put(level(e.text, first, v.want), false) }
+        "=" => { v.effects.push(.Format { from: first, to: last }); e.put(rest(e.text, first), false) }
+        "J" | "gJ" => { if over.lines == 0 && ends(e.text, first) == e.text.len() { let to = if shape == .Lines { first } else { std.num.min<u64>(v.start, e.caret) }; e.put(std.num.min<u64>(to, tail(e.text, to)), false); return }; e.put(first, false); join(mut e, std.num.max<u64>(over.lines, 1), o.name == "J") }
+        "r" => {
+            let with = o.arg.clone()
+            if with == "<Esc>" { return }
+            if with == "<CR>" { with = "\n" }
+            through(mut e, parts, { s =>
+                let out = ""
+                let i = 0u64
+                while i < s.len() { if s.byte(i) == '\n' { out.push("\n") } else { out.push(with) }; i = next(s, i) }
+                out
+            })
+            e.put(if shape == .Lines { first } else { parts[0].0 }, false)
+        }
+        "S" => {
+            order.op = "ys"
+            order.reg = o.arg.clone()
+            if shape == .Lines { apply(mut v, mut e, order, first, last, true, first) } else { let (x, y) = parts[0]; apply(mut v, mut e, order, x, y, false, x) }
+        }
+        "p" | "P" => {
+            let .Some(one) = register(mut v, o, "p") else { return }
+            if o.name == "p" { keep(mut v, "", text, shape, true) }
+            if shape == .Lines {
+                let with = std.text.join(repeated(one.text, o.count), "\n")
+                e.exchange(first, last, with)
+                e.put(rest(e.text, first), false)
+            } else if shape == .Block {
+                for n in 0..parts.len() { let (x, y) = parts[parts.len() - 1 - n]; if y > x { e.exchange(x, y, "") } }
+                if one.shape == .Chars && !std.text.contains(one.text, "\n") {
+                    // One line of text goes into every line of the block.
+                    let with = std.text.join(repeated(one.text, o.count), "")
+                    let i = first
+                    for _n in 0..over.lines + 1 { let to = bloodql.editor.along(e.text, i, left); if column(e.text, to) == left { e.exchange(to, to, with) }; i = down(e.text, i, 1) }
+                    let to = bloodql.editor.along(e.text, first, left) + (if with == "" { 0 } else { prev(with, with.len()) })
+                    e.put(std.num.min<u64>(to, tail(e.text, first)), false)
+                    return
+                }
+                e.put(parts[0].0, false)
+                drop_in(mut e, one, o.count, false, false)
+            } else {
+                let (x, y) = parts[0]
+                let with = std.text.join(repeated(one.text, o.count), if one.shape == .Lines { "\n" } else { "" })
+                let whole = if one.shape == .Lines { "\n$with\n" } else { with.clone() }
+                e.exchange(x, y, whole)
+                e.put(if one.shape == .Lines { rest(e.text, x + 1) } else if std.text.contains(with, "\n") { x } else if e.caret > x { prev(e.text, e.caret) } else { x }, false)
+            }
+        }
+        "<C-a>" | "<C-x>" => { let up = o.name == "<C-a>"; let i = parts.len(); while i > 0 { i -= 1; let (x, _) = parts[i]; let _ = count_up(mut e, if shape == .Lines { starts(e.text, x) } else { x }, o.count, up) }; e.put(parts[0].0, false) }
+        _ => stuck(mut v)
+    }
+}
+
+/// The rows of a block. A line that ends before the block gives it as many spaces as it is wide.
+priv fn block_text(t: str, parts: [(u64, u64)], left: u64, right: u64) -> str {
+    let out: Vec<str> = []
+    for (a, b) in parts { out.push(if right < FAR && a == b && column(t, a) < left { std.text.repeat(" ", right + 1 - left) } else { t[a..b].clone() }) }
+    std.text.join(out, "\n")
+}
+
+/// Where a block goes on in the lines below the first one. A short line is left out, or filled up with spaces.
+priv fn below(t: str, first: u64, lines: u64, left: u64, fill: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = first
+    for _n in 0..lines {
+        i = down(t, i, 1)
+        let at = if left >= FAR { ends(t, i) } else { bloodql.editor.along(t, i, left) }
+        let have = column(t, at)
+        if left >= FAR || have == left { out.push((at, 0)) } else if fill { out.push((at, left - have)) }
+    }
+    out
+}
+
+/// Selects again what was selected last.
+priv fn swap(mut v: Vim, mut e: bloodql.editor.Editor) {
+    let .Some((mode, start, at)) = v.before else { stuck(mut v); return }
+    if v.visual() { v.before = .Some((v.mode, v.start, e.caret)) }
+    v.mode = mode
+    v.start = std.num.min<u64>(start, e.text.len())
+    e.put(at, false)
+}
+
+priv fn repeated(text: str, count: u64) -> Vec<str> { let out: Vec<str> = []; for _n in 0..count { out.push(text.clone()) }; out }
+
+/// What a register holds. The clipboard has to be asked for first, and then this happens again.
+priv fn register(mut v: Vim, o: Order, name: str) -> Option<Register> {
+    let which = if o.reg == "" && v.options.share { "+" } else { std.text.lower(o.reg) }
+    if which == "*" { which = "+" }
+    if which == "\"" { which = "" }
+    if which == "+" && !v.fresh_clip && !v.replaying {
+        v.waits = .Some((name.clone(), o.reg.clone(), o.count, o.given))
+        v.effects.push(.Paste)
+        return .None
+    }
+    let found = v.registers.get_cloned(which)
+    if found is .None { v.said = if which == "" { "Nothing was copied yet." } else { "Register $which is empty." }; stuck(mut v) }
+    move found
+}
+
+/// Puts text beside the cursor, or lines below or above it.
+priv fn drop_in(mut e: bloodql.editor.Editor, one: Register, count: u64, after: bool, past: bool) {
+    let at = e.caret
+    match one.shape {
+        .Lines => {
+            let text = std.text.join(repeated(one.text, count), "\n")
+            let start = if after { let end = ends(e.text, at); e.exchange(end, end, "\n$text"); end + 1 } else { let from = starts(e.text, at); e.exchange(from, from, "$text\n"); from }
+            e.put(if past { if start + text.len() < e.text.len() { start + text.len() + 1 } else { starts(e.text, e.text.len()) } } else { rest(e.text, start) }, false)
+        }
+        .Chars => {
+            let text = std.text.join(repeated(one.text, count), "")
+            if text == "" { return }
+            let to = if after && at < ends(e.text, at) { next(e.text, at) } else { at }
+            e.exchange(to, to, text)
+            if past { let end = std.num.min<u64>(e.caret, tail(e.text, e.caret)); e.put(end, false); return }
+            e.put(if std.text.contains(text, "\n") { to } else { prev(e.text, to + text.len()) }, false)
+        }
+        .Block => {
+            let rows = std.text.split(one.text, "\n")
+            let wide = 0u64
+            for r in rows { wide = std.num.max<u64>(wide, std.text.char_count(r)) }
+            let left = column(e.text, at) + (if after && at < ends(e.text, at) { 1 } else { 0 })
+            let line = starts(e.text, at)
+            for n in 0..rows.len() {
+                if n > 0 { let end = ends(e.text, line); if end == e.text.len() { e.exchange(end, end, "\n") }; line = end + 1 }
+                let to = bloodql.editor.along(e.text, line, left)
+                let have = column(e.text, to)
+                let row = "${rows[n]}${std.text.repeat(" ", wide - std.text.char_count(rows[n]))}"
+                let text = std.text.join(repeated(row, count), "")
+                // Nothing is filled up at the end of a line.
+                if to >= ends(e.text, line) { text = text[0..text.len() - (row.len() - rows[n].len())].clone() }
+                e.exchange(to, to, "${std.text.repeat(" ", left - have)}$text")
+            }
+            let from = starts(e.text, at)
+            e.put(std.num.min<u64>(bloodql.editor.along(e.text, from, left), tail(e.text, from)), false)
+        }
+    }
+}
+
+priv fn put(mut v: Vim, mut e: bloodql.editor.Editor, o: Order) {
+    let .Some(one) = register(mut v, o, o.name) else { return }
+    drop_in(mut e, one, o.count, o.name == "p" || o.name == "gp", o.name == "gp" || o.name == "gP")
+}
+
+priv fn join(mut e: bloodql.editor.Editor, count: u64, spaced: bool) {
+    for _n in 0..count {
+        let end = ends(e.text, e.caret)
+        if end >= e.text.len() { return }
+        if !spaced { e.exchange(end, end + 1, ""); e.put(std.num.min<u64>(end, tail(e.text, end)), false); continue }
+        let from = end + 1
+        let to = std.num.min<u64>(head(e.text, from), ends(e.text, from))
+        let start = starts(e.text, end)
+        let gap = to < ends(e.text, to) && e.text.byte(to) != ')' && end > start && e.text.byte(end - 1) != ' ' && e.text.byte(end - 1) != '\t'
+        e.exchange(end, to, if gap { " " } else { "" })
+        e.put(std.num.min<u64>(end, tail(e.text, end)), false)
+    }
+}
+
+priv fn digit(t: str, i: u64) -> bool { i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' }
+
+/// Adds to the number at or after a place on its line.
+priv fn count_up(mut e: bloodql.editor.Editor, at: u64, by: u64, more: bool) -> bool {
+    let t = e.text.clone()
+    let i = at
+    let end = ends(t, at)
+    if digit(t, i) { while i > starts(t, at) && digit(t, i - 1) { i -= 1 } } else { while i < end && !digit(t, i) { i += 1 } }
+    if i >= end { return false }
+    let to = i
+    while to < end && digit(t, to) { to += 1 }
+    if to - i > 18 { return false }
+    let n = std.num.parse_i64(t[i..to]) catch { _ => return false }
+    let from = i
+    if i > starts(t, at) && t.byte(i - 1) == '-' { n = -n; from = i - 1 }
+    let now = if more { n + by.to_i64() } else { n - by.to_i64() }
+    // Zeros in front stay, as long as there is room for them.
+    let text = "${if now < 0 { -now } else { now }}"
+    if t.byte(i) == '0' && to - i > 1 && text.len() < to - i { text = "${std.text.repeat("0", to - i - text.len())}$text" }
+    e.exchange(from, to, if now < 0 { "-$text" } else { text.clone() })
+    e.put(e.caret - 1, false)
+    true
+}
+
+priv fn scroll(mut v: Vim, mut e: bloodql.editor.Editor, name: str, count: u64, given: bool) {
+    let all = bloodql.editor.line_of(e.text, e.text.len())
+    let line = bloodql.editor.line_of(e.text, e.caret)
+    let half = std.num.max<u64>(v.fit / 2, 1)
+    let page = if v.fit > 3 { v.fit - 2 } else { 1 }
+    let to = line
+    match name {
+        "<C-d>" | "<C-u>" => {
+            let by = if given { count } else { half }
+            if name == "<C-d>" { if line == all { stuck(mut v); return }; to = std.num.min<u64>(line + by, all); v.top = std.num.min<u64>(v.top + by, all) } else { if line == 0 { stuck(mut v); return }; to = if line > by { line - by } else { 0 }; v.top = if v.top > by { v.top - by } else { 0 } }
+        }
+        "<C-f>" | "<PageDown>" => { v.top = std.num.min<u64>(v.top + page * count, all); to = std.num.max<u64>(line, v.top) }
+        "<C-b>" | "<PageUp>" => { v.top = if v.top > page * count { v.top - page * count } else { 0 }; to = std.num.min<u64>(line, v.top + v.fit - 1) }
+        "<C-e>" => { v.top = std.num.min<u64>(v.top + count, all); to = std.num.max<u64>(line, v.top) }
+        "<C-y>" => { v.top = if v.top > count { v.top - count } else { 0 }; to = std.num.min<u64>(line, v.top + v.fit - 1) }
+        "zt" | "z<CR>" => v.top = line
+        "zb" | "z-" => v.top = if line + 1 > v.fit { line + 1 - v.fit } else { 0 }
+        _ => v.top = if line > v.fit / 2 { line - v.fit / 2 } else { 0 }
+    }
+    if to != line {
+        let want = v.goal ?? column(e.text, e.caret)
+        let from = bloodql.editor.line_at(e.text, to)
+        e.put(std.num.min<u64>(if want >= FAR { tail(e.text, from) } else { bloodql.editor.along(e.text, from, want) }, tail(e.text, from)), false)
+        v.goal = .Some(want)
+    }
+}
+
+/// Does the last change again.
+priv fn again(mut v: Vim, mut e: bloodql.editor.Editor, count: u64, given: bool) {
+    if v.last.keys.len() == 0 { stuck(mut v); return }
+    let c = v.last.clone()
+    let o = read(c.keys, c.over is .Some(_))
+    if given { o.count = count; o.given = true; v.last.count = count; v.last.given = true } else { o.count = c.count; o.given = c.given }
+    o.reg = if o.op == "ys" { o.reg } else { c.reg.clone() }
+    v.replaying = true
+    if c.over is .Some(over) {
+        v.mode = over.mode
+        v.start = e.caret
+        let line = down(e.text, e.caret, over.lines)
+        if over.mode == .VisualBlock {
+            let left = column(e.text, e.caret)
+            if over.letters >= FAR { v.goal = .Some(FAR) } else { v.wide = .Some(over.letters) }
+            e.put(bloodql.editor.along(e.text, line, if over.letters >= FAR { left } else { left + over.letters }), false)
+        } else if over.lines == 0 { e.put(std.num.min<u64>(bloodql.editor.along(e.text, e.caret, over.letters), tail(e.text, e.caret)), false) } else { e.put(std.num.min<u64>(bloodql.editor.along(e.text, line, over.letters), tail(e.text, line)), false) }
+        visual(mut v, mut e, o)
+        v.wide = .None
+    } else { run(mut v, mut e, o) }
+    if v.typing() {
+        if v.mode == .Replace { let text = c.text.clone(); type_in(mut v, mut e, text) } else if c.text != "" { e.insert(c.text); v.indented = false }
+        leave(mut v, mut e)
+    }
+    v.replaying = false
+}
+
+priv fn short_for(o: Order, op: str, name: str) -> Order { Order { stage: .Done, reg: o.reg.clone(), count: o.count, given: o.given, op: op.clone(), name: name.clone() } }
+
+/// A command without an operator, while nothing is selected.
+priv fn run(mut v: Vim, mut e: bloodql.editor.Editor, o: Order) {
+    if o.op != "" { operate(mut v, mut e, o); return }
+    let at = e.caret
+    match o.name {
+        "i" | "<Insert>" => write(mut v, mut e, .Insert, o.count)
+        "a" => { if at < ends(e.text, at) { let to = next(e.text, at); e.put(to, false) }; write(mut v, mut e, .Insert, o.count) }
+        "I" => { e.put(std.num.min<u64>(head(e.text, at), ends(e.text, at)), false); write(mut v, mut e, .Insert, o.count) }
+        "A" => { e.put(ends(e.text, at), false); write(mut v, mut e, .Insert, o.count) }
+        "gI" => { e.put(starts(e.text, at), false); write(mut v, mut e, .Insert, o.count) }
+        "gi" => { if v.marks.lookup("^") is .Some(to) { e.put(to, false) }; write(mut v, mut e, .Insert, o.count) }
+        "o" | "O" => open(mut v, mut e, o.name == "O", o.count)
+        "R" => write(mut v, mut e, .Replace, o.count)
+        "x" | "<Del>" => { if at == ends(e.text, at) { return }; operate(mut v, mut e, short_for(o, "d", "l")) }
+        "X" => { if at == starts(e.text, at) { return }; operate(mut v, mut e, short_for(o, "d", "h")) }
+        "D" => operate(mut v, mut e, short_for(o, "d", "$"))
+        "C" => operate(mut v, mut e, short_for(o, "c", "$"))
+        "Y" => operate(mut v, mut e, short_for(o, "y", "$"))
+        "s" => operate(mut v, mut e, short_for(o, "c", "l"))
+        "S" => operate(mut v, mut e, short_for(o, "c", "line"))
+        "p" | "P" | "gp" | "gP" => put(mut v, mut e, o)
+        "J" | "gJ" => { if ends(e.text, at) == e.text.len() { if o.count > 2 { e.put(starts(e.text, at), false) }; stuck(mut v); return }; join(mut e, if o.count > 2 { o.count - 1 } else { 1 }, o.name == "J") }
+        "r" => {
+            if o.arg == "<Esc>" { return }
+            let to = at
+            for _n in 0..o.count { if to >= ends(e.text, at) { stuck(mut v); return }; to = next(e.text, to) }
+            if o.arg == "<CR>" {
+                let deep = e.text[starts(e.text, at)..std.num.min<u64>(head(e.text, at), at)].clone()
+                while to < e.text.len() && (e.text.byte(to) == ' ' || e.text.byte(to) == '\t') { to += 1 }
+                e.exchange(at, to, "\n$deep")
+                if deep != "" { let end = prev(e.text, e.caret); e.put(end, false) }
+                return
+            }
+            e.exchange(at, to, std.text.repeat(o.arg, o.count))
+            let end = prev(e.text, e.caret)
+            e.put(end, false)
+        }
+        "~" => {
+            if at == ends(e.text, at) { return }
+            let to = at
+            for _n in 0..o.count { if to >= ends(e.text, at) { break }; to = next(e.text, to) }
+            let text = cased(e.text[at..to], "g~")
+            e.exchange(at, to, text)
+            let end = std.num.min<u64>(e.caret, tail(e.text, at))
+            e.put(end, false)
+        }
+        "<C-a>" | "<C-x>" => { if !count_up(mut e, at, o.count, o.name == "<C-a>") { stuck(mut v) } }
+        "u" | "<C-r>" => {
+            e.free()
+            for _n in 0..o.count { let was = e.text.clone(); if o.name == "u" { e.back() } else { e.again() }; landed(mut e, was, v.want) }
+        }
+        "." => again(mut v, mut e, o.count, o.given)
+        "v" | "V" | "<C-v>" | "<C-q>" => { v.mode = match o.name { "v" => .Visual, "V" => .VisualLine, _ => .VisualBlock }; v.start = at }
+        "gv" => swap(mut v, mut e)
+        "m" => v.marks.insert(o.arg.clone(), at)
+        "q" => v.recording = o.arg.clone()
+        "@" => {
+            if o.arg == ":" { if v.told.len() > 0 { let line = v.told[v.told.len() - 1].clone(); command(mut v, mut e, line) }; return }
+            let name = if o.arg == "@" { v.played.clone() } else { std.text.lower(o.arg) }
+            let .Some(one) = v.registers.get_cloned(name) else { v.said = "Register $name is empty."; stuck(mut v); return }
+            v.played = name.clone()
+            play(mut v, mut e, split_keys(one.text, v.options.leader), o.count)
+        }
+        "<C-o>" | "<C-i>" | "<Tab>" => {
+            for _n in 0..o.count {
+                if o.name == "<C-o>" {
+                    if v.jump == 0 { break }
+                    // The way back starts here.
+                    if v.jump == v.jumps.len() { v.jumps.push(at) }
+                    v.jump -= 1
+                } else { if v.jump + 1 >= v.jumps.len() { break }; v.jump += 1 }
+                let to = std.num.min<u64>(v.jumps[v.jump], e.text.len())
+                e.put(std.num.min<u64>(to, tail(e.text, to)), false)
+            }
+        }
+        "zc" | "zo" | "za" | "zR" | "zM" | "zA" | "zO" | "zC" | "zv" => v.effects.push(.Fold(o.name.clone()))
+        "<C-d>" | "<C-u>" | "<C-f>" | "<C-b>" | "<C-e>" | "<C-y>" | "<PageDown>" | "<PageUp>" | "zz" | "zt" | "zb" | "z." | "z-" | "z<CR>" => scroll(mut v, mut e, o.name, o.count, o.given)
+        "ZZ" => { v.effects.push(.Save); v.effects.push(.Close) }
+        "ZQ" => v.effects.push(.Close)
+        "gd" => { let name = under(e.text, at); if name != "" { v.effects.push(.Table(name)) } }
+        "K" => { let name = under(e.text, at); if name != "" { v.effects.push(.Details(name)) } }
+        "&" => command(mut v, mut e, "s//~/")
+        _ => {
+            let t = e.text.clone()
+            let .Some(w) = way(mut v, t, at, o.name, o.arg, o.count, o.given, "") else { stuck(mut v); return }
+            e.put(std.num.min<u64>(w.at, tail(t, w.at)), false)
+        }
+    }
+}
+
+/// After undoing, the cursor is where the change was.
+priv fn landed(mut e: bloodql.editor.Editor, was: str, want: u64) {
+    let now = e.text.clone()
+    if now == was { return }
+    let i = 0u64
+    while i < now.len() && i < was.len() && now.byte(i) == was.byte(i) { i += 1 }
+    while i > 0 && i < now.len() && now.byte(i) & 0xc0 == 0x80 { i -= 1 }
+    let at = e.caret
+    // The first line that is different. Where the cursor was before counts when it was on that line, and otherwise the column stays.
+    let line = starts(now, i)
+    let to = if at <= now.len() && starts(now, at) == line { at } else { level(now, line, want) }
+    e.put(std.num.min<u64>(to, tail(now, to)), false)
+}
+
+/// Presses recorded keys.
+priv fn play(mut v: Vim, mut e: bloodql.editor.Editor, keys: Vec<str>, count: u64) {
+    if v.depth > 50 { return }
+    v.depth += 1
+    v.broke = false
+    for _n in 0..count {
+        for k in keys { if v.broke { break }; press(mut v, mut e, k) }
+        if v.broke { break }
+    }
+    v.depth -= 1
+    if v.depth > 0 { return }
+    v.broke = false
+}
+
+/// One key while typing.
+priv fn typing(mut v: Vim, mut e: bloodql.editor.Editor, key: str) {
+    match key {
+        "<Esc>" | "<C-c>" | "<C-[>" => { leave(mut v, mut e); return }
+        "<BS>" | "<C-h>" => {
+            if v.mode == .Replace { if (try v.under.pop()).ok() is .Some(was) { let to = e.caret; let from = prev(e.text, to); e.exchange(from, to, was); e.put(from, false) } else if e.caret > 0 { e.go(.Left, false) } } else { e.backspace(false) }
+            if e.caret < v.typed { v.typed = e.caret }
+        }
+        "<Del>" => e.delete(false)
+        "<C-w>" => { let to = e.caret; let from = to; let line = starts(e.text, to); if to == line { if to > 0 { from = to - 1 } } else { while from > line && sort_of(e.text, prev(e.text, from), false) == 0 { from = prev(e.text, from) }; if from > line { let c = sort_of(e.text, prev(e.text, from), false); while from > line && sort_of(e.text, prev(e.text, from), false) == c { from = prev(e.text, from) } } }; if from < to { e.exchange(from, to, "") }; if e.caret < v.typed { v.typed = e.caret } }
+        "<C-u>" => { let (from, to) = (std.num.max<u64>(starts(e.text, e.caret), if v.typed < e.caret && v.typed > starts(e.text, e.caret) { v.typed } else { 0 }), e.caret); if from < to { e.exchange(from, to, "") }; if e.caret < v.typed { v.typed = e.caret } }
+        "<CR>" | "<C-j>" | "<C-m>" => {
+            // An indentation nobody typed after does not stay behind.
+            let (from, at) = (starts(e.text, e.caret), e.caret)
+            let deep = e.text[from..std.num.min<u64>(head(e.text, from), at)].clone()
+            let bare = v.indented && blank(e.text, from, at)
+            let skip = at
+            while skip < e.text.len() && e.text.byte(skip) == ' ' { skip += 1 }
+            if v.mode == .Replace { e.insert("\n$deep") } else { e.exchange(if bare { from } else { at }, skip, "\n$deep") }
+            if bare && v.typed > from { v.typed = from }
+            v.indented = deep != ""
+        }
+        "<Tab>" => { let wide = v.options.shift; let by = wide - column(e.text, e.caret) % wide; type_in(mut v, mut e, std.text.repeat(" ", by)) }
+        "<C-t>" | "<C-d>" => {
+            let (at, before) = (e.caret, e.text.len())
+            shift(mut v, mut e, at, at, 1, key == "<C-d>")
+            e.put(if key == "<C-t>" { at + (e.text.len() - before) } else { let gone = before - e.text.len(); if at > gone { at - gone } else { 0 } }, false)
+            v.typed = e.caret
+        }
+        "<Left>" | "<Right>" | "<Up>" | "<Down>" | "<Home>" | "<End>" => {
+            // Moving away starts a change of its own.
+            e.free()
+            e.hold()
+            e.go(match key { "<Left>" => .Left, "<Right>" => .Right, "<Up>" => .Up, "<Down>" => .Down, "<Home>" => .LineStart, _ => .LineEnd }, false)
+            v.typed = e.caret
+            v.times = 1
+            v.rows = []
+        }
+        "<C-r>" => v.keys = ["<C-r>"]
+        _ => if key.len() == 1 || !std.text.starts_with(key, "<") || key == "<" { type_in(mut v, mut e, key) }
+    }
+}
+
+/// One key of what is typed after a colon or a slash.
+priv fn asking(mut v: Vim, mut e: bloodql.editor.Editor, key: str) {
+    match key {
+        "<Esc>" | "<C-c>" | "<C-[>" => { v.mode = if v.waiting is .Some(m) { m } else { .Normal }; v.waiting = .None; v.keys = []; v.line = "" }
+        "<BS>" | "<C-h>" => { if v.line == "" { asking(mut v, mut e, "<Esc>"); return }; let to = prev(v.line, v.line.len()); v.line = v.line[0..to].clone() }
+        "<C-u>" => v.line = ""
+        "<C-w>" => { let i = v.line.len(); while i > 0 && v.line.byte(i - 1) == ' ' { i -= 1 }; while i > 0 && v.line.byte(i - 1) != ' ' { i -= 1 }; v.line = v.line[0..i].clone() }
+        "<Up>" | "<C-p>" => { if v.mode == .Command && v.told_at > 0 { v.told_at -= 1; v.line = v.told[v.told_at].clone() } }
+        "<Down>" | "<C-n>" => { if v.mode == .Command && v.told_at < v.told.len() { v.told_at += 1; v.line = if v.told_at < v.told.len() { v.told[v.told_at].clone() } else { "" } } }
+        "<CR>" | "<C-j>" | "<C-m>" => {
+            let line = std.mem.replace(mut v.line, "")
+            let mode = v.mode
+            v.mode = if v.waiting is .Some(m) { m } else { .Normal }
+            v.waiting = .None
+            if mode == .Command {
+                if v.visual() { done_looking(mut v, e) }
+                if std.text.trim(line) != "" { v.told.push(line.clone()) }
+                v.told_at = v.told.len()
+                command(mut v, mut e, line)
+                if !v.typing() { e.free() }
+                return
+            }
+            // The whole search is one key from here on, so it can be repeated and recorded.
+            v.keys.push("${if mode == .Search { "/" } else { "?" }}$line")
+            complete(mut v, mut e)
+        }
+        _ => if key.len() == 1 || !std.text.starts_with(key, "<") || key == "<" { v.line.push(key) } else if key == "<Tab>" { v.line.push(" ") }
+    }
+}
+
+/// Reads the keys, and does what they say once they are complete.
+priv fn complete(mut v: Vim, mut e: bloodql.editor.Editor) {
+    let o = read(v.keys, v.visual())
+    match o.stage {
+        .More => return
+        .Bad => { v.keys = []; stuck(mut v); return }
+        .Ask => {
+            let _ = v.keys.pop() catch { _ => "" }
+            v.waiting = .Some(v.mode)
+            v.line = if o.name == ":" { if v.visual() { "'<,'>" } else if o.given { ".,.+${o.count - 1}" } else { "" } } else { "" }
+            v.told_at = v.told.len()
+            v.mode = match o.name { ":" => .Command, "/" => .Search, _ => .SearchBack }
+            if o.name == ":" { v.keys = [] }
+            return
+        }
+        .Done => ()
+    }
+    let keys = std.mem.replace(mut v.keys, [])
+    let was = v.visual()
+    let changes = if o.op != "" { o.op != "y" } else if was { !(among(" y Y v V <C-v> o O i a gv * # ", o.name) || o.name == " " || among(MOTIONS, o.name) || among(WITH_ARG, o.name) || o.name == "/" || o.name == "?") } else { among(" i a I A gI gi o O R x X D C s S p P gp gP J gJ r ~ <C-a> <C-x> <Del> ", o.name) }
+    let last = v.last.clone()
+    if changes {
+        let short: Vec<str> = []
+        for i in o.skip..keys.len() { short.push(keys[i].clone()) }
+        v.last = Change { keys: move short, count: o.count, given: o.given, reg: if o.op == "ys" { "" } else { o.reg.clone() } }
+    }
+    if o.name != "u" && o.name != "<C-r>" { e.hold() }
+    v.want = v.goal ?? column(e.text, e.caret)
+    let size = e.trace.len()
+    let goal = v.goal
+    if was { visual(mut v, mut e, o) } else { run(mut v, mut e, o) }
+    if v.goal == goal && goal is .Some(want) { if e.trace.len() > size && o.op == "" && want < FAR { v.goal = .None } }
+    if v.mode == .Normal && v.waits is .None { let last = tail(e.text, e.caret); if e.caret > last { e.put(last, false) } }
+    // What could not be done is not done again either.
+    if v.broke && changes && !v.typing() { v.last = move last }
+    if !v.typing() && v.waits is .None { e.free() }
+}
+
+/// Where a place is after `from` to `to` became `size` letters.
+priv fn moved(at: u64, from: u64, to: u64, size: u64, line: Option<u64>) -> u64 {
+    // A mark keeps its line and its column, as long as the line is that long.
+    if size == to - from { return at }
+    if line is .Some(end) { if at >= from && at <= end { return std.num.min<u64>(at, end + size - (to - from)) } }
+    if at < from { at } else if at >= to { at + size - (to - from) } else { from }
+}
+
+/// Moves marks along with the text around them.
+priv fn follow(mut v: Vim, mut e: bloodql.editor.Editor) {
+    let edits = std.mem.replace(mut e.trace, [])
+    v.changes += edits.len()
+    let names = v.marks.keys()
+    for (from, to, size, line) in edits {
+        for name in names { if v.marks.lookup(name) is .Some(at) { v.marks.insert(name.clone(), moved(at, from, to, size, line)) } }
+        for n in 0..v.jumps.len() { v.jumps[n] = moved(v.jumps[n], from, to, size, line) }
+        for n in 0..v.visits.len() { v.visits[n] = moved(v.visits[n], from, to, size, line) }
+    }
+}
+
+/// One key, without looking at your own keys.
+pub fn press(mut v: Vim, mut e: bloodql.editor.Editor, key: str) {
+    e.traces = true
+    if v.depth == 0 { v.said = ""; v.broke = false }
+    if v.recording != "" && v.depth == 0 {
+        if key == "q" && v.keys.len() == 0 && !v.typing() && !v.asking() {
+            let text = std.text.join(std.mem.replace(mut v.tape, []), "")
+            let name = std.mem.replace(mut v.recording, "")
+            let more = std.text.lower(name)
+            if more != name { if v.registers.get_cloned(more) is .Some(one) { text = "${one.text}$text" } }
+            v.registers.insert(more, Register { text })
+            return
+        }
+        v.tape.push(if key == "<" { "<lt>" } else { key.clone() })
+    }
+    if v.typing() && v.keys.len() > 0 {
+        // The register after Ctrl R.
+        v.keys = []
+        if key == "+" || key == "*" { v.waits = .Some(("", "+", 1, false)); v.effects.push(.Paste) } else if v.registers.get_cloned(if key == "\"" { "" } else { std.text.lower(key) }) is .Some(one) { type_in(mut v, mut e, if one.shape == .Lines { "${one.text}\n" } else { one.text.clone() }) }
+    } else if v.typing() { typing(mut v, mut e, key) } else if v.asking() { asking(mut v, mut e, key) } else if key == "<Esc>" || key == "<C-c>" || key == "<C-[>" {
+        // It ends an unfinished command first, and only then the selection.
+        if v.keys.len() > 0 { v.keys = [] } else if v.visual() { done_looking(mut v, e); let to = std.num.min<u64>(e.caret, tail(e.text, e.caret)); e.put(to, false) }
+    } else {
+        v.keys.push(key.clone())
+        complete(mut v, mut e)
+    }
+    if e.trace.len() > 0 { follow(mut v, mut e) }
+}
+
+/// One key. Yours come first. Says whether it waits for more of them.
+pub fn Vim.key(mut v: Vim, mut e: bloodql.editor.Editor, key: str) -> bool {
+    v.held.push(key.clone())
+    settle(mut v, mut e, false)
+}
+
+/// Nothing more came in time.
+pub fn Vim.time(mut v: Vim, mut e: bloodql.editor.Editor) { let _ = settle(mut v, mut e, true) }
+
+priv fn settle(mut v: Vim, mut e: bloodql.editor.Editor, late: bool) -> bool {
+    while v.held.len() > 0 {
+        let mode: str = match v.mode { .Normal => "n", .Insert | .Replace => "i", .Visual | .VisualLine | .VisualBlock => "v", _ => "c" }
+        let best: Option<u64> = .None
+        let open = false
+        if v.keys.len() == 0 {
+            for i in 0..v.options.maps.len() {
+                let m: view Map = v.options.maps[i]
+                if !std.text.contains(m.modes, mode) || m.keys.len() == 0 { continue }
+                let same = true
+                for k in 0..std.num.min<u64>(m.keys.len(), v.held.len()) { if m.keys[k] != v.held[k] { same = false } }
+                if !same { continue }
+                if m.keys.len() > v.held.len() { open = true } else if best is .Some(b) { if m.keys.len() >= v.options.maps[b].keys.len() { best = .Some(i) } } else { best = .Some(i) }
+            }
+        }
+        if open && !late { return true }
+        if best is .Some(b) {
+            let (size, to) = (v.options.maps[b].keys.len(), v.options.maps[b].to.clone())
+            for _i in 0..size { let _ = v.held.remove(0) catch { _ => break } }
+            for k in to { press(mut v, mut e, k) }
+        } else {
+            let k = v.held.remove(0) catch { _ => return false }
+            press(mut v, mut e, k)
+        }
+    }
+    false
+}
+
+/// A press of the mouse. `keep` selects from where it started.
+pub fn Vim.point(mut v: Vim, mut e: bloodql.editor.Editor, at: u64, keep: bool) {
+    v.keys = []
+    v.goal = .None
+    if v.asking() { v.mode = .Normal; v.line = "" }
+    if v.typing() { if !keep { e.free(); e.hold(); e.put(at, false); v.typed = e.caret; v.times = 1; v.rows = []; return }; leave(mut v, mut e) }
+    if keep {
+        let to = std.num.min<u64>(at, tail(e.text, at))
+        if !v.visual() { if to == e.caret { return }; v.mode = .Visual; v.start = e.caret }
+        e.put(to, false)
+    } else {
+        if v.visual() { done_looking(mut v, e) }
+        e.put(at, false)
+        let to = std.num.min<u64>(e.caret, tail(e.text, e.caret))
+        e.put(to, false)
+    }
+}

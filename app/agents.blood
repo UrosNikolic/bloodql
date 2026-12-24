@@ -59,13 +59,13 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "get_diagram", about: "Tables and the links between them, as a Mermaid diagram.", takes: [on.clone(), ("tables", "Only these, with commas between")], needs: 1, reads: true },
         Tool { name: "find_path", about: "The shortest way to join two tables, as SQL.", takes: [on.clone(), ("from", "First table"), ("to", "Second table")], needs: 3, reads: true },
         Tool { name: "compare_schemas", about: "What differs between two schemas, and the SQL that makes the first match the second. Nothing is changed. Pass the statements to propose_change if the person wants them to run.", takes: [on.clone(), ("with", "Name or id of the connection to match. The same one for two schemas of one database"), ("schema", "The schema that would change, when there is more than one"), ("with_schema", "The schema to match, by default one with the same name")], needs: 2, reads: true },
-        Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000")], needs: 2, reads: true },
-        Tool { name: "explain_query", about: "How the database would run a statement, without running it.", takes: [on.clone(), ("sql", "The statement")], needs: 2, reads: true },
+        Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
+        Tool { name: "explain_query", about: "How the database would run a statement, as steps with their rows. Without measure nothing runs.", takes: [on.clone(), ("sql", "The statement"), ("measure", "yes to run it and time every step. A statement that changes something is refused"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "propose_change", about: "Changes rows or tables, once the person has read the exact SQL and allowed it. All statements succeed together or none does, where the database can do that. Waits up to five minutes for the answer.", takes: [on.clone(), ("changes", "A list of {sql, rows}. rows is how many rows the statement has to change, and any other number changes nothing. Leave it out for changes to tables"), why.clone()], needs: 3, reads: false },
         Tool { name: "list_queries", about: "The saved queries.", takes: [], needs: 0, reads: true },
         Tool { name: "read_query", about: "The SQL of a saved query.", takes: [("name", "Its name")], needs: 1, reads: true },
         Tool { name: "save_query", about: "Saves a query under a name, for the person and for later.", takes: [("name", "Its name"), ("sql", "The SQL")], needs: 2, reads: false },
-        Tool { name: "run_saved_query", about: "Runs a saved query that only reads.", takes: [on.clone(), ("name", "Its name"), ("rows", "Rows to return at most")], needs: 2, reads: true },
+        Tool { name: "run_saved_query", about: "Runs a saved query that only reads.", takes: [on.clone(), ("name", "Its name"), ("rows", "Rows to return at most"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "board_guide", about: "How to write a board, which is a dashboard as text. It has layouts, shapes, text, loops and ready-made charts, and anything can be built from them. Read this before the first board. With part it gives the full code of one ready-made chart, to copy and change.", takes: [("part", "Such as line, bar, number, table or card")], needs: 0, reads: true },
         Tool { name: "list_boards", about: "The saved boards.", takes: [], needs: 0, reads: true },
         Tool { name: "read_board", about: "The code of a saved board.", takes: [("name", "Its name")], needs: 1, reads: true },
@@ -183,8 +183,23 @@ priv fn rows_json(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } 
     out
 }
 
-priv fn read_rows(mut s: Server, c: bloodql.connection.Connection, sql: str, most: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
-    let done = run(mut s, c, .Read, most, [bloodql.db.Statement.of(sql)])?
+/// The statement with the values an agent gave for names such as `:country`.
+priv fn with_values(c: bloodql.connection.Connection, sql: str, args: std.json.Value) -> bloodql.db.Statement fails { No } {
+    if bloodql.params.holes(sql, c.kind).len() == 0 { return bloodql.db.Statement.of(sql) }
+    let given: Vec<(str, Option<str>)> = []
+    let text = text_of(args, "values")
+    for one in std.text.split(text, "\n") {
+        if std.text.trim(one) == "" { continue }
+        let cut = std.text.find(one, "=") catch { _ => fail No { why: "values has one name = value on each line." } }
+        let value = std.text.trim(one[cut + 1..one.len()]).clone()
+        given.push((std.text.trim(one[0..cut]).clone(), if value == "null" { .None } else { .Some(move value) }))
+    }
+    let sent = bloodql.params.bound(sql, c.kind, bloodql.params.alone(sql, c.kind, given)) catch { bloodql.params.Unfit { why, .. } => fail No { why: "$why. Pass it in values." } }
+    sent.statement.clone()
+}
+
+priv fn read_rows(mut s: Server, c: bloodql.connection.Connection, move one: bloodql.db.Statement, most: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let done = run(mut s, c, .Read, most, [move one])?
     let out = rows_json(done)
     bloodql.db.Engines.free(done.handle)
     out
@@ -784,11 +799,18 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
         }
         "run_query" => {
             let c = readable(s, args)?
-            read_rows(mut s, c, text_of(args, "sql"), number_of(args, "rows", ROWS, MOST_ROWS))?
+            read_rows(mut s, c, with_values(c, text_of(args, "sql"), args)?, number_of(args, "rows", ROWS, MOST_ROWS))?
         }
         "explain_query" => {
             let c = readable(s, args)?
-            read_rows(mut s, c, "${if c.kind == .Sqlite { "explain query plan" } else { "explain" }} ${text_of(args, "sql")}", MOST_ROWS)?
+let measure = text_of(args, "measure") == "yes"
+            if measure && !bloodql.explain.can_measure(c.kind) { fail No { why: "SQLite cannot measure a plan. Leave measure out." } }
+            let one = with_values(c, text_of(args, "sql"), args)?
+            one.sql = "${bloodql.explain.before(one.sql, c.kind, measure)}${one.sql}"
+            let done = run(mut s, c, .Read, MOST_ROWS, [move one])?
+            let p = bloodql.plan_of(done, c.kind)
+            bloodql.db.Engines.free(done.handle)
+            match p { .Some(p) => "${if p.total is .Some(ms) { "Took ${bloodql.ms_text(ms)}" } else { "Not run, only planned" }}. Every step stands above the ones it takes rows from.\n${bloodql.plan_text(p)}", .None => fail No { why: "The database gave no plan that can be read." } }
         }
         "propose_change" => propose(mut s, args)?
         "list_queries" => {
@@ -807,7 +829,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
         "run_saved_query" => {
             let c = readable(s, args)?
             let .Some(sql) = bloodql.library.read(s.folder, text_of(args, "name")) else { fail No { why: "There is no saved query with this name." } }
-            read_rows(mut s, c, sql, number_of(args, "rows", ROWS, MOST_ROWS))?
+            read_rows(mut s, c, with_values(c, sql, args)?, number_of(args, "rows", ROWS, MOST_ROWS))?
         }
         "board_guide" => {
             let part = std.text.trim(text_of(args, "part")).clone()
@@ -837,7 +859,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
         "save_board" => save_board(s, args)?
         "get_activity" => {
             let c = readable(s, args)?
-            if c.kind == .Sqlite { "SQLite is a file, so there is no server to ask." } else { read_rows(mut s, c, activity_sql(c.kind), 200)? }
+            if c.kind == .Sqlite { "SQLite is a file, so there is no server to ask." } else { read_rows(mut s, c, bloodql.db.Statement.of(activity_sql(c.kind)), 200)? }
         }
         "get_settings" => bloodql.settings.told(bloodql.settings.load(s.folder))
         "change_setting" => setting(s, args)?

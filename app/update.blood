@@ -103,6 +103,8 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     s.column = 0
     s.fields = []
     s.problem = ""
+    s.sources = []
+    s.wants_sources = []
     s.facts = []
     s.shape = .None
     through_anew(mut s)
@@ -149,6 +151,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
             continue
         }
+        if known_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if ticket >= s.guarded_from && ticket < s.wants_tables {
             if done.status == .Ok { for o in bloodql.catalog.contents(done.handle, done.rows).objects { s.guarded.push(o.clone()) } }
             bloodql.db.Engines.free(done.handle)
@@ -235,6 +238,8 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
         for o in s.guarded { s.has.objects.push(o.clone()) }
         s.guarded = []
         bloodql.db.Engines.free(done.handle)
+        // The editor offers columns, and those come with the diagram.
+        if s.screen == .Queries { load_map(mut s) }
         // It works, so now it is worth keeping.
         if s.trying is .Some((c, password)) {
             let keep = c.clone()
@@ -339,28 +344,42 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     if s.again && !still_reading(s) { s.again = false; if s.problem == "" { tell(mut s, "Up to date") } }
     // Long enough to read, and longer when it can be taken back.
     if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else { 2_400 }), .UndoneOver(u.number)) } }
+    // The slowest step may be further down than what fits.
+    if s.shows.how_new && s.screen == .Queries { s.shows.how_new = false; if s.shows.how_at is .Some(i) { show_step(mut s, i) } }
+    read_blanks(mut s)
     measure_code(mut s)
+    read_layout(mut s)
+    read_finds(mut s)
     draw_boards(mut s)
+    draw_answer(mut s)
     if s.waited != 0 && !wait_shows(s) { s.waited = 0 }
 }
 
 /// How many lines and letters of code fit.
 priv fn measure_code(mut s: State) {
-    let room = s.win.w - RAIL_W - EDGE - NUMBERS_W - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
-    s.code_lines = ((code_height(s.win.h) - BAR_H - 18.0) / LINE_H).to_u64()
+    let room = s.win.w - RAIL_W - EDGE - gutter_w(s) - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
+    let strip = if s.prefs.vim { STRIP_H } else { 0.0 }
+    s.code_lines = ((code_height(s.win.h, s.prefs.split) - BAR_H - 18.0 - strip - (if s.find is .Some(_) { FIND_H } else { 0.0 }) - blanks_h(s)) / LINE_H).to_u64()
     if s.screen == .Boards {
-        room = (room + NUMBERS_W) * 0.42 - NUMBERS_W
-        let h = s.win.h - top_h() - EDGE - BAR_H - 12.0 - (if s.boards.problem is .Some(_) { 60.0 } else { 0.0 })
-        s.code_lines = std.num.max<u64>((h / LINE_H).to_u64(), 3)
+        room = (room + gutter_w(s)) * 0.42 - gutter_w(s)
+        let h = s.win.h - top_h() - EDGE - BAR_H - 12.0 - strip - (if s.boards.problem is .Some(_) { 60.0 } else { 0.0 })
+        s.code_lines = std.num.max<u64>(((h - (if s.find is .Some(_) { FIND_H } else { 0.0 })) / LINE_H).to_u64(), 3)
     }
     s.code_letters = if room > 200.0 { (room / LETTER_W).to_u64() - 3 } else { 20u64 }
 }
+
+priv fn focus_code(mut s: State, mut c: ui.Cmds<Msg>) { if s.screen == .Boards { if s.boards.coding { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("body").child("code").child("text")) } } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("text")) } }
 
 priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = total(s)
     s.now = std.sys.Clock.wall().ns
     if (s.screen == .Queries || s.screen == .Boards) && !(msg is .Beat | .WaitStep) { s.beat = 0; s.beats += 1 }
+    if s.leaving is .None { if desks_lost(s, msg).len() > 0 { s.leaving = .Some(Leaving { then: msg.clone() }); s.pop = .None; return } }
     match move msg {
+        .HandOn(on) => { s.hand = on; tell(mut s, if on { "Changes in this tab wait for a commit" } else { "Changes in this tab are kept right away" }) }
+        .EndOpen(keep) => end_open(mut s, keep)
+        .LeaveWith(keep) => leave_with(mut s, keep)
+        .LeaveStay => s.leaving = .None
         .ScrollTo(at) => s.at = at
         .Wheel { at, x } => {
             s.at = at
@@ -372,6 +391,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Select(row) => if commit(mut s) { s.selected = row }
         .Move { by, view_h } => {
+            if s.screen == .Queries && s.shows.face == .Plan { if s.shows.how is .Some(p) { let to = (s.shows.how_at ?? 0).to_i64() + by; let last = p.steps.len().to_i64() - 1; let to_step = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64(); s.shows.how_at = .Some(to_step); show_step(mut s, to_step) }; return }
             if rows == 0 || !commit(mut s) { return }
             s.note = ""
             let to = s.selected.to_i64() + by
@@ -381,14 +401,44 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { s.trail = []; open_table(mut s, i); if s.table == .Some(i) && !is_other(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
         .Sort(i) => {
-            if s.screen == .Queries { return }
+            if s.screen == .Queries { sort_answer(mut s, i, if s.grid.order == 0 || s.grid.by != i { 1 } else if s.grid.order == 1 { 2 } else { 0 }); return }
             if reads_through(s, i) { tell(mut s, "Sorted by what is stored, which can differ from what ${s.grid.columns[i].name} shows") }
             if s.sorted != i || s.sort == .None { s.sort = .Up } else if s.sort == .Up { s.sort = .Down } else { s.sort = .None }
             s.sorted = i
             s.at = 0
             load_rows(mut s)
         }
+        .SpanDown { row, column, keep } => {
+            s.in_table = true
+            if s.editing && row == s.selected && column == s.column { return }
+            if !commit(mut s) { return }
+            if keep {
+                let from = if span_of(s) is .Some(_) { if s.span is .Some(p) { (p.row, p.column) } else { (row, column) } } else { (s.selected, s.column) }
+                s.selected = row
+                s.column = column
+                s.span = .Some(Span { row: from.0, column: from.1, to_row: row, to_column: column, lines: false })
+                s.span_from = .Some(from)
+                count_span(mut s)
+                c.after(std.time.Duration { ns: 0 }, .FocusTable)
+                return
+            }
+            s.span = .None
+            s.span_from = .Some((row, column))
+            react(mut s, .Cell { row, column }, mut c)
+        }
+        .SpanMove { row, column, view_h, view_w } => if s.span_from is .Some((r, k)) {
+            if row == s.selected && column == s.column { return }
+            s.span = .Some(Span { row: r, column: k, to_row: s.selected, to_column: s.column, lines: false })
+            cell_to(mut s, row.to_i64(), column.to_i64(), true, view_h, view_w)
+        }
+        .SpanUp => { if s.span_from is .None { s.span = .None }; s.span_from = .None }
+        .SpanStep { down, across, view_h, view_w } => { let (row, column) = (s.selected.to_i64() + down, s.column.to_i64() + across); cell_to(mut s, row, column, true, view_h, view_w) }
+        .SpanAll => if rows > 0 && commit(mut s) { s.span = .Some(Span { row: 0, column: 0, to_row: s.selected, to_column: s.column, lines: true }); s.selected = rows - 1; s.span = .Some(Span { row: 0, column: 0, to_row: s.selected, to_column: s.column, lines: true }); count_span(mut s) }
+        .CellKey { key, view_h, view_w } => cell_key(mut s, key, view_h, view_w, mut c)
+        .ApplyBack => { react(mut s, .Apply, mut c); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+        .FocusFilter => c.focus(ui.key("root").child("app").child("main").child("content").child("table").child("title").child("filter").child("text"))
         .Cell { row, column } => {
+            if s.span_from is .Some((r, k)) { if r != row || k != column { return } }
             if s.editing && row == s.selected && column == s.column { return }
             if !commit(mut s) { return }
             s.note = ""
@@ -397,7 +447,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.pressed_at = now
             s.selected = row
             s.column = column
-            if twice && reads_better(s) { c.send(.Read) } else if twice && s.screen == .Data { c.send(.Begin(.None)) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+            if twice && reads_better(s) { c.send(.Read) } else if twice { c.send(.Begin(.None)) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         }
         .Begin(first) => begin(mut s, first, mut c)
         .Draft(text) => {
@@ -405,8 +455,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.touched = true
             s.note = ""
         }
-        .FocusCell => c.focus(cell_id(s.selected, s.column))
-        .FocusTable => c.focus(if s.screen == .Data { view_id() } else { ui.key("root").child("app").child("main").child("content").child("queries").child("table").child("view") })
+        .FocusCell => c.focus(cell_id(s.selected, s.column, s.screen == .Queries))
+        .FocusTable => { s.in_table = true; c.focus(if s.screen == .Data { view_id() } else { ui.key("root").child("app").child("main").child("content").child("queries").child("table").child("view") }) }
         .Done => if commit(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         .DoneAside => if commit(mut s) {
             if s.column + 1 < s.grid.columns.len() { s.column += 1 }
@@ -463,7 +513,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Turn(page) => change_form(mut s) { mut f => f.page = page }
         .AddRow => if commit(mut s) { add_row(mut s, false); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         .CopyAsNew => if commit(mut s) { add_row(mut s, true); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
-        .RemoveRow => if commit(mut s) { remove_row(mut s) }
+        .RemoveRow => if commit(mut s) { if span_of(s) is .Some(_) { remove_span(mut s) } else { remove_row(mut s) } }
         .Side { column, x } => {
             s.note = ""
             s.column = column
@@ -575,16 +625,18 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .CompareUnsure => s.against.sure = false
         .CompareClose => { close_compare(mut s); load_map(mut s) }
         .CopyScript => { let text = script(s); if text != "" { copy_out(mut s, text, "Copied the script") } }
-        .Copy => copy_cell(mut s, s.column)
+        .Copy => if span_of(s) is .Some(_) { copy_span(mut s, false) } else { copy_cell(mut s, s.column) }
+        .CopyNamed => copy_span(mut s, true)
         .CopyField(i) => copy_cell(mut s, i)
         .CellMenu { row, column, x, y } => {
             if s.editing { if !commit(mut s) { return } }
-            s.selected = row
-            s.column = column
+            // Inside a selection the menu is about all of it.
+            let inside = if span_of(s) is .Some((r0, r1, c0, c1)) { row >= r0 && row <= r1 && column >= c0 && column <= c1 } else { false }
+            if !inside { s.selected = row; s.column = column; s.span = .None }
             open_menu(mut s, .Cell, x, y)
             c.after(std.time.Duration { ns: 0 }, .FocusMenu)
         }
-        .Menu { about, x, y } => { open_menu(mut s, about, x, y); c.after(std.time.Duration { ns: 0 }, .FocusMenu) }
+        .Menu { about, x, y } => { if about == .ChartBoard { s.boards.names = board_files(s) }; open_menu(mut s, about, x, y); c.after(std.time.Duration { ns: 0 }, .FocusMenu) }
         .Read => { read_value(mut s); c.after(std.time.Duration { ns: 0 }, .ReadFocus) }
         .ReadFocus => if s.reading is .Some(_) { c.focus(reading_id()) }
         .ReadSearch => c.focus(ui.key("root").child("value-place").child("value-sheet").child("title").child("find").child("text"))
@@ -599,7 +651,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             let to = s.selected.to_i64() + by
             if to < 0 || to >= rows.to_i64() { return }
             s.selected = to.to_u64()
-            let view_h = table_height(s.win.h - (if s.screen == .Queries { code_height(s.win.h) + EDGE } else { 0.0 }))
+            let view_h = table_height(s.win.h - (if s.screen == .Queries { code_height(s.win.h, s.prefs.split) + EDGE } else { 0.0 }))
             s.at = bloodql.scroll.reveal(s.at, s.selected, view_h)
             c.send(.Read)
         }
@@ -654,7 +706,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .UndoneOver(n) => { if s.undone is .Some(u) { if u.number == n { s.undone = .None } } }
         .OnlyValue(yes) => { only_value(mut s, yes); react(mut s, .Apply, mut c) }
         .Narrow(one) => { narrow(mut s, one); react(mut s, .Apply, mut c) }
-        .SortBy(i, how) => { let same = s.sort == how && s.sorted == i; s.sorted = i; s.sort = if same { Sort.None } else { how }; s.at = 0; load_rows(mut s) }
+        .SortBy(i, how) => if s.screen == .Queries { let to = if how == .Up { 1u32 } else { 2u32 }; sort_answer(mut s, i, if s.grid.order == to && s.grid.by == i { 0 } else { to }) } else { let same = s.sort == how && s.sorted == i; s.sorted = i; s.sort = if same { Sort.None } else { how }; s.at = 0; load_rows(mut s) }
         .GoColumn(i) => { if s.screen != .Data { react(mut s, .Show(.Data), mut c) }; s.inside = false; if i < s.grid.columns.len() { s.column = i; column_in_view(mut s) } }
         .CodeBoard => if !s.boards.coding { react(mut s, .BoardCode, mut c) }
         .CloseOthers(i, right) => {
@@ -678,6 +730,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Woke => {
             collect(mut s)
+            if s.leaving is .Some(l) { if l.going && desks_lost(s, l.then).len() == 0 { let then = l.then.clone(); s.leaving = .None; react(mut s, move then, mut c); return } }
             // The rows of a new connection take the keyboard, unless it is already used for something else.
             if s.arriving && s.grid.columns.len() > 0 {
                 s.arriving = false
@@ -693,6 +746,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             c.after(std.time.Duration { ns: 0 }, .FocusLink)
         }
         .Close => {
+            if s.leaving is .Some(l) { if !l.going { s.leaving = .None }; return }
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
             if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
             if s.wants_save != 0 { return }
@@ -733,9 +787,9 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if screen == .Boards { enter_boards(mut s) }
             if screen == .Agents { s.calls = bloodql.agents.calls(s.folder, 2000); s.setup_copied = false }
             // The editor can only take the keyboard once it has been drawn.
-            if screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+            if screen == .Queries { load_map(mut s); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         }
-        .FocusCode => if s.screen == .Boards { if s.boards.coding { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("body").child("code").child("text")) } } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("text")) }
+        .FocusCode => { s.in_table = false; focus_code(mut s, mut c) }
         .Key { key, mods } => {
             // The editor still has the keyboard while a window waits in front of it.
             if s.confirm {
@@ -743,33 +797,79 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
                 if key == .Enter && !mods.cmd { run_anyway(mut s) }
                 return
             }
+            if s.prefs.vim { vim_key(mut s, key, mods, mut c); return }
+            if offer_key(mut s, key, mods) { keep_soon(mut s, mut c); return }
+            let open = s.hint is .Some(_)
+            s.hint = .None
             code_key(mut s, key, mods)
+            if key == .Space || (key == .Backspace && open) { offer_now(mut s, false) }
             keep_soon(mut s, mut c)
         }
         .Typed(text) => {
             if s.confirm { return }
-            s.code.insert(text)
+            if s.prefs.vim { vim_typed(mut s, text, mut c); return }
+            s.code.each { mut e => e.insert(text) }
             follow(mut s)
+            offer_now(mut s, false)
             keep_soon(mut s, mut c)
         }
         .Pasted(text) => {
-            s.code.insert(without_returns(text))
+            if s.cell_paste { s.cell_paste = false; begin(mut s, .Some(std.text.trim_end(without_returns(text)).clone()), mut c); return }
+            s.hint = .None
+            if s.prefs.vim { vim_paste(mut s, without_returns(text), mut c); return }
+            put_text(mut s, without_returns(text))
             follow(mut s)
             keep_soon(mut s, mut c)
         }
-        .Press { line, letter, keep, clicks } => {
-            let at = bloodql.editor.along(s.code.text, bloodql.editor.line_at(s.code.text, line), letter)
+        .FindOpen(replacing) => { find_open(mut s, replacing); if s.find is .Some(_) { c.after(std.time.Duration { ns: 0 }, .FindTo(false)) } }
+        .FindTo(replacing) => { let at = find_id(s, replacing); c.focus(at) }
+        .FindText(text) => find_typed(mut s, text)
+        .FindWith(text) => { if s.find.take() is .Some(f) { let new = f; new.with = move text; s.find = .Some(move new) } }
+        .FindFlag(i) => find_flag(mut s, i)
+        .FindStep(by) => find_step(mut s, by)
+        .FindSwap(all) => { let was = s.code.text.clone(); find_replace(mut s, all); if s.code.text != was { keep_soon(mut s, mut c) } }
+        .FindClose => { s.find = .None; focus_code(mut s, mut c) }
+        .CodeMenu { line, letter, x, y } => {
+            let at = bloodql.editor.along(s.code.text, s.layout.start(line), letter)
+            if at < s.code.from() || at > s.code.to() || s.code.caret == s.code.anchor { let _ = s.code.single(); s.code.put(at, false) }
+            s.hint = .None
+            open_menu(mut s, .Code, x, y)
+            c.after(std.time.Duration { ns: 0 }, .FocusMenu)
+        }
+        .Tidy => { if s.confirm { return }; s.hint = .None; let was = s.code.text.clone(); tidy_code(mut s); if s.code.text != was { keep_soon(mut s, mut c) } }
+        .FoldLine(line) => fold_line(mut s, line)
+        .Folds(how) => fold_code(mut s, how)
+        .Gutter(on) => s.gutter = on
+        .CodeDo(what) => { if s.confirm { return }; s.hint = .None; let was = s.code.text.clone(); code_work(mut s, what); if s.code.text != was { keep_soon(mut s, mut c) } }
+        .PressLine { line, keep } => {
+            s.hint = .None
+            s.in_table = false
+            let _ = s.code.single()
+            let (from, to) = (s.layout.start(line), std.num.min<u64>(bloodql.editor.line_end(s.code.text, s.layout.start(line)) + 1, s.code.text.len()))
+            if s.prefs.vim { vim_press(mut s, from, keep, 3); return }
+            let anchor = if keep { s.code.anchor } else { from }
+            s.code.anchor = std.num.min<u64>(anchor, from)
+            s.code.caret = to
+        }
+        .Press { line, letter, keep, clicks, add } => {
+            let at = bloodql.editor.along(s.code.text, s.layout.start(line), letter)
+            s.hint = .None
+            s.in_table = false
+            if s.prefs.vim { s.pressing = true; vim_press(mut s, at, keep, clicks); return }
+            if add { s.code.add(at, at); return }
+            if !keep { let _ = s.code.single() }
             s.code.put(at, keep)
             s.pressing = true
             if clicks == 2 { s.code.select_word() }
+            if clicks == 3 { react(mut s, .PressLine { line, keep: false }, mut c) }
         }
         .Let => s.pressing = false
         .Sized { w, h } => {
             s.win = ui.Size { w, h }
         }
-        .CodeWheel(by) => code_wheel(mut s, by)
-        .Run => run_query(mut s, false)
-        .RunAll => run_query(mut s, true)
+        .CodeWheel(by) => { s.hint = .None; code_wheel(mut s, by) }
+        .Run => { run_query(mut s, false); if s.blank_at is .Some(i) { c.focus(blank_id(s, i)) } }
+        .RunAll => { run_query(mut s, true); if s.blank_at is .Some(i) { c.focus(blank_id(s, i)) } }
         .MapDown { x, y, clicks, more } => map_down(mut s, x, y, clicks, more)
         .MapMove { x, y } => map_move(mut s, x, y)
         .MapUp => map_up(mut s)
@@ -805,8 +905,51 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .NewQuery => { new_query(mut s, ""); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenQuery(i) => { open_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenRun(i) => { new_query(mut s, s.runs[i].sql.clone()); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .Split { y, done } => { s.prefs.split = split_at(s.win.h, y - EDGE / 2.0); if done { keep_settings(mut s) } }
+        .BlankText(i, text) => if i < s.blanks.len() { s.blanks[i].text = move text; s.blanks[i].how = .Typed; if s.blank_at == .Some(i) { s.blank_at = .None } }
+        .BlankWant(i, want) => if i < s.blanks.len() { let usual = s.blanks[i].usual.clone(); write_blank(mut s, i, want, usual); keep_soon(mut s, mut c); c.focus(blank_id(s, i)) }
+        .BlankHow(i, how) => if i < s.blanks.len() { s.blanks[i].text = ""; s.blanks[i].how = how; s.blank_at = .None }
+        .BlankKeep(i) => if i < s.blanks.len() {
+            let (want, text) = (s.blanks[i].want, s.blanks[i].text.clone())
+            write_blank(mut s, i, want, if text == "" { .None } else { .Some(text.clone()) })
+            keep_soon(mut s, mut c)
+            tell(mut s, if text == "" { "Has no usual value now" } else { "Kept as the usual value" })
+        }
+        .BlankGo(i) => if i < s.blanks.len() { c.focus(blank_id(s, i)) }
+        .Explain(measure) => { explain_query(mut s, measure); if s.blank_at is .Some(i) { c.focus(blank_id(s, i)) } }
+        .PlanStep(i) => { s.shows.how_at = if s.shows.how_at == .Some(i) { .None } else { .Some(i) }; show_step(mut s, i) }
+        .CopyPlan => if s.shows.how is .Some(p) { let text = plan_text(p); copy_out(mut s, text, "Copied the plan") }
+        .AnswerFace(face) => show_face(mut s, face)
+        .ChartUse(mark) => s.shows.mark = mark.clone()
+        .ChartBy(i) => if i < s.grid.columns.len() { s.shows.across = s.grid.columns[i].name.clone() }
+        .ChartShow(i) => pick_up(mut s, i)
+        .ChartOver(at) => s.shows.over = at
+        .ChartTo(i) => chart_to_board(mut s, i)
+        .CopyLines => { let text = std.text.join(s.shows.lines, "\n"); copy_out(mut s, text, "Copied the text") }
+        .Pin => pin_answer(mut s)
+        .Unpin => drop_pin(mut s)
+        .PinOnly(on) => only_changes(mut s, on)
         .PickAnswer(i) => pick_answer(mut s, i)
         .NextAnswer(by) => next_answer(mut s, by)
+        .VimLate(n) => if n == s.vim_wait && s.prefs.vim { let before = s.vim.changes; s.vim.time(mut s.code); vim_after(mut s, before, false, mut c) }
+        .SettingsPage(page) => { if s.set_page == .Vim { keep_settings(mut s) }; s.set_page = page; vim_page(mut s) }
+        .TidySet(name, value) => { if bloodql.settings.with(s.prefs, name, value) is .Some(new) { s.prefs = move new; keep_settings(mut s) } }
+        .VimFirst(on) => { s.prefs.vim_first = on; keep_settings(mut s) }
+        .VimCursor(mode) => { s.prefs.vim_cursor = if mode { "mode" } else { "line" }; keep_settings(mut s) }
+        .VimSet(which, on) => {
+            if which == 0 { vim_set(mut s, ["relativenumber", "rnu"], if on { "set relativenumber" } else { "" }) } else { vim_set(mut s, ["clipboard", "cb"], if on { "set clipboard=unnamedplus" } else { "" }) }
+            keep_settings(mut s)
+        }
+        .VimWait(n) => { vim_set(mut s, ["timeoutlen", "tm"], if n == 1000 { "" } else { "set timeoutlen=$n" }); keep_settings(mut s) }
+        .VimLine(i, text) => { vim_line(mut s, i, text); s.vim_wait += 1; c.after(std.time.millis(KEEP_MS), .VimSave(s.vim_wait)) }
+        .VimSave(n) => if n == s.vim_wait { keep_settings(mut s) }
+        .VimNext(i) => c.focus(ui.key("root").child("place").child("settings").child("vim").child("inside").child("own-line").index(i).child("box").child("text"))
+        .VimDrop(i) => { vim_drop(mut s, i); keep_settings(mut s) }
+        .VimTake => { vim_take(mut s); keep_settings(mut s) }
+        .VimOn(on) => { s.prefs.vim = on; vim_start(mut s); keep_settings(mut s) }
+        .Suggest(on) => { s.prefs.suggest = on; keep_settings(mut s) }
+        .OfferTake(i) => { let _ = offer_take(mut s, .Some(i)); keep_soon(mut s, mut c); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .OfferWheel(by) => offer_wheel(mut s, by)
         .GoOn(on) => { s.prefs.go_on = on; keep_settings(mut s) }
         .ShowDesk(i) => { show_desk(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .CloseDesk(i) => { close_desk(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
@@ -823,7 +966,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .FocusName => if s.screen == .Boards { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("title").child("naming").child("text")) } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text")) }
         .Named(name) => { s.naming = .Some(move name); s.note = "" }
         .Renamed => if s.screen == .Boards { let _ = rename_board(mut s) } else if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
-        .Settings => { s.settings = !s.settings; s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s) } }
+        .Settings => { s.settings = !s.settings; vim_page(mut s); s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s) } }
         .Theme(id) => { s.prefs.theme = move id; keep_settings(mut s) }
         .Motion(on) => { s.prefs.motion = on; keep_settings(mut s) }
         .Mascot(on) => { s.prefs.mascot = on; keep_settings(mut s) }
@@ -996,6 +1139,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     state.saves = bloodql.store.downloads(state.folder)
     state.connections = bloodql.store.load(state.folder) catch { _ => { state.unreadable = true; [] } }
     state.prefs = bloodql.settings.load(state.folder)
+    vim_start(mut state)
     state.most = state.prefs.rows
     open_library(mut state)
     state.schedules = bloodql.schedules.load(state.folder) catch { _ => [] }

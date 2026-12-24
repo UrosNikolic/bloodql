@@ -1,0 +1,199 @@
+/// The fields for names such as `:country`, between the text of a query and its rows.
+namespace bloodql
+
+@derive(Copy, Eq)
+pub enum Filled { Typed, Null, Empty }
+
+pub struct Blank { name: str, want: bloodql.params.Want = .Any, usual: Option<str> = .None, text: str = "", how: Filled = .Typed }
+
+const BLANK_H: f32 = 40.0
+/// A field is never narrower than the first, nor wider than the second.
+priv const BLANK_LEAST: f32 = 190.0
+priv const BLANK_MOST: f32 = 250.0
+
+/// The value it stands for, or nothing while it has none.
+fn Blank.value(b: Blank) -> Option<bloodql.params.Value> {
+    let text: Option<str> = match b.how {
+        .Null => .None
+        .Empty => .Some("")
+        .Typed => if b.text != "" { .Some(b.text.clone()) } else if b.usual is .Some(u) { .Some(u.clone()) } else { return .None }
+    }
+    .Some(bloodql.params.Value { name: b.name.clone(), want: b.want, text: move text })
+}
+
+/// The fields of a text. What was typed stays with its name.
+fn blanks_for(text: str, kind: bloodql.db.Kind, old: [Blank]) -> Vec<Blank> {
+    let out: Vec<Blank> = []
+    let all = bloodql.params.holes(text, kind)
+    if all.len() == 0 { return out }
+    let lines = bloodql.params.said(text, kind)
+    for h in all {
+        let had = false
+        for b in out { if b.name == h.name { had = true } }
+        if had { continue }
+        let one = Blank { name: h.name.clone() }
+        for b in old { if b.name == h.name { one = b.clone() } }
+        one.want = .Any
+        one.usual = .None
+        for l in lines { if l.name == h.name { one.want = l.want; one.usual = l.usual.clone() } }
+        out.push(move one)
+    }
+    out
+}
+
+/// Follows the text. Only the letters that changed make it look again.
+fn read_blanks(mut s: State) {
+    if s.screen != .Queries || s.blanks_of == s.code.text { return }
+    s.blanks_of = s.code.text.clone()
+    let old = std.mem.replace(mut s.blanks, [])
+    s.blanks = blanks_for(s.code.text, kind_of(s), old)
+}
+
+fn blank_values(s: State) -> Vec<bloodql.params.Value> {
+    let out: Vec<bloodql.params.Value> = []
+    for b in s.blanks { if b.value() is .Some(v) { out.push(move v) } }
+    out
+}
+
+/// Whether every name in these statements has a value that fits. Otherwise it says what is missing, and where.
+fn blanks_ready(mut s: State, work: [str]) -> bool {
+    let values = blank_values(s)
+    let kind = kind_of(s)
+    for one in work {
+        try { let _ = bloodql.params.bound(one, kind, values)? } catch { bloodql.params.Unfit { name, why } => {
+            for i in 0..s.blanks.len() { if s.blanks[i].name == name { s.blank_at = .Some(i) } }
+            tell(mut s, why)
+            return false
+        } }
+    }
+    s.blank_at = .None
+    true
+}
+
+priv fn blanks_room(s: State) -> f32 {
+    s.win.w - RAIL_W - EDGE - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 }) - 22.0
+}
+
+priv fn blanks_across(s: State) -> u64 { std.num.max<u64>((blanks_room(s) / BLANK_LEAST).to_u64(), 1) }
+
+/// The rows of fields, and how many of them show. The text always keeps a few lines.
+priv fn blanks_rows(s: State) -> (u64, u64) {
+    let across = blanks_across(s)
+    let all = (s.blanks.len() + across - 1) / across
+    let room = code_height(s.win.h, s.prefs.split) - BAR_H - 25.0 - (if s.prefs.vim { STRIP_H } else { 0.0 }) - (if s.find is .Some(_) { FIND_H } else { 0.0 }) - 4.0 * LINE_H
+    let fit = if room > BLANK_H { (room / BLANK_H).to_u64() } else { 1u64 }
+    (all, std.num.min<u64>(all, fit))
+}
+
+/// The height the fields take from the text.
+fn blanks_h(s: State) -> f32 {
+    if s.screen != .Queries || s.blanks.len() == 0 { return 0.0 }
+    blanks_rows(s).1.to_f32() * BLANK_H + 7.0
+}
+
+fn blank_id(s: State, i: u64) -> ui.Id {
+    let across = blanks_across(s)
+    ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("blanks").child("line").index(i / across).child("blank").index(i).child("text")
+}
+
+/// Writes the type and the usual value of a name into the text, where they are kept with the query.
+fn write_blank(mut s: State, i: u64, want: bloodql.params.Want, usual: Option<str>) {
+    if i >= s.blanks.len() { return }
+    let name = s.blanks[i].name.clone()
+    let line = bloodql.params.line_for(name, want, usual)
+    let bare = want == .Any && usual is .None
+    let (from, to, with) = (0u64, 0u64, "$line\n")
+    let lines = bloodql.params.said(s.code.text, kind_of(s))
+    let after = 0u64
+    for l in lines {
+        if l.name == name {
+            from = l.from
+            to = l.to
+            with = move line
+            if bare { with = ""; if to < s.code.text.len() && s.code.text.byte(to) == '\n' { to += 1 } }
+            break
+        }
+        // A new one goes below the others that stand at the top.
+        if l.from == after && l.to < s.code.text.len() { after = l.to + 1; from = after; to = after }
+    }
+    if from == to && bare { return }
+    let caret = s.code.caret
+    let added = with.len()
+    s.code.more = []
+    s.code.exchange(from, to, with)
+    s.code.put(if caret >= to { caret + added - (to - from) } else if caret > from { from } else { caret }, false)
+    follow(mut s)
+}
+
+fn want_label(w: bloodql.params.Want) -> str { match w { .Any => "Anything", .Text => "Text", .Number => "Number", .Date => "Date", .Time => "Date and time", .YesNo => "Yes or no", .List => "List" } }
+
+priv fn want_hint(w: bloodql.params.Want) -> str { match w { .Any | .Text => "Value", .Number => "Number", .Date => "2026-01-31", .Time => "2026-01-31 08:00", .YesNo => "yes or no", .List => "a, b, c" } }
+
+fn blanks_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let wrong = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.red), border_w: 1.0, radius: 6.0, clip_children: true })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+    let empty = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.dim), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+    let label = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let round = v.style(ui.Style { hover_bg: .Some(t.on), radius: 4.0, cursor: .Some(.Pointer) })
+    let across = blanks_across(s)
+    let n = s.blanks.len()
+    let wide = std.f32.min(blanks_room(s) / across.to_f32(), BLANK_MOST) - 8.0
+    let letters = if wide > 220.0 { 16u64 } else { 11u64 }
+    rule(mut v, "blanks-line", t.line)
+    v.scroll("blanks", ui.Box { h: fixed(blanks_h(s) - 1.0), pad: ui.Insets.xy(10.0, 3.0) }) { mut v =>
+        for r in 0..blanks_rows(s).0 {
+            v.row_at("line", r, ui.Box { h: fixed(BLANK_H), align: .Center, gap: 8.0 }) { mut v =>
+                for i in r * across..std.num.min<u64>(r * across + across, n) {
+                    let b: view Blank = s.blanks[i]
+                    let hint = match b.how { .Null => "null", .Empty => "Empty text", .Typed => match b.usual { .Some(u) => if u == "" { "Empty text" } else { u.clone() }, .None => want_hint(b.want) } }
+                    v.row_at("blank", i, ui.Box { w: fixed(wide), h: fixed(30.0), align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: if s.blank_at == .Some(i) { wrong } else { box } }) { mut v =>
+                        v.text("name", bloodql.grid.start(b.name, letters), label)
+                        v.field("text", hint, b.text, ui.FieldSpec { h: fixed(26.0), style: if b.text == "" { empty } else { typed } }) { move text => .BlankText(i, move text) }
+                        v.on_key(.Enter, ui.Mods {}, .Run)
+                        v.on_key(.Enter, ui.Mods { cmd: true }, .Run)
+                        v.on_key(.Escape, ui.Mods {}, .FocusCode)
+                        v.on_key(.Up, ui.Mods {}, .FocusCode)
+                        v.on_key(.Down, ui.Mods {}, .FocusTable)
+                        v.on_key(.Tab, ui.Mods {}, .BlankGo((i + 1) % n))
+                        v.on_key(.Tab, ui.Mods { shift: true }, .BlankGo((i + n - 1) % n))
+                        v.row("kind", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: round }) { mut v => bloodql.icons.draw(mut v, "icon", .Down, 11.0, t.dim) }
+                        v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Menu { about: .Blank(i), x: e.rect.x + e.rect.w - MENU_W, y: e.rect.y + e.rect.h + 6.0 }), _ => .Pass } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "PARAM-06 fields follow the text, and keep what was typed" {
+    let old = blanks_for("-- :since date = 2026-01-01\nselect :country, :since, :country", .Postgres, [])
+    assert old.len() == 2 && old[0].name == "country" && old[0].value() is .None
+    assert old[1].want == .Date && (match old[1].value() { .Some(v) => v.text, .None => Option<str>.None }) == .Some("2026-01-01")
+    old[0].text = "US"
+    let new = blanks_for("select :a, :country", .Postgres, old)
+    assert new.len() == 2 && new[0].text == "" && new[1].text == "US"
+    new[1].how = .Null
+    assert (match new[1].value() { .Some(v) => v.text is .None, .None => false })
+}
+
+test "PARAM-07 a type and a usual value are written above the query, changed there and taken away" {
+    let s = State { folder: "", screen: .Queries }
+    s.code.exchange(0, 0, "select :a, :b")
+    read_blanks(mut s)
+    s.code.put(10, false)
+    write_blank(mut s, 0, .Number, .None)
+    assert s.code.text == "-- :a number\nselect :a, :b" && s.code.caret == 23
+    read_blanks(mut s)
+    write_blank(mut s, 1, .Any, .Some("x y"))
+    assert s.code.text == "-- :a number\n-- :b = x y\nselect :a, :b"
+    read_blanks(mut s)
+    write_blank(mut s, 0, .Date, .Some("2026-01-01"))
+    assert s.code.text == "-- :a date = 2026-01-01\n-- :b = x y\nselect :a, :b"
+    read_blanks(mut s)
+    write_blank(mut s, 0, .Any, .None)
+    assert s.code.text == "-- :b = x y\nselect :a, :b"
+    read_blanks(mut s)
+    assert !blanks_ready(mut s, ["select :a, :b"]) && s.blank_at == .Some(0)
+    assert blanks_ready(mut s, ["select :b"]) && s.blank_at is .None
+}

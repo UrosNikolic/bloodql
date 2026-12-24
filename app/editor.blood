@@ -1,7 +1,50 @@
 /// The text of a query, and everything that can be done to it. Knows nothing about the screen.
 namespace bloodql.editor
 
-priv struct Step { text: str, caret: u64 }
+/// What a text was before. The newest one is whole, and every older one only says how it differs from the next.
+priv struct Step { text: str, caret: u64, head: u64 = 0, tail: u64 = 0, whole: bool = true, more: Vec<(u64, u64)> = [] }
+
+/// How many steps back are kept.
+priv const STEPS: u64 = 1000
+
+/// How many bytes two texts share at the start and at the end.
+pub fn shared(a: view str, b: view str) -> (u64, u64) {
+    let least = std.num.min<u64>(a.len(), b.len())
+    let i = 0u64
+    while i < least && a.byte(i) == b.byte(i) { i += 1 }
+    let k = 0u64
+    while k < least - i && a.byte(a.len() - 1 - k) == b.byte(b.len() - 1 - k) { k += 1 }
+    // Never in the middle of a character.
+    while i > 0 && i < a.len() && a.byte(i) & 0xc0 == 0x80 { i -= 1 }
+    while i > 0 && i < b.len() && b.byte(i) & 0xc0 == 0x80 { i -= 1 }
+    while k > 0 && a.byte(a.len() - k) & 0xc0 == 0x80 { k -= 1 }
+    (i, k)
+}
+
+priv fn stack(mut all: Vec<Step>, move new: Step) {
+    let n = all.len()
+    if n > 0 {
+        let (head, tail) = shared(all[n - 1].text, new.text)
+        let kept = all[n - 1].text[head..all[n - 1].text.len() - tail].clone()
+        all[n - 1].text = move kept
+        all[n - 1].head = head
+        all[n - 1].tail = tail
+        all[n - 1].whole = false
+    }
+    all.push(move new)
+    if all.len() > STEPS { let _ = all.remove(0) catch { _ => return } }
+}
+
+priv fn unstack(mut all: Vec<Step>) -> Option<Step> {
+    let top = all.pop() catch { _ => return .None }
+    let n = all.len()
+    if n > 0 {
+        let whole = "${top.text[0..all[n - 1].head]}${all[n - 1].text}${top.text[top.text.len() - all[n - 1].tail..top.text.len()]}"
+        all[n - 1].text = move whole
+        all[n - 1].whole = true
+    }
+    .Some(move top)
+}
 
 pub struct Editor {
     pub text: str = ""
@@ -9,12 +52,25 @@ pub struct Editor {
     pub caret: u64 = 0
     /// The other end of the selection. The same as the caret when nothing is selected.
     pub anchor: u64 = 0
+    /// More places to type at, each as caret and anchor. In order, and never on top of each other.
+    pub more: Vec<(u64, u64)> = []
+    /// Where the folded lines start. They move with the text.
+    pub folds: Vec<u64> = []
     /// The column Up and Down try to keep, in characters.
     priv goal: Option<u64> = .None
     priv undo: Vec<Step> = []
     priv redo: Vec<Step> = []
     /// Letters typed in a row are undone together.
     priv typing: bool = false
+    /// Everything until `free` is undone together. The second one says that nothing changed yet.
+    priv held: bool = false
+    priv untouched: bool = false
+    /// The places there were before a change at all of them.
+    priv places: Option<(u64, Vec<(u64, u64)>)> = .None
+    /// Somebody wants to know what was changed, as where it started, where it ended and how long it is now.
+    pub traces: bool = false
+    /// From, to, the new length, and where the line ended when all of it stayed inside one line.
+    pub trace: Vec<(u64, u64, u64, Option<u64>)> = []
 }
 
 priv fn inside(text: str, at: u64) -> bool { at < text.len() && text.byte(at) & 0xc0 == 0x80 }
@@ -35,6 +91,9 @@ priv fn after(text: str, at: u64) -> u64 {
 
 /// The place right behind the character at `at`.
 pub fn next(text: str, at: u64) -> u64 { after(text, at) }
+
+/// The place of the character before `at`.
+pub fn prev(text: str, at: u64) -> u64 { before(text, at) }
 
 pub fn line_start(text: str, at: u64) -> u64 {
     let i = at
@@ -88,19 +147,56 @@ pub fn line_of(text: str, at: u64) -> u64 {
 
 pub fn empty() -> Editor { Editor {} }
 
+/// A text that was there from the start, so it cannot be undone.
+pub fn of(text: str) -> Editor { Editor { text: text.clone() } }
+
+/// What is different, when another text took the place of the whole.
+priv fn traced(mut e: Editor, was: str) {
+    if !e.traces && e.folds.len() == 0 { return }
+    let (i, k) = shared(was, e.text)
+    let with = e.text[i..e.text.len() - k].clone()
+    refold(mut e, i, was.len() - k, with)
+    if !e.traces { return }
+    e.trace.push((i, was.len() - k, e.text.len() - k - i, .None))
+}
+
 pub fn Editor.from(e: Editor) -> u64 { if e.caret < e.anchor { e.caret } else { e.anchor } }
 pub fn Editor.to(e: Editor) -> u64 { if e.caret > e.anchor { e.caret } else { e.anchor } }
 pub fn Editor.selected(e: Editor) -> str { e.text[e.from()..e.to()].clone() }
 
 priv fn remember(mut e: Editor, typing: bool) {
+    if e.held && !e.untouched { return }
+    e.untouched = false
     if typing && e.typing { return }
-    e.undo.push(Step { text: e.text.clone(), caret: e.caret })
-    if e.undo.len() > 200 { let _ = e.undo.remove(0) catch { _ => return } }
+    let (caret, more) = if e.places is .Some(p) { (p.0, p.1.clone()) } else { (e.caret, e.more.clone()) }
+    stack(mut e.undo, Step { text: e.text.clone(), caret, more: move more })
     e.redo = []
     e.typing = typing
 }
 
+/// Keeps folds at their lines after a part of the text became another one.
+priv fn refold(mut e: Editor, from: u64, to: u64, with: view str) {
+    if e.folds.len() == 0 { return }
+    let kept: Vec<u64> = []
+    for at in e.folds {
+        if at < from || (at == from && at == to && !std.text.contains(with, "\n")) { kept.push(at); continue }
+        if at < to { continue }
+        // Without the end of the line before it, a line is no longer its own.
+        let own = if with.len() > 0 { with.byte(with.len() - 1) == '\n' } else { from == 0 || (from <= e.text.len() && e.text.byte(from - 1) == '\n') }
+        if at == to && from < to { if own { kept.push(from + with.len()) }; continue }
+        if at == to { let k = with.len(); while k > 0 && with.byte(k - 1) != '\n' { k -= 1 }; kept.push(at + k) } else { kept.push(at + with.len() - (to - from)) }
+    }
+    e.folds = move kept
+}
+
 priv fn replace(mut e: Editor, from: u64, to: u64, with: str) {
+    refold(mut e, from, to, with)
+    if e.traces {
+        let inside = !std.text.contains(with, "\n") && !std.text.contains(e.text[from..to], "\n")
+        let end = to
+        if inside { while end < e.text.len() && e.text.byte(end) != '\n' { end += 1 } }
+        e.trace.push((from, to, with.len(), if inside { .Some(end) } else { .None }))
+    }
     let out = e.text[0..from].clone()
     out.push(with)
     out.push(e.text[to..e.text.len()])
@@ -120,6 +216,7 @@ pub fn Editor.insert(mut e: Editor, text: str) {
 /// Puts other text in place of all of it. Changes that belong together are undone together.
 pub fn Editor.change(mut e: Editor, text: str, fresh: bool) {
     if fresh { remember(mut e, false) }
+    if e.folds.len() > 0 { let (a, k) = shared(e.text, text); let (to, with) = (e.text.len() - k, text[a..text.len() - k].clone()); refold(mut e, a, to, with) }
     e.text = text.clone()
     e.caret = std.num.min<u64>(e.caret, text.len())
     while inside(text, e.caret) { e.caret -= 1 }
@@ -127,6 +224,20 @@ pub fn Editor.change(mut e: Editor, text: str, fresh: bool) {
     e.goal = .None
     e.typing = false
 }
+
+/// From here on all changes are one step.
+pub fn Editor.hold(mut e: Editor) { if !e.held { e.held = true; e.untouched = true; e.typing = false } }
+
+pub fn Editor.free(mut e: Editor) { e.held = false; e.untouched = false; e.typing = false }
+
+/// Puts other text in place of a part of it, as one step.
+pub fn Editor.exchange(mut e: Editor, from: u64, to: u64, with: str) {
+    remember(mut e, false)
+    replace(mut e, from, to, with)
+}
+
+/// Nothing can be done again.
+pub fn Editor.forget(mut e: Editor) { e.redo = [] }
 
 /// A new line that starts as deep as the one before it.
 pub fn Editor.enter(mut e: Editor) {
@@ -154,24 +265,30 @@ pub fn Editor.delete(mut e: Editor, word: bool) {
 }
 
 pub fn Editor.back(mut e: Editor) {
-    let step = e.undo.pop() catch { _ => return }
-    e.redo.push(Step { text: e.text.clone(), caret: e.caret })
+    let .Some(step) = unstack(mut e.undo) else { return }
+    let was = e.text.clone()
+    stack(mut e.redo, Step { text: was.clone(), caret: e.caret, more: e.more.clone() })
+    e.more = step.more.clone()
     e.text = step.text.clone()
+    traced(mut e, was)
     e.caret = step.caret
     e.anchor = step.caret
     e.typing = false
 }
 
 pub fn Editor.again(mut e: Editor) {
-    let step = e.redo.pop() catch { _ => return }
-    e.undo.push(Step { text: e.text.clone(), caret: e.caret })
+    let .Some(step) = unstack(mut e.redo) else { return }
+    let was = e.text.clone()
+    stack(mut e.undo, Step { text: was.clone(), caret: e.caret, more: e.more.clone() })
+    e.more = step.more.clone()
     e.text = step.text.clone()
+    traced(mut e, was)
     e.caret = step.caret
     e.anchor = step.caret
     e.typing = false
 }
 
-priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
+pub fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 }
 
 priv fn word_left(text: str, at: u64) -> u64 {
     let i = at
@@ -247,12 +364,12 @@ pub fn Editor.select_all(mut e: Editor) {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Part { Plain, Keyword, Text, Number, Comment, Name }
+pub enum Part { Plain, Keyword, Text, Number, Comment, Name, Hole }
 
 @derive(Copy)
 pub struct Piece { pub from: u64, pub to: u64, pub part: Part }
 
-priv const KEYWORDS: str = " all alter analyze and any as asc begin between by case cast check column commit constraint create cross current default delete desc distinct drop else end except exists explain false fetch filter first for foreign from full function group having if ilike in index inner insert intersect into is join key last lateral left like limit materialized natural not null nulls offset on only or order outer over partition primary recursive references returning right rollback rows select set table then to true truncate union unique update using values view when where window with "
+priv const KEYWORDS: str = " all alter analyze and any as asc begin between by case cast check column commit constraint create cross current default delete desc distinct drop else end except exists explain false fetch filter first for foreign from full group having if ilike in index inner insert intersect into is join key last lateral left like limit materialized natural not null nulls offset on only or order outer over partition primary recursive references returning right rollback rows select set table then to true truncate union unique update using values view when where window with trigger function procedure replace grant revoke cascade restrict temporary call show savepoint "
 
 /// Compares bytes, since `at + what.len()` may be in the middle of a character.
 priv fn starts(text: str, at: u64, what: str) -> bool {
@@ -276,32 +393,77 @@ priv fn past_quote(text: str, at: u64, quote: u8, escapes: bool) -> u64 {
 }
 
 /// The next piece of SQL. The pieces of a text cover all of it, in order.
-pub fn is_keyword(word: str) -> bool { word.len() < 14 && std.text.contains(KEYWORDS, " ${std.text.lower(word)} ") }
+pub fn is_keyword(word: str, kind: bloodql.db.Kind = .Postgres) -> bool {
+    if word.len() > 13 { return false }
+    let w = " ${std.text.lower(word)} "
+    std.text.contains(KEYWORDS, w) || std.text.contains(match kind { .Postgres => FOR_POSTGRES, .MySql => FOR_MYSQL, .ClickHouse => FOR_CLICKHOUSE, .Sqlite => FOR_SQLITE, _ => "" }, w)
+}
 
-pub fn piece(text: str, at: u64) -> Piece {
+// What only one of them has a word for. Words that are often names of columns are left out.
+priv const FOR_POSTGRES: str = " returns language declare loop elsif perform raise execute copy vacuum reindex refresh concurrently sequence extension unlogged tablesample similar "
+priv const FOR_MYSQL: str = " describe ignore duplicate straight_join regexp rlike div mod xor force unsigned auto_increment engine charset algorithm unlock lock tables databases delimiter returns declare loop leave iterate handler cursor "
+priv const FOR_CLICKHOUSE: str = " prewhere final sample settings format global any asof semi anti engine ttl codec array dictionary optimize system attach detach describe totals rollup cube interpolate projection kill mutation granularity "
+priv const FOR_SQLITE: str = " pragma glob autoincrement virtual rowid without strict indexed attach detach vacuum reindex conflict abort "
+
+
+pub fn piece(text: str, at: u64, kind: bloodql.db.Kind = .Postgres) -> Piece {
+    let p = rough(text, at, kind)
+    if p.part == .Plain && p.to - p.from > 1 { if is_keyword(text[p.from..p.to], kind) { return Piece { part: .Keyword, ..p } } }
+    p
+}
+
+/// Where a name such as `:country` that starts here ends. A cast, a slice or a time of day is none.
+pub fn hole_end(text: view str, at: u64) -> Option<u64> {
+    let n = text.len()
+    if at + 1 >= n || text.byte(at) != ':' { return .None }
+    let first = text.byte(at + 1)
+    if !is_word(first) || (first >= '0' && first <= '9') { return .None }
+    if at > 0 { let before = text.byte(at - 1); if before == ':' || before == ')' || before == ']' || before == '[' || before == '"' || before == '\'' || is_word(before) { return .None } }
+    let i = at + 1
+    while i < n && is_word(text.byte(i)) { i += 1 }
+    .Some(i)
+}
+
+/// The end of `{name:Type}`, which is how ClickHouse writes it.
+priv fn braced_end(text: str, at: u64) -> Option<u64> {
+    let n = text.len()
+    let i = at + 1
+    while i < n && is_word(text.byte(i)) { i += 1 }
+    if i == at + 1 || i >= n || text.byte(i) != ':' { return .None }
+    let from = i
+    while i < n && text.byte(i) != '}' && text.byte(i) != '\n' && text.byte(i) != '{' { i += 1 }
+    if i < n && text.byte(i) == '}' && i > from + 1 { .Some(i + 1) } else { .None }
+}
+
+/// The same, but a keyword is a word like any other, which is a lot quicker to see.
+pub fn rough(text: str, at: u64, kind: bloodql.db.Kind = .Postgres) -> Piece {
+    if at >= text.len() { return Piece { from: at, to: at, part: .Plain } }
     let b = text.byte(at)
     let n = text.len()
-    if starts(text, at, "--") { return Piece { from: at, to: line_end(text, at), part: .Comment } }
+    let slashes = kind == .MySql || kind == .ClickHouse
+    // Two minus signs are arithmetic in MySQL unless something empty follows.
+    if b == '#' && (kind == .MySql || (kind == .ClickHouse && (at + 1 >= n || text.byte(at + 1) == ' ' || text.byte(at + 1) == '!'))) { return Piece { from: at, to: line_end(text, at), part: .Comment } }
+    if starts(text, at, "--") && (kind != .MySql || at + 2 >= n || text.byte(at + 2) <= ' ') { return Piece { from: at, to: line_end(text, at), part: .Comment } }
     if starts(text, at, "/*") {
         let i = at + 2
         let deep = 1u64
         while i < n && deep > 0 {
-            if starts(text, i, "*/") { deep -= 1; i += 2 } else if starts(text, i, "/*") { deep += 1; i += 2 } else { i += 1 }
+            if starts(text, i, "*/") { deep -= 1; i += 2 } else if kind == .Postgres && starts(text, i, "/*") { deep += 1; i += 2 } else { i += 1 }
         }
         return Piece { from: at, to: i, part: .Comment }
     }
-    if b == '\'' { return Piece { from: at, to: past_quote(text, at, '\'', false), part: .Text } }
-    if (b == 'e' || b == 'E') && at + 1 < n && text.byte(at + 1) == '\'' {
+    if b == '\'' { return Piece { from: at, to: std.num.min<u64>(past_quote(text, at, '\'', slashes), n), part: .Text } }
+    if kind == .Postgres && (b == 'e' || b == 'E') && at + 1 < n && text.byte(at + 1) == '\'' {
         let to = past_quote(text, at + 1, '\'', true)
         return Piece { from: at, to: if to > n { n } else { to }, part: .Text }
     }
-    if b == '"' { return Piece { from: at, to: past_quote(text, at, '"', false), part: .Name } }
+    if b == '"' { return Piece { from: at, to: std.num.min<u64>(past_quote(text, at, '"', slashes), n), part: if kind == .MySql { .Text } else { .Name } } }
     if b == '`' { return Piece { from: at, to: past_quote(text, at, '`', false), part: .Name } }
     if b == '$' {
         // Postgres can quote with a word of your own between dollar signs.
         let i = at + 1
         while i < n && is_word(text.byte(i)) { i += 1 }
-        let tagged = i < n && text.byte(i) == '$' && !(at + 1 < i && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9')
+        let tagged = (kind == .Postgres || kind == .ClickHouse) && i < n && text.byte(i) == '$' && !(at + 1 < i && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9')
         if tagged {
             let tag = text[at..i + 1].clone()
             let k = i + 1
@@ -310,6 +472,8 @@ pub fn piece(text: str, at: u64) -> Piece {
         }
         return Piece { from: at, to: i, part: .Plain }
     }
+    if b == ':' { if hole_end(text, at) is .Some(to) { return Piece { from: at, to, part: .Hole } } }
+    if b == '{' && kind == .ClickHouse { if braced_end(text, at) is .Some(to) { return Piece { from: at, to, part: .Hole } } }
     if b >= '0' && b <= '9' {
         let i = at
         while i < n && (is_word(text.byte(i)) || text.byte(i) == '.') { i += 1 }
@@ -318,14 +482,13 @@ pub fn piece(text: str, at: u64) -> Piece {
     if is_word(b) {
         let i = at
         while i < n && (is_word(text.byte(i)) || text.byte(i) == '$') { i += 1 }
-        let known = i - at < 14 && std.text.contains(KEYWORDS, " ${std.text.lower(text[at..i])} ")
-        return Piece { from: at, to: i, part: if known { .Keyword } else { .Plain } }
+        return Piece { from: at, to: i, part: .Plain }
     }
     Piece { from: at, to: at + 1, part: .Plain }
 }
 
 /// Where each statement begins and ends, without its semicolon. Empty ones are left out.
-pub fn statements(text: str) -> Vec<Piece> {
+pub fn statements(text: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let from = 0u64
     let i = 0u64
@@ -338,9 +501,10 @@ pub fn statements(text: str) -> Vec<Piece> {
     let deep = 0u64
     let ended = false
     while i < text.len() {
-        let p = piece(text, i)
+        let p = rough(text, i, kind)
         let b = text.byte(i)
-        if (p.part == .Keyword || p.part == .Plain) && is_word(b) {
+        // Only what starts with create can hold semicolons of its own.
+        if p.part == .Plain && is_word(b) && (!begun || made) {
             let w = std.text.lower(text[p.from..p.to])
             if !begun { made = w == "create"; holds = false; deep = 0; ended = false }
             if made && deep == 0 && (w == "trigger" || w == "procedure" || w == "function" || w == "event") { holds = true }
@@ -369,12 +533,235 @@ pub fn statements(text: str) -> Vec<Piece> {
 }
 
 /// The statement the caret is in or just behind.
-pub fn statement_at(text: str, caret: u64) -> Option<Piece> {
+pub fn statement_at(text: str, caret: u64, kind: bloodql.db.Kind = .Postgres) -> Option<Piece> {
     let found: Option<Piece> = .None
-    for s in statements(text) {
+    for s in statements(text, kind) {
         if found is .None || s.from <= caret { found = .Some(s) }
     }
     found
+}
+
+/// Does the same at every place there is to type at, as one step.
+pub fn Editor.each(mut e: Editor, what: |mut Editor| -> ()) {
+    if e.more.len() == 0 { what(mut e); return }
+    let own = e.held
+    e.hold()
+    let main = (e.caret, e.anchor)
+    let all = e.more.clone()
+    let k = 0u64
+    while k < all.len() && std.num.min<u64>(all[k].0, all[k].1) < std.num.min<u64>(main.0, main.1) { k += 1 }
+    all.insert(k, main) catch { _ => () }
+    let out: Vec<(u64, u64)> = []
+    e.places = .Some((main.0, e.more.clone()))
+    e.more = []
+    // Everything behind a change moves along with it.
+    let gone = 0u64
+    let came = 0u64
+    for (caret, anchor) in all {
+        e.caret = std.num.min<u64>(caret + came - std.num.min<u64>(gone, caret + came), e.text.len())
+        e.anchor = std.num.min<u64>(anchor + came - std.num.min<u64>(gone, anchor + came), e.text.len())
+        let was = e.text.len()
+        what(mut e)
+        if e.text.len() > was { came += e.text.len() - was } else { gone += was - e.text.len() }
+        out.push((e.caret, e.anchor))
+    }
+    e.places = .None
+    e.settle(out, k)
+    if !own { e.free() }
+}
+
+/// Takes places to type at, of which one is the main one. Those that touch become one.
+priv fn Editor.settle(mut e: Editor, all: [(u64, u64)], main: u64) {
+    let out: Vec<(u64, u64)> = []
+    let at = 0u64
+    for i in 0..all.len() {
+        let (a, b) = (std.num.min<u64>(all[i].0, all[i].1), std.num.max<u64>(all[i].0, all[i].1))
+        if out.len() > 0 {
+            let last = out[out.len() - 1]
+            let (c, d) = (std.num.min<u64>(last.0, last.1), std.num.max<u64>(last.0, last.1))
+            if a < d || (a == d && (a == b || c == d)) {
+                let to = std.num.max<u64>(b, d)
+                out[out.len() - 1] = if all[i].0 >= all[i].1 { (to, c) } else { (c, to) }
+                if i <= main { at = out.len() - 1 }
+                continue
+            }
+        }
+        out.push(all[i])
+        if i <= main { at = out.len() - 1 }
+    }
+    e.caret = out[at].0
+    e.anchor = out[at].1
+    e.more = []
+    for i in 0..out.len() { if i != at { e.more.push(out[i]) } }
+}
+
+/// One more place to type at, which becomes the main one. A place that is there already goes away.
+pub fn Editor.add(mut e: Editor, caret: u64, anchor: u64) {
+    let main = (e.caret, e.anchor)
+    for i in 0..e.more.len() { if e.more[i].0 == caret && e.more[i].1 == anchor { let _ = e.more.remove(i) catch { _ => return }; return } }
+    if caret == main.0 && anchor == main.1 {
+        let last = e.more.pop() catch { _ => return }
+        e.caret = last.0
+        e.anchor = last.1
+        return
+    }
+    let all: Vec<(u64, u64)> = e.more.clone()
+    all.push(main)
+    all.push((caret, anchor))
+    for i in 1..all.len() { let k = i; while k > 0 && std.num.min<u64>(all[k].0, all[k].1) < std.num.min<u64>(all[k - 1].0, all[k - 1].1) { let x = all[k]; all[k] = all[k - 1]; all[k - 1] = x; k -= 1 } }
+    let at = 0u64
+    for i in 0..all.len() { if all[i].0 == caret && all[i].1 == anchor { at = i } }
+    e.settle(all, at)
+}
+
+/// Back to a single place. Says whether there were more.
+pub fn Editor.single(mut e: Editor) -> bool { let had = e.more.len() > 0; e.more = []; had }
+
+priv fn stands_alone(text: view str, a: u64, b: u64) -> bool { (a == 0 || !is_word(text.byte(a - 1))) && (b >= text.len() || !is_word(text.byte(b))) }
+
+/// Selects the word at the caret, and after that the next place where the same text stands.
+pub fn Editor.same(mut e: Editor) -> bool {
+    if e.caret == e.anchor { e.select_word(); return e.caret != e.anchor }
+    let what = e.selected()
+    // A whole word only finds whole words.
+    let word = stands_alone(e.text, e.from(), e.to())
+    let last = e.to()
+    for (a, b) in e.more { last = std.num.max<u64>(last, std.num.max<u64>(a, b)) }
+    let from = last
+    for _round in 0..2 {
+        while from + what.len() <= e.text.len() {
+            let hit = true
+            for i in 0..what.len() { if e.text.byte(from + i) != what.byte(i) { hit = false; break } }
+            if hit && word && !stands_alone(e.text, from, from + what.len()) { hit = false }
+            if hit {
+                let taken = from == e.from()
+                for (a, b) in e.more { if std.num.min<u64>(a, b) == from { taken = true } }
+                if !taken { e.add(from + what.len(), from); return true }
+            }
+            from += 1
+        }
+        from = 0
+    }
+    false
+}
+
+/// One more place to type at, on the line above or below.
+pub fn Editor.beside(mut e: Editor, down: bool) {
+    let at = e.caret
+    for (a, _) in e.more { if (down && a > at) || (!down && a < at) { at = a } }
+    let start = line_start(e.text, at)
+    // Short lines on the way do not make the others start earlier.
+    let column = letters(e.text, line_start(e.text, e.caret), e.caret)
+    for (a, _) in e.more { column = std.num.max<u64>(column, letters(e.text, line_start(e.text, a), a)) }
+    let to = if down { let end = line_end(e.text, at); if end == e.text.len() { return }; along(e.text, end + 1, column) } else { if start == 0 { return }; along(e.text, line_start(e.text, start - 1), column) }
+    e.add(to, to)
+}
+
+/// The first and the last byte of all lines that are selected.
+priv fn Editor.lines(e: Editor) -> (u64, u64) {
+    let to = e.to()
+    // A selection that ends at the start of a line leaves that line alone.
+    if to > e.from() && to > 0 && e.text.byte(to - 1) == '\n' { to -= 1 }
+    (line_start(e.text, e.from()), line_end(e.text, to))
+}
+
+/// Puts other text in place of whole lines, and keeps them selected when they were.
+priv fn relined(mut e: Editor, from: u64, to: u64, with: str) {
+    if e.text[from..to] == with { return }
+    let several = e.caret != e.anchor
+    let (caret, was) = (e.caret, to - from)
+    // A caret stays at the letter it was at, counted from the end of its line.
+    let behind = line_end(e.text, caret) - caret
+    e.exchange(from, to, with)
+    if several { e.anchor = from; e.caret = from + with.len(); return }
+    let _ = was
+    let end = line_end(e.text, from)
+    e.put(if end - from >= behind { end - behind } else { from }, false)
+}
+
+/// Moves the selected lines to the right, or back to the left.
+pub fn Editor.shift(mut e: Editor, right: bool) {
+    let (from, to) = e.lines()
+    let out: Vec<str> = []
+    let part = e.text[from..to].clone()
+    for one in std.text.split(part, "\n") {
+        if right { out.push(if one == "" { "" } else { "  $one" }) } else {
+            let n = 0u64
+            if one.len() > 0 && one.byte(0) == '\t' { n = 1 } else { while n < 2 && n < one.len() && one.byte(n) == ' ' { n += 1 } }
+            out.push(one[n..one.len()].clone())
+        }
+    }
+    relined(mut e, from, to, std.text.join(out, "\n"))
+}
+
+/// Turns the selected lines into a comment, or back.
+pub fn Editor.quiet(mut e: Editor, mark: str) {
+    let (from, to) = e.lines()
+    let part = e.text[from..to].clone()
+    let all = std.text.split(part, "\n")
+    let every = true
+    let least = 1000u64
+    for one in all {
+        if std.text.trim(one) == "" { continue }
+        let n = 0u64
+        while n < one.len() && (one.byte(n) == ' ' || one.byte(n) == '\t') { n += 1 }
+        least = std.num.min<u64>(least, n)
+        if !std.text.starts_with(one[n..one.len()], mark) { every = false }
+    }
+    if least == 1000 { return }
+    let out: Vec<str> = []
+    for one in all {
+        if std.text.trim(one) == "" { out.push(one.clone()); continue }
+        if every {
+            let n = 0u64
+            while one.byte(n) == ' ' || one.byte(n) == '\t' { n += 1 }
+            let k = n + mark.len()
+            if k < one.len() && one.byte(k) == ' ' { k += 1 }
+            out.push("${one[0..n]}${one[k..one.len()]}")
+        } else { out.push("${one[0..least]}$mark ${one[least..one.len()]}") }
+    }
+    relined(mut e, from, to, std.text.join(out, "\n"))
+}
+
+/// Moves the selected lines past the line above or below.
+pub fn Editor.carry(mut e: Editor, down: bool) {
+    let (from, to) = e.lines()
+    let block = e.text[from..to].clone()
+    let (caret, anchor) = (e.caret - from, e.anchor - std.num.min<u64>(from, e.anchor))
+    let start = if down {
+        if to == e.text.len() { return }
+        let end = line_end(e.text, to + 1)
+        let other = e.text[to + 1..end].clone()
+        e.exchange(from, end, "$other\n$block")
+        from + other.len() + 1
+    } else {
+        if from == 0 { return }
+        let above = line_start(e.text, from - 1)
+        let other = e.text[above..from - 1].clone()
+        e.exchange(above, to, "$block\n$other")
+        above
+    }
+    e.anchor = std.num.min<u64>(start + anchor, start + block.len())
+    e.caret = std.num.min<u64>(start + caret, start + block.len())
+}
+
+/// The selected lines once more, below.
+pub fn Editor.twice(mut e: Editor) {
+    let (from, to) = e.lines()
+    let block = e.text[from..to].clone()
+    let (caret, anchor) = (e.caret, e.anchor)
+    e.exchange(to, to, "\n$block")
+    e.anchor = anchor + block.len() + 1
+    e.caret = caret + block.len() + 1
+}
+
+/// Takes the selected lines away.
+pub fn Editor.drop_lines(mut e: Editor) {
+    let (from, to) = e.lines()
+    let column = letters(e.text, line_start(e.text, e.caret), e.caret)
+    if to < e.text.len() { e.exchange(from, to + 1, "") } else { e.exchange(if from > 0 { from - 1 } else { 0 }, to, "") }
+    let at = along(e.text, line_start(e.text, e.caret), column)
+    e.put(at, false)
 }
 
 priv fn typed(text: str) -> Editor {
@@ -470,4 +857,97 @@ test "EDIT-05 colouring covers every byte, even of unfinished SQL" {
     }
     assert piece("SELECT 1", 0).part == .Keyword
     assert piece("selection", 0).part == .Plain
+}
+
+test "EDIT-07 a thousand steps back give every text again, and forward too" {
+    let e = Editor {}
+    let all: Vec<str> = [""]
+    let seed = 7u64
+    for i in 0..300 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        e.put(seed % (e.text.len() + 1), false)
+        if seed % 5 == 0 && e.text.len() > 4 { e.go(.WordLeft, true) }
+        e.exchange(e.from(), e.to(), if seed % 3 == 0 { "é日\n" } else { "ab$i " })
+        all.push(e.text.clone())
+    }
+    for i in 0..300 { assert e.text == all[300 - i]; e.back() }
+    assert e.text == ""
+    for i in 0..300 { e.again(); assert e.text == all[i + 1] }
+}
+
+test "EDIT-08 typing at several places at once" {
+    let e = of("select a from t;\nselect a from u;\nselect b from t")
+    e.put(7, false)
+    assert e.same() && e.selected() == "a" && e.more.len() == 0
+    assert e.same() && e.more.len() == 1
+    assert !e.same()
+    e.each { mut e => e.insert("id") }
+    assert e.text == "select id from t;\nselect id from u;\nselect b from t"
+    e.each { mut e => e.insert(", ") }
+    e.each { mut e => e.insert("x") }
+    assert e.text == "select id, x from t;\nselect id, x from u;\nselect b from t"
+    e.each { mut e => e.backspace(true) }
+    assert e.text == "select id,  from t;\nselect id,  from u;\nselect b from t" || e.text == "select id, from t;\nselect id, from u;\nselect b from t"
+    e.back()
+    assert e.text == "select id, x from t;\nselect id, x from u;\nselect b from t" && e.more.len() == 1
+    assert e.single() && !e.single()
+    let f = of("ab\nc\nabc")
+    f.put(2, false)
+    f.beside(true)
+    f.beside(true)
+    f.each { mut e => e.insert("!") }
+    assert f.text == "ab!\nc!\nab!c"
+    // Places that meet become one.
+    f.each { mut e => e.go(.Start, false) }
+    assert f.more.len() == 0
+}
+
+test "EDIT-09 lines move, indent, turn into comments and double" {
+    let e = of("one\n  two\nthree")
+    e.put(5, false)
+    e.carry(true)
+    assert e.text == "one\nthree\n  two" && e.caret == 11
+    e.carry(true)
+    e.carry(false)
+    assert e.text == "one\n  two\nthree" && e.caret == 5
+    e.select_all()
+    e.quiet("--")
+    assert e.text == "-- one\n--   two\n-- three"
+    e.quiet("--")
+    assert e.text == "one\n  two\nthree" && e.selected() == e.text
+    e.shift(true)
+    assert e.text == "  one\n    two\n  three"
+    e.shift(false)
+    e.shift(false)
+    assert e.text == "one\ntwo\nthree"
+    e.put(4, false)
+    e.twice()
+    assert e.text == "one\ntwo\ntwo\nthree" && e.caret == 8
+    e.drop_lines()
+    e.drop_lines()
+    e.drop_lines()
+    assert e.text == "one" && e.caret == 0
+    e.drop_lines()
+    assert e.text == ""
+}
+
+test "EDIT-10 every engine has its own quotes and comments" {
+    assert statements("select 'it\\'s; one'; select 2", .MySql).len() == 2
+    assert statements("select 'it\\'s; one'; select 2", .ClickHouse).len() == 2
+    assert statements("select 'a\\'; select 2", .Postgres).len() == 2
+    assert statements("select 1 # no; end\n; select 2", .MySql).len() == 2
+    assert statements("select 1 # 2; select 3", .Postgres).len() == 2
+    assert statements("select 5--3; select 1", .MySql).len() == 2
+    assert statements("select 5--3; select 1", .Postgres).len() == 1
+    assert statements("select /* a /* b */ 1; select 2", .MySql).len() == 2
+    assert statements("select /* a /* b */ 1; select 2", .Postgres).len() == 1
+    assert statements("select $$$$a;b$$$$; select 2", .Postgres).len() == 2
+    assert piece("prewhere", 0, .ClickHouse).part == .Keyword && piece("prewhere", 0, .Postgres).part == .Plain
+    assert piece("\"a\"", 0, .MySql).part == .Text && piece("\"a\"", 0, .Postgres).part == .Name
+    for kind in [bloodql.db.Kind.MySql, bloodql.db.Kind.ClickHouse, bloodql.db.Kind.Sqlite] {
+        for text in ["select 'open\\", "\"\\", "'é\\é", "# é", "--", "$$x$$ é"] {
+            let i = 0u64
+            while i < text.len() { let p = piece(text, i, kind); assert p.from == i && p.to > i && p.to <= text.len(); i = p.to }
+        }
+    }
 }

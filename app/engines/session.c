@@ -44,15 +44,19 @@ static void clear_rows(Result *r) {
     for (uint32_t i = 0; i < r->columns; i++) {
         free(r->names[i]);
         free(r->types[i]);
+        free(r->places[i]);
     }
     free(r->names);
+    free(r->places);
     free(r->types);
     free(r->type_ids);
     free(r->table_ids);
     free(r->table_columns);
     free(r->marks);
+    free(r->order);
     free(r->text.data);
-    r->names = r->types = NULL;
+    r->order = NULL;
+    r->names = r->types = r->places = NULL;
     r->type_ids = r->table_ids = r->table_columns = NULL;
     r->marks = NULL;
     r->text = (Buf){ 0 };
@@ -69,13 +73,12 @@ void result_columns(Result *r, uint32_t n) {
     size_t slots = n ? n : 1;
     r->names = must(calloc(slots, sizeof *r->names));
     r->types = must(calloc(slots, sizeof *r->types));
+    r->places = must(calloc(slots, sizeof *r->places));
     r->type_ids = must(calloc(slots, sizeof *r->type_ids));
     r->table_ids = must(calloc(slots, sizeof *r->table_ids));
     r->table_columns = must(calloc(slots, sizeof *r->table_columns));
 }
 
-// How many values share one mark.
-enum { STEP = 32 };
 
 // Adds the next value, going along each row and then down. `rows` counts finished rows.
 void result_value(Result *r, const char *data, size_t len, bool null) {
@@ -128,6 +131,7 @@ uint64_t bql_append(uint64_t to, uint64_t from) {
 }
 
 static void free_result(Result *r) {
+    if (r->source) free_result(r->source);
     clear_rows(r);
     free(r->error);
     free(r->code);
@@ -135,6 +139,9 @@ static void free_result(Result *r) {
     free(r->command);
     free(r);
 }
+
+void result_drop(Result *r) { free_result(r); }
+Result *result_new(void) { return must(calloc(1, sizeof(Result))); }
 
 static void free_request(Request *q) {
     if (!q) return;
@@ -166,6 +173,7 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) {
     *out = *r;
     *r = (Result){ .session = s->id, .ticket = q->ticket };
     out->more = true;
+    out->open = s->open;
     out->failed_at = i;
     uint64_t now = now_micros();
     out->micros = now - s->began;
@@ -174,6 +182,11 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) {
     bool closing = s->closing;
     pthread_mutex_unlock(&s->lock);
     if (closing) free_result(out); else deliver(out);
+}
+
+void result_undone(Session *s, Result *r) {
+    s->open = false;
+    result_fail(r, BQL_LOST, "The connection was lost, so nothing was kept that was not committed.");
 }
 
 // Work that has to be done before the program ends.
@@ -219,6 +232,7 @@ static void *session_main(void *arg) {
             if (q->statements) s->engine->run(s, q, r);
         }
         r->micros = now_micros() - s->began;
+        r->open = s->open;
         pthread_mutex_lock(&s->lock);
         if (s->cancelled && r->status != BQL_OK) r->status = BQL_CANCELLED;
         bool closing = s->closing;
@@ -521,6 +535,7 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 8: return r->failed_at;
     case 9: return r->position;
     case 11: return r->more;
+    case 12: return r->open;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }
@@ -548,7 +563,7 @@ int64_t bql_text(uint64_t handle, uint32_t what, uint8_t *out, size_t room) {
 int64_t bql_column_text(uint64_t handle, uint32_t column, uint32_t what, uint8_t *out, size_t room) {
     const Result *r = held(handle);
     if (column >= r->columns) return 0;
-    const char *t = what == 0 ? r->names[column] : r->types[column];
+    const char *t = what == 0 ? r->names[column] : what == 1 ? r->types[column] : r->places[column];
     return t ? give(t, strlen(t), out, room) : 0;
 }
 

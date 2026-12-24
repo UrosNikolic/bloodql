@@ -492,6 +492,17 @@ static Buf fill_in(const Statement *st) {
             const char *stop = past_quote(p);
             append(&out, p, (size_t)(stop - p));
             p = stop;
+        } else if (*p == '#' || (*p == '-' && p[1] == '-' && (unsigned char)p[2] <= ' ')) {
+            // A quote or a question mark in a comment means nothing.
+            const char *stop = strchr(p, '\n');
+            if (!stop) stop = p + strlen(p);
+            append(&out, p, (size_t)(stop - p));
+            p = stop;
+        } else if (*p == '/' && p[1] == '*' && p[2] != '!' && p[2] != '+') {
+            const char *stop = strstr(p + 2, "*/");
+            stop = stop ? stop + 2 : p + strlen(p);
+            append(&out, p, (size_t)(stop - p));
+            p = stop;
         } else if (*p == '?' && (isdigit((unsigned char)p[1]) || used < st->params)) {
             // `?2` is the second value, wherever it stands, and a bare `?` the next one.
             uint32_t which = used;
@@ -501,6 +512,13 @@ static Buf fill_in(const Statement *st) {
                 p = stop - 1;
             } else used++;
             const char *v = which < st->params ? st->values[which] : NULL;
+            // `?2#` is a number that has to stand there as one, such as after `limit`.
+            if (p[1] == '#' && p > st->sql && isdigit((unsigned char)*p)) {
+                p += 2;
+                size_t n = v ? strspn(v, "-0123456789.") : 0;
+                if (n && !v[n] && !strchr(v + 1, '-')) append(&out, v, n); else append(&out, "NULL", 4);
+                continue;
+            }
             if (!v) append(&out, "NULL", 4);
             else if (!*v) append(&out, "_utf8mb4 ''", 11);
             else {
@@ -582,9 +600,17 @@ static bool rows(Session *s, Request *q, Result *r, const char *sql) {
     for (uint32_t i = 0; i < columns; i++) {
         if (!receive(c)) goto gone;
         p = packet(c);
-        for (int k = 0; k < 4; k++) free(string(&p));
-        r->names[i] = string(&p);
-        free(string(&p));
+        char *part[6];
+        for (int k = 0; k < 6; k++) part[k] = string(&p);
+        r->names[i] = part[4];
+        // The name of the column in its table is empty when it was worked out.
+        if (part[3][0] && part[5][0]) {
+            size_t n = strlen(part[1]) + strlen(part[3]) + strlen(part[5]) + 3;
+            r->places[i] = malloc(n);
+            if (!r->places[i]) abort();
+            snprintf(r->places[i], n, "%s\n%s\n%s", part[1], part[3], part[5]);
+        }
+        for (int k = 0; k < 6; k++) if (k != 4) free(part[k]);
         counted(&p, NULL);
         uint16_t charset = (uint16_t)number(&p, 2);
         widths[i] = (uint32_t)number(&p, 4);
@@ -704,9 +730,27 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     return true;
 }
 
+// Runs a statement in the transaction that is open, or opens one. When it fails only it is undone.
+static bool by_hand(Session *s, Request *q, const Statement *st, Result *r) {
+    Conn *c = s->conn;
+    bool ours = !controls(st->sql, 'm') && !s->open;
+    if (ours && !simple(c, r, "START TRANSACTION")) return false;
+    bool ok = one(s, q, st, r);
+    if (c->dead) return ok;
+    if (ours && !ok && !simple(c, NULL, "ROLLBACK") && !c->dead) simple(c, NULL, "ROLLBACK");
+    // An error does not say whether the transaction is still open, and some errors end it. A stop that
+    // arrives late can hit this instead, so it is asked twice.
+    if (!ok && !c->dead && !simple(c, NULL, "DO 0") && !c->dead) simple(c, NULL, "DO 0");
+    return ok;
+}
+
 static void attempt(Session *s, Request *q, Result *r) {
     Conn *c = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0, whole = (q->flags & BQL_ALL_OR_NOTHING) != 0;
+    if (s->open && !(q->flags & BQL_HAND)) {
+        result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
+        return;
+    }
     // Our own changes are always checked strictly, so a value that does not fit is refused instead of cut.
     if (whole && !(simple(c, r, "SET @bql_mode = @@SESSION.sql_mode, SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'") && simple(c, r, "START TRANSACTION"))) return;
     bool ok = true;
@@ -714,7 +758,8 @@ static void attempt(Session *s, Request *q, Result *r) {
     for (; i < q->statements; i++) {
         const Statement *st = &q->list[i];
         if (read && !simple(c, r, "START TRANSACTION READ ONLY")) { ok = false; break; }
-        ok = one(s, q, st, r);
+        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r) : one(s, q, st, r);
+        s->open = !c->dead && !read && !whole && (c->status & IN_TRANSACTION) != 0;
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[160];
             snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
@@ -742,13 +787,16 @@ static void mysql_run(Session *s, Request *q, Result *r) {
     if (c->dead || wire_gone(&c->wire)) {
         c->dead = true;
         mysql_close(s);
+        if (s->open) { result_undone(s, r); return; }
         if (!mysql_open(s, r)) return;
         fresh = true;
     }
+    bool was = s->open;
     attempt(s, q, r);
     c = s->conn;
     if (!c->dead) return;
     mysql_close(s);
+    if (was || q->flags & BQL_HAND) { result_undone(s, r); return; }
     // Reading again is always safe, writing is not.
     if (fresh || s->cancelled || r->status != BQL_LOST || !(q->flags & BQL_READ_ONLY)) return;
     r->status = BQL_OK;

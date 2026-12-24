@@ -15,11 +15,22 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = os.path.join(ROOT, "build", "regression")
 # These need a clean machine or a Mac. The Mac workflow on GitHub runs them for every pull request.
 ON_GITHUB = {"SETUP-01", "MAC-01"}
+ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 
 
 def run(*command, cwd=ROOT):
     return subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+
+
+def ours_passed(ran):
+    """Whether our own tests passed. The compiler also picks tests of the ui library, which cannot run in this package."""
+    if ran.returncode == 0:
+        return True
+    said = ran.stdout + ran.stderr
+    counts = re.findall(r"picked=(\d+) executed=\d+ passed=(\d+) failed=(\d+)", said)
+    refused = re.findall(r"^refused (\S+)", said, re.M)
+    return bool(counts) and all(int(a) > 0 and a == b and c == "0" for a, b, c in counts) and bool(refused) and all(one.startswith("ui.") for one in refused)
 
 
 def scenarios():
@@ -70,11 +81,13 @@ def schedule_checks():
 
 def speed_checks():
     """What is timed inside a test. Other tests on the same processor would be measured with it."""
-    path = "app/board_speed_tests.blood"
-    ran = run("sh", "-c", f". bin/env && blood test {path}")
-    with open(os.path.join(ROOT, path)) as f:
-        named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
-    return [(name, title, ran.returncode == 0, ran.stdout + ran.stderr) for name, title in named]
+    results = []
+    for path in ALONE:
+        ran = run("sh", "-c", f". bin/env && blood test {path}")
+        with open(os.path.join(ROOT, path)) as f:
+            named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
+        results += [(name, title, ours_passed(ran), ran.stdout + ran.stderr) for name, title in named]
+    return results
 
 
 def files_with_tests():
@@ -84,7 +97,7 @@ def files_with_tests():
         with open(path) as f:
             if re.search(r'^test "[A-Z]+-\d+ ', f.read(), re.M):
                 found.append(os.path.relpath(path, ROOT))
-    return [path for path in found if path != "app/board_speed_tests.blood"]
+    return [path for path in found if path not in ALONE]
 
 
 def database_checks():
@@ -113,7 +126,7 @@ def database_checks():
                 # A failure names its test. If none is named, nothing ran, so nothing passed.
                 # It may live in another file that this one also runs, which then reports it.
                 blamed = re.findall(r"^(?:refused )?\S+\.([A-Z]+-\d+) .*(?:native|: )", log, re.M)
-                passed = ran.returncode == 0 or (blamed and name not in blamed)
+                passed = ours_passed(ran) or (blamed and name not in blamed)
                 results.append((name, title, passed, log))
     return results
 
@@ -135,7 +148,7 @@ def main():
     setup += speed_checks()
     setup += schedule_checks()
     for name in sorted(UNIT_TESTS):
-        results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if tests.returncode == 0 else "FAIL", "log": tests.stdout + tests.stderr})
+        results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if ours_passed(tests) else "FAIL", "log": tests.stdout + tests.stderr})
     for name, title, passed, log in setup:
         results.append({"scenario": name, "name": title, "state": "pass" if passed else "FAIL", "log": log})
 

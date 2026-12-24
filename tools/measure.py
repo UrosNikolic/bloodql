@@ -7,6 +7,7 @@ sends, and memory from the kernel, so the app cannot flatter itself.
 import datetime
 import glob
 import concurrent.futures
+import fcntl
 import base64
 import zlib
 import json
@@ -82,10 +83,22 @@ class Display:
         for name in ("WAYLAND_DISPLAY", "DISPLAY", "SWAYSOCK"):
             self.env.pop(name, None)
         self.log = open(os.path.join(folder, "sway.log"), "w")
-        self.process = subprocess.Popen(["sway", "-c", config], env=self.env, stdout=self.log, stderr=self.log)
-        self.socket = self.wait_for("wayland-?")
+        # Two that start at the same moment can want the same X11 name, and then one goes without. So one at a time.
+        with open(os.path.join(tempfile.gettempdir(), f"bloodql-display-{os.getuid()}.lock"), "w") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
+            for again in range(4):
+                self.process = subprocess.Popen(["sway", "-c", config], env=self.env, stdout=self.log, stderr=self.log)
+                self.socket = self.wait_for("wayland-?")
+                talk = self.wait_for("sway-ipc*")
+                if again == 3 or self.x_name():
+                    break
+                self.process.terminate()
+                self.process.wait()
+                for left in glob.glob(os.path.join(folder, "wayland-*")) + glob.glob(os.path.join(folder, "sway-ipc*")) + [os.path.join(folder, "x-display")]:
+                    if os.path.exists(left):
+                        os.remove(left)
         self.env["WAYLAND_DISPLAY"] = os.path.basename(self.socket)
-        self.env["SWAYSOCK"] = self.wait_for("sway-ipc*")
+        self.env["SWAYSOCK"] = talk
         time.sleep(0.3)
 
     def wait_for(self, pattern):
@@ -94,17 +107,23 @@ class Display:
             if found:
                 return found[0]
             time.sleep(0.05)
-        raise SystemExit("The off-screen display did not start.")
+        raise RuntimeError("The off-screen display did not start.")
 
-    def x_display(self):
+    def x_name(self):
         # The file is there a moment before its text is.
-        for _ in range(100):
+        for _ in range(40):
             with open(self.wait_for("x-display")) as f:
                 name = f.read().strip()
             if name:
                 return name
             time.sleep(0.05)
-        raise SystemExit("The off-screen display has no X11 name.")
+        return ""
+
+    def x_display(self):
+        name = self.x_name()
+        if not name:
+            raise RuntimeError("The off-screen display has no X11 name.")
+        return name
 
     def resize(self, width, height):
         self.size = (width, height)
@@ -2778,7 +2797,11 @@ def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
-        display = Display(folder)
+        try:
+            display = Display(folder)
+        except RuntimeError as error:
+            confirm("RUN-01", f"{body.__name__} on {system} did not begin, {error}", False)
+            return
         try:
             env = None
             if x11:
@@ -2952,6 +2975,15 @@ def main():
     ]
     with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
         list(pool.map(lambda job: on_its_own_display(*job), jobs))
+
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import hangup
+
+    count, bad = hangup.check(APP)
+    for one in bad:
+        print(f"      {one}")
+    confirm("CONN-05", f"A server that hangs up at {count} places of the greeting is told apart from a wrong password", not bad)
+    check("CONN-06", "A server that never answers is given up", round(hangup.silent(APP)), 12, "s")
 
     if len(sys.argv) > 1:
         with open(sys.argv[1], "w") as f:

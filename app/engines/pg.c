@@ -22,6 +22,10 @@ static char *setting(const char *target, const char *name, const char *otherwise
     return out ? out : copy_text(otherwise);
 }
 
+// The library compares the name of a root certificate without a look at whether there is one, when a server hangs
+// up in the middle of the encrypted greeting. That ended the whole app. An empty name means none everywhere.
+__attribute__((constructor)) static void name_no_certificate(void) { setenv("PGSSLROOTCERT", "", 0); }
+
 static void ignore_notice(void *arg, const PGresult *res) { (void)arg; (void)res; }
 
 static bool pg_open(Session *s, Result *r) {
@@ -36,24 +40,29 @@ static bool pg_open(Session *s, Result *r) {
         snprintf(local, sizeof local, "%d", tunnel_port(tunnel));
     }
     // Values given later win, so a connection text cannot turn off what BloodQL relies on.
-    const char *keys[] = { "dbname", "password", "client_encoding", "application_name", "fallback_application_name",
+    // What comes before it is only used when the text does not say it. A silent server is given up after ten seconds.
+    const char *keys[] = { "connect_timeout", "dbname", "password", "client_encoding", "application_name", "fallback_application_name",
                            "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout",
                            tunnel ? "hostaddr" : NULL, "port", NULL };
-    const char *values[] = { s->target, s->password && *s->password ? s->password : NULL, "UTF8", "BloodQL", "BloodQL",
+    const char *values[] = { "10", s->target, s->password && *s->password ? s->password : NULL, "UTF8", "BloodQL", "BloodQL",
                              "30", "10", "3", "30000",
                              "127.0.0.1", local, NULL };
     PGconn *c = PQconnectdbParams(keys, values, 1);
+    bool greeted = c && PQstatus(c) == CONNECTION_OK;
+    if (greeted) {
+        PQsetNoticeReceiver(c, ignore_notice, NULL);
+        // Dates and decimals must come back the same way whatever the server's own settings are.
+        // The connection can already be gone again after this.
+        PQclear(PQexec(c, "SET datestyle = 'ISO, YMD'; SET intervalstyle = 'postgres'; SET extra_float_digits = 1; SET bytea_output = 'hex'"));
+    }
     if (!c || PQstatus(c) != CONNECTION_OK) {
         result_fail(r, BQL_LOST, c ? PQerrorMessage(c) : "Out of memory.");
         if (c && PQconnectionNeedsPassword(c)) r->code = copy_text("password");
-        else if (c && PQconnectionUsedPassword(c)) r->code = copy_text("28P01");
+        else if (c && !greeted && PQconnectionUsedPassword(c)) r->code = copy_text("28P01");
         if (c) PQfinish(c);
         tunnel_close(tunnel);
         return false;
     }
-    PQsetNoticeReceiver(c, ignore_notice, NULL);
-    // Dates and decimals must come back the same way whatever the server's own settings are.
-    PQclear(PQexec(c, "SET datestyle = 'ISO, YMD'; SET intervalstyle = 'postgres'; SET extra_float_digits = 1; SET bytea_output = 'hex'"));
     Extra *e = calloc(1, sizeof *e);
     if (!e) abort();
     e->cancel = PQcancelCreate(c);

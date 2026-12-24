@@ -3222,6 +3222,102 @@ def server_page(display, mouse, system, env):
         ask("drop table if exists window_server")
 
 
+def exporting(display, mouse, system, env):
+    """Rows leave for a file from a table, from selected rows and from a query, and the window stays usable meanwhile."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def keys(*names):
+        subprocess.run(["wtype", "-s", "150", *names, "-s", "150"], env=display.env, check=True)
+
+    def until(true, seconds=15):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.1)
+        return False
+
+    lab.psql("pg19", "-qc", "drop database if exists window_export with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_export", database="postgres")
+    lab.psql("pg19", "-qc", "create table notes (id int primary key, title text, price numeric(10,2)); insert into notes select i, 'note, ' || i, i / 4.0 from generate_series(1, 3000000) i; analyze notes", database="window_export")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "notes"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_export"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    out = f"{home}/exports"
+    export = (1316, 876)
+
+    def lines(name):
+        with open(f"{out}/{name}", encoding="utf-8") as f:
+            return f.read().split("\n")
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(2)
+        # Three rows and two columns are selected with the keyboard.
+        mouse.click(364, 175)
+        keys("-M", "shift", "-k", "Down", "-k", "Down", "-k", "Right", "-m", "shift")
+        mouse.click(*export)
+        time.sleep(0.6)
+        picture("export-selected")
+        keys("-k", "Return")
+        until(lambda: os.path.exists(f"{out}/notes.csv"))
+        got = lines("notes.csv") if os.path.exists(f"{out}/notes.csv") else []
+        confirm("EXPORT-10", "Selected cells go to a file as they are selected", got == ["id,title", '2,"note, 2"', '3,"note, 3"', '4,"note, 4"', ""])
+        # The whole table, while somebody goes on working.
+        mouse.click(364, 143)
+        mouse.click(*export)
+        time.sleep(0.6)
+        keys("-k", "Return")
+        time.sleep(0.4)
+        picture("export-going")
+        mouse.click(33, 193)
+        time.sleep(0.5)
+        until(lambda: os.path.exists(f"{out}/notes 2.csv"))
+        with open(f"{out}/notes 2.csv", "rb") as f:
+            count = sum(1 for _ in f)
+        confirm("EXPORT-11", "A whole table is written while the window shows something else", count == 3000001 and run.alive())
+        # A query that was cut short is asked again for all its rows.
+        mouse.click(800, 250)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "select id from notes where id > 1000 order by id"], env=display.env, check=True)
+        time.sleep(0.5)
+        keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+        time.sleep(1.5)
+        mouse.click(1384, 876)
+        time.sleep(0.6)
+        picture("export-query")
+        keys("-k", "Return")
+        found = lambda: [n for n in os.listdir(out) if n.startswith("Query") and n.endswith(".csv")]
+        until(found)
+        got = lines(found()[0]) if found() else []
+        confirm("EXPORT-12", "All rows of a query are written, also those that were not on screen", len(got) == 2999002 and got[1] == "1001" and got[-2] == "3000000")
+        # Quitting halfway asks first, and leaves nothing behind.
+        mouse.click(33, 83)
+        time.sleep(0.6)
+        mouse.click(*export)
+        time.sleep(0.6)
+        mouse.click(870, 215)
+        time.sleep(0.2)
+        keys("-k", "Return")
+        time.sleep(0.2)
+        keys("-M", "ctrl", "-k", "q", "-m", "ctrl")
+        time.sleep(0.2)
+        asked = run.alive()
+        picture("export-quit")
+        keys("-M", "ctrl", "-k", "q", "-m", "ctrl")
+        until(lambda: not run.alive(), 5)
+        confirm("EXPORT-13", "Quitting during an export asks first, and then leaves no half file", asked and not run.alive() and not [n for n in os.listdir(out) if n.endswith(".part") or n.endswith(".xlsx")])
+    lab.psql("pg19", "-qc", "drop database if exists window_export with (force)", database="postgres")
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -3395,6 +3491,7 @@ def main():
         (None, filling_snippets),
         (None, advice_and_marks),
         (None, server_page),
+        (None, exporting),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

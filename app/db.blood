@@ -6,6 +6,14 @@ extern service Engines {
     fn wake_fd() -> i32 = "bql_wake_fd"
     fn open(kind: u32, target: [u8], password: [u8], secret: [u8], ssh: [u8], ssh_key: [u8]) -> u64 = "bql_open"
     fn run(session: u64, ticket: u64, flags: u32, max_rows: u64, statements: u32, block: [u8]) -> u32 = "bql_run"
+    /// Runs one statement that reads, and writes its rows to a file while they arrive.
+    fn run_to(session: u64, ticket: u64, block: [u8], form: u32, engine: u32, path: [u8], name: [u8], columns: [u32], look: u32, head: [u8]) -> u32 = "bql_run_to"
+    /// Writes rows that are here already, on a thread of its own.
+    fn write(result: u64, ticket: u64, form: u32, engine: u32, path: [u8], name: [u8], rows: [u64], columns: [u32], look: u32, head: [u8]) -> u32 = "bql_write"
+    /// How some rows would be written, at most 64 of them.
+    fn preview(result: u64, form: u32, engine: u32, name: [u8], from: u64, rows: u64, columns: [u32], look: u32, mut out: [u8]) -> i64 = "bql_preview"
+    /// How many rows (0) or bytes (1) the file that a session writes has so far.
+    fn seen(session: u64, what: u32) -> u64 = "bql_seen"
     fn cancel(session: u64, ticket: u64) = "bql_cancel"
     fn close(session: u64) = "bql_close"
     /// Waits for passwords and timers that are still being saved. The last thing before the program ends.
@@ -25,6 +33,10 @@ extern service Engines {
     fn alone() -> u32 = "bql_alone"
     /// Shows a notification of the system, and says whether that worked.
     fn notify(title: [u8], body: [u8]) -> u32 = "bql_notify"
+    /// The same without waiting for it.
+    fn told(title: [u8], body: [u8]) = "bql_told"
+    /// Shows a file in the program for files.
+    fn reveal(path: [u8]) = "bql_reveal"
     /// Starts or ends a timer whose files are in place. `file` is where launchd finds it.
     fn timer(on: u32, name: [u8], file: [u8]) -> u32 = "bql_timer"
     fn is_mac() -> u32 = "bql_is_mac"
@@ -90,6 +102,8 @@ pub struct Outcome {
     /// The answers of later statements follow. Its place is `failure.statement`.
     pub more: bool
     pub command: str
+    /// How many bytes went to a file.
+    pub written: u64 = 0
     pub handle: u64
 }
 
@@ -127,6 +141,52 @@ pub fn run(session: u64, ticket: u64, mode: Mode, max_rows: u64, list: [Statemen
 pub fn run_each(session: u64, ticket: u64, mode: Mode, max_rows: u64, list: [Statement]) -> bool needs { Engines } {
     let flags = match mode { .Read => 9u32, .Whole => 10u32, .Plain => 8u32, .Rebuild => 6u32, .Hand => 24u32, .Trial => 40u32 }
     Engines.run(session, ticket, flags, max_rows, list.len.to_u32(), pack(list)) == 1
+}
+
+/// The forms a file can have.
+@derive(Copy, Eq, Show)
+pub enum File { Csv, Tsv, Json, Lines, Markdown, Sql, Excel, Parquet }
+
+pub const FILES: [File; 8] = [.Csv, .Tsv, .Json, .Lines, .Excel, .Parquet, .Markdown, .Sql]
+
+pub fn File.number(f: File) -> u32 { match f { .Csv => 0, .Tsv => 1, .Json => 2, .Lines => 3, .Markdown => 4, .Sql => 5, .Excel => 6, .Parquet => 7 } }
+
+pub fn File.name(f: File) -> str { match f { .Csv => "CSV", .Tsv => "TSV", .Json => "JSON", .Lines => "JSON lines", .Markdown => "Markdown", .Sql => "SQL", .Excel => "Excel", .Parquet => "Parquet" } }
+
+/// What stands behind the point in the name of such a file.
+pub fn File.ending(f: File) -> str { match f { .Csv => "csv", .Tsv => "tsv", .Json => "json", .Lines => "jsonl", .Markdown => "md", .Sql => "sql", .Excel => "xlsx", .Parquet => "parquet" } }
+
+/// How a file is written.
+pub struct Look {
+    pub form: File = .Csv
+    /// Whose SQL it is, and the table there, which is also the sheet in Excel.
+    pub kind: Kind = .Postgres
+    pub name: str = ""
+    /// Which columns, or none for all of them.
+    pub columns: Vec<u32> = []
+    /// The letter between the values of a CSV, and whether the names stand above them.
+    pub apart: u8 = ','
+    pub names: bool = true
+    /// What stands before the first statement of SQL.
+    pub head: str = ""
+}
+
+priv fn Look.bits(l: Look) -> u32 { (if l.form == .Csv { l.apart.to_u32() } else { 0 }) + (if l.names { 0 } else { 256 }) }
+
+/// Runs a statement that reads and puts all its rows in a file. The answer has no rows, only how many there were.
+/// Its `command` is where the file is, and `failure.hint` says what is not quite as in the database.
+pub fn run_to(session: u64, ticket: u64, work: Statement, path: str, look: Look) -> bool needs { Engines } {
+    Engines.run_to(session, ticket, pack([work.clone()]), look.form.number(), look.kind.number(), path, look.name, look.columns, look.bits(), look.head) == 1
+}
+
+/// The same with rows that are here already. No `rows` means all of them. The answer comes with session 0.
+pub fn write(result: u64, ticket: u64, path: str, look: Look, rows: [u64]) -> bool needs { Engines } {
+    Engines.write(result, ticket, look.form.number(), look.kind.number(), path, look.name, rows, look.columns, look.bits(), look.head) == 1
+}
+
+/// The start of such a file, for the forms that are text.
+pub fn preview(result: u64, look: Look, from: u64, rows: u64) -> str needs { Engines } {
+    text { mut out => Engines.preview(result, look.form.number(), look.kind.number(), look.name, from, rows, look.columns, look.bits(), mut out) }
 }
 
 /// Reads text that C gives in two steps, first how long it is and then the text itself.
@@ -214,6 +274,7 @@ pub fn take() -> Option<Outcome> needs { Engines } {
         open: Engines.number(h, 12) == 1
         more: Engines.number(h, 11) == 1
         command: text { mut out => Engines.text(h, 3, mut out) }
+        written: Engines.number(h, 13)
         handle: h
     })
 }

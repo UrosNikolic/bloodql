@@ -1,0 +1,675 @@
+#include "flow.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+enum { PIECE = 1 << 20 };
+
+bool flow_fail(Flow *f, const char *why) {
+    if (!f->problem) f->problem = copy_text(why);
+    return false;
+}
+
+bool flow_push(Flow *f) {
+    if (f->shown) return true;
+    size_t at = 0;
+    while (at < f->out.len) {
+        ssize_t n = write(f->fd, f->out.data + at, f->out.len - at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            char why[200];
+            snprintf(why, sizeof why, errno == ENOSPC ? "The disk is full." : "The file could not be written. %s.", strerror(errno));
+            return flow_fail(f, why);
+        }
+        at += (size_t)n;
+    }
+    f->written += f->out.len;
+    f->out.len = 0;
+    if (f->seen_bytes) atomic_store(f->seen_bytes, f->written);
+    if (f->seen_rows) atomic_store(f->seen_rows, f->rows);
+    return true;
+}
+
+// ---- what a column holds
+
+static bool begins(const char *text, const char *with) { return strncasecmp(text, with, strlen(with)) == 0; }
+
+int kind_of(const char *type) {
+    for (bool again = true; again;) {
+        again = false;
+        if (begins(type, "nullable(")) { type += 9; again = true; }
+        if (begins(type, "lowcardinality(")) { type += 15; again = true; }
+    }
+    if (strstr(type, "[]") || begins(type, "array(") || begins(type, "map(") || begins(type, "tuple(") || begins(type, "nested(")) return KIND_NESTED;
+    // A long type of ClickHouse comes without what is in it.
+    static const char *const bare[] = { "Array", "Map", "Tuple", "Nested" };
+    for (size_t i = 0; i < sizeof bare / sizeof *bare; i++) if (strcmp(type, bare[i]) == 0) return KIND_NESTED;
+    if (strcasestr(type, "range") || begins(type, "interval") || begins(type, "point")) return KIND_TEXT;
+    if (begins(type, "bool")) return KIND_BOOL;
+    if (strcmp(type, "bit") == 0) return KIND_BITS;
+    if (begins(type, "json")) return KIND_JSON;
+    if (begins(type, "bytea") || begins(type, "blob") || begins(type, "varbinary") || begins(type, "binary")) return KIND_BYTES;
+    if (begins(type, "timestamptz") || begins(type, "timestamp with time zone")) return KIND_MOMENT;
+    if (begins(type, "timestamp") || begins(type, "datetime")) return KIND_STAMP;
+    if (begins(type, "date")) return KIND_DATE;
+    if (begins(type, "float") || begins(type, "double") || begins(type, "real") || begins(type, "bfloat")) return KIND_REAL;
+    if (begins(type, "numeric") || begins(type, "decimal") || begins(type, "int128") || begins(type, "int256") || begins(type, "uint128") || begins(type, "uint256")) return KIND_EXACT;
+    static const char *const whole[] = { "int", "uint", "smallint", "bigint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "year" };
+    for (size_t i = 0; i < sizeof whole / sizeof *whole; i++) if (begins(type, whole[i])) return KIND_WHOLE;
+    return KIND_TEXT;
+}
+
+bool plain_number(const char *p, size_t n) {
+    size_t i = 0, from;
+    if (i < n && p[i] == '-') i++;
+    for (from = i; i < n && isdigit((unsigned char)p[i]); i++) {}
+    if (i == from || (i - from > 1 && p[from] == '0')) return false;
+    if (i < n && p[i] == '.') {
+        for (from = ++i; i < n && isdigit((unsigned char)p[i]); i++) {}
+        if (i == from) return false;
+    }
+    if (i < n && (p[i] == 'e' || p[i] == 'E')) {
+        if (++i < n && (p[i] == '+' || p[i] == '-')) i++;
+        for (from = i; i < n && isdigit((unsigned char)p[i]); i++) {}
+        if (i == from) return false;
+    }
+    return i == n;
+}
+
+static bool digits(const char *p, size_t n, size_t many, int64_t *out) {
+    if (n < many) return false;
+    *out = 0;
+    for (size_t i = 0; i < many; i++) { if (!isdigit((unsigned char)p[i])) return false; *out = *out * 10 + p[i] - '0'; }
+    return true;
+}
+
+bool read_date(const char *p, size_t n, int64_t *days, size_t *used) {
+    int64_t y, m, d;
+    if (n < 10 || !digits(p, n, 4, &y) || p[4] != '-' || !digits(p + 5, n - 5, 2, &m) || p[7] != '-' || !digits(p + 8, n - 8, 2, &d)) return false;
+    static const int long_[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (y < 1 || m < 1 || m > 12 || d < 1 || d > long_[m - 1]) return false;
+    if (m == 2 && d == 29 && (y % 4 || (y % 100 == 0 && y % 400))) return false;
+    int64_t a = m <= 2 ? y - 1 : y, era = a / 400, yoe = a - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    *days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    *used = 10;
+    return true;
+}
+
+bool read_stamp(const char *p, size_t n, int64_t *micros, bool *zone) {
+    int64_t days, h = 0, m = 0, s = 0, part = 0;
+    size_t i;
+    *zone = false;
+    if (!read_date(p, n, &days, &i)) return false;
+    if (i < n) {
+        if ((p[i] != ' ' && p[i] != 'T') || !digits(p + i + 1, n - i - 1, 2, &h)) return false;
+        i += 3;
+        if (i >= n || p[i] != ':' || !digits(p + i + 1, n - i - 1, 2, &m)) return false;
+        i += 3;
+        if (i < n && p[i] == ':') {
+            if (!digits(p + i + 1, n - i - 1, 2, &s)) return false;
+            i += 3;
+            if (i < n && p[i] == '.') {
+                int64_t worth = 100000;
+                size_t from = ++i;
+                for (; i < n && isdigit((unsigned char)p[i]); i++, worth /= 10) {
+                    // More than microseconds would be lost.
+                    if (!worth && p[i] != '0') return false;
+                    part += (p[i] - '0') * worth;
+                }
+                if (i == from) return false;
+            }
+        }
+    }
+    if (h > 24 || m > 59 || s > 60) return false;
+    int64_t off = 0;
+    if (i < n && (p[i] == 'Z' || p[i] == 'z')) { *zone = true; i++; }
+    else if (i < n && (p[i] == '+' || p[i] == '-')) {
+        int64_t oh, om = 0, os = 0, sign = p[i] == '-' ? -1 : 1;
+        if (!digits(p + i + 1, n - i - 1, 2, &oh)) return false;
+        i += 3;
+        if (i < n && p[i] == ':') i++;
+        if (i < n) { if (!digits(p + i, n - i, 2, &om)) return false; i += 2; }
+        if (i < n && p[i] == ':') { if (!digits(p + i + 1, n - i - 1, 2, &os)) return false; i += 3; }
+        off = sign * (oh * 3600 + om * 60 + os);
+        *zone = true;
+    }
+    if (i != n) return false;
+    *micros = ((days * 86400 + h * 3600 + m * 60 + s) - off) * 1000000 + part;
+    return true;
+}
+
+// ---- the forms that are text
+
+static bool sheet_cell(Flow *f, const Cell *c, char apart) {
+    Buf *o = &f->out;
+    if (c->null) return true;
+    // An empty text gets quotes, so it is not taken for a missing one.
+    bool quote = c->len == 0 || isspace((unsigned char)c->data[0]) || isspace((unsigned char)c->data[c->len - 1]);
+    for (size_t i = 0; i < c->len && !quote; i++) { char b = c->data[i]; quote = b == apart || b == '"' || b == '\n' || b == '\r'; }
+    if (!quote) { buf_add(o, c->data, c->len); return true; }
+    buf_add(o, "\"", 1);
+    for (size_t from = 0;;) {
+        const char *at = c->len > from ? memchr(c->data + from, '"', c->len - from) : NULL;
+        size_t to = at ? (size_t)(at - c->data) + 1 : c->len;
+        buf_add(o, c->data + from, to - from);
+        buf_add(o, "\"", 1);
+        if (!at) break;
+        from = to;
+    }
+    return true;
+}
+
+static bool csv_begin(Flow *f, const Result *r) {
+    (void)r;
+    if (f->bare) return true;
+    char apart = f->apart;
+    for (uint32_t i = 0; i < f->columns; i++) {
+        if (i) buf_add(&f->out, &apart, 1);
+        Cell c = { f->names[i], strlen(f->names[i]), false, false };
+        sheet_cell(f, &c, apart);
+    }
+    buf_add(&f->out, "\n", 1);
+    return true;
+}
+
+static bool csv_row(Flow *f, const Result *r) {
+    (void)r;
+    char apart = f->apart;
+    for (uint32_t i = 0; i < f->columns; i++) {
+        if (i) buf_add(&f->out, &apart, 1);
+        // A line with one missing value would be an empty line, which readers skip.
+        if (f->columns == 1 && f->cells[i].null) buf_say(&f->out, "\"\"");
+        else sheet_cell(f, &f->cells[i], apart);
+    }
+    buf_add(&f->out, "\n", 1);
+    return true;
+}
+
+static void json_text(Buf *o, const char *p, size_t n) {
+    static const char hex[] = "0123456789abcdef";
+    buf_add(o, "\"", 1);
+    size_t from = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c >= 32 && c != '"' && c != '\\') continue;
+        buf_add(o, p + from, i - from);
+        from = i + 1;
+        char out[6] = { '\\', (char)c };
+        size_t size = 2;
+        if (c == '\n') out[1] = 'n';
+        else if (c == '\r') out[1] = 'r';
+        else if (c == '\t') out[1] = 't';
+        else if (c < 32) { memcpy(out, "\\u00", 4); out[4] = hex[c >> 4]; out[5] = hex[c & 15]; size = 6; }
+        buf_add(o, out, size);
+    }
+    buf_add(o, p + from, n - from);
+    buf_add(o, "\"", 1);
+}
+
+// Steps over one JSON value, or returns NULL when it is none.
+static const char *json_over(const char *p, const char *end, int deep) {
+    while (p < end && isspace((unsigned char)*p)) p++;
+    if (p >= end || deep > 200) return NULL;
+    if (*p == '"') {
+        for (p++; p < end && *p != '"'; p++) { if ((unsigned char)*p < 32) return NULL; if (*p == '\\' && ++p >= end) return NULL; }
+        return p < end ? p + 1 : NULL;
+    }
+    if (*p == '{' || *p == '[') {
+        char close = *p == '{' ? '}' : ']';
+        p++;
+        while (p < end && isspace((unsigned char)*p)) p++;
+        if (p < end && *p == close) return p + 1;
+        for (;;) {
+            if (close == '}') {
+                while (p < end && isspace((unsigned char)*p)) p++;
+                if (p >= end || *p != '"' || !(p = json_over(p, end, deep + 1))) return NULL;
+                while (p < end && isspace((unsigned char)*p)) p++;
+                if (p >= end || *p++ != ':') return NULL;
+            }
+            if (!(p = json_over(p, end, deep + 1))) return NULL;
+            while (p < end && isspace((unsigned char)*p)) p++;
+            if (p >= end) return NULL;
+            if (*p == close) return p + 1;
+            if (*p++ != ',') return NULL;
+        }
+    }
+    static const char *const words[] = { "true", "false", "null" };
+    for (int i = 0; i < 3; i++) { size_t n = strlen(words[i]); if ((size_t)(end - p) >= n && !memcmp(p, words[i], n)) return p + n; }
+    const char *from = p;
+    while (p < end && strchr("+-.eE0123456789", *p) && *p) p++;
+    return plain_number(from, (size_t)(p - from)) ? p : NULL;
+}
+
+static bool is_json(const char *p, size_t n) {
+    const char *stop = json_over(p, p + n, 0);
+    while (stop && stop < p + n && isspace((unsigned char)*stop)) stop++;
+    return stop == p + n;
+}
+
+bool is_truth(const Cell *c) {
+    return (c->len == 1 && strchr("tf01", c->data[0])) || (c->len == 4 && !memcmp(c->data, "true", 4)) || (c->len == 5 && !memcmp(c->data, "false", 5));
+}
+
+// One word of a list without quotes around it.
+static void list_word(Buf *o, const char *p, size_t n, int kind) {
+    if (n == 4 && strncasecmp(p, "null", 4) == 0) buf_say(o, "null");
+    else if (kind == KIND_BOOL && n == 1 && (*p == 't' || *p == 'f')) buf_say(o, *p == 't' ? "true" : "false");
+    else if ((n == 4 && !memcmp(p, "true", 4)) || (n == 5 && !memcmp(p, "false", 5)) || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(p, n))) buf_add(o, p, n);
+    else json_text(o, p, n);
+}
+
+// The way Postgres writes a list, such as {1,NULL,"a \"b\""}, as JSON.
+static const char *list_of_postgres(Buf *o, const char *p, const char *end, int kind, int deep) {
+    if (p >= end || *p != '{' || deep > 60) return NULL;
+    buf_say(o, "[");
+    if (++p < end && *p == '}') { buf_say(o, "]"); return p + 1; }
+    for (;;) {
+        if (p >= end) return NULL;
+        if (*p == '{') { if (!(p = list_of_postgres(o, p, end, kind, deep + 1))) return NULL; }
+        else if (*p == '"') {
+            Buf one = { 0 };
+            for (p++; p < end && *p != '"'; p++) { if (*p == '\\' && ++p >= end) break; buf_add(&one, p, 1); }
+            if (p >= end) { free(one.data); return NULL; }
+            p++;
+            if (kind == KIND_JSON && is_json(one.data, one.len)) for (size_t i = 0; i < one.len; i++) buf_add(o, one.data[i] == '\n' || one.data[i] == '\r' ? " " : one.data + i, 1);
+            else json_text(o, one.data ? one.data : "", one.len);
+            free(one.data);
+        } else {
+            const char *from = p;
+            while (p < end && *p != ',' && *p != '}') p++;
+            list_word(o, from, (size_t)(p - from), kind);
+        }
+        if (p >= end) return NULL;
+        if (*p == '}') { buf_say(o, "]"); return p + 1; }
+        if (*p++ != ',') return NULL;
+        buf_say(o, ", ");
+    }
+}
+
+// The way ClickHouse writes lists, tuples and maps, such as ['a',NULL], (1,'b') and {'a':1}, as JSON.
+static const char *list_of_clickhouse(Buf *o, const char *p, const char *end, bool name, int deep) {
+    if (p >= end || deep > 60) return NULL;
+    if (*p == '\'') {
+        Buf one = { 0 };
+        for (p++; p < end && *p != '\''; p++) {
+            char c = *p;
+            if (c == '\\') {
+                if (++p >= end) break;
+                c = *p == 'n' ? '\n' : *p == 't' ? '\t' : *p == 'r' ? '\r' : *p == 'b' ? '\b' : *p == 'f' ? '\f' : *p == '0' ? 0 : *p;
+            }
+            buf_add(&one, &c, 1);
+        }
+        if (p < end) json_text(o, one.data ? one.data : "", one.len);
+        free(one.data);
+        return p < end ? p + 1 : NULL;
+    }
+    if (*p == '[' || *p == '(' || *p == '{') {
+        if (name) return NULL;
+        char stop = *p == '[' ? ']' : *p == '(' ? ')' : '}';
+        buf_say(o, stop == '}' ? "{" : "[");
+        for (p++; p < end && *p == ' '; p++) {}
+        while (p < end && *p != stop) {
+            if (!(p = list_of_clickhouse(o, p, end, stop == '}', deep + 1))) return NULL;
+            if (stop == '}') {
+                if (p >= end || *p++ != ':') return NULL;
+                buf_say(o, ": ");
+                if (!(p = list_of_clickhouse(o, p, end, false, deep + 1))) return NULL;
+            }
+            if (p < end && *p == ',') {
+                for (p++; p < end && *p == ' '; p++) {}
+                // A tuple of one value ends with a comma.
+                if (p < end && *p != stop) buf_say(o, ", ");
+            } else if (p >= end || *p != stop) return NULL;
+        }
+        if (p >= end) return NULL;
+        buf_say(o, stop == '}' ? "}" : "]");
+        return p + 1;
+    }
+    const char *from = p;
+    while (p < end && !strchr(",:])}", *p)) p++;
+    if (p == from) return NULL;
+    if (name) json_text(o, from, (size_t)(p - from)); else list_word(o, from, (size_t)(p - from), KIND_EXACT);
+    return p;
+}
+
+// Whether a list could be written as one of JSON. What cannot be read that way stays text.
+static bool json_list(Buf *o, const char *p, size_t n, const char *type) {
+    size_t before = o->len;
+    const char *end = p + n, *stop;
+    if (*p == '{' && strstr(type, "[]")) {
+        char base[64];
+        snprintf(base, sizeof base, "%s", type);
+        *strstr(base, "[") = 0;
+        stop = list_of_postgres(o, p, end, kind_of(base), 0);
+    } else stop = strstr(type, "[]") ? NULL : list_of_clickhouse(o, p, end, false, 0);
+    if (stop == end) return true;
+    o->len = before;
+    return false;
+}
+
+static void json_cell(Buf *o, const Cell *c, int kind, const char *type) {
+    if (c->null) buf_say(o, "null");
+    else if (kind == KIND_NESTED && c->len && json_list(o, c->data, c->len, type)) return;
+    else if ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len)) buf_add(o, c->data, c->len);
+    else if (kind == KIND_BOOL && is_truth(c)) buf_say(o, c->data[0] == 't' || c->data[0] == '1' ? "true" : "false");
+    else if (c->raw && plain_number(c->data, c->len)) buf_add(o, c->data, c->len);
+    else if (kind == KIND_JSON && is_json(c->data, c->len)) {
+        // One line stays one line.
+        for (size_t i = 0; i < c->len; i++) { char b = c->data[i]; buf_add(o, b == '\n' || b == '\r' ? " " : &b, 1); }
+    } else json_text(o, c->data, c->len);
+}
+
+typedef struct { Buf *keys; } Json;
+
+static bool json_begin(Flow *f, const Result *r) {
+    (void)r;
+    Json *j = calloc(1, sizeof *j);
+    if (!j || !(j->keys = calloc(f->columns ? f->columns : 1, sizeof *j->keys))) abort();
+    f->own = j;
+    for (uint32_t i = 0; i < f->columns; i++) {
+        // Two columns of one name would become one value.
+        int twins = 1;
+        for (uint32_t k = 0; k < i; k++) twins += strcmp(f->names[k], f->names[i]) == 0;
+        size_t n = strlen(f->names[i]) + 16;
+        char *name = malloc(n);
+        if (!name) abort();
+        if (twins > 1) snprintf(name, n, "%s_%d", f->names[i], twins); else snprintf(name, n, "%s", f->names[i]);
+        buf_say(&j->keys[i], i ? ", " : "{");
+        json_text(&j->keys[i], name, strlen(name));
+        buf_say(&j->keys[i], ": ");
+        free(name);
+    }
+    if (f->which == FORM_JSON) buf_say(&f->out, "[");
+    return true;
+}
+
+static bool json_row(Flow *f, const Result *r) {
+    (void)r;
+    Json *j = f->own;
+    if (f->which == FORM_JSON) buf_say(&f->out, f->rows ? ",\n  " : "\n  ");
+    for (uint32_t i = 0; i < f->columns; i++) {
+        buf_add(&f->out, j->keys[i].data, j->keys[i].len);
+        json_cell(&f->out, &f->cells[i], f->kinds[i], f->types[i]);
+    }
+    buf_say(&f->out, f->which == FORM_JSON ? "}" : "}\n");
+    return true;
+}
+
+static bool json_end(Flow *f, const Result *r) {
+    (void)r;
+    if (f->which == FORM_JSON) buf_say(&f->out, f->rows ? "\n]\n" : "]\n");
+    return true;
+}
+
+static void json_drop(Flow *f) {
+    Json *j = f->own;
+    if (!j) return;
+    for (uint32_t i = 0; i < f->columns; i++) free(j->keys[i].data);
+    free(j->keys);
+    free(j);
+    f->own = NULL;
+}
+
+static void mark_cell(Buf *o, const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == '|') buf_say(o, "\\|");
+        else if (p[i] == '\n') buf_say(o, "<br>");
+        else if (p[i] != '\r') buf_add(o, p + i, 1);
+    }
+}
+
+static bool mark_begin(Flow *f, const Result *r) {
+    (void)r;
+    for (uint32_t i = 0; i < f->columns; i++) { buf_say(&f->out, "| "); mark_cell(&f->out, f->names[i], strlen(f->names[i])); buf_say(&f->out, " "); }
+    buf_say(&f->out, "|\n");
+    for (uint32_t i = 0; i < f->columns; i++) buf_say(&f->out, f->kinds[i] == KIND_WHOLE || f->kinds[i] == KIND_REAL || f->kinds[i] == KIND_EXACT ? "| ---: " : "| --- ");
+    buf_say(&f->out, "|\n");
+    return true;
+}
+
+static bool mark_row(Flow *f, const Result *r) {
+    (void)r;
+    for (uint32_t i = 0; i < f->columns; i++) { buf_say(&f->out, "| "); if (!f->cells[i].null) mark_cell(&f->out, f->cells[i].data, f->cells[i].len); buf_say(&f->out, " "); }
+    buf_say(&f->out, "|\n");
+    return true;
+}
+
+static void sql_name(Buf *o, const char *name, char engine) {
+    char quote = engine == 'm' || engine == 'c' ? '`' : '"';
+    buf_add(o, &quote, 1);
+    for (; *name; name++) {
+        if (*name == quote) buf_add(o, engine == 'c' ? "\\" : &quote, 1);
+        if (*name == '\\' && engine == 'c') buf_add(o, "\\", 1);
+        buf_add(o, name, 1);
+    }
+    buf_add(o, &quote, 1);
+}
+
+static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
+    if (c->null) { buf_say(o, "null"); return; }
+    // The ways to write no bytes and no end, which have no literal of their own.
+    if (c->raw && engine == 'm' && c->len == 2) { buf_say(o, "''"); return; }
+    if (c->raw && engine == 's' && c->len >= 3 && !strncasecmp(c->data + c->len - 3, "inf", 3)) { buf_say(o, c->data[0] == '-' ? "-9e999" : "9e999"); return; }
+    if (c->raw || (kind == KIND_NESTED && engine == 'c') || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len))) {
+        buf_add(o, c->data, c->len);
+        return;
+    }
+    bool slashes = engine == 'm' || engine == 'c';
+    buf_say(o, kind == KIND_BITS && engine == 'm' ? "b'" : "'");
+    for (size_t i = 0; i < c->len; i++) {
+        char b = c->data[i];
+        if (b == '\'') buf_add(o, "'", 1);
+        if (b == '\\' && slashes) buf_add(o, "\\", 1);
+        buf_add(o, &b, 1);
+    }
+    buf_add(o, "'", 1);
+}
+
+static bool sql_begin(Flow *f, const Result *r) { (void)r; if (f->head) buf_say(&f->out, f->head); return true; }
+
+static bool sql_row(Flow *f, const Result *r) {
+    (void)r;
+    Buf *o = &f->out;
+    if (f->rows % 500 == 0) {
+        if (f->rows) buf_say(o, ";\n");
+        buf_say(o, "insert into ");
+        buf_say(o, f->name);
+        buf_say(o, " (");
+        for (uint32_t i = 0; i < f->columns; i++) { if (i) buf_say(o, ", "); sql_name(o, f->names[i], f->engine); }
+        buf_say(o, ") values\n");
+    } else buf_say(o, ",\n");
+    buf_say(o, "  (");
+    for (uint32_t i = 0; i < f->columns; i++) { if (i) buf_say(o, ", "); sql_cell(o, &f->cells[i], f->kinds[i], f->engine); }
+    buf_say(o, ")");
+    return true;
+}
+
+static bool sql_end(Flow *f, const Result *r) { (void)r; if (f->rows) buf_say(&f->out, ";\n"); return true; }
+
+static const Form csv_form = { csv_begin, csv_row, NULL, NULL }, json_form = { json_begin, json_row, json_end, json_drop },
+    mark_form = { mark_begin, mark_row, NULL, NULL }, sql_form = { sql_begin, sql_row, sql_end, NULL };
+
+// ---- the way through
+
+Flow *flow_new(uint32_t which, char engine, const char *path, const char *name) {
+    static const Form *const forms[FORMS] = { &csv_form, &csv_form, &json_form, &json_form, &mark_form, &sql_form, &sheet_form, &parquet_form };
+    if (which >= FORMS) return NULL;
+    Flow *f = calloc(1, sizeof *f);
+    if (!f) abort();
+    f->form = forms[which];
+    f->which = which;
+    f->engine = engine;
+    f->apart = which == FORM_TSV ? '\t' : ',';
+    f->path = copy_text(path);
+    f->name = copy_text(name);
+    f->fd = -1;
+    size_t n = strlen(path) + 8;
+    f->part = malloc(n);
+    if (!f->part) abort();
+    snprintf(f->part, n, "%s.part", path);
+    return f;
+}
+
+static void forget(Flow *f) {
+    if (f->own && f->form->drop) f->form->drop(f);
+    f->own = NULL;
+    for (uint32_t i = 0; i < f->columns; i++) { free(f->names[i]); free(f->types[i]); }
+    free(f->names);
+    free(f->types);
+    free(f->cells);
+    free(f->starts);
+    free(f->kinds);
+    f->names = f->types = NULL;
+    f->cells = NULL;
+    f->starts = NULL;
+    f->kinds = NULL;
+    f->out.len = f->row.len = 0;
+    f->rows = f->written = 0;
+    f->columns = 0;
+}
+
+void flow_free(Flow *f) {
+    if (!f) return;
+    forget(f);
+    if (f->fd >= 0 && !f->shown) { close(f->fd); unlink(f->part); }
+    free(f->out.data);
+    free(f->row.data);
+    free(f->coming);
+    free(f->path);
+    free(f->part);
+    free(f->name);
+    free(f->problem);
+    free(f->note);
+    free(f->pick);
+    free(f->head);
+    free(f);
+}
+
+void flow_pick(Flow *f, const uint32_t *columns, size_t n) {
+    if (!n) return;
+    f->pick = malloc(n * sizeof *f->pick);
+    if (!f->pick) abort();
+    memcpy(f->pick, columns, n * sizeof *f->pick);
+    f->picks = (uint32_t)n;
+}
+
+void flow_columns(Flow *f, uint32_t columns) {
+    forget(f);
+    // Every column comes in, and those that were picked go out.
+    size_t n = columns ? columns : 1;
+    f->starts = calloc(n, sizeof *f->starts);
+    f->coming = realloc(f->coming, n * sizeof *f->coming);
+    f->columns = f->pick ? f->picks : columns;
+    n = f->columns ? f->columns : 1;
+    f->cells = calloc(n, sizeof *f->cells);
+    f->kinds = calloc(n, 1);
+    f->names = calloc(n, sizeof *f->names);
+    f->types = calloc(n, sizeof *f->types);
+    if (!f->cells || !f->starts || !f->kinds || !f->coming || !f->names || !f->types) abort();
+    if (f->fd >= 0 && !f->shown) close(f->fd);
+    f->fd = -1;
+}
+
+// The types are only known once the first row is there, or none came at all.
+static bool begin(Flow *f, const Result *r) {
+    for (uint32_t i = 0; i < f->columns; i++) {
+        uint32_t at = f->pick ? f->pick[i] : i;
+        if (at >= r->columns) return flow_fail(f, "The columns are not the ones they were.");
+        f->names[i] = copy_text(r->names[at]);
+        f->types[i] = copy_text(r->types[at]);
+        f->kinds[i] = (uint8_t)kind_of(f->types[i]);
+    }
+    if (f->shown) { f->fd = 0; return !f->form->begin || f->form->begin(f, r); }
+    f->fd = open(f->part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (f->fd < 0) {
+        char why[300];
+        snprintf(why, sizeof why, "The file could not be made. %s.", strerror(errno));
+        return flow_fail(f, why);
+    }
+    return !f->form->begin || f->form->begin(f, r);
+}
+
+void flow_value(Flow *f, Result *r, const char *data, size_t len, bool null) {
+    uint32_t i = r->filled;
+    f->starts[i] = f->row.len;
+    f->coming[i] = (Cell){ NULL, null ? 0 : len, null, r->raw };
+    r->raw = false;
+    if (!null) buf_add(&f->row, data, len);
+    // Something to point at, even when the text is empty.
+    buf_add(&f->row, "", 1);
+    if (++r->filled < r->columns) return;
+    r->filled = 0;
+    for (uint32_t k = 0; k < f->columns; k++) {
+        uint32_t at = f->pick ? f->pick[k] : k;
+        if (at >= r->columns) { flow_fail(f, "The columns are not the ones they were."); break; }
+        f->cells[k] = f->coming[at];
+        f->cells[k].data = f->row.data + f->starts[at];
+    }
+    bool ok = !f->problem && (f->fd >= 0 || begin(f, r)) && f->form->row(f, r);
+    f->row.len = 0;
+    f->rows++;
+    r->rows++;
+    if (ok && f->out.len >= PIECE) ok = flow_push(f);
+    if (!ok) r->truncated = true;
+}
+
+static bool same(const char *a, const char *b) {
+    struct stat x, y;
+    return stat(a, &x) == 0 && stat(b, &y) == 0 && x.st_ino == y.st_ino && x.st_dev == y.st_dev;
+}
+
+// Gives the finished file its name. One that appeared there meanwhile is left alone.
+static bool settle(Flow *f) {
+    const char *slash = strrchr(f->path, '/'), *dot = strrchr(f->path, '.');
+    size_t head = dot && dot > slash + 1 ? (size_t)(dot - f->path) : strlen(f->path), n = strlen(f->path) + 16;
+    char *path = malloc(n);
+    if (!path) abort();
+    for (int i = 1; i < 1000; i++) {
+        if (i == 1) snprintf(path, n, "%s", f->path);
+        else snprintf(path, n, "%.*s %d%s", (int)head, f->path, i, f->path + head);
+        bool there = link(f->part, path) != 0 && errno == EEXIST;
+        if (there) continue;
+        // Some disks have no second names for a file. Then it is looked for first.
+        bool ok = same(f->part, path) ? unlink(f->part) == 0 : access(path, F_OK) != 0 && rename(f->part, path) == 0;
+        if (!ok) break;
+        free(f->path);
+        f->path = path;
+        return true;
+    }
+    free(path);
+    return flow_fail(f, "The file could not get its name.");
+}
+
+void flow_end(Flow *f, Result *r) {
+    bool ok = r->status == BQL_OK && !f->problem;
+    if (ok && !r->columns) ok = flow_fail(f, "This statement gave no rows to write.");
+    ok = ok && (f->fd >= 0 || begin(f, r)) && (!f->form->end || f->form->end(f, r)) && flow_push(f);
+    if (ok && fsync(f->fd) != 0) ok = flow_fail(f, "The file could not be written to the disk.");
+    if (f->fd >= 0) {
+        close(f->fd);
+        f->fd = -1;
+        if (!ok || !settle(f)) { ok = false; unlink(f->part); }
+    }
+    r->affected = f->rows;
+    r->written = f->written;
+    r->rows = 0;
+    r->filled = 0;
+    r->truncated = false;
+    if (f->problem && r->status == BQL_OK) result_fail(r, BQL_ERROR, f->problem);
+    if (!ok) return;
+    free(r->command);
+    r->command = copy_text(f->path);
+    if (f->note) { free(r->hint); r->hint = copy_text(f->note); }
+}
+
+void flow_show(Flow *f, Result *r) {
+    if (f->fd < 0 && !begin(f, r)) return;
+    if (f->form->end) f->form->end(f, r);
+}

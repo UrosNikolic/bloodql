@@ -1,0 +1,199 @@
+/// Work that takes its time and goes on whatever is on screen, such as writing millions of rows to a file.
+/// Each one has a session of its own, so nobody waits for it, and a card in the corner that says how far it is.
+namespace bloodql
+
+@derive(Copy, Eq, Show)
+pub enum JobState { Going, Stopping, Done, Failed }
+
+pub struct Job {
+    id: u64
+    /// The session it runs in, or zero for rows that were here already, and the ticket of its answer.
+    session: u64 = 0
+    ticket: u64
+    state: JobState = .Going
+    /// What it is about, such as the name of the table, and where the file will be.
+    name: str
+    path: str
+    /// How many rows are written, how many there may be, and how large the file is.
+    rows: u64 = 0
+    whole: Option<u64> = .None
+    bytes: u64 = 0
+    began: i64
+    micros: u64 = 0
+    /// Why it failed, or what is not quite as in the database.
+    note: str = ""
+    /// Its card goes away by itself, and is already on its way.
+    leaves: bool = false
+}
+
+/// Something that ran longer than this is told by the system too, since nobody watches it that long.
+const LONG_JOB: u64 = 10_000_000
+
+/// How many cards show at once.
+const MOST_CARDS: u64 = 3
+
+fn jobs_going(s: State) -> u64 { let n = 0u64; for j in s.jobs { if j.state == .Going || j.state == .Stopping { n += 1 } }; n }
+
+priv fn kept_jobs(s: State) -> Vec<Job> { let out: Vec<Job> = []; for j in s.jobs { if !j.leaves { out.push(j.clone()) } }; out }
+
+fn add_job(mut s: State, session: u64, ticket: u64, name: str, path: str, whole: Option<u64>) needs { std.sys.Clock } {
+    // What was finished has been seen by whoever starts the next one.
+    s.jobs = kept_jobs(s)
+    s.job_ids += 1
+    // Quitting asks again for work that began after the last time.
+    s.quit_twice = false
+    s.jobs.push(Job { id: s.job_ids, session, ticket, name: name.clone(), path: path.clone(), whole, began: std.sys.Clock.wall().ns })
+}
+
+/// Looks how far everything is.
+fn look_at_jobs(mut s: State) needs { bloodql.db.Engines } {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].session == 0 || s.jobs[i].state != .Going { continue }
+        s.jobs[i].rows = bloodql.db.Engines.seen(s.jobs[i].session, 0)
+        s.jobs[i].bytes = bloodql.db.Engines.seen(s.jobs[i].session, 1)
+    }
+}
+
+/// Whether an answer belongs to one of them.
+fn job_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].ticket != done.ticket || s.jobs[i].session != done.session || (s.jobs[i].state != .Going && s.jobs[i].state != .Stopping) { continue }
+        if done.session != 0 { bloodql.db.Engines.close(done.session) }
+        s.jobs[i].micros = done.micros
+        // What was stopped has nothing more to say.
+        if done.status == .Stopped { let _ = s.jobs.remove(i) catch { _ => return true }; tell(mut s, "Stopped, and nothing is left of the file"); return true }
+        if done.status == .Ok {
+            s.jobs[i].state = .Done
+            s.jobs[i].rows = done.affected
+            s.jobs[i].bytes = done.written
+            s.jobs[i].path = done.command.clone()
+            s.jobs[i].note = done.failure.hint.clone()
+        } else {
+            s.jobs[i].state = .Failed
+            s.jobs[i].note = done.failure.message.clone()
+        }
+        if done.micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), job_words(s.jobs[i])) }
+        return true
+    }
+    false
+}
+
+fn stop_job(mut s: State, id: u64) needs { bloodql.db.Engines } {
+    for i in 0..s.jobs.len() { if s.jobs[i].id == id && s.jobs[i].state == .Going && s.jobs[i].session != 0 {
+        s.jobs[i].state = .Stopping
+        bloodql.db.Engines.cancel(s.jobs[i].session, s.jobs[i].ticket)
+    } }
+}
+
+/// The window closes, so what is not finished ends here and leaves nothing.
+fn end_jobs(s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    for j in s.jobs {
+        if j.state != .Going && j.state != .Stopping { continue }
+        if j.session != 0 { bloodql.db.Engines.cancel(j.session, j.ticket) }
+        std.sys.Fs.remove("${j.path}.part") catch { _ => () }
+    }
+}
+
+fn close_job(mut s: State, id: u64) { for i in 0..s.jobs.len() { if s.jobs[i].id == id { let _ = s.jobs.remove(i) catch { _ => return }; return } } }
+
+fn size_text(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 1_000_000 { return "${bytes / 1000} KB" }
+    let (one, tenth) = if bytes < 1_000_000_000 { (bytes / 1_000_000, bytes / 100_000 % 10) } else { (bytes / 1_000_000_000, bytes / 100_000_000 % 10) }
+    "$one${if one < 10 && tenth > 0 { ".$tenth" } else { "" }} ${if bytes < 1_000_000_000 { "MB" } else { "GB" }}"
+}
+
+/// How long something took, for what can take minutes.
+fn took_long(micros: u64) -> str {
+    if micros < 1_000_000 { return took(micros) }
+    let s = micros / 1_000_000
+    if s < 10 { return "$s.${micros / 100_000 % 10} s" }
+    if s < 60 { return "$s s" }
+    "${s / 60} min${if s % 60 > 0 { " ${s % 60} s" } else { "" }}"
+}
+
+priv fn last_part(path: str) -> str { let parts = std.text.split(path, "/"); parts[parts.len() - 1].clone() }
+
+fn job_title(j: Job) -> str {
+    match j.state { .Going => "Exporting ${j.name}", .Stopping => "Stopping", .Done => last_part(j.path), .Failed => "${j.name} was not exported" }
+}
+
+fn job_words(j: Job) -> str {
+    if j.state == .Failed { return j.note.clone() }
+    let rows = rows_text(j.rows)
+    if j.state != .Done { return if j.rows == 0 { "Waiting for the first rows" } else { "$rows, ${size_text(j.bytes)}" } }
+    "$rows, ${size_text(j.bytes)} in ${took_long(j.micros)}"
+}
+
+/// How far it is, from 0 to 1. A guess of the number of rows can be too low, so it never looks finished before it is.
+fn job_part(j: Job) -> Option<f32> {
+    let .Some(all) = j.whole else { return .None }
+    if j.state != .Going || all == 0 || j.rows == 0 { return .None }
+    .Some(std.num.min<f32>(j.rows.to_f32() / all.to_f32(), 0.97))
+}
+
+/// A button on something that is raised, where the usual border could not be seen.
+priv fn card_button(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, name: str, move msg: Msg) {
+    let box = v.style(ui.Style { hover_bg: .Some(t.lift()), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let label = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    v.row(key, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: box }) { mut v => v.on_click(move msg); v.text("name", name, label) }
+}
+
+fn job_cards(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 9.0, clip_children: true, cursor: .Some(.Default), fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 12.5, bloodql.theme.SANS, t.red)
+    let small = v.style(ui.Style { hover_bg: .Some(t.lift()), radius: 5.0, cursor: .Some(.Pointer) })
+    let track = v.style(ui.Style { bg: .Some(t.line) })
+    let run = v.style(ui.Style { bg: .Some(t.blue) })
+    let from = if s.jobs.len() > MOST_CARDS { s.jobs.len() - MOST_CARDS } else { 0 }
+    v.col("jobs-place", ui.Box { h: .Fill, align: .End, justify: .End, gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 18.0, bottom: 52.0 } }) { mut v =>
+        for i in from..s.jobs.len() {
+            let j: view Job = s.jobs[i]
+            let id = j.id
+            let going = j.state == .Going || j.state == .Stopping
+            v.col_at("job", id, ui.Box { w: fixed(340.0), h: .Hug, style: box }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { left: 14.0, top: 11.0, right: 9.0, bottom: if j.state == .Done { 8.0 } else { 13.0 } } }) { mut v =>
+                    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        line(mut v, "title", bloodql.board.fit(job_title(j), 270.0, 13.0, 1), name)
+                        v.text_box("about", job_words(j), .Fill, .Hug, if j.state == .Failed { red } else { quiet })
+                        if j.state == .Done { line(mut v, "folder", bloodql.board.fit(short_path(bloodql.store.parent(j.path), s.home), 290.0, 12.5, 1), quiet) }
+                        if j.state == .Done && j.note != "" { v.text_box("note", j.note, .Fill, .Hug, quiet) }
+                    }
+                    if j.session != 0 || !going { v.row("close", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                        v.on_click(if going { .JobStop(id) } else { .JobClose(id) })
+                        bloodql.icons.draw(mut v, "icon", if going { .Stop } else { .Close }, 12.0, t.mid)
+                    } }
+                }
+                if j.state == .Done {
+                    v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
+                        card_button(mut v, t, "show", "Show the file", .JobShow(id))
+                        card_button(mut v, t, "copy", "Copy path", .JobPath(id))
+                    }
+                }
+                if job_part(j) is .Some(part) {
+                    v.row("track", ui.Box { h: fixed(2.0), style: track }) { mut v => v.rect("run", ui.Box { w: fixed(340.0 * part), h: fixed(2.0), style: run }) }
+                }
+            }
+        }
+    }
+}
+
+test "JOB-01 a job says how far it is and never looks finished too early" {
+    let j = Job { id: 1, session: 4, ticket: 2, name: "orders", path: "/home/me/Downloads/orders.csv", began: 0, whole: .Some(1000) }
+    assert job_title(j) == "Exporting orders" && job_words(j) == "Waiting for the first rows" && job_part(j) is .None
+    j.rows = 500
+    j.bytes = 12_345
+    assert job_words(j) == "500 rows, 12 KB" && job_part(j) == .Some(0.5)
+    // The database only guessed how many there are.
+    j.rows = 1500
+    assert job_part(j) == .Some(0.97)
+    j.state = .Done
+    j.micros = 2_300_000
+    j.bytes = 3_400_000
+    assert job_title(j) == "orders.csv" && job_words(j) == "1,500 rows, 3.4 MB in 2.3 s" && job_part(j) is .None
+    assert took_long(61_000_000) == "1 min 1 s" && took_long(120_000_000) == "2 min" && took_long(42_900_000) == "42 s" && took_long(900) == "under 1 ms"
+    assert size_text(999) == "999 B" && size_text(1_500_000_000) == "1.5 GB" && size_text(42_000_000) == "42 MB"
+}

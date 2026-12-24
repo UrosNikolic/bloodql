@@ -126,7 +126,9 @@ static const char *type_name(Oid oid) {
     case 16: return "bool"; case 17: return "bytea"; case 18: return "char"; case 19: return "name"; case 20: return "int8";
     case 21: return "int2"; case 23: return "int4"; case 25: return "text"; case 26: return "oid"; case 114: return "json";
     case 142: return "xml"; case 600: return "point"; case 700: return "float4"; case 701: return "float8"; case 790: return "money";
-    case 829: return "macaddr"; case 650: return "cidr"; case 869: return "inet"; case 1000: return "bool[]"; case 1005: return "int2[]";
+    case 829: return "macaddr"; case 650: return "cidr"; case 869: return "inet"; case 1000: return "bool[]"; case 1182: return "date[]"; case 1115: return "timestamp[]"; case 1185: return "timestamptz[]";
+    case 1021: return "float4[]"; case 1022: return "float8[]"; case 1001: return "bytea[]"; case 199: return "json[]"; case 1003: return "name[]";
+    case 1014: return "char[]"; case 1183: return "time[]"; case 1187: return "interval[]"; case 1041: return "inet[]"; case 1005: return "int2[]";
     case 1007: return "int4[]"; case 1009: return "text[]"; case 1015: return "varchar[]"; case 1016: return "int8[]";
     case 1042: return "bpchar"; case 1043: return "varchar"; case 1082: return "date"; case 1083: return "time";
     case 1114: return "timestamp"; case 1184: return "timestamptz"; case 1186: return "interval"; case 1231: return "numeric[]";
@@ -172,6 +174,14 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
                     r->names[i] = copy_text(PQfname(res, i));
                     r->type_ids[i] = PQftype(res, i);
                     r->types[i] = copy_text(type_name(PQftype(res, i)));
+                    int room = PQfmod(res, i) - 4, digits = room >> 16 & 0xffff, scale = room & 0x7ff;
+                    if (r->flow && PQftype(res, i) == 1700 && room >= 0 && scale <= digits) {
+                        // A file wants to know how large the numbers can be.
+                        char sized[40];
+                        snprintf(sized, sizeof sized, "numeric(%d,%d)", digits, scale);
+                        free(r->types[i]);
+                        r->types[i] = copy_text(sized);
+                    }
                     r->table_ids[i] = PQftable(res, i);
                     r->table_columns[i] = (uint32_t)PQftablecol(res, i);
                 }

@@ -46,6 +46,11 @@ typedef struct Result {
     uint32_t *order;
     // The answer that a comparison was made from, which it owns.
     struct Result *source;
+    // Where the values go instead of into `text`, and whether the next one is written in SQL as it is.
+    struct Flow *flow;
+    bool raw;
+    // How many bytes a file got.
+    uint64_t written;
 } Result;
 
 typedef struct {
@@ -63,6 +68,8 @@ typedef struct Request {
     uint64_t max_rows;
     Statement *list;
     char *block;
+    // The file that the rows go to, or null.
+    struct Flow *flow;
 } Request;
 
 typedef struct Session Session;
@@ -99,6 +106,8 @@ struct Session {
     uint64_t running;
     // When the statement that runs now began.
     uint64_t began;
+    // How far writing a file has come, for the window to look at.
+    _Atomic uint64_t seen_rows, seen_bytes;
 };
 
 extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine;

@@ -1,0 +1,373 @@
+/// The sheet that asks how rows leave for a file. What it shows is how the file will really look.
+namespace bloodql
+
+/// Which rows. `Again` runs the query once more to get those that were left out.
+@derive(Copy, Eq, Show)
+pub enum Which { Whole, Match, Marked, Again, Here }
+
+pub struct Send {
+    name: str
+    /// Rows of a table, or the answer of a query.
+    table: bool
+    ways: Vec<Which>
+    way: u64 = 0
+    look: bloodql.db.Look
+    /// Which columns are left out.
+    off: Vec<bool>
+    /// The rows that were marked, as the first and the last.
+    marked: Option<(u64, u64)> = .None
+    path: str
+    /// How the file begins, and what that was made from.
+    sample: str = ""
+    sample_of: str = ""
+    /// For a file that is no text, the first rows as a small table with the names on top.
+    cells: Vec<Vec<str>> = []
+    /// How far the sample is moved, in letters and in lines.
+    across: f32 = 0.0
+    down: f32 = 0.0
+    problem: str = ""
+}
+
+const SEPARATORS: [(str, u8); 4] = [("Comma", ','), ("Semicolon", ';'), ("Tab", '\t'), ("Pipe", '|')]
+
+/// How wide a letter of the sample is, and how high a line.
+const SAMPLE_LETTER: f32 = 7.2
+/// How many letters of a value the small table shows.
+const CELL_LETTERS: u64 = 16
+const SAMPLE_LINE: f32 = 19.0
+
+/// Some letters of a line, beginning further right.
+fn letters_from(text: str, skip: u64, most: u64) -> str {
+    let out = ""
+    let at = 0u64
+    for c in text.chars() {
+        if at >= skip + most { break }
+        if at >= skip { if c == '\t' { out.push(" ") } else { out.push_char(c) } }
+        at += 1
+    }
+    if out == "" { " " } else { out }
+}
+
+fn send_wheel(mut s: State, dx: f32, dy: f32) {
+    let .Some(old) = s.send else { return }
+    let m = old.clone()
+    let widest = m.cells.len() * CELL_LETTERS
+    let lines = std.text.split(m.sample, "\n")
+    for one in lines { let n = bloodql.editor.letters(one, 0, one.len()); if n > widest { widest = n } }
+    // The last letters and lines can come well into view, and no further.
+    m.across = std.f32.clamp(m.across + dx / SAMPLE_LETTER, 0.0, std.f32.max(widest.to_f32() - 40.0, 0.0))
+    m.down = std.f32.clamp(m.down + dy / SAMPLE_LINE, 0.0, std.f32.max(lines.len().to_f32() - 5.0, 0.0))
+    s.send = .Some(move m)
+}
+
+/// How many rows the sample shows.
+const SAMPLE_ROWS: u64 = 12
+
+fn can_send(s: State) -> bool { s.grid.columns.len() > 0 && s.session != 0 && (s.screen == .Data && s.table is .Some(_) && s.problem == "" || s.screen == .Queries && s.grid.handle != 0) }
+
+/// The statement behind the answer on screen.
+priv fn answer_sql(s: State) -> str { if s.answers.len() > 0 && s.seen < s.answers.len() { s.answers[s.seen].sql.clone() } else if s.running.len() > 0 { s.running[0].clone() } else { "" } }
+
+fn open_send(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    if !can_send(s) { return }
+    let kind = kind_of(s)
+    let table = s.screen == .Data
+    let name = if table { match s.table { .Some(i) => s.has.objects[i].name.clone(), .None => "" } } else if s.prefs.query != "" { bloodql.library.split_name(s.prefs.query).1 } else if s.grid.origin.table != "" { s.grid.origin.table.clone() } else { "result" }
+    let ways: Vec<Which> = []
+    let marked: Option<(u64, u64)> = .None
+    if span_of(s) is .Some((from, to, _, _)) { if to > from && to < s.grid.rows { marked = .Some((from, to)) } }
+    if marked is .Some(_) { ways.push(.Marked) }
+    if table { if s.filtered != "" { ways.push(.Match) }; ways.push(.Whole) } else {
+        if s.grid.more && !s.writes && !s.uncommitted && s.grid.compared is .None && s.shows.face != .Plan && answer_sql(s) != "" { ways.push(.Again) }
+        ways.push(.Here)
+    }
+    let form = bloodql.db.File.Csv
+    for f in bloodql.db.FILES { if f.ending() == s.prefs.export { form = f } }
+    let into = if table { open_path(s) } else if s.grid.origin.path != "" { s.grid.origin.path.clone() } else { bloodql.catalog.easy_name(kind, name) }
+    let off: Vec<bool> = std.Vec.filled(s.grid.columns.len(), false)
+    // Columns that were selected are the ones somebody wants.
+    if span_of(s) is .Some((_, _, left, right)) { if marked is .Some(_) { for i in 0..off.len() { off[i] = i < left || i > right } } }
+    let apart = ','
+    for (name, letter) in SEPARATORS { if std.text.lower(name) == s.prefs.export_apart { apart = letter } }
+    s.pop = .None
+    s.send = .Some(Send { name: name.clone(), table, ways: move ways, look: bloodql.db.Look { form, kind, name: into, apart, names: s.prefs.export_names }, off: move off, marked, path: "${short_path(if s.prefs.export_folder != "" && (std.sys.Fs.exists(s.prefs.export_folder) catch { _ => false }) { s.prefs.export_folder.clone() } else { s.saves.clone() }, s.home)}/${bloodql.board.file_name(name)}.${form.ending()}" })
+    show_sample(mut s)
+}
+
+priv fn columns_of(m: Send) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let all = true
+    for i in 0..m.off.len() { if m.off[i] { all = false } else { out.push(i.to_u32()) } }
+    if all { [] } else { out }
+}
+
+/// Changes what is asked for, and shows it.
+fn change_send(mut s: State, change: |mut Send| -> ()) needs { bloodql.db.Engines } {
+    let .Some(old) = s.send else { return }
+    let m = old.clone()
+    m.problem = ""
+    change(mut m)
+    s.send = .Some(move m)
+    show_sample(mut s)
+}
+
+/// Reads the sample again when something it depends on changed.
+fn show_sample(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(m) = s.send else { return }
+    let look = m.look.clone()
+    look.columns = columns_of(m)
+    let of = "${s.grid.handle} ${s.grid.rows > 0} ${look.form.name()} ${look.apart} ${look.names} ${m.ways[m.way] == .Marked} ${look.columns.len()}"
+    for c in look.columns { of.push(" $c") }
+    if of == m.sample_of { return }
+    let new = m.clone()
+    // Another format looks different, so it is read from its start.
+    if !std.text.starts_with(m.sample_of, "${s.grid.handle} ${s.grid.rows > 0} ${look.form.name()} ") { new.across = 0.0; new.down = 0.0 }
+    new.sample_of = move of
+    // Selected rows are shown from the first of them.
+    let (from, count) = if m.ways[m.way] == .Marked { match m.marked { .Some((a, b)) => (a, std.num.min<u64>(b - a + 1, SAMPLE_ROWS)), .None => (0u64, SAMPLE_ROWS) } } else { (0u64, SAMPLE_ROWS) }
+    let none = s.grid.handle == 0 || !std.Vec.contains(m.off, false)
+    new.sample = if none { "" } else { bloodql.db.preview(s.grid.handle, look, from, count) }
+    new.cells = []
+    if !none && (look.form == .Excel || look.form == .Parquet) {
+        for i in 0..std.num.min<u64>(m.off.len(), s.grid.columns.len()) {
+            if m.off[i] { continue }
+            let one: Vec<str> = [s.grid.columns[i].name.clone()]
+            for r in from..std.num.min<u64>(from + count, s.grid.rows) { one.push(bloodql.grid.line(s.grid.handle, r, i) ?? "") }
+            new.cells.push(move one)
+        }
+    }
+    s.send = .Some(move new)
+}
+
+fn send_chosen(mut s: State, what: Choice, at: u64) needs { bloodql.db.Engines } {
+    change_send(mut s) { mut m =>
+        match what {
+            .SendForm => if at < bloodql.db.FILES.len {
+                let was = ".${m.look.form.ending()}"
+                m.look.form = bloodql.db.FILES[at]
+                // An ending somebody typed stays.
+                if std.text.ends_with(m.path, was) { m.path = "${m.path[0..m.path.len() - was.len()]}.${m.look.form.ending()}" }
+            }
+            .SendWay => if at < m.ways.len() { m.way = at }
+            .SendApart => if at < SEPARATORS.len { m.look.apart = SEPARATORS[at].1 }
+            .SendNames => m.look.names = at == 0
+            _ => ()
+        }
+    }
+}
+
+/// Leaves a column out or takes it back. Past the last one it is all of them.
+fn send_column(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    change_send(mut s) { mut m =>
+        if i < m.off.len() { m.off[i] = !m.off[i] } else {
+            let any = std.Vec.contains(m.off, true)
+            for k in 0..m.off.len() { m.off[k] = !any }
+        }
+    }
+}
+
+/// All the rows of a table that were asked for, with every value whole.
+priv fn table_statement(s: State, m: Send) -> bloodql.db.Statement {
+    let values: Vec<Option<str>> = []
+    let kind = kind_of(s)
+    let list = ""
+    for i in 0..s.fields.len() {
+        let f: view bloodql.catalog.Field = s.fields[i]
+        for k in 0..s.grid.columns.len() {
+            if s.grid.columns[k].name != f.name || (k < m.off.len() && m.off[k]) { continue }
+            let name = bloodql.catalog.name_in(kind, f.name)
+            if list != "" { list.push(", ") }
+            list.push(if rule_for(s, f) is .Some(rule) { "${through(s, rule, "${open_path(s)}.$name", mut values, 0)} as $name" } else { name })
+        }
+    }
+    let way = m.ways[m.way]
+    let only = if way == .Whole || s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
+    // The order of the key costs time and says nothing, so it is only kept when rows are counted or somebody sorted.
+    let order = if way == .Marked || s.sort != .None { order_of(s) } else { "" }
+    let some = if way == .Marked { match m.marked { .Some((from, to)) => " limit ${to - from + 1} offset $from", .None => "" } } else { "" }
+    bloodql.db.Statement { sql: "select ${if list == "" { "*" } else { list }} from ${open_path(s)}$only$order$some", values: move values }
+}
+
+/// Where the file goes, with ~ written out.
+priv fn whole_path(s: State, path: str) -> str { let p = std.text.trim(path); if std.text.starts_with(p, "~/") { "${s.home}${p[1..p.len()]}" } else { p.clone() } }
+
+fn send_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.send else { return }
+    let m = old.clone()
+    let .Some(c) = s.current else { return }
+    let path = whole_path(s, m.path)
+    let folder = bloodql.store.parent(path)
+    if folder == s.saves { bloodql.store.make_folder(folder) }
+    m.problem = if !std.Vec.contains(m.off, false) { "Choose at least one column." } else if !std.text.starts_with(path, "/") || std.text.ends_with(path, "/") { "Write where the file goes, such as ~/Downloads/${bloodql.board.file_name(m.name)}.${m.look.form.ending()}." } else if !(std.sys.Fs.exists(folder) catch { _ => false }) { "There is no folder ${short_path(folder, s.home)}." } else { "" }
+    if m.problem != "" { s.send = .Some(move m); return }
+    let look = m.look.clone()
+    let way = m.ways[m.way]
+    s.tickets += 1
+    let ticket = s.tickets
+    let cut = std.Vec.contains(s.grid.cut, true)
+    if way == .Here || (way == .Marked && (!m.table || !cut)) {
+        let rows: Vec<u64> = []
+        if way == .Marked { if m.marked is .Some((from, to)) { for r in from..to + 1 { rows.push(r) } } }
+        look.columns = columns_of(m)
+        if !bloodql.db.write(s.grid.handle, ticket, path, look, rows) { m.problem = "The file could not be started. Try again."; s.send = .Some(move m); return }
+        add_job(mut s, 0, ticket, m.name, path, .None)
+    } else {
+        let work = bloodql.db.Statement.of("")
+        let whole: Option<u64> = .None
+        if way == .Again {
+            work = (bloodql.params.bound(answer_sql(s), c.kind, s.given) catch { bloodql.params.Unfit { why, .. } => { m.problem = why.clone(); s.send = .Some(move m); return } }).statement
+            look.columns = columns_of(m)
+        } else {
+            work = table_statement(s, m)
+            whole = if way == .Marked { match m.marked { .Some((from, to)) => .Some(to - from + 1), .None => .None } } else if way == .Whole { match s.table { .Some(i) => s.has.objects[i].rows, .None => .None } } else { .None }
+        }
+        let session = session_for(s, c)
+        if session == 0 || !bloodql.db.run_to(session, ticket, work, path, look) {
+            if session != 0 { bloodql.db.Engines.close(session) }
+            m.problem = "This could not be started. Try again."
+            s.send = .Some(move m)
+            return
+        }
+        add_job(mut s, session, ticket, m.name, path, whole)
+    }
+    s.send = .None
+    // The next one starts the way this one was.
+    s.prefs.export = look.form.ending()
+    s.prefs.export_folder = if folder == s.saves { "" } else { folder.clone() }
+    if look.form == .Csv { for (name, letter) in SEPARATORS { if letter == look.apart { s.prefs.export_apart = std.text.lower(name) } }; s.prefs.export_names = look.names }
+    let _ = bloodql.settings.save(s.folder, s.prefs)
+}
+
+priv fn way_name(s: State, m: Send, way: Which) -> str {
+    match way {
+        .Whole => match s.table { .Some(i) => if s.has.objects[i].rows is .Some(n) { if s.grid.more { "All rows, about ${bloodql.data.grouped(n)}" } else { "All rows" } } else { "All rows" }, .None => "All rows" }
+        .Match => "Rows that match the filter"
+        .Marked => match m.marked { .Some((from, to)) => "The ${bloodql.data.grouped(to - from + 1)} selected", .None => "Selected" }
+        .Again => "All rows"
+        .Here => if s.grid.more { "The first ${bloodql.data.grouped(s.grid.rows)}" } else { rows_text(s.grid.rows) }
+    }
+}
+
+const SEND_W: f32 = 820.0
+
+/// The first rows of a file that is no text.
+priv fn sample_table(m: Send, wide: f32, high: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let head = v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(12.0, bloodql.theme.SANS_MEDIUM) })
+    let mono = v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(12.0, bloodql.theme.MONO) })
+    let rule = v.style(ui.Style { bg: .Some(t.line) })
+    let first = std.num.min<u64>(m.across.to_u64() / CELL_LETTERS, m.cells.len() - 1)
+    // Every column is as wide as what it shows.
+    let widths: Vec<u64> = []
+    let used = 0.0f32
+    for x in first..m.cells.len() {
+        if used > wide { break }
+        let most = 4u64
+        for one in m.cells[x] { most = std.num.max<u64>(most, std.num.min<u64>(bloodql.editor.letters(one, 0, one.len()), 30)) }
+        widths.push(most)
+        used += most.to_f32() * SAMPLE_LETTER + 24.0
+    }
+    let rows = std.num.min<u64>(m.cells[0].len(), ((high - 2.0) / 27.0).to_u64())
+    for y in 0..rows {
+        v.row_at("cells", y, ui.Box { h: fixed(26.0), align: .Center }) { mut v =>
+            for k in 0..widths.len() { let x = first + k; v.row_at("cell", x, ui.Box { w: fixed(widths[k].to_f32() * SAMPLE_LETTER + 24.0), pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => line(mut v, "text", if m.cells[x][y] == "" { " " } else { bloodql.grid.start(m.cells[x][y], 30) }, if y == 0 { head } else { mono }) } }
+        }
+        v.row_at("cells-line", y, ui.Box { h: fixed(1.0), style: rule }) { _v => () }
+    }
+}
+
+fn send_sheet(s: State, m: Send, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let gone = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let mono = v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(12.0, bloodql.theme.MONO) })
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0 }, cursor: .Some(.Pointer), clip_children: true })
+    let wide = std.num.min<f32>(SEND_W, v.vp().w - 40.0)
+    let form = m.look.form
+    // Two rows more or less never move the buttons, so somebody can try one format after another.
+    let extra = if form == .Csv { 88.0 } else { 0.0 }
+    let room = std.num.max<f32>(std.num.min<f32>(348.0, v.vp().h - 40.0 - 332.0) - extra, 90.0)
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("send", ui.Box { w: fixed(wide), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("title", ui.Box { h: fixed(60.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", "Export ${bloodql.board.fit(m.name, 500.0, 17.0, 1)}", title) }
+            v.col("rows", ui.Box { h: .Hug, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                let forms: Vec<str> = []
+                let at = 0u64
+                for i in 0..bloodql.db.FILES.len { forms.push(bloodql.db.FILES[i].name()); if bloodql.db.FILES[i] == form { at = i } }
+                choice_row(mut v, t, "form", "Format", forms, at, .SendForm)
+                if m.ways.len() > 1 {
+                    let ways: Vec<str> = []
+                    for w in m.ways { ways.push(way_name(s, m, w)) }
+                    choice_row(mut v, t, "way", "Rows", ways, m.way, .SendWay)
+                } else {
+                    v.row("way", ui.Box { h: fixed(44.0), align: .Center }) { mut v => v.text("label", "Rows", name); v.spacer("push", .Fill, fixed(1.0)); v.text("all", way_name(s, m, m.ways[0]), mid) }
+                }
+                if form == .Csv {
+                    let names: Vec<str> = []
+                    let k = 0u64
+                    for i in 0..SEPARATORS.len { names.push(SEPARATORS[i].0.clone()); if SEPARATORS[i].1 == m.look.apart { k = i } }
+                    choice_row(mut v, t, "apart", "Between values", names, k, .SendApart)
+                    choice_row(mut v, t, "names", "Names on top", ["Yes", "No"], if m.look.names { 0 } else { 1 }, .SendNames)
+                }
+            }
+            v.row("body", ui.Box { h: fixed(room), gap: 12.0, pad: ui.Insets { left: 22.0, top: 8.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+                v.col("columns", ui.Box { w: fixed(230.0), h: .Fill, style: box }) { mut v =>
+                    v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.xy(5.0, 5.0) }) { mut v =>
+                        let left = 0u64
+                        for one in m.off { if one { left += 1 } }
+                        let all = m.off.len()
+                        if all > 1 { v.row("every", ui.Box { h: fixed(28.0), align: .Center, gap: 6.0, style: row }) { mut v =>
+                            v.on_click(.SendColumn(all))
+                            tick_box(mut v, t, if left == 0 { 2 } else if left == all { 0 } else { 1 }, .SendColumn(all))
+                            v.text("name", if left == 0 { "All $all columns" } else { "${all - left} of $all columns" }, name)
+                        } }
+                        for i in 0..std.num.min<u64>(all, s.grid.columns.len()) {
+                            v.row_at("column", i, ui.Box { h: fixed(28.0), align: .Center, gap: 6.0, style: row }) { mut v =>
+                                v.on_click(.SendColumn(i))
+                                tick_box(mut v, t, if m.off[i] { 0 } else { 2 }, .SendColumn(i))
+                                line(mut v, "name", s.grid.columns[i].name, if m.off[i] { gone } else { name })
+                                v.text("kind", bloodql.grid.start(s.grid.columns[i].kind, 14), dim)
+                            }
+                        }
+                    }
+                }
+                v.col("sample", ui.Box { w: .Fill, h: .Fill, style: box }) { mut v =>
+                    if m.cells.len() > 0 {
+                        v.on_input { move e => match e.kind { .Wheel { dx, dy, .. } => .Send(if e.mods.shift { .SendWheel(dy, 0.0) } else { .SendWheel(dx, 0.0) }), _ => .Pass } }
+                        sample_table(m, wide - 44.0 - 242.0, room, t, mut v)
+                    } else if m.sample == "" {
+                        v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(30.0, 0.0) }) { mut v =>
+                            let why = if !std.Vec.contains(m.off, false) { "No column is chosen" } else if s.wants_rows != 0 || s.wants_fields != 0 { "Reading the first rows" } else { "There are no rows" }
+                            v.text_box("text", why, .Fill, .Hug, v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) }))
+                        }
+                    } else {
+                        v.on_input { move e => match e.kind { .Wheel { dx, dy, .. } => .Send(if e.mods.shift { .SendWheel(dy, 0.0) } else { .SendWheel(dx, dy) }), _ => .Pass } }
+                        v.col("lines", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, top: 9.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            let lines = std.text.split(m.sample, "\n")
+                            let first = m.down.to_u64()
+                            let most = ((wide - 44.0 - 242.0 - 14.0) / SAMPLE_LETTER).to_u64()
+                            let fit = ((room - 8.0 - 9.0) / SAMPLE_LINE).to_u64()
+                            for i in first..std.num.min<u64>(lines.len(), first + fit) { v.row_at("line", i, ui.Box { h: fixed(SAMPLE_LINE), align: .Center }) { mut v => line(mut v, "text", letters_from(lines[i], m.across.to_u64(), most), mono) } }
+                        }
+                    }
+                }
+            }
+            v.col("to", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 0.0 } }) { mut v => entry(mut v, t, "path", "Save as", "~/Downloads/orders.csv", m.path, .Fill, .SendPath) }
+            if m.problem != "" { v.col("problem", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 10.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", m.problem, .Fill, .Hug, red) } }
+            v.row("foot", ui.Box { h: fixed(66.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                v.spacer("push", .Fill, fixed(1.0))
+                button(mut v, t, "cancel", "Cancel", false, .Close)
+                button(mut v, t, "go", "Export", true, .SendGo)
+            }
+        }
+    }
+    v.key(.Enter, ui.Mods {}, .SendGo)
+}

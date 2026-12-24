@@ -7,6 +7,8 @@ const MOST_ROWS: u64 = 2000
 const MOST_TEXT: u64 = 120_000
 const MOST_CELL: u64 = 2000
 const PATIENCE: u64 = 30_000
+/// Writing a large file may take this long.
+const LONG_PATIENCE: u64 = 600_000
 const MOST_BOARD: u64 = 400_000
 
 struct Server {
@@ -60,6 +62,7 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "find_path", about: "The shortest way to join two tables, as SQL.", takes: [on.clone(), ("from", "First table"), ("to", "Second table")], needs: 3, reads: true },
         Tool { name: "compare_schemas", about: "What differs between two schemas, and the SQL that makes the first match the second. Nothing is changed. Pass the statements to propose_change if the person wants them to run.", takes: [on.clone(), ("with", "Name or id of the connection to match. The same one for two schemas of one database"), ("schema", "The schema that would change, when there is more than one"), ("with_schema", "The schema to match, by default one with the same name")], needs: 2, reads: true },
         Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
+        Tool { name: "export_rows", about: "Writes everything a statement returns to a new file for the person, however many rows it is, without them passing through you. It only reads. The answer says where the file is.", takes: [on.clone(), ("sql", "The statement"), ("format", "csv, tsv, json, jsonl, xlsx, parquet, md or sql"), ("name", "What to call the file, without its ending"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line"), ("table", "For sql, the table its statements add to")], needs: 3, reads: true },
         Tool { name: "explain_query", about: "How the database would run a statement, as steps with their rows, then what is slow, why, and the statement that helps. Without measure nothing runs.", takes: [on.clone(), ("sql", "The statement"), ("measure", "yes to run it and time every step. A statement that changes something is refused"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "propose_change", about: "Changes rows or tables, once the person has read the exact SQL and allowed it. All statements succeed together or none does, where the database can do that. Waits up to five minutes for the answer.", takes: [on.clone(), ("changes", "A list of {sql, rows}. rows is how many rows the statement has to change, and any other number changes nothing. Leave it out for changes to tables"), why.clone()], needs: 3, reads: false },
         Tool { name: "list_queries", about: "The saved queries with their notes and tags. A name holds its folders, as in Reports/Paid orders.", takes: [("search", "Only those with these words in their name, note, tags or SQL")], needs: 0, reads: true },
@@ -129,17 +132,25 @@ priv fn readable(s: Server, args: std.json.Value) -> bloodql.connection.Connecti
     c
 }
 
+/// The session for a connection, opened when there is none yet.
+priv fn session_of(mut s: Server, c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } {
+    for (id, one) in s.sessions { if id == c.id { return one } }
+    // The engine asks the system keyring for the password by itself.
+    let session = bloodql.db.Engines.open(c.kind.number(), c.target(), "", c.id, c.ssh, c.ssh_key)
+    s.sessions.push((c.id.clone(), session))
+    session
+}
+
 priv fn run(mut s: Server, c: bloodql.connection.Connection, mode: bloodql.db.Mode, most: u64, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
-    let session = 0u64
-    for (id, one) in s.sessions { if id == c.id { session = one } }
-    if session == 0 {
-        // The engine asks the system keyring for the password by itself.
-        session = bloodql.db.Engines.open(c.kind.number(), c.target(), "", c.id, c.ssh, c.ssh_key)
-        s.sessions.push((c.id.clone(), session))
-    }
+    let session = session_of(mut s, c)
     s.ticket += 1
     if !bloodql.db.run(session, s.ticket, mode, most, list) { fail No { why: "The database could not be reached." } }
     let done = bloodql.db.wait_for(session, s.ticket, PATIENCE)
+    settled(mut s, c, session, move done, "This took longer than 30 seconds and was stopped.")?
+}
+
+/// The answer, or why there is none in words an agent can work with.
+priv fn settled(mut s: Server, c: bloodql.connection.Connection, session: u64, move done: bloodql.db.Outcome, late: str) -> bloodql.db.Outcome needs { bloodql.db.Engines } fails { No } {
     if done.status == .Lost {
         let rest: Vec<(str, u64)> = []
         for (id, one) in s.sessions { if one != session { rest.push((id.clone(), one)) } }
@@ -147,7 +158,7 @@ priv fn run(mut s: Server, c: bloodql.connection.Connection, mode: bloodql.db.Mo
         bloodql.db.Engines.close(session)
     }
     if done.status == .Ok { return done }
-    let why = if done.status == .Stopped { "This took longer than 30 seconds and was stopped." } else { "${done.failure.message}${if done.failure.hint != "" { " ${done.failure.hint}" } else { "" }}" }
+    let why = if done.status == .Stopped { late.clone() } else { "${done.failure.message}${if done.failure.hint != "" { " ${done.failure.hint}" } else { "" }}" }
     bloodql.db.Engines.free(done.handle)
     if std.text.contains(why, "no password supplied") { fail No { why: "No password is saved for ${c.name}. The person can open it in BloodQL once and type the password. Never ask for it yourself." } }
     fail No { why }
@@ -689,6 +700,30 @@ priv fn starter(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
 }
 
 /// Saves a board or a tile as a file and says where it is.
+/// Writes what a statement returns to a file. Only the folder for exports, and never over a file that is there.
+priv fn export_rows(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let wanted = std.text.lower(std.text.trim(text_of(args, "format")))
+    let form: Option<bloodql.db.File> = .None
+    for one in bloodql.db.FILES { if one.ending() == wanted { form = .Some(one) } }
+    let .Some(form) = form else { fail No { why: "The format is one of csv, tsv, json, jsonl, xlsx, parquet, md and sql." } }
+    let sql = text_of(args, "sql")
+    let work = with_values(c, sql, args)?
+    let prefs = bloodql.settings.load(s.folder)
+    let folder = if prefs.export_folder != "" { prefs.export_folder.clone() } else { s.saves.clone() }
+    bloodql.store.make_folder(folder)
+    let title = if text_of(args, "name") == "" { "Rows" } else { text_of(args, "name").clone() }
+    let table = if text_of(args, "table") == "" { bloodql.catalog.easy_name(c.kind, title) } else { text_of(args, "table").clone() }
+    let session = session_of(mut s, c)
+    s.ticket += 1
+    if !bloodql.db.run_to(session, s.ticket, work, "$folder/${bloodql.board.file_name(title)}.${form.ending()}", bloodql.db.Look { form, kind: c.kind, name: move table }) { fail No { why: "The database could not be reached." } }
+    let done = settled(mut s, c, session, bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE), "This took longer than ten minutes and was stopped. Nothing is left of the file.") catch { No { why } => { noted(s, c, sql, 0, 0, false, false); fail No { why: why.clone() } } }
+    noted(s, c, sql, done.micros, done.affected, true, false)
+    let said = "Saved ${bloodql.data.grouped(done.affected)} ${if done.affected == 1 { "row" } else { "rows" }}, ${bloodql.size_text(done.written)}, as ${done.command}${if done.failure.hint != "" { ". ${done.failure.hint}" } else { "" }}"
+    bloodql.db.Engines.free(done.handle)
+    said
+}
+
 priv fn export(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { No } {
     let form = std.text.upper(text_of(args, "format"))
     let wanted = text_of(args, "tile")
@@ -861,6 +896,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             let c = readable(s, args)?
             read_rows(mut s, c, with_values(c, text_of(args, "sql"), args)?, number_of(args, "rows", ROWS, MOST_ROWS))?
         }
+        "export_rows" => export_rows(mut s, args)?
         "explain_query" => {
             let c = readable(s, args)?
 let measure = text_of(args, "measure") == "yes"

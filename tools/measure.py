@@ -3446,6 +3446,127 @@ def crossing(display, mouse, system, env):
     psql("drop database if exists window_crossing with (force)", "postgres")
 
 
+def gather(display, mouse, system, env):
+    """Connections of other apps are found, chosen, saved with the passwords that were plain text, and open."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import glob
+    import tomllib
+
+    import lab
+    import otherapps
+
+    home = display.env["BLOODQL_HOME"]
+    person = f"{home}/person"
+    otherapps.fill(person, lab.SERVERS["pg18"][0], lab.PASSWORD)
+    os.makedirs(f"{home}/bin")
+    # A keyring of its own, with a file for every password.
+    with open(f"{home}/bin/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\neval last=\\${{$#}}\n[ "$1" = store ] && {{ cat > "{home}/kept-$last"; exit 0; }}\n[ "$1" = lookup ] && cat "{home}/kept-$last" 2>/dev/null\n')
+    os.chmod(f"{home}/bin/secret-tool", 0o755)
+    display.env.update(HOME=person, PATH=f"{home}/bin:{display.env['PATH']}")
+    display.env.pop("PGPASSWORD", None)
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def key(name, times=1):
+        for _ in range(times):
+            subprocess.run(["wtype", "-s", "120", "-k", name, "-s", "60"], env=display.env, check=True)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.2)
+
+    def saved():
+        if not os.path.exists(f"{home}/connections.toml"):
+            return {}
+        with open(f"{home}/connections.toml", "rb") as f:
+            return {one["name"]: one for one in tomllib.load(f).get("connection", [])}
+
+    def until(true, seconds=8):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.05)
+        return False
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        # The words below the button of the first page.
+        mouse.click(860, 582)
+        time.sleep(0.8)
+        picture("gather")
+        # The second line is Billing, and the space in an empty field unticks the first.
+        key("space")
+        write("~/code/shop")
+        key("Return")
+        time.sleep(0.4)
+        picture("gather-more")
+        key("Return")
+        until(lambda: len(saved()) > 0)
+        time.sleep(0.5)
+        picture("gathered")
+        got = saved()
+        names = {"Billing", "Billing production", "Field notes", "Shop 1", "Shop 12", "Ledger", "Clinic notes", "clinic", "reports", "Analytics", "shop"}
+        confirm("OTHERS-10", "Every app's connections are found, and those that are ticked are saved", names <= set(got) and "Storefront" not in got and "Old warehouse" not in got, sorted(got))
+        far = got.get("Billing production", {})
+        ledger = got.get("Ledger", {})
+        confirm("OTHERS-10", "The way there comes along, and what was read only stays so", far.get("ssh") == "bastion.example.com" and far.get("changes") == "never" and far.get("label") == "production"
+                and ledger.get("ssh") == "ana@hop.example.com" and ledger.get("ssh_key") == f"{person}/.ssh/id" and got.get("Clinic notes", {}).get("file") == f"{person}/code/clinic/notes.sqlite", (far, ledger))
+        kept = {}
+        for path in glob.glob(f"{home}/kept-*"):
+            with open(path) as f:
+                kept[path.split("kept-")[1]] = f.read()
+        with open(f"{home}/connections.toml") as f:
+            text = f.read()
+        named = {one["id"]: name for name, one in got.items()}
+        confirm("OTHERS-11", "Plain passwords go to the keyring and nowhere else", {named.get(i): p for i, p in kept.items()} == {"clinic": lab.PASSWORD, "reports": "a:b", "shop": "it's here"} and lab.PASSWORD not in text and "it's here" not in text, len(kept))
+
+        key("Escape")
+        mouse.click(200, 68)
+        write("clinic")
+        key("Return")
+        time.sleep(1.5)
+        picture("gathered-open")
+        mouse.click(200, 68)
+        write("billing")
+        key("Return")
+        time.sleep(1.5)
+        picture("gathered-login")
+        write("postgres")
+        key("Tab")
+        write(lab.PASSWORD)
+        key("Return")
+        there = until(lambda: saved()["Billing"].get("user") == "postgres" and os.path.exists(f"{home}/kept-{saved()['Billing']['id']}"))
+        confirm("OTHERS-12", "A connection without a user asks for both, and keeps them", there and run.alive(), saved()["Billing"])
+        time.sleep(0.6)
+
+        # A second time, everything is there already.
+        mouse.click(200, 68)
+        write("all connections")
+        key("Return")
+        time.sleep(0.5)
+        picture("gathered-all")
+        mouse.click(587, 178, 0x111)
+        time.sleep(0.3)
+        write("copy l")
+        key("Return")
+        time.sleep(0.4)
+        copied = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+        confirm("LINK-07", "The menu of a saved connection copies its link without the password", copied == f"postgres://postgres@127.0.0.1:{lab.SERVERS['pg18'][0]}/postgres", copied.replace(lab.PASSWORD, "PASSWORD"))
+        count = len(saved())
+        mouse.click(616, 756)
+        time.sleep(0.8)
+        picture("gathered-again")
+        # Only Storefront is left, which was not ticked the first time.
+        key("Return")
+        until(lambda: "Storefront" in saved())
+        time.sleep(0.3)
+        confirm("OTHERS-13", "What is saved already is not added a second time", len(saved()) == count + 1 and "Storefront" in saved() and "Billing 2" not in saved(), (count, len(saved())))
+
+
 def backing(display, mouse, system, env):
     """A database is backed up and brought back beside itself, over itself, and a large one is stopped midway."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -3898,6 +4019,7 @@ def main():
         (None, importing),
         (None, crossing),
         (None, backing),
+        (None, gather),
         (None, round_corner),
         (None, smooth_ring),
         (None, several_answers),

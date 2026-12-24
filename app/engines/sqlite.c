@@ -8,12 +8,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static bool sqlite_open(Session *s, Result *r) {
     sqlite3 *db = NULL;
     // A missing file is an error. Opening must never create one.
     int rc = sqlite3_open_v2(s->target, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, NULL);
     if (rc == SQLITE_OK) rc = sqlite3_exec(db, "SELECT count(*) FROM sqlite_master", NULL, NULL, NULL);
+    // Its own words do not say what is wrong with the path.
+    if (rc == SQLITE_CANTOPEN && strncmp(s->target, "file:", 5) && access(s->target, F_OK) != 0 && errno == ENOENT) {
+        char said[1100];
+        snprintf(said, sizeof said, "There is no file at %.1000s.", s->target);
+        result_fail(r, BQL_LOST, said);
+        sqlite3_close(db);
+        return false;
+    }
     if (rc != SQLITE_OK) {
         result_fail(r, BQL_LOST, db ? sqlite3_errmsg(db) : "Out of memory.");
         sqlite3_close(db);

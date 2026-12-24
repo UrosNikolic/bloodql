@@ -89,7 +89,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | C5 | Connections have a name, a label such as Production, a colour and a folder. | The label is visible on every tab and in every save window. |
 | C6 | Each connection has a safety level, described in the next section. | Read only is enforced in the database session, not only in the interface. |
 | C7 | Reconnects by itself after sleep or a network change and keeps unsaved edits. | Closing a laptop for an hour loses nothing. |
-| C8 | Import connections from TablePlus, DBeaver, DataGrip, pgAdmin, `pg_service.conf`, `.pgpass` and `.env` files. | A preview lists what will be imported. Passwords are imported only where the other app allows it. |
+| C8 | Import connections from TablePlus, DBeaver, DataGrip, pgAdmin, `pg_service.conf`, `.pgpass` and `.env` files. | A preview lists what will be imported. Passwords are imported only where the other app allows it, which is where they are plain text. |
 | C9 | Export and share a connection without its secrets. | The exported file contains no password, key or token. |
 | C10 | Limits per connection for statement time, idle time, rows fetched and number of open sessions. | Defaults are safe for production. |
 | C11 | Start-up SQL per connection, plus role, search path and time zone. | Runs after every reconnect. |
@@ -333,6 +333,7 @@ BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and othe
 | Tool | What it does | Needs |
 | --- | --- | --- |
 | `list_connections`, `get_connection` | Names, engine, label and access level | Nothing |
+| `find_connections` | Connections that other apps have saved, without passwords | Nothing |
 | `add_connection`, `update_connection`, `test_connection` | Prepares a connection for your review | Your approval |
 | `list_tables`, `describe_table`, `search_schema` | Columns, indexes, links, sizes, notes | Read |
 | `find_path`, `get_diagram` | The joins between tables, and a diagram as Mermaid or SVG | Read |

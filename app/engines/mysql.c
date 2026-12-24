@@ -582,9 +582,17 @@ static bool rows(Session *s, Request *q, Result *r, const char *sql) {
     for (uint32_t i = 0; i < columns; i++) {
         if (!receive(c)) goto gone;
         p = packet(c);
-        for (int k = 0; k < 4; k++) free(string(&p));
-        r->names[i] = string(&p);
-        free(string(&p));
+        char *part[6];
+        for (int k = 0; k < 6; k++) part[k] = string(&p);
+        r->names[i] = part[4];
+        // The name of the column in its table is empty when it was worked out.
+        if (part[3][0] && part[5][0]) {
+            size_t n = strlen(part[1]) + strlen(part[3]) + strlen(part[5]) + 3;
+            r->places[i] = malloc(n);
+            if (!r->places[i]) abort();
+            snprintf(r->places[i], n, "%s\n%s\n%s", part[1], part[3], part[5]);
+        }
+        for (int k = 0; k < 6; k++) if (k != 4) free(part[k]);
         counted(&p, NULL);
         uint16_t charset = (uint16_t)number(&p, 2);
         widths[i] = (uint32_t)number(&p, 4);

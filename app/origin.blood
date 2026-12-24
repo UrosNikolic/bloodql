@@ -1,0 +1,194 @@
+/// Which table the rows of a query come from. Rows of one table can be edited where they are.
+namespace bloodql
+
+struct Known { path: str, fields: Vec<bloodql.catalog.Field> }
+
+fn known_at(s: State, path: str) -> Option<u64> { if path == "" { return .None }; for i in 0..s.sources.len() { if s.sources[i].path == path { return .Some(i) } }; .None }
+
+/// The name a column has in its table, which `as` can hide.
+fn column_name(s: State, column: u64) -> str {
+    if s.screen != .Queries { return s.grid.columns[column].name.clone() }
+    if column >= s.grid.origin.columns.len() { return "" }
+    let (number, name) = s.grid.origin.columns[column].clone()
+    if name != "" || number == 0 { return name }
+    let .Some(k) = known_at(s, s.grid.origin.path) else { return "" }
+    for f in s.sources[k].fields { if f.number == number { return f.name.clone() } }
+    ""
+}
+
+fn is_column(s: State, column: u64, name: str) -> bool { if s.screen == .Queries { column_name(s, column) == name } else { s.grid.columns[column].name == name } }
+
+fn worked_out(s: State) -> str { if s.column < s.grid.columns.len() { "${s.grid.columns[s.column].name} is worked out by the query, so it cannot be edited." } else { "" } }
+
+/// How often a query reads a table. A name before a dot belongs to one of its columns.
+priv fn times_read(sql: str, table: str, kind: bloodql.db.Kind) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.piece(sql, i, kind)
+        i = p.to
+        let name = sql[p.from..p.to].clone()
+        if p.part == .Name { if name.len() > 1 { name = name[1..name.len() - 1].clone() } } else if p.part != .Plain { continue }
+        if std.text.lower(name) == std.text.lower(table) && !(p.to < sql.len() && sql.byte(p.to) == '.') { n += 1 }
+    }
+    n
+}
+
+/// Finds the table behind an answer, and asks for its columns when they are not known yet.
+fn origin_of(mut s: State, done: bloodql.db.Outcome, sql: str) -> bloodql.grid.Origin needs { bloodql.db.Engines } {
+    let out = bloodql.grid.Origin {}
+    let kind = kind_of(s)
+    if done.columns.len() == 0 { return out }
+    if kind == .ClickHouse { out.why = "ClickHouse does not say which table a value comes from. Open the table in Data to edit it."; return out }
+    let found: Option<u64> = .None
+    for c in done.columns {
+        let parts = std.text.split(c.place, "\n")
+        let at: Option<u64> = .None
+        if c.table_id != 0 { let id = "${c.table_id}"; for i in 0..s.has.objects.len() { if s.has.objects[i].id == id && s.has.objects[i].form != .Other { at = .Some(i) } } }
+        else if parts.len() == 3 { for i in 0..s.has.objects.len() { if s.has.objects[i].name == parts[1] && s.has.objects[i].schema == parts[0] && s.has.objects[i].form != .Other { at = .Some(i) } } }
+        if at is .None {
+            if c.table_id != 0 || c.place != "" { out.why = "These rows come from a table that is not in the list, so they cannot be edited here."; return out }
+            out.columns.push((0, ""))
+            continue
+        }
+        if found is .Some(_) && found != at { out.why = "These rows come from more than one table, so they cannot be edited here."; return out }
+        found = at
+        out.columns.push((c.table_column, if parts.len() == 3 { parts[2].clone() } else { "" }))
+    }
+    let .Some(i) = found else { out.why = "These values are worked out by the query, so there is no row to edit."; return out }
+    let o = s.has.objects[i].clone()
+    if o.form == .View { out.why = "${o.name} is a view, so its rows cannot be edited here."; return out }
+    if times_read(sql, o.name, kind) > 1 { out.why = "This query reads ${o.name} more than once, so a row cannot be told apart."; return out }
+    out.schema = o.schema.clone()
+    out.table = o.name.clone()
+    out.path = o.path(kind)
+    learn(mut s, o, out.path)
+    out
+}
+
+priv fn learn(mut s: State, o: bloodql.catalog.Object, path: str) needs { bloodql.db.Engines } {
+    if known_at(s, path) is .Some(_) || s.session == 0 { return }
+    for (_, p) in s.wants_sources { if p == path { return } }
+    s.tickets += 1
+    if bloodql.db.run(s.session, s.tickets, .Read, 5000, [bloodql.catalog.fields_statement(kind_of(s), o)]) { s.wants_sources.push((s.tickets, path.clone())) }
+}
+
+/// Takes the columns of such a table. Says whether the answer was one.
+fn known_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    for i in 0..s.wants_sources.len() {
+        let (ticket, path) = s.wants_sources[i].clone()
+        if ticket != done.ticket { continue }
+        let _ = s.wants_sources.remove(i) catch { _ => return true }
+        if done.status == .Ok { s.sources.push(Known { path: move path, fields: bloodql.catalog.fields(done.handle, done.rows) }) }
+        return true
+    }
+    false
+}
+
+/// Why the rows of the answer on screen cannot be edited, or nothing when they can.
+fn answer_locked(s: State) -> Option<str> {
+    let .Some(c) = s.current else { return .Some("Open a database first.") }
+    if s.grid.columns.len() == 0 { return .Some("There are no rows here.") }
+    if s.wants_save != 0 { return .Some("Saving. One moment.") }
+    if c.access == .ReadOnly { return .Some("${c.name} is read only.") }
+    if s.grid.origin.why != "" { return .Some(s.grid.origin.why.clone()) }
+    if s.uncommitted { return .Some("This tab has a transaction open. Commit it or roll it back to edit rows.") }
+    let .Some(k) = known_at(s, s.grid.origin.path) else { return .Some("Looking at the columns of ${s.grid.origin.table}. One moment.") }
+    let keyed = false
+    for f in s.sources[k].fields {
+        if !f.primary { continue }
+        keyed = true
+        let n = 0u64
+        for i in 0..s.grid.columns.len() { if is_column(s, i, f.name) { n += 1 } }
+        if n == 0 { return .Some("Add ${f.name} to the query to edit its rows. It tells them apart.") }
+    }
+    if !keyed { return .Some("${s.grid.origin.table} has no primary key, so a row cannot be told apart from its copies.") }
+    .None
+}
+
+/// Shows what was saved, at the same place.
+fn read_answer_again(mut s: State) needs { bloodql.db.Engines } {
+    if s.running.len() != 1 || s.writes || s.wants_query != 0 { return }
+    s.back_to = .Some((s.at, s.x, s.selected, s.column))
+    s.base = 0
+    send_query(mut s, .Read)
+}
+
+/// Goes back to where the table was before its rows were read again.
+fn stand_back(mut s: State) {
+    let .Some((at, x, row, column)) = s.back_to else { return }
+    s.back_to = .None
+    s.at = at
+    s.x = x
+    if row < s.grid.rows { s.selected = row }
+    if column < s.grid.columns.len() { s.column = column }
+}
+
+test "ORIGIN-01 a table that is read twice is noticed, and the names before its columns are not counted" {
+    let p = bloodql.db.Kind.Postgres
+    assert times_read("select patients.id from patients where patients.id > 1 -- patients", "patients", p) == 1
+    assert times_read("select a.id, b.name from Patients a join \"patients\" b on true", "patients", p) == 2
+    assert times_read("select 'patients' from `patients`", "patients", .MySql) == 1
+}
+
+@tag("lab")
+test "ORIGIN-02 rows of a query lead back to their table on every engine, and say why when they do not" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let made = ["drop table if exists origin_b", "drop table if exists origin_a", "create table origin_a (id integer primary key, name varchar(20), gone integer, city varchar(20))", "create table origin_b (id integer primary key, a_id integer)", "insert into origin_a values (1, 'x', 1, 'Oslo'), (2, 'y', 1, 'Bergen')", "insert into origin_b values (1, 1)", "alter table origin_a drop column gone"]
+        for (kind, target, password) in [(bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56419 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56414 user=postgres dbname=shop", "lab-only"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"), (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"), (bloodql.db.Kind.Sqlite, "file:origin?mode=memory&cache=shared", "")] {
+            let s = State { folder: "/tmp/bloodql-origin", screen: .Queries, desks: [Desk {}] }
+            s.session = bloodql.db.Engines.open(kind.number(), target, password, "", "", "")
+            s.own = s.session
+            defer bloodql.db.Engines.close(s.session)
+            s.current = .Some(bloodql.connection.Connection { id: "origin", name: "Lab", kind, access: .Open })
+            for one in made { assert "$kind $one ${bloodql.db.run(s.session, 1, .Plain, 1, [bloodql.db.Statement.of(one)])}" != ""; let r = bloodql.db.wait(); assert "$one ${r.failure.message}" == "$one "; bloodql.db.Engines.free(r.handle) }
+            assert bloodql.db.run(s.session, 1, .Read, 50_000, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind))])
+            let list = bloodql.db.wait()
+            s.has = bloodql.catalog.contents(list.handle, list.rows)
+            bloodql.db.Engines.free(list.handle)
+            for (sql, want, second) in [
+                ("select id, name as nick, upper(name) as loud, city from origin_a order by id", "", "name"),
+                ("select a.city, a.name, a.id from origin_a a join origin_b b on b.a_id = a.id", "", "name"),
+                ("select name, city from origin_a", "Add id to the query to edit its rows. It tells them apart.", "city"),
+                ("select a.id, b.id from origin_a a join origin_b b on b.a_id = a.id", "These rows come from more than one table, so they cannot be edited here.", ""),
+                ("select a.id, b.name from origin_a a join origin_a b on true", "This query reads origin_a more than once, so a row cannot be told apart.", ""),
+                ("select count(*), 1 from origin_a", "These values are worked out by the query, so there is no row to edit.", ""),
+            ] {
+                assert bloodql.db.run(s.session, 2, .Read, 100, [bloodql.db.Statement.of(sql)])
+                let done = bloodql.db.wait()
+                let origin = origin_of(mut s, done, sql)
+                drop_rows(mut s)
+                s.grid = bloodql.grid.Grid.of(move done, [])
+                s.grid.origin = move origin
+                if s.wants_sources.len() > 0 { let more = bloodql.db.wait(); assert known_came(mut s, more); bloodql.db.Engines.free(more.handle) }
+                assert "$kind $sql ${answer_locked(s) ?? ""}" == "$kind $sql $want"
+                if second != "" { assert "$sql ${column_name(s, 1)}" == "$sql $second" }
+                if want == "" {
+                    let keys = keys_at(s, 0)
+                    assert keys.len() == 1 && keys[0].column == "id" && keys[0].old == .Some("1")
+                }
+            }
+            // A changed value is saved where it came from, whatever the query calls it.
+            assert bloodql.db.run(s.session, 2, .Read, 100, [bloodql.db.Statement.of("select id, name as nick from origin_a order by id")])
+            let done = bloodql.db.wait()
+            let origin = origin_of(mut s, done, "select id, name as nick from origin_a order by id")
+            drop_rows(mut s)
+            s.grid = bloodql.grid.Grid.of(move done, [])
+            s.grid.origin = move origin
+            s.selected = 1
+            s.column = 1
+            put(mut s, .Some("new"))
+            assert shown(s, edit_at(s, 1), 1, 1, true).text == .Some("new") && shown(s, edit_at(s, 0), 0, 1, true).text == .Some("x")
+            save(mut s)
+            let r = bloodql.db.wait()
+            assert "$kind ${r.failure.message}" == "$kind "
+            bloodql.db.Engines.free(r.handle)
+            assert bloodql.db.run(s.session, 3, .Read, 10, [bloodql.db.Statement.of("select name from origin_a where id = 2")])
+            let now = bloodql.db.wait()
+            assert bloodql.db.cell(now.handle, 0, 0) == .Some("new")
+            bloodql.db.Engines.free(now.handle)
+            drop_rows(mut s)
+            for one in ["drop table origin_b", "drop table origin_a"] { let _ = bloodql.db.run(s.session, 1, .Plain, 1, [bloodql.db.Statement.of(one)]); bloodql.db.Engines.free(bloodql.db.wait().handle) }
+        }
+    }
+}

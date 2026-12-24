@@ -1,5 +1,6 @@
 #include "engine.h"
 
+#define SQLITE_ENABLE_COLUMN_METADATA 1
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,6 +77,13 @@ static bool one(sqlite3 *db, Request *q, const Statement *st, Result *r) {
             const char *type = sqlite3_column_decltype(stmt, i);
             r->names[i] = copy_text(sqlite3_column_name(stmt, i));
             r->types[i] = copy_text(type);
+            const char *table = sqlite3_column_table_name(stmt, i), *origin = sqlite3_column_origin_name(stmt, i);
+            if (table && origin) {
+                size_t n = strlen(table) + strlen(origin) + 3;
+                r->places[i] = malloc(n);
+                if (!r->places[i]) abort();
+                snprintf(r->places[i], n, "\n%s\n%s", table, origin);
+            }
             for (char *p = r->types[i]; *p; p++) if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
         }
     }

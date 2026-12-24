@@ -31,7 +31,8 @@ typedef struct Result {
     // How far into the statement the error is, counted in characters from one. Zero when unknown.
     uint32_t position;
     char *error, *code, *hint, *command;
-    char **names, **types;
+    // `places` holds the schema, table and column a value comes from, one on each line, where the server names them.
+    char **names, **types, **places;
     uint32_t *type_ids, *table_ids, *table_columns;
     Buf text;
     // Where every 32nd value starts, so any value is at most 31 short steps away.

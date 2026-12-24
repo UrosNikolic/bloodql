@@ -44,15 +44,17 @@ static void clear_rows(Result *r) {
     for (uint32_t i = 0; i < r->columns; i++) {
         free(r->names[i]);
         free(r->types[i]);
+        free(r->places[i]);
     }
     free(r->names);
+    free(r->places);
     free(r->types);
     free(r->type_ids);
     free(r->table_ids);
     free(r->table_columns);
     free(r->marks);
     free(r->text.data);
-    r->names = r->types = NULL;
+    r->names = r->types = r->places = NULL;
     r->type_ids = r->table_ids = r->table_columns = NULL;
     r->marks = NULL;
     r->text = (Buf){ 0 };
@@ -69,6 +71,7 @@ void result_columns(Result *r, uint32_t n) {
     size_t slots = n ? n : 1;
     r->names = must(calloc(slots, sizeof *r->names));
     r->types = must(calloc(slots, sizeof *r->types));
+    r->places = must(calloc(slots, sizeof *r->places));
     r->type_ids = must(calloc(slots, sizeof *r->type_ids));
     r->table_ids = must(calloc(slots, sizeof *r->table_ids));
     r->table_columns = must(calloc(slots, sizeof *r->table_columns));
@@ -556,7 +559,7 @@ int64_t bql_text(uint64_t handle, uint32_t what, uint8_t *out, size_t room) {
 int64_t bql_column_text(uint64_t handle, uint32_t column, uint32_t what, uint8_t *out, size_t room) {
     const Result *r = held(handle);
     if (column >= r->columns) return 0;
-    const char *t = what == 0 ? r->names[column] : r->types[column];
+    const char *t = what == 0 ? r->names[column] : what == 1 ? r->types[column] : r->places[column];
     return t ? give(t, strlen(t), out, room) : 0;
 }
 

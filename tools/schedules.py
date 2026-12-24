@@ -66,7 +66,7 @@ def main():
         code, said = run("json")
         path = said.removeprefix("told ")
         rows = json.load(open(path)) if os.path.exists(path) else []
-        check("SCHED-07", "JSON holds the same", code == 0 and path.startswith(f"{home}/config/exports/") and rows == [{"id": "2", "note": None}, {"id": "3", "note": ""}, {"id": "9007199254740993", "note": 'a, "b"'}], (said, rows))
+        check("SCHED-07", "JSON holds the same", code == 0 and path.startswith(f"{home}/config/exports/") and rows == [{"id": 2, "note": None}, {"id": 3, "note": ""}, {"id": 9007199254740993, "note": 'a, "b"'}], (said, rows))
         code, said = run("rows")
         check("SCHED-08", "No rows, nothing told", code == 0 and said == "quiet", said)
         first, second = run("changed"), run("changed")

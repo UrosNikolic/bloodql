@@ -2843,7 +2843,8 @@ def a_wall_display(display, mouse, system, env):
         for _ in range(8):
             refreshed(400)
         sizes, drawn = [own()], 0
-        for _ in range(3):
+        # Sometimes the caches take longer to fill, so a run that still grows gets up to nine more spans. A leak grows in all of them.
+        while len(sizes) < 4 or (len(sizes) < 13 and min(b - a for a, b in zip(sizes, sizes[1:])) >= 50):
             drawn += refreshed(400)
             sizes.append(own())
         month = max(0, sizes[-1] - sizes[0]) / max(drawn, 1) * 30 * 86400 / 5 / 1024

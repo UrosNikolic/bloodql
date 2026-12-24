@@ -1,7 +1,7 @@
-# LOOK-01 every kind of value has its colour
+# LOOK-01 a calm look with colour only where it says something
 
-**Steps.** Open tables with numbers, times, yes or no, and values such as JSON, on every engine.
+**Steps.** Open tables with numbers, times, yes or no and JSON, on every engine and in a dark and a light theme.
 
-**Expected.** Numbers are blue, times teal, yes or no violet, and JSON, UUIDs and lists amber. Text keeps the usual colour.
+**Expected.** Values are in the usual text colour and empty ones are faint. Colour marks only what is chosen, changed, new, removed or wrong.
 
-**Checked by.** `app/grid.blood`
+**Checked by.** `bin/measure` for Postgres in the dark theme, and the window by hand for the rest

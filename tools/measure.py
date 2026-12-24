@@ -40,6 +40,12 @@ LEFT, RIGHT = 0x110, 0x111
 results = []
 
 
+# In the list under the name of the connection, when one is saved.
+ADD_DATABASE = (105, 153)
+# The only saved connection, on the page that greets while nothing is open.
+FIRST_SAVED = (860, 525)
+
+
 def check(scenario, name, value, limit, unit, for_now=None):
     """Passes at `limit`. `for_now` is a looser limit for a target we know we miss, so it cannot get worse."""
     state = "pass" if value <= limit else "gap" if for_now and value <= for_now else "FAIL"
@@ -273,6 +279,7 @@ def right_click_and_sideways(display, mouse, system, env=None):
         time.sleep(1.2)
         before = display.picture()
         mouse.click(500, 401, RIGHT)
+        display.keys("Escape")
         mouse.move(700, 20)
         time.sleep(0.2)
         picked = display.picture()
@@ -361,7 +368,8 @@ def full_window(display, mouse, system, env):
         display.keys("End")
         time.sleep(0.2)
         at_end = display.picture()
-        confirm("KEY-01", "End goes to the last row", at_end.thumb_middle() > TRACK_BOTTOM - 25)
+        # More rows come as soon as the last ones show, so the scrollbar has room again.
+        confirm("KEY-01", "End goes to the last row that is here, and the next ones come", at_end.at(1300, 840) != at_end.at(1300, 808) and at_end.thumb_middle() > start + 200)
         display.keys("Up", "Prior")
         time.sleep(0.2)
         confirm("KEY-02", "Up and Page Up move back", display.picture().area(*TABLE) != at_end.area(*TABLE))
@@ -483,7 +491,8 @@ def query_editor(display, mouse, system, env):
         time.sleep(0.2)
         return display.picture()
 
-    said, rows, code = (330, 420, 1400, 455), (330, 500, 1400, 850), (314, 95, 1400, 400)
+    # A copy says so near the bottom for a moment, so the last rows are left out.
+    said, rows, code = (330, 420, 1400, 455), (330, 500, 1400, 790), (314, 95, 1400, 400)
     with Run(display, "--rows", "20000") as run:
         time.sleep(1)
         table = picture()
@@ -531,7 +540,9 @@ def query_editor(display, mouse, system, env):
         time.sleep(0.4)
         control("r")
         time.sleep(0.4)
-        confirm("QUERY-05", "The table is as it was after the delete was cancelled", picture().area(330, 100, 1400, 850) == table.area(330, 100, 1400, 850))
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "after-delete.png")], env=display.env)
+        confirm("QUERY-05", "The table is as it was after the delete was cancelled", picture().area(330, 100, 1400, 790) == table.area(330, 100, 1400, 790))
         confirm("RUN-01", "The app is still running after using the editor", run.alive())
 
 
@@ -580,10 +591,10 @@ def saved_queries(display, mouse, system, env):
         control("comma")
         time.sleep(0.4)
         drawn = len(run.frames())
-        click(646, 297)
+        click(646, 220)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(985, 506)
+        click(987, 627)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -665,13 +676,10 @@ def schema_diagram(display, mouse, system, env):
     home = display.env["BLOODQL_HOME"]
     os.makedirs(home, exist_ok=True)
 
-    def start(run):
+    with Run(display, "--empty") as run:
         time.sleep(1)
         mouse.click(180, 68)
         time.sleep(0.5)
-
-    with Run(display, "--empty") as run:
-        start(run)
         subprocess.run(["wtype", "-s", "150", "--", path], env=display.env, check=True)
         time.sleep(0.3)
         display.keys("Return")
@@ -682,12 +690,12 @@ def schema_diagram(display, mouse, system, env):
         mouse.click(180, 215)
         time.sleep(0.4)
         near = display.picture()
-        confirm("MAP-05", "A table picked in the list is lit up in the diagram", sum(near.at(718, 400)) + sum(near.at(718, 401)) > 600)
+        confirm("MAP-05", "A table picked in the list is lit up in the diagram", sum(near.at(718, 481)) + sum(near.at(718, 482)) > 600)
         first = len(run.frames())
-        mouse.move(700, 414)
+        mouse.move(700, 496)
         mouse.button(1)
         for step in range(1, 121):
-            mouse.move(700 - step, 414 + step)
+            mouse.move(700 - step, 496 + step)
             time.sleep(1 / 120)
         mouse.button(0)
         time.sleep(0.3)
@@ -695,7 +703,7 @@ def schema_diagram(display, mouse, system, env):
         gaps = sorted(b - a for a, b in zip(frames, frames[1:]))
         check("MAP-06", "Dragging a table among 500, middle frame time", round(gaps[len(gaps) // 2], 1), 17, "ms")
         moved = display.picture()
-        confirm("MAP-05", "The table went with the mouse", sum(moved.at(598, 520)) + sum(moved.at(598, 521)) > 600)
+        confirm("MAP-05", "The table went with the mouse", sum(moved.at(598, 601)) + sum(moved.at(598, 602)) > 600)
         places = open(glob.glob(f"{home}/places/*.tsv")[0]).read()
         first = len(run.frames())
         for step in range(120):
@@ -704,8 +712,8 @@ def schema_diagram(display, mouse, system, env):
         gaps = sorted(b - a for a, b in zip(run.frames()[first:], run.frames()[first + 1:]))
         check("MAP-06", "Moving over 500 tables, middle frame time", round(gaps[len(gaps) // 2], 1), 17, "ms")
     with Run(display, "--empty") as run:
-        start(run)
-        mouse.click(500, 395)
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
         mouse.click(33, 125)
         time.sleep(0.8)
@@ -860,7 +868,7 @@ def connection_form(display, mouse, system, env):
         picture("form-encryption")
         click(518, 297)
         picture("form-ssh")
-        click(658, 297)
+        click(730, 297)
         picture("form-safety")
         display.keys("Return")
         time.sleep(1.2)
@@ -869,10 +877,11 @@ def connection_form(display, mouse, system, env):
         opened = picture("form-opened")
         confirm("FORM-03", "The saved connection opens", max(opened.at(337, 69)) > 0 and opened.area(330, 130, 1400, 850) != refused.area(330, 130, 1400, 850))
         control("k")
+        click(105, 213)
         listed = picture("form-list")
         confirm("FORM-04", "The pasted link is gone after saving", max(max(listed.at(x, 494)) for x in range(620, 860)) < 0xC0)
         click(964, 399)
-        click(658, 313)
+        click(734, 313)
         click(870, 436)
         picture("form-edit")
         click(975, 638, 1.2)
@@ -883,6 +892,7 @@ def connection_form(display, mouse, system, env):
         confirm("SAFE-03", "A read only connection takes no typing, and says so", locked.area(1200, 5, 1430, 40) == opened.area(1200, 5, 1430, 40)
                 and locked.area(400, 862, 1000, 888) != opened.area(400, 862, 1000, 888))
         control("k")
+        click(105, 213)
         click(996, 399)
         picture("form-forget")
         still = "[[connection]]" in file()
@@ -984,9 +994,11 @@ def structure_editing(display, mouse, system, env):
         if os.environ.get("BLOODQL_PICTURES"):
             subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
 
-    def connect(link):
+    def connect(link, first=False):
         mouse.click(180, 68)
         time.sleep(0.4)
+        if not first:
+            click(ADD_DATABASE)
         write(link)
         display.keys("Return")
         time.sleep(1.5)
@@ -1001,7 +1013,7 @@ def structure_editing(display, mouse, system, env):
     lab.psql("pg19", "-qc", "create table items (id int primary key, name text not null, size int, old text); insert into items values (1, 'x', 5, 'o')", database="window_shape")
     with Run(display, "--empty") as run:
         time.sleep(1)
-        connect(lab.link("pg19", "window_shape"))
+        connect(lab.link("pg19", "window_shape"), first=True)
         # Renames a column and makes it required, then adds one, and saves both together.
         click((400, 214))
         write("_cm")
@@ -1214,6 +1226,8 @@ def drawing_boards(display, mouse, system, env):
         was = display.picture().area(330, 100, 1400, 850)
         mouse.click(180, 68)
         time.sleep(0.5)
+        mouse.click(*ADD_DATABASE)
+        time.sleep(0.4)
         subprocess.run(["wtype", "-s", "150", "--", other], env=display.env, check=True)
         display.keys("Return")
         time.sleep(1.5)
@@ -1305,6 +1319,8 @@ def comparing_many(display, mouse, system, env):
         for name in ("window_b", "window_a"):
             time.sleep(0.8)
             click(180, 68)
+            if name == "window_a":
+                click(*ADD_DATABASE)
             subprocess.run(["wtype", "-s", "150", "--", f"postgres://postgres:{lab.PASSWORD}@127.0.0.1:56419/{name}"], env=display.env, check=True)
             display.keys("Return")
             time.sleep(1.5)
@@ -1409,7 +1425,7 @@ def writing_from_the_editor(display, mouse, system, env):
 
 # Where to click on the Agents screen and in the windows an agent opens.
 AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 590), (990, 590), (990, 537)
-AGENT_READS, AGENT_ASKS = (1132, 364), (1210, 364)
+AGENT_READS, AGENT_ASKS = (1122, 383), (1198, 383)
 AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
 
 
@@ -1612,10 +1628,10 @@ def arranging_boards(display, mouse, system, env):
         confirm("BOARD-27", "Full screen shows only the board, and Escape goes back", run.alive() and alone != around and display.picture().area(0, 0, 300, 860) == around)
         # Exporting the board, and one tile of it.
         exports = os.path.join(display.env["BLOODQL_HOME"], "exports")
-        mouse.click(1185, 68)
+        mouse.click(1222, 68)
         time.sleep(0.3)
         picture("export-menu")
-        mouse.click(1185, 114)
+        mouse.click(1222, 114)
         time.sleep(0.8)
         picture("export-done")
         mouse.move(1200, 300)
@@ -1921,9 +1937,7 @@ def query_tabs(display, mouse, system, env):
     history = lambda: open(f"{home}/history.tsv").read() if os.path.exists(f"{home}/history.tsv") else ""
     with Run(display, "--empty") as run:
         time.sleep(1)
-        mouse.click(180, 75)
-        time.sleep(0.4)
-        mouse.click(500, 412)
+        mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
         control("2")
         write("select pg_sleep(4), 'slow' as answer")
@@ -1967,9 +1981,7 @@ def query_tabs(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using tabs", run.alive())
     with Run(display, "--empty") as run:
         time.sleep(1)
-        mouse.click(180, 75)
-        time.sleep(0.4)
-        mouse.click(500, 412)
+        mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
         control("2")
         picture("tabs-again")
@@ -2057,9 +2069,7 @@ def several_answers(display, mouse, system, env):
     runs = lambda: len(open(f"{home}/history.tsv").read().splitlines()) if os.path.exists(f"{home}/history.tsv") else 0
     with Run(display, "--empty") as run:
         time.sleep(1)
-        mouse.click(180, 75)
-        time.sleep(0.4)
-        mouse.click(500, 412)
+        mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
         control("2")
         write("select 'one' as a; select 'two' as b; select 'three' as c")
@@ -2365,6 +2375,67 @@ def an_agent_at_work(display, mouse, system, env):
     lab.psql("pg19", "-qc", "drop database window_agent with (force)", database="postgres")
 
 
+def reading_through_rules(display, mouse, system, env):
+    """An encrypted table, a rule written in the window for one of its columns, and a look without needless colour."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def copied(x, y):
+        mouse.click(x, y)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "c", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.6)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    lab.psql("pg19", "-qc", "drop database if exists window_rules with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_rules", database="postgres")
+    lab.psql("pg19", "-qc", "create extension pgcrypto; create table aaa (id int primary key); create table letters (id int primary key, body bytea, paid boolean, total numeric, facts jsonb); insert into letters select n, pgp_sym_encrypt('Dear ' || n, 'sesame'), n % 2 = 0, n * 1.5, '{\"a\": 1}' from generate_series(1, 60) n", database="window_rules")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "rules"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_rules"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1.2)
+            mouse.click(180, 118)
+            write("letters")
+            display.keys("Return")
+            time.sleep(0.8)
+            stored = copied(420, 143)
+            confirm("TREE-04", "Enter in the search opens the table that fits", stored.startswith("\\xc3"))
+            # Text in the usual colour everywhere, so nothing among the unselected rows stands out.
+            time.sleep(3)
+            mouse.move(700, 20)
+            time.sleep(0.2)
+            rows = display.picture().area(330, 200, 1400, 790)
+            loud = sum(1 for row in rows for i in range(0, len(row) - 2, 3) if max(row[i:i + 3]) - min(row[i:i + 3]) > 40)
+            confirm("LOOK-01", "Values of every type are in the usual colour", loud == 0)
+            mouse.click(420, 111, RIGHT)
+            time.sleep(0.3)
+            mouse.click(455, 270)
+            time.sleep(0.5)
+            write("pgp_sym_decrypt({value}, {key})")
+            mouse.click(640, 520)
+            write("sesame")
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "rule.png")], env=display.env)
+            mouse.click(971, 638)
+            time.sleep(1)
+            confirm("RULE-05", "A rule written in the window shows the column at once, without losing the place", copied(420, 143) == "Dear 1")
+            files = [os.path.join(d, n) for d, _, names in os.walk(home) for n in names]
+            confirm("RULE-05", "The secret value is in no file", any(n.endswith("connections.toml") for n in files) and not any(b"sesame" in open(n, "rb").read() for n in files))
+            confirm("RUN-01", "The app is still running after writing a rule", run.alive())
+    finally:
+        lab.psql("pg19", "-qc", "drop database if exists window_rules with (force)", database="postgres")
+
+
 def ask_for_a_password(display, mouse, system, env):
     """A saved connection on a computer without a keyring."""
     home = display.env["BLOODQL_HOME"]
@@ -2373,9 +2444,7 @@ def ask_for_a_password(display, mouse, system, env):
         f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
     with Run(display, "--empty") as run:
         time.sleep(1)
-        mouse.click(180, 75)
-        time.sleep(0.4)
-        mouse.click(500, 412)
+        mouse.click(*FIRST_SAVED)
         time.sleep(1.2)
         mouse.move(700, 20)
         time.sleep(0.2)
@@ -2542,6 +2611,7 @@ def main():
         (None, row_editing),
         (None, connection_form),
         (None, ask_for_a_password),
+        (None, reading_through_rules),
         (None, mysql_in_the_window),
         (None, clickhouse_in_the_window),
         (None, structure_editing),

@@ -88,6 +88,17 @@ static bool ring_open(Session *s, Result *r) {
 
 static void ring_run(Session *s, Request *q, Result *r) {
     const Statement *st = &q->list[0];
+    if (strcmp(st->sql, "read") == 0) {
+        // One row with a column for each name that was asked for, and null for what is not there.
+        result_columns(r, st->params);
+        for (uint32_t i = 0; i < st->params; i++) r->names[i] = copy_text(st->values[i]);
+        for (uint32_t i = 0; i < st->params; i++) {
+            char *found = keyring_read(st->values[i]);
+            result_value(r, found ? found : "", found ? strlen(found) : 0, found == NULL);
+            free(found);
+        }
+        return;
+    }
     bool ok = strcmp(st->sql, "save") == 0 ? st->params && keyring_save(s->target, st->values[0]) : keyring_delete(s->target);
     if (!ok) result_fail(r, BQL_ERROR, "The system keyring did not take the password.");
 }

@@ -1,0 +1,278 @@
+/// Reads a table a piece at a time. The first rows show at once, the next ones come while scrolling, and
+/// only the start of a large value is fetched until somebody wants all of it.
+namespace bloodql
+
+/// How many rows come first, how many at most after that, and how much of a large value.
+priv const FIRST: u64 = 200
+priv const MOST_AT_ONCE: u64 = 5000
+priv const START: u64 = 1000
+
+/// How many characters or bytes a type allows, as in `varchar(20)`.
+priv fn room_of(kind: str) -> Option<u64> {
+    let open = std.text.find(kind, "(") catch { _ => return .None }
+    let n = 0u64
+    let i = open + 1
+    while i < kind.len() && kind.byte(i) >= '0' && kind.byte(i) <= '9' && n < 100_000_000 { n = n * 10 + (kind.byte(i) - '0').to_u64(); i += 1 }
+    if i == open + 1 { .None } else { .Some(n) }
+}
+
+/// What to ask for instead of a column that can hold large values, or nothing when it is always small.
+fn start_of(kind: bloodql.db.Kind, f: bloodql.catalog.Field, name: str) -> str {
+    // A key finds the row again, so it always comes whole.
+    if f.primary { return "" }
+    let k = std.text.lower(f.kind)
+    if kind == .Postgres {
+        if k == "bytea" { return "substring($name from 1 for ${START / 2})" }
+        if !std.text.ends_with(k, "[]") {
+            if std.text.starts_with(k, "character varying(") && (room_of(k) ?? 0) <= START { return "" }
+            for small in ["smallint", "integer", "bigint", "boolean", "real", "double", "numeric", "uuid", "date", "time", "interval", "oid", "money", "bit(", "character(", "\"char\"", "inet", "cidr", "macaddr", "name", "point"] { if std.text.starts_with(k, small) { return "" } }
+        }
+        return "left($name::text, $START)"
+    }
+    if kind == .MySql {
+        if k == "json" { return "left(cast($name as char), $START)" }
+        if std.text.contains(k, "text") || std.text.contains(k, "blob") { return "left($name, $START)" }
+        if (std.text.starts_with(k, "varchar(") || std.text.starts_with(k, "varbinary(")) && (room_of(k) ?? 0) > START { return "left($name, $START)" }
+    }
+    // A file is read as fast as it is, and ClickHouse needs whole rows to find them again.
+    ""
+}
+
+/// The columns to ask for, large ones only with their start when `short`.
+fn column_list(s: State, short: bool, mut values: Vec<Option<str>>) -> str {
+    let kind = kind_of(s)
+    let out = ""
+    let path = open_path(s)
+    let plain = true
+    for f in s.fields {
+        let name = bloodql.catalog.name_in(kind, f.name)
+        let start = if rule_for(s, f) is .Some(rule) { through(s, rule, "$path.$name", mut values, if short { START } else { 0 }) } else if short { start_of(kind, f, "$path.$name") } else { "" }
+        if start != "" { plain = false }
+        if out != "" { out.push(", ") }
+        out.push(if start == "" { name } else { "$start as $name" })
+    }
+    if plain || out == "" { "*" } else { out }
+}
+
+/// Rows need a fixed order, or they jump around between two loads. Nothing when the table has no key.
+fn order_of(s: State) -> str {
+    let kind = kind_of(s)
+    let path = open_path(s)
+    // The column itself and not its start, so an index is used.
+    let from = if kind == .Postgres || kind == .MySql { "$path." } else { "" }
+    let out = ""
+    let first = ""
+    if s.sort != .None && s.sorted < s.grid.columns.len() {
+        first = s.grid.columns[s.sorted].name.clone()
+        out = "$from${bloodql.catalog.name_in(kind, first)}${if s.sort == .Down { " desc" } else { "" }}"
+    }
+    for f in s.fields {
+        if !f.primary || f.name == first { continue }
+        if out != "" { out.push(", ") }
+        out.push("$from${bloodql.catalog.name_in(kind, f.name)}")
+    }
+    if out == "" { "" } else { " order by $out" }
+}
+
+/// The statement for `most` rows after the ones that are here. `after` is the key of the last one, where the order allows going on from it.
+fn page_statement(s: State, skip: u64, after: Vec<Option<str>>, most: u64) -> bloodql.db.Statement {
+    // On a line of its own, so a comment in the filter cannot hide the rest.
+    let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
+    let values: Vec<Option<str>> = []
+    let list = column_list(s, true, mut values)
+    let gone = if skip == 0 { "" } else { " offset $skip" }
+    if after.len() > 0 {
+        let names = ""
+        let marks = ""
+        let n = values.len()
+        for f in s.fields {
+            if !f.primary { continue }
+            n += 1
+            if names != "" { names.push(", "); marks.push(", ") }
+            names.push("${open_path(s)}.${bloodql.catalog.name_in(.Postgres, f.name)}")
+            marks.push("$$$n")
+        }
+        only.push("${if only == "" { " where" } else { " and" }} ($names) > ($marks)")
+        for one in after { values.push(one.clone()) }
+        gone = ""
+    }
+    // One row more than is kept, which tells whether there are any more.
+    bloodql.db.Statement { sql: "select $list from ${open_path(s)}$only${order_of(s)} limit ${most + 1}$gone", values }
+}
+
+/// The key of the last row, when going on from it finds the next ones faster than counting past all before.
+priv fn last_key(s: State) -> Vec<Option<str>> needs { bloodql.db.Engines } {
+    let out: Vec<Option<str>> = []
+    if kind_of(s) != .Postgres || s.sort != .None || s.grid.rows == 0 { return out }
+    for f in s.fields {
+        if !f.primary { continue }
+        for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == f.name { out.push(bloodql.db.cell(s.grid.handle, s.grid.rows - 1, i)) } }
+    }
+    out
+}
+
+fn load_rows(mut s: State) needs { bloodql.db.Engines } {
+    if s.table is .None { return }
+    if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+    stop_more(mut s)
+    forget_full(mut s)
+    s.problem = ""
+    // Somebody who scrolled far down stays there when the rows are read again.
+    let most = if s.at == 0 { FIRST } else { std.num.max<u64>(FIRST, std.num.max<u64>(s.grid.rows, s.least)) }
+    s.least = 0
+    let work = page_statement(s, 0, [], most)
+    s.wants_rows = ask(mut s, move work, most)
+}
+
+fn stop_more(mut s: State) needs { bloodql.db.Engines } {
+    if s.wants_more != 0 { bloodql.db.Engines.cancel(s.session, s.wants_more) }
+    s.wants_more = 0
+    s.every = false
+    s.stuck = false
+}
+
+/// Reads the next rows when the end comes near, or when all of them were asked for.
+fn more_rows(mut s: State) needs { bloodql.db.Engines } {
+    if s.screen != .Data || s.table is .None || !s.grid.more || s.wants_more != 0 || s.wants_rows != 0 || s.stuck || s.problem != "" || s.session == 0 { return }
+    // New rows stand below the last one, so the end stays where it is until they are saved.
+    if adds(s).len() > 0 { return }
+    let view_h = table_height(s.win.h)
+    let see = bloodql.scroll.shown(bloodql.scroll.clamp(s.at, s.grid.rows, view_h), s.grid.rows, view_h)
+    if !s.every && see.end + 120 < s.grid.rows { return }
+    let most = if s.every { MOST_AT_ONCE } else { std.num.min<u64>(std.num.max<u64>(FIRST, s.grid.rows), MOST_AT_ONCE) }
+    let key = last_key(s)
+    let work = page_statement(s, s.grid.rows, key, most)
+    s.wants_more = ask(mut s, move work, most)
+}
+
+fn more_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let away = s.screen == .Queries
+    if away { swap(mut s) }
+    if done.status == .Ok && done.columns.len() == s.grid.columns.len() {
+        s.grid.rows = bloodql.db.Engines.append(s.grid.handle, done.handle)
+        s.grid.more = done.truncated
+        if !s.grid.more { s.every = false }
+    } else {
+        s.every = false
+        s.stuck = true
+        if done.status == .Error && any_through(s) { give_up(mut s, done.failure.message) } else if done.status != .Stopped { s.note = done.failure.message.clone() }
+    }
+    if away { swap(mut s) }
+}
+
+/// Makes the head of the table from what is known of it, so it stands before the first row arrives.
+fn early_head(mut s: State) {
+    if s.screen != .Data || s.grid.handle != 0 { return }
+    let kind = kind_of(s)
+    let g = bloodql.grid.Grid {}
+    for f in s.fields {
+        let name = short_kind(f.kind, kind)
+        g.columns.push(bloodql.db.Column { name: f.name.clone(), kind: name.clone(), kind_id: 0, table_id: 0, table_column: 0 })
+        g.widths.push(std.num.min<f32>(std.num.max<f32>((f.name.len() + name.len()).to_f32() * 7.5 + 40.0, if name == "uuid" { 302.0 } else { 80.0 }), 340.0))
+        g.right.push(false)
+    }
+    s.grid = move g
+}
+
+/// Which columns came with only their start, and the type each really has.
+fn tell_starts(s: State, mut done: bloodql.db.Outcome) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let kind = kind_of(s)
+    for i in 0..done.columns.len() {
+        let cut = false
+        for f in s.fields {
+            if f.name != done.columns[i].name { continue }
+            if rule_for(s, f) is .Some(_) {
+                cut = kind == .Postgres || kind == .MySql
+                done.columns[i].kind = "${short_kind(f.kind, kind)} → text"
+                continue
+            }
+            if start_of(kind, f, "x") == "" { continue }
+            cut = true
+            let name = short_kind(f.kind, kind)
+            let end = std.text.find(name, "(") ?? name.len()
+            done.columns[i].kind = name[0..end].clone()
+        }
+        out.push(cut)
+    }
+    out
+}
+
+/// Whether only the start of a value is here.
+fn is_start(s: State, row: u64, column: u64) -> bool needs { bloodql.db.Engines } {
+    column < s.grid.cut.len() && s.grid.cut[column] && row < s.grid.rows && bloodql.db.cell_size(s.grid.handle, row, column) >= START
+}
+
+priv fn has_full(s: State, row: u64) -> bool { s.full != 0 && s.full_row == row }
+
+/// Whether the selected row has a value that is not all here yet.
+fn needs_full(s: State) -> bool needs { bloodql.db.Engines } {
+    if s.screen != .Data || has_full(s, s.selected) { return false }
+    for i in 0..s.grid.cut.len() { if is_start(s, s.selected, i) { return true } }
+    false
+}
+
+/// A value the way the database has it. Whoever changes, copies or compares a value uses this one.
+fn value_at(s: State, row: u64, column: u64) -> Option<str> needs { bloodql.db.Engines } {
+    if column < s.grid.cut.len() && s.grid.cut[column] && has_full(s, row) { return bloodql.db.cell(s.full, 0, column) }
+    bloodql.db.cell(s.grid.handle, row, column)
+}
+
+fn forget_full(mut s: State) needs { bloodql.db.Engines } {
+    if s.full != 0 { bloodql.db.Engines.free(s.full) }
+    s.full = 0
+    s.wants_full = 0
+    s.after_full = .None
+}
+
+/// Reads all of the selected row, and then does what was asked.
+fn ask_full(mut s: State, then: Option<Msg>) needs { bloodql.db.Engines } {
+    if then is .Some(m) { s.after_full = .Some(m.clone()) }
+    if s.wants_full != 0 && s.full_row == s.selected { return }
+    if s.full != 0 { bloodql.db.Engines.free(s.full) }
+    s.full = 0
+    s.full_row = s.selected
+    let kind = kind_of(s)
+    let e = blank(s, .Remove)
+    e.keys = keys_at(s, s.selected)
+    let values: Vec<Option<str>> = []
+    let sql = "select ${column_list(s, false, mut values)} from ${open_path(s)}"
+    if e.keys.len() > 0 { bloodql.edits.push_where(mut sql, mut values, kind, e) } else {
+        // Without a key it is found by its place, and compared with the row on screen when it comes.
+        sql.push("${if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }}${order_of(s)} limit 1 offset ${s.selected}")
+    }
+    s.wants_full = ask(mut s, bloodql.db.Statement { sql: move sql, values: move values }, 1)
+}
+
+/// Takes the whole row, and says whether what waited for it can go on.
+fn full_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let same = done.status == .Ok && done.rows == 1 && done.columns.len() == s.grid.columns.len() && s.full_row < s.grid.rows
+    if same { for i in 0..done.columns.len() {
+        if i < s.grid.cut.len() && s.grid.cut[i] { continue }
+        if bloodql.db.cell(done.handle, 0, i) != bloodql.db.cell(s.grid.handle, s.full_row, i) { same = false }
+    } }
+    if same { s.full = done.handle; return }
+    s.after_full = .None
+    bloodql.db.Engines.free(done.handle)
+    if done.status != .Stopped { tell(mut s, if done.status == .Ok { "This row has changed. Refresh to see it." } else { "The whole value could not be read" }) }
+}
+
+/// Whether a message works with whole values of the selected row.
+fn wants_whole(m: Msg) -> bool {
+    match m { .Copy | .CopyRow | .CopyField(_) | .Begin(_) | .Null | .CopyAsNew | .RemoveRow | .OnlyValue(_) | .Read | .Follow => true, _ => false }
+}
+
+test "PAGE-01 only columns that can be large are cut, and a key never is" {
+    let f = bloodql.catalog.Field { name: "a", kind: "", nullable: true, primary: false, link: "" }
+    for (kind, want) in [("uuid", ""), ("integer", ""), ("numeric(12,2)", ""), ("timestamp with time zone", ""), ("character varying(255)", ""), ("character(3)", ""), ("text", "left(x::text, 1000)"), ("character varying", "left(x::text, 1000)"), ("character varying(4000)", "left(x::text, 1000)"), ("jsonb", "left(x::text, 1000)"), ("bytea", "substring(x from 1 for 500)"), ("integer[]", "left(x::text, 1000)"), ("vector(1536)", "left(x::text, 1000)")] {
+        f.kind = kind.clone()
+        assert "$kind ${start_of(.Postgres, f, "x")}" == "$kind $want"
+    }
+    for (kind, want) in [("int", ""), ("varchar(255)", ""), ("varchar(5000)", "left(x, 1000)"), ("longtext", "left(x, 1000)"), ("mediumblob", "left(x, 1000)"), ("json", "left(cast(x as char), 1000)")] {
+        f.kind = kind.clone()
+        assert "$kind ${start_of(.MySql, f, "x")}" == "$kind $want"
+    }
+    f.kind = "text"
+    f.primary = true
+    assert start_of(.Postgres, f, "x") == "" && start_of(.Sqlite, f, "x") == ""
+}

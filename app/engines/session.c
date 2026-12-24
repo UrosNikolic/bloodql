@@ -109,6 +109,24 @@ void result_value(Result *r, const char *data, size_t len, bool null) {
     }
 }
 
+// Puts the rows of one answer behind those of another with the same columns. Returns how many there are then.
+uint64_t bql_append(uint64_t to, uint64_t from) {
+    Result *a = (Result *)(uintptr_t)to;
+    const Result *b = (const Result *)(uintptr_t)from;
+    if (!a || !b || a->columns != b->columns) return a ? a->rows : 0;
+    const uint8_t *p = (const uint8_t *)b->text.data;
+    for (uint64_t i = 0; i < b->rows * b->columns; i++) {
+        uint64_t len = 0;
+        for (int shift = 0;; shift += 7) {
+            len |= (uint64_t)(*p & 127) << shift;
+            if (*p++ < 128) break;
+        }
+        result_value(a, (const char *)p, len ? (size_t)len - 1 : 0, len == 0);
+        if (len) p += len - 1;
+    }
+    return a->rows;
+}
+
 static void free_result(Result *r) {
     clear_rows(r);
     free(r->error);

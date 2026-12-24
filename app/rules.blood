@@ -1,0 +1,127 @@
+/// Rules that read some columns through SQL instead of showing what is stored. A connection has none
+/// until somebody writes one. Decrypting is one use, unpacking or reformatting a value is another.
+namespace bloodql.rules
+
+/// `columns` says which ones by name or by type, and `with` is any SQL expression with `{value}` in it.
+@derive(Eq)
+pub struct Rule { pub columns: str = "", pub with: str = "" }
+
+/// What a word in braces stands for. The text of a secret one is in the system keyring and never in a file.
+@derive(Eq)
+pub struct Value { pub name: str = "", pub text: str = "", pub secret: bool = true }
+
+/// A part of an expression, either SQL as it is or the name that stood in braces.
+pub struct Piece { pub text: str, pub named: bool = false }
+
+priv fn in_name(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// Takes an expression apart. Braces inside quotes belong to the SQL, as in `'{1,2}'`.
+pub fn pieces(with: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from = 0u64
+    let i = 0u64
+    let quote = 0u8
+    while i < with.len() {
+        let b = with.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '\'' || b == '"' || b == '`' {
+            quote = b
+        } else if b == '{' {
+            let j = i + 1
+            while j < with.len() && in_name(with.byte(j)) { j += 1 }
+            if j > i + 1 && j < with.len() && with.byte(j) == '}' {
+                if i > from { out.push(Piece { text: with[from..i].clone() }) }
+                out.push(Piece { text: with[i + 1..j].clone(), named: true })
+                from = j + 1
+                i = j
+            }
+        }
+        i += 1
+    }
+    if from < with.len() { out.push(Piece { text: with[from..with.len()].clone() }) }
+    out
+}
+
+/// The names an expression needs besides the column itself, each once.
+pub fn needed(rules: [Rule]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rules { for p in pieces(r.with) {
+        if !p.named || p.text == "value" { continue }
+        let known = false
+        for one in out { if one == p.text { known = true } }
+        if !known { out.push(p.text.clone()) }
+    } }
+    out
+}
+
+/// Whether a name fits a pattern, where `*` stands for anything.
+priv fn fits(pattern: str, name: str) -> bool {
+    let parts = std.text.split(pattern, "*")
+    if parts.len() == 1 { return pattern == name }
+    let last = parts.len() - 1
+    let at = 0u64
+    let i = 0u64
+    for part in parts {
+        if i == 0 {
+            if !std.text.starts_with(name, part) { return false }
+            at = part.len()
+        } else if i == last {
+            return name.len() >= at + part.len() && std.text.ends_with(name, part)
+        } else {
+            let found = std.text.find_from(name, part, at) catch { _ => return false }
+            at = found + part.len()
+        }
+        i += 1
+    }
+    true
+}
+
+/// Whether a rule is about this column. `notes` and `*_secret` are columns anywhere, `patients.*` is one
+/// table, `clinic.patients.notes` one column, and `bytea` every column of that type.
+pub fn Rule.about(r: Rule, schema: str, table: str, column: str, kind: str) -> bool {
+    let type_name = std.text.lower(kind)
+    let open = std.text.find(type_name, "(") ?? type_name.len()
+    for part in std.text.split(r.columns, ",") {
+        let one = std.text.lower(std.text.trim(part))
+        if one == "" { continue }
+        let dots = 0u64
+        for i in 0..one.len() { if one.byte(i) == '.' { dots += 1 } }
+        let whole = if dots == 0 { column.clone() } else if dots == 1 { "$table.$column" } else { "$schema.$table.$column" }
+        if fits(one, std.text.lower(whole)) || (dots == 0 && one == type_name[0..open]) { return true }
+    }
+    false
+}
+
+/// What is wrong with the rules, or nothing.
+pub fn problem(rules: [Rule]) -> Option<str> {
+    for r in rules {
+        if std.text.trim(r.columns) == "" { return .Some("Say which columns the rule is for, by name or by type.") }
+        let has = false
+        for p in pieces(r.with) { if p.named && p.text == "value" { has = true } }
+        if !has { return .Some("The expression for ${std.text.trim(r.columns)} needs {value} where the column goes.") }
+    }
+    .None
+}
+
+test "RULE-01 a rule finds its columns by name, by table and by type" {
+    let r = Rule {}
+    for (columns, want) in [("notes", true), ("Notes", true), ("*otes", true), ("n*t*s", true), ("note", false), ("patients.notes", true), ("patients.*", true), ("visits.*", false), ("clinic.patients.notes", true), ("public.*.notes", false), ("bytea", true), ("text", false), ("a, bytea", true), ("", false), ("*", true)] {
+        r.columns = columns.clone()
+        assert "$columns ${r.about("clinic", "patients", "notes", "bytea")}" == "$columns $want"
+    }
+    r.columns = "varbinary"
+    assert r.about("", "t", "c", "varbinary(255)")
+}
+
+test "RULE-02 an expression is taken apart, and braces in quotes stay" {
+    let all = ""
+    for p in pieces("open({value}, {key}, '{key}', key_version) || {}") { all.push(if p.named { "<${p.text}>" } else { p.text }) }
+    assert all == "open(<value>, <key>, '{key}', key_version) || {}"
+    let names = ""
+    for n in needed([Rule { with: "a({value}, {key}, {version})" }, Rule { with: "b({value}, {key})" }]) { names.push("$n ") }
+    assert names == "key version "
+    assert problem([Rule { columns: "a", with: "upper(a)" }]) is .Some(_)
+    assert problem([Rule { with: "upper({value})" }]) is .Some(_)
+    assert problem([Rule { columns: "a", with: "upper({value})" }]) is .None
+}

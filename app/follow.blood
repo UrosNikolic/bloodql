@@ -1,0 +1,116 @@
+/// Going from a value to the row it points at, and back again.
+namespace bloodql
+
+/// Where somebody was before following a link.
+pub struct Place { pub schema: str, pub name: str, pub filter: str, pub sort: Sort, pub sorted: u64, pub at: i64, pub x: f32, pub selected: u64, pub column: u64, pub rows: u64 }
+
+/// A few words beside whatever is under the pointer.
+@derive(Eq)
+pub struct Tip { pub text: str, pub x: f32, pub y: f32 }
+
+/// The column a table on the Data screen links to, written the way people say it.
+fn link_name(s: State, f: bloodql.catalog.Field) -> str {
+    if f.link == "" { return "" }
+    let here = match s.table { .Some(i) => s.has.objects[i].schema.clone(), .None => "" }
+    let table = if f.link_schema == "" || f.link_schema == here { f.link.clone() } else { "${f.link_schema}.${f.link}" }
+    if f.link_column == "" { table } else { "$table.${f.link_column}" }
+}
+
+fn table_named(s: State, schema: str, name: str) -> Option<u64> {
+    let any: Option<u64> = .None
+    for i in 0..s.has.objects.len() {
+        let o: view bloodql.catalog.Object = s.has.objects[i]
+        if o.form == .Other || o.name != name { continue }
+        if o.schema == schema { return .Some(i) }
+        // Files, and databases with a single schema, do not name it.
+        if o.schema == "" || schema == "" { any = .Some(i) }
+    }
+    any
+}
+
+fn here_now(s: State) -> Option<Place> {
+    let .Some(i) = s.table else { return .None }
+    let o: view bloodql.catalog.Object = s.has.objects[i]
+    .Some(Place { schema: o.schema.clone(), name: o.name.clone(), filter: s.filtered.clone(), sort: s.sort, sorted: s.sorted, at: s.at, x: s.x, selected: s.selected, column: s.column, rows: s.grid.rows })
+}
+
+/// Opens the table a column links to, on the row this value points at when `value` is there.
+fn go_along(mut s: State, f: bloodql.catalog.Field, value: Option<str>) needs { bloodql.db.Engines } {
+    let .Some(to) = table_named(s, f.link_schema, f.link) else { tell(mut s, "${f.link} is not in this database"); return }
+    if !commit(mut s) { return }
+    let .Some(from) = here_now(s) else { return }
+    open_table(mut s, to)
+    s.inside = false
+    if value is .Some(v) { if f.link_column != "" {
+        s.filter = "${bloodql.catalog.easy_name(kind_of(s), f.link_column)} = ${if std.text.contains(std.text.lower(f.kind), "int") { easy_value(kind_of(s), v) } else { bloodql.edits.literal(kind_of(s), .Some(v.clone())) }}"
+        s.filtered = s.filter.clone()
+    } }
+    s.trail.push(move from)
+}
+
+fn follow_cell(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(f) = field_of(s, s.column) else { return }
+    if f.link == "" || s.selected >= total(s) { return }
+    let .Some(value) = shown(s, edit_at(s, s.selected), s.selected, s.column, true).text else { return }
+    go_along(mut s, f.clone(), .Some(value))
+}
+
+/// Back to the table somebody came from, as it was left.
+fn go_back(mut s: State) needs { bloodql.db.Engines } {
+    let p = s.trail.pop() catch { _ => return }
+    let .Some(i) = table_named(s, p.schema, p.name) else { return }
+    open_table(mut s, i)
+    s.filter = p.filter.clone()
+    s.filtered = p.filter.clone()
+    s.sort = p.sort
+    s.sorted = p.sorted
+    s.at = p.at
+    s.x = p.x
+    s.selected = p.selected
+    s.column = p.column
+    s.least = p.rows
+}
+
+fn tip_box(tip: Tip, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 5.0), fade_enter: true })
+    let words = ink(mut v, 12.0, bloodql.theme.MONO, t.ink)
+    let wide = tip.text.len().to_f32() * 7.3 + 20.0
+    let x = std.num.max<f32>(std.num.min<f32>(tip.x, v.vp().w - wide - 8.0), 8.0)
+    v.col("tip-place", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: std.num.min<f32>(tip.y, v.vp().h - 36.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("tip", ui.Box { w: .Hug, h: .Hug, style: box }) { mut v => v.text("text", tip.text, words) }
+    }
+}
+
+/// Where a column of the rows on screen leads, or nothing.
+fn link_of(s: State, column: u64) -> str {
+    if s.screen != .Data { return "" }
+    match field_of(s, column) { .Some(f) => link_name(s, f), .None => "" }
+}
+
+/// Like `list_input`, and says where a foreign key leads while the pointer is over it.
+fn tip_input(mut v: ui.View<Msg>, about: Subject, link: str, beside: bool) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Right, .. } => .Send(.Menu { about, x: e.rect.x + e.x, y: e.rect.y + e.y })
+            .Move => if link == "" { .Pass } else { .Send(.Tip(.Some(Tip { text: "→ $link", x: if beside { e.rect.x + e.rect.w + 14.0 } else { e.rect.x }, y: if beside { e.rect.y - 2.0 } else { e.rect.y + e.rect.h + 4.0 } }))) }
+            .Leave => if link == "" { .Pass } else { .Send(.Tip(.None)) }
+            _ => .Pass
+        }
+    }
+}
+
+/// A value in a filter. Whole numbers need no quotes, unless a zero in front shows that it is a text.
+fn easy_value(kind: bloodql.db.Kind, value: str) -> str {
+    let digits = value.len() > 0 && value.len() < 19 && (value.byte(0) != '0' || value.len() == 1)
+    for i in 0..value.len() { let b = value.byte(i); if b < '0' || b > '9' { digits = false } }
+    if digits { value.clone() } else { bloodql.edits.literal(kind, .Some(value.clone())) }
+}
+
+test "FOLLOW-01 filters stay short, and quote only what needs it" {
+    assert bloodql.catalog.easy_name(.Postgres, "patient_id") == "patient_id"
+    // Words that a database keeps for itself, also those the editor does not colour.
+    for word in ["user", "analyse", "placing", "lateral"] { assert bloodql.catalog.easy_name(.Postgres, word) == "\"$word\"" }
+    for word in ["rank", "groups", "system", "lead"] { assert bloodql.catalog.easy_name(.MySql, word) == "`$word`" }
+    assert bloodql.catalog.easy_name(.Postgres, "Order") == "\"Order\"" && bloodql.catalog.easy_name(.Postgres, "order") == "\"order\"" && bloodql.catalog.easy_name(.MySql, "1a") == "`1a`"
+    assert easy_value(.Postgres, "42") == "42" && easy_value(.Postgres, "042") == "'042'" && easy_value(.Postgres, "it's") == "'it''s'" && easy_value(.Postgres, "") == "''"
+}

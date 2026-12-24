@@ -159,6 +159,7 @@ Looking at a local test file and looking at live customer data are different job
 | D14 | Select cells, rows and columns. Copy as text, CSV, TSV, JSON, Markdown, SQL insert or an `in` list. | Pastes cleanly into a spreadsheet. |
 | D15 | A summary of the selected cells with count, sum, average, smallest and largest. | Updates as the selection changes. |
 | D16 | Tables without a primary key can be edited when a row can still be identified. Otherwise the app says why not. | An edit can never match more than one row by accident. |
+| D17 | A connection can have rules that read columns, chosen by name or type, through any SQL, with named values of one's own. Secret values go to the keyring. Decrypting is one use. There are no rules until somebody writes one. | Works on every engine. A column that no rule can read shows as stored, with the reason. Agents get what is stored. |
 
 ### What saving means on ClickHouse
 
@@ -312,7 +313,7 @@ The assistant sits in a panel on the right of every screen and knows the schema 
 
 ## Agents and MCP
 
-BloodQL is an MCP server. Claude Code, OpenCode and other agents can use your connections without ever holding a password.
+BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and other agents can use your connections without ever holding a password.
 
 | ID | Requirement | Done when |
 | --- | --- | --- |
@@ -442,9 +443,11 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 
 | ID | Requirement |
 | --- | --- |
-| L1 | Eight themes, which are Dark, Light, Dark red, Grey, Graphite, Moss, Sky and High contrast. One can follow light and another dark. |
+| L1 | Eight themes of our own, which are Dark, Light, Dark red, Grey, Midnight, Moss, Sky and High contrast, and well-known open ones such as Catppuccin, Tokyo Night, Gruvbox, Rosé Pine, Nord and Dracula. One can follow light and another dark. |
 | L12 | Make your own theme from three colours, which are background, text and accent. Everything else is worked out and kept readable. Any single colour can still be set by hand. |
 | L13 | Themes are small text files that reload when saved, and can be shared, imported, or made by an agent. A connection can have its own theme, so Production never looks like Local. |
+| L15 | Themes of Ghostty, kitty, Alacritty, iTerm2, Vim and base16 can be added from a file, those of Ghostty also by name, and Neovim's with one click. |
+| L16 | While something takes a moment, grey shapes stand where it will be. Boards have a `skeleton` piece for this, which anybody can use in a tile. A fast answer never flashes grey. |
 | L14 | Count Star, the mascot, appears where there is nothing to show, when a long job finishes and when a connection is lost. Never in the way of data, and it can be turned off. |
 | L2 | IBM Plex Sans for the interface and IBM Plex Mono for data and code. Both can be changed, along with size and row height. |
 | L3 | Sidebar and panels can be resized, hidden and split. The app remembers the layout per connection. |
@@ -478,7 +481,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | `~/.config/bloodql/themes/` | Your themes |
 | `~/BloodQL/` or any project folder | `queries/*.sql`, `boards/*.board`, `views/*.toml`, `schedules.toml` |
 | `~/.local/share/bloodql/` | History, drafts, schema cache, agent log, run results |
-| System keyring | Passwords, passphrases, tokens, assistant keys |
+| System keyring | Passwords, passphrases, tokens, assistant keys, secret values of column rules |
 
 A project folder can live in a git repository, which is how a team shares queries, boards and diagram views. The app shows which files changed. On macOS, data and settings use the matching folders in `~/Library`.
 

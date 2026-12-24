@@ -2,7 +2,7 @@
 
 **Steps.** Press End.
 
-**Expected.** The last row is selected and on screen.
+**Expected.** The last row that is loaded is selected and on screen, and the next ones come.
 
 **Why it exists.** Keyboard use is a promise of the plan.
 

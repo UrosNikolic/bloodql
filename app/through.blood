@@ -1,0 +1,290 @@
+/// Shows columns the way the rules of the connection read them, and as they are stored when that fails.
+namespace bloodql
+
+pub struct Through {
+    /// Columns that show as stored, because somebody asked or no rule worked.
+    pub stored: Vec<str> = []
+    /// Which rule works for a column that more than one is about.
+    pub chosen: Vec<(str, u64)> = []
+    /// Everything shows as stored while it is found out which rule fails.
+    pub plain: bool = false
+    /// Why the rows did not come, as long as that is not settled.
+    pub doubt: Option<str> = .None
+    /// The columns and rules still to try, and the question that is out.
+    pub left: Vec<(u64, u64)> = []
+    pub wants: u64 = 0
+    pub field: u64 = 0
+    pub rule: u64 = 0
+    /// Each rule was tried on one value, so a failure now is about another row.
+    pub sure: bool = false
+    /// What the database said, by column.
+    pub whys: Vec<(u64, str)> = []
+    /// The session that reads the secret values from the keyring.
+    pub ring: u64 = 0
+    pub told: bool = false
+}
+
+priv fn rules_of(s: State) -> Vec<bloodql.rules.Rule> { match s.current { .Some(c) => c.rules.clone(), .None => [] } }
+
+priv fn place_name(s: State, name: str) -> str { "${open_path(s)}\n$name" }
+
+priv fn rule_at(s: State, f: bloodql.catalog.Field, i: u64) -> bool {
+    let .Some(open) = s.table else { return false }
+    let rules = rules_of(s)
+    // A key finds the row again, so it stays as it is.
+    if f.primary || i >= rules.len() { return false }
+    let o = s.has.objects[open].clone()
+    rules[i].about(o.schema, o.name, f.name, f.kind)
+}
+
+/// What a word in braces stands for, or nothing when it has no value yet.
+priv fn given(s: State, name: str) -> Option<str> {
+    let .Some(c) = s.current else { return .None }
+    for one in c.values { if one.name == name {
+        if !one.secret { return .Some(one.text.clone()) }
+        let text = known_password(s, "${c.id}/$name")
+        return if text == "" { .None } else { .Some(text) }
+    } }
+    .None
+}
+
+priv fn has_all(s: State, rule: bloodql.rules.Rule) -> bool {
+    for name in bloodql.rules.needed([rule.clone()]) { if given(s, name) is .None { return false } }
+    true
+}
+
+/// Whether any rule is about this column, used now or not.
+fn has_rule(s: State, f: bloodql.catalog.Field) -> bool {
+    for i in 0..rules_of(s).len() { if rule_at(s, f, i) { return true } }
+    false
+}
+
+/// The rule that reads this column now, or nothing when it shows as stored.
+fn rule_for(s: State, f: bloodql.catalog.Field) -> Option<u64> {
+    if s.through.plain { return .None }
+    let rules = rules_of(s)
+    if rules.len() == 0 { return .None }
+    let place = place_name(s, f.name)
+    for one in s.through.stored { if one == place { return .None } }
+    for (one, i) in s.through.chosen { if one == place { return .Some(i) } }
+    for i in 0..rules.len() { if rule_at(s, f, i) && has_all(s, rules[i]) { return .Some(i) } }
+    .None
+}
+
+fn reads_through(s: State, column: u64) -> bool {
+    if s.screen != .Data { return false }
+    match field_of(s, column) { .Some(f) => rule_for(s, f) is .Some(_), .None => false }
+}
+
+/// Whether any column of the open table is read by a rule now.
+fn any_through(s: State) -> bool {
+    for f in s.fields { if rule_for(s, f) is .Some(_) { return true } }
+    false
+}
+
+/// The expression that reads a column. What the words in braces stand for goes beside the statement and never into it.
+fn through(s: State, rule: u64, name: str, mut values: Vec<Option<str>>, most: u64) -> str {
+    let kind = kind_of(s)
+    let out = "("
+    for p in bloodql.rules.pieces(rules_of(s)[rule].with) {
+        if !p.named { out.push(p.text) } else if p.text == "value" { out.push(name) } else { out.push(bloodql.edits.place(mut values, kind, given(s, p.text))) }
+    }
+    // On a line of its own, so a comment in the expression cannot hide the rest.
+    out.push("\n)")
+    let whole = match kind { .Postgres => "$out::text", .MySql => "cast($out as char)", .ClickHouse => "toString($out)", _ => out.clone() }
+    if most == 0 || (kind != .Postgres && kind != .MySql) { whole } else { "left($whole, $most)" }
+}
+
+/// Fetches the secret values once per connection. Rows show as stored until they are here.
+fn ask_secrets(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(c) = s.current else { return }
+    let ids: Vec<Option<str>> = []
+    for one in c.values { if one.secret && known_password(s, "${c.id}/${one.name}") == "" { ids.push(.Some("${c.id}/${one.name}")) } }
+    if ids.len() == 0 { return }
+    s.through.ring = bloodql.db.Engines.open(bloodql.db.Kind.Keyring.number(), c.id, "", "", "", "")
+    let _ = bloodql.db.run(s.through.ring, 1, .Plain, 1, [bloodql.db.Statement { sql: "read", values: move ids }])
+}
+
+fn secrets_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    bloodql.db.Engines.close(done.session)
+    s.through.ring = 0
+    if done.status == .Ok && done.rows == 1 {
+        let i = 0u64
+        for column in done.columns {
+            let text = bloodql.db.cell(done.handle, 0, i) ?? ""
+            remember_password(mut s, column.name, text)
+            i += 1
+        }
+    }
+    // Rows that are already here or on their way were asked for without the values.
+    if s.table is .Some(_) && s.fields.len() > 0 && any_through(s) { load_rows(mut s) } else { tell_lacking(mut s) }
+}
+
+/// The rules or their values are new, so everything known about them is out of date.
+fn rules_changed(mut s: State) needs { bloodql.db.Engines } {
+    if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
+    s.through = Through {}
+    ask_secrets(mut s)
+    if s.table is .Some(_) && s.fields.len() > 0 { load_rows(mut s) }
+}
+
+/// Says once why a rule cannot be used, when a table has a column for it.
+fn tell_lacking(mut s: State) {
+    if s.through.told || s.through.ring != 0 { return }
+    let rules = rules_of(s)
+    for f in s.fields { for i in 0..rules.len() { if rule_at(s, f, i) {
+        for name in bloodql.rules.needed([rules[i].clone()]) { if given(s, name) is .None {
+            s.through.told = true
+            tell(mut s, "{$name} has no value on this computer, so ${f.name} shows as stored")
+            return
+        } }
+    } } }
+}
+
+/// Another table opens, so nothing is in doubt any more. What is known of columns stays.
+fn through_anew(mut s: State) {
+    s.through.plain = false
+    s.through.doubt = .None
+    s.through.left = []
+    s.through.wants = 0
+    s.through.sure = false
+}
+
+/// The rows did not come. Says whether that may be a rule's fault, and then reads them as stored.
+fn rows_failed(mut s: State, why: str) -> bool needs { bloodql.db.Engines } {
+    if s.through.doubt is .Some(_) {
+        // It fails without the rules as well, so they are not to blame.
+        through_anew(mut s)
+        return false
+    }
+    if !any_through(s) { return false }
+    if s.through.sure { give_up(mut s, why); return true }
+    s.through.doubt = .Some(why.clone())
+    s.through.plain = true
+    load_rows(mut s)
+    true
+}
+
+/// Shows every column of this table as stored.
+fn give_up(mut s: State, why: str) needs { bloodql.db.Engines } {
+    let names: Vec<str> = []
+    for f in s.fields { if rule_for(s, f) is .Some(_) { names.push(f.name.clone()) } }
+    for name in names { s.through.stored.push(place_name(s, name)) }
+    through_anew(mut s)
+    tell(mut s, "${as_stored(names)} as stored. ${first_line(why)}")
+    load_rows(mut s)
+}
+
+priv fn as_stored(names: [str]) -> str {
+    if names.len == 1 { "${names[0]} shows" } else if names.len == 2 { "${names[0]} and ${names[1]} show" } else { "${names.len} columns show" }
+}
+
+priv fn first_line(text: str) -> str { std.text.split(text, "\n")[0].clone() }
+
+/// The rows are here as stored after a failure. Tries each rule on one value.
+fn rows_settled(mut s: State) needs { bloodql.db.Engines } {
+    s.through.sure = false
+    if s.through.doubt is .None { tell_lacking(mut s); return }
+    s.through.whys = []
+    s.through.doubt = .None
+    let left: Vec<(u64, u64)> = []
+    let rules = rules_of(s)
+    for n in 0..s.fields.len() { for i in 0..rules.len() { if rule_at(s, s.fields[n], i) && has_all(s, rules[i]) { left.push((n, i)) } } }
+    s.through.left = move left
+    next_try(mut s)
+}
+
+priv fn is_settled(s: State, field: u64) -> bool {
+    let place = place_name(s, s.fields[field].name)
+    for one in s.through.stored { if one == place { return true } }
+    for (one, _i) in s.through.chosen { if one == place { return true } }
+    false
+}
+
+priv fn next_try(mut s: State) needs { bloodql.db.Engines } {
+    while s.through.left.len() > 0 {
+        let (n, i) = s.through.left.remove(0) catch { _ => break }
+        if is_settled(s, n) { continue }
+        let name = s.fields[n].name.clone()
+        let at = 0u64
+        while at < s.grid.columns.len() && s.grid.columns[at].name != name { at += 1 }
+        let row = 0u64
+        while at < s.grid.columns.len() && row < s.grid.rows && bloodql.db.cell_start(s.grid.handle, row, at) is .None { row += 1 }
+        // Without a value here there is nothing to try it on.
+        if at >= s.grid.columns.len() || row >= s.grid.rows { continue }
+        let kind = kind_of(s)
+        let path = open_path(s)
+        let values: Vec<Option<str>> = []
+        let sql = "select ${through(s, i, "$path.${bloodql.catalog.name_in(kind, name)}", mut values, 1)} from $path"
+        let e = blank(s, .Remove)
+        e.keys = keys_at(s, row)
+        if e.keys.len() > 0 && kind != .ClickHouse { bloodql.edits.push_where(mut sql, mut values, kind, e) } else { sql.push("${if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }}${order_of(s)} limit 1 offset $row") }
+        s.through.field = n
+        s.through.rule = i
+        s.through.wants = ask(mut s, bloodql.db.Statement { sql: move sql, values: move values }, 1)
+        return
+    }
+    // All tried. The columns no rule worked for stay as stored.
+    let names: Vec<str> = []
+    let why = ""
+    let rules = rules_of(s)
+    for n in 0..s.fields.len() {
+        if is_settled(s, n) { continue }
+        let about = false
+        for i in 0..rules.len() { if rule_at(s, s.fields[n], i) { about = true } }
+        if about {
+            names.push(s.fields[n].name.clone())
+            for (one, said) in s.through.whys { if one == n && why == "" { why = if names.len() == 1 { said.clone() } else { "About ${s.fields[n].name}, ${said}" } } }
+        }
+    }
+    for name in names { s.through.stored.push(place_name(s, name)) }
+    s.through.plain = false
+    if names.len() > 0 { tell(mut s, "${as_stored(names)} as stored. ${first_line(why)}") }
+    if any_through(s) { s.through.sure = true; load_rows(mut s) }
+}
+
+fn try_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    if s.through.wants == 0 { return }
+    s.through.wants = 0
+    let n = s.through.field
+    let i = s.through.rule
+    if n >= s.fields.len() { return }
+    let works = done.status == .Ok && done.rows == 1 && bloodql.db.cell(done.handle, 0, 0) is .Some(_)
+    if works { s.through.chosen.push((place_name(s, s.fields[n].name), i)) } else { s.through.whys.push((n, if done.status == .Ok { "The rule gives nothing for it." } else { done.failure.message.clone() })) }
+    next_try(mut s)
+}
+
+/// Shows a column as stored, or the way its rule reads it.
+fn set_stored(mut s: State, column: u64, yes: bool) needs { bloodql.db.Engines } {
+    let .Some(f) = field_of(s, column) else { return }
+    s.note = ""
+    let place = place_name(s, f.name)
+    let rest: Vec<str> = []
+    for one in s.through.stored { if one != place { rest.push(one.clone()) } }
+    if yes { rest.push(place.clone()) }
+    s.through.stored = move rest
+    let chosen: Vec<(str, u64)> = []
+    for (one, i) in s.through.chosen { if one != place { chosen.push((one.clone(), i)) } }
+    s.through.chosen = move chosen
+    through_anew(mut s)
+    s.through.told = false
+    load_rows(mut s)
+}
+
+/// Opens the settings of the connection with a rule for this column, ready to write.
+fn write_rule(mut s: State, column: u64) {
+    let .Some(f) = field_of(s, column) else { return }
+    let .Some(open) = s.table else { return }
+    let id = connection_id(s)
+    for i in 0..s.connections.len() { if s.connections[i].id == id {
+        let o = s.has.objects[open].clone()
+        let known = has_rule(s, f)
+        open_form(mut s, .Some(i))
+        change_form(mut s) { mut g =>
+            g.page = .Columns
+            if !known { g.c.rules.push(bloodql.rules.Rule { columns: "${if o.schema == "" { "" } else { "${o.schema}." }}${o.name}.${f.name}" }) }
+        }
+        return
+    } }
+    tell(mut s, "Save this connection first")
+}

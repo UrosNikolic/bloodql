@@ -14,6 +14,7 @@ To connect Claude Code, open Agents in the app and copy the line it shows, or ru
 
 ```sh
 claude mcp add --scope user bloodql -- "$PWD/build/bloodql" mcp
+codex mcp add bloodql -- "$PWD/build/bloodql" mcp
 ```
 
 Then ask it to add a connection. BloodQL opens the filled in form, and you type the password and save. New connections are closed to agents until you allow them under Agents.

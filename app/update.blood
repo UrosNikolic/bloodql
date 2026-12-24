@@ -38,6 +38,8 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
     s.failed = false
     if s.session != 0 { bloodql.db.Engines.close(s.session) }
     s.session = 0
+    if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
+    s.through = Through {}
     close_boards(mut s)
     s.current = .None
     s.has = bloodql.catalog.Contents {}
@@ -63,11 +65,13 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
 fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { bloodql.db.Engines } {
     leave(mut s)
     s.answer = ""
+    s.trail = []
     remember_password(mut s, c.id, password)
     let secret = if password == "" { known_password(s, c.id) } else { password.clone() }
     s.session = bloodql.db.Engines.open(c.kind.number(), c.target(), secret, c.id, c.ssh, c.ssh_key)
     s.current = .Some(c.clone())
     s.arriving = true
+    ask_secrets(mut s)
     list_tables(mut s)
     if s.screen == .Boards { ask_board(mut s, false) }
 }
@@ -82,31 +86,6 @@ fn list_tables(mut s: State) needs { bloodql.db.Engines } {
     for sql in bloodql.catalog.guarded_sql(kind_of(s)) { let _ = ask(mut s, bloodql.db.Statement.of(sql), 10_000) }
     let work = bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind_of(s)))
     s.wants_tables = ask(mut s, move work, 50_000)
-}
-
-fn load_rows(mut s: State) needs { bloodql.db.Engines } {
-    let .Some(open) = s.table else { return }
-    if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
-    s.problem = ""
-    let order = ""
-    if s.sort != .None && s.sorted < s.grid.columns.len() {
-        order = " order by ${bloodql.catalog.name_in(kind_of(s), s.grid.columns[s.sorted].name)}${if s.sort == .Down { " desc" } else { "" }}"
-    } else {
-        // Rows need a fixed order, or they jump around between two loads.
-        let keys = ""
-        for f in s.fields {
-            if !f.primary { continue }
-            if keys != "" { keys.push(", ") }
-            keys.push(bloodql.catalog.name_in(kind_of(s), f.name))
-        }
-        if keys != "" { order = " order by $keys" }
-    }
-    // One row more than is kept, which tells whether there are any more.
-    // On a line of its own, so a comment in the filter cannot hide the rest.
-    let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
-    let work = bloodql.db.Statement.of("select * from ${s.has.objects[open].path(kind_of(s))}$only$order limit ${s.most + 1}")
-    let most = s.most
-    s.wants_rows = ask(mut s, move work, most)
 }
 
 fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
@@ -126,6 +105,7 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     s.problem = ""
     s.facts = []
     s.shape = .None
+    through_anew(mut s)
     s.inside_problem = ""
     if s.inside || is_other(s) { load_inside(mut s) }
     if is_other(s) { return }
@@ -163,6 +143,8 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 continue
             }
             if s.plan is .Some(p) { if p.busy != 0 && p.busy == done.session { plan_came(mut s, done); told_times(mut s) } }
+            if s.through.ring != 0 && s.through.ring == done.session { secrets_came(mut s, done) }
+            if s.theme_asked != 0 && s.theme_asked == done.session { nvim_came(mut s, done) }
             if ticket == TEST { if s.form is .Some(f) { if f.testing == done.session { tested(mut s, done) } } }
             bloodql.db.Engines.free(done.handle)
             continue
@@ -177,6 +159,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             s.wants_fields = 0
             if done.status == .Ok {
                 s.fields = bloodql.catalog.fields(done.handle, done.rows)
+                early_head(mut s)
                 load_rows(mut s)
             } else {
                 s.problem = done.failure.message.clone()
@@ -188,19 +171,38 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 // Rows of a table belong to the data screen, even while the other one shows.
                 let away = s.screen == .Queries
                 if away { swap(mut s) }
-                if s.grid.handle != 0 { bloodql.db.Engines.free(s.grid.handle) }
+                let old = s.grid.handle
                 // Widths somebody chose stay when the same columns come back.
                 let before = s.grid.widths.clone()
-                let same = before.len() == done.columns.len()
-                s.grid = bloodql.grid.Grid.of(move done)
+                let same = before.len() == done.columns.len() && s.grid.handle != 0
+                let cut = tell_starts(s, mut done)
+                s.grid = bloodql.grid.Grid.of(move done, move cut)
+                if old != 0 { bloodql.db.Engines.free(old) }
                 if same { s.grid.widths = move before }
                 if away { swap(mut s) }
                 if s.selected >= s.grid.rows { s.selected = 0 }
+                rows_settled(mut s)
             } else {
-                if done.status != .Stopped { s.problem = done.failure.message.clone() }
+                if done.status != .Stopped && !rows_failed(mut s, done.failure.message) { s.problem = done.failure.message.clone() }
                 bloodql.db.Engines.free(done.handle)
             }
         } else {
+            if ticket == s.through.wants && ticket != 0 {
+                try_came(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
+            if ticket == s.wants_more && ticket != 0 {
+                s.wants_more = 0
+                more_came(mut s, done)
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
+            if ticket == s.wants_full && ticket != 0 {
+                s.wants_full = 0
+                full_came(mut s, done)
+                continue
+            }
             if ticket == s.wants_save && ticket != 0 {
                 s.wants_save = 0
                 saved(mut s, done)
@@ -321,9 +323,25 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Random } {
 
 /// Takes a message, and then brings up to date what depends on the size and the text.
 fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    react(mut s, move msg, mut c)
+    let before = s.undone_count
+    // A tip belongs to where the pointer rests, and goes with the first thing somebody does.
+    if s.tip is .Some(_) { match msg { .Tip(_) | .Woke | .Tick | .Beat | .WaitStep | .UndoneOver(_) => (), _ => s.tip = .None } }
+    if wants_whole(msg) && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .Some(msg)) } else { react(mut s, move msg, mut c) }
+    // What waited for the whole row goes on, unless somebody has moved to another one since.
+    if s.full != 0 && s.after_full is .Some(m) {
+        let next = m.clone()
+        s.after_full = .None
+        if s.full_row == s.selected { react(mut s, move next, mut c) }
+    }
+    if s.row_open && s.wants_full == 0 && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .None) }
+    more_rows(mut s)
+    fit_reading(mut s)
+    if s.again && !still_reading(s) { s.again = false; if s.problem == "" { tell(mut s, "Up to date") } }
+    // Long enough to read, and longer when it can be taken back.
+    if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else { 2_400 }), .UndoneOver(u.number)) } }
     measure_code(mut s)
     draw_boards(mut s)
+    if s.waited != 0 && !wait_shows(s) { s.waited = 0 }
 }
 
 /// How many lines and letters of code fit.
@@ -341,7 +359,7 @@ priv fn measure_code(mut s: State) {
 priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = total(s)
     s.now = std.sys.Clock.wall().ns
-    if (s.screen == .Queries || s.screen == .Boards) && !(msg is .Beat) { s.beat = 0; s.beats += 1 }
+    if (s.screen == .Queries || s.screen == .Boards) && !(msg is .Beat | .WaitStep) { s.beat = 0; s.beats += 1 }
     match move msg {
         .ScrollTo(at) => s.at = at
         .Wheel { at, x } => {
@@ -361,9 +379,10 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.selected = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
             s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h), rows, view_h)
         }
-        .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { open_table(mut s, i) }
+        .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { s.trail = []; open_table(mut s, i); if s.table == .Some(i) && !is_other(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
         .Sort(i) => {
             if s.screen == .Queries { return }
+            if reads_through(s, i) { tell(mut s, "Sorted by what is stored, which can differ from what ${s.grid.columns[i].name} shows") }
             if s.sorted != i || s.sort == .None { s.sort = .Up } else if s.sort == .Up { s.sort = .Down } else { s.sort = .None }
             s.sorted = i
             s.at = 0
@@ -378,7 +397,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             s.pressed_at = now
             s.selected = row
             s.column = column
-            if twice && s.screen == .Data { begin(mut s, .None, mut c) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+            if twice && reads_better(s) { c.send(.Read) } else if twice && s.screen == .Data { c.send(.Begin(.None)) } else { c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         }
         .Begin(first) => begin(mut s, first, mut c)
         .Draft(text) => {
@@ -422,6 +441,25 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .PlanGone => drop_plan(mut s)
         .PlanNow => run_plan(mut s)
         .PlanMail => if s.plan is .Some(p) { let q = p.clone(); q.mail = !q.mail; s.plan = .Some(move q) }
+        .Stored(i, yes) => set_stored(mut s, i, yes)
+        .WriteRule(i) => { write_rule(mut s, i); if s.form is .Some(f) { c.after(std.time.Duration { ns: 0 }, .FocusRule(f.c.rules.len() - 1)) } }
+        .AddRule => { change_form(mut s) { mut f => { f.said = ""; f.c.rules.push(bloodql.rules.Rule {}) } }; if s.form is .Some(f) { c.after(std.time.Duration { ns: 0 }, .FocusRule(f.c.rules.len() - 1)) } }
+        .FocusRule(i) => {
+            let line = ui.key("root").child("place").child("form").child("fields").child("rules").child("all").child("list").child("rule").index(i)
+            let named = if s.form is .Some(f) { i < f.c.rules.len() && f.c.rules[i].columns != "" } else { false }
+            c.focus(line.child(if named { "with" } else { "columns" }).child("box").child("text"))
+        }
+        .OpenFound => if s.search != "" {
+            let first: Option<u64> = .None
+            for line in bloodql.catalog.lines(s.has, s.flipped, s.search, s.screen == .Schema) { if line is .Object(i) {
+                // One that is called exactly this goes before the ones that only have it in their name.
+                if std.text.lower(s.has.objects[i].name) == std.text.lower(s.search) { first = .Some(i); break }
+                if first is .None { first = .Some(i) }
+            } }
+            if first is .Some(i) { if s.screen == .Schema { react(mut s, .MapPick(i), mut c) } else if s.table != .Some(i) || s.problem != "" { react(mut s, .Table(i), mut c) } }
+        }
+        .DropRule(i) => change_form(mut s) { mut f => { f.said = ""; let _ = f.c.rules.remove(i) catch { _ => return } } }
+        .HideValue(i) => change_form(mut s) { mut f => hide_value(mut f, i) }
         .Turn(page) => change_form(mut s) { mut f => f.page = page }
         .AddRow => if commit(mut s) { add_row(mut s, false); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         .CopyAsNew => if commit(mut s) { add_row(mut s, true); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
@@ -520,7 +558,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Sketch(what) => { sketch(mut s, what); if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) } }
         .RunAnyway => run_anyway(mut s)
         .AgentKind(i) => { s.agent_kind = i; s.setup_copied = false }
-        .CopySetup => { s.copied = .Some(setup_text(s)); s.setup_copied = true }
+        .CopySetup => { copy_out(mut s, setup_text(s), "Copied"); s.setup_copied = true }
         .AllowAgents { connection, how } => allow_agents(mut s, connection, how)
         .AgentSettings(i) => { s.prefs.agents = if i == 0 { "never" } else if i == 2 { "yes" } else { "ask" }; keep_settings(mut s) }
         .Compare => open_compare(mut s)
@@ -532,13 +570,97 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .CompareModel(i) => { let name = model_at(s, i); choose_model(mut s, name) }
         .CompareAgain => read_both(mut s)
         .CompareScript => { compare_script(mut s); if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) } }
-        .CompareCopy => if s.against.script != "" { s.copied = .Some(s.against.script.clone()) }
+        .CompareCopy => if s.against.script != "" { let text = s.against.script.clone(); copy_out(mut s, text, "Copied the script") }
         .CompareApply => apply_compare(mut s)
         .CompareUnsure => s.against.sure = false
         .CompareClose => { close_compare(mut s); load_map(mut s) }
-        .CopyScript => { let text = script(s); if text != "" { s.copied = .Some(text) } }
+        .CopyScript => { let text = script(s); if text != "" { copy_out(mut s, text, "Copied the script") } }
         .Copy => copy_cell(mut s, s.column)
         .CopyField(i) => copy_cell(mut s, i)
+        .CellMenu { row, column, x, y } => {
+            if s.editing { if !commit(mut s) { return } }
+            s.selected = row
+            s.column = column
+            open_menu(mut s, .Cell, x, y)
+            c.after(std.time.Duration { ns: 0 }, .FocusMenu)
+        }
+        .Menu { about, x, y } => { open_menu(mut s, about, x, y); c.after(std.time.Duration { ns: 0 }, .FocusMenu) }
+        .Read => { read_value(mut s); c.after(std.time.Duration { ns: 0 }, .ReadFocus) }
+        .ReadFocus => if s.reading is .Some(_) { c.focus(reading_id()) }
+        .ReadSearch => c.focus(ui.key("root").child("value-place").child("value-sheet").child("title").child("find").child("text"))
+        .ReadCopy => if s.reading is .Some(r) { let text = r.laid.whole(); copy_out(mut s, text, "Copied the value") }
+        .ReadEdit => { s.reading = .None; begin(mut s, .None, mut c) }
+        .ReadFoldAll => { let h = s.win.h; change_reading(mut s) { mut r => fold_all(mut r, h) } }
+        .ReadFold(line) => { let h = s.win.h; change_reading(mut s) { mut r => if !r.folded.remove(line) { let _ = r.folded.insert(line) }; r.break_up(); r.hold(h) }; c.after(std.time.Duration { ns: 0 }, .ReadFocus) }
+        .ReadScroll(by) => { let h = s.win.h; change_reading(mut s) { mut r => r.at += by; r.hold(h) } }
+        .ReadFind(text) => { let h = s.win.h; change_reading(mut s) { mut r => r.find = text.clone(); r.search(); r.reveal(h) } }
+        .ReadNext(by) => { let h = s.win.h; change_reading(mut s) { mut r => if r.found.len() > 0 { let n = r.found.len().to_i64(); r.on = ((r.on.to_i64() + by + n) % n).to_u64(); r.reveal(h) } } }
+        .ReadStep(by) => {
+            let to = s.selected.to_i64() + by
+            if to < 0 || to >= rows.to_i64() { return }
+            s.selected = to.to_u64()
+            let view_h = table_height(s.win.h - (if s.screen == .Queries { code_height(s.win.h) + EDGE } else { 0.0 }))
+            s.at = bloodql.scroll.reveal(s.at, s.selected, view_h)
+            c.send(.Read)
+        }
+        .ReadPart(line, path) => {
+            let kind = kind_of(s)
+            let text = match s.reading { .Some(r) => if path { path_to(r, line, kind) } else { part_at(r, line) }, .None => "" }
+            copy_out(mut s, text, if path { "Copied the path" } else { "Copied the value" })
+        }
+        .Follow => follow_cell(mut s)
+        .FollowField(i) => if i < s.fields.len() { let f = s.fields[i].clone(); go_along(mut s, f, .None) }
+        .GoBack => go_back(mut s)
+        .Tip(tip) => s.tip = tip.clone()
+        .FocusMenu => if s.pop is .Some(_) { c.focus(ui.key("root").child("menu-down").child("menu")) }
+        .Switcher => if s.connections.len() == 0 { react(mut s, .Connections, mut c) } else { open_switcher(mut s); c.after(std.time.Duration { ns: 0 }, .FocusMenu) }
+        .MenuClose => { close_menu(mut s, mut c) }
+        .MenuStep(by) => menu_move(mut s, by)
+        .MenuEnter => { if s.pop is .Some(p) { if p.at is .Some(i) { react(mut s, .MenuPick(i), mut c) } } }
+        .MenuPick(i) => {
+            let .Some(p) = s.pop else { return }
+            let all = menu_items(s, p.about)
+            close_menu(mut s, mut c)
+            if i >= all.len() { return }
+            // Each on its own, since one may have to wait for the whole row.
+            for m in all[i].does { if wants_whole(m) { c.send(m.clone()) } else { react(mut s, m.clone(), mut c) } }
+        }
+        .Mark(board, i, range) => mark(mut s, board, i, range)
+        .DeleteOne(board, i) => { let name = if board { s.boards.names[i].clone() } else { s.queries[i].clone() }; delete_saved(mut s, board, [move name]) }
+        .DeleteMarked => { let all = s.marked.clone(); delete_saved(mut s, s.screen == .Boards, all) }
+        .OpenMarked => { let all = s.marked.clone(); for name in all { for k in 0..s.queries.len() { if s.queries[k] == name { open_query(mut s, k); s.fresh = false; break } } }; s.marked = [] }
+        .Duplicate(board, i) => duplicate(mut s, board, i)
+        .CopyQuery(i) => { keep_query(mut s); if i < s.queries.len() { if bloodql.library.read(s.folder, s.queries[i]) is .Some(sql) { copy_out(mut s, sql, "Copied the SQL") } } }
+        .Put(text) => copy_out(mut s, text, if std.text.contains(text, " ") || text.len() > 60 { "Copied" } else { "Copied $text" })
+        .NewWith(sql) => { if s.screen != .Queries { react(mut s, .Show(.Queries), mut c) }; new_query(mut s, sql); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .ForgetRun(i) => { if i < s.runs.len() { bloodql.library.forget_run(s.folder, s.runs[i].at); let _ = s.runs.remove(i) catch { _ => return } } }
+        .ClearHistory => { clear_history(mut s) }
+        .Retitle(board, i) => {
+            let name = if board { s.boards.names[i].clone() } else { s.queries[i].clone() }
+            s.marked = []
+            s.retitle = .Some(Retitle { board, from: name.clone(), text: move name })
+            c.after(std.time.Duration { ns: 0 }, .FocusRetitle)
+        }
+        .FocusRetitle => {
+            let .Some(r) = s.retitle else { return }
+            let list = ui.key("root").child("app").child("main").child("side").child("shelf").child("list")
+            let names: [str] = if r.board { s.boards.names } else { s.queries }
+            for i in 0..names.len { if names[i] == r.from { c.focus(list.child(if r.board { "board-name" } else { "query-name" }).index(i).child("retitle").child("box").child("text")) } }
+        }
+        .RetitleText(text) => { if s.retitle is .Some(r) { s.retitle = .Some(Retitle { board: r.board, from: r.from.clone(), text: move text }) } }
+        .RetitleDone => retitle(mut s)
+        .RetitleStop => s.retitle = .None
+        .TakeBack => take_back(mut s)
+        .UndoneOver(n) => { if s.undone is .Some(u) { if u.number == n { s.undone = .None } } }
+        .OnlyValue(yes) => { only_value(mut s, yes); react(mut s, .Apply, mut c) }
+        .Narrow(one) => { narrow(mut s, one); react(mut s, .Apply, mut c) }
+        .SortBy(i, how) => { let same = s.sort == how && s.sorted == i; s.sorted = i; s.sort = if same { Sort.None } else { how }; s.at = 0; load_rows(mut s) }
+        .GoColumn(i) => { if s.screen != .Data { react(mut s, .Show(.Data), mut c) }; s.inside = false; if i < s.grid.columns.len() { s.column = i; column_in_view(mut s) } }
+        .CodeBoard => if !s.boards.coding { react(mut s, .BoardCode, mut c) }
+        .CloseOthers(i, right) => {
+            let k = s.desks.len()
+            while k > 0 { k -= 1; if k > i || k < i && !right { close_desk(mut s, k) } }
+        }
         .CopyRow => {
             if s.selected >= rows { return }
             let out = ""
@@ -546,7 +668,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
                 if i > 0 { out.push("\t") }
                 out.push(bloodql.grid.tabbed(shown(s, edit_at(s, s.selected), s.selected, i, true).text ?? ""))
             }
-            s.copied = .Some(move out)
+            copy_out(mut s, out, "Copied the row")
         }
         .Row => s.row_open = !s.row_open
         .Search(text) => s.search = move text
@@ -564,6 +686,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Connections => {
             s.sheet = true
+            s.pop = .None
             s.settings = false
             s.link_problem = ""
             s.forgetting = .None
@@ -571,12 +694,13 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Close => {
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
+            if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
             if s.wants_save != 0 { return }
             close_form(mut s)
             s.plan = .None
             s.sheet = false
             s.settings = false
-            if s.screen == .Schema { s.map.picked = .None }
+            if s.screen == .Schema { if s.map.typing is .Some(_) { s.map.typing = .None; return }; if s.map.menu { s.map.menu = false; return }; if s.map.lasso { s.map.lasso = false; return }; if s.map.picked is .None && !s.map.only { s.map.ticks = std.Map.new() }; s.map.picked = .None }
             s.boards.menu = .None
             if s.naming is .Some(_) { s.naming = .None; s.note = "" }
             if s.boards.choosing { s.boards.choosing = false; s.note = "" }
@@ -595,6 +719,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Forget(i) => {
             s.forgetting = .None
             let gone = s.connections[i].id.clone()
+            for one in s.connections[i].values { if one.secret { forget_password("$gone/${one.name}") } }
             if s.current is .Some(now) { if now.id == gone { leave(mut s) } }
             let _ = s.connections.remove(i) catch { _ => return }
             let _ = bloodql.store.save(s.folder, s.connections)
@@ -606,7 +731,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if screen == .Data && s.stale { s.stale = false; load_rows(mut s) }
             if screen == .Schema { load_map(mut s) }
             if screen == .Boards { enter_boards(mut s) }
-            if screen == .Agents { s.calls = bloodql.agents.calls(s.folder, 200); s.setup_copied = false }
+            if screen == .Agents { s.calls = bloodql.agents.calls(s.folder, 2000); s.setup_copied = false }
             // The editor can only take the keyboard once it has been drawn.
             if screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         }
@@ -645,17 +770,37 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .CodeWheel(by) => code_wheel(mut s, by)
         .Run => run_query(mut s, false)
         .RunAll => run_query(mut s, true)
-        .MapDown { x, y, clicks } => map_down(mut s, x, y, clicks)
+        .MapDown { x, y, clicks, more } => map_down(mut s, x, y, clicks, more)
         .MapMove { x, y } => map_move(mut s, x, y)
         .MapUp => map_up(mut s)
-        .MapWheel { x, y, dx, dy, zoom } => {
-            if zoom { map_zoom(mut s, if dy < 0.0 { 1 } else { -1 }, x, y) } else { s.map.x -= dx; s.map.y -= dy }
-        }
-        .MapZoom(by) => { let size = map_size(s); map_zoom(mut s, by, size.w / 2.0, size.h / 2.0) }
+        .MapWheel { x, y, dx, dy, zoom, fine } => map_wheel(mut s, x, y, dx, dy, zoom, fine)
+        .MapZoom(by) => { let size = map_size(s); map_zoom(mut s, if by > 0 { 1.25 } else { 0.8 }, size.w / 2.0, size.h / 2.0) }
         .MapFit => map_fit(mut s)
         .MapPick(i) => map_pick(mut s, i)
-        .MapTidy => { bloodql.diagram.arrange(mut s.map.d); map_fit(mut s); keep_places(s) }
-        .OpenRows(i) => open_table(mut s, i)
+        .MapTidy => { map_tidy(mut s); tell(mut s, "Tidied up") }
+        .MapStep => map_step(mut s)
+        .MapLeave => s.map.over = .None
+        .MapLasso => s.map.lasso = !s.map.lasso
+        .MapTick(i) => tick_table(mut s, i)
+        .MapTickAll { schema, section } => tick_many(mut s, schema, section)
+        .MapOnly => show_only(mut s)
+        .MapEverything => if s.map.only || s.map.menu { show_everything(mut s) } else { s.map.ticks = std.Map.new() }
+        .MapReach => tick_linked(mut s)
+        .MapAround(i) => show_around(mut s, i)
+        .MapColumns(how) => pick_columns(mut s, how)
+        .MapField { node, field } => flip_field(mut s, node, field)
+        .MapMenu => { if !s.map.menu { read_views(mut s) }; s.map.menu = !s.map.menu }
+        .MapView(i) => open_view(mut s, i)
+        .MapForget(i) => forget_view(mut s, i)
+        .MapName => { s.map.typing = .Some(""); c.after(std.time.Duration { ns: 0 }, .FocusMapName) }
+        .FocusMapName => {
+            let bars = ui.key("root").child("app").child("main").child("content").child("map").child("top")
+            c.focus((if map_size(s).w < 850.0 { bars } else { bars.child("bars") }).child("naming").child("text"))
+        }
+        .MapTyping(name) => s.map.typing = .Some(move name)
+        .MapKeep => { if s.map.typing is .Some(name) { if bloodql.diagram.flat(name) != "" { keep_view(mut s, name.clone()); s.map.typing = .None } } }
+        .MapCopy(sql) => { let text = map_text(s, sql); copy_out(mut s, text, if sql { "Copied as SQL" } else { "Copied as Mermaid" }); s.map.menu = false }
+        .OpenRows(i) => { s.trail = []; open_table(mut s, i) }
         .Keep => keep_query(mut s)
         .NewQuery => { new_query(mut s, ""); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenQuery(i) => { open_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
@@ -678,12 +823,14 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .FocusName => if s.screen == .Boards { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("title").child("naming").child("text")) } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text")) }
         .Named(name) => { s.naming = .Some(move name); s.note = "" }
         .Renamed => if s.screen == .Boards { let _ = rename_board(mut s) } else if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
-        .Settings => { s.settings = !s.settings; s.sheet = false }
+        .Settings => { s.settings = !s.settings; s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s) } }
         .Theme(id) => { s.prefs.theme = move id; keep_settings(mut s) }
         .Motion(on) => { s.prefs.motion = on; keep_settings(mut s) }
         .Mascot(on) => { s.prefs.mascot = on; keep_settings(mut s) }
         .Rows(n) => { s.prefs.rows = n; s.most = n; keep_settings(mut s) }
+        .LoadAll => { s.stuck = false; s.every = !s.every }
         .Reload => {
+            s.again = s.screen != .Queries
             if s.screen == .Boards { ask_board(mut s, true); return }
             if s.session == 0 { return }
             if s.screen == .Queries { run_query(mut s, false); return }
@@ -698,12 +845,13 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Stop => {
             if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+            if s.screen == .Data { s.every = false }
             if s.wants_query != 0 { bloodql.db.Engines.cancel(s.own, s.wants_query) }
         }
         .OpenBoard(i) => { let name = s.boards.names[i].clone(); open_board(mut s, name) }
         .NewBoard => { s.boards.choosing = s.boards.name == "" || !s.boards.choosing; s.note = "" }
         .StartBoard(i) => { start_board(mut s, i); if s.boards.coding && !s.boards.choosing { c.after(std.time.Duration { ns: 0 }, .FocusCode) } }
-        .DeleteBoard => delete_board(mut s)
+        .DeleteBoard => { delete_board(mut s) }
         .BoardCode => { s.boards.coding = !s.boards.coding; s.boards.over = .None; s.boards.near = .None; s.boards.hold = .None; if s.boards.coding { c.after(std.time.Duration { ns: 0 }, .FocusCode) } }
         .BoardWheel(by) => { s.boards.y += by.to_f64(); s.boards.over = .None }
         .BoardOver(at, near) => { s.boards.over = at; s.boards.near = near }
@@ -738,6 +886,11 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .BoardTime => { sort_questions(mut s); ask_board(mut s, true) }
         .KeepBoard => { keep_board(mut s); ask_board(mut s, false) }
         .Sidebar => s.sidebar = !s.sidebar
+        .WaitStep => s.waited += 1
+        .NvimTheme => { s.theme_text = ""; ask_nvim(mut s, "") }
+        .AddTheme => add_theme(mut s)
+        .ThemeText(text) => { s.theme_text = move text; s.theme_problem = "" }
+        .DropTheme(name) => drop_theme(mut s, name)
         .Beat => s.beat += if s.prefs.motion || s.beat % 4 != 0 { 1 } else { 4 }
         .Tick => {
             let next = s.at + s.auto
@@ -756,9 +909,17 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
     }
 }
 
+/// Gives the keyboard back to where it was.
+priv fn close_menu(mut s: State, mut c: ui.Cmds<Msg>) {
+    let .Some(p) = s.pop else { return }
+    s.pop = .None
+    if s.screen == .Data { c.after(std.time.Duration { ns: 0 }, .FocusTable) } else if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, if p.about == .Cell { .FocusTable } else { .FocusCode }) }
+}
+
 fn copy_cell(mut s: State, column: u64) needs { bloodql.db.Engines } {
     if s.selected >= total(s) || column >= s.grid.columns.len() { return }
-    s.copied = .Some(shown(s, edit_at(s, s.selected), s.selected, column, true).text ?? "")
+    let text = shown(s, edit_at(s, s.selected), s.selected, column, true).text ?? ""
+    copy_out(mut s, text, "Copied the value")
 }
 
 fn change_form(mut s: State, how: |mut Form| -> ()) {
@@ -870,6 +1031,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                     sh.every("caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
                 }
                 if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(n) { sh.every("board ${s.boards.name} $n", std.time.millis(n.to_i64() * 1000), .BoardTime) } }
+                if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
+                if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
                 if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
             },
             { _w, s, mut v => draw(s, mut v) },

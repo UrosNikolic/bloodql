@@ -2,26 +2,56 @@
 namespace bloodql
 
 priv const PANEL_W: f32 = 300.0
-/// How close the diagram can be looked at.
-const ZOOMS: [f32; 11] = [0.08, 0.12, 0.18, 0.26, 0.36, 0.5, 0.67, 0.83, 1.0, 1.25, 1.5]
+/// How far away and how close the diagram can be looked at.
+priv const FAR: f32 = 0.04
+priv const CLOSE: f32 = 2.0
+/// The buttons along the top of the diagram.
+priv const BAR: f32 = 56.0
 
 @derive(Copy, Eq)
-pub enum Hold { None, All, One(u64) }
+pub enum Hold { None, All, One(u64), Area }
+
+/// Where the diagram is on its way to.
+@derive(Copy)
+pub struct Aim { pub z: f32, pub x: f32, pub y: f32 }
 
 pub struct Map {
+    /// Every table there is, and the ones on screen with the columns they show.
+    whole: bloodql.diagram.Diagram = bloodql.diagram.Diagram {}
     d: bloodql.diagram.Diagram = bloodql.diagram.Diagram {}
     loaded: bool = false
     problem: str = ""
-    zoom: u64 = 8
+    z: f32 = 1.0
     /// Where the diagram's own corner is on screen.
     x: f32 = 0.0
     y: f32 = 0.0
+    aim: Option<Aim> = .None
     picked: Option<u64> = .None
     hold: Hold = .None
-    /// Where the pointer was last, and whether it moved since it went down.
+    /// Where the pointer was last, where it went down, and whether it moved since.
     px: f32 = 0.0
     py: f32 = 0.0
+    fx: f32 = 0.0
+    fy: f32 = 0.0
     moved: bool = false
+    /// The next drag selects what it goes around.
+    lasso: bool = false
+    /// The table under the pointer, while names are too small to be written.
+    over: Option<u64> = .None
+    /// The selected tables, by schema and name. With `only`, nothing else is on screen.
+    ticks: std.Map<str, bool> = std.Map.new()
+    only: bool = false
+    /// How much of each table is shown. Nothing means as much as fits.
+    columns: Option<bloodql.diagram.Columns> = .None
+    /// How much is shown when nobody chose.
+    auto: bloodql.diagram.Columns = .Names
+    said: std.Map<str, bool> = std.Map.new()
+    /// The kept views, the one that is open, and the places somebody chose in it.
+    views: Vec<bloodql.diagram.Kept> = []
+    view_name: str = ""
+    places: str = ""
+    menu: bool = false
+    typing: Option<str> = .None
 }
 
 fn load_map(mut s: State) needs { bloodql.db.Engines } {
@@ -36,22 +66,277 @@ fn map_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, 
         s.map.problem = done.failure.message.clone()
         return
     }
-    let first = s.map.d.nodes.len() == 0
-    s.map.d = bloodql.diagram.read(done.handle, done.rows)
+    let first = s.map.whole.nodes.len() == 0
+    s.map.whole = bloodql.diagram.read(done.handle, done.rows)
     s.map.loaded = true
     s.map.picked = .None
-    bloodql.diagram.arrange(mut s.map.d)
-    if s.current is .Some(c) {
-        if c.id != "" { bloodql.diagram.read_places(mut s.map.d, std.sys.Fs.read_text("${s.folder}/places/${c.id}.tsv") catch { _ => "" }) }
-    }
-    if first { map_fit(mut s) }
+    s.map.over = .None
+    if first { read_views(mut s) }
+    redraw_map(mut s)
+    if first { map_fit(mut s); s.map.aim = .None; map_open(mut s) }
 }
 
-fn keep_places(s: State) needs { std.sys.Fs } {
-    let .Some(c) = s.current else { return }
-    if c.id == "" { return }
+fn table_key(schema: str, name: str) -> str { "$schema\n$name" }
+
+fn is_ticked(s: State, key: str) -> bool { s.map.ticks.lookup(key) ?? false }
+
+fn ticked(s: State) -> u64 {
+    let n = 0u64
+    for one in s.map.whole.nodes { if is_ticked(s, table_key(one.schema, one.name)) { n += 1 } }
+    n
+}
+
+/// How much of each table is shown. A few tables have room for everything, and very many only for their names.
+fn map_columns(s: State, count: u64) -> bloodql.diagram.Columns {
+    s.map.columns ?? (if s.map.only || count <= 60 { s.map.auto } else { .Names })
+}
+
+/// The size at which everything fits.
+priv fn fitting(s: State) -> f32 {
+    let (left, top, right, bottom) = bloodql.diagram.bounds(s.map.d)
+    let room = map_size(s)
+    std.num.max<f32>(std.num.min<f32>(std.num.min<f32>((room.w - 64.0) / (right - left), (room.h - BAR - 72.0) / (bottom - top)), 1.0), FAR)
+}
+
+/// The most that can be shown of these tables while everything fits and can still be read.
+priv fn choose_columns(mut s: State, wanted: Vec<bool>, count: u64) {
+    if s.map.columns is .Some(_) || count > 60 { s.map.auto = .Names; return }
+    for how in [bloodql.diagram.Columns.All, bloodql.diagram.Columns.Keys, bloodql.diagram.Columns.Names] {
+        s.map.auto = how
+        s.map.d = bloodql.diagram.part(s.map.whole, wanted, how, s.map.said)
+        bloodql.diagram.arrange(mut s.map.d)
+        if fitting(s) >= 0.66 { return }
+    }
+}
+
+priv fn wanted_tables(s: State) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for one in s.map.whole.nodes { out.push(!s.map.only || is_ticked(s, table_key(one.schema, one.name))) }
+    out
+}
+
+/// Works out again what is on screen, after other tables or columns were chosen.
+fn redraw_map(mut s: State) needs { std.sys.Fs } {
+    if s.map.only && ticked(s) == 0 { leave_view(mut s) }
+    let wanted = wanted_tables(s)
+    let count = 0u64
+    for yes in wanted { if yes { count += 1 } }
+    choose_columns(mut s, wanted, count)
+    s.map.d = bloodql.diagram.part(s.map.whole, wanted, map_columns(s, count), s.map.said)
+    s.map.over = .None
+    s.map.hold = .None
+    bloodql.diagram.arrange(mut s.map.d)
+    if s.map.only {
+        if s.map.places != "" { bloodql.diagram.read_places(mut s.map.d, s.map.places); bloodql.diagram.place_new(mut s.map.d, s.map.places) }
+    } else if places_file(s) != "" { bloodql.diagram.read_places(mut s.map.d, std.sys.Fs.read_text(places_file(s)) catch { _ => "" }) }
+}
+
+/// Tables with all their columns need other places than names alone.
+priv fn places_file(s: State) -> str {
+    let .Some(c) = s.current else { return "" }
+    if c.id == "" { return "" }
+    "${s.folder}/places/${c.id}${match map_columns(s, s.map.whole.nodes.len()) { .All => "", .Keys => ".keys", .Names => ".names" }}.tsv"
+}
+
+fn keep_places(mut s: State) needs { std.sys.Fs } {
+    if s.map.only {
+        s.map.places = bloodql.diagram.write_places(s.map.d)
+        if s.map.view_name != "" { keep_view(mut s, s.map.view_name.clone()) }
+        return
+    }
+    if places_file(s) == "" { return }
     bloodql.store.make_folder("${s.folder}/places")
-    std.sys.Fs.write_atomic("${s.folder}/places/${c.id}.tsv", bloodql.diagram.write_places(s.map.d)) catch { _ => () }
+    std.sys.Fs.write_atomic(places_file(s), bloodql.diagram.write_places(s.map.d)) catch { _ => () }
+}
+
+/// Puts everything back where it belongs.
+fn map_tidy(mut s: State) needs { std.sys.Fs } {
+    bloodql.diagram.arrange(mut s.map.d)
+    keep_places(mut s)
+    if s.map.only { s.map.places = "" }
+    map_fit(mut s)
+}
+
+priv fn views_file(s: State) -> str {
+    let .Some(c) = s.current else { return "" }
+    if c.id == "" { "" } else { "${s.folder}/views/${c.id}.tsv" }
+}
+
+fn read_views(mut s: State) needs { std.sys.Fs } {
+    if views_file(s) == "" { s.map.views = []; return }
+    s.map.views = bloodql.diagram.read_kept(std.sys.Fs.read_text(views_file(s)) catch { _ => "" })
+}
+
+priv fn write_views(s: State) needs { std.sys.Fs } {
+    if views_file(s) == "" { return }
+    bloodql.store.make_folder("${s.folder}/views")
+    std.sys.Fs.write_atomic(views_file(s), bloodql.diagram.write_kept(s.map.views)) catch { _ => () }
+}
+
+/// Keeps the tables on screen under a name. The same name is written over.
+fn keep_view(mut s: State, name: str) needs { std.sys.Fs } {
+    let called = bloodql.diagram.flat(name)
+    if called == "" || !s.map.only { return }
+    // An agent may have added some since.
+    read_views(mut s)
+    let one = bloodql.diagram.Kept { name: called.clone(), columns: match s.map.columns { .Some(.All) => "all", .Some(.Keys) => "keys", .Some(.Names) => "names", .None => "" }, places: s.map.places.clone() }
+    for n in s.map.whole.nodes { let k = table_key(n.schema, n.name); if is_ticked(s, k) { one.tables.push(move k) } }
+    for k in s.map.said.keys() { one.said.push((k.clone(), s.map.said.lookup(k) ?? false)) }
+    let at: Option<u64> = .None
+    for i in 0..s.map.views.len() { if s.map.views[i].name == called { at = .Some(i) } }
+    if at is .Some(i) { s.map.views[i] = move one } else { s.map.views.push(move one) }
+    s.map.view_name = move called
+    write_views(s)
+}
+
+fn forget_view(mut s: State, i: u64) needs { std.sys.Fs } {
+    if i >= s.map.views.len() { return }
+    if s.map.views[i].name == s.map.view_name { s.map.view_name = "" }
+    let one = s.map.views[i].clone()
+    let _ = s.map.views.remove(i) catch { _ => return }
+    write_views(s)
+    tell(mut s, "Deleted ${one.name}")
+    if s.undone is .Some(u) { s.undone = .Some(Undone { text: u.text.clone(), number: u.number, view: .Some(move one) }) }
+}
+
+fn bring_view(mut s: State, one: bloodql.diagram.Kept) needs { std.sys.Fs } {
+    read_views(mut s)
+    for v in s.map.views { if v.name == one.name { return } }
+    s.map.views.push(one.clone())
+    write_views(s)
+}
+
+fn open_view(mut s: State, i: u64) needs { std.sys.Fs } {
+    if i >= s.map.views.len() { return }
+    let one = s.map.views[i].clone()
+    s.map.ticks = std.Map.new()
+    for k in one.tables { s.map.ticks.insert(k.clone(), true) }
+    s.map.said = std.Map.new()
+    for (k, yes) in one.said { s.map.said.insert(k.clone(), yes) }
+    s.map.columns = match one.columns { "all" => .Some(.All), "keys" => .Some(.Keys), "names" => .Some(.Names), _ => .None }
+    s.map.places = one.places.clone()
+    s.map.view_name = one.name.clone()
+    s.map.only = true
+    s.map.menu = false
+    s.map.picked = .None
+    redraw_map(mut s)
+    map_open(mut s)
+}
+
+/// Back to every table, with nothing selected.
+priv fn leave_view(mut s: State) {
+    s.map.only = false
+    s.map.ticks = std.Map.new()
+    s.map.said = std.Map.new()
+    s.map.columns = .None
+    s.map.places = ""
+    s.map.view_name = ""
+    s.map.typing = .None
+}
+
+fn show_everything(mut s: State) needs { std.sys.Fs } {
+    leave_view(mut s)
+    s.map.menu = false
+    redraw_map(mut s)
+    map_open(mut s)
+}
+
+fn show_only(mut s: State) needs { std.sys.Fs } {
+    if ticked(s) == 0 { return }
+    s.map.only = true
+    s.map.places = ""
+    s.map.view_name = ""
+    s.map.lasso = false
+    redraw_map(mut s)
+    map_open(mut s)
+}
+
+/// Selects a table or lets go of it. In a part of the schema that puts it on screen or takes it away.
+fn tick(mut s: State, key: str, yes: bool) { s.map.ticks.insert(key.clone(), yes) }
+
+fn ticks_changed(mut s: State) needs { std.sys.Fs } {
+    if !s.map.only { return }
+    redraw_map(mut s)
+    if s.map.view_name != "" { keep_view(mut s, s.map.view_name.clone()) }
+    map_fit(mut s)
+}
+
+fn tick_table(mut s: State, table: u64) needs { std.sys.Fs } {
+    let k = table_key(s.has.objects[table].schema, s.has.objects[table].name)
+    let yes = !is_ticked(s, k)
+    tick(mut s, k, yes)
+    ticks_changed(mut s)
+}
+
+/// The tables of a schema, or of one group in it, that the list shows now.
+fn listed(s: State, schema: str, section: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = std.text.lower(s.search)
+    for o in s.has.objects { if o.form != .Other && o.schema == schema && (section == "" || o.section == section) && bloodql.catalog.found(o, lower) { out.push(table_key(o.schema, o.name)) } }
+    out
+}
+
+fn tick_many(mut s: State, schema: str, section: str) needs { std.sys.Fs } {
+    let all = listed(s, schema, section)
+    let yes = false
+    for k in all { if !is_ticked(s, k) { yes = true } }
+    for k in all { tick(mut s, k, yes) }
+    ticks_changed(mut s)
+}
+
+/// Adds the tables one link further.
+fn tick_linked(mut s: State) needs { std.sys.Fs } {
+    let on: Vec<bool> = []
+    for n in s.map.whole.nodes { on.push(is_ticked(s, table_key(n.schema, n.name))) }
+    bloodql.diagram.reach(s.map.whole, mut on)
+    for i in 0..on.len() { if on[i] { let k = table_key(s.map.whole.nodes[i].schema, s.map.whole.nodes[i].name); tick(mut s, k, true) } }
+    ticks_changed(mut s)
+}
+
+/// Shows one table and what it is linked to.
+fn show_around(mut s: State, table: u64) needs { std.sys.Fs } {
+    let k = table_key(s.has.objects[table].schema, s.has.objects[table].name)
+    leave_view(mut s)
+    tick(mut s, k, true)
+    tick_linked(mut s)
+    show_only(mut s)
+}
+
+fn pick_columns(mut s: State, how: bloodql.diagram.Columns) needs { std.sys.Fs } {
+    s.map.columns = .Some(how)
+    s.map.said = std.Map.new()
+    s.map.places = ""
+    redraw_map(mut s)
+    if s.map.view_name != "" { keep_view(mut s, s.map.view_name.clone()) }
+    map_open(mut s)
+}
+
+fn whole_of(s: State, table: u64) -> Option<u64> {
+    for i in 0..s.map.whole.nodes.len() { if s.map.whole.nodes[i].name == s.has.objects[table].name && s.map.whole.nodes[i].schema == s.has.objects[table].schema { return .Some(i) } }
+    .None
+}
+
+fn field_shown(s: State, node: u64, field: u64) -> bool {
+    let n: view bloodql.diagram.Node = s.map.whole.nodes[node]
+    let f: view bloodql.diagram.Field = n.fields[field]
+    if s.map.said.lookup("${n.schema}\n${n.name}\n${f.name}") is .Some(yes) { return yes }
+    match map_columns(s, s.map.d.nodes.len()) { .All => true, .Keys => f.primary || f.linked, .Names => false }
+}
+
+/// Shows one column of a table, or leaves it out.
+fn flip_field(mut s: State, node: u64, field: u64) needs { std.sys.Fs } {
+    let yes = !field_shown(s, node, field)
+    let k = "${s.map.whole.nodes[node].schema}\n${s.map.whole.nodes[node].name}\n${s.map.whole.nodes[node].fields[field].name}"
+    s.map.said.insert(move k, yes)
+    redraw_map(mut s)
+    if s.map.view_name != "" { keep_view(mut s, s.map.view_name.clone()) }
+}
+
+/// What is on screen as text, with every column of it that was not left out by hand.
+fn map_text(s: State, sql: bool) -> str {
+    let how: bloodql.diagram.Columns = if s.map.said.len() > 0 { map_columns(s, s.map.d.nodes.len()) } else { .All }
+    let d = bloodql.diagram.part(s.map.whole, wanted_tables(s), how, s.map.said)
+    if sql { bloodql.diagram.script(d, kind_of(s)) } else { bloodql.agents.mermaid(d, "") }
 }
 
 /// The room the diagram has, without the panel that opens beside it.
@@ -60,40 +345,101 @@ fn map_size(s: State) -> ui.Size {
     ui.Size { w, h: s.win.h - top_h() - EDGE }
 }
 
+/// Goes to a place, gently where people want that.
+priv fn glide(mut s: State, z: f32, x: f32, y: f32) {
+    if s.prefs.motion { s.map.aim = .Some(Aim { z, x, y }) } else { s.map.z = z; s.map.x = x; s.map.y = y; s.map.aim = .None }
+}
+
+priv fn goal(s: State) -> Aim { s.map.aim ?? Aim { z: s.map.z, x: s.map.x, y: s.map.y } }
+
+/// One step on the way. Place and size go by the same share, so what is under the pointer stays there.
+fn map_step(mut s: State) {
+    let .Some(to) = s.map.aim else { return }
+    let share = 0.24f32
+    s.map.z += (to.z - s.map.z) * share
+    s.map.x += (to.x - s.map.x) * share
+    s.map.y += (to.y - s.map.y) * share
+    if ((to.z - s.map.z) / to.z).abs() < 0.003 && (to.x - s.map.x).abs() < 0.6 && (to.y - s.map.y).abs() < 0.6 {
+        s.map.z = to.z
+        s.map.x = to.x
+        s.map.y = to.y
+        s.map.aim = .None
+    }
+}
+
 /// Shows every table, no larger than life.
 fn map_fit(mut s: State) {
     let (left, top, right, bottom) = bloodql.diagram.bounds(s.map.d)
     let room = map_size(s)
-    s.map.zoom = 0
-    for i in 0..9 {
-        if (right - left) * ZOOMS[i] <= room.w - 48.0 && (bottom - top) * ZOOMS[i] <= room.h - 48.0 { s.map.zoom = i }
+    let z = fitting(s)
+    glide(mut s, z, (room.w - (right - left) * z) / 2.0 - left * z, BAR + (room.h - BAR - (bottom - top) * z) / 2.0 - top * z)
+}
+
+/// A large schema opens close enough to read its names, from its first table.
+fn map_open(mut s: State) {
+    map_fit(mut s)
+    let to = goal(s)
+    s.map.aim = .None
+    // Names can be read from further away than columns.
+    let names = map_columns(s, s.map.d.nodes.len()) == .Names
+    let (least, near) = if names { (0.34f32, 0.42f32) } else { (0.6f32, 0.72f32) }
+    if to.z < least {
+        let (left, top, _, _) = bloodql.diagram.bounds(s.map.d)
+        to = Aim { z: near, x: 40.0 - left * near, y: BAR + 40.0 - top * near }
     }
-    let z = ZOOMS[s.map.zoom]
-    s.map.x = (room.w - (right - left) * z) / 2.0 - left * z
-    s.map.y = (room.h - (bottom - top) * z) / 2.0 - top * z
+    s.map.z = to.z
+    s.map.x = to.x
+    s.map.y = to.y
 }
 
-/// Steps closer or further away, with the place under the pointer staying where it is.
-fn map_zoom(mut s: State, by: i64, x: f32, y: f32) {
-    let to = s.map.zoom.to_i64() + by
-    if to < 0 || to >= ZOOMS.len().to_i64() { return }
-    let change = ZOOMS[to.to_u64()] / ZOOMS[s.map.zoom]
-    s.map.zoom = to.to_u64()
-    s.map.x = x - (x - s.map.x) * change
-    s.map.y = y - (y - s.map.y) * change
+/// Gets closer or further away, with the place under the pointer staying where it is.
+fn map_zoom(mut s: State, by: f32, x: f32, y: f32) {
+    let from = goal(s)
+    // A little further than everything, since beyond that is only empty ground.
+    let z = std.num.max<f32>(std.num.min<f32>(from.z * by, CLOSE), std.num.min<f32>(fitting(s) * 0.6, 0.3))
+    let change = z / from.z
+    glide(mut s, z, x - (x - from.x) * change, y - (y - from.y) * change)
 }
 
-fn map_down(mut s: State, x: f32, y: f32, clicks: u32) needs { bloodql.db.Engines } {
-    let z = ZOOMS[s.map.zoom]
+/// A mouse wheel zooms, since a mouse can drag to move. Two fingers move, and pinching zooms.
+fn map_wheel(mut s: State, x: f32, y: f32, dx: f32, dy: f32, zoom: bool, fine: bool) {
+    if zoom {
+        // The first click of a wheel can be reported as very little, and a fast one as very much.
+        let much = if fine { dy } else if dy < 0.0 { std.num.max<f32>(std.num.min<f32>(dy, -14.0), -70.0) } else if dy > 0.0 { std.num.min<f32>(std.num.max<f32>(dy, 14.0), 70.0) } else { 0.0f32 }
+        let by = std.f32.exp(0.0 - much / (if fine { 300.0 } else { 130.0 }))
+        map_zoom(mut s, by, x, y)
+        // Fingers are followed right away.
+        if fine { if s.map.aim is .Some(a) { s.map.z = a.z; s.map.x = a.x; s.map.y = a.y; s.map.aim = .None } }
+        return
+    }
+    s.map.x -= dx
+    s.map.y -= dy
+    if s.map.aim is .Some(a) { s.map.aim = .Some(Aim { z: a.z, x: a.x - dx, y: a.y - dy }) }
+}
+
+fn map_down(mut s: State, x: f32, y: f32, clicks: u32, more: bool) needs { bloodql.db.Engines, std.sys.Fs } {
+    let z = s.map.z
+    s.map.aim = .None
+    s.map.menu = false
     s.map.px = x
     s.map.py = y
+    s.map.fx = x
+    s.map.fy = y
     s.map.moved = false
     let at = bloodql.diagram.node_at(s.map.d, (x - s.map.x) / z, (y - s.map.y) / z)
+    if s.map.lasso { s.map.hold = .Area; return }
     if at is .Some(i) {
+        if more {
+            let k = table_key(s.map.d.nodes[i].schema, s.map.d.nodes[i].name)
+            let yes = !is_ticked(s, k)
+            tick(mut s, k, yes)
+            ticks_changed(mut s)
+            return
+        }
         if clicks == 2 { open_node(mut s, i); return }
         s.map.hold = .One(i)
     } else {
-        s.map.hold = .All
+        s.map.hold = if more { .Area } else { .All }
     }
 }
 
@@ -104,8 +450,9 @@ fn open_node(mut s: State, i: u64) needs { bloodql.db.Engines } {
 }
 
 /// The table in the sidebar that a table in the diagram stands for, and the other way around.
-fn table_of(s: State, node: u64) -> Option<u64> {
-    let n: view bloodql.diagram.Node = s.map.d.nodes[node]
+fn table_of(s: State, node: u64) -> Option<u64> { object_of(s, s.map.d.nodes[node]) }
+
+priv fn object_of(s: State, n: bloodql.diagram.Node) -> Option<u64> {
     for i in 0..s.has.objects.len() { if s.has.objects[i].name == n.name && s.has.objects[i].schema == n.schema { return .Some(i) } }
     .None
 }
@@ -116,20 +463,33 @@ fn node_of(s: State, table: u64) -> Option<u64> {
 }
 
 fn map_move(mut s: State, x: f32, y: f32) {
-    if s.map.hold == .None { return }
+    if s.map.hold == .None {
+        s.map.over = bloodql.diagram.node_at(s.map.d, (x - s.map.x) / s.map.z, (y - s.map.y) / s.map.z)
+        s.map.px = x
+        s.map.py = y
+        return
+    }
     let dx = x - s.map.px
     let dy = y - s.map.py
     // A hand is never quite still while it clicks.
     if !s.map.moved && dx * dx + dy * dy < 9.0 { return }
     s.map.moved = true
+    s.map.over = .None
     s.map.px = x
     s.map.py = y
+    let z = s.map.z
     match s.map.hold {
         .One(i) => {
-            let z = ZOOMS[s.map.zoom]
-            s.map.d.nodes[i].x += dx / z
-            s.map.d.nodes[i].y += dy / z
+            // A selected table takes the others along.
+            let along = !s.map.only && is_ticked(s, table_key(s.map.d.nodes[i].schema, s.map.d.nodes[i].name))
+            for k in 0..s.map.d.nodes.len() {
+                if k == i || along && is_ticked(s, table_key(s.map.d.nodes[k].schema, s.map.d.nodes[k].name)) {
+                    s.map.d.nodes[k].x += dx / z
+                    s.map.d.nodes[k].y += dy / z
+                }
+            }
         }
+        .Area => ()
         _ => {
             s.map.x += dx
             s.map.y += dy
@@ -140,35 +500,52 @@ fn map_move(mut s: State, x: f32, y: f32) {
 fn map_up(mut s: State) needs { std.sys.Fs } {
     let held = s.map.hold
     s.map.hold = .None
+    if held == .Area { if s.map.moved { take_area(mut s) }; return }
     if s.map.moved {
-        if held is .One(_) { keep_places(s) }
+        if held is .One(_) { keep_places(mut s) }
         return
     }
-    if held is .One(i) { s.map.picked = table_of(s, i) } else { s.map.picked = .None }
+    if held is .One(i) { s.map.picked = table_of(s, i) } else if held == .All { s.map.picked = .None }
 }
 
-/// Selects a table from the list, and brings it into view.
+/// Selects what the drag went around. In a part of the schema, that is what stays.
+priv fn take_area(mut s: State) needs { std.sys.Fs } {
+    let z = s.map.z
+    let left = (std.num.min<f32>(s.map.fx, s.map.px) - s.map.x) / z
+    let right = (std.num.max<f32>(s.map.fx, s.map.px) - s.map.x) / z
+    let top = (std.num.min<f32>(s.map.fy, s.map.py) - s.map.y) / z
+    let bottom = (std.num.max<f32>(s.map.fy, s.map.py) - s.map.y) / z
+    let all: Vec<str> = []
+    for n in s.map.d.nodes { if n.x < right && n.x + bloodql.diagram.WIDTH > left && n.y < bottom && n.y + n.height() > top { all.push(table_key(n.schema, n.name)) } }
+    s.map.lasso = false
+    if all.len() == 0 { return }
+    if s.map.only { s.map.ticks = std.Map.new() }
+    for k in all { tick(mut s, k, true) }
+    ticks_changed(mut s)
+}
+
+/// Picks a table from the list, and brings it into view.
 fn map_pick(mut s: State, table: u64) {
     s.map.picked = .Some(table)
     let .Some(i) = node_of(s, table) else { return }
     let room = map_size(s)
     // Close enough to read.
-    if s.map.zoom < 7 { s.map.zoom = 7 }
-    let z = ZOOMS[s.map.zoom]
+    let z = std.num.max<f32>(goal(s).z, 0.83)
     let h = s.map.d.nodes[i].height() * z
-    s.map.x = room.w / 2.0 - (s.map.d.nodes[i].x + bloodql.diagram.WIDTH / 2.0) * z
-    s.map.y = (if h < room.h { room.h / 2.0 - h / 2.0 } else { 24.0 }) - s.map.d.nodes[i].y * z
+    let y = (if h < room.h - BAR { BAR + (room.h - BAR) / 2.0 - h / 2.0 } else { BAR + 12.0 }) - s.map.d.nodes[i].y * z
+    glide(mut s, z, room.w / 2.0 - (s.map.d.nodes[i].x + bloodql.diagram.WIDTH / 2.0) * z, y)
 }
 
-fn map_keys(mut v: ui.View<Msg>) {
-    let x = 0.0f32
-    v.key(.Left, ui.Mods {}, .MapWheel { x, y: x, dx: -60.0, dy: 0.0, zoom: false })
-    v.key(.Right, ui.Mods {}, .MapWheel { x, y: x, dx: 60.0, dy: 0.0, zoom: false })
-    v.key(.Up, ui.Mods {}, .MapWheel { x, y: x, dx: 0.0, dy: -60.0, zoom: false })
-    v.key(.Down, ui.Mods {}, .MapWheel { x, y: x, dx: 0.0, dy: 60.0, zoom: false })
+fn map_keys(s: State, mut v: ui.View<Msg>) {
+    let o = 0.0f32
+    v.key(.Left, ui.Mods {}, .MapWheel { x: o, y: o, dx: -60.0, dy: o, zoom: false, fine: true })
+    v.key(.Right, ui.Mods {}, .MapWheel { x: o, y: o, dx: 60.0, dy: o, zoom: false, fine: true })
+    v.key(.Up, ui.Mods {}, .MapWheel { x: o, y: o, dx: o, dy: -60.0, zoom: false, fine: true })
+    v.key(.Down, ui.Mods {}, .MapWheel { x: o, y: o, dx: o, dy: 60.0, zoom: false, fine: true })
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .MapZoom(1))
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .MapZoom(-1))
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .MapFit)
+    if s.map.only { v.key(.Escape, ui.Mods {}, if s.map.picked is .Some(_) || s.map.menu || s.map.typing is .Some(_) { .Close } else { .MapEverything }) } else { v.key(.Enter, ui.Mods {}, .MapOnly); v.key(.Escape, ui.Mods {}, .Close) }
 }
 
 fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
@@ -179,43 +556,221 @@ fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     v.stack("map", ui.Box { h: .Fill, style: panel }) { mut v =>
         if s.map.loaded {
             v.stack("space", ui.Box { h: .Fill }) { mut v =>
+                regions(s, t, mut v, room)
                 links(s, t, mut v, room)
                 nodes(s, t, mut v, room)
+                if s.map.hold == .Area && s.map.moved { area(s, t, mut v) }
+                if s.map.z < 0.3 && s.map.over is .Some(i) && s.map.hold == .None && i < s.map.d.nodes.len() { name_tag(s, i, t, mut v, room) }
             }
         } else {
             v.col("wait", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                if s.map.problem != "" { v.text("problem", s.map.problem, red) } else { v.text("text", "Reading the schema", dim) }
+                if s.map.problem != "" { v.text("problem", s.map.problem, red) } else { map_bones(s, t, mut v) }
             }
         }
-        if s.map.loaded { map_tools(s, t, mut v) }
+        if s.map.loaded { map_tools(s, t, mut v); map_bar(s, t, mut v, room) }
     }
     // On the whole panel, since the buttons lie on top of the drawing.
     v.on_input { move e =>
         if !s.map.loaded { return .Pass }
         match e.kind {
-            .Down { button: .Left, clicks } => .Send(.MapDown { x: e.x, y: e.y, clicks })
-            .Move => if s.map.hold != .None { .Send(.MapMove { x: e.x, y: e.y }) } else { .Pass }
+            .Down { button: .Right, .. } => {
+                let .Some(i) = bloodql.diagram.node_at(s.map.d, (e.x - s.map.x) / s.map.z, (e.y - s.map.y) / s.map.z) else { return .Take }
+                match table_of(s, i) { .Some(k) => .Send(.Menu { about: .Object(k), x: e.rect.x + e.x, y: e.rect.y + e.y }), .None => .Take }
+            }
+            .Down { button: .Left, clicks } => .Send(.MapDown { x: e.x, y: e.y, clicks, more: e.mods.cmd || e.mods.ctrl || e.mods.shift })
+            .Move => if s.map.hold != .None || s.map.whole.links.len() > 0 { .Send(.MapMove { x: e.x, y: e.y }) } else { .Pass }
             .Up { .. } => .Send(.MapUp)
-            .Wheel { dx, dy, .. } => .Send(.MapWheel { x: e.x, y: e.y, dx, dy, zoom: e.mods.cmd || e.mods.ctrl })
+            .Wheel { dx, dy, precise } => .Send(.MapWheel { x: e.x, y: e.y, dx, dy, zoom: e.mods.cmd || e.mods.ctrl || !precise && !e.mods.shift && dy != 0.0, fine: precise })
+            .Leave => .Send(.MapLeave)
             _ => .Pass
+        }
+    }
+}
+
+/// The rectangle that is being dragged.
+priv fn area(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x3b7df0, 0.12)), border: .Some(t.blue), border_w: 1.0, radius: 3.0 })
+    let x = std.num.max<f32>(std.num.min<f32>(s.map.fx, s.map.px), 0.0)
+    let y = std.num.max<f32>(std.num.min<f32>(s.map.fy, s.map.py), 0.0)
+    let w = (s.map.fx - s.map.px).abs()
+    let h = (s.map.fy - s.map.py).abs()
+    v.col("area", down_to(y, h)) { mut v => v.row("line", along_to(x, w, h)) { mut v => v.rect("it", ui.Box { w: fixed(w), h: fixed(h), style: look }) } }
+}
+
+/// The name of a table that is too far away to have it written on.
+priv fn name_tag(s: State, i: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let look = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let text = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let x = std.num.min<f32>(s.map.px + 14.0, room.w - 240.0)
+    v.col("tag", down_to(s.map.py + 18.0, 28.0)) { mut v => v.row("line", along_to(x, 220.0, 28.0)) { mut v =>
+        v.row("it", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: look }) { mut v => v.text("name", s.map.d.nodes[i].name, text) }
+    } }
+}
+
+/// The ground each schema stands on, with its name, when there is more than one.
+priv fn regions(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let all = bloodql.diagram.regions(s.map.d)
+    if all.len() < 2 { return }
+    let z = s.map.z
+    let ground = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 12.0 })
+    let count = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    for i in 0..all.len() {
+        let r: view bloodql.diagram.Region = all[i]
+        let side = std.num.max<f32>(28.0 * z, 10.0)
+        // The name keeps its size, so there is always room for it.
+        let head = std.num.max<f32>(48.0 * z, 34.0)
+        let x = r.left * z + s.map.x - side
+        let y = r.top * z + s.map.y - head
+        let w = (r.right - r.left) * z + side * 2.0
+        let h = (r.bottom - r.top) * z + side + head
+        if x > room.w || y > room.h || x + w < 0.0 || y + h < 0.0 { continue }
+        let name = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.mid)
+        // Only what is on screen, since a box can be very much larger than that.
+        let x0 = std.num.max<f32>(x, -40.0)
+        let y0 = std.num.max<f32>(y, -40.0)
+        let w0 = std.num.min<f32>(x + w, room.w + 40.0) - x0
+        let h0 = std.num.min<f32>(y + h, room.h + 40.0) - y0
+        v.col_at("region", i, down_to(y0, h0)) { mut v => v.row("line", along_to(x0, w0, h0)) { mut v => v.rect("ground", ui.Box { w: fixed(w0), h: fixed(h0), style: ground }) } }
+        if y + head < 0.0 || x + 20.0 > room.w { continue }
+        v.col_at("region-name", i, down_to(y, head)) { mut v =>
+            v.row("line", ui.Box { h: fixed(head), align: .Center, gap: 9.0, pad: ui.Insets { left: std.num.max<f32>(x + 14.0, 14.0), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("name", r.name, name)
+                v.text("count", if r.count == 1 { "1 table" } else { "${r.count} tables" }, count)
+            }
+        }
+    }
+}
+
+/// A button on the bar over the diagram.
+priv fn bar_button(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, name: str, icon: Option<bloodql.icons.Icon>, strong: bool, move msg: Msg) {
+    let look = v.style(if strong { ui.Style { bg: .Some(t.ink), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) } } else { ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer) } })
+    let white = t.bg
+    let text = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, if strong { white } else { t.ink })
+    v.row(key, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, gap: 6.0, style: look }) { mut v =>
+        v.on_click(move msg)
+        if icon is .Some(i) { bloodql.icons.draw(mut v, "icon", i, 13.0, if strong { white } else { t.mid }) }
+        v.text("name", name, text)
+    }
+}
+
+/// What is shown, how much of it, and what to do with the selected tables.
+priv fn map_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let bar = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(3.0, 0.0), cursor: .Some(.Default) })
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer) })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer) })
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let count = ticked(s)
+    let narrow = room.w < 850.0
+    v.col("top", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(12.0, 12.0) }) { mut v =>
+        v.row("bars", ui.Box { h: fixed(36.0), gap: 8.0, align: .Center }) { mut v =>
+            v.row("view", ui.Box { w: .Hug, h: fixed(36.0), align: .Center, style: bar }) { mut v =>
+                v.row("open", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, gap: 6.0, style: if s.map.menu { on } else { off } }) { mut v =>
+                    v.on_click(.MapMenu)
+                    bloodql.icons.draw(mut v, "icon", .Schema, 13.0, t.mid)
+                    v.text("name", if s.map.view_name != "" { s.map.view_name } else if s.map.only { "Selected tables" } else { "All tables" }, bright)
+                    bloodql.icons.draw(mut v, "arrow", .Down, 11.0, t.dim)
+                }
+            }
+            v.row("columns", ui.Box { w: .Hug, h: fixed(36.0), align: .Center, gap: 2.0, style: bar }) { mut v =>
+                let how = map_columns(s, s.map.d.nodes.len())
+                for i in 0..3 {
+                    let one: bloodql.diagram.Columns = if i == 0 { .Names } else if i == 1 { .Keys } else { .All }
+                    v.row_at("how", i, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if how == one { on } else { off } }) { mut v =>
+                        v.on_click(.MapColumns(one))
+                        v.text("name", ["Names", "Keys", "All columns"][i], if how == one { bright } else { quiet })
+                    }
+                }
+            }
+            if !narrow { chosen_bar(s, t, mut v, bar, quiet, count) }
+        }
+        if narrow { chosen_bar(s, t, mut v, bar, quiet, count) }
+        if s.map.menu { view_menu(s, t, mut v) }
+    }
+}
+
+priv fn chosen_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, bar: ui.StyleId, quiet: ui.StyleId, count: u64) {
+    if s.map.typing is .Some(name) {
+        let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if name == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+        v.row("naming", ui.Box { w: fixed(290.0), h: fixed(36.0), align: .Center, style: bar }) { mut v =>
+            v.field("text", "Name of the view", name, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .MapTyping(move text) }
+            v.on_key(.Enter, ui.Mods {}, .MapKeep)
+            v.on_key(.Escape, ui.Mods {}, .Close)
+            bar_button(mut v, t, "save", "Save", .None, true, .MapKeep)
+        }
+        return
+    }
+    if !s.map.only && count == 0 { return }
+    v.row("chosen", ui.Box { w: .Hug, h: fixed(36.0), align: .Center, gap: 2.0, style: bar }) { mut v =>
+        v.row("count", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("text", if s.map.only { "${s.map.d.nodes.len()} of ${s.map.whole.nodes.len()} tables" } else { "$count selected" }, quiet) }
+        if !s.map.only { bar_button(mut v, t, "only", "Show only these", .None, true, .MapOnly) }
+        bar_button(mut v, t, "linked", "Add linked tables", .Some(.Link), false, .MapReach)
+        if s.map.only {
+            if s.map.view_name == "" { bar_button(mut v, t, "save", "Save view", .Some(.Save), false, .MapName) }
+            bar_button(mut v, t, "all", "Show all", .None, false, .MapEverything)
+        } else { bar_button(mut v, t, "clear", "Clear", .None, false, .MapEverything) }
+    }
+}
+
+/// The kept views, and ways to take the diagram elsewhere.
+priv fn view_menu(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(5.0, 5.0), cursor: .Some(.Default) })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 5.0, bottom: 0.0 }, cursor: .Some(.Pointer) })
+    let small = v.style(ui.Style { hover_bg: .Some(t.on), radius: 5.0, cursor: .Some(.Pointer) })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let count = ink(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    v.col("views", ui.Box { w: fixed(270.0), h: .Hug, style: box }) { mut v =>
+        v.on_click(.Nothing)
+        v.row("everything", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, style: row }) { mut v =>
+            v.on_click(.MapEverything)
+            bloodql.icons.draw(mut v, "icon", .Schema, 14.0, t.mid)
+            line(mut v, "name", "All tables", name)
+            v.text("count", "${s.map.whole.nodes.len()}", count)
+            v.spacer("end", fixed(26.0), fixed(1.0))
+        }
+        for i in 0..s.map.views.len() {
+            v.row_at("view", i, ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, style: row }) { mut v =>
+                v.on_click(.MapView(i))
+                bloodql.icons.draw(mut v, "icon", .Schema, 14.0, t.mid)
+                line(mut v, "name", s.map.views[i].name, name)
+                v.text("count", "${s.map.views[i].tables.len()}", count)
+                v.row("forget", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                    v.on_click(.MapForget(i))
+                    bloodql.icons.draw(mut v, "icon", .Bin, 13.0, t.mid)
+                }
+            }
+        }
+        v.col("apart", ui.Box { pad: ui.Insets.xy(4.0, 5.0) }) { mut v => rule(mut v, "line", t.line) }
+        for sql in [true, false] {
+            v.row(if sql { "copy-sql" } else { "copy-mermaid" }, ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, style: row }) { mut v =>
+                v.on_click(.MapCopy(sql))
+                bloodql.icons.draw(mut v, "icon", .Copy, 14.0, t.mid)
+                v.text("name", if sql { "Copy as SQL" } else { "Copy as Mermaid" }, name)
+            }
         }
     }
 }
 
 /// The buttons in the corner.
 priv fn map_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(3.0, 0.0), cursor: .Some(.Default) })
+    let bar = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(3.0, 0.0), cursor: .Some(.Default) })
     let one = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, cursor: .Some(.Pointer) })
+    let word_on = v.style(ui.Style { bg: .Some(t.ink), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer) })
     let word = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer) })
     let size = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(12.0, bloodql.theme.SANS, .Center) })
     let name = ink(mut v, 12.5, bloodql.theme.SANS, t.ink)
+    let name_on = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.bg)
     v.col("corner", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets.xy(14.0, 14.0) }) { mut v =>
         v.row("tools", ui.Box { w: .Hug, h: fixed(36.0), align: .Center, gap: 2.0, style: bar }) { mut v =>
+            v.row("lasso", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if s.map.lasso { word_on } else { word } }) { mut v =>
+                v.on_click(.MapLasso)
+                v.text("name", if s.map.lasso { "Drag around tables" } else { "Select" }, if s.map.lasso { name_on } else { name })
+            }
             v.row("out", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: one }) { mut v =>
                 v.on_click(.MapZoom(-1))
                 bloodql.icons.draw(mut v, "icon", .Minus, 14.0, t.mid)
             }
-            v.text_box("size", "${(ZOOMS[s.map.zoom] * 100.0 + 0.5).to_u64()}%", fixed(42.0), .Hug, size)
+            v.text_box("size", "${(goal(s).z * 100.0 + 0.5).to_u64()}%", fixed(42.0), .Hug, size)
             v.row("in", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: one }) { mut v =>
                 v.on_click(.MapZoom(1))
                 bloodql.icons.draw(mut v, "icon", .Plus, 14.0, t.mid)
@@ -236,8 +791,27 @@ priv fn map_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     }
 }
 
+/// A box to tick. `state` is 0 for empty, 1 for some of them and 2 for all.
+fn tick_box(mut v: ui.View<Msg>, t: bloodql.theme.Theme, state: u64, move msg: Msg) {
+    let look = v.style(if state == 0 { ui.Style { border: .Some(t.edge), border_w: 1.0, radius: 4.0 } } else { ui.Style { bg: .Some(t.ink), radius: 4.0 } })
+    // A little larger than it looks, so it is easy to hit.
+    v.row("tick", ui.Box { w: fixed(20.0), h: fixed(26.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.row("box", ui.Box { w: fixed(14.0), h: fixed(14.0), align: .Center, justify: .Center, style: look }) { mut v =>
+            if state > 0 { bloodql.icons.draw(mut v, "mark", if state == 2 { .Check } else { .Minus }, 11.0, t.bg) }
+        }
+    }
+}
+
+/// Whether all, some or none of these are selected.
+fn tick_state(s: State, all: [str]) -> u64 {
+    let n = 0u64
+    for k in all { if is_ticked(s, k) { n += 1 } }
+    if n == 0 { 0 } else if n == all.len { 2 } else { 1 }
+}
+
 priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
-    let z = ZOOMS[s.map.zoom]
+    let z = s.map.z
     let ox = s.map.x
     let oy = s.map.y
     let picked: Option<u64> = match s.map.picked { .Some(i) => node_of(s, i), .None => .None }
@@ -246,7 +820,7 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     for pass in 0..2 {
         for i in 0..s.map.d.links.len() {
             let l = s.map.d.links[i]
-            let bright = picked == .Some(l.from) || picked == .Some(l.to)
+            let bright = picked == .Some(l.from) || picked == .Some(l.to) || s.map.over == .Some(l.from) || s.map.over == .Some(l.to)
             if bright != (pass == 1) { continue }
             let r = bloodql.diagram.route(s.map.d, i)
             let low = std.num.min<f32>(std.num.min<f32>(r.x0, r.x1), r.mid) * z + ox
@@ -269,7 +843,7 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
                 let mid = r.mid * z + ox
                 let y0 = r.y0 * z + oy
                 let y1 = r.y1 * z + oy
-                let st = ui.canvas.StrokeStyle { width: if bright { 1.6 } else { 1.1 }, ink: if bright { t.blue } else if z < 0.26 { t.line } else { t.edge }, caps: ui.CAP_ROUND }
+                let st = ui.canvas.StrokeStyle { width: if bright { 1.6 } else { 1.1 }, ink: if bright { t.blue } else if z < 0.3 || s.map.d.links.len() > 60 { t.line } else { t.edge }, caps: ui.CAP_ROUND }
                 let tall = (y1 - y0).abs()
                 if tall < 1.0 && r.out_right != r.in_right {
                     c.line(p(x0, y0), p(x1, y1), st)
@@ -285,7 +859,7 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
                     c.quad_bezier(p(mid, y1 - down), p(mid, y1), p(b, y1), st)
                     c.line(p(b, y1), p(x1, y1), st)
                 }
-                if z >= 0.36 {
+                if z >= 0.36 && l.field != bloodql.diagram.NO_FIELD {
                     // Three toes for many, a bar for one, a ring for maybe none.
                     let f: view bloodql.diagram.Field = s.map.d.nodes[l.from].fields[l.field]
                     let out = if r.out_right { z } else { -z }
@@ -317,13 +891,17 @@ priv fn one_key(n: bloodql.diagram.Node) -> bool {
 }
 
 priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
-    let z = ZOOMS[s.map.zoom]
+    let z = s.map.z
     let near = z >= 0.67
+    let many = s.has.schemas.len() > 1
     let picked: Option<u64> = match s.map.picked { .Some(i) => node_of(s, i), .None => .None }
     let box = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
-    let box_on = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.ink), border_w: 1.5, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
+    let box_on = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.blue), border_w: 2.0, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
+    let tint = t.mark
+    let box_ticked = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.blue), border_w: 1.5, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
+    let far_ticked = v.style(ui.Style { bg: .Some(tint), border: .Some(t.blue), border_w: 1.5, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
     let head = v.style(ui.Style { bg: .Some(t.select), pad: ui.Insets.xy(12.0 * z, 0.0) })
-    let box_far = v.style(ui.Style { bg: .Some(t.on), border: .Some(if z < 0.26 { t.on } else { t.edge }), border_w: 1.0, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
+    let box_far = v.style(ui.Style { bg: .Some(t.on), border: .Some(if z < 0.3 { t.on } else { t.edge }), border_w: 1.0, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
     let far = v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), clip_children: true })
     let title = ink(mut v, 13.0 * z, bloodql.theme.SANS_SEMIBOLD, t.ink)
     let far_title = v.style(ui.Style { color: .Some(t.ink), font: ui.Font.aligned(if z >= 0.5 { 13.0 } else { 11.0 }, bloodql.theme.SANS_MEDIUM, .Center) })
@@ -339,14 +917,16 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
         let h = n.height() * z
         if x > room.w || y > room.h || x + w < 0.0 || y + h < 0.0 { continue }
         let on = picked == .Some(i)
-        let view_here = i < s.has.objects.len() && s.has.objects[i].name == n.name && s.has.objects[i].form == .View
+        let view_here = n.of < s.has.objects.len() && s.has.objects[n.of].name == n.name && s.has.objects[n.of].form == .View
+        let chosen = !s.map.only && is_ticked(s, table_key(n.schema, n.name))
+        let hue = t.mid
         v.col_at("node", i, down_to(y, h)) { mut v =>
             v.row("line", along_to(x, w, h)) { mut v =>
-                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if near { box } else { box_far } }) { mut v =>
+                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if chosen { if near { box_ticked } else { far_ticked } } else if near { box } else { box_far } }) { mut v =>
                     if near {
                         v.row("head", ui.Box { h: fixed(bloodql.diagram.HEAD * z), align: .Center, gap: 7.0 * z, style: head }) { mut v =>
-                            bloodql.icons.draw(mut v, "icon", if view_here { .Eye } else { .Table }, 14.0 * z, if view_here { t.violet } else { t.blue })
-                            if n.schema != "" && !(s.has.schemas.len() > 0 && s.has.schemas[0] == n.schema) { line(mut v, "name", "${n.schema}.${n.name}", title) } else { line(mut v, "name", n.name, title) }
+                            bloodql.icons.draw(mut v, "icon", if view_here { .Eye } else { .Table }, 14.0 * z, hue)
+                            line(mut v, "name", n.name, title)
                         }
                         for k in 0..n.fields.len() {
                             // Only the ones on screen.
@@ -356,13 +936,14 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
                             if top < 0.0 - bloodql.diagram.LINE * z { v.spacer("above", fixed(1.0), fixed(bloodql.diagram.LINE * z)); continue }
                             v.row_at("field", k, ui.Box { h: fixed(bloodql.diagram.LINE * z), align: .Center, gap: 6.0 * z, style: row }) { mut v =>
                                 line(mut v, "name", f.name, name)
-                                if f.primary { bloodql.icons.draw(mut v, "key", .Key, 12.0 * z, t.amber) }
-                                if f.linked { bloodql.icons.draw(mut v, "link", .Link, 12.0 * z, t.blue) }
+                                if f.primary { bloodql.icons.draw(mut v, "key", .Key, 12.0 * z, t.dim) }
+                                if f.linked { bloodql.icons.draw(mut v, "link", .Link, 12.0 * z, t.dim) }
                                 v.text("kind", short_kind(f.kind, engine), kind)
                             }
                         }
-                    } else if z >= 0.26 {
-                        v.row("far", ui.Box { h: .Fill, align: .Center, style: far }) { mut v => v.text_box("name", n.name, .Fill, .Hug, far_title) }
+                        if n.more > 0 && n.fields.len() > 0 { v.row("more", ui.Box { h: fixed(bloodql.diagram.LINE * z), align: .Center, style: row }) { mut v => v.text("text", if n.more == 1 { "1 more" } else { "${n.more} more" }, kind) } }
+                    } else if z >= 0.3 {
+                        v.row("far", ui.Box { h: .Fill, align: .Center, style: far }) { mut v => v.text_box("name", bloodql.board.fit(n.name, (w - 12.0).to_f64(), if z >= 0.5 { 13.0 } else { 11.0 }, 1), .Fill, .Hug, far_title) }
                     }
                 }
             }
@@ -370,46 +951,68 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     }
 }
 
-/// What the picked table is linked to, and the way to its rows.
+/// The picked table with its columns, what it is linked to, and the way to its rows.
 fn map_panel(s: State, table: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
     let title = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
     let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
     let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let column = ink(mut v, 12.0, bloodql.theme.MONO, t.ink)
+    let column_off = ink(mut v, 12.0, bloodql.theme.MONO, t.dim)
     let mono = ink(mut v, 11.5, bloodql.theme.MONO, t.mid)
+    let kind = ink(mut v, 11.5, bloodql.theme.SANS, t.dim)
     let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
     let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
-    let node = node_of(s, table)
+    let engine = kind_of(s)
+    let o: view bloodql.catalog.Object = s.has.objects[table]
+    let shown = node_of(s, table) is .Some(_)
     v.col("map-panel", ui.Box { w: fixed(PANEL_W), h: .Fill, style: panel }) { mut v =>
-        v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
-            line(mut v, "text", s.has.objects[table].name, title)
-            button(mut v, t, "rows", "Open rows", false, .OpenRows(table))
+        v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            bloodql.icons.draw(mut v, "icon", icon_of(o), 15.0, t.mid)
+            line(mut v, "text", o.name, title)
             v.row("close", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: round }) { mut v =>
                 v.on_click(.Close)
                 bloodql.icons.draw(mut v, "icon", .Close, 13.0, t.mid)
             }
         }
+        v.row("ways", ui.Box { h: fixed(42.0), gap: 6.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            button(mut v, t, "rows", "Open rows", false, .OpenRows(table))
+            if s.map.only { button(mut v, t, "leave", if shown { "Remove" } else { "Add to view" }, false, .MapTick(table)) } else { button(mut v, t, "around", "Only its links", false, .MapAround(table)) }
+        }
         rule(mut v, "line", t.line)
         v.scroll("links", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
-            if node is .Some(me) {
+            if whole_of(s, table) is .Some(me) {
+                let n: view bloodql.diagram.Node = s.map.whole.nodes[me]
                 v.row("count", ui.Box { h: fixed(32.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                    let columns = s.map.d.nodes[me].fields.len()
-                    v.text("text", "$columns ${if columns == 1 { "column" } else { "columns" }}${match s.has.objects[table].rows { .Some(n) => ", about ${bloodql.data.grouped(n)} rows", .None => "" }}", dim)
+                    let columns = n.fields.len()
+                    v.text("text", "$columns ${if columns == 1 { "column" } else { "columns" }}${match o.rows { .Some(many) => ", about ${bloodql.data.grouped(many)} rows", .None => "" }}", dim)
+                }
+                for i in 0..n.fields.len() {
+                    let f: view bloodql.diagram.Field = n.fields[i]
+                    let yes = field_shown(s, me, i)
+                    v.row_at("field", i, ui.Box { h: fixed(27.0), align: .Center, gap: 5.0, style: row }) { mut v =>
+                        v.on_click(.MapField { node: me, field: i })
+                        tick_box(mut v, t, if yes { 2 } else { 0 }, .MapField { node: me, field: i })
+                        line(mut v, "name", f.name, if yes { column } else { column_off })
+                        if f.primary { bloodql.icons.draw(mut v, "key", .Key, 12.0, t.dim) }
+                        if f.linked { bloodql.icons.draw(mut v, "link", .Link, 12.0, t.dim) }
+                        v.text("kind", short_kind(f.kind, engine), kind)
+                    }
                 }
                 for way in 0..2 {
                     let any = false
-                    for i in 0..s.map.d.links.len() {
-                        let l = s.map.d.links[i]
+                    for i in 0..s.map.whole.links.len() {
+                        let l = s.map.whole.links[i]
                         if (if way == 0 { l.from } else { l.to }) != me { continue }
                         if !any {
-                            v.row_at("heading", way, ui.Box { h: fixed(34.0), align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 6.0 } }) { mut v => v.text("text", if way == 0 { "Points at" } else { "Used by" }, dim) }
+                            v.row_at("heading", way, ui.Box { h: fixed(38.0), align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 6.0 } }) { mut v => v.text("text", if way == 0 { "Points at" } else { "Used by" }, dim) }
                             any = true
                         }
                         let other = if way == 0 { l.to } else { l.from }
                         v.col_at("link", i * 2 + way, ui.Box { h: fixed(46.0), justify: .Center, gap: 2.0, style: row }) { mut v =>
-                            if table_of(s, other) is .Some(k) { v.on_click(.MapPick(k)) }
-                            line(mut v, "name", s.map.d.nodes[other].name, name)
-                            line(mut v, "how", "${s.map.d.nodes[l.from].fields[l.field].name} = ${s.map.d.nodes[l.to].fields[l.target].name}", mono)
+                            if object_of(s, s.map.whole.nodes[other]) is .Some(k) { v.on_click(.MapPick(k)) }
+                            line(mut v, "name", s.map.whole.nodes[other].name, name)
+                            line(mut v, "how", "${s.map.whole.nodes[l.from].fields[l.field].name} = ${s.map.whole.nodes[l.to].fields[l.target].name}", mono)
                         }
                     }
                 }

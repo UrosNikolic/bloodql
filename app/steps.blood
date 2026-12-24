@@ -1,0 +1,392 @@
+/// What every kind of step does, in words for somebody who has never read a plan.
+namespace bloodql.explain
+
+priv fn has(text: str, word: str) -> bool { std.text.contains(text, word) }
+
+/// The first word of what a step works on, which is the table when it reads one.
+priv fn table_of(s: Step) -> str {
+    let about = s.about.clone()
+    let first = std.text.split(about, " ")[0].clone()
+    if first == "" { "the table" } else { first }
+}
+
+priv fn index_of(s: Step) -> str {
+    let about = s.about.clone()
+    if (try std.text.find(about, " using ")).ok() is .Some(at) { let after = about[at + 7..about.len()].clone(); let rest = std.text.split(after, " "); if rest[0] != "" { return rest[0].clone() } }
+    "the index"
+}
+
+/// One or two sentences about a step. Empty when it is one we do not know.
+pub fn what_is(kind: bloodql.db.Kind, s: Step) -> str {
+    match kind { .Postgres => postgres_step_words(s), .MySql => mysql_step_words(s), .ClickHouse => clickhouse_step_words(s), .Sqlite => sqlite_step_words(s), _ => "" }
+}
+
+priv fn postgres_step_words(s: Step) -> str {
+    let name = s.name.clone()
+    let ends = ""
+    for (word, said) in [("Parallel ", " Several workers share this."), ("Partial ", " Every worker does this for its own rows, and a later step puts the results together."), ("Finalize ", " This puts together what the workers worked out.")] {
+        if std.text.starts_with(name, word) { name = name[word.len()..name.len()].clone(); ends = said.clone() }
+    }
+    let join = ""
+    if (try std.text.find(name, ", ")).ok() is .Some(at) { join = name[at + 2..name.len()].clone(); name = name[0..at].clone() }
+    let table = table_of(s)
+    let what = match name {
+        "Seq Scan" => "Reads $table from start to end and keeps the rows that fit."
+        "Sample Scan" => "Reads a random part of $table."
+        "Index Scan" => "Finds places in ${index_of(s)} and fetches each row from $table."
+        "Index Only Scan" => "Takes everything it needs from ${index_of(s)}, without reading $table itself."
+        "Bitmap Index Scan" => "Collects the places of all fitting rows from the index. The step above fetches them."
+        "Bitmap Heap Scan" => "Fetches the rows of $table that an index pointed to, page by page, so no page is read twice."
+        "BitmapAnd" => "Keeps only the places that every index below agrees on."
+        "BitmapOr" => "Puts together the places that any index below found."
+        "Tid Scan" | "Tid Range Scan" => "Goes straight to rows of $table by their place in the file."
+        "Subquery Scan" => "Passes on the rows of an inner query, and may drop some."
+        "Function Scan" | "Table Function Scan" => "Takes its rows from a function."
+        "Values Scan" => "Takes its rows from a list written in the statement."
+        "CTE Scan" => "Reads what a with part worked out before."
+        "Named Tuplestore Scan" => "Reads the changed rows a trigger was given."
+        "WorkTable Scan" => "Reads the rows that the last round of a recursive query found."
+        "Foreign Scan" => "Asks another server for rows."
+        "Custom Scan" => "Reads rows in a way that an extension brought along."
+        "Nested Loop" => "Runs the second step below once for every row of the first. Quick for few rows, slow for many."
+        "Hash Join" => "Puts the rows of one side into a table in memory, then looks up every row of the other side in it."
+        "Merge Join" => "Walks through two sorted sides at the same time and pairs what is equal."
+        "Hash" => "Puts the rows into a table in memory, ready for the join above."
+        "Sort" => "Puts the rows in order. It has to read them all before it gives the first."
+        "Incremental Sort" => "The rows arrive partly in order, so it only sorts small groups of them."
+        "Aggregate" => "Works out one result from all rows, such as a count or a sum."
+        "Hash Aggregate" | "HashAggregate" => "Groups the rows with a table in memory that has one entry for each group."
+        "Group Aggregate" | "GroupAggregate" => "Groups rows that arrive in order, so it only needs to remember one group."
+        "Mixed Aggregate" => "Groups the rows in several ways at the same time."
+        "Aggregate, mixed" => "Groups the rows in several ways at the same time."
+        "Group" => "Passes on one row for each group."
+        "WindowAgg" => "Works out window functions, which look at the rows around each row."
+        "Unique" => "Drops rows that are equal to the one before."
+        "SetOp" => "Compares two lists of rows, for except or intersect."
+        "LockRows" => "Locks the rows, so nobody else changes them until this transaction ends."
+        "Limit" => "Stops as soon as there are enough rows."
+        "Append" => "Gives the rows of every step below, one step after the other."
+        "Merge Append" => "Gives the sorted rows of every step below, and keeps them in order."
+        "Recursive Union" => "Repeats the second step below until it finds no new rows."
+        "Materialize" => "Keeps the rows in memory, because the step above reads them more than once."
+        "Memoize" => "Remembers earlier answers, so the same value is not looked up twice."
+        "Gather" => "Collects the rows of the workers."
+        "Gather Merge" => "Collects the sorted rows of the workers and keeps them in order."
+        "Result" => "Works out a value without reading a table."
+        "ProjectSet" => "Calls functions that give several rows for each row."
+        "Insert" => "Writes the rows into $table."
+        "Update" => "Changes the rows in $table."
+        "Delete" => "Deletes the rows from $table."
+        "Merge" => "Inserts, changes or deletes rows in $table, depending on what is there."
+        _ => return ""
+    }
+    let kept = match join {
+        "left" => " Rows of the first side stay even without a partner."
+        "right" => " Rows of the second side stay even without a partner."
+        "full" => " Rows of both sides stay even without a partner."
+        "semi" | "right semi" => " Only asks whether a partner exists, and gives each row once."
+        "anti" | "right anti" => " Only keeps rows that have no partner."
+        _ => ""
+    }
+    "$what$kept$ends"
+}
+
+priv fn mysql_step_words(s: Step) -> str {
+    let n = std.text.lower(s.name)
+    let table = table_of(s)
+    if std.text.starts_with(n, "select #") { return "An inner query. Its steps stand below." }
+    if has(n, "hash join") || has(n, "hash semijoin") || has(n, "hash antijoin") { return "Puts the rows of one side into a table in memory, then looks up every row of the other side in it.${mysql_kept(n)}" }
+    if has(n, "nested loop") || has(n, "batched key access") { return "Runs the second step below once for every row of the first. Quick for few rows, slow for many.${mysql_kept(n)}" }
+    if std.text.starts_with(n, "count rows in") { return "Counts the rows without giving any of them on." }
+    if std.text.starts_with(n, "materialize ") && !std.text.starts_with(n, "materialize table function") { return "Works out an inner result once and keeps it in a temporary table.${if has(n, "deduplication") { " Equal rows are dropped." } else { "" }}" }
+    match n {
+        "table scan" => if std.text.starts_with(s.about, "<") { "Reads the rows that a step below kept for a moment." } else { "Reads $table from start to end." }
+        "index scan" => "Reads all of $table in the order of ${index_of(s)}."
+        "covering index scan" => "Reads all of ${index_of(s)}, which has every column that is needed."
+        "index lookup" => "Finds rows of $table with one value in ${index_of(s)}."
+        "covering index lookup" => "Finds one value in ${index_of(s)}, which has every column that is needed."
+        "single-row index lookup" | "single-row covering index lookup" => "Finds the one row of $table with this value."
+        "index range scan" | "covering index range scan" | "multi-range index lookup" => "Reads a part of ${index_of(s)} from one value to another."
+        "covering index skip scan" | "index skip scan" | "covering index skip scan for grouping" | "covering index skip scan for deduplication" => "Jumps from value to value in ${index_of(s)} and skips what is between."
+        "intersect rows sorted by row id" => "Keeps only the rows that every index below found."
+        "deduplicate rows sorted by row id" | "sort-deduplicate by row id" => "Puts together what several indexes found, each row once."
+        "full-text index search" | "full-text search" => "Looks for words in ${index_of(s)}."
+        "filter" => "Checks every row from below and drops those that do not fit."
+        "sort" | "sort row ids" => "Puts the rows in order. It has to read them all before it gives the first."
+        "hash" => "Puts the rows into a table in memory, ready for the join above."
+        "aggregate" => "Works out one result from all rows, such as a count or a sum."
+        "group aggregate" => "Groups rows that arrive in order, so it only needs to remember one group."
+        "group" | "group (no aggregates)" => "Passes on one row for each group."
+        "aggregate using temporary table" => "Groups the rows in a temporary table that has one row for each group."
+        "temporary table" | "temporary table with deduplication" => "Keeps the rows for a moment, and drops those that are equal."
+        "materialize" | "materialize cte" | "materialize with deduplication" | "materialize recursive cte" | "union materialize" | "union materialize with deduplication" | "union all materialize" | "intersect materialize" | "intersect materialize with deduplication" | "except materialize" | "except materialize with deduplication" => "Works out an inner result once and keeps it in a temporary table.${if has(n, "deduplication") { " Equal rows are dropped." } else { "" }}"
+        "materialize table function" => "Turns the answer of a function into rows."
+        "invalidate materialized tables" => "Works out a kept result again, because the row it depends on is a new one."
+        "window aggregate" | "window aggregate with buffering" | "window multi-pass aggregate" | "window multi-pass aggregate with buffering" => "Works out window functions, which look at the rows around each row."
+        "stream results" => "Hands the rows on one by one."
+        "append" => "Gives the rows of every step below, one step after the other."
+        "limit" | "limit/offset" => "Stops as soon as there are enough rows."
+        "limit table size" => "Stops filling the temporary table when it has enough rows."
+        "remove duplicates from input sorted on" | "remove duplicates from input grouped on" | "remove duplicates" => "Drops rows that are equal to the one before."
+        "weedout" | "remove duplicate" => "Drops rows that were found more than once."
+        "rows fetched before execution" | "constant row" | "constant row from" => "Known before the statement ran, so it costs nothing."
+        "zero rows" | "zero input rows" | "zero input rows (no matching row in const table), aggregated into one output row" | "zero rows (no matching row in const table)" => "MySQL knew beforehand that nothing fits, so nothing is read."
+        "scan new records" => "Reads the rows that the last round of a recursive query found."
+        "repeat until convergence" => "Repeats the step below until it finds no new rows."
+        "insert into" | "insert" | "replace into" => "Writes the rows into the table."
+        "update" => "Changes the rows."
+        "delete" | "delete from" => "Deletes the rows."
+        "read" | "primary" | "derived" | "subquery" | "dependent subquery" | "union" | "union result" | "materialized" | "dependent union" => "Reads rows of $table."
+        _ => ""
+    }
+}
+
+priv fn mysql_kept(n: str) -> str {
+    if has(n, "semi") { " Only asks whether a partner exists, and gives each row once." } else if has(n, "anti") { " Only keeps rows that have no partner." } else if has(n, "left") { " Rows of the first side stay even without a partner." } else { "" }
+}
+
+priv fn clickhouse_step_words(s: Step) -> str {
+    let n = s.name.clone()
+    if n == "ReadFromMergeTree" { return "Reads the needed columns of ${table_of(s)}, in blocks of usually 8,192 rows. The order of the table decides which blocks can be left out." }
+    if std.text.starts_with(n, "ReadFromRemote") || n == "ReadFromCluster" { return "Asks other servers for their part of the rows." }
+    if std.text.starts_with(n, "ReadFrom") || n == "ReadNothing" { return if n == "ReadNothing" { "Nothing fits, so nothing is read." } else { "Reads rows from a place that is not a usual table." } }
+    match n {
+        "Expression" => "Works out columns, or gives them other names. Usually costs next to nothing."
+        "Filter" => "Checks every row from below and drops those that do not fit."
+        "FilterSortedStreamByRange" => "Drops the rows outside of a range."
+        "Aggregating" | "AggregatingProjection" => "Groups the rows with a table in memory that has one entry for each group."
+        "MergingAggregated" => "Puts together groups that several threads or servers worked out."
+        "TotalsHaving" => "Drops groups that do not fit, or adds a row with the total."
+        "Rollup" | "Cube" => "Adds rows with totals over several groups."
+        "Sorting" => "Puts the rows in order. With a limit it only remembers the first ones."
+        "Limit" => "Stops as soon as there are enough rows."
+        "LimitBy" => "Keeps the first rows of every group."
+        "Offset" => "Skips the first rows, which were read all the same."
+        "Distinct" | "PreDistinct" => "Drops rows that are equal, and remembers every value for that."
+        "Join" | "FilledJoin" => "Puts the rows on the right into a table in memory, then looks up every row on the left in it."
+        "JoinLazyColumnsStep" | "LazilyRead" | "LazilyReadFromMergeTree" => "Fetches the other columns only for the rows that are left at the end."
+        "BuildRuntimeFilter" => "Remembers the values on one side of a join, so the other side can skip rows early."
+        "Window" => "Works out window functions, which look at the rows around each row."
+        "Union" => "Gives the rows of every step below, side by side."
+        "IntersectOrExcept" => "Compares two lists of rows, for except or intersect."
+        "CreatingSets" | "CreatingSet" | "DelayedCreatingSets" => "Works out an inner query first and keeps its values in memory."
+        "Filling" => "Adds rows for the gaps, as with fill asks for."
+        "ArrayJoin" => "Makes one row of every value in a list."
+        "Extremes" => "Works out the smallest and the largest value."
+        "CommonSubplan" | "CommonSubplanReference" | "SaveSubqueryResultToBuffer" => "Works something out once that is needed more than once."
+        _ => ""
+    }
+}
+
+priv fn sqlite_step_words(s: Step) -> str {
+    let n = std.text.lower(s.name)
+    let table = table_of(s)
+    match n {
+        "scan" => return if has(s.about, "COVERING INDEX") { "Reads all of an index, which has every column that is needed." } else if table == "CONSTANT" { "Takes its rows from the statement itself." } else { "Reads $table from start to end." }
+        "search" => return if has(s.about, "AUTOMATIC") { "Makes an index on $table just for this statement, and throws it away afterwards." } else if has(s.about, "PRIMARY KEY") { "Goes straight to the rows of $table by their key." } else { "Finds rows of $table with an index." }
+        "sort in a temporary index" => return "Puts all rows in order first, because no index has them that way."
+        "compound query" => return "Puts the queries below together."
+        "left-most subquery" => return "The first of these queries."
+        "union all" => return "Adds the rows of another query."
+        "recursive step" => return "Repeats until no new rows are found."
+        "setup" => return "The rows that a recursive query starts with."
+        "multi-index or" => return "Looks in several indexes and puts together what they find."
+        "left" | "right" => return "One of the two sides."
+        "single-row" | "nothing" => return "No table is read."
+        _ => ()
+    }
+    for (word, said) in [
+        ("union using", "Adds the rows of another query and drops equal ones."), ("intersect using", "Keeps the rows that both queries have."), ("except using", "Drops the rows that the next query has."), ("merge (", "Puts two sorted queries together."),
+        ("co-routine", "Works out an inner query row by row, as they are needed."), ("materialize", "Works out an inner query once and keeps its rows."), ("correlated", "An inner query that runs again for every row."),
+        ("scalar subquery", "An inner query that runs once and gives one value."), ("list subquery", "An inner query that runs once and gives a list of values."), ("reuse", "Uses values that are there already."),
+        ("bloom filter", "Checks quickly whether a value can be there at all, before it looks."), ("index ", "One of the indexes that are looked at."), ("use temp b-tree", "Puts rows in order first, because no index has them that way."), ("right-join", "Adds the rows that found no partner."),
+    ] { if std.text.starts_with(n, word) { return said.clone() } }
+    ""
+}
+
+/// The whole plan in a sentence or two, before anybody looks at single steps.
+pub fn summary(kind: bloodql.db.Kind, p: Plan) -> str {
+    let _ = kind
+    let .Some(i) = p.slowest else { return if p.measured { "This is done before it can be measured." } else { "" } }
+    if p.steps.len() < 2 { return "" }
+    let part = (p.steps[i].share * 100.0 + 0.5).to_u64()
+    let what = if p.measured { "the time" } else { "the expected work" }
+    if part >= 95 { "Nearly all of $what goes into one step." } else if part >= 50 { "$part% of $what goes into one step." } else { "No single step stands out. The largest takes $part% of $what." }
+}
+
+/// A condition or a number the way a person would write it. Postgres puts brackets around every part and a type behind every value.
+pub fn readable(text: str) -> str {
+    if text.len() > 3 { if (try std.num.parse_u64(text)).ok() is .Some(n) { return bloodql.data.grouped(n) } }
+    let out = ""
+    if !has(text, "::") && !std.text.starts_with(text, "(") { out.push(text); return out }
+    let i = 0u64
+    let quote = 0u64
+    let in_text = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\'' {
+            if in_text {
+                in_text = false
+                i += 1
+                // Two of them are one inside a text.
+                if i < text.len() && text.byte(i) == '\'' { in_text = true; out.push("\'\'"); i += 1; continue }
+                let inner = out[quote + 1..out.len()].clone()
+                let (kind, end) = cast_at(text, i)
+                if kind != "" {
+                    i = end
+                    let plain = kind == "numeric" || kind == "integer" || kind == "bigint" || kind == "smallint" || kind == "double precision" || kind == "real"
+                    if plain && (try std.num.parse_f64(inner)).ok() is .Some(_) { out = "${out[0..quote]}$inner"; continue }
+                }
+                out.push("\'")
+                continue
+            }
+            in_text = true
+            quote = out.len()
+            out.push("\'")
+            i += 1
+            continue
+        }
+        let to = bloodql.editor.next(text, i)
+        out.push(text[i..to])
+        i = to
+    }
+    unwrapped(out)
+}
+
+/// The type behind a value, and where it ends.
+priv fn cast_at(text: str, at: u64) -> (str, u64) {
+    if at + 2 > text.len() || text.byte(at) != ':' || text.byte(at + 1) != ':' { return ("", at) }
+    let from = at + 2
+    let to = from
+    while to < text.len() { let c = text.byte(to); if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '[' || c == ']' { to += 1 } else { break } }
+    let kind = text[from..to].clone()
+    for (word, more) in [("double", " precision"), ("character", " varying"), ("timestamp", " without time zone"), ("timestamp", " with time zone"), ("time", " without time zone"), ("time", " with time zone")] {
+        if kind == word && std.text.starts_with(text[to..text.len()], more) { kind.push(more); to += more.len(); break }
+    }
+    (kind, to)
+}
+
+/// Where the bracket that opens here closes.
+priv fn shuts(text: str, at: u64) -> u64 {
+    let deep = 0u64
+    let i = at
+    let in_text = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\'' { in_text = !in_text } else if !in_text { if c == '(' { deep += 1 } else if c == ')' { deep -= 1; if deep == 0 { return i } } }
+        i += 1
+    }
+    text.len()
+}
+
+/// Whether the text joins parts with and or or outside of any bracket.
+priv fn joins(text: str) -> bool {
+    let i = 0u64
+    let in_text = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\'' { in_text = !in_text } else if !in_text {
+            if c == '(' { i = shuts(text, i); continue }
+            for w in [" AND ", " OR ", " and ", " or "] { if std.text.starts_with(text[i..text.len()], w) { return true } }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn joined_before(t: str, i: u64) -> bool { for w in [" AND ", " OR ", " and ", " or "] { if std.text.ends_with(t[0..i], w) { return true } }; false }
+priv fn joined_after(t: str) -> bool { for w in [" AND ", " OR ", " and ", " or "] { if std.text.starts_with(t, w) { return true } }; false }
+
+/// Without the brackets that change nothing.
+priv fn unwrapped(text: str) -> str {
+    let t = text.clone()
+    while t.len() > 1 && t.byte(0) == '(' && shuts(t, 0) == t.len() - 1 { t = t[1..t.len() - 1].clone() }
+    let out = ""
+    let i = 0u64
+    let in_text = false
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '\'' { in_text = !in_text }
+        // A bracket after a name holds what a function is given, and that one stays.
+        let first = i == 0 || joined_before(t, i)
+        if !in_text && c == '(' && first {
+            let end = shuts(t, i)
+            let after = if end + 1 < t.len() { t[end + 1..t.len()].clone() } else { "" }
+            if end < t.len() && (after == "" || joined_after(after)) {
+                let inner = unwrapped(t[i + 1..end].clone())
+                if joins(inner) { out.push("($inner)") } else { out.push(inner) }
+                i = end + 1
+                continue
+            }
+        }
+        let to = bloodql.editor.next(t, i)
+        out.push(t[i..to])
+        i = to
+    }
+    out
+}
+
+test "EXPLAIN-13 conditions are written the way a person would" {
+    for (from, to) in [
+        ("((total > '940'::numeric) AND (status = 'open'::text))", "total > 940 AND status = 'open'"), ("(person = 77)", "person = 77"), ("133200", "133,200"), ("5", "5"), ("p.id", "p.id"),
+        ("(((a = 1) OR (b = 2)) AND (c = 'it''s :: x'::character varying))", "(a = 1 OR b = 2) AND c = 'it''s :: x'"), ("(lower(email) = 'a'::text)", "lower(email) = 'a'"), ("((id = ANY ('{1,2}'::integer[])) AND (NOT done))", "id = ANY ('{1,2}') AND NOT done"),
+        ("(at > '2024-01-01 00:00:00+00'::timestamp with time zone)", "at > '2024-01-01 00:00:00+00'"), ("((a + b) > 3)", "(a + b) > 3"), ("((v.`status` = 'open') and (v.total > 940) and (v.person is not null))", "v.`status` = 'open' and v.total > 940 and v.person is not null"), ("((note)::text ~~ '%é%'::text)", "(note)::text ~~ '%é%'"),
+    ] { assert readable(from) == to }
+}
+
+/// What the database said about a step, in the words and units of a person. What says nothing is left out.
+pub fn told(s: Step) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, text) in s.notes {
+        let key = std.text.lower(name)
+        // The first plan of these numbers only matters when it changed.
+        if std.text.starts_with(key, "original ") || key == "hash buckets" || key == "parent relationship" || key == "scan direction" || key == "inner unique" || key == "single copy" { continue }
+        if (key == "hash batches" || key == "hashagg batches" || key == "heap fetches" || key == "index searches" || key == "disk usage") && (text == "1" || text == "0") { continue }
+        let words = readable(text)
+        let title = match key {
+            "shared hit blocks" => "Pages from memory"
+            "shared read blocks" => "Pages from disk"
+            "shared dirtied blocks" => "Pages changed"
+            "shared written blocks" => "Pages written"
+            "temp read blocks" => "Read back from disk"
+            "temp written blocks" => "Put aside on disk"
+            "rows removed by filter" | "rows removed by join filter" | "rows removed by index recheck" => "Rows dropped"
+            "index cond" => "Looks for"
+            "hash cond" | "merge cond" => "Joins on"
+            "join filter" => "Also needs"
+            "recheck cond" => "Checks again"
+            "sort key" => "Sorts by"
+            "group key" => "Groups by"
+            "presorted key" => "Sorted already by"
+            "sort method" => "Sorted with"
+            "sort space used" => "Room for sorting"
+            "sort space type" => "Sorted in"
+            "peak memory usage" => "Memory"
+            "exact heap blocks" => "Pages with a match"
+            "lossy heap blocks" => "Pages to check whole"
+            "workers planned" => "Workers wanted"
+            "workers launched" => "Workers"
+            "heap fetches" => "Rows checked in the table"
+            "hash batches" | "hashagg batches" => "Parts on disk"
+            _ => name.clone()
+        }
+        if key == "sort space type" { words = std.text.lower(text) }
+        if std.text.ends_with(key, " blocks") && (std.text.starts_with(key, "shared") || std.text.starts_with(key, "temp")) { if (try std.num.parse_f64(text)).ok() is .Some(n) { words = "$words, ${size_text(n * 8.0)}" } }
+        if std.text.ends_with(text, " kB") { if (try std.num.parse_f64(text[0..text.len() - 3])).ok() is .Some(n) { words = size_text(n) } }
+        out.push((move title, move words))
+    }
+    out
+}
+
+test "EXPLAIN-14 details are told in words and sizes that a person knows" {
+    let s = Step { depth: 0, name: "Sort", notes: [("Sort key", "at DESC"), ("Sort method", "quicksort"), ("Sort space used", "2505 kB"), ("Sort space type", "Memory"), ("Shared hit blocks", "1782"), ("Original hash batches", "1"), ("Hash batches", "1"), ("Rows removed by filter", "199960"), ("Something new", "12")] }
+    let all = ""
+    for (name, said) in told(s) { all.push("$name $said, ") }
+    assert all == "Sorts by at DESC, Sorted with quicksort, Room for sorting 2.4 MB, Sorted in memory, Pages from memory 1,782, 14 MB, Rows dropped 199,960, Something new 12, "
+}
+
+test "EXPLAIN-15 a step that a limit ended early is not called misjudged" {
+    let p = Plan { measured: true, steps: [Step { depth: 0, name: "Limit", guess: .Some(50.0), rows: .Some(50.0) }, Step { depth: 1, name: "Nested Loop", guess: .Some(5000.0), rows: .Some(50.0) }, Step { depth: 2, name: "Sort", guess: .Some(5000.0), rows: .Some(50.0) }, Step { depth: 3, name: "Seq Scan", guess: .Some(5000.0), rows: .Some(50.0) }] }
+    weigh(mut p)
+    assert p.steps[1].off() is .None && p.steps[2].off() is .None && p.steps[3].off() == .Some(100.0)
+}

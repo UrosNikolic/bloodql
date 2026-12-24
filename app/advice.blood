@@ -1,0 +1,229 @@
+/// What to know about a plan and what to do about it, beside the plan.
+namespace bloodql
+
+/// With less room than this the plan and the advice take turns.
+priv const SPLIT_FROM: f32 = 820.0
+
+/// A fix that is tried out and taken back. Only one runs at a time.
+struct Trial {
+    ticket: u64 = 0
+    session: u64 = 0
+    tip: u64 = 0
+    /// The plan it belongs to, so a late answer never lands on another one.
+    of: u64 = 0
+}
+
+fn advice_width(w: f32) -> f32 { if w < SPLIT_FROM { 0.0 } else { std.f32.min(std.f32.max(w * 0.36, 320.0), 460.0) } }
+
+/// Keeps what the last measured plan of the same statement was, to compare with.
+fn weigh_plan(mut s: State, p: bloodql.explain.Plan, sql: str) {
+    let same = std.text.trim(sql) == std.text.trim(s.shows.how_of)
+    if !same { s.shows.old = .None }
+    s.shows.how_of = sql.clone()
+    s.shows.back = false
+    s.shows.tips = bloodql.explain.findings(kind_of(s), p, sql)
+    s.shows.tried = []
+    for _tip in s.shows.tips { s.shows.tried.push("") }
+    s.tickets += 1
+    s.shows.how_id = s.tickets
+}
+
+/// Turns between the plan and the one before it.
+fn turn_plan(mut s: State) {
+    let (.Some(now), .Some(old)) = (s.shows.how.clone(), s.shows.old.clone()) else { return }
+    s.shows.tips = bloodql.explain.findings(kind_of(s), old, s.shows.how_of)
+    s.shows.tried = []
+    for _tip in s.shows.tips { s.shows.tried.push("") }
+    s.said = took_text(old)
+    s.shows.how_at = old.slowest
+    s.shows.how = .Some(old)
+    s.shows.old = .Some(now)
+    s.shows.back = !s.shows.back
+    s.shows.how_new = true
+    s.tickets += 1
+    s.shows.how_id = s.tickets
+}
+
+/// How two times compare, for a person.
+fn faster_text(before: f64, after: f64) -> str {
+    let (a, b) = (std.f64.max(before, 0.001), std.f64.max(after, 0.001))
+    if a / b >= 1.15 { "${times_text(a / b)} times faster" } else if b / a >= 1.15 { "${times_text(b / a)} times slower" } else { "About the same" }
+}
+
+priv fn times_text(x: f64) -> str { if x >= 9.95 { bloodql.data.grouped((x + 0.5).to_u64()) } else { let tenths = (x * 10.0 + 0.5).to_u64(); if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" } } }
+
+/// The statements that try a fix, or nothing when it cannot be taken back.
+fn trial_of(kind: bloodql.db.Kind, fix: str, sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if kind != .Postgres || fix == "" || std.text.starts_with(fix, "vacuum") { return out }
+    // Nobody should wait long for this. Both end with the transaction.
+    out.push("set local lock_timeout = '2s'")
+    out.push("set local statement_timeout = '60s'")
+    let tables: Vec<str> = []
+    for one in std.text.split(fix, ";\n") {
+        let words = std.text.split(one, " ")
+        // An index can only be built beside other work outside of a transaction.
+        let kept: Vec<str> = []
+        for w in words { if w != "concurrently" { kept.push(w.clone()) } }
+        if words[0] == "set" { kept.insert(1, "local") catch { _ => () } }
+        out.push(std.text.join(kept, " "))
+        // An index on an expression only counts once the table was looked at again.
+        if std.text.starts_with(one, "create index") { for i in 0..words.len() { if words[i] == "on" && i + 1 < words.len() { tables.push(words[i + 1].clone()); break } } }
+    }
+    for one in tables { out.push("analyze $one") }
+    // The first run still warms up what was just built.
+    for _i in 0..2 { out.push("${bloodql.explain.before(sql, kind, true)}$sql") }
+    out
+}
+
+fn may_try(s: State, i: u64) -> bool {
+    let .Some(c) = s.current else { return false }
+    let .Some(p) = s.shows.how else { return false }
+    i < s.shows.tips.len() && p.measured && !s.shows.back && c.access != .ReadOnly && c.label != .Production && s.shows.tips[i].sql != "" && trial_of(c.kind, s.shows.tips[i].sql, s.shows.how_of).len() > 0
+}
+
+/// Builds the fix in a transaction, measures the statement with it, and takes everything back.
+fn try_fix(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    if !may_try(s, i) { return }
+    if s.trial.ticket != 0 { tell(mut s, "Another fix is being tried"); return }
+    if s.uncommitted || s.wants_query != 0 { tell(mut s, "Commit or roll back first"); return }
+    let work: Vec<bloodql.db.Statement> = []
+    let steps = trial_of(kind_of(s), s.shows.tips[i].sql, s.shows.how_of)
+    let last = steps.len() - 1
+    let bound = bloodql.params.bound(steps[last], kind_of(s), blank_values(s)) catch { bloodql.params.Unfit { why, .. } => { let said = why.clone(); tell(mut s, said); return } }
+    for one in steps { work.push(if one == steps[last] { bound.statement.clone() } else { bloodql.db.Statement.of(one) }) }
+    let session = own_session(mut s)
+    s.tickets += 1
+    let ticket = s.tickets
+    if !bloodql.db.run(session, ticket, .Trial, 0, work) { tell(mut s, "This could not be sent. Try again."); return }
+    s.trial = Trial { ticket, session, tip: i, of: s.shows.how_id }
+    if i < s.shows.tried.len() { s.shows.tried[i] = "Trying it…" }
+}
+
+/// Changes a setting for this tab, until it is closed.
+fn use_fix(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    if i >= s.shows.tips.len() || !std.text.starts_with(s.shows.tips[i].sql, "set ") { return }
+    if s.uncommitted || s.wants_query != 0 { tell(mut s, "Commit or roll back first"); return }
+    let work = bloodql.db.Statement.of(s.shows.tips[i].sql)
+    let session = own_session(mut s)
+    s.tickets += 1
+    if bloodql.db.run(session, s.tickets, .Plain, 0, [move work]) { tell(mut s, "This tab uses it until you close it") } else { tell(mut s, "This could not be sent. Try again.") }
+}
+
+fn stop_trial(mut s: State) needs { bloodql.db.Engines } { if s.trial.ticket != 0 { bloodql.db.Engines.cancel(s.trial.session, s.trial.ticket) } }
+
+fn trial_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let one = s.trial.clone()
+    s.trial = Trial {}
+    let kind = kind_of(s)
+    let with: Option<f64> = .None
+    if done.status == .Ok { if plan_of(done, kind) is .Some(p) { with = p.total } }
+    let here = s.shows.how_id == one.of
+    if !here {
+        // The tab it belongs to may be behind this one.
+        for i in 0..s.desks.len() { if s.desks[i].shows.how_id == one.of && one.tip < s.desks[i].shows.tried.len() { s.desks[i].shows.tried[one.tip] = trial_text(s.desks[i].shows, with, done) } }
+        return
+    }
+    if one.tip < s.shows.tried.len() { s.shows.tried[one.tip] = trial_text(s.shows, with, done) }
+}
+
+priv fn trial_text(shows: Shows, with: Option<f64>, done: bloodql.db.Outcome) -> str {
+    let before = 0.0f64
+    if shows.how is .Some(p) { before = p.total ?? 0.0 }
+    if with is .Some(ms) {
+        let how = faster_text(before, ms)
+        return "$how with it, ${ms_text(ms)} instead of ${ms_text(before)}. Nothing was kept."
+    }
+    if done.status == .Stopped { return "Stopped. Nothing was kept." }
+    if done.failure.code == "55P03" { return "Others are using the table right now. Nothing was kept." }
+    if done.failure.code == "57014" { return "This took more than a minute, so it was stopped. Nothing was kept." }
+    "It could not be tried. ${done.failure.message}"
+}
+
+/// Everything beside the plan. First how it compares, then what to do, then the step that is chosen.
+fn advice_pane(s: State, p: bloodql.explain.Plan, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let strong = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let link = v.style(ui.Style { cursor: .Some(.Pointer) })
+    let room = w - 36.0
+    v.scroll("advice", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 14.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        if s.shows.old is .Some(old) { if old.total is .Some(a) { if p.total is .Some(b) {
+            let (before, after) = if s.shows.back { (b, a) } else { (a, b) }
+            v.col("compared", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { mut v =>
+                prose(mut v, "how", faster_text(before, after), room, strong)
+                prose(mut v, "times", "${ms_text(after)} now, ${ms_text(before)} before.", room, mid)
+            }
+        } } }
+        if s.shows.tips.len() == 0 {
+            v.col("fine", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 } }) { mut v =>
+                prose(mut v, "none", if p.measured { if (p.total ?? 0.0) < 10.0 { "This is fast" } else { "No clear way to make this faster" } } else { "Nothing stands out" }, room, strong)
+                let more = bloodql.explain.summary(kind_of(s), p)
+                if more != "" { prose(mut v, "sum", more, room, mid) }
+                if !p.measured && bloodql.explain.can_measure(kind_of(s)) { prose(mut v, "measure", "Measure runs the statement and shows where the time really goes.", room, mid) }
+            }
+        }
+        for i in 0..s.shows.tips.len() {
+            let tip: view bloodql.explain.Finding = s.shows.tips[i]
+            v.col_at("tip", i, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) { mut v =>
+                v.col("title", ui.Box { style: link }) { mut v => v.on_click(.PlanShow(tip.step)); prose(mut v, "t", tip.title, room, strong) }
+                prose(mut v, "why", if tip.help == "" { tip.why.clone() } else { "${tip.why} ${tip.help}" }, room, mid)
+                if tip.sql != "" {
+                    v.col("sql", ui.Box { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                        v.col("box", ui.Box { style: box, pad: ui.Insets { left: 2.0, top: 7.0, right: 8.0, bottom: 7.0 } }) { mut v => script_lines(tip.sql, ((room - 24.0) / LETTER_W).to_u64(), t, mut v) }
+                    }
+                    v.row("do", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                        if s.trial.ticket != 0 && s.trial.of == s.shows.how_id && s.trial.tip == i { button(mut v, t, "stop", "Stop", false, .StopTrial) } else if may_try(s, i) { button(mut v, t, "try", "Try it", false, .TryFix(i)) }
+                        // A setting only counts for the connection it was set on, which is the one of this tab.
+                        if std.text.starts_with(tip.sql, "set ") { button(mut v, t, "use", "Use here", false, .UseFix(i)) } else { button(mut v, t, "open", "Open", false, .OpenFix(i)) }
+                        button(mut v, t, "copy", "Copy", false, .CopyFix(i))
+                    }
+                    if i < s.shows.tried.len() { if s.shows.tried[i] != "" { v.col("tried", ui.Box { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => prose(mut v, "t", s.shows.tried[i], room, strong) } } }
+                }
+            }
+        }
+        if s.shows.how_at is .Some(i) { if i < p.steps.len() {
+            v.col("step", ui.Box {}) { mut v =>
+                rule(mut v, "line", t.line)
+                v.spacer("gap", fixed(1.0), fixed(16.0))
+                step_words(s, p, i, room, t, mut v)
+            }
+        } }
+        v.spacer("end", fixed(1.0), fixed(18.0))
+    }
+}
+
+/// One step in words, and then what the database said about it.
+priv fn step_words(s: State, p: bloodql.explain.Plan, i: u64, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let strong = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    prose(mut v, "name", p.steps[i].name, room, strong)
+    let words = bloodql.explain.what_is(kind_of(s), bloodql.explain.named_step(kind_of(s), p.steps[i], s.shows.how_of))
+    if words != "" { prose(mut v, "words", words, room, mid) }
+    v.spacer("gap", fixed(1.0), fixed(10.0))
+    let letters = std.num.max<u64>(((room - 2.0) / 7.55).to_u64(), 12)
+    let n = 0u64
+    for (name, text) in plan_notes(p, i) {
+        if name == "" { continue }
+        v.col_at("note", n, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 9.0 } }) { mut v =>
+            // A short answer stands beside its name.
+            if name.len() + text.len() < letters - 4 {
+                v.row("both", ui.Box { h: fixed(20.0), align: .Center, justify: .SpaceBetween }) { mut v => v.text("name", name, dim); v.text("text", text, mono) }
+            } else {
+                v.row("name", ui.Box { h: fixed(20.0), align: .Center }) { mut v => v.text("t", name, dim) }
+                for (k, part) in wrapped(text, letters) { v.row_at("line", k, ui.Box { h: fixed(19.0), align: .Center }) { mut v => v.text("t", part, mono) } }
+            }
+        }
+        n += 1
+    }
+}
+
+/// Text in as many lines as it needs.
+priv fn prose(mut v: ui.View<Msg>, key: str, text: str, room: f32, look: ui.StyleId) {
+    v.col(key, ui.Box {}) { mut v => for (k, one) in numbered(bloodql.board.wrapped(text, room.to_f64(), 13.0, 1)) { v.row_at("line", k, ui.Box { h: fixed(20.0), align: .Center }) { mut v => v.text("t", one, look) } } }
+}
+
+priv fn numbered(move list: Vec<str>) -> Vec<(u64, str)> { let out: Vec<(u64, str)> = []; for one in list { out.push((out.len(), one.clone())) }; out }

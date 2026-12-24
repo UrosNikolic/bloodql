@@ -18,6 +18,8 @@ pub struct Step {
     own: Option<f64> = .None
     /// The cost without that of the steps below.
     work: f64 = 0.0
+    /// A limit above ended it early, so its rows say nothing about the guess.
+    ended: bool = false
     /// The part of all the work that happens in this step, from 0 to 1.
     share: f64 = 0.0
 }
@@ -81,7 +83,7 @@ priv fn weigh(mut p: Plan) {
         let below = 0.0f64
         let k = i + 1
         while k < n && p.steps[k].depth > p.steps[i].depth {
-            if p.steps[k].depth == p.steps[i].depth + 1 { below += if p.measured { p.steps[k].ms ?? 0.0 } else { p.steps[k].cost ?? 0.0 } }
+            if p.steps[k].depth == p.steps[i].depth + 1 { below += if p.measured { taken(p, k) } else { p.steps[k].cost ?? 0.0 } }
             k += 1
         }
         if p.measured && p.steps[i].own is .None { if p.steps[i].ms is .Some(ms) { p.steps[i].own = .Some(std.f64.max(ms - below, 0.0)) } }
@@ -91,9 +93,30 @@ priv fn weigh(mut p: Plan) {
         all += own
         if own > most { most = own; p.slowest = .Some(i) }
     }
+    for i in 0..n {
+        if !std.text.starts_with(p.steps[i].name, "Limit") && !(p.steps[i].ended && passes(p.steps[i].name)) { continue }
+        let k = i + 1
+        while k < n && p.steps[k].depth > p.steps[i].depth { if p.steps[k].depth == p.steps[i].depth + 1 { p.steps[k].ended = true }; k += 1 }
+    }
     if all > 0.0 { for i in 0..n { p.steps[i].share = work[i] / all } }
     // MySQL lists an inner query beside the outer one, so the first step does not know all of it.
-    if p.total is .None && p.measured && n > 0 { p.total = .Some(all) }
+    if p.total is .None && p.measured && n > 0 { let sum = 0.0f64; for i in 0..n { if p.steps[i].depth == 0 { sum += taken(p, i) } }; p.total = .Some(sum) }
+}
+
+/// The time of a step with all below it. A few of MySQL only hold others and have none of their own.
+priv fn taken(p: Plan, i: u64) -> f64 {
+    if p.steps[i].ms is .Some(ms) { return ms }
+    let sum = 0.0f64
+    let k = i + 1
+    while k < p.steps.len() && p.steps[k].depth > p.steps[i].depth { if p.steps[k].depth == p.steps[i].depth + 1 { sum += taken(p, k) }; k += 1 }
+    sum
+}
+
+/// Whether a step gives rows while it still reads, so that one above can end it early.
+priv fn passes(name: str) -> bool {
+    let n = std.text.lower(name)
+    for word in ["aggregat", "hash", "materialize", "group"] { if std.text.contains(n, word) && !std.text.contains(n, "join") { return false } }
+    !std.text.contains(n, "sort") || std.text.contains(n, "incremental")
 }
 
 priv fn said_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
@@ -165,6 +188,8 @@ priv fn postgres_step(mut p: Plan, c: std.json.Cursor, depth: u64, sharing: f64)
         if known { continue }
         let said = said_of(f.value)?
         if (key == "Peak Memory Usage" || key == "Sort Space Used") && said != "" { said.push(" kB") }
+        // This is for one run, and everything else here is for all of them.
+        if std.text.starts_with(key, "Rows Removed") && s.loops > 1.0 { if (try std.num.parse_f64(said)).ok() is .Some(n) { said = "${(n * s.loops).to_u64()}" } }
         if said != "" && said != "0" { s.notes.push(("${key[0..1]}${std.text.lower(key[1..key.len()])}", move said)) }
     }
     let workers = c.f64_or("Workers Launched", 0.0)?
@@ -371,6 +396,7 @@ priv fn clickhouse_text(mut p: Plan, text: str) {
 pub fn Step.off(s: Step) -> Option<f64> {
     let (.Some(g), .Some(r)) = (s.guess, s.rows) else { return .None }
     let (a, b) = (std.f64.max(g, 1.0), std.f64.max(r, 1.0))
+    if s.ended && b < a { return .None }
     let times = if a > b { a / b } else { b / a }
     if times >= 10.0 && std.f64.max(a, b) >= 100.0 { .Some(times) } else { .None }
 }

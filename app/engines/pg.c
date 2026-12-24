@@ -249,7 +249,7 @@ static bool by_hand(Session *s, Request *q, const Statement *st, Result *r) {
 static void attempt(Session *s, Request *q, Result *r) {
     PGconn *c = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0;
-    bool wrapped = (q->flags & (BQL_READ_ONLY | BQL_ALL_OR_NOTHING)) != 0;
+    bool wrapped = (q->flags & (BQL_READ_ONLY | BQL_ALL_OR_NOTHING | BQL_TRIAL)) != 0;
     if (PQtransactionStatus(c) != PQTRANS_IDLE && !(q->flags & BQL_HAND)) {
         result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
         return;
@@ -290,7 +290,7 @@ static void attempt(Session *s, Request *q, Result *r) {
     if (PQstatus(c) != CONNECTION_OK) return;
     PGTransactionStatusType state = PQtransactionStatus(c);
     if (wrapped && state != PQTRANS_IDLE) {
-        bool keep = ok && state == PQTRANS_INTRANS;
+        bool keep = ok && state == PQTRANS_INTRANS && !(q->flags & BQL_TRIAL);
         if (!simple(s, ok ? r : NULL, keep ? "COMMIT" : "ROLLBACK")) r->failed_at = i;
     }
 }

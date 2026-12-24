@@ -229,7 +229,8 @@ static void *session_main(void *arg) {
         }
         if (s->conn || s->engine->open(s, r)) {
             // An empty request only connects, which is how a connection is tested.
-            if (q->statements) s->engine->run(s, q, r);
+            if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            else if (q->statements) s->engine->run(s, q, r);
         }
         r->micros = now_micros() - s->began;
         r->open = s->open;

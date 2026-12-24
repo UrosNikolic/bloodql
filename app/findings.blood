@@ -11,6 +11,8 @@ pub struct Finding {
     pub sql: str = ""
     /// The part of the time it is about, from 0 to 1. Of a plan without times it is the part of the cost.
     pub part: f64 = 0.0
+    /// It is about the whole plan and not about one step.
+    pub whole: bool = false
 }
 
 /// One condition of a filter, seen from the table it belongs to.
@@ -203,6 +205,20 @@ priv fn memory_for(kb: f64) -> Option<str> {
 
 priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [] }
 
+/// The step with the name of its table where the statement gave it another one.
+pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
+    let out = s.clone()
+    let about = s.about.clone()
+    let words = std.text.split(about, " ")
+    let first = words[0].clone()
+    // Postgres says both, the table and the other name.
+    if first == "" || kind == .Postgres { return out }
+    for (alias, _schema, table) in bloodql.check.tables(kind, sql) {
+        if alias != "" && bloodql.complete.same(alias, first) { out.about = "$table${about[first.len()..about.len()]}" }
+    }
+    out
+}
+
 /// Everything worth saying about a plan, with the most expensive first.
 pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str) -> Vec<Finding> {
     let w = Work { kind, tables: [] }
@@ -210,7 +226,7 @@ pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str) -> Vec<Finding> {
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
-    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p), _ => () } } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { expected_findings(mut w, p) }
+    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p), _ => () } } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
     // The most first, and what weighs the same stays in order.
     let out: Vec<Finding> = []
     while w.out.len() > 0 && out.len() < 6 {
@@ -345,6 +361,33 @@ priv fn misjudged(mut w: Work, p: Plan) {
     w.out.push(Finding { step: i, title: "Expected ${rows_text(s.guess ?? 0.0)} from ${on.table} and got ${many(s.rows ?? 0.0)}", why: "The database chose how to run this for another number of rows, so a different plan may be faster.", help: if together { "It takes ${listed(same)} for unrelated. Statistics on them together correct that." } else { "Fresh statistics help it choose." }, sql, part: std.f64.min(part_of(p, i), 0.3) })
 }
 
+/// A whole table read into memory because of a few rows on the other side, which its index would find faster.
+priv fn read_for_few(mut w: Work, p: Plan, i: u64, condition: str) {
+    let sides: Vec<u64> = []
+    let k = i + 1
+    while k < p.steps.len() && p.steps[k].depth > p.steps[i].depth { if p.steps[k].depth == p.steps[i].depth + 1 { sides.push(k) }; k += 1 }
+    if sides.len() != 2 { return }
+    for (one, other) in [(sides[0], sides[1]), (sides[1], sides[0])] {
+        let at = if std.text.ends_with(p.steps[one].name, "Hash") && one + 1 < p.steps.len() { one + 1 } else { one }
+        let s: view Step = p.steps[at]
+        let (many_rows, few) = (s.rows ?? 0.0, p.steps[other].rows ?? 0.0)
+        if !std.text.ends_with(s.name, "Seq Scan") || note(s, "filter") != "" || many_rows < 10_000.0 || few * 50.0 > many_rows || p.steps[at].share + p.steps[one].share < 0.2 { continue }
+        let .Some(on) = named_as(w.tables, alias_of(s)) else { continue }
+        let column = ""
+        let bare = unwrapped(condition)
+        for half in std.text.split(bare, " = ") { let parts = std.text.split(half, "."); if parts.len() == 2 { if bloodql.complete.same(parts[0], on.alias) || bloodql.complete.same(parts[0], on.table) { column = parts[1].clone() } } }
+        if column == "" || !is_plain(column) { continue }
+        let title = "Reads all ${rows_text(many_rows)} of ${on.table} for ${many(few)} matches"
+        let part = p.steps[at].share + if at == one { 0.0 } else { p.steps[one].share }
+        if column == "id" || column == "${on.table}_id" {
+            // The key has an index, so it was a choice, and this number is what makes the difference.
+            w.out.push(Finding { step: at, title, why: "The database expects that jumping from row to row is slow, as it is on a spinning disk.", help: "With a lower cost for that, which fits an SSD, it looks up only the rows it needs.", sql: "set random_page_cost = 1.1", part })
+        } else {
+            w.out.push(Finding { step: at, title, why: "It has no quick way to look up a single $column.", help: "An index on $column finds only the rows it needs.", sql: make_index(w.kind, on.path, [column]), part })
+        }
+    }
+}
+
 priv fn postgres_findings(mut w: Work, p: Plan, sql: str) {
     let took = p.total ?? 0.0
     for i in 0..p.steps.len() {
@@ -354,7 +397,7 @@ priv fn postgres_findings(mut w: Work, p: Plan, sql: str) {
         let part = part_of(p, i)
         let kept = s.rows ?? 0.0
         let on = named_as(w.tables, alias_of(s))
-        let removed = figure(s, "rows removed by filter") * s.loops
+        let removed = figure(s, "rows removed by filter")
         if on is .Some(t) {
             if std.text.contains(name, "Seq Scan") && note(s, "filter") != "" { wasted(mut w, p, i, t, note(s, "filter"), "", kept + removed, kept) }
             if std.text.contains(name, "Index") && removed > 0.0 { wasted(mut w, p, i, t, note(s, "filter"), note(s, "index cond"), kept + removed, kept) }
@@ -374,6 +417,7 @@ priv fn postgres_findings(mut w: Work, p: Plan, sql: str) {
             if given - kept >= 1000.0 && std.text.contains(std.text.lower(sql), "offset") { w.out.push(Finding { step: i, title: "Reads ${rows_text(given - kept)} only to skip them", why: "An offset counts its way through everything before it, so later pages are slower.", help: "Ask for what comes after the last row you have, such as where id > 1000 order by id.", part: part * (given - kept) / std.f64.max(given, 1.0) }) }
         }
         if name == "Sort" || name == "Incremental Sort" { sorted_for_few(mut w, p, i, note(s, "sort key"), below(p, i), if parent_of(p, i) is .Some(k) { if std.text.starts_with(p.steps[k].name, "Limit") { p.steps[k].rows ?? 0.0 } else { below(p, i) } } else { below(p, i) }) }
+        if name == "Hash Join" || name == "Parallel Hash Join" { read_for_few(mut w, p, i, note(s, "hash cond")) }
         if std.text.contains(name, "Join") || std.text.contains(name, "Nested Loop") {
             let most = 0.0f64
             let k = i + 1
@@ -388,14 +432,14 @@ priv fn postgres_findings(mut w: Work, p: Plan, sql: str) {
     misjudged(mut w, p)
     if took > 0.0 {
         for (what, ms, calls) in p.extras {
-            if what == "jit" { if ms > took * 0.2 && ms > 5.0 { w.out.push(Finding { step: 0, title: "Compiling took ${time_text(ms)} of ${time_text(took)}", why: "Postgres turns parts of a statement into machine code, which only pays off for long ones.", help: "It can be turned off for this session.", sql: "set jit = off", part: ms / took }) } } else if ms > took * 0.2 { w.out.push(Finding { step: 0, title: "$what took ${time_text(ms)} of ${time_text(took)}", why: "It ran ${many(calls)} ${if calls == 1.0 { "time" } else { "times" }} beside the statement. When it checks a foreign key, it looks for rows that point here.", help: "An index on the column that holds the foreign key makes that quick.", part: ms / took }) }
+            if what == "jit" { if ms > took * 0.2 && ms > 5.0 { w.out.push(Finding { whole: true, step: 0, title: "Compiling took ${time_text(ms)} of ${time_text(took)}", why: "Postgres turns parts of a statement into machine code, which only pays off for long ones.", help: "It can be turned off for this session.", sql: "set jit = off", part: ms / took }) } } else if ms > took * 0.2 { w.out.push(Finding { whole: true, step: 0, title: "$what took ${time_text(ms)} of ${time_text(took)}", why: "It ran ${many(calls)} ${if calls == 1.0 { "time" } else { "times" }} beside the statement. When it checks a foreign key, it looks for rows that point here.", help: "An index on the column that holds the foreign key makes that quick.", part: ms / took }) }
         }
-        if p.planning is .Some(ms) { if ms > took * 2.0 && ms > 10.0 { w.out.push(Finding { step: 0, title: "Planning took ${time_text(ms)} and running ${time_text(took)}", why: "Many joins, partitions or indexes give many ways to choose from.", help: "A prepared statement is planned once and then used again.", part: 0.5 }) } }
+        if p.planning is .Some(ms) { if ms > took * 2.0 && ms > 10.0 { w.out.push(Finding { whole: true, step: 0, title: "Planning took ${time_text(ms)} and running ${time_text(took)}", why: "Many joins, partitions or indexes give many ways to choose from.", help: "A prepared statement is planned once and then used again.", part: 0.5 }) } }
     }
     if p.steps.len() > 0 {
         let read = figure(p.steps[0], "shared read blocks") * 8.0
         let had = figure(p.steps[0], "shared hit blocks") * 8.0
-        if read >= 16_384.0 && read > had { w.out.push(Finding { step: 0, title: "Read ${size_text(read)} from disk", why: "The rest, ${size_text(had)}, was in memory already. A second run is often faster for that reason.", part: 0.1 }) }
+        if read >= 16_384.0 && read > had { w.out.push(Finding { whole: true, step: 0, title: "Read ${size_text(read)} from disk", why: "The rest, ${size_text(had)}, was in memory already. A second run is often faster for that reason.", part: 0.1 }) }
     }
 }
 
@@ -435,6 +479,44 @@ priv fn mysql_findings(mut w: Work, p: Plan) {
     misjudged(mut w, p)
 }
 
+/// Most blocks of a table read for few rows. Before it ran nobody knows how many rows there will be.
+priv fn blocks_for(mut w: Work, i: u64, on: Named, condition: str, chosen: f64, there: f64, kept: Option<f64>, part: f64) {
+    // A block has 8,192 rows unless somebody changed that.
+    if there < 8.0 || chosen < there * 0.5 || (kept ?? 0.0) > chosen * 8192.0 * 0.1 { return }
+    let columns = index_for(clauses(condition, on.alias, on.table))
+    let blocks = if chosen == there { "all ${many(there)}" } else { "${many(chosen)} of ${many(there)}" }
+    let title = if kept is .Some(n) { "Reads $blocks blocks of ${on.table} to keep ${rows_text(n)}" } else { "Would read $blocks blocks of ${on.table}" }
+    if kept is .None {
+        // Without rows to count, only a search for one value is sure to want few of them.
+        let one = false
+        for c in clauses(condition, on.alias, on.table) { if c.how == .Same { one = true } }
+        if !one { return }
+    }
+    if columns.len() == 0 { if kept is .Some(_) { w.out.push(Finding { step: i, title, why: "The order of the table does not help with this condition, so every block is looked at.", part }) }; return }
+    let name = letters_of(on.table)
+    let order: Vec<str> = []
+    for c in columns { name.push("_${letters_of(c)}"); order.push(if is_plain(c) { bloodql.complete.written(.ClickHouse, c) } else { c.clone() }) }
+    w.out.push(Finding { step: i, title, why: "The table is sorted by something else, so rows with this ${listed(columns)} are spread over all of it.", help: "A projection keeps a second copy sorted by ${listed(columns)}, and ClickHouse takes it by itself. It needs about as much space again.", sql: "alter table ${on.path} add projection $name (select * order by ${std.text.join(order, ", ")});\nalter table ${on.path} materialize projection $name", part })
+}
+
+/// ClickHouse says before it runs how many blocks it will read. The condition is only in the statement.
+priv fn expected_blocks(mut w: Work, p: Plan, sql: str) {
+    if w.tables.len() != 1 { return }
+    let condition = bloodql.check.condition(.ClickHouse, sql)
+    if condition == "" { return }
+    for i in 0..p.steps.len() {
+        if !std.text.starts_with(p.steps[i].name, "ReadFrom") { continue }
+        let least = 1.0e18f64
+        let there = 0.0f64
+        for (_name, said) in p.steps[i].notes {
+            let words = std.text.split(std.text.split(said, ",")[0], " ")
+            if words.len() == 4 && words[3] == "blocks" { least = std.f64.min(least, (try std.num.parse_f64(words[0])).ok() ?? 1.0e18); there = std.f64.max(there, (try std.num.parse_f64(words[2])).ok() ?? 0.0) }
+        }
+        let on = w.tables[0].clone()
+        if there > 0.0 && least <= there { blocks_for(mut w, i, on, condition, least, there, .None, 0.5) }
+    }
+}
+
 priv fn clickhouse_findings(mut w: Work, p: Plan) {
     for i in 0..p.steps.len() {
         let s: view Step = p.steps[i]
@@ -451,15 +533,7 @@ priv fn clickhouse_findings(mut w: Work, p: Plan) {
             if condition == "" || blocks.len() < 2 { continue }
             let chosen = (try std.num.parse_f64(blocks[0])).ok() ?? 0.0
             let there = (try std.num.parse_f64(blocks[1])).ok() ?? 0.0
-            // A block has 8,192 rows unless somebody changed that.
-            if there < 8.0 || chosen < there * 0.5 || kept > chosen * 8192.0 * 0.1 { continue }
-            let columns = index_for(clauses(condition, on.alias, on.table))
-            let title = "Reads ${many(chosen)} of ${many(there)} blocks of ${on.table} to keep ${rows_text(kept)}"
-            if columns.len() == 0 { w.out.push(Finding { step: i, title, why: "The order of the table does not help with this condition, so every block is looked at.", part: std.f64.max(part, 0.3) }); continue }
-            let name = letters_of(on.table)
-            let order: Vec<str> = []
-            for c in columns { name.push("_${letters_of(c)}"); order.push(if is_plain(c) { bloodql.complete.written(.ClickHouse, c) } else { c.clone() }) }
-            w.out.push(Finding { step: i, title, why: "The table is sorted by something else, so rows with this ${listed(columns)} are spread over all of it.", help: "A projection keeps a second copy sorted by ${listed(columns)}, and ClickHouse takes it by itself. It needs about as much space again.", sql: "alter table ${on.path} add projection $name (select * order by ${std.text.join(order, ", ")});\nalter table ${on.path} materialize projection $name", part: std.f64.max(part, 0.3) })
+            blocks_for(mut w, i, on, condition, chosen, there, .Some(kept), std.f64.max(part, 0.3))
         }
         if s.name == "Join" {
             let left = joined_rows(note(s, "left"))
@@ -499,6 +573,6 @@ priv fn expected_findings(mut w: Work, p: Plan) {
         let columns = index_for(clauses(filter_of(p, i), t.alias, t.table))
         if columns.len() == 0 { continue }
         let kept = if s.name == "Table scan" { if parent_of(p, i) is .Some(k) { p.steps[k].guess ?? 0.0 } else { 0.0 } } else { s.guess ?? 0.0 }
-        w.out.push(Finding { step: i, title: "Would read all of ${t.table} to keep about ${rows_text(kept)}", why: "This is what the database expects. Measuring shows what really happens.", help: "An index on ${listed(columns)} may lead straight to them.", sql: make_index(w.kind, t.path, columns), part: s.share })
+        w.out.push(Finding { step: i, title: if kept < 1.0 || kept > (s.guess ?? 0.0) * 0.9 && s.name == "Table scan" { "Would read all of ${t.table}" } else { "Would read all of ${t.table} to keep about ${rows_text(kept)}" }, why: "This is what the database expects. Measuring shows what really happens.", help: "An index on ${listed(columns)} may lead straight to them.", sql: make_index(w.kind, t.path, columns), part: s.share })
     }
 }

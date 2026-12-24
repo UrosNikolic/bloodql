@@ -9,7 +9,11 @@
 
 enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH = 8u, BQL_HAND = 16u,
        // Runs in a transaction that is always taken back.
-       BQL_TRIAL = 32u };
+       BQL_TRIAL = 32u,
+       // The app wrote these statements itself, to see what there is. They read no rows of a person.
+       BQL_OURS = 64u,
+       // The app asks for statements of other people, whose texts are left out when personal data is hidden.
+       BQL_LOOKS = 128u };
 enum { BQL_OK = 0u, BQL_ERROR = 1u, BQL_CANCELLED = 2u, BQL_LOST = 3u };
 
 typedef struct {
@@ -49,8 +53,13 @@ typedef struct Result {
     // Where the values go instead of into `text`, and whether the next one is written in SQL as it is.
     struct Flow *flow;
     bool raw;
+    // Texts in quotes are left out of every value. With 2 those in double quotes are texts as well.
+    uint8_t blurs;
     // How many bytes a file got.
     uint64_t written;
+    // Personal data is taken out, with these names of a person's own, and which columns are hidden as a whole.
+    const char *hides;
+    uint8_t *veiled;
 } Result;
 
 typedef struct {
@@ -74,6 +83,8 @@ typedef struct Request {
     bool load;
     // A backup is made or brought back. The one statement says how, as `backup.c` reads it.
     bool backup;
+    // The names that stay hidden, or null when nothing does. See `hiding.h`.
+    char *hides;
     // Statements that only say whom something belongs to and who may use it are left out of a script.
     bool bare;
 } Request;
@@ -99,6 +110,8 @@ struct Session {
     char *target, *password;
     // Where the password is kept, for when none was given.
     char *secret;
+    // Personal data stays hidden, with these names of a person's own, or null.
+    char *hides;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
     void *conn;
@@ -118,7 +131,7 @@ struct Session {
     _Atomic uint64_t seen_rows, seen_bytes;
 };
 
-extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine;
+extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);

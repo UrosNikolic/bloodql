@@ -20,6 +20,7 @@ fn drop_rows(mut s: State) needs { bloodql.db.Engines } {
 }
 
 fn leave(mut s: State) needs { bloodql.db.Engines } {
+    end_guard(mut s)
     // Edits stay, and come back with their connection.
     s.editing = false
     s.review = false
@@ -71,7 +72,7 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
     s.trail = []
     remember_password(mut s, c.id, password)
     let secret = if password == "" { known_password(s, c.id) } else { password.clone() }
-    s.session = bloodql.db.Engines.open(c.kind.number(), c.target(), secret, c.id, c.ssh, c.ssh_key)
+    s.session = c.open(secret)
     s.current = .Some(c.clone())
     s.arriving = true
     ask_secrets(mut s)
@@ -87,8 +88,8 @@ fn list_tables(mut s: State) needs { bloodql.db.Engines } {
     // These answers come first, because everything is asked in order.
     s.guarded = []
     s.guarded_from = s.tickets + 1
-    for sql in bloodql.catalog.guarded_sql(kind_of(s)) { let _ = ask(mut s, bloodql.db.Statement.of(sql), 10_000) }
-    let work = bloodql.db.Statement.of(bloodql.catalog.contents_sql(kind_of(s)))
+    for sql in bloodql.catalog.guarded_sql(kind_of(s)) { let _ = ask(mut s, bloodql.db.Statement.ours(sql), 10_000) }
+    let work = bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind_of(s)))
     s.wants_tables = ask(mut s, move work, 50_000)
 }
 
@@ -138,6 +139,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
+        if door_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if gather_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if backup_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if bring_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
@@ -342,6 +344,7 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Rand
         return
     }
     whole_files(s, mut c)
+    start_guard(s, mut c)
     if c.problem() is .Some(why) {
         s.link_problem = why.clone()
         return
@@ -406,12 +409,39 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
     if (s.screen == .Queries || s.screen == .Boards) && !(msg is .Beat | .WaitStep) { s.beat = 0; s.beats += 1 }
     // Only one place shows a caret, and that is where the keys go.
     if msg is .SeekFocus | .Seek(_) | .FindTo(_) | .FindText(_) | .FindWith(_) | .NameTyped(_) | .FocusName | .FocusRetitle { s.aside = true }
+    note_touch(mut s, msg)
+    if s.door is .Some(_) && !passes_door(msg) { return }
+    if held_back(mut s, msg, mut c) { return }
+    note_taken(s, msg)
     if s.leaving is .None { if desks_lost(s, msg).len() > 0 { s.leaving = .Some(Leaving { then: msg.clone() }); s.pop = .None; return } }
     match move msg {
         .HandOn(on) => { s.hand = on; tell(mut s, if on { "Changes in this tab wait for a commit" } else { "Changes in this tab are kept right away" }) }
         .EndOpen(keep) => end_open(mut s, keep)
         .LeaveWith(keep) => leave_with(mut s, keep)
         .LeaveStay => s.leaving = .None
+        .Guard(level) => set_guard(mut s, level)
+        .Reveal => reveal(mut s, true)
+        .Conceal => reveal(mut s, false)
+        .ProofTyped(text) => if s.proof is .Some(p) { let next = p.clone(); next.typed = move text; s.proof = .Some(move next) }
+        .ProofStop => { s.proof = .None; back_to_work(s, mut c) }
+        .ProofGo => {
+            let .Some(p) = s.proof.clone() else { return }
+            if !is_proven(p) { return }
+            s.proof = .None
+            if p.once != "" { s.may_copy.push(p.once.clone()) }
+            s.passed = true
+            react(mut s, p.then.clone(), mut c)
+            s.passed = false
+            back_to_work(s, mut c)
+        }
+        .FocusProof => c.focus(ui.key("root").child("proof-place").child("proof").child("words").child("box").child("text"))
+        .LockNow => lock_now(mut s, mut c)
+        .LockTick => lock_tick(mut s, mut c)
+        .DoorTyped(text) => if s.door is .Some(d) { let next = d.clone(); next.typed = if d.by_name { move text } else { unmask(d.typed, text) }; next.said = ""; s.door = .Some(move next) }
+        .DoorGo => try_door(mut s)
+        .FocusDoor => c.focus(ui.key("root").child("door").child("box").child("text"))
+        .LogCopy => { let text = bloodql.taken.sheet(s.taken); copy_out(mut s, text, "Copied the log as CSV") }
+        .LogShow => bloodql.db.Engines.reveal("${s.folder}/taken.tsv")
         .ScrollTo(at) => s.at = at
         .Wheel { at, x } => {
             s.at = at
@@ -550,7 +580,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .HideValue(i) => change_form(mut s) { mut f => hide_value(mut f, i) }
         .Turn(page) => change_form(mut s) { mut f => f.page = page }
         .AddRow => if commit(mut s) { add_row(mut s, false); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
-        .CopyAsNew => if commit(mut s) { add_row(mut s, true); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
+        .CopyAsNew => if veiled_row(s) { tell(mut s, "Some of this row is hidden. Show personal data to duplicate it") } else if commit(mut s) { add_row(mut s, true); c.after(std.time.Duration { ns: 0 }, .FocusTable) }
         .RemoveRow => if commit(mut s) { if span_of(s) is .Some(_) { remove_span(mut s) } else { remove_row(mut s) } }
         .Side { column, x } => {
             s.note = ""
@@ -864,6 +894,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             c.after(std.time.Duration { ns: 0 }, .FocusLink)
         }
         .Close => {
+            if s.proof is .Some(_) { s.proof = .None; back_to_work(s, mut c); return }
             if s.leaving is .Some(l) { if !l.going { s.leaving = .None }; return }
             if s.rewind is .Some(_) { s.rewind = .None; c.after(std.time.Duration { ns: 0 }, .FocusCode); return }
             if s.misfits is .Some(_) { s.misfits = .None; return }
@@ -1093,7 +1124,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .PickAnswer(i) => pick_answer(mut s, i)
         .NextAnswer(by) => next_answer(mut s, by)
         .VimLate(n) => if n == s.vim_wait && s.prefs.vim { let before = s.vim.changes; s.vim.time(mut s.code); vim_after(mut s, before, false, mut c) }
-        .SettingsPage(page) => { if s.set_page == .Vim { keep_settings(mut s) }; s.set_page = page; vim_page(mut s) }
+        .SettingsPage(page) => { if page == .Safety { bloodql.taken.prune(s.folder, s.prefs.log_days, s.now); s.taken = bloodql.taken.load(s.folder) }; if s.set_page == .Vim { keep_settings(mut s) }; s.set_page = page; vim_page(mut s) }
         .TidySet(name, value) => { if bloodql.settings.with(s.prefs, name, value) is .Some(new) { s.prefs = move new; keep_settings(mut s) } }
         .VimFirst(on) => { s.prefs.vim_first = on; keep_settings(mut s) }
         .VimCursor(mode) => { s.prefs.vim_cursor = if mode { "mode" } else { "line" }; keep_settings(mut s) }
@@ -1354,6 +1385,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                 if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(n) { sh.every("board ${s.boards.name} $n", std.time.millis(n.to_i64() * 1000), .BoardTime) } }
                 if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
                 if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
+                if s.current is .Some(c) { if c.lock != 0 && s.door is .None && s.session != 0 { sh.every("lock", std.time.millis(5000), .LockTick) } }
                 if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("jobs", std.time.millis(120), .JobStep) }
                 if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
                 if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }

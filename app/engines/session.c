@@ -1,5 +1,6 @@
 #include "backup.h"
 #include "cross.h"
+#include "hiding.h"
 #include "script.h"
 
 #include <errno.h>
@@ -60,6 +61,8 @@ static void clear_rows(Result *r) {
     r->order = NULL;
     r->names = r->types = r->places = NULL;
     r->type_ids = r->table_ids = r->table_columns = NULL;
+    free(r->veiled);
+    r->veiled = NULL;
     r->marks = NULL;
     r->text = (Buf){ 0 };
     r->marks_cap = 0;
@@ -83,8 +86,97 @@ void result_columns(Result *r, uint32_t n) {
 }
 
 
+// Which columns stay hidden, as soon as their names are known.
+static void veil(Result *r) {
+    r->veiled = must(calloc(r->columns ? r->columns : 1, 1));
+    for (uint32_t i = 0; i < r->columns; i++) {
+        const char *name = r->names[i] ? r->names[i] : "", *place = r->places[i] ? strrchr(r->places[i], '\n') : NULL;
+        bool numbers = r->types[i] && kind_of(r->types[i]) != KIND_TEXT && kind_of(r->types[i]) != KIND_JSON && kind_of(r->types[i]) != KIND_NESTED;
+        r->veiled[i] = (hidden_name(r->hides, name, strlen(name)) || (place && hidden_name(r->hides, place + 1, strlen(place + 1)))) ? 1 : numbers ? 2 : 0;
+        // A column of numbers in a file cannot hold dots.
+        if (r->veiled[i] == 1 && r->flow && numbers) r->veiled[i] = 3;
+    }
+}
+
+// What a database says about an error can have the values of a row in it.
+static void quiet(char *text) {
+    if (!text) return;
+    size_t n = strlen(text);
+    for (char *p = text; *p; ) {
+        char *from = NULL, *to = NULL;
+        if (strncmp(p, ")=(", 3) == 0) { from = p + 3; to = strrchr(from, ')'); }
+        else if (strncmp(p, "row contains (", 14) == 0) { from = p + 14; to = strrchr(from, ')'); }
+        else if (strncmp(p, "Duplicate entry '", 17) == 0) { from = p + 17; to = strstr(from, "' for key"); }
+        if (!from || !to || to < from) { p++; continue; }
+        // Three dots always fit where a value was, or it was shorter than that and tells little.
+        size_t wide = (size_t)(to - from), dots = wide < 3 ? wide : 3;
+        memset(from, '.', dots);
+        memmove(from + dots, to, n - (size_t)(to - text) + 1);
+        n -= wide - dots;
+        p = from + dots;
+    }
+}
+
+static void quiet_failure(Result *r) {
+    quiet(r->error);
+    quiet(r->hint);
+    if (r->error && personal_value(r->error, strlen(r->error), true)) { free(r->error); r->error = copy_text("The database refused this. What it says has personal data in it, which is hidden here."); }
+    if (r->hint && personal_value(r->hint, strlen(r->hint), true)) { free(r->hint); r->hint = NULL; }
+}
+
+// How long the mark is that opens a text at `p`, such as ' or $body$, and 0 when none does.
+static size_t opens(const char *p, size_t n, bool both) {
+    if (*p == '\'' || (both && *p == '"')) return 1;
+    if (*p != '$') return 0;
+    size_t i = 1;
+    while (i < n && (p[i] == '_' || (p[i] >= 'a' && p[i] <= 'z') || (p[i] >= 'A' && p[i] <= 'Z') || (i > 1 && p[i] >= '0' && p[i] <= '9'))) i++;
+    return i < n && p[i] == '$' ? i + 1 : 0;
+}
+
+// The same statement with nothing between its quotes. One that was cut short stays open to its end.
+static char *blurred(const char *p, size_t n, bool both, size_t *len) {
+    if (n && (*p == '{' || *p == '[')) both = false;
+    size_t marks = 0;
+    for (size_t i = 0; i < n; i++) marks += opens(p + i, n - i, both) != 0;
+    char *out = must(malloc(n + marks * sizeof HIDDEN + 1)), *to = out;
+    for (size_t i = 0; i < n; ) {
+        size_t wide = opens(p + i, n - i, both);
+        if (!wide) { *to++ = p[i++]; continue; }
+        const char *mark = p + i;
+        memcpy(to, mark, wide);
+        to += wide;
+        for (i += wide; i < n; i++) {
+            if (wide == 1 && p[i] == '\\' && i + 1 < n) { i++; continue; }
+            if (n - i < wide || memcmp(p + i, mark, wide) != 0) continue;
+            if (wide == 1 && i + 1 < n && p[i + 1] == *mark) { i++; continue; }
+            break;
+        }
+        memcpy(to, HIDDEN, sizeof HIDDEN - 1);
+        to += sizeof HIDDEN - 1;
+        if (i < n) { memcpy(to, mark, wide); to += wide; i += wide; }
+    }
+    *to = 0;
+    *len = (size_t)(to - out);
+    return out;
+}
+
 // Adds the next value, going along each row and then down. `rows` counts finished rows.
 void result_value(Result *r, const char *data, size_t len, bool null) {
+    if (r->blurs && !null && (memchr(data, '\'', len) || memchr(data, '$', len) || memchr(data, '"', len))) {
+        uint8_t how = r->blurs;
+        r->blurs = 0;
+        char *text = blurred(data, len, how == 2, &len);
+        result_value(r, text, len, false);
+        free(text);
+        r->blurs = how;
+        return;
+    }
+    if (r->hides && !null) {
+        if (!r->veiled) veil(r);
+        uint8_t how = r->veiled[r->filled];
+        if (how == 3) null = true;
+        else if (how == 1 || personal_value(data, len, how != 2)) { data = HIDDEN; len = sizeof HIDDEN - 1; r->raw = false; }
+    }
     if (r->flow) { flow_value(r->flow, r, data, len, null); return; }
     size_t at = (size_t)r->rows * r->columns + r->filled;
     if (at % STEP == 0) {
@@ -154,6 +246,7 @@ static void free_request(Request *q) {
     for (uint32_t i = 0; i < q->statements; i++) free(q->list[i].values);
     free(q->list);
     free(q->block);
+    free(q->hides);
     flow_free(q->flow);
     free(q);
 }
@@ -178,7 +271,9 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) {
     if (!(q->flags & BQL_EACH) || i + 1 >= q->statements) return;
     Result *out = must(malloc(sizeof *out));
     *out = *r;
-    *r = (Result){ .session = s->id, .ticket = q->ticket };
+    *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides };
+    if (out->hides) quiet_failure(out);
+    out->hides = NULL;
     out->more = true;
     out->open = s->open;
     out->failed_at = i;
@@ -206,6 +301,8 @@ static void one_finished(void) {
     pthread_cond_broadcast(&all_finished);
     pthread_mutex_unlock(&all);
 }
+
+static uint32_t engine_number(const Engine *e) { return e == &sqlite_engine ? 1 : e == &mysql_engine ? 3 : e == &clickhouse_engine ? 4 : 0; }
 
 static void *session_main(void *arg) {
     Session *s = arg;
@@ -237,12 +334,19 @@ static void *session_main(void *arg) {
         }
         if (s->conn || s->engine->open(s, r)) {
             // An empty request only connects, which is how a connection is tested.
-            if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first."
+                : q->flow && is_cross(q->flow->path) ? "Personal data is hidden here, so the copy would lack it. Show it first." : NULL;
+            for (uint32_t i = 0; i < q->statements && q->hides && !tells && !(q->flags & BQL_LOOKS); i++) tells = gives_away(q->hides, q->list[i].sql, "pskmc"[engine_number(s->engine)]);
+            r->hides = q->hides;
+            r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : engine_number(s->engine) == 3 ? 2 : 1;
+            if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
+            else if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
             else if (q->backup) backup_run(s, q, r);
             else if (q->load && q->statements == 1) script_run(s, q, r);
             else if (q->load) load_run(s, q, r);
             else if (q->statements) s->engine->run(s, q, r);
         }
+        if (r->hides) quiet_failure(r);
         r->micros = now_micros() - s->began;
         r->open = s->open;
         pthread_mutex_lock(&s->lock);
@@ -254,6 +358,8 @@ static void *session_main(void *arg) {
             r->flow = NULL;
             r->micros = now_micros() - s->began;
         }
+        r->hides = NULL;
+        r->blurs = 0;
         // A restore that was stopped still has to take away the half it made.
         bool waited = s->engine->finishes || q->backup;
         free_request(q);
@@ -275,6 +381,7 @@ static void *session_main(void *arg) {
     free(s->password);
     free(s->target);
     free(s->secret);
+    free(s->hides);
     free(s->ssh);
     free(s->ssh_key);
     pthread_mutex_destroy(&s->lock);
@@ -317,7 +424,7 @@ int32_t bql_wake_fd(void) {
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -402,6 +509,15 @@ bad:
     return NULL;
 }
 
+// The connections whose personal data somebody asked to see. Sessions that start later show it as well.
+static char *shown[16];
+
+static bool is_shown(const char *id) {
+    if (!*id) return false;
+    for (size_t i = 0; i < sizeof shown / sizeof *shown; i++) if (shown[i] && strcmp(shown[i], id) == 0) return true;
+    return false;
+}
+
 static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len, Flow *flow, bool load, bool backup) {
     Request *q = unpacked(ticket, statements, block, len);
     if (!q) { if (flow) flow_free(flow); return 0; }
@@ -415,6 +531,7 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
     if (s) {
         pthread_mutex_lock(&s->lock);
         if (load || backup) s->seen_rows = s->seen_bytes = 0;
+        if (s->hides && !(flags & BQL_OURS) && !is_shown(s->secret)) q->hides = must(strdup(s->hides));
         if (flow) {
             flow->seen_rows = &s->seen_rows;
             flow->seen_bytes = &s->seen_bytes;
@@ -430,6 +547,53 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
     if (s) return 1;
     free_request(q);
     return 0;
+}
+
+// Hides personal data in everything that is asked for from now on, or shows it when `on` is 0. `own` holds a person's
+// own names, as `hiding.h` reads them.
+void bql_hide(uint64_t id, uint32_t on, const uint8_t *own, size_t len) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        free(s->hides);
+        s->hides = on ? copy_bytes(own, len) : NULL;
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+}
+
+// Shows or hides the personal data of one connection, in all of its sessions. Returns whether it is as was asked.
+uint32_t bql_unveil(const uint8_t *id, size_t len, uint32_t on) {
+    char *name = copy_bytes(id, len);
+    pthread_mutex_lock(&all);
+    size_t most = sizeof shown / sizeof *shown, at = most;
+    for (size_t i = 0; i < most; i++) {
+        if (shown[i] && strcmp(shown[i], name) == 0) { free(shown[i]); shown[i] = NULL; }
+        if (!shown[i]) at = i;
+    }
+    bool done = !on;
+    if (on && at < most && *name) { shown[at] = name; name = NULL; done = true; }
+    pthread_mutex_unlock(&all);
+    free(name);
+    return done;
+}
+
+// Whether a column would be hidden, for the window and for forms.
+uint32_t bql_is_hidden(const uint8_t *own, size_t len, const uint8_t *name, size_t name_len) {
+    char *names = copy_bytes(own, len);
+    bool yes = hidden_name(names, (const char *)name, name_len);
+    free(names);
+    return yes;
+}
+
+// Whether a statement would be refused while things are hidden.
+uint32_t bql_gives_away(uint32_t engine, const uint8_t *own, size_t len, const uint8_t *sql, size_t sql_len) {
+    char *names = copy_bytes(own, len), *text = copy_bytes(sql, sql_len);
+    bool yes = gives_away(names, text, "pskmc"[engine < 5 ? engine : 0]) != NULL;
+    free(names);
+    free(text);
+    return yes;
 }
 
 uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len) {

@@ -57,6 +57,7 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "get_connection", about: "How one connection is set up. Passwords are never included.", takes: [on.clone()], needs: 1, reads: true },
         Tool { name: "find_connections", about: "Connections that TablePlus, DBeaver, DataGrip, pgAdmin, pg_service.conf, .pgpass or .env files have saved, without their passwords. add_connection adds one. A person can add many at once in the window, which also brings the passwords that are plain text.", takes: [("path", "A file or a project folder to look in, instead of the usual places")], needs: 0, reads: true },
         Tool { name: "add_connection", about: "Prepares a new connection. BloodQL shows it to the person, who types the password and saves it. Never ask for the password yourself.", takes: [("link", "Such as postgres://user@host:5432/database, mysql://, clickhouse://, or the path of a SQLite file. Leave out the password"), why.clone(), ("name", "How to call it"), ("label", "local, staging or production"), ("ssh", "user@host:port of an SSH server to go through"), ("ssh_key", "Path of the SSH key"), ("ca", "Path of the CA certificate"), ("certificate", "Path of the client certificate"), ("key", "Path of the client key"), ("encryption", "off, required, check-certificate or full")], needs: 2, reads: false },
+        Tool { name: "protect_connection", about: "Changes how a connection is protected. Protecting it more happens at once. Protecting it less waits until the person allows it. Give a level, single settings, or both.", takes: [on.clone(), ("level", "open, careful or paranoid"), ("changes", "never, name (typed before saving) or ask"), ("copies", "never, name (typed before copying), ask or allow"), ("personal", "hidden or visible"), ("hide", "More columns to hide, with commas between. A star stands for anything"), ("show", "Columns that are never hidden"), ("lock", "Minutes without a touch until the window locks, 0 for never"), ("agents", "off, read or ask"), why.clone()], needs: 1, reads: false },
         Tool { name: "test_connection", about: "Checks that a saved connection works.", takes: [on.clone()], needs: 1, reads: true },
         Tool { name: "list_tables", about: "Tables, views, functions and everything else in a database.", takes: [on.clone(), ("schema", "Only this schema")], needs: 1, reads: true },
         Tool { name: "describe_table", about: "Columns, keys, indexes, sizes, notes and the script of one table, view or function.", takes: [on.clone(), ("table", "Its name, with the schema when there is more than one")], needs: 2, reads: true },
@@ -143,9 +144,10 @@ priv fn readable(s: Server, args: std.json.Value) -> bloodql.connection.Connecti
 
 /// The session for a connection, opened when there is none yet.
 priv fn session_of(mut s: Server, c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } {
-    for (id, one) in s.sessions { if id == c.id { return one } }
+    // How it is protected may have changed since it was opened.
+    for (id, one) in s.sessions { if id == c.id { bloodql.db.Engines.hide(one, if c.hides { 1 } else { 0 }, c.own_names()); return one } }
     // The engine asks the system keyring for the password by itself.
-    let session = bloodql.db.Engines.open(c.kind.number(), c.target(), "", c.id, c.ssh, c.ssh_key)
+    let session = c.open("")
     s.sessions.push((c.id.clone(), session))
     session
 }
@@ -234,7 +236,7 @@ priv fn read_rows(mut s: Server, c: bloodql.connection.Connection, move one: blo
 }
 
 priv fn contents(mut s: Server, c: bloodql.connection.Connection) -> bloodql.catalog.Contents needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
-    let done = run(mut s, c, .Read, 50_000, [bloodql.db.Statement.of(bloodql.catalog.contents_sql(c.kind))])?
+    let done = run(mut s, c, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(c.kind))])?
     let out = bloodql.catalog.contents(done.handle, done.rows)
     bloodql.db.Engines.free(done.handle)
     out
@@ -304,9 +306,9 @@ priv fn side(mut s: Server, c: bloodql.connection.Connection, wanted: str) -> bl
             if !ready {
                 kept.push(o.kind.clone())
                 // It fails when an earlier call made it already, which is just as good.
-                if (try run(mut s, c, .Read, 1, [bloodql.db.Statement.of(make)])).ok() is .Some(done) { bloodql.db.Engines.free(done.handle) }
+                if (try run(mut s, c, .Read, 1, [bloodql.db.Statement.ours(make)])).ok() is .Some(done) { bloodql.db.Engines.free(done.handle) }
             }
-            got = (try run(mut s, c, .Read, 20_000, [bloodql.db.Statement.of(use_it)])).ok()
+            got = (try run(mut s, c, .Read, 20_000, [bloodql.db.Statement.ours(use_it)])).ok()
         }
         let done = match got { .Some(one) => one, .None => run(mut s, c, .Read, 20_000, [bloodql.catalog.inside_statement(c.kind, o)])? }
         let facts = bloodql.catalog.facts(done.handle, done.rows)
@@ -503,6 +505,8 @@ priv fn add(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, 
     "The person saved ${c.name}. Agents may use it once the person allows that under Agents, unless they did so already. list_connections shows it."
 }
 
+priv fn guard_rank(level: str) -> u64 { match level { "open" => 0, "careful" => 1, _ => 2 } }
+
 priv fn setting(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let now = bloodql.settings.load(s.folder)
     let name = text_of(args, "name")
@@ -510,7 +514,9 @@ priv fn setting(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engin
     if next == now { return "It is set like that already." }
     if now.agents == "never" { fail No { why: "The person does not let agents change settings." } }
     // The password goes to the mail server, so a person has to know which one that is.
-    if now.agents == "ask" || name == "agents" || std.text.starts_with(name, "mail_") {
+    // Nothing that protects somebody becomes weaker without them.
+    let weaker = name == "guard" && guard_rank(next.guard) < guard_rank(now.guard) || name == "log_days" && next.log_days != 0 && (now.log_days == 0 || next.log_days < now.log_days)
+    if now.agents == "ask" || name == "agents" || weaker || std.text.starts_with(name, "mail_") {
         let r = request(s, args)?
         r.settings = "$name = ${text_of(args, "value")}"
         allowed(s, r)?
@@ -690,7 +696,7 @@ priv fn starter(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
         "slow" => {
             let counted = false
             if c.kind == .Postgres {
-                let done = run(mut s, c, .Read, 1, [bloodql.db.Statement.of("select 1 from pg_extension where extname = 'pg_stat_statements'")])?
+                let done = run(mut s, c, .Read, 1, [bloodql.db.Statement.ours("select 1 from pg_extension where extname = 'pg_stat_statements'")])?
                 counted = done.rows > 0
                 bloodql.db.Engines.free(done.handle)
             }
@@ -698,7 +704,7 @@ priv fn starter(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
             text
         }
         "sales" => {
-            let done = run(mut s, c, .Read, 100_000, [bloodql.db.Statement.of(bloodql.starters.columns_sql(c.kind))])?
+            let done = run(mut s, c, .Read, 100_000, [bloodql.db.Statement.ours(bloodql.starters.columns_sql(c.kind))])?
             let found = bloodql.starters.sales_in(bloodql.starters.columns_from(done))
             bloodql.db.Engines.free(done.handle)
             let .Some(where) = found else { fail No { why: "No table here has both dates and amounts." } }
@@ -710,7 +716,67 @@ priv fn starter(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
 
 /// Saves a board or a tile as a file and says where it is.
 /// Writes what a statement returns to a file. Only the folder for exports, and never over a file that is there.
-priv fn export_rows(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+/// Rows only leave a protected connection when a person lets them go.
+priv fn may_take(s: Server, args: std.json.Value, c: bloodql.connection.Connection, wants: str, what: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    if c.copies == .Never { fail No { why: "${c.name} never lets rows be copied or exported. The person can change that on its lock." } }
+    if c.copies == .Open { return }
+    let r = request(s, args)?
+    r.connection = c.id.clone()
+    r.wants = wants.clone()
+    r.settings = what.clone()
+    r.guards = "take"
+    allowed(s, r)?
+}
+
+/// The same log as for a person.
+priv fn took_out(s: Server, c: bloodql.connection.Connection, what: str, sql: str) needs { std.sys.Clock, std.sys.Fs } { bloodql.taken.note(s.folder, c.name, "${s.agent} $what", sql) }
+
+priv fn names_told(text: str, move old: Vec<str>) -> Vec<str> {
+    let out = old
+    for one in std.text.split(text, ",") { let name = std.text.trim(one).clone(); if name != "" && !std.Vec.contains(out, name) { out.push(move name) } }
+    out
+}
+
+/// What a connection becomes with what an agent asked for.
+priv fn protected(old: bloodql.connection.Connection, args: std.json.Value) -> bloodql.connection.Connection fails { No } {
+    let c = old.clone()
+    match std.text.lower(text_of(args, "level")) { "" => (), "open" => c.guard(.Open), "careful" => c.guard(.Careful), "paranoid" => c.guard(.Paranoid), _ => fail No { why: "The level is one of open, careful and paranoid." } }
+    match text_of(args, "changes") { "" => (), "never" => c.access = .ReadOnly, "name" => c.access = .Name, "ask" => c.access = .Ask, _ => fail No { why: "changes is one of never, name and ask." } }
+    match text_of(args, "copies") { "" => (), "never" => c.copies = .Never, "name" => c.copies = .Name, "ask" => c.copies = .Ask, "allow" => c.copies = .Open, _ => fail No { why: "copies is one of never, name, ask and allow." } }
+    match text_of(args, "personal") { "" => (), "hidden" => c.hides = true, "visible" => c.hides = false, _ => fail No { why: "personal is hidden or visible." } }
+    match text_of(args, "agents") { "" => (), "off" => c.agents = .Off, "read" => c.agents = .ReadOnly, "ask" => c.agents = .Ask, _ => fail No { why: "agents is one of off, read and ask." } }
+    if text_of(args, "lock") != "" { c.lock = std.num.parse_u64(text_of(args, "lock")) catch { _ => fail No { why: "lock is a whole number of minutes." } }; if c.lock > 1440 { fail No { why: "lock is at most 1440 minutes, which is a day." } } }
+    c.hidden = names_told(text_of(args, "hide"), c.hidden.clone())
+    c.shown = names_told(text_of(args, "show"), c.shown.clone())
+    c
+}
+
+priv fn protect(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let old = find(s, text_of(args, "connection"))?
+    let now = protected(old, args)?
+    if now == old { return "${old.name} is protected like that already." }
+    if bloodql.connection.is_looser(old, now) {
+        let r = request(s, args)?
+        r.connection = old.id.clone()
+        r.wants = "protect ${old.name} less"
+        r.settings = bloodql.looser_words(old, now)
+        r.guards = "loosen"
+        allowed(s, r)?
+    }
+    // Somebody may have changed something else while this waited, so only what was asked for goes in.
+    let list = connections(s)?
+    let done = false
+    for i in 0..list.len() { if list[i].id == old.id {
+        if list[i] != old { fail No { why: "${old.name} was changed in the meantime. Look at it with get_connection and ask again." } }
+        list[i] = now.clone()
+        done = true
+    } }
+    if !done { fail No { why: "${old.name} is gone." } }
+    if !bloodql.store.save(s.folder, list) { fail No { why: "This could not be saved." } }
+    "Done. ${old.name} is ${std.text.lower(now.level().name())} now. The open window follows at once."
+}
+
+priv fn export_rows(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let c = readable(s, args)?
     let wanted = std.text.lower(std.text.trim(text_of(args, "format")))
     let form: Option<bloodql.db.File> = .None
@@ -723,17 +789,19 @@ priv fn export_rows(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     bloodql.store.make_folder(folder)
     let title = if text_of(args, "name") == "" { "Rows" } else { text_of(args, "name").clone() }
     let table = if text_of(args, "table") == "" { bloodql.catalog.easy_name(c.kind, title) } else { text_of(args, "table").clone() }
+    may_take(s, args, c, "export rows from ${c.name}", sql)?
     let session = session_of(mut s, c)
     s.ticket += 1
     if !bloodql.db.run_to(session, s.ticket, work, "$folder/${bloodql.board.file_name(title)}.${form.ending()}", bloodql.db.Look { form, kind: c.kind, name: move table }) { fail No { why: "The database could not be reached." } }
     let done = settled(mut s, c, session, bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE), "This took longer than ten minutes and was stopped. Nothing is left of the file.") catch { No { why } => { noted(s, c, sql, 0, 0, false, false); fail No { why: why.clone() } } }
     noted(s, c, sql, done.micros, done.affected, true, false)
+    took_out(s, c, "exported ${bloodql.rows_text(done.affected)}", sql)
     let said = "Saved ${bloodql.data.grouped(done.affected)} ${if done.affected == 1 { "row" } else { "rows" }}, ${bloodql.size_text(done.written)}, as ${done.command}${if done.failure.hint != "" { ". ${done.failure.hint}" } else { "" }}"
     bloodql.db.Engines.free(done.handle)
     said
 }
 
-priv fn export(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { No } {
+priv fn export(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let form = std.text.upper(text_of(args, "format"))
     let wanted = text_of(args, "tile")
     let known = false
@@ -752,9 +820,14 @@ priv fn export(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     }
     let name = if wanted != "" { wanted.clone() } else if text_of(args, "name") != "" { text_of(args, "name").clone() } else { "Board" }
     let prefs = bloodql.settings.load(s.folder)
+    // Every database on the board decides about its own rows.
+    let from: Vec<bloodql.connection.Connection> = [readable(s, args)?]
+    for one in b.asked { if one.place != "" { if (try find(s, one.place)).ok() is .Some(c) { if !std.Vec.contains(from, c) { from.push(c.clone()) } } } }
+    for c in from { may_take(s, args, c, "save $name as a file, with rows of ${c.name}", "$form in ${s.saves}")? }
     let when = bloodql.board.dated(std.sys.Clock.wall().ns.to_f64() / 1_000_000_000.0, "day_year")
     let data = bloodql.exported(b, name, line, form, prefs.theme, 1200.0, when) catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }
     let path = bloodql.put_file(s.saves, name, form, data.view_of()) catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }
+    for c in from { took_out(s, c, "saved the board $name", path) }
     "Saved as $path"
 }
 
@@ -781,7 +854,7 @@ priv fn render(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
 }
 
 priv fn told_rows(mut s: Server, c: bloodql.connection.Connection, sql: str, most: u64) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
-    let done = run(mut s, c, .Read, most, [bloodql.db.Statement.of(sql)])?
+    let done = run(mut s, c, .Read, most, [bloodql.db.Statement.looks(sql)])?
     let rows: Vec<Vec<Option<str>>> = []
     for r in 0..done.rows { let row: Vec<Option<str>> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i)) }; rows.push(move row) }
     bloodql.db.Engines.free(done.handle)
@@ -812,7 +885,7 @@ priv fn costly(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
         out.push("\n$shown. ${bloodql.ms_text(one.total)} together, ${bloodql.explain.many(one.calls)} runs, ${bloodql.ms_text(one.mean())} on average, ${bloodql.ms_text(one.slowest)} at most, ${bloodql.server.rows_text(one.rows / std.f64.max(one.calls, 1.0))} each time${if one.user == "" { "" } else { ", by ${one.user}" }}\n${one.sql}\n")
         for words in bloodql.server.remarks(one, all.all) { out.push("$words\n") }
         let steps: Vec<bloodql.db.Statement> = []
-        for sql in bloodql.server.plan_steps(c.kind, one.sql) { steps.push(bloodql.db.Statement.of(sql)) }
+        for sql in bloodql.server.plan_steps(c.kind, one.sql) { steps.push(bloodql.db.Statement.looks(sql)) }
         if steps.len() == 0 { continue }
         // Some recorded statements can no longer be planned, for example when a table is gone.
         let .Some(done) = (try run(mut s, c, .Read, MOST_ROWS, steps)).ok() else { continue }
@@ -851,6 +924,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
             let c = find(s, text_of(args, "connection"))?
             bloodql.connection.write_all([c])
         }
+        "protect_connection" => protect(s, args)?
         "find_connections" => find_connections(s, args)?
         "add_connection" => add(s, args)?
         "test_connection" => {

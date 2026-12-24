@@ -7,11 +7,24 @@ pub enum Label { Local, Staging, Production }
 
 pub fn Label.name(l: Label) -> str { match l { .Local => "Local", .Staging => "Staging", .Production => "Production" } }
 
-/// What may be changed through this connection.
+/// What may be changed through this connection. `Name` asks for the name of the connection before anything is saved.
 @derive(Copy, Eq, Show)
-pub enum Access { ReadOnly, Ask, Open }
+pub enum Access { ReadOnly, Name, Ask, Open }
 
-pub fn Access.name(a: Access) -> str { match a { .ReadOnly => "Read only", .Ask => "Ask first", .Open => "Allow" } }
+pub fn Access.name(a: Access) -> str { match a { .ReadOnly => "Read only", .Name => "Type its name", .Ask => "Ask first", .Open => "Allow" } }
+
+/// Whether rows may leave through the clipboard or a file.
+@derive(Copy, Eq, Show)
+pub enum Copies { Never, Name, Ask, Open }
+
+/// How much a connection is looked after.
+@derive(Copy, Eq, Show)
+pub enum Level { Open, Careful, Paranoid, Custom }
+
+pub fn Level.name(l: Level) -> str { match l { .Open => "Open", .Careful => "Careful", .Paranoid => "Paranoid", .Custom => "Custom" } }
+
+/// How long nobody has to touch anything before a paranoid connection locks, in minutes.
+pub const LOCK_AFTER: u64 = 5
 
 /// What agents may do with this connection.
 @derive(Copy, Eq, Show)
@@ -32,6 +45,14 @@ pub struct Connection {
     pub label: Label = .Local
     pub access: Access = .ReadOnly
     pub agents: Agents = .Off
+    pub copies: Copies = .Open
+    /// Whether personal data stays hidden until somebody asks for it. `shown` and `hidden` are names of columns, where a
+    /// star stands for anything, that are not found by themselves or not personal after all.
+    pub hides: bool = false
+    pub hidden: Vec<str> = []
+    pub shown: Vec<str> = []
+    /// After how many minutes without a touch it locks. Zero is never.
+    pub lock: u64 = 0
     pub host: str = ""
     pub port: str = ""
     pub database: str = ""
@@ -47,6 +68,58 @@ pub struct Connection {
     /// Columns that are read through SQL of one's own, and what the words in braces stand for.
     pub rules: Vec<bloodql.rules.Rule> = []
     pub values: Vec<bloodql.rules.Value> = []
+}
+
+/// Which level the settings make together. That nothing may be changed fits every level.
+pub fn Connection.level(c: Connection) -> Level {
+    let reads = c.access == .ReadOnly
+    if c.hides && c.copies == .Name && c.lock != 0 && c.agents != .Ask && (reads || c.access == .Name) { return .Paranoid }
+    if c.hides || c.lock != 0 || c.access == .Name { return .Custom }
+    if c.copies == .Ask { .Careful } else if c.copies == .Open { .Open } else { .Custom }
+}
+
+/// Sets everything a level stands for. Agents that see nothing go on seeing nothing, and what only reads goes on only reading.
+pub fn Connection.guard(mut c: Connection, level: Level) {
+    if level == .Custom { return }
+    if c.access != .ReadOnly { c.access = if level == .Paranoid { .Name } else { .Ask } }
+    c.copies = if level == .Open { .Open } else if level == .Careful { .Ask } else { .Name }
+    c.hides = level == .Paranoid
+    c.lock = if level == .Paranoid { LOCK_AFTER } else { 0 }
+    if level == .Paranoid && c.agents == .Ask { c.agents = .ReadOnly }
+}
+
+priv fn edits_rank(x: Access) -> i64 { match x { .ReadOnly => 0, .Name => 1, .Ask => 2, .Open => 3 } }
+/// How freely rows may leave, from never to always.
+pub fn copies_rank(x: Copies) -> i64 { match x { .Never => 0, .Name => 1, .Ask => 2, .Open => 3 } }
+priv fn agents_rank(x: Agents) -> i64 { match x { .Off => 0, .ReadOnly => 1, .Ask => 2 } }
+
+/// Whether going from `a` to `b` protects less anywhere.
+pub fn is_looser(a: Connection, b: Connection) -> bool {
+    if edits_rank(b.access) > edits_rank(a.access) || copies_rank(b.copies) > copies_rank(a.copies) || agents_rank(b.agents) > agents_rank(a.agents) { return true }
+    if a.hides && !b.hides || a.lock != 0 && (b.lock == 0 || b.lock > a.lock) { return true }
+    // A name that is no longer hidden, or one that is shown now.
+    if a.hides {
+        for one in a.hidden { if !std.Vec.contains(b.hidden, one) { return true } }
+        for one in b.shown { if !std.Vec.contains(a.shown, one) { return true } }
+    }
+    false
+}
+
+/// The names of one's own, as the engines read them.
+pub fn Connection.own_names(c: Connection) -> str {
+    let out = ""
+    for one in c.shown { out.push("-$one\n") }
+    for one in c.hidden { out.push("+$one\n") }
+    out
+}
+
+pub fn Connection.is_hidden(c: Connection, column: str) -> bool needs { bloodql.db.Engines } { c.hides && bloodql.db.Engines.is_hidden(c.own_names(), column) == 1 }
+
+/// Starts a session. What this connection hides is hidden from the first statement on.
+pub fn Connection.open(c: Connection, password: str) -> u64 needs { bloodql.db.Engines } {
+    let session = bloodql.db.Engines.open(c.kind.number(), c.target(), password, c.id, c.ssh, c.ssh_key)
+    if c.hides && session != 0 { bloodql.db.Engines.hide(session, 1, c.own_names()) }
+    session
 }
 
 pub fn is_local(host: str) -> bool { host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
@@ -192,6 +265,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     c.name = suggested_name(c)
     c.label = if is_local(c.host) && c.ssh == "" { .Local } else { .Production }
     c.access = if c.label == .Local { .Ask } else { .ReadOnly }
+    c.copies = if c.label == .Local { .Open } else { .Ask }
     .Some((move c, move password))
 }
 
@@ -235,6 +309,19 @@ priv fn push_line(mut out: str, name: str, value: str) {
     out.push("$name = ${toml.format_toml_string(value)}\n")
 }
 
+priv fn push_list(mut out: str, name: str, list: [str]) {
+    if list.len == 0 { return }
+    let parts: Vec<str> = []
+    for one in list { parts.push(toml.format_toml_string(one)) }
+    out.push("$name = [${std.text.join(parts, ", ")}]\n")
+}
+
+priv fn names_in(item: toml.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if item.get(name) is .Some(.Array { items }) { for one in items { if one is .Str { v } { out.push(v.clone()) } } }
+    out
+}
+
 pub fn write_all(list: [Connection]) -> str {
     let out = "# BloodQL connections. Passwords are in the system keyring, never here.\n"
     for c in list {
@@ -243,7 +330,12 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "name", c.name)
         push_line(mut out, "engine", match c.kind { .Sqlite => "sqlite", .MySql => "mysql", .ClickHouse => "clickhouse", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
-        push_line(mut out, "changes", match c.access { .ReadOnly => "never", .Ask => "ask", .Open => "allow" })
+        push_line(mut out, "changes", match c.access { .ReadOnly => "never", .Name => "name", .Ask => "ask", .Open => "allow" })
+        if c.copies != .Open { push_line(mut out, "copies", match c.copies { .Never => "never", .Name => "name", _ => "ask" }) }
+        if c.hides { out.push("personal = \"hidden\"\n") }
+        push_list(mut out, "hidden", c.hidden)
+        push_list(mut out, "shown", c.shown)
+        if c.lock != 0 { out.push("lock = ${c.lock}\n") }
         push_line(mut out, "agents", match c.agents { .Off => "off", .ReadOnly => "read", .Ask => "ask" })
         push_line(mut out, "host", c.host)
         push_line(mut out, "port", c.port)
@@ -281,7 +373,13 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             name: item.get_str("name") ?? ""
             kind: match item.get_str("engine") ?? "" { "sqlite" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, _ => .Postgres }
             label: match item.get_str("label") ?? "" { "local" => .Local, "staging" => .Staging, _ => .Production }
-            access: match item.get_str("changes") ?? "" { "ask" => .Ask, "allow" => .Open, _ => .ReadOnly }
+            access: match item.get_str("changes") ?? "" { "ask" => .Ask, "allow" => .Open, "name" => .Name, _ => .ReadOnly }
+            // Files from before there was a choice say nothing, and copied freely.
+            copies: match item.get_str("copies") ?? "allow" { "allow" => .Open, "ask" => .Ask, "name" => .Name, _ => .Never }
+            hides: (item.get_str("personal") ?? "shown") != "shown"
+            hidden: names_in(item, "hidden")
+            shown: names_in(item, "shown")
+            lock: std.num.max<i64>(item.get_int("lock") ?? 0, 0).to_u64()
             agents: match item.get_str("agents") ?? "" { "read" => .ReadOnly, "ask" => .Ask, _ => .Off }
             host: item.get_str("host") ?? ""
             port: item.get_str("port") ?? ""
@@ -304,6 +402,66 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         out.push(move one)
     }
     out
+}
+
+test "GUARD-01 three levels, and a mix of them" {
+    let c = Connection { name: "Shop", access: .Ask, agents: .Ask }
+    assert c.level() == .Open
+    c.guard(.Careful)
+    assert c.level() == .Careful && c.copies == .Ask && c.access == .Ask && c.agents == .Ask && !c.hides && c.lock == 0
+    c.guard(.Paranoid)
+    assert c.level() == .Paranoid && c.copies == .Name && c.access == .Name && c.agents == .ReadOnly && c.hides && c.lock == 5
+    // Changing one thing changes nothing else.
+    let d = c.clone()
+    d.hides = false
+    assert d.level() == .Custom && d.copies == .Name && d.access == .Name && d.lock == 5
+    c.guard(.Open)
+    assert c.level() == .Open && !c.hides && c.lock == 0
+    // What only reads goes on only reading, whatever the level.
+    for level in [Level.Open, .Careful, .Paranoid] {
+        let r = Connection { access: .ReadOnly, agents: .Off }
+        r.guard(level)
+        assert r.level() == level && r.access == .ReadOnly && r.agents == .Off
+    }
+}
+
+test "GUARD-02 which changes protect less" {
+    let paranoid = Connection { access: .Ask, agents: .Ask }
+    paranoid.guard(.Paranoid)
+    let open = Connection { access: .Ask, agents: .Ask }
+    let careful = open.clone()
+    careful.guard(.Careful)
+    assert is_looser(paranoid, open) && is_looser(paranoid, careful) && is_looser(careful, open)
+    assert !is_looser(open, careful) && !is_looser(careful, paranoid) && !is_looser(open, open)
+    // One thing at a time, both ways.
+    let c = paranoid.clone()
+    c.lock = 30
+    assert is_looser(paranoid, c) && !is_looser(c, paranoid)
+    c = paranoid.clone(); c.copies = .Never
+    assert !is_looser(paranoid, c) && is_looser(c, paranoid)
+    c = paranoid.clone(); c.access = .ReadOnly
+    assert !is_looser(paranoid, c) && is_looser(c, paranoid)
+    c = paranoid.clone(); c.agents = .Off
+    assert !is_looser(paranoid, c) && is_looser(c, paranoid)
+    c = paranoid.clone(); c.shown = ["street"]
+    assert is_looser(paranoid, c) && !is_looser(c, paranoid)
+    c = paranoid.clone(); c.hidden = ["badge"]
+    assert !is_looser(paranoid, c) && is_looser(c, paranoid)
+}
+
+test "GUARD-03 the settings of a level are kept, and anything unclear is the safest" {
+    let c = Connection { id: "a", name: "Shop", access: .Ask, agents: .Ask, hidden: ["badge", "note_*"], shown: ["street \"x\""] }
+    c.guard(.Paranoid)
+    let back = read_all(write_all([c.clone()])) catch { _ => { assert false; return } }
+    assert back.len() == 1 && back[0] == c
+    let odd = read_all("[[connection]]\nname = \"x\"\npersonal = \"yes\"\ncopies = \"maybe\"\nchanges = \"hm\"\nlock = -4\n") catch { _ => { assert false; return } }
+    assert odd[0].hides && odd[0].copies == .Never && odd[0].access == .ReadOnly && odd[0].lock == 0
+    // A file from before there were levels.
+    let old = read_all("[[connection]]\nname = \"x\"\nchanges = \"ask\"\n") catch { _ => { assert false; return } }
+    assert old[0].level() == .Open
+    let .Some((far, _)) = from_link("postgres://ana@db.example.com/shop") else { assert false; return }
+    let .Some((near, _)) = from_link("postgres://ana@localhost/shop") else { assert false; return }
+    assert far.level() == .Careful && far.access == .ReadOnly && near.level() == .Open
 }
 
 test "LINK-01 a pasted link fills in everything" {

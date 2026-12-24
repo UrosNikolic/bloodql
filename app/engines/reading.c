@@ -2,6 +2,7 @@
 // starting a program there, or calling another server. Statements that would do so are not sent at all.
 // A person can still run them, after the same question that every change gets.
 #include "engine.h"
+#include "reading.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -16,7 +17,7 @@ static const char *const CLICKHOUSE[] = { "url*", "file", "filecluster", "remote
     "iceberg*", "deltalake*", "hudi*", "paimon*", "catboostevaluate", NULL };
 static const char *const MYSQL[] = { "load_file", NULL };
 
-static bool named(const char *p, size_t n, const char *const *list) {
+bool named(const char *p, size_t n, const char *const *list) {
     for (; *list; list++) {
         size_t all = strlen(*list);
         bool open = (*list)[all - 1] == '*';
@@ -26,10 +27,10 @@ static bool named(const char *p, size_t n, const char *const *list) {
     return false;
 }
 
-static bool letter(char c) { return isalpha((unsigned char)c) || c == '_' || (unsigned char)c >= 128; }
-static bool inner(char c) { return letter(c) || isdigit((unsigned char)c) || c == '$'; }
+bool letter(char c) { return isalpha((unsigned char)c) || c == '_' || (unsigned char)c >= 128; }
+bool inner(char c) { return letter(c) || isdigit((unsigned char)c) || c == '$'; }
 
-static const char *over_space(const char *p, char engine) {
+const char *over_space(const char *p, char engine) {
     for (;;) {
         if (isspace((unsigned char)*p)) p++;
         else if ((p[0] == '-' && p[1] == '-' && (engine != 'm' || !p[2] || isspace((unsigned char)p[2]))) || (*p == '#' && engine != 'p'))
@@ -52,7 +53,7 @@ static const char *over_space(const char *p, char engine) {
 }
 
 // Where a text or a name in quotes ends. Two quotes in a row are one, and are simply read as two texts.
-static const char *over_quote(const char *p, bool slashes) {
+const char *over_quote(const char *p, bool slashes) {
     char q = *p++;
     while (*p && *p != q) p += slashes && *p == '\\' && p[1] ? 2 : 1;
     return *p ? p + 1 : p;

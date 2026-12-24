@@ -76,6 +76,8 @@ pub enum Msg {
     Choose { what: Choice, at: u64 }
     Turn(Page)
     Answer(str), AnswerUser(str), Unlock
+    /// How the open connection is protected, and confirming what that holds back.
+    Guard(bloodql.connection.Level), Reveal, Conceal, ProofTyped(str), ProofGo, ProofStop, FocusProof, LockNow, LockTick, DoorTyped(str), DoorGo, FocusDoor, LogCopy, LogShow
     Sidebar, Tick, Beat, WaitStep, NvimTheme, AddTheme, Check(bool), Spot(Option<bloodql.check.Spot>), SpotStep(i64), SpotFix, ThemeText(str), DropTheme(str), Quit
     /// The pointer in the diagram, in points from its top left corner.
     MapDown { x: f32, y: f32, clicks: u32, more: bool }, MapMove { x: f32, y: f32 }, MapUp
@@ -346,6 +348,16 @@ pub struct State {
     by_hand: bool = false
     ending: u64 = 0
     leaving: Option<Leaving> = .None
+    /// Something that waits to be confirmed, and that it just was. Then the connections whose rows may be copied without
+    /// asking again, whether personal data is visible, the lock, and when somebody last touched anything.
+    proof: Option<Proof> = .None
+    passed: bool = false
+    may_copy: Vec<str> = []
+    revealed: bool = false
+    door: Option<Door> = .None
+    touched_at: i64 = 0
+    /// What was taken out, for the page about it.
+    taken: Vec<bloodql.taken.Taken> = []
     /// The columns of the tables behind the rows of queries, and the ones being asked for.
     sources: Vec<Known> = []
     wants_sources: Vec<(u64, str)> = []
@@ -578,7 +590,13 @@ priv fn sidebar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                             v.text("version", s.version, dim)
                         }
                     }
-                    if c.access == .ReadOnly { bloodql.icons.draw(mut v, "lock", .Lock, 14.0, t.dim) }
+                    let lock = v.style(ui.Style { hover_bg: .Some(t.raised), radius: 5.0 })
+                    v.row("lock", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: lock }) { mut v =>
+                        v.on_click(.Menu { about: .Guard, x: RAIL_W + SIDE_W - 74.0, y: top_h() + 44.0 })
+                        bloodql.icons.draw(mut v, "icon", .Lock, 14.0, if s.revealed { t.red } else if c.level() == .Open && c.access != .ReadOnly { t.dim } else { t.mid })
+                    }
+                    let words = if s.revealed { "Personal data is visible" } else { guard_words(c) }
+                    v.on_input { move e => match e.kind { .Move => .Send(.Tip(.Some(Tip { text: words.clone(), x: e.rect.x, y: e.rect.y + 32.0 }))), .Leave => .Send(.Tip(.None)), _ => .Pass } }
                 }
                 .None => {
                     v.text("name", "No database", title)
@@ -780,6 +798,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
     let cell_on = v.style(ui.Style { bg: .Some(t.mark), border: .Some(t.blue), border_w: 1.0, radius: 4.0, clip_children: true, cursor: .Some(.Default) })
     let cell_in = v.style(ui.Style { bg: .Some(t.mark), clip_children: true, cursor: .Some(.Default) })
     let span = span_of(s)
+    let hiding = is_hiding(s)
     let cell_off = v.style(ui.Style { clip_children: true, cursor: .Some(.Default) })
     let cell_edit = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.ink), border_w: 1.0, radius: 3.0, clip_children: true })
     let cell_changed = v.style(ui.Style { bg: .Some(t.changed), radius: 3.0, clip_children: true, cursor: .Some(.Default) })
@@ -803,6 +822,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                 } else {
                     let past = compared_text(s)
                     if s.shows.face == .Plan && !s.failed { v.row("took", ui.Box { w: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "said", s.said, dim13) } } else { v.text_box("said", if past == "" { s.said.clone() } else { "${s.said}. $past" }, .Fill, .Hug, if s.failed { bad } else { dim13 }) }
+                    if hides_here(s) { word_button(mut v, t, "veil", if s.revealed { "Hide personal data" } else { "Show personal data" }, if s.revealed { .Conceal } else { .Reveal }); v.spacer("after-veil", fixed(4.0), fixed(1.0)) }
                     answer_tools(s, t, mut v)
                 }
             } else if s.table is .Some(open) {
@@ -843,6 +863,10 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                         bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
                     }
                 }
+            }
+            if hides_here(s) {
+                v.spacer("before-veil", fixed(4.0), fixed(1.0))
+                word_button(mut v, t, "veil", if s.revealed { "Hide personal data" } else { "Show personal data" }, if s.revealed { .Conceal } else { .Reveal })
             }
             v.spacer("before-look", fixed(4.0), fixed(1.0))
             look_switch(s, t, mut v)
@@ -893,7 +917,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                             for i in cols.first..cols.end {
                                 let value = shown(s, edit, row, i, false)
                                 let text: Option<str> = match value.text { .Some(t) => .Some(bloodql.grid.one_line(t)), .None => .None }
-                                let look = if text is .None || act == .Some(.Remove) || past == "-" { if s.grid.right[i] { dim_right } else { mono_dim } } else if s.grid.right[i] { mono_right } else { mono }
+                                let look = if text is .None || (hiding && value.text == .Some(HIDDEN.clone())) || act == .Some(.Remove) || past == "-" { if s.grid.right[i] { dim_right } else { mono_dim } } else if s.grid.right[i] { mono_right } else { mono }
                                 let last = if s.grid.right[i] { 26.0f32 } else { 0.0 }
                                 let end = if i + 1 == columns { BAR_W } else { 0.0 }
                                 let before: Option<str> = .None
@@ -906,7 +930,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                                         if typing_here {
                                             v.field("edit", "", s.draft, ui.FieldSpec { h: fixed(22.0), style: typing }) { move text => .Draft(move text) }
                                         } else {
-                                            let act_on: Option<(bloodql.icons.Icon, Msg)> = if !chosen || text is .None { .None } else if link_of(s, i) != "" { .Some((.Link, .Follow)) } else if large(text ?? "", s.grid.columns[i].kind, widths[i] - 2.0 * CELL) { .Some((.Expand, .Read)) } else { .None }
+                                            let act_on: Option<(bloodql.icons.Icon, Msg)> = if !chosen || text is .None || (hiding && text == .Some(HIDDEN.clone())) { .None } else if link_of(s, i) != "" { .Some((.Link, .Follow)) } else if large(text ?? "", s.grid.columns[i].kind, widths[i] - 2.0 * CELL) { .Some((.Expand, .Read)) } else { .None }
                                             if act_on is .Some((icon, does)) { if s.grid.right[i] { cell_button(mut v, t, icon, does) } }
                                             if before is .Some(old) {
                                                 if s.grid.right[i] { v.spacer("before-was", .Fill, fixed(1.0)) }
@@ -1130,6 +1154,11 @@ priv fn round_corner(t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
 fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     let t = bloodql.theme.find(s.prefs.theme)
     let page = v.style(ui.Style { bg: .Some(t.frame) })
+    if s.door is .Some(d) {
+        // Nothing else is drawn, so nothing of a database is in the window at all.
+        v.stack("root", ui.Box { h: .Fill }) { mut v => door_page(s, d, t, mut v) }
+        return
+    }
     v.stack("root", ui.Box { h: .Fill }) { mut v =>
         if s.boards.wall && s.screen == .Boards {
             v.col("wall", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v => boards_page(s, t, mut v) }
@@ -1199,8 +1228,10 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         if s.settings { settings_sheet(s, t, mut v) } else if s.review { review(s, t, mut v) } else if s.form is .Some(f) { form_sheet(s, f, t, mut v) } else if s.plan is .Some(p) { plan_sheet(s, p, t, mut v) } else if s.sheet { sheet(s, t, mut v); if s.pop is .Some(p) { menu(s, p, t, mut v) } } else if s.leaving is .Some(l) { leaving_sheet(s, l, t, mut v) } else if s.confirm { confirm_sheet(s, t, mut v) } else if asks_now(s) { request_sheet(s, t, mut v) }
         // In front of a sheet they would lie on its buttons.
         if s.jobs.len() > 0 && !covered(s) { job_cards(s, t, mut v) }
+        if s.proof is .Some(p) { proof_sheet(s, p, t, mut v) }
         if s.undone is .Some(u) { undo_bar(s, u, t, mut v) }
     }
+    if s.proof is .Some(_) { v.key(.Escape, ui.Mods {}, .ProofStop); return }
     if s.pop is .Some(_) {
         v.key(.Escape, ui.Mods {}, .MenuClose)
         v.key(.Enter, ui.Mods {}, .MenuEnter)
@@ -1224,7 +1255,8 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
     }
     if s.confirm {
         v.key(.Escape, ui.Mods {}, .Close)
-        v.key(.Enter, ui.Mods {}, .RunAnyway)
+        // A database that matters is not changed by a key that somebody still holds.
+        if !(s.current is .Some(c) && c.label == .Production) { v.key(.Enter, ui.Mods {}, .RunAnyway) }
         return
     }
     if asks_now(s) { return }
@@ -1400,7 +1432,7 @@ priv fn message(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
 }
 
 /// Whether a sheet lies over the window.
-fn covered(s: State) -> bool { s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.gather is .Some(_) || s.misfits is .Some(_) || s.settings || s.review || s.form is .Some(_) || s.plan is .Some(_) || s.sheet || s.confirm || asks_now(s) }
+fn covered(s: State) -> bool { s.proof is .Some(_) || s.door is .Some(_) || s.rewind is .Some(_) || s.send is .Some(_) || s.bring is .Some(_) || s.backing is .Some(_) || s.gather is .Some(_) || s.misfits is .Some(_) || s.settings || s.review || s.form is .Some(_) || s.plan is .Some(_) || s.sheet || s.confirm || asks_now(s) }
 
 /// The icon of a button, by what it does. Buttons that only say yes or no have none.
 fn button_icon(name: str) -> Option<bloodql.icons.Icon> {

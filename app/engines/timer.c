@@ -22,6 +22,60 @@ uint32_t bql_notify(const uint8_t *title, uint64_t title_len, const uint8_t *bod
     return code == 0;
 }
 
+typedef struct { char *a, *b; } Words;
+
+static void *told_main(void *arg) {
+    Words *w = arg;
+    bql_notify((const uint8_t *)w->a, strlen(w->a), (const uint8_t *)w->b, strlen(w->b));
+    free(w->a);
+    free(w->b);
+    free(w);
+    return NULL;
+}
+
+static void *reveal_main(void *arg) {
+    Words *w = arg;
+#ifdef __APPLE__
+    const char *args[] = { "/usr/bin/open", "-R", w->a, NULL };
+    run_program(args, NULL, NULL);
+#else
+    // Most programs for files can mark one. Where none can, its folder opens.
+    char list[4200], *p = list;
+    p += snprintf(list, sizeof list, "array:string:file://");
+    for (const unsigned char *c = (const unsigned char *)w->a; *c && p < list + sizeof list - 5; c++) {
+        if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || strchr("/-._~", *c)) *p++ = (char)*c;
+        else p += sprintf(p, "%%%02X", *c);
+    }
+    *p = 0;
+    const char *mark[] = { "dbus-send", "--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems", list, "string:", NULL };
+    if (run_program(mark, NULL, NULL) != 0) {
+        char *slash = strrchr(w->a, '/');
+        if (slash && slash != w->a) *slash = 0;
+        const char *args[] = { "xdg-open", w->a, NULL };
+        run_program(args, NULL, NULL);
+    }
+#endif
+    free(w->a);
+    free(w->b);
+    free(w);
+    return NULL;
+}
+
+static void apart(void *(*does)(void *), const uint8_t *a, uint64_t a_len, const uint8_t *b, uint64_t b_len) {
+    Words *w = malloc(sizeof *w);
+    if (!w) abort();
+    w->a = strndup((const char *)a, a_len);
+    w->b = strndup((const char *)b, b_len);
+    if (!w->a || !w->b) abort();
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, does, w) != 0) { free(w->a); free(w->b); free(w); return; }
+    pthread_detach(thread);
+}
+
+void bql_told(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) { apart(told_main, title, title_len, body, body_len); }
+
+void bql_reveal(const uint8_t *path, uint64_t len) { apart(reveal_main, path, len, (const uint8_t *)"", 0); }
+
 uint32_t bql_is_mac(void) {
 #ifdef __APPLE__
     return 1;

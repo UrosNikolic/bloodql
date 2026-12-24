@@ -1,4 +1,4 @@
-#include "engine.h"
+#include "flow.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -77,11 +77,13 @@ void result_columns(Result *r, uint32_t n) {
     r->type_ids = must(calloc(slots, sizeof *r->type_ids));
     r->table_ids = must(calloc(slots, sizeof *r->table_ids));
     r->table_columns = must(calloc(slots, sizeof *r->table_columns));
+    if (r->flow) flow_columns(r->flow, n);
 }
 
 
 // Adds the next value, going along each row and then down. `rows` counts finished rows.
 void result_value(Result *r, const char *data, size_t len, bool null) {
+    if (r->flow) { flow_value(r->flow, r, data, len, null); return; }
     size_t at = (size_t)r->rows * r->columns + r->filled;
     if (at % STEP == 0) {
         if (at / STEP == r->marks_cap) {
@@ -148,6 +150,7 @@ static void free_request(Request *q) {
     for (uint32_t i = 0; i < q->statements; i++) free(q->list[i].values);
     free(q->list);
     free(q->block);
+    flow_free(q->flow);
     free(q);
 }
 
@@ -222,6 +225,7 @@ static void *session_main(void *arg) {
         Result *r = must(calloc(1, sizeof *r));
         r->session = s->id;
         r->ticket = q->ticket;
+        r->flow = q->flow;
         s->began = now_micros();
         if (!s->conn && !*s->password && *s->secret) {
             char *kept = keyring_read(s->secret);
@@ -238,6 +242,11 @@ static void *session_main(void *arg) {
         if (s->cancelled && r->status != BQL_OK) r->status = BQL_CANCELLED;
         bool closing = s->closing;
         pthread_mutex_unlock(&s->lock);
+        if (r->flow) {
+            flow_end(r->flow, r);
+            r->flow = NULL;
+            r->micros = now_micros() - s->began;
+        }
         free_request(q);
         if (closing) free_result(r); else deliver(r);
         if (s->engine->finishes) one_finished();
@@ -347,8 +356,9 @@ static uint32_t read_u32(const char *p) {
 // `block` holds the statements one after another, in little-endian. Each has its length, its SQL
 // and a zero byte, how many rows it must change (-1 for any), how many values it takes, and for
 // each value its length (-1 for null), its text and a zero byte.
-uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len) {
+static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len, Flow *flow) {
     Request *q = must(calloc(1, sizeof *q));
+    q->flow = flow;
     q->ticket = ticket;
     q->flags = flags;
     q->max_rows = max_rows;
@@ -383,6 +393,11 @@ uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows
     Session *s = find(id);
     if (s) {
         pthread_mutex_lock(&s->lock);
+        if (flow) {
+            flow->seen_rows = &s->seen_rows;
+            flow->seen_bytes = &s->seen_bytes;
+            s->seen_rows = s->seen_bytes = 0;
+        }
         if (s->last) s->last->next = q; else s->first = q;
         s->last = q;
         if (s->engine->finishes) unfinished++;
@@ -394,6 +409,153 @@ uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows
 bad:
     free_request(q);
     return 0;
+}
+
+uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len) {
+    return request(id, ticket, flags, max_rows, statements, block, len, NULL);
+}
+
+// `look` is the letter between the values of a CSV, or zero for the usual one, and 256 more for one without a header.
+static Flow *made(uint32_t form, uint32_t engine, const uint8_t *path, size_t path_len, const uint8_t *name, size_t name_len, const uint32_t *columns, size_t wide,
+                  uint32_t look, const uint8_t *head, size_t head_len) {
+    char *where = copy_bytes(path, path_len), *table = copy_bytes(name, name_len);
+    Flow *f = flow_new(form, "pskmc"[engine < 5 ? engine : 0], where, table);
+    free(where);
+    free(table);
+    if (!f) return NULL;
+    flow_pick(f, columns, wide);
+    if (look & 255) f->apart = (char)look;
+    f->bare = (look & 256) != 0;
+    if (head_len) f->head = copy_bytes(head, head_len);
+    return f;
+}
+
+// Runs one reading statement and writes its rows to `path` while they arrive. `form` is one of the forms in
+// `flow.h`, `engine` says whose SQL is written, and `name` is the table for SQL and the sheet for Excel.
+uint32_t bql_run_to(uint64_t id, uint64_t ticket, const uint8_t *block, size_t len, uint32_t form, uint32_t engine,
+                    const uint8_t *path, size_t path_len, const uint8_t *name, size_t name_len, const uint32_t *columns, size_t wide, uint32_t look, const uint8_t *head, size_t head_len) {
+    Flow *flow = made(form, engine, path, path_len, name, name_len, columns, wide, look, head, head_len);
+    return flow ? request(id, ticket, BQL_READ_ONLY, 0, 1, block, len, flow) : 0;
+}
+
+// How many rows and bytes a file has so far.
+uint64_t bql_seen(uint64_t id, uint32_t what) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    uint64_t n = !s ? 0 : what ? s->seen_bytes : s->seen_rows;
+    pthread_mutex_unlock(&all);
+    return n;
+}
+
+// Reads one row of an answer. A length of -1 is a null.
+typedef struct { const char *p; int64_t n; } Spot;
+
+static void row_at(const Result *a, uint64_t row, Spot *spots) {
+    size_t at = (size_t)row * a->columns, skip = at % STEP;
+    const uint8_t *p = (const uint8_t *)a->text.data + a->marks[at / STEP];
+    for (size_t k = 0; k < skip + a->columns; k++) {
+        uint64_t len = 0;
+        for (int shift = 0;; shift += 7) { len |= (uint64_t)(*p & 127) << shift; if (*p++ < 128) break; }
+        if (k >= skip) spots[k - skip] = (Spot){ (const char *)p, (int64_t)len - 1 };
+        if (len) p += len - 1;
+    }
+}
+
+// Sends rows of an answer into the flow of another one.
+static void pour(const Result *a, Result *r, const uint64_t *rows, uint64_t many) {
+    Flow *f = r->flow;
+    result_columns(r, a->columns);
+    for (uint32_t i = 0; i < a->columns; i++) { r->names[i] = copy_text(a->names[i]); r->types[i] = copy_text(a->types[i]); }
+    Spot *spots = must(calloc(a->columns ? a->columns : 1, sizeof *spots));
+    for (uint64_t y = 0; y < many && !f->problem; y++) {
+        uint64_t row = rows ? rows[y] : y;
+        if (row >= a->rows) continue;
+        row_at(a, row, spots);
+        for (uint32_t i = 0; i < a->columns; i++) {
+            Spot *s = &spots[i];
+            // These two write their bytes the way they stand in SQL.
+            r->raw = s->n > 1 && kind_of(r->types[i]) == KIND_BYTES && ((f->engine == 'm' && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
+            result_value(r, s->p, s->n < 0 ? 0 : (size_t)s->n, s->n < 0);
+        }
+    }
+    free(spots);
+}
+
+// Shows how the first rows would be written, and returns how long that is. Only for the forms that are text.
+int64_t bql_preview(uint64_t handle, uint32_t form, uint32_t engine, const uint8_t *name, size_t name_len, uint64_t from, uint64_t many,
+                    const uint32_t *columns, size_t wide, uint32_t look, uint8_t *out, size_t room) {
+    const Result *a = (const Result *)(uintptr_t)handle;
+    if (!a || !a->columns || form >= FORM_EXCEL) return 0;
+    Flow *f = made(form, engine, NULL, 0, name, name_len, columns, wide, look, NULL, 0);
+    f->shown = true;
+    Result *r = result_new();
+    r->flow = f;
+    uint64_t rows[64];
+    if (many > 64) many = 64;
+    for (uint64_t i = 0; i < many; i++) rows[i] = from + i;
+    pour(a, r, rows, many);
+    flow_show(f, r);
+    size_t n = f->out.len < room ? f->out.len : room;
+    if (n) memcpy(out, f->out.data, n);
+    int64_t all = (int64_t)f->out.len;
+    r->flow = NULL;
+    free_result(r);
+    flow_free(f);
+    return all;
+}
+
+typedef struct { Result *from, *out; Flow *flow; uint64_t *rows, many; } Writing;
+
+static void *writing_main(void *arg) {
+    Writing *w = arg;
+    Result *r = w->out, *a = w->from;
+    uint64_t began = now_micros();
+    r->flow = w->flow;
+    pour(a, r, w->rows, w->many);
+    flow_end(w->flow, r);
+    r->flow = NULL;
+    r->micros = now_micros() - began;
+    flow_free(w->flow);
+    free_result(a);
+    free(w->rows);
+    free(w);
+    deliver(r);
+    return NULL;
+}
+
+// Writes rows that are here already. No `rows` means all of them. The answer comes with session 0.
+uint32_t bql_write(uint64_t handle, uint64_t ticket, uint32_t form, uint32_t engine, const uint8_t *path, size_t path_len, const uint8_t *name, size_t name_len,
+                   const uint64_t *rows, size_t many, const uint32_t *columns, size_t wide, uint32_t look, const uint8_t *head, size_t head_len) {
+    const Result *a = (const Result *)(uintptr_t)handle;
+    if (!a || !a->columns) return 0;
+    Writing *w = must(calloc(1, sizeof *w));
+    w->flow = made(form, engine, path, path_len, name, name_len, columns, wide, look, head, head_len);
+    if (!w->flow) { free(w); return 0; }
+    // A copy, since the rows may be sorted or closed while the file is written.
+    w->from = result_new();
+    result_columns(w->from, a->columns);
+    for (uint32_t i = 0; i < a->columns; i++) { w->from->names[i] = copy_text(a->names[i]); w->from->types[i] = copy_text(a->types[i]); }
+    w->from->rows = a->rows;
+    size_t marks = ((size_t)a->rows * a->columns + STEP - 1) / STEP;
+    w->from->text = (Buf){ must(malloc(a->text.len + 1)), a->text.len, a->text.len + 1 };
+    w->from->marks = must(malloc((marks + 1) * sizeof *a->marks));
+    if (a->text.len) memcpy(w->from->text.data, a->text.data, a->text.len);
+    if (marks) memcpy(w->from->marks, a->marks, marks * sizeof *a->marks);
+    w->many = many ? many : a->rows;
+    if (many) { w->rows = must(malloc(many * sizeof *rows)); memcpy(w->rows, rows, many * sizeof *rows); }
+    w->out = result_new();
+    w->out->ticket = ticket;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, writing_main, w) != 0) {
+        flow_free(w->flow);
+        free_result(w->from);
+        free_result(w->out);
+        free(w->rows);
+        free(w);
+        return 0;
+    }
+    pthread_detach(thread);
+    return 1;
 }
 
 static void *cancel_main(void *arg) {
@@ -537,6 +699,7 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 9: return r->position;
     case 11: return r->more;
     case 12: return r->open;
+    case 13: return r->written;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }

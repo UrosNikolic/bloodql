@@ -584,6 +584,7 @@ static void raw_value(Result *r, const char *data, size_t n, bool bits, uint32_t
             append(space, two, 2);
         }
     }
+    r->raw = !bits;
     result_value(r, space->data, space->len, false);
 }
 
@@ -618,6 +619,14 @@ static bool rows(Session *s, Request *q, Result *r, const char *sql) {
         uint16_t flags = (uint16_t)number(&p, 2);
         r->type_ids[i] = type;
         r->types[i] = copy_text(type_name(type, flags, charset, widths[i]));
+        if (r->flow && (type == 0 || type == 246)) {
+            // A file wants to know how large the numbers can be. The width counts the sign and the point.
+            int scale = (int)number(&p, 1);
+            char sized[40];
+            snprintf(sized, sizeof sized, "decimal(%d,%d)", (int)widths[i] - (scale > 0) - !(flags & 32), scale);
+            free(r->types[i]);
+            r->types[i] = copy_text(sized);
+        }
     }
     // Without the newer way of ending, a packet stands between the columns and the rows.
     bool old = false;

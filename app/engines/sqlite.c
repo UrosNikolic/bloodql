@@ -1,6 +1,7 @@
 #include "engine.h"
 
 #include <errno.h>
+#include <math.h>
 
 #define SQLITE_ENABLE_COLUMN_METADATA 1
 #include <sqlite3.h>
@@ -106,6 +107,8 @@ static bool one(sqlite3 *db, Request *q, const Statement *st, Result *r) {
         }
         for (int i = 0; i < columns; i++) {
             int kind = sqlite3_column_type(stmt, i);
+            // What was worked out has no type of its own, so the first value tells a file what to expect.
+            if (r->flow && r->rows == 0 && !*r->types[i]) { free(r->types[i]); r->types[i] = copy_text(kind == SQLITE_INTEGER ? "integer" : kind == SQLITE_FLOAT ? "real" : ""); }
             if (kind == SQLITE_BLOB) {
                 // Shown the way it is written in SQL, since raw bytes are not text.
                 const unsigned char *data = sqlite3_column_blob(stmt, i);
@@ -115,11 +118,23 @@ static bool one(sqlite3 *db, Request *q, const Statement *st, Result *r) {
                 hex[0] = 'x'; hex[1] = '\'';
                 for (int k = 0; k < n; k++) snprintf(hex + 2 + k * 2, 3, "%02x", data[k]);
                 hex[2 + n * 2] = '\'';
+                r->raw = true;
                 result_value(r, hex, (size_t)n * 2 + 3, false);
                 free(hex);
             } else {
+                double real = kind == SQLITE_FLOAT ? sqlite3_column_double(stmt, i) : 0;
                 const char *text = (const char *)sqlite3_column_text(stmt, i);
-                result_value(r, text, (size_t)sqlite3_column_bytes(stmt, i), kind == SQLITE_NULL);
+                size_t n = (size_t)sqlite3_column_bytes(stmt, i);
+                char exact[40];
+                // SQLite writes 15 digits, which is not always the same number.
+                if (kind == SQLITE_FLOAT && isfinite(real) && strtod(text, NULL) != real) {
+                    n = (size_t)snprintf(exact, sizeof exact, "%.16g", real);
+                    if (strtod(exact, NULL) != real) n = (size_t)snprintf(exact, sizeof exact, "%.17g", real);
+                    text = exact;
+                }
+                // A number is one here whatever the column says.
+                r->raw = r->flow && (kind == SQLITE_INTEGER || kind == SQLITE_FLOAT);
+                result_value(r, text, n, kind == SQLITE_NULL);
             }
         }
     }

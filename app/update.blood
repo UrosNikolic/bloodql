@@ -136,6 +136,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
+        if job_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if desk_waiting(s, done.session, ticket) is .Some(i) {
             // A tab behind this one gets its answer as if it were on screen.
             let on = s.desk
@@ -356,10 +357,13 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         s.after_full = .None
         if s.full_row == s.selected { react(mut s, move next, mut c) }
     }
+    if s.send is .Some(_) { show_sample(mut s) }
     if s.row_open && s.wants_full == 0 && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .None) }
     more_rows(mut s)
     fit_reading(mut s)
     if s.again && !still_reading(s) { s.again = false; if s.problem == "" { tell(mut s, "Up to date") } }
+    // What was over quickly was watched, so its card leaves by itself. The others wait for somebody to come back.
+    for i in 0..s.jobs.len() { if s.jobs[i].state == .Done && !s.jobs[i].leaves && s.jobs[i].micros < LONG_JOB { s.jobs[i].leaves = true; c.after(std.time.millis(12_000), .JobOver(s.jobs[i].id)) } }
     // Long enough to read, and longer when it can be taken back.
     if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else { 2_400 }), .UndoneOver(u.number)) } }
     // The slowest step may be further down than what fits.
@@ -506,8 +510,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Test => test_form(mut s)
         .SaveForm => save_form(mut s)
-        .Fill { slot, text } => if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
-        .Choose { what, at } => if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
+        .Fill { slot, text } => if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
+        .Choose { what, at } => if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
         .PlanOpen => { open_plan(mut s); know_mail(mut s); told_times(mut s) }
         .PlanSave => save_plan(mut s)
         .PlanGone => drop_plan(mut s)
@@ -741,6 +745,16 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .RunOn(i, k) => { if i < s.queries.len() && k < s.connections.len() { let name = s.queries[i].clone(); react(mut s, .Use(k), mut c); if s.prefs.query != name { open_query(mut s, i) }; s.fresh = false; react(mut s, .RunAll, mut c) } }
         .NoteOf(i) => { note_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .ExportQuery(i) => export_query(mut s, i)
+        .SendOpen => open_send(mut s)
+        .SendColumn(i) => send_column(mut s, i)
+        .SendGo => send_go(mut s)
+        .SendWheel(dx, dy) => send_wheel(mut s, dx, dy)
+        .JobOver(id) => close_job(mut s, id)
+        .JobStep => look_at_jobs(mut s)
+        .JobStop(id) => stop_job(mut s, id)
+        .JobClose(id) => close_job(mut s, id)
+        .JobShow(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { bloodql.db.Engines.reveal(s.jobs[i].path) } }; close_job(mut s, id) }
+        .JobPath(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { let path = s.jobs[i].path.clone(); copy_out(mut s, path, "Copied the path"); return } } }
         .FolderName(i) => { if i >= s.folders.len() { return }; let name = s.folders[i].clone(); s.marked = []; s.carried = .None; s.retitle = .Some(Retitle { board: false, folder: true, from: name.clone(), text: bloodql.library.split_name(name).1 }); let short = bloodql.library.split_name(name).1; name_from(mut s, short); c.after(std.time.Duration { ns: 0 }, .FocusRetitle) }
         .FolderNew(at) => {
             let inside = match at { .Some(i) => s.folders[i].clone(), .None => "" }
@@ -827,6 +841,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Close => {
             if s.leaving is .Some(l) { if !l.going { s.leaving = .None }; return }
             if s.rewind is .Some(_) { s.rewind = .None; c.after(std.time.Duration { ns: 0 }, .FocusCode); return }
+            if s.send is .Some(_) { s.send = .None; c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
             if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
             if s.wants_save != 0 { return }
@@ -1156,6 +1171,12 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Quit => {
             keep_query(mut s)
             keep_board(mut s)
+            if jobs_going(s) > 0 && !s.quit_twice {
+                s.quit_twice = true
+                tell(mut s, "An export is not finished. Quit again to stop it.")
+                return
+            }
+            end_jobs(s)
             // Edits live only in this window, so losing them takes a second answer.
             if s.edits.len() == 0 && s.changes.len() == 0 { c.quit(); return }
             s.editing = false
@@ -1290,6 +1311,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                 if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(n) { sh.every("board ${s.boards.name} $n", std.time.millis(n.to_i64() * 1000), .BoardTime) } }
                 if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
                 if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
+                if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("jobs", std.time.millis(120), .JobStep) }
                 if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
                 if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
             },

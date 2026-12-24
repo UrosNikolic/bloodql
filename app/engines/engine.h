@@ -7,7 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH = 8u };
+enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH = 8u, BQL_HAND = 16u };
 enum { BQL_OK = 0u, BQL_ERROR = 1u, BQL_CANCELLED = 2u, BQL_LOST = 3u };
 
 typedef struct {
@@ -22,6 +22,8 @@ typedef struct Result {
     uint32_t status, columns;
     uint64_t rows, affected, micros;
     bool truncated;
+    // A transaction is still open on the session after this.
+    bool open;
     // The answers of later statements follow, with the same ticket.
     bool more;
     // Which statement of a batch failed, counted from zero.
@@ -83,6 +85,8 @@ struct Session {
     pthread_cond_t wake;
     Request *first, *last;
     bool closing, busy, cancelled;
+    // A transaction was left open by the last request. Only its own thread uses this.
+    bool open;
     // Threads that are cancelling this session's work, which must finish before it is freed.
     uint32_t cancelling;
     uint64_t running;
@@ -104,3 +108,7 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
 const char *reaches_out(const char *sql, char engine);
+// Whether a statement opens, ends or marks a transaction itself. In `reading.c`.
+bool controls(const char *sql, char engine);
+// The answer when a connection went away with a transaction that was not committed.
+void result_undone(Session *s, Result *r);

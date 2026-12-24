@@ -704,9 +704,27 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     return true;
 }
 
+// Runs a statement in the transaction that is open, or opens one. When it fails only it is undone.
+static bool by_hand(Session *s, Request *q, const Statement *st, Result *r) {
+    Conn *c = s->conn;
+    bool ours = !controls(st->sql, 'm') && !s->open;
+    if (ours && !simple(c, r, "START TRANSACTION")) return false;
+    bool ok = one(s, q, st, r);
+    if (c->dead) return ok;
+    if (ours && !ok && !simple(c, NULL, "ROLLBACK") && !c->dead) simple(c, NULL, "ROLLBACK");
+    // An error does not say whether the transaction is still open, and some errors end it. A stop that
+    // arrives late can hit this instead, so it is asked twice.
+    if (!ok && !c->dead && !simple(c, NULL, "DO 0") && !c->dead) simple(c, NULL, "DO 0");
+    return ok;
+}
+
 static void attempt(Session *s, Request *q, Result *r) {
     Conn *c = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0, whole = (q->flags & BQL_ALL_OR_NOTHING) != 0;
+    if (s->open && !(q->flags & BQL_HAND)) {
+        result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
+        return;
+    }
     // Our own changes are always checked strictly, so a value that does not fit is refused instead of cut.
     if (whole && !(simple(c, r, "SET @bql_mode = @@SESSION.sql_mode, SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'") && simple(c, r, "START TRANSACTION"))) return;
     bool ok = true;
@@ -714,7 +732,8 @@ static void attempt(Session *s, Request *q, Result *r) {
     for (; i < q->statements; i++) {
         const Statement *st = &q->list[i];
         if (read && !simple(c, r, "START TRANSACTION READ ONLY")) { ok = false; break; }
-        ok = one(s, q, st, r);
+        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r) : one(s, q, st, r);
+        s->open = !c->dead && !read && !whole && (c->status & IN_TRANSACTION) != 0;
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[160];
             snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
@@ -742,13 +761,16 @@ static void mysql_run(Session *s, Request *q, Result *r) {
     if (c->dead || wire_gone(&c->wire)) {
         c->dead = true;
         mysql_close(s);
+        if (s->open) { result_undone(s, r); return; }
         if (!mysql_open(s, r)) return;
         fresh = true;
     }
+    bool was = s->open;
     attempt(s, q, r);
     c = s->conn;
     if (!c->dead) return;
     mysql_close(s);
+    if (was || q->flags & BQL_HAND) { result_undone(s, r); return; }
     // Reading again is always safe, writing is not.
     if (fresh || s->cancelled || r->status != BQL_LOST || !(q->flags & BQL_READ_ONLY)) return;
     r->status = BQL_OK;

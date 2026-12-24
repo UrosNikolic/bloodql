@@ -1,0 +1,65 @@
+/// Transactions that stay open between runs, on every engine that has them.
+namespace bloodql.hand
+
+priv fn did(s: u64, mode: bloodql.db.Mode, sql: [str]) -> str needs { bloodql.db.Engines } {
+    let list: Vec<bloodql.db.Statement> = []
+    for one in sql { list.push(bloodql.db.Statement.of(one)) }
+    assert bloodql.db.run(s, 1, mode, 100, list)
+    let r = bloodql.db.wait()
+    defer bloodql.db.Engines.free(r.handle)
+    let what = match r.status { .Ok => if r.columns.len() > 0 { bloodql.db.cell(r.handle, 0, 0) ?? "null" } else { "ok" }, .Error => "error ${r.failure.statement}", .Stopped => "stopped", .Lost => "lost" }
+    "$what${if r.open { " open" } else { "" }}"
+}
+
+@tag("lab")
+test "HAND-01 a transaction stays open between runs, and a mistake in it only undoes itself" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs } {
+        let file = "/tmp/bloodql-hand-test.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => () }
+        defer { std.sys.Fs.remove(file) catch { _ => () } }
+        for (kind, target, password) in [(0u32, "host=127.0.0.1 port=56419 user=postgres dbname=postgres", "lab-only"), (0u32, "host=127.0.0.1 port=56414 user=postgres dbname=postgres", "lab-only"), (3u32, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"), (3u32, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"), (1u32, "/tmp/bloodql-hand-test.db", "")] {
+            let s = bloodql.db.Engines.open(kind, target, password, "", "", "")
+            let other = bloodql.db.Engines.open(kind, target, password, "", "", "")
+            defer bloodql.db.Engines.close(s)
+            defer bloodql.db.Engines.close(other)
+            let _ = did(other, .Plain, ["drop table if exists by_hand"])
+            assert "$kind ${did(other, .Plain, ["create table by_hand (id integer primary key)"])}" == "$kind ok"
+            assert did(s, .Hand, ["insert into by_hand values (1)"]) == "ok open"
+            assert did(other, .Read, ["select count(*) from by_hand"]) == "0"
+            assert did(s, .Hand, ["insert into by_hand values (1)"]) == "error 0 open"
+            assert did(s, .Hand, ["insert into by_hand values (2)", "selec 1", "insert into by_hand values (3)"]) == "error 1 open"
+            assert did(s, .Hand, ["select count(*) from by_hand"]) == "2 open"
+            // Nothing that would commit or end it by accident is let through.
+            assert did(s, .Plain, ["insert into by_hand values (9)"]) == "error 0 open"
+            assert did(s, .Whole, ["insert into by_hand values (9)"]) == "error 0 open"
+            assert did(s, .Hand, ["savepoint a", "insert into by_hand values (4)", "rollback to savepoint a"]) == "ok open"
+            assert did(s, .Hand, ["/* done */ commit"]) == "ok"
+            assert did(other, .Read, ["select count(*) from by_hand"]) == "2"
+            assert did(s, .Hand, ["begin", "delete from by_hand"]) == "ok open"
+            assert did(s, .Hand, ["rollback"]) == "ok"
+            assert did(s, .Read, ["select count(*) from by_hand"]) == "2"
+            // A mistake in the first statement leaves nothing open behind it.
+            assert did(s, .Hand, ["insert into nowhere values (1)"]) == "error 0"
+            assert did(s, .Whole, ["insert into by_hand values (7)"]) == "ok"
+            assert did(s, .Plain, ["drop table by_hand"]) == "ok"
+        }
+    }
+}
+
+@tag("lab")
+test "HAND-02 a lost connection says that nothing was kept, and does not go on in a new one" {
+    provide { bloodql.db.Engines } {
+        for (kind, target, ask, kill) in [(0u32, "host=127.0.0.1 port=56419 user=postgres dbname=postgres", "select pg_backend_pid()", "select pg_terminate_backend("), (3u32, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "select connection_id()", "kill (")] {
+            let s = bloodql.db.Engines.open(kind, target, "lab-only", "", "", "")
+            let other = bloodql.db.Engines.open(kind, target, "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            defer bloodql.db.Engines.close(other)
+            let who = std.text.replace(did(s, .Hand, [ask.clone()]), " open", "")
+            assert did(s, .Hand, ["select 1"]) == "1 open"
+            let _ = did(other, .Plain, ["$kill$who)"])
+            assert did(s, .Hand, ["select 1"]) == "lost"
+            assert did(s, .Hand, ["select 1"]) == "1 open"
+            assert did(s, .Hand, ["commit"]) == "ok"
+        }
+    }
+}

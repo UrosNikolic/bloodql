@@ -166,6 +166,7 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) {
     *out = *r;
     *r = (Result){ .session = s->id, .ticket = q->ticket };
     out->more = true;
+    out->open = s->open;
     out->failed_at = i;
     uint64_t now = now_micros();
     out->micros = now - s->began;
@@ -174,6 +175,11 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) {
     bool closing = s->closing;
     pthread_mutex_unlock(&s->lock);
     if (closing) free_result(out); else deliver(out);
+}
+
+void result_undone(Session *s, Result *r) {
+    s->open = false;
+    result_fail(r, BQL_LOST, "The connection was lost, so nothing was kept that was not committed.");
 }
 
 // Work that has to be done before the program ends.
@@ -219,6 +225,7 @@ static void *session_main(void *arg) {
             if (q->statements) s->engine->run(s, q, r);
         }
         r->micros = now_micros() - s->began;
+        r->open = s->open;
         pthread_mutex_lock(&s->lock);
         if (s->cancelled && r->status != BQL_OK) r->status = BQL_CANCELLED;
         bool closing = s->closing;
@@ -521,6 +528,7 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 8: return r->failed_at;
     case 9: return r->position;
     case 11: return r->more;
+    case 12: return r->open;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }

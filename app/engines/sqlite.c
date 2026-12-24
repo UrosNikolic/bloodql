@@ -174,6 +174,11 @@ static bool rebuild(sqlite3 *db, const Statement *st, Result *r) {
 static void sqlite_run(Session *s, Request *q, Result *r) {
     sqlite3 *db = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0, whole = !read && (q->flags & BQL_ALL_OR_NOTHING);
+    bool hand = (q->flags & BQL_HAND) != 0;
+    if (!hand && !read && !sqlite3_get_autocommit(db)) {
+        result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
+        return;
+    }
     sqlite3_exec(db, "PRAGMA query_only = OFF", NULL, NULL, NULL);
     // Attaching would create a missing file, even while reading.
     sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, read ? 0 : 10);
@@ -193,7 +198,12 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
         // case the one before turned it off.
         if (read) sqlite3_exec(db, "PRAGMA query_only = ON", NULL, NULL, NULL);
         const Statement *st = &q->list[i];
+        // A statement that fails undoes itself here, and stopping one ends the whole transaction.
+        bool ours = hand && sqlite3_get_autocommit(db) && !controls(st->sql, 's');
+        if (ours) sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
         ok = links && st->params == 2 && sqlite3_strnicmp(st->sql, "create table", 12) == 0 ? rebuild(db, st, r) : one(db, q, st, r);
+        if (ours && !ok && !sqlite3_get_autocommit(db)) sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        s->open = !whole && !sqlite3_get_autocommit(db);
         if (ok && q->list[i].expected >= 0 && r->affected != (uint64_t)q->list[i].expected) {
             char text[160];
             snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",

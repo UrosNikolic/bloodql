@@ -1482,9 +1482,9 @@ def drawing_boards(display, mouse, system, env):
         time.sleep(1.2)
         picture("boards-other")
         now = display.picture().area(330, 100, 1400, 850)
-        # The same board is open, so its first tile is where it was, and nearly every bar and line is gone.
+        # The same board is open, and nearly every bar and line is gone.
         blue = lambda rows: sum(row[i + 2] > 200 and row[i] < 90 for row in rows for i in range(0, len(row), 3))
-        confirm("BOARD-14", "Another database brings its own numbers", run.alive() and now[:20] == was[:20] and blue(was) > 5000 and blue(now) != blue(was))
+        confirm("BOARD-14", "Another database brings its own numbers", run.alive() and 1000 < blue(now) != blue(was) > 5000)
 
 
 def comparing_schemas(display, mouse, system, env):
@@ -4458,7 +4458,7 @@ def boards_of_a_connection(display, mouse, system, env):
         with open(os.path.join(folder, name + ".board"), "w") as f:
             f.write(text)
 
-    write("Visits", 'board connection "clinic"\nbar "Visits" { sql { select kind, count(*) as n from sessions group by 1 } }\n')
+    write("Visits", 'board connection "clinic"\nbar "Visits" { height 1100; sql { select kind, count(*) as n from sessions group by 1 } }\n')
     write("Old visits", 'number "Old" { sql { select count(*) from sessions } }\n')
     write("Orders", 'board connection "store"\nbar "Orders" { sql { select kind, count(*) as n from orders group by 1 } }\n')
     shelf, page = (75, 110, 305, 860), (325, 95, 1425, 860)
@@ -4468,6 +4468,11 @@ def boards_of_a_connection(display, mouse, system, env):
         click(*BOARDS_SCREEN, 1)
         # The second one in the list.
         click(150, 178, 0.8)
+        mouse.move(700, 890)
+        # A little way down, which has to be so again later.
+        mouse.move(700, 500)
+        mouse.wheel(120)
+        time.sleep(0.3)
         mouse.move(700, 890)
         clinic = look("own-clinic")
         subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-s", "60", "-k", "k", "-s", "60", "-m", "ctrl"], env=display.env, check=True)

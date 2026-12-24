@@ -5,14 +5,12 @@
   </picture>
 </p>
 
-<p align="center">
-  <a href="https://bloodql-landing.unikolic94.workers.dev/download/macos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/pictures/take-macos-dark.svg"><img src="docs/pictures/take-macos-light.svg" height="54" alt="Download for macOS"></picture></a>
-  &nbsp;
-  <a href="https://bloodql-landing.unikolic94.workers.dev/download/linux"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/pictures/take-linux-dark.svg"><img src="docs/pictures/take-linux-light.svg" height="54" alt="Download for Linux"></picture></a>
-</p>
+```sh
+curl -fsSL https://bloodql-landing.unikolic94.workers.dev/install.sh | sh
+```
 
 <p align="center">
-  Free and open source, for Macs with Apple Silicon and Linux on x86-64
+  Paste it into your terminal. Free and open source, for Macs with Apple Silicon and Linux on x86-64
 </p>
 
 <p align="center">
@@ -194,7 +192,9 @@ One line on a Mac or on Linux, and it keeps itself up to date from there.
 curl -fsSL https://bloodql-landing.unikolic94.workers.dev/install.sh | sh
 ```
 
-Or take the file for [macOS](https://bloodql-landing.unikolic94.workers.dev/download/macos) or [Linux](https://bloodql-landing.unikolic94.workers.dev/download/linux). macOS double-checks every app that skips Apple’s $99 a year club, so open BloodQL once, then press Open Anyway in System Settings, under Privacy & Security. The line above skips all of that.
+On a Mac, press Command and Space, type Terminal, press Return and paste it there. BloodQL lands in Applications and opens.
+
+Or take the file for [Linux](https://bloodql-landing.unikolic94.workers.dev/download/linux) or [macOS](https://bloodql-landing.unikolic94.workers.dev/download/macos). macOS blocks the file at first, since we skip Apple’s $99 a year club. Open BloodQL once and press Done, then press Open Anyway in System Settings, at the bottom of Privacy & Security. The line above needs none of that.
 
 Want to build it yourself? Three lines and it’s yours.
 

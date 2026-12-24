@@ -180,20 +180,6 @@ def numbers(letters, look, phone=False):
     save(f"numbers-{look}{'-phone' if phone else ''}.svg", w, h, f"0 dropped frames scrolling a million rows, {MEMORY[0]} of memory where {MEMORY[1]}, $0 for every feature", "", "".join(body))
 
 
-MARKS = {
-    "macos": '<path transform="translate(24 15) scale(1.08)" d="M18.7 14.9c0-3.2 2.6-4.7 2.7-4.8-1.5-2.2-3.8-2.5-4.6-2.5-2-.2-3.8 1.1-4.8 1.1s-2.5-1.1-4.1-1.1c-2.1 0-4.1 1.2-5.200 3.100-2.200 3.900-.600 9.600 1.600 12.700 1.100 1.500 2.300 3.200 4 3.200 1.600-.1 2.200-1 4.100-1s2.500 1 4.200 1 2.800-1.600 3.900-3.100c1.200-1.800 1.700-3.500 1.700-3.600-.1 0-3.500-1.300-3.500-5zM15.500 5.500c.9-1 1.500-2.500 1.300-4-1.300.1-2.800.9-3.700 1.900-.8.9-1.500 2.400-1.300 3.800 1.400.1 2.800-.7 3.700-1.700z"/>',
-    "linux": '<path transform="translate(23 17)" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M2 2h24v20H2zM7.500 8l4 4-4 4M14.500 16h6"/>',
-}
-
-
-def take(letters, system, look):
-    """A button of the top. The dark one is for a dark page, so it is light."""
-    ink, bg = ("#141414", "#f5f5f5") if look == "dark" else ("#ffffff", "#141414")
-    name = {"macos": "Download for macOS", "linux": "Download for Linux"}[system]
-    mark = MARKS[system].replace("<path ", f'<path {"stroke" if system == "linux" else "fill"}="{ink}" ', 1)
-    save(f"take-{system}-{look}.svg", 284, 62, name, "", f'<rect width="284" height="62" rx="11" fill="{bg}"/>{mark}' + letters(64, 38.5, name, 21, ink))
-
-
 def sleeper():
     def fang(x):
         return f"M{x - 3.5} 141.5h7q-.5 6.2-3.5 9.5q-3-3.3-3.5-9.5z"
@@ -219,7 +205,5 @@ if __name__ == "__main__":
         for phone in (False, True):
             race(pen, one, phone)
             numbers(pen, one, phone)
-        for system in MARKS:
-            take(pen, system, one)
     for name in sorted(os.listdir(OUT)):
         print(f"{os.path.getsize(os.path.join(OUT, name)) // 1000:>5} KB  {name}")

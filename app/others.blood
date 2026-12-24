@@ -1,0 +1,577 @@
+/// Connections that other apps have saved, read from their own files. Nothing here writes, and a password
+/// is only taken from files that keep it as plain text for every program to read.
+namespace bloodql.others
+
+@derive(Copy, Eq, Show)
+pub enum App { TablePlus, DBeaver, DataGrip, PgAdmin, Service, PassFile, Env }
+
+pub fn App.name(a: App) -> str {
+    match a { .TablePlus => "TablePlus", .DBeaver => "DBeaver", .DataGrip => "DataGrip", .PgAdmin => "pgAdmin", .Service => "pg_service.conf", .PassFile => ".pgpass", .Env => ".env" }
+}
+
+/// One connection that was found, or one that this app cannot use and why.
+@derive(Eq)
+pub struct Found { pub c: bloodql.connection.Connection, pub app: App, pub password: str = "", pub cannot: str = "" }
+
+/// `name=value` lines, with or without `export`, quotes and comments.
+priv fn pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for whole in std.text.split(text, "\n") {
+        let line = std.text.trim(whole)
+        if std.text.starts_with(line, "export ") { line = std.text.trim(line[7..line.len()]) }
+        if line == "" || line.byte(0) == '#' || line.byte(0) == ';' { continue }
+        let equals = std.text.find(line, "=") catch { _ => continue }
+        let value = std.text.trim(line[equals + 1..line.len()])
+        if value != "" && (value.byte(0) == '"' || value.byte(0) == '\'') {
+            let end = std.text.find_from(value, value[0..1].clone(), 1) catch { _ => value.len() }
+            value = value[1..end].clone()
+        } else {
+            let note = std.text.find(value, " #") catch { _ => value.len() }
+            value = std.text.trim(value[0..note])
+        }
+        out.push((std.text.trim(line[0..equals]), move value))
+    }
+    out
+}
+
+priv fn value_of(list: [(str, str)], names: [str]) -> str {
+    for name in names { for (one, value) in list { if one == name && value != "" { return value.clone() } } }
+    ""
+}
+
+/// `$NAME` and `${NAME}` stand for other lines of the same file.
+priv fn filled(list: [(str, str)], text: str) -> str {
+    let out = text.clone()
+    for (name, value) in list {
+        if !std.text.contains(out, "$$") { break }
+        if std.text.contains(value, "$$") { continue }
+        out = std.text.replace(out, "$${$name}", value)
+    }
+    out
+}
+
+priv fn tls_of(mode: str, usual: bloodql.connection.Tls) -> bloodql.connection.Tls {
+    match std.text.replace(std.text.lower(mode), "_", "-") {
+        "disable" | "disabled" => .Off
+        "require" | "required" => .Required
+        "verify-ca" => .CheckCertificate
+        "verify-full" | "verify-identity" | "full" => .Full
+        _ => usual
+    }
+}
+
+/// What every connection gets, whatever app it comes from. A server elsewhere is taken for one that matters.
+priv fn careful(mut c: bloodql.connection.Connection, only_reads: bool) {
+    if c.name == "" { c.name = bloodql.connection.suggested_name(c) }
+    c.label = if c.kind == .Sqlite || (bloodql.connection.is_local(c.host) && c.ssh == "") { .Local } else { .Production }
+    c.access = if c.label == .Local && !only_reads { .Ask } else { .ReadOnly }
+    if c.port == c.first_port() { c.port = "" }
+}
+
+priv fn usual_tls(host: str) -> bloodql.connection.Tls { if bloodql.connection.is_local(host) { .Off } else { .Required } }
+
+/// The services file of the Postgres programs.
+pub fn from_services(text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let name = ""
+    let block = ""
+    for whole in std.text.split("$text\n[]", "\n") {
+        let line = std.text.trim(whole)
+        if !(line.len() > 1 && line.byte(0) == '[' && line.byte(line.len() - 1) == ']') { block.push(line); block.push("\n"); continue }
+        if name != "" {
+            let all = pairs(block)
+            let host = value_of(all, ["host", "hostaddr"])
+            let c = bloodql.connection.Connection {
+                name: name.clone(), host: host.clone(), port: value_of(all, ["port"]), database: value_of(all, ["dbname"]), user: value_of(all, ["user"])
+                tls: tls_of(value_of(all, ["sslmode"]), usual_tls(host)), ca: value_of(all, ["sslrootcert"]), certificate: value_of(all, ["sslcert"]), key: value_of(all, ["sslkey"])
+            }
+            if c.ca == "system" { c.ca = "" }
+            careful(mut c, false)
+            out.push(Found { c: move c, app: .Service, password: value_of(all, ["password"]) })
+        }
+        name = std.text.trim(line[1..line.len() - 1])
+        block = ""
+    }
+    out
+}
+
+/// One line of `.pgpass` in its five parts. A backslash keeps the next letter as it is.
+priv fn pass_parts(line: str) -> Vec<str> {
+    let i = 0u64
+    let from = 0u64
+    let part = ""
+    let parts: Vec<str> = []
+    while i < line.len() {
+        if line.byte(i) == '\\' && i + 1 < line.len() { part.push(line[from..i]); from = i + 1; i += 2; continue }
+        if line.byte(i) == ':' && parts.len() < 4 { part.push(line[from..i]); parts.push(part.clone()); part = ""; from = i + 1 }
+        i += 1
+    }
+    part.push(line[from..line.len()])
+    parts.push(move part)
+    parts
+}
+
+priv fn star(text: str) -> str { if text == "*" { "" } else { text.clone() } }
+
+/// A line that names no server is a rule for many of them, and no connection.
+pub fn from_passes(text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for whole in std.text.split(text, "\n") {
+        let line = std.text.trim(whole)
+        if line == "" || line.byte(0) == '#' { continue }
+        let parts = pass_parts(line)
+        if parts.len() != 5 || parts[0] == "*" || parts[0] == "" { continue }
+        let c = bloodql.connection.Connection { host: parts[0].clone(), port: star(parts[1]), database: star(parts[2]), user: star(parts[3]), tls: usual_tls(parts[0]) }
+        if c.database == "" || c.database == "postgres" { c.name = c.host.clone() }
+        careful(mut c, false)
+        out.push(Found { c: move c, app: .PassFile, password: parts[4].clone() })
+    }
+    out
+}
+
+/// The settings of a project. Links count wherever they stand, and then the names that frameworks and the
+/// database images use.
+pub fn from_env(text: str, project: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let all = pairs(text)
+    for (name, raw) in all {
+        if !std.text.contains(raw, "://") { continue }
+        let value = filled(all, raw)
+        // Some tools put the name of their driver behind the engine.
+        let scheme = std.text.find(value, "://") catch { _ => continue }
+        let plus = std.text.find(value, "+") catch { _ => scheme }
+        let link = if plus < scheme { "${value[0..plus]}${value[scheme..value.len()]}" } else { value.clone() }
+        let .Some((c, password)) = bloodql.connection.from_link(link) else { continue }
+        let known = false
+        for f in out { if f.c.target() == c.target() { known = true } }
+        if known { continue }
+        c.name = if project == "" { bloodql.connection.suggested_name(c) } else if out.len() == 0 { project.clone() } else { "$project ${std.text.lower(std.text.replace(name, "_", " "))}" }
+        careful(mut c, false)
+        out.push(Found { c: move c, app: .Env, password: move password })
+    }
+    let laravel = value_of(all, ["DB_CONNECTION", "DB_DRIVER", "DB_TYPE", "DB_ENGINE"])
+    let sets: [(str, bloodql.db.Kind)] = [("DB", .Postgres), ("PG", .Postgres), ("POSTGRES", .Postgres), ("MYSQL", .MySql), ("CLICKHOUSE", .ClickHouse)]
+    for (head, usual) in sets {
+        let kind: bloodql.db.Kind = if head != "DB" { usual } else {
+            let port = value_of(all, ["DB_PORT"])
+            let word = std.text.lower(laravel)
+            if std.text.contains(word, "sqlite") { .Sqlite } else if std.text.contains(word, "mysql") || std.text.contains(word, "maria") { .MySql } else if std.text.contains(word, "click") { .ClickHouse } else if std.text.contains(word, "pg") || std.text.contains(word, "postgres") { .Postgres } else if port == "3306" { .MySql } else if port == "5432" { .Postgres } else { continue }
+        }
+        let database = filled(all, value_of(all, ["${head}_DATABASE", "${head}DATABASE", "${head}_NAME", "${head}_DB"]))
+        if kind == .Sqlite {
+            if database == "" { continue }
+            let c = bloodql.connection.from_file(database)
+            if project != "" { c.name = project.clone() }
+            out.push(Found { c: move c, app: .Env })
+            continue
+        }
+        let host = filled(all, value_of(all, ["${head}_HOST", "${head}HOST", "${head}_SERVER"]))
+        let user = filled(all, value_of(all, ["${head}_USERNAME", "${head}_USER", "${head}USER"]))
+        if host == "" && (database == "" || user == "") { continue }
+        let c = bloodql.connection.Connection { kind, host: host.clone(), port: value_of(all, ["${head}_PORT", "${head}PORT"]), database, user, tls: tls_of(value_of(all, ["${head}_SSLMODE", "${head}SSLMODE"]), usual_tls(host)) }
+        if c.port == "" && kind == .ClickHouse { c.tls = usual_tls(host) }
+        let known = false
+        let place = c.place()
+        for f in out { if f.c.kind == kind && f.c.place() == place && f.c.user == c.user { known = true } }
+        if known { continue }
+        c.name = if project == "" { bloodql.connection.suggested_name(c) } else if out.len() == 0 { project.clone() } else { "$project ${std.text.lower(head)}" }
+        careful(mut c, false)
+        out.push(Found { c: move c, app: .Env, password: filled(all, value_of(all, ["${head}_PASSWORD", "${head}PASSWORD", "${head}_PASS"])) })
+    }
+    out
+}
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    match v.get(name) catch { _ => return "" } { .Str { value } => value.clone(), .Number { value } => value.text.clone(), .Bool { value } => "$value", _ => "" }
+}
+
+priv fn inner(v: std.json.Value, name: str) -> std.json.Value { v.get(name) catch { _ => .Null } }
+
+priv fn is_on(v: std.json.Value, name: str) -> bool { let said = field(v, name); said == "true" || said == "1" }
+
+/// An engine the way it is written, from the short word an app has for it.
+priv fn written(word: str) -> str {
+    match std.text.lower(word) {
+        "sqlserver" | "mssql" | "microsoft sql server" | "microsoftsqlserver" => "SQL Server"
+        "mongodb" | "mongo" => "MongoDB"
+        "" | "generic" => "This engine"
+        _ => { let first = std.text.floor_char_boundary(word, 1); if first == 0 { word.clone() } else { "${std.text.upper(word[0..first].clone())}${word[first..word.len()]}" } }
+    }
+}
+
+/// `user@host:port` as OpenSSH reads it.
+priv fn way_in(user: str, host: str, port: str) -> str { "${if user == "" { "" } else { "$user@" }}$host${if port == "" || port == "22" || port == "0" { "" } else { ":$port" }}" }
+
+priv fn engine_of(word: str) -> Option<bloodql.db.Kind> {
+    let low = std.text.lower(word)
+    if std.text.contains(low, "postgres") || std.text.contains(low, "pgsql") || std.text.contains(low, "timescale") { return .Some(.Postgres) }
+    if std.text.contains(low, "mysql") || std.text.contains(low, "mariadb") { return .Some(.MySql) }
+    if std.text.contains(low, "sqlite") { return .Some(.Sqlite) }
+    if std.text.contains(low, "clickhouse") { return .Some(.ClickHouse) }
+    .None
+}
+
+/// Reads the links that Java programs use, which put `jdbc:` in front and the user behind.
+fn from_jdbc(link: str) -> Option<(bloodql.connection.Connection, str)> {
+    let text = std.text.trim(link)
+    if std.text.starts_with(text, "jdbc:") { text = text[5..text.len()].clone() }
+    if std.text.starts_with(text, "ch:") { text = "clickhouse${text[2..text.len()]}" }
+    if std.text.starts_with(text, "mariadb:") { text = "mysql${text[7..text.len()]}" }
+    if std.text.starts_with(text, "clickhouse:http") { text = text[11..text.len()].clone() }
+    if std.text.starts_with(text, "sqlite:") && !std.text.starts_with(text, "sqlite://") { return .Some((bloodql.connection.from_file(text[7..text.len()].clone()), "")) }
+    // A link without a server means this computer.
+    let kind = std.text.find(text, ":") catch { _ => return .None }
+    if !std.text.contains(text, "://") { text = "${text[0..kind]}://localhost/${text[kind + 1..text.len()]}" }
+    bloodql.connection.from_link(text)
+}
+
+/// The file in which DBeaver keeps the connections of a project.
+pub fn from_dbeaver(text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let doc = std.json.Value.parse(text) catch { _ => return out }
+    match inner(doc, "connections") {
+        .Object { keys, values } => { for i in 0..keys.len() {
+            let one: view std.json.Value = values[i]
+            let set = inner(one, "configuration")
+            let c = bloodql.connection.Connection { name: field(one, "name") }
+            let what = engine_of("${field(one, "provider")} ${field(one, "driver")}")
+            let .Some(kind) = what else {
+                out.push(Found { c: move c, app: .DBeaver, cannot: written(field(one, "provider")) })
+                continue
+            }
+            let name = c.name.clone()
+            if field(set, "configurationType") == "URL" || field(set, "host") == "" {
+                if from_jdbc(field(set, "url")) is .Some((read, _)) { c = read.clone() }
+            }
+            c.kind = kind
+            c.name = name
+            if kind == .Sqlite {
+                if c.file == "" { c.file = field(set, "database") }
+                c.tls = .Off
+            } else if field(set, "configurationType") != "URL" {
+                if field(set, "host") != "" { c.host = field(set, "host"); c.port = field(set, "port"); c.tls = usual_tls(c.host) }
+                if field(set, "database") != "" { c.database = field(set, "database") }
+            }
+            if field(set, "user") != "" { c.user = field(set, "user") }
+            let hands = inner(set, "handlers")
+            for name in ["postgre_ssl", "mysql_ssl", "clickhouse_ssl", "clickhouse-ssl"] {
+                let ssl = inner(hands, name)
+                if !is_on(ssl, "enabled") { continue }
+                let more = inner(ssl, "properties")
+                c.tls = tls_of(field(more, "ssl.sslMode"), if field(more, "sslMode") != "" { tls_of(field(more, "sslMode"), .Required) } else { .Required })
+                c.ca = field(more, "ssl.ca.cert")
+                c.certificate = field(more, "ssl.client.cert")
+                c.key = field(more, "ssl.client.key")
+            }
+            let ssh = inner(hands, "ssh_tunnel")
+            if is_on(ssh, "enabled") {
+                let more = inner(ssh, "properties")
+                c.ssh = way_in(field(ssh, "user"), field(more, "host"), field(more, "port"))
+                if field(more, "authType") == "PUBLIC_KEY" { c.ssh_key = field(more, "keyPath") }
+            }
+            careful(mut c, is_on(one, "read-only"))
+            // Everything starts as `dev` there, so that says nothing.
+            if field(set, "type") != "dev" { labelled(mut c, field(set, "type")) }
+            out.push(Found { c: move c, app: .DBeaver })
+        } }
+        _ => ()
+    }
+    out
+}
+
+/// The list that pgAdmin writes when its servers are exported.
+pub fn from_pgadmin(text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let doc = std.json.Value.parse(text) catch { _ => return out }
+    match inner(doc, "Servers") {
+        .Object { keys, values } => { for i in 0..keys.len() {
+            let one: view std.json.Value = values[i]
+            let more = inner(one, "ConnectionParameters")
+            let host = if field(one, "Host") == "" { field(one, "HostAddr") } else { field(one, "Host") }
+            let mode = if field(more, "sslmode") == "" { field(one, "SSLMode") } else { field(more, "sslmode") }
+            let c = bloodql.connection.Connection {
+                name: field(one, "Name"), host: host.clone(), port: field(one, "Port"), database: field(one, "MaintenanceDB"), user: field(one, "Username")
+                tls: tls_of(mode, usual_tls(host)), ca: field(more, "sslrootcert"), certificate: field(more, "sslcert"), key: field(more, "sslkey")
+            }
+            if is_on(one, "UseSSHTunnel") {
+                c.ssh = way_in(field(one, "TunnelUsername"), field(one, "TunnelHost"), field(one, "TunnelPort"))
+                c.ssh_key = field(one, "TunnelIdentityFile")
+            }
+            let lost = host == "" && field(one, "Service") != ""
+            careful(mut c, false)
+            out.push(Found { c: move c, app: .PgAdmin, cannot: if lost { "Service ${field(one, "Service")}" } else { "" } })
+        } }
+        _ => ()
+    }
+    out
+}
+
+/// The servers in pgAdmin's own database, one row each with the names of the columns, which differ by version.
+pub fn from_pgadmin_rows(names: [str], rows: [Vec<str>]) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for row in rows {
+        let all: Vec<(str, str)> = []
+        for i in 0..names.len() { if i < row.len() { all.push((names[i].clone(), row[i].clone())) } }
+        let more = std.json.Value.parse(value_of(all, ["connection_params"])) catch { _ => .Null }
+        let host = value_of(all, ["host", "hostaddr"])
+        let mode = if field(more, "sslmode") == "" { value_of(all, ["ssl_mode"]) } else { field(more, "sslmode") }
+        let c = bloodql.connection.Connection {
+            name: value_of(all, ["name"]), host: host.clone(), port: value_of(all, ["port"]), database: value_of(all, ["maintenance_db"]), user: value_of(all, ["username"])
+            tls: tls_of(mode, usual_tls(host)), ca: field(more, "sslrootcert"), certificate: field(more, "sslcert"), key: field(more, "sslkey")
+        }
+        if value_of(all, ["use_ssh_tunnel"]) == "1" {
+            c.ssh = way_in(value_of(all, ["tunnel_username"]), value_of(all, ["tunnel_host"]), value_of(all, ["tunnel_port"]))
+            c.ssh_key = value_of(all, ["tunnel_identity_file"])
+        }
+        let service = value_of(all, ["service"])
+        careful(mut c, false)
+        out.push(Found { c: move c, app: .PgAdmin, cannot: if host == "" && service != "" { "Service $service" } else { "" } })
+    }
+    out
+}
+
+/// Where the apps keep their files, below the home folder. Those of both systems are tried, as only one can be there.
+pub const TABLEPLUS: [str; 3] = [".tableplus/settings/connections.json", "Library/Application Support/com.tinyapp.TablePlus/Data/Connections.plist", "Library/Application Support/com.tinyapp.TablePlus-setapp/Data/Connections.plist"]
+pub const DBEAVER: [str; 4] = [".local/share", "Library", "snap/dbeaver-ce/current/.local/share", ".var/app/io.dbeaver.DBeaverCommunity/data"]
+pub const JETBRAINS: [str; 2] = [".config", "Library/Application Support"]
+
+/// One element of an XML file, with what is directly in it.
+@derive(Eq)
+pub struct Tag { pub name: str, pub attributes: Vec<(str, str)> = [], pub text: str = "", pub inside: Vec<Tag> = [] }
+
+pub fn Tag.of(t: Tag, name: str) -> str { for (one, value) in t.attributes { if one == name { return value.clone() } }; "" }
+
+/// The text of the first element inside with this name.
+pub fn Tag.has(t: Tag, name: str) -> str { for one in t.inside { if one.name == name { return std.text.trim(one.text) } }; "" }
+
+priv fn plain(text: str) -> str {
+    let out = text.clone()
+    if !std.text.contains(out, "&") { return out }
+    for (from, to) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#10;", " "), ("&#39;", "'"), ("&#34;", "\""), ("&amp;", "&")] { out = std.text.replace(out, from, to) }
+    out
+}
+
+/// Reads one element and everything in it. `at` is behind its `<`, and ends up behind its closing tag.
+priv fn element(x: str, mut at: u64, deep: u64) -> Tag {
+    // A value may hold a `>` itself, so only one outside of quotes ends the tag.
+    let end = at
+    let mark = 0u8
+    while end < x.len() && (mark != 0 || x.byte(end) != '>') {
+        let b = x.byte(end)
+        if mark != 0 { if b == mark { mark = 0 } } else if b == '"' || b == '\'' { mark = b }
+        end += 1
+    }
+    let shut = end > at && x.byte(end - 1) == '/'
+    let stop = if shut { end - 1 } else { end }
+    let i = at
+    while i < stop && !std.text.is_ascii_space(x.byte(i)) { i += 1 }
+    let out = Tag { name: x[at..i].clone() }
+    while i < stop {
+        while i < stop && std.text.is_ascii_space(x.byte(i)) { i += 1 }
+        let equals = std.text.find_from(x, "=", i) catch { _ => stop }
+        if equals + 1 >= stop { break }
+        let mark = x[equals + 1..equals + 2].clone()
+        let close = std.text.find_from(x, mark, equals + 2) catch { _ => stop }
+        if close >= stop { break }
+        out.attributes.push((std.text.trim(x[i..equals]), plain(x[equals + 2..close].clone())))
+        i = close + 1
+    }
+    at = std.num.min<u64>(end + 1, x.len())
+    if shut { return out }
+    while at < x.len() {
+        let next = std.text.find_from(x, "<", at) catch { _ => x.len() }
+        out.text.push(plain(x[at..next].clone()))
+        at = std.num.min<u64>(next + 1, x.len())
+        if at >= x.len() { break }
+        if x.byte(at) == '/' { at = std.num.min<u64>((std.text.find_from(x, ">", at) catch { _ => x.len() }) + 1, x.len()); break }
+        if x.byte(at) == '!' || x.byte(at) == '?' {
+            let mark = if std.text.matches_at(x, at, "!--") { "-->" } else { ">" }
+            at = std.num.min<u64>((std.text.find_from(x, mark, at) catch { _ => x.len() }) + mark.len(), x.len())
+            continue
+        }
+        // Nothing of interest lies deeper, and a damaged file must not take everything with it.
+        if deep > 40 { at = x.len(); break }
+        out.inside.push(element(x, mut at, deep + 1))
+    }
+    out
+}
+
+/// Everything in an XML file, below one element without a name.
+pub fn tags(x: str) -> Tag {
+    let at = 0u64
+    let all = Tag { name: "" }
+    while at < x.len() {
+        at = std.text.find_from(x, "<", at) catch { _ => break }
+        at += 1
+        if at >= x.len() { break }
+        if x.byte(at) == '!' || x.byte(at) == '?' || x.byte(at) == '/' { continue }
+        all.inside.push(element(x, mut at, 0))
+    }
+    all
+}
+
+/// Every element with this name, however deep.
+priv fn every(t: Tag, name: str, mut out: Vec<Tag>) {
+    for one in t.inside { if one.name == name { out.push(one.clone()) } else { every(one, name, mut out) } }
+}
+
+/// The value of every key of one plist dictionary, as text.
+priv fn plist_pairs(dict: Tag) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let key = ""
+    for one in dict.inside {
+        if one.name == "key" { key = std.text.trim(one.text); continue }
+        if one.name == "array" {
+            let parts: Vec<str> = []
+            for item in one.inside { parts.push(std.text.trim(item.text)) }
+            out.push((key.clone(), std.text.join(parts, "\n")))
+        } else { out.push((key.clone(), if one.name == "true" { "1" } else if one.name == "false" { "0" } else { std.text.trim(one.text) })) }
+    }
+    out
+}
+
+/// What the number in TablePlus means, which counts the entries of a list that each engine has of its own.
+priv fn tableplus_tls(driver: str, mode: str, host: str) -> bloodql.connection.Tls {
+    let words = match driver {
+        "PostgreSQL" | "Cockroach" => "prefer disable require allow verify-ca verify-full"
+        "MySQL" => "prefer disable require verify-ca verify-full"
+        "MariaDB" => "prefer require verify-full"
+        "ClickHouse" => "disable verify-full require"
+        _ => ""
+    }
+    let at = std.num.parse_u64(mode) catch { _ => 0u64 }
+    let all = std.text.split(words, " ")
+    tls_of(if at < all.len() { all[at] } else { "" }, usual_tls(host))
+}
+
+/// The connections of TablePlus. On a Mac they are a property list, and on Linux JSON with other names.
+pub fn from_tableplus(text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let all: Vec<Vec<(str, str)>> = []
+    let start = std.text.trim(text)
+    if std.text.starts_with(start, "{") {
+        let doc = std.json.Value.parse(start) catch { _ => return out }
+        match inner(doc, "objects") {
+            .List { items } => { for i in 0..items.len() {
+                let one: view std.json.Value = items[i]
+                let row: Vec<(str, str)> = []
+                for (theirs, name) in [("name", "ConnectionName"), ("db-driver", "Driver"), ("db-host", "DatabaseHost"), ("db-port", "DatabasePort"), ("db-user", "DatabaseUser"), ("db-name", "DatabaseName"), ("db-path", "DatabasePath"), ("use-ssh-tunnel", "isOverSSH"), ("ssh-host", "ServerAddress"), ("ssh-port", "ServerPort"), ("ssh-user", "ServerUser"), ("ssh-key-path", "ServerPrivateKeyName")] {
+                    let value = field(one, theirs)
+                    row.push((name.clone(), if value == "true" { "1" } else { move value }))
+                }
+                row.push(("isUsePrivateKey", "1"))
+                all.push(move row)
+            } }
+            _ => ()
+        }
+    } else {
+        let dicts: Vec<Tag> = []
+        every(tags(text), "dict", mut dicts)
+        for one in dicts { all.push(plist_pairs(one)) }
+    }
+    for row in all {
+        let driver = value_of(row, ["Driver"])
+        let c = bloodql.connection.Connection { name: value_of(row, ["ConnectionName"]) }
+        if driver == "" { continue }
+        let known = if driver == "Cockroach" { Option<bloodql.db.Kind>.Some(.Postgres) } else { engine_of(driver) }
+        let .Some(kind) = known else {
+            out.push(Found { c: move c, app: .TablePlus, cannot: written(driver) })
+            continue
+        }
+        c.kind = kind
+        if kind == .Sqlite {
+            c.file = value_of(row, ["DatabasePath", "DatabaseHost"])
+            c.tls = .Off
+        } else {
+            c.host = value_of(row, ["DatabaseHost"])
+            c.port = value_of(row, ["DatabasePort"])
+            c.database = value_of(row, ["DatabaseName"])
+            c.user = value_of(row, ["DatabaseUser"])
+            c.tls = tableplus_tls(driver, value_of(row, ["tLSMode"]), c.host)
+            // Its own order is the key, the certificate and then the authority.
+            let files = std.text.split(value_of(row, ["TlsKeyPaths"]), "\n")
+            if files.len() == 3 { c.key = files[0].clone(); c.certificate = files[1].clone(); c.ca = files[2].clone() }
+            if value_of(row, ["isOverSSH"]) == "1" {
+                c.ssh = way_in(value_of(row, ["ServerUser"]), value_of(row, ["ServerAddress"]), value_of(row, ["ServerPort"]))
+                let key = value_of(row, ["ServerPrivateKeyName"])
+                if value_of(row, ["isUsePrivateKey"]) == "1" && (std.text.starts_with(key, "/") || std.text.starts_with(key, "~")) { c.ssh_key = move key }
+            }
+        }
+        careful(mut c, false)
+        labelled(mut c, value_of(row, ["Enviroment"]))
+        out.push(Found { c: move c, app: .TablePlus })
+    }
+    out
+}
+
+/// Somebody said already what kind of database it is.
+priv fn labelled(mut c: bloodql.connection.Connection, word: str) {
+    match std.text.lower(word) {
+        "local" => c.label = .Local
+        "testing" | "test" | "development" | "staging" => c.label = .Staging
+        "production" | "prod" => { c.label = .Production; c.access = .ReadOnly }
+        _ => ()
+    }
+}
+
+/// The connections of DataGrip and the other JetBrains apps. The user and the way there are in a second file, and
+/// the SSH servers in a third.
+pub fn from_datagrip(text: str, own: str, tunnels: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let main: Vec<Tag> = []
+    let more: Vec<Tag> = []
+    let hops: Vec<Tag> = []
+    every(tags(text), "data-source", mut main)
+    if main.len() == 0 { return out }
+    every(tags(own), "data-source", mut more)
+    every(tags(tunnels), "sshConfig", mut hops)
+    for one in main {
+        let link = one.has("jdbc-url")
+        let c = bloodql.connection.Connection { name: one.of("name") }
+        let driver = one.has("driver-ref")
+        let kind = engine_of("$driver $link")
+        let read = from_jdbc(link)
+        if kind is .None || read is .None {
+            let word = std.text.split(driver, ".")[0].clone()
+            out.push(Found { c: move c, app: .DataGrip, cannot: if kind is .None { written(word) } else { "This link" } })
+            continue
+        }
+        let name = c.name.clone()
+        if read is .Some((known, _)) { c = known.clone() }
+        if kind is .Some(k) { c.kind = k }
+        c.name = name
+        for two in more {
+            if two.of("uuid") != one.of("uuid") || one.of("uuid") == "" { continue }
+            if two.has("user-name") != "" { c.user = two.has("user-name") }
+            for part in two.inside {
+                if part.has("enabled") != "true" { continue }
+                if part.name == "ssl-config" {
+                    c.tls = tls_of(part.has("mode"), .Required)
+                    c.ca = part.has("ca-cert")
+                    c.certificate = part.has("client-cert")
+                    c.key = part.has("client-key")
+                }
+                if part.name == "ssh-properties" {
+                    c.ssh = way_in(part.has("user"), part.has("proxy-host"), part.has("proxy-port"))
+                    c.ssh_key = part.has("private-key-path")
+                    for hop in hops { if hop.of("id") == part.has("ssh-config-id") && hop.of("id") != "" {
+                        c.ssh = way_in(hop.of("username"), hop.of("host"), hop.of("port"))
+                        c.ssh_key = hop.of("keyPath")
+                    } }
+                }
+            }
+        }
+        careful(mut c, one.of("read-only") == "true")
+        out.push(Found { c: move c, app: .DataGrip })
+    }
+    out
+}
+
+/// The folders that the recent projects of a JetBrains app are in.
+pub fn recent_projects(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: Vec<Tag> = []
+    every(tags(text), "entry", mut all)
+    for one in all { if one.of("key") != "" && out.len() < 200 { out.push(one.of("key")) } }
+    out
+}

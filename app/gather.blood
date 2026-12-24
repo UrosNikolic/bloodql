@@ -1,0 +1,303 @@
+/// The sheet that brings in connections other apps have saved. It looks in the places where they keep them,
+/// and a person ticks what to add.
+namespace bloodql
+
+pub struct Gathered { f: bloodql.others.Found, on: bool = false, here: bool = false }
+
+pub struct Gather {
+    list: Vec<Gathered> = []
+    at: u64 = 0
+    top: f32 = 0.0
+    /// A file or folder that is not in a usual place, as typed.
+    path: str = ""
+    said: str = ""
+    bad: bool = false
+    /// pgAdmin keeps its servers in a database of its own, which answers a little later.
+    session: u64 = 0
+    wants: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum GatherStep { Open, Tick(u64), All, Move(i64), Wheel(f32), Space, Enter, Add, Focus }
+
+/// More than this is no list of connections.
+const GATHER_MOST: u64 = 8_000_000
+
+const GATHER_ROW: f32 = 48.0
+
+/// How many lines fit in a window of this height.
+fn gather_rows(win_h: f32) -> u64 { std.num.clamp<u64>(((win_h - 40.0 - 60.0 - 86.0 - 72.0 - 20.0) / GATHER_ROW).to_u64(), 2, 9) }
+
+fn gather_top(g: Gather, fit: u64) -> u64 { if g.list.len() <= fit { 0 } else { std.num.min<u64>(g.top.to_u64(), g.list.len() - fit) } }
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, GATHER_MOST) catch { _ => return "" }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn folders_in(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all = std.sys.Fs.list(path) catch { _ => return out }
+    for e in all { if e.name != "." && e.name != ".." { out.push("$path/${e.name}") } }
+    std.Vec.sort(mut out)
+    out
+}
+
+/// JetBrains writes two folders as words.
+priv fn ide_text(path: str, home: str, project: str) -> str needs { std.sys.Fs } {
+    std.text.replace(std.text.replace(text_at(path), "$$USER_HOME$$", home), "$$PROJECT_DIR$$", project)
+}
+
+priv fn of_project(project: str, home: str, tunnels: str) -> Vec<bloodql.others.Found> needs { std.sys.Fs } {
+    let main = ide_text("$project/.idea/dataSources.xml", home, project)
+    if main == "" { return [] }
+    bloodql.others.from_datagrip(main, ide_text("$project/.idea/dataSources.local.xml", home, project), "${ide_text("$project/.idea/sshConfigs.xml", home, project)}$tunnels")
+}
+
+/// Everything found in the usual places of one home folder.
+pub fn gathered_from(home: str) -> Vec<bloodql.others.Found> needs { std.sys.Fs } {
+    let out: Vec<bloodql.others.Found> = []
+    for place in bloodql.others.TABLEPLUS { for f in bloodql.others.from_tableplus(text_at("$home/$place")) { out.push(f.clone()) } }
+    for place in bloodql.others.DBEAVER { for project in folders_in("$home/$place/DBeaverData/workspace6") {
+        for f in bloodql.others.from_dbeaver(text_at("$project/.dbeaver/data-sources.json")) { out.push(f.clone()) }
+    } }
+    for place in bloodql.others.JETBRAINS { for app in folders_in("$home/$place/JetBrains") {
+        let tunnels = ide_text("$app/options/sshConfigs.xml", home, "")
+        for f in bloodql.others.from_datagrip(ide_text("$app/options/dataSources.xml", home, ""), ide_text("$app/options/dataSources.local.xml", home, ""), tunnels) { out.push(f.clone()) }
+        let projects = folders_in("$app/projects")
+        for one in bloodql.others.recent_projects(ide_text("$app/options/recentProjects.xml", home, "")) { projects.push(one.clone()) }
+        for project in projects { for f in of_project(project, home, tunnels) { out.push(f.clone()) } }
+    } }
+    for f in bloodql.others.from_services(text_at("$home/.pg_service.conf")) { out.push(f.clone()) }
+    for f in bloodql.others.from_passes(text_at("$home/.pgpass")) { out.push(f.clone()) }
+    out
+}
+
+/// Everything in one file, or in the files of a project that usually name its databases.
+pub fn gathered_in(path: str, home: str) -> Vec<bloodql.others.Found> needs { std.sys.Fs } {
+    let is = std.sys.Fs.stat(path) catch { _ => return [] }
+    let bare = if path.len() > 1 && std.text.ends_with(path, "/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    let (folder, name) = cut_path(bare)
+    if is.kind == .Dir {
+        let out: Vec<bloodql.others.Found> = []
+        for one in [".env", ".env.local", ".env.development", ".env.production", ".idea/dataSources.xml", ".dbeaver/data-sources.json"] {
+            for f in gathered_in("$bare/$one", home) { if !is_among(out, f) { out.push(f.clone()) } }
+        }
+        return out
+    }
+    let text = text_at(bare)
+    if std.text.contains(text, "<data-source ") {
+        // Its folder is `.idea` in a project.
+        return of_project(cut_path(folder).0, home, "")
+    }
+    if std.text.contains(text, "ConnectionName") { return bloodql.others.from_tableplus(text) }
+    let start = std.text.trim(text)
+    if std.text.starts_with(start, "{") && std.text.contains(start, "\"db-driver\"") { return bloodql.others.from_tableplus(start) }
+    if std.text.starts_with(start, "{") { return if std.text.contains(start, "\"Servers\"") { bloodql.others.from_pgadmin(start) } else { bloodql.others.from_dbeaver(start) } }
+    if std.text.contains(name, "pgpass") { return bloodql.others.from_passes(text) }
+    let services = bloodql.others.from_services(text)
+    if services.len() > 0 { return services }
+    // The folder above `.env` is the project.
+    bloodql.others.from_env(text, cut_path(folder).1)
+}
+
+/// Two connections with the same words lead to the same database in the same way.
+priv fn way_to_it(c: bloodql.connection.Connection) -> str { std.text.lower("${c.kind.number()} ${c.place()} ${c.user} ${c.ssh}") }
+
+priv fn is_among(list: [bloodql.others.Found], f: bloodql.others.Found) -> bool {
+    let way = way_to_it(f.c)
+    for one in list { if one.cannot == "" && f.cannot == "" && way_to_it(one.c) == way { return true } }
+    false
+}
+
+/// Adds what was found. The same database from two apps is one line, which keeps the password if one of them had it.
+fn gather_more(mut g: Gather, saved: [bloodql.connection.Connection], found: [bloodql.others.Found]) -> u64 {
+    let new = 0u64
+    let known: std.Map<str, u64> = std.Map.new()
+    let mine: std.Map<str, u64> = std.Map.new()
+    for i in 0..g.list.len() { if g.list[i].f.cannot == "" { known.insert(way_to_it(g.list[i].f.c), i) } }
+    for c in saved {
+        mine.insert(way_to_it(c), 0)
+        // The other app may not say who signs in, and somebody has typed that here since.
+        let anyone = c.clone()
+        anyone.user = ""
+        mine.insert(way_to_it(anyone), 0)
+    }
+    for f in found {
+        let way = way_to_it(f.c)
+        if f.cannot == "" { if (try known.get(way)).ok() is .Some(i) {
+            if g.list[i].f.password == "" { g.list[i].f.password = f.password.clone() }
+            continue
+        } }
+        let here = (try mine.get(way)).ok() is .Some(_)
+        if f.cannot == "" { known.insert(move way, g.list.len()) }
+        g.list.push(Gathered { f: f.clone(), on: !here && f.cannot == "", here })
+        new += 1
+    }
+    // What can be added comes first.
+    let first: Vec<Gathered> = []
+    let rest: Vec<Gathered> = []
+    for one in g.list { if can_tick(one) { first.push(one.clone()) } else { rest.push(one.clone()) } }
+    for one in rest { first.push(one.clone()) }
+    g.list = move first
+    new
+}
+
+fn gather_open(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    hang_up_gather(mut s)
+    let g = Gather {}
+    let _ = gather_more(mut g, s.connections, gathered_from(s.home))
+    let own = "${s.home}/.pgadmin/pgadmin4.db"
+    if std.sys.Fs.exists(own) catch { _ => false } {
+        let link = std.text.replace(std.text.replace(std.text.replace(own, "%", "%25"), "?", "%3f"), "#", "%23")
+        g.session = bloodql.db.Engines.open(bloodql.db.Kind.Sqlite.number(), "file:$link?mode=ro", "", "", "", "")
+        s.tickets += 1
+        g.wants = s.tickets
+        let _ = bloodql.db.run(g.session, g.wants, .Whole, 1000, [bloodql.db.Statement.of("select * from server")])
+    }
+    s.sheet = false
+    s.pop = .None
+    s.gather = .Some(move g)
+}
+
+fn hang_up_gather(mut s: State) needs { bloodql.db.Engines } {
+    if s.gather is .Some(g) { if g.session != 0 { bloodql.db.Engines.close(g.session) } }
+    s.gather = .None
+}
+
+/// Takes the servers of pgAdmin, if this answer has them.
+fn gather_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    let .Some(old) = s.gather else { return false }
+    if old.session == 0 || old.session != done.session { return false }
+    let g = old.clone()
+    if done.failure.message == "" {
+        let names: Vec<str> = []
+        for one in done.columns { names.push(one.name.clone()) }
+        let rows: Vec<Vec<str>> = []
+        for r in 0..done.rows { let row: Vec<str> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i) ?? "") }; rows.push(move row) }
+        let _ = gather_more(mut g, s.connections, bloodql.others.from_pgadmin_rows(names, rows))
+    }
+    bloodql.db.Engines.close(g.session)
+    g.session = 0
+    g.wants = 0
+    s.gather = .Some(move g)
+    true
+}
+
+fn gather_count(g: Gather) -> u64 { let n = 0u64; for one in g.list { if one.on { n += 1 } }; n }
+
+priv fn can_tick(one: Gathered) -> bool { !one.here && one.f.cannot == "" }
+
+fn gather_step(mut s: State, step: GatherStep, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Random } {
+    if step == .Open { gather_open(mut s); c.after(std.time.Duration { ns: 0 }, .Gather(.Focus)); return }
+    if step == .Focus { c.focus(ui.key("root").child("gather-place").child("gather").child("other").child("path").child("box").child("text")); return }
+    let .Some(old) = s.gather else { return }
+    let g = old.clone()
+    let fit = gather_rows(s.win.h)
+    match step {
+        .Tick(i) => if i < g.list.len() { g.at = i; if can_tick(g.list[i]) { g.list[i].on = !g.list[i].on } }
+        .Space => if g.at < g.list.len() { if can_tick(g.list[g.at]) { g.list[g.at].on = !g.list[g.at].on } }
+        .All => {
+            let can = 0u64
+            for one in g.list { if can_tick(one) { can += 1 } }
+            let on = gather_count(g) < can
+            for i in 0..g.list.len() { if can_tick(g.list[i]) { g.list[i].on = on } }
+        }
+        .Move(by) => if g.list.len() > 0 {
+            g.at = std.num.clamp<i64>(g.at.to_i64() + by, 0, g.list.len().to_i64() - 1).to_u64()
+            let top = gather_top(g, fit)
+            if g.at < top { g.top = g.at.to_f32() } else if g.at >= top + fit { g.top = (g.at + 1 - fit).to_f32() }
+        }
+        .Wheel(dy) => g.top = std.num.clamp<f32>(g.top + dy / GATHER_ROW, 0.0, (g.list.len() - std.num.min<u64>(g.list.len(), fit)).to_f32())
+        .Enter => if std.text.trim(g.path) != "" { gather_file(s, mut g) } else { gather_add(mut s, g); if s.sheet { c.after(std.time.Duration { ns: 0 }, .FocusLink) }; return }
+        .Add => { gather_add(mut s, g); if s.sheet { c.after(std.time.Duration { ns: 0 }, .FocusLink) }; return }
+        _ => ()
+    }
+    s.gather = .Some(move g)
+}
+
+/// Reads the file or folder that is typed.
+priv fn gather_file(s: State, mut g: Gather) needs { std.sys.Fs } {
+    let path = whole_path(s, std.text.trim(g.path))
+    g.bad = true
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { g.said = "There is nothing at ${bloodql.board.fit(g.path, 440.0, 13.0, 1)}."; return }
+    let found = gathered_in(path, s.home)
+    if found.len() == 0 { g.said = "No connections were found in ${bloodql.board.fit(last_part(path), 380.0, 13.0, 1)}."; return }
+    let before = 0u64
+    for one in g.list { if can_tick(one) { before += 1 } }
+    let new = gather_more(mut g, s.connections, found)
+    if new == 0 { g.said = "Everything in ${bloodql.board.fit(last_part(path), 380.0, 13.0, 1)} is in the list already."; g.bad = false; return }
+    g.said = ""
+    g.bad = false
+    g.path = ""
+    g.at = std.num.min<u64>(before, g.list.len() - 1)
+    let fit = gather_rows(s.win.h)
+    if g.list.len() > fit { g.top = std.num.min<u64>(before, g.list.len() - fit).to_f32() }
+}
+
+/// Saves what is ticked. The passwords go to the keyring, as always.
+fn gather_add(mut s: State, g: Gather) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Random } {
+    let n = gather_count(g)
+    if n == 0 { return }
+    let list = s.connections.clone()
+    let secrets: Vec<(str, str)> = []
+    for one in g.list { if one.on {
+        let c = one.f.c.clone()
+        whole_files(s, mut c)
+        c.id = "${std.Uuid.v4() catch { _ => { return } }}"
+        // Two that are called the same could not be told apart.
+        let name = c.name.clone()
+        let more = 2u64
+        loop {
+            let taken = false
+            for other in list { if other.name == c.name { taken = true } }
+            if !taken { break }
+            c.name = "$name $more"
+            more += 1
+        }
+        if one.f.password != "" { secrets.push((c.id.clone(), one.f.password.clone())) }
+        list.push(move c)
+    } }
+    if s.unreadable || !bloodql.store.save(s.folder, list) {
+        let h = g.clone()
+        h.said = if s.unreadable { "Your saved connections could not be read, so nothing is written over them. Fix or move ${s.folder}/connections.toml first." } else { "The connections could not be saved in ${s.folder}." }
+        h.bad = true
+        s.gather = .Some(move h)
+        return
+    }
+    s.connections = move list
+    for (id, password) in secrets { keep_password(id, password); remember_password(mut s, id, password) }
+    hang_up_gather(mut s)
+    tell(mut s, "Added ${how_many(n, "connection", "connections")}")
+    s.sheet = true
+    // The new ones are last.
+    s.sheet_top = s.connections.len().to_f32()
+}
+
+/// The words beside a line that cannot be ticked, or the app it comes from.
+fn gather_words(one: Gathered) -> str {
+    if one.f.cannot != "" { return "${one.f.cannot} is not supported" }
+    if one.here { return "Already here" }
+    one.f.app.name()
+}
+
+test "OTHERS-14 the same database twice is one line, and what is saved already cannot be added again" {
+    let g = Gather {}
+    let one = bloodql.others.from_services("[clinic]\nhost=DB.example.com\ndbname=clinic\nuser=ana\n")
+    let two = bloodql.others.from_passes("db.example.com:5432:clinic:ana:hush\ndb.example.com:5432:other:ana:hush\n")
+    assert gather_more(mut g, [], one) == 1 && gather_more(mut g, [], two) == 1
+    assert g.list.len() == 2 && g.list[0].f.password == "hush" && g.list[0].f.c.name == "clinic" && gather_count(g) == 2
+    let again = Gather {}
+    let _ = gather_more(mut again, [g.list[0].f.c.clone()], two)
+    assert again.list[1].here && !again.list[1].on && again.list[0].on && gather_words(again.list[1]) == "Already here"
+    // Many at once are no reason to wait.
+    let many = ""
+    for i in 0..5000 { many.push("host-$i.example.com:5432:shop:ana:x\n") }
+    let all = bloodql.others.from_passes(many)
+    provide { std.sys.Clock = std.sys.Clock.Live } {
+        let from = std.sys.Clock.now()
+        let big = Gather {}
+        assert gather_more(mut big, [], all) == 5000
+        assert std.sys.Clock.now() - from < 100_000_000
+    }
+}

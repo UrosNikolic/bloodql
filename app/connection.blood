@@ -175,6 +175,8 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
         if name == "secure" || name == "ssl" {
             if engine == .ClickHouse { c.tls = if value == "true" || value == "1" { .Required } else { .Off } }
+        } else if name == "ssh" {
+            c.ssh = move value
         } else if name == "database" {
             c.database = move value
         } else if name == "ssl-mode" || name == "sslMode" {
@@ -188,9 +190,30 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         i = end + 1
     }
     c.name = suggested_name(c)
-    c.label = if is_local(c.host) { .Local } else { .Production }
+    c.label = if is_local(c.host) && c.ssh == "" { .Local } else { .Production }
     c.access = if c.label == .Local { .Ask } else { .ReadOnly }
     .Some((move c, move password))
+}
+
+/// A link that somebody else can paste. The password and the paths of keys stay here, since they are of no use elsewhere.
+pub fn Connection.link(c: Connection) -> str {
+    if c.kind == .Sqlite { return c.file.clone() }
+    let out = match c.kind { .MySql => "mysql://", .ClickHouse => "clickhouse://", _ => "postgres://" }
+    if c.user != "" { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
+    let host = if c.host == "" { "localhost" } else { c.host.clone() }
+    if std.text.starts_with(host, "/") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
+    if c.port != "" { out.push(":${c.port}") }
+    if c.database != "" { out.push("/"); std.enc.push_percent(mut out, c.database, .Component) }
+    let more: Vec<str> = []
+    let local = is_local(c.host)
+    match c.kind {
+        .ClickHouse => if c.tls == .Off { if !local { more.push("secure=false") } } else { more.push("secure=true") }
+        .MySql => if c.tls != (if local { Tls.Off } else { Tls.Required }) { more.push("ssl-mode=${match c.tls { .Off => "disabled", .Required => "required", .CheckCertificate => "verify_ca", .Full => "verify_identity" }}") }
+        _ => if c.tls != (if local { Tls.Off } else { Tls.Required }) { more.push("sslmode=${match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" }}") }
+    }
+    if c.ssh != "" { let way = "ssh="; std.enc.push_percent(mut way, c.ssh, .Component); more.push(move way) }
+    for i in 0..more.len() { out.push(if i == 0 { "?" } else { "&" }); out.push(more[i]) }
+    out
 }
 
 pub fn from_file(path: str) -> Connection {
@@ -294,6 +317,22 @@ test "LINK-01 a pasted link fills in everything" {
     assert c.tls == .Full
     assert c.label == .Production
     assert c.access == .ReadOnly
+}
+
+test "LINK-06 a copied link leads to the same place, and holds no secret" {
+    let all: Vec<Connection> = [
+        Connection { host: "db.example.com", port: "6432", database: "shop & co", user: "ana@x", tls: .Full, ca: "/ca.pem", ssh: "op@hop:2222", ssh_key: "/home/ana/.ssh/id" },
+        Connection { host: "localhost", database: "shop", tls: .Off }, Connection { host: "::1", port: "5433", tls: .Off }, Connection { host: "/var/run/postgresql", database: "x", tls: .Off },
+        Connection { kind: .MySql, host: "db.example.com", user: "root", tls: .Off }, Connection { kind: .MySql, host: "127.0.0.1", database: "cart", tls: .Required },
+        Connection { kind: .ClickHouse, host: "ch.example.com", tls: .Required, database: "events" }, Connection { kind: .ClickHouse, host: "ch.example.com", tls: .Off, user: "default" },
+        Connection { kind: .Sqlite, file: "/tmp/a b.sqlite", tls: .Off },
+    ]
+    for c in all {
+        let link = c.link()
+        let .Some((back, password)) = from_link(link) else { assert link == ""; return }
+        assert password == "" && back.kind == c.kind && back.place() == c.place() && back.user == c.user && back.ssh == c.ssh && back.tls == c.tls
+        assert !std.text.contains(link, "ca.pem") && !std.text.contains(link, "id_") && !std.text.contains(link, "/home/")
+    }
 }
 
 test "LINK-02 odd links still work" {

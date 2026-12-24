@@ -47,6 +47,9 @@ pub struct Connection {
     pub theme: str = ""
     pub access: Access = .ReadOnly
     pub agents: Agents = .Off
+    /// What the assistant may do, and the tables and columns it never hears of.
+    pub assistant: bloodql.asking.May = .Names
+    pub kept_from: Vec<str> = []
     pub copies: Copies = .Open
     /// Whether personal data stays hidden until somebody asks for it. `shown` and `hidden` are names of columns, where a
     /// star stands for anything, that are not found by themselves or not personal after all.
@@ -88,6 +91,7 @@ pub fn Connection.guard(mut c: Connection, level: Level) {
     c.hides = level == .Paranoid
     c.lock = if level == .Paranoid { LOCK_AFTER } else { 0 }
     if level == .Paranoid && c.agents == .Ask { c.agents = .ReadOnly }
+    if level == .Paranoid && may_rank(c.assistant) > 1 { c.assistant = .Names }
 }
 
 priv fn edits_rank(x: Access) -> i64 { match x { .ReadOnly => 0, .Name => 1, .Ask => 2, .Open => 3 } }
@@ -95,9 +99,12 @@ priv fn edits_rank(x: Access) -> i64 { match x { .ReadOnly => 0, .Name => 1, .As
 pub fn copies_rank(x: Copies) -> i64 { match x { .Never => 0, .Name => 1, .Ask => 2, .Open => 3 } }
 priv fn agents_rank(x: Agents) -> i64 { match x { .Off => 0, .ReadOnly => 1, .Ask => 2 } }
 
+priv fn may_rank(x: bloodql.asking.May) -> i64 { match x { .Nothing => 0, .Names => 1, .Ask => 2, .Always => 3 } }
+
 /// Whether going from `a` to `b` protects less anywhere.
 pub fn is_looser(a: Connection, b: Connection) -> bool {
-    if edits_rank(b.access) > edits_rank(a.access) || copies_rank(b.copies) > copies_rank(a.copies) || agents_rank(b.agents) > agents_rank(a.agents) { return true }
+    if edits_rank(b.access) > edits_rank(a.access) || copies_rank(b.copies) > copies_rank(a.copies) || agents_rank(b.agents) > agents_rank(a.agents) || may_rank(b.assistant) > may_rank(a.assistant) { return true }
+    for one in a.kept_from { if !std.Vec.contains(b.kept_from, one) { return true } }
     if a.hides && !b.hides || a.lock != 0 && (b.lock == 0 || b.lock > a.lock) { return true }
     // A name that is no longer hidden, or one that is shown now.
     if a.hides {
@@ -320,7 +327,12 @@ priv fn push_list(mut out: str, name: str, list: [str]) {
 
 priv fn names_in(item: toml.Value, name: str) -> Vec<str> {
     let out: Vec<str> = []
-    if item.get(name) is .Some(.Array { items }) { for one in items { if one is .Str { v } { out.push(v.clone()) } } }
+    match item.get(name) {
+        .Some(.Array { items }) => { for one in items { if one is .Str { v } { out.push(v.clone()) } } }
+        // Written by hand as one text. Leaving it out without a word would show what should be hidden.
+        .Some(.Str { v }) => { for one in std.text.split(v, ",") { let part = std.text.trim(one).clone(); if part != "" { out.push(move part) } } }
+        _ => {}
+    }
     out
 }
 
@@ -340,6 +352,8 @@ pub fn write_all(list: [Connection]) -> str {
         push_list(mut out, "shown", c.shown)
         if c.lock != 0 { out.push("lock = ${c.lock}\n") }
         push_line(mut out, "agents", match c.agents { .Off => "off", .ReadOnly => "read", .Ask => "ask" })
+        push_line(mut out, "assistant", c.assistant.word())
+        push_list(mut out, "assistant_hides", c.kept_from)
         push_line(mut out, "host", c.host)
         push_line(mut out, "port", c.port)
         push_line(mut out, "database", c.database)
@@ -385,6 +399,9 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             shown: names_in(item, "shown")
             lock: std.num.max<i64>(item.get_int("lock") ?? 0, 0).to_u64()
             agents: match item.get_str("agents") ?? "" { "read" => .ReadOnly, "ask" => .Ask, _ => .Off }
+            // Files from before there was an assistant say nothing, and a word that is not known allows nothing.
+            assistant: bloodql.asking.may_named(item.get_str("assistant") ?? "names") ?? .Nothing
+            kept_from: names_in(item, "assistant_hides")
             host: item.get_str("host") ?? ""
             port: item.get_str("port") ?? ""
             database: item.get_str("database") ?? ""
@@ -571,4 +588,12 @@ test "SAVE-02 an unclear file gets the safest meaning" {
 test "LINK-03 names cannot add settings of their own" {
     let c = Connection { database: "x' host='evil", host: "db" }
     assert std.text.contains(c.target(), "dbname='x\\' host=\\'evil'")
+}
+
+test "TALK-25 names to hide are read as a list and as one text" {
+    let list = read_all("[[connection]]\nid = \"a\"\nassistant_hides = \"payroll, patients.ssn\"\nhidden = \"notes\"\n[[connection]]\nid = \"b\"\nassistant_hides = [\"payroll\", \"patients.ssn\"]\n") catch { _ => [] }
+    assert list.len() == 2
+    assert std.text.join(list[0].kept_from, "|") == "payroll|patients.ssn"
+    assert std.text.join(list[1].kept_from, "|") == "payroll|patients.ssn"
+    assert std.text.join(list[0].hidden, "|") == "notes"
 }

@@ -23,6 +23,12 @@ Then ask it to add a connection. BloodQL opens the filled in form, and you type 
 
 The lock beside the name of a connection has three levels. Careful asks once before rows are copied. Paranoid hides personal data until you ask for it, wants the name of the connection before anything is changed, copied or exported, and locks after five minutes. Every part can be set by itself under All protection settings. What was copied or exported is listed in Settings under Safety. Agents follow the same rules, and can only protect a database more by themselves.
 
+## Asking the assistant
+
+Press `Cmd J`, or `Ctrl J` on Linux. Choose a model in Settings under Assistant, from Anthropic, OpenAI, Ollama or any server that speaks like OpenAI. You bring your own key, and it stays in your keyring. Without a model it still answers where a column is and how two tables connect.
+
+It sees the names and types of tables, and no rows unless the connection allows it. That choice, and the tables and columns it must never hear about, are in the connection under Safety. The eye above the conversation shows every request word for word. SQL it writes opens as a query and never runs by itself.
+
 What we are building is in [docs/PRD.md](docs/PRD.md).
 
 Setup fetches Blood 0.0.19 into the project folder, so you do not install it yourself.

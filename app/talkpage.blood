@@ -1,0 +1,868 @@
+/// How the assistant looks. The conversation is broken into lines once, and only those in view are drawn.
+namespace bloodql
+
+const ASK_LEAST: f32 = 340.0
+const ASK_MOST: f32 = 720.0
+priv const PAD: f32 = 16.0
+priv const TALK_LINE: f32 = 20.0
+priv const CARD_LINE: f32 = 18.0
+priv const TEXT: f64 = 13.5
+priv const CARD_LINES: u64 = 14
+priv const HEAD: f32 = 48.0
+
+@derive(Copy, Eq)
+enum AskInk { Plain, Strong, Mono, Link, Missing }
+
+@derive(Eq)
+struct AskBit { text: str, how: AskInk, before: f32 = 0.0, w: f32 = 0.0 }
+
+enum AskWhat {
+    Gap
+    Asked { bits: Vec<AskBit>, first: bool, last: bool }
+    Along { title: str, last: bool }
+    Words { mark: str, first: bool, bits: Vec<AskBit> }
+    Code { text: str }
+    Did { text: str }
+    Card { turn: u64, call: u64, title: str, lines: Vec<str>, more: u64, board: bool, sure: bool }
+    Written { text: str, lines: Vec<str>, more: u64 }
+    Permit { why: str, lines: Vec<str>, more: u64, always: bool }
+    Working { text: str }
+    Trouble { text: str, again: bool, set: bool }
+    Foot { turn: u64, tables: bool }
+}
+
+pub struct AskRow { h: f32, what: AskWhat }
+
+/// How much of the window the work has, beside the assistant.
+fn work_w(s: State) -> f32 { s.win.w - (if asker_shows(s) && !asker_floats(s) { asker_w(s) + EDGE } else { 0.0 }) }
+
+fn asker_shows(s: State) -> bool { s.asker.open && !(s.boards.wall && s.screen == .Boards) && s.door is .None }
+
+fn asker_w(s: State) -> f32 { std.num.max<f32>(std.num.min<f32>(std.num.min<f32>(s.prefs.assistant_wide.to_f32(), s.win.w * 0.5), ASK_MOST), std.num.min<f32>(ASK_LEAST, s.win.w - RAIL_W - EDGE)) }
+
+/// In a narrow window it lies over the work, which would have no room left beside it.
+fn asker_floats(s: State) -> bool { s.win.w - asker_w(s) < 820.0 }
+
+priv fn weight_of(how: AskInk) -> u64 { match how { .Strong => 1, .Plain => 0, _ => 3 } }
+
+priv fn points_of(how: AskInk) -> f64 { match how { .Plain | .Strong => TEXT, _ => 12.5 } }
+
+priv fn wide_of(text: str, how: AskInk) -> f64 { bloodql.board.text_width(text, points_of(how), weight_of(how)) }
+
+/// Words in lines no wider than the room. Names between ` are looked up, and ** makes words stronger.
+fn lay_words(d: bloodql.diagram.Diagram, text: str, room: f64, strong: bool) -> Vec<Vec<AskBit>> {
+    let out: Vec<Vec<AskBit>> = []
+    let line: Vec<AskBit> = []
+    let x = 0.0f64
+    let bold = strong
+    let apart = false
+    let space = wide_of(" ", .Plain)
+    for (part, code) in bloodql.asking.spans(text) {
+        let units: Vec<(str, AskInk, bool)> = []
+        if code {
+            let how: AskInk = match bloodql.asking.look_up(d, part) { .Table { .. } | .Column { .. } => .Link, .Missing => .Missing, .Nothing => .Mono }
+            units.push((part.clone(), how, apart))
+            apart = false
+        } else {
+            let thick = std.text.split(part, "**")
+            for k in 0..thick.len() {
+                if k > 0 { bold = !bold }
+                for (j, word) in listed_words(thick[k]) {
+                    if j > 0 { apart = true }
+                    if word == "" { continue }
+                    units.push((word.clone(), if bold { .Strong } else { .Plain }, apart))
+                    apart = false
+                }
+            }
+        }
+        for (word, how, gap) in units {
+            let rest = word.clone()
+            loop {
+                let w = wide_of(rest, how)
+                let before = if gap && line.len() > 0 { space } else { 0.0f64 }
+                if x + before + w <= room || (line.len() == 0 && rest.len() <= 1) {
+                    let last = line.len()
+                    // Words that look the same are one piece, which is less to draw.
+                    if last > 0 && line[last - 1].how == how && how != .Link && how != .Missing && (before > 0.0 || gap == false) {
+                        line[last - 1].text.push("${if before > 0.0 { " " } else { "" }}$rest")
+                        line[last - 1].w += (before + w).to_f32()
+                    } else { line.push(AskBit { text: rest.clone(), how, before: before.to_f32(), w: w.to_f32() }) }
+                    x += before + w
+                    break
+                }
+                if line.len() > 0 { out.push(std.mem.replace(mut line, Vec.new())); x = 0.0; continue }
+                // A word that is wider than everything is broken where the line ends.
+                let end = rest.len()
+                while end > 1 && wide_of(rest[0..end].clone(), how) > room { end = bloodql.editor.prev(rest, end) }
+                if end == 0 { end = bloodql.editor.next(rest, 0) }
+                let head = rest[0..end].clone()
+                out.push([AskBit { w: wide_of(head, how).to_f32(), text: move head, how }])
+                rest = rest[end..rest.len()].clone()
+            }
+        }
+    }
+    if line.len() > 0 { out.push(move line) }
+    out
+}
+
+priv fn listed_words(text: str) -> Vec<(u64, str)> { let out: Vec<(u64, str)> = []; for one in std.text.split(text, " ") { out.push((out.len(), one.clone())) }; out }
+
+/// The first lines of a statement as they fit in a card, and how many are left out. One that is too wide is laid out again.
+priv fn card_lines(s: State, sql: str, letters: u64) -> (Vec<str>, u64) {
+    let text = std.text.trim(sql).clone()
+    let wide = false
+    for one in std.text.split(text, "\n") { if one.len() > letters { wide = true } }
+    if wide {
+        let style = tidy_style(s)
+        style.wide = std.num.max<u64>(letters, 24)
+        text = bloodql.tidy.laid(text, style)
+    }
+    let all: Vec<str> = []
+    for one in std.text.split(text, "\n") {
+        let rest = std.text.replace(one, "\t", "  ")
+        // What still does not fit goes on below.
+        while bloodql.editor.letters(rest, 0, rest.len()) > letters && letters > 8 {
+            let end = bloodql.editor.along(rest, 0, letters)
+            all.push(rest[0..end].clone())
+            rest = "    ${rest[end..rest.len()]}"
+        }
+        all.push(move rest)
+    }
+    let more = if all.len() > CARD_LINES + 1 { all.len() - CARD_LINES } else { 0u64 }
+    if more > 0 { all.truncate(CARD_LINES) }
+    (all, more)
+}
+
+/// What the model looked at, in a few words.
+priv fn did_text(c: bloodql.asking.Call) -> str {
+    match c.name {
+        "search_schema" => "Searched for ${bloodql.asking.arg(c.args, "text")}"
+        "describe_tables" => "Looked at ${bloodql.asking.arg(c.args, "tables")}"
+        "find_path" => "Looked for the way from ${bloodql.asking.arg(c.args, "from")} to ${bloodql.asking.arg(c.args, "to")}"
+        "measure_schema" => if bloodql.asking.arg(c.args, "about") == "unused" { "Asked what is never used" } else { "Asked for the sizes" }
+        "explain_query" => "Read the plan of a query"
+        "read_rows" => match c.result {
+            .None => "Wanted to read rows"
+            .Some(got) => if !c.wrong { "Read rows" } else if std.text.starts_with(got, "The person said no") { "Wanted to read rows, and you said no" } else if std.text.starts_with(got, "The person does not") { "Wanted to read rows, which is off for this connection" } else { "Tried to read rows" }
+        }
+        "board_guide" => "Read how boards are written"
+        "show_query" => "Corrected a query"
+        "show_board" => "Corrected a board"
+        _ => c.name.clone()
+    }
+}
+
+/// Works out the lines again when something changed.
+fn lay_asker(mut s: State) {
+    if !asker_shows(s) { return }
+    let w = asker_w(s)
+    if s.asker.made != .Some((s.asker.changes, w)) {
+        s.asker.made = .Some((s.asker.changes, w))
+        s.asker.rows = asker_rows(s, w - PAD * 2.0 - 2.0)
+        s.asker.settled = s.asker.rows.len()
+        s.asker.drawn = s.asker.heard + 1
+    }
+    if s.asker.drawn != s.asker.heard {
+        // What was said before stays as it is, however long it is.
+        s.asker.drawn = s.asker.heard
+        let last = last_rows(s, w - PAD * 2.0 - 2.0)
+        s.asker.rows.truncate(s.asker.settled)
+        for r in last { s.asker.rows.push(r.clone()) }
+        s.asker.tall = 24.0
+        for r in s.asker.rows { s.asker.tall += r.h }
+    }
+    let most = std.num.max<f32>(s.asker.tall - asker_room(s), 0.0)
+    if s.asker.follows || s.asker.y > most { s.asker.y = most }
+}
+
+/// How tall the conversation can be, above the field.
+priv fn asker_room(s: State) -> f32 { s.win.h - top_h() - EDGE - HEAD - 2.0 - words_h(s) }
+
+priv fn asker_rows(s: State, room: f32) -> Vec<AskRow> {
+    let out: Vec<AskRow> = []
+    let d: view bloodql.diagram.Diagram = s.map.whole
+    let wide = room.to_f64()
+    let letters = ((room - 28.0) / 7.2).to_u64()
+    let turns: view Vec<bloodql.asking.Turn> = s.asker.talk.turns
+    for i in 0..turns.len() {
+        let t: view bloodql.asking.Turn = turns[i]
+        if t.asks {
+            if i > 0 { out.push(AskRow { h: 14.0, what: .Gap }) }
+            for k in 0..t.extras.len() { out.push(AskRow { h: 28.0, what: .Along { title: t.extras[k].title.clone(), last: false } }) }
+            let lines: Vec<Vec<AskBit>> = []
+            for para in std.text.split(t.text, "\n") {
+                let some = lay_words(d, para, wide - 24.0, false)
+                if some.len() == 0 { lines.push([]) }
+                for one in some { lines.push(one.clone()) }
+            }
+            for k in 0..lines.len() { out.push(AskRow { h: TALK_LINE + (if k == 0 { 8.0 } else { 0.0 }) + (if k + 1 == lines.len() { 8.0 } else { 0.0 }), what: .Asked { bits: lines[k].clone(), first: k == 0, last: k + 1 == lines.len() } }) }
+            out.push(AskRow { h: 14.0, what: .Gap })
+            continue
+        }
+        add_turn(s, t, i, room, letters, mut out)
+        // The end of an answer has what can be done with it.
+        let ends = i + 1 == turns.len() || turns[i + 1].asks
+        if ends && !(i + 1 == turns.len() && (asker_busy(s) || s.asker.allow is .Some(_))) {
+            let why = bloodql.asking.stop_text(t.stop, t.model)
+            if why != "" { out.push(AskRow { h: 28.0, what: .Did { text: move why } }) }
+            if t.said() != "" && t.stop != "broken" { out.push(AskRow { h: 34.0, what: .Foot { turn: i, tables: asker_tables(s, i).len() > 0 } }) }
+        }
+    }
+    out
+}
+
+/// What arrives right now, and what went wrong.
+priv fn last_rows(s: State, room: f32) -> Vec<AskRow> {
+    let out: Vec<AskRow> = []
+    let wide = room.to_f64()
+    let letters = ((room - 28.0) / 7.2).to_u64()
+    let turns: view Vec<bloodql.asking.Turn> = s.asker.talk.turns
+    if s.asker.hearing is .Some(h) { let t = h.turn(false); add_turn(s, t, turns.len(), room, letters, mut out) }
+    if asker_busy(s) { out.push(AskRow { h: 28.0, what: .Working { text: working_text(s) } }) }
+    if s.asker.problem != "" {
+        let set = !asks_model(s).ready()
+        for one in bloodql.board.wrapped(s.asker.problem, wide, TEXT, 0) { out.push(AskRow { h: TALK_LINE, what: .Trouble { text: one.clone(), again: false, set: false } }) }
+        if set || turns.len() > 0 && s.asker.talk.turns[turns.len() - 1].stop != "" || turns.len() > 0 && turns[turns.len() - 1].asks { out.push(AskRow { h: 46.0, what: .Trouble { text: "", again: !set, set } }) }
+    }
+    out
+}
+
+priv fn working_text(s: State) -> str {
+    if s.asker.wants_map { return "Reading the schema" }
+    if s.asker.errand is .Some(e) { return match e.name { "show_query" | "show_board" => "Checking the SQL", "read_rows" => "Reading rows", "explain_query" => "Reading the plan", _ => "Looking at the schema" } }
+    if s.asker.hearing is .Some(h) { if h.busy_with() is .Some(name) { return match name { "show_query" => "Writing a query", "show_board" => "Writing a board", "text" => "Answering", _ => "Thinking" } } }
+    "Thinking"
+}
+
+/// The lines of one answer.
+priv fn add_turn(s: State, t: bloodql.asking.Turn, at: u64, room: f32, letters: u64, mut out: Vec<AskRow>) {
+    let d: view bloodql.diagram.Diagram = s.map.whole
+    for b in t.bits {
+        if b.text != "" { add_text(s, d, b.text, room, letters, mut out) }
+        let .Some(k) = b.call else { continue }
+        let c: view bloodql.asking.Call = t.calls[k]
+        let shows = c.name == "show_query" || c.name == "show_board"
+        if s.asker.allow == .Some(k) && at + 1 == s.asker.talk.turns.len() {
+            let (lines, more) = card_lines(s, bloodql.asking.arg(c.args, "sql"), letters)
+            let why = bloodql.asking.arg(c.args, "why")
+            let always = match s.current { .Some(one) => one.level() != .Paranoid && one.id != "", .None => false }
+            let head = bloodql.board.wrapped(why, (room - 28.0).to_f64(), 13.0, 0).len()
+            out.push(AskRow { h: 40.0 + head.to_f32() * TALK_LINE + card_h(lines.len(), more) + 64.0, what: .Permit { why, lines, more, always } })
+        } else if shows && c.result is .None { continue } else if shows && !c.wrong {
+            let board = c.name == "show_board"
+            let (lines, more) = card_lines(s, bloodql.asking.arg(c.args, if board { "code" } else { "sql" }), letters)
+            if board { more = 0; lines = [] }
+            if out.len() > 0 { if out[out.len() - 1].what is .Did { .. } { out.push(AskRow { h: 5.0, what: .Gap }) } }
+            let title = bloodql.asking.arg(c.args, "title")
+            out.push(AskRow { h: (if board { 0.0 } else { card_h(lines.len(), more) }) + 40.0 + 46.0 + 12.0, what: .Card { turn: at, call: k, title, lines, more, board, sure: (c.result ?? "") != UNSURE } })
+        } else { out.push(AskRow { h: 24.0, what: .Did { text: bloodql.board.fit(did_text(c), room.to_f64() - 4.0, 12.5, 0) } }) }
+    }
+}
+
+priv fn card_h(lines: u64, more: u64) -> f32 { (lines + (if more > 0 { 1 } else { 0 })).to_f32() * CARD_LINE + 4.0 }
+
+/// How far the words of a list stand in.
+priv fn mark_w(mark: str) -> f32 { if mark == "" { 0.0 } else if mark.len() < 3 { 18.0 } else { 10.0 + mark.len().to_f32() * 6.0 } }
+
+/// Paragraphs, lists and code of an answer.
+priv fn add_text(s: State, d: bloodql.diagram.Diagram, text: str, room: f32, letters: u64, mut out: Vec<AskRow>) {
+    let code: Option<str> = .None
+    if out.len() > 0 { if out[out.len() - 1].what is .Did { .. } { out.push(AskRow { h: 7.0, what: .Gap }) } }
+    let sql = false
+    let gap = false
+    for line in std.text.split(std.text.trim(text), "\n") {
+        let bare = std.text.trim(line)
+        if std.text.starts_with(bare, "```") {
+            if code is .Some(all) {
+                let whole = all.clone()
+                if out.len() > 0 { out.push(AskRow { h: 8.0, what: .Gap }) }
+                if sql {
+                    let (lines, more) = card_lines(s, whole, letters)
+                    out.push(AskRow { h: card_h(lines.len(), more) + 10.0 + 46.0 + 12.0, what: .Written { text: move whole, lines, more } })
+                } else { for one in std.text.split(whole, "\n") { out.push(AskRow { h: CARD_LINE, what: .Code { text: one.clone() } }) } }
+                code = .None
+                gap = false
+            } else { code = .Some(""); sql = std.text.lower(bare) == "```sql" || std.text.lower(bare) == "```postgresql" }
+            continue
+        }
+        if code is .Some(all) { code = .Some(if all == "" { line.clone() } else { "$all\n$line" }); continue }
+        if bare == "" { gap = out.len() > 0; continue }
+        let mark = ""
+        let rest = bare.clone()
+        let strong = false
+        if std.text.starts_with(bare, "- ") || std.text.starts_with(bare, "* ") { mark = "•"; rest = bare[2..bare.len()].clone() } else if std.text.starts_with(bare, "#") {
+            while std.text.starts_with(rest, "#") { rest = rest[1..rest.len()].clone() }
+            rest = std.text.trim(rest).clone()
+            strong = true
+        } else {
+            let n = 0u64
+            while n < bare.len() && bare.byte(n) >= '0' && bare.byte(n) <= '9' { n += 1 }
+            if n > 0 && n < 4 && n + 1 < bare.len() && bare.byte(n) == '.' && bare.byte(n + 1) == ' ' { mark = bare[0..n + 1].clone(); rest = bare[n + 2..bare.len()].clone() }
+        }
+        if gap { out.push(AskRow { h: 9.0, what: .Gap }); gap = false }
+        let lines = lay_words(d, rest, (room - mark_w(mark)).to_f64(), strong)
+        for k in 0..lines.len() { out.push(AskRow { h: TALK_LINE, what: .Words { mark: mark.clone(), first: k == 0, bits: lines[k].clone() } }) }
+    }
+    // Code that still arrives shows as it is.
+    if code is .Some(all) { for one in std.text.split(all, "\n") { out.push(AskRow { h: CARD_LINE, what: .Code { text: one.clone() } }) } }
+    out.push(AskRow { h: 8.0, what: .Gap })
+}
+
+// ---- Drawing ----
+
+priv fn bits_row(bits: [AskBit], t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let plain = ink(mut v, 13.5, bloodql.theme.SANS, t.ink)
+    let strong = ink(mut v, 13.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let link = ink(mut v, 12.5, bloodql.theme.MONO, t.blue)
+    let missing = ink(mut v, 12.5, bloodql.theme.MONO, t.red)
+    let go = v.style(ui.Style { hover_bg: .Some(t.on), radius: 4.0, cursor: .Some(.Pointer) })
+    for i in 0..bits.len {
+        let b: view AskBit = bits[i]
+        if b.before > 0.0 { v.spacer("before$i", fixed(b.before), fixed(1.0)) }
+        // A hair more room, so rounding never cuts a letter.
+        match b.how {
+            .Link => v.row_at("link", i, ui.Box { w: fixed(b.w), h: fixed(18.0), align: .Center, style: go }) { mut v => v.on_click(.Talk(.Go(b.text.clone()))); v.text("t", b.text, link) }
+            _ => v.row_at("bit", i, ui.Box { w: fixed(b.w), h: fixed(18.0), align: .Center }) { mut v => v.text("t", b.text, match b.how { .Strong => strong, .Mono => mono, .Missing => missing, _ => plain }) }
+        }
+        if b.how == .Missing { tip_input(mut v, .Title, "", false) }
+    }
+}
+
+/// Lines of SQL in their colours.
+priv fn code_lines(lines: [str], more: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(12.0, bloodql.theme.MONO)
+    let word = v.style(ui.Style { color: .Some(t.word), font })
+    let quote = v.style(ui.Style { color: .Some(t.quote), font })
+    let digits = v.style(ui.Style { color: .Some(t.number), font })
+    let plain = v.style(ui.Style { color: .Some(t.ink), font })
+    let quiet = v.style(ui.Style { color: .Some(t.dim), font })
+    let rest = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    for n in 0..lines.len {
+        v.row_at("line", n, ui.Box { h: fixed(CARD_LINE), align: .Center }) { mut v =>
+            let i = 0u64
+            while i < lines[n].len() {
+                let p = bloodql.editor.piece(lines[n], i)
+                v.text("at$i", lines[n][p.from..p.to], match p.part { .Keyword => word, .Text => quote, .Number => digits, .Comment => quiet, _ => plain })
+                i = p.to
+            }
+        }
+    }
+    if more > 0 { v.row("more", ui.Box { h: fixed(CARD_LINE), align: .Center }) { mut v => v.text("text", "and ${how_many(more, "more line", "more lines")}", rest) } }
+}
+
+priv fn ask_row(s: State, r: AskRow, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 13.5, bloodql.theme.SANS, t.red)
+    let title_look = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let mono = ink(mut v, 12.0, bloodql.theme.MONO, t.ink)
+    let card = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 8.0, clip_children: true })
+    match r.what {
+        .Gap => ()
+        .Along { title, .. } => v.row("along", ui.Box { h: fixed(24.0), align: .Center, gap: 6.0 }) { mut v =>
+            bloodql.icons.draw(mut v, "icon", .Query, 13.0, t.dim)
+            v.text("title", title, dim)
+        }
+        .Asked { bits, first, last } => {
+            // One box behind all its lines, drawn in pieces so that only those in view are there.
+            let back = v.style(ui.Style { bg: .Some(t.on), radius: if first || last { 9.0 } else { 0.0 } })
+            let square = v.style(ui.Style { bg: .Some(t.on) })
+            v.stack("asked", ui.Box { h: fixed(r.h) }) { mut v =>
+                v.rect("back", ui.Box { h: .Fill, style: back })
+                if first && !last { v.col("lower", ui.Box { h: .Fill, justify: .End }) { mut v => v.rect("part", ui.Box { h: fixed(r.h - 10.0), style: square }) } }
+                if last && !first { v.rect("upper", ui.Box { h: fixed(r.h - 10.0), style: square }) }
+                v.row("bits", ui.Box { h: .Fill, pad: ui.Insets { left: 12.0, top: if first { 8.0 } else { 0.0 }, right: 12.0, bottom: if last { 8.0 } else { 0.0 } }, align: .Center }) { mut v => bits_row(bits, t, mut v) }
+            }
+        }
+        .Words { mark, first, bits } => v.row("words", ui.Box { h: fixed(TALK_LINE), align: .Center }) { mut v =>
+            if mark != "" { v.row("mark", ui.Box { w: fixed(mark_w(mark)), h: .Fill, align: .Center }) { mut v => if first { v.text("t", mark, mid) } } }
+            bits_row(bits, t, mut v)
+        }
+        .Code { text } => v.row("code", ui.Box { h: fixed(CARD_LINE), align: .Center }) { mut v => v.text("t", text, mono) }
+        .Did { text } => v.row("did", ui.Box { h: fixed(r.h), align: .Center }) { mut v => v.text("t", text, dim) }
+        .Working { text } => v.row("working", ui.Box { h: fixed(r.h), align: .Center, gap: 8.0 }) { mut v =>
+            for k in 0..3 {
+                let light = (s.asker.step + 2 - k) % 6 < 2
+                v.rect("dot$k", ui.Box { w: fixed(4.0), h: fixed(4.0), style: v.style(ui.Style { bg: .Some(if light { t.mid } else { t.edge }), radius: 2.0 }) })
+            }
+            v.text("t", text, dim)
+        }
+        .Trouble { text, again, set } => v.row("trouble", ui.Box { h: fixed(r.h), align: .Center, gap: 8.0 }) { mut v =>
+            if text != "" { v.text("t", text, red) }
+            if again { button(mut v, t, "again", "Try again", false, .Talk(.Again)) }
+            if again { word_button(mut v, t, "settings", "Settings", .Talk(.Set)) }
+            if set { button(mut v, t, "set", "Choose a model", false, .Talk(.Set)) }
+        }
+        .Card { turn, call, title, lines, more, board, sure } => v.col("card", ui.Box { h: fixed(r.h - 12.0), style: card, pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+            v.row("head", ui.Box { h: fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+                bloodql.icons.draw(mut v, "icon", if board { .Board } else { .Query }, 14.0, t.mid)
+                v.row("name", ui.Box { h: fixed(18.0), align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("t", bloodql.board.fit(title, (w - (if sure { 52.0 } else { 140.0 })).to_f64(), 13.0, 1), title_look) }
+                if !sure { v.text("unsure", "Not checked", dim) }
+            }
+            if !board { v.col("sql", ui.Box { h: fixed(card_h(lines.len(), more)) }) { mut v => code_lines(lines, more, t, mut v) } }
+            v.row("does", ui.Box { h: fixed(46.0), align: .Center, gap: 8.0 }) { mut v =>
+                button(mut v, t, "open", if board { "Open the board" } else { "Open as a query" }, false, .Talk(.Take { turn, call }))
+                if board && s.screen == .Boards && s.boards.name != "" && !s.boards.choosing || !board && s.screen == .Queries && std.text.trim(s.code.text) != "" { word_button(mut v, t, "replace", if board { "Replace this board" } else { "Replace this query" }, .Talk(.Replace { turn, call })) }
+                word_button(mut v, t, "copy", "Copy", .Talk(.CopySql { turn, call }))
+            }
+        }
+        .Written { text, lines, more } => v.col("written", ui.Box { h: fixed(r.h - 12.0), style: card, pad: ui.Insets { left: 13.0, top: 10.0, right: 13.0, bottom: 0.0 } }) { mut v =>
+            v.col("sql", ui.Box { h: fixed(card_h(lines.len(), more)) }) { mut v => code_lines(lines, more, t, mut v) }
+            v.row("does", ui.Box { h: fixed(46.0), align: .Center, gap: 8.0 }) { mut v =>
+                button(mut v, t, "open", "Open as a query", false, .Talk(.OpenText(text.clone())))
+                word_button(mut v, t, "copy", "Copy", .Talk(.CopyText(text.clone())))
+            }
+        }
+        .Permit { why, lines, more, always } => v.col("permit", ui.Box { h: fixed(r.h - 6.0), style: v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.edge), border_w: 1.0, radius: 8.0, clip_children: true }), pad: ui.Insets.xy(13.0, 0.0) }) { mut v =>
+            v.row("head", ui.Box { h: fixed(38.0), align: .Center }) { mut v => v.text("t", "May it read these rows?", title_look) }
+            v.col("why", ui.Box { h: .Hug }) { mut v => for (k, one) in listed_lines(why, w - 28.0) { v.row_at("line", k, ui.Box { h: fixed(TALK_LINE), align: .Center }) { mut v => v.text("t", one, mid) } } }
+            v.spacer("gap", fixed(1.0), fixed(8.0))
+            v.col("sql", ui.Box { h: fixed(card_h(lines.len(), more)) }) { mut v => code_lines(lines, more, t, mut v) }
+            v.row("does", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                button(mut v, t, "once", "Allow once", true, .Talk(.Answered(1)))
+                button(mut v, t, "no", "No", false, .Talk(.Answered(0)))
+                if always { word_button(mut v, t, "always", "Always here", .Talk(.Answered(2))) }
+            }
+        }
+        .Foot { turn, tables } => v.row("foot", ui.Box { h: fixed(r.h), align: .Center, gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+            v.spacer("out", fixed(0.0), fixed(1.0))
+            word_button(mut v, t, "copy", "Copy", .Talk(.Copy(turn)))
+            if tables { word_button(mut v, t, "light", "Show in the diagram", .Talk(.Light(turn))) }
+        }
+    }
+}
+
+priv fn listed_lines(text: str, room: f32) -> Vec<(u64, str)> { let out: Vec<(u64, str)> = []; for one in bloodql.board.wrapped(text, room.to_f64(), 13.0, 0) { out.push((out.len(), one.clone())) }; out }
+
+/// The panel. Its place in the window depends on how much room there is.
+fn asker_panel(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let w = asker_w(s)
+    let floats = asker_floats(s)
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(if floats { t.edge } else { t.line }), border_w: 1.0, radius: 6.0, clip_children: true, cursor: .Some(.Default) })
+    v.col("asker", ui.Box { w: fixed(w), h: .Fill, style: panel }) { mut v =>
+        if floats { v.on_click(.Nothing) }
+        asker_head(s, w, t, mut v)
+        rule(mut v, "line", t.line)
+        match s.asker.face {
+            .Talk => if s.asker.talk.turns.len() == 0 && s.asker.problem == "" { asker_empty(s, w, t, mut v) } else { asker_talk(s, w, t, mut v) }
+            .Past => asker_list(s, w, t, mut v)
+            .Sent => asker_log(s, w, t, mut v)
+        }
+        if s.asker.face == .Talk { asker_field(s, w, t, mut v) }
+    }
+}
+
+priv fn head_icon(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, icon: bloodql.icons.Icon, lit: bool, tip: str, move does: AskDo) {
+    let look = v.style(if lit { ui.Style { bg: .Some(t.on), radius: 5.0 } } else { ui.Style { hover_bg: .Some(t.hover), radius: 5.0 } })
+    v.row(key, ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(.Talk(does.clone()))
+        bloodql.icons.draw(mut v, "icon", icon, 14.0, if lit { t.ink } else { t.mid })
+    }
+    say_input(mut v, tip)
+}
+
+priv fn asker_head(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let title = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let talk: view bloodql.asking.Talk = s.asker.talk
+    let count = 1.0f32 + (if talk.turns.len() > 0 { 1.0 } else { 0.0 }) + (if talk.sent.len() > 0 { 1.0 } else { 0.0 }) + 1.0
+    let name = match s.asker.face { .Past => "Earlier conversations", .Sent => "What was sent", _ => if talk.title == "" { "Assistant" } else { talk.title.clone() } }
+    v.row("head", ui.Box { h: fixed(HEAD), align: .Center, gap: 2.0, pad: ui.Insets { left: PAD, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+        v.row("name", ui.Box { h: fixed(20.0), align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("t", bloodql.board.fit(name, (w - PAD - 20.0 - count * 30.0).to_f64(), 14.0, 2), title) }
+        if talk.turns.len() > 0 { head_icon(mut v, t, "new", .Plus, false, "New conversation", .Fresh) }
+        if talk.sent.len() > 0 { head_icon(mut v, t, "sent", .Eye, s.asker.face == .Sent, "What was sent", .Face(if s.asker.face == .Sent { .Talk } else { .Sent })) }
+        head_icon(mut v, t, "past", .Clock, s.asker.face == .Past, "Earlier conversations", .Face(if s.asker.face == .Past { .Talk } else { .Past }))
+        head_icon(mut v, t, "close", .Close, false, "Close", .Toggle)
+    }
+}
+
+/// Says what a button without words does, while the pointer rests on it.
+fn say_input(mut v: ui.View<Msg>, text: str) {
+    v.on_input { move e => match e.kind {
+        .Move => .Send(.Tip(.Some(Tip { text: text.clone(), x: e.rect.x - 8.0, y: e.rect.y + e.rect.h + 6.0 })))
+        .Leave => .Send(.Tip(.None))
+        _ => .Pass
+    } }
+}
+
+/// What to ask, with the names of this very database.
+fn asker_ideas(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    let d: view bloodql.diagram.Diagram = s.map.whole
+    let hidden = asker_hides(s)
+    if d.nodes.len() == 0 { return out }
+    let ties: Vec<u64> = []
+    for _n in d.nodes { ties.push(0) }
+    for l in d.links { if l.from != l.to { ties[l.from] += 1; ties[l.to] += 1 } }
+    let hub: Option<u64> = .None
+    for i in 0..d.nodes.len() {
+        if bloodql.asking.hides_table(hidden, d.nodes[i].schema, d.nodes[i].name) { continue }
+        if hub is .Some(h) { if ties[i] > ties[h] { hub = .Some(i) } } else { hub = .Some(i) }
+    }
+    let .Some(h) = hub else { return out }
+    let name = bloodql.asking.short(d.nodes[h])
+    // The one that is furthest away makes the best question.
+    let far: Option<u64> = .None
+    let steps = 0u64
+    for i in 0..std.num.min<u64>(d.nodes.len(), 400) {
+        if i == h || ties[i] == 0 || bloodql.asking.hides_table(hidden, d.nodes[i].schema, d.nodes[i].name) { continue }
+        if bloodql.asking.path(d, h, i) is .Some(way) { if way.len() > steps && way.len() <= 3 { steps = way.len(); far = .Some(i) } }
+    }
+    if far is .Some(i) { out.push("How are $name and ${bloodql.asking.short(d.nodes[i])} connected?") }
+    out.push("What is in $name?")
+    if !asker_ready(s) { let some = false; for o in s.has.objects { if o.rows is .Some(_) { some = true } }; if some { out.push("Which tables are the largest?") }; return out }
+    out.push("Which tables take the most room?")
+    if kind_of(s) == .Postgres || kind_of(s) == .MySql { out.push("Which indexes are never used?") }
+    if s.screen == .Boards { out.push("Build a board about $name") } else { out.push("How many $name were added each week this year?") }
+    out
+}
+
+priv fn asker_empty(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let title = ink(mut v, 15.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let body = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(13.0, bloodql.theme.SANS, .Center) })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), border: .Some(t.line), border_w: 1.0, radius: 7.0, pad: ui.Insets.xy(12.0, 0.0), cursor: .Some(.Pointer) })
+    let text = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let m = asks_model(s)
+    let off = m.ready() && asker_may(s) == .Nothing
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        if s.prefs.mascot && s.win.h > 620.0 { bloodql.mascot.draw(mut v, "mascot", .Hello, 72.0) }
+        v.text("title", match s.current { .Some(c) => "Ask about ${bloodql.board.fit(c.name, (w - 140.0).to_f64(), 15.0, 1)}", .None => "Open a database first" }, title)
+        if s.current is .Some(_) {
+            if !asker_ready(s) {
+                v.text_box("body", "Questions about names and links are answered on this computer. ${if off { "Everything else is off for this connection." } else { "Everything else takes a model of your choice." }}", fixed(w - PAD * 2.0 - 20.0), .Hug, body)
+            }
+            v.spacer("gap", fixed(1.0), fixed(6.0))
+            let ideas = asker_ideas(s)
+            for i in 0..ideas.len() {
+                v.row_at("idea", i, ui.Box { h: fixed(36.0), align: .Center, style: row }) { mut v =>
+                    v.on_click(.Talk(.Say(ideas[i].clone())))
+                    v.text("t", bloodql.board.fit(ideas[i], (w - PAD * 2.0 - 28.0).to_f64(), 13.0, 0), text)
+                }
+            }
+            if !asker_ready(s) { v.spacer("gap-2", fixed(1.0), fixed(4.0)); if off { button(mut v, t, "allow", "Change that", false, .Talk(.Allow)) } else { button(mut v, t, "set", "Choose a model", false, .Talk(.Set)) } }
+        }
+    }
+}
+
+priv fn asker_talk(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let room = asker_room(s)
+    let inner = w - PAD * 2.0 - 2.0
+    let y = s.asker.y
+    v.stack("talk", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.col("lines", ui.Box { h: .Fill }) { mut v =>
+            let top = 12.0f32
+            let first = true
+            for i in 0..s.asker.rows.len() {
+                let r: view AskRow = s.asker.rows[i]
+                let end = top + r.h
+                if end <= y { top = end; continue }
+                if top >= y + room { break }
+                // The first one may stick out at the top, so it hangs from the end of a shorter box.
+                let cut = if top < y { y - top } else { 0.0f32 }
+                if first && top > y { v.spacer("start", fixed(1.0), fixed(top - y)) }
+                first = false
+                v.col_at("row", i, ui.Box { h: fixed(r.h - cut), justify: .End, pad: ui.Insets { left: if r.what is .Foot { .. } { PAD - 8.0 } else { PAD }, top: 0.0, right: PAD, bottom: 0.0 }, style: v.style(ui.Style { clip_children: cut > 0.0 }) }) { mut v =>
+                    v.col("whole", ui.Box { h: fixed(r.h) }) { mut v => ask_row(s, r, inner, t, mut v) }
+                }
+                top = end
+            }
+        }
+        if s.asker.tall > room {
+            let high = std.num.max<f32>(room * room / s.asker.tall, 28.0)
+            let at = (room - high) * y / (s.asker.tall - room)
+            v.row("thumb", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: at, right: 3.0, bottom: 0.0 } }) { mut v =>
+                v.rect("bar", ui.Box { w: fixed(4.0), h: fixed(high), style: v.style(ui.Style { bg: .Some(t.edge), radius: 2.0 }) })
+            }
+        }
+    }
+    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Talk(.Wheel(dy))), .Down { button: .Left, .. } => .Send(.Talk(.Focus)), _ => .Pass } }
+}
+
+// ---- The field ----
+
+/// Where the lines of the question begin and end when it is as wide as the field.
+fn word_lines(text: str, room: f64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from = 0u64
+    loop {
+        let end = bloodql.editor.line_end(text, from)
+        let start = from
+        loop {
+            // As much as fits, and then back to the last space.
+            let at = start
+            let x = 0.0f64
+            let space: Option<u64> = .None
+            while at < end {
+                let next = bloodql.editor.next(text, at)
+                x += bloodql.board.text_width(text[at..next].clone(), TEXT, 0)
+                if x > room && at > start { break }
+                if text.byte(at) == ' ' { space = .Some(next) }
+                at = next
+            }
+            if at >= end { out.push((start, end)); break }
+            let cut = space ?? at
+            out.push((start, cut))
+            start = cut
+        }
+        if end >= text.len() { break }
+        from = end + 1
+    }
+    out
+}
+
+priv fn words_room(s: State) -> f64 { (asker_w(s) - 24.0 - 26.0).to_f64() }
+
+priv fn words_shown(s: State) -> u64 { std.num.min<u64>(std.num.max<u64>(word_lines(s.asker.words.text, words_room(s)).len(), 1), 8) }
+
+/// The field with what goes along and its buttons.
+priv fn words_h(s: State) -> f32 { if s.asker.face != .Talk { 0.0 } else { 12.0 + words_shown(s).to_f32() * TALK_LINE + 20.0 + 38.0 + (s.asker.extras.len().to_f32() * 30.0) + 2.0 } }
+
+/// The line of the caret among those of the question.
+priv fn caret_line(lines: [(u64, u64)], caret: u64) -> u64 { let out = 0u64; for i in 0..lines.len { if lines[i].0 <= caret { out = i } }; out }
+
+priv fn asker_field(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(if s.asker.typing { t.edge } else { t.line }), border_w: 1.0, radius: 9.0, cursor: .Some(.Text), clip_children: true })
+    let text = ink(mut v, 13.5, bloodql.theme.SANS, t.ink)
+    let hint = ink(mut v, 13.5, bloodql.theme.SANS, t.dim)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let quiet = v.style(ui.Style { hover_bg: .Some(t.on), radius: 5.0, pad: ui.Insets.xy(7.0, 0.0), cursor: .Some(.Pointer) })
+    let mark = v.style(ui.Style { bg: .Some(t.mark) })
+    let strength = match s.beat % 8 { 0 => 1.0f32, 1 | 7 => 0.75, 2 | 6 => 0.5, 3 | 5 => 0.25, _ => 0.0 }
+    let caret = v.style(ui.Style { bg: .Some(ui.Color { a: if s.asker.typing { strength } else { 0.0 }, ..t.ink }) })
+    let e: view bloodql.editor.Editor = s.asker.words
+    let lines = word_lines(e.text, words_room(s))
+    let here = caret_line(lines, e.caret)
+    let shown = words_shown(s)
+    let top = if here >= shown { here + 1 - shown } else { 0u64 }
+    let m = asks_model(s)
+    let busy = asker_busy(s)
+    let query = asker_query(s)
+    v.col("field", ui.Box { h: fixed(words_h(s)), pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 12.0 } }) { mut v =>
+        v.col("box", ui.Box { h: .Fill, style: box }) { mut v =>
+            for i in 0..s.asker.extras.len() {
+                v.row_at("extra", i, ui.Box { h: fixed(30.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 12.0, top: 4.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+                    bloodql.icons.draw(mut v, "icon", .Query, 13.0, t.mid)
+                    v.text("title", bloodql.board.fit(s.asker.extras[i].title, (w - 110.0).to_f64(), 12.0, 0), dim)
+                    v.spacer("push", .Fill, fixed(1.0))
+                    v.row("drop", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: quiet }) { mut v => v.on_click(.Talk(.Drop(i))); bloodql.icons.draw(mut v, "icon", .Close, 10.0, t.dim) }
+                }
+            }
+            v.col("words", ui.Box { h: fixed(shown.to_f32() * TALK_LINE + 20.0), pad: ui.Insets { left: 12.0, top: 10.0, right: 12.0, bottom: 10.0 }, style: v.style(ui.Style { clip_children: true, cursor: .Some(.Text) }) }) { mut v =>
+                for n in top..std.num.min<u64>(lines.len(), top + shown) {
+                    let (a, b) = lines[n]
+                    v.stack_at("line", n, ui.Box { h: fixed(TALK_LINE) }) { mut v =>
+                        if e.text == "" { v.row("hint", ui.Box { h: .Fill, align: .Center }) { mut v => v.text("t", if s.asker.talk.turns.len() > 0 { "Ask on" } else { "Ask anything about this database" }, hint) } }
+                        let (from, to) = (std.num.max<u64>(e.from(), a), std.num.min<u64>(e.to(), b))
+                        if from < to { v.row("marked", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                            v.spacer("before", fixed(v.measure_text(e.text[a..from], ui.Font.sized(13.5, bloodql.theme.SANS))), fixed(1.0))
+                            v.rect("mark", ui.Box { w: fixed(v.measure_text(e.text[from..to], ui.Font.sized(13.5, bloodql.theme.SANS))), h: .Fill, style: mark })
+                        } }
+                        v.row("letters", ui.Box { h: .Fill, align: .Center }) { mut v => v.text("t", e.text[a..b], text) }
+                        if n == here { v.row("caret", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                            v.spacer("before", fixed(v.measure_text(e.text[a..e.caret], ui.Font.sized(13.5, bloodql.theme.SANS))), fixed(1.0))
+                            v.rect("bar", ui.Box { w: fixed(1.0), h: fixed(17.0), style: caret })
+                        } }
+                    }
+                }
+            }
+            v.on_input { move i =>
+                let row = top + (std.num.max<f32>(i.y - 10.0, 0.0) / TALK_LINE).to_u64()
+                match i.kind {
+                    .Down { button: .Left, clicks } => .Send(.Talk(.Press { at: place_in(e.text, lines, row, i.x - 12.0), keep: i.mods.shift, clicks }))
+                    .Move => if s.asker.holding { .Send(.Talk(.Press { at: place_in(e.text, lines, row, i.x - 12.0), keep: true, clicks: 1 })) } else { .Pass }
+                    .Up { .. } => .Send(.Talk(.Let))
+                    .Text { text } => .Send(.Talk(.Typed(text.clone())))
+                    .Focus => .Send(.Talk(.Typing(true)))
+                    .Blur => .Send(.Talk(.Typing(false)))
+                    .Key { key, .. } => if words_take(key, i.mods) { .Send(.Talk(.Key { key, mods: i.mods })) } else { .Pass }
+                    _ => .Pass
+                }
+            }
+            v.row("does", ui.Box { h: fixed(36.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 6.0, top: 0.0, right: 6.0, bottom: 4.0 } }) { mut v =>
+                if s.asker.queued { v.row("queued", ui.Box { w: .Hug, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0) }) { mut v => v.text("t", "Goes out after this answer", dim) } } else { v.row("model", ui.Box { w: .Hug, h: fixed(24.0), align: .Center, style: quiet }) { mut v =>
+                    let off = m.ready() && asker_may(s) == .Nothing
+                    v.on_click(.Talk(if off { .Allow } else { .Set }))
+                    v.text("t", bloodql.board.fit(if off { "Off for this connection" } else if m.ready() { m.name.clone() } else { "Choose a model" }, (w - 230.0).to_f64(), 12.0, 0), dim)
+                } }
+                if query is .Some(_) && asker_ready(s) { v.row("query", ui.Box { w: .Hug, h: fixed(24.0), align: .Center, gap: 4.0, style: quiet }) { mut v =>
+                    v.on_click(.Talk(.Attach))
+                    bloodql.icons.draw(mut v, "icon", .Plus, 11.0, t.dim)
+                    v.text("t", if s.screen == .Boards { "Open board" } else { "Open query" }, dim)
+                } }
+                v.spacer("push", .Fill, fixed(1.0))
+                let ready = busy || std.text.trim(e.text) != ""
+                let send = v.style(ui.Style { bg: .Some(if ready { t.ink } else { t.on }), hover_bg: .Some(if ready { t.mid } else { t.on }), radius: 7.0, cursor: .Some(if ready { .Pointer } else { .Default }) })
+                v.row("send", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: send }) { mut v =>
+                    v.on_click(.Talk(if busy { .Stop } else { .Send }))
+                    bloodql.icons.draw(mut v, "icon", if busy { .Stop } else { .Send }, 14.0, if ready { t.bg } else { t.dim })
+                }
+            }
+        }
+    }
+}
+
+/// The byte under the pointer.
+priv fn place_in(text: str, lines: [(u64, u64)], row: u64, x: f32) -> u64 {
+    if lines.len == 0 { return 0 }
+    let (a, b) = lines[std.num.min<u64>(row, lines.len - 1)]
+    let at = a
+    let left = 0.0f64
+    while at < b {
+        let next = bloodql.editor.next(text, at)
+        let w = bloodql.board.text_width(text[at..next].clone(), TEXT, 0)
+        if left + w / 2.0 > x.to_f64() { break }
+        left += w
+        at = next
+    }
+    at
+}
+
+/// Keys the field has a use for. All others go on to the window.
+priv fn words_take(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Enter | .Escape | .Backspace | .Delete | .Home | .End | .Left | .Right | .Up | .Down | .PageUp | .PageDown => true
+        .Space => !mods.cmd && !mods.ctrl
+        .Char { ch } => mods.cmd && (ch == 'a' || ch == 'c' || ch == 'x' || ch == 'v' || ch == 'z' || ch == 'y')
+        _ => false
+    }
+}
+
+/// A key in the field. What it cannot do by itself comes back.
+priv fn words_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> Option<AskDo> {
+    let mac = std.os.macos()
+    let word = if mac { mods.opt } else { mods.cmd || mods.ctrl }
+    let far = mac && mods.cmd
+    let lines = word_lines(s.asker.words.text, words_room(s))
+    let here = caret_line(lines, s.asker.words.caret)
+    let e = s.asker.words.clone()
+    match key {
+        .Enter => { if !mods.shift { return .Some(.Send) }; e.insert("\n") }
+        .Escape => return .Some(if asker_busy(s) || s.asker.allow is .Some(_) { .Stop } else { .Leave })
+        .Space => e.insert(" ")
+        .Backspace => e.backspace(word)
+        .Delete => e.delete(word)
+        .Left => e.go(if far { .LineStart } else if word { .WordLeft } else { .Left }, mods.shift)
+        .Right => e.go(if far { .LineEnd } else if word { .WordRight } else { .Right }, mods.shift)
+        .Home => e.put(if word { 0 } else { lines[here].0 }, mods.shift)
+        .End => { let (a, b) = lines[here]; e.put(if word { e.text.len() } else if here + 1 < lines.len() && b > a && lines[here + 1].0 == b { bloodql.editor.prev(e.text, b) } else { b }, mods.shift) }
+        .PageUp | .PageDown => { asker_wheel(mut s, if key == .PageUp { -300.0 } else { 300.0 }); return .None }
+        .Up | .Down => {
+            let up = key == .Up
+            // An empty field brings the last question back.
+            if up && e.text == "" {
+                for t in s.asker.talk.turns { if t.asks { e = bloodql.editor.of(t.text) } }
+                e.put(e.text.len(), false)
+            } else {
+                let x = bloodql.board.text_width(e.text[lines[here].0..e.caret].clone(), TEXT, 0)
+                if up && here == 0 { e.put(0, mods.shift) } else if !up && here + 1 >= lines.len() { e.put(e.text.len(), mods.shift) } else {
+                    let to = if up { here - 1 } else { here + 1 }
+                    let at = place_in(e.text, lines, to, x.to_f32())
+                    if at == lines[to].1 && to + 1 < lines.len() && lines[to + 1].0 == at && at > lines[to].0 { at = bloodql.editor.prev(e.text, at) }
+                    e.put(at, mods.shift)
+                }
+            }
+        }
+        .Char { ch } => {
+            if ch == 'a' { e.select_all() } else if ch == 'v' { s.asker.paste = true; s.paste = true } else if ch == 'z' { if mods.shift { e.again() } else { e.back() } } else if ch == 'y' { e.again() } else if e.caret != e.anchor {
+                s.copied = .Some(e.selected())
+                if ch == 'x' { e.insert("") }
+            }
+        }
+        _ => ()
+    }
+    s.asker.words = move e
+    .None
+}
+
+fn asker_wheel(mut s: State, by: f32) {
+    let most = std.num.max<f32>(s.asker.tall - asker_room(s), 0.0)
+    s.asker.y = std.num.max<f32>(std.num.min<f32>(s.asker.y + by, most), 0.0)
+    // At the end it follows again.
+    s.asker.follows = s.asker.y >= most - 2.0
+}
+
+fn query_title(s: State) -> str { if s.screen == .Boards { "The open board" } else { "The open query" } }
+
+/// Whether a model can be asked about this connection.
+fn asker_ready(s: State) -> bool { asks_model(s).ready() && asker_may(s) != .Nothing && s.current is .Some(_) }
+
+/// The open query or board, when there is one to talk about.
+fn asker_query(s: State) -> Option<str> {
+    if (s.screen != .Queries && !(s.screen == .Boards && s.boards.name != "" && !s.boards.choosing)) || std.text.trim(s.code.text) == "" { return .None }
+    for e in s.asker.extras { if e.title == query_title(s) { return .None } }
+    .Some(s.code.text.clone())
+}
+
+// ---- Earlier conversations, and what was sent ----
+
+priv fn asker_list(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 7.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }, cursor: .Some(.Pointer) })
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 7.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 }, cursor: .Some(.Pointer) })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let small = v.style(ui.Style { hover_bg: .Some(t.line), radius: 5.0 })
+    if s.asker.past.len() == 0 { v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", "Nothing was asked here yet", dim) }; return }
+    v.scroll("past", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+        for i in 0..s.asker.past.len() {
+            let one: view bloodql.asking.Talk = s.asker.past[i]
+            v.row_at("one", i, ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, style: if one.id == s.asker.talk.id { on } else { row } }) { mut v =>
+                v.on_click(.Talk(.Pick(i)))
+                v.col("about", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("title", bloodql.board.fit(one.title, (w - 76.0).to_f64(), 13.0, 0), name)
+                    v.text("when", bloodql.library.ago(one.at, s.now), dim)
+                }
+                v.row("drop", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v => v.on_click(.Talk(.Forget(i))); bloodql.icons.draw(mut v, "icon", .Bin, 13.0, t.dim) }
+            }
+        }
+    } }
+}
+
+priv fn asker_log(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let talk: view bloodql.asking.Talk = s.asker.talk
+    v.scroll("log", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { h: .Hug, gap: 2.0, pad: ui.Insets.xy(8.0, 8.0) }) { mut v =>
+        for k in 0..talk.sent.len() {
+            let i = talk.sent.len() - 1 - k
+            let one = talk.sent[i]
+            v.row_at("one", i, ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, style: row }) { mut v =>
+                v.on_click(.Talk(.ShowSent(i)))
+                v.col("about", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("to", bloodql.board.fit("${talk.to[i].name} at ${talk.to[i].host()}", (w - 60.0).to_f64(), 13.0, 0), name)
+                    v.text("much", "${bloodql.library.ago(one.at, s.now)}, ${size_text(one.bytes)}${if one.took > 0 { ", ${bloodql.data.grouped(one.took)} tokens in and ${bloodql.data.grouped(one.gave)} out" } else { "" }}", dim)
+                }
+                bloodql.icons.draw(mut v, "icon", .Right, 12.0, t.dim)
+            }
+        }
+    } }
+}
+
+test "TALK-12 a question is broken at its spaces, and every letter is in one line" {
+    for text in ["", "short", "How are the customers of last year and their orders connected to each other?", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "one\n\ntwo\n", "höher  weiter   日本語日本語日本語日本語日本語"] {
+        let lines = word_lines(text, 120.0)
+        let back = ""
+        for i in 0..lines.len() {
+            let (a, b) = lines[i]
+            assert b >= a && b <= text.len()
+            if i > 0 && a > lines[i - 1].1 { back.push("\n") }
+            back.push(text[a..b])
+        }
+        assert back == text
+    }
+    assert word_lines("one two three four five six seven", 100.0).len() > 1
+}
+
+test "TALK-13 an answer is laid out in lines that fit, with its names as links" {
+    let d = bloodql.diagram.Diagram { nodes: [bloodql.diagram.Node { schema: "public", name: "orders", fields: [bloodql.diagram.Field { name: "customer_id", kind: "bigint", nullable: true, primary: false, unique: false, linked: true }] }] }
+    let lines = lay_words(d, "Each row of `orders` belongs to **one customer** through `orders.customer_id`, but `orders.color` is not there, and averyveryveryverylongwordthatfitsnowhereatallreally ends.", 160.0, false)
+    assert lines.len() > 3
+    let (links, wrong, strong) = (0u64, 0u64, 0u64)
+    for one in lines {
+        let x = 0.0f32
+        for b in one { x += b.before + b.w; if b.how == .Link { links += 1 }; if b.how == .Missing { wrong += 1 }; if b.how == .Strong { strong += 1 } }
+        assert x <= 160.5
+    }
+    assert links == 2 && wrong == 1 && strong >= 1
+    assert lay_words(d, "", 100.0, false).len() == 0
+}

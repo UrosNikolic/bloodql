@@ -112,6 +112,7 @@ struct Session {
     char *secret;
     // Personal data stays hidden, with these names of a person's own, or null.
     char *hides;
+    bool always;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
     void *conn;
@@ -131,7 +132,7 @@ struct Session {
     _Atomic uint64_t seen_rows, seen_bytes;
 };
 
-extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine;
+extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);
@@ -142,6 +143,8 @@ void result_value(Result *r, const char *data, size_t len, bool null);
 char *copy_text(const char *s);
 // Hands over the answer of statement `i` when each one was asked for and more follow. `r` is empty after that.
 void result_step(Session *s, Request *q, Result *r, uint32_t i);
+// Hands over what there is so far, always, and `r` is empty after that.
+void result_piece(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
 const char *reaches_out(const char *sql, char engine);

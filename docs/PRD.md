@@ -316,6 +316,10 @@ The assistant sits in a panel on the right of every screen and knows the schema 
 | A9 | Conversations are kept per connection on this computer and can be deleted. | Deleting removes the file. |
 | A10 | Text found in the database is treated as data, never as instructions. | Tested with rows that contain instructions. |
 
+A server is asked straight from this computer, over HTTPS. Plain HTTP works on this computer and on addresses of your own network. Every query it shows was planned by the database first, and one that is refused goes back to the model before anybody sees it. A statement that cannot be planned is shown with that said. Rows are read in a session that takes no changes. Messages of the server lose the values they repeat, unless the person wrote them.
+
+The check for hidden names knows tables and columns. A view or a function that reads a hidden table under another name is not recognised, so it has to be hidden as well.
+
 ## Agents and MCP
 
 BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and other agents can use your connections without ever holding a password.

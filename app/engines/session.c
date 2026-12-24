@@ -267,8 +267,9 @@ static uint64_t now_micros(void) {
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
 }
 
-void result_step(Session *s, Request *q, Result *r, uint32_t i) {
-    if (!(q->flags & BQL_EACH) || i + 1 >= q->statements) return;
+void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags & BQL_EACH && i + 1 < q->statements) result_piece(s, q, r, i); }
+
+void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     Result *out = must(malloc(sizeof *out));
     *out = *r;
     *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides };
@@ -424,7 +425,7 @@ int32_t bql_wake_fd(void) {
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -531,7 +532,7 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
     if (s) {
         pthread_mutex_lock(&s->lock);
         if (load || backup) s->seen_rows = s->seen_bytes = 0;
-        if (s->hides && !(flags & BQL_OURS) && !is_shown(s->secret)) q->hides = must(strdup(s->hides));
+        if (s->hides && !(flags & BQL_OURS) && (s->always || !is_shown(s->secret))) q->hides = must(strdup(s->hides));
         if (flow) {
             flow->seen_rows = &s->seen_rows;
             flow->seen_bytes = &s->seen_bytes;
@@ -549,7 +550,8 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
     return 0;
 }
 
-// Hides personal data in everything that is asked for from now on, or shows it when `on` is 0. `own` holds a person's
+// Hides personal data in everything that is asked for from now on, or shows it when `on` is 0. With 2 it stays hidden
+// while a person looks at it elsewhere. `own` holds a person's
 // own names, as `hiding.h` reads them.
 void bql_hide(uint64_t id, uint32_t on, const uint8_t *own, size_t len) {
     pthread_mutex_lock(&all);
@@ -558,6 +560,7 @@ void bql_hide(uint64_t id, uint32_t on, const uint8_t *own, size_t len) {
         pthread_mutex_lock(&s->lock);
         free(s->hides);
         s->hides = on ? copy_bytes(own, len) : NULL;
+        s->always = on == 2;
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&all);

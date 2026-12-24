@@ -1,0 +1,107 @@
+/// Copies several tables for an agent, once a person allowed it.
+namespace bloodql.agents
+
+priv fn whole_schema(c: bloodql.connection.Connection, has: bloodql.catalog.Contents, wanted: str) -> str fails { No } {
+    let name = std.text.trim(wanted)
+    if name == "" { return home_schema(c, has.schemas) }
+    for one in has.schemas { if one == name { return one.clone() } }
+    fail No { why: "${c.name} has no schema called $name." }
+}
+
+/// Runs what belongs to the copy but moves no rows. Gives what the database said, or nothing when it worked.
+priv fn does(mut s: Server, session: u64, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    s.ticket += 1
+    if !bloodql.db.run(session, s.ticket, .Plain, 0, [bloodql.db.Statement.of(sql)]) { return "The database could not be reached." }
+    let done = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
+    let out = if done.status == .Ok { "" } else { done.failure.message.clone() }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn copy_tables(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let from = readable(s, args)?
+    let to = find(s, text_of(args, "to"))?
+    may_go(from, to)?
+    let has = contents(mut s, from)?
+    let there = contents(mut s, to)?
+    let schema = whole_schema(from, has, text_of(args, "schema"))?
+    let place = whole_schema(to, there, text_of(args, "into_schema"))?
+    if from.id == to.id && schema == place { fail No { why: "This is the same place. Give another connection, or another schema with into_schema." } }
+    let names: Vec<str> = []
+    for one in std.text.split(text_of(args, "tables"), ",") { let name = std.text.trim(one).clone(); if name != "" { names.push(if std.text.starts_with(name, "$schema.") { name[schema.len() + 1..name.len()].clone() } else { name }) } }
+    let every = names.len() == 0
+    for o in has.objects { if every && o.schema == schema && bloodql.rows_fit(o) && o.kind != "partition" { names.push(o.name.clone()) } }
+    for name in names {
+        let found = false
+        for o in has.objects { if o.schema == schema && o.name == name && bloodql.rows_fit(o) { found = true } }
+        if !found { fail No { why: "${from.name} has no table called $name${if schema == "" { "" } else { " in $schema" }}." } }
+    }
+    if names.len() == 0 { fail No { why: "There are no tables in ${if schema == "" { from.name } else { schema }}." } }
+    let all = std.text.lower(text_of(args, "everything")) == "yes"
+    if all && from.kind != to.kind { fail No { why: "Views and functions only go between databases of one kind. Leave out everything, and copy the tables." } }
+    let r = bloodql.moving.begin(from.kind, to.kind, has, there, schema, place, names, all)
+    r.one_file = from.kind == .Sqlite && to.kind == .Sqlite && from.file == to.file
+    for a in r.asks.clone() {
+        let (other, sql) = bloodql.moving.question(r, a)
+        let done = run(mut s, if other { to } else { from }, .Read, 100_000, [sql])?
+        bloodql.moving.answer(mut r, a, done)
+        bloodql.db.Engines.free(done.handle)
+    }
+    let how = there_wanted(args)?
+    let plan = bloodql.moving.plan(r, how, match std.text.lower(text_of(args, "skip_bad_rows")) { "yes" | "true" => true, _ => false }, all)
+    for c in plan.copies { if !c.new { let lacks = bloodql.intake.lacking(c.goes, old_of(r, c.table.name)); if lacks != "" { fail No { why: "${c.table.name} is there already and needs a value in $lacks, which the other one does not have." } } } }
+    let q = request(s, args)?
+    q.connection = to.id.clone()
+    q.wants = "copy ${bloodql.how_many(plan.copies.len(), "table", "tables")} from ${from.name} into ${to.name}"
+    let shown = "From ${from.name}${if schema == "" { "" } else { ", $schema" }} to ${to.name}${if place == "" { "" } else { ", $place" }}\n"
+    for c in plan.copies {
+        let rows: Option<u64> = .None
+        for t in r.tables { if t.name == c.source.name { rows = t.rows } }
+        shown.push("\n${c.source.name}${if rows is .Some(n) { ", about ${bloodql.rows_text(n)}" } else { "" }}${if c.new { "" } else { ". It is there already, and rows with the same key are ${match c.same.there { .Refuse => "refused", .Stay => "left alone", .Change => "updated" }}" }}")
+    }
+    for one in plan.loose { shown.push("\n\n$one, so that link stays behind.") }
+    if plan.left.len() > 0 { shown.push("\n\nWhat stays behind is ${std.text.join(plan.left, ", and ")}.") }
+    q.settings = move shown
+    allowed(s, q)?
+    may_take(s, args, from, "take rows out of ${from.name}", "All rows of ${bloodql.how_many(plan.copies.len(), "table", "tables")}, into ${to.name}")?
+    // What tables need comes first. It may be there from an earlier time.
+    let session = to.open("")
+    for one in plan.first { let _ = does(mut s, session, one) }
+    for one in plan.kinds { let said = does(mut s, session, one.sql); if said != "" && !bloodql.moving.is_there(one, said) { bloodql.db.Engines.close(session); fail No { why: "${one.about} could not be made, and nothing was copied. $said" } } }
+    let rows = 0u64
+    let left = 0u64
+    let micros = 0u64
+    let done_tables = 0u64
+    let wrong = ""
+    let reads = from.open("")
+    let writes = to.open("")
+    for c in plan.copies {
+        s.ticket += 2
+        if !bloodql.crossing.start(reads, s.ticket - 1, writes, s.ticket, c, s.folder) { wrong = "${c.source.name} could not be started."; break }
+        let done = bloodql.db.wait_for(writes, s.ticket, LONG_PATIENCE)
+        if done.status != .Ok { bloodql.db.Engines.cancel(reads, s.ticket - 1) }
+        micros += done.micros
+        if done.status != .Ok { wrong = "${c.source.name} did not go in. ${if done.status == .Stopped { "It took longer than ten minutes." } else { done.failure.message }}${misfits_told(done, bloodql.intake.How { path: "", form: 7 })}" }
+        else { rows += done.affected; left += done.written; done_tables += 1; noted(mut s, to, "-- copied ${full_name(schema, c.source.name)} from ${from.name} into ${full_name(place, c.table.name)}", done.micros, done.affected, true, done.affected > 0) }
+        bloodql.db.Engines.free(done.handle)
+        if wrong != "" { break }
+    }
+    bloodql.db.Engines.close(reads)
+    bloodql.db.Engines.close(writes)
+    let failed: Vec<str> = []
+    if wrong == "" { for one in plan.after { let said = does(mut s, session, one.sql); if said != "" && !bloodql.moving.is_there(one, said) { failed.push("${one.about}, because ${if one.why != "" { one.why } else { said }}") } } }
+    bloodql.db.Engines.close(session)
+    if done_tables > 0 { took_out(s, from, "copied ${bloodql.how_many(done_tables, "table", "tables")} into ${to.name}", "-- ${std.text.join(names, ", ")}") }
+    if wrong != "" { fail No { why: "$wrong\n${if done_tables == 0 { "Nothing was copied." } else { "${bloodql.how_many(done_tables, "table is", "tables are")} in, without indexes and links." }}" } }
+    "Done. ${bloodql.how_many(done_tables, "table", "tables")} with ${bloodql.rows_text(rows)} went into ${to.name}${if left > 0 { ", and ${bloodql.data.grouped(left)} rows did not fit" } else { "" }}.${if failed.len() > 0 { "\n\nThis could not be added.\n${std.text.join(failed, "\n")}" } else { "" }}"
+}
+
+priv fn old_of(r: bloodql.moving.Reading, name: str) -> Vec<bloodql.catalog.Field> { for i in 0..r.tables.len() { if r.there[i] is .Some(o) { if o.name == name { return r.old[i].clone() } } }; [] }
+
+/// Whether an agent may take rows from one place and put them into the other.
+priv fn may_go(from: bloodql.connection.Connection, to: bloodql.connection.Connection) fails { No } {
+    if to.agents == .Off { fail No { why: "Agents may not use ${to.name}. The person can allow it in BloodQL, under Agents." } }
+    if to.agents != .Ask { fail No { why: "Agents may only read ${to.name}. The person can allow more in BloodQL, under Agents." } }
+    if to.access == .ReadOnly { fail No { why: "${to.name} is set to never change. The person can change that in the settings of the connection." } }
+    if from.hides { fail No { why: "${from.name} hides personal data, so only the person can copy its rows, after showing them." } }
+}

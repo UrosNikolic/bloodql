@@ -582,7 +582,7 @@ priv fn made(kind: bloodql.db.Kind, t: Thing, from: str, to: str) -> str {
 }
 
 /// Names a text uses, in small letters and without quotes.
-priv fn mentions(text: str, name: str) -> bool {
+pub fn mentions(text: str, name: str) -> bool {
     let at = 0u64
     loop {
         let found = (try std.text.find(text[at..text.len()], name)).ok()
@@ -621,6 +621,79 @@ priv fn in_order(all: [Made]) -> Vec<Made> {
             return out
         }
     }
+    out
+}
+
+/// What it takes to make things again in a place that has none of them, in parts, so that rows can go in between.
+pub struct Afresh {
+    /// Types, sequences and functions, then each table without its links.
+    pub kinds: Vec<(str, str)> = []
+    pub tables: Vec<(str, str)> = []
+    /// The parts of a partitioned table, by the name of the whole one.
+    pub parts: Vec<(str, str)> = []
+    /// Links, then indexes, triggers and notes, then views. Each has the name of what it belongs to.
+    pub links: Vec<(str, str)> = []
+    pub last: Vec<(str, str)> = []
+    pub views: Vec<(str, str)> = []
+}
+
+/// `tables` says which tables come along. The rest only comes when one of them needs it, or with `all`.
+pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: bool) -> Afresh {
+    let out = Afresh {}
+    let from = model.schema.clone()
+    let base: Vec<Made> = []
+    let kinds: Vec<Made> = []
+    let views: Vec<Made> = []
+    let parts_of: Vec<Made> = []
+    for t in model.things {
+        if !counts(kind, t.object) || counter(t, model) { continue }
+        let script = made(kind, t, from, to)
+        if script == "" { continue }
+        let name = t.object.name.clone()
+        if t.object.kind == "partition" { parts_of.push(as_is(name, bloodql.ddl.first(script))); continue }
+        if like_table(t.object) {
+            if !std.Vec.contains(tables.to_vec(), name) { continue }
+            let table = path(kind, to, name)
+            base.push(Made { name: name.clone(), uses: script.clone(), text: unlinked(kind, script) })
+            for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { out.links.push((name.clone(), "alter table $table add ${p.text}")) } }
+            for one in tail(kind, script) { out.last.push((name.clone(), one.clone())) }
+        } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { if all { views.push(as_is(name, script)) } } else { kinds.push(as_is(name, script)) }
+    }
+    // A type may need another one, so this goes on until nothing new is needed.
+    let needed: Vec<bool> = []
+    for _ in 0..kinds.len() { needed.push(all) }
+    loop {
+        let more = false
+        for i in 0..kinds.len() {
+            if needed[i] { continue }
+            for b in base { if mentions(b.text, kinds[i].name) { needed[i] = true } }
+            for k in 0..kinds.len() { if needed[k] && k != i && mentions(kinds[k].text, kinds[i].name) { needed[i] = true } }
+            for (_, one) in out.last { if mentions(one, kinds[i].name) { needed[i] = true } }
+            if needed[i] { more = true }
+        }
+        if !more { break }
+    }
+    let wanted: Vec<Made> = []
+    for i in 0..kinds.len() { if needed[i] { wanted.push(kinds[i].clone()) } }
+    for one in in_order(wanted) { out.kinds.push((one.name.clone(), one.text.clone())) }
+    // A part can have parts of its own, and all of them belong to the one table that was chosen.
+    let roots: Vec<(str, str)> = []
+    for b in base { roots.push((b.name.clone(), b.name.clone())) }
+    for p in in_order(parts_of) {
+        let root = ""
+        let head = std.text.lower(p.text)
+        let at = std.text.find(head, " partition of ") catch { _ => continue }
+        let whole = p.text[at + 14..p.text.len()].clone()
+        let end = std.text.find(std.text.lower(whole), " for values") catch { _ => std.text.find(std.text.lower(whole), " default") catch { _ => whole.len() } }
+        let said = whole[0..end].clone()
+        for (name, of) in roots { if mentions(said, name) { root = of.clone() } }
+        if root == "" { continue }
+        roots.push((p.name.clone(), root.clone()))
+        out.parts.push((root, p.text.clone()))
+    }
+    // Of tables, the ones that others point at come first.
+    for one in in_order(base) { out.tables.push((one.name.clone(), one.text.clone())) }
+    for one in in_order(views) { out.views.push((one.name.clone(), one.text.clone())) }
     out
 }
 

@@ -3624,6 +3624,63 @@ def importing(display, mouse, system, env):
     lab.psql("pg19", "-qc", "drop database if exists window_import with (force)", database="postgres")
 
 
+def several_moved(display, mouse, system, env):
+    """A schema is copied into another database from its menu, without one of its tables."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+    import several
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def ask(database, sql):
+        return lab.psql("pg19", "-Atqc", sql, database=database).stdout.strip()
+
+    for name in ("window_several", "window_several_to"):
+        lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
+        lab.psql("pg19", "-qc", f"create database {name}", database="postgres")
+    several.server("postgres", several.SHOP["postgres"], "window_several")
+    ask("window_several", "analyze")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        for key, name in (("a", "window_several"), ("b", "window_several_to")):
+            f.write(f'[[connection]]\nid = "{key}"\nname = "{"shop" if key == "a" else "copy"}"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "{name}"\nuser = "postgres"\nencryption = "required"\n\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(860, 497)
+            time.sleep(2)
+            mouse.click(100, 156, code=RIGHT)
+            time.sleep(0.5)
+            picture("several-menu")
+            subprocess.run(["wtype", "-s", "150", "copy to", "-s", "150", "-k", "Return"], env=display.env, check=True)
+            time.sleep(1.5)
+            picture("several-sheet")
+            # The second table in the list is days.
+            mouse.click(500, SEVERAL_ROW)
+            time.sleep(0.4)
+            picture("several-unticked")
+            subprocess.run(["wtype", "-s", "150", "-k", "Return"], env=display.env, check=True)
+            end = time.time() + 20
+            look = "select (select count(*) from pg_class where relkind = 'r' and relnamespace = 'public'::regnamespace) || ' ' || (select count(*) from pg_constraint where contype = 'f') || ' ' || (select count(*) from pg_views where schemaname = 'public')"
+            while time.time() < end and ask("window_several_to", look) != "5 3 2":
+                time.sleep(0.1)
+            got = ask("window_several_to", look)
+            time.sleep(0.8)
+            picture("several-done")
+            rows = ask("window_several_to", "select (select count(*) from orders) || ' ' || (select count(*) from lines)") if got == "5 3 2" else ""
+            confirm("MOVE-05", "A schema goes into another database from its menu, without the table that was unticked", got == "5 3 2" and rows == "5000 12000" and run.alive(), (got, rows))
+    finally:
+        for name in ("window_several", "window_several_to"):
+            lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
+
+
+SEVERAL_ROW = 267
+
+
 def known_rows(display, mouse, system, env):
     """A file with prices for rows that are partly there is imported from the open table, once for each choice."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -6312,7 +6369,7 @@ def main():
         (None, advice_and_marks),
         (None, server_page),
         (None, exporting),
-        (None, importing), (None, known_rows),
+        (None, importing), (None, known_rows), (None, several_moved),
         (None, crossing),
         (None, backing),
         (None, gather),

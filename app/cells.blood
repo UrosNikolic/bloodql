@@ -8,27 +8,19 @@ pub struct Span { row: u64, column: u64, to_row: u64, to_column: u64, lines: boo
 /// The rows and columns that are selected together, as the first and the last of both. Nothing for a single cell.
 fn span_of(s: State) -> Option<(u64, u64, u64, u64)> {
     let .Some(p) = s.span else { return .None }
-    if p.to_row != s.selected || p.to_column != s.column || s.grid.columns.len() == 0 { return .None }
-    let (left, right) = if p.lines { (0u64, s.grid.columns.len() - 1) } else { (std.num.min<u64>(p.column, p.to_column), std.num.max<u64>(p.column, p.to_column)) }
+    if p.to_row != s.selected || p.to_column != s.column || s.grid.seen() == 0 { return .None }
+    let (left, right) = if p.lines { (0u64, s.grid.seen() - 1) } else { (std.num.min<u64>(p.column, p.to_column), std.num.max<u64>(p.column, p.to_column)) }
     .Some((std.num.min<u64>(p.row, p.to_row), std.num.max<u64>(p.row, p.to_row), left, right))
-}
-
-/// Where a column is on screen, moved as little as possible.
-fn side_x(s: State, column: u64, view_w: f32) -> f32 {
-    let left = 0.0f32
-    for i in 0..column { left += s.grid.widths[i] }
-    let right = left + s.grid.widths[column]
-    if left < s.x { left } else if right > s.x + view_w - BAR_W { right - view_w + BAR_W } else { s.x }
 }
 
 /// Moves to a cell and brings it on screen. `keep` selects everything from where it started.
 fn cell_to(mut s: State, row: i64, column: i64, keep: bool, view_h: f32, view_w: f32) needs { bloodql.db.Engines } {
     let rows = total(s)
-    if rows == 0 || s.grid.columns.len() == 0 || !commit(mut s) { return }
+    if rows == 0 || s.grid.seen() == 0 || !commit(mut s) { return }
     s.note = ""
     let start = if s.span is .Some(p) { if span_of(s) is .Some(_) { (p.row, p.column, p.lines) } else { (s.selected, s.column, false) } } else { (s.selected, s.column, false) }
     s.selected = std.num.clamp<i64>(row, 0, rows.to_i64() - 1).to_u64()
-    s.column = std.num.clamp<i64>(column, 0, s.grid.columns.len().to_i64() - 1).to_u64()
+    s.column = std.num.clamp<i64>(column, 0, s.grid.seen().to_i64() - 1).to_u64()
     s.span = if keep { .Some(Span { row: start.0, column: start.1, to_row: s.selected, to_column: s.column, lines: start.2 }) } else { .None }
     s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h), rows, view_h)
     s.x = side_x(s, s.column, view_w)
@@ -52,13 +44,13 @@ fn copy_span(mut s: State, named: bool) needs { bloodql.db.Engines } {
         }
     }
     let (rows, columns) = (last - first + 1, right - left + 1)
-    copy_out(mut s, out, if rows == 1 && columns == 1 { "Copied the value" } else if left == 0 && right + 1 == s.grid.columns.len() { "Copied ${bloodql.data.grouped(rows)} ${if rows == 1 { "row" } else { "rows" }}" } else { "Copied ${bloodql.data.grouped(rows * columns)} values" })
+    copy_out(mut s, out, if rows == 1 && columns == 1 { "Copied the value" } else if left == 0 && right + 1 == s.grid.seen() { "Copied ${bloodql.data.grouped(rows)} ${if rows == 1 { "row" } else { "rows" }}" } else { "Copied ${bloodql.data.grouped(rows * columns)} values" })
 }
 
 /// The selected cells, or the row of the one that is chosen, in a form for another program.
 fn copy_as(mut s: State, form: bloodql.copies.Form) needs { bloodql.db.Engines } {
-    let (first, last, left, right) = span_of(s) ?? (s.selected, s.selected, 0u64, s.grid.columns.len() - 1)
-    if s.grid.columns.len() == 0 || last >= total(s) { return }
+    let (first, last, left, right) = span_of(s) ?? (s.selected, s.selected, 0u64, s.grid.seen() - 1)
+    if s.grid.seen() == 0 || last >= total(s) { return }
     let b = bloodql.copies.Block { kind: kind_of(s), table: insert_name(s) }
     for i in left..right + 1 { b.names.push(column_name(s, i)); b.kinds.push(s.grid.columns[i].kind.clone()) }
     for row in first..last + 1 {
@@ -120,7 +112,7 @@ fn cell_key(mut s: State, key: str, view_h: f32, view_w: f32, mut c: ui.Cmds<Msg
     let by = count.to_i64()
     let page = std.num.max<i64>((view_h / bloodql.scroll.ROW_H).to_i64(), 2)
     let last_row = total(s).to_i64() - 1
-    let last_column = s.grid.columns.len().to_i64() - 1
+    let last_column = s.grid.seen().to_i64() - 1
     let top = s.at / bloodql.scroll.units(bloodql.scroll.ROW_H)
     let to: Option<(i64, i64)> = match name {
         "h" => .Some((row, column - by))
@@ -205,15 +197,12 @@ test "VIM-30 keys of the table wait for the rest and count" {
 }
 
 /// The cell under the pointer.
-fn cell_under(s: State, x: f32, y: f32, see: bloodql.scroll.Shown, from: f32, rows: u64) -> Option<(u64, u64)> {
-    if s.grid.columns.len() == 0 || rows == 0 { return .None }
+fn cell_under(s: State, x: f32, y: f32, see: bloodql.scroll.Shown, from: f32, rows: u64, widths: [f32], held: u64) -> Option<(u64, u64)> {
+    if widths.len == 0 || rows == 0 { return .None }
     // Above the first line is the one before it, so a selection that is pulled up scrolls.
     let row = if y < 0.0 { if see.first > 0 { see.first - 1 } else { 0 } } else { see.first + ((y - see.top) / bloodql.scroll.ROW_H).to_u64() }
     if row >= rows { return if s.span_from is .Some(_) { .Some((rows - 1, s.column)) } else { .None } }
-    let column = 0u64
-    let end = s.grid.widths[0] - from
-    while column + 1 < s.grid.columns.len() && x > end { column += 1; end += s.grid.widths[column] }
-    .Some((row, column))
+    .Some((row, bloodql.scroll.column_at(x, from, widths, held)))
 }
 
 /// The name Vim has for a key in the table, or nothing when the table does what it always does.
@@ -292,7 +281,7 @@ fn count_span(mut s: State) needs { bloodql.db.Engines } {
     let .Some((first, last, left, right)) = span_of(s) else { return }
     let n = (last - first + 1) * (right - left + 1)
     if n < 2 { return }
-    s.span_said = if left == 0 && right + 1 == s.grid.columns.len() { "${bloodql.data.grouped(last - first + 1)} ${if first == last { "row" } else { "rows" }}" } else { "${bloodql.data.grouped(n)} values" }
+    s.span_said = if left == 0 && right + 1 == s.grid.seen() { "${bloodql.data.grouped(last - first + 1)} ${if first == last { "row" } else { "rows" }}" } else { "${bloodql.data.grouped(n)} values" }
     if n > MOST_ADDED { return }
     let all: Vec<str> = []
     for i in left..right + 1 {

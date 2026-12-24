@@ -45,7 +45,7 @@ static Value value_in(const Result *r, size_t start, uint32_t column) {
     return next(&p);
 }
 
-typedef struct { Value v; long double n; uint32_t row; bool number; } Key;
+typedef struct { Value v; long double n; uint32_t row, tie; bool number; } Key;
 
 static int by_text(Value a, Value b) {
     size_t n = a.n < b.n ? a.n : b.n;
@@ -61,14 +61,17 @@ static int compare(const Key *a, const Key *b, bool down) {
     int c = 0;
     if (!a->v.null) c = a->number && b->number ? (a->n > b->n) - (a->n < b->n) : a->number != b->number ? (a->number ? -1 : 1) : by_text(a->v, b->v);
     if (c) return down ? -c : c;
-    return (a->row > b->row) - (a->row < b->row);
+    return (a->tie > b->tie) - (a->tie < b->tie);
 }
 static int up(const void *a, const void *b) { return compare(a, b, false); }
 static int down(const void *a, const void *b) { return compare(a, b, true); }
 
-// `how` is 0 for the order they came in, 1 for up and 2 for down.
+// `how` is 0 for the order they came in, 1 for up and 2 for down. With 4 on top equal rows stay as they are now,
+// so sorting by one column after another ends with the most important one.
 void bql_sort(uint64_t handle, uint32_t column, uint32_t how, uint32_t numbers) {
     Result *r = (Result *)(uintptr_t)handle;
+    bool stay = how & 4;
+    how &= 3;
     if (!r || r->rows < 2 || r->rows > UINT32_MAX || column >= r->columns || (!how && !r->order)) return;
     size_t *at = starts(r);
     Key *keys = room(r->rows, sizeof *keys);
@@ -76,6 +79,7 @@ void bql_sort(uint64_t handle, uint32_t column, uint32_t how, uint32_t numbers) 
         // Ties and the first order go by where a row stood when it came.
         Key *k = &keys[y];
         k->row = r->order ? r->order[y] : y;
+        k->tie = stay ? y : k->row;
         if (!how) { k->number = true; k->n = k->row; continue; }
         k->v = value_in(r, at[y], column);
         if (numbers && !k->v.null) {
@@ -109,6 +113,45 @@ void bql_sort(uint64_t handle, uint32_t column, uint32_t how, uint32_t numbers) 
     free(now);
     free(keys);
     free(at);
+}
+
+// Puts the columns of an answer in another order. `list` says for each new place which column comes there, and has
+// every column once. Returns whether it did.
+uint32_t bql_arrange(uint64_t handle, const uint32_t *list, size_t n) {
+    Result *r = (Result *)(uintptr_t)handle;
+    if (!r || n != r->columns || !n) return 0;
+    bool *had = room(n, sizeof *had);
+    bool fine = true;
+    for (size_t i = 0; i < n && fine; i++) { fine = list[i] < n && !had[list[i]]; if (fine) had[list[i]] = true; }
+    free(had);
+    if (!fine) return 0;
+    size_t slots = n;
+#define MOVED(field) do { if (r->field) { void *old = r->field; __typeof__(r->field) new = room(slots, sizeof *new); \
+        for (size_t i = 0; i < n; i++) new[i] = r->field[list[i]]; r->field = new; free(old); } } while (0)
+    MOVED(names); MOVED(types); MOVED(places); MOVED(type_ids); MOVED(table_ids); MOVED(table_columns); MOVED(veiled);
+#undef MOVED
+    Buf old = r->text;
+    uint64_t rows = r->rows;
+    bool cut = r->truncated;
+    // What is hidden or blurred was so when it came in.
+    __typeof__(r->hides) hides = r->hides;
+    uint8_t blurs = r->blurs;
+    r->hides = NULL;
+    r->blurs = 0;
+    r->text = (Buf){ 0 };
+    r->rows = 0;
+    Value *line = room(n, sizeof *line);
+    const uint8_t *p = (const uint8_t *)old.data;
+    for (uint64_t y = 0; y < rows; y++) {
+        for (size_t x = 0; x < n; x++) line[x] = next(&p);
+        for (size_t x = 0; x < n; x++) { Value v = line[list[x]]; result_value(r, v.p, v.n, v.null); }
+    }
+    r->truncated = cut;
+    r->hides = hides;
+    r->blurs = blurs;
+    free(line);
+    free(old.data);
+    return 1;
 }
 
 static uint64_t hash_row(const Result *r, size_t start, const bool *key) {

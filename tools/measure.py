@@ -995,9 +995,15 @@ def row_editing(display, mouse, system, env):
         return display.picture()
 
     def twice(x, y):
-        mouse.click(x, y)
-        time.sleep(0.05)
-        mouse.click(x, y)
+        # On a busy computer the second click can come too late to count, so then it is done again.
+        for _ in range(4):
+            began = time.time()
+            mouse.click(x, y)
+            time.sleep(0.05)
+            mouse.click(x, y)
+            if time.time() - began < 0.25:
+                break
+            time.sleep(0.6)
         time.sleep(0.35)
 
     def ask(sql):
@@ -2822,7 +2828,7 @@ def keys_and_plans(display, mouse, system, env):
         time.sleep(1.2)
         mouse.click(160, 262)
         time.sleep(0.8)
-        mouse.click(400, 114 + 32)
+        mouse.click(450, 114 + 32)
         write("/")
         time.sleep(0.4)
         write("id > 40")
@@ -3577,7 +3583,7 @@ def importing(display, mouse, system, env):
         time.sleep(0.8)
         picture("import-stopped")
         # The first table is open, and its own Import fills it.
-        mouse.click(1256, 876)
+        mouse.click(1190, 876)
         time.sleep(0.6)
         subprocess.run(["wtype", "-s", "150", "more"], env=display.env, check=True)
         key("Return")
@@ -4538,6 +4544,192 @@ def setting_up_agents(display, mouse, system, env):
         confirm("AGENT-15", "Without it the old password is thrown away, so it never goes to the new address", bool(said) and said[0] and "elsewhere.test" in read(there) and not os.path.exists(kept), os.listdir(ring))
 
 
+def arranging(display, mouse, system, env):
+    """Columns are moved, hidden, kept in place and sorted by several, and the table comes back that way."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def copied(key="c"):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def click(x, y, wait=0.5, code=None):
+        mouse.click(x, y) if code is None else mouse.click(x, y, code)
+        time.sleep(wait)
+
+    def drag(x, to, y=126, rest=0.0):
+        mouse.move(x, y)
+        mouse.button(1)
+        for i in range(1, 13):
+            mouse.move(int(x + (to - x) * i / 12), y)
+            time.sleep(0.02)
+        time.sleep(rest)
+
+    def layout(table="orders"):
+        """The columns as they are remembered, hidden ones with a minus."""
+        time.sleep(0.2)
+        out, here = [], False
+        try:
+            lines = open(os.path.join(home, "tables", "shop.tsv")).read().split("\n")
+        except OSError:
+            return ""
+        for line in lines:
+            p = line.split("\t")
+            if p[0] == "table":
+                here = p[-1] == table
+            elif here and p[0] == "column":
+                out.append(("-" if p[3] == "hidden" else "") + p[1])
+            elif here and p[0] == "frozen":
+                out.append("|" + p[1])
+        return " ".join(out)
+
+    def menu(x, word, y=126):
+        click(x, y, code=RIGHT)
+        subprocess.run(["wtype", "-s", "150", "--", word], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(0.5)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "shop.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, customer text, state text, amount integer, placed text, note text)")
+        db.executemany("insert into orders values (?, ?, ?, ?, ?, ?)", [(i, "c%02d" % (i % 7), ("paid", "sent", "open")[i % 3], i * 37 % 100, "2026-01-%02d" % (i % 28 + 1), "note %d" % i) for i in range(1, 2001)])
+        db.execute("create table wide (id integer primary key, " + ", ".join(f"field_{i:03} text" for i in range(499)) + ")")
+        db.executemany("insert into wide (id, field_000, field_498) values (?, ?, ?)", [(i, "first %d" % i, "last %d" % i) for i in range(1, 400)])
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nfile = "{file}"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.6)
+        look("columns-start")
+        drag(700, 420, rest=0.2)
+        look("columns-drag")
+        mouse.button(0)
+        moved = layout()
+        confirm("COLUMN-04", "Dragging a header moves its column to where the line was", moved == "id amount customer state placed note", moved)
+        click(470, 150)
+        under = copied()
+        confirm("COLUMN-02", "The value under the pointer moved with its column", under == "37", under)
+        drag(470, 480)
+        mouse.button(0)
+        time.sleep(0.4)
+        click(340, 150)
+        still = copied()
+        confirm("COLUMN-04", "Letting go at the same place moves and sorts nothing", layout() == moved and still == "1", (layout(), still))
+
+        click(610, 126, 0.8)
+        held = display.holding("shift", 0.9)
+        time.sleep(0.3)
+        mouse.click(470, 126)
+        held.wait()
+        time.sleep(0.8)
+        look("columns-sorted")
+        click(340, 150)
+        both = copied()
+        confirm("COLUMN-05", "A second column clicked with Shift sorts the rows that are equal in the first", both == "700", both)
+        click(340, 126, 0.8)
+        click(340, 150)
+        one = copied()
+        confirm("COLUMN-05", "A click without Shift sorts by that column alone", one == "1", one)
+
+        menu(720, "hide")
+        look("columns-hidden")
+        hidden = layout()
+        mouse.click(778, 828)
+        time.sleep(0.5)
+        confirm("COLUMN-07", "Hiding a column can be undone from the message", "-state" in hidden and layout() == moved, (hidden, layout()))
+
+        menu(340, "hide")
+        mouse.click(500, 150)
+        time.sleep(0.05)
+        mouse.click(500, 150)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "80", "--", "someone"], env=display.env, check=True)
+        display.keys("Return")
+        subprocess.run(["wtype", "-s", "200", "-M", "ctrl", "-k", "s", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.6)
+        look("columns-edit")
+        mouse.click(1027, 525)
+        time.sleep(1.2)
+        with sqlite3.connect(file) as db:
+            row, others = db.execute("select * from orders where id = 1").fetchone(), db.execute("select count(*) from orders where customer = 'someone'").fetchone()[0]
+        db.close()
+        confirm("COLUMN-02", "A row is still found by its key when the key is hidden", row[:4] == (1, "someone", "sent", 37) and others == 1, (row, others, layout()))
+        menu(600, "keep col")
+        kept = layout()
+
+        click(180, 370, 1.2)
+        menu(480, "keep col")
+        mouse.click(600, 150)
+        display.keys(*["Right"] * 12)
+        look("columns-frozen")
+        click(340, 175)
+        left = copied()
+        display.keys("Right")
+        beside = copied()
+        confirm("COLUMN-03", "Columns kept in place are still under the pointer after scrolling sideways", layout("wide").endswith("|2") and (left, beside) == ("2", "first 2"), (layout("wide")[-9:], left, beside))
+
+        click(1240, 875)
+        subprocess.run(["wtype", "-s", "150", "--", "field_4"], env=display.env, check=True)
+        time.sleep(0.3)
+        look("columns-found")
+        display.keys("Return")
+        display.keys("Escape")
+        some = layout("wide")
+        confirm("COLUMN-06", "The list of columns finds one of 500 and hides it", some.count("-") == 1 and "-field_4" in some, [c for c in some.split() if c[0] == "-"])
+
+        def search(text):
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "250", "--", text], env=display.env, check=True)
+            time.sleep(0.9)
+            look("columns-search")
+            display.keys("Return")
+            time.sleep(1)
+
+        gone = next((c[1:] for c in some.split() if c[0] == "-"), "field_400")
+        search(gone)
+        confirm("COLUMN-08", "Looking for a hidden column shows it again", "-" not in layout("wide"), [c for c in layout("wide").split() if c[0] == "-"])
+
+        agent = Agent(display.env)
+        thread, said = agent.later("arrange_columns", connection="shop", table="orders", first="note", hide="placed")
+        time.sleep(1.5)
+        look("columns-agent")
+        thread.join(3)
+        agent.process.terminate()
+        by_agent = layout()
+        confirm("COLUMN-10", "An agent arranges the columns of a table that is not open", by_agent.startswith("note") and "-placed" in by_agent, (said, by_agent))
+        confirm("COLUMN-01", "The app is still running", run.alive())
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.6)
+        look("columns-again")
+        click(340, 150)
+        first = copied()
+        confirm("COLUMN-01", "Order, hidden columns and what stays in place come back after quitting", kept.endswith("|3") and "-id" in kept and first == "note 1" and layout() == by_agent, (kept, first, layout()))
+        seen = [c for c in by_agent.split() if c[0] not in "-|"]
+        with sqlite3.connect(file) as db:
+            want = [str(v) for v in db.execute(f"select {', '.join(seen)} from orders where id = 1").fetchone()]
+        db.close()
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+        lines = copied().split("\n")
+        look("columns-copied")
+        click(1315, 875, 0.8)
+        look("columns-export")
+        display.keys("Return")
+        time.sleep(1.2)
+        files = [os.path.join(at, name) for at, _, names in os.walk(home) for name in names if name.endswith(".csv")]
+        text = open(files[0]).read().split("\n") if files else []
+        confirm("COLUMN-09", "Copies and files follow the columns on screen", lines[0].split("\t") == want and len(lines) == 200 and text[:1] == [",".join(seen)] and text[1:2] == [",".join(want)], (seen, lines[0], len(lines), files, text[:2]))
+
+
 def hunting(display, mouse, system, env):
     """One search opens tables, columns, queries, boards, connections and commands, and remembers what was opened."""
     import sqlite3
@@ -4988,11 +5180,11 @@ def everything_scrolls(display, mouse, system, env):
         click(38, 73)
         # What was open stays open, so the rows come back first.
         click(778, 73, 1)
-        click(776, 495, 1)
+        click(782, 501, 1)
         scrolls("SCROLL-05", "the columns to export", 130, 340)
         scrolls("SCROLL-05", "the sample of an export", 400, 330, True)
         keys("Escape")
-        click(716, 495, 1)
+        click(651, 501, 1)
         control("a")
         write(many_files + "/")
         scrolls("SCROLL-05", "the files to import", 300, 300)
@@ -5298,6 +5490,7 @@ def main():
         (None, boards_of_a_connection),
         (None, choosing_filters),
         (None, hunting),
+        (None, arranging),
         (None, crowded_boards),
         (None, scheduling),
         (None, comparing_many),

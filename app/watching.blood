@@ -83,6 +83,8 @@ fn folder_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.s
                 now.shown = one.shown.clone()
                 now.lock = one.lock
                 now.agents = one.agents
+                now.assistant = one.assistant
+                now.kept_from = one.kept_from.clone()
                 if now != c { take_guard(mut s, now); tell(mut s, "${c.name} is protected differently now") }
             } } }
         }
@@ -103,7 +105,19 @@ fn folder_changed(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.s
         if list.len() == 0 { bloodql.requests.answer(s.folder, r, false); return }
         s.sheet = false
         s.settings = false
-        s.form = .Some(Form { c: list[0].clone(), from: .Some(move r) })
+        let saved: Option<u64> = .None
+        for i in 0..s.connections.len() { if r.connection != "" && s.connections[i].id == r.connection { saved = .Some(i) } }
+        // The connection it was meant for is gone.
+        if r.connection != "" && saved is .None { bloodql.requests.answer(s.folder, r, false); return }
+        let c = list[0].clone()
+        if saved is .Some(i) {
+            // Only the way there comes from the agent. How it is protected stays as the person left it.
+            let mine = s.connections[i].clone()
+            mine.name = c.name.clone(); mine.label = c.label; mine.host = c.host.clone(); mine.port = c.port.clone(); mine.database = c.database.clone(); mine.user = c.user.clone(); mine.file = c.file.clone()
+            mine.tls = c.tls; mine.ca = c.ca.clone(); mine.certificate = c.certificate.clone(); mine.key = c.key.clone(); mine.ssh = c.ssh.clone(); mine.ssh_key = c.ssh_key.clone()
+            c = move mine
+        }
+        s.form = .Some(Form { c: move c, saved, theirs: saved is .Some(_), from: .Some(move r) })
     } else if s.form is .Some(f) {
         // The agent gave up waiting. What it filled in may still be useful.
         if f.from is .Some(r) {
@@ -158,7 +172,7 @@ priv fn shell_word(path: str) -> str {
 }
 
 /// What an agent did, in words, with a drawing and a colour for its kind.
-priv fn deed(tool: str) -> (str, bloodql.icons.Icon, bool) {
+fn deed(tool: str) -> (str, bloodql.icons.Icon, bool) {
     match tool {
         "run_query" => ("Ran a query", .Play, false)
         "run_saved_query" => ("Ran a saved query", .Play, false)
@@ -182,7 +196,10 @@ priv fn deed(tool: str) -> (str, bloodql.icons.Icon, bool) {
         "get_activity" => ("Looked at what runs", .Server, false)
         "get_settings" => ("Read the settings", .Sliders, false)
         "change_setting" => ("Changed a setting", .Sliders, false)
+        "list_themes" => ("Looked through the themes", .Sliders, false)
+        "save_theme" => ("Saved a theme", .Sliders, false)
         "add_connection" => ("Prepared a connection", .Plug, true)
+        "update_connection" => ("Prepared a change to a connection", .Plug, true)
         "protect_connection" => ("Changed how a connection is protected", .Lock, false)
         "test_connection" => ("Tested a connection", .Plug, false)
         "list_connections" => ("Looked through the connections", .Plug, false)
@@ -198,7 +215,7 @@ priv fn deed(tool: str) -> (str, bloodql.icons.Icon, bool) {
 }
 
 /// Calls of the same kind right after each other are one line, so a list of forty tables looked at stays short.
-priv fn same_deed(a: bloodql.agents.Call, b: bloodql.agents.Call) -> bool {
+fn same_deed(a: bloodql.agents.Call, b: bloodql.agents.Call) -> bool {
     a.tool == b.tool && a.agent == b.agent && a.connection == b.connection && a.problem == "" && b.problem == "" && a.at - b.at < 600_000_000_000
 }
 
@@ -224,7 +241,7 @@ priv fn allowance(mut v: ui.View<Msg>, t: bloodql.theme.Theme, names: [str], hue
 }
 
 /// How busy agents were, an hour a bar, with the newest on the right.
-priv fn busy_hours(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, w: f32) {
+fn busy_hours(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, w: f32) {
     // What only looked, and what asked to change something.
     let counts: Vec<(u64, u64)> = []
     for _i in 0..24 { counts.push((0, 0)) }
@@ -292,11 +309,14 @@ fn agents_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         }
                     }
                 }
-                v.row("command", ui.Box { gap: 12.0, align: .Center, style: block }) { mut v =>
-                    v.text_box("text", setup_text(s), .Fill, .Hug, code)
-                    button(mut v, t, "copy", if s.setup_copied { "Copied" } else { "Copy" }, true, .CopySetup)
+                // The lines that would be added take the place of the ones to copy.
+                if match s.agent.plan { .Some(p) => p.why != "", .None => true } {
+                    v.row("command", ui.Box { gap: 12.0, align: .Center, style: block }) { mut v =>
+                        v.text_box("text", setup_text(s), .Fill, .Hug, code)
+                        button(mut v, t, "copy", if s.setup_copied { "Copied" } else { "Copy" }, true, .CopySetup)
+                    }
                 }
-                v.text_box("where", match s.agent_kind { 0 | 1 | 3 => "Run this once in a terminal, then start ${AGENT_NAMES[s.agent_kind]} again.", 2 => "Put this in ~/.cursor/mcp.json. If the file has servers already, add only the bloodql part.", 4 => "Add this to opencode.json, then start OpenCode again.", _ => "Any agent that knows MCP can start this program." }, .Fill, .Hug, dim)
+                setup_foot(s, t, mut v)
             }
             v.spacer("gap-4", fixed(1.0), fixed(28.0))
             v.text("may", "What they may do", heading)
@@ -322,48 +342,7 @@ fn agents_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
             v.spacer("gap-6", fixed(1.0), fixed(28.0))
-            v.row("log", ui.Box { align: .Center }) { mut v =>
-                v.text("text", "What they did", heading)
-                v.spacer("push", .Fill, fixed(1.0))
-                if s.calls.len() > 0 { v.text("span", "Last 24 hours", dim) }
-            }
-            v.spacer("gap-7", fixed(1.0), fixed(12.0))
-            if s.calls.len() == 0 {
-                v.col("none", ui.Box { h: fixed(120.0), align: .Center, justify: .Center, gap: 10.0, style: card }) { mut v =>
-                    v.text("text", "Nothing yet. Connect an agent and ask it about your data.", mid)
-                }
-            } else {
-                busy_hours(s, t, mut v, w)
-                v.spacer("gap-8", fixed(1.0), fixed(14.0))
-                v.col("calls", ui.Box { style: card }) { mut v =>
-                    let i = 0u64
-                    let shown = 0u64
-                    while i < s.calls.len() && shown < 60 {
-                        let c: view bloodql.agents.Call = s.calls[i]
-                        let many = 1u64
-                        while i + many < s.calls.len() && same_deed(s.calls[i + many - 1], s.calls[i + many]) { many += 1 }
-                        let (what, icon, asks) = deed(c.tool)
-                        if shown > 0 { v.col_at("under", i, ui.Box {}) { mut v => rule(mut v, "line", t.hair) } }
-                        v.row_at("call", i, ui.Box { gap: 12.0, align: .Start, pad: ui.Insets { left: 14.0, top: 11.0, right: 14.0, bottom: 11.0 } }) { mut v =>
-                            v.row("kind", ui.Box { w: fixed(18.0), h: fixed(24.0), align: .Center, justify: .Center }) { mut v => bloodql.icons.draw(mut v, "icon", icon, 15.0, if c.problem != "" { t.red } else if asks { t.number } else { t.dim }) }
-                            v.col("what", ui.Box { gap: 4.0 }) { mut v =>
-                                v.row("line", ui.Box { gap: 8.0, h: fixed(24.0), align: .Center }) { mut v =>
-                                    v.text("text", what, name)
-                                    if many > 1 { v.text("times", "$many times", mid) }
-                                    if c.connection != "" { v.text("on", c.connection, dim) }
-                                    v.spacer("push", .Fill, fixed(1.0))
-                                    v.text("agent", c.agent, dim)
-                                    v.text("when", bloodql.library.ago(c.at, s.now), dim)
-                                }
-                                if c.about != "" { line(mut v, "about", c.about, quiet_code) }
-                                if c.problem != "" { v.text_box("problem", c.problem, .Fill, .Hug, red) }
-                            }
-                        }
-                        i += many
-                        shown += 1
-                    }
-                }
-            }
+            calls_part(s, t, mut v, w)
             v.spacer("end", fixed(1.0), fixed(40.0))
         }
     }

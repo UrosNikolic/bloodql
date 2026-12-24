@@ -20,3 +20,11 @@ Program start_tool(const char *const *args, char *const *env, const char *told, 
 // Waits for a program that has closed its errors, and returns its exit code, or -1 when something else ended it.
 int program_code(Program *p);
 void end_program(Program *p);
+
+// A program that is talked to over its input and output. It keeps running until its input closes.
+typedef struct { pid_t pid; int in, out; } Pipes;
+
+// The pid is -1 when it could not be started. Either way it needs `end_pipes`.
+Pipes start_pipes(const char *const *args);
+// Closes its input and gives it a moment to finish what it is doing.
+void end_pipes(Pipes *p);

@@ -72,6 +72,10 @@ typedef struct Request {
     struct Flow *flow;
     // The rows of a file go into a table. The statements say which, as `load.c` reads them.
     bool load;
+    // A backup is made or brought back. The one statement says how, as `backup.c` reads it.
+    bool backup;
+    // Statements that only say whom something belongs to and who may use it are left out of a script.
+    bool bare;
 } Request;
 
 typedef struct Session Session;

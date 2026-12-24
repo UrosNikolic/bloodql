@@ -99,6 +99,14 @@ static void ring_run(Session *s, Request *q, Result *r) {
         }
         return;
     }
+    if (!strcmp(st->sql, "copy")) {
+        // Another connection to the same server gets the same password. Without one there is nothing to do.
+        char *kept = st->params ? keyring_read(st->values[0]) : NULL;
+        if (kept && *kept && !keyring_save(s->target, kept)) result_fail(r, BQL_ERROR, "The system keyring did not take the password.");
+        for (volatile char *p = kept; p && *p; p++) *p = 0;
+        free(kept);
+        return;
+    }
     bool ok = strcmp(st->sql, "save") == 0 ? st->params && keyring_save(s->target, st->values[0]) : keyring_delete(s->target);
     if (!ok) result_fail(r, BQL_ERROR, "The system keyring did not take the password.");
 }

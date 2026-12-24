@@ -34,6 +34,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines } {
     s.wants_query = 0
     s.confirm = false
     s.stale = false
+    s.remade = false
     s.said = ""
     s.failed = false
     if s.session != 0 { bloodql.db.Engines.close(s.session) }
@@ -136,6 +137,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     loop {
         let .Some(done) = bloodql.db.take() else { return }
         let ticket = done.ticket
+        if backup_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if bring_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if job_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if desk_waiting(s, done.session, ticket) is .Some(i) {
@@ -511,8 +513,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Test => test_form(mut s)
         .SaveForm => save_form(mut s)
-        .Fill { slot, text } => if s.bring is .Some(_) { bring_filled(mut s, slot, text) } else if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
-        .Choose { what, at } => if s.bring is .Some(_) { change_bring(mut s) { mut b => b.skip = at == 1 } } else if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
+        .Fill { slot, text } => if s.backing is .Some(_) { backup_filled(mut s, slot, text) } else if s.bring is .Some(_) { bring_filled(mut s, slot, text) } else if s.send is .Some(_) { change_send(mut s) { mut m => m.path = text.clone() } } else if s.plan is .Some(p) { s.plan = .Some(plan_fill(p, slot, text)); told_times(mut s) } else { change_form(mut s) { mut f => fill(mut f, slot, text) } }
+        .Choose { what, at } => if s.backing is .Some(_) { backup_chosen(mut s, what, at) } else if s.bring is .Some(_) { if what == .BackOwners { change_back(mut s) { mut r => r.bare = at == 1; r.owned = true } } else { change_bring(mut s) { mut b => b.skip = at == 1 } } } else if s.send is .Some(_) { send_chosen(mut s, what, at) } else if s.plan is .Some(p) { s.plan = .Some(plan_choose(p, what, at)); told_times(mut s) } else { change_form(mut s) { mut f => choose(mut f, what, at) } }
         .PlanOpen => { open_plan(mut s); know_mail(mut s); told_times(mut s) }
         .PlanSave => save_plan(mut s)
         .PlanGone => drop_plan(mut s)
@@ -753,6 +755,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .SendGo => send_go(mut s)
         .SendWheel(dx, dy) => send_wheel(mut s, dx, dy)
         .Bring(step) => bring_step(mut s, step, mut c)
+        .Backup(step) => backup_step(mut s, step, mut c)
+        .IntoTyped(change) => { let _ = s.into_box.apply_change(change); let text = s.into_box.value.clone(); bring_filled(mut s, .BringTable, text) }
         .JobOver(id) => close_job(mut s, id)
         .JobStep => look_at_jobs(mut s)
         .JobStop(id) => stop_job(mut s, id)
@@ -827,6 +831,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         }
         .Woke => {
             collect(mut s)
+            if s.into_new { s.into_new = false; c.after(std.time.Duration { ns: 0 }, .Backup(if s.backing is .Some(_) { .FocusTools } else { .FocusInto })) }
             if s.leaving is .Some(l) { if l.going && desks_lost(s, l.then).len() == 0 { let then = l.then.clone(); s.leaving = .None; react(mut s, move then, mut c); return } }
             // The rows of a new connection take the keyboard, unless it is already used for something else.
             if s.arriving && s.grid.columns.len() > 0 {
@@ -846,6 +851,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if s.leaving is .Some(l) { if !l.going { s.leaving = .None }; return }
             if s.rewind is .Some(_) { s.rewind = .None; c.after(std.time.Duration { ns: 0 }, .FocusCode); return }
             if s.misfits is .Some(_) { s.misfits = .None; return }
+            if s.backing is .Some(_) { hang_up_backup(mut s); c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
             if s.bring is .Some(_) { hang_up_bring(mut s); c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
             if s.send is .Some(_) { s.send = .None; c.after(std.time.Duration { ns: 0 }, if s.screen == .Queries { .FocusCode } else { .FocusTable }); return }
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
@@ -883,6 +889,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Show(screen) => {
             if s.boards.wall && screen != .Boards { s.boards.wall = false; c.fullscreen() }
             show(mut s, screen)
+            if screen == .Data && s.remade { s.remade = false; s.stale = false; if s.edits.len() == 0 && s.table is .Some(i) { open_table(mut s, i) } }
             if screen == .Data && s.stale { s.stale = false; load_rows(mut s) }
             if screen == .Data && s.table is .None && s.problem == "" { open_first(mut s) }
             if screen == .Schema { load_map(mut s) }
@@ -1179,7 +1186,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             keep_board(mut s)
             if jobs_going(s) > 0 && !s.quit_twice {
                 s.quit_twice = true
-                tell(mut s, "An export is not finished. Quit again to stop it.")
+                tell(mut s, unfinished(s))
                 return
             }
             end_jobs(s)

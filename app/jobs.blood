@@ -28,6 +28,8 @@ pub struct Job {
     leaves: bool = false
     /// For a file that comes in, what is needed to do it again and to show the table.
     load: Option<Load> = .None
+    /// For a backup that is made or brought back.
+    back: Option<Rescue> = .None
 }
 
 /// Something that ran longer than this is told by the system too, since nobody watches it that long.
@@ -65,6 +67,7 @@ fn job_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.E
         if done.session != 0 { bloodql.db.Engines.close(done.session) }
         if s.jobs[i].reads != 0 { bloodql.db.Engines.cancel(s.jobs[i].reads, s.jobs[i].ticket - 1); bloodql.db.Engines.close(s.jobs[i].reads); s.jobs[i].reads = 0 }
         s.jobs[i].micros = done.micros
+        if s.jobs[i].back is .Some(_) { held_came(mut s, i, done); return true }
         if s.jobs[i].load is .Some(w) {
             if done.status == .Stopped { let some = done.affected; let table = w.table.name.clone(); let sql = w.look.how.is_sql(); let copied = w.copy is .Some(_); let _ = s.jobs.remove(i) catch { _ => return true }; tell(mut s, if some == 0 { if copied { "Stopped, and nothing was copied" } else { "Stopped, and nothing was imported" } } else if sql { "Stopped after ${how_many(some, "statement", "statements")}" } else { "Stopped. ${rows_text(some)} are in $table already" }); return true }
             let j = s.jobs[i].clone()
@@ -99,6 +102,15 @@ fn stop_job(mut s: State, id: u64) needs { bloodql.db.Engines } {
     } }
 }
 
+/// What is said to somebody who quits while something goes on.
+fn unfinished(s: State) -> str {
+    for j in s.jobs { if j.state == .Going || j.state == .Stopping {
+        if j.back is .Some(h) { return "${if h.restore { "A restore" } else { "A backup" }} is not finished. Quit again to stop it." }
+        if j.load is .Some(w) { return "${if w.copy is .Some(_) { "A copy" } else { "An import" }} is not finished. Quit again to stop it." }
+    } }
+    "An export is not finished. Quit again to stop it."
+}
+
 /// The window closes, so what is not finished ends here and leaves nothing.
 fn end_jobs(s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     for j in s.jobs {
@@ -106,14 +118,14 @@ fn end_jobs(s: State) needs { bloodql.db.Engines, std.sys.Fs } {
         if j.session != 0 { bloodql.db.Engines.cancel(j.session, j.ticket) }
         if j.reads != 0 { bloodql.db.Engines.cancel(j.reads, j.ticket - 1) }
         // A file that comes in is somebody's own, and nothing beside it is touched.
-        if j.load is .None { std.sys.Fs.remove("${j.path}.part") catch { _ => () } }
+        if j.load is .None && (match j.back { .Some(h) => !h.restore && !bloodql.backup.on_server(h.c.kind), .None => true }) { std.sys.Fs.remove("${j.path}.part") catch { _ => () } }
     }
 }
 
 /// It has rows somebody may still want to look at.
-fn keeps_list(j: Job) -> bool { match j.load { .Some(w) => w.list != 0, .None => false } }
+fn keeps_list(j: Job) -> bool { if j.back is .Some(h) { return h.list != 0 }; match j.load { .Some(w) => w.list != 0, .None => false } }
 
-fn close_job(mut s: State, id: u64) needs { bloodql.db.Engines } { for i in 0..s.jobs.len() { if s.jobs[i].id == id { if s.jobs[i].load is .Some(w) { if w.list != 0 { bloodql.db.Engines.free(w.list) } }; let _ = s.jobs.remove(i) catch { _ => return }; return } } }
+fn close_job(mut s: State, id: u64) needs { bloodql.db.Engines } { for i in 0..s.jobs.len() { if s.jobs[i].id == id { if s.jobs[i].back is .Some(h) { if h.list != 0 { bloodql.db.Engines.free(h.list) } }; if s.jobs[i].load is .Some(w) { if w.list != 0 { bloodql.db.Engines.free(w.list) } }; let _ = s.jobs.remove(i) catch { _ => return }; return } } }
 
 fn size_text(bytes: u64) -> str {
     if bytes < 1000 { return "$bytes B" }
@@ -131,14 +143,16 @@ fn took_long(micros: u64) -> str {
     "${s / 60} min${if s % 60 > 0 { " ${s % 60} s" } else { "" }}"
 }
 
-priv fn last_part(path: str) -> str { let parts = std.text.split(path, "/"); parts[parts.len() - 1].clone() }
+fn last_part(path: str) -> str { let parts = std.text.split(path, "/"); parts[parts.len() - 1].clone() }
 
 fn job_title(j: Job) -> str {
+    if j.back is .Some(h) { return held_title(j, h) }
     if j.load is .Some(w) { return load_title(j, w) }
     match j.state { .Going => "Exporting ${j.name}", .Stopping => "Stopping", .Done => last_part(j.path), .Failed => "${j.name} was not exported" }
 }
 
 fn job_words(j: Job) -> str {
+    if j.back is .Some(h) { return held_words(j, h) }
     if j.load is .Some(w) { return load_words(j, w) }
     if j.state == .Failed { return j.note.clone() }
     let rows = rows_text(j.rows)
@@ -148,6 +162,7 @@ fn job_words(j: Job) -> str {
 
 /// How far it is, from 0 to 1. A guess of the number of rows can be too low, so it never looks finished before it is.
 fn job_part(j: Job) -> Option<f32> {
+    if j.back is .Some(h) { return held_part(j, h) }
     let .Some(all) = j.whole else { return .None }
     // How much of the file is read says it best.
     if j.load is .Some(w) { if w.copy is .None { return if j.state != .Going || all == 0 { .None } else { .Some(std.num.min<f32>(j.bytes.to_f32() / all.to_f32(), 0.97)) } } }
@@ -156,7 +171,7 @@ fn job_part(j: Job) -> Option<f32> {
 }
 
 /// A button on something that is raised, where the usual border could not be seen.
-priv fn card_button(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, name: str, move msg: Msg) {
+fn card_button(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, name: str, move msg: Msg) {
     let box = v.style(ui.Style { hover_bg: .Some(t.lift()), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
     let label = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
     v.row(key, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: box }) { mut v => v.on_click(move msg); v.text("name", name, label) }
@@ -182,7 +197,7 @@ fn job_cards(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                     v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                         line(mut v, "title", bloodql.board.fit(job_title(j), 270.0, 13.0, 1), name)
                         v.text_box("about", job_words(j), .Fill, .Hug, if j.state == .Failed { red } else { quiet })
-                        if j.state == .Done && j.load is .None { line(mut v, "folder", bloodql.board.fit(short_path(bloodql.store.parent(j.path), s.home), 290.0, 12.5, 1), quiet) }
+                        if j.state == .Done && j.load is .None && (match j.back { .Some(h) => !h.restore && !bloodql.backup.on_server(h.c.kind), .None => true }) { line(mut v, "folder", bloodql.board.fit(short_path(bloodql.store.parent(j.path), s.home), 290.0, 12.5, 1), quiet) }
                         if j.state == .Done && j.note != "" { v.text_box("note", j.note, .Fill, .Hug, quiet) }
                     }
                     if j.session != 0 || !going { v.row("close", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
@@ -190,7 +205,7 @@ fn job_cards(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         bloodql.icons.draw(mut v, "icon", if going { .Stop } else { .Close }, 12.0, t.mid)
                     } }
                 }
-                if j.load is .Some(w) { load_does(s, j, w, t, mut v) } else if j.state == .Done {
+                if j.back is .Some(h) { held_does(s, j, h, t, mut v) } else if j.load is .Some(w) { load_does(s, j, w, t, mut v) } else if j.state == .Done {
                     v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
                         card_button(mut v, t, "show", "Show the file", .JobShow(id))
                         card_button(mut v, t, "copy", "Copy path", .JobPath(id))

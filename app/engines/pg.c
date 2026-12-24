@@ -1,4 +1,6 @@
+#include "backup.h"
 #include "load.h"
+#include "pack.h"
 #include "engine.h"
 #include "tunnel.h"
 
@@ -86,6 +88,24 @@ static void pg_close(Session *s) {
     if (c) PQfinish(c);
     if (e) tunnel_close(e->tunnel);
     free(e);
+}
+
+void pg_reach(Session *s, Reach *to) {
+    PGconn *c = s->conn;
+    int v = PQserverVersion(c);
+    to->major = v / 10000;
+    // The smaller versions of one release all understand each other.
+    snprintf(to->named, sizeof to->named, "%d.%d", to->major, v % 10000);
+    // Every setting of this connection has a name in the environment, so the program gets the same one, tunnel and all.
+    PQconninfoOption *all = PQconninfo(c);
+    for (PQconninfoOption *o = all; o && o->keyword; o++) {
+        if (!o->envvar || !o->val || !*o->val) continue;
+        buf_say(&to->env, o->envvar);
+        buf_add(&to->env, "=", 1);
+        buf_add(&to->env, o->val, strlen(o->val) + 1);
+    }
+    buf_add(&to->env, "", 1);
+    PQconninfoFree(all);
 }
 
 static void pg_cancel(Session *s) {

@@ -1,0 +1,147 @@
+/// Backups for agents. One can be made whenever reading is allowed, and brought back once a person allowed it.
+namespace bloodql.agents
+
+/// A session of its own, as this takes long and others go on asking.
+priv fn own_session(c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } { bloodql.db.Engines.open(c.kind.number(), c.target(), "", c.id, c.ssh, c.ssh_key) }
+
+/// Runs one step of a backup and waits for it. The session is closed when the step fails.
+priv fn backup_done(mut s: Server, c: bloodql.connection.Connection, session: u64, work: [bloodql.db.Statement], late: str) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    s.ticket += 1
+    if !bloodql.db.backup(session, s.ticket, work) { bloodql.db.Engines.close(session); fail No { why: "The database could not be reached." } }
+    let done = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
+    settled(mut s, c, session, move done, late) catch { No { why } => { bloodql.db.Engines.close(session); fail No { why: why.clone() } } }
+}
+
+/// The database it is about, for servers that hold several.
+priv fn database_of(mut s: Server, c: bloodql.connection.Connection, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let wanted = std.text.trim(text_of(args, "database")).clone()
+    if !bloodql.many_databases(c.kind) {
+        if wanted != "" && wanted != c.database { fail No { why: "This connection is for ${if c.database == "" { c.name } else { c.database }} alone. Use the connection of $wanted." } }
+        return c.database.clone()
+    }
+    let names = databases(mut s, c)?
+    if wanted == "" { wanted = if c.database != "" { c.database.clone() } else if names.len() == 1 { names[0].clone() } else { fail No { why: "Say which database. There are ${std.text.join(names, ", ")}." } } }
+    if !std.Vec.contains(names, wanted) { fail No { why: "There is no database called $wanted. There are ${std.text.join(names, ", ")}." } }
+    wanted
+}
+
+priv fn databases(mut s: Server, c: bloodql.connection.Connection) -> Vec<str> needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let out: Vec<str> = []
+    let sql = bloodql.backup.databases_sql(c.kind)
+    if sql == "" { return out }
+    let done = run(mut s, c, .Read, 10_000, [bloodql.db.Statement.of(sql)])?
+    for i in 0..done.rows { out.push(bloodql.db.cell(done.handle, i, 0) ?? "") }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn back_up(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let prefs = bloodql.settings.load(s.folder)
+    let database = database_of(mut s, c, args)?
+    let whats = bloodql.backup.whats(c.kind)
+    let what: bloodql.backup.What = match std.text.lower(std.text.trim(text_of(args, "what"))) { "" | "everything" => .All, "structure" => .Structure, "rows" => .Rows, _ => fail No { why: "What is one of everything, structure and rows." } }
+    let can = false
+    for one in whats { if one == what { can = true } }
+    if !can { fail No { why: "${engine_name(c.kind)} cannot save that alone. Leave what out." } }
+    let plain = match std.text.lower(std.text.trim(text_of(args, "format"))) { "" | "compressed" => false, "sql" => true, _ => fail No { why: "The format is compressed or sql." } }
+    let server = bloodql.backup.on_server(c.kind)
+    let folder = bloodql.place_for_backups(prefs, s.saves)
+    if !server { bloodql.store.make_folder(folder) }
+    let title = std.text.trim(text_of(args, "name")).clone()
+    if title == "" { title = if c.kind == .Sqlite { bloodql.stem(c.file) } else if database != "" { database.clone() } else { c.name.clone() } }
+    let path = bloodql.new_backup(folder, title, bloodql.today(), bloodql.backup.ending(c.kind, plain), "", server)
+    let session = own_session(c)
+    let version = ""
+    if bloodql.backup.program(c.kind) != "" {
+        let done = backup_done(mut s, c, session, [bloodql.backup.find(c.kind, prefs.backup_tools)], "The server did not answer.")?
+        let tool = bloodql.backup.found(done)
+        bloodql.db.Engines.free(done.handle)
+        if !tool.fits { bloodql.db.Engines.close(session); fail No { why: "${bloodql.backup.missing(c.kind, tool)} The setting backup_tools names its folder." } }
+        version = tool.version.clone()
+    }
+    let work = bloodql.backup.save(bloodql.backup.Plan { kind: c.kind, database: database.clone(), path: path.clone(), plain, what, tools: prefs.backup_tools.clone(), version })
+    let done = backup_done(mut s, c, session, work, "This took longer than ten minutes and was stopped. Nothing is left of it.")?
+    bloodql.db.Engines.close(session)
+    noted(s, c, "-- backed up ${if database == "" { c.name } else { database }}", done.micros, done.affected, true, false)
+    let said = "Backed up ${if database == "" { c.name } else { database }}, ${bloodql.size_text(done.written)}, ${if server { "on the server as" } else { "as" }} $path"
+    bloodql.db.Engines.free(done.handle)
+    said
+}
+
+priv fn list_backups(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let out = ""
+    if bloodql.backup.on_server(c.kind) {
+        let done = run(mut s, c, .Read, 300, [bloodql.db.Statement.of(bloodql.backup.SERVER_BACKUPS)])?
+        for i in 0..done.rows { out.push("${bloodql.backup.server_name(bloodql.db.cell(done.handle, i, 0) ?? "")}, ${bloodql.size_text(std.num.parse_u64(bloodql.db.cell(done.handle, i, 2) ?? "0") catch { _ => 0 })}\n") }
+        bloodql.db.Engines.free(done.handle)
+        return if out == "" { "The server knows of no backups." } else { out }
+    }
+    let folder = bloodql.place_for_backups(bloodql.settings.load(s.folder), s.saves)
+    for one in bloodql.list_folder(folder, .Some(c.kind)) { if !one.folder { out.push("$folder/${one.name}, ${one.size}, ${one.when}\n") } }
+    if out == "" { "There are no backups in $folder yet." } else { out }
+}
+
+priv fn restore_backup(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let c = readable(s, args)?
+    if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
+    if c.access == .ReadOnly { fail No { why: "${c.name} is set to never change. The person can change that in the settings of the connection." } }
+    let prefs = bloodql.settings.load(s.folder)
+    let server = bloodql.backup.on_server(c.kind)
+    let path = std.text.trim(text_of(args, "backup")).clone()
+    if path == "" { fail No { why: "Say which backup. list_backups has them." } }
+    if !server {
+        if !std.text.starts_with(path, "/") { path = "${bloodql.place_for_backups(prefs, s.saves)}/$path" }
+        if !(std.sys.Fs.exists(path) catch { _ => false }) { fail No { why: "There is no file $path." } }
+    }
+    let names = databases(mut s, c)?
+    let session = own_session(c)
+    let inside = bloodql.backup.Inside { kind: "server", database: if text_of(args, "database") == "" { bloodql.backup.named_after(path) } else { std.text.trim(text_of(args, "database")).clone() } }
+    if !server {
+        let done = backup_done(mut s, c, session, [bloodql.backup.look(path, prefs.backup_tools)], "The file could not be read.")?
+        inside = bloodql.backup.looked(done)
+        bloodql.db.Engines.free(done.handle)
+        let no = bloodql.backup.wrong(c.kind, inside)
+        if no != "" { bloodql.db.Engines.close(session); fail No { why: no } }
+    }
+    let to = std.text.trim(text_of(args, "into")).clone()
+    let own = inside.chooses != ""
+    let there = false
+    if own { to = inside.chooses.clone(); there = true } else if c.kind == .Sqlite {
+        let folder = bloodql.store.parent(c.file)
+        if to == "" { to = bloodql.new_file(folder, "${bloodql.backup.named_after(path)} restored", "db") } else if !std.text.starts_with(to, "/") { to = "$folder/$to" }
+        there = to == c.file
+        if !there && (std.sys.Fs.exists(to) catch { _ => false }) { bloodql.db.Engines.close(session); fail No { why: "There is a file $to already. Give another name with into." } }
+        if !(std.sys.Fs.exists(bloodql.store.parent(to)) catch { _ => false }) { bloodql.db.Engines.close(session); fail No { why: "There is no folder ${bloodql.store.parent(to)}." } }
+    } else {
+        if to == "" { to = bloodql.backup.free_name(if inside.database != "" { inside.database.clone() } else { bloodql.backup.named_after(path) }, names) }
+        there = if c.kind == .Postgres { std.Vec.contains(names, to) } else { bloodql.backup.there(to, names) }
+        if there && server { bloodql.db.Engines.close(session); fail No { why: "There is a database called $to already. ClickHouse brings a backup back into a new one, so give another name with into." } }
+    }
+    let bare = match std.text.lower(std.text.trim(text_of(args, "owners"))) { "" => inside.strangers != "", "no" => true, "yes" => false, _ => { bloodql.db.Engines.close(session); fail No { why: "Owners is yes or no." } } }
+    let r = request(s, args) catch { No { why } => { bloodql.db.Engines.close(session); fail No { why: why.clone() } } }
+    let file = bloodql.last_part(path)
+    r.connection = c.id.clone()
+    r.wants = "restore $file into ${if there { "" } else { "a new ${if c.kind == .Sqlite { "file" } else { "database" }} " }}${bloodql.last_part(to)}"
+    r.settings = "$path\n\n${restore_words(c, inside, to, there)}${if c.kind == .Postgres { if bare { "\nOwners and rights are left out." } else { "\nOwners and rights come back as in the backup." } } else { "" }}${if inside.cut { "\nThe end of this file is missing, so something may be lost." } else { "" }}"
+    allowed(s, r) catch { No { why } => { bloodql.db.Engines.close(session); fail No { why: why.clone() } } }
+    let work = bloodql.backup.restore(bloodql.backup.Back { kind: c.kind, path: path.clone(), inside: inside.clone(), database: to.clone(), new: !there, bare, tools: prefs.backup_tools.clone() })
+    let done = backup_done(mut s, c, session, work, if !there { "This took longer than ten minutes and was stopped. Nothing is left of $to." } else { "This took longer than ten minutes and was stopped." })?
+    bloodql.db.Engines.close(session)
+    noted(s, c, "-- restored $file into $to", done.micros, done.affected, true, there)
+    let said = "Restored $file into $to.${if there { "" } else { " add_connection makes it one that can be read." }}"
+    if c.kind == .Sqlite && there && done.command != "" { said.push(" What was there before is in ${done.command}.") }
+    // ClickHouse counts bytes there, and only a list of rows means that something failed.
+    if done.rows > 0 && done.written > 0 { said.push(" ${bloodql.data.grouped(done.written)} statements failed.${misfits_told(done, bloodql.intake.How { path: path.clone(), form: 5 })}") }
+    bloodql.db.Engines.free(done.handle)
+    said
+}
+
+/// What will happen, for the person who has to allow it.
+priv fn restore_words(c: bloodql.connection.Connection, i: bloodql.backup.Inside, to: str, there: bool) -> str {
+    if i.chooses != "" { return "The file says itself that it goes into ${i.chooses}." }
+    if !there { return "Makes $to. Nothing that is there now changes." }
+    if c.kind == .Sqlite { return "Replaces everything in $to, and keeps a copy of it." }
+    if i.kind == "archive" || c.kind == .MySql { "Replaces what has the same name in $to." } else { "Runs in $to, where these tables must not be yet." }
+}

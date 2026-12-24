@@ -96,23 +96,43 @@ static void start_guard(Program *p) {
     p->life = life[1];
 }
 
-Program start_program(const char *const *args) {
+Program start_program(const char *const *args) { return start_tool(args, environ, NULL, -1); }
+
+Program start_tool(const char *const *args, char *const *env, const char *told, int out) {
     Program p = { -1, -1, -1, -1 };
-    int err[2];
+    int err[2], tell[2] = { -1, -1 };
     pthread_mutex_lock(&starting);
     private_pipe(err);
+    if (told) private_pipe(tell);
     posix_spawn_file_actions_t act;
     posix_spawn_file_actions_init(&act);
     posix_spawn_file_actions_addopen(&act, 0, "/dev/null", O_RDONLY, 0);
-    posix_spawn_file_actions_addopen(&act, 1, "/dev/null", O_WRONLY, 0);
+    if (out >= 0) posix_spawn_file_actions_adddup2(&act, out, 1); else posix_spawn_file_actions_addopen(&act, 1, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_adddup2(&act, err[1], 2);
-    if (posix_spawnp(&p.pid, args[0], &act, NULL, (char *const *)args, environ) != 0) p.pid = -1;
+    // The copy has another number than the pipe has here, or it would be closed with it.
+    if (told && tell[0] != 3) posix_spawn_file_actions_adddup2(&act, tell[0], 3);
+    if (told && tell[0] == 3) fcntl(3, F_SETFD, 0);
+    if (posix_spawnp(&p.pid, args[0], &act, NULL, (char *const *)args, env) != 0) p.pid = -1;
     if (p.pid > 0) start_guard(&p);
     pthread_mutex_unlock(&starting);
     posix_spawn_file_actions_destroy(&act);
     close(err[1]);
     p.errors = err[0];
+    if (told) {
+        close(tell[0]);
+        // A pipe holds far more than the few lines that are told, so this never waits.
+        if (p.pid > 0) { ssize_t n = write(tell[1], told, strlen(told)); (void)n; }
+        close(tell[1]);
+    }
     return p;
+}
+
+int program_code(Program *p) {
+    int status = 0;
+    if (p->pid <= 0) return -1;
+    while (waitpid(p->pid, &status, 0) < 0) if (errno != EINTR) { status = -1; break; }
+    p->pid = -1;
+    return status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 static void collect(pid_t pid) {

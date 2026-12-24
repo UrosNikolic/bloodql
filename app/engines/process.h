@@ -14,4 +14,9 @@ typedef struct {
 
 // The pid is -1 when it could not be started. Either way it needs `end_program`.
 Program start_program(const char *const *args);
+// The same with an environment of its own, with `told` for it to read as its third file when that is not null, and with
+// `out` to write to unless that is negative.
+Program start_tool(const char *const *args, char *const *env, const char *told, int out);
+// Waits for a program that has closed its errors, and returns its exit code, or -1 when something else ended it.
+int program_code(Program *p);
 void end_program(Program *p);

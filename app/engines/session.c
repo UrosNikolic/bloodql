@@ -1,3 +1,4 @@
+#include "backup.h"
 #include "cross.h"
 #include "script.h"
 
@@ -237,6 +238,7 @@ static void *session_main(void *arg) {
         if (s->conn || s->engine->open(s, r)) {
             // An empty request only connects, which is how a connection is tested.
             if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            else if (q->backup) backup_run(s, q, r);
             else if (q->load && q->statements == 1) script_run(s, q, r);
             else if (q->load) load_run(s, q, r);
             else if (q->statements) s->engine->run(s, q, r);
@@ -252,15 +254,18 @@ static void *session_main(void *arg) {
             r->flow = NULL;
             r->micros = now_micros() - s->began;
         }
+        // A restore that was stopped still has to take away the half it made.
+        bool waited = s->engine->finishes || q->backup;
         free_request(q);
         if (closing) free_result(r); else deliver(r);
-        if (s->engine->finishes) one_finished();
+        if (waited) one_finished();
     }
     pthread_mutex_unlock(&s->lock);
     if (s->conn) s->engine->close(s);
     while (s->first) {
         Request *q = s->first;
         s->first = q->next;
+        if (q->backup && !s->engine->finishes) one_finished();
         free_request(q);
     }
     if (s->password) {
@@ -397,18 +402,19 @@ bad:
     return NULL;
 }
 
-static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len, Flow *flow, bool load) {
+static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len, Flow *flow, bool load, bool backup) {
     Request *q = unpacked(ticket, statements, block, len);
     if (!q) { if (flow) flow_free(flow); return 0; }
     q->flow = flow;
     q->load = load;
+    q->backup = backup;
     q->flags = flags;
     q->max_rows = max_rows;
     pthread_mutex_lock(&all);
     Session *s = find(id);
     if (s) {
         pthread_mutex_lock(&s->lock);
-        if (load) s->seen_rows = s->seen_bytes = 0;
+        if (load || backup) s->seen_rows = s->seen_bytes = 0;
         if (flow) {
             flow->seen_rows = &s->seen_rows;
             flow->seen_bytes = &s->seen_bytes;
@@ -416,7 +422,7 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
         }
         if (s->last) s->last->next = q; else s->first = q;
         s->last = q;
-        if (s->engine->finishes) unfinished++;
+        if (s->engine->finishes || backup) unfinished++;
         pthread_cond_broadcast(&s->wake);
         pthread_mutex_unlock(&s->lock);
     }
@@ -427,7 +433,7 @@ static uint32_t request(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t m
 }
 
 uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows, uint32_t statements, const uint8_t *block, size_t len) {
-    return request(id, ticket, flags, max_rows, statements, block, len, NULL, false);
+    return request(id, ticket, flags, max_rows, statements, block, len, NULL, false, false);
 }
 
 // `look` is the letter between the values of a CSV, or zero for the usual one, and 256 more for one without a header.
@@ -450,13 +456,18 @@ static Flow *made(uint32_t form, uint32_t engine, const uint8_t *path, size_t pa
 uint32_t bql_run_to(uint64_t id, uint64_t ticket, const uint8_t *block, size_t len, uint32_t form, uint32_t engine,
                     const uint8_t *path, size_t path_len, const uint8_t *name, size_t name_len, const uint32_t *columns, size_t wide, uint32_t look, const uint8_t *head, size_t head_len) {
     Flow *flow = made(form, engine, path, path_len, name, name_len, columns, wide, look, head, head_len);
-    return flow ? request(id, ticket, BQL_READ_ONLY, 0, 1, block, len, flow, false) : 0;
+    return flow ? request(id, ticket, BQL_READ_ONLY, 0, 1, block, len, flow, false, false) : 0;
 }
 
 // Brings the rows of a file into a table, with the four statements that are described in `load.c`, or runs a file of
 // SQL, with one that says which.
 uint32_t bql_load(uint64_t id, uint64_t ticket, uint32_t statements, const uint8_t *block, size_t len) {
-    return request(id, ticket, 0, 0, statements, block, len, NULL, true);
+    return request(id, ticket, 0, 0, statements, block, len, NULL, true, false);
+}
+
+// Makes a backup or brings one back, or says which program would.
+uint32_t bql_backup(uint64_t id, uint64_t ticket, uint32_t statements, const uint8_t *block, size_t len) {
+    return request(id, ticket, 0, 0, statements, block, len, NULL, false, true);
 }
 
 static void *look_main(void *arg) {

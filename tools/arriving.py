@@ -210,7 +210,19 @@ def main():
             if good or "said no" not in said or f"{T}_no" in agents[kind].tool("list_tables", connection=kind)[1]:
                 wrong["no"] = said
             person.says = True
-            check("IMPORT-07", "Nothing comes in without a person, and never where nothing may change", not wrong, wrong)
+            # Everything that is odd comes after the rows that are looked at.
+            with open(f"{home}/late.csv", "w") as f:
+                f.write("id,n,note\n" + "".join(f"{i},{i % 9},short\n" for i in range(1, 120001)) + f"120001,,\n120002,7,{'long ' * 20000}\n")
+            for kind in only:
+                agent = agents[kind]
+                clean(kind)
+                looked = agent.tool("look_at_file", connection=kind, file=f"{home}/late.csv")[1]
+                good, said = agent.tool("import_file", connection=kind, file=f"{home}/late.csv", table=f"{T}_new", reason="A test")
+                got = agent.tool("run_query", connection=kind, sql=f"select count(*) as a, count(n) as b, max(length(note)) as c from {T}_new")[1]
+                if "more than 100,000 rows" not in looked or not good or not re.search(r'120002"?,"?120001"?,"?(100000|99999)', got):
+                    wrong[f"{kind} late"] = (looked[:80], said, got)
+                clean(kind)
+            check("IMPORT-07", "Nothing comes in without a person or where nothing may change, and what comes late in a file still fits", not wrong, wrong)
         finally:
             for one in agents.values():
                 one.run.stdin.close()
@@ -223,7 +235,7 @@ def main():
 def big(agents, kinds, n, tell, export, clean):
     """ALL-14, with as many rows as somebody has patience for."""
     make = {
-        "postgres": f"create table {T}_all as select i::bigint as id, 'name ' || i as name, (i * 7 % 100000)::numeric / 100 as price, i % 3 = 0 as ok, date '2020-01-01' + (i % 2000)::int as day from generate_series(1, {n}) i",
+        "postgres": f"create table {T}_all as select i::bigint as id, 'name ' || i as name, ((i * 7 % 100000)::numeric / 100)::numeric(12, 2) as price, i % 3 = 0 as ok, date '2020-01-01' + (i % 2000)::int as day from generate_series(1, {n}) i",
         "mysql": f"set session cte_max_recursion_depth = {n + 1}; create table {T}_all (id bigint primary key, name text, price decimal(18, 2), ok boolean, day date) as with recursive g(i) as (select 1 union all select i + 1 from g where i < {n}) select i as id, concat('name ', i) as name, (i * 7 % 100000) / 100 as price, i % 3 = 0 as ok, date_add('2020-01-01', interval i % 2000 day) as day from g",
         "clickhouse": f"create table {T}_all engine = MergeTree order by id as select toInt64(number + 1) as id, concat('name ', toString(id)) as name, toDecimal64(id * 7 % 100000, 2) / 100 as price, (id % 3 = 0)::Bool as ok, toDate32('2020-01-01') + id % 2000 as day from numbers({n})",
         "sqlite": f"create table {T}_all as with recursive g(i) as (select 1 union all select i + 1 from g where i < {n}) select i as id, 'name ' || i as name, (i * 7 % 100000) / 100.0 as price, i % 3 = 0 as ok, date('2020-01-01', (i % 2000) || ' days') as day from g",
@@ -253,7 +265,7 @@ def big(agents, kinds, n, tell, export, clean):
             got = agent.tool("run_query", connection=kind, sql=ask + f"{T}_{form}")[1]
             with open(f"/proc/{agent.run.pid}/status") as f:
                 memory = int(re.search(r"VmHWM:\s+(\d+)", f.read()).group(1)) // 1024
-            files.check("IMPORT-08", f"{kind} {form}, {n:,} rows, out {out:.1f} s, in {back:.1f} s, {os.path.getsize(path) >> 20 if path.startswith('/') else 0} MB, at most {memory} MB of memory", good and plain(got) == plain(want) and memory < 400, (said, got, want))
+            files.check("IMPORT-08", f"{kind} {form}, {n:,} rows, out {out:.1f} s, in {back:.1f} s, {os.path.getsize(path) >> 20 if path.startswith('/') else 0} MB, at most {memory} MB of memory", good and plain(got) == plain(want) and memory < 200, (said, got, want))
             if path.startswith("/"):
                 os.remove(path)
             tell(kind, f"drop table if exists {T}_{form}")

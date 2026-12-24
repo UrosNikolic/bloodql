@@ -34,6 +34,8 @@ struct Source {
     // Why the file cannot be read any further.
     char *problem;
     uint64_t size, at;
+    // How many rows there are, for a file that says so.
+    uint64_t total;
     _Atomic uint64_t *seen;
     bool stopped;
     Buf text;

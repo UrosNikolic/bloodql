@@ -1,6 +1,7 @@
 // A first look at a file, on a thread of its own. It finds out how the file is written and what its columns hold, and
 // brings the first rows.
 #include "script.h"
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -104,6 +105,9 @@ Result *look_at(const Statement *st) {
         s->form = 255;
         for (size_t i = 0; i < sizeof ends / sizeof *ends; i++) { size_t m = strlen(ends[i].end); if (n > m && !strncasecmp(s->path + n - m, ends[i].end, m)) s->form = ends[i].form; }
     }
+    // Reading a sheet counts only that part of the workbook, so the file is asked.
+    struct stat file;
+    uint64_t size = stat(s->path, &file) == 0 ? (uint64_t)file.st_size : 0;
     source_guess(s, names);
     if (comma) s->comma = with;
     if (s->form == FORM_SQL) {
@@ -115,12 +119,11 @@ Result *look_at(const Statement *st) {
     }
     if (!s->problem) source_read(s);
     r->affected = k->rows;
-    r->truncated = k->more;
-    r->written = s->size;
+    r->written = size;
     r->position = k->odd;
     r->hint = copy_text(s->sheets);
-    char how[80];
-    snprintf(how, sizeof how, "%u %u %u %u %u", s->form, (unsigned char)s->apart, s->bare, s->comma, (unsigned)s->code);
+    char how[100];
+    snprintf(how, sizeof how, "%u %u %u %u %u %llu", s->form, (unsigned char)s->apart, s->bare, s->comma, (unsigned)s->code, (unsigned long long)s->total);
     r->command = copy_text(how);
     if (s->form != FORM_SQL && s->columns) {
         grown(k);
@@ -147,6 +150,8 @@ Result *look_at(const Statement *st) {
             for (uint32_t i = k->counts[y]; i < s->columns; i++) result_value(r, "", 0, true);
         }
     }
+    // Only now, since preparing the columns clears it.
+    r->truncated = k->more;
     if (s->problem) {
         char why[600], at[40];
         snprintf(at, sizeof at, "Line %llu. ", (unsigned long long)s->line);

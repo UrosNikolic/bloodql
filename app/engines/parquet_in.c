@@ -678,6 +678,7 @@ bool parquet_read(Source *s) {
     Filled *filled = calloc(f.count + 1, sizeof *filled);
     if (!filled) abort();
     uint64_t row = 0, passed = 0;
+    for (size_t g = 0; g < f.many; g++) s->total += f.groups[g].rows;
     for (size_t g = 0; g < f.many && !s->problem && !s->stopped; g++) {
         Group *one = &f.groups[g];
         for (size_t i = 0; i < f.count && !s->problem; i++) {
@@ -699,6 +700,8 @@ bool parquet_read(Source *s) {
             if (!source_row(s)) break;
         }
         if (s->seen) *s->seen = passed;
+        // What was read of the file need not stay in memory.
+        madvise((void *)f.map, f.size, MADV_DONTNEED);
     }
     for (size_t i = 0; i < f.count; i++) { free(filled[i].text.data); free(filled[i].ends); free(filled[i].there); free(f.leaves[i].name); }
     for (size_t i = 0; i < f.many; i++) free(f.groups[i].chunks);

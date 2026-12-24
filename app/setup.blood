@@ -1,0 +1,318 @@
+/// Adds BloodQL to the settings of an agent. Only its own entry is touched, and everything else in the file stays
+/// letter for letter, with its comments and its order.
+namespace bloodql.setup
+
+/// What would be written, and where. `text` is empty when nothing has to be done.
+@derive(Eq)
+pub struct Plan {
+    /// The file as it is told to people.
+    pub path: str
+    pub was: Option<str> = .None
+    pub text: str = ""
+    /// The lines that are new.
+    pub lines: str = ""
+    pub why: str = ""
+}
+
+/// The end of a string that begins at `i`, behind its last quote.
+priv fn string_end(t: str, i: u64) -> Option<u64> {
+    let k = i + 1
+    while k < t.len() {
+        if t.byte(k) == '\\' { k += 2; continue }
+        if t.byte(k) == '"' { return .Some(k + 1) }
+        k += 1
+    }
+    .None
+}
+
+/// Past spaces and comments.
+priv fn skip(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1; continue }
+        if b != '/' || i + 1 >= t.len() { return i }
+        if t.byte(i + 1) == '/' { while i < t.len() && t.byte(i) != '\n' { i += 1 }; continue }
+        if t.byte(i + 1) != '*' { return i }
+        i += 2
+        while i + 1 < t.len() && !(t.byte(i) == '*' && t.byte(i + 1) == '/') { i += 1 }
+        i = std.num.min<u64>(i + 2, t.len())
+    }
+    i
+}
+
+/// The end of the value that begins at `i`.
+priv fn value_end(t: str, i: u64) -> Option<u64> {
+    if i >= t.len() { return .None }
+    if t.byte(i) == '"' { return string_end(t, i) }
+    if t.byte(i) != '{' && t.byte(i) != '[' {
+        let k = i
+        while k < t.len() {
+            let b = t.byte(k)
+            if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == '/' { break }
+            k += 1
+        }
+        return if k > i { .Some(k) } else { .None }
+    }
+    let deep = 0u64
+    let k = i
+    while k < t.len() {
+        k = skip(t, k)
+        if k >= t.len() { return .None }
+        let b = t.byte(k)
+        if b == '"' { k = string_end(t, k)?; continue }
+        if b == '{' || b == '[' { deep += 1 }
+        if b == '}' || b == ']' { deep -= 1; if deep == 0 { return .Some(k + 1) } }
+        k += 1
+    }
+    .None
+}
+
+/// Where the value of a name in the object at `open` is. `.Some(.None)` says that the object is fine and has no such name.
+priv fn member(t: str, open: u64, name: str) -> Option<Option<(u64, u64)>> {
+    if open >= t.len() || t.byte(open) != '{' { return .None }
+    let found: Option<(u64, u64)> = .None
+    let i = skip(t, open + 1)
+    while i < t.len() && t.byte(i) != '}' {
+        if t.byte(i) != '"' { return .None }
+        let end = string_end(t, i)?
+        let key = t[i + 1..end - 1].clone()
+        i = skip(t, end)
+        if i >= t.len() || t.byte(i) != ':' { return .None }
+        i = skip(t, i + 1)
+        let stop = value_end(t, i)?
+        // Of two with one name the last one counts.
+        if key == name { found = .Some((i, stop)) }
+        i = skip(t, stop)
+        if i < t.len() && t.byte(i) == ',' { i = skip(t, i + 1) } else if i >= t.len() || t.byte(i) != '}' { return .None }
+    }
+    if i < t.len() { .Some(found) } else { .None }
+}
+
+/// The spaces one step in this file is indented by.
+priv fn step(t: str) -> str {
+    // The first line that is indented says it. A comment or a bracket at the edge says nothing.
+    for l in std.text.split(t, "\n") {
+        let k = 0u64
+        while k < l.len() && (l.byte(k) == ' ' || l.byte(k) == '\t') { k += 1 }
+        if k > 0 && k < l.len() && l.byte(k) != '\r' && l.byte(k) != '*' { return l[0..k].clone() }
+    }
+    "  "
+}
+
+priv fn put_in(t: str, open: u64, indent: str, what: str) -> str {
+    let empty = t.byte(skip(t, open + 1)) == '}'
+    let rest = if empty { let k = skip(t, open + 1); "\n${indent[0..indent.len() - step(t).len()]}${t[k..t.len()]}" } else { ",${t[open + 1..t.len()]}" }
+    // On one line stays on one line.
+    if !empty && t.byte(open + 1) != '\n' && t.byte(open + 1) != '\r' { return "${t[0..open + 1]} $what, ${std.text.trim(t[open + 1..t.len()])}" }
+    "${t[0..open + 1]}\n$indent$what$rest"
+}
+
+/// A JSON file with `name` inside the object `group`. `.None` when the file is not what it should be.
+pub fn json_with(text: str, group: str, name: str, value: str) -> Option<str> {
+    if std.text.trim(text) == "" { return .Some("{\n  \"$group\": {\n    \"$name\": $value\n  }\n}\n") }
+    let open = skip(text, 0)
+    let one = step(text)
+    let whole = value_end(text, open)?
+    if skip(text, whole) != text.len() { return .None }
+    let out = match member(text, open, group)? {
+        .None => put_in(text, open, one, "\"$group\": {\n$one$one\"$name\": $value\n$one}")
+        .Some((from, _)) => match member(text, from, name)? {
+            .Some((a, b)) => "${text[0..a]}$value${text[b..text.len()]}"
+            .None => put_in(text, from, "$one$one", "\"$name\": $value")
+        }
+    }
+    .Some(out)
+}
+
+/// A TOML file with a table of this name.
+pub fn toml_with(text: str, table: str, body: str) -> Option<str> {
+    let _ = toml.parse(text) catch { _ => return .None }
+    let lines = std.text.split(text, "\n")
+    let out: Vec<str> = []
+    let held: Vec<str> = []
+    let inside = false
+    let done = false
+    for l in lines {
+        let bare = std.text.trim(l)
+        if std.text.starts_with(bare, "[") {
+            for h in held { out.push(h.clone()) }
+            held = []
+            inside = std.text.starts_with(bare, "[$table]")
+            if inside { out.push("[$table]"); out.push(body.clone()); done = true; continue }
+        }
+        if !inside { out.push(l.clone()); continue }
+        // Empty lines and comments at the end of the entry belong to what comes after it.
+        if bare == "" || std.text.starts_with(bare, "#") { held.push(l.clone()) } else { held = [] }
+    }
+    for h in held { out.push(h.clone()) }
+    let all = std.text.join(out, "\n")
+    if !done { let start = std.text.trim_end(text).clone(); all = "$start${if start == "" { "" } else { "\n\n" }}[$table]\n$body\n" }
+    let _ = toml.parse(all) catch { _ => return .None }
+    .Some(all)
+}
+
+/// The lines of the new text that the old one does not have at that place, since only one piece is ever different.
+pub fn fresh_lines(was: str, now: str) -> str {
+    let a = std.text.split(was, "\n")
+    let b = std.text.split(now, "\n")
+    let top = 0u64
+    while top < a.len() && top < b.len() && a[top] == b[top] { top += 1 }
+    let low = 0u64
+    while low < a.len() - top && low < b.len() - top && a[a.len() - 1 - low] == b[b.len() - 1 - low] { low += 1 }
+    let out: Vec<str> = []
+    for i in top..b.len() - low { out.push(b[i].clone()) }
+    std.text.join(out, "\n")
+}
+
+/// The same lines without the spaces that all of them begin with.
+pub fn at_the_edge(text: str) -> str {
+    let lines = std.text.split(std.text.trim_end(text), "\n")
+    let least = text.len()
+    for l in lines { if std.text.trim(l) != "" { least = std.num.min<u64>(least, l.len() - std.text.trim_start(l).len()) } }
+    let out: Vec<str> = []
+    for l in lines { out.push(if l.len() >= least { l[least..l.len()].clone() } else { "" }) }
+    std.text.trim(std.text.join(out, "\n")).clone()
+}
+
+/// Where a file really is, when it is a link to somewhere else. Many people keep their settings like that.
+priv fn real(path: str) -> str needs { std.sys.Fs } {
+    let at = path.clone()
+    for _i in 0..8 {
+        let to = std.sys.Fs.read_link(at) catch { _ => return at }
+        at = if std.text.starts_with(to, "/") { to.clone() } else { "${bloodql.library.split_name(at).0}/$to" }
+    }
+    at
+}
+
+/// Writes a text whole or not at all, and leaves who may read the file as it was.
+pub fn put(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let at = real(path)
+    let slash = std.text.rfind(at, "/") catch { _ => return false }
+    bloodql.store.make_folder(at[0..slash].clone())
+    let new = "$at.bloodql"
+    std.sys.Fs.remove(new) catch { _ => () }
+    let mode = match (try std.sys.Fs.stat(at)).ok() { .Some(st) => st.mode & 0o777, .None => 0o600 }
+    try {
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(new), .Append, mode.to_u32())?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, text)?
+        }
+        std.sys.Fs.rename(new, at)?
+        true
+    } catch { _ => { std.sys.Fs.remove(new) catch { _ => () }; false } }
+}
+
+/// Folders that somebody chose for the settings of their agents, empty where the usual one counts.
+pub struct Own { pub claude: str = "", pub codex: str = "", pub config: str = "" }
+
+pub fn own() -> Own needs { std.sys.Env } {
+    Own { claude: std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "", codex: std.sys.Env.var_non_empty("CODEX_HOME") ?? "", config: std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "" }
+}
+
+/// The change for one agent, in the order of the page about agents. Nothing is written yet.
+pub fn plan(home: str, own: Own, mac: bool, which: u64, program: str) -> Option<Plan> needs { std.sys.Fs } {
+    let command = std.json.encode(program.clone())
+    let config = if own.config != "" { own.config.clone() } else { "$home/.config" }
+    let jsonc = "$config/opencode/opencode.jsonc"
+    let path = match which {
+        0 => if own.claude != "" { "${own.claude}/.claude.json" } else { "$home/.claude.json" }
+        1 => if own.codex != "" { "${own.codex}/config.toml" } else { "$home/.codex/config.toml" }
+        2 => "$home/.cursor/mcp.json"
+        3 => if mac { "$home/Library/Application Support/Code/User/mcp.json" } else { "$config/Code/User/mcp.json" }
+        4 => if std.sys.Fs.exists(jsonc) catch { _ => false } { jsonc } else { "$config/opencode/opencode.json" }
+        _ => return .None
+    }
+    let out = Plan { path: path.clone() }
+    let there = std.sys.Fs.exists(path) catch { _ => true }
+    if there { match (try std.sys.Fs.read_text(path)).ok() { .Some(t) => { out.was = .Some(t.clone()) }, .None => { out.why = "This file cannot be read."; return .Some(out) } } }
+    let old = match out.was { .Some(t) => t.clone(), .None => "" }
+    let next = match which {
+        0 => json_with(old, "mcpServers", "bloodql", "{ \"type\": \"stdio\", \"command\": $command, \"args\": [\"mcp\"] }")
+        1 => toml_with(old, "mcp_servers.bloodql", "command = ${toml.format_toml_string(program)}\nargs = [\"mcp\"]")
+        2 => json_with(old, "mcpServers", "bloodql", "{ \"command\": $command, \"args\": [\"mcp\"] }")
+        3 => json_with(old, "servers", "bloodql", "{ \"type\": \"stdio\", \"command\": $command, \"args\": [\"mcp\"] }")
+        _ => json_with(old, "mcp", "bloodql", "{ \"type\": \"local\", \"command\": [$command, \"mcp\"], \"enabled\": true }")
+    }
+    match next {
+        .Some(text) => if text != old { out.lines = fresh_lines(old, text); out.text = text.clone() }
+        .None => out.why = "This file has a mistake in it, so nothing is added. Correct it first, or add the lines yourself."
+    }
+    .Some(out)
+}
+
+/// Writes what was shown. False when the file is another one by now, or cannot be written.
+pub fn carry_out(p: Plan) -> bool needs { std.sys.Fs } {
+    if p.text == "" { return false }
+    let now: Option<str> = if std.sys.Fs.exists(p.path) catch { _ => true } { (try std.sys.Fs.read_text(p.path)).ok() } else { .None }
+    now == p.was && put(p.path, p.text)
+}
+
+/// Puts the file back as it was, unless something else has written to it.
+pub fn take_back(p: Plan) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text(p.path)).ok() != .Some(p.text.clone()) { return false }
+    match p.was { .Some(text) => put(p.path, text), .None => try { std.sys.Fs.remove(p.path)?; true } catch { _ => false } }
+}
+
+test "AGENT-09 an entry goes into the settings of an agent and nothing else changes" {
+    let e = "{ \"command\": \"/x\" }"
+    assert json_with("", "mcpServers", "bloodql", e) == .Some("{\n  \"mcpServers\": {\n    \"bloodql\": { \"command\": \"/x\" }\n  }\n}\n")
+    assert json_with("{}", "mcpServers", "bloodql", e) == .Some("{\n  \"mcpServers\": {\n    \"bloodql\": { \"command\": \"/x\" }\n  }\n}")
+    // Comments, order and odd spaces stay.
+    let old = "// mine\n{\n    \"a\": [1, {\"b\": \"}\"}], /* { */\n    \"mcpServers\": {\n        \"other\": { \"command\": \"y\" }\n    },\n    \"z\": null\n}\n"
+    let got = json_with(old, "mcpServers", "bloodql", e) ?? ""
+    assert got == "// mine\n{\n    \"a\": [1, {\"b\": \"}\"}], /* { */\n    \"mcpServers\": {\n        \"bloodql\": { \"command\": \"/x\" },\n        \"other\": { \"command\": \"y\" }\n    },\n    \"z\": null\n}\n"
+    assert fresh_lines(old, got) == "        \"bloodql\": { \"command\": \"/x\" },"
+    assert at_the_edge("    \"a\": {\n      \"b\": 1\n    }\n") == "\"a\": {\n  \"b\": 1\n}"
+    // The second time nothing is left to do, and another path only replaces the entry.
+    assert json_with(got, "mcpServers", "bloodql", e) == .Some(got.clone())
+    assert json_with(got, "mcpServers", "bloodql", "{}") == .Some(std.text.replace(got, e, "{}"))
+    assert json_with("{ \"mcpServers\": { \"o\": {} } }", "mcpServers", "bloodql", "1") == .Some("{ \"mcpServers\": { \"bloodql\": 1, \"o\": {} } }")
+    assert json_with("{ \"mcpServers\": {} }", "mcpServers", "bloodql", "1") is .Some(_)
+    // What is broken stays as it is.
+    for bad in ["{ \"mcpServers\": [", "[]", "{ \"mcpServers\": 3 }", "{} {}", "{ a: 1 }", "{ \"a\" 1 }"] { assert json_with(bad, "mcpServers", "bloodql", e) == .None }
+}
+
+test "AGENT-10 the same for a TOML file" {
+    let body = "command = \"/x\"\nargs = [\"mcp\"]"
+    let old = "# mine\nmodel = \"m\"\n\n[mcp_servers.other]\ncommand = \"y\"\n"
+    let got = toml_with(old, "mcp_servers.bloodql", body) ?? ""
+    assert got == "$old\n[mcp_servers.bloodql]\n$body\n"
+    assert toml_with(got, "mcp_servers.bloodql", body) == .Some(got.clone())
+    let between = "[mcp_servers.bloodql]\ncommand = \"/old\"\n\n[tui]\nx = 1\n"
+    assert toml_with(between, "mcp_servers.bloodql", body) == .Some("[mcp_servers.bloodql]\n$body\n\n[tui]\nx = 1\n")
+    // What is written above the next table is about that table.
+    let noted = "[mcp_servers.bloodql]\ncommand = \"/old\"\n\n# my colours\n[tui]\nx = 1\n"
+    assert toml_with(noted, "mcp_servers.bloodql", body) == .Some("[mcp_servers.bloodql]\n$body\n\n# my colours\n[tui]\nx = 1\n")
+    assert toml_with("a = [", "mcp_servers.bloodql", body) == .None
+}
+
+test "AGENT-11 a file is written where it really is, and only when it is still the one that was shown" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_setup")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        std.sys.Fs.create_dir_mode("$dir/dots", 0o755)?
+        std.sys.Fs.create_dir_mode("$dir/.cursor", 0o755)?
+        std.sys.Fs.write_atomic("$dir/dots/mcp.json", "{\n  \"mcpServers\": {}\n}\n")?
+        std.sys.Fs.symlink("../dots/mcp.json", "$dir/.cursor/mcp.json")?
+        let .Some(p) = plan(dir, Own {}, false, 2, "/opt/bloodql") else { assert "no plan" == ""; return }
+        assert carry_out(p)
+        assert std.text.contains(std.sys.Fs.read_text("$dir/dots/mcp.json")?, "/opt/bloodql")
+        assert std.sys.Fs.read_link("$dir/.cursor/mcp.json")? == "../dots/mcp.json"
+        // What was shown is old by now.
+        assert !carry_out(p)
+        let .Some(done) = plan(dir, Own {}, false, 2, "/opt/bloodql") else { assert "no plan" == ""; return }
+        assert done.text == "" && done.why == ""
+        // A folder that is not there yet is made.
+        let .Some(first) = plan(dir, Own {}, false, 1, "/opt/bloodql") else { assert "no plan" == ""; return }
+        assert first.was is .None && carry_out(first)
+        assert std.text.contains(std.sys.Fs.read_text("$dir/.codex/config.toml")?, "[mcp_servers.bloodql]")
+        // Somebody who keeps the settings elsewhere has them written there.
+        let there = Own { claude: "$dir/mine", codex: "$dir/codex", config: "$dir/xdg" }
+        for (which, path) in [(0u64, "mine/.claude.json"), (1, "codex/config.toml"), (3, "xdg/Code/User/mcp.json"), (4, "xdg/opencode/opencode.json")] {
+            let .Some(p) = plan(dir, there, false, which, "/opt/bloodql") else { assert path == ""; return }
+            assert p.path == "$dir/$path"
+        }
+    }
+}

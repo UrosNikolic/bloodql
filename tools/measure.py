@@ -4417,6 +4417,118 @@ def refusing(display, mouse, system, env):
         confirm("NOTE-02", "After that it is allowed", 'changes = "ask"' in open(os.path.join(home, "connections.toml")).read())
 
 
+def setting_up_agents(display, mouse, system, env):
+    """The page about agents. It writes into the settings of other programs, so all of them are in a home of its own."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    home = display.env["BLOODQL_HOME"]
+    person = os.path.join(home, "person")
+    for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"):
+        display.env.pop(name, None)
+    display.env["HOME"] = person
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    os.makedirs(os.path.join(person, ".cursor"))
+    claude, cursor = os.path.join(person, ".claude.json"), os.path.join(person, ".cursor", "mcp.json")
+    old = '{\n  "numStartups": 12,\n  "mcpServers": {\n    "other": { "type": "http", "url": "https://example.test" }\n  }\n}\n'
+    for path, text in ((claude, old), (cursor, "{ broken\n"), (os.path.join(home, "settings.toml"), 'theme = "dark"\nagents = "yes"\n'),
+                       (os.path.join(home, "connections.toml"), '[[connection]]\nid = "a"\nname = "Shop"\nengine = "postgres"\nlabel = "staging"\nagents = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "postgres"\nuser = "postgres"\nencryption = "required"\n')):
+        with open(path, "w") as f:
+            f.write(text)
+
+    # A keyring that is a folder, with the password of the connection in it.
+    tools, ring = os.path.join(home, "stand-in"), os.path.join(home, "ring")
+    os.makedirs(tools)
+    os.makedirs(ring)
+    with open(os.path.join(tools, "secret-tool"), "w") as g:
+        g.write('#!/bin/sh\nact=$1; shift\nfor a; do last=$a; done\nf="%s/$last"\ncase $act in store) cat > "$f";; lookup) [ -f "$f" ] && cat "$f";; clear) rm -f "$f";; esac\n' % ring)
+    os.chmod(os.path.join(tools, "secret-tool"), 0o755)
+    display.env["PATH"] = tools + ":" + display.env.get("PATH", os.environ["PATH"])
+    kept = os.path.join(ring, "a")
+    with open(kept, "w") as g:
+        g.write("the old one")
+
+    def read(path):
+        with open(path) as f:
+            return f.read()
+
+    def click(x, y, wait=0.5):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.5)
+
+    agent = Agent(display.env)
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        click(*AGENTS_SCREEN)
+        click(1197, 281)
+        look("agents-lines")
+        shown = read(claude)
+        click(537, 311)
+        look("agents-added")
+        added = read(claude)
+        confirm("AGENT-13", "The lines are shown first, and nothing is written before they are allowed", shown == old)
+        servers = json.loads(added)["mcpServers"]
+        confirm("AGENT-13", "BloodQL is added to the settings, beside the servers that are there", list(servers) == ["bloodql", "other"] and servers["bloodql"]["args"] == ["mcp"], added)
+        click(808, 828)
+        confirm("AGENT-13", "Undo puts the file back as it was", read(claude) == old)
+        click(684, 174)
+        click(1197, 298)
+        look("agents-broken")
+        confirm("AGENT-13", "A broken file is left alone", read(cursor) == "{ broken\n" and run.alive())
+        click(530, 325)
+        click(540, 174)
+
+        for n in range(3):
+            agent.call("run_query", connection="Shop", sql=f"select {n} as n")
+        agent.call("run_query", connection="Shop", sql="select nope")
+        dark = display.picture().area(330, 100, 340, 110)
+        changed = agent.call("change_setting", name="theme", value="light", reason="You asked for it")
+        time.sleep(0.8)
+        light = display.picture().area(330, 100, 340, 110)
+        look("agents-log")
+        # One connection and the settings are above the log, and its newest call has the Undo.
+        click(1091, 580)
+        back = look("agents-put-back").area(330, 100, 340, 110)
+        confirm("AGENT-14", "A setting an agent changed goes back with one click", changed[0] and dark != light and back == dark and 'theme = "dark"' in read(os.path.join(home, "settings.toml")))
+        whole = display.picture().area(480, 560, 1262, 880)
+        click(1080, 529)
+        write("nope")
+        found = look("agents-found").area(480, 560, 1262, 880)
+        click(1230, 529)
+        saved = [os.path.join(home, "exports", n) for n in os.listdir(os.path.join(home, "exports"))] if os.path.isdir(os.path.join(home, "exports")) else []
+        rows = read(saved[0]).splitlines() if saved else []
+        look("agents-exported")
+        confirm("AGENT-14", "The search finds a call, and the export has what is found", whole != found and len(rows) == 2 and "nope" in rows[1] and "Claude Code" in rows[1], rows)
+
+        def moves(host):
+            waits, said = agent.later("update_connection", connection="Shop", host=host, reason="The server moved.")
+            time.sleep(1.2)
+            return waits, said
+
+        there = os.path.join(home, "connections.toml")
+        waits, said = moves("localhost")
+        look("agents-moved")
+        click(880, 517)
+        write(lab.PASSWORD)
+        click(971, 663, 1.2)
+        waits.join(3)
+        confirm("AGENT-15", "With the password typed again the new address is saved, and the agent hears about it", bool(said) and said[0] and 'host = "localhost"' in read(there) and read(kept) == lab.PASSWORD, said)
+        waits, said = moves("elsewhere.test")
+        click(971, 663, 1.2)
+        waits.join(3)
+        look("agents-moved-without")
+        confirm("AGENT-15", "Without it the old password is thrown away, so it never goes to the new address", bool(said) and said[0] and "elsewhere.test" in read(there) and not os.path.exists(kept), os.listdir(ring))
+
+
 def boards_of_a_connection(display, mouse, system, env):
     """A board belongs to a connection, and switching the connection switches the boards."""
     import sqlite3
@@ -4965,6 +5077,7 @@ def main():
         (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),
+        (None, setting_up_agents),
         (None, writing_from_the_editor),
         (None, refusing),
         ((900, 520), everything_scrolls),

@@ -1,0 +1,212 @@
+/// The parts of the page about agents that do something: adding BloodQL to an agent, and the log with its search.
+namespace bloodql
+
+pub enum AgentDo {
+    /// Shows what would be written into the settings of the chosen agent, writes it, or leaves it.
+    Look, Write, Leave
+    Seek(str), More, Open(i64), Export
+    /// Puts a setting back to what it was before this call.
+    PutBack(i64)
+}
+
+priv const PAGE: u64 = 60
+
+pub struct AgentPage {
+    plan: Option<bloodql.setup.Plan> = .None
+    seek: str = ""
+    most: u64 = PAGE
+    /// The call that is shown in full, by its time.
+    open: Option<i64> = .None
+    /// How far the clock here is from the one the log uses, in seconds.
+    shift: i64 = 0
+}
+
+/// The page as it opens.
+fn agent_page() -> AgentPage needs { std.sys.Clock, std.sys.Fs } {
+    let at = std.sys.Clock.wall().ns / 1_000_000_000
+    AgentPage { shift: match bloodql.when.zone("") { .Some(z) => bloodql.when.offset(z, at), .None => 0 } }
+}
+
+/// The time here, as in `2026-12-24 09:05:07`.
+fn moment_text(ns: i64, shift: i64) -> str {
+    let at = ns / 1_000_000_000 + shift
+    let (y, m, d) = bloodql.board.civil(at / 86400)
+    let rest = at % 86400
+    "$y-${two(m)}-${two(d)} ${two(rest / 3600)}:${two(rest / 60 % 60)}:${two(rest % 60)}"
+}
+
+fn agent_do(mut s: State, move what: AgentDo) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let who = AGENT_NAMES[s.agent_kind].clone()
+    match what {
+        .Look => {
+            let .Some(p) = bloodql.setup.plan(s.home, s.agent_homes, bloodql.db.Engines.is_mac() == 1, s.agent_kind, s.program) else { return }
+            if p.text == "" && p.why == "" { s.agent.plan = .None; tell(mut s, "$who knows BloodQL already"); return }
+            s.agent.plan = .Some(move p)
+        }
+        .Write => {
+            let .Some(p) = s.agent.plan.clone() else { return }
+            s.agent.plan = .None
+            if !bloodql.setup.carry_out(p) { tell(mut s, "${short_path(p.path, s.home)} has changed meanwhile, or cannot be written"); return }
+            tell(mut s, "Added. Start $who again")
+            if s.undone is .Some(u) { s.undone = .Some(Undone { text: u.text.clone(), number: u.number, setup: .Some(move p) }) }
+        }
+        .Leave => s.agent.plan = .None
+        .Seek(text) => { s.agent.seek = move text; s.agent.most = PAGE; s.agent.open = .None }
+        .More => s.agent.most += PAGE
+        .Open(at) => s.agent.open = if s.agent.open == .Some(at) { .None } else { .Some(at) }
+        .Export => {
+            let out = "Time,Agent,Connection,Tool,About,Result,Problem\r\n"
+            let n = 0u64
+            for c in s.calls {
+                if !c.has(s.agent.seek) { continue }
+                n += 1
+                let line: Vec<str> = []
+                for one in [moment_text(c.at, s.agent.shift), c.agent.clone(), c.connection.clone(), c.tool.clone(), c.about.clone(), c.got.clone(), c.problem.clone()] { line.push(if one == "" { "" } else { bloodql.copies.csv_value(.Some(one.clone())) }) }
+                out.push("${std.text.join(line, ",")}\r\n")
+            }
+            bloodql.store.make_folder(s.saves)
+            let path = new_file(s.saves, "What agents did", "csv")
+            bloodql.store.write_private(path, out)
+            if std.sys.Fs.exists(path) catch { _ => false } { tell(mut s, "Saved ${how_many(n, "call", "calls")} in ${short_path(path, s.home)}") } else { tell(mut s, "The file could not be saved") }
+        }
+        .PutBack(at) => {
+            for c in s.calls.clone() {
+                if c.at != at { continue }
+                let .Some((name, was)) = former(s, c) else { return }
+                let .Some(next) = bloodql.settings.with(s.prefs, name, was) else { return }
+                s.prefs = move next
+                keep_settings(mut s)
+                freshen(mut s)
+                tell(mut s, "$name is ${if was == "" { "empty" } else { was }} again")
+                return
+            }
+        }
+    }
+}
+
+/// The setting a call changed and what it was before, as long as nobody has changed it again.
+priv fn former(s: State, c: bloodql.agents.Call) -> Option<(str, str)> {
+    let .Some(was) = c.was else { return .None }
+    let cut = std.text.find(c.about, " = ") catch { _ => return .None }
+    let name = c.about[0..cut].clone()
+    let set = c.about[cut + 3..c.about.len()].clone()
+    let .Some(then) = bloodql.settings.with(s.prefs, name, set) else { return .None }
+    if then != s.prefs || bloodql.settings.with(s.prefs, name, was) is .None { return .None }
+    .Some((move name, was.clone()))
+}
+
+/// Below the line to copy, for the agents whose settings this app can write.
+fn setup_foot(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let block = v.style(ui.Style { bg: .Some(t.frame), radius: 7.0, pad: ui.Insets.xy(14.0, 11.0) })
+    if s.agent.plan is .Some(p) {
+        let file = short_path(p.path, s.home)
+        if p.why != "" {
+            v.text_box("why", "$file. ${p.why}", .Fill, .Hug, red)
+            v.row("answers", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v => button(mut v, t, "leave", "Close", false, .Agent(.Leave)) }
+            return
+        }
+        v.text_box("what", if p.was is .None { "This makes $file with these lines." } else { "This adds these lines to $file. Everything else in it stays." }, .Fill, .Hug, mid)
+        v.col("lines", ui.Box { style: block }) { mut v => v.text_box("text", bloodql.setup.at_the_edge(p.lines), .Fill, .Hug, code) }
+        v.row("answers", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+            button(mut v, t, "write", "Add them", true, .Agent(.Write))
+            button(mut v, t, "leave", "Cancel", false, .Agent(.Leave))
+        }
+        return
+    }
+    v.row("how", ui.Box { h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+        v.text_box("where", match s.agent_kind {
+            0 | 1 | 3 => "Run this once in a terminal, then start ${AGENT_NAMES[s.agent_kind]} again."
+            2 => "This goes into ~/.cursor/mcp.json, beside the servers that are there."
+            4 => "This goes into opencode.json. Then start OpenCode again."
+            _ => "Any agent that knows MCP can start this program. For one that needs an address, run it with --http behind mcp, and it says what to enter."
+        }, .Fill, .Hug, dim)
+        if s.agent_kind < 5 { button(mut v, t, "look", "Add it for me", false, .Agent(.Look)) }
+    }
+}
+
+/// The log, newest first. Calls of one kind right after each other are one line, unless somebody searches.
+fn calls_part(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, w: f32) {
+    let card = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 9.0, clip_children: true })
+    let heading = ink(mut v, 14.0, bloodql.theme.SANS_SEMIBOLD, t.ink)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 12.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.0, bloodql.theme.MONO, t.dim)
+    let whole = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let line_box = v.style(ui.Style { hover_bg: .Some(t.hover), cursor: .Some(.Pointer) })
+    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.SANS) })
+    v.row("log", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("text", "What they did", heading)
+        v.spacer("push", .Fill, fixed(1.0))
+        if s.calls.len() > 0 {
+            v.row("seek", ui.Box { w: fixed(230.0), h: fixed(30.0), align: .Center, gap: 6.0, style: field }) { mut v =>
+                bloodql.icons.draw(mut v, "icon", .Search, 13.0, t.dim)
+                v.field("text", "Search", s.agent.seek, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Agent(.Seek(move text)) }
+            }
+            button(mut v, t, "export", "Export", false, .Agent(.Export))
+        }
+    }
+    v.spacer("gap-7", fixed(1.0), fixed(12.0))
+    if s.calls.len() == 0 {
+        v.col("none", ui.Box { h: fixed(120.0), align: .Center, justify: .Center, gap: 10.0, style: card }) { mut v =>
+            v.text("text", "Nothing yet. Connect an agent and ask it about your data.", mid)
+        }
+        return
+    }
+    let seeks = std.text.trim(s.agent.seek) != ""
+    // One hour alone is a single bar, which says nothing.
+    let hours: Vec<i64> = []
+    for c in s.calls { let back = (s.now - c.at) / 3_600_000_000_000; if back < 24 && !hours.contains(back) { hours.push(back) } }
+    if !seeks && hours.len() > 1 {
+        busy_hours(s, t, mut v, w)
+        v.spacer("gap-8", fixed(1.0), fixed(14.0))
+    }
+    let found: Vec<u64> = []
+    for i in 0..s.calls.len() { if s.calls[i].has(s.agent.seek) { found.push(i) } }
+    if found.len() == 0 {
+        v.col("nothing", ui.Box { h: fixed(90.0), align: .Center, justify: .Center, style: card }) { mut v => v.text("text", "No call has these words", mid) }
+        return
+    }
+    let shown = 0u64
+    let k = 0u64
+    v.col("calls", ui.Box { style: card }) { mut v =>
+        while k < found.len() && shown < s.agent.most {
+            let i = found[k]
+            let c: view bloodql.agents.Call = s.calls[i]
+            let open = s.agent.open == .Some(c.at)
+            let many = 1u64
+            while !seeks && !open && k + many < found.len() && same_deed(s.calls[found[k + many - 1]], s.calls[found[k + many]]) { many += 1 }
+            let (what, icon, asks) = deed(c.tool)
+            if shown > 0 { v.col_at("under", i, ui.Box {}) { mut v => rule(mut v, "line", t.hair) } }
+            v.row_at("call", i, ui.Box { gap: 12.0, align: .Start, pad: ui.Insets { left: 14.0, top: 11.0, right: 14.0, bottom: 11.0 }, style: line_box }) { mut v =>
+                v.on_click(.Agent(.Open(c.at)))
+                v.row("kind", ui.Box { w: fixed(18.0), h: fixed(24.0), align: .Center, justify: .Center }) { mut v => bloodql.icons.draw(mut v, "icon", icon, 15.0, if c.problem != "" { t.red } else if asks { t.number } else { t.dim }) }
+                v.col("what", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("line", ui.Box { gap: 8.0, h: fixed(24.0), align: .Center }) { mut v =>
+                        v.text("text", what, name)
+                        if many > 1 { v.text("times", "$many times", mid) }
+                        if c.connection != "" { v.text("on", c.connection, dim) }
+                        if many == 1 && c.got != "" { v.text("got", c.got, dim) }
+                        v.spacer("push", .Fill, fixed(1.0))
+                        if former(s, c) is .Some(_) { word_button(mut v, t, "back", "Undo", .Agent(.PutBack(c.at))) }
+                        v.text("agent", c.agent, dim)
+                        v.text("when", if open { moment_text(c.at, s.agent.shift) } else { bloodql.library.ago(c.at, s.now) }, dim)
+                    }
+                    if c.about != "" { if open { v.text_box("about", c.about, .Fill, .Hug, whole) } else { line(mut v, "about", c.about, code) } }
+                    if c.problem != "" { v.text_box("problem", c.problem, .Fill, .Hug, red) }
+                }
+            }
+            k += many
+            shown += 1
+        }
+    }
+    if k < found.len() {
+        v.row("rest", ui.Box { h: fixed(48.0), align: .Center, justify: .Center }) { mut v => word_button(mut v, t, "more", "Show more", .Agent(.More)) }
+    }
+}

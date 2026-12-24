@@ -25,6 +25,35 @@ pub struct Form {
     pub good: bool = false
     /// The agent that prepared this and waits for an answer.
     pub from: Option<bloodql.requests.Request> = .None
+    /// An agent wrote where a saved connection goes.
+    pub theirs: bool = false
+}
+
+/// Whether an agent leads a saved connection somewhere else. The password that was saved for the old place stays out of that.
+fn leads_away(s: State, f: Form) -> bool {
+    if !f.theirs { return false }
+    let .Some(i) = f.saved else { return false }
+    let a: view bloodql.connection.Connection = s.connections[i]
+    a.kind != .Sqlite && (a.host != f.c.host || a.port != f.c.port || a.ssh != f.c.ssh || a.ca != f.c.ca || tls_rank(f.c.tls) < tls_rank(a.tls))
+}
+
+priv fn tls_rank(t: bloodql.connection.Tls) -> u64 { match t { .Off => 0, .Required => 1, .CheckCertificate => 2, .Full => 3 } }
+
+/// What is different, in the words of the form.
+fn changed_words(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> str {
+    let out: Vec<str> = []
+    if a.name != b.name { out.push("name") }
+    if a.host != b.host { out.push("host") }
+    if a.port != b.port { out.push("port") }
+    if a.database != b.database { out.push("database") }
+    if a.user != b.user { out.push("user") }
+    if a.file != b.file { out.push("file") }
+    if a.label != b.label { out.push("label") }
+    if a.tls != b.tls { out.push("encryption") }
+    if a.ca != b.ca || a.certificate != b.certificate || a.key != b.key { out.push("certificates") }
+    if a.ssh != b.ssh || a.ssh_key != b.ssh_key { out.push("SSH server") }
+    let last = out.pop() catch { _ => return "" }
+    if out.len() == 0 { last } else { "${std.text.join(out, ", ")} and $last" }
 }
 
 fn open_form(mut s: State, saved: Option<u64>) {
@@ -144,6 +173,7 @@ fn hide_value(mut f: Form, i: u64) {
 /// Whether a secret value was saved earlier and is only not shown.
 priv fn is_kept(s: State, f: Form, name: str) -> bool {
     let .Some(i) = f.saved else { return false }
+    if leads_away(s, f) { return false }
     for one in s.connections[i].values { if one.name == name && one.secret { return true } }
     false
 }
@@ -202,7 +232,10 @@ fn test_form(mut s: State) needs { bloodql.db.Engines } {
     let g = f.clone()
     whole_files(s, mut g.c)
     if ready(mut g) {
-        g.testing = g.c.open(g.password)
+        // Without its id nobody finds the password that was saved for another place.
+        let to = g.c.clone()
+        if leads_away(s, g) { to.id = "" }
+        g.testing = to.open(g.password)
         g.said = ""
         let sql = if g.c.kind == .Sqlite { "select 'SQLite ' || sqlite_version() || ', ' || (select count(*) from sqlite_schema where type = 'table') || ' tables'" } else if g.c.kind == .MySql { "select concat('MySQL ', version(), ', signed in as ', current_user(), coalesce(concat(' on ', database()), ''), ', ', if((select variable_value from performance_schema.session_status where variable_name = 'Ssl_version') <> '', 'encrypted', 'not encrypted'))" } else if g.c.kind == .ClickHouse { "select concat('ClickHouse ', version(), ', signed in as ', currentUser(), ' on ', currentDatabase(), '${if g.c.tls == .Off { ", not encrypted" } else { ", encrypted" }}')" } else { "select 'PostgreSQL ' || current_setting('server_version') || ', signed in as ' || current_user || ' on ' || current_database() || coalesce((select ', encrypted with ' || version from pg_stat_ssl where pid = pg_backend_pid() and ssl), ', not encrypted')" }
         let _ = bloodql.db.run(g.testing, TEST, .Read, 1, [bloodql.db.Statement.of(sql)])
@@ -297,6 +330,7 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
         for one in f.c.values { if one.secret && one.name == old_one.name { stays = true } }
         if !stays { gone.push(old_one.name.clone()) }
     } }
+    let away = leads_away(s, f)
     let list = s.connections.clone()
     if f.saved is .Some(i) {
         list[i] = f.c.clone()
@@ -320,7 +354,12 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
         g.from = .None
         s.form = .Some(move g)
     }
-    if f.password != "" { keep_password(f.c.id, f.password) }
+    if f.password != "" { keep_password(f.c.id, f.password) } else if away {
+        forget_password(f.c.id)
+        let rest: Vec<(str, str)> = []
+        for (id, old_one) in s.known { if id != f.c.id { rest.push((id.clone(), old_one.clone())) } }
+        s.known = move rest
+    }
     for (name, text) in secrets { keep_password("${f.c.id}/$name", text); remember_password(mut s, "${f.c.id}/$name", text) }
     for name in gone { forget_password("${f.c.id}/$name") }
     close_form(mut s)
@@ -442,7 +481,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                             }
                             v.row("who", ui.Box { gap: 12.0 }) { mut v =>
                                 entry(mut v, t, "user", "User", "", c.user, .Fill, .User)
-                                entry(mut v, t, "password", "Password", if f.saved is .Some(_) { "Unchanged" } else { "" }, dots(f.password), .Fill, .Password)
+                                entry(mut v, t, "password", "Password", if leads_away(s, f) { "Type it again" } else if f.saved is .Some(_) { "Unchanged" } else { "" }, dots(f.password), .Fill, .Password)
                             }
                         }
                     }
@@ -480,7 +519,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             }
             rule(mut v, "foot-line", t.line)
             // Who prepared this stays in sight while a person fills in the rest.
-            let from = if f.from is .Some(r) { "${r.agent} prepared this${if r.reason == "" { "." } else { ". ${r.reason}" }}" } else { "" }
+            let from = if f.from is .Some(r) { "${r.agent} ${if f.saved is .Some(i) { "wants to change the ${changed_words(s.connections[i], f.c)}" } else { "prepared this" }}${if r.reason == "" { "." } else { ". ${r.reason}" }}${if leads_away(s, f) && f.password == "" && f.c.kind != .Sqlite { " Type the password again, because it would go somewhere else now." } else { "" }}" } else { "" }
             if f.said != "" || from != "" {
                 v.col("said", ui.Box { pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", if f.said != "" { f.said } else { from }, .Fill, .Hug, if f.said == "" { mid } else if f.good { green } else { red }) }
             }

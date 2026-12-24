@@ -332,10 +332,10 @@ BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and othe
 
 | ID | Requirement | Done when |
 | --- | --- | --- |
-| M1 | Setup is one line for each agent, shown in the app with a copy button. The app can also write the config file after showing the change. | Works from a clean install in under a minute. |
-| M2 | Runs over standard input and output through `bloodql mcp`, or over local HTTP with a token. | HTTP listens on this computer only. |
-| M3 | An agent can be told to set up a connection. It fills in host, SSH, certificates and network. You review it, type the password and save. | The agent never receives a password, key or token, in answers, errors or logs. |
-| M4 | Access per connection and per agent, which is Off, Read only or Ask to write. New connections start as Off. | Read only is enforced in the database session. |
+| M1 | Setup is one line for each agent, shown in the app with a copy button. The app can also write the config file after showing the change. | Works from a clean install in under a minute. Only the entry of BloodQL changes in that file, and it can be undone. |
+| M2 | Runs over standard input and output through `bloodql mcp`, or over local HTTP with a token. | HTTP listens on this computer only, refuses other hosts, other origins and a wrong token, and gives every agent a process of its own. |
+| M3 | An agent can be told to set up a connection. It fills in host, SSH, certificates and network. You review it, type the password and save. | The agent never receives a password, key or token, in answers, errors or logs. A change that leads a saved connection to another server leaves the saved password out until a person types it again. |
+| M4 | Access per connection, which is Off, Read only or Ask to write. It is not per agent, since an agent says its own name and could say another one. New connections start as Off. | Read only is enforced in the database session. |
 | M5 | A write shows its SQL, the number of rows and what it does. You allow it once or deny it. | The statement that runs is byte for byte the one that was approved. |
 | M6 | A log lists every call by agent, time, connection, statement and result. | It can be searched and exported. |
 | M9 | Every setting in the app can be read and changed by an agent, including themes, key maps, shortcuts and safety levels. You choose Never, Ask or Yes. | Changes appear at once in the open app, are written to the log, and can be undone. Lowering safety always asks, even on Yes. |
@@ -357,8 +357,7 @@ BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and othe
 | `list_queries`, `save_query`, `run_saved_query` | Saved queries and snippets | Read |
 | `list_boards`, `save_board`, `render_board` | Board code, and a picture of the result | Read |
 | `create_schedule`, `remove_schedule`, `list_schedules`, `get_run` | Schedules, alerts and their history. Saving a query or board that runs on a schedule asks too. | Your approval to create, change or remove |
-| `get_settings`, `change_settings`, `list_themes`, `save_theme` | Every setting, theme and key map | Your choice in Settings |
-| `set_safety` | Raises the safety level of a connection, or asks to lower it | Nothing to raise, approval to lower |
+| `get_settings`, `change_setting`, `list_themes`, `save_theme` | Every setting, theme and key map | Your choice in Settings |
 | `costly_queries`, `get_activity` | The costliest statements with advice, and what runs now with who waits for whom | Read |
 
 ## Dashboards and reports

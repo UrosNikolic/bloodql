@@ -1,0 +1,136 @@
+/// Changing a connection, themes, and the diagram as a drawing, for agents.
+namespace bloodql.agents
+
+/// What is given is changed, `none` empties it, and what is left out stays.
+priv fn given(args: std.json.Value, name: str, old: str) -> str { let t = std.text.trim(text_of(args, name)); if t == "" { old.clone() } else if t == "none" { "" } else { t.clone() } }
+
+/// A connection with what an agent wants to be different.
+priv fn changed(old: bloodql.connection.Connection, args: std.json.Value) -> bloodql.connection.Connection fails { No } {
+    if text_of(args, "password") != "" { fail No { why: "Leave the password out. The person types it in BloodQL." } }
+    let c = old.clone()
+    c.name = given(args, "name", c.name)
+    c.host = given(args, "host", c.host)
+    c.port = given(args, "port", c.port)
+    c.database = given(args, "database", c.database)
+    c.user = given(args, "user", c.user)
+    c.file = given(args, "file", c.file)
+    c.ssh = given(args, "ssh", c.ssh)
+    c.ssh_key = given(args, "ssh_key", c.ssh_key)
+    c.ca = given(args, "ca", c.ca)
+    c.certificate = given(args, "certificate", c.certificate)
+    c.key = given(args, "key", c.key)
+    c.label = match text_of(args, "label") { "" => c.label, "local" => .Local, "staging" => .Staging, "production" => .Production, _ => fail No { why: "label is one of local, staging and production." } }
+    c.tls = match text_of(args, "encryption") { "" => c.tls, "off" => .Off, "required" => .Required, "check-certificate" => .CheckCertificate, "full" => .Full, _ => fail No { why: "encryption is one of off, required, check-certificate and full." } }
+    if c.port != "" { let n = std.num.parse_u64(c.port) catch { _ => 0u64 }; if n == 0 || n > 65535 { fail No { why: "port is a number up to 65535." } } }
+    if c.kind == .Sqlite && (c.host != old.host || c.port != old.port || c.user != old.user || c.database != old.database || c.tls != old.tls || c.ssh != old.ssh) { fail No { why: "${old.name} is a SQLite file. It has a file, a name and a label." } }
+    if c.kind != .Sqlite && c.file != old.file { fail No { why: "${old.name} is a server. It has no file." } }
+    c
+}
+
+priv fn update(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let old = find(s, text_of(args, "connection"))?
+    let now = changed(old, args)?
+    if now == old { fail No { why: "Nothing would be different. Say what to change, such as host or database. protect_connection changes how it is protected." } }
+    if now.problem() is .Some(why) { fail No { why: why.clone() } }
+    let r = request(s, args)?
+    r.connection = old.id.clone()
+    r.prepared = bloodql.connection.write_all([now.clone()])
+    allowed(s, r)?
+    "The person saved ${now.name}. They may have changed what you proposed, so look at it with get_connection."
+}
+
+/// Every theme there is, with the value that change_setting takes for it.
+priv fn themes(s: Server) -> str needs { std.sys.Fs } {
+    let out = "{\"in_use\":${q(bloodql.settings.load(s.folder).look())},\"themes\":["
+    let first = true
+    for (id, name) in bloodql.theme.list() {
+        let (back, text) = bloodql.theme.pair(id)
+        out.push("${if first { "" } else { "," }}{\"name\":${q(name)},\"value\":${q(id)},\"background\":${q(bloodql.theme.spelled([back]))},\"text\":${q(bloodql.theme.spelled([text]))}}")
+        first = false
+    }
+    for name in bloodql.library.names_of("${s.folder}/themes", ".toml") {
+        let text = std.sys.Fs.read_text("${s.folder}/themes/$name.toml") catch { _ => continue }
+        if bloodql.palettes.read(text) is .Some(line) { out.push(",{\"name\":${q(name)},\"value\":${q("$line @$name")},\"own\":true}") }
+    }
+    out.push("]}")
+    out
+}
+
+priv fn save_theme(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let name = std.text.trim(text_of(args, "name")).clone()
+    if name == "" || std.text.starts_with(name, ".") || std.text.contains(name, "/") || std.text.contains(name, "\n") || std.text.contains(name, "@") || name.len() > 60 { fail No { why: "Give the theme a short name without / and @." } }
+    for (id, one) in bloodql.theme.list() { if std.text.lower(one) == std.text.lower(name) || id == std.text.lower(name) { fail No { why: "$name comes with BloodQL. Choose another name." } } }
+    let colors: Vec<u32> = []
+    let all = ["background", "text", "red", "word", "quote", "number", "accent"]
+    let some = text_of(args, "red") != "" || text_of(args, "word") != "" || text_of(args, "quote") != "" || text_of(args, "number") != ""
+    for key in all {
+        let t = std.text.lower(text_of(args, key))
+        if t == "" && (key == "background" || key == "text") { fail No { why: "A theme needs a background and a text colour." } }
+        if t == "" && some { fail No { why: "Give either background, text and accent, or all seven colours. $key is missing." } }
+        if t == "" { continue }
+        if bloodql.theme.colors_in("$t $t") is .Some(c) { colors.push(c[0]) } else { fail No { why: "$key is a colour such as #1e1e2e." } }
+    }
+    let has = bloodql.theme.contrast(colors[0], colors[1])
+    if has < 4.5 { fail No { why: "The text is hard to read on this background. Their contrast is ${bloodql.board.digits(has.to_f64(), 1)}, and 4.5 is the least." } }
+    let line = bloodql.theme.spelled(colors)
+    let now = bloodql.settings.load(s.folder)
+    if now.agents == "never" { fail No { why: "The person does not let agents change settings." } }
+    let path = "${s.folder}/themes/$name.toml"
+    let there = std.sys.Fs.exists(path) catch { _ => true }
+    if there && text_of(args, "replace") != "yes" { fail No { why: "There is a theme called $name. Pass replace yes to change it." } }
+    if now.agents == "ask" {
+        let r = request(s, args)?
+        r.settings = "theme $name = $line"
+        allowed(s, r)?
+    }
+    bloodql.store.make_folder("${s.folder}/themes")
+    std.sys.Fs.write_atomic(path, bloodql.palettes.file_of(line)) catch { _ => fail No { why: "The theme could not be saved." } }
+    "Saved. To put it on, call change_setting with name theme and value $line @$name"
+}
+
+/// The tables somebody named, or all of them.
+priv fn asked_part(d: bloodql.diagram.Diagram, only: str, how: bloodql.diagram.Columns) -> bloodql.diagram.Diagram fails { No } {
+    let wanted = Vec.with_capacity<bool>(d.nodes.len())
+    for _n in d.nodes { wanted.push(std.text.trim(only) == "") }
+    for one in std.text.split(only, ",") {
+        let w = std.text.trim(one)
+        if w == "" { continue }
+        let found = false
+        for i in 0..d.nodes.len() { if is_called(d.nodes[i].schema, d.nodes[i].name, w) { wanted[i] = true; found = true } }
+        if !found { fail No { why: "There is no table called $w. list_tables shows them." } }
+    }
+    bloodql.diagram.part(d, wanted, how, std.Map.new<str, bool>())
+}
+
+priv fn columns_wanted(args: std.json.Value) -> bloodql.diagram.Columns fails { No } {
+    match text_of(args, "columns") { "" | "all" => .All, "keys" => .Keys, "none" => .Names, _ => fail No { why: "columns is one of all, keys and none." } }
+}
+
+priv fn diagram_for(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let form = text_of(args, "format")
+    if form != "" && form != "mermaid" && form != "svg" { fail No { why: "format is mermaid or svg." } }
+    let d = asked_part(drawing(mut s, c)?, text_of(args, "tables"), columns_wanted(args)?)?
+    if d.nodes.len() == 0 { fail No { why: "This database has no tables." } }
+    if form != "svg" {
+        let out = mermaid(d, "")
+        if out.len() > MOST_TEXT { fail No { why: "This diagram is too large for you. Name the tables you need, pass columns keys, or take format svg, which goes to a file." } }
+        return out
+    }
+    bloodql.diagram.arrange(mut d)
+    bloodql.store.make_folder(s.saves)
+    let path = bloodql.new_file(s.saves, bloodql.board.file_name("${c.name} diagram"), "svg")
+    std.sys.Fs.write_atomic(path, bloodql.diagram.svg(d)) catch { _ => fail No { why: "The file could not be saved." } }
+    "Saved ${d.nodes.len()} ${if d.nodes.len() == 1 { "table" } else { "tables" }} as $path. It is light or dark like the page it is on."
+}
+
+test "AGENT-12 an agent changes a connection only in what it names" {
+    let old = bloodql.connection.Connection { id: "a", name: "shop", host: "db.old", port: "5432", user: "ana", database: "shop", ssh: "x@y" }
+    let args = std.json.Value.parse("{\"host\":\"db.new\",\"ssh\":\"none\",\"label\":\"staging\"}")?
+    let now = changed(old, args)?
+    assert now.host == "db.new" && now.ssh == "" && now.label == .Staging && now.user == "ana" && now.id == "a" && now.access == old.access
+    for (bad, why) in [("{\"password\":\"x\"}", "password"), ("{\"port\":\"70000\"}", "65535"), ("{\"encryption\":\"some\"}", "encryption"), ("{\"file\":\"/x.db\"}", "no file"), ("{\"label\":\"live\"}", "label")] {
+        let got = match (try changed(old, std.json.Value.parse(bad)?)) { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert std.text.contains(got, why)
+    }
+}

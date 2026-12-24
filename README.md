@@ -19,6 +19,16 @@ codex mcp add bloodql -- "$PWD/build/bloodql" mcp
 
 Then ask it to add a connection. BloodQL opens the filled in form, and you type the password and save. New connections are closed to agents until you allow them under Agents.
 
+The app can write this for you. Choose the agent under Agents and press "Add it for me". It shows the lines first, changes nothing else in that file, and can be undone.
+
+An agent that needs an address instead of a program gets one from this.
+
+```sh
+build/bloodql mcp --http
+```
+
+It listens on this computer only, at `http://127.0.0.1:7717/mcp`, and says what to enter. The token is in `agents.token` in the config folder. Another port goes behind `--port`.
+
 ## Protecting a database
 
 The lock beside the name of a connection has three levels. Careful asks once before rows are copied. Paranoid hides personal data until you ask for it, wants the name of the connection before anything is changed, copied or exported, and locks after five minutes. Every part can be set by itself under All protection settings. What was copied or exported is listed in Settings under Safety. Agents follow the same rules, and can only protect a database more by themselves.

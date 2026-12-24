@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -261,6 +262,12 @@ static void deliver(Result *r) {
     (void)ignored;
 }
 
+// Something else than an answer of a database is there for the window to see.
+void session_wake(void) {
+    ssize_t ignored = write(wake_pipe[1], "!", 1);
+    (void)ignored;
+}
+
 static uint64_t now_micros(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -339,6 +346,9 @@ static void *session_main(void *arg) {
                 : q->flow && is_cross(q->flow->path) ? "Personal data is hidden here, so the copy would lack it. Show it first." : NULL;
             for (uint32_t i = 0; i < q->statements && q->hides && !tells && !(q->flags & BQL_LOOKS); i++) tells = gives_away(q->hides, q->list[i].sql, "pskmc"[engine_number(s->engine)]);
             r->hides = q->hides;
+            s->quiet = q->hides != NULL;
+            s->seen_all = 0;
+            if (s->listens && !q->flow && !q->load && !q->backup) s->seen_rows = 0;
             r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : engine_number(s->engine) == 3 ? 2 : 1;
             if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
             else if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
@@ -385,6 +395,7 @@ static void *session_main(void *arg) {
     free(s->hides);
     free(s->ssh);
     free(s->ssh_key);
+    free(s->said.data);
     pthread_mutex_destroy(&s->lock);
     pthread_cond_destroy(&s->wake);
     free(s);
@@ -661,11 +672,83 @@ uint32_t bql_look(uint64_t ticket, const uint8_t *block, size_t len) {
     return 1;
 }
 
+enum { MOST_SAID = 1 << 20 };
+
+void session_note(Session *s, char level, const char *text) {
+    // Nobody can tell what a server puts into its own words.
+    static const char *const hidden = "The server said something, which stays hidden together with personal data.";
+    pthread_mutex_lock(&s->lock);
+    bool first = false;
+    if (s->listens) {
+        first = s->said.len == 0 && s->unsaid == 0;
+        if (s->quiet) text = hidden;
+        size_t n = strlen(text);
+        while (n && (text[n - 1] == '\n' || text[n - 1] == ' ')) n--;
+        if (s->quiet && !first) {}
+        else if (s->said.len + n + 3 > MOST_SAID) s->unsaid++;
+        else {
+            if (s->said.len + n + 3 > s->said.cap) {
+                s->said.cap = (s->said.len + n + 3) * 2;
+                s->said.data = must(realloc(s->said.data, s->said.cap));
+            }
+            s->said.data[s->said.len++] = level;
+            // The mark between two of them must not come from the server.
+            for (size_t i = 0; i < n; i++) s->said.data[s->said.len++] = text[i] == 0x1e ? ' ' : text[i];
+            s->said.data[s->said.len++] = 0x1e;
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    // The window reads all of it at once, so it is only told about the first.
+    if (first) session_wake();
+}
+
+// From now on what the server says is kept for `bql_said`.
+void bql_listen(uint64_t id, uint32_t on) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        s->listens = on != 0;
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+}
+
+// What the server said since the last time. It is only forgotten here when all of it fits.
+int64_t bql_said(uint64_t id, uint8_t *out, size_t cap) {
+    int64_t n = 0;
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        char more[80] = "";
+        if (s->unsaid) snprintf(more, sizeof more, "i%llu more did not fit here.\x1e", (unsigned long long)s->unsaid);
+        n = (int64_t)(s->said.len + strlen(more));
+        if (n && (size_t)n <= cap) {
+            if (s->said.len) memcpy(out, s->said.data, s->said.len);
+            memcpy(out + s->said.len, more, strlen(more));
+            s->said.len = 0;
+            s->unsaid = 0;
+        } else if (cap > 256) {
+            // It grew since somebody asked how long it is. Whole ones go out, and the rest waits.
+            size_t fits = cap < s->said.len ? cap : s->said.len;
+            while (fits && s->said.data[fits - 1] != 0x1e) fits--;
+            if (fits) memcpy(out, s->said.data, fits);
+            memmove(s->said.data, s->said.data + fits, s->said.len - fits);
+            s->said.len -= fits;
+            n = (int64_t)fits;
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+    return n;
+}
+
 // How many rows and bytes a file has so far.
 uint64_t bql_seen(uint64_t id, uint32_t what) {
     pthread_mutex_lock(&all);
     Session *s = find(id);
-    uint64_t n = !s ? 0 : what ? s->seen_bytes : s->seen_rows;
+    uint64_t n = !s ? 0 : what == 2 ? s->seen_all : what ? s->seen_bytes : s->seen_rows;
     pthread_mutex_unlock(&all);
     return n;
 }

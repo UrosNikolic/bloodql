@@ -1,0 +1,103 @@
+/// What ssh wants to know on the way to a database, such as a password, a code from a phone or whether to trust a server.
+namespace bloodql
+
+pub enum SignDo { Typed(str), Go, Stop }
+
+@derive(Eq)
+pub enum SignKind { Secret, Code, Choice }
+
+pub struct Sign { id: u64, kind: SignKind, again: bool, server: str, words: str, typed: str = "" }
+
+/// The question as the engine tells it, five lines or more.
+fn sign_of(text: str) -> Option<Sign> {
+    let lines = std.text.split(text, "\n")
+    if lines.len() < 5 { return .None }
+    let id = std.num.parse_u64(lines[0]) catch { _ => return .None }
+    let kind: SignKind = match lines[1] { "choice" => .Choice, "secret" => .Secret, _ => .Code }
+    let rest: Vec<str> = []
+    for i in 4..lines.len() { rest.push(lines[i].clone()) }
+    .Some(Sign { id, kind, again: lines[2] == "again", server: lines[3].clone(), words: std.text.trim(std.text.join(rest, "\n")).clone() })
+}
+
+test "SSH-04 a question of ssh is read with all its lines" {
+    let .Some(a) = sign_of("7\nchoice\n\nana@hop\nThe authenticity of host 'hop' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure (yes/no)? ") else { assert false; return }
+    assert a.id == 7 && a.kind == .Choice && !a.again && a.server == "ana@hop" && std.text.ends_with(a.words, "(yes/no)?")
+    let .Some(b) = sign_of("8\ncode\nagain\nhop\nVerification code: ") else { assert false; return }
+    assert b.kind == .Code && b.again && b.words == "Verification code:"
+    assert sign_of("") is .None
+}
+
+/// The line with the fingerprint, which is what a person compares.
+priv fn fingerprint(words: str) -> str {
+    for line in std.text.split(words, "\n") { if std.text.contains(line, "fingerprint") { return std.text.trim(line).clone() } }
+    ""
+}
+
+/// Shows the question that waits, or takes it away once nobody asks any more. Returns whether a new one came.
+fn sign_look(mut s: State) -> bool needs { bloodql.db.Engines } {
+    let now = sign_of(bloodql.db.question())
+    let before = match s.sign { .Some(q) => q.id, .None => 0 }
+    let same = match now { .Some(q) => match s.sign { .Some(old) => old.id == q.id && old.words == q.words && old.again == q.again, .None => false }, .None => s.sign is .None }
+    if same { return false }
+    let came = now is .Some(_)
+    s.sign = move now
+    let _ = before
+    came
+}
+
+fn sign_do(mut s: State, what: SignDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    let .Some(old) = s.sign else { return }
+    let q = old.clone()
+    match what {
+        .Typed(text) => { q.typed = if q.kind == .Secret { unmask(q.typed, text) } else { text.clone() }; s.sign = .Some(move q); return }
+        .Go => {
+            if q.kind != .Choice && q.typed == "" { return }
+            bloodql.db.Engines.answer(q.id, 1, if q.kind == .Choice { "yes" } else { q.typed })
+        }
+        .Stop => bloodql.db.Engines.answer(q.id, 0, "")
+    }
+    s.sign = .None
+    if sign_look(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusSign) }
+}
+
+fn sign_sheet(q: Sign, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let choice = q.kind == .Choice
+    v.stack("sign-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("sign-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("sign", ui.Box { w: fixed(440.0), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.col("words", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 20.0 } }) { mut v =>
+                v.text_box("title", if choice { "Trust this SSH server?" } else { "Sign in to the SSH server" }, .Fill, .Hug, title)
+                if choice {
+                    v.text_box("about", "This is the first time you connect to ${q.server}. Compare its fingerprint with the one you were given.", .Fill, .Hug, mid)
+                    let print = fingerprint(q.words)
+                    if print != "" { v.text_box("print", print, .Fill, .Hug, mono) }
+                } else {
+                    // The words come from the server or from ssh, so they are shown as they are.
+                    v.text_box("about", q.words, .Fill, .Hug, mid)
+                    if q.again { v.text_box("again", "The last one was not accepted.", .Fill, .Hug, red) }
+                    v.spacer("gap", fixed(1.0), fixed(2.0))
+                    v.row("box", ui.Box { h: fixed(36.0), align: .Center, style: box }) { mut v =>
+                        v.field("text", "", if q.kind == .Secret { dots(q.typed) } else { q.typed.clone() }, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .Sign(.Typed(move text)) }
+                        v.on_key(.Enter, ui.Mods {}, .Sign(.Go))
+                        v.on_key(.Escape, ui.Mods {}, .Sign(.Stop))
+                    }
+                }
+            }
+            rule(mut v, "line", t.line)
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+                button(mut v, t, "stay", "Cancel", false, .Sign(.Stop))
+                button(mut v, t, "go", if choice { "Trust and connect" } else { "Sign in" }, true, .Sign(.Go))
+            }
+        }
+    }
+}

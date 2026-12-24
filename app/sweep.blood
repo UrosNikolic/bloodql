@@ -1,0 +1,321 @@
+/// The sheet that finds a value in every table, and what it found.
+namespace bloodql
+
+pub enum SweepDo { Open, Focus, Word(str), Only(str), Whole(bool), Go, Pause, Stop, Pick(u64), Step(i64), Wheel(f32) }
+
+/// One value that was found, or a table with more of them than are listed, or one that could not be read.
+pub struct Caught { schema: str, table: str, column: str = "", text: str = "", more: bool = false, why: str = "" }
+
+pub struct Sweep {
+    open: bool = false
+    word: str = ""
+    only: str = ""
+    whole: bool = false
+    /// The word that the list below belongs to.
+    sought: str = ""
+    session: u64 = 0
+    ticket: u64 = 0
+    /// Which connection was read.
+    home: str = ""
+    tables: Vec<bloodql.comb.Table> = []
+    /// How many tables are done, and which columns the running question is about.
+    done: u64 = 0
+    asks: Vec<str> = []
+    paused: bool = false
+    running: bool = false
+    begun: i64 = 0
+    list: Vec<Caught> = []
+    found: u64 = 0
+    top: f32 = 0.0
+    /// The find that the arrows are on.
+    at: Option<u64> = .None
+}
+
+priv const SWEEP_ROW: f32 = 32.0
+/// A word like `a` is everywhere. Nobody reads on after this many.
+priv const SWEEP_MOST: u64 = 2_000
+
+/// The tables it would read, as they are chosen now.
+priv fn sweep_tables(s: State) -> Vec<bloodql.comb.Table> needs { bloodql.db.Engines } {
+    let out: Vec<bloodql.comb.Table> = []
+    for n in s.map.whole.nodes {
+        if !bloodql.comb.chosen(n.schema, n.name, s.sweep.only) { continue }
+        let one = bloodql.comb.Table { schema: n.schema.clone(), name: n.name.clone() }
+        if table_named(s, n.schema, n.name) is .Some(i) { one.rows = s.has.objects[i].rows }
+        for f in n.fields { if !hides_name(s, f.name) { one.columns.push(bloodql.comb.Column { name: f.name.clone(), kind: f.kind.clone() }) } }
+        out.push(move one)
+    }
+    // Small ones first, so something is there early.
+    out.sort_by { a, b => (a.rows ?? 0).cmp(b.rows ?? 0) }
+    out
+}
+
+fn sweep_do(mut s: State, move what: SweepDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    match move what {
+        .Open => {
+            if s.sweep.home != connection_id(s) { sweep_end(mut s); s.sweep = Sweep { word: s.sweep.word.clone(), whole: s.sweep.whole } }
+            s.sweep.open = true
+            s.pop = .None
+            load_map(mut s)
+            c.after(std.time.Duration { ns: 0 }, .Sweep(.Focus))
+        }
+        .Focus => c.focus(ui.key("root").child("sweep-place").child("sweep").child("ask").child("word").child("text"))
+        .Word(text) => { s.sweep.word = move text; s.sweep.at = .None }
+        .Only(text) => { s.sweep.only = move text; s.sweep.at = .None }
+        .Whole(on) => { s.sweep.whole = on; s.sweep.at = .None }
+        .Go => {
+            if s.sweep.at is .Some(i) { sweep_do(mut s, .Pick(i), mut c); return }
+            if s.sweep.word == "" || !s.map.loaded { return }
+            if s.sweep.paused { s.sweep.paused = false; sweep_next(mut s); return }
+            if s.sweep.running { return }
+            let .Some(now) = s.current else { return }
+            let at = now.clone()
+            sweep_end(mut s)
+            s.sweep.tables = sweep_tables(s)
+            s.sweep.sought = s.sweep.word.clone()
+            s.sweep.home = connection_id(s)
+            s.sweep.list = []
+            s.sweep.found = 0
+            s.sweep.done = 0
+            s.sweep.top = 0.0
+            s.sweep.at = .None
+            s.sweep.running = true
+            s.sweep.session = if at.id == "" { s.session } else { at.open(known_password(s, at.id)) }
+            sweep_next(mut s)
+        }
+        .Pause => if s.sweep.running { s.sweep.paused = true }
+        .Stop => {
+            if s.sweep.running { sweep_end(mut s); return }
+            s.sweep.open = false
+            back_to_work(s, mut c)
+        }
+        .Pick(i) => {
+            if i >= s.sweep.list.len() || s.sweep.list[i].why != "" { return }
+            let one = s.sweep.list[i].clone()
+            let .Some(to) = table_named(s, one.schema, one.table) else { tell(mut s, "${one.table} is not in this database"); return }
+            if !commit(mut s) { return }
+            s.sweep.open = false
+            s.screen = .Data
+            open_table(mut s, to)
+            s.inside = false
+            if one.column != "" {
+                s.looked_for = one.column.clone()
+                s.filter = sweep_filter(s, one)
+                s.filtered = s.filter.clone()
+            }
+            c.after(std.time.Duration { ns: 0 }, .FocusTable)
+        }
+        .Step(by) => {
+            let n = s.sweep.list.len()
+            if n == 0 { return }
+            let now = match s.sweep.at { .Some(i) => i.to_i64(), .None => -1 }
+            // Above the first one is the field again, where Return looks once more.
+            if now + by < 0 { s.sweep.at = .None; s.sweep.top = 0.0; return }
+            let to = std.num.min<i64>(now + by, n.to_i64() - 1).to_u64()
+            s.sweep.at = .Some(to)
+            let fit = std.num.min<u64>(sweep_fit(s.win.h), n)
+            if to < s.sweep.top.to_u64() { s.sweep.top = to.to_f32() }
+            if to >= s.sweep.top.to_u64() + fit { s.sweep.top = (to + 1 - fit).to_f32() }
+        }
+        .Wheel(dy) => s.sweep.top = std.num.clamp<f32>(s.sweep.top + dy / SWEEP_ROW, 0.0, (s.sweep.list.len() - std.num.min<u64>(s.sweep.list.len(), sweep_fit(s.win.h))).to_f32())
+    }
+}
+
+/// The filter that shows the rows a find came from.
+priv fn sweep_filter(s: State, one: Caught) -> str {
+    let kind = kind_of(s)
+    let t = bloodql.comb.Table { name: one.table.clone() }
+    for n in s.map.whole.nodes { if n.name == one.table && n.schema == one.schema { for f in n.fields { if f.name == one.column { t.columns.push(bloodql.comb.Column { name: f.name.clone(), kind: f.kind.clone() }) } } } }
+    if bloodql.comb.question(kind, t, s.sweep.sought, s.sweep.whole) is .Some(q) {
+        let from = std.text.find(q.sql, " where ") catch { _ => return "" }
+        let to = q.sql.len() - " limit ${bloodql.comb.MOST + 1}".len()
+        return q.sql[from + 7..to].clone()
+    }
+    ""
+}
+
+/// Asks the next table that could hold it.
+priv fn sweep_next(mut s: State) needs { bloodql.db.Engines } {
+    while s.sweep.running && !s.sweep.paused && s.sweep.ticket == 0 {
+        if s.sweep.done >= s.sweep.tables.len() || s.sweep.list.len() >= SWEEP_MOST { sweep_end(mut s); return }
+        let .Some(q) = bloodql.comb.question(kind_of(s), s.sweep.tables[s.sweep.done], s.sweep.sought, s.sweep.whole) else { s.sweep.done += 1; continue }
+        s.tickets += 1
+        s.sweep.asks = q.columns.clone()
+        if bloodql.db.run(s.sweep.session, s.tickets, .Read, bloodql.comb.MOST + 1, [bloodql.db.Statement.of(q.sql)]) { s.sweep.ticket = s.tickets } else { s.sweep.done += 1 }
+    }
+}
+
+/// Takes an answer that belongs to it.
+fn sweep_came(mut s: State, r: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    if s.sweep.ticket == 0 || r.session != s.sweep.session || r.ticket != s.sweep.ticket { return false }
+    s.sweep.ticket = 0
+    let at = s.sweep.done
+    s.sweep.done += 1
+    let (schema, table) = (s.sweep.tables[at].schema.clone(), s.sweep.tables[at].name.clone())
+    if r.status == .Lost { s.sweep.list.push(Caught { schema, table, why: r.failure.message.clone() }); sweep_end(mut s); return true }
+    if r.status == .Error { s.sweep.list.push(Caught { schema: schema.clone(), table: table.clone(), why: r.failure.message.clone() }) }
+    if r.status == .Ok {
+        for row in 0..std.num.min<u64>(r.rows, bloodql.comb.MOST) {
+            for i in 0..s.sweep.asks.len() {
+                let .Some(text) = bloodql.db.cell(r.handle, row, i) else { continue }
+                s.sweep.found += 1
+                s.sweep.list.push(Caught { schema: schema.clone(), table: table.clone(), column: s.sweep.asks[i].clone(), text: bloodql.grid.one_line(text) })
+            }
+        }
+        if r.rows > bloodql.comb.MOST { s.sweep.list.push(Caught { schema, table, more: true }) }
+    }
+    sweep_next(mut s)
+    true
+}
+
+/// Ends the reading and keeps what was found.
+fn sweep_end(mut s: State) needs { bloodql.db.Engines } {
+    if s.sweep.session != 0 && s.sweep.session != s.session { bloodql.db.Engines.close(s.sweep.session) } else if s.sweep.ticket != 0 { bloodql.db.Engines.cancel(s.sweep.session, s.sweep.ticket) }
+    s.sweep.session = 0
+    s.sweep.ticket = 0
+    s.sweep.running = false
+    s.sweep.paused = false
+}
+
+priv fn sweep_fit(h: f32) -> u64 { std.num.clamp<u64>(((h - 330.0) / SWEEP_ROW).to_u64(), 3, 14) }
+
+priv fn much_to_read(all: [bloodql.comb.Table]) -> str {
+    let rows = 0u64
+    for t in all { rows += t.rows ?? 0 }
+    "${how_many(all.len, "table", "tables")}${if rows > 0 { ", about ${bloodql.data.grouped(rows)} rows" } else { "" }}"
+}
+
+/// What stands between the fields and the list.
+priv fn sweep_said(s: State) -> str needs { bloodql.db.Engines } {
+    let w: view Sweep = s.sweep
+    if s.map.problem != "" { return s.map.problem.clone() }
+    if !s.map.loaded { return "Reading which tables there are" }
+    let found = how_many(w.found, "match", "matches")
+    if w.running {
+        let at = std.num.min<u64>(w.done, w.tables.len() - 1)
+        return "${if w.paused { "Paused before" } else { "Reading" }} ${w.tables[at].name}, ${bloodql.data.grouped(w.done + 1)} of ${bloodql.data.grouped(w.tables.len())}. $found so far."
+    }
+    if w.sought != "" && w.sought == w.word { return if w.done < w.tables.len() { "Stopped after ${bloodql.data.grouped(w.done)} of ${how_many(w.tables.len(), "table", "tables")}. $found." } else { "${if w.found == 0 { "Nothing found" } else { found }} in ${how_many(w.tables.len(), "table", "tables")}." } }
+    "Reads ${much_to_read(sweep_tables(s))}, one table at a time. Nothing is changed."
+}
+
+priv fn sweep_typing(t: bloodql.theme.Theme, text: str) -> ui.Style { ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if text == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) } }
+
+fn sweep_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
+    let w: view Sweep = s.sweep
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 12.5, bloodql.theme.SANS, t.red)
+    let strong = ink(mut v, 12.0, bloodql.theme.MONO, t.ink)
+    let mono = ink(mut v, 12.0, bloodql.theme.MONO, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+    let lit = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0), cursor: .Some(.Pointer) })
+    let still = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let track = v.style(ui.Style { bg: .Some(t.line), radius: 1.0 })
+    let full = v.style(ui.Style { bg: .Some(t.ink), radius: 1.0 })
+    let word_style = v.style(sweep_typing(t, w.word))
+    let only_style = v.style(sweep_typing(t, w.only))
+    let several = s.has.schemas.len() > 1
+    v.stack("sweep-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
+    v.col("sweep-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("sweep", ui.Box { w: fixed(std.num.min<f32>(760.0, v.vp().w - 40.0)), h: .Hug, style: panel }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("title", ui.Box { h: fixed(60.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", "Find a value in every table", title) }
+            v.row("ask", ui.Box { h: fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                v.row("word", ui.Box { w: .Fill, h: fixed(36.0), align: .Center, style: box }) { mut v =>
+                    v.field("text", "An email address, a number, part of a note", w.word, ui.FieldSpec { h: fixed(34.0), style: word_style }) { move text => .Sweep(.Word(move text)) }
+                    v.on_key(.Enter, ui.Mods {}, .Sweep(.Go))
+                    v.on_key(.Escape, ui.Mods {}, .Sweep(.Stop))
+                    v.on_key(.Down, ui.Mods {}, .Sweep(.Step(1)))
+                    v.on_key(.Up, ui.Mods {}, .Sweep(.Step(-1)))
+                }
+                v.row("only", ui.Box { w: fixed(190.0), h: fixed(36.0), align: .Center, style: box }) { mut v =>
+                    v.field("text", "In all tables", w.only, ui.FieldSpec { h: fixed(34.0), style: only_style }) { move text => .Sweep(.Only(move text)) }
+                    v.on_key(.Enter, ui.Mods {}, .Sweep(.Go))
+                    v.on_key(.Escape, ui.Mods {}, .Sweep(.Stop))
+                    v.on_key(.Down, ui.Mods {}, .Sweep(.Step(1)))
+                    v.on_key(.Up, ui.Mods {}, .Sweep(.Step(-1)))
+                }
+            }
+            v.row("how", ui.Box { h: fixed(52.0), pad: ui.Insets.xy(22.0, 0.0), align: .Center }) { mut v => pick(mut v, t, "whole", "", ["Part of a value", "The whole value"], if w.whole { 1 } else { 0 }) { i => .Sweep(.Whole(i == 1)) } }
+            v.row("said", ui.Box { h: fixed(24.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => line(mut v, "text", sweep_said(s), mid) }
+            v.row("bar", ui.Box { h: fixed(14.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                if w.running {
+                    let wide = std.num.min<f32>(760.0, v.vp().w - 40.0) - 44.0
+                    v.row("track", ui.Box { w: fixed(wide), h: fixed(2.0), style: track }) { mut v => v.rect("full", ui.Box { w: fixed(wide * w.done.to_f32() / std.num.max<u64>(w.tables.len(), 1).to_f32()), h: fixed(2.0), style: full }) }
+                }
+            }
+            if w.list.len() > 0 {
+                let fit = std.num.min<u64>(sweep_fit(v.vp().h), w.list.len())
+                let first = std.num.min<u64>(w.top.to_u64(), w.list.len() - fit)
+                rule(mut v, "list-line", t.line)
+                v.stack("list", ui.Box { h: fixed(fit.to_f32() * SWEEP_ROW + 12.0) }) { mut v =>
+                    v.col("rows", ui.Box { pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
+                        for i in first..first + fit {
+                            let one: view Caught = w.list[i]
+                            v.row_at("hit", i, ui.Box { h: fixed(SWEEP_ROW), align: .Center, gap: 12.0, style: if w.at == .Some(i) { lit } else if one.why == "" { row } else { still } }) { mut v =>
+                                if one.why == "" { v.on_click(.Sweep(.Pick(i))) }
+                                let of = "${if several && one.schema != "" { "${one.schema}." } else { "" }}${one.table}"
+                                v.row("table", ui.Box { w: fixed(170.0) }) { mut v => line(mut v, "name", of, name) }
+                                if one.why != "" { line(mut v, "why", one.why, red) } else if one.more { line(mut v, "more", "More than ${bloodql.comb.MOST} rows. Open the table to see all of them.", dim) } else {
+                                    v.row("column", ui.Box { w: fixed(130.0) }) { mut v => line(mut v, "name", one.column, dim) }
+                                    let (before, hit, after) = in_three(around(one.text, w.sought, 50), w.sought)
+                                    // All three are drawn the same way, or the letters would not stand on one line.
+                                    v.row("text", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                        if before != "" { v.text("before", before, mono) }
+                                        if hit != "" { v.text("hit", hit, strong) }
+                                        if after != "" { v.text("after", after, mono) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Sweep(.Wheel(dy))), _ => .Pass } }
+                    list_thumb(mut v, t, first, w.list.len(), fit, fit.to_f32() * SWEEP_ROW)
+                }
+            }
+            rule(mut v, "foot-line", t.line)
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                button(mut v, t, "stop", if w.running { "Stop" } else { "Close" }, false, .Sweep(.Stop))
+                if w.running && !w.paused { button(mut v, t, "pause", "Pause", true, .Sweep(.Pause)) } else { button(mut v, t, "go", if w.paused { "Continue" } else { "Find" }, true, .Sweep(.Go)) }
+            }
+        }
+    }
+}
+
+/// The text before the word, the word as it is written there, and the text after it.
+fn in_three(text: str, word: str) -> (str, str, str) {
+    let low = std.text.lower(text)
+    // Some letters are longer or shorter as small ones, and then the places do not fit.
+    if low.len() != text.len() || word == "" { return ("", "", text.clone()) }
+    let at = std.text.find(low, std.text.lower(word)) catch { _ => return ("", "", text.clone()) }
+    let end = std.num.min<u64>(at + std.text.lower(word).len(), text.len())
+    (text[0..at].clone(), text[at..end].clone(), text[end..text.len()].clone())
+}
+
+/// The part of a long value where the word is, so that one sees why it was found.
+fn around(text: str, word: str, most: u64) -> str {
+    let at = std.text.find(std.text.lower(text), std.text.lower(word)) catch { _ => 0u64 }
+    if text.len() <= most || at + word.len() + 8 <= most { return bloodql.grid.start(text, most) }
+    let from = at - std.num.min<u64>(at, 14)
+    // It begins with a whole word when there is one.
+    for i in from..std.num.min<u64>(at, text.len()) { if text.byte(i) == ' ' { from = i + 1; break } }
+    while from > 0 && from < text.len() && text.byte(from) >= 128 && text.byte(from) < 192 { from -= 1 }
+    if from >= text.len() { return bloodql.grid.start(text, most) }
+    "…${bloodql.grid.start(text[from..text.len()].clone(), most - 1)}"
+}
+
+test "SWEEP-04 a long value shows the part that was found" {
+    assert around("short", "or", 20) == "short"
+    let long = around("0123456789 0123456789 012345 7890 needle in here somewhere", "NEEDLE", 24)
+    assert std.text.starts_with(long, "…012345 7890 needle") && long.len() < 32
+    assert std.text.contains(around("ééééééééééééééééééééééé needle", "needle", 20), "needle")
+    assert in_three("Write to P77@x soon", "p77@X") == ("Write to ", "P77@x", " soon")
+    assert in_three("nothing", "else") == ("", "", "nothing")
+}

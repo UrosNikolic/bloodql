@@ -36,6 +36,9 @@ def main():
         with open(f"{home}/config/connections.toml", "w") as f:
             for name, changes in (("shop", "allow"), ("safe", "never")):
                 f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nchanges = "{changes}"\nfile = "{home}/shop.db"\n')
+        with open(f"{home}/config/connections.toml", "a") as f:
+            f.write('[[connection]]\nid = "away"\nname = "away"\nengine = "postgres"\nlabel = "local"\nhost = "127.0.0.1"\nport = "1"\ndatabase = "shop"\nuser = "x"\nencryption = "off"\n')
+            f.write(f'[[connection]]\nid = "sealed"\nname = "sealed"\nengine = "sqlite"\nlabel = "local"\ncopies = "never"\nfile = "{home}/shop.db"\n')
         queries = {"All": "select id, note from orders order by id", "None": "select id from orders where id < 0", "Add": "insert into orders values (4, 'new')", "Bad": "select nope from orders"}
         for name, sql in queries.items():
             with open(f"{home}/config/queries/{name}.sql", "w") as f:
@@ -47,6 +50,8 @@ def main():
         with open(f"{home}/config/schedules.toml", "w") as f:
             for name, query, on, tell, then, form, changes in plans:
                 f.write(f'[[schedule]]\nid = "{name}"\nquery = "{query}"\nconnection = "{on}"\ncron = "{hour_ago if name == 'bad' else '0 9 * * *'}"\ntell = "{tell}"\nthen = "{then}"\nform = "{form}"\nchanges = "{changes}"\n')
+            for name, on, keep, state in (("back", "shop", "2", "off"), ("lost", "away", "1", "off"), ("sealed", "sealed", "1", "off"), ("forever", "shop", "many", "off")):
+                f.write(f'[[schedule]]\nid = "{name}"\nbackup = "everything"\ndatabase = "shop"\nfolder = "{home}/saved/{name}"\nkeep = "{keep}"\nconnection = "{on}"\ncron = "0 3 * * *"\nform = "compressed"\nagain = "0"\n')
             f.write('[[schedule]]\nid = "board"\nboard = "Shop"\nconnection = "shop"\ncron = "0 9 * * *"\nthen = "file"\nform = "pdf"\n')
 
         def run(name, *more):
@@ -82,6 +87,35 @@ def main():
         code, said = run("board")
         path = said.removeprefix("told ")
         check("SCHED-10", "A board becomes a PDF without a window", code == 0 and os.path.exists(path) and open(path, "rb").read(5) == b"%PDF-", said)
+        # The files of the first two runs would have the same name within a minute, so they are numbered.
+        os.makedirs(f"{home}/saved/back")
+        foreign = f"{home}/saved/back/shop 2020-01-01 0300.db"
+        with open(foreign, "w") as f:
+            f.write("somebody else put this here")
+        made = []
+        for _ in range(4):
+            before = set(os.listdir(f"{home}/saved/back"))
+            code, said = run("back")
+            made += sorted(set(os.listdir(f"{home}/saved/back")) - before)
+        left = sorted(os.listdir(f"{home}/saved/back"))
+        check("SCHED-25", "The last two stay, and so does a file of somebody else", code == 0 and len(made) == 4 and set(left) == {*made[2:], os.path.basename(foreign)} and "removed 1 old one" in said, (said, made, left))
+        with sqlite3.connect(f"{home}/saved/back/{made[-1]}") as copy:
+            rows = copy.execute("select count(*) from orders").fetchone()[0]
+        copy.close()
+        check("SCHED-25", "A backup holds every row", rows == count(), rows)
+        os.makedirs(f"{home}/saved/lost")
+        kept = f"{home}/saved/lost/shop 1.dump"
+        with open(kept, "w") as f:
+            f.write("a good one from yesterday")
+        os.makedirs(f"{home}/config/runs", exist_ok=True)
+        with open(f"{home}/config/runs/lost.files", "w") as f:
+            f.write(kept)
+        code, said = run("lost")
+        check("SCHED-25", "A run that fails removes nothing and says why", code == 1 and os.listdir(f"{home}/saved/lost") == ["shop 1.dump"] and "Backup of shop failed" in notes(), (said, os.listdir(f"{home}/saved/lost")))
+        code, said = run("sealed")
+        check("SCHED-25", "Rows that are never copied are not backed up", code == 1 and "never lets rows" in said and not os.path.exists(f"{home}/saved/sealed"), said)
+        run("forever"), run("forever")
+        check("SCHED-25", "A number nobody can read keeps every file", len(os.listdir(f"{home}/saved/forever")) == 2, os.listdir(f"{home}/saved/forever"))
         os.makedirs(f"{home}/config/runs", exist_ok=True)
 
         def last(name, seconds_ago):
@@ -101,7 +135,7 @@ def main():
         done = subprocess.run([f"{ROOT}/build/bloodql", "schedules"], env=env, capture_output=True, text=True, timeout=30)
         told = open(f"{home}/timers").read() if os.path.exists(f"{home}/timers") else ""
         files = sorted(os.listdir(units)) if os.path.isdir(units) else []
-        good = done.returncode == 0 and len(files) == 18 and told.count("enable bloodql-") == 9
+        good = done.returncode == 0 and len(files) == 26 and told.count("enable bloodql-") == 13
         check("SCHED-14", "Every schedule is handed to the system", good, (done.stderr, files, told))
         verified = subprocess.run(["systemd-analyze", "--user", "verify", *[f"{units}/{f}" for f in files]], capture_output=True, text=True, timeout=30)
         about = [l for l in verified.stderr.splitlines() if "bloodql" in l]
@@ -111,7 +145,7 @@ def main():
         with open(f"{home}/config/schedules.toml", "w") as f:
             f.write(text.replace('id = "keep"', 'id = "keep"\nstate = "paused"'))
         subprocess.run([f"{ROOT}/build/bloodql", "schedules"], env=env, capture_output=True, timeout=30)
-        check("SCHED-14", "A paused schedule is taken back", len(os.listdir(units)) == 16 and "disable --now bloodql-keep.timer" in open(f"{home}/timers").read(), sorted(os.listdir(units)))
+        check("SCHED-14", "A paused schedule is taken back", len(os.listdir(units)) == 24 and "disable --now bloodql-keep.timer" in open(f"{home}/timers").read(), sorted(os.listdir(units)))
         # Alerts, which look at one number.
         db.executescript("create table money(total numeric)")
         for name, sql in {"Total": "select 'today', total from money", "Words": "select 'many'"}.items():

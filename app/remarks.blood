@@ -1,0 +1,207 @@
+/// What a server says while a query runs, such as `raise notice` and warnings. It stands under the rows as it arrives.
+namespace bloodql
+
+pub enum RemarksDo { Fold, Wheel(f32), Copy, Clear }
+
+/// Every line of it. While `follow` holds the last one stays in sight.
+pub struct Remarks { lines: Vec<(bloodql.db.Level, str)> = [], at: f32 = 0.0, follow: bool = true, shut: bool = false }
+
+priv const REMARK_H: f32 = 20.0
+priv const REMARKS_HEAD: f32 = 32.0
+priv const REMARKS_FIT: u64 = 6
+/// A loop that talks all night must not fill the memory.
+priv const REMARKS_MOST: u64 = 10_000
+
+/// Adds what came, and forgets the oldest lines when there are too many.
+fn hear(mut r: Remarks, all: [bloodql.db.Remark]) {
+    for one in all {
+        let first = true
+        for line in std.text.split(one.text, "\n") {
+            let level: bloodql.db.Level = if first { one.level } else { .Detail }
+            r.lines.push((level, bloodql.grid.one_line(line)))
+            first = false
+        }
+    }
+    if r.lines.len() > REMARKS_MOST {
+        let kept: Vec<(bloodql.db.Level, str)> = []
+        for i in r.lines.len() - REMARKS_MOST..r.lines.len() { kept.push(r.lines[i].clone()) }
+        r.lines = move kept
+    }
+    if r.follow { r.at = remarks_last(r) }
+}
+
+priv fn remarks_last(r: Remarks) -> f32 { if r.lines.len() <= REMARKS_FIT { 0.0 } else { (r.lines.len() - REMARKS_FIT).to_f32() } }
+
+test "TOLD-01 what a server says is kept line by line, and the last lines stay in sight" {
+    let r = Remarks {}
+    hear(mut r, [bloodql.db.Remark { level: .Warning, text: "one\nmore about it" }, bloodql.db.Remark { text: "two" }])
+    assert r.lines.len() == 3 && r.lines[0].0 == .Warning && r.lines[1] == (bloodql.db.Level.Detail, "more about it") && r.at == 0.0
+    for i in 0..20u64 { hear(mut r, [bloodql.db.Remark { text: "$i" }]) }
+    assert r.at == 17.0
+    // Somebody who reads further up is left there.
+    r.follow = false
+    r.at = 3.0
+    hear(mut r, [bloodql.db.Remark { text: "late" }])
+    assert r.at == 3.0
+    let many: Vec<bloodql.db.Remark> = []
+    for i in 0..10_050u64 { many.push(bloodql.db.Remark { text: "$i" }) }
+    hear(mut r, many)
+    assert r.lines.len() == 10_000 && r.lines[9_999].1 == "10049"
+}
+
+/// The room it takes under the rows of a query.
+fn remarks_h(s: State) -> f32 {
+    let n = s.remarks.lines.len()
+    if s.screen != .Queries || n == 0 { 0.0 } else if s.remarks.shut { REMARKS_HEAD } else { REMARKS_HEAD + std.num.min<u64>(n, REMARKS_FIT).to_f32() * REMARK_H + 8.0 }
+}
+
+/// Collects what was said since the last time, for the tab on screen and those behind it.
+fn listen_in(mut s: State) needs { bloodql.db.Engines } {
+    if s.own != 0 { let all = bloodql.db.said(s.own); if all.len() > 0 { hear(mut s.remarks, all) } }
+    for i in 0..s.desks.len() {
+        if i == s.desk || s.desks[i].session == 0 { continue }
+        let all = bloodql.db.said(s.desks[i].session)
+        if all.len() > 0 { hear(mut s.desks[i].remarks, all) }
+    }
+}
+
+fn remarks_do(mut s: State, what: RemarksDo) needs { bloodql.db.Engines } {
+    match what {
+        .Fold => s.remarks.shut = !s.remarks.shut
+        .Wheel(dy) => {
+            let last = remarks_last(s.remarks)
+            s.remarks.at = std.num.clamp<f32>(s.remarks.at + dy / REMARK_H, 0.0, last)
+            s.remarks.follow = s.remarks.at >= last - 0.5
+        }
+        .Copy => {
+            let out = ""
+            for one in s.remarks.lines { if out != "" { out.push("\n") }; out.push(one.1) }
+            let n = s.remarks.lines.len()
+            copy_out(mut s, out, "Copied ${how_many(n, "line", "lines")}")
+        }
+        .Clear => s.remarks = Remarks { shut: s.remarks.shut }
+    }
+}
+
+/// What stands above the rows while a query runs.
+fn running_text(s: State) -> str needs { bloodql.db.Engines } {
+    if s.answers.len() > 0 && s.begun { return "Running statement ${s.answers.len() + 1} of ${s.running.len()}" }
+    let (read, all) = (bloodql.db.Engines.seen(s.own, 0), bloodql.db.Engines.seen(s.own, 2))
+    if kind_of(s) != .ClickHouse || read == 0 { return "Running" }
+    if all > read { "Running, read ${bloodql.data.grouped(read)} of ${bloodql.data.grouped(all)} rows" } else { "Running, read ${rows_text(read)}" }
+}
+
+fn remarks_pane(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let r: view Remarks = s.remarks
+    let n = r.lines.len()
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let text = ink(mut v, 12.0, bloodql.theme.MONO, t.ink)
+    let quiet = ink(mut v, 12.0, bloodql.theme.MONO, t.dim)
+    let red = ink(mut v, 12.0, bloodql.theme.MONO, t.red)
+    let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let head = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(7.0, 0.0) })
+    rule(mut v, "remarks-line", t.line)
+    v.col("remarks", ui.Box { h: fixed(remarks_h(s) - 1.0) }) { mut v =>
+        v.row("head", ui.Box { h: fixed(REMARKS_HEAD - 1.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+            v.row("fold", ui.Box { w: .Hug, h: fixed(24.0), align: .Center, gap: 7.0, style: head }) { mut v =>
+                v.on_click(.Remarks(.Fold))
+                bloodql.icons.draw(mut v, "arrow", if r.shut { .Right } else { .Down }, 11.0, t.dim)
+                v.text("name", if n == 1 { "1 message" } else { "${bloodql.data.grouped(n)} messages" }, bright)
+            }
+            v.spacer("push", .Fill, fixed(1.0))
+            word_button(mut v, t, "copy", "Copy", .Remarks(.Copy))
+            v.row("clear", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                v.on_click(.Remarks(.Clear))
+                bloodql.icons.draw(mut v, "icon", .Close, 11.0, t.dim)
+            }
+        }
+        if !r.shut {
+            let fit = std.num.min<u64>(n, REMARKS_FIT)
+            let first = std.num.min<u64>(r.at.to_u64(), n - fit)
+            v.stack("all", ui.Box { h: fixed(fit.to_f32() * REMARK_H) }) { mut v =>
+                v.col("rows", ui.Box { pad: ui.Insets { left: 18.0, top: 0.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+                    for i in first..first + fit {
+                        let (level, words) = r.lines[i].clone()
+                        v.row_at("line", i, ui.Box { h: fixed(REMARK_H), align: .Center, gap: 8.0 }) { mut v =>
+                            if level == .Warning { v.text("level", "Warning", red) }
+                            line(mut v, "text", words, if level == .Detail { quiet } else { text })
+                        }
+                    }
+                }
+                v.on_input { move e => match e.kind { .Wheel { dy, .. } => .Send(.Remarks(.Wheel(dy))), _ => .Pass } }
+                list_thumb(mut v, t, first, n, fit, fit.to_f32() * REMARK_H)
+            }
+        }
+    }
+}
+
+@tag("lab")
+test "TOLD-02 every server is heard while its statement still runs" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        // Postgres says one thing every fifth of a second. The first has to be here long before the last.
+        for port in ["56414", "56419"] {
+            let s = bloodql.db.Engines.open(0, "host='127.0.0.1' port='$port' dbname='shop' user='postgres' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            bloodql.db.Engines.listen(s, 1)
+            assert bloodql.db.run(s, 1, .Plain, 0, [bloodql.db.Statement.of("do $$$$ begin for i in 1..8 loop raise notice 'step %', i; perform pg_sleep(0.2); end loop; raise warning 'careful' using detail = 'more', hint = 'try'; end $$$$")])
+            let heard: Vec<bloodql.db.Remark> = []
+            let early = 0u64
+            let done = false
+            while !done {
+                bloodql.db.Engines.wait(50)
+                for one in bloodql.db.said(s) { heard.push(one.clone()) }
+                if bloodql.db.take() is .Some(r) { assert r.status == .Ok; bloodql.db.Engines.free(r.handle); done = true } else { early = heard.len() }
+            }
+            for one in bloodql.db.said(s) { heard.push(one.clone()) }
+            assert early >= 5 && heard.len() == 9 && heard[0].text == "step 1" && heard[0].level == .Info
+            assert heard[8].level == .Warning && heard[8].text == "careful\nmore\ntry"
+        }
+        for port in ["56480", "56484", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='shop' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            // Until somebody listens nothing more is asked of the server.
+            assert bloodql.db.run(s, 1, .Read, 10, [bloodql.db.Statement.of("select cast('12x' as signed) as n")])
+            bloodql.db.Engines.free(bloodql.db.wait().handle)
+            assert bloodql.db.said(s).len() == 0
+            bloodql.db.Engines.listen(s, 1)
+            assert bloodql.db.run(s, 2, .Read, 10, [bloodql.db.Statement.of("select cast('12x' as signed) as n"), bloodql.db.Statement.of("select 7 as n")])
+            let r = bloodql.db.wait()
+            assert r.status == .Ok && (bloodql.db.cell(r.handle, 0, 0) ?? "") == "7"
+            bloodql.db.Engines.free(r.handle)
+            let heard = bloodql.db.said(s)
+            assert heard.len() == 1 && heard[0].level == .Warning && std.text.contains(heard[0].text, "12x")
+        }
+        for port in ["56424", "56426"] {
+            let s = bloodql.db.Engines.open(4, "host='127.0.0.1' port='$port' dbname='shop' user='default' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            bloodql.db.Engines.listen(s, 1)
+            assert bloodql.db.run(s, 1, .Read, 10, [bloodql.db.Statement.of("select sum(sleepEachRow(0.1)) as n from numbers(15) settings max_block_size = 1")])
+            let most = 0u64
+            let done = false
+            while !done {
+                bloodql.db.Engines.wait(50)
+                if bloodql.db.take() is .Some(r) { assert r.status == .Ok && r.rows == 1; bloodql.db.Engines.free(r.handle); done = true } else { most = std.num.max<u64>(most, bloodql.db.Engines.seen(s, 0)) }
+            }
+            assert most > 0 && most <= 15
+            // An error after the first news of progress is still an error.
+            assert bloodql.db.run(s, 2, .Read, 10, [bloodql.db.Statement.of("select sum(sleepEachRow(0.1)) + throwIf(max(number) = 9, 'too far') as n from numbers(10) settings max_block_size = 1")])
+            let r = bloodql.db.wait()
+            assert r.status == .Error && std.text.contains(r.failure.message, "too far")
+            bloodql.db.Engines.free(r.handle)
+        }
+    }
+}
+
+@tag("lab")
+test "TOLD-03 with personal data hidden, what a server says is hidden too" {
+    provide { bloodql.db.Engines } {
+        let s = bloodql.db.Engines.open(0, "host='127.0.0.1' port='56419' dbname='shop' user='postgres' sslmode='disable'", "lab-only", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        bloodql.db.Engines.listen(s, 1)
+        bloodql.db.Engines.hide(s, 1, "")
+        assert bloodql.db.run(s, 1, .Plain, 0, [bloodql.db.Statement.of("set client_min_messages = debug1; create temp table t (id serial)")])
+        let r = bloodql.db.wait()
+        bloodql.db.Engines.free(r.handle)
+        for one in bloodql.db.said(s) { assert std.text.contains(one.text, "stays hidden") }
+    }
+}

@@ -130,6 +130,13 @@ struct Session {
     uint64_t began;
     // How far writing a file has come, for the window to look at.
     _Atomic uint64_t seen_rows, seen_bytes;
+    // How many rows the running statement has to go through, as far as the server knows.
+    _Atomic uint64_t seen_all;
+    // Somebody reads what the server says beside its answers, and what it said since they last looked. Each one is a letter
+    // for how bad it is, the text and a 0x1e. `unsaid` counts those that there was no room for.
+    bool listens, quiet;
+    Buf said;
+    uint64_t unsaid;
 };
 
 extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine;
@@ -137,6 +144,10 @@ extern const Engine pg_engine, sqlite_engine, keyring_engine, mysql_engine, clic
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);
 
+// Something a server said beside its answer. `level` is i for a remark, w for a warning and d for a detail.
+void session_note(Session *s, char level, const char *text);
+/* Asks the window to look again, from any thread. */
+void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);

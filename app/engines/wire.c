@@ -144,7 +144,7 @@ bool wire_open(Wire *w, Session *s, const char *port, Result *r) {
     Tunnel *tunnel = NULL;
     if (*s->ssh) {
         char *host = wire_setting(s->target, "host", "localhost"), *asked = wire_setting(s->target, "port", port);
-        tunnel = tunnel_open(s->ssh, s->ssh_key, host, asked, r);
+        tunnel = tunnel_open(s, host, asked, r);
         free(host);
         free(asked);
         if (!tunnel) return false;

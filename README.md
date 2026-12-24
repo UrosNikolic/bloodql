@@ -6,7 +6,7 @@
 </p>
 
 ```sh
-curl -fsSL https://bloodql-landing.unikolic94.workers.dev/install.sh | sh
+curl -fsSL https://bloodql.com/install.sh | sh
 ```
 
 <p align="center">
@@ -189,12 +189,12 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 One line on a Mac or on Linux, and it keeps itself up to date from there.
 
 ```sh
-curl -fsSL https://bloodql-landing.unikolic94.workers.dev/install.sh | sh
+curl -fsSL https://bloodql.com/install.sh | sh
 ```
 
 On a Mac, paste it into Terminal, then open BloodQL from Applications.
 
-Or take the file for [Linux](https://bloodql-landing.unikolic94.workers.dev/download/linux) or [macOS](https://bloodql-landing.unikolic94.workers.dev/download/macos). macOS blocks the file at first, since we skip Apple’s $99 a year club. Open BloodQL once and press Done, then press Open Anyway in System Settings, at the bottom of Privacy & Security. The line above needs none of that.
+Or take the file for [Linux](https://bloodql.com/download/linux) or [macOS](https://bloodql.com/download/macos). macOS blocks the file at first, since we skip Apple’s $99 a year club. Open BloodQL once and press Done, then press Open Anyway in System Settings, at the bottom of Privacy & Security. The line above needs none of that.
 
 Want to build it yourself? Three lines and it’s yours.
 

@@ -172,8 +172,10 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 bloodql.db.Engines.free(done.handle)
                 continue
             }
+            if s.plan is .Some(p) { if p.testing != 0 && p.testing == done.session { test_came(mut s, done); continue } }
             if s.plan is .Some(p) { if p.busy != 0 && p.busy == done.session { plan_came(mut s, done); told_times(mut s) } }
             if s.through.ring != 0 && s.through.ring == done.session { secrets_came(mut s, done) }
+            if s.dark_asked != 0 && s.dark_asked == done.session { dark_came(mut s, done); continue }
             if s.theme_asked != 0 && s.theme_asked == done.session { nvim_came(mut s, done) }
             if ticket == TEST { if s.form is .Some(f) { if f.testing == done.session { tested(mut s, done) } } }
             bloodql.db.Engines.free(done.handle)
@@ -191,6 +193,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             s.wants_tables = 0
             s.marks.old = true
             tables_came(mut s, move done)
+            if s.from_last.len() > 0 { let sent = s.was_sent.clone(); tell_kept(mut s, sent) }
         } else if ticket == s.wants_fields {
             s.wants_fields = 0
             if done.status == .Ok {
@@ -366,6 +369,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         s.after_full = .None
         if s.full_row == s.selected { react(mut s, move next, mut c) }
     }
+    keep_changes(mut s)
     if s.send is .Some(_) { show_sample(mut s) }
     if s.row_open && s.wants_full == 0 && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .None) }
     more_rows(mut s)
@@ -558,6 +562,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .PlanSave => save_plan(mut s)
         .PlanGone => drop_plan(mut s)
         .PlanNow => run_plan(mut s)
+        .PlanTry => try_plan(mut s)
+        .PlanRuns => plan_runs(mut s)
         .PlanMail => if s.plan is .Some(p) { let q = p.clone(); q.mail = !q.mail; s.plan = .Some(move q) }
         .Stored(i, yes) => set_stored(mut s, i, yes)
         .WriteRule(i) => { write_rule(mut s, i); if s.form is .Some(f) { c.after(std.time.Duration { ns: 0 }, .FocusRule(f.c.rules.len() - 1)) } }
@@ -1036,7 +1042,9 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if clicks == 3 { react(mut s, .PressLine { line, keep: false }, mut c) }
         }
         .Let => s.pressing = false
-        .Sized { w, h } => {
+        .Sized { w, h, here } => {
+            // Somebody may have changed it while they were away.
+            if here { ask_dark(mut s) }
             s.win = ui.Size { w, h }
         }
         .CodeWheel(by) => { s.hint = .None; code_wheel(mut s, by) }
@@ -1164,8 +1172,11 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .FocusLink => c.focus(ui.key("root").child("place").child("sheet").child("add").child("link").child("box").child("text"))
         .FocusName => if s.screen == .Boards { c.focus(ui.key("root").child("app").child("main").child("content").child("boards").child("title").child("naming").child("text")) } else { c.focus(ui.key("root").child("app").child("main").child("content").child("queries").child("code").child("title").child("naming").child("text")) }
         .Renamed => if s.screen == .Boards { let _ = rename_board(mut s) } else if rename_query(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
-        .Settings => { s.settings = !s.settings; vim_page(mut s); s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s) } }
-        .Theme(id) => { s.prefs.theme = move id; keep_settings(mut s) }
+        .Settings => { s.settings = !s.settings; vim_page(mut s); s.sheet = false; s.theme_problem = ""; if s.settings { load_themes(mut s); s.wears = wears_now(s) } }
+        .Theme(id) => wear(mut s, id)
+        .FollowSystem(on) => { s.prefs.follow = on; s.wears = if s.wears == .Here { .Here } else if !on { .All } else if s.prefs.was_dark { .Dark } else { .Light }; keep_settings(mut s); ask_dark(mut s) }
+        .WearFor(one) => s.wears = one
+        .WearSame => dress_connection(mut s, "")
         .Motion(on) => { s.prefs.motion = on; keep_settings(mut s) }
         .Mascot(on) => { s.prefs.mascot = on; keep_settings(mut s) }
         .Rows(n) => { s.prefs.rows = n; s.most = n; keep_settings(mut s) }
@@ -1248,8 +1259,8 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
                 return
             }
             end_jobs(s)
-            // Edits live only in this window, so losing them takes a second answer.
-            if s.edits.len() == 0 && s.changes.len() == 0 { c.quit(); return }
+            // They are there again next time. A second window cannot promise that, so losing them takes a second answer.
+            if s.keeps && s.wants_save == 0 || s.edits.len() == 0 && s.changes.len() == 0 { c.quit(); return }
             s.editing = false
             s.review = true
             s.quitting = true
@@ -1372,7 +1383,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
                     motion: if s.prefs.motion { .Full } else { .Instant }
                     capacity: 2048
                 })
-                sh.on_change { info => .Sized { w: info.w, h: info.h } }
+                sh.on_change { info => .Sized { w: info.w, h: info.h, here: info.focused } }
                 sh.on_close(.Quit)
                 sh.on_quit(.Quit)
                 sh.fd(wake, .Woke)

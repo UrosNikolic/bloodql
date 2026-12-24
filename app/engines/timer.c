@@ -155,8 +155,31 @@ static int ask_nvim(const char *theme, const char *file) {
     return run_program(args, NULL, NULL);
 }
 
+// Whether the computer is set to dark. The portal knows on every desktop, the settings of GNOME on most.
+static int is_dark(void) {
+#ifdef __APPLE__
+    const char *args[] = { "/bin/sh", "-c", "defaults read -g AppleInterfaceStyle 2>/dev/null; exit 0", NULL };
+#else
+    const char *args[] = { "/bin/sh", "-c",
+        "timeout 2 dbus-send --session --print-reply=literal --dest=org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop "
+        "org.freedesktop.portal.Settings.Read string:org.freedesktop.appearance string:color-scheme 2>/dev/null | sed -n 's/.*uint32 1.*/Dark/p; s/.*uint32 2.*/Light/p' | grep . "
+        "|| timeout 2 gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null | sed 's/.*prefer-dark.*/Dark/' | grep . || exit 9", NULL };
+#endif
+    char *said = NULL;
+    int code = run_program(args, NULL, &said);
+    int dark = code != 0 ? -1 : said && strncmp(said, "Dark", 4) == 0;
+    free(said);
+    return dark;
+}
+
 static void timer_run(Session *s, Request *q, Result *r) {
     const Statement *st = &q->list[0];
+    if (strcmp(st->sql, "dark") == 0) {
+        int dark = is_dark();
+        if (dark < 0) result_fail(r, BQL_ERROR, "The computer does not say whether it is dark.");
+        else r->affected = dark;
+        return;
+    }
     if (strcmp(st->sql, "colors") == 0) {
         int code = ask_nvim(st->values[0], s->target);
         if (code == 9) result_fail(r, BQL_ERROR, "Neovim is not installed here.");

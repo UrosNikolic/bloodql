@@ -1,0 +1,138 @@
+/// Changes that wait for review, in a file of their own, so they are still there after a restart or a crash.
+/// The folder can only be read by its owner. One window at a time looks after the file.
+namespace bloodql.keeping
+
+@derive(Eq)
+pub struct Kept {
+    pub edits: Vec<bloodql.edits.Edit> = []
+    pub changes: Vec<bloodql.changes.Change> = []
+    /// The connection whose changes were on their way to the database when this was written.
+    pub sent: str = ""
+}
+
+fn path(folder: str) -> str { "$folder/waiting.json" }
+
+priv fn q(text: str) -> str { std.json.encode(text.clone()) }
+
+/// The name of a choice, without where it belongs.
+priv fn last_word(text: str) -> str { let all = std.text.split(text, "."); all[all.len() - 1].clone() }
+
+/// Nothing at all is null, which is not the same as an empty text.
+priv fn maybe(v: Option<str>) -> str { match v { .Some(text) => q(text), .None => "null" } }
+
+priv fn part(p: bloodql.edits.Part) -> str { "[${q(p.column)},${maybe(p.old)},${maybe(p.new)},${q(p.kind)}]" }
+
+priv fn push_parts(mut out: str, list: [bloodql.edits.Part]) {
+    out.push("[")
+    for i in 0..list.len { if i > 0 { out.push(",") }; out.push(part(list[i])) }
+    out.push("]")
+}
+
+pub fn Kept.text(k: Kept) -> str {
+    let out = "{\"sent\":${q(k.sent)},\"edits\":["
+    for i in 0..k.edits.len() {
+        let e: view bloodql.edits.Edit = k.edits[i]
+        out.push("${if i > 0 { ",\n" } else { "\n" }}{\"connection\":${q(e.connection)},\"path\":${q(e.path)},\"table\":${q(e.table)},\"act\":${q(last_word("${e.act}"))},\"named\":${match e.named { .Some(n) => q("$n"), .None => "null" }},\"store\":${q(e.store)},\"keys\":")
+        push_parts(mut out, e.keys)
+        out.push(",\"parts\":")
+        push_parts(mut out, e.parts)
+        out.push("}")
+    }
+    out.push("],\n\"changes\":[")
+    for i in 0..k.changes.len() {
+        let c: view bloodql.changes.Change = k.changes[i]
+        out.push("${if i > 0 { ",\n" } else { "\n" }}{\"connection\":${q(c.connection)},\"schema\":${q(c.schema)},\"table\":${q(c.table)},\"what\":${q(last_word("${c.what}"))},\"name\":${q(c.name)},\"to\":${q(c.to)},\"before\":${q(c.before)},\"on\":${c.on},\"kind\":${q(c.kind)},\"default\":${q(c.default)},\"gently\":${c.gently},\"script\":${q(c.script)},\"columns\":[")
+        for k in 0..c.columns.len() { if k > 0 { out.push(",") }; out.push(q(c.columns[k])) }
+        out.push("]}")
+    }
+    out.push("]}\n")
+    out
+}
+
+priv fn word(v: std.json.Value, name: str) -> Option<str> { match v.get(name) catch { _ => return .None } { .Str { value } => .Some(value.clone()), _ => .None } }
+
+priv fn yes(v: std.json.Value, name: str) -> bool { match v.get(name) catch { _ => return false } { .Bool { value } => value, _ => false } }
+
+priv fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+priv fn list(v: std.json.Value, name: str) -> Vec<std.json.Value> { items(v.get(name) catch { _ => return [] }) }
+
+priv fn plain(v: std.json.Value) -> Option<str> { match v { .Str { value } => .Some(value.clone()), _ => .None } }
+
+/// Half a row is worse than none, so one that is not understood is left out as a whole.
+priv fn parts(v: std.json.Value, name: str) -> Option<Vec<bloodql.edits.Part>> {
+    let out: Vec<bloodql.edits.Part> = []
+    for one in list(v, name) {
+        let four = items(one)
+        if four.len() != 4 { return .None }
+        let .Some(column) = plain(four[0]) else { return .None }
+        out.push(bloodql.edits.Part { column: move column, old: plain(four[1]), new: plain(four[2]), kind: plain(four[3]) ?? "" })
+    }
+    .Some(move out)
+}
+
+const WHATS: [bloodql.changes.What; 14] = [.Kind, .Required, .Default, .Note, .DropIndex, .DropRule, .DropColumn, .NameColumn, .AddColumn, .AddIndex, .AddRule, .NameTable, .EmptyTable, .DropTable]
+
+pub fn read(text: str) -> Kept {
+    let out = Kept {}
+    let doc = std.json.Value.parse(text) catch { _ => return out }
+    out.sent = word(doc, "sent") ?? ""
+    for one in list(doc, "edits") {
+        let act: Option<bloodql.edits.Act> = match word(one, "act") ?? "" { "Change" => .Some(.Change), "Add" => .Some(.Add), "Remove" => .Some(.Remove), _ => .None }
+        let .Some(act) = act else { continue }
+        let .Some(keys) = parts(one, "keys") else { continue }
+        let .Some(values) = parts(one, "parts") else { continue }
+        // Without a key a change would find no row, or every row.
+        if act != .Add && keys.len() == 0 { continue }
+        let named: Option<u64> = match word(one, "named") { .Some(n) => (try std.num.parse_u64(n)).ok(), .None => .None }
+        out.edits.push(bloodql.edits.Edit { connection: word(one, "connection") ?? "", path: word(one, "path") ?? "", table: word(one, "table") ?? "", act, keys: move keys, parts: move values, named, store: word(one, "store") ?? "" })
+    }
+    for one in list(doc, "changes") {
+        let name = word(one, "what") ?? ""
+        let columns: Vec<str> = []
+        for c in list(one, "columns") { if plain(c) is .Some(text) { columns.push(text.clone()) } }
+        for what in WHATS { if last_word("$what") == name {
+            out.changes.push(bloodql.changes.Change {
+                connection: word(one, "connection") ?? "", schema: word(one, "schema") ?? "", table: word(one, "table") ?? "", what, name: word(one, "name") ?? "", to: word(one, "to") ?? ""
+                before: word(one, "before") ?? "", on: yes(one, "on"), kind: word(one, "kind") ?? "", default: word(one, "default") ?? "", columns: columns.clone(), gently: yes(one, "gently"), script: word(one, "script") ?? ""
+            })
+        } }
+    }
+    out
+}
+
+/// What waits from last time, for connections that are still there.
+pub fn load(folder: str, connections: [bloodql.connection.Connection]) -> Kept needs { std.sys.Fs } {
+    let all = read((try std.sys.Fs.read_text(path(folder))).ok() ?? "")
+    let out = Kept { sent: all.sent.clone() }
+    for c in connections {
+        for e in all.edits { if e.connection == c.id { out.edits.push(e.clone()) } }
+        for e in all.changes { if e.connection == c.id { out.changes.push(e.clone()) } }
+    }
+    out
+}
+
+pub fn save(folder: str, k: Kept) needs { std.sys.Fs } {
+    if k.edits.len() == 0 && k.changes.len() == 0 { std.sys.Fs.remove(path(folder)) catch { _ => () }; return }
+    bloodql.store.make_folder(folder)
+    bloodql.store.write_private(path(folder), k.text())
+}
+
+test "EDIT-11 waiting changes come back exactly as they were" {
+    let k = Kept { sent: "a" }
+    let odd = "a \"b\"\n\tç 猫 \\ ' ${"$"}x"
+    k.edits.push(bloodql.edits.Edit { connection: "a", path: "\"public\".\"people\"", table: "people", act: .Change, keys: [bloodql.edits.Part { column: "id", old: .Some("1") }], parts: [bloodql.edits.Part { column: "name", old: .None, new: .Some(odd.clone()), kind: "text" }, bloodql.edits.Part { column: "note", old: .Some(""), new: .None }], named: .Some(0), store: "x\ny" })
+    k.edits.push(bloodql.edits.Edit { connection: "a", path: "p", table: "t", act: .Add, parts: [bloodql.edits.Part { column: "n", new: .Some("") }] })
+    k.edits.push(bloodql.edits.Edit { connection: "b", path: "p", table: "t", act: .Remove, keys: [bloodql.edits.Part { column: "id", old: .None }] })
+    for what in WHATS { k.changes.push(bloodql.changes.Change { connection: "a", schema: "s", table: "t", what, name: "n", to: odd.clone(), before: "b", on: true, kind: "int", default: "0", columns: ["x", "y"], gently: true, script: "create" }) }
+    k.changes.push(bloodql.changes.Change { connection: "a", table: "t", what: .Kind })
+    let back = read(k.text())
+    assert back.edits.len() == 3 && back.changes.len() == 15 && back == k
+    // Anything odd is left out, and never guessed.
+    assert read("") == Kept {} && read("{") == Kept {} && read("[]") == Kept {}
+    assert read("{\"edits\":[{\"act\":\"Change\",\"keys\":[],\"parts\":[]},{\"act\":\"Fly\"},{\"act\":\"Remove\",\"keys\":[[1,2,3,4]]}],\"changes\":[{\"what\":\"Fly\"}]}") == Kept {}
+}

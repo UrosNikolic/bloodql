@@ -1,7 +1,7 @@
 # ROWS-08 Quitting with unsaved edits
 
-**Steps.** Quit with an edit waiting, then without one.
+**Steps.** Quit with an edit waiting.
 
-**Expected.** The first asks and stays open. The second quits.
+**Expected.** It quits without a question, because the edit is there again the next time. A second window, which does not keep edits, asks first.
 
 **Checked by.** `bin/measure`

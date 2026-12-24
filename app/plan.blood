@@ -1,6 +1,7 @@
 /// The sheet that sets up when a query or a board runs by itself.
 namespace bloodql
 
+const QUERY_FORMS: [str; 4] = ["csv", "json", "xlsx", "parquet"]
 const EVERY: [str; 6] = ["Hour", "Day", "Weekday", "Week", "Month", "Custom"]
 
 pub struct Plan {
@@ -18,6 +19,11 @@ pub struct Plan {
     /// The session that talks to the system, and whether it ends the schedule or runs it once.
     pub busy: u64 = 0
     pub running: bool = false
+    /// The session that sends a test, and what it said.
+    pub testing: u64 = 0
+    pub sent: str = ""
+    /// Earlier runs, while they are shown.
+    pub runs: Option<Vec<(str, RunNote)>> = .None
     /// The mail server is being set up, with what was typed. A typed password or address goes to the keyring and nowhere else.
     pub mail: bool = false
     pub host: str = ""
@@ -101,6 +107,7 @@ fn know_mail(mut s: State) {
 fn plan_fill(old: Plan, slot: Slot, text: str) -> Plan {
     let p = old.clone()
     p.said = ""
+    p.sent = ""
     match slot {
         .Clock => p.clock = text.clone()
         // Every hour only has minutes, and the hour stays for when another one is chosen.
@@ -129,12 +136,13 @@ priv fn settle(mut p: Plan) {
 fn plan_choose(old: Plan, what: Choice, at: u64) -> Plan {
     let p = old.clone()
     p.said = ""
+    p.sent = ""
     match what {
         .Every => p.every = at
         .Tells => p.s.tell = if at == 0 { .Always } else if at == 1 { .Rows } else if at == 2 { .Changed } else if p.s.tell.counts() { p.s.tell } else { .Above }
         .Crosses => p.s.tell = if at == 0 { .Above } else if at == 1 { .Below } else { .Moved }
         .Thens => p.s.then = if at == 0 { .Keep } else if at == 1 { .File } else if at == 2 { .Notify } else if at == 3 { .Email } else { .Webhook }
-        .Forms => p.s.form = if p.s.board != "" { if at == 0 { "pdf" } else if at == 1 { "png" } else { "html" } } else if at == 0 { "csv" } else { "json" }
+        .Forms => p.s.form = if p.s.board != "" { if at == 0 { "pdf" } else if at == 1 { "png" } else { "html" } } else { QUERY_FORMS[std.num.min<u64>(at, 3)].clone() }
         .Lates => p.s.late = at == 0
         .Changes => p.s.writes = at == 1
         _ => ()
@@ -233,11 +241,86 @@ fn schedules_follow(mut s: State, board: bool, from: str, to: str) needs { blood
     for id in ended { if bloodql.timers.cleared(s.timers, id) { let (name, _) = bloodql.timers.named(s.timers, id); bloodql.db.Engines.close(tell_system(name, "off", "")) } }
 }
 
+/// Sends a word through the way that is chosen, with what is typed so far, so nobody waits for the first run to
+/// learn that it does not arrive. Nothing of the database is in it.
+fn try_plan(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.plan else { return }
+    if old.testing != 0 { return }
+    let p = old.clone()
+    p.said = ""
+    p.sent = ""
+    if plan_wrong(p) is .Some(why) { p.said = why.clone(); s.plan = .Some(move p); return }
+    let at = std.sys.Clock.wall().ns / 1_000_000_000
+    let words = "a test from BloodQL"
+    let r = Result { rows: 0, plain: "", file: bytes_of(""), form: "csv", number: .None }
+    match p.s.then {
+        .Notify => {
+            if bloodql.db.Engines.notify(p.s.name(), "This is $words") == 0 { p.said = "The system did not show the notification." } else { p.sent = "Sent. Look for it where notifications show." }
+        }
+        .Webhook => p.testing = one_word(.Webhook, "", p.hook, if p.hook == "" { "webhook-${p.s.id}" } else { "" }, [.Some(hook_body(p.s, r, words, at))])
+        .Email => {
+            let target = "host='${quoted(p.host)}' port='${quoted(p.port)}'${if p.user == "" { "" } else { " user='${quoted(p.user)}'" }}"
+            p.testing = one_word(.Mail, target, p.password, if p.password == "" { "mail" } else { "" }, [.Some(p.from.clone()), .Some(p.s.to.clone()), .Some(letter(p.from, p.s.to, p.s.name(), words, bloodql.board.file_name(p.s.name()), "csv", r.file.view_of(), at))])
+        }
+        _ => ()
+    }
+    s.plan = .Some(move p)
+}
+
+priv fn one_word(kind: bloodql.db.Kind, target: str, password: str, secret: str, move values: Vec<Option<str>>) -> u64 needs { bloodql.db.Engines } {
+    let session = bloodql.db.Engines.open(kind.number(), target, password, secret, "", "")
+    let _ = bloodql.db.run(session, 1, .Plain, 0, [bloodql.db.Statement { sql: "send", values: move values }])
+    session
+}
+
+fn test_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    bloodql.db.Engines.close(done.session)
+    let .Some(old) = s.plan else { return }
+    let p = old.clone()
+    p.testing = 0
+    if done.status == .Ok { p.sent = if p.s.then == .Email { "Sent to ${p.s.to}." } else { "The webhook took it." } } else { p.said = if done.failure.message == "" { "The test could not be sent." } else { done.failure.message.clone() } }
+    s.plan = .Some(move p)
+}
+
+/// Shows or hides the last fifty runs.
+fn plan_runs(mut s: State) needs { std.sys.Fs } {
+    let .Some(old) = s.plan else { return }
+    let p = old.clone()
+    if p.runs is .Some(_) { p.runs = .None; s.plan = .Some(move p); return }
+    let .Some(z) = bloodql.when.zone("") else { return }
+    let out: Vec<(str, RunNote)> = []
+    for n in run_notes(s.folder, p.s.id, 50) { out.push((day_and_time(n.at + bloodql.when.offset(z, n.at)), n.clone())) }
+    p.runs = .Some(move out)
+    s.plan = .Some(move p)
+}
+
+/// One line for each run, the newest first.
+priv fn runs_part(runs: [(str, RunNote)], room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let bright = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let number = right(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    v.scroll("runs", ui.Box { h: fixed(std.num.min<f32>(room, 340.0)) }) { mut v => v.col("all", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 8.0 } }) { mut v =>
+        for i in 0..runs.len {
+            let (when, n) = runs[i].clone()
+            if i > 0 { v.row_at("line", i, ui.Box { h: fixed(1.0) }) { mut v => rule(mut v, "line", t.hair) } }
+            v.row_at("run", i, ui.Box { h: .Hug, gap: 12.0, pad: ui.Insets.xy(0.0, 9.0) }) { mut v =>
+                v.text_box("when", when, fixed(96.0), .Hug, mid)
+                v.text_box("about", if n.about == rows_text(n.rows) { "Told you" } else if n.about != "" { n.about.clone() } else if n.state == "quiet" { "Nothing to tell" } else { "Done" }, .Fill, .Hug, if n.state == "failed" { red } else { bright })
+                if n.late { v.text("late", "Late", mid) }
+                if n.state != "failed" { v.text_box("rows", rows_text(n.rows), fixed(90.0), .Hug, number) }
+                v.text_box("took", took(n.micros), fixed(64.0), .Hug, number)
+            }
+        }
+    } }
+}
+
 fn run_plan(mut s: State) needs { bloodql.db.Engines } {
     let .Some(old) = s.plan else { return }
     if old.busy != 0 || !old.old { return }
     let p = old.clone()
     p.said = ""
+    p.sent = ""
     p.running = true
     p.busy = tell_system(s.timers.program, "now", p.s.id)
     s.plan = .Some(move p)
@@ -296,26 +379,32 @@ fn plan_sheet(s: State, p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("plan", ui.Box { w: fixed(600.0), h: .Hug, style: panel }) { mut v =>
             v.on_click(.Nothing)
-            v.row("title", ui.Box { h: fixed(64.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", "Schedule ${bloodql.board.fit(p.s.name(), 420.0, 17.0, 1)}", title) }
+            v.row("title", ui.Box { h: fixed(64.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", "${if p.runs is .Some(_) { "Earlier runs of" } else { "Schedule" }} ${bloodql.board.fit(p.s.name(), 420.0, 17.0, 1)}", title) }
             // In a low window the rows scroll, so Save is always in sight.
             let room = v.vp().h - 64.0 - 126.0 - 24.0
-            if rows_tall(p) > room { v.scroll("some-rows", ui.Box { h: fixed(room) }) { mut v => plan_rows(p, t, mut v) } } else { plan_rows(p, t, mut v) }
+            if p.runs is .Some(runs) { runs_part(runs, room, t, mut v) } else if rows_tall(p) > room { v.scroll("some-rows", ui.Box { h: fixed(room) }) { mut v => plan_rows(p, t, mut v) } } else { plan_rows(p, t, mut v) }
             rule(mut v, "foot-line", t.line)
-            let last = if p.last is .Some(n) { "Last run ${p.ran}${if n.late { ", late" } else { "" }}. ${if n.state == "failed" { n.about.clone() } else { "${n.rows} ${if n.rows == 1 { "row" } else { "rows" }}${if n.state == "quiet" { ", nothing to tell" } else { "" }}." }}" } else { "" }
+            let last = if p.last is .Some(n) { "Last run ${p.ran}${if n.late { ", late" } else { "" }}. ${if n.state == "failed" { n.about.clone() } else { "${rows_text(n.rows)}${if n.state == "quiet" { ", nothing to tell" } else { "" }}." }}" } else { "" }
             v.col("said", ui.Box { gap: 6.0, pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 0.0 } }) { mut v =>
-                if p.said != "" { v.text_box("wrong", p.said, .Fill, .Hug, red) } else if p.next != "" { v.text_box("next", p.next, .Fill, .Hug, mid) }
-                if last != "" { v.text_box("last", last, .Fill, .Hug, if p.last is .Some(n) { if n.state == "failed" { red } else { mid } } else { mid }) }
+                if p.runs is .Some(_) { return }
+                if p.said != "" { v.text_box("wrong", p.said, .Fill, .Hug, red) } else if p.sent != "" { v.text_box("sent", p.sent, .Fill, .Hug, mid) } else if p.next != "" { v.text_box("next", p.next, .Fill, .Hug, mid) }
+                if last != "" && p.runs is .None { v.row("last-row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("last", last, .Fill, .Hug, if p.last is .Some(n) { if n.state == "failed" { red } else { mid } } else { mid })
+                    button(mut v, t, "runs", "Earlier runs", false, .PlanRuns)
+                } }
             }
             v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                if p.runs is .Some(_) { button(mut v, t, "back", "Back", false, .PlanRuns); return }
                 if p.old { button(mut v, t, "remove", "Remove", false, .PlanGone) }
                 if p.old { if p.busy != 0 && p.running { v.text("busy", "Running", mid) } else { button(mut v, t, "now", "Run now", false, .PlanNow) } }
+                if p.s.then == .Notify || p.s.then == .Email || p.s.then == .Webhook { if p.testing != 0 { v.text("sending", "Sending", mid) } else { button(mut v, t, "try", "Send a test", false, .PlanTry) } }
                 v.spacer("push", .Fill, fixed(1.0))
                 button(mut v, t, "cancel", "Cancel", false, .Close)
                 if p.busy != 0 && !p.running { v.text("saving", "Saving", mid) } else { button(mut v, t, "save", "Save", true, .PlanSave) }
             }
         }
     }
-    v.key(.Enter, ui.Mods {}, .PlanSave)
+    if p.runs is .None { v.key(.Enter, ui.Mods {}, .PlanSave) }
 }
 
 priv fn rows_tall(p: Plan) -> f32 {
@@ -342,7 +431,7 @@ priv fn plan_rows(p: Plan, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         choice_row(mut v, t, "then", "Then", ["Keep", "Download", "Notify", "Email", "Webhook"], match p.s.then { .Keep => 0, .File => 1, .Notify => 2, .Email => 3, .Webhook => 4 }, .Thens)
         if p.s.then == .Webhook { typed_row(mut v, t, "hook", "Address", if p.hooked { "Unchanged" } else { "https://" }, dots(p.hook), 330.0, .Hook) }
         if p.s.then == .Email { mail_rows(p, t, mut v) }
-        if p.s.then != .Notify && p.s.then != .Webhook { if board { choice_row(mut v, t, "form", "Format", ["PDF", "PNG", "HTML"], match p.s.form { "png" => 1, "html" => 2, _ => 0 }, .Forms) } else { choice_row(mut v, t, "form", "Format", ["CSV", "JSON"], if p.s.form == "json" { 1 } else { 0 }, .Forms) } }
+        if p.s.then != .Notify && p.s.then != .Webhook { if board { choice_row(mut v, t, "form", "Format", ["PDF", "PNG", "HTML"], match p.s.form { "png" => 1, "html" => 2, _ => 0 }, .Forms) } else { choice_row(mut v, t, "form", "Format", ["CSV", "JSON", "Excel", "Parquet"], match p.s.form { "json" => 1, "xlsx" => 2, "parquet" => 3, _ => 0 }, .Forms) } }
         choice_row(mut v, t, "late", "After a missed time", ["Run once", "Wait for the next"], if p.s.late { 0 } else { 1 }, .Lates)
         if p.open && !board { choice_row(mut v, t, "changes", "Changes to data", ["Never", "Allowed"], if p.s.writes { 1 } else { 0 }, .Changes) }
     }

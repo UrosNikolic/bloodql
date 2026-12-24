@@ -13,7 +13,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # Each of these lets anybody use, change and sell the result, as MIT does.
-ALLOWED = {"MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "0BSD", "BSL-1.0", "CC0-1.0", "Unlicense", "Unicode-3.0", "Unicode-DFS-2016", "PostgreSQL", "OFL-1.1", "Public domain"}
+ALLOWED = {"MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "0BSD", "BSL-1.0", "CC0-1.0", "Unlicense", "Unicode-3.0", "Unicode-DFS-2016", "PostgreSQL", "OFL-1.1", "blessing"}
 
 
 def allowed(licence):
@@ -100,7 +100,7 @@ def collect(out):
         {"name": "Blood", "version": version("blood_version"), "licence": "MIT", "from": "https://github.com/anomalyco/blood", "texts": [text("vendor/blood/LICENSE"), text("vendor/blood/THIRD-PARTY-NOTICES.md"), text("vendor/blood/UNICODE-LICENSE.txt")]},
         {"name": "libpq", "version": version("postgres"), "licence": "PostgreSQL", "from": "https://www.postgresql.org", "texts": [text("app/vendor/licences/PostgreSQL")]},
         {"name": "OpenSSL", "version": version("openssl"), "licence": "Apache-2.0", "from": "https://openssl-library.org", "texts": [text("app/vendor/licences/OpenSSL")]},
-        {"name": "SQLite", "version": f"{int(number[0])}.{int(number[1:3])}.{int(number[3:5])}", "licence": "Public domain", "from": "https://sqlite.org", "texts": ["The author disclaims copyright to this source code. See https://sqlite.org/copyright.html"]},
+        {"name": "SQLite", "version": f"{int(number[0])}.{int(number[1:3])}.{int(number[3:5])}", "licence": "blessing", "from": "https://sqlite.org", "texts": ["SQLite is in the public domain, which its licence calls a blessing. The author disclaims copyright to this source code.\nSee https://sqlite.org/copyright.html"]},
         {"name": "IBM Plex", "version": "", "licence": "OFL-1.1", "from": "https://github.com/IBM/plex", "texts": [text("assets/fonts/OFL.txt")]},
     ]
     if not mac:

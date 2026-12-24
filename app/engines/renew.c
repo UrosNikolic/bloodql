@@ -1,8 +1,6 @@
 // Brings newer versions of this app. What is new is signed, and every file is checked against that before anything of it
 // is used. The new version is made ready beside the old one, and both change places in one step, so there is always a whole
 // app where the app is.
-#ifndef _GNU_SOURCE
-#endif
 #include "process.h"
 #include "web.h"
 

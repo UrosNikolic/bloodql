@@ -1,0 +1,280 @@
+/// Find and replace in the editor.
+namespace bloodql
+
+pub struct Find {
+    text: str = ""
+    with: str = ""
+    replacing: bool = false
+    /// Capitals count, only whole words, and the text is a pattern.
+    exact: bool = false
+    word: bool = false
+    pattern: bool = false
+    hits: Vec<(u64, u64)> = []
+    wrong: str = ""
+    /// What the hits were worked out for.
+    of: str = ""
+    how: str = ""
+}
+
+const FIND_H: f32 = 44.0
+priv const MOST_FOUND: u64 = 20_000
+
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Every place where it stands, in order and never overlapping.
+fn find_all(text: view str, f: Find) -> Vec<(u64, u64)> fails { bloodql.pattern.Wrong } {
+    let out: Vec<(u64, u64)> = []
+    if f.text == "" { return out }
+    if f.pattern || !plain_letters(f.text) {
+        let p = bloodql.pattern.make(f.text, if f.pattern { .Usual } else { .Exact }, !f.exact)?
+        let at = 0u64
+        while out.len() < MOST_FOUND {
+            let .Some(m) = p.find(text, at) else { break }
+            if m.to > m.from && (!f.word || whole(text, m.from, m.to)) { out.push((m.from, m.to)) }
+            at = if m.to > m.from { m.to } else if m.to < text.len() { bloodql.editor.next(text, m.to) } else { break }
+        }
+        return out
+    }
+    let n = f.text.len()
+    let first = if f.exact { f.text.byte(0) } else { small(f.text.byte(0)) }
+    let i = 0u64
+    while i + n <= text.len() && out.len() < MOST_FOUND {
+        let b = text.byte(i)
+        if (if f.exact { b } else { small(b) }) != first { i += 1; continue }
+        let same = true
+        for k in 1..n {
+            let (x, y) = (text.byte(i + k), f.text.byte(k))
+            if x != y && (f.exact || small(x) != small(y)) { same = false; break }
+        }
+        if same && (!f.word || whole(text, i, i + n)) { out.push((i, i + n)); i += n } else { i += 1 }
+    }
+    out
+}
+
+priv fn plain_letters(text: str) -> bool { for i in 0..text.len() { if text.byte(i) >= 0x80 { return false } }; true }
+
+priv fn whole(text: view str, from: u64, to: u64) -> bool {
+    !(from > 0 && bloodql.editor.is_word(text.byte(from - 1)) && bloodql.editor.is_word(text.byte(from))) && !(to < text.len() && to > 0 && bloodql.editor.is_word(text.byte(to)) && bloodql.editor.is_word(text.byte(to - 1)))
+}
+
+/// The text for one place. A pattern can use what it found, as `$$0` for all of it and `$$1` for its first group.
+priv fn filled(text: str, f: Find, p: Option<bloodql.pattern.Pattern>, from: u64) -> str {
+    let .Some(made) = p else { return f.with.clone() }
+    let .Some(m) = made.find(text, from) else { return f.with.clone() }
+    let out = ""
+    let i = 0u64
+    let w: view str = f.with
+    while i < w.len() {
+        let b = w.byte(i)
+        if b == '$' && i + 1 < w.len() {
+            let c = w.byte(i + 1)
+            if c == '$' { out.push("$$"); i += 2; continue }
+            if c >= '0' && c <= '9' {
+                let k = (c - '0').to_u64()
+                if k == 0 { out.push(text[m.from..m.to]) } else if k < m.groups.len() { if m.groups[k] is .Some((a, z)) { out.push(text[a..z]) } }
+                i += 2
+                continue
+            }
+        }
+        if b == '\\' && i + 1 < w.len() && (w.byte(i + 1) == 'n' || w.byte(i + 1) == 't') { out.push(if w.byte(i + 1) == 'n' { "\n" } else { "\t" }); i += 2; continue }
+        let to = bloodql.editor.next(w, i)
+        out.push(w[i..to])
+        i = to
+    }
+    out
+}
+
+/// Works the places out again when the text or the question changed.
+fn read_finds(mut s: State) {
+    let .Some(f) = s.find.take() else { return }
+    let how = "${f.exact}${f.word}${f.pattern}${f.text}"
+    if f.how != how || f.of != s.code.text {
+        f.wrong = ""
+        f.hits = find_all(s.code.text, f) catch { bloodql.pattern.Wrong { why } => { f.wrong = why.clone(); [] } }
+        f.of = s.code.text.clone()
+        f.how = move how
+    }
+    s.find = .Some(move f)
+}
+
+/// Which of the places the selection is, or nothing when it is somewhere else.
+priv fn find_now(s: State, f: Find) -> Option<u64> {
+    for i in 0..f.hits.len() { if f.hits[i].0 == s.code.from() && f.hits[i].1 == s.code.to() { return .Some(i) }; if f.hits[i].0 > s.code.from() { break } }
+    .None
+}
+
+fn find_open(mut s: State, replacing: bool) {
+    if s.screen != .Queries && !(s.screen == .Boards && s.boards.coding) { return }
+    let f = s.find.take() ?? Find {}
+    let chosen = s.code.selected()
+    if chosen != "" && !std.text.contains(chosen, "\n") { f.text = move chosen } else if f.text == "" { f.text = s.found.clone() }
+    f.replacing = replacing || f.replacing
+    s.find = .Some(move f)
+    read_finds(mut s)
+}
+
+/// Selects the next place, and starts again at the other end.
+fn find_step(mut s: State, by: i64) {
+    if s.find is .None { find_open(mut s, false) }
+    read_finds(mut s)
+    let .Some(f) = s.find else { return }
+    let n = f.hits.len()
+    if n == 0 { return }
+    let to = if by > 0 {
+        let k = 0u64
+        while k < n && f.hits[k].0 < s.code.to() { k += 1 }
+        if s.code.caret == s.code.anchor && k > 0 { if f.hits[k - 1].0 == s.code.caret { k -= 1 } }
+        f.hits[k % n]
+    } else {
+        let k = n
+        while k > 0 && f.hits[k - 1].0 >= s.code.from() { k -= 1 }
+        f.hits[(k + n - 1) % n]
+    }
+    s.code.more = []
+    s.code.put(to.0, false)
+    s.code.put(to.1, true)
+    follow(mut s)
+}
+
+/// While the text is being typed, the first place from the caret on is shown.
+fn find_typed(mut s: State, text: str) {
+    let .Some(f) = s.find.take() else { return }
+    f.text = text.clone()
+    s.find = .Some(move f)
+    s.found = text.clone()
+    read_finds(mut s)
+    if text != "" { let at = s.code.from(); s.code.put(at, false); find_step(mut s, 1) }
+}
+
+fn find_flag(mut s: State, which: u64) {
+    let .Some(f) = s.find.take() else { return }
+    match which { 0 => f.exact = !f.exact, 1 => f.word = !f.word, _ => f.pattern = !f.pattern }
+    s.find = .Some(move f)
+    read_finds(mut s)
+}
+
+/// Puts the new text in place of the chosen one, or of all of them.
+fn find_replace(mut s: State, all: bool) {
+    read_finds(mut s)
+    let .Some(f) = s.find else { return }
+    if f.hits.len() == 0 { return }
+    let made: Option<bloodql.pattern.Pattern> = if f.pattern { (try bloodql.pattern.make(f.text, .Usual, !f.exact)).ok() } else { .None }
+    let text = s.code.text.clone()
+    if !all {
+        let .Some(i) = find_now(s, f) else { find_step(mut s, 1); return }
+        let (a, b) = f.hits[i]
+        let with = filled(text, f, made, a)
+        s.code.exchange(a, b, with)
+        find_step(mut s, 1)
+        return
+    }
+    let n = f.hits.len()
+    let (first, last) = (f.hits[0].0, f.hits[n - 1].1)
+    let out = ""
+    let at = first
+    for (a, b) in f.hits { out.push(text[at..a]); out.push(filled(text, f, made, a)); at = b }
+    s.code.more = []
+    s.code.exchange(first, last, out)
+    s.code.put(first, false)
+    follow(mut s)
+    tell(mut s, "Replaced ${bloodql.data.grouped(n)}")
+}
+
+/// The places on the lines that show, and which one is chosen.
+fn finds_in_view(s: State, fit: u64) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = []
+    let .Some(f) = s.find else { return out }
+    if f.hits.len() == 0 { return out }
+    let from = s.layout.start(s.code_top)
+    let last = s.layout.at_row(s.layout.row(s.code_top) + fit)
+    let to = if last + 1 < s.layout.starts.len() { s.layout.starts[last + 1] } else { s.code.text.len() }
+    let low = 0u64
+    let high = f.hits.len()
+    while low < high { let mid = (low + high) / 2; if f.hits[mid].1 <= from { low = mid + 1 } else { high = mid } }
+    while low < f.hits.len() && f.hits[low].0 <= to && f.hits[low].1 <= s.code.text.len() {
+        let (a, b) = f.hits[low]
+        out.push((a, b, a == s.code.from() && b == s.code.to()))
+        low += 1
+    }
+    out
+}
+
+fn find_id(s: State, replacing: bool) -> ui.Id {
+    let at = ui.key("root").child("app").child("main").child("content")
+    let code = if s.screen == .Boards { at.child("boards").child("body").child("code") } else { at.child("queries").child("code") }
+    code.child("find").child(if replacing { "with" } else { "what" }).child("text")
+}
+
+priv fn small_button(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, icon: bloodql.icons.Icon, move msg: Msg) {
+    let look = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    v.row(key, ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(move msg)
+        bloodql.icons.draw(mut v, "icon", icon, 13.0, t.mid)
+    }
+}
+
+/// The line above the text while something is looked for. `room` is how wide it can be.
+fn find_row(s: State, f: Find, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 3.0, top: 0.0, right: 4.0, bottom: 0.0 } })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+    let empty = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.dim), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+    let on = v.style(ui.Style { bg: .Some(t.on), radius: 4.0 })
+    let off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0 })
+    let bright = ink(mut v, 12.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.0, bloodql.theme.SANS_MEDIUM, t.dim)
+    let count = ink(mut v, 12.5, bloodql.theme.SANS, if f.wrong != "" || (f.text != "" && f.hits.len() == 0) { t.red } else { t.dim })
+    let tight = room < 640.0
+    v.row("find", ui.Box { h: fixed(FIND_H - 1.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.row("what", ui.Box { w: .Fill, h: fixed(30.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+            v.field("text", "Find", f.text, ui.FieldSpec { h: fixed(26.0), style: if f.text == "" { empty } else { typed } }) { move text => .FindText(move text) }
+            v.on_key(.Enter, ui.Mods {}, .FindStep(1))
+            v.on_key(.Enter, ui.Mods { shift: true }, .FindStep(-1))
+            v.on_key(.Escape, ui.Mods {}, .FindClose)
+            v.on_key(.Tab, ui.Mods {}, .FindTo(f.replacing))
+            for (i, name, set, about) in [(0u64, "Aa", f.exact, "Capitals count"), (1u64, "ab", f.word, "Whole words"), (2u64, ".*", f.pattern, "Pattern")] {
+                v.row_at("flag", i, ui.Box { w: fixed(26.0), h: fixed(22.0), align: .Center, justify: .Center, style: if set { on } else { off } }) { mut v =>
+                    v.on_click(.FindFlag(i))
+                    v.text("name", name, if set { bright } else { quiet })
+                }
+                v.on_input { move e => match e.kind { .Move => .Send(.Tip(.Some(Tip { text: about.clone(), x: e.rect.x, y: e.rect.y + 30.0 }))), .Leave => .Send(.Tip(.None)), _ => .Pass } }
+            }
+        }
+        if f.replacing {
+            v.row("with", ui.Box { w: .Fill, h: fixed(30.0), align: .Center, style: box }) { mut v =>
+                v.field("text", "Replace with", f.with, ui.FieldSpec { h: fixed(26.0), style: if f.with == "" { empty } else { typed } }) { move text => .FindWith(move text) }
+                v.on_key(.Enter, ui.Mods {}, .FindSwap(false))
+                v.on_key(.Enter, ui.Mods { cmd: true }, .FindSwap(true))
+                v.on_key(.Escape, ui.Mods {}, .FindClose)
+                v.on_key(.Tab, ui.Mods {}, .FindTo(false))
+            }
+        }
+        if !tight || !f.replacing {
+            let text = if f.wrong != "" { f.wrong.clone() } else if f.text == "" { "" } else if f.hits.len() == 0 { "Nothing found" } else if find_now(s, f) is .Some(i) { "${bloodql.data.grouped(i + 1)} of ${bloodql.data.grouped(f.hits.len())}" } else { "${bloodql.data.grouped(f.hits.len())} found" }
+            v.text_box("count", bloodql.grid.start(text, 40), fixed(if f.wrong != "" { 200.0 } else { 96.0 }), .Hug, count)
+        }
+        small_button(mut v, t, "back", .Up, .FindStep(-1))
+        small_button(mut v, t, "on", .Down, .FindStep(1))
+        if f.replacing { word_button(mut v, t, "one", "Replace", .FindSwap(false)); word_button(mut v, t, "all", if tight { "All" } else { "Replace all" }, .FindSwap(true)) }
+        small_button(mut v, t, "close", .Close, .FindClose)
+    }
+    rule(mut v, "find-line", t.line)
+}
+
+test "FIND-01 finds text, whole words, capitals and patterns" {
+    let text = "Order orders order_id \"order\" né NÉ"
+    assert find_all(text, Find { text: "order" })?.len() == 4
+    assert find_all(text, Find { text: "order", exact: true })?.len() == 3
+    assert find_all(text, Find { text: "order", word: true })? == [(0, 5), (23, 28)]
+    assert find_all(text, Find { text: "né" })?.len() == 2
+    assert find_all(text, Find { text: "o\\w+s", pattern: true })? == [(6, 12)]
+    assert find_all(text, Find { text: "x*", pattern: true })?.len() == 0
+    assert find_all("a.b", Find { text: "." })? == [(1, 2)]
+    assert (try find_all(text, Find { text: "(", pattern: true })).ok() is .None
+}
+
+test "FIND-02 a replacement can use what the pattern found" {
+    let f = Find { text: "(\\w+)\\.(\\w+)", pattern: true, with: "$$2 of $$1, $$$$, $$0\\n" }
+    let made = bloodql.pattern.make(f.text, .Usual, true)?
+    assert filled("x a.b", f, .Some(made), 2) == "b of a, $$, a.b\n"
+    assert filled("x", Find { with: "$$1" }, .None, 0) == "$$1"
+}

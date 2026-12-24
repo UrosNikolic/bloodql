@@ -1,0 +1,265 @@
+/// What the editor has to know about its whole text to draw a few lines of it. Worked out once for every
+/// change, so drawing costs the same in a text of ten lines and of ten thousand.
+namespace bloodql
+
+pub struct Layout {
+    text: str = ""
+    board: bool = false
+    /// Where every line starts, and where the piece starts that is open there.
+    starts: Vec<u64> = [0]
+    heads: Vec<u64> = [0]
+    statements: Vec<bloodql.editor.Piece> = []
+    /// Lines that can be folded, as the first and the last one. Ordered by the first.
+    folds: Vec<(u64, u64)> = []
+    /// Lines that are hidden right now, as the first and the last one of each part.
+    hidden: Vec<(u64, u64)> = []
+    /// The two brackets that belong together at the caret.
+    pair: Option<(u64, u64)> = .None
+    pair_at: Option<u64> = .None
+}
+
+/// The line a place is on.
+fn Layout.line(h: Layout, at: u64) -> u64 {
+    let low = 0u64
+    let high = h.starts.len()
+    while low + 1 < high { let mid = (low + high) / 2; if h.starts[mid] <= at { low = mid } else { high = mid } }
+    low
+}
+
+/// Where a line starts. Past the end gives the last one.
+fn Layout.start(h: Layout, line: u64) -> u64 { h.starts[std.num.min<u64>(line, h.starts.len() - 1)] }
+
+/// The last line that belongs to a fold which starts on this line.
+fn Layout.fold_at(h: Layout, line: u64) -> Option<u64> {
+    let low = 0u64
+    let high = h.folds.len()
+    while low < high { let mid = (low + high) / 2; if h.folds[mid].0 < line { low = mid + 1 } else { high = mid } }
+    if low < h.folds.len() && h.folds[low].0 == line { .Some(h.folds[low].1) } else { .None }
+}
+
+/// The hidden part a line is in.
+fn Layout.hides(h: Layout, line: u64) -> Option<(u64, u64)> {
+    for p in h.hidden { if line < p.0 { break }; if line <= p.1 { return .Some(p) } }
+    .None
+}
+
+/// How many lines are shown before this one.
+fn Layout.row(h: Layout, line: u64) -> u64 {
+    let n = line
+    for (a, b) in h.hidden { if a > line { break }; n -= std.num.min<u64>(b, line) + 1 - a }
+    n
+}
+
+/// The line that is shown in a row.
+fn Layout.at_row(h: Layout, row: u64) -> u64 {
+    let line = row
+    for (a, b) in h.hidden { if a > line { break }; line += b + 1 - a }
+    std.num.min<u64>(line, h.starts.len() - 1)
+}
+
+fn Layout.rows(h: Layout) -> u64 {
+    let n = h.starts.len()
+    for (a, b) in h.hidden { n -= b + 1 - a }
+    n
+}
+
+/// Reads a text once from beginning to end.
+fn layout_of(text: str, board: bool) -> Layout {
+    let h = Layout { text: text.clone(), board }
+    let folds: Vec<(u64, u64)> = []
+    let open: Vec<u64> = []
+    let line = 0u64
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == '\n' { line += 1; i += 1; h.starts.push(i); h.heads.push(i); continue }
+        // Words and spaces are most of a text, and say nothing here.
+        if b == ' ' || (b >= 'a' && b <= 'z' && b != 'e') || (b >= 'A' && b <= 'Z' && b != 'E') || b == '_' { i += 1; while i < n && (bloodql.editor.is_word(text.byte(i)) || text.byte(i) == '$') { i += 1 }; continue }
+        if b == '(' || b == '{' || b == '[' { open.push(line); i += 1; continue }
+        if b == ')' || b == '}' || b == ']' {
+            let from = open.pop() catch { _ => line }
+            // The line with the closing bracket stays, so it is clear where the fold ends.
+            if from + 1 < line { folds.push((from, line - 1)) }
+            i += 1
+            continue
+        }
+        let to = if board { board_piece(text, i).to } else { bloodql.editor.rough(text, i).to }
+        let from = line
+        for k in i..to { if text.byte(k) == '\n' { line += 1; h.starts.push(k + 1); h.heads.push(i) } }
+        if line > from + 1 { folds.push((from, line)) }
+        i = to
+    }
+    if !board {
+        h.statements = bloodql.editor.statements(text)
+        for one in h.statements {
+            let (a, b) = (h.line(one.from), h.line(one.to))
+            if b > a { folds.push((a, b)) }
+        }
+    }
+    // The longest fold wins where several start on one line.
+    if folds.len() > 1 { folds.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } } }
+    for f in folds { if h.folds.len() == 0 || h.folds[h.folds.len() - 1].0 != f.0 { h.folds.push(f) } }
+    h
+}
+
+/// Which lines the folds of the editor hide. A fold whose lines changed so much that it is none any more opens.
+priv fn hide(mut s: State) {
+    let out: Vec<(u64, u64)> = []
+    let kept: Vec<u64> = []
+    for at in s.code.folds {
+        let line = s.layout.line(at)
+        if s.layout.start(line) != at { continue }
+        let .Some(end) = s.layout.fold_at(line) else { continue }
+        kept.push(at)
+        if out.len() > 0 { if line + 1 <= out[out.len() - 1].1 { continue } }
+        out.push((line + 1, end))
+    }
+    s.code.folds = move kept
+    s.layout.hidden = move out
+}
+
+priv fn opens(b: u8) -> bool { b == '(' || b == '[' || b == '{' }
+priv fn closes(b: u8) -> bool { b == ')' || b == ']' || b == '}' }
+
+/// The bracket at the caret or right before it, and the one that belongs to it.
+priv fn pair_of(h: Layout, text: str, caret: u64) -> Option<(u64, u64)> {
+    let at = if caret < text.len() && (opens(text.byte(caret)) || closes(text.byte(caret))) { caret } else if caret > 0 && (opens(text.byte(caret - 1)) || closes(text.byte(caret - 1))) { caret - 1 } else { return .None }
+    // No further than the statement, which is where a missing bracket stops to matter.
+    let (from, to) = if h.board { (0u64, text.len()) } else {
+        let part = (0u64, text.len())
+        for one in h.statements { if one.from <= at && at < one.to { part = (one.from, one.to) } }
+        part
+    }
+    let open: Vec<u64> = []
+    let i = from
+    while i < to {
+        let b = text.byte(i)
+        if opens(b) { open.push(i); i += 1; continue }
+        if closes(b) {
+            let k = open.pop() catch { _ => return .None }
+            if k == at || i == at { return .Some((k, i)) }
+            i += 1
+            continue
+        }
+        let next = if h.board { board_piece(text, i).to } else { bloodql.editor.rough(text, i).to }
+        if at > i && at < next { return .None }
+        i = next
+    }
+    .None
+}
+
+/// Brings up to date what depends on the text and the caret. Costs nothing when neither changed.
+fn read_layout(mut s: State) {
+    if s.screen != .Queries && s.screen != .Boards { return }
+    let board = s.screen == .Boards
+    if s.layout.board != board || s.layout.text != s.code.text { s.layout = layout_of(s.code.text, board); hide(mut s) }
+    if s.layout.pair_at != .Some(s.code.caret) || s.layout.pair is .Some(_) { s.layout.pair = pair_of(s.layout, s.code.text, s.code.caret); s.layout.pair_at = .Some(s.code.caret) }
+}
+
+/// Folds or opens what starts on a line.
+fn fold_line(mut s: State, line: u64) {
+    let at = s.layout.start(line)
+    for i in 0..s.code.folds.len() { if s.code.folds[i] == at { let _ = s.code.folds.remove(i) catch { _ => return }; hide(mut s); return } }
+    if s.layout.fold_at(line) is .None { return }
+    let k = 0u64
+    while k < s.code.folds.len() && s.code.folds[k] < at { k += 1 }
+    s.code.folds.insert(k, at) catch { _ => return }
+    hide(mut s)
+    // The caret never stays in a part nobody can see.
+    if s.layout.hides(s.layout.line(s.code.caret)) is .Some(_) { s.code.put(at, false); s.code.more = [] }
+}
+
+/// The innermost part around a line that can be folded.
+fn fold_around(s: State, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for f in s.layout.folds { if f.0 > line { break }; if f.1 >= line { best = .Some(f.0) } }
+    best
+}
+
+@derive(Copy, Eq)
+pub enum Folding { Here, Close, Open, All, None }
+
+fn fold_code(mut s: State, how: Folding) {
+    read_layout(mut s)
+    let here = s.layout.line(s.code.caret)
+    match how {
+        .All => {
+            s.code.folds = []
+            for f in s.layout.folds { s.code.folds.push(s.layout.start(f.0)) }
+            hide(mut s)
+            if s.layout.hides(here) is .Some((a, _)) { let at = s.layout.start(a - 1); s.code.put(at, false) }
+        }
+        .None => { s.code.folds = []; hide(mut s) }
+        .Here | .Close | .Open => {
+            let shut = false
+            for at in s.code.folds { if at == s.layout.start(here) { shut = true } }
+            if shut { if how != .Close { fold_line(mut s, here) }; return }
+            if how == .Open { return }
+            if fold_around(s, here) is .Some(line) { fold_line(mut s, line) }
+        }
+    }
+}
+
+/// Opens every fold around the caret.
+fn reveal_caret(mut s: State) {
+    let line = s.layout.line(s.code.caret)
+    if s.layout.hides(line) is .None { return }
+    let kept: Vec<u64> = []
+    for at in s.code.folds {
+        let first = s.layout.line(at)
+        if s.layout.fold_at(first) is .Some(last) { if first < line && line <= last { continue } }
+        kept.push(at)
+    }
+    s.code.folds = move kept
+    hide(mut s)
+}
+
+/// A step up or down that ended in a fold goes on to the other side of it.
+fn step_over(mut s: State, down: bool, keep: bool) {
+    read_layout(mut s)
+    let line = s.layout.line(s.code.caret)
+    let .Some((a, b)) = s.layout.hides(line) else { return }
+    let start = s.layout.start(line)
+    let column = bloodql.editor.letters(s.code.text, start, s.code.caret)
+    let to = if down && b + 1 < s.layout.starts.len() { b + 1 } else { a - 1 }
+    let at = bloodql.editor.along(s.code.text, s.layout.start(to), column)
+    s.code.put(at, keep)
+}
+
+test "FOLD-01 statements, brackets and long comments fold, and rows count around them" {
+    let text = "select a,\n  (\n    select 1\n  )\nfrom t;\n/* one\ntwo\nthree */\nselect 'x\ny\nz';\nselect 2"
+    let h = layout_of(text, false)
+    assert h.starts.len() == 12
+    assert h.fold_at(0) == .Some(4) && h.fold_at(1) == .Some(2) && h.fold_at(5) == .Some(7) && h.fold_at(8) == .Some(10) && h.fold_at(11) is .None
+    assert h.heads[6] == h.starts[5] && h.heads[9] == h.starts[8] + 7
+    assert h.statements.len() == 3
+    h.hidden = [(1, 4), (6, 7)]
+    assert h.rows() == 6 && h.row(5) == 1 && h.row(8) == 2 && h.at_row(1) == 5 && h.at_row(2) == 8 && h.at_row(99) == 11
+    for line in [0u64, 5, 8, 9, 11] { assert h.at_row(h.row(line)) == line }
+    assert h.line(text.len()) == 11 && h.line(0) == 0 && h.line(9) == 0 && h.line(10) == 1
+}
+
+test "FOLD-02 brackets find each other, and not those in texts and comments" {
+    let text = "select f(a, ')', (b)) -- (\nfrom t; select )"
+    let h = layout_of(text, false)
+    assert pair_of(h, text, 8) == .Some((8, 20)) && pair_of(h, text, 21) == .Some((8, 20))
+    assert pair_of(h, text, 17) == .Some((17, 19))
+    assert pair_of(h, text, 13) is .None && pair_of(h, text, text.len()) is .None && pair_of(h, text, 0) is .None
+    assert pair_of(h, text, 25) is .None
+}
+
+test "FOLD-03 a folded part follows its text" {
+    let e = bloodql.editor.of("a\nselect 1,\n2;\nb")
+    e.folds = [2]
+    e.exchange(0, 0, "x\n")
+    assert e.folds == [4]
+    e.exchange(4, 4, "zz")
+    assert e.folds == [4]
+    e.exchange(4, 4, "\n")
+    assert e.folds == [5]
+    e.back()
+    assert e.folds == [4]
+    e.exchange(3, 6, "")
+    assert e.folds.len() == 0
+}

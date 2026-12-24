@@ -342,19 +342,21 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     // Long enough to read, and longer when it can be taken back.
     if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else { 2_400 }), .UndoneOver(u.number)) } }
     measure_code(mut s)
+    read_layout(mut s)
+    read_finds(mut s)
     draw_boards(mut s)
     if s.waited != 0 && !wait_shows(s) { s.waited = 0 }
 }
 
 /// How many lines and letters of code fit.
 priv fn measure_code(mut s: State) {
-    let room = s.win.w - RAIL_W - EDGE - NUMBERS_W - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
+    let room = s.win.w - RAIL_W - EDGE - gutter_w(s) - (if s.sidebar { SIDE_W + EDGE } else { 0.0 }) - (if s.row_open { ROW_W + EDGE } else { 0.0 })
     let strip = if s.prefs.vim { STRIP_H } else { 0.0 }
-    s.code_lines = ((code_height(s.win.h) - BAR_H - 18.0 - strip) / LINE_H).to_u64()
+    s.code_lines = ((code_height(s.win.h) - BAR_H - 18.0 - strip - (if s.find is .Some(_) { FIND_H } else { 0.0 })) / LINE_H).to_u64()
     if s.screen == .Boards {
-        room = (room + NUMBERS_W) * 0.42 - NUMBERS_W
+        room = (room + gutter_w(s)) * 0.42 - gutter_w(s)
         let h = s.win.h - top_h() - EDGE - BAR_H - 12.0 - strip - (if s.boards.problem is .Some(_) { 60.0 } else { 0.0 })
-        s.code_lines = std.num.max<u64>((h / LINE_H).to_u64(), 3)
+        s.code_lines = std.num.max<u64>(((h - (if s.find is .Some(_) { FIND_H } else { 0.0 })) / LINE_H).to_u64(), 3)
     }
     s.code_letters = if room > 200.0 { (room / LETTER_W).to_u64() - 3 } else { 20u64 }
 }
@@ -791,7 +793,7 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
         .Typed(text) => {
             if s.confirm { return }
             if s.prefs.vim { vim_typed(mut s, text, mut c); return }
-            s.code.insert(text)
+            s.code.each { mut e => e.insert(text) }
             follow(mut s)
             offer_now(mut s, false)
             keep_soon(mut s, mut c)
@@ -800,18 +802,51 @@ priv fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.
             if s.cell_paste { s.cell_paste = false; begin(mut s, .Some(std.text.trim_end(without_returns(text)).clone()), mut c); return }
             s.hint = .None
             if s.prefs.vim { vim_paste(mut s, without_returns(text), mut c); return }
-            s.code.insert(without_returns(text))
+            put_text(mut s, without_returns(text))
             follow(mut s)
             keep_soon(mut s, mut c)
         }
-        .Press { line, letter, keep, clicks } => {
-            let at = bloodql.editor.along(s.code.text, bloodql.editor.line_at(s.code.text, line), letter)
+        .FindOpen(replacing) => { find_open(mut s, replacing); if s.find is .Some(_) { c.after(std.time.Duration { ns: 0 }, .FindTo(false)) } }
+        .FindTo(replacing) => { let at = find_id(s, replacing); c.focus(at) }
+        .FindText(text) => find_typed(mut s, text)
+        .FindWith(text) => { if s.find.take() is .Some(f) { let new = f; new.with = move text; s.find = .Some(move new) } }
+        .FindFlag(i) => find_flag(mut s, i)
+        .FindStep(by) => find_step(mut s, by)
+        .FindSwap(all) => { let was = s.code.text.clone(); find_replace(mut s, all); if s.code.text != was { keep_soon(mut s, mut c) } }
+        .FindClose => { s.find = .None; focus_code(mut s, mut c) }
+        .CodeMenu { line, letter, x, y } => {
+            let at = bloodql.editor.along(s.code.text, s.layout.start(line), letter)
+            if at < s.code.from() || at > s.code.to() || s.code.caret == s.code.anchor { let _ = s.code.single(); s.code.put(at, false) }
+            s.hint = .None
+            open_menu(mut s, .Code, x, y)
+            c.after(std.time.Duration { ns: 0 }, .FocusMenu)
+        }
+        .Tidy => ()
+        .FoldLine(line) => fold_line(mut s, line)
+        .Folds(how) => fold_code(mut s, how)
+        .Gutter(on) => s.gutter = on
+        .CodeDo(what) => { if s.confirm { return }; s.hint = .None; let was = s.code.text.clone(); code_work(mut s, what); if s.code.text != was { keep_soon(mut s, mut c) } }
+        .PressLine { line, keep } => {
+            s.hint = .None
+            s.in_table = false
+            let _ = s.code.single()
+            let (from, to) = (s.layout.start(line), std.num.min<u64>(bloodql.editor.line_end(s.code.text, s.layout.start(line)) + 1, s.code.text.len()))
+            if s.prefs.vim { vim_press(mut s, from, keep, 3); return }
+            let anchor = if keep { s.code.anchor } else { from }
+            s.code.anchor = std.num.min<u64>(anchor, from)
+            s.code.caret = to
+        }
+        .Press { line, letter, keep, clicks, add } => {
+            let at = bloodql.editor.along(s.code.text, s.layout.start(line), letter)
             s.hint = .None
             s.in_table = false
             if s.prefs.vim { s.pressing = true; vim_press(mut s, at, keep, clicks); return }
+            if add { s.code.add(at, at); return }
+            if !keep { let _ = s.code.single() }
             s.code.put(at, keep)
             s.pressing = true
             if clicks == 2 { s.code.select_word() }
+            if clicks == 3 { react(mut s, .PressLine { line, keep: false }, mut c) }
         }
         .Let => s.pressing = false
         .Sized { w, h } => {

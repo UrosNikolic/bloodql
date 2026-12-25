@@ -7766,6 +7766,101 @@ def several_windows(display, mouse, system, env):
         display.resize(WIDTH, HEIGHT)
 
 
+def own_shortcuts(display, mouse, system, env):
+    """Shortcuts that somebody chose on the page in Settings."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table people (id integer primary key, name text)")
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def keys(*all):
+        subprocess.run(["wtype", "-s", "150", *all], env=display.env, check=True)
+        time.sleep(0.45)
+
+    def ctrl(key, *more):
+        held = ["ctrl", *more]
+        keys(*[x for one in held for x in ("-M", one)], "-k", key, *[x for one in reversed(held) for x in ("-m", one)])
+
+    def chosen():
+        path = os.path.join(home, "keys")
+        return open(path).read().split("\n")[:-1] if os.path.exists(path) else []
+
+    def windows():
+        found = []
+
+        def walk(node):
+            if node.get("pid"):
+                found.append(node["name"])
+            for inner in node.get("nodes", []) + node.get("floating_nodes", []):
+                walk(inner)
+
+        walk(json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout))
+        return len(found)
+
+    def page():
+        ctrl("k")
+        keys("shortcuts", "-s", "250", "-k", "Return")
+
+    def choose(name):
+        """The first command that is called so."""
+        mouse.click(800, 164)
+        ctrl("a")
+        keys(name)
+        mouse.click(700, 238)
+        time.sleep(0.4)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(870, 500)
+        time.sleep(1)
+        page()
+        choose("new window")
+        keys("-k", "F7")
+        confirm("SHORTCUT-04", "New keys are written down at once", chosen() == ["new_window = F7"], chosen())
+        choose("agents")
+        ctrl("g", "alt")
+        choose("read everything")
+        ctrl("e")
+        look("shortcuts-taken")
+        confirm("SHORTCUT-04", "Keys that belong to another command are not taken without a word", len(chosen()) == 2, chosen())
+        keys("-k", "Return")
+        confirm("SHORTCUT-04", "Use it here takes them from the other", sorted(chosen()) == ["agents = Ctrl Alt G", "explain = none", "new_window = F7", "reload = Ctrl E"], chosen())
+        full = chosen()
+        look("shortcuts-page")
+        mouse.click(800, 164)
+        ctrl("a")
+        keys("-k", "BackSpace")
+        mouse.click(1060, 164)
+        time.sleep(0.5)
+        confirm("SHORTCUT-05", "Usual shortcuts brings all of them back", chosen() == [], chosen())
+        look("shortcuts-usual")
+        ctrl("z")
+        confirm("SHORTCUT-05", "And Undo brings back what was chosen", sorted(chosen()) == sorted(full), chosen())
+        keys("-k", "Escape")
+        ctrl("n", "shift")
+        confirm("SHORTCUT-04", "The old keys do nothing any more", windows() == 1, windows())
+        ctrl("g", "alt")
+        time.sleep(0.3)
+        look("shortcuts-agents")
+        confirm("SHORTCUT-04", "The app is still there", run.alive())
+    with Run(display, "--empty") as run:
+        time.sleep(1.2)
+        before = windows()
+        keys("-k", "F7")
+        time.sleep(0.6)
+        confirm("SHORTCUT-04", "Chosen keys work after a start", (before, windows()) == (1, 2), (before, windows()))
+        confirm("SHORTCUT-04", "They are still written down", sorted(chosen()) == sorted(full) and run.alive(), chosen())
+
+
 def own_panels(display, mouse, system, env):
     """The edges of the panels, dragged and brought back with each connection."""
     home = display.env["BLOODQL_HOME"]
@@ -9491,6 +9586,7 @@ def main():
         (None, own_theme),
         (None, own_text),
         (None, own_panels),
+        (None, own_shortcuts),
         (None, several_windows),
         (None, server_care),
         (None, marks_in_a_large_diagram),

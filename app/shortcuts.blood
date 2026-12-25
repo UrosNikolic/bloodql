@@ -1,0 +1,224 @@
+namespace bloodql
+
+/// The page with every shortcut. One command at a time waits for its new keys.
+pub struct Shortcuts {
+    pub typed: str = ""
+    pub at: Option<u64> = .None
+    /// The keys that were pressed but belong to another command, and why keys cannot be used at all.
+    pub got: Option<bloodql.keys.Press> = .None
+    pub why: str = ""
+}
+
+pub enum KeysDo { Find(str), Choose(u64), Got { key: ui.KeyIn, mods: ui.Mods }, Take, Without, Usual(u64), AllUsual, Stop, Focus }
+
+fn screen_bit(screen: Screen) -> u32 {
+    match screen { .Data => bloodql.keys.DATA, .Queries => bloodql.keys.QUERIES, .Boards => bloodql.keys.BOARDS, .Schema => bloodql.keys.DIAGRAM, .Server => bloodql.keys.SERVER, .Agents => bloodql.keys.AGENTS }
+}
+
+/// The keys of a command as they stand in menus, or nothing where they do not work.
+fn keys_of(s: State, id: str) -> str { match bloodql.keys.place_of(id) { .Some(i) => s.keys.label(i, screen_bit(s.screen)), .None => "" } }
+
+/// A name with its keys behind it, for what shows when the pointer rests on something.
+fn with_keys(s: State, name: str, id: str) -> str { let keys = keys_of(s, id); if keys == "" { name.clone() } else { "$name  $keys" } }
+
+/// Listens to the keys of a command.
+fn press(mut v: ui.View<Msg>, s: State, id: str, does: || -> Msg) {
+    let .Some(i) = bloodql.keys.place_of(id) else { return }
+    if s.keys.on(i) & screen_bit(s.screen) == 0 { return }
+    for p in s.keys.of(i) { v.key(p.key, p.mods, does()) }
+}
+
+/// What somebody chose for commands that listen nowhere by themselves. The others were there first.
+fn press_own(mut v: ui.View<Msg>, s: State) {
+    if s.keys.own_count() == 0 { return }
+    for i in 0..bloodql.keys.MANY {
+        if !s.keys.is_own(i) || s.keys.on(i) & screen_bit(s.screen) == 0 { continue }
+        for p in s.keys.of(i) { v.key(p.key, p.mods, .Chord(i)) }
+    }
+}
+
+/// The command of these keys, with what somebody chose first.
+fn pressed_id(s: State, key: ui.KeyIn, mods: ui.Mods, editor: bool) -> str {
+    match s.keys.doing(bloodql.keys.Press { key, mods }, screen_bit(s.screen), editor) { .Some(i) => bloodql.keys.command(i).id, .None => "" }
+}
+
+/// Whether these are the keys of a command.
+fn is_pressed(s: State, id: str, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let .Some(i) = bloodql.keys.place_of(id) else { return false }
+    for p in s.keys.of(i) { if p == (bloodql.keys.Press { key, mods }) { return true } }
+    false
+}
+
+/// Does a command from anywhere, the way the search does.
+fn press_command(mut s: State, i: u64, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if i >= bloodql.keys.MANY { return }
+    let one = bloodql.keys.command(i)
+    for it in hunt_commands(s) { if it.id == one.id { for m in it.does { if wants_whole(m) { c.send(m.clone()) } else { react(mut s, m.clone(), mut c) } }; return } }
+    tell(mut s, "${one.name} is not possible here")
+}
+
+/// Takes over what stands in the settings.
+fn keys_fresh(mut s: State) { if s.keys.from != s.prefs.keys || s.keys.empty() { s.keys = bloodql.keys.build(s.prefs.keys) } }
+
+fn keys_kept(mut s: State, move text: str) needs { std.sys.Fs } {
+    s.prefs.keys = move text
+    keys_fresh(mut s)
+    keep_settings(mut s)
+    s.cut.at = .None
+    s.cut.got = .None
+    s.cut.why = ""
+}
+
+fn keys_do(mut s: State, move what: KeysDo, mut c: ui.Cmds<Msg>) needs { std.sys.Clock, std.sys.Fs } {
+    match move what {
+        .Find(text) => { s.cut.typed = move text; s.cut.at = .None; s.cut.got = .None; s.cut.why = "" }
+        .Choose(i) => {
+            if s.cut.at == .Some(i) { keys_do(mut s, .Stop, mut c); return }
+            s.cut.at = .Some(i)
+            s.cut.got = .None
+            s.cut.why = ""
+            c.after(std.time.Duration { ns: 0 }, .Shortcut(.Focus))
+        }
+        .Focus => if s.cut.at is .Some(i) { c.focus(ui.key("root").child("place").child("settings").child("page").child("keys").child("row").index(i).child("wait")) }
+        .Got { key, mods } => {
+            let .Some(i) = s.cut.at else { return }
+            let p = bloodql.keys.Press { key, mods }
+            s.cut.got = .None
+            s.cut.why = bloodql.keys.refused(p)
+            if s.cut.why != "" { return }
+            if s.keys.taken(i, p, true) is .Some(j) {
+                // Its own usual keys never clash, since both had them all along.
+                if !(usual_of(i, p) && usual_of(j, p) && !s.keys.is_own(j)) { s.cut.got = .Some(p); return }
+            }
+            keys_set(mut s, i, p)
+        }
+        .Take => {
+            let .Some(i) = s.cut.at else { return }
+            let .Some(p) = s.cut.got else { return }
+            let from: Vec<str> = []
+            for _round in 0..bloodql.keys.MANY {
+                let .Some(j) = s.keys.taken(i, p, true) else { break }
+                let left: Vec<str> = []
+                for q in s.keys.of(j) { if q != p { left.push(bloodql.keys.write(q)) } }
+                let other = bloodql.keys.command(j)
+                from.push(other.name.clone())
+                s.prefs.keys = bloodql.keys.with(s.prefs.keys, j, .Some(std.text.join(left, " | ")))
+                keys_fresh(mut s)
+            }
+            keys_set(mut s, i, p)
+            if from.len() > 0 { tell(mut s, "${bloodql.keys.command(i).name} is ${bloodql.keys.show(p)} now, and no longer ${std.text.join(from, " or ")}") }
+        }
+        .Without => {
+            let .Some(i) = s.cut.at else { return }
+            keys_kept(mut s, bloodql.keys.with(s.prefs.keys, i, .Some("")))
+            tell(mut s, "${bloodql.keys.command(i).name} has no shortcut now")
+        }
+        .Usual(i) => {
+            keys_kept(mut s, bloodql.keys.with(s.prefs.keys, i, .None))
+            let keys = s.keys.of(i)
+            tell(mut s, if keys.len() == 0 { "${bloodql.keys.command(i).name} has no shortcut, as usual" } else { "${bloodql.keys.command(i).name} is ${bloodql.keys.show(keys[0])} again" })
+        }
+        .AllUsual => {
+            let text = s.prefs.keys.clone()
+            for i in 0..bloodql.keys.MANY { if s.keys.is_own(i) { text = bloodql.keys.with(text, i, .None) } }
+            let was = s.prefs.keys.clone()
+            keys_kept(mut s, move text)
+            say_gone(mut s, "Every shortcut is the usual one again", [])
+            if s.undone.take() is .Some(u) { let one = u; one.keys = .Some(move was); s.undone = .Some(move one) }
+        }
+        .Stop => { s.cut.at = .None; s.cut.got = .None; s.cut.why = "" }
+    }
+}
+
+priv fn usual_of(i: u64, p: bloodql.keys.Press) -> bool { for one in std.text.split(bloodql.keys.command(i).usual, "|") { if bloodql.keys.read(one) == .Some(p) { return true } }; false }
+
+priv fn keys_set(mut s: State, i: u64, p: bloodql.keys.Press) needs { std.sys.Fs } {
+    let first = std.text.split(bloodql.keys.command(i).usual, "|")
+    // The first of its usual keys brings the others back with it.
+    let as_usual = first.len() > 0 && bloodql.keys.read(first[0]) == .Some(p)
+    keys_kept(mut s, bloodql.keys.with(s.prefs.keys, i, if as_usual { .None } else { .Some(bloodql.keys.write(p)) }))
+    tell(mut s, "${bloodql.keys.command(i).name} is ${bloodql.keys.show(p)} now")
+}
+
+/// Whether a command has the words, in its name or in its keys.
+priv fn keys_match(s: State, i: u64, words: str) -> bool {
+    if words == "" { return true }
+    let c = bloodql.keys.command(i)
+    let all = "${std.text.lower(c.name)} ${std.text.lower(bloodql.keys.GROUPS[c.group])} "
+    for p in s.keys.of(i) { all.push(std.text.lower(bloodql.keys.write(p))); all.push(" "); all.push(std.text.lower(bloodql.keys.show(p))); all.push(" ") }
+    for word in std.text.split(std.text.lower(words), " ") { if word != "" && !std.text.contains(all, word) { return false } }
+    true
+}
+
+fn keys_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let label = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let head = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.mid)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 12.5, bloodql.theme.SANS, t.red)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let open = v.style(ui.Style { bg: .Some(t.frame), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let cap = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(7.0, 0.0) })
+    let mine = v.style(ui.Style { border: .Some(t.edge), bg: .Some(t.on), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(7.0, 0.0) })
+    let bad = v.style(ui.Style { border: .Some(t.red), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(7.0, 0.0) })
+    let wait = v.style(ui.Style { border: .Some(t.blue), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let keys = ink(mut v, 12.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.cut.typed == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS), pad: ui.Insets.xy(6.0, 5.0) })
+    v.row("top", ui.Box { h: fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.row("box", ui.Box { w: .Fill, h: fixed(32.0), align: .Center, style: box }) { mut v =>
+            bloodql.icons.draw(mut v, "icon", .Search, 13.0, t.dim)
+            v.field("text", "Find a command or its keys", s.cut.typed, ui.FieldSpec { h: fixed(30.0), style: typed }) { move text => .Shortcut(.Find(move text)) }
+        }
+        if s.keys.own_count() > 0 { button(mut v, t, "usual", "Usual shortcuts", false, .Shortcut(.AllUsual)) }
+    }
+    if bloodql.keys.wrong(s.prefs.keys) is .Some(one) {
+        v.row("wrong", ui.Box { h: fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => line(mut v, "text", "BloodQL cannot read $one in the shortcuts file", red) }
+    }
+    v.scroll("keys", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 4.0 } }) { mut v =>
+        let last = 99u64
+        for i in 0..bloodql.keys.MANY {
+            if !keys_match(s, i, s.cut.typed) { continue }
+            let c = bloodql.keys.command(i)
+            if c.group != last {
+                last = c.group
+                v.row_at("group", c.group, ui.Box { h: fixed(34.0), align: .Center, pad: ui.Insets { left: 10.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => v.text("text", bloodql.keys.GROUPS[c.group], head) }
+            }
+            let here = s.cut.at == .Some(i)
+            let clash: Option<u64> = if s.keys.own_count() > 0 { s.keys.clash(i) } else { .None }
+            v.row_at("row", i, ui.Box { h: fixed(if here { 40.0 } else { 32.0 }), align: .Center, gap: 6.0, style: if here { open } else { row } }) { mut v =>
+                if !here { v.on_click(.Shortcut(.Choose(i))) }
+                line(mut v, "name", c.name, label)
+                if here {
+                    if s.keys.is_own(i) { button(mut v, t, "back", "Usual", false, .Shortcut(.Usual(i))) }
+                    if s.keys.of(i).len() > 0 { button(mut v, t, "none", "None", false, .Shortcut(.Without)) }
+                    v.row("wait", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: wait }) { mut v => v.tab_stop(); v.named("New keys for ${c.name}"); v.text("text", if s.cut.got is .Some(p) { bloodql.keys.show(p) } else { "Press the new keys" }, if s.cut.got is .Some(_) { keys } else { dim }) }
+                    v.on_input { move e => match e.kind {
+                        .Key { key: .Escape, .. } => .Send(.Shortcut(.Stop))
+                        .Key { key: .Enter, .. } if s.cut.got is .Some(_) && e.mods == ui.Mods {} => .Send(.Shortcut(.Take))
+                        .Key { key, .. } => .Send(.Shortcut(.Got { key, mods: e.mods }))
+                        .Text { .. } => .Take
+                        _ => .Pass
+                    } }
+                } else {
+                    if clash is .Some(j) { v.text("clash", "Also ${bloodql.keys.command(j).name}", red) }
+                    let list = s.keys.of(i)
+                    // The others are for keyboards that write the same key differently.
+                    let shown = if s.keys.is_own(i) || c.id == "new_query" || c.id == "next_match" || c.id == "match_before" || c.id == "next_tab" || c.id == "tab_before" { list.len() } else { std.num.min<u64>(list.len(), 1) }
+                    for k in 0..shown { v.row_at("cap", k, ui.Box { w: .Hug, h: fixed(22.0), align: .Center, style: if clash is .Some(_) { bad } else if s.keys.is_own(i) { mine } else { cap } }) { mut v => v.text("text", bloodql.keys.show(list[k]), keys) } }
+                    if s.keys.is_own(i) && list.len() == 0 { v.text("none", "None", dim) }
+                }
+            }
+            if here && (s.cut.why != "" || s.cut.got is .Some(_)) {
+                v.row_at("says", i, ui.Box { h: fixed(38.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    if s.cut.why != "" { line(mut v, "why", s.cut.why, red) } else if s.cut.got is .Some(p) {
+                        let other = match s.keys.taken(i, p, true) { .Some(j) => bloodql.keys.command(j).name, .None => "" }
+                        line(mut v, "other", "${bloodql.keys.show(p)} is $other", quiet)
+                        button(mut v, t, "take", "Use it here", true, .Shortcut(.Take))
+                    }
+                }
+            }
+        }
+        if last == 99 { v.row("none", ui.Box { h: fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => v.text("text", "Nothing is called that", dim) } }
+    }
+}

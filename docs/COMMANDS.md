@@ -71,6 +71,7 @@ A new command goes into the first table when it does something. The second table
 | setting `check` | Check |
 | setting `sql_case` `sql_wide` `sql_indent` `sql_comma` | TidySet Tidy |
 | setting `vim` `vim_first` `vim_cursor` | VimOn VimFirst VimCursor |
+| setting `keys` | Shortcut |
 | setting `vim_keys` | VimSet VimLine VimSave VimNext VimDrop VimTake |
 | setting `updates` `channel` | Renew |
 
@@ -88,6 +89,8 @@ A new command goes into the first table when it does something. The second table
 | It watches a table for new rows, which an agent does by running its query again | Vigil |
 | The app does it by itself | Woke Sized Tick Beat WaitStep LockTick BoardTime Changed PayOwed Nothing ServerTime |
 | Values a person types into the names of their own query, which agents pass as `values` | BlankText BlankWant BlankHow BlankKeep BlankGo |
+| It opens, moves or closes a window | Window ShutWindow |
+| It does another command by its shortcut | Chord |
 | The assistant in the window, which is an agent itself | Talk |
 
 ## Only a person may

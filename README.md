@@ -14,7 +14,7 @@ curl -fsSL https://bloodql.com/install.sh | sh
 </p>
 
 <p align="center">
-  <a href="#get-it"><b>Get it</b></a> &nbsp;&nbsp; <a href="#turn-any-query-into-any-dashboard">Dashboards</a> &nbsp;&nbsp; <a href="#give-your-agent-the-wheel-and-keep-the-brakes">Agents</a> &nbsp;&nbsp; <a href="#go-on-compare-us">Compare</a>
+  <a href="#get-it"><b>Get it</b></a> &nbsp;&nbsp; <a href="#turn-any-query-into-any-dashboard">Dashboards</a> &nbsp;&nbsp; <a href="#give-your-agent-the-wheel-and-keep-the-brakes">Agents</a> &nbsp;&nbsp; <a href="#go-on-compare-us">Compare</a> &nbsp;&nbsp; <a href="https://x.com/bloodql_app">X</a>
 </p>
 
 ## Fast as fuck, boy

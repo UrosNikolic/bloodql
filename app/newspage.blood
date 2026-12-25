@@ -1,0 +1,193 @@
+/// Notifications of PostgreSQL, heard as they are sent. The session for them goes on while another page is open.
+namespace bloodql
+
+/// One that came, with when, on which channel, what it says, and which session sent it.
+struct Tiding { at: i64, channel: str, text: str, from: str }
+
+struct Ear {
+    session: u64 = 0
+    ticket: u64 = 0
+    channels: Vec<str> = []
+    /// The newest is the last one.
+    heard: Vec<Tiding> = []
+    /// Numbers of those that were forgotten, so an open one stays the same one.
+    gone: u64 = 0
+    open: Option<u64> = .None
+    channel: str = ""
+    text: str = ""
+    problem: str = ""
+    /// How far the time here is from UTC, in seconds.
+    shift: i64 = 0
+}
+
+enum EarDo { Channel(str), Text(str), Listen, Leave(str), Send, Open(u64), Clear, Again }
+
+priv const MOST_HEARD: u64 = 5000
+
+fn close_ear(mut s: State) needs { bloodql.db.Engines } {
+    if s.ear.session != 0 { bloodql.db.Engines.close(s.ear.session) }
+    s.ear = Ear {}
+}
+
+/// Listens to all of the channels in one session. What comes while they change waits there, so nothing is lost.
+priv fn listen_to(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(c) = s.current else { return }
+    s.ear.problem = ""
+    if s.ear.session != 0 && s.ear.ticket != 0 { bloodql.db.Engines.cancel(s.ear.session, s.ear.ticket) }
+    s.ear.ticket = 0
+    if s.ear.channels.len() == 0 { if s.ear.session != 0 { bloodql.db.Engines.close(s.ear.session); s.ear.session = 0 }; return }
+    if s.ear.session == 0 {
+        if c.single { s.ear.channels = []; tell(mut s, "This needs a second session, and this connection allows only one"); return }
+        s.ear.session = c.open(known_password(s, c.id))
+        bloodql.db.Engines.listen(s.ear.session, 1)
+    }
+    let work: Vec<bloodql.db.Statement> = [bloodql.db.Statement.ours("unlisten *")]
+    for one in s.ear.channels { work.push(bloodql.db.Statement.ours("listen ${bloodql.catalog.name_in(.Postgres, one)}")) }
+    s.tickets += 1
+    if bloodql.db.run(s.ear.session, s.tickets, .Hear, 1, work) { s.ear.ticket = s.tickets }
+}
+
+/// Collects what came since the last time.
+fn hear_news(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if s.ear.session == 0 { return }
+    let at = std.sys.Clock.wall().ns
+    for one in bloodql.db.said(s.ear.session) {
+        if one.level != .News { continue }
+        if s.ear.heard.len() == 0 { s.ear.shift = agent_page().shift }
+        let p = std.text.split(one.text, "\u{1f}")
+        // With personal data hidden only that something came is told.
+        if p.len() < 3 { s.ear.heard.push(Tiding { at, channel: "", text: one.text.clone(), from: "" }) } else {
+            let text = one.text[p[0].len() + p[1].len() + 2..one.text.len()].clone()
+            s.ear.heard.push(Tiding { at, channel: p[0].clone(), text, from: p[1].clone() })
+        }
+    }
+    while s.ear.heard.len() > MOST_HEARD { let _ = s.ear.heard.remove(0) catch { _ => return }; s.ear.gone += 1 }
+}
+
+/// Whether an answer is the end of listening.
+fn ear_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    if s.ear.session == 0 || done.session != s.ear.session { return false }
+    if done.ticket != s.ear.ticket { return true }
+    s.ear.ticket = 0
+    if done.status != .Stopped { s.ear.problem = if done.status == .Lost { "The connection was lost, so nothing is heard any more." } else { sentence(done.failure.message) } }
+    true
+}
+
+fn ear_do(mut s: State, move what: EarDo) needs { bloodql.db.Engines, std.sys.Clock } {
+    match move what {
+        .Channel(text) => s.ear.channel = move text
+        .Text(text) => s.ear.text = move text
+        .Listen => {
+            let name = std.text.trim(s.ear.channel).clone()
+            if name == "" { tell(mut s, "Name a channel first"); return }
+            if std.Vec.contains(s.ear.channels, name) { tell(mut s, "Listening to $name already"); return }
+            s.ear.channels.push(name.clone())
+            listen_to(mut s)
+            if s.ear.session != 0 { tell(mut s, "Listening to $name") }
+        }
+        .Leave(name) => {
+            for i in 0..s.ear.channels.len() { if s.ear.channels[i] == name { let _ = s.ear.channels.remove(i) catch { _ => return }; break } }
+            listen_to(mut s)
+            tell(mut s, "Stopped listening to $name")
+        }
+        .Again => listen_to(mut s)
+        .Clear => { s.ear.gone += s.ear.heard.len(); s.ear.heard = []; s.ear.open = .None; tell(mut s, "Cleared the list") }
+        .Open(n) => s.ear.open = if s.ear.open == .Some(n) { .None } else { .Some(n) }
+        .Send => {
+            let .Some(c) = s.current else { return }
+            let name = std.text.trim(s.ear.channel).clone()
+            if name == "" { tell(mut s, "Name a channel first"); return }
+            if c.access == .ReadOnly { tell(mut s, "${read_only(c)}, so nothing can be sent from here"); return }
+            s.tickets += 1
+            if !bloodql.db.run(s.session, s.tickets, .Plain, 1, [bloodql.db.Statement { sql: "select pg_catalog.pg_notify($$1, $$2)", values: [.Some(name.clone()), .Some(s.ear.text.clone())], ours: true }]) { return }
+            s.server.ticket = s.tickets
+            s.server.asked = .Sent
+            s.server.told = "Sent to $name"
+        }
+    }
+}
+
+fn news_words(s: State) -> str {
+    if s.ear.channels.len() == 0 { return "" }
+    let n = s.ear.heard.len()
+    if n == 0 { "" } else { how_many(n, "notification", "notifications") }
+}
+
+fn news_table(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+    let chip = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 3.0, bottom: 0.0 } })
+    let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let clip = v.style(ui.Style { clip_children: true })
+    let name_look = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.ear.channel == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let text_look = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.ear.text == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let used = 53.0f32
+    v.row("bar", ui.Box { h: fixed(52.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+        v.row("channel", ui.Box { w: fixed(if w > 760.0 { 200.0 } else { 130.0 }), h: fixed(32.0), align: .Center, style: box }) { mut v =>
+            v.field("text", "Channel", s.ear.channel, ui.FieldSpec { h: fixed(30.0), style: name_look }) { move text => .Hear(.Channel(move text)) }
+            v.named("Channel")
+            v.on_key(.Enter, ui.Mods {}, .Hear(.Listen))
+        }
+        button(mut v, t, "listen", "Listen", true, .Hear(.Listen))
+        v.spacer("push", fixed(10.0), fixed(1.0))
+        v.row("message", ui.Box { w: .Fill, h: fixed(32.0), align: .Center, style: box }) { mut v =>
+            v.field("text", "Message", s.ear.text, ui.FieldSpec { h: fixed(30.0), style: text_look }) { move text => .Hear(.Text(move text)) }
+            v.named("Message")
+            v.on_key(.Enter, ui.Mods {}, .Hear(.Send))
+        }
+        button(mut v, t, "send", "Send", false, .Hear(.Send))
+    }
+    rule(mut v, "bar-line", t.line)
+    if s.ear.channels.len() > 0 || s.ear.problem != "" {
+        used += 45.0
+        v.row("channels", ui.Box { h: fixed(44.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(18.0, 0.0), style: clip }) { mut v =>
+            if s.ear.problem != "" { v.text("problem", s.ear.problem, red); if s.ear.channels.len() > 0 { button(mut v, t, "again", "Listen again", false, .Hear(.Again)) } } else {
+                v.text("to", "Listening to", mid)
+                for i in 0..s.ear.channels.len() {
+                    let name = s.ear.channels[i].clone()
+                    v.row_at("chip", i, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, gap: 5.0, style: chip }) { mut v =>
+                        v.text("t", bloodql.grid.start(name, 30), mono)
+                        v.row("x", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: small }) { mut v => v.on_click(.Hear(.Leave(name.clone()))); v.named("Stop listening to $name"); bloodql.icons.draw(mut v, "icon", .Close, 11.0, t.mid) }
+                    }
+                }
+            }
+        }
+        rule(mut v, "channels-line", t.line)
+    }
+    let n = s.ear.heard.len()
+    if n == 0 {
+        nothing_here(mut v, t, if s.ear.channels.len() == 0 { "Listen to a channel" } else { "Nothing came yet" }, if s.ear.channels.len() == 0 { "Everything that is sent with notify shows here at once, also while you work on another page." } else { "What is sent from now on shows here." }, "")
+        return
+    }
+    let open = Option<u64>.None
+    if s.ear.open is .Some(k) { if k >= s.ear.gone && k - s.ear.gone < n { open = .Some(k - s.ear.gone) } }
+    beside(open is .Some(_), w, t, mut v, { mut v, w => news_list(s, open, w, h - used, t, mut v) }, { mut v, w => if open is .Some(i) { news_pane(s, i, w, t, mut v) } })
+}
+
+priv fn news_list(s: State, open: Option<u64>, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let n = s.ear.heard.len()
+    ledger(s, "Channel", [Head { name: "At", wide: 80.0 }, Head { name: "From", wide: 70.0 }], n, w, h, t, mut v) { i =>
+        // The newest stands on top.
+        let one: view Tiding = s.ear.heard[n - 1 - i]
+        Entry { name: if one.channel == "" { "Hidden" } else { one.channel.clone() }, note: bloodql.grid.start(std.text.replace(one.text, "\n", " "), 300), cells: [moment_text(one.at, s.ear.shift)[11..19].clone(), one.from.clone()], on: open == .Some(n - 1 - i), msg: .Hear(.Open(s.ear.gone + n - 1 - i)) }
+    }
+}
+
+/// JSON is laid out, and everything else shows as it came.
+priv fn news_text(text: str) -> str { if lay_json(text) is .Some(l) { l.text.clone() } else { text.clone() } }
+
+priv fn news_pane(s: State, i: u64, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let one: view Tiding = s.ear.heard[i]
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let _ = w
+    v.scroll("news", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        pane_top(mut v, t, if one.channel == "" { "Hidden" } else { one.channel.clone() }, advice_width(server_room(s).0) == 0.0, .Hear(.Open(s.ear.gone + i)))
+        pane_facts(mut v, t, [("Came at", moment_text(one.at, s.ear.shift)), ("Sent by session", one.from.clone())])
+        v.spacer("gap", fixed(1.0), fixed(12.0))
+        v.text_box("text", if one.text == "" { "It has no text" } else { news_text(one.text) }, .Fill, .Hug, mono)
+        if one.text != "" { v.row("do", ui.Box { h: fixed(56.0), align: .Center }) { mut v => button(mut v, t, "copy", "Copy", false, .Put(one.text.clone())) } }
+        v.spacer("end", fixed(1.0), fixed(18.0))
+    }
+}

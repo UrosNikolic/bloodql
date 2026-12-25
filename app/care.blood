@@ -1,0 +1,145 @@
+/// What keeps a table healthy, with what it does and what it locks, in words for somebody who never did it.
+namespace bloodql.care
+
+/// `after` is said when it is done. `heavy` when nobody can work with the table meanwhile.
+@derive(Eq)
+pub struct Care {
+    /// The name that agents and tests use, such as `vacuum`.
+    pub key: str
+    pub name: str
+    pub about: str
+    pub locks: str
+    pub sql: str
+    pub heavy: bool = false
+}
+
+/// What can be done with one table, by its quoted path, or with the whole database when it is empty.
+pub fn list(kind: bloodql.db.Kind, path: str) -> Vec<Care> {
+    let one = path != ""
+    let on = if one { " $path" } else { "" }
+    match (kind, one) {
+        (.Postgres, _) => {
+            let out: Vec<Care> = [Care {
+                key: "vacuum", name: "Vacuum", sql: "vacuum (analyze)$on"
+                about: "Frees the room of deleted rows for new ones and counts the values again, so queries get better plans. The server does this by itself now and then."
+                locks: "Everybody can read and write meanwhile. Only changes to the structure wait."
+            }, Care {
+                key: "analyze", name: "Analyze", sql: "analyze$on"
+                about: "Reads a sample of the rows, so the database knows what is in them and picks better plans."
+                locks: "Everybody can read and write meanwhile."
+            }]
+            if one {
+                out.push(Care {
+                    key: "reindex", name: "Rebuild the indexes", sql: "reindex table concurrently$on"
+                    about: "Builds every index anew beside the old one and then swaps them. It helps when indexes have grown far larger than the rows need."
+                    locks: "Everybody can read and write meanwhile. It takes room for a second copy of the indexes."
+                })
+                out.push(Care {
+                    key: "rewrite", name: "Rewrite the table", sql: "vacuum (full, analyze)$on", heavy: true
+                    about: "Writes the table anew without the empty room and gives that back to the disk. A normal vacuum is enough nearly always."
+                    locks: "Nobody can read or write the table until it is done. It takes room for a second copy."
+                })
+            }
+            out
+        }
+        (.MySql, true) => [Care {
+            key: "analyze", name: "Analyze", sql: "analyze table$on"
+            about: "Reads a sample of the rows, so the database knows what is in them and picks better plans."
+            locks: "Everybody can read and write meanwhile."
+        }, Care {
+            key: "optimize", name: "Rewrite the table", sql: "optimize table$on"
+            about: "Writes the table and its indexes anew and gives empty room back to the disk."
+            locks: "Everybody can read and write meanwhile, except for a moment at the start and at the end. It takes room for a second copy."
+        }, Care {
+            key: "check", name: "Check", sql: "check table$on"
+            about: "Reads the whole table and its indexes and looks for damage. Nothing is changed."
+            locks: "Everybody can read and write meanwhile. A large table takes a while."
+        }]
+        (.ClickHouse, true) => [Care {
+            key: "optimize", name: "Merge the parts", sql: "optimize table$on final"
+            about: "Merges all parts of the table into as few as possible, which also removes old versions of rows. The server does this by itself, a little at a time."
+            locks: "Everybody can read and write meanwhile. It reads and writes the whole table, so the disk is busy."
+        }, Care {
+            key: "check", name: "Check", sql: "check table$on settings check_query_single_value_result = 1"
+            about: "Reads the whole table and looks for damage. Nothing is changed."
+            locks: "Everybody can read and write meanwhile. A large table takes a while."
+        }]
+        (.Sqlite, true) => [Care {
+            key: "analyze", name: "Analyze", sql: "analyze$on"
+            about: "Counts the values of the indexes, so the database picks better plans."
+            locks: "Nobody else can write to the file until it is done."
+        }, Care {
+            key: "reindex", name: "Rebuild the indexes", sql: "reindex$on"
+            about: "Builds every index of the table anew."
+            locks: "Nobody else can write to the file until it is done."
+        }]
+        (.Sqlite, false) => [Care {
+            key: "rewrite", name: "Shrink the file", sql: "vacuum", heavy: true
+            about: "Writes the file anew without the empty pages, so it gets smaller."
+            locks: "Nobody else can write to the file until it is done. It takes room for a second copy."
+        }, Care {
+            key: "analyze", name: "Analyze", sql: "analyze"
+            about: "Counts the values of the indexes, so the database picks better plans."
+            locks: "Nobody else can write to the file until it is done."
+        }, Care {
+            key: "check", name: "Check", sql: "pragma integrity_check"
+            about: "Reads the whole file and looks for damage, broken indexes and rows that break a rule. Nothing is changed."
+            locks: "Everybody can read meanwhile. A large file takes a while."
+        }]
+        _ => []
+    }
+}
+
+pub fn find(kind: bloodql.db.Kind, path: str, key: str) -> Option<Care> { for one in list(kind, path) { if one.key == key { return .Some(one.clone()) } }; .None }
+
+/// What came back, in a sentence, and whether it is bad. MySQL and SQLite answer with rows and never with a failure.
+pub fn outcome(kind: bloodql.db.Kind, key: str, rows: [Vec<Option<str>>]) -> (str, bool) {
+    let said: Vec<str> = []
+    let bad = false
+    for r in rows {
+        if kind == .MySql {
+            if r.len() < 4 { continue }
+            let (sort, text) = (std.text.lower(r[2].clone() ?? ""), r[3].clone() ?? "")
+            // Said on every InnoDB table, and it did just what was asked for.
+            if sort == "note" && std.text.contains(text, "doing recreate + analyze instead") { continue }
+            if sort == "status" && std.text.lower(text) == "ok" || text == "Table is already up to date" { continue }
+            if sort == "error" || sort == "warning" || key == "check" { bad = true }
+            said.push(text)
+        } else if key == "check" {
+            let text = r[0].clone() ?? ""
+            if text == "ok" || kind == .ClickHouse && text == "1" { continue }
+            bad = true
+            said.push(if kind == .ClickHouse { "Some parts of the table are damaged" } else { text })
+        }
+    }
+    let more = said.len()
+    said.truncate(3)
+    if said.len() > 0 { return ("${std.text.join(said, ". ")}${if more > 3 { ", and ${more - 3} more" } else { "" }}", bad) }
+    (if key == "check" { "Nothing is damaged" } else { "" }, false)
+}
+
+priv fn told(a: str, b: str) -> Vec<Option<str>> { [.Some("shop.orders"), .Some("optimize"), .Some(a.clone()), .Some(b.clone())] }
+
+test "CARE-01 every action says what it does, what it locks, and what came of it" {
+    for kind in [bloodql.db.Kind.Postgres, .MySql, .ClickHouse, .Sqlite] {
+        for path in ["", "\"public\".\"or\"\"ders\""] {
+            let keys: Vec<str> = []
+            for one in list(kind, path) {
+                assert one.about != "" && one.locks != "" && !std.text.contains(one.about, ":") && !std.Vec.contains(keys, one.key)
+                assert std.text.contains(one.sql, path)
+                assert find(kind, path, one.key) == .Some(one.clone())
+                keys.push(one.key.clone())
+            }
+        }
+    }
+    assert list(.MySql, "").len() == 0 && find(.Sqlite, "", "drop") is .None
+    assert outcome(.MySql, "optimize", [told("note", "Table does not support optimize, doing recreate + analyze instead"), told("status", "OK")]) == ("", false)
+    assert outcome(.MySql, "check", [told("status", "OK")]) == ("Nothing is damaged", false)
+    assert outcome(.MySql, "analyze", [told("Error", "Table 'a.b' doesn't exist"), told("status", "Operation failed")]).1
+    assert outcome(.Sqlite, "check", [[.Some("ok")]]) == ("Nothing is damaged", false)
+    let torn: Vec<Vec<Option<str>>> = []
+    for i in 0..5 { torn.push([.Some("row $i missing from index a")]) }
+    let (said, bad) = outcome(.Sqlite, "check", torn)
+    assert bad && std.text.ends_with(said, "and 2 more")
+    assert outcome(.ClickHouse, "check", [[.Some("1")]]) == ("Nothing is damaged", false) && outcome(.ClickHouse, "check", [[.Some("0")]]).1
+}

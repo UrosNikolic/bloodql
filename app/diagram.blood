@@ -11,12 +11,55 @@ priv const GAP_Y: f32 = 32.0
 @derive(Eq)
 pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub unique: bool, pub linked: bool
     /// What a new row gets when nobody says anything, as SQL, and whether the database counts on by itself.
-    pub usual: str = "", pub counts: bool = false }
+    pub usual: str = "", pub counts: bool = false
+    /// The name it gets with the next save, and whether it goes away or comes then.
+    pub soon: str = "", pub gone: bool = false, pub fresh: bool = false
+    /// The type it had in an earlier version that this one is compared with.
+    pub was: str = "" }
 
 /// `more` is how many columns are left out, and `of` its place in the whole schema when this is a part of it.
-pub struct Node { pub schema: str, pub name: str, pub fields: Vec<Field> = [], pub x: f32 = 0.0, pub y: f32 = 0.0, pub more: u64 = 0, pub of: u64 = 0 }
+pub struct Node { pub schema: str, pub name: str, pub fields: Vec<Field> = [], pub x: f32 = 0.0, pub y: f32 = 0.0, pub more: u64 = 0, pub of: u64 = 0
+    /// It stays where it is while the others are arranged.
+    pub pinned: bool = false
+    /// The name it gets with the next save, and whether it goes away then.
+    pub soon: str = "", pub gone: bool = false
+    /// How it differs from the version that this one is compared with.
+    pub fresh: bool = false, pub changed: bool = false }
 
 pub fn Node.height(n: Node) -> f32 { if n.fields.len() == 0 { HEAD } else { HEAD + (n.fields.len() + (if n.more > 0 { 1 } else { 0 })).to_f32() * LINE + FOOT } }
+
+/// The table next to table `from` in one direction, where `dx` and `dy` are -1, 0 or 1: the nearest one that is
+/// more in that direction than to the side, or any other one that way when there is none.
+pub fn beside(d: Diagram, from: u64, dx: f32, dy: f32) -> Option<u64> {
+    let best = Option<u64>.None
+    let least = 0.0f32
+    let (x, y) = middle_of(d.nodes[from])
+    for i in 0..d.nodes.len() {
+        if i == from { continue }
+        let (a, b) = middle_of(d.nodes[i])
+        let along = (a - x) * dx + (b - y) * dy
+        let aside = ((a - x) * dy).abs() + ((b - y) * dx).abs()
+        if along < 1.0 { continue }
+        // One that is more to the side counts only when there is no other, so that no table is out of reach.
+        let far = along + aside * 1.5 + (if aside > along * 2.0 { 1_000_000.0 } else { 0.0 })
+        if best is .None || far < least { best = .Some(i); least = far }
+    }
+    best
+}
+
+/// The table whose middle is nearest to a place in the diagram.
+pub fn nearest(d: Diagram, x: f32, y: f32) -> Option<u64> {
+    let best = Option<u64>.None
+    let least = 0.0f32
+    for i in 0..d.nodes.len() {
+        let (a, b) = middle_of(d.nodes[i])
+        let far = (a - x) * (a - x) + (b - y) * (b - y)
+        if best is .None || far < least { best = .Some(i); least = far }
+    }
+    best
+}
+
+priv fn middle_of(n: Node) -> (f32, f32) { (n.x + WIDTH / 2.0, n.y + n.height() / 2.0) }
 
 /// A link that ends at a column that is not shown.
 pub const NO_FIELD: u64 = 0xffff_ffffu64
@@ -30,13 +73,15 @@ priv fn meets(n: Node, field: u64) -> f32 {
 @derive(Copy, Eq)
 pub struct Link { pub from: u64, pub field: u64, pub to: u64, pub target: u64, pub key: u64 = NO_FIELD, pub sure: Sure = .Key, pub deleted: Then = .Nothing, pub changed: Then = .Nothing
     /// Its place in the whole schema when this is a part of it.
-    pub of: u64 = 0 }
+    pub of: u64 = 0
+    /// Only one of the two versions that are compared has it.
+    pub fresh: bool = false, pub gone: bool = false }
 
 /// A type with a few values to choose from. The name is as columns write it, without quotes.
 @derive(Eq)
 pub struct Named { pub name: str, pub values: Vec<str> = [] }
 
-pub struct Diagram { pub nodes: Vec<Node> = [], pub links: Vec<Link> = [], pub named: Vec<Named> = [] }
+pub struct Diagram { pub nodes: Vec<Node> = [], pub links: Vec<Link> = [], pub named: Vec<Named> = [], pub groups: Vec<Group> = [], pub remarks: Vec<Remark> = [] }
 
 /// Lists every column of every table, with what it points at.
 pub fn statement(kind: bloodql.db.Kind) -> bloodql.db.Statement {
@@ -250,7 +295,7 @@ pub fn part(d: Diagram, wanted: [bool], how: Columns, said: std.Map<str, bool>) 
         let went: Vec<u64> = []
         if !wanted[i] { places.push(NO_FIELD); fields.push(move went); continue }
         let n: view Node = d.nodes[i]
-        let one = Node { schema: n.schema.clone(), name: n.name.clone(), of: i }
+        let one = Node { schema: n.schema.clone(), name: n.name.clone(), of: i, gone: n.gone, fresh: n.fresh, changed: n.changed }
         for f in n.fields {
             let yes = match how { .All => true, .Keys => f.primary || f.linked || (used.lookup("$i ${went.len()}") ?? false), .Names => false }
             if said.len() > 0 { if said.lookup("${n.schema}\n${n.name}\n${f.name}") is .Some(b) { yes = b } }
@@ -263,7 +308,7 @@ pub fn part(d: Diagram, wanted: [bool], how: Columns, said: std.Map<str, bool>) 
     for i in 0..d.links.len() {
         let l = d.links[i]
         if !wanted[l.from] || !wanted[l.to] { continue }
-        out.links.push(Link { from: places[l.from], field: fields[l.from][l.field], to: places[l.to], target: if l.target < fields[l.to].len() { fields[l.to][l.target] } else { NO_FIELD }, key: l.key, sure: l.sure, deleted: l.deleted, changed: l.changed, of: i })
+        out.links.push(Link { from: places[l.from], field: fields[l.from][l.field], to: places[l.to], target: if l.target < fields[l.to].len() { fields[l.to][l.target] } else { NO_FIELD }, key: l.key, sure: l.sure, deleted: l.deleted, changed: l.changed, of: i, fresh: l.fresh, gone: l.gone })
     }
     // Only the types that are still used.
     for one in d.named {
@@ -436,7 +481,7 @@ pub fn regions(d: Diagram) -> Vec<Region> {
 }
 
 /// A part of the schema somebody gave a name.
-pub struct Kept { pub name: str, pub columns: str = "", pub tables: Vec<str> = [], pub places: str = "", pub said: Vec<(str, bool)> = [] }
+pub struct Kept { pub name: str, pub columns: str = "", pub tables: Vec<str> = [], pub places: str = "", pub said: Vec<(str, bool)> = [], pub remarks: str = "" }
 
 /// Views are kept as lines with tabs between, one thing a line.
 pub fn write_kept(all: [Kept]) -> str {
@@ -446,6 +491,7 @@ pub fn write_kept(all: [Kept]) -> str {
         for one in k.tables { out.push("table\t${std.text.replace(one, "\n", "\t")}\n") }
         for line in std.text.split(k.places, "\n") { if line != "" { out.push("place\t$line\n") } }
         for (what, yes) in k.said { out.push("column\t${std.text.replace(what, "\n", "\t")}\t${if yes { "yes" } else { "no" }}\n") }
+        for line in std.text.split(k.remarks, "\n") { if line != "" { out.push("remark\t$line\n") } }
     }
     out
 }
@@ -457,8 +503,9 @@ pub fn read_kept(text: str) -> Vec<Kept> {
         if p.len() >= 2 && p[0] == "view" { out.push(Kept { name: p[1].clone(), columns: if p.len() > 2 { p[2].clone() } else { "" } }); continue }
         if out.len() == 0 { continue }
         let k = out.len() - 1
+        if p[0] == "remark" { out[k].remarks.push("${line[7..line.len()]}\n"); continue }
         if p.len() == 3 && p[0] == "table" { out[k].tables.push("${p[1]}\n${p[2]}") }
-        if p.len() == 5 && p[0] == "place" { out[k].places.push("${p[1]}\t${p[2]}\t${p[3]}\t${p[4]}\n") }
+        if (p.len() == 5 || p.len() == 6) && p[0] == "place" { out[k].places.push("${p[1]}\t${p[2]}\t${p[3]}\t${p[4]}${if p.len() == 6 { "\tpin" } else { "" }}\n") }
         if p.len() == 5 && p[0] == "column" { out[k].said.push(("${p[1]}\n${p[2]}\n${p[3]}", p[4] == "yes")) }
     }
     out
@@ -490,7 +537,9 @@ priv fn by_neighbours(d: Diagram, mut list: Vec<u64>) {
 }
 
 /// The corners around every table: left, top, right, bottom.
-pub fn bounds(d: Diagram) -> (f32, f32, f32, f32) {
+pub fn bounds(d: Diagram) -> (f32, f32, f32, f32) { with_remarks(d, table_bounds(d)) }
+
+priv fn table_bounds(d: Diagram) -> (f32, f32, f32, f32) {
     if d.nodes.len() == 0 { return (0.0, 0.0, 1.0, 1.0) }
     let left = 1.0e9f32
     let top = 1.0e9f32
@@ -537,10 +586,20 @@ pub fn svg(d: Diagram) -> str {
     let many = false
     for n in d.nodes { if n.schema != d.nodes[0].schema { many = true } }
     let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\" viewBox=\"${px(left - edge)} ${px(top - edge)} $w $h\" font-family=\"'IBM Plex Sans',system-ui,sans-serif\" font-size=\"13\">\n<style>:root{color-scheme:light dark}.p{fill:#fff}.b{fill:#fff;stroke:#d8d8d8}.h{stroke:#ececec}.n{fill:#161616;font-weight:600}.c{fill:#333}.k{fill:#767676;font-size:11.5px}.l{fill:none;stroke:#a8a8a8;stroke-width:1.2}.d{fill:#a8a8a8}@media(prefers-color-scheme:dark){.p{fill:#0a0a0a}.b{fill:#161616;stroke:#333}.h{stroke:#262626}.n{fill:#f4f4f4}.c{fill:#c6c6c6}.k{fill:#8c8c8c}.l{stroke:#5a5a5a}.d{fill:#5a5a5a}}</style>\n<rect class=\"p\" x=\"${px(left - edge)}\" y=\"${px(top - edge)}\" width=\"$w\" height=\"$h\"/>\n"
-    for w in all {
+    let owner = owners(d)
+    for g in 0..d.groups.len() {
+        let .Some(b) = ground_of(d, owner, g) else { continue }
+        let hue = "#${hex6(d.groups[g].tint.hex())}"
+        if b.clear { out.push("<rect x=\"${px(b.left - GROUP_SIDE)}\" y=\"${px(b.top - GROUP_HEAD)}\" width=\"${px(b.right - b.left + GROUP_SIDE * 2.0)}\" height=\"${px(b.bottom - b.top + GROUP_SIDE + GROUP_HEAD)}\" rx=\"10\" fill=\"$hue\" fill-opacity=\".08\" stroke=\"$hue\" stroke-opacity=\".45\"/>") }
+        let (x, y) = if b.clear { (b.left - 6.0, b.top - 15.0) } else { (d.nodes[b.first].x + 4.0, d.nodes[b.first].y - 8.0) }
+        out.push("<text x=\"${px(x)}\" y=\"${px(y)}\" fill=\"$hue\" font-size=\"13.5\" font-weight=\"600\">${safe(d.groups[g].name)}</text>\n")
+    }
+    for i in 0..all.len() {
+        let w: view Way = all[i]
         let n = w.points.len()
+        let hue = if d.links[i].fresh { "#36a66b" } else if d.links[i].gone { "#e5484d" } else { "" }
         let (x, y) = w.points[0]
-        out.push("<path class=\"l\" d=\"M${px(x)} ${px(y)}")
+        out.push("<path class=\"l\"${if hue != "" { " style=\"stroke:$hue\"" } else { "" }} d=\"M${px(x)} ${px(y)}")
         for k in 1..n - 1 {
             let r = roundness(w.points, k, 8.0)
             let (ax, ay) = towards(w.points[k], w.points[k - 1], r)
@@ -548,10 +607,10 @@ pub fn svg(d: Diagram) -> str {
             out.push("L${px(ax)} ${px(ay)}Q${px(w.points[k].0)} ${px(w.points[k].1)} ${px(bx)} ${px(by)}")
         }
         out.push("L${px(w.points[n - 1].0)} ${px(w.points[n - 1].1)}\"/>")
-        out.push("<circle class=\"d\" cx=\"${px(w.points[n - 1].0)}\" cy=\"${px(w.points[n - 1].1)}\" r=\"3\"/>\n")
+        out.push("<circle class=\"d\" cx=\"${px(w.points[n - 1].0)}\" cy=\"${px(w.points[n - 1].1)}\" r=\"3\"${if hue != "" { " style=\"fill:$hue\"" } else { "" }}/>\n")
     }
     for n in d.nodes {
-        out.push("<g transform=\"translate(${px(n.x)} ${px(n.y)})\"><title>${safe(if n.schema == "" { n.name.clone() } else { "${n.schema}.${n.name}" })}</title><rect class=\"b\" x=\".5\" y=\".5\" width=\"${px(WIDTH - 1.0)}\" height=\"${px(n.height() - 1.0)}\" rx=\"8\"/><text class=\"n\" x=\"12\" y=\"23\">${safe(fits(if many { "${n.schema}.${n.name}" } else { n.name.clone() }, 28))}</text>")
+        out.push("<g transform=\"translate(${px(n.x)} ${px(n.y)})\"><title>${safe(if n.schema == "" { n.name.clone() } else { "${n.schema}.${n.name}" })}</title><rect class=\"b\" x=\".5\" y=\".5\" width=\"${px(WIDTH - 1.0)}\" height=\"${px(n.height() - 1.0)}\" rx=\"8\"${if state_hue(n) is .Some(hue) { " style=\"stroke:#${hex6(hue)}\"" } else { "" }}/><text class=\"n\" x=\"12\" y=\"23\">${safe(fits(if many { "${n.schema}.${n.name}" } else { n.name.clone() }, if state_word(n) == "" { 28 } else { 20 }))}</text>${if state_hue(n) is .Some(hue) { "<text x=\"224\" y=\"23\" text-anchor=\"end\" font-size=\"11.5\" fill=\"#${hex6(hue)}\">${state_word(n)}</text>" } else { "" }}")
         if n.fields.len() > 0 { out.push("<path class=\"h\" d=\"M0 36H236\"/>") }
         for i in 0..n.fields.len() {
             let f: view Field = n.fields[i]
@@ -559,11 +618,19 @@ pub fn svg(d: Diagram) -> str {
             // As much of the type as fits beside the name.
             let name = fits(f.name, 26)
             let sign = if f.primary || f.linked { 20.0 } else { 0.0 }
-            let kind = bloodql.board.fit(f.kind, 190.0 - bloodql.board.text_width(name, 13.0, 0) - sign, 11.5, 0)
-            out.push("<text class=\"c\" x=\"12\" y=\"${px(y)}\">${safe(name)}</text><text class=\"k\" x=\"224\" y=\"${px(y)}\" text-anchor=\"end\">${safe(kind)}${if f.primary { " PK" } else if f.linked { " FK" } else { "" }}</text>")
+            let kind = bloodql.board.fit(kind_shown(f), 190.0 - bloodql.board.text_width(name, 13.0, 0) - sign, 11.5, 0)
+            out.push("<text class=\"c\" x=\"12\" y=\"${px(y)}\"${if field_hue(n, f) is .Some(hue) { " style=\"fill:#${hex6(hue)}\"" } else { "" }}>${safe(name)}</text><text class=\"k\" x=\"224\" y=\"${px(y)}\" text-anchor=\"end\">${safe(kind)}${if f.primary { " PK" } else if f.linked { " FK" } else { "" }}</text>")
         }
         if n.fields.len() > 0 && n.more > 0 { out.push("<text class=\"k\" x=\"12\" y=\"${px(HEAD + n.fields.len().to_f32() * LINE + 16.5)}\">${n.more} more</text>") }
         out.push("</g>\n")
+    }
+    for r in d.remarks {
+        let .Some((x, y)) = remark_at(d, r) else { continue }
+        let hue = "#${hex6(r.tint.hex())}"
+        out.push("<rect class=\"p\" x=\"${px(x)}\" y=\"${px(y)}\" width=\"200\" height=\"${px(r.height())}\" rx=\"6\"/><rect x=\"${px(x)}\" y=\"${px(y)}\" width=\"200\" height=\"${px(r.height())}\" rx=\"6\" fill=\"$hue\" fill-opacity=\".2\" stroke=\"$hue\" stroke-opacity=\".5\"/>")
+        let lines = remark_lines(r.text)
+        for k in 0..lines.len() { out.push("<text class=\"c\" x=\"${px(x + 12.0)}\" y=\"${px(y + 21.5 + k.to_f32() * REMARK_LINE)}\" font-size=\"12.5\">${safe(lines[k])}</text>") }
+        out.push("\n")
     }
     out.push("</svg>\n")
     out
@@ -572,31 +639,32 @@ pub fn svg(d: Diagram) -> str {
 /// The places somebody chose, one table a line.
 pub fn write_places(d: Diagram) -> str {
     let out = ""
-    for n in d.nodes { out.push("${std.text.replace(n.schema, "\t", " ")}\t${std.text.replace(n.name, "\t", " ")}\t${n.x.to_i64()}\t${n.y.to_i64()}\n") }
+    for n in d.nodes { out.push("${std.text.replace(n.schema, "\t", " ")}\t${std.text.replace(n.name, "\t", " ")}\t${n.x.to_i64()}\t${n.y.to_i64()}${if n.pinned { "\tpin" } else { "" }}\n") }
     out
 }
 
 /// Puts tables where they were. New ones keep the place they were given.
 pub fn read_places(mut d: Diagram, text: str) {
-    let known: std.Map<str, (f32, f32)> = std.Map.new()
+    let known: std.Map<str, (f32, f32, bool)> = std.Map.new()
     for line in std.text.split(text, "\n") {
         let parts = std.text.split(line, "\t")
-        if parts.len() != 4 { continue }
+        if parts.len() != 4 && parts.len() != 5 { continue }
         let x = std.num.parse_i64(parts[2]) catch { _ => continue }
         let y = std.num.parse_i64(parts[3]) catch { _ => continue }
-        known.insert("${parts[0]}\t${parts[1]}", (x.to_f32(), y.to_f32()))
+        known.insert("${parts[0]}\t${parts[1]}", (x.to_f32(), y.to_f32(), parts.len() == 5))
     }
     for i in 0..d.nodes.len() {
-        let (x, y) = known.get("${d.nodes[i].schema}\t${d.nodes[i].name}") catch { _ => continue }
+        let (x, y, pinned) = known.get("${d.nodes[i].schema}\t${d.nodes[i].name}") catch { _ => continue }
         d.nodes[i].x = x
         d.nodes[i].y = y
+        d.nodes[i].pinned = pinned
     }
 }
 
 /// Tables without a chosen place go in a row below the others.
 pub fn place_new(mut d: Diagram, text: str) {
     let known: std.Map<str, bool> = std.Map.new()
-    for line in std.text.split(text, "\n") { let p = std.text.split(line, "\t"); if p.len() == 4 { known.insert("${p[0]}\t${p[1]}", true) } }
+    for line in std.text.split(text, "\n") { let p = std.text.split(line, "\t"); if p.len() == 4 || p.len() == 5 { known.insert("${p[0]}\t${p[1]}", true) } }
     let left = 1.0e9f32
     let low = -1.0e9f32
     let fresh: Vec<u64> = []
@@ -706,6 +774,31 @@ test "MAP-10 a kept view comes back as it was" {
     assert back.len() == 2 && back[0].name == "Billing and more" && back[0].columns == "keys" && back[1].name == "Empty"
     assert back[0].tables == k.tables && back[0].places == k.places && back[0].said == k.said
     assert read_kept("nonsense\ntable\ta\tb\n").len() == 0
+}
+
+test "READER-04 arrows go to the table next to it and reach every one" {
+    let d = Diagram {}
+    for k in 0..6 { let n = table("t$k", 2); n.x = (k % 3).to_f32() * 400.0; n.y = (k / 3).to_f32() * 300.0; d.nodes.push(move n) }
+    assert beside(d, 0, 1.0, 0.0) == .Some(1) && beside(d, 1, 1.0, 0.0) == .Some(2) && beside(d, 2, 1.0, 0.0) == .None
+    assert nearest(d, d.nodes[4].x, d.nodes[4].y) == .Some(4) && nearest(Diagram {}, 0.0, 0.0) == .None
+    assert beside(d, 1, 0.0, 1.0) == .Some(4) && beside(d, 4, 0.0, -1.0) == .Some(1) && beside(d, 5, -1.0, 0.0) == .Some(4)
+    // A schema as large as real ones, with its links, laid out by the app.
+    let all = Diagram {}
+    for i in 0..120 { let n = table("t$i", 2 + i * 7 % 9); n.schema = "s${i / 50}"; all.nodes.push(move n) }
+    for i in 1..90 { all.links.push(Link { from: i, field: 1, to: i / 4, target: 0 }) }
+    arrange(mut all)
+    let seen: Vec<bool> = []
+    for _i in 0..120 { seen.push(false) }
+    seen[0] = true
+    let left: Vec<u64> = [0]
+    let count = 1u64
+    while left.len() > 0 {
+        let at = left.remove(left.len() - 1) catch { _ => 0 }
+        for (dx, dy) in [(1.0f32, 0.0f32), (-1.0f32, 0.0f32), (0.0f32, 1.0f32), (0.0f32, -1.0f32)] {
+            if beside(all, at, dx, dy) is .Some(to) { if !seen[to] { seen[to] = true; count += 1; left.push(to) } }
+        }
+    }
+    assert count == 120
 }
 
 test "MAP-11 the script of a part makes its tables in an order that works" {

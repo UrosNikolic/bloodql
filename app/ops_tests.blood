@@ -1,0 +1,305 @@
+/// The size, care, users and settings pages against real servers.
+namespace bloodql.ops_tests
+
+struct Lab { kind: bloodql.db.Kind, engine: u32, link: str, password: str, database: str }
+
+priv fn servers(database: str) -> Vec<Lab> {
+    let out: Vec<Lab> = []
+    for port in ["56414", "56419"] { out.push(Lab { kind: .Postgres, engine: 0, link: "postgres://postgres:lab-only@127.0.0.1:$port/$database", password: "", database: database.clone() }) }
+    for port in ["56480", "56484", "56490"] { out.push(Lab { kind: .MySql, engine: 3, link: "host='127.0.0.1' port='$port' dbname='$database' user='root' sslmode='disable'", password: "lab-only", database: database.clone() }) }
+    for port in ["56424", "56426"] { out.push(Lab { kind: .ClickHouse, engine: 4, link: "host='127.0.0.1' port='$port' dbname='$database' user='default' sslmode='disable'", password: "lab-only", database: database.clone() }) }
+    out
+}
+
+/// The same server and another user.
+priv fn as_user(l: Lab, name: str, password: str) -> (str, str) {
+    if l.kind == .Postgres { return (std.text.replace(l.link, "postgres:lab-only@", "$name:$password@"), "") }
+    (std.text.replace(std.text.replace(l.link, "user='root'", "user='$name'"), "user='default'", "user='$name'"), password.clone())
+}
+
+priv fn told(session: u64, sql: str) -> (str, Vec<Vec<Option<str>>>) needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, 3, .Plain, 10_000, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait_for(session, 3, 60_000)
+    let rows: Vec<Vec<Option<str>>> = []
+    for k in 0..r.rows { let row: Vec<Option<str>> = []; for i in 0..r.columns.len() { row.push(bloodql.db.cell(r.handle, k, i)) }; rows.push(move row) }
+    bloodql.db.Engines.free(r.handle)
+    (r.failure.message.clone(), rows)
+}
+
+priv fn good(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
+    let (why, rows) = told(session, sql)
+    if why != "" { std.sys.Stdio.eprintln("$sql\n$why") }
+    assert why == ""
+    rows
+}
+
+priv fn only_read(session: u64, work: [bloodql.db.Statement]) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
+    assert bloodql.db.run(session, 4, .Read, 20_000, work)
+    let r = bloodql.db.wait_for(session, 4, 60_000)
+    if r.failure.message != "" { std.sys.Stdio.eprintln("${work[0].sql}\n${r.failure.message}") }
+    assert r.failure.message == ""
+    let rows: Vec<Vec<Option<str>>> = []
+    for k in 0..r.rows { let row: Vec<Option<str>> = []; for i in 0..r.columns.len() { row.push(bloodql.db.cell(r.handle, k, i)) }; rows.push(move row) }
+    bloodql.db.Engines.free(r.handle)
+    rows
+}
+
+priv fn begin(l: Lab) -> u64 needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
+    let first = std.text.replace(std.text.replace(l.link, "/${l.database}", "/postgres"), "dbname='${l.database}'", if l.kind == .MySql { "dbname=''" } else { "dbname='default'" })
+    let a = bloodql.db.Engines.open(l.engine, first, l.password, "", "", "")
+    let _ = good(a, "drop database if exists ${l.database}")
+    let _ = good(a, "create database ${l.database}")
+    bloodql.db.Engines.close(a)
+    bloodql.db.Engines.open(l.engine, l.link, l.password, "", "", "")
+}
+
+priv fn end(l: Lab, s: u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
+    bloodql.db.Engines.close(s)
+    let first = std.text.replace(std.text.replace(l.link, "/${l.database}", "/postgres"), "dbname='${l.database}'", if l.kind == .MySql { "dbname=''" } else { "dbname='default'" })
+    let a = bloodql.db.Engines.open(l.engine, first, l.password, "", "", "")
+    // The session above may take a moment to go.
+    for _i in 0..20 { if told(a, "drop database if exists ${l.database}").0 == "" { break }; std.sys.Clock.sleep(std.time.millis(100)) }
+    bloodql.db.Engines.close(a)
+}
+
+priv fn space_of(kind: bloodql.db.Kind, s: u64) -> bloodql.space.Space needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
+    let rows: Vec<Vec<Option<str>>> = []
+    // Together and only for reading, the way the page asks.
+    let work: Vec<bloodql.db.Statement> = []
+    for sql in bloodql.space.ask(kind) { work.push(bloodql.db.Statement.ours(sql)) }
+    rows = only_read(s, work)
+    bloodql.space.read(kind, rows)
+}
+
+priv fn room_of(all: bloodql.space.Space, name: str) -> bloodql.space.Room { for r in all.tables { if r.name == name { return r.clone() } }; bloodql.space.Room {} }
+
+@tag("lab")
+test "SPACE-01 sizes, dead rows and care on every server" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers("space_test") {
+            let s = begin(l)
+            let kind = l.kind
+            let many = match kind { .Postgres => "select g, repeat('x', 200) from generate_series(1, 20000) g", .MySql => "with recursive g (n) as (select 1 union all select n + 1 from g where n < 20000) select /*+ SET_VAR(cte_max_recursion_depth=30000) */ n, repeat('x', 200) from g", _ => "select number, randomPrintableASCII(200) from numbers(20000)" }
+            let _ = good(s, if kind == .ClickHouse { "create table big (id Int64, t String, index seen t type bloom_filter granularity 1) engine = MergeTree order by id" } else { "create table big (id int primary key, t varchar(300))" })
+            if kind != .ClickHouse { let _ = good(s, "create index seen on big (t)") }
+            let _ = good(s, "create table small (id ${if kind == .ClickHouse { "Int64" } else { "int primary key" }})${if kind == .ClickHouse { " engine = MergeTree order by id" } else { "" }}")
+            let _ = good(s, "insert into small values (1)")
+            if kind == .ClickHouse { let _ = good(s, "system stop merges big") }
+            let times: u64 = if kind == .ClickHouse { 3 } else { 1 }
+            for _k in 0..times { let _ = good(s, "insert into big $many") }
+            if kind != .ClickHouse { let _ = good(s, if kind == .MySql { "analyze table big" } else { "analyze big" }) }
+            let all = space_of(kind, s)
+            let big = room_of(all, "big")
+            // Rows of 200 letters that repeat are packed in ClickHouse, and random ones are not.
+            assert big.data > 2_000_000 && big.indexes > 1000 && (big.rows ?? 0) > 15_000
+            assert room_of(all, "small").all() < big.all()
+            assert bloodql.space.ranked(all.tables, .Size, "").len() == all.tables.len() && all.tables[bloodql.space.ranked(all.tables, .Size, "")[0]].name == "big"
+            assert bloodql.space.ranked(all.tables, .Size, "sma").len() == 1
+            let here = 0u64
+            for p in all.places { if p.here { here += 1; assert p.name == "space_test" && (p.bytes ?? 0) > 2_000_000 } }
+            assert here == 1
+            if kind == .ClickHouse { assert big.loose == .Some(3) }
+            // Its pieces, the way the page asks for them.
+            assert bloodql.db.run(s, 4, .Read, 0, [bloodql.db.Statement { sql: bloodql.space.pieces(kind), values: [.Some(big.schema.clone()), .Some("big")] }])
+            let r = bloodql.db.wait_for(s, 4, 30_000)
+            if r.failure.message != "" { std.sys.Stdio.eprintln(r.failure.message) }
+            assert r.status == .Ok && r.rows == 2
+            bloodql.db.Engines.free(r.handle)
+            // Half of the rows go, and the care gives their room back.
+            if kind == .Postgres {
+                let _ = good(s, "delete from big where id > 5000")
+            } else if kind == .MySql { let _ = good(s, "delete from big where id > 5000") }
+            let path = "${bloodql.catalog.name_in(kind, big.schema)}.${bloodql.catalog.name_in(kind, "big")}"
+            if kind == .ClickHouse { let _ = good(s, "system start merges big") }
+            for one in bloodql.care.list(kind, path) {
+                let (said, bad) = bloodql.care.outcome(kind, one.key, good(s, one.sql))
+                if bad { std.sys.Stdio.eprintln("${one.key} $said") }
+                assert !bad
+            }
+            // PostgreSQL 14 hears of what was done a moment later.
+            let after = room_of(space_of(kind, s), "big")
+            for _i in 0..30 { if kind != .Postgres || after.cleaned is .Some(_) && after.counted is .Some(_) { break }; std.sys.Clock.sleep(std.time.millis(100)); after = room_of(space_of(kind, s), "big") }
+            std.sys.Stdio.eprintln("${l.link[0..46]} ${big.all()} bytes and then ${after.all()}")
+            if kind == .ClickHouse { assert after.loose == .Some(1) } else { assert after.all() < big.all() / 2 }
+            if kind == .Postgres { assert after.cleaned is .Some(_) && after.counted is .Some(_) }
+            end(l, s)
+        }
+    }
+}
+
+@tag("lab")
+test "PEOPLE-01 rights are told as they are and changed on every server" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live, std.sys.Random.Fixed } {
+        for l in servers("people_test") {
+            let s = begin(l)
+            let kind = l.kind
+            let schema = if kind == .Postgres { "public" } else { "people_test" }
+            for t in ["orders", "notes"] { let _ = good(s, "create table $t (id ${if kind == .ClickHouse { "Int64) engine = MergeTree order by id" } else { "int primary key)" }}") }
+            let _ = good(s, "insert into orders values (1)")
+            let (anna, staff) = if kind == .MySql { ("ops \"anna\"@%", "ops_staff@%") } else { ("ops \"anna\"", "ops_staff") }
+            for who in [anna.clone(), staff.clone()] { let _ = told(s, "drop ${if kind == .Postgres || who == staff { "role" } else { "user" }} ${bloodql.people.called(kind, who)}") }
+            for sql in bloodql.people.create(kind, staff, "") { let _ = good(s, sql) }
+            let secret = bloodql.people.sealed(kind, "it's \\ hers")
+            assert kind == .MySql || !std.text.contains(secret, "hers")
+            for sql in bloodql.people.create(kind, anna, secret) { let _ = good(s, sql) }
+            let _ = good(s, bloodql.people.join(kind, anna, staff, true))
+            if kind == .MySql { let _ = good(s, "set default role all to ${bloodql.people.called(kind, anna)}") }
+            if kind == .Postgres { let _ = good(s, bloodql.people.enter(staff, schema)) }
+            let _ = good(s, bloodql.people.give(kind, staff, schema, "", .Read, true))
+            let _ = good(s, bloodql.people.give(kind, anna, schema, "orders", .Add, true))
+            let _ = good(s, bloodql.people.give(kind, anna, schema, "orders", .Delete, true))
+            let _ = good(s, bloodql.people.give(kind, anna, schema, "orders", .Delete, false))
+            let all = bloodql.people.read_people(only_read(s, [bloodql.db.Statement.ours(bloodql.people.everybody(kind))]))
+            let her = Option<bloodql.people.Person>.None
+            for p in all { if p.key() == anna { her = .Some(p.clone()) }; if p.key() == staff { assert !p.signs_in } }
+            let .Some(p) = her else { assert false; return }
+            assert p.signs_in && !p.admin && !p.fixed && p.groups.len() == 1 && p.groups[0] == staff
+            let names = bloodql.people.circle(all, anna)
+            assert names.len() == 2
+            let has = bloodql.people.read_rights(only_read(s, [bloodql.db.Statement.ours(bloodql.people.rights(kind, names))]))
+            let hold = bloodql.people.holds(kind, has, p, schema, "orders", .Read)
+            assert hold == .Through(staff.clone())
+            assert bloodql.people.holds(kind, has, p, schema, "orders", .Add) == .Here
+            assert bloodql.people.holds(kind, has, p, schema, "orders", .Delete) == .No && bloodql.people.holds(kind, has, p, schema, "notes", .Add) == .No
+            // And it is so when she signs in.
+            let (link, password) = as_user(l, if kind == .Postgres { "ops%20%22anna%22" } else { "ops \"anna\"" }, if kind == .Postgres { "it%27s%20%5C%20hers" } else { "it's \\ hers" })
+            let t = bloodql.db.Engines.open(l.engine, link, password, "", "", "")
+            let _ = good(t, "select * from orders")
+            let _ = good(t, "insert into orders values (2)")
+            assert told(t, "insert into notes values (2)").0 != "" && told(t, if kind == .ClickHouse { "alter table orders delete where id = 1" } else { "delete from orders" }).0 != ""
+            bloodql.db.Engines.close(t)
+            for who in [anna.clone(), staff.clone()] {
+                let one = bloodql.people.Person { name: "" }
+                for q in all { if q.key() == who { one = q.clone() } }
+                if kind == .Postgres { let _ = good(s, "drop owned by ${bloodql.people.called(kind, who)}") }
+                let _ = good(s, bloodql.people.drop(kind, one))
+            }
+            end(l, s)
+        }
+    }
+}
+
+@tag("lab")
+test "DIALS-01 every server tells its settings, and what is changed is told as changed" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers(".") {
+            let link = if l.kind == .Postgres { std.text.replace(l.link, "/.", "/postgres") } else { std.text.replace(l.link, "dbname='.'", if l.kind == .MySql { "dbname=''" } else { "dbname='default'" }) }
+            let s = bloodql.db.Engines.open(l.engine, link, l.password, "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let all = bloodql.dials.read(l.kind, only_read(s, [bloodql.db.Statement.ours(bloodql.dials.ask(l.kind))]))
+            assert all.len() > 300
+            let (told_of, changed) = (0u64, 0u64)
+            for d in all {
+                if d.about != "" { told_of += 1 }
+                if d.changed { changed += 1; if d.usual == .Some(d.value.clone()) { std.sys.Stdio.eprintln("${d.name} is ${d.value} and counts as changed") }; assert d.usual != .Some(d.value.clone()) } else if l.kind == .MySql && d.usual is .None { assert false }
+            }
+            std.sys.Stdio.eprintln("${l.link[0..20]} ${all.len()} settings, $told_of with words, $changed changed")
+            assert told_of > (if l.kind == .MySql { 30 } else { all.len() * 9 / 10 })
+            // Fewer than somebody would read, and never none on a server that was set up.
+            assert changed > 0 && changed < 80
+            assert bloodql.dials.shown(all, "", false).len() == changed || l.kind == .Postgres
+            let key = match l.kind { .Postgres => "work_mem", .MySql => "max_connections", _ => "max_connections" }
+            let found = bloodql.dials.shown(all, key, false)
+            assert found.len() > 0 && all[found[0]].name == key && all[found[0]].usual is .Some(_)
+        }
+    }
+}
+
+/// What came as channel and text, waited for until there are enough.
+priv fn news(session: u64, enough: u64) -> Vec<(str, str, str)> needs { bloodql.db.Engines, std.sys.Clock } {
+    let out: Vec<(str, str, str)> = []
+    for _i in 0..50 {
+        for one in bloodql.db.said(session) {
+            assert one.level == .News
+            let p = std.text.split(one.text, "\u{1f}")
+            out.push((p[0].clone(), p[1].clone(), one.text[p[0].len() + p[1].len() + 2..one.text.len()].clone()))
+        }
+        if out.len() >= enough { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    out
+}
+
+test "NEWS-01 notifications arrive as they are sent and listening stops cleanly" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Stdio = std.sys.SystemStdio } {
+        for l in servers("news_test") {
+            if l.kind != .Postgres { continue }
+            let other = begin(l)
+            let _ = good(other, "select 1")
+            let s = bloodql.db.Engines.open(l.engine, l.link, l.password, "", "", "")
+            bloodql.db.Engines.listen(s, 1)
+            assert bloodql.db.run(s, 10, .Hear, 1, [bloodql.db.Statement.ours("unlisten *"), bloodql.db.Statement.ours("listen orders"), bloodql.db.Statement.ours("listen ${bloodql.catalog.name_in(.Postgres, "New Orders")}")])
+            // It takes a moment until the server knows, and what is sent before that is lost.
+            let first: Vec<(str, str, str)> = []
+            for _i in 0..50 { let _ = good(other, "select pg_notify('orders', 'one\ntwo')"); first = news(s, 1); if first.len() > 0 { break } }
+            assert first.len() > 0 && first[0].0 == "orders" && first[0].2 == "one\ntwo"
+            assert first[0].1 == (good(other, "select pg_backend_pid()")[0][0].clone() ?? "")
+            let _ = good(other, "notify \"New Orders\"")
+            let bare = news(s, 1)
+            assert bare.len() == 1 && bare[0].0 == "New Orders" && bare[0].2 == ""
+            let _ = good(other, "select pg_notify('orders', i::text) from generate_series(1, 300) i")
+            let many = news(s, 300)
+            assert many.len() == 300
+            for i in 0..300u64 { assert many[i].2 == "${i + 1}" }
+            // The channels change ten times in a row, and every time what was asked for last holds.
+            for k in 0..10u64 {
+                bloodql.db.Engines.cancel(s, 10 + k)
+                assert bloodql.db.run(s, 11 + k, .Hear, 1, [bloodql.db.Statement.ours("unlisten *"), bloodql.db.Statement.ours("listen c$k")])
+                let ended = bloodql.db.wait_for(s, 10 + k, 5000)
+                assert ended.status == .Stopped
+                let came = false
+                for _i in 0..50 {
+                    let _ = good(other, "select pg_notify('c$k', 'x')")
+                    for one in news(s, 1) { if one.0 == "c$k" { came = true } }
+                    if came { break }
+                }
+                assert came
+                // From here on the server knows, so nothing comes from what was listened to before.
+                let _ = good(other, "select pg_notify('orders', 'late')")
+                let _ = good(other, "select pg_notify('c$k', 'last')")
+                let last = false
+                for _i in 0..50 {
+                    for one in news(s, 1) { assert one.0 == "c$k"; if one.2 == "last" { last = true } }
+                    if last { break }
+                }
+                assert last
+            }
+            bloodql.db.Engines.cancel(s, 20)
+            assert bloodql.db.wait_for(s, 20, 5000).status == .Stopped
+            assert good(s, "select 41 + 1")[0][0] == .Some("42")
+            // A server that goes away is told, and not taken for a stop.
+            assert bloodql.db.run(s, 30, .Hear, 1, [bloodql.db.Statement.ours("listen orders")])
+            std.sys.Clock.sleep(std.time.millis(300))
+            // Its answer is not waited for, since waiting for one session lets go of what another one says.
+            assert bloodql.db.run(other, 9_000, .Whole, 1, [bloodql.db.Statement.ours("select pg_terminate_backend(pid) from pg_stat_activity where datname = 'news_test' and pid <> pg_backend_pid()")])
+            assert bloodql.db.wait_for(s, 30, 5000).status == .Lost
+            bloodql.db.Engines.close(s)
+            end(l, other)
+        }
+    }
+}
+
+priv fn lists_place(name: str, all: bloodql.space.Space) -> bool { for p in all.places { if p.name == name { return true } }; false }
+
+@tag("lab")
+test "PLACES-01 a database is made, renamed and deleted on every server" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers("places_test") {
+            let s = begin(l)
+            let kind = l.kind
+            let (first, second) = ("places \"one\"_test".clone(), "places two_test".clone())
+            for one in [first.clone(), second.clone()] { let _ = told(s, bloodql.databases.drop(kind, one)) }
+            let _ = good(s, bloodql.databases.create(kind, first))
+            assert lists_place(first, space_of(kind, s))
+            assert bloodql.databases.wrong(kind, first, space_of(kind, s).places) != ""
+            if bloodql.databases.renames(kind) {
+                let _ = good(s, bloodql.databases.rename(kind, first, second))
+                assert lists_place(second, space_of(kind, s)) && !lists_place(first, space_of(kind, s))
+            }
+            let last = if bloodql.databases.renames(kind) { second.clone() } else { first.clone() }
+            let _ = good(s, bloodql.databases.drop(kind, last))
+            assert !lists_place(last, space_of(kind, s))
+            end(l, s)
+        }
+    }
+}

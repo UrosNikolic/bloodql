@@ -32,6 +32,8 @@ pub struct Job {
     back: Option<Rescue> = .None
     /// For several tables that go to another database, one after the other.
     trek: Option<Trek> = .None
+    /// For what is done to keep a table healthy.
+    care: Option<Caring> = .None
 }
 
 /// Something that ran longer than this is told by the system too, since nobody watches it that long.
@@ -71,6 +73,7 @@ fn job_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.E
     for i in 0..s.jobs.len() {
         if s.jobs[i].ticket != done.ticket || s.jobs[i].session != done.session || (s.jobs[i].state != .Going && s.jobs[i].state != .Stopping) { continue }
         if s.jobs[i].trek is .Some(_) { trek_came(mut s, i, done); return true }
+        if s.jobs[i].care is .Some(_) { cared(mut s, i, done); return true }
         if done.session != 0 { bloodql.db.Engines.close(done.session) }
         if s.jobs[i].reads != 0 { bloodql.db.Engines.cancel(s.jobs[i].reads, s.jobs[i].ticket - 1); bloodql.db.Engines.close(s.jobs[i].reads); s.jobs[i].reads = 0 }
         s.jobs[i].micros = done.micros
@@ -114,6 +117,7 @@ fn unfinished(s: State) -> str {
     for j in s.jobs { if j.state == .Going || j.state == .Stopping {
         if j.back is .Some(h) { return "${if h.restore { "A restore" } else { "A backup" }} is not finished. Quit again to stop it." }
         if j.trek is .Some(_) { return "A copy is not finished. Quit again to stop it." }
+        if j.care is .Some(w) { return "${w.care.name} is not finished. Quit again to stop it." }
         if j.load is .Some(w) { return "${if w.copy is .Some(_) { "A copy" } else { "An import" }} is not finished. Quit again to stop it." }
     } }
     "An export is not finished. Quit again to stop it."
@@ -126,7 +130,7 @@ fn end_jobs(s: State) needs { bloodql.db.Engines, std.sys.Fs } {
         if j.session != 0 { bloodql.db.Engines.cancel(j.session, j.ticket) }
         if j.reads != 0 { bloodql.db.Engines.cancel(j.reads, j.ticket - 1) }
         // A file that comes in is somebody's own, and nothing beside it is touched.
-        if j.load is .None && j.trek is .None && (match j.back { .Some(h) => !h.restore && !bloodql.backup.on_server(h.c.kind), .None => true }) { std.sys.Fs.remove("${j.path}.part") catch { _ => () } }
+        if j.load is .None && j.trek is .None && j.care is .None && (match j.back { .Some(h) => !h.restore && !bloodql.backup.on_server(h.c.kind), .None => true }) { std.sys.Fs.remove("${j.path}.part") catch { _ => () } }
     }
 }
 
@@ -155,6 +159,7 @@ fn last_part(path: str) -> str { let parts = std.text.split(path, "/"); parts[pa
 
 fn job_title(j: Job) -> str {
     if j.trek is .Some(w) { return trek_title(j, w) }
+    if j.care is .Some(w) { return care_title(j, w) }
     if j.back is .Some(h) { return held_title(j, h) }
     if j.load is .Some(w) { return load_title(j, w) }
     match j.state { .Going => "Exporting ${j.name}", .Stopping => "Stopping", .Done => last_part(j.path), .Failed => "${j.name} was not exported" }
@@ -162,6 +167,7 @@ fn job_title(j: Job) -> str {
 
 fn job_words(j: Job) -> str {
     if j.trek is .Some(w) { return trek_words(j, w) }
+    if j.care is .Some(w) { return care_words(j, w) }
     if j.back is .Some(h) { return held_words(j, h) }
     if j.load is .Some(w) { return load_words(j, w) }
     if j.state == .Failed { return j.note.clone() }
@@ -202,12 +208,12 @@ fn job_cards(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             let id = j.id
             let going = j.state == .Going || j.state == .Stopping
             v.col_at("job", id, ui.Box { w: fixed(340.0), h: .Hug, style: box }) { mut v =>
-                v.on_click(.Nothing)
+                v.on_click(.Nothing); v.pointer_only()
                 v.row("head", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets { left: 14.0, top: 11.0, right: 9.0, bottom: if j.state == .Done { 8.0 } else { 13.0 } } }) { mut v =>
                     v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                         line(mut v, "title", bloodql.board.fit(job_title(j), 270.0, 13.0, 1), name)
                         v.text_box("about", job_words(j), .Fill, .Hug, if j.state == .Failed { red } else { quiet })
-                        if j.state == .Done && j.load is .None && j.trek is .None && (match j.back { .Some(h) => !h.restore && !bloodql.backup.on_server(h.c.kind), .None => true }) { line(mut v, "folder", bloodql.board.fit(short_path(bloodql.store.parent(j.path), s.home), 290.0, 12.5, 1), quiet) }
+                        if j.state == .Done && j.load is .None && j.trek is .None && j.care is .None && (match j.back { .Some(h) => !h.restore && !bloodql.backup.on_server(h.c.kind), .None => true }) { line(mut v, "folder", bloodql.board.fit(short_path(bloodql.store.parent(j.path), s.home), 290.0, 12.5, 1), quiet) }
                         if j.state == .Done && j.note != "" { v.text_box("note", j.note, .Fill, .Hug, quiet) }
                     }
                     if j.session != 0 || !going { v.row("close", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
@@ -215,7 +221,7 @@ fn job_cards(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         bloodql.icons.draw(mut v, "icon", if going { .Stop } else { .Close }, 12.0, t.mid)
                     } }
                 }
-                if j.trek is .Some(w) { trek_does(s, j, w, t, mut v) } else if j.back is .Some(h) { held_does(s, j, h, t, mut v) } else if j.load is .Some(w) { load_does(s, j, w, t, mut v) } else if j.state == .Done {
+                if j.trek is .Some(w) { trek_does(s, j, w, t, mut v) } else if j.back is .Some(h) { held_does(s, j, h, t, mut v) } else if j.load is .Some(w) { load_does(s, j, w, t, mut v) } else if j.state == .Done && j.care is .None {
                     v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
                         card_button(mut v, t, "show", "Show the file", .JobShow(id))
                         card_button(mut v, t, "copy", "Copy path", .JobPath(id))

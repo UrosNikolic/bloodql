@@ -1,0 +1,373 @@
+/// Groups and notes in the diagram. They are kept with it, or with the view that is open.
+namespace bloodql
+
+enum NoteDo { Group, Name(u64), New(i64, i64), Edit(u64), Typed(ui.FieldChange), Focus, Keep, Paint(bool, u64, bloodql.connection.Tint), Drop(bool, u64), Pick(u64), Gather(u64), Into(u64, u64), Out(u64) }
+
+/// What is being typed, the name of a group or a note.
+struct Pen { note: bool, at: u64, fresh: bool = false, text: ui.TextField = ui.TextField {} }
+
+pub fn marked_file(folder: str, id: str) -> str { "$folder/remarks/$id.tsv" }
+
+fn remarks_file(s: State) -> str { let id = kept_under(s); if id == "" { "" } else { marked_file(s.folder, id) } }
+
+/// An agent may have added a group or a note. Its tables come together, unless somebody has the diagram in hand.
+fn remarks_changed(mut s: State) needs { std.sys.Fs } {
+    if s.map.only || s.pen is .Some(_) || remarks_file(s) == "" || !(std.sys.Fs.exists(remarks_file(s)) catch { _ => false }) { return }
+    let was = remarks_now(s)
+    let next = std.sys.Fs.read_text(remarks_file(s)) catch { _ => return }
+    if next == was { return }
+    let before = s.map.d.groups.len()
+    remarks_read(mut s)
+    if remarks_now(s) == was { return }
+    for g in before..s.map.d.groups.len() { bring_together(mut s, g) }
+    if bloodql.diagram.settle_new(mut s.map.d) { remarks_keep(mut s) }
+    tell(mut s, "An agent marked the diagram")
+}
+
+/// The groups and notes of the whole diagram. A view that was kept has its own.
+fn remarks_read(mut s: State) needs { std.sys.Fs } {
+    s.pen = .None
+    let (groups, remarks) = bloodql.diagram.read_remarks(if remarks_file(s) == "" { "" } else { std.sys.Fs.read_text(remarks_file(s)) catch { _ => "" } })
+    s.map.d.groups = move groups
+    s.map.d.remarks = move remarks
+}
+
+fn remarks_now(s: State) -> str { bloodql.diagram.write_remarks(s.map.d.groups, s.map.d.remarks) }
+
+fn remarks_keep(mut s: State) needs { std.sys.Fs } {
+    if s.map.view_name != "" { keep_view(mut s, s.map.view_name.clone()); return }
+    if remarks_file(s) == "" { return }
+    bloodql.store.make_folder("${s.folder}/remarks")
+    std.sys.Fs.write_atomic(remarks_file(s), remarks_now(s)) catch { _ => tell(mut s, "This could not be saved") }
+}
+
+/// Puts groups, notes and tables back.
+fn remarks_back(mut s: State, was: (str, str)) needs { std.sys.Fs } {
+    let (groups, remarks) = bloodql.diagram.read_remarks(was.0)
+    s.map.d.groups = move groups
+    s.map.d.remarks = move remarks
+    s.pen = .None
+    places_back(mut s, was.1)
+    remarks_keep(mut s)
+}
+
+priv fn noted(mut s: State, text: str, was: (str, str)) needs { std.sys.Fs } {
+    remarks_keep(mut s)
+    say_gone(mut s, text, [])
+    if s.undone.take() is .Some(u) { let one = u; one.remarks = .Some((was.0.clone(), was.1.clone())); s.undone = .Some(move one) }
+}
+
+/// The name of a group on screen: left, top, how wide and how high. The ground around its tables has it on top.
+fn group_title(s: State, owner: [Option<u64>], g: u64) -> Option<(f32, f32, f32, f32, bloodql.diagram.Ground)> {
+    let b = bloodql.diagram.ground_of(s.map.d, owner, g) ?? return .None
+    let z = s.map.z
+    if b.clear {
+        let side = std.num.max<f32>(bloodql.diagram.GROUP_SIDE * z, 8.0)
+        let head = std.num.max<f32>(bloodql.diagram.GROUP_HEAD * z, 28.0)
+        return .Some((b.left * z + s.map.x - side, b.top * z + s.map.y - head, (b.right - b.left) * z + side * 2.0, head, b))
+    }
+    let n: view bloodql.diagram.Node = s.map.d.nodes[b.first]
+    .Some((n.x * z + s.map.x, n.y * z + s.map.y - 17.0, bloodql.diagram.WIDTH * z, 16.0, b))
+}
+
+fn title_at(s: State, x: f32, y: f32) -> Option<u64> {
+    if s.map.d.groups.len() == 0 { return .None }
+    let owner = bloodql.diagram.owners(s.map.d)
+    for g in 0..s.map.d.groups.len() {
+        if group_title(s, owner, g) is .Some((left, top, w, h, _)) { if x >= left && x < left + w && y >= top && y < top + h { return .Some(g) } }
+    }
+    .None
+}
+
+/// The note at a place on screen, the one drawn last first.
+fn remark_under(s: State, x: f32, y: f32) -> Option<u64> {
+    let count = s.map.d.remarks.len()
+    let (at_x, at_y) = ((x - s.map.x) / s.map.z, (y - s.map.y) / s.map.z)
+    for k in 0..count {
+        let i = count - 1 - k
+        if bloodql.diagram.remark_at(s.map.d, s.map.d.remarks[i]) is .Some((left, top)) { if at_x >= left && at_x < left + bloodql.diagram.REMARK_W && at_y >= top && at_y < top + s.map.d.remarks[i].height() { return .Some(i) } }
+    }
+    .None
+}
+
+/// Moves what is held, the tables of a group or a note.
+fn remark_drag(mut s: State, held: Hold, dx: f32, dy: f32) {
+    match held {
+        .Group(g) => {
+            let owner = bloodql.diagram.owners(s.map.d)
+            let moved: Vec<bool> = []
+            for i in 0..s.map.d.nodes.len() { let yes = owner[i] == .Some(g); moved.push(yes); if yes { s.map.d.nodes[i].x += dx; s.map.d.nodes[i].y += dy } }
+            bloodql.diagram.ways_again(s.map.d, mut s.map.ways, moved)
+        }
+        .Remark(i) => if i < s.map.d.remarks.len() { s.map.d.remarks[i].dx += dx; s.map.d.remarks[i].dy += dy }
+        _ => ()
+    }
+}
+
+fn remark_dropped(mut s: State, held: Hold) needs { std.sys.Fs } {
+    if held is .Remark(i) {
+        if i >= s.map.d.remarks.len() { return }
+        let one = s.map.d.remarks[i].clone()
+        let .Some((x, y)) = bloodql.diagram.remark_at(s.map.d, one) else { return }
+        bloodql.diagram.hang(s.map.d, mut one, x, y)
+        s.map.d.remarks[i] = move one
+        remarks_keep(mut s)
+        return
+    }
+    s.map.ways = bloodql.diagram.ways(s.map.d)
+    keep_places(mut s)
+}
+
+priv fn pen_open(mut s: State, note: bool, at: u64, fresh: bool, mut c: ui.Cmds<Msg>) {
+    let p = Pen { note, at, fresh }
+    p.text.set(if note { s.map.d.remarks[at].text } else { s.map.d.groups[at].name })
+    if !note { p.text.select_all() }
+    s.quill = .None
+    s.pen = .Some(move p)
+    c.after(std.time.Duration { ns: 0 }, .Scribe(.Focus))
+}
+
+/// Keeps what was typed. A note without words goes away again.
+fn pen_done(mut s: State) needs { std.sys.Fs } {
+    let .Some(p) = s.pen.take() else { return }
+    let text = std.text.trim(p.text.value).clone()
+    if p.note {
+        if p.at >= s.map.d.remarks.len() { return }
+        if text == "" { let _ = s.map.d.remarks.remove(p.at) catch { _ => return } } else { s.map.d.remarks[p.at].text = text }
+    } else if p.at < s.map.d.groups.len() && text != "" { s.map.d.groups[p.at].name = bloodql.diagram.flat(text) }
+    remarks_keep(mut s)
+}
+
+/// A table is in one group at most, and a group without tables is none.
+priv fn out_of_groups(mut s: State, key: str) {
+    let left: Vec<bloodql.diagram.Group> = []
+    for g in s.map.d.groups {
+        let one = g.clone()
+        one.tables = []
+        for k in g.tables { if k != key { one.tables.push(k.clone()) } }
+        left.push(move one)
+    }
+    s.map.d.groups = move left
+}
+
+priv fn without_empty(mut s: State) {
+    let left: Vec<bloodql.diagram.Group> = []
+    for g in s.map.d.groups { if g.tables.len() > 0 { left.push(g.clone()) } }
+    s.map.d.groups = move left
+}
+
+priv fn key_of(s: State, table: u64) -> str { if table < s.has.objects.len() { table_key(s.has.objects[table].schema, s.has.objects[table].name) } else { "" } }
+
+/// The group a table is in.
+fn group_of(s: State, table: u64) -> Option<u64> {
+    let key = key_of(s, table)
+    for g in 0..s.map.d.groups.len() { for k in s.map.d.groups[g].tables { if k == key { return .Some(g) } } }
+    .None
+}
+
+/// Every new group gets the next colour.
+priv fn next_tint(s: State) -> bloodql.connection.Tint { [bloodql.connection.Tint.Blue, .Green, .Orange, .Purple, .Teal, .Pink, .Red, .Yellow][s.map.d.groups.len() % 8] }
+
+fn note_do(mut s: State, move what: NoteDo, mut c: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    s.pop = .None
+    if !s.map.loaded { return }
+    let was = (remarks_now(s), bloodql.diagram.write_places(s.map.d))
+    match move what {
+        .Group => {
+            let keys: Vec<str> = []
+            for n in s.map.d.nodes { let k = table_key(n.schema, n.name); if is_ticked(s, k) { keys.push(move k) } }
+            if keys.len() == 0 { return }
+            pen_done(mut s)
+            let g = bloodql.diagram.Group { name: "Group ${s.map.d.groups.len() + 1}", tint: next_tint(s) }
+            for k in keys { out_of_groups(mut s, k) }
+            without_empty(mut s)
+            let count = keys.len()
+            g.tables = move keys
+            s.map.d.groups.push(move g)
+            let at = s.map.d.groups.len() - 1
+            if !s.map.only { s.map.ticks = std.Map.new() }
+            bring_together(mut s, at)
+            noted(mut s, "Grouped ${how_many(count, "table", "tables")}", was)
+            pen_open(mut s, false, at, true, mut c)
+        }
+        .Name(g) => if g < s.map.d.groups.len() { pen_open(mut s, false, g, false, mut c) }
+        .New(x, y) => {
+            pen_done(mut s)
+            s.undone = .None
+            let r = bloodql.diagram.Remark { text: "" }
+            bloodql.diagram.hang(s.map.d, mut r, x.to_f32(), y.to_f32())
+            s.map.d.remarks.push(move r)
+            pen_open(mut s, true, s.map.d.remarks.len() - 1, true, mut c)
+        }
+        .Edit(i) => if i < s.map.d.remarks.len() { pen_open(mut s, true, i, false, mut c) }
+        .Typed(change) => if s.pen is .Some(old) { let p = old.clone(); let _ = p.text.apply_change(change); s.pen = .Some(move p) }
+        .Focus => c.focus(ui.key("root").child("app").child("main").child("content").child("map").child("space").child("pen").child("line").child("it").child("text"))
+        .Keep => pen_done(mut s)
+        .Paint(note, i, tint) => {
+            if note { if i < s.map.d.remarks.len() { s.map.d.remarks[i].tint = tint } } else if i < s.map.d.groups.len() { s.map.d.groups[i].tint = tint }
+            remarks_keep(mut s)
+        }
+        .Drop(note, i) => {
+            s.pen = .None
+            if note {
+                let _ = s.map.d.remarks.remove(i) catch { _ => return }
+                noted(mut s, "Deleted the note", was)
+            } else {
+                let one = s.map.d.groups.remove(i) catch { _ => return }
+                noted(mut s, "${bloodql.grid.start(one.name, 40)} is no group now", was)
+            }
+        }
+        .Pick(g) => group_pick(mut s, g)
+        .Gather(g) => {
+            if g >= s.map.d.groups.len() { return }
+            bring_together(mut s, g)
+            noted(mut s, "Brought together", was)
+        }
+        .Into(table, g) => {
+            let key = key_of(s, table)
+            if key == "" || g >= s.map.d.groups.len() { return }
+            let name = s.map.d.groups[g].name.clone()
+            out_of_groups(mut s, key)
+            s.map.d.groups[g].tables.push(move key)
+            bring_together(mut s, g)
+            without_empty(mut s)
+            noted(mut s, "Added to ${bloodql.grid.start(name, 40)}", was)
+        }
+        .Out(table) => {
+            out_of_groups(mut s, key_of(s, table))
+            without_empty(mut s)
+            noted(mut s, "Taken out of the group", was)
+        }
+    }
+}
+
+/// Selects the tables of a group.
+fn group_pick(mut s: State, g: u64) needs { std.sys.Fs } {
+    if g >= s.map.d.groups.len() || s.map.only { return }
+    s.map.ticks = std.Map.new()
+    for k in s.map.d.groups[g].tables.clone() { tick(mut s, k, true) }
+    ticks_changed(mut s)
+}
+
+/// Leaves what was being typed. A new note goes away with it.
+fn pen_left(mut s: State) {
+    let .Some(p) = s.pen.take() else { return }
+    if p.note && p.fresh { let _ = s.map.d.remarks.remove(p.at) catch { _ => return } }
+}
+
+/// Tables with others among them have no ground of their own, so they move next to each other.
+priv fn bring_together(mut s: State, g: u64) needs { std.sys.Fs } {
+    let .Some(b) = bloodql.diagram.ground_of(s.map.d, bloodql.diagram.owners(s.map.d), g) else { return }
+    if b.clear { return }
+    bloodql.diagram.gather(mut s.map.d, g)
+    s.map.ways = bloodql.diagram.ways(s.map.d)
+    keep_places(mut s)
+    let .Some(n) = bloodql.diagram.ground_of(s.map.d, bloodql.diagram.owners(s.map.d), g) else { return }
+    let room = map_size(s)
+    let z = goal(s).z
+    let (x, y) = (n.left * z + s.map.x, n.top * z + s.map.y)
+    if x < 20.0 || n.right * z + s.map.x > room.w - 20.0 || y < bars_h(s) + 40.0 || n.bottom * z + s.map.y > room.h - 60.0 { glide(mut s, z, room.w / 2.0 - (n.left + n.right) / 2.0 * z, std.num.max<f32>(bars_h(s) + 50.0 - n.top * z, bars_h(s) + (room.h - bars_h(s)) / 2.0 - (n.top + n.bottom) / 2.0 * z)) }
+}
+
+/// The colour that the head of a grouped table gets.
+fn group_shade(t: bloodql.theme.Theme, under: ui.Color, tint: bloodql.connection.Tint, much: f32) -> ui.Color { ui.Color.over_srgb(under, tint_ink(tint, t), much) }
+
+/// The ground under the tables of each group.
+fn grounds(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    if s.map.d.groups.len() == 0 { return }
+    let owner = bloodql.diagram.owners(s.map.d)
+    let z = s.map.z
+    for g in 0..s.map.d.groups.len() {
+        let .Some((x, y, w, head, b)) = group_title(s, owner, g) else { continue }
+        let h = (b.bottom - b.top) * z + head + std.num.max<f32>(bloodql.diagram.GROUP_SIDE * z, 8.0)
+        if !b.clear || x > room.w || y > room.h || x + w < 0.0 || y + h < 0.0 { continue }
+        let tint = s.map.d.groups[g].tint
+        let look = v.style(ui.Style { bg: .Some(group_shade(t, t.bg, tint, 0.08)), border: .Some(group_shade(t, t.bg, tint, 0.4)), border_w: 1.0, radius: 10.0, cursor: .Some(.Pointer) })
+        let x0 = std.num.max<f32>(x, -40.0)
+        let y0 = std.num.max<f32>(y, -40.0)
+        let w0 = std.num.min<f32>(x + w, room.w + 40.0) - x0
+        let h0 = std.num.min<f32>(y + h, room.h + 40.0) - y0
+        v.col_at("ground", g, down_to(y0, h0)) { mut v => v.row("line", along_to(x0, w0, h0)) { mut v => v.rect("it", ui.Box { w: fixed(w0), h: fixed(h0), style: look }) } }
+    }
+}
+
+/// The names of the groups, and the notes, above everything else.
+fn stickers(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let z = s.map.z
+    if s.map.d.groups.len() > 0 {
+        let owner = bloodql.diagram.owners(s.map.d)
+        for g in 0..s.map.d.groups.len() {
+            let .Some((x, y, w, h, b)) = group_title(s, owner, g) else { continue }
+            if x > room.w || y > room.h || x + w < 0.0 || y + h < 0.0 { continue }
+            if s.pen is .Some(p) { if !p.note && p.at == g { continue } }
+            let one: view bloodql.diagram.Group = s.map.d.groups[g]
+            let size = if b.clear { 13.5f32 } else { 11.0f32 }
+            let name = ink(mut v, size, bloodql.theme.SANS_SEMIBOLD, group_shade(t, t.ink, one.tint, 0.72))
+            // The name stays in sight while its group goes past the edge.
+            let left = std.num.min<f32>(std.num.max<f32>(x, 0.0), std.num.max<f32>(x + w - 120.0, x)) + (if b.clear { 12.0 } else { 2.0 })
+            v.col_at("title", g, down_to(y, h)) { mut v => v.row("line", ui.Box { h: fixed(h), align: .Center, pad: ui.Insets { left: std.num.max<f32>(left, 0.0), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text("name", bloodql.board.fit(one.name, std.num.max<f32>(x + w - left - 10.0, 30.0).to_f64(), size.to_f64(), 1), name)
+            } }
+        }
+    }
+    let size = 12.5 * z
+    let small = ink(mut v, 10.5, bloodql.theme.SANS, t.ink)
+    for i in 0..s.map.d.remarks.len() {
+        let r: view bloodql.diagram.Remark = s.map.d.remarks[i]
+        if s.pen is .Some(p) { if p.note && p.at == i { continue } }
+        let .Some((at_x, at_y)) = bloodql.diagram.remark_at(s.map.d, r) else { continue }
+        let (x, y, w, h) = (at_x * z + s.map.x, at_y * z + s.map.y, bloodql.diagram.REMARK_W * z, r.height() * z)
+        if x > room.w || y > room.h || x + w < 0.0 || y + h < 0.0 { continue }
+        let card = v.style(ui.Style { bg: .Some(group_shade(t, t.bg, r.tint, 0.2)), border: .Some(group_shade(t, t.bg, r.tint, 0.5)), border_w: 1.0, radius: 6.0 * z, pad: if z >= 0.6 { ui.Insets.xy(11.0 * z, 9.0 * z) } else { ui.Insets.xy(5.0, 1.0) }, clip_children: true, cursor: .Some(.Pointer) })
+        let words = ink(mut v, size, bloodql.theme.SANS, t.ink)
+        v.col_at("note", i, down_to(y, h)) { mut v => v.row("line", along_to(x, w, h)) { mut v =>
+            v.col("card", ui.Box { w: fixed(w), h: fixed(h), style: card }) { mut v =>
+                if z >= 0.6 {
+                    let all = bloodql.diagram.remark_lines(r.text)
+                    for k in 0..all.len() { v.row_at("line", k, ui.Box { h: fixed(bloodql.diagram.REMARK_LINE * z), align: .Center }) { mut v => v.text("text", if all[k] == "" { " " } else { all[k] }, words) } }
+                } else if w >= 48.0 {
+                    let all = first_words(r.text, w - 14.0, h)
+                    for k in 0..all.len() { v.row_at("line", k, ui.Box { h: fixed(12.0), align: .Center }) { mut v => v.text("text", all[k], small) } }
+                }
+            }
+        } }
+    }
+    pen_field(s, t, mut v, room)
+}
+
+/// As much of a note as can be read from far away.
+priv fn first_words(text: str, w: f32, h: f32) -> Vec<str> {
+    let all = bloodql.board.wrapped(std.text.replace(text, "\n", " "), w.to_f64() - 4.0, 10.5, 0)
+    let most = std.num.max<u64>(((h - 3.0) / 12.0).to_u64(), 1)
+    let out: Vec<str> = []
+    for k in 0..std.num.min<u64>(most, all.len()) { out.push(if k + 1 == most && all.len() > most { bloodql.board.fit("${all[k]} ${all[k + 1]}", w.to_f64() - 4.0, 10.5, 0) } else { all[k].clone() }) }
+    out
+}
+
+priv fn pen_field(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let .Some(p) = s.pen else { return }
+    let place: Option<(f32, f32, bloodql.connection.Tint)> = if p.note {
+        if p.at >= s.map.d.remarks.len() { return }
+        match bloodql.diagram.remark_at(s.map.d, s.map.d.remarks[p.at]) { .Some((x, y)) => .Some((x * s.map.z + s.map.x, y * s.map.z + s.map.y, s.map.d.remarks[p.at].tint)), .None => .None }
+    } else {
+        if p.at >= s.map.d.groups.len() { return }
+        match group_title(s, bloodql.diagram.owners(s.map.d), p.at) { .Some((x, y, _, h, _)) => .Some((x + 4.0, y + (h - 28.0) / 2.0, s.map.d.groups[p.at].tint)), .None => .None }
+    }
+    let .Some((x0, y0, tint)) = place else { return }
+    let w = std.num.min<f32>(if p.note { 520.0 } else { 240.0 }, room.w - 16.0)
+    let h = if p.note { 34.0f32 } else { 28.0f32 }
+    // The field is always in sight, wherever its place is.
+    let x = std.num.max<f32>(std.num.min<f32>(x0, room.w - w - 10.0), 8.0)
+    let y = std.num.max<f32>(std.num.min<f32>(y0, room.h - h - 10.0), 8.0)
+    let empty = p.text.value == ""
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(tint_ink(tint, t)), border_w: 1.5, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0), cursor: .Some(.Text) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if empty { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+    v.col("pen", down_to(y, h)) { mut v => v.row("line", along_to(x, w, h)) { mut v =>
+        v.row("it", ui.Box { w: fixed(w), h: fixed(h), align: .Center, style: box }) { mut v =>
+            v.on_click(.Nothing); v.pointer_only()
+            v.text_field("text", if p.note { "Write a note" } else { "Name of the group" }, p.text, ui.FieldSpec { h: fixed(h - 4.0), style: typed }) { move change => .Scribe(.Typed(move change)) }
+            v.on_key(.Enter, ui.Mods {}, .Scribe(.Keep))
+            v.on_key(.Escape, ui.Mods {}, .Close)
+        }
+    } }
+}

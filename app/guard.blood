@@ -60,6 +60,9 @@ priv fn saves(s: State, msg: Msg) -> bool {
         .CompareApply | .UseFix(_) => true
         .Bring(.Go) => s.bring is .Some(_)
         .Trip(.Go) => s.trip is .Some(_)
+        .Make(.Go) => s.making is .Some(_)
+        .Fire(.Go) => s.firing is .Some(_)
+        .NewName(.Go) => s.renaming is .Some(_)
         .Backup(.Go) => s.backing is .None
         .EndOpen(keep) => keep && s.pending > 0
         .LeaveWith(keep) => keep
@@ -98,6 +101,9 @@ priv fn change_words(s: State, msg: Msg) -> str {
         .Decide(_) => if s.asked[0].changes.len() == 0 { "What ${s.asked[0].agent} asked for" } else { how_many(s.asked[0].changes.len(), "statement from ${s.asked[0].agent}", "statements from ${s.asked[0].agent}") }
         .Backup(_) => "A restored backup"
         .Bring(_) | .Trip(_) => "New rows"
+        .Make(_) => "A new table"
+        .Fire(_) => "A new trigger"
+        .NewName(_) => "A new name"
         .EndOpen(_) | .LeaveWith(_) => how_many(s.pending, "change", "changes")
         _ => "This change"
     }
@@ -131,6 +137,13 @@ fn gate(s: State, msg: Msg) -> Gate {
         if c.copies == .Open || c.copies == .Ask && c.label != .Production { return .Pass }
         return .Ask { proof: Proof { title: "Show personal data?", about: "${place_words(c)}. It stays visible until you hide it, leave this database or it locks. This is written to the log.", button: "Show it", name: if c.copies == .Ask { "" } else { c.name.clone() }, then: msg.clone() } }
     }
+    if msg is .People(what) { return people_gate(s, what, msg) }
+    if msg is .House(what) { return house_gate(s, what, msg) }
+    if msg is .Hear(.Send) {
+        let .Some(c) = s.current else { return .Pass }
+        if c.access == .Name && std.text.trim(s.ear.channel) != "" { return .Ask { proof: Proof { title: "Send to ${std.text.trim(s.ear.channel)}?", about: "${place_words(c)}. Every program that listens to this channel gets it.", button: "Send", name: c.name.clone(), then: msg.clone() } } }
+    }
+    if msg is .Care { key, whole } { return care_gate(s, key, whole, msg) }
     let rows = copies_rows(s, msg)
     let sends = sends_rows(s, msg)
     if rows is .Some(_) || sends {
@@ -334,7 +347,7 @@ fn note_taken(s: State, msg: Msg) needs { std.sys.Clock, std.sys.Fs } {
 /// The keyboard goes where it was before a question.
 fn back_to_work(s: State, mut c: ui.Cmds<Msg>) {
     if covered(s) { return }
-    if s.screen == .Data { c.after(std.time.Duration { ns: 0 }, .FocusTable) } else if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+    if s.screen == .Data { c.after(std.time.Duration { ns: 0 }, .FocusBack(true)) } else if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusBack(false)) }
 }
 
 /// A connection to production starts with the level that Settings say, and a question that was forgotten does not go on
@@ -450,10 +463,10 @@ fn proof_sheet(s: State, p: Proof, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
     let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if p.typed == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
     let idle = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(12.0, 0.0), cursor: .Some(.Default) })
     let faint = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.dim)
-    v.stack("proof-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.ProofStop) }
+    v.stack("proof-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.ProofStop); v.pointer_only() }
     v.col("proof-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("proof", ui.Box { w: fixed(440.0), h: .Hug, style: panel }) { mut v =>
-            v.on_click(.Nothing)
+            dialog(mut v)
             v.col("words", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 20.0 } }) { mut v =>
                 v.text_box("title", p.title, .Fill, .Hug, title)
                 v.text_box("about", p.about, .Fill, .Hug, mid)
@@ -462,6 +475,7 @@ fn proof_sheet(s: State, p: Proof, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                     v.text_box("ask", "Type ${p.name} to go on.", .Fill, .Hug, mid)
                     v.row("box", ui.Box { h: fixed(36.0), align: .Center, style: box }) { mut v =>
                         v.field("text", "", p.typed, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .ProofTyped(move text) }
+                        v.named("Type ${p.name} to go on")
                         v.on_key(.Enter, ui.Mods {}, .ProofGo)
                     }
                 }
@@ -490,7 +504,7 @@ fn door_page(s: State, d: Door, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         bloodql.icons.draw(mut v, "icon", .Lock, 22.0, t.mid)
         v.spacer("gap", fixed(1.0), fixed(2.0))
         v.text("title", "${match s.current { .Some(c) => c.name.clone(), .None => "BloodQL" }} is locked", title)
-        v.text_box("about", if d.by_name { "This computer cannot check your password here. Type the name of the connection to open it." } else { "Type the password of your account on this computer to open it." }, fixed(380.0), .Hug, mid)
+        middled(mut v, "about", if d.by_name { "This computer cannot check your password here. Type the name of the connection to open it." } else { "Type the password of your account on this computer to open it." }, 380.0, mid)
         v.spacer("gap-2", fixed(1.0), fixed(4.0))
         v.row("box", ui.Box { w: fixed(320.0), h: fixed(36.0), align: .Center, style: field }) { mut v =>
             v.field("text", if d.by_name { "Name" } else { "Password" }, if d.by_name { d.typed.clone() } else { dots(d.typed) }, ui.FieldSpec { h: fixed(34.0), style: typed }) { move text => .DoorTyped(move text) }

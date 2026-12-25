@@ -1,0 +1,275 @@
+/// Who may use a server and what everybody may do there, told the same way for every engine.
+namespace bloodql.people
+
+/// A user or a role. A role is somebody who cannot sign in, and others have its rights.
+@derive(Eq)
+pub struct Person {
+    pub name: str
+    /// Where it may come from, for MySQL.
+    pub host: str = ""
+    pub signs_in: bool = true
+    pub admin: bool = false
+    /// What else it may do, in words.
+    pub powers: Vec<str> = []
+    /// The roles whose rights it has.
+    pub groups: Vec<str> = []
+    pub sessions: Option<u64> = .None
+    /// The day its password ends, or `over`.
+    pub until: str = ""
+    /// Written in a file of the server, so nobody can change it from here.
+    pub fixed: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Way { Read, Add, Change, Delete, Enter }
+
+pub const WAYS: [Way; 4] = [.Read, .Add, .Change, .Delete]
+
+/// A right somebody has. No table means all of the schema, and no schema means everything.
+@derive(Eq)
+pub struct Right { pub who: str, pub schema: str = "", pub table: str = "", pub way: Way = .Read, pub owner: bool = false }
+
+/// Where a right comes from.
+@derive(Eq)
+pub enum Hold { No, Here, Wide, Owner, Admin, Through(str) }
+
+pub fn Person.key(p: Person) -> str { if p.host == "" { p.name.clone() } else { "${p.name}@${p.host}" } }
+
+pub fn Way.name(w: Way) -> str { match w { .Read => "Read", .Add => "Add", .Change => "Change", .Delete => "Delete", .Enter => "Enter" } }
+
+priv fn word(kind: bloodql.db.Kind, w: Way) -> str {
+    match w { .Read => "select", .Add => "insert", .Change => if kind == .ClickHouse { "alter update" } else { "update" }, .Delete => if kind == .ClickHouse { "alter delete" } else { "delete" }, .Enter => "usage" }
+}
+
+/// Everybody on the server. PostgreSQL's own roles are left out, since they only group rights.
+pub fn everybody(kind: bloodql.db.Kind) -> str {
+    match kind {
+        .Postgres => "select r.rolname::text, '', r.rolcanlogin::int::text, r.rolsuper::int::text,
+  concat_ws(',', case when r.rolcreatedb then 'Creates databases' end, case when r.rolcreaterole then 'Creates users' end, case when r.rolreplication then 'Copies the server' end, case when r.rolbypassrls then 'Sees rows that policies hide' end),
+  (select string_agg(g.rolname, chr(10) order by g.rolname) from pg_catalog.pg_auth_members m join pg_catalog.pg_roles g on g.oid = m.roleid where m.member = r.oid),
+  (select count(*) from pg_catalog.pg_stat_activity a where a.usesysid = r.oid)::text,
+  case when r.rolvaliduntil < now() then 'over' when r.rolvaliduntil < 'infinity' then pg_catalog.to_char(r.rolvaliduntil, 'YYYY-MM-DD') end, null
+from pg_catalog.pg_roles r where r.rolname !~ '^pg_' order by not r.rolcanlogin, 1"
+        .MySql => "select u.user, u.host, if(u.account_locked = 'Y', 0, 1), if(u.super_priv = 'Y' or (u.select_priv = 'Y' and u.insert_priv = 'Y' and u.update_priv = 'Y' and u.delete_priv = 'Y' and u.grant_priv = 'Y'), 1, 0),
+  concat_ws(',', if(u.create_priv = 'Y', 'Creates databases', null), if(u.create_user_priv = 'Y', 'Creates users', null), if(u.repl_slave_priv = 'Y', 'Copies the server', null)),
+  (select group_concat(concat(e.from_user, '@', e.from_host) order by 1 separator '\\n') from mysql.role_edges e where e.to_user = u.user and e.to_host = u.host),
+  (select count(*) from information_schema.processlist p where p.user = u.user), if(u.password_expired = 'Y' and u.account_locked = 'N', 'over', null), null
+from mysql.user u where u.user not in ('mysql.infoschema', 'mysql.session', 'mysql.sys') order by u.account_locked, u.user, u.host"
+        .ClickHouse => "select u.name, '', '1', toString(a.n > 0), '', arrayStringConcat(r.groups, '\\n'), null, null, if(u.storage = 'users_xml', 'file', null) from system.users u
+  left join (select assumeNotNull(user_name) as who, count() as n from system.grants where user_name is not null and access_type in ('ALL', 'ROLE ADMIN', 'ACCESS MANAGEMENT') and database is null group by who) a on a.who = u.name
+  left join (select assumeNotNull(user_name) as who, groupArray(granted_role_name) as groups from system.role_grants where user_name is not null group by who) r on r.who = u.name
+union all select u.name, '', '0', '0', '', arrayStringConcat(r.groups, '\\n'), null, null, if(u.storage = 'users_xml', 'file', null) from system.roles u
+  left join (select assumeNotNull(role_name) as who, groupArray(granted_role_name) as groups from system.role_grants where role_name is not null group by who) r on r.who = u.name"
+        _ => ""
+    }
+}
+
+priv fn list_of(kind: bloodql.db.Kind, all: [str]) -> str { let parts: Vec<str> = []; for one in all { parts.push(bloodql.edits.literal(kind, .Some(one.clone()))) }; std.text.join(parts, ", ") }
+
+/// What some people may do with tables. `names` are the person and all of its roles.
+pub fn rights(kind: bloodql.db.Kind, names: [str]) -> str {
+    match kind {
+        .Postgres => "select case when x.grantee = 0 then 'everybody' else pg_catalog.pg_get_userbyid(x.grantee)::text end, n.nspname::text, c.relname::text, pg_catalog.string_agg(x.privilege_type, ','), (c.relowner = x.grantee)::int::text
+from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace, lateral pg_catalog.aclexplode(coalesce(c.relacl, pg_catalog.acldefault('r', c.relowner))) x
+where c.relkind in ('r', 'v', 'm', 'p', 'f') and n.nspname not in ('pg_catalog', 'information_schema') and x.privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'DELETE')
+  and (x.grantee = 0 or pg_catalog.pg_get_userbyid(x.grantee) in (${list_of(kind, names)})) group by 1, 2, 3, 5
+union all select case when x.grantee = 0 then 'everybody' else pg_catalog.pg_get_userbyid(x.grantee)::text end, n.nspname::text, '', 'USAGE', (n.nspowner = x.grantee)::int::text
+from pg_catalog.pg_namespace n, lateral pg_catalog.aclexplode(coalesce(n.nspacl, pg_catalog.acldefault('n', n.nspowner))) x
+where x.privilege_type = 'USAGE' and n.nspname not in ('pg_catalog', 'information_schema') and (x.grantee = 0 or pg_catalog.pg_get_userbyid(x.grantee) in (${list_of(kind, names)}))"
+        .MySql => {
+            let full: Vec<str> = []
+            for one in names { let (user, host) = parted(one); full.push("'$user'@'$host'") }
+            let who = list_of(kind, full)
+            "select replace(grantee, '''', ''), '', '', group_concat(privilege_type), 0 from information_schema.user_privileges where grantee in ($who) and privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'DELETE') group by grantee
+union all select replace(grantee, '''', ''), table_schema, '', group_concat(privilege_type), 0 from information_schema.schema_privileges where grantee in ($who) and privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'DELETE') group by grantee, table_schema
+union all select replace(grantee, '''', ''), table_schema, table_name, group_concat(privilege_type), 0 from information_schema.table_privileges where grantee in ($who) and privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'DELETE') group by grantee, table_schema, table_name"
+        }
+        .ClickHouse => "select coalesce(user_name, role_name), coalesce(database, ''), coalesce(table, ''), arrayStringConcat(groupArray(toString(access_type)), ','), '0' from system.grants where coalesce(user_name, role_name) in (${list_of(kind, names)}) and column is null and not is_partial_revoke group by 1, 2, 3"
+        _ => ""
+    }
+}
+
+priv fn parted(key: str) -> (str, str) {
+    let at = Option<u64>.None
+    for i in 0..key.len() { if key.byte(i) == '@' { at = .Some(i) } }
+    match at { .Some(i) => (key[0..i].clone(), key[i + 1..key.len()].clone()), .None => (key.clone(), "%") }
+}
+
+pub fn read_people(rows: [Vec<Option<str>>]) -> Vec<Person> {
+    let out: Vec<Person> = []
+    for r in rows {
+        if r.len() < 9 { continue }
+        let p = Person { name: r[0].clone() ?? "", host: r[1].clone() ?? "", signs_in: r[2].clone() == .Some("1"), admin: r[3].clone() == .Some("1"), until: r[7].clone() ?? "", fixed: r[8].clone() is .Some(_) }
+        for w in std.text.split(r[4].clone() ?? "", ",") { if w != "" { p.powers.push(w.clone()) } }
+        for w in std.text.split(r[5].clone() ?? "", "\n") { if w != "" { p.groups.push(w.clone()) } }
+        if r[6].clone() is .Some(n) { p.sessions = (try std.num.parse_u64(n)).ok() }
+        out.push(move p)
+    }
+    out
+}
+
+pub fn read_rights(rows: [Vec<Option<str>>]) -> Vec<Right> {
+    let out: Vec<Right> = []
+    for r in rows {
+        if r.len() < 5 { continue }
+        let words = std.text.split(std.text.upper(r[3].clone() ?? ""), ",")
+        if words[0] == "USAGE" { out.push(Right { who: r[0].clone() ?? "", schema: r[1].clone() ?? "", way: .Enter }); continue }
+        for way in WAYS {
+            let has = false
+            for w in words {
+                if w == "ALL" || match way { .Read => w == "SELECT", .Add => w == "INSERT", .Change => w == "UPDATE" || w == "ALTER UPDATE" || w == "ALTER TABLE" || w == "ALTER", .Delete => w == "DELETE" || w == "ALTER DELETE" || w == "ALTER TABLE" || w == "ALTER", .Enter => false } { has = true }
+            }
+            if has { out.push(Right { who: r[0].clone() ?? "", schema: r[1].clone() ?? "", table: r[2].clone() ?? "", way, owner: r[4].clone() == .Some("1") }) }
+        }
+    }
+    out
+}
+
+/// A person and all roles it has, also those that a role brings along.
+pub fn circle(all: [Person], key: str) -> Vec<str> {
+    let out: Vec<str> = [key.clone()]
+    let i = 0u64
+    while i < out.len() {
+        let one = out[i].clone()
+        i += 1
+        for p in all { if p.key() == one { for g in p.groups { if !std.Vec.contains(out, g) { out.push(g.clone()) } } } }
+    }
+    out
+}
+
+/// MySQL gives rights on every database whose name fits, with % and _ as in `like`.
+priv fn fits(pattern: str, name: str) -> bool {
+    if pattern == name { return true }
+    if !std.text.contains(pattern, "%") && !std.text.contains(pattern, "\\") && !std.text.contains(pattern, "_") { return false }
+    fits_from(pattern, 0, name, 0)
+}
+
+priv fn fits_from(p: str, i: u64, n: str, k: u64) -> bool {
+    if i >= p.len() { return k >= n.len() }
+    let b = p.byte(i)
+    if b == '%' { for j in k..n.len() + 1 { if fits_from(p, i + 1, n, j) { return true } }; return false }
+    if k >= n.len() { return false }
+    if b == '\\' && i + 1 < p.len() { return p.byte(i + 1) == n.byte(k) && fits_from(p, i + 2, n, k + 1) }
+    (b == '_' || b == n.byte(k)) && fits_from(p, i + 1, n, k + 1)
+}
+
+/// Whether somebody may do something with a table, or with a whole schema when there is no table, and why.
+pub fn holds(kind: bloodql.db.Kind, all: [Right], p: Person, schema: str, table: str, way: Way) -> Hold {
+    if p.admin && kind == .Postgres { return .Admin }
+    let best = Hold.No
+    for r in all {
+        if r.way != way { continue }
+        let here = if r.schema == "" { true } else if kind == .MySql { fits(r.schema, schema) } else { r.schema == schema }
+        if !here || (r.table != "" && r.table != table) { continue }
+        if r.who == p.key() {
+            if r.owner { return .Owner }
+            if r.table == table && r.schema != "" { return .Here }
+            best = if p.admin { .Admin } else { .Wide }
+        } else if best == .No { best = .Through(if r.who == "everybody" { "everybody" } else { r.who.clone() }) }
+    }
+    best
+}
+
+/// Whether somebody gets into a schema at all, which PostgreSQL asks before it looks at any table.
+pub fn enters(all: [Right], p: Person, schema: str) -> bool {
+    if p.admin { return true }
+    for r in all { if r.way == .Enter && r.schema == schema { return true } }
+    false
+}
+
+/// How somebody is written in a statement.
+pub fn called(kind: bloodql.db.Kind, key: str) -> str {
+    if kind == .MySql { let (user, host) = parted(key); return "${bloodql.edits.literal(kind, .Some(user))}@${bloodql.edits.literal(kind, .Some(host))}" }
+    bloodql.catalog.name_in(kind, key)
+}
+
+/// Gives a right on a table or on a whole schema, or takes it away.
+pub fn give(kind: bloodql.db.Kind, key: str, schema: str, table: str, way: Way, on: bool) -> str {
+    let s = bloodql.catalog.name_in(kind, schema)
+    let place = if table != "" { "$s.${bloodql.catalog.name_in(kind, table)}" } else if kind == .Postgres { "all tables in schema $s" } else { "$s.*" }
+    "${if on { "grant" } else { "revoke" }} ${word(kind, way)} on $place ${if on { "to" } else { "from" }} ${called(kind, key)}"
+}
+
+/// Without this no right on a table inside does anything in PostgreSQL.
+pub fn enter(key: str, schema: str) -> str { "grant usage on schema ${bloodql.catalog.name_in(.Postgres, schema)} to ${called(.Postgres, key)}" }
+
+pub fn join(kind: bloodql.db.Kind, key: str, role: str, on: bool) -> str { "${if on { "grant" } else { "revoke" }} ${called(kind, role)} ${if on { "to" } else { "from" }} ${called(kind, key)}" }
+
+/// The password the way the server keeps it, so nobody finds it in a log or in the list of what runs.
+/// MySQL leaves passwords out of its logs by itself, and wants to seal them on its own.
+pub fn sealed(kind: bloodql.db.Kind, password: str) -> str needs { std.sys.Random } {
+    if kind == .ClickHouse { return hex(std.crypto.sha256(password)) }
+    if kind != .Postgres { return password.clone() }
+    // PostgreSQL first writes other letters in their plainest form, which is left to the server.
+    for i in 0..password.len() { if password.byte(i) < 32 || password.byte(i) > 126 { return password.clone() } }
+    let salt = std.sys.Random.bytes(16) catch { _ => return password.clone() }
+    verifier(password, salt, 4096)
+}
+
+priv fn hex(all: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in all { let n = b.to_u64(); out.push(digits[n / 16..n / 16 + 1]); out.push(digits[n % 16..n % 16 + 1]) }
+    out
+}
+
+/// What PostgreSQL keeps for SCRAM-SHA-256, from RFC 5803.
+pub fn verifier(password: str, salt: [u8], rounds: u64) -> str {
+    let first: Vec<u8> = []
+    for b in salt { first.push(b) }
+    for b in [0u8, 0, 0, 1] { first.push(b) }
+    let u = std.crypto.hmac_sha256(password, first)
+    let key = u
+    for _i in 1..rounds { u = std.crypto.hmac_sha256(password, u); for k in 0..32 { key[k] = key[k] ^ u[k] } }
+    let stored = std.crypto.sha256(std.crypto.hmac_sha256(key, "Client Key"))
+    let server = std.crypto.hmac_sha256(key, "Server Key")
+    "SCRAM-SHA-256$$$rounds:${std.enc.base64_str(salt, .Standard)}$$${std.enc.base64_str(stored, .Standard)}:${std.enc.base64_str(server, .Standard)}"
+}
+
+/// A new user, or a role when it has no password.
+pub fn create(kind: bloodql.db.Kind, name: str, password: str) -> Vec<str> {
+    let who = called(kind, name)
+    let secret = bloodql.edits.literal(kind, .Some(password.clone()))
+    if password == "" { return ["create role $who"] }
+    match kind { .Postgres => ["create role $who login password $secret"], .MySql => ["create user $who identified by $secret"], _ => ["create user $who identified with sha256_hash by $secret"] }
+}
+
+pub fn new_password(kind: bloodql.db.Kind, key: str, password: str) -> str {
+    let secret = bloodql.edits.literal(kind, .Some(password.clone()))
+    match kind { .Postgres => "alter role ${called(kind, key)} password $secret", .MySql => "alter user ${called(kind, key)} identified by $secret", _ => "alter user ${called(kind, key)} identified with sha256_hash by $secret" }
+}
+
+pub fn drop(kind: bloodql.db.Kind, p: Person) -> str { "drop ${if kind == .Postgres || !p.signs_in { "role" } else { "user" }} ${called(kind, p.key())}" }
+
+/// Lets somebody in, or keeps them out without deleting anything.
+pub fn let_in(kind: bloodql.db.Kind, key: str, on: bool) -> str {
+    match kind { .Postgres => "alter role ${called(kind, key)} ${if on { "login" } else { "nologin" }}", .MySql => "alter user ${called(kind, key)} account ${if on { "unlock" } else { "lock" }}", _ => "" }
+}
+
+test "PEOPLE-02 a password is sealed before it leaves" {
+    // The example of RFC 7677.
+    let salt = std.enc.base64_decode_vec_with("W22ZaJ0SNY7soEsUEjb6gQ==", .Standard, .Strict) catch { _ => { assert false; return } }
+    assert verifier("pencil", salt, 4096) == "SCRAM-SHA-256$$4096:W22ZaJ0SNY7soEsUEjb6gQ==$$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU="
+    provide { std.sys.Random.Fixed } {
+        assert !std.text.contains(sealed(.Postgres, "pencil"), "pencil")
+        assert sealed(.ClickHouse, "abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert sealed(.Postgres, "né") == "né" && sealed(.MySql, "abc") == "abc"
+    }
+    // Every password gets a salt of its own.
+    provide { std.sys.Random = std.sys.Random.Live } { assert sealed(.Postgres, "pencil") != sealed(.Postgres, "pencil") }
+}
+
+test "PEOPLE-04 a right through a role, on a schema and on a pattern of names is told as such" {
+    let anna = Person { name: "anna", groups: ["staff"] }
+    let all = [anna.clone(), Person { name: "staff", signs_in: false, groups: ["readers"] }, Person { name: "readers", signs_in: false, groups: ["staff"] }]
+    // Roles that have each other end somewhere.
+    assert circle(all, "anna") == ["anna", "staff", "readers"]
+    let rights = [Right { who: "readers", schema: "shop", table: "orders", way: .Read }, Right { who: "anna", schema: "shop", table: "notes", way: .Read, owner: true }]
+    assert holds(.Postgres, rights, anna, "shop", "orders", .Read) == .Through("readers") && holds(.Postgres, rights, anna, "shop", "orders", .Add) == .No
+    assert holds(.Postgres, rights, anna, "shop", "notes", .Read) == .Owner && holds(.Postgres, rights, anna, "shop", "", .Read) == .No
+    let wide = [Right { who: "anna@%", schema: "shop\\_%", way: .Read }]
+    let me = Person { name: "anna", host: "%" }
+    assert holds(.MySql, wide, me, "shop_eu", "orders", .Read) == .Wide && holds(.MySql, wide, me, "shops", "orders", .Read) == .No
+    assert called(.MySql, "a'b@10.0.%") == "'a''b'@'10.0.%'" && give(.Postgres, "anna", "shop", "", .Read, true) == "grant select on all tables in schema \"shop\" to \"anna\""
+    assert !enters(rights, anna, "shop") && enters([Right { who: "staff", schema: "shop", way: .Enter }], anna, "shop")
+}

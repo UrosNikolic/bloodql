@@ -8,6 +8,7 @@
 
 #include <libpq-fe.h>
 #include <netdb.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,8 @@
 typedef struct {
     PGcancelConn *cancel;
     Tunnel *tunnel;
+    // It waits for notifications, so there is no statement to stop.
+    bool hears;
 } Extra;
 
 // The value of one setting in a connection text, or `otherwise`.
@@ -202,7 +205,8 @@ void pg_reach(Session *s, Reach *to) {
 
 static void pg_cancel(Session *s) {
     Extra *e = s->extra;
-    if (!e || !e->cancel) return;
+    // Listening stops by itself, and a cancel would only reach what comes after it.
+    if (!e || !e->cancel || e->hears) return;
     PQcancelBlocking(e->cancel);
     PQcancelReset(e->cancel);
 }
@@ -428,6 +432,43 @@ static void attempt(Session *s, Request *q, Result *r) {
     }
 }
 
+// Waits for notifications and gives each one to the window as the channel, who sent it and the text, until it is stopped.
+static void hear(Session *s, Result *r) {
+    PGconn *c = s->conn;
+    Extra *e = s->extra;
+    pthread_mutex_lock(&s->lock);
+    if (e) e->hears = true;
+    pthread_mutex_unlock(&s->lock);
+    for (;;) {
+        for (PGnotify *n; (n = PQnotifies(c)); PQfreemem(n)) {
+            Buf one = { 0 };
+            char from[24];
+            snprintf(from, sizeof from, "\x1f%d\x1f", n->be_pid);
+            buf_say(&one, n->relname);
+            buf_say(&one, from);
+            buf_say(&one, n->extra ? n->extra : "");
+            buf_add(&one, "", 1);
+            session_note(s, 'n', one.data);
+            free(one.data);
+        }
+        pthread_mutex_lock(&s->lock);
+        bool stop = s->cancelled || s->closing;
+        if (stop && e) e->hears = false;
+        pthread_mutex_unlock(&s->lock);
+        if (stop) { r->status = BQL_CANCELLED; return; }
+        struct pollfd p = { .fd = PQsocket(c), .events = POLLIN };
+        int got = poll(&p, 1, 200);
+        if (got > 0 && !PQconsumeInput(c)) {
+            pthread_mutex_lock(&s->lock);
+            if (e) e->hears = false;
+            pthread_mutex_unlock(&s->lock);
+            failure(s, r, NULL);
+            r->status = BQL_LOST;
+            return;
+        }
+    }
+}
+
 static void pg_run(Session *s, Request *q, Result *r) {
     bool fresh = false;
     if (PQstatus(s->conn) != CONNECTION_OK) {
@@ -438,6 +479,7 @@ static void pg_run(Session *s, Request *q, Result *r) {
     }
     bool was = s->open;
     attempt(s, q, r);
+    if (r->status == BQL_OK && q->flags & BQL_HEAR) hear(s, r);
     if (r->status != BQL_LOST) return;
     pg_close(s);
     if (was || q->flags & BQL_HAND) { result_undone(s, r); return; }

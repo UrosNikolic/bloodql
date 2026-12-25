@@ -5,6 +5,7 @@ namespace bloodql
 const LIST_TICKET: u64 = 1
 const APPLY_TICKET: u64 = 2
 const KEEP_TICKET: u64 = 3
+const DRAW_TICKET: u64 = 4
 const FIRST_TICKET: u64 = 10
 
 @derive(Copy, Eq)
@@ -35,6 +36,16 @@ pub struct Against {
     /// Somebody pressed Apply and still has to say that it should run.
     sure: bool = false
     problem: str = ""
+    /// Earlier versions of this schema with their names, and the one that is compared with, if any.
+    dates: Vec<(i64, str)> = []
+    since: i64 = 0
+    /// The tables of both sides for the diagram, once they are there.
+    was: bloodql.diagram.Diagram = bloodql.diagram.Diagram {}
+    now: bloodql.diagram.Diagram = bloodql.diagram.Diagram {}
+    drawings: u64 = 0
+    drawn: bool = false
+    /// The schema of each difference, when there can be several.
+    homes: Vec<str> = []
 }
 
 priv fn secret_of(s: State, id: str) -> str { known_password(s, id) }
@@ -52,7 +63,7 @@ fn close_compare(mut s: State) needs { bloodql.db.Engines } {
     s.against = Against {}
 }
 
-fn open_compare(mut s: State) needs { bloodql.db.Engines } {
+fn open_compare(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     close_compare(mut s)
     if s.current is .None { return }
     s.against.open = true
@@ -61,6 +72,7 @@ fn open_compare(mut s: State) needs { bloodql.db.Engines } {
     let others = 0u64
     for c in s.connections { if comparable(s, c) { others += 1 } }
     if s.current is .Some(c) { if others == 0 || (others == 1 && c.id != "" && s.has.schemas.len() > 1) { compare_with(mut s, c) } }
+    read_dates(mut s)
 }
 
 priv fn comparable(s: State, c: bloodql.connection.Connection) -> bool {
@@ -81,8 +93,10 @@ priv fn same_place(s: State) -> bool {
 fn compare_with(mut s: State, c: bloodql.connection.Connection) needs { bloodql.db.Engines } {
     let .Some(now) = s.current else { return }
     let mine = s.against.mine.clone()
+    let dates = s.against.dates.clone()
     close_compare(mut s)
     s.against.open = true
+    s.against.dates = move dates
     s.against.mine = move mine
     if !comparable(s, c) { return }
     s.against.with = .Some(c.clone())
@@ -138,6 +152,13 @@ fn read_both(mut s: State) needs { bloodql.db.Engines } {
     s.against.lists = if same { 1 } else { 2 }
     let ok = ask_list(s, s.against.home)
     if !same { ok = ask_list(s, s.against.away) && ok }
+    s.against.drawn = false
+    s.against.drawings = 0
+    for one in if same { [s.against.home].to_vec() } else { [s.against.home, s.against.away].to_vec() } {
+        let ask = bloodql.diagram.statement(kind_of(s))
+        ask.ours = true
+        if bloodql.db.run(one, DRAW_TICKET, .Read, 200_000, [move ask]) { s.against.drawings += 1 }
+    }
     if !ok { stop_compare(mut s, "The database could not be reached.") }
 }
 
@@ -197,7 +218,15 @@ fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
         list_tables(mut s)
         return
     }
-    if done.ticket == LIST_TICKET {
+    if done.ticket == DRAW_TICKET {
+        if s.against.drawings > 0 { s.against.drawings -= 1 }
+        if done.status == .Lost { stop_compare(mut s, done.failure.message); return }
+        // Without it everything else is still compared.
+        if done.status == .Ok {
+            let d = bloodql.diagram.read(done.handle, done.rows)
+            if s.against.home == s.against.away { s.against.was = d.clone(); s.against.now = move d } else if done.session == s.against.away { s.against.now = move d } else { s.against.was = move d }
+        }
+    } else if done.ticket == LIST_TICKET {
         if s.against.lists > 0 { s.against.lists -= 1 }
         if done.status != .Ok {
             let name = if done.session == s.against.away { match s.against.with { .Some(c) => c.name.clone(), .None => "" } } else { "" }
@@ -230,7 +259,7 @@ fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
             if other { take_facts(mut s.against.b[i], done, script) } else { take_facts(mut s.against.a[i], done, script) }
         }
     }
-    if s.against.step == .Reading && s.against.lists == 0 && s.against.came == s.against.asked.len() { finish_compare(mut s) }
+    if s.against.step == .Reading && s.against.lists == 0 && s.against.drawings == 0 && s.against.came == s.against.asked.len() { finish_compare(mut s) }
 }
 
 priv fn take_facts(mut one: bloodql.compare.Thing, done: bloodql.db.Outcome, script: bool) needs { bloodql.db.Engines } {
@@ -248,6 +277,7 @@ priv fn finish_compare(mut s: State) {
     s.against.found = bloodql.compare.between(kind, a, b)
     s.against.script = s.against.found.script()
     s.against.losses = losses_in(s.against.found)
+    s.against.drawn = s.against.was.nodes.len() + s.against.now.nodes.len() > 0
     s.against.step = .Done
 }
 
@@ -371,7 +401,7 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
             v.text("text", "Compare", title)
             v.spacer("push", .Fill, fixed(1.0))
-            if g.step == .Done { word_button(mut v, t, "again", "Read again", .CompareAgain) }
+            if g.step == .Done && g.since == 0 { word_button(mut v, t, "again", "Read again", .CompareAgain) }
             v.row("close", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: small }) { mut v =>
                 v.on_click(.CompareClose)
                 bloodql.icons.draw(mut v, "icon", .Close, 14.0, t.mid)
@@ -383,7 +413,7 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             for _one in s.has.schemas { none.push("") }
             if s.has.schemas.len() > 1 {
                 let at = s.has.schemas.len()
-                for i in 0..s.has.schemas.len() { if s.has.schemas[i] == g.mine { at = i } }
+                for i in 0..s.has.schemas.len() { if s.has.schemas[i] == g.mine && g.since == 0 { at = i } }
                 chips(mut v, t, "mine", "Change", s.has.schemas, none, at, room) { i => .CompareMine(i) }
             }
             let names: Vec<str> = []
@@ -410,7 +440,14 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
                 chips(mut v, t, "model", if names.len() > 0 && several { "Schema" } else { "To match" }, shown, quiet, chosen, room) { i => .CompareModel(i) }
             }
-            if names.len() == 0 && g.schemas.len() < 2 { v.text_box("nothing", "There is nothing to compare with yet. Add another ${engine_word(s)} connection first.", .Fill, .Hug, dim) }
+            if g.dates.len() > 0 {
+                let days: Vec<str> = []
+                let quiet: Vec<str> = []
+                let chosen = 1_000_000u64
+                for k in 0..std.num.min<u64>(g.dates.len(), if room > 820.0 { 12 } else { 6 }) { if g.dates[k].0 == g.since { chosen = k }; days.push(g.dates[k].1.clone()); quiet.push("") }
+                chips(mut v, t, "since", if names.len() > 0 || g.schemas.len() > 1 { "Or since" } else { "Since" }, days, quiet, chosen, room) { i => .CompareSince(i) }
+            }
+            if names.len() == 0 && g.schemas.len() < 2 && g.dates.len() == 0 { v.text_box("nothing", "There is nothing to compare with yet. Add another ${engine_word(s)} connection first.", .Fill, .Hug, dim) }
         }
         rule(mut v, "line-2", t.line)
         if g.problem != "" {
@@ -422,9 +459,9 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         } else if g.step == .Choosing {
             v.spacer("empty", .Fill, .Fill)
         } else if g.found.list.len() == 0 {
-            v.row("same", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", "Nothing differs.", mid) }
+            v.row("same", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", if g.since != 0 { "No table changed since then" } else { "Nothing differs" }, mid) }
         } else {
-            let split = room > 820.0
+            let split = room > 820.0 && g.script != ""
             let half = (room + 38.0) * 0.42
             v.row("result", ui.Box { h: .Fill }) { mut v =>
                 v.col("left", ui.Box { w: if split { fixed(half) } else { .Fill }, h: .Fill }) { mut v => differences(s, t, mut v) }
@@ -452,10 +489,13 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 if g.step == .Applying { v.text("busy", "Running", dim) } else if g.sure {
                     button(mut v, t, "no", "Cancel", false, .CompareUnsure)
                     button(mut v, t, "yes", if n == 1 { "Run 1 statement" } else { "Run $n statements" }, true, .CompareApply)
-                } else if n > 0 {
+                } else {
+                    if g.drawn { button(mut v, t, "draw", "Show in the diagram", g.since != 0, .CompareDraw) }
+                    if n > 0 {
                     // Tables in a file are made again with their rows, which only happens here and not in the editor.
                     if g.found.mode != .Rebuild { button(mut v, t, "script", "Open in editor", false, .CompareScript) } else { button(mut v, t, "copy", "Copy script", false, .CompareCopy) }
                     if may_change(s) { button(mut v, t, "apply", "Apply", true, .CompareApply) }
+                    }
                 }
             }
         }

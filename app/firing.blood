@@ -1,0 +1,296 @@
+/// The form for a new trigger. PostgreSQL wants a function for it, which the form writes too unless there is one already.
+namespace bloodql
+
+const ACTS: [str; 3] = ["insert", "update", "delete"]
+
+struct Firing {
+    connection: str
+    of: bloodql.catalog.Object
+    name: str
+    /// Whether somebody chose the name. Until then it says what the trigger does.
+    named: bool = false
+    after: bool = false
+    insert: bool = false
+    update: bool = true
+    delete: bool = false
+    /// Once for every row, or once for the whole statement.
+    each: bool = true
+    /// A function that is there already, as SQL writes it.
+    calls: str = ""
+    body: str = ""
+    problem: str = ""
+    ticket: u64 = 0
+}
+
+enum FireDo { Open, Name(str), Body(str), After(bool), Act(u64), Each(bool), Calls(Option<u64>), Focus, FocusBody, Query, Go }
+
+fn has_triggers(kind: bloodql.db.Kind) -> bool { kind != .ClickHouse }
+
+priv fn acts_of(f: Firing) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.insert { out.push("insert") }
+    if f.update { out.push("update") }
+    if f.delete { out.push("delete") }
+    out
+}
+
+fn fresh_firing(id: str, o: bloodql.catalog.Object) -> Firing {
+    let f = Firing { connection: id.clone(), of: o.clone(), name: "" }
+    f.name = fire_name(f)
+    f
+}
+
+priv fn fire_name(f: Firing) -> str { "${f.of.name}_${if f.after { "after" } else { "before" }}_${std.text.join(acts_of(f), "_")}" }
+
+/// The body without the sign at its end, which the form puts there itself.
+priv fn fire_body(f: Firing) -> str {
+    let text = std.text.trim(f.body).clone()
+    while std.text.ends_with(text, ";") { text = std.text.trim(text[0..text.len() - 1]).clone() }
+    text
+}
+
+priv fn owned_by(kind: bloodql.db.Kind, schema: str) -> str { if schema == "" { "" } else { "${bloodql.catalog.name_in(kind, schema)}." } }
+
+/// The statements that make it, in order.
+fn fire_sql(kind: bloodql.db.Kind, f: Firing) -> Vec<str> {
+    let place = owned_by(kind, f.of.schema)
+    let table = "$place${bloodql.catalog.name_in(kind, f.of.name)}"
+    let name = if std.text.trim(f.name) == "" { "…" } else { bloodql.catalog.name_in(kind, std.text.trim(f.name)) }
+    let body = fire_body(f)
+    if body == "" { body = "…" }
+    let acts = acts_of(f)
+    let when = "${if f.after { "after" } else { "before" }} ${if acts.len() == 0 { "…" } else { std.text.join(acts, if kind == .Postgres { " or " } else { ", " }) }} on $table"
+    match kind {
+        .Postgres => {
+            let out: Vec<str> = []
+            let runs = f.calls.clone()
+            if runs == "" {
+                runs = "$place$name()"
+                // A trigger that runs before a row answers with the row that is kept.
+                let answer = if f.after || !f.each { "null" } else if f.delete && (f.insert || f.update) { "coalesce(new, old)" } else if f.delete { "old" } else { "new" }
+                out.push("create function $runs returns trigger language plpgsql as $$body$$\nbegin\n    $body;\n    return $answer;\nend\n$$body$$")
+            }
+            out.push("create trigger $name $when\n    for each ${if f.each { "row" } else { "statement" }} execute function $runs")
+            out
+        }
+        .MySql => ["create trigger $place$name $when\n    for each row $body"]
+        _ => ["create trigger $name $when\nbegin\n    $body;\nend"]
+    }
+}
+
+/// What is wrong with it, or nothing.
+fn fire_wrong(kind: bloodql.db.Kind, f: Firing, has: bloodql.catalog.Contents, facts: [bloodql.catalog.Fact]) -> str {
+    let name = std.text.trim(f.name).clone()
+    if name == "" { return "The trigger needs a name." }
+    if acts_of(f).len() == 0 { return "Choose when it runs." }
+    if f.calls == "" && fire_body(f) == "" { return "Say what it does." }
+    if f.calls == "" && !bloodql.changes.whole(fire_body(f)) { return "What it does is not finished. A quote or bracket is still open." }
+    for one in facts { if one.section == "Triggers" && one.name == name { return "There is a trigger called $name already." } }
+    if kind == .Postgres && f.calls == "" { for o in has.objects { if o.schema == f.of.schema && o.kind == "function" && o.name == name && o.detail == "()" { return "There is a function called $name already. Choose it below, or take another name." } } }
+    ""
+}
+
+fn fire_close(mut s: State) { s.firing = .None }
+
+/// Whether an answer belongs to the new trigger.
+fn fire_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    let .Some(old) = s.firing else { return false }
+    if done.ticket == 0 || done.ticket != old.ticket { return false }
+    if done.status != .Ok {
+        let f = old.clone()
+        f.ticket = 0
+        f.problem = if done.status == .Lost { "The connection was lost. Reload to see whether the trigger is there." } else { sentence(done.failure.message) }
+        s.firing = .Some(move f)
+        return true
+    }
+    let name = std.text.trim(old.name).clone()
+    s.firing = .None
+    tell(mut s, "Created ${bloodql.grid.start(name, 40)}")
+    list_tables(mut s)
+    if looks_inside(s) { load_inside(mut s) }
+    true
+}
+
+fn fire_go(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(old) = s.firing else { return }
+    if old.ticket != 0 || s.session == 0 { return }
+    let f = old.clone()
+    f.problem = fire_wrong(kind_of(s), f, s.has, s.facts)
+    if f.problem == "" {
+        s.tickets += 1
+        f.ticket = s.tickets
+        let work: Vec<bloodql.db.Statement> = []
+        for sql in fire_sql(kind_of(s), f) { work.push(bloodql.db.Statement.of(sql)) }
+        // The function and its trigger come together or not at all.
+        if !bloodql.db.run(s.session, f.ticket, if kind_of(s) == .Postgres { .Whole } else { .Plain }, 0, work) { f.ticket = 0; f.problem = "This could not be started. Try again." }
+    }
+    s.firing = .Some(move f)
+}
+
+fn fire_do(mut s: State, move what: FireDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let now = std.time.Duration { ns: 0 }
+    let sheet = ui.key("root").child("fire-place").child("fire")
+    match what {
+        .Open => {
+            s.pop = .None
+            let .Some(i) = s.table else { return }
+            if !may_change(s) || !has_triggers(kind_of(s)) || s.has.objects[i].kind != "table" { return }
+            let o = s.has.objects[i].clone()
+            s.firing = .Some(fresh_firing(connection_id(s), o))
+            c.after(now, .Fire(.FocusBody))
+            return
+        }
+        .Focus => { c.focus(sheet.child("name").child("text")); return }
+        .FocusBody => { c.focus(sheet.child("body").child("text")); return }
+        .Go => { fire_go(mut s); return }
+        .Query => {
+            let .Some(f) = s.firing.clone() else { return }
+            let sql = std.text.join(fire_sql(kind_of(s), f), ";\n\n")
+            fire_close(mut s)
+            show(mut s, .Queries)
+            new_query(mut s, "$sql;")
+            c.after(now, .FocusCode)
+            return
+        }
+        _ => ()
+    }
+    let .Some(old) = s.firing else { return }
+    if old.ticket != 0 { return }
+    let f = old.clone()
+    f.problem = ""
+    match what {
+        .Name(text) => { f.name = std.text.replace(text, "\n", " ").clone(); f.named = std.text.trim(text) != "" }
+        .Body(text) => f.body = move text
+        .After(on) => f.after = on
+        .Each(on) => f.each = on
+        .Act(i) => {
+            // Only PostgreSQL takes several for one trigger.
+            if kind_of(s) != .Postgres { f.insert = false; f.update = false; f.delete = false }
+            if i == 0 { f.insert = !f.insert } else if i == 1 { f.update = !f.update } else { f.delete = !f.delete }
+        }
+        .Calls(i) => {
+            f.calls = match i { .Some(k) => if k < s.has.objects.len() { "${owned_by(kind_of(s), s.has.objects[k].schema)}${bloodql.catalog.name_in(kind_of(s), s.has.objects[k].name)}()" } else { "" }, .None => "" }
+            s.pop = .None
+        }
+        _ => ()
+    }
+    if !f.named { f.name = fire_name(f) }
+    s.firing = .Some(move f)
+}
+
+/// Two words, one of which is chosen.
+priv fn pair(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, no: str, yes: str, on: bool, move off: Msg, move to: Msg) {
+    let bright = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(2.0, 0.0) })
+    let one_on = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.raised_line), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let one = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: fixed(32.0), align: .Center, gap: 2.0, style: box }) { mut v =>
+        v.row("no", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: if on { one } else { one_on } }) { mut v =>
+            v.on_click(move off)
+            v.text("name", no, if on { quiet } else { bright })
+        }
+        v.row("yes", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: if on { one_on } else { one } }) { mut v =>
+            v.on_click(move to)
+            v.text("name", yes, if on { bright } else { quiet })
+        }
+    }
+}
+
+fn fire_sheet(s: State, f: Firing, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let block = v.style(ui.Style { bg: .Some(t.hover), radius: 6.0, clip_children: true })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if f.name == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let typed_body = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if f.body == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let tick = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, cursor: .Some(.Pointer), pad: ui.Insets { left: 6.0, top: 0.0, right: 10.0, bottom: 0.0 } })
+    let kind = kind_of(s)
+    let vp = v.vp()
+    v.stack("fire-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing); v.pointer_only() }
+    v.col("fire-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("fire", ui.Box { w: fixed(std.num.min<f32>(620.0, vp.w - 40.0)), h: .Hug, gap: 14.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 16.0 }, style: panel }) { mut v =>
+            dialog(mut v)
+            v.text("title", "New trigger on ${bloodql.grid.start(f.of.name, 40)}", title)
+            v.row("name", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
+                v.field("text", "Name", f.name, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .Fire(.Name(move text)) }
+                v.on_key(.Enter, ui.Mods {}, .Fire(.FocusBody))
+                v.on_key(.Enter, ui.Mods { cmd: true }, .Fire(.Go))
+            }
+            v.row("when", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+                pair(mut v, t, "time", "Before", "After", f.after, .Fire(.After(false)), .Fire(.After(true)))
+                for i in 0..3 {
+                    let on = if i == 0 { f.insert } else if i == 1 { f.update } else { f.delete }
+                    v.row_at("act", i, ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 5.0, style: tick }) { mut v =>
+                        v.on_click(.Fire(.Act(i)))
+                        tick_box(mut v, t, ACTS[i], if on { 2 } else { 0 }, .Fire(.Act(i)))
+                        v.text("name", ACTS[i], mid)
+                    }
+                }
+                v.spacer("push", .Fill, fixed(1.0))
+                if kind == .Postgres { pair(mut v, t, "each", "Every row", "Once", !f.each, .Fire(.Each(true)), .Fire(.Each(false))) }
+            }
+            if kind == .Postgres { v.row("runs", ui.Box { h: fixed(32.0), align: .Center }) { mut v => chooser(mut v, t, "calls", "Runs", if f.calls == "" { "what is typed below" } else { bloodql.grid.start(f.calls, 50) }, .FireCalls) } }
+            if f.calls == "" {
+                v.row("body", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
+                    let hint = if f.after { "insert into history (id) values (new.id)" } else { match kind { .Postgres => "new.updated_at = now()", .MySql => "set new.updated_at = now()", _ => "select raise(abort, 'not today')" } }
+                    v.field("text", hint, f.body, ui.FieldSpec { h: fixed(32.0), style: typed_body }) { move text => .Fire(.Body(move text)) }
+                    v.named("What it does")
+                    v.on_key(.Enter, ui.Mods {}, .Fire(.Go))
+                    v.on_key(.Enter, ui.Mods { cmd: true }, .Fire(.Go))
+                }
+            }
+            let text = std.text.join(fire_sql(kind, f), ";\n\n")
+            // Long lines go on below, and they count too.
+            let room = std.num.max<f32>((std.num.min<f32>(620.0, vp.w - 40.0) - 74.0) / 7.6, 10.0).to_i64()
+            let lines = 0i64
+            for one in std.text.split(text, "\n") { lines += 1 + one.len().to_i64() / room }
+            v.col("sql", ui.Box { h: fixed(std.num.min<f32>(lines.to_f32() * 17.0 + 22.0, std.num.max<f32>(vp.h - 380.0, 90.0))) }) { mut v =>
+                v.scroll("block", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 10.0), style: block }) { mut v => v.text_box("text", text, .Fill, .Hug, code) }
+            }
+            if f.problem != "" { v.text_box("problem", f.problem, .Fill, .Hug, red) }
+            v.row("foot", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                if f.ticket == 0 { button(mut v, t, "query", "Open as a query", false, .Fire(.Query)) }
+                v.spacer("push", .Fill, fixed(1.0))
+                if s.current is .Some(c) { if c.label == .Production { v.text("where", "${bloodql.grid.start(c.name, 18)} is production", red); v.spacer("gap", fixed(6.0), fixed(1.0)) } }
+                if f.ticket != 0 { v.text("busy", "Creating", mid) } else {
+                    button(mut v, t, "cancel", "Cancel", false, .Close)
+                    button(mut v, t, "go", "Create trigger", true, .Fire(.Go))
+                }
+            }
+        }
+    }
+    if s.pop is .Some(_) { return }
+    v.key(.Enter, ui.Mods { cmd: true }, .Fire(.Go))
+}
+
+test "ALTER-10 a trigger is written as each database wants it" {
+    let f = fresh_firing("a", bloodql.catalog.Object { schema: "shop", kind: "table", name: "orders" })
+    assert f.name == "orders_before_update"
+    f.body = "new.at = now();"
+    let pg = fire_sql(.Postgres, f)
+    assert pg.len() == 2
+    assert pg[0] == "create function \"shop\".\"orders_before_update\"() returns trigger language plpgsql as $$body$$\nbegin\n    new.at = now();\n    return new;\nend\n$$body$$"
+    assert pg[1] == "create trigger \"orders_before_update\" before update on \"shop\".\"orders\"\n    for each row execute function \"shop\".\"orders_before_update\"()"
+    f.delete = true
+    assert std.text.contains(fire_sql(.Postgres, f)[0], "return coalesce(new, old);")
+    f.calls = "shop.noted()"
+    assert fire_sql(.Postgres, f).len() == 1
+    f.calls = ""
+    f.delete = false
+    assert fire_sql(.MySql, f).len() == 1 && std.text.ends_with(fire_sql(.MySql, f)[0], "for each row new.at = now()")
+    assert std.text.ends_with(fire_sql(.Sqlite, f)[0], "begin\n    new.at = now();\nend")
+    assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) == ""
+    f.body = "new.name = 'open"
+    assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) != ""
+    f.body = " ; "
+    assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) == "Say what it does."
+    f.body = "x"
+    f.update = false
+    assert fire_wrong(.Postgres, f, bloodql.catalog.Contents {}, []) == "Choose when it runs."
+}

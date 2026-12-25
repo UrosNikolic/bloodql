@@ -1,0 +1,78 @@
+namespace bloodql
+
+priv fn fired(mut s: State, move f: Firing) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    s.firing = .Some(move f)
+    fire_go(mut s)
+    for _k in 0..4000 {
+        if !(match s.firing { .Some(m) => m.ticket != 0, .None => false }) { break }
+        collect(mut s)
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    all_here(mut s)
+    match s.firing { .Some(left) => left.problem.clone(), .None => "" }
+}
+
+priv fn asked(number: u32, target: str, sql: str) -> str needs { bloodql.db.Engines } {
+    let session = bloodql.db.Engines.open(number, target, "lab-only", "", "", "")
+    assert bloodql.db.run(session, 1, .Plain, 10, [bloodql.db.Statement.of(sql)])
+    let done = bloodql.db.wait()
+    let out = if done.rows > 0 { bloodql.db.cell(done.handle, 0, 0) ?? "null" } else { done.failure.message.clone() }
+    bloodql.db.Engines.free(done.handle)
+    bloodql.db.Engines.close(session)
+    out
+}
+
+@tag("lab")
+test "ALTER-10 triggers made in the form run, and a reviewed delete takes them away" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-firing-test.db"
+        std.sys.Fs.remove(file) catch { _ => () }
+        for (kind, number, port, first, user) in [(bloodql.db.Kind.Postgres, 0u32, "56416", "postgres", "postgres"), (.MySql, 3, "56484", "mysql", "root"), (.Sqlite, 1, "0", "", "")] {
+            let c = lab(port, kind, "firing_test", user)
+            if kind == .Sqlite { c.file = file.clone(); std.sys.Fs.write(file, Vec.new<u8>()) catch { _ => () } } else {
+                make(number, lab(port, kind, first, user).target(), [if kind == .Postgres { "drop database if exists firing_test with (force)" } else { "drop database if exists firing_test" }, "create database firing_test"])
+            }
+            make(number, c.target(), ["create table orders (id int primary key, total int)", "create table seen (id int, what varchar(20))"])
+            let s = State { folder: "" }
+            enter(mut s, c, "lab-only")
+            all_here(mut s)
+            let at = 0u64
+            for i in 0..s.has.objects.len() { if s.has.objects[i].name == "orders" && (kind != .MySql || s.has.objects[i].schema == "firing_test") { at = i } }
+            let f = fresh_firing(connection_id(s), s.has.objects[at])
+            f.after = true
+            f.name = "it's \"seen\""
+            if kind == .MySql { f.name = "it is seen" }
+            f.insert = true
+            f.update = false
+            f.body = "insert into seen values (new.id, 'it''s new');"
+            let said = fired(mut s, f.clone())
+            if said != "" { std.sys.Stdio.eprintln("WHY $said") }
+            assert "$kind $said" == "$kind "
+            make(number, c.target(), ["insert into orders values (7, 1)"])
+            assert "$kind ${asked(number, c.target(), "select what from seen where id = 7")}" == "$kind it's new"
+            // What the server refuses is said, and nothing of it stays behind.
+            let bad = f.clone()
+            bad.name = "broken"
+            bad.body = "insert into nowhere_at_all valuez (1)"
+            let why = fired(mut s, move bad)
+            if kind != .Sqlite || why != "" { assert "$kind ${why != ""}" == "$kind true" }
+            fire_close(mut s)
+            if kind == .Postgres {
+                // One that calls the function of the first one, for two events at once.
+                let two = f.clone()
+                two.name = "again"
+                two.update = true
+                two.delete = true
+                two.calls = "public.\"it's \"\"seen\"\"\"()"
+                assert fired(mut s, move two) == ""
+                assert asked(0, c.target(), "select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where nspname = 'public'") == "1"
+            }
+            let p = bloodql.changes.plan([bloodql.changes.Change { connection: "", schema: s.has.objects[at].schema.clone(), table: "orders", what: .DropTrigger, name: f.name.clone() }], kind)
+            assert p.problem == "" && p.work.len() == 1
+            make(number, c.target(), [p.work[0].sql.clone(), "delete from seen", "insert into orders values (8, 1)"])
+            assert "$kind ${asked(number, c.target(), "select count(*) from seen")}" == "$kind ${if kind == .Postgres { "1" } else { "0" }}"
+            if kind != .Sqlite { make(number, lab(port, kind, first, user).target(), [if kind == .Postgres { "drop database if exists firing_test with (force)" } else { "drop database if exists firing_test" }]) }
+        }
+        std.sys.Fs.remove(file) catch { _ => () }
+    }
+}

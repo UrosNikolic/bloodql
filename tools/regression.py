@@ -161,8 +161,13 @@ def database_checks():
 
     # This one drops and makes again what others look at in the same databases, so it runs on its own.
     alone = "app/objects_tests.blood"
+    # The compiler also runs NAME_tests.blood with NAME.blood. Both at once would make the same databases twice.
+    pairs = {}
+    for path in files:
+        if path != alone:
+            pairs.setdefault(path.replace("_tests.blood", ".blood"), []).append(path)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
-        done = list(pool.map(test, [path for path in files if path != alone]))
+        done = [one for both in pool.map(lambda both: [test(path) for path in both], pairs.values()) for one in both]
         done.append(test(alone))
         for path, ran in done:
             log = lab.stderr + ran.stdout + ran.stderr

@@ -333,7 +333,7 @@ fn save(mut s: State) needs { bloodql.db.Engines } {
     }
 }
 
-fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
     let all = mine(s)
     if done.status == .Ok {
         let stage = staged(s)
@@ -392,25 +392,30 @@ priv fn edit_steps(s: State) -> u64 {
 }
 
 /// Forgets changes to tables that are done, and brings everything on screen up to date.
-priv fn arrived(mut s: State, list: [u64]) needs { bloodql.db.Engines } {
+priv fn arrived(mut s: State, list: [u64]) needs { bloodql.db.Engines, std.sys.Fs } {
     let count = list.len
+    for i in list { if s.changes[i].what == .Right { s.server.people = .None } }
     for k in 0..count {
         let c = s.changes[list[count - 1 - k]].clone()
         let _ = s.changes.remove(list[count - 1 - k]) catch { _ => continue }
         // The list still has the old name, and would lose the open table otherwise.
-        if c.what == .NameTable { for i in 0..s.has.objects.len() { if s.has.objects[i].name == c.table && s.has.objects[i].schema == c.schema { s.has.objects[i].name = c.to.clone() } } }
+        if c.what == .NameTable { map_renamed(mut s, c.schema, c.table, c.to); for i in 0..s.has.objects.len() { if s.has.objects[i].name == c.table && s.has.objects[i].schema == c.schema { s.has.objects[i].name = c.to.clone() } } }
     }
     if shaped(s).len() == 0 { s.review = false; s.quitting = false }
     s.saving_shape = false
     s.typed_name = ""
     s.selected = 0
-    s.map.loaded = false
+    // Opening the table again leads to its rows, but whoever saved from another page stays there.
+    let at = s.screen
     let open = s.table
     if open is .Some(i) { open_table(mut s, i) }
+    if s.screen != at { show(mut s, at) }
     list_tables(mut s)
+    map_anew(mut s)
+    if s.screen == .Server && s.server.page == .People && s.server.people is .None { ask_people(mut s) }
 }
 
-priv fn shape_failed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+priv fn shape_failed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Fs } {
     let list = staged(s)
     let kind = kind_of(s)
     let shapes: Vec<bloodql.changes.Change> = []
@@ -507,13 +512,13 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         about.push("${if about == "" { "" } else { " " }}$one")
         if kind_of(s) == .Postgres && c.what == .AddIndex { heavy = true }
     }
-    let room = v.vp().h - (if about == "" { 290.0 } else if heavy { 420.0 } else { 380.0 }) - (if must == "" { 0.0 } else { 90.0 })
+    let room = v.vp().h - (if about == "" { 290.0 } else if heavy { 420.0 } else { 380.0 }) - (if must == "" { 0.0 } else { 90.0 }) - (if s.uses.found.len() > 0 { uses_high(s.uses.found.len(), 170.0) + 16.0 } else { 0.0 })
     let need = lines.to_f32() * 36.0 + (if s.review_sql { (all.len() + shapes.len()).to_f32() * 52.0 + 28.0 } else { 0.0 })
     let list_h = if need < room { need } else { room }
-    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close) }
+    v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close); v.pointer_only() }
     v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("review", ui.Box { w: fixed(720.0), h: .Hug, style: panel }) { mut v =>
-            v.on_click(.Nothing)
+            dialog(mut v)
             v.col("title", ui.Box { gap: 6.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 14.0 } }) { mut v =>
                 v.text("text", if s.quitting { "Quit without saving ${count_text(s.edits.len() + s.changes.len())}?" } else { "Save ${count_text(waiting(s))}?" }, title)
                 if s.current is .Some(c) {
@@ -524,9 +529,13 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
             v.row("head", ui.Box { h: fixed(28.0), align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
-                v.text_box("row", if all.len() == 0 { "Table" } else { "Row" }, fixed(162.0), .Hug, dim)
-                v.text_box("column", "Column", fixed(122.0), .Hug, dim)
-                v.text_box("now", "Now", fixed(184.0), .Hug, dim)
+                let people = all.len() == 0 && shapes.len() > 0
+                for i in shapes { if s.changes[i].what != .Right { people = false } }
+                v.text_box("row", if people { "User" } else if all.len() == 0 { "Table" } else { "Row" }, fixed(162.0), .Hug, dim)
+                if !people {
+                    v.text_box("column", "Column", fixed(122.0), .Hug, dim)
+                    v.text_box("now", "Now", fixed(184.0), .Hug, dim)
+                }
                 v.text("after", "After saving", dim)
             }
             rule(mut v, "head-line", t.line)
@@ -572,11 +581,19 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         v.row("line", ui.Box { h: fixed(35.0), align: .Center, pad: ui.Insets { left: 24.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
                             v.text_box("row", one_row(c.table, 152.0, 13.0), fixed(152.0), .Hug, name)
                             v.spacer("gap", fixed(10.0), fixed(1.0))
-                            v.text_box("column", if part == "" { " " } else { one_row(part, 112.0, 13.0) }, fixed(112.0), .Hug, mid)
-                            v.spacer("gap2", fixed(10.0), fixed(1.0))
-                            v.text_box("now", if before == "" { " " } else { one_row(before, 174.0, 13.2) }, fixed(174.0), .Hug, old)
-                            v.spacer("gap3", fixed(10.0), fixed(1.0))
-                            v.text_box("after", one_row(after, 176.0, 13.2), .Fill, .Hug, if is_loss(c.what) { red } else { new })
+                            // What is about no column takes the whole line, like a new row does.
+                            let all_of = part == "" && before == ""
+                            if !all_of {
+                                v.text_box("column", if part == "" { " " } else { one_row(part, 112.0, 13.0) }, fixed(112.0), .Hug, mid)
+                                v.spacer("gap2", fixed(10.0), fixed(1.0))
+                            }
+                            // What is too long for its column takes the empty one before it as well.
+                            let wide = before == "" && one_row(after, 176.0, 13.2) != after
+                            if !wide && !all_of {
+                                v.text_box("now", if before == "" { " " } else { one_row(before, 174.0, 13.2) }, fixed(174.0), .Hug, old)
+                                v.spacer("gap3", fixed(10.0), fixed(1.0))
+                            }
+                            v.text_box("after", one_row(after, if all_of { 480.0 } else if wide { 360.0 } else { 176.0 }, 13.2), .Fill, .Hug, if is_loss(c.what) { red } else { new })
                             v.row("undo", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: quiet }) { mut v =>
                                 v.on_click(.UndoShape(shapes[k]))
                                 bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
@@ -611,12 +628,15 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                     }
                 }
             }
+            if s.uses.found.len() > 0 || s.uses.problem != "" {
+                v.col("uses-place", ui.Box { pad: ui.Insets { left: 24.0, top: 8.0, right: 24.0, bottom: 8.0 } }) { mut v => uses_list(s.uses, t, mut v, 170.0, !only_renames(s)) }
+            }
             if must != "" {
                 v.col("must", ui.Box { gap: 8.0, pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
                     v.text_box("text", "This is a production database. Type $must to confirm.", .Fill, .Hug, mid)
                     let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
                     let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
-                    v.row("box", ui.Box { h: fixed(34.0), align: .Center, style: field }) { mut v => v.field("text", "", s.typed_name, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .TypeName(move text) } }
+                    v.row("box", ui.Box { h: fixed(34.0), align: .Center, style: field }) { mut v => v.field("text", "", s.typed_name, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .TypeName(move text) }; v.named("Type $must to confirm") }
                 }
             }
             if s.save_problem != "" {

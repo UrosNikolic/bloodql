@@ -353,6 +353,7 @@ BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and othe
 | `protect_connection` | Changes the level or single settings of a connection | Your approval, only to protect it less |
 | `list_tables`, `describe_table`, `search_schema` | Columns, indexes, links, sizes, notes | Read |
 | `find_value` | Which columns of which tables have a value | Read |
+| `mark_diagram` | Puts tables into a named group, or a note on a table, in BloodQL's own files | Read |
 | `settle_link` | Keeps or removes a link that BloodQL guessed, in its own notes | Read |
 | `make_link` | A link that opens the app at a table, for a note or a chat | Read |
 | `find_path`, `get_diagram` | The joins between tables, and a diagram as Mermaid, DBML, SVG, PNG or PDF | Read |
@@ -457,10 +458,10 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | O1 | Running queries with user, time, state and what they wait for, renewed every two seconds. Cancel the statement, or end the session with a second click. |
 | O2 | A lock view that shows who blocks whom, as a chain. It is the same list as O1, where the session that waits stands below the one it waits for. |
 | O3 | A query analyzer for the whole database, from `pg_stat_statements`, the MySQL performance schema and the ClickHouse query log. The statements that cost the most stand first, with total time, share of all time, calls, average, slowest, rows read for each row given, and reads from disk. Each opens as a query with its plan and findings. **From now on** counts only what runs after that moment, and renews itself. When the server does not record this yet, the app says how to turn it on. |
-| O4 | Size and growth by table and index, dead rows, replication delay, merges and part counts. |
-| O5 | Users, roles and grants, viewed and edited through the review window. |
+| O4 | Size and growth by table and index, dead rows, replication delay, merges and part counts. The largest table comes first, and growth is told from what was seen on earlier days, so nothing has to run on the server for it. |
+| O5 | Users, roles and grants, viewed and edited through the review window. Nobody can delete the user they are signed in as, or keep that user out. |
 | O6 | Vacuum, analyze, reindex, optimize and integrity check, each with a note on what it locks. |
-| O7 | Server settings with current value, default and meaning. |
+| O7 | Server settings with current value, default and meaning. The ones somebody changed come first. |
 | O8 | Listen to PostgreSQL notifications, and watch a table for new rows. |
 
 ## Look and feel

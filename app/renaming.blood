@@ -1,0 +1,419 @@
+/// Giving things another name, and what still uses the old one. Nothing is renamed before somebody has seen that list.
+namespace bloodql
+
+@derive(Eq)
+enum NameWhat { Object, Schema, Index, Rule, Trigger, Value }
+
+/// Something that has the old name in its text.
+@derive(Eq)
+struct UseOf {
+    /// What it is, such as `view` or `saved query`.
+    kind: str
+    name: str
+    /// The database changes it by itself.
+    follows: bool = false
+}
+
+/// A name to look for. A column is only looked for where its table is mentioned too.
+@derive(Eq)
+struct Sought { table: str, column: str = "" }
+
+struct Uses { ticket: u64 = 0, wants: Vec<Sought> = [], found: Vec<UseOf> = [], problem: str = "" }
+
+struct Renaming {
+    connection: str
+    what: NameWhat
+    /// What is renamed, or the table or type that it belongs to.
+    of: bloodql.catalog.Object
+    old: str
+    name: str
+    problem: str = ""
+    ticket: u64 = 0
+}
+
+enum NameDo { Open(u64), OpenSchema(u64), Part(NameWhat, str), Typed(ui.FieldChange), Focus, Query, Go }
+
+/// The word for it in SQL, or nothing when this database cannot rename it.
+priv fn name_noun(kind: bloodql.db.Kind, what: str) -> str {
+    match kind {
+        .Postgres => match what {
+            "enum" | "range" | "composite type" => "type"
+            "partition" | "partitioned table" | "table" => "table"
+            "foreign server" => "server"
+            "operator" | "extension" | "" => ""
+            other => other.clone()
+        }
+        .MySql => match what { "view" | "event" => what.clone(), _ => "" }
+        .ClickHouse => match what { "view" | "materialized view" => "table", "dictionary" => "dictionary", _ => "" }
+        _ => ""
+    }
+}
+
+/// Whether the name of this thing can be changed here. Tables have their own way, together with their columns.
+fn can_rename(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool { o.kind != "table" && name_noun(kind, o.kind) != "" }
+
+fn can_rename_part(kind: bloodql.db.Kind, what: NameWhat, o: bloodql.catalog.Object) -> bool {
+    match what {
+        .Object => can_rename(kind, o)
+        .Schema => kind == .Postgres || kind == .ClickHouse
+        .Index => kind == .Postgres || kind == .MySql && o.kind == "table"
+        .Rule | .Trigger => kind == .Postgres
+        .Value => kind == .Postgres && o.kind == "enum"
+    }
+}
+
+/// The statement, or nothing when this database has none for it.
+fn rename_sql(kind: bloodql.db.Kind, r: Renaming) -> str {
+    let to = std.text.trim(r.name).clone()
+    if !can_rename_part(kind, r.what, r.of) { return "" }
+    let old = bloodql.catalog.name_in(kind, r.old)
+    let new = if to == "" { "…" } else { bloodql.catalog.name_in(kind, to) }
+    let place = if r.of.schema == "" { "" } else { "${bloodql.catalog.name_in(kind, r.of.schema)}." }
+    let owner = "$place${bloodql.catalog.name_in(kind, r.of.name)}"
+    match r.what {
+        .Schema => if kind == .ClickHouse { "rename database $old to $new" } else { "alter schema $old rename to $new" }
+        .Index => if kind == .MySql { "alter table $owner rename index $old to $new" } else { "alter index $place$old rename to $new" }
+        .Rule => "alter table $owner rename constraint $old to $new"
+        .Trigger => "alter trigger $old on $owner rename to $new"
+        .Value => "alter type $owner rename value ${bloodql.edits.literal(kind, .Some(r.old.clone()))} to ${bloodql.edits.literal(kind, .Some(if to == "" { "…" } else { to }))}"
+        .Object => {
+            let noun = name_noun(kind, r.of.kind)
+            match kind {
+                .MySql => if noun == "event" { "alter event $owner rename to $place$new" } else { "rename table $owner to $place$new" }
+                .ClickHouse => "rename $noun $owner to $place$new"
+                _ => "alter $noun $owner${if std.text.starts_with(r.of.detail, "(") { r.of.detail.clone() } else { "" }} rename to $new"
+            }
+        }
+    }
+}
+
+/// What is wrong with the new name, or nothing.
+fn rename_wrong(kind: bloodql.db.Kind, r: Renaming, has: bloodql.catalog.Contents, facts: [bloodql.catalog.Fact]) -> str {
+    let to = std.text.trim(r.name).clone()
+    if to == "" { return "It needs a name." }
+    if to == r.old { return "That is the name it has now." }
+    if kind == .Postgres && to.len() > 63 { return "PostgreSQL cuts names after 63 letters, so this one is too long." }
+    if kind == .MySql && to.len() > 64 { return "MySQL takes names of up to 64 letters." }
+    match r.what {
+        .Schema => for one in has.schemas { if one == to { return "There is a schema called $to already." } }
+        .Object => for o in has.objects { if o.schema == r.of.schema && o.section == r.of.section && o.name == to && o.detail == r.of.detail { return "There is a ${o.kind} called $to already." } }
+        .Index | .Rule | .Trigger | .Value => {
+            let section = part_section(r.what)
+            for f in facts { if f.section == section && f.name == to { return "There is one called $to already." } }
+        }
+    }
+    ""
+}
+
+fn part_section(what: NameWhat) -> str { match what { .Index => "Indexes", .Rule => "Keys and rules", .Trigger => "Triggers", .Value => "Values", _ => "" } }
+
+/// The values of an enum, out of the script that makes it.
+fn enum_values(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = (try std.text.find(script, " as enum (")).ok() ?? return out
+    let at = start + 10
+    while at < script.len() {
+        if script.byte(at) != '\'' { at += 1; continue }
+        let word = ""
+        let from = at + 1
+        at = from
+        while at < script.len() {
+            if script.byte(at) != '\'' { at += 1; continue }
+            word.push(script[from..at])
+            if at + 1 < script.len() && script.byte(at + 1) == '\'' { word.push("'"); at += 2; from = at; continue }
+            break
+        }
+        at += 1
+        out.push(move word)
+    }
+    out
+}
+
+/// Whether a text uses a name. The text is in small letters already.
+priv fn uses_name(text: str, one: Sought) -> bool {
+    bloodql.compare.mentions(text, std.text.lower(one.table)) && (one.column == "" || bloodql.compare.mentions(text, std.text.lower(one.column)))
+}
+
+priv fn uses_any(text: str, all: [Sought]) -> bool { for one in all { if uses_name(text, one) { return true } }; false }
+
+/// Asks for the text of everything that mentions one of these names. Each row is a kind, a name and the text.
+fn uses_sql(kind: bloodql.db.Kind, all: [Sought]) -> str {
+    let where_text = ""
+    for one in all {
+        let word = bloodql.edits.literal(kind, .Some(std.text.lower(one.table)))
+        if where_text != "" { where_text.push(" or ") }
+        where_text.push(match kind {
+            .Postgres => "pg_catalog.strpos(lower(body), $word) > 0"
+            .MySql => "locate($word, lower(convert(body using utf8mb4))) > 0"
+            .ClickHouse => "position(lower(body), $word) > 0"
+            _ => "instr(lower(body), $word) > 0"
+        })
+    }
+    let from = match kind {
+        .Postgres => "select case c.relkind when 'm' then 'materialized view' else 'view' end as kind, n.nspname || '.' || c.relname as name, pg_catalog.pg_get_viewdef(c.oid) as body from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' union all select case p.prokind when 'p' then 'procedure' else 'function' end, n.nspname || '.' || p.proname, p.prosrc from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace where n.nspname <> 'information_schema' and n.nspname !~ '^pg_' and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')"
+        .MySql => "select 'view' as kind, concat(table_schema, '.', table_name) as name, view_definition as body from information_schema.views where table_schema not in ('sys', 'mysql', 'information_schema', 'performance_schema') union all select lower(routine_type), concat(routine_schema, '.', routine_name), routine_definition from information_schema.routines where routine_schema not in ('sys', 'mysql') union all select 'trigger', concat(trigger_schema, '.', trigger_name), action_statement from information_schema.triggers where trigger_schema not in ('sys', 'mysql') union all select 'event', concat(event_schema, '.', event_name), event_definition from information_schema.events"
+        .ClickHouse => "select if(engine = 'Dictionary', 'dictionary', if(engine = 'MaterializedView', 'materialized view', 'view')) as kind, concat(database, '.', name) as name, create_table_query as body from system.tables where (engine like '%View' or engine = 'Dictionary') and database not in ('system', 'information_schema', 'INFORMATION_SCHEMA')"
+        _ => "select type as kind, name, sql as body from sqlite_master where type in ('view', 'trigger')"
+    }
+    "select kind, name, body from ($from) as used where $where_text order by 1, 2 limit 500"
+}
+
+/// Whether the database keeps this up to date when a name changes.
+fn follows(kind: bloodql.db.Kind, what: str) -> bool { kind == .Sqlite || kind == .Postgres && (what == "view" || what == "materialized view") }
+
+/// Starts looking for everything that uses these names.
+fn look_for_uses(mut s: State, move wants: Vec<Sought>) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.uses = Uses {}
+    if wants.len() == 0 { return }
+    let here = match s.current { .Some(c) => std.text.lower(c.name), .None => "" }
+    for name in bloodql.library.names(s.folder) {
+        let .Some(sql) = bloodql.library.read(s.folder, name) else { continue }
+        let of = std.text.lower(bloodql.library.head(sql).connection)
+        if of != "" && of != here { continue }
+        if uses_any(std.text.lower(sql), wants) { s.uses.found.push(UseOf { kind: "saved query", name: name.clone() }) }
+    }
+    for name in board_files(s) {
+        let of = std.text.lower(board_home(s, name))
+        if of != "" && of != here { continue }
+        let text = std.sys.Fs.read_text("${s.folder}/boards/$name.board") catch { _ => continue }
+        if uses_any(std.text.lower(text), wants) { s.uses.found.push(UseOf { kind: "board", name: name.clone() }) }
+    }
+    if s.session != 0 {
+        s.tickets += 1
+        if bloodql.db.run(s.session, s.tickets, .Plain, 500, [bloodql.db.Statement.of(uses_sql(kind_of(s), wants))]) { s.uses.ticket = s.tickets }
+    }
+    s.uses.wants = move wants
+}
+
+/// Whether an answer belongs to that search.
+fn uses_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    if done.ticket == 0 || done.ticket != s.uses.ticket { return false }
+    s.uses.ticket = 0
+    if done.status != .Ok { s.uses.problem = "The views and functions could not be read. ${sentence(done.failure.message)}"; return true }
+    // What is renamed mentions itself.
+    let own = match s.renaming { .Some(r) => if r.what == .Object { "${r.of.schema}.${r.of.name}" } else { "" }, .None => "" }
+    let all: Vec<UseOf> = []
+    for i in 0..done.rows {
+        let kind = bloodql.db.cell(done.handle, i, 0) ?? ""
+        let name = bloodql.db.cell(done.handle, i, 1) ?? ""
+        if name == own || !uses_any(std.text.lower(bloodql.db.cell(done.handle, i, 2) ?? ""), s.uses.wants) { continue }
+        all.push(UseOf { follows: follows(kind_of(s), kind), kind: move kind, name: move name })
+    }
+    // What somebody has to look at comes first.
+    let out: Vec<UseOf> = []
+    for one in all { if !one.follows { out.push(one.clone()) } }
+    for one in s.uses.found { out.push(one.clone()) }
+    for one in all { if one.follows { out.push(one.clone()) } }
+    s.uses.found = move out
+    true
+}
+
+/// The names that the waiting changes take away.
+fn names_lost(s: State) -> Vec<Sought> {
+    let out: Vec<Sought> = []
+    for i in shaped(s) {
+        let c: view bloodql.changes.Change = s.changes[i]
+        if c.what == .NameTable || c.what == .DropTable { out.push(Sought { table: c.table.clone() }) }
+        if c.what == .NameColumn || c.what == .DropColumn { out.push(Sought { table: c.table.clone(), column: c.name.clone() }) }
+        if out.len() >= 20 { break }
+    }
+    out
+}
+
+/// Whether nothing is deleted, so the ones that follow by themselves really do.
+fn only_renames(s: State) -> bool { for i in shaped(s) { let w = s.changes[i].what; if w == .DropTable || w == .DropColumn { return false } }; true }
+
+fn rename_open(mut s: State, move r: Renaming) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.pop = .None
+    if !may_change(s) || !can_rename_part(kind_of(s), r.what, r.of) { return }
+    let old = r.old.clone()
+    // All of it is selected, so typing replaces it.
+    s.new_name = ui.TextField {}
+    s.new_name.set(r.name)
+    s.new_name.select_all()
+    s.renaming = .Some(move r)
+    look_for_uses(mut s, [Sought { table: old }])
+}
+
+fn rename_close(mut s: State) { s.renaming = .None; s.uses = Uses {} }
+
+/// Whether an answer belongs to the new name.
+fn rename_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let .Some(old) = s.renaming else { return false }
+    if done.ticket == 0 || done.ticket != old.ticket { return false }
+    let r = old.clone()
+    r.ticket = 0
+    if done.status != .Ok {
+        r.problem = if done.status == .Lost { "The connection was lost. Reload to see which name it has." } else { sentence(done.failure.message) }
+        s.renaming = .Some(move r)
+        return true
+    }
+    let to = std.text.trim(r.name).clone()
+    rename_close(mut s)
+    tell(mut s, "Renamed to ${bloodql.grid.start(to, 40)}")
+    s.map.loaded = false
+    let open = match s.table { .Some(i) => s.has.objects[i].clone(), .None => bloodql.catalog.Object {} }
+    // The list knows it by its new name first, so whatever is open stays open.
+    match r.what {
+        .Object => for i in 0..s.has.objects.len() { if s.has.objects[i] == r.of { s.has.objects[i].name = to.clone() } }
+        .Schema => {
+            for i in 0..s.has.objects.len() { if s.has.objects[i].schema == r.old { s.has.objects[i].schema = to.clone() } }
+            for i in 0..s.has.schemas.len() { if s.has.schemas[i] == r.old { s.has.schemas[i] = to.clone() } }
+        }
+        _ => ()
+    }
+    list_tables(mut s)
+    if open.name != "" && looks_inside(s) { load_inside(mut s) }
+    true
+}
+
+fn rename_go(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(old) = s.renaming else { return }
+    if old.ticket != 0 || s.session == 0 { return }
+    let r = old.clone()
+    r.problem = rename_wrong(kind_of(s), r, s.has, s.facts)
+    if r.problem == "" {
+        s.tickets += 1
+        r.ticket = s.tickets
+        if !bloodql.db.run(s.session, r.ticket, .Plain, 0, [bloodql.db.Statement.of(rename_sql(kind_of(s), r))]) { r.ticket = 0; r.problem = "This could not be started. Try again." }
+    }
+    s.renaming = .Some(move r)
+}
+
+fn rename_do(mut s: State, move what: NameDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let now = std.time.Duration { ns: 0 }
+    let id = connection_id(s)
+    match what {
+        .Open(i) => {
+            if i >= s.has.objects.len() { return }
+            let o = s.has.objects[i].clone()
+            rename_open(mut s, Renaming { connection: id, what: .Object, old: o.name.clone(), name: o.name.clone(), of: move o })
+            c.after(now, .NewName(.Focus))
+        }
+        .OpenSchema(i) => {
+            if i >= s.has.schemas.len() { return }
+            let old = s.has.schemas[i].clone()
+            rename_open(mut s, Renaming { connection: id, what: .Schema, of: bloodql.catalog.Object {}, name: old.clone(), old: move old })
+            c.after(now, .NewName(.Focus))
+        }
+        .Part(part, name) => {
+            let .Some(i) = s.table else { return }
+            let o = s.has.objects[i].clone()
+            rename_open(mut s, Renaming { connection: id, what: part, of: move o, name: name.clone(), old: move name })
+            c.after(now, .NewName(.Focus))
+        }
+        .Typed(change) => {
+            let .Some(old) = s.renaming else { return }
+            if old.ticket != 0 { return }
+            let _ = s.new_name.apply_change(change)
+            let r = old.clone()
+            r.name = std.text.replace(s.new_name.value, "\n", " ").clone()
+            r.problem = ""
+            s.renaming = .Some(move r)
+        }
+        .Focus => c.focus(ui.key("root").child("rename-place").child("rename").child("name").child("text"))
+        .Query => {
+            let .Some(r) = s.renaming.clone() else { return }
+            let sql = rename_sql(kind_of(s), r)
+            rename_close(mut s)
+            show(mut s, .Queries)
+            new_query(mut s, sql)
+            c.after(now, .FocusCode)
+        }
+        .Go => rename_go(mut s)
+    }
+}
+
+/// How tall the list of uses is with this many of them.
+fn uses_high(n: u64, room: f32) -> f32 { std.num.min<f32>(n.to_f32() * 26.0 + 40.0, std.num.max<f32>(room, 92.0)) }
+
+/// The list of what still uses an old name, below what is about to change.
+fn uses_list(u: Uses, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: f32, gone: bool) {
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    if u.ticket != 0 && u.found.len() == 0 { v.text("looking", "Looking for what uses it", dim); return }
+    if u.problem != "" { v.text_box("problem", u.problem, .Fill, .Hug, mid) }
+    if u.found.len() == 0 { if u.problem == "" { v.text("none", "Nothing else uses this name", dim) }; return }
+    v.col("uses", ui.Box { h: fixed(uses_high(u.found.len(), room)) }) { mut v =>
+        v.row("title", ui.Box { h: fixed(30.0), align: .Center }) { mut v => v.text("text", if gone { "These use it" } else { "These use the old name" }, mid) }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..u.found.len() {
+                let one: view UseOf = u.found[i]
+                v.row_at("use", i, ui.Box { h: fixed(26.0), align: .Center, gap: 10.0 }) { mut v =>
+                    v.text_box("name", one_row(one.name, 260.0, 13.0), .Fill, .Hug, name)
+                    v.text("kind", if one.follows && !gone { "${one.kind}, follows by itself" } else { one.kind }, dim)
+                }
+            }
+        }
+    }
+}
+
+fn rename_sheet(s: State, r: Renaming, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if r.name == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let block = v.style(ui.Style { bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(14.0, 10.0) })
+    let word = match r.what { .Object => r.of.kind.clone(), .Schema => "schema", .Index => "index", .Rule => "rule", .Trigger => "trigger", .Value => "value" }
+    let vp = v.vp()
+    v.stack("rename-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close); v.pointer_only() }
+    v.col("rename-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("rename", ui.Box { w: fixed(std.num.min<f32>(520.0, vp.w - 40.0)), h: .Hug, gap: 14.0, pad: ui.Insets { left: 22.0, top: 20.0, right: 22.0, bottom: 16.0 }, style: panel }) { mut v =>
+            dialog(mut v)
+            v.text("title", "Rename the $word ${bloodql.grid.start(r.old, 34)}", title)
+            v.row("name", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
+                v.text_field("text", "New name", s.new_name, ui.FieldSpec { h: fixed(32.0), style: typed }, |move change| .NewName(.Typed(move change)))
+                v.on_key(.Enter, ui.Mods {}, .NewName(.Go))
+                v.on_key(.Enter, ui.Mods { cmd: true }, .NewName(.Go))
+            }
+            v.col("sql", ui.Box { h: .Hug, style: block }) { mut v => v.text_box("text", bloodql.grid.start(rename_sql(kind_of(s), r), 400), .Fill, .Hug, code) }
+            uses_list(s.uses, t, mut v, vp.h - 400.0, false)
+            if r.problem != "" { v.text_box("problem", r.problem, .Fill, .Hug, red) }
+            v.row("foot", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                if r.ticket == 0 { button(mut v, t, "query", "Open as a query", false, .NewName(.Query)) }
+                v.spacer("push", .Fill, fixed(1.0))
+                if s.current is .Some(c) { if c.label == .Production { v.text("where", "${bloodql.grid.start(c.name, 18)} is production", red); v.spacer("gap", fixed(6.0), fixed(1.0)) } }
+                if r.ticket != 0 { v.text("busy", "Renaming", mid) } else {
+                    button(mut v, t, "cancel", "Cancel", false, .Close)
+                    button(mut v, t, "go", "Rename", true, .NewName(.Go))
+                }
+            }
+        }
+    }
+}
+
+test "ALTER-09 every database gets the words it knows for a new name" {
+    let o = bloodql.catalog.Object { schema: "shop", kind: "function", name: "total", detail: "(integer, text)", section: "Functions" }
+    assert rename_sql(.Postgres, Renaming { connection: "", what: .Object, of: o.clone(), old: "total", name: "Sum up" }) == "alter function \"shop\".\"total\"(integer, text) rename to \"Sum up\""
+    assert !can_rename(.MySql, o) && !can_rename(.Sqlite, o)
+    let w = bloodql.catalog.Object { schema: "shop", kind: "view", name: "daily", section: "Views" }
+    assert std.text.starts_with(rename_sql(.MySql, Renaming { connection: "", what: .Object, of: w.clone(), old: "daily", name: "days" }), "rename table ")
+    assert std.text.starts_with(rename_sql(.ClickHouse, Renaming { connection: "", what: .Object, of: w.clone(), old: "daily", name: "days" }), "rename table ")
+    assert rename_sql(.Sqlite, Renaming { connection: "", what: .Object, of: w.clone(), old: "daily", name: "days" }) == ""
+    let e = bloodql.catalog.Object { schema: "shop", kind: "enum", name: "state", section: "Types" }
+    assert rename_sql(.Postgres, Renaming { connection: "", what: .Value, of: e.clone(), old: "it's", name: "is" }) == "alter type \"shop\".\"state\" rename value 'it''s' to 'is'"
+    assert rename_wrong(.Postgres, Renaming { connection: "", what: .Object, of: w.clone(), old: "daily", name: " " }, bloodql.catalog.Contents {}, []) != ""
+    assert rename_wrong(.Postgres, Renaming { connection: "", what: .Object, of: w.clone(), old: "daily", name: "daily" }, bloodql.catalog.Contents {}, []) != ""
+    assert rename_wrong(.Postgres, Renaming { connection: "", what: .Object, of: w.clone(), old: "daily", name: "o" }, bloodql.catalog.Contents {}, []) == ""
+}
+
+test "ALTER-09 the values of an enum are read out of its script" {
+    let all = enum_values("create type a.b as enum (\n    'new',\n    'it''s, (odd)',\n    ''\n);")
+    assert all.len() == 3 && all[0] == "new" && all[1] == "it's, (odd)" && all[2] == ""
+    assert enum_values("create type a.b as (x int)").len() == 0
+}
+
+test "ALTER-09 a column is only used where its table is" {
+    let c = Sought { table: "Orders", column: "total" }
+    assert uses_any("select total from \"orders\"", [c.clone()])
+    assert !uses_any("select total from invoices", [c.clone()])
+    assert !uses_any("select subtotal from orders", [c.clone()])
+    assert uses_any("select 1 from orders_old join orders using (id)", [Sought { table: "orders" }])
+    assert !uses_any("select 1 from orders_old", [Sought { table: "orders" }])
+}

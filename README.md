@@ -174,9 +174,15 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 ## Oh, and all this shit too
 
 - **Spreadsheet editing** where fat fingers are welcome, since you see every change and its SQL before you save
+- **Change your schema in the diagram**. Draw a line between two columns and you have a foreign key. Rename, add and arrange right there, then save it all in one review
+- **See what changed since last week**, or what staging has that production does not, lit up in the diagram
+- **The whole server on one screen**. What eats your disk, who may do what, which settings somebody touched and what is running right now
+- **Vacuum, analyze and rebuild** with one click, and it tells you who has to wait before it starts
+- **Watch a table** and new rows come in on top while you look
 - **Plan a schema before it exists**. Open DBML or a dump as a diagram, get the SQL for any of the four databases, or save yours as PDF, PNG or SVG
 - **Links your database never told you about**. No foreign keys, as in ClickHouse? BloodQL finds the links from names and types, draws them dashed and joins with the ones you keep
 - **Vim keys** in the editor and in the table, with your own `.vimrc`
+- **Hands on the keyboard** the whole way, diagram included, and a screen reader on Linux can read all of it
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have
 - **SQLite files on another computer** over SSH. All it needs there is Python 3, and 50,000 rows went in in 0.8 seconds over a line of 80 ms

@@ -1,0 +1,432 @@
+/// The form for a new table. It shows the SQL it is about to run while somebody types, and nothing runs before Create.
+namespace bloodql
+
+pub struct NewColumn {
+    pub name: str = ""
+    pub kind: str = ""
+    pub default: str = ""
+    pub must: bool = false
+    pub key: bool = false
+    /// Somebody chose the type, so the name no longer decides it.
+    pub chosen: bool = false
+}
+
+/// A table that is being described. It stays when the sheet is closed, until it was created.
+pub struct Making {
+    pub connection: str
+    pub schema: str = ""
+    pub name: str = ""
+    pub columns: Vec<NewColumn> = []
+    pub problem: str = ""
+    pub ticket: u64 = 0
+}
+
+pub enum MakeDo { Open, OpenIn(u64), Name(str), Schema(u64), Column(u64, Part, str), Kind(u64, u64), Default(u64, u64), Key(u64), Must(u64), Drop(u64), Below(u64), Focus(u64), FocusName, Step { row: u64, part: Part, back: bool }, At(u64, Part), Query, Go }
+
+/// What stands in the default of a column that counts by itself.
+priv const NEXT: str = "next number"
+priv const MAKE_ROW: f32 = 38.0
+priv const MAKE_SQL: f32 = 148.0
+
+/// Values a new column can start with. The first one is none.
+fn make_defaults(kind: bloodql.db.Kind) -> Vec<str> {
+    match kind {
+        .MySql => ["", NEXT, "current_timestamp", "0", "true", "false", "''", "(uuid())"]
+        .Sqlite => ["", NEXT, "current_timestamp", "current_date", "0", "''"]
+        .ClickHouse => ["", "now()", "today()", "0", "true", "false", "''", "generateUUIDv4()"]
+        _ => ["", NEXT, "now()", "current_date", "0", "true", "false", "''", "gen_random_uuid()", "'{}'"]
+    }
+}
+
+priv fn first_of(all: [str], words: [str]) -> str { for w in words { for one in all { if one == w { return one.clone() } } }; all[0].clone() }
+
+/// The type a name most likely wants, among those that are offered.
+fn likely_kind(kind: bloodql.db.Kind, name: str) -> str {
+    let n = std.text.lower(std.text.trim(name))
+    let all = bloodql.intake.types(kind)
+    if n == "" { return "" }
+    if n == "id" || std.text.ends_with(n, "_id") || std.text.ends_with(n, "count") { return first_of(all, ["bigint", "UInt64", "integer"]) }
+    if std.text.ends_with(n, "_at") { return first_of(all, ["timestamptz", "datetime(6)", "DateTime64(6)", "datetime"]) }
+    if std.text.ends_with(n, "date") || std.text.ends_with(n, "_on") || n == "birthday" { return first_of(all, ["date", "Date32"]) }
+    if std.text.starts_with(n, "is_") || std.text.starts_with(n, "has_") { return first_of(all, ["boolean", "Bool"]) }
+    for one in ["price", "total", "amount", "cost"] { if std.text.ends_with(n, one) { return first_of(all, ["numeric", "decimal(18, 2)", "Decimal(18, 2)"]) } }
+    all[0].clone()
+}
+
+fn fresh_making(kind: bloodql.db.Kind, connection: str, schema: str) -> Making {
+    let m = Making { connection: connection.clone(), schema: schema.clone() }
+    m.columns.push(NewColumn { name: "id", kind: likely_kind(kind, "id"), default: if kind == .ClickHouse { "" } else { NEXT }, must: true, key: true })
+    m.columns.push(NewColumn {})
+    m
+}
+
+/// The columns that count. The empty line at the end waits for the next one.
+priv fn real_columns(m: Making) -> Vec<NewColumn> {
+    let out: Vec<NewColumn> = []
+    for c in m.columns { if std.text.trim(c.name) != "" || c.chosen && std.text.trim(c.kind) != "" { out.push(c.clone()) } }
+    out
+}
+
+fn make_path(kind: bloodql.db.Kind, m: Making) -> str {
+    let name = bloodql.catalog.name_in(kind, std.text.trim(m.name))
+    if m.schema == "" { name } else { "${bloodql.catalog.name_in(kind, m.schema)}.$name" }
+}
+
+/// The statement for the table as it is described now.
+fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
+    let all = real_columns(m)
+    let keys: Vec<str> = []
+    for c in all { if c.key { keys.push(bloodql.catalog.name_in(kind, std.text.trim(c.name))) } }
+    let out = "create table ${if std.text.trim(m.name) == "" { "…" } else { make_path(kind, m) }} ("
+    for i in 0..all.len() {
+        let c: view NewColumn = all[i]
+        let type_of = std.text.trim(c.kind).clone()
+        let start = std.text.trim(c.default).clone()
+        let counts = start == NEXT
+        out.push("${if i == 0 { "" } else { "," }}\n    ${if std.text.trim(c.name) == "" { "…" } else { bloodql.catalog.name_in(kind, std.text.trim(c.name)) }}")
+        let alone = c.key && keys.len() == 1
+        if kind == .ClickHouse {
+            out.push(" ${if c.must || c.key || type_of == "" { type_of } else { "Nullable(${bloodql.edits.bare(type_of)})" }}")
+            if start != "" { out.push(" default $start") }
+            continue
+        }
+        // Only this very type counts by itself in SQLite.
+        if type_of != "" { out.push(" ${if kind == .Sqlite && counts && alone { "integer" } else { type_of }}") }
+        if counts && kind == .Postgres { out.push(" generated always as identity") }
+        if (c.must || c.key && kind == .Sqlite) && !alone { out.push(" not null") }
+        if counts && kind == .MySql { out.push(" auto_increment") }
+        if start != "" && !counts { out.push(" default $start") }
+        if alone { out.push(" primary key") }
+    }
+    if keys.len() > 1 && kind != .ClickHouse { out.push(",\n    primary key (${std.text.join(keys, ", ")})") }
+    out.push("\n)")
+    if kind == .ClickHouse { out.push("\nengine = MergeTree\norder by ${if keys.len() == 1 { keys[0].clone() } else if keys.len() == 0 { "tuple()" } else { "(${std.text.join(keys, ", ")})" }}") }
+    out
+}
+
+/// Why it cannot be created like this. The database has the last word on everything else.
+fn make_wrong(kind: bloodql.db.Kind, m: Making, has: bloodql.catalog.Contents) -> str {
+    let name = std.text.trim(m.name).clone()
+    if name == "" { return "The table needs a name." }
+    for o in has.objects { if o.schema == m.schema && o.form != .Other && (o.name == name || kind == .Sqlite && std.text.lower(o.name) == std.text.lower(name)) { return "There is already a ${o.kind} called $name." } }
+    let all = real_columns(m)
+    if all.len() == 0 { return "The table needs a column." }
+    let names: Vec<str> = []
+    let keys = 0u64
+    for c in all { if c.key { keys += 1 } }
+    for i in 0..all.len() {
+        let c: view NewColumn = all[i]
+        let n = std.text.trim(c.name).clone()
+        if n == "" { return "Column ${i + 1} needs a name." }
+        let low = if kind == .Postgres || kind == .ClickHouse { n.clone() } else { std.text.lower(n).clone() }
+        if std.Vec.contains(names, low) { return "Two columns are called $n." }
+        names.push(low)
+        if kind != .Sqlite && std.text.trim(c.kind) == "" { return "$n needs a type." }
+        if std.text.trim(c.kind) != "" && !bloodql.changes.whole(c.kind) { return "The type of $n is not finished." }
+        let start = std.text.trim(c.default)
+        if start == NEXT {
+            if kind == .ClickHouse { return "ClickHouse does not count rows by itself, so $n needs another default." }
+            if kind == .Sqlite && !(c.key && keys == 1) { return "SQLite only counts the key of a table, and only when it is one column." }
+        } else if start != "" && !bloodql.changes.whole(start) { return "The default of $n is not finished. Text needs quotes around it." }
+    }
+    ""
+}
+
+fn make_open(mut s: State, schema: str) {
+    if !may_change(s) { return }
+    s.pop = .None
+    let id = connection_id(s)
+    let kept = match s.making_kept { .Some(m) => m.connection == id, .None => false }
+    let m = if kept { s.making_kept.clone() ?? fresh_making(kind_of(s), id, schema) } else { fresh_making(kind_of(s), id, schema) }
+    m.ticket = 0
+    m.problem = ""
+    if schema != "" || !kept { m.schema = schema.clone() }
+    s.making = .Some(move m)
+}
+
+/// Closes the sheet and keeps what was typed for the next time.
+fn make_close(mut s: State) {
+    if s.making is .Some(m) {
+        let kept = m.clone()
+        // Whoever comes back finds a form to type in, not one that waits.
+        kept.ticket = 0
+        s.making_kept = .Some(move kept)
+    }
+    s.making = .None
+}
+
+/// Whether an answer belongs to the new table.
+fn make_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    let .Some(old) = s.making else { return false }
+    if done.ticket == 0 || done.ticket != old.ticket { return false }
+    let m = old.clone()
+    m.ticket = 0
+    if done.status != .Ok {
+        m.problem = if done.status == .Lost { "The connection was lost. Reload to see whether the table is there." } else { sentence(done.failure.message) }
+        s.making = .Some(move m)
+        return true
+    }
+    s.making = .None
+    s.making_kept = .None
+    let name = std.text.trim(m.name).clone()
+    tell(mut s, "Created ${bloodql.grid.start(name, 40)}")
+    // From the diagram, the new table is seen there.
+    if s.screen == .Schema { s.map.landing = .Some((m.schema.clone(), name.clone())); list_tables(mut s); map_anew(mut s); return true }
+    s.map.loaded = false
+    s.map.room_at = .None
+    // It opens once the list knows it.
+    if commit(mut s) {
+        drop_rows(mut s)
+        s.wants_rows = 0
+        s.wants_fields = 0
+        s.table = .None
+        s.fields = []
+        s.facts = []
+        s.linking = .Some((connection_id(s), bloodql.links.Link { connection: "", table: if m.schema == "" { name } else { "${m.schema}.$name" } }))
+        show(mut s, .Data)
+    }
+    list_tables(mut s)
+    true
+}
+
+priv fn make_go(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(old) = s.making else { return }
+    if old.ticket != 0 || s.session == 0 { return }
+    let m = old.clone()
+    m.problem = make_wrong(kind_of(s), m, s.has)
+    if m.problem == "" {
+        s.tickets += 1
+        m.ticket = s.tickets
+        if !bloodql.db.run(s.session, m.ticket, .Plain, 0, [bloodql.db.Statement.of(make_sql(kind_of(s), m))]) { m.ticket = 0; m.problem = "This could not be started. Try again." }
+    }
+    s.making = .Some(move m)
+}
+
+fn make_do(mut s: State, move what: MakeDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let now = std.time.Duration { ns: 0 }
+    let list = ui.key("root").child("make-place").child("make").child("columns")
+    match what {
+        .Open => { let schema = trip_home(s); make_open(mut s, schema); c.after(now, .Make(.FocusName)); return }
+        .OpenIn(i) => { if i < s.has.schemas.len() { let schema = s.has.schemas[i].clone(); make_open(mut s, schema); c.after(now, .Make(.FocusName)) }; return }
+        .FocusName => { c.focus(ui.key("root").child("make-place").child("make").child("title").child("name").child("text")); return }
+        .Focus(i) => { c.reveal(list, list.child("column").index(i)); c.focus(list.child("column").index(i).child("name").child("text")); return }
+        .At(i, part) => { c.reveal(list, list.child("column").index(i)); c.focus(list.child("column").index(i).child(match part { .Type => "type", .Default => "default", _ => "name" }).child("text")); return }
+        // Tab goes from field to field and on to the next line, past the arrows and ticks.
+        .Step { row, part, back } => {
+            let n = match s.making { .Some(m) => m.columns.len(), .None => return }
+            let at = row * 3 + (match part { .Type => 1, .Default => 2, _ => 0 })
+            if back && at == 0 { c.after(now, .Make(.FocusName)); return }
+            let to = if back { at - 1 } else { at + 1 }
+            if to >= n * 3 { c.after(now, .Make(.FocusName)); return }
+            c.after(now, .Make(.At(to / 3, match to % 3 { 1 => .Type, 2 => .Default, _ => .Name })))
+            return
+        }
+        .Go => { make_go(mut s); return }
+        .Query => {
+            let .Some(m) = s.making.clone() else { return }
+            let sql = make_sql(kind_of(s), m)
+            make_close(mut s)
+            show(mut s, .Queries)
+            new_query(mut s, sql)
+            c.after(now, .FocusCode)
+            return
+        }
+        _ => ()
+    }
+    let .Some(old) = s.making else { return }
+    if old.ticket != 0 { return }
+    let kind = kind_of(s)
+    let m = old.clone()
+    m.problem = ""
+    match what {
+        .Name(text) => m.name = std.text.replace(text, "\n", " ").clone()
+        .Schema(i) => { if i < s.has.schemas.len() { m.schema = s.has.schemas[i].clone() } }
+        .Column(i, part, text) => { if i < m.columns.len() {
+            let clean = std.text.replace(text, "\n", " ").clone()
+            match part {
+                .Name => { if !m.columns[i].chosen { m.columns[i].kind = likely_kind(kind, clean) }; m.columns[i].name = move clean }
+                .Type => { m.columns[i].chosen = std.text.trim(clean) != ""; m.columns[i].kind = move clean }
+                _ => m.columns[i].default = move clean
+            }
+            // The SQL shows the line that is being typed.
+            let above: u64 = 1
+            for k in 0..i { if std.text.trim(m.columns[k].name) != "" { above += 1 } }
+            let block = ui.key("root").child("make-place").child("make").child("sql").child("block")
+            c.reveal(block, block.child("line").index(above + 1))
+        } }
+        .Kind(i, k) => { let all = bloodql.intake.types(kind); if i < m.columns.len() && k < all.len() { m.columns[i].kind = all[k].clone(); m.columns[i].chosen = true }; s.pop = .None }
+        .Default(i, k) => { let all = make_defaults(kind); if i < m.columns.len() && k < all.len() { m.columns[i].default = all[k].clone() }; s.pop = .None }
+        // Every key has to have a value.
+        .Key(i) => { if i < m.columns.len() { m.columns[i].key = !m.columns[i].key; if m.columns[i].key { m.columns[i].must = true } } }
+        .Must(i) => { if i < m.columns.len() && !m.columns[i].key { m.columns[i].must = !m.columns[i].must } }
+        .Drop(i) => { if i < m.columns.len() { let _ = m.columns.remove(i) catch { _ => return } } }
+        .Below(i) => c.after(now, .Make(.Focus(i + 1)))
+        _ => ()
+    }
+    // There is always one empty line to type into.
+    let last = m.columns.len()
+    if last == 0 || std.text.trim(m.columns[last - 1].name) != "" || m.columns[last - 1].chosen { m.columns.push(NewColumn {}) }
+    s.making = .Some(move m)
+}
+
+/// A field with a small arrow behind it that opens a list of usual values.
+priv fn make_field(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, hint: str, value: str, wide: f32, row: u64, part: Part, opens: Option<Subject>) {
+    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if value == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+    let arrow = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 4.0, cursor: .Some(.Pointer) })
+    v.row(key, ui.Box { w: if wide > 0.0 { fixed(wide) } else { .Fill }, h: fixed(30.0), align: .Center, style: field }) { mut v =>
+        v.field("text", hint, value, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Make(.Column(row, part, move text)) }
+        v.named("${match part { .Name => "Name", .Type => "Type", _ => "Default" }}, column ${row + 1}")
+        v.on_key(.Enter, ui.Mods {}, .Make(.Below(row)))
+        v.on_key(.Tab, ui.Mods {}, .Make(.Step { row, part, back: false }))
+        v.on_key(.Tab, ui.Mods { shift: true }, .Make(.Step { row, part, back: true }))
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Make(.Go))
+        if opens is .Some(about) {
+            v.row("open", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: arrow }) { mut v => bloodql.icons.draw(mut v, "icon", .Down, 11.0, t.dim) }
+            v.on_press { r => .Menu { about, x: r.x + r.w + 4.0 - wide, y: r.y + r.h + 7.0 } }
+        }
+    }
+}
+
+fn make_sheet(s: State, m: Making, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
+    let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 10.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 17.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let code = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if m.name == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let block = v.style(ui.Style { bg: .Some(t.hover), radius: 6.0, clip_children: true })
+    let kind = kind_of(s)
+    let vp = v.vp()
+    let wide = std.num.min<f32>(BRING_W, vp.w - 40.0)
+    let tall = bring_high(vp.h)
+    // A short window shows less of the SQL, so the columns keep their place.
+    let sql_h = if tall < 520.0 { std.num.max<f32>(tall - 372.0, 56.0) } else { MAKE_SQL }
+    let kind_w = if wide < 700.0 { 130.0f32 } else { 176.0 }
+    let default_w = if wide < 700.0 { 130.0f32 } else { 190.0 }
+    v.stack("make-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing); v.pointer_only() }
+    v.col("make-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+        v.col("make", ui.Box { w: fixed(wide), h: fixed(tall), style: panel }) { mut v =>
+            dialog(mut v)
+            v.row("title", ui.Box { h: fixed(66.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                v.text("text", "New table", title)
+                v.row("name", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
+                    v.field("text", "Name", m.name, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .Make(.Name(move text)) }
+                    v.on_key(.Enter, ui.Mods {}, .Make(.Focus(m.columns.len() - 1)))
+                    v.on_key(.Tab, ui.Mods {}, .Make(.Focus(0)))
+                    v.on_key(.Enter, ui.Mods { cmd: true }, .Make(.Go))
+                }
+                if s.has.schemas.len() > 0 { chooser(mut v, t, "schema", "in", bloodql.grid.start(m.schema, 24), .MakeSchema) }
+            }
+            rule(mut v, "title-line", t.line)
+            v.row("head", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("name", "Column", .Fill, .Hug, dim)
+                v.text_box("type", "Type", fixed(kind_w), .Hug, dim)
+                v.text_box("default", "Default", fixed(default_w), .Hug, dim)
+                v.text_box("must", "Required", fixed(58.0), .Hug, dim)
+                v.text_box("key", "Key", fixed(30.0), .Hug, dim)
+                v.spacer("drop", fixed(26.0), fixed(1.0))
+            }
+            v.scroll("columns", ui.Box { h: .Fill, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 8.0 } }) { mut v =>
+                for i in 0..m.columns.len() {
+                    let c: view NewColumn = m.columns[i]
+                    let blank = i + 1 == m.columns.len()
+                    v.row_at("column", i, ui.Box { h: fixed(MAKE_ROW), align: .Center, gap: 8.0 }) { mut v =>
+                        make_field(mut v, t, "name", if blank { "Add a column" } else { "" }, c.name, 0.0, i, .Name, .None)
+                        make_field(mut v, t, "type", "", c.kind, kind_w, i, .Type, .Some(.MakeKind(i)))
+                        make_field(mut v, t, "default", if blank { "" } else { "none" }, c.default, default_w, i, .Default, .Some(.MakeDefault(i)))
+                        v.row("must", ui.Box { w: fixed(58.0), align: .Center, justify: .Center }) { mut v => if !blank { tick_box(mut v, t, "${c.name} needs a value", if c.must { 2 } else { 0 }, .Make(.Must(i))) } }
+                        v.row("key", ui.Box { w: fixed(30.0), align: .Center, justify: .Center }) { mut v => if !blank { tick_box(mut v, t, "${c.name} is the key", if c.key { 2 } else { 0 }, .Make(.Key(i))) } }
+                        if blank { v.spacer("drop", fixed(26.0), fixed(1.0)) } else {
+                            v.row("drop", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v =>
+                                v.on_click(.Make(.Drop(i)))
+                                bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                            }
+                        }
+                    }
+                }
+            }
+            v.col("sql", ui.Box { h: fixed(sql_h), pad: ui.Insets { left: 22.0, top: 6.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+                v.scroll("block", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 10.0), style: block }) { mut v =>
+                    let lines = std.text.split(make_sql(kind, m), "\n")
+                    for i in 0..lines.len() { v.row_at("line", i, ui.Box { h: .Hug }) { mut v => v.text_box("text", lines[i], .Fill, .Hug, code) } }
+                }
+            }
+            if m.problem != "" { v.col("problem", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 10.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", m.problem, .Fill, .Hug, red) } }
+            v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                if m.ticket == 0 { button(mut v, t, "query", "Open as a query", false, .Make(.Query)) }
+                v.spacer("push", .Fill, fixed(1.0))
+                if s.current is .Some(c) { if c.label == .Production { v.text("where", "${bloodql.grid.start(c.name, 24)} is production", red); v.spacer("gap", fixed(6.0), fixed(1.0)) } }
+                if m.ticket != 0 { v.text("busy", "Creating", mid) } else {
+                    button(mut v, t, "cancel", "Cancel", false, .Close)
+                    button(mut v, t, "go", "Create table", true, .Make(.Go))
+                }
+            }
+        }
+    }
+    if s.pop is .Some(_) { return }
+    v.key(.Enter, ui.Mods { cmd: true }, .Make(.Go))
+}
+
+priv fn sales_table(kind: bloodql.db.Kind) -> Making {
+    let m = fresh_making(kind, "a", if kind == .Sqlite { "" } else { "shop" })
+    m.name = "sales"
+    m.columns = [m.columns[0].clone()]
+    m.columns.push(NewColumn { name: "customer_id", kind: likely_kind(kind, "customer_id"), must: true })
+    m.columns.push(NewColumn { name: "Note", kind: likely_kind(kind, "Note"), default: "'a, b'" })
+    m.columns.push(NewColumn {})
+    m
+}
+
+test "ALTER-08 a new table is written as each database wants it" {
+    assert make_sql(.Postgres, sales_table(.Postgres)) == "create table \"shop\".\"sales\" (\n    \"id\" bigint generated always as identity primary key,\n    \"customer_id\" bigint not null,\n    \"Note\" text default 'a, b'\n)"
+    assert make_sql(.MySql, sales_table(.MySql)) == "create table `shop`.`sales` (\n    `id` bigint auto_increment primary key,\n    `customer_id` bigint not null,\n    `Note` text default 'a, b'\n)"
+    assert make_sql(.Sqlite, sales_table(.Sqlite)) == "create table \"sales\" (\n    \"id\" integer primary key,\n    \"customer_id\" integer not null,\n    \"Note\" text default 'a, b'\n)"
+    assert make_sql(.ClickHouse, sales_table(.ClickHouse)) == "create table `shop`.`sales` (\n    `id` UInt64,\n    `customer_id` UInt64,\n    `Note` Nullable(String) default 'a, b'\n)\nengine = MergeTree\norder by `id`"
+    // Two keys are written at the end.
+    let two = sales_table(.Postgres)
+    two.columns[0].default = ""
+    two.columns[1].key = true
+    assert std.text.ends_with(make_sql(.Postgres, two), ",\n    primary key (\"id\", \"customer_id\")\n)")
+}
+
+test "ALTER-08 what cannot work is said before anything runs" {
+    let has = bloodql.catalog.Contents {}
+    let m = fresh_making(.Postgres, "a", "")
+    assert make_wrong(.Postgres, m, has) == "The table needs a name."
+    m.name = " sales "
+    assert make_wrong(.Postgres, m, has) == ""
+    m.columns[1].name = "id"
+    m.columns[1].kind = "text"
+    assert make_wrong(.Postgres, m, has) == "Two columns are called id."
+    m.columns[1].name = "ID"
+    assert make_wrong(.Postgres, m, has) == "" && make_wrong(.MySql, m, has) == "Two columns are called ID."
+    m.columns[1].name = "note"
+    m.columns[1].default = "it's"
+    assert make_wrong(.Postgres, m, has) == "The default of note is not finished. Text needs quotes around it."
+    m.columns[1].default = "1); drop table x; --"
+    assert make_wrong(.Postgres, m, has) != ""
+    m.columns[1].default = ""
+    m.columns[1].kind = "numeric(3"
+    assert make_wrong(.Postgres, m, has) == "The type of note is not finished."
+    m.columns[1].kind = ""
+    assert make_wrong(.Postgres, m, has) == "note needs a type." && make_wrong(.Sqlite, m, has) == ""
+    m.columns[1].key = true
+    assert make_wrong(.Sqlite, m, has) == "SQLite only counts the key of a table, and only when it is one column."
+}
+
+test "ALTER-08 a form that was left while it waited can be typed in again" {
+    let s = State { folder: "" }
+    let m = sales_table(.Postgres)
+    m.ticket = 7
+    s.making = .Some(move m)
+    make_close(mut s)
+    assert s.making is .None
+    let .Some(kept) = s.making_kept else { assert false; return }
+    assert kept.ticket == 0 && kept.name == "sales" && kept.columns.len() == 4
+}

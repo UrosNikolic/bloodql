@@ -1,0 +1,254 @@
+/// How much room everything takes, what grows, and what keeps a server healthy.
+namespace bloodql.space
+
+/// One table with its size in bytes.
+@derive(Eq)
+pub struct Room {
+    pub schema: str = ""
+    pub name: str = ""
+    pub data: u64 = 0
+    pub indexes: u64 = 0
+    /// What the server believes, not a count.
+    pub rows: Option<u64> = .None
+    /// Rows that were deleted and still take room, in PostgreSQL. Bytes without rows in MySQL, and parts in ClickHouse.
+    pub loose: Option<u64> = .None
+    /// Seconds since it was vacuumed and since its values were counted.
+    pub cleaned: Option<u64> = .None
+    pub counted: Option<u64> = .None
+    pub parts: u64 = 0
+    /// How much it grew, and since how many days.
+    pub grew: Option<i64> = .None
+}
+
+pub fn Room.all(r: Room) -> u64 { r.data + r.indexes }
+
+/// The name the way it is looked up everywhere on the page.
+pub fn Room.key(r: Room) -> str { if r.schema == "" { r.name.clone() } else { "${r.schema}.${r.name}" } }
+
+/// A database of the same server.
+@derive(Eq)
+pub struct Place { pub name: str, pub bytes: Option<u64> = .None, pub here: bool = false }
+
+/// Something about the whole server that is worth a line. `bad` when somebody should look at it.
+@derive(Eq)
+pub struct Word { pub text: str, pub bad: bool = false }
+
+pub struct Space {
+    pub tables: Vec<Room> = []
+    pub places: Vec<Place> = []
+    pub words: Vec<Word> = []
+    /// The size of the file and what of it is empty, for SQLite.
+    pub file: Option<(u64, u64)> = .None
+}
+
+/// A piece of a table, such as an index.
+@derive(Eq)
+pub struct Piece { pub name: str, pub bytes: u64 = 0, pub uses: Option<u64> = .None, pub about: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum Rank { Size, Indexes, Rows, Loose, Grew }
+
+/// Reading every page of a larger file would take too long.
+priv const LARGE_FILE: str = "8000000000"
+
+/// Asks for all of it at once. Ten columns, where the first says what a row is about.
+/// A table that somebody holds for himself would keep this waiting, so its size is the one from its last vacuum.
+pub fn ask(kind: bloodql.db.Kind) -> Vec<str> {
+    match kind {
+        .Postgres => ["with here as (select coalesce(pg_catalog.pg_partition_root(c.oid), c.oid)::oid as root, c.oid, c.reltuples, c.relpages, c.relkind,
+    exists (select from pg_catalog.pg_locks l where l.relation = c.oid and l.mode = 'AccessExclusiveLock' and l.granted) as shut
+  from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+  where c.relkind in ('r', 'm', 'p') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname !~ '^pg_(toast|temp)'),
+sized as (select h.root, count(*) filter (where h.relkind <> 'p') as parts,
+    sum(case when h.shut then h.relpages::bigint * pg_catalog.current_setting('block_size')::int else pg_catalog.pg_table_size(h.oid) end) as data,
+    sum(case when h.shut then 0 else pg_catalog.pg_indexes_size(h.oid) end) as indexes,
+    sum(greatest(h.reltuples, 0)) filter (where h.relkind <> 'p') as rows, sum(s.n_dead_tup) as dead,
+    max(greatest(s.last_vacuum, s.last_autovacuum)) as vacuumed, max(greatest(s.last_analyze, s.last_autoanalyze)) as analyzed
+  from here h left join pg_catalog.pg_stat_all_tables s on s.relid = h.oid group by h.root)
+select 'table', n.nspname::text, c.relname::text, data::bigint::text, indexes::bigint::text, rows::bigint::text, dead::bigint::text,
+  extract(epoch from now() - vacuumed)::bigint::text, extract(epoch from now() - analyzed)::bigint::text, case when parts > 1 then parts::text end
+from sized join pg_catalog.pg_class c on c.oid = root join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+union all select 'database', '', datname, (case when pg_catalog.has_database_privilege(oid, 'connect') then pg_catalog.pg_database_size(oid) end)::text, null, null, null, null, null, case when datname = pg_catalog.current_database() then 'here' end from pg_catalog.pg_database where datallowconn and not datistemplate
+union all select 'copy', '', coalesce(nullif(application_name, ''), client_addr::text, 'A copy'), pg_catalog.pg_wal_lsn_diff(case when pg_catalog.pg_is_in_recovery() then pg_catalog.pg_last_wal_receive_lsn() else pg_catalog.pg_current_wal_lsn() end, replay_lsn)::bigint::text, null, null, null, extract(epoch from replay_lag)::bigint::text, null, state from pg_catalog.pg_stat_replication
+union all select 'behind', '', '', pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_last_wal_receive_lsn(), pg_catalog.pg_last_wal_replay_lsn())::bigint::text, null, null, null, case when pg_catalog.pg_last_wal_receive_lsn() = pg_catalog.pg_last_wal_replay_lsn() then '0' else extract(epoch from now() - pg_catalog.pg_last_xact_replay_timestamp())::bigint::text end, null, null where pg_catalog.pg_is_in_recovery()
+union all select 'slot', '', slot_name, pg_catalog.pg_wal_lsn_diff(case when pg_catalog.pg_is_in_recovery() then pg_catalog.pg_last_wal_receive_lsn() else pg_catalog.pg_current_wal_lsn() end, restart_lsn)::bigint::text, null, null, null, null, null, null from pg_catalog.pg_replication_slots where not active and restart_lsn is not null
+union all select 'work', '', coalesce(p.relid::pg_catalog.regclass::text, ''), p.heap_blks_total::text, null, null, null, p.heap_blks_scanned::text, null, p.phase from pg_catalog.pg_stat_progress_vacuum p where datname = pg_catalog.current_database()"]
+        // The server keeps old numbers for a day unless it is told not to.
+        .MySql => ["set session information_schema_stats_expiry = 0"
+            "select 'table', table_schema, table_name, data_length, index_length, table_rows, data_free, null, null, null from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('mysql', 'sys', 'performance_schema', 'information_schema') and table_schema = coalesce(database(), table_schema)
+union all select 'database', '', s.schema_name, coalesce(sum(t.data_length + t.index_length), 0), null, null, null, null, null, case when s.schema_name = database() then 'here' end from information_schema.schemata s left join information_schema.tables t on t.table_schema = s.schema_name where s.schema_name not in ('mysql', 'sys', 'performance_schema', 'information_schema') group by s.schema_name"]
+        .ClickHouse => ["select 'table' as what, database, table, toString(sum(bytes_on_disk)), toString(sum(secondary_indices_compressed_bytes)), toString(sum(rows)), toString(count()), null, null, null from system.parts where active and database = currentDatabase() group by database, table
+union all select 'database', '', d.name, toString(sum(p.bytes_on_disk)), null, null, null, null, null, if(d.name = currentDatabase(), 'here', null) from system.databases d left join (select database, bytes_on_disk from system.parts where active) p on p.database = d.name where d.name not in ('system', 'INFORMATION_SCHEMA', 'information_schema') group by d.name
+union all select 'work', database, table, toString(total_size_bytes_compressed), null, null, toString(num_parts), toString(progress), toString(elapsed), if(is_mutation, 'Changing', 'Merging') from system.merges where database <> 'system'
+union all select 'change', database, table, null, null, null, toString(parts_to_do), null, null, latest_fail_reason from system.mutations where not is_done
+union all select 'behind', database, table, null, null, null, toString(queue_size), toString(absolute_delay), null, if(is_readonly, 'read only', null) from system.replicas
+union all select 'disk', '', name, toString(total_space), null, null, toString(free_space), null, null, null from system.disks"]
+        .Sqlite => ["select 'table', '', m.tbl_name, sum(case when m.type = 'table' then d.pgsize else 0 end), sum(case when m.type = 'index' then d.pgsize else 0 end), null, null, null, null, null from sqlite_schema m join dbstat d on d.name = m.name and d.aggregate = 1 where (select page_count * page_size from pragma_page_count, pragma_page_size) < $LARGE_FILE group by m.tbl_name
+union all select 'file', '', '', (select page_count * page_size from pragma_page_count, pragma_page_size), null, null, (select freelist_count * page_size from pragma_freelist_count, pragma_page_size), null, null, null"]
+        _ => []
+    }
+}
+
+/// What a MySQL server says about being a copy. Many users may not see it, so it is asked on its own.
+pub const MYSQL_COPIES: str = "select 'behind', '', c.channel_name, null, null, null, null,
+  (select cast(coalesce(max(case when w.applying_transaction <> '' then timestampdiff(second, w.applying_transaction_original_commit_timestamp, now(6)) else 0 end), 0) as char) from performance_schema.replication_applier_status_by_worker w where w.channel_name = c.channel_name), null,
+  case when c.service_state = 'OFF' or a.service_state = 'OFF' then concat('stopped', case when c.last_error_message <> '' then concat('. ', c.last_error_message) else '' end) end
+from performance_schema.replication_connection_status c join performance_schema.replication_applier_status a on a.channel_name = c.channel_name"
+
+/// The pieces of one table. Its indexes, or its columns in ClickHouse, where those are what takes the room.
+pub fn pieces(kind: bloodql.db.Kind) -> str {
+    match kind {
+        .Postgres => "select x.relname::text, pg_catalog.pg_relation_size(i.indexrelid)::text, coalesce(s.idx_scan, 0)::text, concat_ws(', ', case when i.indisprimary then 'primary key' when i.indisunique then 'unique' end, case when not i.indisvalid then 'broken' end) from pg_catalog.pg_index i join pg_catalog.pg_class x on x.oid = i.indexrelid join pg_catalog.pg_class c on c.oid = i.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join pg_catalog.pg_stat_all_indexes s on s.indexrelid = i.indexrelid where n.nspname = $$1 and c.relname = $$2 order by pg_catalog.pg_relation_size(i.indexrelid) desc"
+        .MySql => "select s.index_name, max(s.stat_value) * @@innodb_page_size, max(u.count_star), if(s.index_name = 'PRIMARY', 'primary key, with the rows in it', '') from mysql.innodb_index_stats s left join performance_schema.table_io_waits_summary_by_index_usage u on u.object_schema = s.database_name and u.object_name = s.table_name and u.index_name = s.index_name where s.database_name = ? and s.table_name = ? and s.stat_name = 'size' group by s.index_name order by 2 desc"
+        .ClickHouse => "select name, toString(data_compressed_bytes + marks_bytes), null, if(data_compressed_bytes = 0, '', concat('packed ', toString(round(data_uncompressed_bytes / data_compressed_bytes, 1)), ' to 1')) from system.columns where database = {p1:String} and table = {p2:String} order by data_compressed_bytes desc"
+        .Sqlite => "select m.name, sum(d.pgsize), null, '' from sqlite_schema m join dbstat d on d.name = m.name and d.aggregate = 1 where m.type = 'index' and ?1 = '' and m.tbl_name = ?2 and (select page_count * page_size from pragma_page_count, pragma_page_size) < $LARGE_FILE group by m.name order by 2 desc"
+        _ => ""
+    }
+}
+
+priv fn whole(x: Option<str>) -> Option<u64> { match x { .Some(t) => { let f = (try std.num.parse_f64(t)).ok(); match f { .Some(n) => if n < 0.0 { .None } else { .Some(n.to_u64()) }, .None => .None } }, .None => .None } }
+
+/// A length of time in the one unit that fits.
+priv fn lasting(seconds: u64) -> str {
+    let (n, unit) = if seconds < 90 { (seconds, "second") } else if seconds < 5400 { ((seconds + 30) / 60, "minute") } else if seconds < 129_600 { ((seconds + 1800) / 3600, "hour") } else { ((seconds + 43_200) / 86_400, "day") }
+    if n == 1 { "1 $unit" } else { "$n ${unit}s" }
+}
+
+pub fn ago(seconds: u64) -> str { if seconds < 60 { "just now" } else { "${lasting(seconds)} ago" } }
+
+pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
+    let out = Space {}
+    for r in rows {
+        if r.len() < 10 { continue }
+        let name = r[2].clone() ?? ""
+        let full = if (r[1].clone() ?? "") == "" { name.clone() } else { "${r[1].clone() ?? ""}.$name" }
+        let (a, e, b) = (whole(r[3].clone()), whole(r[6].clone()), whole(r[7].clone()))
+        let note = r[9].clone() ?? ""
+        match r[0].clone() ?? "" {
+            "table" => out.tables.push(Room { schema: r[1].clone() ?? "", name: name.clone(), data: a ?? 0, indexes: whole(r[4].clone()) ?? 0, rows: whole(r[5].clone()), loose: e, cleaned: b, counted: whole(r[8].clone()), parts: whole(.Some(note.clone())) ?? 0 })
+            "database" => out.places.push(Place { name: name.clone(), bytes: a, here: note == "here" })
+            "file" => out.file = .Some((a ?? 0, e ?? 0))
+            "copy" => {
+                let far = a ?? 0
+                // A little is always on its way.
+                out.words.push(if far < 65_536 && (b ?? 0) < 5 { Word { text: "The copy $name is up to date" } } else { Word { text: "The copy $name is ${bloodql.server.size(far.to_f64())} behind${match b { .Some(x) => ", which is ${lasting(x)}", .None => "" }}", bad: (b ?? 0) > 30 || far > 100_000_000 } })
+            }
+            "behind" => if note != "" && kind == .MySql { out.words.push(Word { text: "This copy $note", bad: true }) } else {
+                let late = b ?? 0
+                let what = if kind == .ClickHouse { "The copy of $full" } else { "This copy" }
+                if note != "" { out.words.push(Word { text: "$what is $note, so nothing new is written", bad: true }) }
+                if kind != .ClickHouse || late > 0 { out.words.push(if late < 5 { Word { text: "$what is up to date" } } else { Word { text: "$what is ${lasting(late)} behind", bad: late > 30 } }) }
+            }
+            "slot" => out.words.push(Word { text: "The slot $name keeps ${bloodql.server.size((a ?? 0).to_f64())} of log for a copy that is not connected", bad: true })
+            "work" => if kind == .Postgres {
+                let part = if (a ?? 0) > 0 { ", ${std.num.min<u64>((b ?? 0) * 100 / (a ?? 1), 100)}% read" } else { "" }
+                out.words.push(Word { text: "A vacuum of $full is going on$part" })
+            } else {
+                let part = (try std.num.parse_f64(r[7].clone() ?? "")).ok() ?? 0.0
+                out.words.push(Word { text: "$note ${e ?? 0} ${if (e ?? 0) == 1 { "part" } else { "parts" }} of $full, ${(part * 100.0).to_u64()}% done" })
+            }
+            "change" => out.words.push(Word { text: "A change of $full still has ${e ?? 0} ${if (e ?? 0) == 1 { "part" } else { "parts" }} to go${if note == "" { "" } else { ". It failed with $note" }}", bad: note != "" })
+            "disk" => {
+                let (all, free) = (a ?? 0, e ?? 0)
+                if all > 0 { out.words.push(Word { text: "${bloodql.server.size(free.to_f64())} of ${bloodql.server.size(all.to_f64())} is free on the disk${if name == "default" { "" } else { " $name" }}", bad: free < all / 10 }) }
+            }
+            _ => ()
+        }
+    }
+    // What needs somebody comes first.
+    let sorted: Vec<Word> = []
+    for bad in [true, false] { for w in out.words { if w.bad == bad { sorted.push(w.clone()) } } }
+    out.words = move sorted
+    // The largest first, like the tables, and those that tell nothing last.
+    std.sort.sort_by_key(mut out.places) { one => ~(one.bytes ?? 0) }
+    out
+}
+
+pub fn read_pieces(rows: [Vec<Option<str>>]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for r in rows { if r.len() >= 4 { out.push(Piece { name: r[0].clone() ?? "", bytes: whole(r[1].clone()) ?? 0, uses: whole(r[2].clone()), about: r[3].clone() ?? "" }) } }
+    out
+}
+
+pub fn total(all: [Room]) -> u64 { let n = 0u64; for r in all { n += r.all() }; n }
+
+/// The tables that show, the largest first by what is asked for.
+pub fn ranked(all: [Room], by: Rank, find: str) -> Vec<u64> {
+    let words = std.text.split(std.text.lower(find), " ")
+    let out: Vec<(f64, u64)> = []
+    for i in 0..all.len() {
+        let r: view Room = all[i]
+        let name = std.text.lower(r.key())
+        let fits = true
+        for w in words { if !std.text.contains(name, w) { fits = false } }
+        if !fits { continue }
+        let n = match by { .Size => r.all().to_f64(), .Indexes => r.indexes.to_f64(), .Rows => (r.rows ?? 0).to_f64(), .Loose => (r.loose ?? 0).to_f64(), .Grew => (r.grew ?? 0).to_f64() }
+        out.push((0.0 - n, i))
+    }
+    std.sort.sort_by_key(mut out) { one => one.0 }
+    let order: Vec<u64> = []
+    for (_n, i) in out { order.push(i) }
+    order
+}
+
+/// Days of sizes that are remembered.
+priv const MOST_DAYS: u64 = 40
+
+/// Writes the sizes of today into the text that is kept, which has a line for each table and day.
+pub fn note_down(old: str, day: i64, all: [Room]) -> str {
+    let days: Vec<i64> = []
+    let lines: Vec<(i64, str)> = []
+    for l in std.text.split(old, "\n") {
+        let p = std.text.split(l, "\t")
+        if p.len() != 3 { continue }
+        let d = std.num.parse_i64(p[0]) catch { _ => continue }
+        if d >= day { continue }
+        if !std.Vec.contains(days, d) { days.push(d) }
+        lines.push((d, l.clone()))
+    }
+    let first = if days.len() >= MOST_DAYS { days[days.len() + 1 - MOST_DAYS] } else { 0i64 }
+    let out = ""
+    for (d, l) in lines { if d >= first { out.push(l); out.push("\n") } }
+    for r in all { if !std.text.contains(r.key(), "\t") && !std.text.contains(r.key(), "\n") { out.push("$day\t${r.all()}\t${r.key()}\n") } }
+    out
+}
+
+/// Compares with the first day of the last week that something is known of, and gives how many days ago that was.
+pub fn compare(kept: str, day: i64, mut all: Vec<Room>) -> Option<i64> {
+    let then = Option<i64>.None
+    let sizes = std.Map.new<str, u64>()
+    for l in std.text.split(kept, "\n") {
+        let p = std.text.split(l, "\t")
+        if p.len() != 3 { continue }
+        let d = std.num.parse_i64(p[0]) catch { _ => continue }
+        if d >= day || d < day - 7 { continue }
+        if then is .None { then = .Some(d) }
+        if then == .Some(d) { sizes.insert(p[2].clone(), (try std.num.parse_u64(p[1])).ok() ?? 0) }
+    }
+    let .Some(d) = then else { return .None }
+    // None of them was there, so it was another database.
+    let known = false
+    for r in all { if sizes.contains(r.key()) { known = true } }
+    if !known { return .None }
+    for i in 0..all.len() { let was = sizes.lookup(all[i].key()) ?? 0; all[i].grew = .Some(all[i].all().to_i64() - was.to_i64()) }
+    .Some(day - d)
+}
+
+test "SPACE-02 growth is told from what was seen on an earlier day" {
+    let first = [Room { schema: "shop", name: "orders", data: 1000, indexes: 200 }, Room { schema: "shop", name: "old", data: 500 }]
+    let kept = note_down("", 100, first)
+    let next: Vec<Room> = [Room { schema: "shop", name: "orders", data: 4000 }, Room { schema: "shop", name: "old", data: 100 }, Room { schema: "shop", name: "new", data: 50 }]
+    assert compare("", 103, mut next) is .None && next[0].grew is .None
+    assert compare(kept, 100, mut next) is .None
+    assert compare(kept, 103, mut next) == .Some(3) && next[0].grew == .Some(2800) && next[1].grew == .Some(-400) && next[2].grew == .Some(50)
+    assert compare(kept, 108, mut next) is .None
+    // The same day is written only once, and what is older than 40 days goes.
+    let text = kept.clone()
+    for d in 101i64..160 { text = note_down(text, d, first) }
+    let days: Vec<str> = []
+    for l in std.text.split(text, "\n") { let p = std.text.split(l, "\t"); if p.len() == 3 && !std.Vec.contains(days, p[0]) { days.push(p[0].clone()) } }
+    assert days.len() == 40 && days[39] == "159"
+    // Another database was behind this connection then, so there is nothing to compare.
+    let other: Vec<Room> = [Room { schema: "a", name: "b", data: 5 }]
+    assert compare(kept, 103, mut other) is .None
+}

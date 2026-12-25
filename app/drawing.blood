@@ -1,0 +1,502 @@
+/// Changing the schema from the diagram. A line from one column to another becomes a foreign key, and tables and
+/// columns get names right where they stand. Everything waits for the review like any other change.
+namespace bloodql
+
+@derive(Copy, Eq)
+enum QuillOf { Table, Field, Fresh }
+
+/// A name that is being typed in the diagram.
+struct Quill {
+    connection: str
+    schema: str
+    table: str
+    of: QuillOf
+    /// The column that gets another name.
+    field: str = ""
+    name: ui.TextField
+}
+
+enum QuillDo { Table(u64), Field(u64, str), Fresh(u64), Typed(ui.FieldChange), Focus, Keep, Drop(u64, str), Room(i64, i64) }
+
+/// A link whose table has to be read first, since SQLite writes the whole table again for it.
+struct Wire { ticket: u64 = 0, change: Option<bloodql.changes.Change> = .None }
+
+/// How near the pointer has to be to the edge of a column to draw a line from there.
+priv const REACH: f32 = 9.0
+
+/// Whether the diagram can be changed at all.
+fn can_draw(s: State) -> bool { s.sketch.len() == 0 && s.map.loaded && may_change(s) && s.wants_save == 0 }
+
+/// Whether lines can be drawn between columns.
+fn can_wire(s: State) -> bool { can_draw(s) && kind_of(s) != .ClickHouse && s.map.z >= 0.67 && !s.map.lasso }
+
+priv fn is_table(s: State, n: bloodql.diagram.Node) -> bool { match real_table(s, n.schema, n.name) { .Some(i) => s.has.objects[i].kind == "table", .None => false } }
+
+priv fn real_table(s: State, schema: str, name: str) -> Option<u64> {
+    for i in 0..s.has.objects.len() { if s.has.objects[i].name == name && s.has.objects[i].schema == schema && s.has.objects[i].form == .Table { return .Some(i) } }
+    .None
+}
+
+/// The column at a place on screen, and nothing on a heading.
+fn field_at(s: State, x: f32, y: f32) -> Option<(u64, u64)> {
+    let (at_x, at_y) = ((x - s.map.x) / s.map.z, (y - s.map.y) / s.map.z)
+    let .Some(i) = bloodql.diagram.node_at(s.map.d, at_x, at_y) else { return .None }
+    let down = at_y - s.map.d.nodes[i].y - bloodql.diagram.HEAD
+    if down < 0.0 || s.map.z < 0.67 { return .None }
+    let k = (down / bloodql.diagram.LINE).to_u64()
+    if k >= s.map.d.nodes[i].fields.len() { return .None }
+    .Some((i, k))
+}
+
+/// Where a column of the drawing stands in the whole table.
+fn field_place(s: State, node: u64, field: u64) -> u64 {
+    let n: view bloodql.diagram.Node = s.map.d.nodes[node]
+    if n.of >= s.map.whole.nodes.len() { return 0 }
+    column_place(s.map.whole.nodes[n.of], n.fields[field].name)
+}
+
+/// The column whose edge is under the pointer, on either side of its table.
+fn edge_at(s: State, x: f32, y: f32) -> Option<(u64, u64)> {
+    if !can_wire(s) { return .None }
+    let near = REACH / s.map.z
+    let found = field_at(s, x - REACH, y) ?? (field_at(s, x + REACH, y) ?? return .None)
+    let n: view bloodql.diagram.Node = s.map.d.nodes[found.0]
+    let at_x = (x - s.map.x) / s.map.z
+    if (at_x - n.x).abs() > near && (at_x - n.x - bloodql.diagram.WIDTH).abs() > near { return .None }
+    if n.fields[found.1].fresh || !is_table(s, n) { return .None }
+    .Some(found)
+}
+
+/// The column a line would end at. On a heading, or on a table from far away, that is its only key.
+priv fn end_at(s: State, x: f32, y: f32) -> Option<(u64, u64)> {
+    if field_at(s, x, y) is .Some(found) { return .Some(found) }
+    let .Some(i) = bloodql.diagram.node_at(s.map.d, (x - s.map.x) / s.map.z, (y - s.map.y) / s.map.z) else { return .None }
+    let only: Option<u64> = .None
+    for k in 0..s.map.d.nodes[i].fields.len() { if s.map.d.nodes[i].fields[k].primary { if only is .Some(_) { return .None }; only = .Some(k) } }
+    match only { .Some(k) => .Some((i, k)), .None => .None }
+}
+
+/// Whether each value of a column can be there once at most, which a column that is pointed at has to promise.
+priv fn is_single(n: bloodql.diagram.Node, field: u64) -> bool {
+    if n.fields[field].unique { return true }
+    if !n.fields[field].primary { return false }
+    let keys = 0u64
+    for f in n.fields { if f.primary { keys += 1 } }
+    keys == 1
+}
+
+/// The line was let go. What can be linked waits for the review from now on.
+fn wire_done(mut s: State, node: u64, field: u64) needs { bloodql.db.Engines } {
+    let .Some((to, target)) = end_at(s, s.map.px, s.map.py) else { return }
+    if to == node && target == field { return }
+    let d: view bloodql.diagram.Diagram = s.map.d
+    let (a, af, b, bf) = (node, field, to, target)
+    // Drawn from the key to the column that holds it, it means the same.
+    if !is_single(d.nodes[b], bf) && is_single(d.nodes[a], af) { a = to; af = target; b = node; bf = field }
+    let from = "${d.nodes[a].name}.${d.nodes[a].fields[af].name}"
+    let there = "${d.nodes[b].name}.${d.nodes[b].fields[bf].name}"
+    if d.nodes[b].fields[bf].fresh || d.nodes[a].fields[af].fresh { tell(mut s, "Save the new column first, then link it"); return }
+    if !is_table(s, d.nodes[a]) || !is_table(s, d.nodes[b]) { tell(mut s, "Only tables can be linked"); return }
+    if !is_single(d.nodes[b], bf) { tell(mut s, "$there can hold a value twice, so nothing can point at it. Make it unique first"); return }
+    for l in d.links { if (l.sure == .Key || l.sure == .Drawn) && l.from == a && l.field == af && l.to == b && l.target == bf { tell(mut s, "$from points at $there already"); return } }
+    let kind = kind_of(s)
+    let (n, m) = (d.nodes[a].clone(), d.nodes[b].clone())
+    let c = bloodql.changes.Change { connection: connection_id(s), schema: n.schema.clone(), table: n.name.clone(), what: .AddRule, kind: "foreign key", name: free_name(s, "${n.name}_${n.fields[af].name}_fkey") }
+    c.columns.push(if kind == .Postgres || kind == .MySql || kind == .Sqlite { n.fields[af].name.clone() } else { "" })
+    let place = if m.schema == "" { bloodql.catalog.name_in(kind, m.name) } else { "${bloodql.catalog.name_in(kind, m.schema)}.${bloodql.catalog.name_in(kind, m.name)}" }
+    c.to = "$place (${bloodql.catalog.name_in(kind, m.fields[bf].name)})"
+    if kind == .Sqlite {
+        let work = bloodql.db.Statement { sql: "select sql from sqlite_schema where type = 'table' and name = ?1", values: [.Some(n.name.clone())], ours: true }
+        s.wire.ticket = ask(mut s, move work, 1)
+        s.wire.change = .Some(move c)
+        return
+    }
+    let _ = put_waiting(mut s, move c, "$from will point at $there")
+}
+
+/// Postgres cuts names at 63 letters, and another change may have the same one.
+priv fn free_name(s: State, wanted: str) -> str {
+    let base = bloodql.grid.start(wanted, 58)
+    if std.text.ends_with(base, "…") { base = std.text.replace(base, "…", "") }
+    let name = base.clone()
+    for n in 2..100 {
+        let taken = false
+        for i in shaped(s) { if s.changes[i].what == .AddRule && s.changes[i].name == name { taken = true } }
+        if !taken { break }
+        name = "${base}_$n"
+    }
+    name
+}
+
+fn wire_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    if done.ticket == 0 || done.ticket != s.wire.ticket { return false }
+    s.wire.ticket = 0
+    let .Some(c) = s.wire.change.take() else { return true }
+    if done.status != .Ok || done.rows == 0 { tell(mut s, "This table could not be read, so nothing was linked"); return true }
+    let one = c
+    one.script = bloodql.db.cell(done.handle, 0, 0) ?? ""
+    let text = "${one.table}.${std.text.join(one.columns, ", ")} will point at ${std.text.replace(std.text.replace(one.to, "\"", ""), " (", ".")}"
+    if std.text.ends_with(text, ")") { text = text[0..text.len() - 1].clone() }
+    let _ = put_waiting(mut s, move one, text)
+    true
+}
+
+/// Adds a change to those that wait, unless it cannot work at all.
+priv fn put_waiting(mut s: State, move c: bloodql.changes.Change, text: str) -> bool {
+    s.changes.push(move c)
+    let all: Vec<bloodql.changes.Change> = []
+    for i in shaped(s) { all.push(s.changes[i].clone()) }
+    let p = bloodql.changes.plan(all, kind_of(s))
+    if p.problem != "" {
+        let _ = s.changes.remove(s.changes.len() - 1) catch { _ => return false }
+        tell(mut s, p.problem)
+        return false
+    }
+    tell(mut s, text)
+    true
+}
+
+priv fn waits(s: State, schema: str, table: str, what: bloodql.changes.What, name: str) -> Option<u64> {
+    for i in shaped(s) { let c: view bloodql.changes.Change = s.changes[i]; if c.what == what && c.name == name && c.table == table && c.schema == schema { return .Some(i) } }
+    .None
+}
+
+/// `email text not null default 'none'`, as somebody types it.
+fn typed_column(text: str) -> (str, str, bool, str) {
+    let all = std.text.trim(text).clone()
+    let (name, rest) = if std.text.starts_with(all, "\"") {
+        match (try std.text.find(all[1..all.len()], "\"")).ok() { .Some(k) => (all[1..k + 1].clone(), all[k + 2..all.len()].clone()), .None => (all[1..all.len()].clone(), "") }
+    } else { match (try std.text.find(all, " ")).ok() { .Some(k) => (all[0..k].clone(), all[k..all.len()].clone()), .None => (all.clone(), "") } }
+    let default = ""
+    let must = false
+    // The default goes to the end, unless the words after it are the ones that make a column required.
+    let lower = std.text.lower(rest)
+    if std.text.ends_with(std.text.trim(lower), " not null") {
+        let cut = std.text.trim(rest)
+        rest = cut[0..cut.len() - 9].clone()
+        must = true
+        lower = std.text.lower(rest)
+    }
+    if (try std.text.find(lower, " default ")).ok() is .Some(k) { default = std.text.trim(rest[k + 9..rest.len()]).clone(); rest = rest[0..k].clone(); lower = std.text.lower(rest) }
+    if std.text.ends_with(std.text.trim(lower), " not null") { let cut = std.text.trim(rest); rest = cut[0..cut.len() - 9].clone(); must = true }
+    (name, std.text.trim(rest).clone(), must, default)
+}
+
+fn quill_open(mut s: State, table: u64, of: QuillOf, field: str, mut c: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    s.pop = .None
+    if !can_draw(s) || table >= s.has.objects.len() || s.has.objects[table].kind != "table" { return }
+    let o = s.has.objects[table].clone()
+    let text = match of { .Table => o.name.clone(), .Field => field.clone(), .Fresh => "" }
+    if of == .Table && waits(s, o.schema, o.name, .NameTable, "") is .Some(i) { text = s.changes[i].to.clone() }
+    if of == .Field && waits(s, o.schema, o.name, .NameColumn, field) is .Some(i) { text = s.changes[i].to.clone() }
+    let q = Quill { connection: connection_id(s), schema: o.schema.clone(), table: o.name.clone(), of, field: field.clone(), name: ui.TextField {} }
+    q.name.set(text)
+    q.name.select_all()
+    // The place has to be in sight, and large enough to read.
+    let .Some(i) = node_of(s, table) else { return }
+    let (x, y, h) = quill_place(s, q, i)
+    let room = map_size(s)
+    if s.map.z < 0.67 || x < 0.0 || x + 160.0 > room.w || y < bars_h(s) || y + h > room.h - 60.0 { map_pick(mut s, table); s.map.picked = .None }
+    s.quill = .Some(move q)
+    c.after(std.time.Duration { ns: 0 }, .Draw(.Focus))
+}
+
+/// Where the field stands on screen: left, top and how high.
+priv fn quill_place(s: State, q: Quill, i: u64) -> (f32, f32, f32) {
+    let n: view bloodql.diagram.Node = s.map.d.nodes[i]
+    let z = s.map.z
+    let line = match q.of {
+        .Table => 0.0f32
+        .Fresh => n.height()
+        .Field => { let at = 0u64; for k in 0..n.fields.len() { if n.fields[k].name == q.field { at = k } }; bloodql.diagram.HEAD + at.to_f32() * bloodql.diagram.LINE }
+    }
+    (n.x * z + s.map.x, (n.y + line) * z + s.map.y, 30.0)
+}
+
+fn quill_keep(mut s: State) {
+    let .Some(q) = s.quill.clone() else { return }
+    let text = std.text.trim(q.name.value).clone()
+    let from = bloodql.changes.Change { connection: q.connection.clone(), schema: q.schema.clone(), table: q.table.clone(), what: .NameTable }
+    let has: Option<u64> = .None
+    for i in 0..s.map.whole.nodes.len() { if s.map.whole.nodes[i].name == q.table && s.map.whole.nodes[i].schema == q.schema { has = .Some(i) } }
+    match q.of {
+        .Table | .Field => {
+            let old = if q.of == .Table { q.table.clone() } else { q.field.clone() }
+            if text == "" { tell(mut s, "Type a name first"); return }
+            let what: bloodql.changes.What = if q.of == .Table { .NameTable } else { .NameColumn }
+            let key = if q.of == .Table { "" } else { q.field.clone() }
+            if text != old && q.of == .Table && real_table(s, q.schema, text) is .Some(_) { tell(mut s, "There is a table called $text already"); return }
+            if text != old && q.of == .Field && has is .Some(k) { for f in s.map.whole.nodes[k].fields { if f.name == text { tell(mut s, "There is a column called $text already"); return } } }
+            if waits(s, q.schema, q.table, what, key) is .Some(i) { let _ = s.changes.remove(i) catch { _ => return } }
+            s.quill = .None
+            if text == old { return }
+            from.what = what
+            from.name = key
+            from.before = old.clone()
+            from.to = text.clone()
+            let _ = put_waiting(mut s, move from, "$old will be called $text")
+        }
+        .Fresh => {
+            let (name, kind, must, default) = typed_column(text)
+            if name == "" { tell(mut s, "Type a name and a type, such as email text"); return }
+            if has is .Some(k) { for f in s.map.whole.nodes[k].fields { if f.name == name { tell(mut s, "There is a column called $name already"); return } } }
+            if waits(s, q.schema, q.table, .AddColumn, name) is .Some(_) { tell(mut s, "$name waits to be saved already"); return }
+            if kind == "" && kind_of(s) != .Sqlite { tell(mut s, "Type a type after the name, such as $name text"); return }
+            from.what = .AddColumn
+            from.name = name.clone()
+            from.kind = move kind
+            from.on = must
+            from.default = move default
+            if put_waiting(mut s, move from, "$name will be added to ${q.table}") { s.quill = .None }
+        }
+    }
+}
+
+fn draw_do(mut s: State, move what: QuillDo, mut c: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match move what {
+        .Table(i) => quill_open(mut s, i, .Table, "", mut c)
+        .Field(i, name) => quill_open(mut s, i, .Field, name, mut c)
+        .Fresh(i) => quill_open(mut s, i, .Fresh, "", mut c)
+        .Focus => c.focus(ui.key("root").child("app").child("main").child("content").child("map").child("space").child("quill").child("line").child("it").child("text"))
+        .Typed(change) => if s.quill is .Some(old) { let q = old.clone(); let _ = q.name.apply_change(change); s.quill = .Some(move q) }
+        .Keep => quill_keep(mut s)
+        .Room(x, y) => s.map.room_at = .Some((x, y))
+        .Drop(i, name) => {
+            s.pop = .None
+            if !can_draw(s) || i >= s.has.objects.len() { return }
+            let o = s.has.objects[i].clone()
+            if waits(s, o.schema, o.name, .DropColumn, name) is .Some(k) { let _ = s.changes.remove(k) catch { _ => return }; tell(mut s, "$name stays"); return }
+            let _ = put_waiting(mut s, bloodql.changes.Change { connection: connection_id(s), schema: o.schema.clone(), table: o.name.clone(), what: .DropColumn, name: name.clone() }, "$name will be deleted with its values")
+        }
+    }
+}
+
+/// What waits, in a few letters, to notice when the drawing no longer shows it.
+fn waiting_mark(s: State) -> str {
+    let out = ""
+    for i in shaped(s) { let c: view bloodql.changes.Change = s.changes[i]; if shows_drawn(c.what) { out.push("${c.what} ${c.schema}\n${c.table}\n${c.name}\n${c.to}\n${c.kind}\n${std.text.join(c.columns, ",")}\n") } }
+    out
+}
+
+priv fn shows_drawn(w: bloodql.changes.What) -> bool { w == .NameTable || w == .NameColumn || w == .AddColumn || w == .DropColumn || w == .AddRule || w == .DropTable }
+
+/// The table and the columns in `"public"."people" (id)`.
+fn pointed_at(text: str) -> Option<(str, str, Vec<str>)> {
+    let names: Vec<str> = []
+    let inside: Vec<str> = []
+    let word = ""
+    let quote = ""
+    let deep = false
+    for sign in text.chars() {
+        let one = ""
+        one.push_char(sign)
+        if quote != "" { if one == quote { quote = "" } else { word.push(one) }; continue }
+        match one {
+            "\"" | "`" => quote = one.clone()
+            "[" => quote = "]"
+            " " => ()
+            "." => { if !deep { names.push(word.clone()) }; word = "" }
+            "(" => { names.push(word.clone()); word = ""; deep = true }
+            "," | ")" => { if deep { inside.push(word.clone()) }; word = ""; if one == ")" { break } }
+            _ => word.push(one)
+        }
+    }
+    if !deep || names.len() == 0 || inside.len() == 0 { return .None }
+    let last = names[names.len() - 1].clone()
+    .Some((if names.len() > 1 { names[names.len() - 2].clone() } else { "" }, last, move inside))
+}
+
+/// Puts what waits into the drawing. The schema behind it stays as the database has it.
+fn draw_waiting(mut s: State) {
+    s.map.drawn = waiting_mark(s)
+    if s.map.drawn == "" || s.sketch.len() > 0 { return }
+    let at: std.Map<str, u64> = std.Map.new()
+    for i in 0..s.map.d.nodes.len() { at.insert(table_key(s.map.d.nodes[i].schema, s.map.d.nodes[i].name), i) }
+    for step in 0..2 {
+        for k in shaped(s) {
+            let c = s.changes[k].clone()
+            let .Some(i) = at.lookup(table_key(c.schema, c.table)) else { continue }
+            if step == 0 {
+                match c.what {
+                    .NameTable => s.map.d.nodes[i].soon = c.to.clone()
+                    .DropTable => s.map.d.nodes[i].gone = true
+                    .NameColumn => for j in 0..s.map.d.nodes[i].fields.len() { if s.map.d.nodes[i].fields[j].name == c.name { s.map.d.nodes[i].fields[j].soon = c.to.clone() } }
+                    .DropColumn => for j in 0..s.map.d.nodes[i].fields.len() { if s.map.d.nodes[i].fields[j].name == c.name { s.map.d.nodes[i].fields[j].gone = true } }
+                    // With names only there is no room for one.
+                    .AddColumn => if map_columns(s, s.map.d.nodes.len()) != .Names { s.map.d.nodes[i].fields.push(bloodql.diagram.Field { name: c.name.clone(), kind: c.kind.clone(), nullable: !c.on, primary: false, unique: false, linked: false, fresh: true }) }
+                    _ => ()
+                }
+                continue
+            }
+            if c.what != .AddRule || c.kind != "foreign key" { continue }
+            let .Some((schema, name, columns)) = pointed_at(c.to) else { continue }
+            let .Some(to) = at.lookup(table_key(if schema == "" { c.schema.clone() } else { schema }, name)) else { continue }
+            for j in 0..c.columns.len() {
+                if j >= columns.len() { break }
+                let (from, target) = (column_place(s.map.d.nodes[i], c.columns[j]), column_place(s.map.d.nodes[to], columns[j]))
+                // Nobody has to guess it any more.
+                let rest: Vec<bloodql.diagram.Link> = []
+                for l in s.map.d.links { if !(l.sure == .Guess && l.from == i && l.field == from && from != bloodql.diagram.NO_FIELD) { rest.push(l) } }
+                s.map.d.links = move rest
+                s.map.d.links.push(bloodql.diagram.Link { from: i, field: from, to, target, sure: .Drawn, of: bloodql.diagram.NO_FIELD })
+            }
+        }
+    }
+}
+
+priv fn column_place(n: bloodql.diagram.Node, field: str) -> u64 {
+    for k in 0..n.fields.len() { if n.fields[k].name == field { return k } }
+    bloodql.diagram.NO_FIELD
+}
+
+/// Draws the diagram again when something else waits than it shows.
+fn draw_again(mut s: State) needs { std.sys.Fs } {
+    if s.screen != .Schema || !s.map.loaded || s.sketch.len() > 0 || s.map.hold != .None { return }
+    if waiting_mark(s) != s.map.drawn { links_anew(mut s) }
+}
+
+/// A table keeps its place under its new name.
+fn map_renamed(mut s: State, schema: str, old: str, new: str) needs { std.sys.Fs } {
+    if s.map.d.nodes.len() == 0 { return }
+    for i in 0..s.map.d.nodes.len() { if s.map.d.nodes[i].name == old && s.map.d.nodes[i].schema == schema { s.map.d.nodes[i].name = new.clone() } }
+    bloodql.diagram.remarks_renamed(mut s.map.d, table_key(schema, old), table_key(schema, new))
+    if s.map.d.groups.len() + s.map.d.remarks.len() > 0 { remarks_keep(mut s) }
+    if is_ticked(s, table_key(schema, old)) { s.map.ticks.insert(table_key(schema, old), false); s.map.ticks.insert(table_key(schema, new), true) }
+    let file = places_file(s)
+    let kept = std.sys.Fs.exists(file) catch { _ => false }
+    if s.map.only || kept { keep_places(mut s) }
+}
+
+/// A table that was just made goes where somebody asked for it, below what stands there already, and is in sight.
+fn land(mut s: State) needs { std.sys.Fs } {
+    let .Some((schema, name)) = s.map.landing.take() else { return }
+    let room_at = s.map.room_at.take()
+    let at: Option<u64> = .None
+    for i in 0..s.map.d.nodes.len() { if s.map.d.nodes[i].name == name && (schema == "" || s.map.d.nodes[i].schema == schema) { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    if room_at is .Some((x, y)) {
+        s.map.d.nodes[i].x = x.to_f32()
+        s.map.d.nodes[i].y = clear_below(s.map.d, i, x.to_f32(), y.to_f32())
+        keep_places(mut s)
+        s.map.ways = bloodql.diagram.ways(s.map.d)
+    }
+    let n = s.map.d.nodes[i].clone()
+    let room = map_size(s)
+    let z = goal(s).z
+    let (left, top) = (n.x * z + s.map.x, n.y * z + s.map.y)
+    if left >= 0.0 && left + bloodql.diagram.WIDTH * z <= room.w && top >= bars_h(s) && top + n.height() * z <= room.h - 60.0 { return }
+    glide(mut s, z, room.w / 2.0 - (n.x + bloodql.diagram.WIDTH / 2.0) * z, bars_h(s) + (room.h - bars_h(s)) / 2.0 - (n.y + n.height() / 2.0) * z)
+}
+
+/// The first height from here down at which a table touches no other one.
+priv fn clear_below(d: bloodql.diagram.Diagram, i: u64, x: f32, y: f32) -> f32 {
+    let gap = 16.0f32
+    let tall = d.nodes[i].height()
+    let top = y
+    for _k in 0..d.nodes.len() {
+        let hit = false
+        for j in 0..d.nodes.len() {
+            let n: view bloodql.diagram.Node = d.nodes[j]
+            if j == i || n.x >= x + bloodql.diagram.WIDTH + gap || n.x + bloodql.diagram.WIDTH + gap <= x { continue }
+            if n.y < top + tall + gap && n.y + n.height() + gap > top { top = n.y + n.height() + gap; hit = true }
+        }
+        if !hit { break }
+    }
+    top
+}
+
+/// Reads the schema again while the old drawing stays.
+fn map_anew(mut s: State) needs { bloodql.db.Engines } {
+    if s.screen != .Schema || s.sketch.len() > 0 { s.map.loaded = false; return }
+    s.map.loaded = false
+    s.wants_map = 0
+    load_map(mut s)
+    s.map.loaded = s.map.d.nodes.len() > 0
+}
+
+/// The line that is being drawn, the column it would reach, and the dots that lines begin at.
+fn wires(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let z = s.map.z
+    let dot = v.style(ui.Style { bg: .Some(t.blue), border: .Some(t.bg), border_w: 2.0, radius: 6.0, cursor: .Some(.Pointer) })
+    let lit = v.style(ui.Style { border: .Some(t.blue), border_w: 1.5, radius: 4.0 })
+    if s.map.hold is .Wire(i, k) {
+        if i >= s.map.d.nodes.len() { return }
+        let (left, y0) = wire_spot(s, i, k)
+        let right = left + bloodql.diagram.WIDTH * z
+        let (x1, y1) = (s.map.px, s.map.py)
+        let x0 = if x1 > (left + right) / 2.0 { right } else { left }
+        let bend = std.num.max<f32>((x1 - x0).abs() / 2.0, 24.0) * (if x0 == right { 1.0 } else { -1.0 })
+        let blue = t.blue
+        v.canvas_static("wire", room) { mut c => c.cubic_bezier(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x0 + bend, y0), ui.canvas.Pt.new(x1 - bend, y1), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width: 1.8, ink: blue, caps: ui.CAP_ROUND }) }
+        if end_at(s, x1, y1) is .Some((to, target)) {
+            if to != i || target != k {
+                let (x, y) = wire_spot(s, to, target)
+                let h = bloodql.diagram.LINE * z
+                let w = bloodql.diagram.WIDTH * z
+                v.col("goal", down_to(y - h / 2.0, h)) { mut v => v.row("line", along_to(x, w, h)) { mut v => v.rect("it", ui.Box { w: fixed(w), h: fixed(h), style: lit }) } }
+            }
+        }
+        return
+    }
+    if s.map.hold != .None || s.quill is .Some(_) { return }
+    let .Some((i, k)) = s.map.over_field else { return }
+    if i >= s.map.d.nodes.len() || k >= s.map.d.nodes[i].fields.len() { return }
+    let (x, y) = wire_spot(s, i, k)
+    for side in 0..2 {
+        let at = if side == 0 { x } else { x + bloodql.diagram.WIDTH * z }
+        v.col_at("dot", side, down_to(y - 6.0, 12.0)) { mut v => v.row("line", along_to(at - 6.0, 12.0, 12.0)) { mut v => v.rect("it", ui.Box { w: fixed(12.0), h: fixed(12.0), style: dot }) } }
+    }
+}
+
+priv fn wire_spot(s: State, i: u64, k: u64) -> (f32, f32) {
+    let n: view bloodql.diagram.Node = s.map.d.nodes[i]
+    (n.x * s.map.z + s.map.x, (n.y + bloodql.diagram.HEAD + (k.to_f32() + 0.5) * bloodql.diagram.LINE) * s.map.z + s.map.y)
+}
+
+/// The field for a name, right where the name stands.
+fn quill_field(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let .Some(q) = s.quill else { return }
+    let at: Option<u64> = .None
+    for i in 0..s.map.d.nodes.len() { if s.map.d.nodes[i].name == q.table && s.map.d.nodes[i].schema == q.schema { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let (x, y, h) = quill_place(s, q, i)
+    let w = std.num.max<f32>(bloodql.diagram.WIDTH * s.map.z, 230.0)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.blue), border_w: 1.5, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0), cursor: .Some(.Text) })
+    let empty = q.name.value == ""
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if empty { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+    let hint = if q.of == .Fresh { if kind_of(s) == .ClickHouse { "email String" } else { "email text not null" } } else { "Name" }
+    v.col("quill", down_to(y, h)) { mut v => v.row("line", along_to(x, w, h)) { mut v =>
+        v.row("it", ui.Box { w: fixed(w), h: fixed(h), align: .Center, style: box }) { mut v =>
+            v.on_click(.Nothing); v.pointer_only()
+            v.text_field("text", hint, q.name, ui.FieldSpec { h: fixed(26.0), style: typed }) { move change => .Draw(.Typed(move change)) }
+            v.on_key(.Enter, ui.Mods {}, .Draw(.Keep))
+            v.on_key(.Escape, ui.Mods {}, .Close)
+        }
+    } }
+}
+
+test "MAP-39 a column is read as somebody types it" {
+    assert typed_column("email text") == ("email", "text", false, "")
+    assert typed_column("  total numeric(10, 2) not null default 0 ") == ("total", "numeric(10, 2)", true, "0")
+    assert typed_column("state text default 'new one' not null") == ("state", "text", true, "'new one'")
+    assert typed_column("\"first name\" varchar(40)") == ("first name", "varchar(40)", false, "")
+    assert typed_column("note") == ("note", "", false, "")
+}
+
+test "MAP-39 what a link points at is read from its words" {
+    let .Some((schema, name, columns)) = pointed_at("\"my shop\".\"people.old\" (\"id\", place)") else { assert false; return }
+    assert schema == "my shop" && name == "people.old" && columns == ["id", "place"]
+    let .Some((none, plain, one)) = pointed_at("people(id)") else { assert false; return }
+    assert none == "" && plain == "people" && one == ["id"]
+    assert pointed_at("people") is .None && pointed_at("") is .None
+}
+
+test "MAP-39 a new table goes below what stands where it was asked for" {
+    let d = bloodql.diagram.Diagram {}
+    for k in 0..4 { let n = bloodql.diagram.Node { schema: "", name: "t$k" }; n.x = 0.0; n.y = k.to_f32() * 60.0; d.nodes.push(move n) }
+    d.nodes[3].x = 5000.0
+    // Three stand in a column, so there is room below the third.
+    let y = clear_below(d, 3, 20.0, 10.0)
+    assert y >= 120.0 + d.nodes[2].height() + 16.0
+    assert clear_below(d, 3, 2000.0, 10.0) == 10.0
+}

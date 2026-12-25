@@ -1,0 +1,224 @@
+/// What a table weighs in the diagram: how large it is, how much goes on in it, and how many of its indexes nobody uses.
+/// Tables are coloured by it and can be arranged by it. Here is also what arranges, lines up and pins them.
+namespace bloodql
+
+@derive(Copy, Eq)
+enum Weight { Plain, Size, Activity, Unused }
+
+enum LayDo { Links, Names, Size, Line(bloodql.spots.Edge), Space(bool), Pin(u64), Unpin, Colour(Weight) }
+
+struct Weights {
+    /// What the colours stand for.
+    shown: Weight = .Plain
+    /// What was read, by schema and name, and what of it.
+    of: std.Map<str, f64> = std.Map.new()
+    what: Weight = .Plain
+    most: f64 = 0.0
+    ticket: u64 = 0
+    wanted: Weight = .Plain
+    /// Arrange by size as soon as the sizes are here.
+    then_lay: bool = false
+}
+
+fn weight_name(w: Weight) -> str { match w { .Plain => "Plain", .Size => "Size", .Activity => "Activity", .Unused => "Unused indexes" } }
+
+/// What this database can say about its tables.
+fn weight_sql(kind: bloodql.db.Kind, w: Weight) -> str {
+    match (kind, w) {
+        (.Postgres, .Size) => "select n.nspname, c.relname, case c.relkind when 'p' then (select coalesce(sum(pg_catalog.pg_total_relation_size(relid)), 0) from pg_catalog.pg_partition_tree(c.oid)) else pg_catalog.pg_total_relation_size(c.oid) end from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'm', 'p') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname !~ '^pg_t'"
+        (.Postgres, .Activity) => "select schemaname, relname, coalesce(seq_scan, 0) + coalesce(idx_scan, 0) + n_tup_ins + n_tup_upd + n_tup_del from pg_catalog.pg_stat_user_tables"
+        (.Postgres, .Unused) => "select s.schemaname, s.relname, count(*) from pg_catalog.pg_stat_user_indexes s join pg_catalog.pg_index i on i.indexrelid = s.indexrelid where s.idx_scan = 0 and not i.indisunique group by 1, 2"
+        (.MySql, .Size) => "select table_schema, table_name, coalesce(data_length, 0) + coalesce(index_length, 0) from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('mysql', 'sys', 'performance_schema', 'information_schema')"
+        (.MySql, .Activity) => "select object_schema, object_name, count_star from performance_schema.table_io_waits_summary_by_table where object_schema not in ('mysql', 'sys', 'performance_schema', 'information_schema')"
+        (.MySql, .Unused) => "select u.object_schema, u.object_name, count(*) from performance_schema.table_io_waits_summary_by_index_usage u join information_schema.statistics i on i.table_schema = u.object_schema and i.table_name = u.object_name and i.index_name = u.index_name and i.seq_in_index = 1 and i.non_unique = 1 where u.count_star = 0 and u.object_schema not in ('mysql', 'sys', 'performance_schema', 'information_schema') group by u.object_schema, u.object_name"
+        // Every page of the file is looked at, so a very large one is left alone.
+        (.Sqlite, .Size) => "select '', m.tbl_name, sum(d.pgsize) from sqlite_schema m join dbstat d on d.name = m.name and d.aggregate = 1 where (select page_count * page_size from pragma_page_count, pragma_page_size) < 4000000000 group by m.tbl_name"
+        (.ClickHouse, .Size) => "select database, name, coalesce(total_bytes, 0) from system.tables where database not in ('system', 'INFORMATION_SCHEMA', 'information_schema') and not is_temporary"
+        (.ClickHouse, .Activity) => "select substring(t, 1, position(t, '.') - 1), substring(t, position(t, '.') + 1), count() from (select arrayJoin(tables) as t from system.query_log where type = 'QueryFinish' and event_date >= today() - 7) where t not like 'system.%' group by t"
+        _ => ""
+    }
+}
+
+fn weight_text(w: Weight, v: f64) -> str {
+    let n = std.num.max<f64>(v, 0.0).to_u64()
+    if w == .Size { size_text(n) } else { short(n) }
+}
+
+fn heft_of(s: State, n: bloodql.diagram.Node) -> f64 { s.weigh.of.lookup(table_key(n.schema, n.name)) ?? 0.0 }
+
+/// How strong the colour of a table is, from 0 to 5. A few tables outweigh all others, so steps are factors.
+fn weight_step(s: State, n: bloodql.diagram.Node) -> u64 {
+    if s.weigh.shown == .Plain || s.weigh.shown != s.weigh.what { return 0 }
+    shade_step(heft_of(s, n), s.weigh.most)
+}
+
+fn shade_step(v: f64, most: f64) -> u64 {
+    if v <= 0.0 || most <= 0.0 { return 0 }
+    // Unused indexes are few, sizes run from a page to a terabyte.
+    let step = 5u64
+    let edge = most
+    while step > 1 && v < edge / (if most > 5000.0 { 6.0 } else { 1.8 }) { edge /= if most > 5000.0 { 6.0 } else { 1.8 }; step -= 1 }
+    step
+}
+
+fn weight_ink(t: bloodql.theme.Theme, plain: ui.Color, step: u64) -> ui.Color {
+    if step == 0 { return plain }
+    ui.Color.over_srgb(t.bg, t.blue, [0.10f32, 0.2, 0.31, 0.43, 0.56][step - 1])
+}
+
+fn weigh(mut s: State, w: Weight, then_lay: bool) needs { bloodql.db.Engines } {
+    let sql = weight_sql(kind_of(s), w)
+    if sql == "" || s.session == 0 || s.sketch.len() > 0 { return }
+    s.weigh.wanted = w
+    s.weigh.then_lay = then_lay
+    let work = bloodql.db.Statement.of(sql)
+    work.ours = true
+    s.weigh.ticket = ask(mut s, move work, 200_000)
+}
+
+/// Whether an answer says what tables weigh.
+fn weights_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
+    if done.ticket == 0 || done.ticket != s.weigh.ticket { return false }
+    s.weigh.ticket = 0
+    let lay = s.weigh.then_lay
+    s.weigh.then_lay = false
+    if done.status != .Ok {
+        s.weigh.shown = .Plain
+        tell(mut s, sentence(done.failure.message))
+        return true
+    }
+    s.weigh.what = s.weigh.wanted
+    s.weigh.of = std.Map.new()
+    s.weigh.most = 0.0
+    let known = 0u64
+    for i in 0..done.rows {
+        let v = std.num.parse_f64(bloodql.db.cell(done.handle, i, 2) ?? "0") catch { _ => 0.0 }
+        s.weigh.of.insert(table_key(bloodql.db.cell(done.handle, i, 0) ?? "", bloodql.db.cell(done.handle, i, 1) ?? ""), v)
+        if v > 0.0 { known += 1 }
+    }
+    // The strongest colour is for the heaviest table that is drawn.
+    for n in s.map.whole.nodes { s.weigh.most = std.num.max<f64>(s.weigh.most, heft_of(s, n)) }
+    if lay { lay_size(mut s); return true }
+    if known == 0 && s.weigh.shown != .Plain {
+        tell(mut s, match s.weigh.what { .Unused => "Every index is used", .Activity => "Nothing has been read or written yet", _ => "The sizes are not known here" })
+        s.weigh.shown = .Plain
+    }
+    true
+}
+
+priv fn places_now(s: State) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for n in s.map.d.nodes { out.push((n.x, n.y)) }
+    out
+}
+
+/// After tables moved: new lines, new places on disk, and a word about it with the way back.
+priv fn laid_out(mut s: State, was: str, text: str, fit: bool) needs { std.sys.Fs } {
+    s.map.ways = bloodql.diagram.ways(s.map.d)
+    keep_places(mut s)
+    if fit { map_fit(mut s) }
+    say_gone(mut s, text, [])
+    if s.undone.take() is .Some(u) { let one = u; one.places = .Some(was.clone()); s.undone = .Some(move one) }
+}
+
+/// Puts tables back where they were before they were arranged.
+fn places_back(mut s: State, was: str) needs { std.sys.Fs } {
+    bloodql.diagram.read_places(mut s.map.d, was)
+    s.map.ways = bloodql.diagram.ways(s.map.d)
+    keep_places(mut s)
+}
+
+priv fn lay_size(mut s: State) needs { std.sys.Fs } {
+    let was = bloodql.diagram.write_places(s.map.d)
+    let places = places_now(s)
+    let rank: Vec<f64> = []
+    for n in s.map.d.nodes { rank.push(heft_of(s, n)) }
+    bloodql.spots.in_columns(mut s.map.d, rank)
+    bloodql.spots.keep_pinned(mut s.map.d, places)
+    laid_out(mut s, was, "Arranged by size", true)
+}
+
+/// The selected tables, as places in the diagram.
+fn selected_here(s: State) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for n in s.map.d.nodes { out.push(!s.map.only && is_ticked(s, table_key(n.schema, n.name))) }
+    out
+}
+
+fn lay_do(mut s: State, what: LayDo) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.pop = .None
+    if !s.map.loaded { return }
+    let was = bloodql.diagram.write_places(s.map.d)
+    let places = places_now(s)
+    match what {
+        .Links => {
+            bloodql.diagram.arrange(mut s.map.d)
+            bloodql.spots.keep_pinned(mut s.map.d, places)
+            laid_out(mut s, was, "Arranged by links", true)
+        }
+        .Names => {
+            bloodql.spots.in_columns(mut s.map.d, [])
+            bloodql.spots.keep_pinned(mut s.map.d, places)
+            laid_out(mut s, was, "Arranged by name", true)
+        }
+        .Size => if s.weigh.what == .Size { lay_size(mut s) } else { weigh(mut s, .Size, true) }
+        .Line(edge) => {
+            bloodql.spots.line_up(mut s.map.d, selected_here(s), edge)
+            laid_out(mut s, was, "Lined up", false)
+        }
+        .Space(down) => {
+            bloodql.spots.space_out(mut s.map.d, selected_here(s), down)
+            laid_out(mut s, was, "Spaced evenly", false)
+        }
+        .Pin(table) => {
+            let .Some(i) = node_of(s, table) else { return }
+            let on = !s.map.d.nodes[i].pinned
+            s.map.d.nodes[i].pinned = on
+            keep_places(mut s)
+            tell(mut s, "${bloodql.grid.start(s.map.d.nodes[i].name, 40)} ${if on { "stays where it is" } else { "moves with the others again" }}")
+        }
+        .Unpin => {
+            for i in 0..s.map.d.nodes.len() { s.map.d.nodes[i].pinned = false }
+            laid_out(mut s, was, "Nothing is pinned now", false)
+        }
+        .Colour(w) => {
+            s.weigh.shown = w
+            if w != .Plain && s.weigh.what != w { weigh(mut s, w, false) }
+        }
+    }
+}
+
+fn any_pinned(s: State) -> bool {
+    for n in s.map.d.nodes { if n.pinned { return true } }
+    false
+}
+
+/// The word that opens the choice of colours. While tables are coloured it says what the colours mean.
+fn weight_button(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, look: ui.StyleId, name: ui.StyleId) {
+    let quiet = ink(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    v.row("colour", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, gap: 6.0, style: look }) { mut v =>
+        v.text("name", if s.weigh.shown == .Plain { "Colour" } else { weight_name(s.weigh.shown) }, name)
+        if s.weigh.shown != .Plain && s.weigh.shown == s.weigh.what {
+            v.row("scale", ui.Box { w: .Hug, h: fixed(12.0), align: .Center, gap: 1.0 }) { mut v =>
+                for i in 0..5 {
+                    let step = v.style(ui.Style { bg: .Some(weight_ink(t, t.bg, i + 1)), radius: 2.0 })
+                    v.rect("step$i", ui.Box { w: fixed(9.0), h: fixed(12.0), style: step })
+                }
+            }
+            v.text("most", weight_text(s.weigh.what, s.weigh.most), quiet)
+        } else if s.weigh.ticket != 0 { v.text("wait", "Reading", quiet) }
+    }
+    v.on_press { r => .Menu { about: .Colours, x: r.x, y: r.y - 5.0 } }
+}
+
+test "MAP-38 colours go up in steps that also tell small tables apart" {
+    assert shade_step(0.0, 100.0) == 0 && shade_step(5.0, 0.0) == 0
+    assert shade_step(4_000_000_000.0, 4_000_000_000.0) == 5
+    assert shade_step(8192.0, 4_000_000_000.0) == 1
+    let last = 0u64
+    for v in [8000.0f64, 700_000.0, 4_000_000.0, 30_000_000.0, 150_000_000.0] { let k = shade_step(v, 150_000_000.0); assert k >= last; last = k }
+    assert last == 5
+    // One unused index beside a table with three is not nothing.
+    assert shade_step(1.0, 3.0) > 0 && shade_step(1.0, 3.0) < shade_step(3.0, 3.0) && shade_step(1.0, 1.0) == 5
+    assert weight_text(.Size, 8192.0) == "8 KB" && weight_text(.Activity, 12_345.0) == "12K" && weight_text(.Unused, 3.0) == "3"
+}

@@ -1,0 +1,170 @@
+/// The databases of the server, on the page about sizes.
+namespace bloodql
+
+pub struct House { pub of: str = "", pub name: str = "", pub problem: str = "" }
+
+enum HouseDo { Pick(str), New, Rename, Name(str), Go, Stop, Remove, Open, Focus }
+
+priv fn house_open(s: State) -> Option<bloodql.space.Place> {
+    if s.server.space is .Some(all) { for p in all.places { if p.name == s.server.open { return .Some(p.clone()) } } }
+    .None
+}
+
+/// Brings one that was just made or renamed into view. It is a small one mostly, and those stand last.
+fn house_seen(mut s: State) {
+    let k: Option<u64> = .None
+    if s.server.space is .Some(all) { let order = bloodql.databases.found(all.places, s.server.find); for i in 0..order.len() { if all.places[order[i]].name == s.server.open { k = .Some(i) } } }
+    let .Some(i) = k else { s.server.open = ""; return }
+    if s.server.after == "" || s.server.after != s.server.open { return }
+    s.server.after = ""
+    s.server.at = ((i.to_f32() * ENTRY_H - server_room(s).1 / 2.0).to_f64() * 64.0).to_i64()
+    if s.server.at < 0 { s.server.at = 0 }
+}
+
+/// Why no database can change here.
+priv fn houses_locked(s: State) -> Option<str> {
+    let .Some(c) = s.current else { return .Some("Open a database first") }
+    if c.access == .ReadOnly { return .Some("${read_only(c)}, so its databases cannot change from here") }
+    .None
+}
+
+/// What a click on the list or in the pane does.
+fn house_do(mut s: State, move what: HouseDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let kind = kind_of(s)
+    match move what {
+        .Pick(name) => { s.server.house = .None; s.server.open = if s.server.open == name { "" } else { name.clone() } }
+        .New => {
+            if houses_locked(s) is .Some(why) { tell(mut s, why); return }
+            s.server.open = ""
+            s.server.house = .Some(House {})
+            c.after(std.time.Duration { ns: 0 }, .House(.Focus))
+        }
+        .Rename => {
+            let .Some(p) = house_open(s) else { return }
+            if houses_locked(s) is .Some(why) { tell(mut s, why); return }
+            if p.here { tell(mut s, "This connection is using ${p.name}, so it can only be renamed from another database"); return }
+            s.server.house = .Some(House { of: p.name.clone(), name: p.name.clone() })
+            c.after(std.time.Duration { ns: 0 }, .House(.Focus))
+        }
+        .Focus => c.focus(ui.key("root").child("app").child("main").child("content").child("server").child("both").child("details").child("house").child("name").child("text"))
+        .Name(text) => if s.server.house is .Some(h) { let n = h.clone(); n.name = move text; n.problem = ""; s.server.house = .Some(move n) }
+        .Stop => s.server.house = .None
+        .Go => {
+            let .Some(h) = s.server.house.clone() else { return }
+            let .Some(all) = s.server.space else { return }
+            let name = std.text.trim(h.name).clone()
+            if h.of != "" && h.of == name { s.server.house = .None; return }
+            let problem = bloodql.databases.wrong(kind, name, all.places)
+            if problem != "" { h.problem = move problem; s.server.house = .Some(move h); return }
+            if h.of == "" { house_run(mut s, bloodql.databases.create(kind, name), "$name is there now", name) } else { house_run(mut s, bloodql.databases.rename(kind, h.of, name), "${h.of} is called $name now", name) }
+        }
+        .Remove => { if house_open(s) is .Some(p) { house_run(mut s, bloodql.databases.drop(kind, p.name), "Deleted ${p.name}", "") } }
+        .Open => {
+            let .Some(p) = house_open(s) else { return }
+            let .Some(now) = s.current.clone() else { return }
+            let goal = now.clone()
+            if !many_databases(kind) { goal.database = p.name.clone() }
+            go_beside(mut s, now, goal, p.name, mut c)
+        }
+    }
+}
+
+priv fn house_run(mut s: State, sql: str, said: str, after: str) needs { bloodql.db.Engines } {
+    s.tickets += 1
+    if !bloodql.db.run(s.session, s.tickets, .Plain, 1, [bloodql.db.Statement.ours(sql)]) { return }
+    s.server.ticket = s.tickets
+    s.server.asked = .Housed
+    s.server.told = said.clone()
+    s.server.after = after.clone()
+}
+
+/// Whether it worked. A refusal stays beside the name, where it can be put right.
+fn housed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    if done.status != .Ok {
+        let why = sentence(done.failure.message)
+        if s.server.house is .Some(h) { let n = h.clone(); n.problem = why; s.server.house = .Some(move n) } else { tell(mut s, why) }
+        return
+    }
+    let said = s.server.told.clone()
+    s.server.house = .None
+    s.server.open = s.server.after.clone()
+    tell(mut s, said)
+    // MySQL and ClickHouse show the tables of every database in one list.
+    if many_databases(kind_of(s)) { list_tables(mut s); s.remade = true }
+    ask_space(mut s)
+}
+
+fn house_gate(s: State, what: HouseDo, msg: Msg) -> Gate {
+    let .Some(c) = s.current else { return .Pass }
+    let strict = c.access == .Name
+    let name = if strict { c.name.clone() } else { "" }
+    match what {
+        .Remove => {
+            let .Some(p) = house_open(s) else { return .Pass }
+            if houses_locked(s) is .Some(why) { return .Refuse { why } }
+            if p.here { return .Refuse { why: "This connection is using ${p.name}, so it can only be deleted from another database" } }
+            .Ask { proof: Proof { title: "Delete ${p.name}?", about: "Every table in it goes with it${if p.bytes is .Some(n) { ", ${size_text(n)} in all" } else { "" }}. Only a backup can bring it back.", button: "Delete", name: p.name.clone(), then: msg.clone() } }
+        }
+        .Go => {
+            let .Some(h) = s.server.house else { return .Pass }
+            if h.of == "" { if strict { return .Ask { proof: Proof { title: "Change ${c.name}?", about: "A new database will be made on this server.", button: "Create", name, then: msg.clone() } } }; return .Pass }
+            if !strict && c.label != .Production || h.of == std.text.trim(h.name) { return .Pass }
+            .Ask { proof: Proof { title: "Rename ${h.of}?", about: "Whatever connects to it by its old name stops working.", button: "Rename", name, then: msg.clone() } }
+        }
+        _ => .Pass
+    }
+}
+
+fn houses_table(s: State, all: bloodql.space.Space, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    beside(s.server.open != "" || s.server.house is .Some(_), w, t, mut v, { mut v, w => houses_list(s, all, w, h, t, mut v) }, { mut v, w => house_pane(s, w, t, mut v) })
+}
+
+priv fn houses_list(s: State, all: bloodql.space.Space, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let order = bloodql.databases.found(all.places, s.server.find)
+    if order.len() == 0 { v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", if all.places.len() == 0 { "There are no databases yet" } else { "No database has this name" }, mid) }; return }
+    let largest = 1u64
+    for p in all.places { largest = std.num.max<u64>(largest, p.bytes ?? 0) }
+    ledger(s, "Database", [Head { name: "Size", wide: 170.0 }], order.len(), w, h, t, mut v) { i =>
+        let p: view bloodql.space.Place = all.places[order[i]]
+        Entry { name: p.name.clone(), note: if p.here { "This one" } else { "" }, cells: [match p.bytes { .Some(b) => size_text(b), .None => "No access" }], share: .Some((p.bytes ?? 0).to_f32() / largest.to_f32()), on: p.name == s.server.open, msg: .House(.Pick(p.name.clone())) }
+    }
+}
+
+priv fn house_pane(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let narrow = advice_width(server_room(s).0) == 0.0
+    if s.server.house is .Some(form) { house_form(form, narrow, t, mut v); return }
+    let .Some(p) = house_open(s) else { return }
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    v.col("one", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        pane_top(mut v, t, p.name, narrow, .House(.Pick(p.name.clone())))
+        pane_facts(mut v, t, [("Size", match p.bytes { .Some(n) => size_text(n), .None => "No access" })])
+        v.spacer("gap", fixed(1.0), fixed(8.0))
+        if p.here { prose(mut v, "here", "This connection is using it.", w - 36.0, mid); return }
+        v.row("do", ui.Box { h: fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+            button(mut v, t, "open", "Open", false, .House(.Open))
+            if bloodql.databases.renames(kind_of(s)) { button(mut v, t, "rename", "Rename", false, .House(.Rename)) }
+            button(mut v, t, "remove", "Delete", false, .House(.Remove))
+        }
+    }
+}
+
+priv fn house_form(h: House, narrow: bool, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if h.name == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    v.col("house", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        v.col("top", ui.Box { h: .Hug }) { mut v => pane_top(mut v, t, if h.of == "" { "New database" } else { "New name for ${h.of}" }, narrow, .House(.Stop)) }
+        v.row("name", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
+            v.field("text", "Name", h.name, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .House(.Name(move text)) }
+            v.named("Name")
+            v.on_key(.Enter, ui.Mods {}, .House(.Go))
+            v.on_key(.Escape, ui.Mods {}, .House(.Stop))
+        }
+        if h.problem != "" { v.text_box("problem", h.problem, .Fill, .Hug, red) }
+        v.row("do", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+            button(mut v, t, "go", if h.of == "" { "Create" } else { "Rename" }, true, .House(.Go))
+            button(mut v, t, "stop", "Cancel", false, .House(.Stop))
+        }
+    }
+}

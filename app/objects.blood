@@ -43,6 +43,35 @@ priv fn replacing(script: str) -> str {
     "${script[0..first.to]} or replace${script[first.to..script.len()]}"
 }
 
+/// MySQL leaves out the database in what it shows, and a script without it makes the thing in the one that happens to be
+/// open. This puts it before the name, and before the table of a trigger.
+pub fn placed(script: str, schema: str) -> str {
+    if schema == "" { return script.clone() }
+    let own = "${bloodql.catalog.name_in(.MySql, schema)}."
+    let at = 0u64
+    let spots: Vec<u64> = []
+    let trigger = false
+    loop {
+        let t = bloodql.ddl.token(script, at)
+        if t.to == t.from { break }
+        at = t.to
+        let word = std.text.lower(script[t.from..t.to])
+        let names = if spots.len() == 0 { word == "procedure" || word == "function" || word == "event" || word == "view" || word == "trigger" } else { word == "on" }
+        if !names { continue }
+        if word == "trigger" { trigger = true }
+        let name = bloodql.ddl.token(script, t.to)
+        let next = bloodql.ddl.token(script, name.to)
+        spots.push(if script[next.from..next.to] == "." { script.len() } else { name.from })
+        at = name.to
+        if !trigger || spots.len() == 2 { break }
+    }
+    let out = ""
+    let from = 0u64
+    for spot in spots { if spot < script.len() { out.push(script[from..spot]); out.push(own); from = spot } }
+    out.push(script[from..script.len()])
+    out
+}
+
 /// Where the query of a view begins in its script.
 priv fn query_at(script: str) -> Option<u64> {
     let at = 0u64
@@ -61,7 +90,7 @@ priv fn query_at(script: str) -> Option<u64> {
 /// A script to edit and run, which then takes the place of what is there. Nothing for what has none.
 pub fn edited(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str) -> str {
     if script == "" { return "" }
-    let again = "${dropped(kind, o)};\n\n${script.clone()}"
+    let again = "${dropped(kind, o)};\n\n${if kind == .MySql { placed(script, o.schema) } else { script.clone() }}"
     match kind {
         .Postgres => match o.kind {
             "view" | "function" | "procedure" => replacing(script)
@@ -71,7 +100,7 @@ pub fn edited(kind: bloodql.db.Kind, o: bloodql.catalog.Object, script: str) -> 
         }
         .Sqlite => if o.kind == "view" || o.kind == "trigger" { again } else { "" }
         .MySql => match o.kind {
-            "view" => replacing(script)
+            "view" => replacing(placed(script, o.schema))
             "function" | "procedure" | "trigger" | "event" => again
             _ => ""
         }
@@ -114,5 +143,20 @@ pub fn fresh(kind: bloodql.db.Kind, schema: str) -> str {
         .Sqlite => "create table $name (\n    id integer primary key,\n    name text not null,\n    created_at text not null default current_timestamp\n)"
         .MySql => "create table $name (\n    id bigint unsigned not null auto_increment primary key,\n    name varchar(255) not null,\n    created_at timestamp not null default current_timestamp\n)"
         _ => "create table $name (\n    id UInt64,\n    name String,\n    created_at DateTime default now()\n)\nengine = MergeTree\norder by id"
+    }
+}
+
+test "OBJ-13 an edit in MySQL stays in its own database" {
+    for (script, want) in [
+        ("CREATE DEFINER=`root`@`%` PROCEDURE `p`(in a int)\nselect 1", "CREATE DEFINER=`root`@`%` PROCEDURE `far away`.`p`(in a int)\nselect 1"),
+        ("CREATE FUNCTION `on`(a int) RETURNS int return a", "CREATE FUNCTION `far away`.`on`(a int) RETURNS int return a"),
+        ("CREATE TRIGGER `on` BEFORE INSERT ON `t` FOR EACH ROW set new.id = 1", "CREATE TRIGGER `far away`.`on` BEFORE INSERT ON `far away`.`t` FOR EACH ROW set new.id = 1"),
+        ("CREATE TRIGGER `a` AFTER DELETE ON `x`.`t` FOR EACH ROW do 1", "CREATE TRIGGER `far away`.`a` AFTER DELETE ON `x`.`t` FOR EACH ROW do 1"),
+        ("CREATE EVENT `e` ON SCHEDULE EVERY 1 DAY DO select 1", "CREATE EVENT `far away`.`e` ON SCHEDULE EVERY 1 DAY DO select 1"),
+        ("CREATE VIEW `shop`.`v` AS select 1", "CREATE VIEW `shop`.`v` AS select 1"),
+        ("CREATE VIEW v AS select 1", "CREATE VIEW `far away`.v AS select 1")
+    ] {
+        assert placed(script, "far away") == want
+        assert placed(script, "") == script
     }
 }

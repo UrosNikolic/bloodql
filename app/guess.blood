@@ -40,6 +40,13 @@ pub fn suppose(mut d: Diagram, said: [Word], views: std.Map<str, bool>, guessing
         for w in said { if !w.yes && w == word_of(d, g, false) { no = true } }
         if !no { d.links.push(g) }
     }
+    // In the order of the columns, so no other line moves when somebody keeps one.
+    let real: Vec<Link> = []
+    let rest: Vec<Link> = []
+    for l in d.links { if l.sure == .Key { real.push(l) } else { rest.push(l) } }
+    std.sort.sort_by_key(mut rest) { l => l.from * 1_000_000 + l.field }
+    for l in rest { real.push(l) }
+    d.links = move real
 }
 
 /// A link in words, to keep in a file.
@@ -128,7 +135,7 @@ pub fn single(name: str) -> str {
 
 /// What a column that points somewhere is called after, or nothing when its name says no such thing.
 priv fn stem(column: str) -> str {
-    for end in ["_id", "_uuid", "_guid", "_key", "_fk", "_ref", "_pk", "_sk"] { if column.len() > end.len() && std.text.ends_with(column, end) {
+    for end in ["_id", "_uuid", "_guid", "_key", "_code", "_fk", "_ref", "_pk", "_sk"] { if column.len() > end.len() && std.text.ends_with(column, end) {
         let rest = column[0..column.len() - end.len()].clone()
         return if std.text.starts_with(rest, "fk_") && rest.len() > 3 { rest[3..rest.len()].clone() } else { rest }
     } }
@@ -166,7 +173,7 @@ priv fn heads(n: Node, called: str) -> Vec<u64> {
     for i in 0..n.fields.len() { if n.fields[i].primary { keys.push(i) } }
     let out: Vec<u64> = []
     if keys.len() == 1 { out.push(keys[0]) }
-    for wanted in ["id", "${called}_id", "${called}id", "id_$called", "uuid", "guid", "${called}_uuid", "${called}_key", "${called}_sk"] {
+    for wanted in ["id", "${called}_id", "${called}id", "id_$called", "uuid", "guid", "${called}_uuid", "${called}_key", "${called}_code", "${called}_sk"] {
         for i in 0..n.fields.len() { if even(n.fields[i].name) == wanted && !std.Vec.contains(out, i) { out.push(i) } }
     }
     out
@@ -201,7 +208,8 @@ priv fn guesses(d: Diagram, taken: std.Map<str, bool>, views: std.Map<str, bool>
             // A column that is just called coupon, with the kind of value that finds a coupon.
             if about == "" && !f.primary && !f.counts {
                 let list = if column == "parent" { [i].to_vec() } else { whole.lookup(single(column)) ?? [] }
-                if list.len() == 1 && alone(d.nodes[list[0]]) is .Some(target) {
+                // Without an ending the name is a weaker sign, so it only counts among neighbours.
+                if list.len() == 1 && d.nodes[list[0]].schema == d.nodes[i].schema && alone(d.nodes[list[0]]) is .Some(target) {
                     if family(d.nodes[list[0]].fields[target].kind) == family(f.kind) { out.push(Link { from: i, field: k, to: list[0], target, sure: .Guess }) }
                 }
                 continue
@@ -227,30 +235,32 @@ priv fn also(mut all: std.Map<str, Vec<u64>>, name: str, i: u64) {
 }
 
 /// The table and column that a column is about. Of `billing_customer_id` first the whole is tried, then `customer`.
+/// Every table beside this one is tried first, by its short name too, and only then the other schemas, by the whole name.
 priv fn meant(d: Diagram, whole: std.Map<str, Vec<u64>>, short: std.Map<str, Vec<u64>>, from: u64, f: Field, about: str, column: str) -> Option<(u64, u64)> {
-    let start = 0u64
-    while start < about.len() {
-        let rest = about[start..about.len()].clone()
-        for step in 0..2 {
-            let list = (if step == 0 { whole.lookup(rest) } else { short.lookup(rest) }) ?? []
-            let found: Vec<(u64, u64)> = []
-            let near: Vec<(u64, u64)> = []
-            for i in list {
-                // The shorter name of a table is too weak a sign for a link to itself.
-                if i == from && step == 1 { continue }
-                let .Some(target) = fit(d, f, i, rest, column) else { continue }
-                if i == from && d.nodes[i].fields[target].name == f.name { continue }
-                found.push((i, target))
-                if d.nodes[i].schema == d.nodes[from].schema { near.push((i, target)) }
+    for beside in [true, false] {
+        let start = 0u64
+        while start < about.len() {
+            let rest = about[start..about.len()].clone()
+            for step in 0..2 {
+                if step == 1 && !beside { continue }
+                let list = (if step == 0 { whole.lookup(rest) } else { short.lookup(rest) }) ?? []
+                let found: Vec<(u64, u64)> = []
+                for i in list {
+                    if (d.nodes[i].schema == d.nodes[from].schema) != beside { continue }
+                    // The shorter name of a table is too weak a sign for a link to itself.
+                    if i == from && step == 1 { continue }
+                    let .Some(target) = fit(d, f, i, rest, column) else { continue }
+                    if i == from && d.nodes[i].fields[target].name == f.name { continue }
+                    found.push((i, target))
+                }
+                if found.len() == 1 { return .Some(found[0]) }
+                // Two that fit as well as each other are no guess, but a coin toss.
+                if found.len() > 1 { return .None }
             }
-            if near.len() == 1 { return .Some(near[0]) }
-            if near.len() == 0 && found.len() == 1 { return .Some(found[0]) }
-            // Two that fit as well as each other are no guess, but a coin toss.
-            if found.len() > 1 { return .None }
+            let next = about.len()
+            for k in start..about.len() { if about.byte(k) == '_' { next = k + 1; break } }
+            start = next
         }
-        let next = about.len()
-        for k in start..about.len() { if about.byte(k) == '_' { next = k + 1; break } }
-        start = next
     }
     .None
 }
@@ -283,6 +293,7 @@ test "MAP-25 links are guessed from names and types" {
         ("shop", "dim_products", [("product_id", "UInt64", true), ("category_id", "UInt64", false)]),
         ("shop", "categories", [("id", "UInt64", true), ("parent_id", "UInt64", false)]),
         ("other", "customers", [("id", "UInt64", true)]),
+        ("other", "products", [("id", "UInt64", true)]),
         ("other", "visits", [("id", "UInt64", true), ("customer_id", "UInt64", false), ("order_id", "UInt64", false)]),
         ("shop", "newest", [("customer_id", "UInt64", false)])
     ]
@@ -310,7 +321,7 @@ test "MAP-25 links are guessed from names and types" {
     let said = [word_of(d, d.links[0], true), word_of(d, d.links[1], false)]
     assert read_words(write_words(said)) == said
     suppose(mut d, said, views, true)
-    assert d.links.len() == 7 && d.links[0].sure == .Said && d.links[0].field == 1
+    assert d.links.len() == 7 && d.links[0].sure == .Said && d.links[0].field == 1 && d.links[1].from == 2
     for l in d.links { assert !(l.from == 1 && l.field == 2) }
     // Without guessing only that is left.
     suppose(mut d, said, views, false)

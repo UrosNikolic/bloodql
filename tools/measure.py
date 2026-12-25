@@ -4948,6 +4948,144 @@ def gather(display, mouse, system, env):
         confirm("OTHERS-13", "What is saved already is not added a second time", len(saved()) == count + 1 and "Storefront" in saved() and "Billing 2" not in saved(), (count, len(saved())))
 
 
+def kept_list(display, mouse, system, env):
+    """A saved connection shows its tables before the server has said a word, and a table picked from them opens."""
+    import socket
+    import threading
+
+    import lab
+
+    lab.psql("pg18", "-qc", "create database kept_test")
+    try:
+        lab.psql("pg18", "-qc", "create table alpha (id int primary key, note text); insert into alpha values (1, 'a'); create table beta (id int primary key, note text); insert into beta values (1, 'b');", database="kept_test")
+        goes = threading.Event()
+        goes.set()
+        front = socket.create_server(("127.0.0.1", 0))
+
+        def carry(a, b):
+            try:
+                while data := a.recv(65536):
+                    goes.wait()
+                    b.sendall(data)
+            except OSError:
+                pass
+            finally:
+                b.close()
+
+        def serve():
+            while True:
+                try:
+                    near = front.accept()[0]
+                except OSError:
+                    return
+                far = socket.create_connection(("127.0.0.1", lab.SERVERS["pg18"][0]))
+                threading.Thread(target=carry, args=(near, far), daemon=True).start()
+                threading.Thread(target=carry, args=(far, near), daemon=True).start()
+
+        threading.Thread(target=serve, daemon=True).start()
+        home = display.env["BLOODQL_HOME"]
+        os.makedirs(home, exist_ok=True)
+        display.env["PGPASSWORD"] = lab.PASSWORD
+        with open(f"{home}/connections.toml", "w") as f:
+            f.write(f'[[connection]]\nid = "a"\nname = "Far"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "{front.getsockname()[1]}"\nuser = "postgres"\ndatabase = "kept_test"\nencryption = "off"\n')
+
+        def look(name):
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+            return display.picture()
+
+        with Run(display, "--empty") as run:
+            time.sleep(0.8)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1.5)
+            whole = look("kept-first")
+        kept = open(f"{home}/schemas/a.tsv").read() if os.path.exists(f"{home}/schemas/a.tsv") else ""
+        confirm("LIST-02", "The list is kept for a saved connection, for its owner only", "\talpha\t" in kept and "\tbeta\t" in kept and lab.PASSWORD not in kept and os.stat(f"{home}/schemas/a.tsv").st_mode & 0o77 == 0, len(kept))
+        # One table went and one came while nobody looked.
+        lab.psql("pg18", "-qc", "drop table beta; create table beta (id int primary key, other text); insert into beta values (7, 'new'); create table gamma (id int);", database="kept_test")
+        goes.clear()
+        with Run(display, "--empty") as run:
+            time.sleep(0.8)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(0.3)
+            waiting = look("kept-waiting")
+            rows = [y for y in range(150, 330, 28) if len(set(waiting.at(x, y + d) for x in range(130, 200) for d in range(0, 24, 2))) > 6]
+            confirm("LIST-02", "The tables are there while the server says nothing", len(rows) >= 3 and run.alive(), len(rows))
+            mouse.click(180, 248)
+            time.sleep(0.3)
+            look("kept-picked")
+            goes.set()
+            time.sleep(1.5)
+            after = look("kept-after")
+        text = open(f"{home}/schemas/a.tsv").read()
+        confirm("LIST-02", "Once it answers, the list is the new one", "\tgamma\t" in text and after.area(60, 100, 310, 500) != waiting.area(60, 100, 310, 500), len(text))
+        front.close()
+    finally:
+        lab.psql("pg18", "-qc", "drop database if exists kept_test with (force)")
+
+
+def gather_locked(display, mouse, system, env):
+    """An export that DBX locked opens with its passphrase, and brings the passwords along."""
+    import glob
+    import tomllib
+
+    import lab
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(f"{home}/bin")
+    os.makedirs(f"{home}/person")
+    with open(f"{home}/bin/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\neval last=\\${{$#}}\n[ "$1" = store ] && {{ cat > "{home}/kept-$last"; exit 0; }}\n[ "$1" = lookup ] && cat "{home}/kept-$last" 2>/dev/null\n')
+    os.chmod(f"{home}/bin/secret-tool", 0o755)
+    display.env.update(HOME=f"{home}/person", PATH=f"{home}/bin:{display.env['PATH']}")
+    display.env.pop("PGPASSWORD", None)
+    shutil.copy(os.path.join(ROOT, "tests/files/locked.dbx.json"), f"{home}/person/all.json")
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text, then="Return"):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "120", "-k", then, "-s", "60"], env=display.env, check=True)
+        time.sleep(0.6)
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 582)
+        time.sleep(0.8)
+        write("~/all.json")
+        picture("locked-asks")
+        write("correct hors")
+        picture("locked-wrong")
+        refused = not os.path.exists(f"{home}/connections.toml")
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "60"], env=display.env, check=True)
+        write("correct horse")
+        picture("locked-open")
+        # The same file once more adds nothing, and does not stand in the way of adding what is there.
+        write("~/all.json")
+        write("correct horse")
+        picture("locked-again")
+        write("")
+        time.sleep(1)
+        picture("locked-added")
+        text = open(f"{home}/connections.toml").read() if os.path.exists(f"{home}/connections.toml") else ""
+        named = {one["id"]: one["name"] for one in tomllib.loads(text).get("connection", [])}
+        kept = {os.path.basename(p)[5:]: open(p).read() for p in glob.glob(f"{home}/kept-*")}
+        whole = {named.get(i.split("#")[0], "?") + i[36:]: p for i, p in kept.items()}
+        everything = "".join(open(p, errors="replace").read() for p in glob.glob(f"{home}/**", recursive=True) if os.path.isfile(p) and "/kept-" not in p and "/person/" not in p)
+        confirm("OTHERS-18", "A locked export of DBX opens with its passphrase only, and its passwords are in the keyring and in no file",
+                refused and whole == {"Shop": "hüsh, hush", "Shop#proxy": "open-sesame", "Clinic": "s3cret", "Clinic#ssh": "let me by", "Reports": lab.PASSWORD} and not any(p in everything for p in ["hüsh", "open-sesame", "let me by", "s3cret", "correct horse"]), sorted(whole))
+        # The last one is a server that runs, and nobody has typed its password here.
+        subprocess.run(["wtype", "-s", "100", "-k", "Escape", "-s", "100"], env=display.env, check=True)
+        mouse.click(200, 68)
+        write("reports")
+        time.sleep(1.5)
+        picture("locked-connected")
+        there = lab.psql("pg18", "-qAtc", "select count(*) from pg_stat_activity where application_name = 'BloodQL'").stdout.strip()
+        confirm("OTHERS-18", "A connection from it opens without typing a password", there not in ("", "0") and run.alive(), there)
+
+
 def coming_back(display, mouse, system, env):
     """An edit that waits is still there after the app was killed, in one window only, and can be saved then."""
     import sqlite3
@@ -7458,6 +7596,8 @@ def main():
         (None, crossing),
         (None, backing),
         (None, gather),
+        (None, gather_locked),
+        (None, kept_list),
         (None, guarding),
         (None, coming_back),
         (None, dressing),

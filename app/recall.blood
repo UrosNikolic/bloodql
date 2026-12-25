@@ -1,0 +1,90 @@
+/// What a database had the last time, so its list shows at once and not only after the server answers.
+namespace bloodql
+
+priv fn recall_file(s: State, id: str) -> str { "${s.folder}/schemas/$id.tsv" }
+
+/// The same connection can be sent to another database, and then the old list says nothing about it.
+priv fn recall_head(c: bloodql.connection.Connection) -> str { recall_word("1 ${c.kind.name()} ${c.place()} ${c.user} ${c.ssh}") }
+
+/// A name may hold anything, also what stands between two of them here.
+priv fn recall_word(text: str) -> str {
+    let out = text.clone()
+    for (from, to) in [("\\", "\\\\"), ("\t", "\\t"), ("\n", "\\n")] { if std.text.contains(out, from) { out = std.text.replace(out, from, to) } }
+    out
+}
+
+priv fn recall_plain(word: str) -> str {
+    if !std.text.contains(word, "\\") { return word.clone() }
+    let out = ""
+    let parts = std.text.split(word, "\\\\")
+    for n in 0..parts.len() {
+        if n > 0 { out.push("\\") }
+        out.push(std.text.replace(std.text.replace(parts[n], "\\t", "\t"), "\\n", "\n"))
+    }
+    out
+}
+
+pub fn recall_text(c: bloodql.connection.Connection, has: bloodql.catalog.Contents) -> str {
+    let out = "${recall_head(c)}\n"
+    for one in has.schemas { out.push("${recall_word(one)}\n") }
+    for o in has.objects {
+        out.push(recall_word(o.schema)); out.push("\t"); out.push(recall_word(o.section)); out.push(match o.form { .Table => "\tt\t", .View => "\tv\t", .Other => "\to\t" })
+        out.push(recall_word(o.kind)); out.push("\t"); out.push(recall_word(o.name)); out.push("\t"); out.push(recall_word(o.detail)); out.push("\t")
+        if o.rows is .Some(n) { out.push("$n") }
+        out.push("\t"); out.push(recall_word(o.id)); out.push("\n")
+    }
+    out
+}
+
+/// Nothing when this was another database, or the file is no such list.
+pub fn recall_read(c: bloodql.connection.Connection, text: str) -> Option<bloodql.catalog.Contents> {
+    let lines = std.text.split(text, "\n")
+    if lines.len() < 2 || lines[0] != recall_head(c) || lines[lines.len() - 1] != "" { return .None }
+    let out = bloodql.catalog.Contents {}
+    for n in 1..lines.len() - 1 {
+        let p = std.text.split(lines[n], "\t")
+        if p.len() == 1 { out.schemas.push(recall_plain(p[0])); continue }
+        if p.len() != 8 { return .None }
+        out.objects.push(bloodql.catalog.Object {
+            schema: recall_plain(p[0]), section: recall_plain(p[1]), form: match p[2] { "t" => .Table, "v" => .View, _ => .Other }, kind: recall_plain(p[3]), name: recall_plain(p[4]), detail: recall_plain(p[5])
+            rows: if p[6] == "" { .None } else { match (try std.num.parse_u64(p[6])).ok() { .Some(n) => .Some(n), .None => .None } }
+            id: recall_plain(p[7])
+        })
+    }
+    .Some(move out)
+}
+
+/// Shows what was there the last time, until the server has answered.
+fn recall(mut s: State, c: bloodql.connection.Connection) needs { std.sys.Fs } {
+    if c.id == "" || s.trying is .Some(_) { return }
+    let text = std.sys.Fs.read_text(recall_file(s, c.id)) catch { _ => return }
+    if recall_read(c, text) is .Some(has) { s.has = move has }
+}
+
+fn recall_keep(s: State) needs { std.sys.Fs } {
+    let .Some(c) = s.current else { return }
+    let known = false
+    for one in s.connections { if one.id == c.id { known = true } }
+    if !known { return }
+    let text = recall_text(c, s.has)
+    if (std.sys.Fs.read_text(recall_file(s, c.id)) catch { _ => "" }) == text { return }
+    std.sys.Fs.create_dir_mode("${s.folder}/schemas", 0o700) catch { _ => () }
+    let _ = bloodql.store.write_private(recall_file(s, c.id), text)
+}
+
+fn recall_forget(s: State, id: str) needs { std.sys.Fs } { std.sys.Fs.remove(recall_file(s, id)) catch { _ => () } }
+
+test "LIST-01 a kept list comes back whole, and only for the database it is from" {
+    let c = bloodql.connection.Connection { id: "a", name: "Shop", host: "db.example.com", database: "shop", user: "ana" }
+    let has = bloodql.catalog.Contents { schemas: ["public", "odd\tone\\two"], objects: [
+        bloodql.catalog.Object { schema: "public", section: "Tables", kind: "table", name: "orders", rows: .Some(120), id: "17" }
+        bloodql.catalog.Object { schema: "odd\tone\\two", section: "Functions", form: .Other, kind: "function", name: "a\nb\\nc", detail: "integer, text" }
+        bloodql.catalog.Object { section: "Views", form: .View, kind: "view", name: "\\", rows: .Some(0) }
+    ] }
+    let text = recall_text(c, has)
+    let .Some(back) = recall_read(c, text) else { assert false; return }
+    assert back.schemas == has.schemas && back.objects.len() == 3
+    for i in 0..3 { assert back.objects[i] == has.objects[i] }
+    for other in [bloodql.connection.Connection { database: "other", ..c.clone() }, bloodql.connection.Connection { host: "db2.example.com", ..c.clone() }, bloodql.connection.Connection { user: "ben", ..c.clone() }] { assert recall_read(other, text) is .None }
+    for broken in ["", "x", text[0..text.len() - 9].clone(), std.text.replace(text, "\tt\t", "\t")] { assert recall_read(c, broken) is .None }
+}

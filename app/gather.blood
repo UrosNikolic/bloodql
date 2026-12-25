@@ -13,6 +13,9 @@ pub struct Gather {
     top: f32 = 0.0
     /// A file or folder that is not in a usual place, as typed.
     path: str = ""
+    /// The passphrase of the file at `path`, which is asked for once that turns out to be locked.
+    locked: bool = false
+    words: str = ""
     said: str = ""
     bad: bool = false
     /// Apps that keep them in a database of their own, which answers a little later.
@@ -20,7 +23,7 @@ pub struct Gather {
 }
 
 @derive(Copy, Eq)
-pub enum GatherStep { Open, Tick(u64), All, Move(i64), Wheel(f32), Space, Enter, Add, Focus }
+pub enum GatherStep { Open, Tick(u64), All, Move(i64), Wheel(f32), Space, Enter, Add, Focus, FocusWords }
 
 /// More than this is no list of connections.
 const GATHER_MOST: u64 = 8_000_000
@@ -128,6 +131,8 @@ pub fn asked_now(home: str, path: str) -> Vec<bloodql.others.Found> needs { bloo
     out
 }
 
+pub fn is_locked_file(path: str) -> bool needs { std.sys.Fs } { bloodql.others.is_locked(text_at(path)) }
+
 /// Everything in one file, or in the files of a project that usually name its databases.
 pub fn gathered_in(path: str, home: str) -> Vec<bloodql.others.Found> needs { std.sys.Fs } {
     let is = std.sys.Fs.stat(path) catch { _ => return [] }
@@ -184,6 +189,8 @@ fn gather_more(mut g: Gather, saved: [bloodql.connection.Connection], found: [bl
         let way = way_to_it(f.c)
         if f.cannot == "" { if (try known.get(way)).ok() is .Some(i) {
             if g.list[i].f.password == "" { g.list[i].f.password = f.password.clone() }
+            if g.list[i].f.ssh_password == "" { g.list[i].f.ssh_password = f.ssh_password.clone() }
+            if g.list[i].f.proxy_password == "" { g.list[i].f.proxy_password = f.proxy_password.clone() }
             continue
         } }
         let here = (try mine.get(way)).ok() is .Some(_)
@@ -244,6 +251,8 @@ fn gather_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.d
     true
 }
 
+priv fn with_passwords(g: Gather) -> u64 { let n = 0u64; for one in g.list { if one.f.password != "" || one.f.ssh_password != "" { n += 1 } }; n }
+
 fn gather_count(g: Gather) -> u64 { let n = 0u64; for one in g.list { if one.on { n += 1 } }; n }
 
 priv fn can_tick(one: Gathered) -> bool { !one.here && one.f.cannot == "" }
@@ -251,6 +260,7 @@ priv fn can_tick(one: Gathered) -> bool { !one.here && one.f.cannot == "" }
 fn gather_step(mut s: State, step: GatherStep, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Random } {
     if step == .Open { gather_open(mut s); c.after(std.time.Duration { ns: 0 }, .Gather(.Focus)); return }
     if step == .Focus { c.focus(ui.key("root").child("gather-place").child("gather").child("other").child("path").child("box").child("text")); return }
+    if step == .FocusWords { c.focus(ui.key("root").child("gather-place").child("gather").child("other").child("words").child("box").child("text")); return }
     let .Some(old) = s.gather else { return }
     let g = old.clone()
     let fit = gather_rows(s.win.h)
@@ -269,7 +279,11 @@ fn gather_step(mut s: State, step: GatherStep, mut c: ui.Cmds<Msg>) needs { bloo
             if g.at < top { g.top = g.at.to_f32() } else if g.at >= top + fit { g.top = (g.at + 1 - fit).to_f32() }
         }
         .Wheel(dy) => g.top = std.num.clamp<f32>(g.top + dy / GATHER_ROW, 0.0, (g.list.len() - std.num.min<u64>(g.list.len(), fit)).to_f32())
-        .Enter => if std.text.trim(g.path) != "" { gather_file(s, mut g) } else { gather_add(mut s, g); if s.sheet { c.after(std.time.Duration { ns: 0 }, .FocusLink) }; return }
+        .Enter => if std.text.trim(g.path) != "" {
+            let asked = g.locked
+            gather_file(s, mut g)
+            if g.locked && !asked { c.after(std.time.Duration { ns: 0 }, .Gather(.FocusWords)) } else if asked && !g.locked { c.after(std.time.Duration { ns: 0 }, .Gather(.Focus)) }
+        } else { gather_add(mut s, g); if s.sheet { c.after(std.time.Duration { ns: 0 }, .FocusLink) }; return }
         .Add => { gather_add(mut s, g); if s.sheet { c.after(std.time.Duration { ns: 0 }, .FocusLink) }; return }
         _ => ()
     }
@@ -289,16 +303,35 @@ priv fn gather_file(s: State, mut g: Gather) needs { bloodql.db.Engines, std.sys
         g.said = ""
         return
     }
-    if std.text.contains(text_at(path), "\"dbx-encrypted\"") { g.said = "DBX locked this file. Choose plain text when you export it."; return }
-    let found = gathered_in(path, s.home)
+    let found: Vec<bloodql.others.Found> = []
+    let text = text_at(path)
+    if bloodql.others.is_locked(text) {
+        g.bad = false
+        if !g.locked || g.words == "" { g.locked = true; g.said = "DBX locked this file. Type the passphrase you gave it."; return }
+        let .Some(open) = bloodql.others.unlocked(text, g.words) else { g.said = "That passphrase does not open it."; g.bad = true; return }
+        g.bad = true
+        found = bloodql.others.from_dbx(open)
+    } else { found = gathered_in(path, s.home) }
     if found.len() == 0 { g.said = "No connections were found in ${bloodql.board.fit(last_part(path), 380.0, 13.0, 1)}."; return }
     let before = 0u64
     for one in g.list { if can_tick(one) { before += 1 } }
+    let had = with_passwords(g)
     let new = gather_more(mut g, s.connections, found)
-    if new == 0 { g.said = "Everything in ${bloodql.board.fit(last_part(path), 380.0, 13.0, 1)} is in the list already."; g.bad = false; return }
+    if new == 0 {
+        // The same connections, but this file knew what the other place did not.
+        let more = with_passwords(g) - had
+        g.said = if more > 0 { "The passwords of ${how_many(more, "connection", "connections")} came along." } else { "Everything in ${bloodql.board.fit(last_part(path), 380.0, 13.0, 1)} is in the list already." }
+        g.bad = false
+        g.path = ""
+        g.locked = false
+        g.words = ""
+        return
+    }
     g.said = ""
     g.bad = false
     g.path = ""
+    g.locked = false
+    g.words = ""
     g.at = std.num.min<u64>(before, g.list.len() - 1)
     let fit = gather_rows(s.win.h)
     if g.list.len() > fit { g.top = std.num.min<u64>(before, g.list.len() - fit).to_f32() }
@@ -310,6 +343,7 @@ fn gather_add(mut s: State, g: Gather) needs { bloodql.db.Engines, std.sys.Fs, s
     if n == 0 { return }
     let list = s.connections.clone()
     let secrets: Vec<(str, str)> = []
+    let more_secrets: Vec<(str, str)> = []
     for one in g.list { if one.on {
         let c = one.f.c.clone()
         whole_files(s, mut c)
@@ -327,6 +361,8 @@ fn gather_add(mut s: State, g: Gather) needs { bloodql.db.Engines, std.sys.Fs, s
             more += 1
         }
         if one.f.password != "" { secrets.push((c.id.clone(), one.f.password.clone())) }
+        if one.f.ssh_password != "" { more_secrets.push(("${c.id}#ssh", one.f.ssh_password.clone())) }
+        if one.f.proxy_password != "" { more_secrets.push(("${c.id}#proxy", one.f.proxy_password.clone())) }
         list.push(move c)
     } }
     if s.unreadable || !bloodql.store.save(s.folder, list) {
@@ -338,6 +374,7 @@ fn gather_add(mut s: State, g: Gather) needs { bloodql.db.Engines, std.sys.Fs, s
     }
     s.connections = move list
     for (id, password) in secrets { keep_password(id, password); remember_password(mut s, id, password) }
+    for (id, password) in more_secrets { bloodql.db.Engines.keep_secret(id, password); keep_password(id, password) }
     hang_up_gather(mut s)
     tell(mut s, "Added ${how_many(n, "connection", "connections")}")
     s.sheet = true
@@ -404,5 +441,18 @@ test "OTHERS-16 the database of DBX is read where it lies, a new one and an olde
             }
         }
         assert asked_now("$dir/nothing", "").len() == 0 && asked_now(dir, "$dir/other.db").len() == 0
+    }
+}
+
+test "OTHERS-18 a file that DBX locked opens with its passphrase and with no other" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs } {
+        let text = text_at("tests/files/locked.dbx.json")
+        assert bloodql.others.is_locked(text) && gathered_in("tests/files/locked.dbx.json", "/nowhere").len() == 0
+        for words in ["", "correct hors", "Correct horse", "correct horse "] { assert bloodql.others.unlocked(text, words) is .None }
+        assert bloodql.others.unlocked("{\"format\":\"dbx-encrypted\"}", "correct horse") is .None
+        assert bloodql.others.unlocked(std.text.replace(text, "\"data\":\"", "\"data\":\"AAAA"), "correct horse") is .None
+        let found = bloodql.others.from_dbx(bloodql.others.unlocked(text, "correct horse") ?? "")
+        assert found.len() == 3 && found[0].password == "hüsh, hush" && found[0].proxy_password == "open-sesame" && found[0].c.proxy == "socks5://gate@proxy.example.com:1080"
+        assert found[1].c.name == "Clinic" && found[1].password == "s3cret" && found[1].proxy_password == "" && found[1].ssh_password == "let me by" && found[1].c.ssh == "ops@bastion.example.com"
     }
 }

@@ -6,4 +6,4 @@
 
 **Why it exists.** "Add linked tables" broke onto a second line and lost its last word in a window of 900 points.
 
-**Checked by.** By eye at 900 points with the usual and the widest sidebar, and at 1100
+**Checked by.** `bar_over_tables` in `tools/measure.py`

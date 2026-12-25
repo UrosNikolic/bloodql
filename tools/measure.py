@@ -7615,6 +7615,89 @@ def own_text(display, mouse, system, env):
         ear.close()
 
 
+def own_panels(display, mouse, system, env):
+    """The edges of the panels, dragged and brought back with each connection."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    for name in ("one", "two"):
+        path = os.path.join(display.folder, f"{name}.db")
+        with sqlite3.connect(path) as db:
+            db.execute("create table people (id integer primary key, name text)")
+            db.executemany("insert into people (name) values (?)", [(f"Person {i}",) for i in range(50)])
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        for name in ("one", "two"):
+            f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nfile = "{os.path.join(display.folder, name + ".db")}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+
+    def kept(name):
+        with open(os.path.join(home, "settings.toml")) as f:
+            return next((int(line.split("=")[1]) for line in f if line.startswith(name + " =")), 0)
+
+    def lines():
+        path = os.path.join(home, "panels.tsv")
+        return {line.split("\t")[0]: line.strip().split("\t")[1:] for line in open(path)} if os.path.exists(path) else {}
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def chord(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def drag(x, to):
+        mouse.move(x, 450)
+        time.sleep(0.2)
+        mouse.button(1)
+        for i in range(1, 9):
+            mouse.move(x + (to - x) * i // 8, 450)
+            time.sleep(0.02)
+        mouse.button(0)
+        time.sleep(0.4)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(870, 500)
+        time.sleep(1)
+        drag(309, 420)
+        wide = kept("side_wide")
+        confirm("PANEL-01", "The sidebar follows its edge", 340 <= wide <= 356, wide)
+        drag(309 + wide - 238, 60)
+        confirm("PANEL-01", "It stops where names would no longer fit", kept("side_wide") == 180, kept("side_wide"))
+        chord("i")
+        drag(1440 - 8 - 320 - 4, 900)
+        confirm("PANEL-01", "The panel for a row follows its edge", 520 <= kept("aside_wide") <= 540, kept("aside_wide"))
+        confirm("PANEL-02", "The look is written down for this connection", list(lines().values()) == [["180", str(kept("aside_wide")), "42", "true", "true"]], lines())
+        look("panels-one")
+        first = kept("aside_wide")
+
+        def go(name):
+            """To another connection with the search."""
+            chord("k")
+            subprocess.run(["wtype", "-s", "150", name, "-s", "250", "-k", "Return"], env=display.env, check=True)
+            time.sleep(1)
+
+        go("two")
+        confirm("PANEL-02", "A new connection starts with what is on screen", (kept("side_wide"), kept("aside_wide")) == (180, first), (kept("side_wide"), kept("aside_wide")))
+        chord("i")
+        drag(66 + 180 + 4, 400)
+        second = kept("side_wide")
+        look("panels-two")
+        go("one")
+        look("panels-back")
+        confirm("PANEL-02", "Going back brings back what the first one had", (kept("side_wide"), kept("aside_wide")) == (180, first) and lines()["one"][4] == "true" and lines()["two"][:1] == [str(second)] and lines()["two"][4] == "false", lines())
+        go("two")
+        confirm("PANEL-02", "And the second what it had", kept("side_wide") == second and lines()["two"][4] == "false", lines())
+        confirm("PANEL-02", "The app is still there", run.alive())
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(870, 500)
+        time.sleep(1)
+        look("panels-again")
+        confirm("PANEL-02", "It is the same after a start", kept("side_wide") == 180 and lines()["one"][4] == "true" and run.alive(), lines())
+
+
 def server_care(display, mouse, system, env):
     """The Server page and the watching of a table, with controls found by their names."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -9256,6 +9339,7 @@ def main():
         (None, by_ear),
         (None, own_theme),
         (None, own_text),
+        (None, own_panels),
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),

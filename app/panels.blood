@@ -1,0 +1,122 @@
+/// How wide the panels beside the page are, and what each connection had open the last time.
+namespace bloodql
+
+pub enum PanelDo {
+    /// The edge of a panel was dragged to `x` in the window.
+    Side { x: f32, done: bool }
+    Aside { x: f32, done: bool }
+    /// Wider or narrower by a step, for the keyboard.
+    SideBy(f32), AsideBy(f32)
+    Usual
+}
+
+const SIDE_LEAST: f32 = 180.0
+const SIDE_MOST: f32 = 480.0
+const ASIDE_LEAST: f32 = 260.0
+const ASIDE_MOST: f32 = 640.0
+/// What the page between the panels keeps for itself.
+const PAGE_LEAST: f32 = 440.0
+const SIDE_USUAL: u64 = 238
+const ASIDE_USUAL: u64 = 320
+
+/// The list on the left. It never takes more than a third of the window, whatever was chosen in a larger one,
+/// and makes room when a row is open beside the page.
+fn side_w(s: State) -> f32 {
+    let beside = if s.row_open && (s.screen == .Data || s.screen == .Queries) { ASIDE_LEAST + EDGE } else { 0.0f32 }
+    let room = std.f32.min(s.win.w * 0.36, work_w(s) - RAIL_W - EDGE * 2.0 - beside - PAGE_LEAST)
+    std.f32.max(std.f32.min(s.prefs.side_wide.to_f32(), std.f32.min(SIDE_MOST, room).floor()), SIDE_LEAST)
+}
+
+/// The panel on the right, for a row or a table of the diagram. It gives way before the page gets too narrow to use.
+fn aside_w(s: State) -> f32 {
+    let room = work_w(s) - RAIL_W - (if s.sidebar { side_w(s) + EDGE } else { 0.0 }) - EDGE * 2.0 - PAGE_LEAST
+    std.f32.max(std.f32.min(s.prefs.aside_wide.to_f32(), std.f32.min(ASIDE_MOST, room).floor()), ASIDE_LEAST)
+}
+
+fn panel_do(mut s: State, what: PanelDo) needs { std.sys.Fs } {
+    let done = true
+    match what {
+        .Side { x, done: over } => { s.prefs.side_wide = std.f32.clamp(x - EDGE / 2.0 - RAIL_W, SIDE_LEAST, SIDE_MOST).to_u64(); done = over }
+        .Aside { x, done: over } => { s.prefs.aside_wide = std.f32.clamp(work_w(s) - EDGE - EDGE / 2.0 - x, ASIDE_LEAST, ASIDE_MOST).to_u64(); done = over }
+        .SideBy(by) => { s.sidebar = true; s.prefs.side_wide = std.f32.clamp(side_w(s) + by, SIDE_LEAST, SIDE_MOST).to_u64() }
+        .AsideBy(by) => s.prefs.aside_wide = std.f32.clamp(aside_w(s) + by, ASIDE_LEAST, ASIDE_MOST).to_u64()
+        .Usual => { s.prefs.side_wide = SIDE_USUAL; s.prefs.aside_wide = ASIDE_USUAL; s.prefs.split = 42; s.prefs.assistant_wide = 400 }
+    }
+    if done { keep_settings(mut s); panels_keep(s) }
+}
+
+priv fn panels_line(s: State, id: str) -> str { "$id\t${s.prefs.side_wide}\t${s.prefs.aside_wide}\t${s.prefs.split}\t${s.sidebar}\t${s.row_open}" }
+
+/// The file with a line for each connection, with the line of this one replaced by another, or gone when that is empty.
+fn panels_with(text: str, id: str, line: str) -> str {
+    let out = ""
+    for one in std.text.split(text, "\n") { if one != "" && !std.text.starts_with(one, "$id\t") { out.push(one); out.push("\n") } }
+    if line != "" { out.push(line); out.push("\n") }
+    out
+}
+
+/// Writes down how the window looks for the connection that is open.
+fn panels_keep(s: State) needs { std.sys.Fs } {
+    let .Some(c) = s.current else { return }
+    if c.id == "" { return }
+    let file = "${s.folder}/panels.tsv"
+    let text = std.sys.Fs.read_text(file) catch { _ => "" }
+    let next = panels_with(text, c.id, panels_line(s, c.id))
+    if next != text { std.sys.Fs.write_atomic(file, next) catch { _ => () } }
+}
+
+fn panels_forget(s: State, id: str) needs { std.sys.Fs } {
+    let file = "${s.folder}/panels.tsv"
+    let text = std.sys.Fs.read_text(file) catch { _ => return }
+    std.sys.Fs.write_atomic(file, panels_with(text, id, "")) catch { _ => () }
+}
+
+/// Puts the window back to how it was with this connection. One that is new takes over what is there now.
+fn panels_back(mut s: State, id: str) needs { std.sys.Fs } {
+    if id == "" { return }
+    let was = (s.prefs.side_wide, s.prefs.aside_wide, s.prefs.split)
+    panels_read(mut s, std.sys.Fs.read_text("${s.folder}/panels.tsv") catch { _ => return }, id)
+    // The file of settings says the same, or reading it again would undo this.
+    if was != (s.prefs.side_wide, s.prefs.aside_wide, s.prefs.split) { keep_settings(mut s, true) }
+}
+
+fn panels_read(mut s: State, text: str, id: str) {
+    for one in std.text.split(text, "\n") {
+        let p = std.text.split(one, "\t")
+        if p.len() != 6 || p[0] != id { continue }
+        for (name, value) in [("side_wide", 1u64), ("aside_wide", 2u64), ("split", 3u64)] { if bloodql.settings.with(s.prefs, name, p[value]) is .Some(new) { s.prefs = move new } }
+        s.sidebar = p[4] != "false"
+        s.row_open = p[5] == "true"
+    }
+}
+
+test "PANEL-02 each connection gets back what it had open, and a broken line is left out" {
+    let s = State { folder: "" }
+    let shop = "a\t300\t400\t50\tfalse\ttrue"
+    let text = panels_with(panels_with("", "a", shop), "b", "b\t99999\tx\t20\ttrue\tfalse")
+    panels_read(mut s, text, "a")
+    assert s.prefs.side_wide == 300 && s.prefs.aside_wide == 400 && s.prefs.split == 50 && !s.sidebar && s.row_open
+    assert panels_line(s, "a") == shop
+    panels_read(mut s, text, "b")
+    assert s.prefs.side_wide == 300 && s.prefs.aside_wide == 400 && s.prefs.split == 20 && s.sidebar && !s.row_open
+    panels_read(mut s, text, "c")
+    assert s.prefs.split == 20
+    assert panels_with(text, "a", "") == "b\t99999\tx\t20\ttrue\tfalse\n"
+}
+
+test "PANEL-01 panels leave room for the page in any window" {
+    let s = State { folder: "" }
+    s.prefs.side_wide = 480
+    s.prefs.aside_wide = 640
+    for w in [900.0f32, 1200.0, 1440.0, 3000.0] {
+        s.win = ui.Size { w, h: 800.0 }
+        assert side_w(s) >= SIDE_LEAST && side_w(s) <= SIDE_MOST
+        let page = w - RAIL_W - side_w(s) - aside_w(s) - EDGE * 3.0
+        assert page >= PAGE_LEAST || aside_w(s) == ASIDE_LEAST && page >= 200.0
+    }
+    assert side_w(s) == 480.0 && aside_w(s) == 640.0
+    // Without the sidebar there is more room for the panel.
+    s.win = ui.Size { w: 1200.0, h: 800.0 }
+    s.sidebar = false
+    assert aside_w(s) == 640.0
+}

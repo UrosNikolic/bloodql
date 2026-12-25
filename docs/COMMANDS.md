@@ -64,6 +64,7 @@ A new command goes into the first table when it does something. The second table
 | setting `paging` `page` | Paging PageSize |
 | setting `guess_links` | GuessLinks |
 | setting `split` | Split |
+| setting `side_wide` `aside_wide` | Panel |
 | setting `go_on` | GoOn |
 | setting `suggest` | Suggest |
 | setting `check` | Check |

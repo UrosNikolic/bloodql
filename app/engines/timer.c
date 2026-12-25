@@ -189,6 +189,23 @@ static int is_dark(void) {
     return dark;
 }
 
+// Whether somebody asked the computer for less motion. One that does not know says no.
+static int is_still(void) {
+#ifdef __APPLE__
+    const char *args[] = { "/bin/sh", "-c", "{ defaults read com.apple.universalaccess reduceMotion; defaults read com.apple.Accessibility ReduceMotionEnabled; } 2>/dev/null | grep -m1 -x 1; exit 0", NULL };
+#else
+    const char *args[] = { "/bin/sh", "-c",
+        "{ timeout 2 dbus-send --session --print-reply=literal --dest=org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop "
+        "org.freedesktop.portal.Settings.Read string:org.freedesktop.appearance string:reduced-motion | sed -n 's/.*uint32 1.*/1/p'; "
+        "timeout 2 gsettings get org.gnome.desktop.interface enable-animations | sed -n 's/^false$/1/p'; } 2>/dev/null | grep -m1 -x 1; exit 0", NULL };
+#endif
+    char *said = NULL;
+    int code = run_program(args, NULL, &said);
+    int still = code == 0 && said && said[0] == '1';
+    free(said);
+    return still;
+}
+
 static void timer_run(Session *s, Request *q, Result *r) {
     const Statement *st = &q->list[0];
     if (strcmp(st->sql, "dark") == 0) {
@@ -197,6 +214,7 @@ static void timer_run(Session *s, Request *q, Result *r) {
         else r->affected = dark;
         return;
     }
+    if (strcmp(st->sql, "still") == 0) { r->affected = is_still(); return; }
     if (strcmp(st->sql, "colors") == 0) {
         int code = ask_nvim(st->values[0], s->target);
         if (code == 9) result_fail(r, BQL_ERROR, "Neovim is not installed here.");

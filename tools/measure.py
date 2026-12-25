@@ -5166,6 +5166,76 @@ def coming_back(display, mouse, system, env):
         confirm("EDIT-12", "Changes that were on their way are not sent again by themselves", rows()[0] == ("not lost",) and run.alive(), rows())
 
 
+def less_motion(display, mouse, system, env):
+    """Motion follows the computer until somebody chooses. What the computer says is a stand-in here."""
+    home = display.env["BLOODQL_HOME"]
+    person, tools, says = (os.path.join(home, name) for name in ("person", "stand-in", "says"))
+    for folder in (tools, os.path.join(person, ".config", "dconf")):
+        os.makedirs(folder, exist_ok=True)
+    for name, body in (("dbus-send", "exit 1"), ("gsettings", f'[ "$3" = enable-animations ] && cat {says}')):
+        with open(os.path.join(tools, name), "w") as f:
+            f.write(f"#!/bin/sh\n{body}\n")
+        os.chmod(os.path.join(tools, name), 0o755)
+    display.env.update(PATH=tools + ":" + display.env.get("PATH", os.environ["PATH"]), HOME=person)
+
+    def computer(animations):
+        with open(says, "w") as f:
+            f.write(animations + "\n")
+        with open(os.path.join(person, ".config", "dconf", "user"), "w") as f:
+            f.write(animations)
+        time.sleep(0.8)
+
+    def moves(run):
+        """How many pictures it takes to open the settings and to close them."""
+        time.sleep(0.3)
+        drawn = len(run.frames())
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "comma", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+        opened = len(run.frames()) - drawn
+        display.keys("Escape")
+        time.sleep(0.4)
+        return opened
+
+    def settings(motion=None):
+        with open(f"{home}/settings.toml", "w") as f:
+            f.write(f'motion = "{motion}"\n' if motion else "")
+
+    def kept():
+        with open(f"{home}/settings.toml") as f:
+            return {line.split(" = ")[0]: line.split(" = ")[1].strip() for line in f if " = " in line}
+
+    settings()
+    computer("true")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        usual = moves(run)
+        computer("false")
+        less = moves(run)
+        computer("true")
+        again = moves(run)
+        confirm("APP-10", "Motion follows the computer while the app runs", usual > 20 and less <= 5 < 20 < again, (usual, less, again))
+    computer("false")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        less = moves(run)
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "comma", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "motion.png")], env=display.env)
+        display.keys("Escape")
+        confirm("APP-10", "A window that opens on such a computer keeps still from the start", less <= 5 and kept()["motion"] == '"system"', (less, kept()["motion"]))
+    settings("on")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        on = moves(run)
+    computer("true")
+    settings("off")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        off = moves(run)
+    confirm("APP-10", "On and Off are what they say, whatever the computer says", on > 20 and off <= 5, (on, off))
+
+
 def dressing(display, mouse, system, env):
     """Themes that follow the computer, a file, and one connection only. What the computer says is a stand-in here."""
     import sqlite3
@@ -6848,7 +6918,7 @@ def choosing_filters(display, mouse, system, env):
     with open(os.path.join(home, "connections.toml"), "w") as f:
         f.write(f'[[connection]]\nid = "sift"\nname = "sift"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n')
     # The place of the button that opens the builder, and of the first line in it.
-    funnel, column, add, drop = (563, 69), (480, 124), (1374, 124), (1404, 124)
+    funnel, column, add, drop = (583, 69), (480, 124), (1374, 124), (1404, 124)
     rows, bar = (325, 240, 1400, 840), (325, 100, 1400, 215)
     with Run(display, "--empty") as run:
         time.sleep(0.8)
@@ -7597,6 +7667,7 @@ def main():
         (None, backing),
         (None, gather),
         (None, gather_locked),
+        (None, less_motion),
         (None, kept_list),
         (None, guarding),
         (None, coming_back),

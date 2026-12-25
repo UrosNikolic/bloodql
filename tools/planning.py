@@ -176,6 +176,20 @@ def main():
                     again[name] = sorted(set(plain(words)) ^ set(plain(plans[name])))[:8]
             files.check("PLAN-02", "What pg_dump, mysqldump, ClickHouse and SQLite wrote runs in all four databases", not wrong, wrong)
             files.check("PLAN-03", "A schema made from a plan is that plan, and DBML in between changes nothing", not again and not worded, (again, worded))
+            # Every way in, every way out, and what an agent is told when it gets something wrong.
+            shop = open(f"{PLANS}/shop.dbml").read()
+            off = []
+            for asked, right, said in [
+                (dict(code=shop), True, "create table"), (dict(code=shop, engine="mysql"), True, "auto_increment"),
+                (dict(file=f"{PLANS}/lite_library.sql"), True, "create table"), (dict(code=shop, format="dbml"), True, "Ref: "),
+                (dict(code=shop, format="mermaid"), True, "erDiagram"), (dict(code=shop.replace("]", "", 1)), False, "Line "),
+                (dict(code="create table a (id int references b (id));"), True, "1 link points at"), (dict(code="select 1"), False, "no create table"),
+                (dict(code=shop, format="docx"), False, "format is one of"), (dict(code=shop, engine="oracle"), False, "engine"),
+                *[(dict(code=shop, format=form), True, f"diagram.{form}") for form in ("svg", "png", "pdf")]]:
+                good, words = agent.tool("plan_schema", **asked)
+                if good != right or said not in words:
+                    off.append((str(asked)[-60:], good, words[:160]))
+            files.check("AGENT-16", "An agent gets a plan as SQL, DBML, Mermaid or a file, and a mistake names its line", not off, off)
             good, said = large(agent)
             files.check("PLAN-04", "A dump of 640 tables is read and written in under a second", good, said)
         finally:

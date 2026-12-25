@@ -55,12 +55,14 @@ for f in /usr/lib/bloodql /usr/bin/bloodql /usr/share/applications/bloodql.deskt
 
 def tried(name):
     into, out, kind = SYSTEMS[name]
-    script = f"set -u\nmkdir -p /tmp/home\n{into}\n{USE.replace('VERSION', systems.version()).replace('KIND', kind)}\n{out}\n{GONE}\necho fine"
+    script = f"set -u\nmkdir -p /tmp/home\n{into}\n{USE.replace('VERSION', systems.version()).replace('KIND', kind)}\ngrep PRETTY_NAME /etc/os-release; echo \"$said $answer\" | cut -c1-200\n{out}\n{GONE}\necho fine"
     try:
         done = subprocess.run(["docker", "run", "--rm", "-i", "-v", f"{systems.OUT}:/files:ro", name, "bash", "-s"], input=script, capture_output=True, text=True, timeout=600)
     except subprocess.TimeoutExpired:
         return name, "it took more than ten minutes"
     lines = done.stdout.strip().splitlines()
+    # Everything it said is kept, so that somebody can look at it later.
+    systems.write(f"{systems.ROOT}/build/installs/{name.replace('/', '-').replace(':', '-')}.txt", done.stdout + done.stderr)
     return name, "" if done.returncode == 0 and lines and lines[-1] == "fine" else (done.stdout + done.stderr)[-1500:]
 
 

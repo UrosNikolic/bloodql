@@ -14,7 +14,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = os.path.join(ROOT, "build", "regression")
 # These need a clean machine or a Mac. The Mac workflow on GitHub runs them for every pull request.
-ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RENEW-19"}
+ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RENEW-19", "INSTALL-01", "INSTALL-02", "INSTALL-03", "INSTALL-05"}
 ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 

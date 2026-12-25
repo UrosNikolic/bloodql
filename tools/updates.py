@@ -345,6 +345,23 @@ def from_source(c, check):
     refused(c, check, "RENEW-16", "An app from the source code never asks", asks=False)
 
 
+def says(c, word):
+    with open(f"{c.home}/package.txt", "w") as f:
+        f.write(word + "\n")
+
+
+def package_file(c, check):
+    c.publish()
+    says(c, "file")
+    refused(c, check, "RENEW-20", "A package that somebody installed only tells", button=True)
+
+
+def managed(c, check):
+    c.publish()
+    says(c, "manager")
+    refused(c, check, "RENEW-20", "An app of a package manager never asks", asks=False)
+
+
 def server_away(c, check):
     refused(c, check, "RENEW-17", "A server that has nothing goes unnoticed")
 
@@ -364,7 +381,7 @@ def two_windows(c, check):
 
 def main():
     names = sys.argv[1:]
-    cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, only_told, own_files, locked_folder, from_source, server_away, two_windows]
+    cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, only_told, own_files, locked_folder, from_source, package_file, managed, server_away, two_windows]
     subprocess.run([os.path.join(ROOT, "bin", "pack")], check=True, capture_output=True)
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         base = types.SimpleNamespace(folder=folder)

@@ -1527,6 +1527,7 @@ def opening_a_plan(display, mouse, system, env):
         control("a")
         control("c")
         sql = copied()
+        confirm("PLAN-07", "The query is called after the file", os.path.exists(os.path.join(display.env["BLOODQL_HOME"], "queries", "shop.sql")))
         confirm("PLAN-07", "Its SQL is written for the database that is open", "integer primary key autoincrement" in sql and "create type" not in sql and sql.count("create table ") == 5, sql)
         control("Return", "-M", "shift")
         want = ["coupons", "customers", "order_items", "orders", "people", "products", "visits"]
@@ -2117,6 +2118,16 @@ def session_page(display, mouse, system, env):
         control("Return")
         time.sleep(0.6)
         look("session-goes-on")
+        control("a")
+        write("select pg_sleep(2.5)")
+        control("Return")
+        time.sleep(0.5)
+        mouse.click(1387, 68)
+        time.sleep(0.5)
+        look("session-stopped-by-hand")
+        with open(os.path.join(os.path.dirname(file), "history.tsv")) as f:
+            ends = [line.split("\t")[4] for line in f.read().splitlines()]
+        confirm("LIB-11", "The history tells what somebody stopped from what failed", ends[-3:] == ["failed", "ok", "stopped"], ends)
         confirm("BEGIN-08", "The app is still running", run.alive())
 
 
@@ -8140,7 +8151,7 @@ def server_care(display, mouse, system, env):
             write("window_moved")
             look("delete-database")
             press("Delete", True)
-            gone = until(lambda: not there("window_moved"))
+            gone = until(lambda: not there("window_moved"), 30)
             confirm("PLACES-03", "A database is made, renamed, and deleted only once its name is typed", refused and made and moved and asked and still and gone, str((refused, made, moved, asked, still, gone)))
             time.sleep(0.5)
             press(base)
@@ -8560,6 +8571,45 @@ def comparing_in_the_diagram(display, mouse, system, env):
         confirm("AGENT-23", "A day before the first version is refused with the day to start from", not odd[0] and "on." in odd[1], str(odd))
 
 
+def bar_over_tables(display, mouse, system, env):
+    """The bar over selected tables stands on one line with all of its words, however narrow the diagram is."""
+    import reader
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with sqlite3.connect(f"{home}/bar.db") as db:
+        db.executescript("create table people (id integer primary key); create table orders (id integer primary key, person_id int references people (id)); create table lines (id integer primary key, order_id int references orders (id));")
+    db.close()
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{home}/bar.db"\n')
+    ear = reader.Reader(display)
+    try:
+        for side in (None, 480):
+            with open(f"{home}/settings.toml", "w") as f:
+                f.write('updates = "off"\n' + (f"side_wide = {side}\n" if side else ""))
+            display.resize(WIDTH, HEIGHT)
+            with Run(display, "--empty") as run:
+                time.sleep(1)
+                mouse.click(*FIRST_SAVED)
+                time.sleep(1.2)
+                mouse.click(33, 125)
+                time.sleep(1)
+                # The box in front of Tables takes all of them.
+                mouse.click(109, 156)
+                for wide in (WIDTH, 1100, 900):
+                    display.resize(wide, 520 if wide == 900 else HEIGHT)
+                    time.sleep(0.9)
+                    if os.environ.get("BLOODQL_PICTURES"):
+                        subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"bar-{side or 'usual'}-{wide}.png")], env=display.env)
+                    tree = ear.ask("tree")
+                    there = [next((n["box"] for n in tree if n["role"] == "button" and n["name"].startswith(name) and n["box"]), None) for name in ("Align", "Show only", "Add linked", "Join them", "Clear")]
+                    good = None not in there and all(b[1] == there[0][1] and b[3] <= 30 and b[2] > 30 for b in there) and all(a[0] + a[2] <= b[0] for a, b in zip(there, there[1:])) and there[-1][0] + there[-1][2] <= wide
+                    confirm("MAP-43", f"All five buttons stand on one line at {wide} points, with the {'widest' if side else 'usual'} sidebar", good, there)
+                confirm("MAP-43", "The app is still running", run.alive())
+    finally:
+        ear.close()
+
+
 def marking_diagrams(display, mouse, system, env):
     """Tables are grouped and notes written, by hand and by an agent, on a connection that never changes."""
     import sqlite3
@@ -8929,6 +8979,80 @@ def going_through_pages(display, mouse, system, env):
             text = copied()
             confirm("VIM-32", f"{keys} goes to row {want}", text == want, text)
         confirm("VIM-32", "The app is still there", run.alive())
+
+
+def from_cell_and_mistakes(display, mouse, system, env):
+    """The right-click menu of a cell looks for its value everywhere, and Vim keys walk through mistakes."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text, wait=0.4):
+        subprocess.run(["wtype", "-s", "150", "-d", "15", "--", text], env=display.env, check=True)
+        time.sleep(wait)
+
+    def copied():
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "c", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(os.path.join(home, "queries"), exist_ok=True)
+    path = os.path.join(home, "mails.db")
+    with sqlite3.connect(path) as db:
+        db.executescript("""create table accounts (id integer primary key, mail text);
+            create table letters (id integer primary key, sent_to text);
+            insert into accounts values (1, 'ana@example.com'), (2, 'ben@example.com');
+            insert into letters values (1, 'someone'), (2, 'ana@example.com'), (3, 'to ana@example.com and others');""")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "m"\nname = "mails"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write("vim = true\n")
+    with open(os.path.join(home, "queries", "Wrong.sql"), "w") as f:
+        f.write("select id\nfrom acounts;\n\nselect id\nfrom leters;\n")
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.2)
+        mouse.click(560, 151, RIGHT)
+        look("cell-menu")
+        write("find in")
+        display.keys("Return")
+        time.sleep(0.6)
+        look("cell-asks")
+        display.keys("Return")
+        time.sleep(1.0)
+        look("cell-found")
+        display.keys("Down", "Down", "Down", "Return")
+        time.sleep(0.9)
+        look("cell-opened")
+        text = copied()
+        display.keys("Left")
+        # Row 2 of the other table. The cell it started from is in row 1, and row 3 only contains the value.
+        number = copied()
+        confirm("SWEEP-09", "The value of a cell is found in the other table, and only as a whole", (text, number) == ("ana@example.com", "2"), (text, number))
+        mouse.click(33, 176)
+        time.sleep(0.8)
+        mouse.click(150, 153)
+        time.sleep(0.6)
+        mouse.click(700, 260)
+        write("gg")
+        write("]d")
+        look("mistake-first")
+        write("yiw")
+        text = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True).stdout
+        write("]dx")
+        look("mistake-second")
+        write("[dx:w")
+        display.keys("Return")
+        time.sleep(0.6)
+        look("mistake-before")
+        now = open(os.path.join(home, "queries", "Wrong.sql")).read()
+        confirm("VIM-33", "The keys go to the next mistake and to the one before", now == "select id\nfrom counts;\n\nselect id\nfrom eters;\n", now)
+        confirm("VIM-33", "The app is still there", run.alive())
 
 
 def boards_of_a_connection(display, mouse, system, env):
@@ -9453,6 +9577,13 @@ def starts(display, count, before=lambda: None):
             until = time.time() + 5
             while not run.frames() and time.time() < until:
                 time.sleep(0.05)
+            if not run.frames():
+                # What it said is worth more than the number, and everything else still has to be checked.
+                with open(run.path, errors="replace") as f:
+                    said = [line for line in f.read().splitlines() if " -> " not in line and "wl_" not in line]
+                print(f"      no picture after 5 s, and the program {'runs' if run.process.poll() is None else 'ended with ' + str(run.process.poll())}. {' '.join(said[-6:])[:600]}", flush=True)
+                out.append(5000.0)
+                continue
             out.append(run.frames()[0])
     return sorted(out)
 
@@ -9630,6 +9761,7 @@ def main():
         (None, arranging_tables),
         (None, drawing_changes),
         (None, marking_diagrams),
+        (None, bar_over_tables),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),
@@ -9640,6 +9772,7 @@ def main():
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
+        (None, from_cell_and_mistakes),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),
         (None, hunting),

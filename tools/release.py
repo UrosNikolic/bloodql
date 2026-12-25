@@ -14,7 +14,10 @@ import subprocess
 import sys
 import tempfile
 
+# The app takes one of these when it updates itself.
 FILES = {"BloodQL-linux-x86_64.tar.gz": ("linux", "x86_64", "tar.gz"), "BloodQL-macos-arm64.zip": ("macos", "arm64", "zip")}
+# These are for people to fetch. They stand in a part of the list of their own, which the app does not read.
+PACKAGES = {"BloodQL-macos-arm64.dmg": ("dmg", "arm64"), "BloodQL-linux-x86_64.deb": ("deb", "x86_64"), "BloodQL-linux-x86_64.rpm": ("rpm", "x86_64"), "BloodQL-linux-x86_64.AppImage": ("appimage", "x86_64")}
 
 
 def openssl():
@@ -32,15 +35,17 @@ def fresh_key():
 
 def described(version, date, notes, folder, replaces=()):
     """The list for the files of one version, which lie in `folder`."""
-    files = []
-    for name, (system, arch, kind) in FILES.items():
-        path = os.path.join(folder, name)
-        if not os.path.exists(path):
-            continue
-        with open(path, "rb") as f:
-            data = f.read()
-        files.append({"os": system, "arch": arch, "kind": kind, "url": f"/releases/{version}/{name}", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
-    return {"version": version, "date": date, "notes": list(notes), "replaces": list(replaces), "files": files}
+    def found(names):
+        for name, about in names.items():
+            path = os.path.join(folder, name)
+            if os.path.exists(path):
+                with open(path, "rb") as f:
+                    data = f.read()
+                yield about, {"url": f"/releases/{version}/{name}", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    files = [{"os": system, "arch": arch, "kind": kind, **rest} for (system, arch, kind), rest in found(FILES)]
+    packages = [{"kind": kind, "arch": arch, **rest} for (kind, arch), rest in found(PACKAGES)]
+    return {"version": version, "date": date, "notes": list(notes), "replaces": list(replaces), "files": files, "packages": packages}
 
 
 def signed(what, key):
@@ -70,7 +75,8 @@ def stop(why):
 
 def plain(what):
     """The same list for a shell script, one file on each line."""
-    return "".join(f"{f['os']} {f['arch']} {what['version']} {f['url']} {f['size']} {f['sha256']}\n" for f in what["files"])
+    every = [(f["os"], f) for f in what["files"]] + [(f["kind"], f) for f in what.get("packages", [])]
+    return "".join(f"{kind} {f['arch']} {what['version']} {f['url']} {f['size']} {f['sha256']}\n" for kind, f in every)
 
 
 class Bucket:
@@ -148,7 +154,7 @@ def built(version, folder):
     os.makedirs(flat)
     for at, _, names in os.walk(folder):
         for name in names:
-            if name in FILES and at != flat:
+            if (name in FILES or name in PACKAGES) and at != flat:
                 shutil.move(os.path.join(at, name), os.path.join(flat, name))
     return flat
 
@@ -186,10 +192,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         files = said.files or built(version, folder)
         what = described(version, today, notes_of(version), files)
-        missing = set(FILES) - {f["url"].rsplit("/", 1)[1] for f in what["files"]}
+        every = what["files"] + what["packages"]
+        missing = {*FILES, *PACKAGES} - {f["url"].rsplit("/", 1)[1] for f in every}
         if missing and not said.local:
             stop(f"{', '.join(sorted(missing))} is missing.")
-        for f in what["files"]:
+        for f in every:
             name = f["url"].rsplit("/", 1)[1]
             bucket.put(f"{version}/{name}", os.path.join(files, name))
         with tempfile.TemporaryDirectory(prefix="bloodql-") as other:

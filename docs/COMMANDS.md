@@ -31,7 +31,7 @@ A new command goes into the first table when it does something. The second table
 | `mark_diagram` | Scribe |
 | `find_path` | MapJoin MapJoinOpen MapJoinCopy |
 | `plan_schema` | DraftAsk DraftSql |
-| `compare_schemas` | Compare CompareMine CompareWith CompareModel CompareAgain CompareScript CompareCopy CompareApply CompareUnsure |
+| `compare_schemas` | Compare CompareMine CompareWith CompareModel CompareAgain CompareScript CompareCopy CompareApply CompareUnsure CompareSince CompareDraw MapDiffer |
 | `list_queries` `read_query` `run_saved_query` | OpenQuery OpenMarked CopyQuery Seek PlanNow |
 | `save_query` | Keep NewQuery NewWith Duplicate NoteOf Belongs SnippetNew SnippetPut ExportQuery FolderNew FolderQuery |
 | `rename_saved` | Rename Renamed Retitle NameTyped RetitleDone MoveTo MoveNew FolderName |

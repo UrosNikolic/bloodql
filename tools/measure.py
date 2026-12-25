@@ -7415,6 +7415,108 @@ def arranging_tables(display, mouse, system, env):
         confirm("MAP-37", "The app is still there", run.alive())
 
 
+def comparing_in_the_diagram(display, mouse, system, env):
+    """A schema is held against another database and against an earlier day, and the diagram marks what differs."""
+
+    def look(name):
+        time.sleep(0.5)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    import files
+
+    def shades(picture):
+        """How much of the diagram is green, red and yellow."""
+        out = [0, 0, 0]
+        for row in picture.area(320, 100, 1420, 830):
+            for k in range(0, len(row), 6):
+                r, g, b = row[k], row[k + 1], row[k + 2]
+                out[0] += g > r + 14 and g > b + 6
+                out[1] += r > g + 14 and r > b + 14
+                out[2] += r > b + 18 and g > b + 8 and abs(r - g) < 60
+        return out
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    before = """create table people (id integer primary key, name text not null, old_code text);
+        create table orders (id integer primary key, person_id int references people (id), total int);
+        create table carts (id integer primary key, person_id int references people (id));
+        create table places (id integer primary key, city text)"""
+    after = """create table people (id integer primary key, name text not null, email text);
+        create table orders (id integer primary key, person_id int references people (id), total numeric);
+        create table refunds (id integer primary key, order_id int references orders (id));
+        create table places (id integer primary key, city text)"""
+    for name, text in (("now", before), ("next", after)):
+        with sqlite3.connect(f"{home}/{name}.db") as db:
+            db.executescript(text)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nfile = "{home}/now.db"\n\n[[connection]]\nid = "b"\nname = "Next"\nengine = "sqlite"\nlabel = "staging"\nfile = "{home}/next.db"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        look("versions-start")
+        mouse.click(870, 500)
+        time.sleep(1.2)
+        mouse.click(38, 122)
+        time.sleep(1.2)
+        kept = glob.glob(f"{home}/schemas/a/*.dbml")
+        confirm("MAP-42", "The schema is remembered once it is shown", len(kept) == 1 and "old_code" in open(kept[0]).read(), str(kept))
+        mouse.click(1380, 860)
+        time.sleep(0.8)
+        look("versions-choose")
+        mouse.click(462, 122)
+        time.sleep(1.5)
+        look("versions-list")
+        mouse.click(1250, 864)
+        time.sleep(1.0)
+        both = look("versions-both")
+        confirm("MAP-41", "The diagram marks what is new, gone and changed against another database", all(n > 300 for n in shades(both)), str(shades(both)))
+        # The table that differs says how.
+        mouse.click(671, 536)
+        time.sleep(0.6)
+        look("versions-table")
+        display.keys("Escape")
+        time.sleep(0.4)
+        mouse.click(713, 74)
+        time.sleep(0.8)
+        part = look("versions-part")
+        confirm("MAP-41", "Only what differs leaves out the other tables", part.area(320, 100, 1420, 830) != both.area(320, 100, 1420, 830) and all(n > 300 for n in shades(part)), str(shades(part)))
+        mouse.click(281, 68)
+        time.sleep(0.8)
+        back = look("versions-back")
+        confirm("MAP-41", "Closing it brings the diagram of the database back", not any(n > 300 for n in shades(back)) and run.alive(), str(shades(back)))
+    # Days later the schema is another one.
+    for path in glob.glob(f"{home}/schemas/a/*.dbml"):
+        os.rename(path, f"{home}/schemas/a/{int(time.time() * 1000) - 3 * 86_400_000}.dbml")
+    os.replace(f"{home}/next.db", f"{home}/now.db")
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nagents = "read"\nfile = "{home}/now.db"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(38, 122)
+        time.sleep(1.2)
+        mouse.click(1380, 860)
+        time.sleep(0.8)
+        mouse.click(480, 122)
+        time.sleep(1.0)
+        look("versions-since")
+        mouse.click(1350, 864)
+        time.sleep(1.0)
+        drawn = look("versions-drawn")
+        confirm("MAP-42", "An earlier day is compared the same way", all(n > 300 for n in shades(drawn)), str(shades(drawn)))
+        confirm("MAP-42", "The changed schema is remembered as well", len(glob.glob(f"{home}/schemas/a/*.dbml")) == 2)
+        agent = files.Agent(display.env)
+        day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86_400))
+        good, said = agent.tool("compare_schemas", connection="Shop", since=day)
+        odd = agent.tool("compare_schemas", connection="Shop", since="2020-01-01")
+        agent.run.stdin.close()
+        agent.run.wait(20)
+        confirm("AGENT-23", "An agent asks what changed since a day", good and "4 tables changed since" in said and "New refunds" in said and "Gone carts" in said and "total becomes numeric" in said, said)
+        confirm("AGENT-23", "A day before the first version is refused with the day to start from", not odd[0] and "on." in odd[1], str(odd))
+
+
 def marking_diagrams(display, mouse, system, env):
     """Tables are grouped and notes written, by hand and by an agent, on a connection that never changes."""
     import sqlite3
@@ -8479,6 +8581,7 @@ def main():
         (None, arranging_tables),
         (None, drawing_changes),
         (None, marking_diagrams),
+        (None, comparing_in_the_diagram),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
         (None, signing_in),

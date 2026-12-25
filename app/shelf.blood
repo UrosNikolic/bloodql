@@ -55,20 +55,30 @@ fn keep_query(mut s: State) needs { std.sys.Clock, std.sys.Fs } {
         for one in s.queries { let (folder, name) = bloodql.library.split_name(one); if folder == s.into { beside.push(name) } }
         s.prefs.query = bloodql.library.joined(s.into, bloodql.library.fresh(beside))
         s.queries.push(s.prefs.query.clone())
-        keep_settings(mut s)
+        keep_settings(mut s, true)
         keep_desks(s)
     }
     bloodql.library.keep_version(s.folder, s.prefs.query, text, std.sys.Clock.wall().ns, false)
-    if !bloodql.library.write(s.folder, s.prefs.query, text) { s.note = "This query could not be saved in ${s.folder}." }
+    bloodql.store.make_folder(bloodql.store.parent(query_file(s, s.prefs.query)))
+    let file = query_file(s, s.prefs.query)
+    write_or_owe(mut s, file, text)
     let name = s.prefs.query.clone()
     s.homes.insert(name.clone(), bloodql.library.head(text).connection.clone())
     s.hints.insert(move name, hint_of(text))
     if is_snippet(s.prefs.query) { learn_snippets(mut s) }
 }
 
-fn keep_settings(mut s: State) needs { std.sys.Fs } {
-    if !bloodql.settings.save(s.folder, s.prefs) { s.note = "Settings could not be saved in ${s.folder}." }
+/// Writes the settings. `passing` is for the query that is open, which is no reason to talk about a broken file.
+fn keep_settings(mut s: State, passing: bool = false) needs { std.sys.Fs } {
+    if bloodql.settings.save(s.folder, s.prefs, true) { s.settle.push("${s.folder}/settings.toml"); return }
+    if bloodql.settings.broken(s.folder) is .Some(file) {
+        if !passing { s.note = "${broken_file(file)}, so nothing is written over it. Mend it in ${s.folder} and it counts at once." }
+        return
+    }
+    s.note = "Settings could not be saved in ${s.folder}."
 }
+
+fn broken_file(file: str) -> str { if file == "vimrc" { "vimrc cannot be read as text" } else { "$file has a mistake in it" } }
 
 /// Starts a query with this text. An empty one is only kept once something is typed.
 fn new_query(mut s: State, sql: str) needs { std.sys.Clock, std.sys.Fs } {
@@ -82,7 +92,7 @@ fn new_query(mut s: State, sql: str) needs { std.sys.Clock, std.sys.Fs } {
         s.unkept = true
         keep_query(mut s)
     } else {
-        keep_settings(mut s)
+        keep_settings(mut s, true)
     }
 }
 
@@ -92,16 +102,16 @@ fn open_query(mut s: State, i: u64) needs { std.sys.Clock, std.sys.Fs } {
     keep_query(mut s)
     s.naming = .None
     s.note = ""
-    let .Some(sql) = bloodql.library.read(s.folder, name) else {
+    let .Some(sql) = query_text(s, name) else {
         learn_queries(mut s)
-        s.note = "$name is no longer there."
+        s.note = bloodql.library.unread(s.folder, name)
         return
     }
     new_desk(mut s)
     set_code(mut s, sql)
     s.prefs.query = move name
     s.fresh = true
-    keep_settings(mut s)
+    keep_settings(mut s, true)
     keep_desks(s)
 }
 
@@ -120,8 +130,8 @@ fn elsewhere(s: State) -> Option<u64> {
     .None
 }
 
-/// Writes a line at the top of a query, whether it is open or not.
-fn set_head(mut s: State, i: u64, word: str, value: str) needs { std.sys.Clock, std.sys.Fs } {
+/// Writes a line at the top of a query, whether it is open or not. False when it could not be changed.
+fn set_head(mut s: State, i: u64, word: str, value: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
     let name = s.queries[i].clone()
     if name == s.prefs.query && s.screen != .Boards {
         let (from, all) = (s.code.text.len(), bloodql.library.with_head(s.code.text, word, value))
@@ -132,20 +142,24 @@ fn set_head(mut s: State, i: u64, word: str, value: str) needs { std.sys.Clock, 
         s.unkept = true
         keep_query(mut s)
     } else {
-        let old = bloodql.library.read(s.folder, name) ?? ""
+        let .Some(old) = query_text(s, name) else { return false }
         let next = bloodql.library.with_head(old, word, value)
         bloodql.library.keep_version(s.folder, name, next, std.sys.Clock.wall().ns, false)
-        let _ = bloodql.library.write(s.folder, name, next)
+        if !bloodql.library.write(s.folder, name, next) { return false }
+        let file = query_file(s, name)
+        forget_owed(mut s, file)
         let _ = s.hints.remove(name)
         // A tab that waits has its own copy of the text.
         for k in 0..s.desks.len() { if k != s.desk && s.desks[k].query == name { s.desks[k].code = bloodql.editor.empty(); s.desks[k].asleep = true } }
     }
     learn_queries(mut s)
+    true
 }
 
 fn belong(mut s: State, i: u64, to: str) needs { std.sys.Clock, std.sys.Fs } {
     if i >= s.queries.len() { return }
-    set_head(mut s, i, "connection", to)
+    let name = s.queries[i].clone()
+    if !set_head(mut s, i, "connection", to) { tell(mut s, "$name could not be changed"); return }
     tell(mut s, if to == "" { "It belongs to no connection now" } else { "It belongs to $to now" })
 }
 
@@ -174,7 +188,7 @@ fn export_query(mut s: State, i: u64) needs { std.sys.Clock, std.sys.Fs } {
     if i >= s.queries.len() { return }
     keep_query(mut s)
     let name = s.queries[i].clone()
-    let text = bloodql.library.read(s.folder, name) ?? ""
+    let .Some(text) = query_text(s, name) else { tell(mut s, bloodql.library.unread(s.folder, name)); return }
     let path = put_file(s.saves, bloodql.library.split_name(name).1, "sql", bytes_of(text).view_of()) catch { NotSaved { why } => { tell(mut s, why); return } }
     tell(mut s, "Saved $path")
 }

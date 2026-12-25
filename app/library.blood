@@ -133,10 +133,45 @@ pub fn read(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
     .Some(std.sys.Fs.read_text("$folder/queries/$name.sql") catch { _ => return .None })
 }
 
-pub fn write(folder: str, name: str, sql: str) -> bool needs { std.sys.Fs } {
+/// Whether a query has this name, also when it cannot be read.
+pub fn there(folder: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$folder/queries/$name.sql") catch { _ => true } }
+
+/// Why a query of this list did not open.
+pub fn unread(folder: str, name: str) -> str needs { std.sys.Fs } {
+    if there(folder, name) { "$name cannot be read as text. It may need saving as UTF-8." } else { "$name is no longer there." }
+}
+
+/// Writes a query. `soon` is for what somebody types, who never waits for the disk.
+pub fn write(folder: str, name: str, sql: str, soon: bool = false) -> bool needs { std.sys.Fs } {
     if wrong_path(name) is .Some(_) { return false }
     bloodql.store.make_folder("$folder/queries${if split_name(name).0 == "" { "" } else { "/${split_name(name).0}" }}")
-    try { std.sys.Fs.write_atomic("$folder/queries/$name.sql", sql)?; true } catch { _ => false }
+    let path = "$folder/queries/$name.sql"
+    if soon { bloodql.store.put_soon(path, sql) } else { bloodql.store.put(path, sql) }
+}
+
+/// The earlier versions of a query go where it goes. What an older query of that name left behind steps aside.
+pub fn move_versions(folder: str, from: str, to: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$folder/versions/$from") catch { _ => false }) { return }
+    if std.text.lower(from) != std.text.lower(to) {
+        let left = versions(folder, to)
+        if left.len() > 0 { put_versions(folder, to, "$GONE/$to ${left[0]}") }
+    }
+    put_versions(folder, from, to)
+}
+
+priv fn put_versions(folder: str, from: str, to: str) needs { std.sys.Fs } {
+    // One by one, since a folder of queries with the same name has its versions in there as well.
+    let all = versions(folder, from)
+    if all.len() == 0 { return }
+    bloodql.store.make_folder("$folder/versions/$to")
+    for at in all { std.sys.Fs.rename("$folder/versions/$from/$at.sql", "$folder/versions/$to/$at.sql") catch { _ => () } }
+}
+
+/// Where the versions of a deleted query wait, and where each of them was.
+pub fn gone_versions(folder: str, name: str, when: i64) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for at in versions(folder, "$GONE/$name $when") { out.push(("$folder/versions/$GONE/$name $when/$at.sql", "$folder/versions/$name/$at.sql")) }
+    out
 }
 
 /// Renames a query. Never writes over another one.
@@ -145,17 +180,16 @@ pub fn rename(folder: str, from: str, to: str) -> bool needs { std.sys.Fs } {
     if wrong_path(to) is .Some(_) || std.text.lower(to) != std.text.lower(from) && (std.sys.Fs.exists("$folder/queries/$to.sql") catch { _ => true }) { return false }
     bloodql.store.make_folder("$folder/queries${if split_name(to).0 == "" { "" } else { "/${split_name(to).0}" }}")
     let done = try { std.sys.Fs.rename("$folder/queries/$from.sql", "$folder/queries/$to.sql")?; true } catch { _ => false }
-    if done && (std.sys.Fs.exists("$folder/versions/$from") catch { _ => false }) {
-        bloodql.store.make_folder("$folder/versions/${split_name(to).0}")
-        std.sys.Fs.rename("$folder/versions/$from", "$folder/versions/$to") catch { _ => () }
-    }
+    if done { move_versions(folder, from, to) }
     done
 }
 
 /// Moves a query to the `deleted` folder, where it can still be found.
 pub fn delete(folder: str, name: str, at: i64) -> bool needs { std.sys.Fs } {
     bloodql.store.make_folder("$folder/queries/$GONE/${split_name(name).0}")
-    try { std.sys.Fs.rename("$folder/queries/$name.sql", "$folder/queries/$GONE/$name $at.sql")?; true } catch { _ => false }
+    let done = try { std.sys.Fs.rename("$folder/queries/$name.sql", "$folder/queries/$GONE/$name $at.sql")?; true } catch { _ => false }
+    if done { move_versions(folder, name, "$GONE/$name $at") }
+    done
 }
 
 /// One statement that ran.
@@ -211,32 +245,34 @@ pub fn read_run(line: str) -> Option<Run> {
     })
 }
 
-priv fn write_private(path: str, text: str) needs { std.sys.Fs } {
-    try {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, text)?
-    } catch { _ => () }
-}
-
-/// Takes one run out of the history.
-pub fn forget_run(folder: str, at: i64) needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("$folder/history.tsv") catch { _ => return }
+/// Takes one run out of the history. False when that was not possible, and then all of it is still there.
+pub fn forget_run(folder: str, at: i64) -> bool needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("$folder/history.tsv") catch { _ => return false })
     let out = ""
     for line in std.text.split(text, "\n") { if line != "" && !std.text.starts_with(line, "$at\t") { out.push("$line\n") } }
     // Readable only by its owner, like the file it replaces.
-    std.sys.Fs.remove("$folder/history.new") catch { _ => () }
-    write_private("$folder/history.new", out)
-    try { std.sys.Fs.rename("$folder/history.new", "$folder/history.tsv")? } catch { _ => () }
+    bloodql.store.replace_private("$folder/history.tsv", out)
+}
+
+/// Whether the last line of a file never got its end, because the disk was full or the computer stopped.
+priv fn torn(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let size = std.sys.Fs.stat(path)?.len
+        if size == 0 { return false }
+        let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, size - 1, 1)?[0] != '\n'
+    } catch { _ => false }
 }
 
 /// Adds one line to the history, readable only by its owner.
 pub fn remember(folder: str, r: Run) needs { std.sys.Fs } {
     bloodql.store.make_folder(folder)
+    let begin = if torn("$folder/history.tsv") { "\n" } else { "" }
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/history.tsv"), .Append, 0o600)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, r.line())?
+        std.sys.Fs.write_all(fd, "$begin${r.line()}")?
     } catch { _ => () }
 }
 
@@ -244,7 +280,8 @@ pub fn remember(folder: str, r: Run) needs { std.sys.Fs } {
 priv fn end_of(path: str, most: u64) -> str needs { std.sys.Fs } {
     try {
         let size = std.sys.Fs.stat(path)?.len
-        if size <= most { return std.sys.Fs.read_text(path)? }
+        // A line that was cut off may end in half a letter.
+        if size <= most { return std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
         let fd = std.sys.Fs.open_os(std.path.OsPath.from_str(path), .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let bytes = std.sys.Fs.read_exact_at(fd, size - most, most)?
@@ -330,6 +367,9 @@ pub fn purge(folder: str, until: i64) needs { std.sys.Fs } {
     // The history that was cleared waits there too.
     let all = std.sys.Fs.list("$folder/queries/$GONE") catch { _ => [] }
     for e in all { if std.text.ends_with(e.name, ".tsv") { if stamp(e.name[0..e.name.len() - 4]) is .Some((_, at)) { if at < until { std.sys.Fs.remove("$folder/queries/$GONE/${e.name}") catch { _ => () } } } } }
+    for file in under("$folder/versions/$GONE", ".sql") {
+        if stamp(split_name(file).0) is .Some((_, at)) { if at < until { std.sys.Fs.remove("$folder/versions/$GONE/$file.sql") catch { _ => () } } }
+    }
     let kept = names(folder)
     for file in under("$folder/versions", ".sql") {
         let (name, at) = split_name(file)
@@ -367,6 +407,7 @@ pub fn bring_back(folder: str, one: Gone) -> Option<str> needs { std.sys.Fs } {
     while std.sys.Fs.exists("$folder/queries/$name.sql") catch { _ => return .None } { name = "${one.name} $n"; n += 1 }
     bloodql.store.make_folder("$folder/queries${if split_name(name).0 == "" { "" } else { "/${split_name(name).0}" }}")
     std.sys.Fs.rename(one.file, "$folder/queries/$name.sql") catch { _ => return .None }
+    move_versions(folder, "$GONE/${one.name} ${one.at}", name)
     .Some(name)
 }
 

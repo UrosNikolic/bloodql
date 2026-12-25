@@ -54,7 +54,7 @@ A new command goes into the first table when it does something. The second table
 | `get_notifications` | Hear |
 
 | `get_activity` `stop_query` | ServerStop |
-| `list_themes` `save_theme` | AddTheme ThemeText |
+| `list_themes` `save_theme` | AddTheme ThemeText Dye |
 | `get_settings` `change_setting` | Settings |
 | setting `theme` `follow` `theme_light` `theme_dark` | Theme FollowSystem WearFor WearSame NvimTheme |
 | setting `motion` | Motion |

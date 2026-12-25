@@ -23,7 +23,7 @@ failed = 0
 def check(name, title, good, about=""):
     global failed
     failed += 0 if good else 1
-    print(f"{name} {'pass' if good else 'FAIL'} {title}{'' if good else ': ' + str(about)[:400]}", flush=True)
+    print(f"{name} {'pass' if good else 'FAIL'} {title}{'' if good else ': ' + str(about)[:900]}", flush=True)
 
 
 def quoted(text, slashes=False):

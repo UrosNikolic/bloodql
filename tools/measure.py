@@ -1159,6 +1159,228 @@ def joining_tables(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after joining tables", run.alive())
 
 
+def lines_that_answer(display, mouse, system, env):
+    """Tables without foreign keys get dashed lines, and a line that is clicked says what it is and can be kept."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def look(name):
+        time.sleep(0.45)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def click(x, y, wait=0.35):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def blue(picture, x0, y0, x1, y1):
+        return sum(1 for x in range(x0, x1) for y in range(y0, y1) if picture.at(x, y)[2] > picture.at(x, y)[0] + 70)
+
+    base = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(base) as shop:
+        shop.executescript("""
+            create table buyers (id integer primary key, name text not null);
+            create table sales (id integer primary key, buyer_id integer not null, total integer);
+            create table parcels (id integer primary key, sale_id integer references sales (id) on delete cascade, note text);
+            insert into buyers values (1, 'Ada'); insert into sales values (1, 1, 20); insert into parcels values (1, 1, 'Left at the door');""")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nagents = "read"\nfile = "{base}"\n')
+    words = os.path.join(home, "links", "a.tsv")
+
+    with Run(display, "--empty") as run:
+        time.sleep(0.9)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.3)
+        click(33, 125, 1.2)
+        plain = look("lines-plain")
+        # buyers, then sales, then parcels, from left to right. The lines run through the gaps between them.
+        def gap(left):
+            """A point on the line in one gap: where moving the pointer lights it up."""
+            for y in range(300, 640, 4):
+                mouse.move(left, y)
+                time.sleep(0.05)
+                if blue(display.picture(), left - 30, 250, left + 30, 660) > 20:
+                    return y
+            return None
+
+        spots = [x for x in range(330, 1400, 10)]
+        gaps, start = [], None
+        for x in spots:
+            busy = sum(1 for y in range(300, 640) if max(plain.at(x, y)) > 34)
+            if busy < 8 and start is None:
+                start = x
+            if busy >= 8 and start is not None:
+                gaps.append((start + x) // 2)
+                start = None
+        gaps = [x for x in gaps if 400 < x < 1300]
+        confirm("MAP-35", "There is room between the three tables", len(gaps) == 2, gaps)
+        if len(gaps) != 2:
+            return
+        y = gap(gaps[0])
+        confirm("MAP-35", "A line lights up under the pointer", y is not None, y)
+        if y is None:
+            return
+        click(gaps[0], y)
+        card = look("lines-card")
+        # The two buttons are the only plain light area inside the card.
+        light = [(x, yy) for x in range(340, 1300, 4) for yy in range(250, 860, 4) if min(card.at(x, yy)) > 225]
+        confirm("MAP-35", "A guessed line opens a card with Keep", len(light) > 40, len(light))
+        if len(light) <= 40:
+            return
+        # The middle one of them, since the names of tables are light as well.
+        keep = (sorted(x for x, _ in light)[len(light) // 2], sorted(yy for _, yy in light)[len(light) // 2])
+        dashed = blue(card, 320, 250, 1400, 524)
+        click(*keep, 0.6)
+        kept = look("lines-kept")
+        said = open(words).read() if os.path.exists(words) else ""
+        confirm("MAP-35", "Keep makes the dashed line a full one and remembers it", blue(kept, 320, 250, 1400, 524) > dashed * 1.15 and "buyer_id" in said, (dashed, blue(kept, 320, 250, 1400, 524), said))
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "z", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+        back = look("lines-back")
+        said = open(words).read() if os.path.exists(words) else ""
+        confirm("MENU-10", "Ctrl Z takes back what the Undo button would", blue(back, 320, 250, 1400, 524) < blue(kept, 320, 250, 1400, 524) and "buyer_id" not in said, said)
+        still = [(330, 436, 1400, 472)]
+        confirm("MAP-35", "Every table stays where it is after Keep and Ctrl Z", all(one.area(*at) == plain.area(*at) for one in (kept, back) for at in still), gaps)
+        # In a query the same keys belong to the text, also while the button is there.
+        click(gaps[0], y, 0.5)
+        click(*keep, 0.5)
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "2", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.8)
+        empty = look("lines-query")
+        subprocess.run(["wtype", "-s", "100", "-d", "20", "--", "abc"], env=display.env, check=True)
+        typed = look("lines-typed")
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "z", "-m", "ctrl"], env=display.env, check=True)
+        after = look("lines-untyped")
+        said = open(words).read() if os.path.exists(words) else ""
+        area = (330, 90, 1400, 300)
+        confirm("MENU-10", "In a query Ctrl Z takes back the typing and nothing else", typed.area(*area) != empty.area(*area) and after.area(*area) != typed.area(*area) and "buyer_id" in said, said)
+        click(33, 125, 1.0)
+        display.keys("Escape")
+        time.sleep(0.4)
+        y = gap(gaps[1])
+        confirm("MAP-35", "The line of a foreign key lights up as well", y is not None, y)
+        if y is None:
+            return
+        click(gaps[1], y)
+        real = look("lines-real")
+        confirm("MAP-35", "A foreign key has a card without Keep", real.area(320, 100, 1420, 830) != plain.area(320, 100, 1420, 830) and not [1 for x in range(340, 1300, 4) for yy in range(250, 860, 4) if min(real.at(x, yy)) > 225][41:])
+        display.keys("Escape")
+        mouse.move(700, 800)
+        shut = look("lines-shut")
+        confirm("MAP-35", "Escape closes the card", blue(shut, 320, 100, 1420, 830) == 0, blue(shut, 320, 100, 1420, 830))
+        # An agent says the kept link is not real, while the diagram is open.
+        import files
+        agent = files.Agent(display.env)
+        good, answer = agent.tool("settle_link", connection="Shop", **{"from": "sales.buyer_id", "to": "buyers.id", "keep": "false"})
+        agent.run.stdin.close()
+        agent.run.wait(20)
+        time.sleep(2.5)
+        look("lines-settled")
+        confirm("AGENT-17", "The open diagram follows what an agent settled, and no table moves", good and gap(gaps[0]) is None and gap(gaps[1]) is not None, answer)
+        confirm("RUN-01", "The app is still running after clicking lines", run.alive())
+
+
+def opening_a_plan(display, mouse, system, env):
+    """A schema from a file is shown as a diagram, taken elsewhere, written as SQL and made in the database."""
+    base = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(base) as shop:
+        shop.executescript("create table people (id integer primary key, name text); create table visits (id integer primary key, person_id integer references people (id));")
+    plan = os.path.join(display.folder, "plans")
+    os.makedirs(plan)
+    shutil.copy(os.path.join(ROOT, "tests", "plans", "shop.dbml"), plan)
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nfile = "{base}"\n')
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def control(letter, *more):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, "-k", letter, "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+
+    def copied():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def until(true, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def menu(y, x=432):
+        mouse.click(385, 74)
+        time.sleep(0.4)
+        mouse.click(x, y)
+        time.sleep(0.5)
+
+    def tables():
+        with sqlite3.connect(base) as shop:
+            return sorted(row[0] for row in shop.execute("select name from sqlite_schema where type = 'table' and name not like 'sqlite_%'"))
+
+    # The rows of the menu, below the line with all tables.
+    COPY, SAVE, OPEN = 166, 198, 239
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(33, 125)
+        time.sleep(1)
+        own = picture("plan-own")
+        menu(COPY, 442)
+        confirm("MAP-23", "The diagram is copied as DBML", "Table people {" in copied() and "Ref: visits.person_id > people.id" in copied(), copied())
+        menu(COPY, 400)
+        confirm("MAP-23", "The diagram is copied as SQL", "create table people (" in copied(), copied())
+        for x, end, first in ((397, "pdf", b"%PDF-"), (435, "png", b"\x89PNG"), (478, "svg", b"<svg"), (521, "dbml", b"Project")):
+            menu(SAVE, x)
+            found = []
+            until(lambda: found.extend(glob.glob(f"{home}/exports/*.{end}")) or found)
+            start = open(found[0], "rb").read(5) if found else b""
+            confirm("MAP-23", f"The diagram is saved as {end.upper()}", bool(found) and first.startswith(start[:4]), (found, start))
+        menu(OPEN)
+        subprocess.run(["wl-copy"], input=os.path.join(plan, "shop.dbml"), env=display.env, text=True, check=True)
+        control("a")
+        control("v")
+        display.keys("Return")
+        time.sleep(1)
+        shown = picture("plan-open")
+        # Only a plan has this button.
+        button = (670, 62, 740, 86)
+        confirm("PLAN-07", "A DBML file is opened as a diagram", shown.area(*button) != own.area(*button))
+        confirm("PLAN-07", "Opening it changes nothing in the database", tables() == ["people", "visits"], tables())
+        with open(os.path.join(plan, "shop.dbml"), "a") as f:
+            f.write("\nTable coupons {\n  id integer [pk]\n  order_id integer [ref: > orders.id]\n}\n")
+        display.keys("F5")
+        time.sleep(0.8)
+        more = picture("plan-again")
+        confirm("PLAN-07", "What changed in the file is drawn", more.area(330, 300, 1400, 700) != shown.area(330, 300, 1400, 700))
+        mouse.click(700, 74)
+        time.sleep(1)
+        picture("plan-sql")
+        control("a")
+        control("c")
+        sql = copied()
+        confirm("PLAN-07", "Its SQL is written for the database that is open", "integer primary key autoincrement" in sql and "create type" not in sql and sql.count("create table ") == 5, sql)
+        control("Return", "-M", "shift")
+        want = ["coupons", "customers", "order_items", "orders", "people", "products", "visits"]
+        until(lambda: tables() == want, 4)
+        picture("plan-made")
+        confirm("PLAN-07", "Running it makes the tables", tables() == want, tables())
+        mouse.click(33, 125)
+        time.sleep(0.6)
+        mouse.click(289, 68)
+        time.sleep(1.2)
+        after = picture("plan-left")
+        confirm("PLAN-07", "Closing the plan leads back to the database", after.area(*button) == own.area(*button) and run.alive())
+
+
 def searching_a_large_diagram(display, mouse, system, env):
     """How long after a key the picture is ready, while a search goes over 640 tables with 10,240 columns."""
     path = os.path.join(display.folder, "wide.db")
@@ -7059,6 +7281,8 @@ def main():
         (None, talking),
         (None, links_into_the_app),
         (None, joining_tables),
+        (None, lines_that_answer),
+        (None, opening_a_plan),
         (None, objects_and_structure),
         (None, row_editing),
         (None, connection_form),

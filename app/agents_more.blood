@@ -218,22 +218,85 @@ priv fn columns_wanted(args: std.json.Value) -> bloodql.diagram.Columns fails { 
     match text_of(args, "columns") { "" | "all" => .All, "keys" => .Keys, "none" => .Names, _ => fail No { why: "columns is one of all, keys and none." } }
 }
 
-priv fn diagram_for(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+priv fn diagram_for(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { No } {
     let c = readable(s, args)?
     let form = text_of(args, "format")
-    if form != "" && form != "mermaid" && form != "svg" { fail No { why: "format is mermaid or svg." } }
+    let known: Vec<str> = ["", "mermaid", "dbml", "svg", "png", "pdf"]
+    if !std.Vec.contains(known, form) { fail No { why: "format is one of mermaid, dbml, svg, png and pdf." } }
     let d = asked_part(drawing(mut s, c)?, text_of(args, "tables"), columns_wanted(args)?)?
     if d.nodes.len() == 0 { fail No { why: "This database has no tables." } }
-    if form != "svg" {
-        let out = mermaid(d, "")
-        if out.len() > MOST_TEXT { fail No { why: "This diagram is too large for you. Name the tables you need, pass columns keys, or take format svg, which goes to a file." } }
+    drawn_as(s, move d, form, c.name, c.kind)?
+}
+
+/// Where a column written as `table.column` or `schema.table.column` is.
+priv fn column_called(d: bloodql.diagram.Diagram, name: str) -> (u64, u64) fails { No } {
+    for i in 0..d.nodes.len() {
+        let n: view bloodql.diagram.Node = d.nodes[i]
+        for k in 0..n.fields.len() { if is_called(n.schema, "${n.name}.${n.fields[k].name}", name) { return (i, k) } }
+    }
+    fail No { why: "There is no column called $name. Write it as orders.customer_id, or with its schema before that." }
+}
+
+priv fn settle_link(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let answer = text_of(args, "keep")
+    if answer != "true" && answer != "false" { fail No { why: "keep is true or false." } }
+    let d = drawing(mut s, c)?
+    let (from, field) = column_called(d, text_of(args, "from"))?
+    let (to, target) = column_called(d, text_of(args, "to"))?
+    for l in d.links { if l.sure == .Key && l.from == from && l.field == field && l.to == to && l.target == target { fail No { why: "The database has a foreign key for that already." } } }
+    let word = bloodql.diagram.word_of(d, bloodql.diagram.Link { from, field, to, target }, answer == "true")
+    let path = bloodql.words_file(s.folder, c.id)
+    let next: Vec<bloodql.diagram.Word> = []
+    for w in bloodql.diagram.read_words(std.sys.Fs.read_text(path) catch { _ => "" }) { if w.from != word.from || w.to != word.to { next.push(w.clone()) } }
+    next.push(move word)
+    bloodql.store.make_folder("${s.folder}/links")
+    std.sys.Fs.write_atomic(path, bloodql.diagram.write_words(next)) catch { _ => fail No { why: "This could not be saved." } }
+    if answer == "true" { "Kept. Diagrams and joins use it from now on." } else { "Removed. It is not guessed again." }
+}
+
+priv fn plan_schema(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Fs } fails { No } {
+    let form = text_of(args, "format")
+    let known: Vec<str> = ["", "sql", "mermaid", "dbml", "svg", "png", "pdf"]
+    if !std.Vec.contains(known, form) { fail No { why: "format is one of sql, dbml, mermaid, svg, png and pdf." } }
+    let engine: Option<bloodql.db.Kind> = match text_of(args, "engine") { "" => .None, "postgres" => .Some(.Postgres), "mysql" => .Some(.MySql), "sqlite" => .Some(.Sqlite), "clickhouse" => .Some(.ClickHouse), _ => fail No { why: "engine is one of postgres, mysql, sqlite and clickhouse." } }
+    let code = text_of(args, "code")
+    let file = text_of(args, "file")
+    if (code == "") == (file == "") { fail No { why: "Give either code or file." } }
+    if file != "" {
+        if !std.text.starts_with(file, "/") { fail No { why: "file needs a whole path, from the first slash on." } }
+        code = std.sys.Fs.read_text(file) catch { _ => fail No { why: "There is no text file $file that BloodQL can read." } }
+    }
+    let r = bloodql.read_draft(code, engine ?? .Postgres) catch { bloodql.Unclear { why } => fail No { why: why.clone() } }
+    let lost = if r.lost == 0 { "" } else { "${r.lost} ${if r.lost == 1 { "link points at a table or column that is" } else { "links point at tables or columns that are" }} not in the plan." }
+    if form == "" || form == "sql" {
+        let sql = bloodql.diagram.script(r.d, engine ?? r.kind, .Some(r.kind))
+        if sql.len() > MOST_TEXT { return "It is too long to read here. ${kept_text(s, if file == "" { "Plan" } else { bloodql.intake.stem(file) }, "sql", sql)?} $lost" }
+        return if lost == "" { sql } else { "-- $lost\n$sql" }
+    }
+    let name = if file == "" { "Plan" } else { bloodql.intake.stem(file) }
+    let out = drawn_as(s, r.d.clone(), form, name, r.kind)?
+    if lost == "" || form == "mermaid" || form == "dbml" { out } else { "$out $lost" }
+}
+
+priv fn kept_text(s: Server, name: str, form: str, text: str) -> str needs { std.sys.Fs } fails { No } {
+    "Saved as ${bloodql.put_file(s.saves, name, form, bloodql.bytes_of(text).view_of()) catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }}."
+}
+
+/// A diagram as text for the agent, or as a new file for the person.
+priv fn drawn_as(s: Server, move whole: bloodql.diagram.Diagram, form: str, called: str, kind: bloodql.db.Kind) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Fs } fails { No } {
+    let d = move whole
+    if form == "" || form == "mermaid" || form == "dbml" {
+        let out = if form == "dbml" { bloodql.dbml.write(d, kind) } else { mermaid(d, "") }
+        if out.len() > MOST_TEXT && form == "dbml" { return "It is too long to read here. ${kept_text(s, "$called diagram", "dbml", out)?}" }
+        if out.len() > MOST_TEXT { fail No { why: "This diagram is too large for you. Name the tables you need, pass columns keys, or take format svg, png or pdf, which go to a file." } }
         return out
     }
     bloodql.diagram.arrange(mut d)
-    bloodql.store.make_folder(s.saves)
-    let path = bloodql.new_file(s.saves, bloodql.board.file_name("${c.name} diagram"), "svg")
-    std.sys.Fs.write_atomic(path, bloodql.diagram.svg(d)) catch { _ => fail No { why: "The file could not be saved." } }
-    "Saved ${d.nodes.len()} ${if d.nodes.len() == 1 { "table" } else { "tables" }} as $path. It is light or dark like the page it is on."
+    let name = "$called diagram"
+    let data = bloodql.diagram_file(d, std.text.upper(form), name, "light") catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }
+    let path = bloodql.put_file(s.saves, name, form, data.view_of()) catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }
+    "Saved ${d.nodes.len()} ${if d.nodes.len() == 1 { "table" } else { "tables" }} as $path.${if form == "svg" { " It is light or dark like the page it is on." } else { "" }}"
 }
 
 test "AGENT-12 an agent changes a connection only in what it names" {

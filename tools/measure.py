@@ -9016,6 +9016,70 @@ def from_cell_and_mistakes(display, mouse, system, env):
         confirm("VIM-33", "The app is still there", run.alive())
 
 
+def reading_the_help(display, mouse, system, env):
+    """F1 on every screen, the search in it, and Escape back to where somebody was."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def write(text, wait=0.4):
+        subprocess.run(["wtype", "-s", "150", "-d", "15", "--", text], env=display.env, check=True)
+        time.sleep(wait)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(home, "shop.db")
+    with sqlite3.connect(path) as db:
+        db.executescript("create table orders (id integer primary key, total numeric); insert into orders values (1, 10), (2, 20);")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "h"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    page = (560, 130, 1160, 780)
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.2)
+        seen, back = {}, {}
+        for name, key in (("data", "1"), ("queries", "2"), ("schema", "3"), ("boards", "4"), ("server", "5")):
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", key, "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+            time.sleep(0.6)
+            mouse.move(1435, 895)
+            before = look("help-before-" + name)
+            display.keys("F1")
+            time.sleep(0.4)
+            seen[name] = str(look("help-" + name).area(*page))
+            display.keys("Escape")
+            time.sleep(0.5)
+            back[name] = before.area(400, 100, 900, 700) == look("help-after-" + name).area(400, 100, 900, 700)
+        confirm("HELP-04", "Every screen has its own topic", len(set(seen.values())) == 5, len(set(seen.values())))
+        confirm("HELP-04", "Escape leads back to what was there", all(back[n] for n in ("data", "schema", "server")), back)
+        display.keys("F1")
+        time.sleep(0.4)
+        write("keyring")
+        found = str(look("help-found").area(*page))
+        display.keys("Down")
+        other = str(look("help-next").area(*page))
+        display.keys("Escape")
+        cleared = look("help-cleared")
+        confirm("HELP-04", "The search shows the part that has it, and the arrows go on", found != other and found != seen["server"])
+        confirm("HELP-04", "Escape clears the search first", cleared.area(*page) != look("help-still").area(400, 0, 1040, 60))
+        display.keys("F1")
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", ",", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+        time.sleep(0.5)
+        display.keys("F1")
+        time.sleep(0.4)
+        look("help-settings")
+        display.keys("Escape")
+        time.sleep(0.4)
+        look("help-settings-after")
+        confirm("HELP-04", "The app is still there", run.alive())
+
+
 def boards_of_a_connection(display, mouse, system, env):
     """A board belongs to a connection, and switching the connection switches the boards."""
     import sqlite3
@@ -9726,6 +9790,7 @@ def main():
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
         (None, from_cell_and_mistakes),
+        (None, reading_the_help),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),
         (None, hunting),

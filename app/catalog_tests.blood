@@ -95,7 +95,7 @@ test "MAP-04 reads SQLite links, with two on one column, two columns in one, and
         assert bloodql.db.run(s, 1, .Whole, 0, [
             bloodql.db.Statement.of("create table a (x int, y int, primary key (x, y))"),
             bloodql.db.Statement.of("create table b (id integer primary key)"),
-            bloodql.db.Statement.of("create table c (id integer primary key references b, x int, y int not null, z int unique references b references c (id), foreign key (x, y) references a (x, y))"),
+            bloodql.db.Statement.of("create table c (id integer primary key references b, x int, y int not null, z int unique references b references c (id), foreign key (x, y) references a)"),
             bloodql.db.Statement.of("create table lost (id int references gone (id))"),
         ])
         let made = bloodql.db.wait()
@@ -110,6 +110,8 @@ test "MAP-04 reads SQLite links, with two on one column, two columns in one, and
         let found = ""
         for l in d.links { found.push("${d.nodes[l.from].fields[l.field].name}>${d.nodes[l.to].name}.${d.nodes[l.to].fields[l.target].name} ") }
         for one in ["id>b.id", "x>a.x", "y>a.y", "z>b.id", "z>c.id"] { assert std.text.contains(found, one) }
+        // The two columns are one key, and the others stand alone.
+        for i in 0..d.links.len() { assert bloodql.diagram.together(d, i).len() == (if d.nodes[d.links[i].to].name == "a" { 2 } else { 1 }) }
     }
 }
 
@@ -264,4 +266,68 @@ test "OBJ-05 a table that opens by itself can be seen in the list" {
     assert way_to(c, none, c.objects[0]) == [key("c", "")]
     assert way_to(c, [key("c", "")], c.objects[0]).len() == 0
     assert way_to(c, [key("c", "")], c.objects[1]) == [key("c", "Partitions")]
+}
+
+/// A warehouse where stock is known by shop and number together, with a number that is used in both shops.
+priv const STORES: [str; 7] = [
+    "create table bql_places (shop int not null, nr int not null, city varchar(20), primary key (shop, nr))",
+    "create table bql_makers (id int primary key, name varchar(20))",
+    "create table bql_goods (id int primary key, maker int, foreign key (maker) references bql_makers (id))",
+    "create table bql_stock (shop int, nr int, good int, foreign key (shop, nr) references bql_places (shop, nr), foreign key (good) references bql_goods (id))",
+    "insert into bql_places values (1, 1, 'Oslo'), (1, 2, 'Bergen'), (2, 1, 'Graz'), (2, 2, 'Wien')",
+    "insert into bql_makers values (1, 'Acme'), (2, 'Bolt')",
+    "insert into bql_goods values (10, 1), (11, 2)",
+]
+
+priv fn joins_right(kind: bloodql.db.Kind, link: str, schema: str) needs { bloodql.db.Engines } {
+    let s = bloodql.db.Engines.open(kind.number(), link, if kind == .MySql { "lab-only" } else { "" }, "", "", "")
+    defer bloodql.db.Engines.close(s)
+    let clear: Vec<bloodql.db.Statement> = []
+    if kind == .MySql { clear.push(bloodql.db.Statement.of("create database if not exists joins_test")); clear.push(bloodql.db.Statement.of("use joins_test")) }
+    for name in ["bql_stock", "bql_goods", "bql_makers", "bql_places"] { clear.push(bloodql.db.Statement.of("drop table if exists $name")) }
+    assert bloodql.db.run(s, 1, .Whole, 0, clear)
+    bloodql.db.Engines.free(bloodql.db.wait().handle)
+    let work: Vec<bloodql.db.Statement> = []
+    for one in STORES { work.push(bloodql.db.Statement.of(one)) }
+    work.push(bloodql.db.Statement.of("insert into bql_stock values (1, 1, 10), (1, 2, 10), (2, 1, 11), (2, 2, 11), (2, 2, 10)"))
+    assert bloodql.db.run(s, 2, .Whole, 0, work)
+    let made = bloodql.db.wait()
+    assert made.failure.message == ""
+    bloodql.db.Engines.free(made.handle)
+    let d = read_diagram(kind, s)
+    let at: Vec<u64> = []
+    for name in ["bql_places", "bql_makers", "bql_goods"] { for i in 0..d.nodes.len() { if d.nodes[i].name == name && (schema == "" || d.nodes[i].schema == schema) { at.push(i) } } }
+    assert at.len() == 3
+    // Two columns make one key, so each of the five stock rows meets its one place and no other.
+    let way = bloodql.asking.joined(d, kind, at)
+    assert way.lost is .None && way.tables.len() == 4
+    assert bloodql.db.run(s, 3, .Read, 1000, [bloodql.db.Statement.of(way.sql)])
+    let r = bloodql.db.wait()
+    assert r.failure.message == "" && r.rows == 5
+    bloodql.db.Engines.free(r.handle)
+    // The copied script makes the same tables again.
+    let some: Vec<bool> = []
+    for n in d.nodes { some.push(std.text.starts_with(n.name, "bql_") && (schema == "" || n.schema == schema)) }
+    let script = bloodql.diagram.script(bloodql.diagram.part(d, some, .All, std.Map.new()), kind)
+    let again: Vec<bloodql.db.Statement> = clear.clone()
+    for one in std.text.split(script, ";\n") { if std.text.trim(one) != "" { again.push(bloodql.db.Statement.of(one)) } }
+    assert bloodql.db.run(s, 4, .Whole, 0, again)
+    let back = bloodql.db.wait()
+    assert back.failure.message == ""
+    bloodql.db.Engines.free(back.handle)
+    assert bloodql.db.run(s, 5, .Whole, 0, clear)
+    bloodql.db.Engines.free(bloodql.db.wait().handle)
+}
+
+test "MAP-17 a join over a key of two columns gives the right rows in SQLite" {
+    provide { bloodql.db.Engines } { joins_right(.Sqlite, "file:bloodql-stores?mode=memory&cache=shared", "") }
+}
+
+@tag("lab")
+test "MAP-17 a join over a key of two columns gives the right rows in Postgres and MySQL" {
+    provide { bloodql.db.Engines } {
+        joins_right(.Postgres, "postgres://postgres:lab-only@127.0.0.1:56414/postgres", "public")
+        joins_right(.Postgres, "postgres://postgres:lab-only@127.0.0.1:56419/postgres", "public")
+        for port in ["56480", "56484"] { joins_right(.MySql, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "joins_test") }
+    }
 }

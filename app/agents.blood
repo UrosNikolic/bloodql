@@ -71,7 +71,7 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "find_value", about: "Looks for a value in every column of every table that could hold it, such as an email address or an id, and tells which columns have it. It only reads, but it reads whole tables, so name the tables when the database is large.", takes: [on.clone(), ("text", "What to look for"), ("tables", "Only these, with commas between and stars for any letters, such as orders, audit_* or public.*. All when left out"), ("whole", "yes finds only values that are exactly this. no by default")], needs: 2, reads: true },
         Tool { name: "get_diagram", about: "Tables and the links between them, as a Mermaid diagram, or as an SVG drawing in a new file for the person.", takes: [on.clone(), ("tables", "Only these, with commas between"), ("columns", "all, keys or none. All by default"), ("format", "mermaid or svg. Mermaid by default")], needs: 1, reads: true },
         Tool { name: "make_link", about: "A link that opens BloodQL at a table, for a note, a ticket or a chat. It asks before it opens anything, and a filter in it waits until the person applies it. It works for everybody who has a connection with the same name.", takes: [on.clone(), ("table", "Such as public.orders. Leave it out to open the connection alone"), ("filter", "What to put in the filter, such as total > 100")], needs: 1, reads: true },
-        Tool { name: "find_path", about: "The shortest way to join two tables, as SQL.", takes: [on.clone(), ("from", "First table"), ("to", "Second table")], needs: 3, reads: true },
+        Tool { name: "find_path", about: "The shortest way to join two or more tables, as SQL.", takes: [on.clone(), ("from", "First table"), ("to", "Second table, or several with commas between")], needs: 3, reads: true },
         Tool { name: "compare_schemas", about: "What differs between two schemas, and the SQL that makes the first match the second. Nothing is changed. Pass the statements to propose_change if the person wants them to run.", takes: [on.clone(), ("with", "Name or id of the connection to match. The same one for two schemas of one database"), ("schema", "The schema that would change, when there is more than one"), ("with_schema", "The schema to match, by default one with the same name")], needs: 2, reads: true },
         Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "export_rows", about: "Writes everything a statement returns to a new file for the person, however many rows it is, without them passing through you. It only reads. The answer says where the file is.", takes: [on.clone(), ("sql", "The statement"), ("format", "csv, tsv, json, jsonl, xlsx, parquet, md or sql"), ("name", "What to call the file, without its ending"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line"), ("table", "For sql, the table its statements add to")], needs: 3, reads: true },
@@ -434,52 +434,18 @@ priv fn plain(name: str) -> str {
     out
 }
 
-/// The fewest joins between two tables, followed in both directions.
+/// The fewest joins between tables, followed in both directions. The second can be several, with commas between.
 priv fn join_path(d: bloodql.diagram.Diagram, kind: bloodql.db.Kind, from: str, to: str) -> str fails { No } {
-    let start = d.nodes.len()
-    let end = d.nodes.len()
-    for i in 0..d.nodes.len() {
-        if is_called(d.nodes[i].schema, d.nodes[i].name, from) { start = i }
-        if is_called(d.nodes[i].schema, d.nodes[i].name, to) { end = i }
-    }
-    if start == d.nodes.len() { fail No { why: "There is no table called $from." } }
-    if end == d.nodes.len() { fail No { why: "There is no table called $to." } }
-    // The link each table was reached by, starting from the end so the way reads forwards.
-    let by: Vec<Option<u64>> = []
-    let seen: Vec<bool> = []
-    for _i in 0..d.nodes.len() { by.push(.None); seen.push(false) }
-    seen[end] = true
-    let queue: Vec<u64> = [end]
-    let k = 0u64
-    while k < queue.len() && !seen[start] {
-        let here = queue[k]
-        k += 1
-        for i in 0..d.links.len() {
-            let l = d.links[i]
-            let next = if l.from == here { l.to } else if l.to == here { l.from } else { continue }
-            if seen[next] { continue }
-            seen[next] = true
-            by[next] = .Some(i)
-            queue.push(next)
-        }
-    }
-    if !seen[start] { fail No { why: "No links connect $from and $to." } }
-    let out = "select *\nfrom ${node_name(d, start, kind)}"
-    let here = start
-    while by[here] is .Some(i) {
-        let l = d.links[i]
-        let next = if l.from == here { l.to } else { l.from }
-        let left = "${node_name(d, l.from, kind)}.${bloodql.catalog.name_in(kind, d.nodes[l.from].fields[l.field].name)}"
-        let right = "${node_name(d, l.to, kind)}.${bloodql.catalog.name_in(kind, d.nodes[l.to].fields[l.target].name)}"
-        out.push("\njoin ${node_name(d, next, kind)} on $left = $right")
-        here = next
-    }
-    out
+    let all: Vec<u64> = [node_called(d, from)?]
+    for one in std.text.split(to, ",") { if std.text.trim(one) != "" { all.push(node_called(d, std.text.trim(one))?) } }
+    let way = bloodql.asking.joined(d, kind, all)
+    if way.lost is .Some(i) { fail No { why: "No links connect $from and ${full_name(d.nodes[i].schema, d.nodes[i].name)}." } }
+    way.sql
 }
 
-priv fn node_name(d: bloodql.diagram.Diagram, i: u64, kind: bloodql.db.Kind) -> str {
-    let name = bloodql.catalog.name_in(kind, d.nodes[i].name)
-    if d.nodes[i].schema == "" { name } else { "${bloodql.catalog.name_in(kind, d.nodes[i].schema)}.$name" }
+priv fn node_called(d: bloodql.diagram.Diagram, name: str) -> u64 fails { No } {
+    for i in 0..d.nodes.len() { if is_called(d.nodes[i].schema, d.nodes[i].name, name) { return i } }
+    fail No { why: "There is no table called $name." }
 }
 
 /// Asks the person in the open window.

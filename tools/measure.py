@@ -1046,7 +1046,151 @@ def large_schema(display, mouse, system, env):
         if os.environ.get("KEEP"):
             print("      heights", tall, "bars", len(rows), [round(t * 1000) for t in took])
             subprocess.run(["grim", os.environ["KEEP"]], env=display.env)
+        # The small map in the corner takes the diagram along, beyond its edge as well.
+        display.keys("Escape")
+        time.sleep(0.4)
+        mouse.click(1278, 861)
+        time.sleep(0.7)
+        mouse.move(718, 482)
+        for _ in range(4):
+            mouse.wheel(-40)
+            time.sleep(0.05)
+        mouse.move(700, 20)
+        time.sleep(0.6)
+        start = display.picture()
+        mouse.move(1290, 790)
+        mouse.button(1)
+        time.sleep(0.4)
+        pressed = display.picture()
+        for i in range(20):
+            mouse.move(1290 + i * 7, 790 + i * 5)
+            time.sleep(0.015)
+        time.sleep(0.4)
+        beyond = display.picture()
+        mouse.button(0)
+        middle = (330, 110, 1200, 740)
+        confirm("MAP-20", "Pressing in the small map moves the diagram, and dragging takes it along", start.area(*middle) != pressed.area(*middle) != beyond.area(*middle))
+        confirm("MAP-20", "Beyond the edge of the small map there are still tables on screen", sum(1 for x in range(330, 1200, 5) for y in range(110, 740, 5) if ink(beyond, x, y) > 190) > 100)
         confirm("RUN-01", "The app is still running after a large schema", run.alive())
+
+
+def joining_tables(display, mouse, system, env):
+    """The way between tables of two schemas, one of them over a key of two columns, and finding a column."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def look(name):
+        time.sleep(0.45)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def click(x, y, wait=0.35):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def blue(picture, x0, y0, x1, y1, step=3):
+        return sum(1 for x in range(x0, x1, step) for y in range(y0, y1, step) if picture.at(x, y)[2] > picture.at(x, y)[0] + 70)
+
+    lab.psql("pg19", "-qc", "drop database if exists window_join with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "create database window_join", database="postgres")
+    lab.psql("pg19", "-qc", """
+        create schema archive;
+        create table archive.places (shop int, nr int, city text, primary key (shop, nr));
+        create table goods (id int primary key, name text);
+        create table lonely (id int primary key, note text);
+        create table places (id int primary key, city text);
+        create table stock (id int primary key, shop int, nr int, good_id int references goods, place_id int references places, foreign key (shop, nr) references archive.places);
+        insert into archive.places values (1, 1, 'Oslo'), (1, 2, 'Bergen'), (2, 1, 'Graz');
+        insert into goods values (1, 'Beans'); insert into places values (1, 'New Oslo');
+        insert into stock values (1, 1, 1, 1, 1), (2, 1, 2, 1, 1), (3, 2, 1, 1, 1);""", database="window_join")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "Stores"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_join"\nuser = "postgres"\n')
+    # The list has goods, lonely, places and stock, then the other schema with its places.
+    goods, lonely, places, old_places, join = (109, 211), (109, 239), (109, 267), (109, 381), (1021, 73)
+    with Run(display, "--empty") as run:
+        time.sleep(0.9)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.3)
+        click(33, 125, 1)
+        click(*goods)
+        click(*lonely)
+        before = display.picture()
+        click(*join, 0.3)
+        said = look("join-none")
+        confirm("MAP-18", "Two tables without a way between them say so", said.area(500, 800, 940, 850) != before.area(500, 800, 940, 850) and blue(said, 330, 100, 1420, 780) == blue(before, 330, 100, 1420, 780))
+        click(*lonely)
+        click(*places)
+        click(*old_places)
+        click(*join, 0.9)
+        card = look("join-card")
+        confirm("MAP-18", "The way between the tables lights up", blue(card, 330, 100, 1420, 500) > 40, blue(card, 330, 100, 1420, 500))
+        display.keys("Escape")
+        shut = look("join-shut")
+        confirm("MAP-18", "Escape closes the join, and the tables stay", blue(shut, 330, 100, 1420, 780) == 0 and shut.area(100, 200, 118, 220) == card.area(100, 200, 118, 220))
+        # The button is a little further left now that these are the only tables on screen.
+        for x in range(960, 1100, 20):
+            click(x, 73, 0.5)
+            if blue(display.picture(), 330, 100, 1420, 500) > 40:
+                break
+        top = next(y for y in range(400, 880) if max(display.picture().at(860, y)) > 200)
+        click(860, top + 10, 1.8)
+        look("join-rows")
+        saved = [os.path.join(folder, name) for folder, _, names in os.walk(os.path.join(home, "queries")) for name in names if name.endswith(".sql")]
+        text = open(saved[0]).read() if saved else ""
+        rows = lab.psql("pg19", "-tAc", f"select count(*) from ({text.split('*/')[-1].strip().rstrip(';').replace('select *', 'select 1', 1)}) as x", database="window_join").stdout.strip() if text else ""
+        confirm("MAP-17", "The query joins both columns of the key and gives the right rows", ".shop = " in text and ".nr = " in text and rows == "3", (rows, text))
+        # A column is found in the diagram, and Enter goes there.
+        click(33, 125, 0.8)
+        for _ in range(3):
+            display.keys("Escape")
+            time.sleep(0.3)
+        plain = look("seek-before")
+        click(180, 118)
+        subprocess.run(["wtype", "-s", "150", "-d", "30", "--", "good_id"], env=display.env, check=True)
+        found = look("seek-found")
+        confirm("MAP-19", "The table with that column lights up, and the list has only that one", blue(found, 740, 260, 1010, 460, 1) > 300 and blue(plain, 740, 260, 1010, 460, 1) == 0 and blue(found, 410, 260, 680, 460, 1) == 0 and found.area(70, 260, 300, 500) != plain.area(70, 260, 300, 500), [blue(x, 740, 260, 1010, 460, 1) for x in (found, plain)] + [blue(found, 410, 260, 680, 460, 1)])
+        display.keys("Return")
+        time.sleep(0.5)
+        confirm("MAP-19", "Enter opens the table beside the diagram", look("seek-there").area(1140, 60, 1420, 90) != found.area(1140, 60, 1420, 90))
+        confirm("RUN-01", "The app is still running after joining tables", run.alive())
+
+
+def searching_a_large_diagram(display, mouse, system, env):
+    """How long after a key the picture is ready, while a search goes over 640 tables with 10,240 columns."""
+    path = os.path.join(display.folder, "wide.db")
+    with sqlite3.connect(path) as shop:
+        for i in range(640):
+            columns = "".join(f", {word}_{k} text" for k in range(2) for word in ("state", "amount", "customer", "placed_at", "city", "note", "price"))
+            shop.execute(f"create table page_{i:04}_g (id integer primary key, parent int references page_{i // 3:04}_g{columns})")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(home + "/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "wide"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{path}"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(33, 125)
+        time.sleep(1.2)
+        mouse.click(180, 118)
+        time.sleep(0.4)
+        size = os.path.getsize(run.path)
+        for word in ("customer_1", "page_0412", "amount_0"):
+            subprocess.run(["wtype", "-s", "200", "-d", "70", "--", word], env=display.env, check=True)
+            subprocess.run(["wtype", "-s", "200", "-M", "ctrl", "-k", "a", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+        with open(run.path, errors="replace") as f:
+            f.seek(size)
+            waits = key_waits(f.read())
+        typical, slow = waits[len(waits) // 2], waits[int(len(waits) * 0.95)]
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "seek-wide.png")], env=display.env)
+        confirm("MAP-19", f"A letter in a search over 10,240 columns is drawn within 16 ms, {typical:.1f} usually and {slow:.1f} for the slowest of twenty", len(waits) > 25 and slow <= 16, waits[-6:])
+        confirm("RUN-01", "The app is still running after searching a large diagram", run.alive())
 
 
 def links_into_the_app(display, mouse, system, env):
@@ -3087,6 +3231,29 @@ def filling_snippets(display, mouse, system, env):
                 os.remove(f"{home}/{name}")
 
 
+def stamps(text, sign):
+    out = []
+    for line in text.splitlines():
+        if sign(line):
+            at = re.match(r"\[(\d+):(\d+):(\d+\.\d+)\]", line)
+            if at:
+                out.append((int(at[1]) * 3600 + int(at[2]) * 60 + float(at[3])) * 1000)
+    return out
+
+
+def key_waits(text):
+    """For every key that was pressed, how many milliseconds passed until the next picture was handed over."""
+    pressed = stamps(text, lambda line: re.search(r"wl_keyboard[#@]\d+\.key\(", line) and re.search(r", 1\)\s*$", line))
+    drawn, attached = [], False
+    for line in text.splitlines():
+        if ".attach(wl_buffer" in line:
+            attached = True
+        elif attached and ".commit(" in line:
+            drawn += stamps(line, lambda _: True)
+            attached = False
+    return sorted(next((d - p for d in drawn if d >= p), 9999) for p in pressed)
+
+
 def typing_in_a_long_query(display, mouse, system, env):
     """How long after a key the picture with its letter is ready, in a query of 10,000 lines."""
     home = display.env["BLOODQL_HOME"]
@@ -3099,15 +3266,6 @@ def typing_in_a_long_query(display, mouse, system, env):
         f.write(f'[[connection]]\nid = "a"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{path}"\n')
     with open(home + "/queries/Long.sql", "w") as f:
         f.write("\n".join(f"select o.id, o.state, 'text {i}' as word from orders_{i % 300} o where o.amount > {i}; -- line {i}" for i in range(10_000)))
-
-    def stamps(text, sign):
-        out = []
-        for line in text.splitlines():
-            if sign(line):
-                at = re.match(r"\[(\d+):(\d+):(\d+\.\d+)\]", line)
-                if at:
-                    out.append((int(at[1]) * 3600 + int(at[2]) * 60 + float(at[3])) * 1000)
-        return out
 
     with Run(display, "--empty") as run:
         time.sleep(1)
@@ -3128,16 +3286,7 @@ def typing_in_a_long_query(display, mouse, system, env):
             with open(run.path, errors="replace") as f:
                 f.seek(size)
                 text = f.read()
-            pressed = stamps(text, lambda line: re.search(r"wl_keyboard[#@]\d+\.key\(", line) and re.search(r", 1\)\s*$", line))
-            shown = [line for line in text.splitlines() if ".attach(wl_buffer" in line or ".commit(" in line]
-            drawn, attached = [], False
-            for line in shown:
-                if ".attach(" in line:
-                    attached = True
-                elif attached:
-                    drawn += stamps(line, lambda _: True)
-                    attached = False
-            waits = sorted(next((d - p for d in drawn if d >= p), 9999) for p in pressed)
+            waits = key_waits(text)
             typical, slow = waits[len(waits) // 2], waits[int(len(waits) * 0.95)]
             confirm("TYPE-01", f"A letter at the {place} of 10,000 lines is drawn within 16 ms, {typical:.1f} usually and {slow:.1f} for the slowest of twenty", len(waits) > 40 and slow <= 16, waits[-6:])
 
@@ -6823,7 +6972,7 @@ def main():
                 smooth("SCROLL-02", "Scrolling with the wheel", with_the_wheel, refresh)
         finally:
             display.close()
-    for timed_window in (typing_in_a_long_query, schema_diagram, large_schema, comparing_many):
+    for timed_window in (typing_in_a_long_query, searching_a_large_diagram, schema_diagram, large_schema, comparing_many):
         quiet()
         work = lambda body=timed_window: on_its_own_display(None, body)
         again(work, attempt(work))
@@ -6837,6 +6986,7 @@ def main():
         (None, saved_queries),
         (None, talking),
         (None, links_into_the_app),
+        (None, joining_tables),
         (None, objects_and_structure),
         (None, row_editing),
         (None, connection_form),

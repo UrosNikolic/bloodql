@@ -8571,6 +8571,45 @@ def comparing_in_the_diagram(display, mouse, system, env):
         confirm("AGENT-23", "A day before the first version is refused with the day to start from", not odd[0] and "on." in odd[1], str(odd))
 
 
+def bar_over_tables(display, mouse, system, env):
+    """The bar over selected tables stands on one line with all of its words, however narrow the diagram is."""
+    import reader
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with sqlite3.connect(f"{home}/bar.db") as db:
+        db.executescript("create table people (id integer primary key); create table orders (id integer primary key, person_id int references people (id)); create table lines (id integer primary key, order_id int references orders (id));")
+    db.close()
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{home}/bar.db"\n')
+    ear = reader.Reader(display)
+    try:
+        for side in (None, 480):
+            with open(f"{home}/settings.toml", "w") as f:
+                f.write('updates = "off"\n' + (f"side_wide = {side}\n" if side else ""))
+            display.resize(WIDTH, HEIGHT)
+            with Run(display, "--empty") as run:
+                time.sleep(1)
+                mouse.click(*FIRST_SAVED)
+                time.sleep(1.2)
+                mouse.click(33, 125)
+                time.sleep(1)
+                # The box in front of Tables takes all of them.
+                mouse.click(109, 156)
+                for wide in (WIDTH, 1100, 900):
+                    display.resize(wide, 520 if wide == 900 else HEIGHT)
+                    time.sleep(0.9)
+                    if os.environ.get("BLOODQL_PICTURES"):
+                        subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"bar-{side or 'usual'}-{wide}.png")], env=display.env)
+                    tree = ear.ask("tree")
+                    there = [next((n["box"] for n in tree if n["role"] == "button" and n["name"].startswith(name) and n["box"]), None) for name in ("Align", "Show only", "Add linked", "Join them", "Clear")]
+                    good = None not in there and all(b[1] == there[0][1] and b[3] <= 30 and b[2] > 30 for b in there) and all(a[0] + a[2] <= b[0] for a, b in zip(there, there[1:])) and there[-1][0] + there[-1][2] <= wide
+                    confirm("MAP-43", f"All five buttons stand on one line at {wide} points, with the {'widest' if side else 'usual'} sidebar", good, there)
+                confirm("MAP-43", "The app is still running", run.alive())
+    finally:
+        ear.close()
+
+
 def marking_diagrams(display, mouse, system, env):
     """Tables are grouped and notes written, by hand and by an agent, on a connection that never changes."""
     import sqlite3
@@ -9856,6 +9895,7 @@ def main():
         (None, arranging_tables),
         (None, drawing_changes),
         (None, marking_diagrams),
+        (None, bar_over_tables),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

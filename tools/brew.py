@@ -16,8 +16,10 @@ failed = 0
 
 
 def recipe(address, good, version):
+    # A description may not begin with an article there.
+    about = systems.ABOUT.removeprefix("The ")
     return f'''class Bloodql < Formula
-  desc "{systems.ABOUT}"
+  desc "{about[0].upper() + about[1:]}"
   homepage "{systems.SITE}"
   url "{address}"
   version "{version}"
@@ -89,8 +91,10 @@ def main():
     try:
         tap = brew("--repository", TAP)[1].splitlines()[-1]
         systems.write(f"{tap}/Formula/bloodql.rb", recipe(f"file://{FILE}", good, version))
+        # The first time it installs its own tools and says so at length, which would hide what it has to say.
+        brew("style", f"{TAP}/bloodql")
         code, why = brew("style", f"{TAP}/bloodql")
-        check("Homebrew likes how it is written", code == 0, why[-1500:])
+        check("Homebrew likes how it is written", code == 0, why[:3000])
         code, why = brew("install", "--formula", f"{TAP}/bloodql")
         check("It installs", code == 0, why[-1500:])
         code, why = brew("test", f"{TAP}/bloodql")

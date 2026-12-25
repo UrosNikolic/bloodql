@@ -1,5 +1,9 @@
 # Make it yours
 
+Everything about how BloodQL looks and which keys it listens to is in Settings.
+
+## Themes, sizes and fonts
+
 Settings under Look has over 40 themes. Pick three colours and get your own, or bring one from Ghostty, kitty, Alacritty, iTerm2, Vim or Neovim.
 
 - `{larger}` and `{smaller}` change the size of everything
@@ -11,9 +15,9 @@ Settings under Look has over 40 themes. Pick three colours and get your own, or 
 
 `{new_window}` opens another one. Pull a query tab out and it gets a window of its own. All of them are back after a restart.
 
-## Keys
+## Shortcuts
 
-Shortcuts in Settings lists every command. Press the keys you want, and if something else has them already you see what it is.
+Settings under Shortcuts lists every command. Press the keys you want, and if something else has them already you see what it is.
 
 ## From a terminal
 

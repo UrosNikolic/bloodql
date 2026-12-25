@@ -4,7 +4,7 @@
 
 The message says what happened and what to try. Test in the settings of the connection goes through every step, from the name of the server to the password, and shows where it stops.
 
-## A new version
+## Updates
 
 BloodQL looks for one by itself. Update ready appears at the top, and one click restarts into it with everything where you left it. Settings under Updates goes back to the version before. Installed from a .deb, an .rpm or an AppImage, it says when a new version is out and takes you to it. Homebrew and the AUR bring it themselves.
 

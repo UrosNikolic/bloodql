@@ -2,7 +2,7 @@
 
 New table in the plus above the sidebar asks for columns, types and keys, and shows the SQL while you fill it in.
 
-## Change one
+## Columns, indexes and keys
 
 Open a table and choose Structure. Add, rename and drop columns, change a type, and make indexes, keys, checks and triggers. As with rows, nothing happens until you save in the review.
 

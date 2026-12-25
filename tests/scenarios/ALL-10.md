@@ -4,4 +4,4 @@
 
 **Expected.** The right rows every time. Each of the five pages and the last one are here within 60 ms.
 
-**Checked by.** `app/pages_tests.blood`
+**Checked by.** `app/pages_speed_tests.blood`

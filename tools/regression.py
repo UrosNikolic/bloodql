@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = os.path.join(ROOT, "build", "regression")
 # These need a clean machine or a Mac. The Mac workflow on GitHub runs them for every pull request.
 ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RENEW-19"}
-ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood")
+ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 
 
@@ -144,7 +144,7 @@ def files_with_tests():
 
 def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
-    lab = run("bin/lab", "up", "pg14", "pg19", "my80", "my84", "my9", "ch24", "ch26")
+    lab = run("bin/lab", "up", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ch24", "ch26")
     results = []
     files = files_with_tests()
 

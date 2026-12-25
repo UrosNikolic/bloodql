@@ -150,10 +150,16 @@ def make_certificates():
     open(os.path.join(CERTIFICATES, "done"), "w").close()
 
 
+last_swap = 0
+
+
 def use_certificate(name, which):
     """Gives a running server another certificate, without restarting it."""
     full = ours(name)
     if is_clickhouse(name):
+        # It looks at the time of the file in whole seconds, so two swaps within one of them must not have the same.
+        global last_swap
+        last_swap = max(int(time.time()), last_swap + 1)
         for kind in ("crt", "key"):
             # The newest image has no shell inside. These keys are worth nothing, so everyone in there may read them.
             with tempfile.NamedTemporaryFile("w") as copy:
@@ -161,6 +167,7 @@ def use_certificate(name, which):
                     copy.write(f.read())
                 copy.flush()
                 os.chmod(copy.name, 0o644)
+                os.utime(copy.name, (last_swap, last_swap))
                 docker("cp", copy.name, f"{full}:/etc/clickhouse-server/lab.{kind}")
         if running(name):
             clickhouse(name, "--query", "system reload config", database="default")

@@ -508,6 +508,8 @@ static bool word(const char *p, size_t n, const char *is) { return strlen(is) ==
 static const char *not_reading(const char *sql, bool starting, bool slashes, bool in_double) {
     static const char *const fine[] = { "select", "with", "show", "explain", "describe", "desc", "table", "values", "use", "help", "checksum" };
     static const char *const no = "Only reading is allowed here, and this statement does more than read.";
+    // Sizes as they are now and not as they were a day ago. It is for this session alone.
+    if (!strcmp(sql, "set session information_schema_stats_expiry = 0")) return NULL;
     bool first = true, into = false, sets = false, initial = false;
     for (const char *p = skip(sql); *p; p = skip(p)) {
         if (sets && *p == '`') return no;

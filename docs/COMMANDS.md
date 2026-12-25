@@ -25,7 +25,7 @@ A new command goes into the first table when it does something. The second table
 | `look_at_file` `import_file` | Bring Pasted PasteHere Pasting |
 | `copy_table` `copy_tables` | Trip |
 | `back_up` `list_backups` `restore_backup` | Backup |
-| `propose_change` | Begin Draft Done DoneAside Null AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make NewName Fire |
+| `propose_change` | Begin Draft Done DoneAside Null AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make NewName Fire People |
 | `get_diagram` | MapCopy MapSave MapOnly MapEverything MapReach MapAround MapColumns |
 | `settle_link` | SayLink |
 | `mark_diagram` | Scribe |
@@ -47,6 +47,11 @@ A new command goes into the first table when it does something. The second table
 | `create_schedule` | PlanSave PlanBackup PlanMail |
 | `remove_schedule` | PlanGone |
 | `costly_queries` | ServerPage ServerBy ServerFind ServerLoad ServerOpen ServerCopy ServerAgain ServerSpan |
+| `get_sizes` | ServerRank ServerTable ServerPlaces |
+| `maintain` | Care ServerCare ServerWhole |
+| `get_users` | ServerPerson |
+| `get_server_settings` | ServerWords ServerEvery |
+| `get_notifications` | Hear |
 
 | `get_activity` `stop_query` | ServerStop |
 | `list_themes` `save_theme` | AddTheme ThemeText |
@@ -70,13 +75,14 @@ A new command goes into the first table when it does something. The second table
 
 | Why an agent needs none | Commands |
 | --- | --- |
-| It chooses, scrolls or drags what is on screen | Select Move ScrollTo Wheel Grab Cell SpanDown SpanMove SpanUp SpanStep SpanAll Side Resize Row Flip FoldShut InList Tip GoColumn Sidebar SheetWheel SendWheel ServerWheel OfferWheel MenuWheel ReadScroll ReadTo ReadStep ReadPart ReadFold ReadFoldAll ReadSearch ReadFind ReadNext ReadFocus ReadEdit Remarks AnswerFace PickAnswer NextAnswer ChartUse ChartBy ChartShow ChartOver ChartTo PlanStep PlanShow BoardWheel |
+| It chooses, scrolls or drags what is on screen | Select Move ScrollTo Wheel Grab Cell SpanDown SpanMove SpanUp SpanStep SpanAll Side Resize Row Flip FoldShut InList Tip GoColumn Sidebar SheetWheel SendWheel ServerWheel ServerRows OfferWheel MenuWheel ReadScroll ReadTo ReadStep ReadPart ReadFold ReadFoldAll ReadSearch ReadFind ReadNext ReadFocus ReadEdit Remarks AnswerFace PickAnswer NextAnswer ChartUse ChartBy ChartShow ChartOver ChartTo PlanStep PlanShow BoardWheel |
 | It opens, closes or sets out a page, a tab, a menu or a folder | Show Back Turn SettingsPage AgentSettings Agent AgentKind CopySetup ShowDesk CloseDesk CloseThis CloseOthers NextDesk Reopen Menu MenuPick MenuStep MenuType MenuEnter MenuClose Switcher Folder Mark MapMenu BoardMenu BoardCode CodeBoard BoardWall OtherBoards CompareClose CloseShape DraftClose MapJoinClose GoneOpen GoBack JobStep JobShow JobPath JobOver JobClose ServerFrom |
 | It moves about in the diagram | MapDown MapMove MapUp MapWheel MapZoom MapFit MapPick MapTidy Lay Draw MapStep MapLeave MapLasso MapTick MapTickAll MapField MapSmall |
 | It moves tiles or saved things by hand | ShelfHold ShelfDrag ShelfDrop ShelfLet BoardHold BoardDrag BoardLet BoardOver |
 | It types or edits text in the editor | Key CellKey Typed Press PressLine CodeWheel CodeDo CodeMenu Let FoldLine Folds Gutter FindOpen FindStep FindText FindWith FindFlag FindSwap FindTo FindClose Spot SpotStep SpotFix OfferTake VimLate VimWait Put IntoTyped CellMenu |
 | It puts the keyboard somewhere | FocusCell FocusTable FocusBack FocusCode FocusFilter FocusProof FocusDoor FocusRule FocusMapName FocusMenu FocusRetitle FocusName FocusLink FocusLogin FocusShape FocusSign FocusFolder SeekFocus PastFocus |
 | It goes back before anything is saved | CancelCell Undo UndoAll UndoShape RetitleStop TakeBack UndoneOver AskForget JobStop |
+| It watches a table for new rows, which an agent does by running its query again | Vigil |
 | The app does it by itself | Woke Sized Tick Beat WaitStep LockTick BoardTime Changed PayOwed Nothing ServerTime |
 | Values a person types into the names of their own query, which agents pass as `values` | BlankText BlankWant BlankHow BlankKeep BlankGo |
 | The assistant in the window, which is an agent itself | Talk |

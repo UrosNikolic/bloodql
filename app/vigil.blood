@@ -1,0 +1,152 @@
+/// Watching a table. Its rows are read again every two seconds, and new ones stay lit for a moment.
+namespace bloodql
+
+struct Vigil {
+    /// The table it is about, so opening another one ends it.
+    of: str
+    /// The read that nobody asked for by hand, which therefore says nothing while it runs.
+    ticket: u64 = 0
+    /// Every row that was here the last time.
+    known: std.Map<str, bool> = std.Map<str, bool>.new()
+    begun: bool = false
+    /// The new ones, and for how many looks each stays lit.
+    fresh: Vec<(str, u64)> = []
+    came: u64 = 0
+    /// More came at once than are read.
+    over: bool = false
+    /// A slow answer is asked for less often.
+    next: u64 = 0
+    asked: u64 = 0
+}
+
+enum VigilDo { Start(u64), Stop, Look }
+
+const VIGIL_EVERY: i64 = 2000
+priv const LIT: u64 = 3
+
+fn vigil_on(s: State) -> bool { if s.vigil is .Some(w) { s.table is .Some(_) && w.of == open_path(s) } else { false } }
+
+/// Whether the rows on their way were asked for by the watching and not by a person.
+fn vigil_reads(s: State) -> bool { if s.vigil is .Some(w) { w.ticket != 0 && w.ticket == s.wants_rows } else { false } }
+
+/// The column that grows with every new row. A key that counts, or else the time a row was made.
+fn newest_by(fields: [bloodql.catalog.Field]) -> str {
+    let keys = 0u64
+    let key = ""
+    for f in fields { if f.primary { keys += 1; let k = std.text.lower(f.kind); if std.text.contains(k, "int") || std.text.contains(k, "serial") { key = f.name.clone() } } }
+    if keys == 1 && key != "" { return key }
+    for word in ["created", "inserted", "added", "placed", "happened", "recorded", "timestamp", "time", "date"] {
+        for f in fields { let k = std.text.lower(f.kind); if (std.text.contains(k, "time") || std.text.starts_with(k, "date")) && std.text.contains(std.text.lower(f.name), word) { return f.name.clone() } }
+    }
+    ""
+}
+
+/// What tells one row from another, which is its key or else everything in it.
+priv fn row_sign(s: State, row: u64) -> str needs { bloodql.db.Engines } {
+    let out = ""
+    let keys = keys_at(s, row)
+    if keys.len() > 0 { for k in keys { out.push(k.old.clone() ?? "\u{0}"); out.push("\u{1f}") }; return out }
+    for i in 0..s.grid.columns.len() { out.push(bloodql.db.cell(s.grid.handle, row, i) ?? "\u{0}"); out.push("\u{1f}") }
+    out
+}
+
+fn is_lit(s: State, row: u64) -> bool needs { bloodql.db.Engines } {
+    let .Some(w) = s.vigil else { return false }
+    if w.fresh.len() == 0 || !vigil_on(s) || row >= s.grid.rows || s.screen != .Data { return false }
+    let sign = row_sign(s, row)
+    for (one, _n) in w.fresh { if one == sign { return true } }
+    false
+}
+
+/// Nothing moves under the hands of somebody who reads further down, types or has marked cells.
+priv fn vigil_rests(s: State) -> bool {
+    let at = spot_now(s)
+    s.wants_rows != 0 || s.wants_more != 0 || s.wants_save != 0 || s.wants_fields != 0 || s.at != 0 || at.from != 0 || at.back || s.span is .Some(_) || s.editing || s.held != 0.0 || s.pop is .Some(_) || s.review || s.cols.going || adds(s).len() > 0 || s.fields.len() == 0
+}
+
+fn vigil_do(mut s: State, what: VigilDo) needs { bloodql.db.Engines, std.sys.Clock } {
+    match what {
+        .Start(i) => {
+            if i >= s.has.objects.len() { return }
+            if s.table != .Some(i) || s.inside { s.inside = false; if s.table != .Some(i) { open_table(mut s, i) } }
+            let name = s.has.objects[i].name.clone()
+            s.vigil = .Some(Vigil { of: open_path(s) })
+            // The columns may still be on their way, and then the order is chosen with the first look.
+            if s.fields.len() > 0 { vigil_order(mut s) }
+            tell(mut s, "Watching $name for new rows")
+        }
+        .Stop => { s.vigil = .None; tell(mut s, "Stopped watching") }
+        .Look => {
+            if !vigil_on(s) || s.problem != "" { s.vigil = .None; return }
+            let .Some(w) = s.vigil.clone() else { return }
+            let now = std.sys.Clock.now()
+            if w.fresh.len() > 0 {
+                let left: Vec<(str, u64)> = []
+                for (sign, n) in w.fresh { if n > 1 { left.push((sign.clone(), n - 1)) } }
+                w.fresh = move left
+                s.vigil = .Some(w.clone())
+            }
+            if vigil_rests(s) || now < w.next { return }
+            if !w.begun && vigil_order(mut s) { return }
+            load_rows(mut s)
+            w.ticket = s.wants_rows
+            w.asked = now
+            s.vigil = .Some(move w)
+        }
+    }
+}
+
+/// Puts the newest rows first, unless somebody sorted already. Says whether that reads them again.
+priv fn vigil_order(mut s: State) -> bool needs { bloodql.db.Engines } {
+    if s.sorts.len() > 0 { return false }
+    let by = newest_by(s.fields)
+    if by == "" { return false }
+    s.sorts = [(move by, true)]
+    s.at = 0
+    load_rows(mut s)
+    true
+}
+
+/// Rows arrived. Those that were not here before are new, unless this is the first look.
+fn vigil_came(mut s: State, ticket: u64, picked: Option<str>) needs { bloodql.db.Engines, std.sys.Clock } {
+    if !vigil_on(s) || s.screen != .Data { return }
+    let .Some(w) = s.vigil.clone() else { return }
+    let mine = w.ticket != 0 && w.ticket == ticket
+    w.ticket = 0
+    let before = w.came
+    if mine { let now = std.sys.Clock.now(); w.next = now + (now - w.asked) * 9 }
+    // A row that slid out at the end and comes back when others are deleted was known all the time.
+    let all = if mine && w.begun && w.known.len() < 20_000 { w.known.clone() } else { std.Map<str, bool>.new() }
+    let found = Option<u64>.None
+    for r in 0..s.grid.rows {
+        let sign = row_sign(s, r)
+        if picked is .Some(p) { if p == sign { found = .Some(r) } }
+        // Rows that somebody asked for, with another order or filter, are not new.
+        if mine && w.begun && !w.known.contains(sign) { w.came += 1; w.fresh.push((sign.clone(), LIT)) }
+        let _ = all.insert(sign, true)
+    }
+    if w.came - before == s.grid.rows && s.grid.rows > 0 && w.known.len() > 0 { w.over = true }
+    w.known = move all
+    w.begun = true
+    s.vigil = .Some(move w)
+    if mine { if found is .Some(r) { s.selected = r } }
+}
+
+/// The row that is picked, to find it again among the new ones.
+fn vigil_pick(s: State, ticket: u64) -> Option<str> needs { bloodql.db.Engines } { if s.vigil is .Some(w) { if w.ticket != ticket { return .None } } else { return .None }
+    if s.screen == .Data && s.selected < s.grid.rows { .Some(row_sign(s, s.selected)) } else { .None } }
+
+fn vigil_words(s: State) -> str {
+    let .Some(w) = s.vigil else { return "" }
+    if s.at != 0 { return "Paused while scrolled" }
+    if w.came == 0 { "Watching" } else { "${if w.over { "More than " } else { "" }}${how_many(w.came, "new row", "new rows")}" }
+}
+
+priv fn tried_field(name: str, kind: str, primary: bool) -> bloodql.catalog.Field { bloodql.catalog.Field { name: name.clone(), kind: kind.clone(), nullable: false, primary, link: "" } }
+
+test "VIGIL-01 new rows are put first by what grows with them" {
+    assert newest_by([tried_field("id", "bigint", true), tried_field("created_at", "timestamptz", false)]) == "id"
+    assert newest_by([tried_field("id", "uuid", true), tried_field("updated_at", "timestamptz", false), tried_field("created_at", "timestamptz", false)]) == "created_at"
+    assert newest_by([tried_field("a", "int4", true), tried_field("b", "int4", true)]) == "" && newest_by([tried_field("a", "text", true)]) == ""
+    assert newest_by([tried_field("day", "DateTime64(3)", false), tried_field("event_time", "DateTime64(3)", false)]) == "event_time"
+}

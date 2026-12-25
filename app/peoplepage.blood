@@ -1,0 +1,416 @@
+/// Who may use the server, and what everybody may do there. Rights wait in the review like every other change.
+/// A password never does, since what waits is kept in a file.
+namespace bloodql
+
+/// Somebody new being written down, or a new password for somebody who is there. `of` is empty for somebody new.
+pub struct Welcome { pub of: str = "", pub name: str = "", pub password: str = "", pub group: bool = false, pub problem: str = "" }
+
+enum PeopleDo { Give(str, bloodql.people.Way), Schema(u64), Find(str), Join(str), Leave(str), New, Password, Name(str), Typed(str), Group(bool), Make, Go, Stop, LetIn(bool), Remove, Focus }
+
+/// Tables that show at once in the rights of somebody.
+priv const MOST_RIGHTS: u64 = 60
+
+fn ask_people(mut s: State) needs { bloodql.db.Engines } {
+    s.server.ticket = ask(mut s, bloodql.db.Statement.ours(bloodql.people.everybody(kind_of(s))), 10_000)
+    s.server.asked = .People
+}
+
+fn people_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines } {
+    s.server.people = .Some(bloodql.people.read_people(rows))
+    if person_open(s) is .None { s.server.open = "" }
+    rank_people(mut s)
+    if s.server.open != "" { ask_rights(mut s) }
+}
+
+fn rank_people(mut s: State) {
+    let .Some(all) = s.server.people.clone() else { return }
+    let words = std.text.split(std.text.lower(std.text.trim(s.server.find)), " ")
+    s.server.order = []
+    for i in 0..all.len() {
+        let name = std.text.lower(all[i].key())
+        let fits = true
+        for w in words { if !std.text.contains(name, w) { fits = false } }
+        if fits { s.server.order.push(i) }
+    }
+}
+
+fn person_open(s: State) -> Option<bloodql.people.Person> {
+    if s.server.people is .Some(all) { for p in all { if p.key() == s.server.open { return .Some(p.clone()) } } }
+    .None
+}
+
+fn open_person(mut s: State, key: str) needs { bloodql.db.Engines } {
+    s.server.rights = .None
+    s.server.welcome = .None
+    s.server.seek = ""
+    if s.server.open == key { s.server.open = ""; return }
+    s.server.open = key.clone()
+    ask_rights(mut s)
+}
+
+priv fn ask_rights(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(all) = s.server.people.clone() else { return }
+    if s.server.ticket != 0 { bloodql.db.Engines.cancel(s.session, s.server.ticket) }
+    let sql = bloodql.people.rights(kind_of(s), bloodql.people.circle(all, s.server.open))
+    s.server.ticket = ask(mut s, bloodql.db.Statement.ours(sql), 200_000)
+    s.server.asked = .Rights
+}
+
+fn people_words(s: State) -> str {
+    let .Some(all) = s.server.people else { return "" }
+    let (users, groups) = (0u64, 0u64)
+    for p in all { if p.signs_in { users += 1 } else { groups += 1 } }
+    "${how_many(users, "user", "users")}${if groups > 0 { " and ${how_many(groups, "role", "roles")}" } else { "" }}"
+}
+
+fn people_table(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let .Some(all) = s.server.people else { waiting_rows(mut v, t); return }
+    beside(s.server.open != "" || s.server.welcome is .Some(_), w, t, mut v, { mut v, w => people_list(s, all, w, h, t, mut v) }, { mut v, w => person_pane(s, w, t, mut v) })
+}
+
+priv fn people_list(s: State, all: [bloodql.people.Person], w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let n = s.server.order.len()
+    if n == 0 { v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", "Nobody has this name", mid) }; return }
+    let heads: Vec<Head> = [Head { name: "Kind", wide: 70.0 }]
+    if kind_of(s) != .ClickHouse { heads.push(Head { name: "Sessions", wide: 70.0 }); heads.push(Head { name: "Password ends", wide: 110.0 }) }
+    ledger(s, "Name", heads, n, w, h, t, mut v) { i =>
+        let p: view bloodql.people.Person = all[s.server.order[i]]
+        let note: Vec<str> = []
+        if p.admin { note.push("Administrator") }
+        for one in p.groups { note.push("in $one") }
+        Entry { name: p.key(), note: std.text.join(note, ", "), cells: [if p.signs_in { "User" } else { "Role" }, match p.sessions { .Some(k) => if k == 0 { "" } else { "$k" }, .None => "" }, if p.until == "over" { "Over" } else { p.until.clone() }], red: if p.until == "over" { .Some(2) } else { .None }, on: p.key() == s.server.open, msg: .ServerPerson(p.key()) }
+    }
+}
+
+/// A place in the rights, and what a change of it is called in the review.
+priv fn right_name(way: bloodql.people.Way, schema: str, table: str) -> str { "${std.text.lower(way.name())} ${if table == "" { "every table in $schema" } else { "$schema.$table" }}" }
+
+/// What waits about one right, if anything does.
+priv fn right_waits(s: State, who: str, name: str) -> Option<bool> {
+    for i in shaped(s) { let c: view bloodql.changes.Change = s.changes[i]; if c.what == .Right && c.table == who && c.name == name { return .Some(c.on) } }
+    .None
+}
+
+priv fn right_change(mut s: State, who: str, name: str, sql: str, on: bool) {
+    for i in shaped(s) { if s.changes[i].what == .Right && s.changes[i].table == who && s.changes[i].name == name { let _ = s.changes.remove(i) catch { _ => return }; return } }
+    s.changes.push(bloodql.changes.Change { connection: connection_id(s), table: who.clone(), what: .Right, name: name.clone(), to: sql.clone(), on })
+}
+
+/// Whether somebody is who this connection signs in as.
+priv fn is_me(s: State, p: bloodql.people.Person) -> bool { match s.current { .Some(c) => p.signs_in && (if c.user == "" { kind_of(s) == .ClickHouse && p.name == "default" } else { c.user == p.name }), .None => false } }
+
+/// Why nothing about people can change here.
+priv fn people_locked(s: State, p: bloodql.people.Person) -> Option<str> {
+    let .Some(c) = s.current else { return .Some("Open a database first") }
+    if c.access == .ReadOnly { return .Some("${read_only(c)}, so nobody's rights can change from here") }
+    if p.fixed { return .Some("${p.name} is written in a settings file of the server, and can only change there") }
+    .None
+}
+
+fn right_schema(s: State) -> str {
+    if s.has.schemas.len() == 0 { return "" }
+    let mine = s.server.schema_of
+    if mine != "" { for one in s.has.schemas { if one == mine { return one.clone() } } }
+    s.has.schemas[0].clone()
+}
+
+priv fn give(mut s: State, table: str, way: bloodql.people.Way) {
+    let .Some(p) = person_open(s) else { return }
+    let .Some(rights) = s.server.rights.clone() else { return }
+    if people_locked(s, p) is .Some(why) { tell(mut s, why); return }
+    let kind = kind_of(s)
+    let schema = right_schema(s)
+    let who = p.key()
+    let name = right_name(way, schema, table)
+    if right_waits(s, who, name) is .None {
+        match bloodql.people.holds(kind, rights, p, schema, table, way) {
+            .Admin => { tell(mut s, "${p.name} is an administrator, who may do everything"); return }
+            .Owner => { tell(mut s, "$table belongs to ${p.name}, who may do everything with it"); return }
+            .Wide => { tell(mut s, "This comes from a right on more than this ${if table == "" { "schema" } else { "table" }}, so it can only be taken away there"); return }
+            .Through(role) => if role == "everybody" { tell(mut s, "Everybody has this right"); return } else { tell(mut s, "This comes from the role $role. Take ${p.name} out of it, or change the role"); return }
+            .Here => right_change(mut s, who, name, bloodql.people.give(kind, who, schema, table, way, false), false)
+            .No => {
+                // A right on a table does nothing in PostgreSQL for somebody who may not enter its schema.
+                if kind == .Postgres && !bloodql.people.enters(rights, p, schema) {
+                    let enter = "use the schema $schema"
+                    if right_waits(s, who, enter) is .None { right_change(mut s, who, enter, bloodql.people.enter(who, schema), true) }
+                }
+                right_change(mut s, who, name, bloodql.people.give(kind, who, schema, table, way, true), true)
+            }
+        }
+        return
+    }
+    right_change(mut s, who, name, "", false)
+}
+
+/// What a click on this page does.
+fn people_do(mut s: State, move what: PeopleDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let kind = kind_of(s)
+    match move what {
+        .Give(table, way) => give(mut s, table, way)
+        .Schema(i) => { if i < s.has.schemas.len() { s.server.schema_of = s.has.schemas[i].clone() }; s.server.seek = "" }
+        .Find(text) => s.server.seek = move text
+        .Join(role) => {
+            let .Some(p) = person_open(s) else { return }
+            if people_locked(s, p) is .Some(why) { tell(mut s, why); return }
+            right_change(mut s, p.key(), "have the rights of $role", bloodql.people.join(kind, p.key(), role, true), true)
+        }
+        .Leave(role) => {
+            let .Some(p) = person_open(s) else { return }
+            if people_locked(s, p) is .Some(why) { tell(mut s, why); return }
+            right_change(mut s, p.key(), "have the rights of $role", bloodql.people.join(kind, p.key(), role, false), false)
+        }
+        .New => {
+            if people_locked(s, bloodql.people.Person { name: "" }) is .Some(why) { tell(mut s, why); return }
+            s.server.open = ""
+            s.server.welcome = .Some(Welcome {})
+            c.after(std.time.Duration { ns: 0 }, .People(.Focus))
+        }
+        .Password => {
+            let .Some(p) = person_open(s) else { return }
+            if people_locked(s, p) is .Some(why) { tell(mut s, why); return }
+            s.server.welcome = .Some(Welcome { of: p.key(), name: p.name.clone() })
+            c.after(std.time.Duration { ns: 0 }, .People(.Focus))
+        }
+        .Focus => if s.server.welcome is .Some(w) {
+            let form = ui.key("root").child("app").child("main").child("content").child("server").child("both").child("details").child("welcome")
+            c.focus(form.child(if w.of == "" { "name" } else { "password" }).child("text"))
+        }
+        .Name(text) => if s.server.welcome is .Some(w) { let n = w.clone(); n.name = move text; n.problem = ""; s.server.welcome = .Some(move n) }
+        .Typed(text) => if s.server.welcome is .Some(w) { let n = w.clone(); n.password = unmask(w.password, text); n.problem = ""; s.server.welcome = .Some(move n) }
+        .Group(on) => if s.server.welcome is .Some(w) { let n = w.clone(); n.group = on; n.problem = ""; s.server.welcome = .Some(move n) }
+        .Make => if s.server.welcome is .Some(w) {
+            let n = w.clone()
+            n.password = made_password()
+            if n.password == "" { return }
+            s.server.welcome = .Some(n.clone())
+            copy_out(mut s, n.password, "Copied a new password")
+        }
+        .Stop => s.server.welcome = .None
+        .Go => {
+            let .Some(w) = s.server.welcome.clone() else { return }
+            let name = std.text.trim(w.name).clone()
+            let problem = if w.of == "" && name == "" { "It needs a name" } else if w.password == "" && !w.group { "It needs a password" } else { "" }
+            if problem != "" { w.problem = move problem; s.server.welcome = .Some(move w); return }
+            let secret = if w.group { "" } else { bloodql.people.sealed(kind, w.password) }
+            let work: Vec<str> = if w.of != "" { [bloodql.people.new_password(kind, w.of, secret)] } else { bloodql.people.create(kind, name, secret) }
+            people_run(mut s, work, if w.of != "" { "${w.name} has a new password" } else { "$name is there now" }, if w.of != "" { w.of.clone() } else if kind == .MySql { "$name@%" } else { name })
+        }
+        .LetIn(on) => {
+            let .Some(p) = person_open(s) else { return }
+            if people_locked(s, p) is .Some(why) { tell(mut s, why); return }
+            people_run(mut s, [bloodql.people.let_in(kind, p.key(), on)], if on { "${p.name} may sign in again" } else { "${p.name} may not sign in any more" }, p.key())
+        }
+        .Remove => {
+            let .Some(p) = person_open(s) else { return }
+            people_run(mut s, [bloodql.people.drop(kind, p)], "Deleted ${p.name}", "")
+        }
+    }
+}
+
+/// Letters that nobody mixes up, enough of them that nobody can guess.
+priv fn made_password() -> str needs { std.sys.Random } {
+    let letters = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let raw = std.sys.Random.bytes(64) catch { _ => return "" }
+    let out = ""
+    // A letter from beyond the last whole round would come up more often than the others.
+    for b in raw { if b.to_u64() < 224 && out.len() < 24 { let i = b.to_u64() % letters.len(); out.push(letters[i..i + 1]) } }
+    out
+}
+
+priv fn people_run(mut s: State, work: [str], said: str, after: str) needs { bloodql.db.Engines } {
+    s.tickets += 1
+    let list: Vec<bloodql.db.Statement> = []
+    for sql in work { if sql != "" { list.push(bloodql.db.Statement.ours(sql)) } }
+    if !bloodql.db.run(s.session, s.tickets, .Plain, 1, list) { return }
+    s.server.ticket = s.tickets
+    s.server.asked = .Changed
+    s.server.told = said.clone()
+    s.server.after = after.clone()
+}
+
+/// Whether it worked. A refusal stays beside the form, where it can be put right.
+fn people_changed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    if done.status != .Ok {
+        let why = sentence(done.failure.message)
+        if s.server.welcome is .Some(w) { let n = w.clone(); n.problem = why; s.server.welcome = .Some(move n) } else { tell(mut s, why) }
+        return
+    }
+    let said = s.server.told.clone()
+    s.server.welcome = .None
+    s.server.rights = .None
+    s.server.open = s.server.after.clone()
+    tell(mut s, said)
+    ask_people(mut s)
+}
+
+/// Whether deleting asks first, which it always does.
+fn people_gate(s: State, what: PeopleDo, msg: Msg) -> Gate {
+    let .Some(c) = s.current else { return .Pass }
+    let strict = c.access == .Name
+    let .Some(p) = person_open(s) else {
+        if what is .Go { if strict { return .Ask { proof: Proof { title: "Change ${c.name}?", about: "A new user will be made.", button: "Create", name: c.name.clone(), then: msg.clone() } } } }
+        return .Pass
+    }
+    match what {
+        .Remove => {
+            if people_locked(s, p) is .Some(why) { return .Refuse { why } }
+            if is_me(s, p) { return .Refuse { why: "You are signed in as ${p.name} here, so somebody else has to delete it" } }
+            .Ask { proof: Proof { title: "Delete ${p.name}?", about: "Whatever signs in with this name stops working. It cannot be undone.", button: "Delete", name: if strict || c.label == .Production { p.name.clone() } else { "" }, then: msg.clone() } }
+        }
+        .LetIn(on) => if !on && is_me(s, p) { .Refuse { why: "You are signed in as ${p.name} here, and would keep yourself out" } } else if on || !(strict || c.label == .Production) || people_locked(s, p) is .Some(_) { .Pass } else { .Ask { proof: Proof { title: "Keep ${p.name} out?", about: "Whatever signs in with this name cannot do so any more. Sessions that are open go on.", button: "Keep out", name: if strict { c.name.clone() } else { "" }, then: msg.clone() } } }
+        .Go => if strict { .Ask { proof: Proof { title: "Change ${c.name}?", about: "${p.name} gets a new password.", button: "Change it", name: c.name.clone(), then: msg.clone() } } } else { .Pass }
+        _ => .Pass
+    }
+}
+
+priv fn person_pane(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let narrow = advice_width(server_room(s).0) == 0.0
+    if s.server.welcome is .Some(form) { welcome_form(s, form, w, narrow, t, mut v); return }
+    let .Some(p) = person_open(s) else { return }
+    let room = w - 36.0
+    let kind = kind_of(s)
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let strong = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let who = p.key()
+    v.scroll("person", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        pane_top(mut v, t, who, narrow, .ServerPerson(who.clone()))
+        let about: Vec<str> = []
+        if p.fixed { about.push("Written in a settings file of the server, so it can only change there.") }
+        if p.admin { about.push("An administrator, who may do everything.") }
+        for one in p.powers { if !p.admin { about.push("$one.") } }
+        if !p.signs_in { about.push(if kind == .Postgres || kind == .ClickHouse { "A role. It cannot sign in, and users can have its rights." } else { "It cannot sign in." }) }
+        if p.until == "over" { about.push("The password is over.") } else if p.until != "" { about.push("The password ends on ${p.until}.") }
+        if about.len() > 0 { prose(mut v, "about", std.text.join(about, " "), room, mid); v.spacer("about-gap", fixed(1.0), fixed(12.0)) }
+        if !p.fixed {
+            v.row("do", ui.Box { h: fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+                if p.signs_in || kind == .Postgres { button(mut v, t, "password", "New password", false, .People(.Password)) }
+                if kind != .ClickHouse { button(mut v, t, "let", if p.signs_in { "Keep out" } else { "Let in" }, false, .People(.LetIn(!p.signs_in))) }
+                button(mut v, t, "remove", "Delete", false, .People(.Remove))
+            }
+            v.spacer("do-gap", fixed(1.0), fixed(14.0))
+        }
+        v.row("groups-head", ui.Box { h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("t", "Roles", strong)
+            if !p.fixed && roles_left(s, p).len() > 0 { v.row("add", ui.Box { w: .Hug, h: fixed(30.0), align: .Center }) { mut v => chooser(mut v, t, "role", "", "Add a role", .PersonRole) } }
+        }
+        let n = 0u64
+        for one in p.groups {
+            let gone = right_waits(s, who, "have the rights of $one") is .Some(_)
+            v.row_at("group", n, ui.Box { h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("t", if gone { "$one, taken away with the next save" } else { one.clone() }, if gone { dim } else { mid })
+                if !p.fixed { word_button(mut v, t, "leave", if gone { "Keep" } else { "Remove" }, .People(.Leave(one.clone()))) }
+            }
+            n += 1
+        }
+        for i in shaped(s) {
+            let c: view bloodql.changes.Change = s.changes[i]
+            if c.what != .Right || c.table != who || !c.on || !std.text.starts_with(c.name, "have the rights of ") { continue }
+            let role = c.name["have the rights of ".len()..c.name.len()].clone()
+            v.row_at("group", n, ui.Box { h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.text("t", "$role, with the next save", dim)
+                word_button(mut v, t, "leave", "Remove", .People(.Join(role)))
+            }
+            n += 1
+        }
+        if n == 0 { v.row("no-groups", ui.Box { h: fixed(26.0), align: .Center }) { mut v => v.text("t", "None", dim) } }
+        v.spacer("groups-gap", fixed(1.0), fixed(14.0))
+        // An administrator has every right there is, and none of them can be taken away one by one.
+        if !p.admin { person_rights(s, p, room, t, mut v) }
+        v.spacer("end", fixed(1.0), fixed(18.0))
+    }
+}
+
+/// Roles somebody could still get.
+fn roles_left(s: State, p: bloodql.people.Person) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(all) = s.server.people else { return out }
+    for one in all {
+        // MySQL has no mark for a role, and a user can stand in for one there and in PostgreSQL.
+        if one.signs_in || one.key() == p.key() || std.Vec.contains(p.groups, one.key()) { continue }
+        if right_waits(s, p.key(), "have the rights of ${one.key()}") is .None { out.push(one.key()) }
+    }
+    out
+}
+
+priv fn person_rights(s: State, p: bloodql.people.Person, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let strong = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let mono = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let sans = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    let clip = v.style(ui.Style { clip_children: true })
+    let kind = kind_of(s)
+    let schema = right_schema(s)
+    let _ = room
+    v.row("rights-head", ui.Box { h: fixed(34.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text("t", "Rights", strong)
+        if s.has.schemas.len() > 1 { chooser(mut v, t, "schema", "", bloodql.grid.start(schema, 24), .PersonSchema) }
+    }
+    let .Some(rights) = s.server.rights else { v.row("wait", ui.Box { h: fixed(26.0), align: .Center }) { mut v => v.text("t", "Looking", dim) }; return }
+    let tables: Vec<str> = []
+    let find = std.text.lower(std.text.trim(s.server.seek)).clone()
+    let count = 0u64
+    for o in s.has.objects { if o.form == .Table && (o.schema == schema || o.schema == "") { count += 1; if find == "" || std.text.contains(std.text.lower(o.name), find) { tables.push(o.name.clone()) } } }
+    if count > 12 {
+        let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.server.seek == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+        let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+        v.row("seek", ui.Box { h: fixed(30.0), align: .Center, style: box }) { mut v => v.field("text", "Find a table", s.server.seek, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .People(.Find(move text)) } }
+        v.spacer("seek-gap", fixed(1.0), fixed(6.0))
+    }
+    v.row("ways", ui.Box { h: fixed(26.0), align: .Center }) { mut v =>
+        v.spacer("push", .Fill, fixed(1.0))
+        for i in 0..4 { v.row_at("way", i, ui.Box { w: fixed(52.0), align: .Center, justify: .Center }) { mut v => v.text("t", bloodql.people.WAYS[i].name(), dim) } }
+    }
+    let shown = std.num.min<u64>(tables.len(), MOST_RIGHTS)
+    for k in 0..shown + 1 {
+        if k == 0 && find != "" { continue }
+        let table = if k == 0 { "" } else { tables[k - 1].clone() }
+        v.row_at("right", k, ui.Box { h: fixed(30.0), align: .Center }) { mut v =>
+            v.row("cut", ui.Box { w: .Fill, h: .Fill, align: .Center, style: clip }) { mut v => v.text("t", if k == 0 { "Every table" } else { table.clone() }, if k == 0 { sans } else { mono }) }
+            for i in 0..4 {
+                let way = bloodql.people.WAYS[i]
+                let has = bloodql.people.holds(kind, rights, p, schema, table, way)
+                let state: u64 = match right_waits(s, p.key(), right_name(way, schema, table)) { .Some(on) => if on { 2 } else { 0 }, .None => match has { .No => 0, .Here | .Owner | .Admin => 2, _ => 1 } }
+                v.row_at("tick", i, ui.Box { w: fixed(52.0), h: .Fill, align: .Center, justify: .Center }) { mut v => tick_box(mut v, t, "${way.name()} ${if table == "" { "every table" } else { table.clone() }}", state, .People(.Give(table.clone(), way))) }
+            }
+        }
+    }
+    if tables.len() > shown { v.row("more", ui.Box { h: fixed(30.0), align: .Center }) { mut v => v.text("t", "and ${tables.len() - shown} more tables", dim) } }
+    if tables.len() == 0 { v.row("no-table", ui.Box { h: fixed(30.0), align: .Center }) { mut v => v.text("t", if find == "" { "There are no tables here" } else { "No table has this name" }, dim) } }
+}
+
+priv fn welcome_form(s: State, f: Welcome, w: f32, narrow: bool, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let _ = w
+    let typed_name = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if f.name == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let typed_word = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if f.password == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    v.col("welcome", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
+        v.col("top", ui.Box { h: .Hug }) { mut v => pane_top(mut v, t, if f.of == "" { "New user" } else { "New password for ${f.name}" }, narrow, .People(.Stop)) }
+        if f.of == "" {
+            two_words(mut v, t, "group", "Signs in", "Only a role", f.group, .People(.Group(false)), .People(.Group(true)))
+            v.row("name", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
+                v.field("text", "Name", f.name, ui.FieldSpec { h: fixed(32.0), style: typed_name }) { move text => .People(.Name(move text)) }
+                v.named("Name")
+                v.on_key(.Enter, ui.Mods {}, .People(.Go))
+                v.on_key(.Escape, ui.Mods {}, .People(.Stop))
+            }
+        }
+        if !f.group {
+            v.row("password", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
+                v.field("text", "Password", dots(f.password), ui.FieldSpec { h: fixed(32.0), style: typed_word }) { move text => .People(.Typed(move text)) }
+                v.named("Password")
+                v.on_key(.Enter, ui.Mods {}, .People(.Go))
+                v.on_key(.Escape, ui.Mods {}, .People(.Stop))
+            }
+        }
+        if f.problem != "" { v.text_box("problem", f.problem, .Fill, .Hug, red) }
+        v.row("do", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+            button(mut v, t, "go", if f.of == "" { "Create" } else { "Change it" }, true, .People(.Go))
+            if !f.group { button(mut v, t, "make", "Make one and copy it", false, .People(.Make)) }
+            button(mut v, t, "stop", "Cancel", false, .People(.Stop))
+        }
+    }
+}

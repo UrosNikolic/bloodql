@@ -1066,7 +1066,7 @@ def large_schema(display, mouse, system, env):
                 shots.append((time.time() - pressed, seen))
             took.append(next(at for at, seen in shots if different(seen, shots[-1][1]) < 0.0015))
         check("MAP-15", "From the press to all of 640 tables, slowest of five", round(max(took) * 1000), 150, "ms")
-        mouse.click(1278, 861)
+        mouse.click(1210, 861)
         time.sleep(0.8)
         mouse.move(700, 20)
         time.sleep(0.2)
@@ -1097,7 +1097,7 @@ def large_schema(display, mouse, system, env):
         # The small map in the corner takes the diagram along, beyond its edge as well.
         display.keys("Escape")
         time.sleep(0.4)
-        mouse.click(1278, 861)
+        mouse.click(1210, 861)
         time.sleep(0.7)
         mouse.move(718, 482)
         for _ in range(4):
@@ -1158,7 +1158,7 @@ def joining_tables(display, mouse, system, env):
     with open(os.path.join(home, "connections.toml"), "w") as f:
         f.write('[[connection]]\nid = "a"\nname = "Stores"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "window_join"\nuser = "postgres"\n')
     # The list has goods, lonely, places and stock, then the other schema with its places.
-    goods, lonely, places, old_places, join = (109, 211), (109, 239), (109, 267), (109, 381), (1021, 73)
+    goods, lonely, places, old_places, join = (109, 211), (109, 239), (109, 267), (109, 381), (1127, 73)
     with Run(display, "--empty") as run:
         time.sleep(0.9)
         mouse.click(*FIRST_SAVED)
@@ -1186,7 +1186,7 @@ def joining_tables(display, mouse, system, env):
         shut = look("join-shut")
         confirm("MAP-18", "Escape closes the join, and the tables stay", blue(shut, 330, 100, 1420, 780) == 0 and shut.area(100, 200, 118, 220) == card.area(100, 200, 118, 220))
         # The button is a little further left now that these are the only tables on screen.
-        for x in range(960, 1100, 20):
+        for x in range(940, 1000, 12):
             click(x, 73, 0.5)
             if blue(display.picture(), 330, 100, 1420, 500) > 40:
                 break
@@ -7415,6 +7415,426 @@ def arranging_tables(display, mouse, system, env):
         confirm("MAP-37", "The app is still there", run.alive())
 
 
+def server_care(display, mouse, system, env):
+    """The Server page and the watching of a table, with controls found by their names."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    base = "window_care"
+    def sql(text, database=base):
+        return lab.psql("pg19", "-tAqc", text, database=database).stdout.strip()
+
+    sql(f"drop database if exists {base} with (force)", "postgres")
+    for who in ("window_ana", "window_staff", "window_new"):
+        sql(f'drop role if exists "{who}"', "postgres")
+    sql(f"create database {base}", "postgres")
+    sql("""create table orders (id bigint generated always as identity primary key, note text);
+        create table small (id int primary key);
+        create index orders_note on orders (note);
+        insert into orders (note) select repeat('x', 200) || i from generate_series(1, 20000) i;
+        delete from orders where id % 2 = 0;
+        create role window_staff; create role window_ana login; analyze;""")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    display.env["PGPASSWORD"] = lab.PASSWORD
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Care"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "{base}"\nuser = "postgres"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def key(name):
+        *held, last = name.split("+")
+        down, up = [x for m in held for x in ("-M", m)], [x for m in held for x in ("-m", m)]
+        subprocess.run(["wtype", "-s", "120", *down, "-k", last, *up, "-s", "120"], env=display.env, check=True)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.15)
+        return False
+
+    def press(name, whole=False):
+        for _ in range(25):
+            for n in tree():
+                if n["role"] in ("button", "check box", "toggle button") and (n["name"] == name if whole else n["name"].startswith(name)):
+                    ear.ask("press", n["key"])
+                    time.sleep(0.5)
+                    return True
+            time.sleep(0.2)
+        print("      there was no", name, "among", words()[-700:])
+        return False
+
+    def sees(text, most=8.0):
+        return until(lambda: text in words(), most)
+
+    nameless = []
+
+    def look(name):
+        nameless.extend(f"{name} {n['role']} {n['box']}" for n in tree() if n["role"] in ("button", "check box", "toggle button", "entry", "password text") and not n["name"].strip())
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"care-{name}.png")], env=display.env)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Care")
+            time.sleep(1.2)
+            # Watching a table.
+            press("orders")
+            sees("20,000", 3)
+            key("ctrl+k")
+            write("watch for")
+            key("Return")
+            time.sleep(2.4)
+            sql("insert into orders (note) values ('first news'), ('second news')")
+            came = until(lambda: "second news" in words(), 7)
+            look("watch")
+            lit = "2 new rows" in words()
+            key("ctrl+k")
+            write("stop watching")
+            key("Return")
+            time.sleep(0.6)
+            sql("insert into orders (note) values ('unseen news')")
+            time.sleep(3.0)
+            confirm("VIGIL-02", "New rows of a watched table come in on top, and nothing comes after it stopped", came and lit and "unseen news" not in words(), str((came, lit)))
+            # Sizes and care.
+            press("Server")
+            time.sleep(0.8)
+            press("Space")
+            confirm("SPACE-03", "Every table is there with its size", sees("orders") and "small" in words())
+            look("space")
+            press("Indexes", True)
+            press("public.orders")
+            confirm("SPACE-03", "An open table tells its indexes and what can be done", sees("orders_note") and "Vacuum" in words(), words()[-600:])
+            look("table")
+            press("Vacuum and analyze", True) if "Vacuum and analyze" in words() else press("Vacuum", True)
+            confirm("SPACE-03", "Vacuum runs in the background and says how long it took", sees(" in ", 10) and until(lambda: sql("select n_dead_tup < 100 from pg_stat_user_tables where relname = 'orders'") == "t", 10), words()[-500:])
+            look("vacuum")
+            before = int(sql("select pg_relation_size('orders')"))
+            press("Rewrite the table", True)
+            asked = sees("Rewrite the table?", 3)
+            look("rewrite")
+            key("Return")
+            time.sleep(0.5)
+            still = int(sql("select pg_relation_size('orders')"))
+            press("Rewrite the table", True)
+            confirm("SPACE-04", "Rewriting asks first and says who waits, and only then makes the table smaller", asked and still == before and until(lambda: int(sql("select pg_relation_size('orders')")) < before * 0.7, 10), str((asked, before, still)))
+            press("Databases", True)
+            confirm("SPACE-03", "Databases lists the others too", sees("postgres", 4) and "This one" in words(), words()[-500:])
+            look("databases")
+            # Users.
+            press("Users")
+            sees("window_ana")
+            look("users")
+            press("window_ana")
+            sees("Read every table")
+            press("Read orders")
+            press("Add a role")
+            look("roles")
+            press("window_staff", False)
+            look("person")
+            waits = sql("select count(*) from information_schema.role_table_grants where grantee = 'window_ana'") == "0"
+            key("ctrl+s")
+            time.sleep(0.8)
+            look("review")
+            told = words()
+            key("ctrl+Return")
+            given = until(lambda: sql("select has_table_privilege('window_ana', 'orders', 'select')") == "t")
+            confirm("PEOPLE-03", "Rights wait in the review and are given with the save", waits and given and "window_ana" in told, str((waits, given, told[-500:])))
+            time.sleep(0.8)
+            look("given")
+            press("New user")
+            time.sleep(0.4)
+            write("window_new")
+            key("Tab")
+            write("a word to try")
+            look("new")
+            key("Return")
+            made = until(lambda: sql("select rolcanlogin from pg_roles where rolname = 'window_new'") == "t")
+            kept = "a word to try" not in words()
+            confirm("PEOPLE-03", "A new user can sign in, and the password is never shown", made and kept, str((made, kept)))
+            time.sleep(0.6)
+            press("Keep out", True)
+            out = until(lambda: sql("select rolcanlogin from pg_roles where rolname = 'window_new'") == "f")
+            look("out")
+            press("Delete", True)
+            asked = sees("Delete window_new?", 3)
+            there = sql("select count(*) from pg_roles where rolname = 'window_new'") == "1"
+            look("delete")
+            press("Delete", True)
+            gone = until(lambda: sql("select count(*) from pg_roles where rolname = 'window_new'") == "0")
+            confirm("PEOPLE-03", "Somebody is kept out at once, and deleting asks first", out and asked and there and gone, str((out, asked, there, gone)))
+            # Settings.
+            press("Server settings")
+            sees("Default")
+            press("All", True)
+            key("ctrl+f")
+            write("work_mem")
+            time.sleep(0.4)
+            press("work_mem")
+            look("settings")
+            confirm("DIALS-03", "A setting tells its value, its default and what it means", sees("Change in a query", 3), words()[-500:])
+            press("Change in a query")
+            time.sleep(0.8)
+            look("query")
+            code = [n["text"] for n in tree() if n["name"].startswith("Query")]
+            confirm("DIALS-03", "Changing one is written as a query and not run", bool(code) and "alter system set work_mem" in code[-1].lower() and "rows" not in words()[-200:], str(code))
+            # Notifications.
+            press("Server")
+            press("Notifications")
+            look("listen-form")
+            at = [n for n in tree() if n["role"] == "entry" and "hannel" in n["name"]]
+            if at:
+                x, y, w, h = at[0]["box"]
+                mouse.click(x + 20, y + h // 2)
+            write("window_news")
+            key("Return")
+            time.sleep(0.8)
+            sql("""select pg_notify('window_news', '{"id": 7}')""")
+            first = sees('"id"', 4) or "id" in words()
+            press("Costliest")
+            sql("select pg_notify('window_news', 'while away')")
+            time.sleep(0.5)
+            press("Notifications")
+            away = sees("while away", 4)
+            look("news")
+            press("Stop")
+            time.sleep(0.4)
+            sql("select pg_notify('window_news', 'too late')")
+            time.sleep(0.8)
+            confirm("NEWS-02", "Notifications come in, go on behind another page, and end when listening stops", first and away and "too late" not in words(), str((first, away)))
+            confirm("READER-01", "Every control on the pages of the server has a name", not nameless, str(nameless[:6]))
+            confirm("RUN-01", "The app is still running after the pages of the server", run.alive())
+    finally:
+        ear.close()
+        sql(f"drop database if exists {base} with (force)", "postgres")
+        for who in ("window_ana", "window_staff", "window_new"):
+            sql(f'drop role if exists "{who}"', "postgres")
+
+
+def by_ear(display, mouse, system, env):
+    """The app without the mouse and without looking, through the same door a screen reader uses."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import reader
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with sqlite3.connect(f"{home}/shop.db") as db:
+        db.executescript("""create table customers (id integer primary key, name text not null);
+            create table orders (id integer primary key, customer_id integer not null references customers (id), status text);
+            create table payments (id integer primary key, order_id integer not null references orders (id));
+            insert into customers values (1, 'Ana'), (2, 'Bo');
+            insert into orders values (1, 1, 'shipped'), (2, 2, 'new'), (3, 1, 'new');
+            insert into payments values (1, 1);""")
+        db.executescript("".join(f"create table spare_{i:02} (id integer primary key);" for i in range(40)))
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{home}/shop.db"\n')
+    with open(f"{home}/settings.toml", "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def key(name):
+        *held, last = name.split("+")
+        down, up = [x for m in held for x in ("-M", m)], [x for m in held for x in ("-m", m)]
+        subprocess.run(["wtype", "-s", "120", *down, "-k", last, *up, "-s", "120"], env=display.env, check=True)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def on():
+        at = [n for n in tree() if "FOCUSED" in n["states"]]
+        return (at[-1]["role"], at[-1]["name"]) if at else ("", "")
+
+    def heard():
+        return [x[3] for x in ear.ask("heard") if "nnounce" in x[0]]
+
+    def press(name):
+        for _ in range(20):
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith(name):
+                    ear.ask("press", n["key"])
+                    time.sleep(0.7)
+                    return True
+            time.sleep(0.2)
+        return False
+
+    def go(name):
+        key("Escape")
+        key("ctrl+k")
+        write(name)
+        key("Return")
+        time.sleep(1.0)
+
+    controls = ("button", "check box", "toggle button", "entry", "password text", "slider")
+    unnamed = []
+
+    def page(name):
+        all_of = [n for n in tree() if n["role"] in controls]
+        unnamed.extend(f"{name} {n['role']} {n['box']}" for n in all_of if not n["name"].strip())
+        return len(all_of)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.5)
+            seen = page("start")
+            # In by keyboard alone.
+            for _ in range(12):
+                key("Tab")
+                if on()[1].startswith("Shop"):
+                    break
+            at = on()
+            key("Return")
+            time.sleep(1.0)
+            names = [n["name"] for n in tree()]
+            confirm("KEYS-02", "Tab reaches a saved database and Enter opens it", at[1].startswith("Shop") and any(n.startswith("orders") for n in names), str(at))
+            # The list of tables.
+            press("customers")
+            stops = []
+            for _ in range(30):
+                key("F6")
+                stops.append(on()[1])
+                if len(stops) > 3 and stops[-1] == stops[0]:
+                    break
+            confirm("KEYS-05", "F6 goes round the parts of the window", 3 <= len(set(stops)) <= 6, str(stops))
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith("customers"):
+                    ear.ask("focus", n["key"])
+            time.sleep(0.3)
+            first = on()[1]
+            key("Down")
+            second = on()[1]
+            key("End")
+            last = on()[1]
+            key("Home")
+            again_ = on()[1]
+            confirm("KEYS-02", "Arrows, End and Home go through the list of tables", first.startswith("customers") and second != first and last not in (first, second) and again_ not in (last, second), str((first, second, last, again_)))
+            # The rows.
+            press("orders")
+            time.sleep(0.6)
+            table = [n for n in tree() if n["name"] == "Rows of orders"]
+            heard()
+            key("Right")
+            key("Right")
+            key("Down")
+            words = heard()
+            confirm("READER-02", "The chosen cell is read with its column and row", len(table) == 1 and "shipped, status, row 1" in words and "new, status, row 2" in words, str(words))
+            key("shift+F10")
+            opened = heard()
+            key("Down")
+            item = heard()
+            key("Escape")
+            after = on()
+            confirm("KEYS-03", "Shift F10 opens the menu of the cell, its lines are read, and Escape goes back to the rows", len(opened) == 1 and len(item) == 1 and after[1] == "Rows of orders", str((opened, item, after)))
+            page("rows")
+            # An edit and the review, by keyboard.
+            write("sent")
+            key("Return")
+            time.sleep(0.4)
+            key("ctrl+s")
+            time.sleep(0.8)
+            asked = heard()
+            inside = set()
+            for _ in range(8):
+                key("Tab")
+                inside.add(on()[1])
+            box = {n["name"] for n in tree() if n["role"] in controls}
+            page("review")
+            confirm("KEYS-04", "Tab stays in an open dialog, which is read when it opens", any("Save 1 edit" in w for w in asked) and "" not in inside and inside <= box and "Save" in inside, str((asked, sorted(inside))))
+            key("ctrl+Return")
+            time.sleep(1.0)
+            with sqlite3.connect(f"{home}/shop.db") as db:
+                kept = db.execute("select status from orders where id = 2").fetchone()[0]
+            confirm("KEYS-02", "A cell is edited, reviewed and saved without the mouse", kept == "sent", kept)
+            # The diagram.
+            press("Schema")
+            time.sleep(0.8)
+            for _ in range(8):
+                if on()[1].startswith("Diagram"):
+                    break
+                key("F6")
+            shown = on()[1]
+            heard()
+            told = []
+            for step in ("Right", "Left", "Left", "Left", "Right", "shift+Down"):
+                key(step)
+                time.sleep(0.3)
+                told += heard()
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "ear-diagram.png")], env=display.env)
+            links = [w for w in told if w.startswith("orders,")]
+            confirm("READER-04", "Arrows go from table to table in the diagram and each is read with its links", shown.startswith("Diagram, 43 tables") and len(links) > 0 and "points at customers" in links[0] and "used by payments" in links[0], str((shown, told[:4])))
+            page("diagram")
+            # The editor.
+            go("New query")
+            ear.ask("heard")
+            write("select id")
+            key("Return")
+            write("from orders")
+            editor = [n for n in tree() if n["name"].startswith("Query, F6")]
+            typed = [x for x in ear.ask("heard") if x[0].startswith("object:text-changed:insert")]
+            # What it offers goes away first, as arrows move through that otherwise.
+            key("Escape")
+            ear.ask("heard")
+            key("Up")
+            time.sleep(0.3)
+            moves = [x[2] for x in ear.ask("heard") if x[0].startswith("object:text-caret-moved")]
+            confirm("READER-03", "The editor is a text field with its text, what is typed and where the caret is", len(editor) == 1 and editor[0]["text"] == "select id\nfrom orders" and "FOCUSED" in editor[0]["states"] and len(typed) > 5 and moves == [9], str((editor[:1], len(typed), moves)))
+            key("ctrl+Return")
+            time.sleep(1.0)
+            fine = heard()
+            key("ctrl+a")
+            write("select nothing_here from orders")
+            key("Escape")
+            heard()
+            key("ctrl+Return")
+            time.sleep(1.0)
+            wrong = heard()
+            confirm("READER-05", "What came of a query is read when it is done", any("3 rows in" in w for w in fine) and any("nothing_here" in w for w in wrong), str((fine, wrong)))
+            page("queries")
+            for name in ("Boards", "Server activity", "Agents"):
+                go(name)
+                seen += page(name)
+            for name in ("Settings", "Add a database", "New table", "Export these rows", "Import a file", "Choose the columns", "Find a value", "Copy tables", "Back up", "Ask the assistant"):
+                if name in ("Export these rows", "Choose the columns", "Import a file"):
+                    key("Escape")
+                    press("Data")
+                go(name)
+                seen += page(name)
+                if name == "Add a database":
+                    press("Set up by hand")
+                    seen += page("the form")
+            confirm("READER-01", "Every control on eighteen pages and dialogs has a name", not unnamed and seen > 150, str(unnamed[:4]) + f" of {seen}")
+            # One reader leaves and another comes.
+            key("Escape")
+            ear.switch(False)
+            time.sleep(0.5)
+            ear.switch(True)
+            time.sleep(0.8)
+            back = len(tree())
+            confirm("READER-06", "A reader that is switched off and on again gets the window again", back > 5 and run.alive(), str(back))
+    finally:
+        ear.close()
+
+
 def comparing_in_the_diagram(display, mouse, system, env):
     """A schema is held against another database and against an earlier day, and the diagram marks what differs."""
 
@@ -8582,6 +9002,8 @@ def main():
         (None, drawing_changes),
         (None, marking_diagrams),
         (None, comparing_in_the_diagram),
+        (None, by_ear),
+        (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
         (None, signing_in),

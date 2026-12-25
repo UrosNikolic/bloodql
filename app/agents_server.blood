@@ -1,0 +1,194 @@
+/// Sizes, care, users and settings of a server for agents. All of it can be read whenever reading is allowed,
+/// and care begins once a person allowed it.
+namespace bloodql.agents
+
+priv fn told_ours(mut s: Server, c: bloodql.connection.Connection, work: [str], most: u64) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let list: Vec<bloodql.db.Statement> = []
+    for sql in work { list.push(bloodql.db.Statement.ours(sql)) }
+    let done = run(mut s, c, .Read, most, list)?
+    let rows: Vec<Vec<Option<str>>> = []
+    for r in 0..done.rows { let row: Vec<Option<str>> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i)) }; rows.push(move row) }
+    bloodql.db.Engines.free(done.handle)
+    rows
+}
+
+priv fn sizes(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let all = bloodql.space.read(c.kind, told_ours(mut s, c, bloodql.space.ask(c.kind), 20_000)?)
+    if c.kind == .MySql { if (try told_ours(mut s, c, [bloodql.space.MYSQL_COPIES], 100)).ok() is .Some(rows) { for w in bloodql.space.read(.MySql, rows).words { all.words.push(w.clone()) } } }
+    let by: bloodql.space.Rank = match std.text.lower(std.text.trim(text_of(args, "by"))) { "" | "size" => .Size, "indexes" => .Indexes, "rows" => .Rows, "loose" => .Loose, _ => fail No { why: "by is one of size, indexes, rows and loose." } }
+    let most = number_of(args, "rows", 20, 200)
+    let out = if all.file is .Some((bytes, empty)) { "The file has ${bloodql.size_text(bytes)}, ${bloodql.size_text(empty)} of it empty.\n" } else { "" }
+    for w in all.words { out.push("${w.text}.\n") }
+    let order = bloodql.space.ranked(all.tables, by, text_of(args, "find"))
+    out.push("${bloodql.how_many(order.len(), "table", "tables")}, ${bloodql.size_text(bloodql.space.total(all.tables))} together.\n")
+    let n = 0u64
+    for i in order {
+        if n >= most || out.len() > MOST_TEXT { break }
+        n += 1
+        let r: view bloodql.space.Room = all.tables[i]
+        out.push("${r.key()}, ${bloodql.size_text(r.all())}, ${bloodql.size_text(r.indexes)} of it indexes")
+        if r.rows is .Some(k) { out.push(", about ${bloodql.data.grouped(k)} rows") }
+        if r.loose is .Some(k) { out.push(match c.kind { .MySql => ", ${bloodql.size_text(k)} empty", .ClickHouse => ", ${bloodql.data.grouped(k)} parts", _ => ", ${bloodql.data.grouped(k)} dead rows" }) }
+        if c.kind == .Postgres { out.push(match r.cleaned { .Some(x) => ", vacuumed ${bloodql.space.ago(x)}", .None => ", never vacuumed" }) }
+        out.push("\n")
+    }
+    if all.places.len() > 1 {
+        out.push("\nDatabases on this server\n")
+        for p in all.places { out.push("${p.name}${match p.bytes { .Some(b) => ", ${bloodql.size_text(b)}", .None => "" }}\n") }
+    }
+    out
+}
+
+/// The name and schema of a table the way the lists of sizes have them.
+priv fn sized_table(all: bloodql.space.Space, name: str) -> Option<bloodql.space.Room> {
+    for r in all.tables { if r.key() == name { return .Some(r.clone()) } }
+    let found = Option<bloodql.space.Room>.None
+    for r in all.tables { if r.name == name { if found is .Some(_) { return .None }; found = .Some(r.clone()) } }
+    found
+}
+
+priv fn maintain(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let c = readable(s, args)?
+    if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
+    if c.access == .ReadOnly { fail No { why: "${c.name} is set to never change. The person can change that in the settings of the connection." } }
+    let name = std.text.trim(text_of(args, "table")).clone()
+    let path = ""
+    if name != "" {
+        let .Some(r) = sized_table(bloodql.space.read(c.kind, told_ours(mut s, c, bloodql.space.ask(c.kind), 20_000)?), name) else { fail No { why: "There is no single table called $name. get_sizes lists them, with their schema where there is one." } }
+        path = bloodql.care_path(c.kind, r)
+    }
+    let key = std.text.lower(std.text.trim(text_of(args, "action"))).clone()
+    let .Some(one) = bloodql.care.find(c.kind, path, key) else {
+        let can: Vec<str> = []
+        for x in bloodql.care.list(c.kind, path) { can.push("${x.key}, which is ${std.text.lower(x.name)}") }
+        fail No { why: if can.len() == 0 { "Nothing can be done with the whole database here. Name a table." } else { "action is one of ${std.text.join(can, "; ")}." } }
+    }
+    let r = request(s, args)?
+    r.connection = c.id.clone()
+    r.wants = "${std.text.lower(one.name)}${if name == "" { " in ${c.name}" } else { ", $name" }}"
+    r.settings = "${one.about}\n${one.locks}"
+    r.changes.push(bloodql.requests.Change { sql: one.sql.clone(), rows: .None })
+    allowed(s, r)?
+    let session = own_session(c)
+    s.ticket += 1
+    if !bloodql.db.run(session, s.ticket, .Plain, 1000, [bloodql.db.Statement.of(one.sql)]) { bloodql.db.Engines.close(session); fail No { why: "The database could not be reached." } }
+    let raw = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
+    let done = settled(mut s, c, session, move raw, "This took longer than ten minutes and was stopped.") catch { No { why } => { bloodql.db.Engines.close(session); noted(mut s, c, one.sql, 0, 0, false, false); fail No { why: why.clone() } } }
+    let rows: Vec<Vec<Option<str>>> = []
+    for k in 0..std.num.min<u64>(done.rows, 200) { let row: Vec<Option<str>> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, k, i)) }; rows.push(move row) }
+    let micros = done.micros
+    bloodql.db.Engines.free(done.handle)
+    bloodql.db.Engines.close(session)
+    let (said, bad) = bloodql.care.outcome(c.kind, one.key, rows)
+    noted(mut s, c, one.sql, micros, 0, !bad, false)
+    if bad { fail No { why: said } }
+    "${if said == "" { "Done" } else { said }} in ${bloodql.took_long(micros)}."
+}
+
+priv fn users(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    if c.kind == .Sqlite { return "SQLite is a file, so whoever may open the file may do everything with it." }
+    let all = bloodql.people.read_people(told_ours(mut s, c, [bloodql.people.everybody(c.kind)], 10_000)?)
+    let name = std.text.trim(text_of(args, "user")).clone()
+    let out = ""
+    if name == "" {
+        for p in all {
+            out.push("${p.key()}, ${if p.signs_in { "user" } else { "role" }}")
+            if p.admin { out.push(", administrator") }
+            if p.groups.len() > 0 { out.push(", in ${std.text.join(p.groups, " and ")}") }
+            if p.until == "over" { out.push(", password is over") } else if p.until != "" { out.push(", password ends ${p.until}") }
+            out.push("\n")
+        }
+        return out
+    }
+    let found = Option<bloodql.people.Person>.None
+    for p in all { if p.key() == name || p.name == name && found is .None { found = .Some(p.clone()) } }
+    let .Some(p) = found else { fail No { why: "There is no user called $name. Leave user out for the list." } }
+    if p.admin { out.push("${p.key()} is an administrator, who may do everything.\n") }
+    let has = bloodql.people.read_rights(told_ours(mut s, c, [bloodql.people.rights(c.kind, bloodql.people.circle(all, p.key()))], 100_000)?)
+    // One line for each place, with everything that may be done there.
+    let lines: Vec<(str, str)> = []
+    for r in has {
+        if r.way == .Enter { continue }
+        let place = "${if r.schema == "" { "everything" } else if r.table == "" { "all of ${r.schema}" } else { "${r.schema}.${r.table}" }}${if r.who == p.key() { if r.owner { ", as its owner" } else { "" } } else if r.who == "everybody" { ", as everybody" } else { ", through ${r.who}" }}"
+        let known = false
+        for i in 0..lines.len() { if lines[i].0 == place { lines[i].1.push(", ${std.text.lower(r.way.name())}"); known = true } }
+        if !known { lines.push((place, std.text.lower(r.way.name()))) }
+    }
+    if lines.len() == 0 && !p.admin { return "${p.key()} has no rights on any table." }
+    let n = 0u64
+    for (place, ways) in lines { if out.len() > MOST_TEXT { out.push("and ${lines.len() - n} more\n"); break }; n += 1; out.push("$ways on $place\n") }
+    out
+}
+
+priv fn server_settings(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let all = bloodql.dials.read(c.kind, told_ours(mut s, c, [bloodql.dials.ask(c.kind)], 10_000)?)
+    let find = text_of(args, "find")
+    let order = bloodql.dials.shown(all, find, c.kind == .Sqlite)
+    if order.len() == 0 { return if find == "" { "Everything is as it came. Say with find what to look for." } else { "No setting has these words." } }
+    let out = if find == "" && c.kind != .Sqlite { "${order.len()} of ${all.len()} settings are not as they came.\n" } else { "" }
+    let n = 0u64
+    for i in order {
+        if n >= 60 || out.len() > MOST_TEXT { out.push("and ${order.len() - n} more\n"); break }
+        n += 1
+        let d: view bloodql.dials.Dial = all[i]
+        out.push("${d.name} = ${d.value}${match d.usual { .Some(x) => if x == d.value { ", the default" } else { ", ${if x == "" { "empty" } else { x.clone() }} by default" }, .None => "" }}. ${d.about}${if d.when == "" { "" } else { " ${d.when}" }}${if d.waits { " The new value waits for a restart." } else { "" }}\n")
+    }
+    out
+}
+
+test "SPACE-05 agents read sizes and settings, and care waits for the person" {
+    provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Random.Fixed } {
+        let folder = "/tmp/bloodql-agents-server-${std.sys.Clock.now()}"
+        bloodql.store.make_folder(folder)
+        let file = "$folder/shop.db"
+        std.sys.Fs.write_atomic(file, "") catch { _ => { assert false } }
+        let session = bloodql.db.Engines.open(1, file, "", "", "", "")
+        assert bloodql.db.run(session, 1, .Plain, 1, [bloodql.db.Statement.of("create table orders (id integer primary key, note text)"), bloodql.db.Statement.of("create index by_note on orders (note)"), bloodql.db.Statement.of("insert into orders (note) values ('one'), ('two')")])
+        assert bloodql.db.wait_for(session, 1, 5000).status == .Ok
+        bloodql.db.Engines.close(session)
+        std.sys.Fs.write_atomic("$folder/connections.toml", "[[connection]]\nid = \"a\"\nname = \"Shop\"\nengine = \"sqlite\"\nlabel = \"local\"\nchanges = \"ask\"\nagents = \"ask\"\nfile = \"$file\"\n") catch { _ => { assert false } }
+        let s = Server { folder: folder.clone() }
+        let sizes = tried(mut s, "get_sizes", "{\"connection\":\"Shop\"}")
+        assert std.text.contains(sizes, "orders, 8 KB, 4 KB of it indexes")
+        assert std.text.contains(tried(mut s, "get_server_settings", "{\"connection\":\"Shop\",\"find\":\"journal\"}"), "journal_mode = delete")
+        assert std.text.contains(tried(mut s, "get_users", "{\"connection\":\"Shop\"}"), "whoever may open the file")
+        // It is not open, so nobody could allow it, and what is not there is told before anybody is asked.
+        assert std.text.contains(tried(mut s, "maintain", "{\"connection\":\"Shop\",\"table\":\"orders\",\"action\":\"analyze\",\"reason\":\"x\"}"), "BloodQL is not open")
+        assert std.text.contains(tried(mut s, "maintain", "{\"connection\":\"Shop\",\"table\":\"orders\",\"action\":\"drop\",\"reason\":\"x\"}"), "action is one of analyze")
+        assert std.text.contains(tried(mut s, "maintain", "{\"connection\":\"Shop\",\"table\":\"nothing\",\"action\":\"analyze\",\"reason\":\"x\"}"), "no single table called nothing")
+        for name in ["shop.db", "connections.toml"] { std.sys.Fs.remove("$folder/$name") catch { _ => () } }
+    }
+}
+
+/// Listens for a while and tells what came.
+priv fn notifications(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    if c.kind != .Postgres { fail No { why: "Only PostgreSQL sends notifications." } }
+    if c.single { fail No { why: "This needs a second session, and ${c.name} allows only one." } }
+    let work: Vec<bloodql.db.Statement> = []
+    for one in std.text.split(text_of(args, "channels"), ",") { let name = std.text.trim(one); if name != "" { work.push(bloodql.db.Statement.ours("listen ${bloodql.catalog.name_in(.Postgres, name)}")) } }
+    if work.len() == 0 { fail No { why: "Name at least one channel." } }
+    let seconds = std.num.max<u64>(number_of(args, "seconds", 20, 120), 1)
+    let session = own_session(c)
+    bloodql.db.Engines.listen(session, 1)
+    s.ticket += 1
+    let ticket = s.ticket
+    if !bloodql.db.run(session, ticket, .Hear, 1, work) { bloodql.db.Engines.close(session); fail No { why: "The database could not be reached." } }
+    // It ends by itself only when something is wrong, and otherwise after the time that was asked for.
+    let raw = bloodql.db.wait_for(session, ticket, seconds * 1000)
+    let heard = bloodql.db.said(session)
+    let (status, why) = (raw.status, raw.failure.message.clone())
+    bloodql.db.Engines.free(raw.handle)
+    bloodql.db.Engines.close(session)
+    if status == .Lost || status == .Error { fail No { why: if why == "" { "The connection was lost." } else { why } } }
+    let out = ""
+    for one in heard {
+        if out.len() > MOST_TEXT { out.push("and more\n"); break }
+        let p = std.text.split(one.text, "\u{1f}")
+        if p.len() < 3 { out.push("${one.text}\n") } else { out.push("${p[0]}, from session ${p[1]}: ${one.text[p[0].len() + p[1].len() + 2..one.text.len()]}\n") }
+    }
+    if out == "" { "Nothing came in ${bloodql.how_many(seconds, "second", "seconds")}." } else { out }
+}

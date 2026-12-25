@@ -13,7 +13,9 @@ enum { BQL_READ_ONLY = 1u, BQL_ALL_OR_NOTHING = 2u, BQL_REBUILD = 4u, BQL_EACH =
        // The app wrote these statements itself, to see what there is. They read no rows of a person.
        BQL_OURS = 64u,
        // The app asks for statements of other people, whose texts are left out when personal data is hidden.
-       BQL_LOOKS = 128u };
+       BQL_LOOKS = 128u,
+       // Runs the statements and then tells of every notification until somebody stops it. Only for PostgreSQL.
+       BQL_HEAR = 256u };
 enum { BQL_OK = 0u, BQL_ERROR = 1u, BQL_CANCELLED = 2u, BQL_LOST = 3u };
 
 typedef struct {

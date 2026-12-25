@@ -9080,6 +9080,70 @@ def reading_the_help(display, mouse, system, env):
         confirm("HELP-04", "The app is still there", run.alive())
 
 
+def opening_from_a_terminal(display, mouse, system, env):
+    """What `bloodql` opens when a file or an address stands behind it, and what it prints without a window."""
+    import sqlite3
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    folder = os.path.join(display.folder, "files")
+    os.makedirs(folder, exist_ok=True)
+    with sqlite3.connect(f"{folder}/my shop.db") as db:
+        db.executescript("create table orders (id integer primary key, total int); insert into orders values (1, 10), (2, 25);")
+    db.close()
+    with open(f"{folder}/late.sql", "w") as f:
+        f.write("select id, total from orders where total > :least")
+    with open(f"{folder}/plan.dbml", "w") as f:
+        f.write("Table people {\n  id int [pk]\n}\nTable visits {\n  id int [pk]\n  person_id int [ref: > people.id]\n}\n")
+    env = {**display.env, "WAYLAND_DEBUG": "client", "PWD": folder}
+    saved = lambda: open(f"{home}/connections.toml").read() if os.path.exists(f"{home}/connections.toml") else ""
+
+    def look(name):
+        time.sleep(0.3)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def said(*words):
+        done = subprocess.run([APP, *words], env={**display.env, "PWD": folder}, cwd=folder, capture_output=True, text=True, timeout=20)
+        return done.returncode, done.stdout, done.stderr
+
+    for turn in ("first", "second"):
+        with Run(display, "my shop.db", env=env) as run:
+            time.sleep(1.6)
+            look("terminal-shop-" + turn)
+            reads = [os.readlink(f"/proc/{run.process.pid}/fd/{n}") for n in os.listdir(f"/proc/{run.process.pid}/fd") if os.path.exists(f"/proc/{run.process.pid}/fd/{n}")]
+            confirm("CALL-05", f"A SQLite file opens the {turn} time", f"{folder}/my shop.db" in reads and run.alive())
+    confirm("CALL-05", "And it is in the list once", saved().count("[[connection]]") == 1 and "my shop" in saved(), saved())
+    with Run(display, "late.sql", env=env) as run:
+        time.sleep(1.8)
+        look("terminal-sql")
+        names = [f for _, _, files in os.walk(f"{home}/queries") for f in files]
+        confirm("CALL-05", "A file of SQL is a query with its name", any(f.startswith("late") for f in names), names)
+    with Run(display, "plan.dbml", env=env) as run:
+        time.sleep(1.8)
+        look("terminal-plan")
+        confirm("CALL-05", "A schema from a file is drawn", run.alive())
+    with Run(display, "postgres://ana@db.example.com/shop", env=env) as run:
+        time.sleep(1.4)
+        form = look("terminal-address")
+        display.keys("Escape")
+        time.sleep(0.4)
+        confirm("CALL-05", "An address is in the form of a new connection", form.area(400, 200, 1040, 700) != look("terminal-address-after").area(400, 200, 1040, 700) and saved().count("[[connection]]") == 1)
+    code, _, why = said("nothing.db")
+    confirm("CALL-04", "A file that is not there opens no window", code == 2 and "There is no file called nothing.db" in why, why)
+    code, out, _ = said("--help")
+    confirm("CALL-04", "It says what it understands", code == 0 and "bloodql query" in out)
+    code, _, why = said("query", "late", "--set", "least=20")
+    confirm("CALL-03", "A terminal gets nothing before that is allowed", code == 1 and "does not let a terminal in" in why, why)
+    with open(f"{home}/connections.toml", "a") as f:
+        f.write("terminal = true\n")
+    code, out, why = said("query", "late", "--set", "least=20", "--as", "csv")
+    confirm("CALL-03", "And its rows afterwards", code == 0 and out == "id,total\n2,25\n", out + why)
+    history = "".join(open(os.path.join(home, f)).read() for f in os.listdir(home) if f.startswith("history"))
+    confirm("CALL-03", "The history says that it was a terminal", "terminal" in history, history[-300:])
+
+
 def boards_of_a_connection(display, mouse, system, env):
     """A board belongs to a connection, and switching the connection switches the boards."""
     import sqlite3
@@ -9602,6 +9666,13 @@ def starts(display, count, before=lambda: None):
             until = time.time() + 5
             while not run.frames() and time.time() < until:
                 time.sleep(0.05)
+            if not run.frames():
+                # What it said is worth more than the number, and everything else still has to be checked.
+                with open(run.path, errors="replace") as f:
+                    said = [line for line in f.read().splitlines() if " -> " not in line and "wl_" not in line]
+                print(f"      no picture after 5 s, and the program {'runs' if run.process.poll() is None else 'ended with ' + str(run.process.poll())}. {' '.join(said[-6:])[:600]}", flush=True)
+                out.append(5000.0)
+                continue
             out.append(run.frames()[0])
     return sorted(out)
 
@@ -9791,6 +9862,7 @@ def main():
         (None, going_through_pages),
         (None, from_cell_and_mistakes),
         (None, reading_the_help),
+        (None, opening_from_a_terminal),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),
         (None, hunting),

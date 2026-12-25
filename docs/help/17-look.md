@@ -15,6 +15,10 @@ Settings under Look has over 40 themes. Pick three colours and get your own, or 
 
 Shortcuts in Settings lists every command. Press the keys you want, and if something else has them already you see what it is.
 
+## From a terminal
+
+The app opens files and prints saved queries there too. It has a page of its own.
+
 ## Files
 
 All of it lives in `~/.config/bloodql` as plain text. Copy the folder to another computer and it looks the same there. Passwords are not in it.

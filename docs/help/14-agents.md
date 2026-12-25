@@ -17,6 +17,10 @@ When an agent wants to change something, you see the SQL and how many rows it to
 
 Agents can do what you can do in the window. Everything they did is listed under Agents.
 
+## Agents that need an address
+
+`bloodql mcp --http` listens on this computer only and says what to enter.
+
 ## Hidden data
 
 What is hidden from the screen as personal is hidden from agents too.

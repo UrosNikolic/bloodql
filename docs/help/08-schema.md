@@ -6,6 +6,8 @@ The Schema screen draws every table and link. Drag to move around, turn the whee
 - Click a line to see what a delete would do
 - Select tables and choose Join them to get the join as SQL
 - Keep an arrangement as a view of its own
+- Put tables into groups with a colour, and leave notes beside them
+- Colour the tables by size, by activity or by unused indexes
 
 ## Change it in the picture
 

@@ -12,8 +12,16 @@ The Network page of a connection goes through SSH, with one or more servers on t
 
 ## Passwords
 
-They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects.
+They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects. A password can also come from a command, which fits 1Password, Bitwarden, Vault and AWS.
 
 ## Certificates
 
 The Certificates page says how strict to be. The strictest choice checks who the server is, and a connection that is refused says why.
+
+## For every session
+
+A connection can run SQL right after connecting, such as `set search_path = sales`. It can stop reading after a time you choose, disconnect when nobody uses it, and get by with a single session where a server allows no more.
+
+## Keep them apart
+
+A name, a label, a colour, a folder and even a theme of its own make it plain which database is open. Copy link in its menu gives you the address without the password, and Export the connections writes all of them to a file, also without passwords.

@@ -1,7 +1,9 @@
 // Turns the marks of a board into a PNG without a window, so agents can look at what they made and boards
 // can be saved as pictures. Letters come from the fonts of the app, read here as plain TrueType.
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include "pack.h"
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,6 +27,9 @@ typedef struct {
     uint8_t *rgb;
     // How much each pixel changes the cover of those right of it, for one shape at a time.
     float *cover;
+    // The stretches of each row that a shape touched, at most two. A line that turns twice crosses a row in two
+    // places far apart, and nothing between them needs a look.
+    struct Touched { int from[2], to[2]; } *touched;
     float x0, y0, x1, y1;
     // Where the tile lies, in pixels. Nothing is drawn outside of it.
     float left, top;
@@ -37,6 +42,21 @@ static uint8_t *made;
 static size_t made_len;
 
 // ---- Shapes ----
+
+static const struct Touched untouched = {{INT_MAX, INT_MAX}, {-1, -1}};
+
+static void touch(struct Touched *t, int from, int to) {
+    for (int i = 0; i < 2; i++) {
+        if (t->to[i] >= 0 && (from > t->to[i] + 64 || to < t->from[i] - 64)) continue;
+        if (from < t->from[i]) t->from[i] = from;
+        if (to > t->to[i]) t->to[i] = to;
+        return;
+    }
+    // A third place joins the nearer one.
+    int i = (from > t->to[0] ? from - t->to[0] : t->from[0] - to) <= (from > t->to[1] ? from - t->to[1] : t->from[1] - to) ? 0 : 1;
+    if (from < t->from[i]) t->from[i] = from;
+    if (to > t->to[i]) t->to[i] = to;
+}
 
 static void edge(Canvas *c, float ax, float ay, float bx, float by) {
     if (!isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by)) return;
@@ -63,6 +83,8 @@ static void edge(Canvas *c, float ax, float ay, float bx, float by) {
         float a = fminf(fmaxf(fminf(x, next), 0), (float)c->w), b = fminf(fmaxf(fmaxf(x, next), 0), (float)c->w);
         x = next;
         int ai = (int)a, bi = (int)ceilf(b);
+        int far = bi > ai + 1 ? bi : ai + 1;
+        touch(&c->touched[y], ai, far);
         if (bi <= ai + 1) {
             float middle = 0.5f * (a + b) - (float)ai;
             row[ai] += d - d * middle;
@@ -88,22 +110,31 @@ static void start(Canvas *c) { c->x0 = c->y0 = 1e30f, c->x1 = c->y1 = -1e30f; }
 
 static void fill(Canvas *c, uint32_t color) {
     if (c->x1 < c->x0) return;
-    int x0 = (int)fmaxf(0, floorf(c->x0)), x1 = (int)fminf((float)c->w, ceilf(c->x1) + 1);
     int y0 = (int)fmaxf(0, floorf(c->y0)), y1 = (int)fminf((float)c->h, ceilf(c->y1) + 1);
     float r = (float)(color >> 16 & 255), g = (float)(color >> 8 & 255), b = (float)(color & 255);
     for (int y = y0; y < y1; y++) {
         float *row = c->cover + (size_t)y * (size_t)(c->w + 2), sum = 0;
-        uint8_t *to = c->rgb + ((size_t)y * (size_t)c->w + (size_t)x0) * 3;
+        struct Touched t = c->touched[y];
+        c->touched[y] = untouched;
+        if (t.to[0] < 0) continue;
+        if (t.to[1] >= 0 && t.from[1] < t.from[0]) t = (struct Touched){{t.from[1], t.from[0]}, {t.to[1], t.to[0]}};
         bool shown = y >= c->clip[1] && y < c->clip[3];
-        for (int x = x0; x < x1; x++, to += 3) {
-            sum += row[x];
-            float a = fminf(fabsf(sum), 1);
-            if (a < 0.004f || !shown || x < c->clip[0] || x >= c->clip[2]) continue;
-            to[0] = (uint8_t)((float)to[0] + (r - (float)to[0]) * a + 0.5f);
-            to[1] = (uint8_t)((float)to[1] + (g - (float)to[1]) * a + 0.5f);
-            to[2] = (uint8_t)((float)to[2] + (b - (float)to[2]) * a + 0.5f);
+        int x = t.from[0];
+        for (int i = 0; i < 2 && t.to[i] >= 0; i++) {
+            // Between two stretches the cover stays as it is, so it is either nothing or the inside of a shape.
+            if (t.from[i] > x && fabsf(sum) < 0.004f) x = t.from[i];
+            int end = t.to[i] + 1, stop = end < c->w ? end : c->w;
+            uint8_t *to = c->rgb + ((size_t)y * (size_t)c->w + (size_t)x) * 3;
+            for (; x < stop; x++, to += 3) {
+                sum += row[x];
+                float a = fminf(fabsf(sum), 1);
+                if (a < 0.004f || !shown || x < c->clip[0] || x >= c->clip[2]) continue;
+                to[0] = (uint8_t)((float)to[0] + (r - (float)to[0]) * a + 0.5f);
+                to[1] = (uint8_t)((float)to[1] + (g - (float)to[1]) * a + 0.5f);
+                to[2] = (uint8_t)((float)to[2] + (b - (float)to[2]) * a + 0.5f);
+            }
+            memset(row + t.from[i], 0, (size_t)(end - t.from[i]) * sizeof *row);
         }
-        memset(row + x0, 0, (size_t)(c->w + 2 - x0) * sizeof *row);
     }
 }
 
@@ -414,7 +445,12 @@ static void squeeze(Out *o, const uint8_t *in, size_t n) {
     if (o->held) bits(o, 0, 8 - o->held);
     free(seen);
     uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < n; i++) { a = (a + in[i]) % 65521, b = (b + a) % 65521; }
+    // As many as fit before a number overflows, and then one division for all of them.
+    for (size_t i = 0; i < n;) {
+        size_t stop = n - i > 5552 ? i + 5552 : n;
+        for (; i < stop; i++) a += in[i], b += a;
+        a %= 65521, b %= 65521;
+    }
     put32(o, b << 16 | a);
 }
 
@@ -423,12 +459,7 @@ static void chunk(Out *o, const char *name, const uint8_t *data, size_t n) {
     size_t from = o->len;
     for (int i = 0; i < 4; i++) put(o, (uint8_t)name[i]);
     for (size_t i = 0; i < n; i++) put(o, data[i]);
-    uint32_t crc = ~0u;
-    for (size_t i = from; i < o->len; i++) {
-        crc ^= o->data[i];
-        for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0);
-    }
-    put32(o, ~crc);
+    put32(o, o->full ? 0 : crc32_more(0, o->data + from, o->len - from));
 }
 
 static bool png(Canvas *c) {
@@ -497,11 +528,13 @@ int64_t bql_picture(const uint8_t *data, size_t len, const uint8_t *fonts, size_
     c.clip[2] = c.w, c.clip[3] = c.h;
     c.rgb = malloc((size_t)c.w * (size_t)c.h * 3);
     c.cover = calloc((size_t)(c.w + 2) * (size_t)c.h, sizeof *c.cover);
+    c.touched = malloc((size_t)c.h * sizeof *c.touched);
     int64_t out = -1;
     float *p = NULL;
     size_t room = 0;
     pthread_mutex_lock(&one_at_a_time);
-    if (!c.rgb || !c.cover) goto end;
+    if (!c.rgb || !c.cover || !c.touched) goto end;
+    for (int y = 0; y < c.h; y++) c.touched[y] = untouched;
     for (size_t i = 0; i < (size_t)c.w * (size_t)c.h; i++) c.rgb[i * 3] = (uint8_t)(bg >> 16), c.rgb[i * 3 + 1] = (uint8_t)(bg >> 8), c.rgb[i * 3 + 2] = (uint8_t)bg;
     const float k = c.scale;
     while (in.at < in.end && !in.bad) {
@@ -555,7 +588,7 @@ int64_t bql_picture(const uint8_t *data, size_t len, const uint8_t *fonts, size_
     if (!in.bad && png(&c)) out = (int64_t)made_len;
 end:
     pthread_mutex_unlock(&one_at_a_time);
-    free(p), free(c.rgb), free(c.cover);
+    free(p), free(c.rgb), free(c.cover), free(c.touched);
     return out;
 }
 

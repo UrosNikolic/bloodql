@@ -1,0 +1,398 @@
+/// Schemas as DBML, a plain text that many tools for diagrams read and write.
+namespace bloodql.dbml
+
+pub struct Wrong { pub line: u64, pub why: str }
+
+/// A name between quotes. DBML has no other way to keep spaces, dots and capital letters.
+priv fn quoted(name: str) -> str { "\"${std.text.replace(std.text.replace(name, "\\", "\\\\"), "\"", "\\\"")}\"" }
+
+priv fn plain(name: str) -> bool {
+    if name == "" || name.byte(0) >= '0' && name.byte(0) <= '9' { return false }
+    for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { return false } }
+    true
+}
+
+priv fn easy(name: str) -> str { if plain(name) { name.clone() } else { quoted(name) } }
+
+priv fn called(n: bloodql.diagram.Node) -> str { if n.schema == "" { easy(n.name) } else { "${easy(n.schema)}.${easy(n.name)}" } }
+
+/// Everything the diagram knows, with links over several columns kept together.
+pub fn write(d: bloodql.diagram.Diagram) -> str {
+    let out = ""
+    for n in d.nodes {
+        if out != "" { out.push("\n") }
+        out.push("Table ${called(n)} {\n")
+        let keys: Vec<str> = []
+        for f in n.fields { if f.primary { keys.push(easy(f.name)) } }
+        for f in n.fields {
+            let marks: Vec<str> = []
+            if f.primary && keys.len() == 1 { marks.push("pk") }
+            if !f.nullable && !(f.primary && keys.len() == 1) { marks.push("not null") }
+            if f.unique && !f.primary { marks.push("unique") }
+            let kind = if f.kind == "" { "unknown" } else { f.kind.clone() }
+            out.push("  ${easy(f.name)} ${easy(kind)}${if marks.len() == 0 { "" } else { " [${std.text.join(marks, ", ")}]" }}\n")
+        }
+        if keys.len() > 1 { out.push("\n  indexes {\n    (${std.text.join(keys, ", ")}) [pk]\n  }\n") }
+        out.push("}\n")
+    }
+    let first = true
+    for i in 0..d.links.len() {
+        let all = bloodql.diagram.together(d, i)
+        if all[0] != i { continue }
+        let l = d.links[i]
+        let mine: Vec<str> = []
+        let theirs: Vec<str> = []
+        let whole = true
+        for k in all {
+            let o = d.links[k]
+            if o.field == bloodql.diagram.NO_FIELD || o.target == bloodql.diagram.NO_FIELD { whole = false; continue }
+            mine.push(easy(d.nodes[o.from].fields[o.field].name))
+            theirs.push(easy(d.nodes[o.to].fields[o.target].name))
+        }
+        if !whole { continue }
+        if first { out.push("\n"); first = false }
+        out.push("Ref: ${called(d.nodes[l.from])}.${group(mine)} > ${called(d.nodes[l.to])}.${group(theirs)}\n")
+    }
+    out
+}
+
+priv fn group(names: Vec<str>) -> str { if names.len() == 1 { names[0].clone() } else { "(${std.text.join(names, ", ")})" } }
+
+/// A word, a sign, or a text between quotes, and the line it is on.
+pub struct Word { text: str, name: bool = false, note: bool = false, line: u64 = 1, tight: bool = false }
+
+priv fn words(text: str) -> Vec<Word> fails { Wrong } {
+    let out: Vec<Word> = []
+    let i = 0u64
+    let line = 1u64
+    let end = text.len()
+    let tight = false
+    while i < end {
+        let b = text.byte(i)
+        if b == '\n' { line += 1; i += 1; tight = false; continue }
+        if b == ' ' || b == '\t' || b == '\r' { i += 1; tight = false; continue }
+        if b == '/' && i + 1 < end && text.byte(i + 1) == '/' { while i < end && text.byte(i) != '\n' { i += 1 }; continue }
+        if b == '/' && i + 1 < end && text.byte(i + 1) == '*' {
+            let from = line
+            i += 2
+            while i + 1 < end && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { if text.byte(i) == '\n' { line += 1 }; i += 1 }
+            if i + 1 >= end { fail Wrong { line: from, why: "This comment has no end." } }
+            i += 2
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            let long = b == '\'' && i + 2 < end && text.byte(i + 1) == '\'' && text.byte(i + 2) == '\''
+            let from = line
+            let said = ""
+            i += if long { 3 } else { 1 }
+            let start = i
+            loop {
+                if i >= end { fail Wrong { line: from, why: "This text has no closing quote." } }
+                let c = text.byte(i)
+                if c == '\\' && i + 1 < end {
+                    said.push(text[start..i])
+                    let next = text.byte(i + 1)
+                    // What follows stands for itself.
+                    let size = if next < 0x80 { 1u64 } else { 0u64 }
+                    said.push(text[i + 1..i + 1 + size])
+                    i += 1 + size
+                    start = i
+                    continue
+                }
+                if long { if c == '\'' && i + 2 < end && text.byte(i + 1) == '\'' && text.byte(i + 2) == '\'' { break } } else if c == b { break }
+                if c == '\n' { line += 1 }
+                i += 1
+            }
+            said.push(text[start..i])
+            i += if long { 3 } else { 1 }
+            out.push(Word { text: move said, name: b == '"', note: b != '"', line: from, tight })
+            tight = true
+            continue
+        }
+        let start = i
+        while i < end { let c = text.byte(i); if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 0x80 || c == '#' || c == '$' { i += 1 } else { break } }
+        if i > start { out.push(Word { text: text[start..i].clone(), name: true, line, tight }) } else {
+            // The one sign of two letters is a link from many to many.
+            let size = if b == '<' && i + 1 < end && text.byte(i + 1) == '>' { 2u64 } else { 1u64 }
+            out.push(Word { text: text[i..i + size].clone(), line, tight })
+            i += size
+        }
+        tight = true
+    }
+    out
+}
+
+priv struct Reader { w: Vec<Word>, i: u64 = 0 }
+
+priv fn Reader.at(r: Reader, text: str) -> bool { r.i < r.w.len() && !r.w[r.i].note && r.w[r.i].text == text }
+priv fn Reader.line(r: Reader) -> u64 { if r.i < r.w.len() { r.w[r.i].line } else if r.w.len() > 0 { r.w[r.w.len() - 1].line } else { 1 } }
+priv fn Reader.more(r: Reader) -> bool { r.i < r.w.len() }
+/// Words of the language are the same in small and capital letters.
+priv fn Reader.says(r: Reader, word: str) -> bool { r.i < r.w.len() && r.w[r.i].name && std.text.lower(r.w[r.i].text) == word }
+
+priv fn Reader.expect(mut r: Reader, text: str) fails { Wrong } {
+    if r.at(text) { r.i += 1; return }
+    fail Wrong { line: r.line(), why: if r.more() { "Here should be $text and not ${r.w[r.i].text}." } else { "The text ends where $text should be." } }
+}
+
+priv fn Reader.name(mut r: Reader) -> str fails { Wrong } {
+    if r.i >= r.w.len() { fail Wrong { line: r.line(), why: "The text ends where a name should be." } }
+    if !r.w[r.i].name { fail Wrong { line: r.line(), why: "Here should be a name and not ${r.w[r.i].text}." } }
+    r.i += 1
+    r.w[r.i - 1].text.clone()
+}
+
+/// Names with dots between, such as sales.orders.id.
+priv fn Reader.path(mut r: Reader) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = [r.name()?]
+    while r.at(".") {
+        r.i += 1
+        if r.at("(") { break }
+        out.push(r.name()?)
+    }
+    out
+}
+
+/// Everything up to the sign that closes this one.
+priv fn Reader.skip(mut r: Reader, open: str, close: str) fails { Wrong } {
+    let from = r.line()
+    r.expect(open)?
+    let deep = 1u64
+    while deep > 0 {
+        if !r.more() { fail Wrong { line: from, why: "This $open is never closed." } }
+        if r.at(open) { deep += 1 } else if r.at(close) { deep -= 1 }
+        r.i += 1
+    }
+}
+
+/// One side of a link. The last name is the column, unless there are several between brackets.
+priv struct Side { schema: str, table: str, columns: Vec<str>, line: u64 }
+
+priv fn Reader.side(mut r: Reader) -> Side fails { Wrong } {
+    let line = r.line()
+    let path = r.path()?
+    let columns: Vec<str> = []
+    if r.at("(") {
+        r.i += 1
+        loop {
+            columns.push(r.name()?)
+            if r.at(",") { r.i += 1; continue }
+            r.expect(")")?
+            break
+        }
+    } else {
+        if path.len() < 2 { fail Wrong { line, why: "A link needs a table and a column, such as orders.id." } }
+        columns.push(path[path.len() - 1].clone())
+        let _ = path.remove(path.len() - 1) catch { _ => "" }
+    }
+    let n = path.len()
+    if n > 2 { fail Wrong { line, why: "This name has too many parts." } }
+    Side { schema: if n == 2 { path[0].clone() } else { "" }, table: path[n - 1].clone(), columns: move columns, line }
+}
+
+priv fn Reader.sign(mut r: Reader) -> str fails { Wrong } {
+    for s in [">", "<", "-", "<>"] { if r.at(s) { r.i += 1; return s.clone() } }
+    fail Wrong { line: r.line(), why: "Between the two sides of a link stands >, <, - or <>." }
+}
+
+/// The schema that a table without one is in. Both ways of writing it mean the same table.
+priv const USUAL: str = "public"
+
+priv fn find(d: bloodql.diagram.Diagram, names: [(str, str, u64)], s: Side) -> u64 fails { Wrong } {
+    if s.schema == "" { for (alias, _, i) in names { if alias == s.table { return i } } }
+    for i in 0..d.nodes.len() { if d.nodes[i].name == s.table && d.nodes[i].schema == s.schema { return i } }
+    for i in 0..d.nodes.len() { if d.nodes[i].name == s.table && (d.nodes[i].schema == "" && s.schema == USUAL || d.nodes[i].schema == USUAL && s.schema == "") { return i } }
+    fail Wrong { line: s.line, why: "There is no table called ${if s.schema == "" { "" } else { "${s.schema}." }}${s.table}." }
+}
+
+/// Reads tables, columns, keys and links. Notes, colours, groups and enums are left out.
+pub fn read(text: str) -> bloodql.diagram.Diagram fails { Wrong } {
+    let r = Reader { w: words(text)? }
+    let d = bloodql.diagram.Diagram {}
+    let names: Vec<(str, str, u64)> = []
+    let refs: Vec<(Side, str, Side)> = []
+    while r.more() {
+        let line = r.line()
+        let what = std.text.lower(r.name()?)
+        if what == "table" {
+            table(mut r, mut d, mut names, mut refs)?
+        } else if what == "ref" {
+            if r.i < r.w.len() && r.w[r.i].name { r.i += 1 }
+            let many = r.at("{")
+            if many { r.i += 1 } else { r.expect(":")? }
+            loop {
+                if many && r.at("}") { r.i += 1; break }
+                let a = r.side()?
+                let how = r.sign()?
+                let b = r.side()?
+                if r.at("[") { r.skip("[", "]")? }
+                refs.push((move a, move how, move b))
+                if !many { break }
+            }
+        } else {
+            // Enums, groups, notes and the project have no place in a diagram.
+            while r.more() && !r.at("{") && !r.at(":") && r.line() == line { r.i += 1 }
+            if r.at("{") { r.skip("{", "}")? } else if r.at(":") { r.i += 2 } else { fail Wrong { line, why: "Nothing here is called $what. Tables begin with Table and links with Ref." } }
+        }
+    }
+    let key = 0u64
+    for (a, how, b) in refs {
+        if a.columns.len() != b.columns.len() { fail Wrong { line: a.line, why: "Both sides of a link need as many columns." } }
+        // The side with the many holds the key. Between equals it is the first one.
+        let turned = how == "<"
+        let from = if turned { b.clone() } else { a.clone() }
+        let to = if turned { a.clone() } else { b.clone() }
+        let f = find(d, names, from)?
+        let t = find(d, names, to)?
+        for k in 0..from.columns.len() {
+            let field = column(d, f, from.columns[k], from.line)?
+            let target = column(d, t, to.columns[k], to.line)?
+            d.nodes[f].fields[field].linked = true
+            d.links.push(bloodql.diagram.Link { from: f, field, to: t, target, key })
+        }
+        key += 1
+    }
+    d
+}
+
+priv fn column(d: bloodql.diagram.Diagram, table: u64, name: str, line: u64) -> u64 fails { Wrong } {
+    for i in 0..d.nodes[table].fields.len() { if d.nodes[table].fields[i].name == name { return i } }
+    fail Wrong { line, why: "${d.nodes[table].name} has no column called $name." }
+}
+
+priv fn table(mut r: Reader, mut d: bloodql.diagram.Diagram, mut names: Vec<(str, str, u64)>, mut refs: Vec<(Side, str, Side)>) fails { Wrong } {
+    let line = r.line()
+    let path = r.path()?
+    if path.len() > 2 { fail Wrong { line, why: "This name has too many parts." } }
+    let n = bloodql.diagram.Node { schema: if path.len() == 2 { path[0].clone() } else { "" }, name: path[path.len() - 1].clone() }
+    for o in d.nodes { if o.name == n.name && o.schema == n.schema { fail Wrong { line, why: "There are two tables called ${n.name}." } } }
+    if r.says("as") { r.i += 1; names.push((r.name()?, "", d.nodes.len())) }
+    if r.at("[") { r.skip("[", "]")? }
+    r.expect("{")?
+    while !r.at("}") {
+        if !r.more() { fail Wrong { line, why: "The table ${n.name} is never closed." } }
+        // A column may have the name of one of these, so what follows decides.
+        let next = if r.i + 1 < r.w.len() { r.w[r.i + 1].text.clone() } else { "" }
+        if r.says("indexes") && next == "{" { r.i += 1; indexes(mut r, mut n)?; continue }
+        if r.says("note") && (next == ":" || next == "{") { r.i += 1; if r.at(":") { r.i += 2 } else { r.skip("{", "}")? }; continue }
+        if r.at("~") { r.i += 2; continue }
+        let row = r.line()
+        let f = bloodql.diagram.Field { name: r.name()?, kind: "", nullable: true, primary: false, unique: false, linked: false }
+        if !r.more() || r.line() != row { fail Wrong { line: row, why: "The column ${f.name} has no type." } }
+        f.kind = kind_of(mut r)?
+        for o in n.fields { if o.name == f.name { fail Wrong { line: row, why: "${n.name} has two columns called ${f.name}." } } }
+        if r.at("[") {
+            r.i += 1
+            while !r.at("]") {
+                if !r.more() { fail Wrong { line: row, why: "This [ is never closed." } }
+                if r.says("ref") {
+                    r.i += 1
+                    r.expect(":")?
+                    let how = r.sign()?
+                    refs.push((Side { schema: n.schema.clone(), table: n.name.clone(), columns: [f.name.clone()], line: row }, move how, r.side()?))
+                } else if r.says("pk") || r.says("primary") { f.primary = true; f.nullable = false }
+                else if r.says("unique") { f.unique = true }
+                else if r.says("not") { f.nullable = false }
+                // Everything else in here, such as a default, is left out.
+                let deep = 0u64
+                while r.more() && !(deep == 0 && (r.at(",") || r.at("]"))) { if r.at("(") { deep += 1 } else if r.at(")") && deep > 0 { deep -= 1 }; r.i += 1 }
+                if r.at(",") { r.i += 1 }
+            }
+            r.i += 1
+        }
+        n.fields.push(move f)
+    }
+    r.i += 1
+    d.nodes.push(move n)
+}
+
+/// A type with what belongs to it, such as numeric(10, 2) or text[].
+priv fn kind_of(mut r: Reader) -> str fails { Wrong } {
+    let out = r.name()?
+    loop {
+        if r.at(".") { r.i += 1; out.push("."); out.push(r.name()?); continue }
+        if r.at("(") {
+            let from = r.line()
+            r.i += 1
+            out.push("(")
+            while !r.at(")") {
+                if !r.more() { fail Wrong { line: from, why: "This ( is never closed." } }
+                let w: view Word = r.w[r.i]
+                out.push(if w.note { "'${w.text}'" } else { w.text.clone() })
+                if w.text == "," && !w.note { out.push(" ") }
+                r.i += 1
+            }
+            r.i += 1
+            out.push(")")
+            continue
+        }
+        // Only when it stands right behind the type. Otherwise it opens the settings.
+        if r.at("[") && r.w[r.i].tight && r.i + 1 < r.w.len() && r.w[r.i + 1].text == "]" { r.i += 2; out.push("[]"); continue }
+        break
+    }
+    out
+}
+
+priv fn indexes(mut r: Reader, mut n: bloodql.diagram.Node) fails { Wrong } {
+    let from = r.line()
+    r.expect("{")?
+    while !r.at("}") {
+        if !r.more() { fail Wrong { line: from, why: "This { is never closed." } }
+        let over: Vec<str> = []
+        if r.at("(") {
+            r.i += 1
+            while r.more() && !r.at(")") { if r.w[r.i].name { over.push(r.w[r.i].text.clone()) }; r.i += 1 }
+            r.expect(")")?
+        } else { over.push(r.w[r.i].text.clone()); r.i += 1 }
+        if !r.at("[") { continue }
+        r.i += 1
+        let primary = false
+        let unique = false
+        while r.more() && !r.at("]") { if r.says("pk") { primary = true }; if r.says("unique") { unique = true }; r.i += 1 }
+        r.expect("]")?
+        for f in mut n.fields {
+            if !std.Vec.contains(over, f.name) { continue }
+            if primary { f.primary = true; f.nullable = false }
+            if unique && over.len() == 1 { f.unique = true }
+        }
+    }
+    r.i += 1
+}
+
+test "DBML-01 a schema comes back the same, with keys over two columns and names that need quotes" {
+    let d = bloodql.diagram.Diagram {}
+    let id = bloodql.diagram.Field { name: "id", kind: "bigint", nullable: false, primary: true, unique: true, linked: false }
+    let line = bloodql.diagram.Field { name: "line", kind: "integer", nullable: false, primary: true, unique: false, linked: false }
+    let odd = bloodql.diagram.Field { name: "Größe \"XL\" (cm)", kind: "numeric(10,2)", nullable: true, primary: false, unique: true, linked: false }
+    let back = bloodql.diagram.Field { name: "order id", kind: "timestamp with time zone[]", nullable: false, primary: false, unique: false, linked: true }
+    let other = back.clone()
+    other.name = "order_line"
+    d.nodes.push(bloodql.diagram.Node { schema: "sales", name: "Order", fields: [id.clone(), line.clone(), odd.clone()] })
+    d.nodes.push(bloodql.diagram.Node { schema: "", name: "2nd table", fields: [id.clone(), back.clone(), other.clone()] })
+    d.links.push(bloodql.diagram.Link { from: 1, field: 1, to: 0, target: 0, key: 0 })
+    d.links.push(bloodql.diagram.Link { from: 1, field: 2, to: 0, target: 1, key: 0 })
+    let text = write(d)
+    let again = read(text)?
+    assert write(again) == text
+    assert again.nodes.len() == 2 && again.links.len() == 2 && again.links == d.links
+    assert again.nodes[0].fields[2] == odd && again.nodes[1].fields[1] == back
+    assert again.nodes[0].fields[0].primary && again.nodes[0].fields[1].primary && !again.nodes[0].fields[0].nullable
+}
+
+test "DBML-02 what people and other tools write is understood" {
+    let text = "Project shop { database_type: 'PostgreSQL' Note: 'It''s { not } a table' }\n// A comment with a { in it\nTable users as U [headercolor: #3498DB] {\n  id integer [primary key, increment]\n  email varchar(255) [unique, not null, note: 'where, to [write]']\n  status order_status [default: 'new']\n  made timestamp [default: `now()`]\n  tags text[]\n  price decimal(10, 2) [default: 0.5]\n  note text\n  Note: '''Many\nlines'''\n  indexes {\n    (id, email) [name: 'x']\n    status [unique]\n    `lower(email)`\n  }\n}\n/* more\nof it */\nTable sales.orders {\n  id int [pk]\n  user_id int [ref: > U.id, not null]\n  parent int [ref: - sales.orders.id]\n}\nEnum order_status { new\n done [note: 'x'] }\nTableGroup g { users\n sales.orders }\nRef named: users.id < sales.orders.parent [delete: cascade]\n"
+    let d = read(text)?
+    assert d.nodes.len() == 2 && d.nodes[0].name == "users" && d.nodes[1].schema == "sales"
+    let kinds: Vec<str> = []
+    for f in d.nodes[0].fields { kinds.push("${f.name} ${f.kind}${if f.primary { " pk" } else { "" }}${if f.unique { " u" } else { "" }}${if f.nullable { "" } else { " nn" }}") }
+    assert std.text.join(kinds, ", ") == "id integer pk nn, email varchar(255) u nn, status order_status u, made timestamp, tags text[], price decimal(10, 2), note text"
+    assert d.links.len() == 3 && d.links[0].from == 1 && d.links[0].to == 0 && d.links[2].from == 1 && d.links[2].to == 0 && d.links[1].to == 1
+}
+
+test "DBML-03 a mistake names its line" {
+    for (text, line, why) in [("Table a {\n  id\n}", 2u64, "has no type"), ("Table a {\n  id int\n", 1u64, "never closed"), ("Table a {\n id int\n}\nRef: a.id > b.id", 4u64, "no table called b"), ("Table a {\n id int\n}\nRef: a.id > a.x", 4u64, "no column called x"), ("Table a {\n id int [note: 'x]\n}", 2u64, "no closing quote"), ("Tabel a {}", 1u64, "")] {
+        let said = (match (try read(text)) { .Ok(d) => "read ${d.nodes.len()}", .Err(Wrong { line, why }) => "$line $why" })
+        if why == "" { continue }
+        assert "$text\n$line ${std.text.contains(said, why)} ${std.text.starts_with(said, "$line ")}" == "$text\n$line true true"
+    }
+}

@@ -1,0 +1,198 @@
+/// How links run between tables without going behind one. A line that passes under a table looks as if it ended there.
+namespace bloodql.diagram
+
+/// The corners of a link, from the side of one table to the side of the other. Every part of it is level or upright.
+pub struct Way { pub points: Vec<(f32, f32)> = [], pub out_right: bool = true, pub in_right: bool = false }
+
+/// How far a line stays away from a table it only passes.
+priv const AWAY: f32 = 9.0
+/// Going behind a table is only for when there is no other way at all.
+priv const BEHIND: f32 = 100_000.0
+
+/// A way for every link. The same tables in the same places always give the same ways.
+pub fn ways(d: Diagram) -> Vec<Way> {
+    let tall: Vec<f32> = Vec.with_capacity<f32>(d.nodes.len())
+    for n in d.nodes { tall.push(n.height()) }
+    let out: Vec<Way> = Vec.with_capacity<Way>(d.links.len())
+    for i in 0..d.links.len() { out.push(way(d, tall, i)) }
+    out
+}
+
+/// The same for the links of some tables only, while those are being moved. The others wait until they are let go.
+pub fn ways_again(d: Diagram, mut all: Vec<Way>, moved: [bool]) {
+    if all.len() != d.links.len() || moved.len() != d.nodes.len() { return }
+    let tall: Vec<f32> = Vec.with_capacity<f32>(d.nodes.len())
+    for n in d.nodes { tall.push(n.height()) }
+    for i in 0..d.links.len() { if moved[d.links[i].from] || moved[d.links[i].to] { all[i] = way(d, tall, i) } }
+}
+
+/// Whether a level part between two places is free. The two tables that it joins may be touched at their edge.
+priv fn level(d: Diagram, tall: [f32], y: f32, a: f32, b: f32, from: u64, to: u64) -> bool {
+    let left = std.num.min<f32>(a, b)
+    let right = std.num.max<f32>(a, b)
+    for k in 0..d.nodes.len() {
+        let x = d.nodes[k].x
+        if x >= right || x + WIDTH <= left { continue }
+        let near = if k == from || k == to { 0.0f32 } else { 3.0f32 }
+        let top = d.nodes[k].y
+        if y > top - near && y < top + tall[k] + near { return false }
+    }
+    true
+}
+
+priv fn upright(d: Diagram, tall: [f32], x: f32, a: f32, b: f32, from: u64, to: u64) -> bool {
+    let top = std.num.min<f32>(a, b)
+    let bottom = std.num.max<f32>(a, b)
+    for k in 0..d.nodes.len() {
+        let near = if k == from || k == to { 0.0f32 } else { 3.0f32 }
+        let left = d.nodes[k].x
+        if x <= left - near || x >= left + WIDTH + near { continue }
+        if d.nodes[k].y < bottom && d.nodes[k].y + tall[k] > top { return false }
+    }
+    true
+}
+
+priv fn far(a: f32, b: f32) -> f32 { if a > b { a - b } else { b - a } }
+
+priv fn way(d: Diagram, tall: [f32], i: u64) -> Way {
+    let l = d.links[i]
+    let ax = d.nodes[l.from].x
+    let bx = d.nodes[l.to].x
+    let y0 = d.nodes[l.from].y + meets(d.nodes[l.from], l.field)
+    let y1 = d.nodes[l.to].y + meets(d.nodes[l.to], l.target)
+    // Lines in the same gap are spread out, so they can be told apart.
+    let spread = ((i % 7).to_f32() - 3.0) * 7.0
+    let out_right = !(ax > bx + WIDTH + 24.0)
+    let in_right = !(bx > ax + WIDTH + 24.0)
+    let x0 = if out_right { ax + WIDTH } else { ax }
+    let x1 = if in_right { bx + WIDTH } else { bx }
+    // Where the upright part goes when nothing is in the way.
+    let mid = if !out_right { ax - GAP_X / 2.0 + spread } else if !in_right { bx - GAP_X / 2.0 + spread } else { std.num.max<f32>(ax, bx) + WIDTH + GAP_X / 2.0 + spread }
+    if far(y0, y1) < 0.5 && out_right != in_right && level(d, tall, y0, x0, x1, l.from, l.to) { return Way { points: [(x0, y0), (x1, y1)], out_right, in_right } }
+    if level(d, tall, y0, x0, mid, l.from, l.to) && upright(d, tall, mid, y0, y1, l.from, l.to) && level(d, tall, y1, mid, x1, l.from, l.to) {
+        return Way { points: [(x0, y0), (mid, y0), (mid, y1), (x1, y1)], out_right, in_right }
+    }
+    // Out into the gap beside this table, along a free lane, and down the gap beside the other one.
+    let m0 = if out_right { x0 + GAP_X / 2.0 + spread } else { x0 - GAP_X / 2.0 + spread }
+    let m1 = if in_right { x1 + GAP_X / 2.0 + spread } else { x1 - GAP_X / 2.0 + spread }
+    let left = std.num.min<f32>(m0, m1) - 3.0
+    let right = std.num.max<f32>(m0, m1) + 3.0
+    let taken: Vec<(f32, f32)> = []
+    for k in 0..d.nodes.len() {
+        let x = d.nodes[k].x
+        if x >= right || x + WIDTH <= left { continue }
+        taken.push((d.nodes[k].y - AWAY, d.nodes[k].y + tall[k] + AWAY))
+    }
+    taken.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let aside = ((i % 5).to_f32() - 2.0) * 3.0
+    let lane = y0
+    let best = 1.0e12f32
+    let below = -1.0e9f32
+    for k in 0..taken.len() + 1 {
+        let next = if k < taken.len() { taken[k].0 } else { 1.0e9f32 }
+        if next >= below {
+            // As near as this gap comes to the straight way. Those of several links lie beside each other.
+            for want in [y0, y1] {
+                let y = if want < below { below + aside + 6.0 } else if want > next { next + aside - 6.0 } else { want }
+                y = std.num.max<f32>(std.num.min<f32>(y, next), below)
+                let cost = far(y, y0) + far(y, y1)
+                if cost >= best { continue }
+                if !upright(d, tall, m0, y0, y, l.from, l.to) { cost += BEHIND }
+                if !upright(d, tall, m1, y, y1, l.from, l.to) { cost += BEHIND }
+                if cost < best { best = cost; lane = y }
+            }
+        }
+        if k < taken.len() { below = std.num.max<f32>(below, taken[k].1) }
+    }
+    let points: Vec<(f32, f32)> = [(x0, y0)]
+    for (x, y) in [(m0, y0), (m0, lane), (m1, lane), (m1, y1), (x1, y1)] {
+        let n = points.len()
+        if far(points[n - 1].0, x) < 0.5 && far(points[n - 1].1, y) < 0.5 { continue }
+        // Two level parts in a row are one.
+        if n > 1 { if far(points[n - 2].1, points[n - 1].1) < 0.5 && far(points[n - 1].1, y) < 0.5 { points[n - 1] = (x, y); continue } }
+        points.push((x, y))
+    }
+    Way { points: move points, out_right, in_right }
+}
+
+/// How round the corner at a point is, at most this much, and never more than there is room for.
+pub fn roundness(points: [(f32, f32)], i: u64, most: f32) -> f32 {
+    let a = far(points[i - 1].0, points[i].0) + far(points[i - 1].1, points[i].1)
+    let b = far(points[i].0, points[i + 1].0) + far(points[i].1, points[i + 1].1)
+    // The next corner needs its half, and the ends of a link carry its signs.
+    std.num.min<f32>(most, std.num.min<f32>(a, b) / 2.0)
+}
+
+/// The point this far from one towards another.
+pub fn towards(a: (f32, f32), b: (f32, f32), by: f32) -> (f32, f32) {
+    let long = far(a.0, b.0) + far(a.1, b.1)
+    if long < 0.01 { a } else { (a.0 + (b.0 - a.0) * by / long, a.1 + (b.1 - a.1) * by / long) }
+}
+
+/// The edges of the whole diagram, with its links.
+pub fn edges(d: Diagram, all: [Way]) -> (f32, f32, f32, f32) {
+    let (left, top, right, bottom) = bounds(d)
+    for w in all { for (x, y) in w.points {
+        left = std.num.min<f32>(left, x)
+        right = std.num.max<f32>(right, x)
+        top = std.num.min<f32>(top, y)
+        bottom = std.num.max<f32>(bottom, y)
+    } }
+    (left, top, right, bottom)
+}
+
+/// Which tables a way passes behind, for the tests.
+fn hidden_behind(d: Diagram, w: Way, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..d.nodes.len() {
+        let n: view Node = d.nodes[k]
+        for p in 1..w.points.len() {
+            let (ax, ay) = w.points[p - 1]
+            let (bx, by) = w.points[p]
+            if std.num.max<f32>(ax, bx) > n.x + 0.5 && std.num.min<f32>(ax, bx) < n.x + WIDTH - 0.5 && std.num.max<f32>(ay, by) > n.y + 0.5 && std.num.min<f32>(ay, by) < n.y + n.height() - 0.5 { out.push(k); break }
+        }
+    }
+    out
+}
+
+test "MAP-21 no link runs behind a table" {
+    // Schemas of many shapes, with links to tables far away.
+    for (count, step) in [(5u64, 2u64), (12, 3), (40, 7), (130, 5), (300, 11)] {
+        let d = Diagram {}
+        for i in 0..count { d.nodes.push(table("t$i", 2 + i * step % 14)) }
+        for i in 1..count {
+            d.links.push(Link { from: i, field: 1, to: i / 3, target: 0 })
+            if i % 4 == 0 { d.links.push(Link { from: i, field: 0, to: i * step % count, target: 1 }) }
+        }
+        arrange(mut d)
+        let all = ways(d)
+        for i in 0..all.len() {
+            assert "$count link $i behind ${hidden_behind(d, all[i], i)}" == "$count link $i behind []"
+            let n = all[i].points.len()
+            let l = d.links[i]
+            assert all[i].points[0].1 == d.nodes[l.from].y + meets(d.nodes[l.from], l.field) && all[i].points[n - 1].1 == d.nodes[l.to].y + meets(d.nodes[l.to], l.target)
+            // Level or upright, and never both.
+            for k in 1..n { assert far(all[i].points[k].0, all[i].points[k - 1].0) < 0.5 || far(all[i].points[k].1, all[i].points[k - 1].1) < 0.5 }
+        }
+    }
+}
+
+test "MAP-22 tables in odd places still get their links" {
+    let d = Diagram {}
+    for i in 0..9 { let n = table("t$i", 4); n.x = (i % 3).to_f32() * 90.0; n.y = (i / 3).to_f32() * 50.0; d.nodes.push(move n) }
+    for i in 0..9u64 { for k in 0..9u64 { d.links.push(Link { from: i, field: 1, to: k, target: 0 }) } }
+    for w in ways(d) { assert w.points.len() >= 2 && w.points.len() <= 6 }
+    // A table between two others, moved by hand.
+    let e = Diagram {}
+    for x in [0.0f32, 330.0, 660.0] { let n = table("a", 6); n.x = x; e.nodes.push(move n) }
+    e.links.push(Link { from: 0, field: 1, to: 2, target: 0 })
+    let w = ways(e)[0].clone()
+    assert hidden_behind(e, w, 0).len() == 0 && w.points.len() == 6
+    // While one of them moves, its links follow and give the same as all of them again.
+    let kept = ways(e)
+    e.nodes[2].y = 400.0
+    ways_again(e, mut kept, [false, false, true])
+    let whole = ways(e)
+    assert kept[0].points.len() == whole[0].points.len()
+    for k in 0..kept[0].points.len() { assert kept[0].points[k] == whole[0].points[k] }
+}

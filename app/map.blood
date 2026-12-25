@@ -22,6 +22,8 @@ pub struct Map {
     /// Every table there is, and the ones on screen with the columns they show.
     whole: bloodql.diagram.Diagram = bloodql.diagram.Diagram {}
     d: bloodql.diagram.Diagram = bloodql.diagram.Diagram {}
+    /// How each link on screen runs. It changes only when tables do.
+    ways: Vec<bloodql.diagram.Way> = []
     loaded: bool = false
     problem: str = ""
     z: f32 = 1.0
@@ -235,6 +237,7 @@ fn redraw_map(mut s: State) needs { std.sys.Fs } {
     if s.map.only {
         if s.map.places != "" { bloodql.diagram.read_places(mut s.map.d, s.map.places); bloodql.diagram.place_new(mut s.map.d, s.map.places) }
     } else if places_file(s) != "" { bloodql.diagram.read_places(mut s.map.d, std.sys.Fs.read_text(places_file(s)) catch { _ => "" }) }
+    s.map.ways = bloodql.diagram.ways(s.map.d)
 }
 
 /// Tables with all their columns need other places than names alone.
@@ -258,6 +261,7 @@ fn keep_places(mut s: State) needs { std.sys.Fs } {
 /// Puts everything back where it belongs.
 fn map_tidy(mut s: State) needs { std.sys.Fs } {
     bloodql.diagram.arrange(mut s.map.d)
+    s.map.ways = bloodql.diagram.ways(s.map.d)
     keep_places(mut s)
     if s.map.only { s.map.places = "" }
     map_fit(mut s)
@@ -445,10 +449,35 @@ fn flip_field(mut s: State, node: u64, field: u64) needs { std.sys.Fs } {
 }
 
 /// What is on screen as text, with every column of it that was not left out by hand.
-fn map_text(s: State, sql: bool) -> str {
+fn map_text(s: State, form: str) -> str {
     let how: bloodql.diagram.Columns = if s.map.said.len() > 0 { map_columns(s, s.map.d.nodes.len()) } else { .All }
     let d = bloodql.diagram.part(s.map.whole, wanted_tables(s), how, s.map.said)
-    if sql { bloodql.diagram.script(d, kind_of(s)) } else { bloodql.agents.mermaid(d, "") }
+    match form { "SQL" => bloodql.diagram.script(d, kind_of(s)), "DBML" => bloodql.dbml.write(d), _ => bloodql.agents.mermaid(d, "") }
+}
+
+/// The diagram as the bytes of a file. Pictures show it the way it stands, and texts have every column.
+fn diagram_file(d: bloodql.diagram.Diagram, form: str, name: str, theme: str) -> std.bytes.Bytes needs { bloodql.picture.Pictures, bloodql.db.Engines, std.sys.Fs } fails { NotSaved } {
+    if d.nodes.len() == 0 { fail NotSaved { why: "There is no table to save." } }
+    if form == "SVG" { return bytes_of(bloodql.diagram.svg(d)) }
+    // Paper is white, whatever the window looks like.
+    let t = tints(if form == "PDF" { "light" } else { theme })
+    let (marks, w, h) = bloodql.diagram.marks(d, t)
+    let sheets: Vec<bloodql.picture.Sheet> = [bloodql.picture.Sheet { at: bloodql.board.Area { x: 0.0, y: 0.0, w, h }, marks: move marks }]
+    let long = std.f64.max(w, h)
+    if form == "PDF" {
+        // No page may be larger than this, and what is on it stays sharp at any size.
+        let pages: Vec<Vec<bloodql.picture.Sheet>> = [move sheets]
+        return bloodql.picture.pdf(pages, name, w, h, std.f64.min(0.75, 14_000.0 / long), t.bg) catch { bloodql.picture.No { why } => fail NotSaved { why: why.clone() } }
+    }
+    bloodql.picture.png(sheets, w, h, std.f64.min(2.0, 8000.0 / long), t.bg) catch { bloodql.picture.No { why } => fail NotSaved { why: why.clone() } }
+}
+
+fn map_save(mut s: State, form: str) needs { bloodql.picture.Pictures, bloodql.db.Engines, std.sys.Fs } {
+    let name = "${match s.current { .Some(c) => c.name.clone(), .None => "BloodQL" }} diagram"
+    let data = if form == "DBML" || form == "SQL" { bytes_of(map_text(s, form)) } else { diagram_file(s.map.d, form, name, look(s)) catch { NotSaved { why } => { tell(mut s, why); return } } }
+    let path = put_file(s.saves, name, form, data.view_of()) catch { NotSaved { why } => { tell(mut s, why); return } }
+    let said = "Saved as ${short_path(path, s.home)}"
+    tell(mut s, said)
 }
 
 /// The list beside the pages. In a narrow window the panel of a picked table takes its place, since a
@@ -618,12 +647,16 @@ fn map_move(mut s: State, x: f32, y: f32) {
         .One(i) => {
             // A selected table takes the others along.
             let along = !s.map.only && is_ticked(s, table_key(s.map.d.nodes[i].schema, s.map.d.nodes[i].name))
+            let moved: Vec<bool> = []
             for k in 0..s.map.d.nodes.len() {
+                moved.push(false)
                 if k == i || along && is_ticked(s, table_key(s.map.d.nodes[k].schema, s.map.d.nodes[k].name)) {
                     s.map.d.nodes[k].x += dx / z
                     s.map.d.nodes[k].y += dy / z
+                    moved[k] = true
                 }
             }
+            bloodql.diagram.ways_again(s.map.d, mut s.map.ways, moved)
         }
         .Area => ()
         _ => {
@@ -638,7 +671,7 @@ fn map_up(mut s: State) needs { std.sys.Fs } {
     s.map.hold = .None
     if held == .Area { if s.map.moved { take_area(mut s) }; return }
     if s.map.moved {
-        if held is .One(_) { keep_places(mut s) }
+        if held is .One(_) { s.map.ways = bloodql.diagram.ways(s.map.d); keep_places(mut s) }
         return
     }
     if held is .One(i) { let t = table_of(s, i); map_choose(mut s, t) } else if held == .All { map_choose(mut s, .None) }
@@ -885,6 +918,7 @@ priv fn view_menu(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let small = v.style(ui.Style { hover_bg: .Some(t.lift()), radius: 5.0, cursor: .Some(.Pointer) })
     let name = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
     let count = ink(mut v, 11.5, bloodql.theme.SANS, t.dim)
+    let word = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
     v.col("views", ui.Box { w: fixed(270.0), h: .Hug, style: box }) { mut v =>
         v.on_click(.Nothing)
         v.row("everything", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, style: row }) { mut v =>
@@ -892,7 +926,7 @@ priv fn view_menu(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             bloodql.icons.draw(mut v, "icon", .Schema, 14.0, t.mid)
             line(mut v, "name", "All tables", name)
             v.text("count", "${s.map.whole.nodes.len()}", count)
-            v.spacer("end", fixed(26.0), fixed(1.0))
+            v.spacer("end", fixed(if s.map.views.len() == 0 { 0.0 } else { 26.0 }), fixed(1.0))
         }
         for i in 0..s.map.views.len() {
             v.row_at("view", i, ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, style: row }) { mut v =>
@@ -906,12 +940,17 @@ priv fn view_menu(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
         }
-        v.col("apart", ui.Box { pad: ui.Insets.xy(4.0, 5.0) }) { mut v => rule(mut v, "line", t.line) }
-        for sql in [true, false] {
-            v.row(if sql { "copy-sql" } else { "copy-mermaid" }, ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, style: row }) { mut v =>
-                v.on_click(.MapCopy(sql))
-                bloodql.icons.draw(mut v, "icon", .Copy, 14.0, t.mid)
-                v.text("name", if sql { "Copy as SQL" } else { "Copy as Mermaid" }, name)
+        v.col("apart", ui.Box { pad: ui.Insets.xy(4.0, 5.0) }) { mut v => rule(mut v, "line", t.edge) }
+        let ways: Vec<(str, Vec<str>)> = [("Copy", ["SQL", "DBML", "Mermaid"]), ("Save", ["PDF", "PNG", "SVG", "DBML"])]
+        for (key, forms) in ways {
+            v.row(key, ui.Box { h: fixed(32.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("name", key, fixed(42.0), .Hug, name)
+                for i in 0..forms.len() {
+                    v.row_at("form", i, ui.Box { w: .Hug, h: fixed(24.0), align: .Center, pad: ui.Insets.xy(7.0, 0.0), style: small }) { mut v =>
+                        v.on_click(if key == "Copy" { .MapCopy(forms[i].clone()) } else { .MapSave(forms[i].clone()) })
+                        v.text("name", forms[i], word)
+                    }
+                }
             }
         }
     }
@@ -1062,49 +1101,54 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     let picked: Option<u64> = match s.map.picked { .Some(i) => node_of(s, i), .None => .None }
     let way: Vec<bool> = on_the_way(s)
     // The ones on screen, with those of the picked table last, so they are on top.
-    let shown: Vec<(u64, bloodql.diagram.Route, bool)> = []
+    let shown: Vec<(u64, bool)> = []
+    if s.map.ways.len() != s.map.d.links.len() { return }
     for pass in 0..2 {
         for i in 0..s.map.d.links.len() {
             let l = s.map.d.links[i]
             let bright = picked == .Some(l.from) || picked == .Some(l.to) || s.map.over == .Some(l.from) || s.map.over == .Some(l.to) || way[i]
             if bright != (pass == 1) { continue }
-            let r = bloodql.diagram.route(s.map.d, i)
-            let low = std.num.min<f32>(std.num.min<f32>(r.x0, r.x1), r.mid) * z + ox
-            let high = std.num.max<f32>(std.num.max<f32>(r.x0, r.x1), r.mid) * z + ox
-            let top = std.num.min<f32>(r.y0, r.y1) * z + oy
-            let bottom = std.num.max<f32>(r.y0, r.y1) * z + oy
-            if high >= 0.0 && low <= room.w && bottom >= 0.0 && top <= room.h { shown.push((i, r, bright)) }
+            let low = 1.0e9f32
+            let high = -1.0e9f32
+            let top = 1.0e9f32
+            let bottom = -1.0e9f32
+            for (x, y) in s.map.ways[i].points {
+                low = std.num.min<f32>(low, x)
+                high = std.num.max<f32>(high, x)
+                top = std.num.min<f32>(top, y)
+                bottom = std.num.max<f32>(bottom, y)
+            }
+            if high * z + ox >= 0.0 && low * z + ox <= room.w && bottom * z + oy >= 0.0 && top * z + oy <= room.h { shown.push((i, bright)) }
         }
     }
     // A canvas holds a limited number of strokes, so the links are drawn in parts. Clicks are looked up
     // without painting, so nothing outside the painting may depend on it.
     let part = 0u64
-    while part * 24 < shown.len() {
+    while part * 18 < shown.len() {
         v.canvas_static("links$part", room) { mut c =>
-            for at in part * 24..std.num.min<u64>(part * 24 + 24, shown.len()) {
-                let (i, r, bright) = shown[at]
+            for at in part * 18..std.num.min<u64>(part * 18 + 18, shown.len()) {
+                let (i, bright) = shown[at]
+                let r: view bloodql.diagram.Way = s.map.ways[i]
+                let n = r.points.len()
                 let l = s.map.d.links[i]
-                let x0 = r.x0 * z + ox
-                let x1 = r.x1 * z + ox
-                let mid = r.mid * z + ox
-                let y0 = r.y0 * z + oy
-                let y1 = r.y1 * z + oy
+                let x0 = r.points[0].0 * z + ox
+                let y0 = r.points[0].1 * z + oy
+                let x1 = r.points[n - 1].0 * z + ox
+                let y1 = r.points[n - 1].1 * z + oy
                 let st = ui.canvas.StrokeStyle { width: if bright { 1.6 } else { 1.1 }, ink: if bright { t.blue } else if z < 0.3 || z < 0.67 && s.map.d.links.len() > 60 { t.line } else { t.edge }, caps: ui.CAP_ROUND }
-                let tall = (y1 - y0).abs()
-                if tall < 1.0 && r.out_right != r.in_right {
-                    c.line(p(x0, y0), p(x1, y1), st)
-                } else {
-                    // Rounded corners, smaller when there is little room.
-                    let round = std.num.min<f32>(std.num.min<f32>(9.0 * z, tall / 2.0), std.num.min<f32>((mid - x0).abs(), (mid - x1).abs()))
-                    let a = if mid > x0 { mid - round } else { mid + round }
-                    let b = if mid > x1 { mid - round } else { mid + round }
-                    let down = if y1 > y0 { round } else { -round }
-                    c.line(p(x0, y0), p(a, y0), st)
-                    c.quad_bezier(p(a, y0), p(mid, y0), p(mid, y0 + down), st)
-                    c.line(p(mid, y0 + down), p(mid, y1 - down), st)
-                    c.quad_bezier(p(mid, y1 - down), p(mid, y1), p(b, y1), st)
-                    c.line(p(b, y1), p(x1, y1), st)
+                // Rounded corners, smaller when there is little room.
+                let at_x = x0
+                let at_y = y0
+                for k in 1..n - 1 {
+                    let round = bloodql.diagram.roundness(r.points, k, 9.0)
+                    let (ax, ay) = bloodql.diagram.towards(r.points[k], r.points[k - 1], round)
+                    let (bx, by) = bloodql.diagram.towards(r.points[k], r.points[k + 1], round)
+                    c.line(p(at_x, at_y), p(ax * z + ox, ay * z + oy), st)
+                    c.quad_bezier(p(ax * z + ox, ay * z + oy), p(r.points[k].0 * z + ox, r.points[k].1 * z + oy), p(bx * z + ox, by * z + oy), st)
+                    at_x = bx * z + ox
+                    at_y = by * z + oy
                 }
+                c.line(p(at_x, at_y), p(x1, y1), st)
                 if z >= 0.36 && l.field != bloodql.diagram.NO_FIELD {
                     // Three toes for many, a bar for one, a ring for maybe none.
                     let f: view bloodql.diagram.Field = s.map.d.nodes[l.from].fields[l.field]

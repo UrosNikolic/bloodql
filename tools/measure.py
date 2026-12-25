@@ -7430,6 +7430,103 @@ def arranging_tables(display, mouse, system, env):
         confirm("MAP-37", "The app is still there", run.alive())
 
 
+def own_theme(display, mouse, system, env):
+    """A theme made in Settings, with controls found by their names."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import reader
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+    themes = os.path.join(home, "themes")
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def find(name, role=None):
+        for _ in range(25):
+            for n in tree():
+                if n["name"] == name and (n["role"] == role if role else n["role"] != "label"):
+                    return n
+            time.sleep(0.1)
+        return None
+
+    def press(name):
+        n = find(name)
+        if n:
+            ear.ask("press", n["key"])
+        time.sleep(0.4)
+        return n is not None
+
+    def bar(name, share):
+        x, y, w, h = find(name)["box"]
+        mouse.click(int(x + w * share), int(y + h / 2))
+        time.sleep(0.3)
+
+    def names():
+        return [n["name"] for n in tree()]
+
+    def rename(text):
+        x, y, w, h = find("My theme", "entry")["box"]
+        mouse.click(int(x + w / 2), int(y + h / 2))
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "60", text], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def ground():
+        return tuple(display.picture().at(20, 700)[:3])
+
+    def files():
+        return sorted(f for f in os.listdir(themes) if f.endswith(".toml")) if os.path.isdir(themes) else []
+
+    def worn():
+        return next((line for line in open(os.path.join(home, "settings.toml")).read().split("\n") if line.startswith("theme =")), "")
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            usual = ground()
+            press("Settings")
+            press("New theme")
+            bar("Hue", 0.62)
+            bar("Saturation", 0.6)
+            bar("Lightness", 0.3)
+            blue = ground()
+            confirm("THEME-06", "The window wears the theme while it is made", blue != usual and blue[2] > blue[0] + 10 and files() == [], (usual, blue))
+            before = find("Lightness")["about"]
+            subprocess.run(["wtype", "-s", "150", "-k", "Right", "-k", "Right"], env=display.env, check=True)
+            time.sleep(0.3)
+            confirm("THEME-06", "A bar moves with the arrow keys", find("Lightness")["about"] != before, (before, find("Lightness")["about"]))
+            display.keys("Escape")
+            time.sleep(0.5)
+            press("Settings")
+            confirm("THEME-06", "What was begun is still there when Settings open again", "New theme" in names() and "Save" in names() and ground() != usual)
+            rename("nord")
+            press("Save")
+            confirm("THEME-06", "A name that is taken is refused with the reason", files() == [] and any("comes with BloodQL" in n for n in names()), files())
+            rename("Deep blue") if find("My theme", "entry") else None
+            press("Save")
+            time.sleep(0.4)
+            said = names()
+            confirm("THEME-06", "A theme of three colours is kept and worn", files() == ["Deep blue.toml"] and "@Deep blue" in worn() and worn().count("#") == 3 and "Added Deep blue" in said, (files(), worn()))
+            press("Change")
+            press("Choose the colours of SQL too")
+            press("Keywords")
+            bar("Hue", 0.3)
+            press("Save")
+            confirm("THEME-06", "A changed theme keeps its file, with all seven colours", files() == ["Deep blue.toml"] and worn().count("#") == 7, (files(), worn()))
+            wearing = ground()
+            press("New theme")
+            bar("Lightness", 0.9)
+            light = ground()
+            press("Cancel")
+            confirm("THEME-06", "Cancel goes back to the theme before", light != wearing and ground() == wearing and run.alive(), (light, wearing, ground()))
+    finally:
+        ear.close()
+
+
 def server_care(display, mouse, system, env):
     """The Server page and the watching of a table, with controls found by their names."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -9069,6 +9166,7 @@ def main():
         (None, marking_diagrams),
         (None, comparing_in_the_diagram),
         (None, by_ear),
+        (None, own_theme),
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),

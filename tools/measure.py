@@ -1527,6 +1527,7 @@ def opening_a_plan(display, mouse, system, env):
         control("a")
         control("c")
         sql = copied()
+        confirm("PLAN-07", "The query is called after the file", os.path.exists(os.path.join(display.env["BLOODQL_HOME"], "queries", "shop.sql")))
         confirm("PLAN-07", "Its SQL is written for the database that is open", "integer primary key autoincrement" in sql and "create type" not in sql and sql.count("create table ") == 5, sql)
         control("Return", "-M", "shift")
         want = ["coupons", "customers", "order_items", "orders", "people", "products", "visits"]

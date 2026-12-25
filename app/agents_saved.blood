@@ -1,0 +1,177 @@
+/// What agents may do with things that are saved. A person allows every change, and the open window makes it, so it can be taken back there.
+namespace bloodql.agents
+
+priv fn is_board(args: std.json.Value) -> bool fails { No } {
+    match text_of(args, "kind") { "" | "query" => false, "board" => true, _ => fail No { why: "kind is query or board." } }
+}
+
+/// A saved query or board with this name, or why there is none.
+priv fn saved_as(s: Server, args: std.json.Value) -> (bool, str) needs { std.sys.Fs } fails { No } {
+    let board = is_board(args)?
+    let name = std.text.trim(text_of(args, "name")).clone()
+    let wrong = if board { bloodql.library.wrong(name) } else { bloodql.library.wrong_path(name) }
+    let there = wrong is .None && (if board { std.sys.Fs.exists("${s.folder}/boards/$name.board") catch { _ => false } } else { bloodql.library.read(s.folder, name) is .Some(_) })
+    if !there { fail No { why: "There is no saved ${if board { "board" } else { "query" }} with this name. ${if board { "list_boards" } else { "list_queries" }} shows them." } }
+    (board, name)
+}
+
+priv fn delete_saved(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    if text_of(args, "kind") == "theme" { return delete_theme(s, args)? }
+    let (board, name) = saved_as(s, args)?
+    let what = if board { "board" } else { "query" }
+    let r = request(s, args)?
+    r.wants = "delete the $what $name"
+    r.does = "delete $what\n$name"
+    // What would go is right there to read.
+    r.settings = std.text.trim(if board { std.sys.Fs.read_text("${s.folder}/boards/$name.board") catch { _ => "" } } else { bloodql.library.read(s.folder, name) ?? "" }).clone()
+    allowed(s, r)?
+    if (try saved_as(s, args)).ok() is .Some(_) { fail No { why: "The person allowed it, and $name could not be deleted." } }
+    "Deleted. The person can bring it back${if board { "" } else { " under Deleted queries" }}."
+}
+
+priv fn delete_theme(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let name = std.text.trim(text_of(args, "name")).clone()
+    if bloodql.library.wrong(name) is .Some(_) || !(std.sys.Fs.exists("${s.folder}/themes/$name.toml") catch { _ => false }) { fail No { why: "The person has no theme of their own with this name. The ones that come with BloodQL stay." } }
+    let r = request(s, args)?
+    r.wants = "delete the theme $name"
+    r.does = "delete theme\n$name"
+    allowed(s, r)?
+    if std.sys.Fs.exists("${s.folder}/themes/$name.toml") catch { _ => false } { fail No { why: "The person allowed it, and $name could not be deleted." } }
+    "Deleted. What wore it has the usual theme again."
+}
+
+priv fn rename_saved(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let (board, name) = saved_as(s, args)?
+    let to = std.text.trim(text_of(args, "to")).clone()
+    if (if board { bloodql.library.wrong(to) } else { bloodql.library.wrong_path(to) }) is .Some(why) { fail No { why: why.clone() } }
+    if to == name { return "It is called that already." }
+    let taken = std.text.lower(to) != std.text.lower(name) && (if board { std.sys.Fs.exists("${s.folder}/boards/$to.board") catch { _ => true } } else { bloodql.library.there(s.folder, to) })
+    if taken { fail No { why: "$to is taken. Choose another name." } }
+    let what = if board { "board" } else { "query" }
+    let r = request(s, args)?
+    r.wants = "rename the $what $name to $to"
+    r.does = "rename $what\n$name\n$to"
+    allowed(s, r)?
+    let done = if board { std.sys.Fs.exists("${s.folder}/boards/$to.board") catch { _ => false } } else { bloodql.library.read(s.folder, to) is .Some(_) }
+    if !done { fail No { why: "The person allowed it, and $name could not be renamed." } }
+    "Renamed to $to. Schedules that use it follow."
+}
+
+priv fn remove_connection(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let c = readable(s, args)?
+    let r = request(s, args)?
+    r.connection = c.id.clone()
+    r.wants = "remove the connection ${c.name}"
+    r.does = "remove connection\n${c.id}"
+    r.settings = c.place()
+    allowed(s, r)?
+    for one in connections(s)? { if one.id == c.id { fail No { why: "The person allowed it, and ${c.name} could not be removed." } } }
+    "Removed, with its passwords. The database itself is as it was."
+}
+
+/// When this was, by the clock of this computer.
+priv fn told_time(ns: i64) -> str needs { std.sys.Fs } {
+    let at = ns / 1_000_000_000
+    let ahead = match bloodql.when.zone("") { .Some(z) => bloodql.when.offset(z, at), .None => 0 }
+    bloodql.day_and_time(at + ahead)
+}
+
+/// The earlier versions of a query or a board, the newest first, or the text of one of them.
+priv fn old_versions(s: Server, args: std.json.Value) -> str needs { std.sys.Fs } fails { No } {
+    let (board, name) = saved_as(s, args)?
+    let files: Vec<(i64, str)> = []
+    if board {
+        for file in bloodql.library.names_of("${s.folder}/boards/deleted", ".board") {
+            if !std.text.starts_with(file, "$name ") { continue }
+            if (try std.num.parse_i64(file[name.len() + 1..file.len()])).ok() is .Some(at) { files.push((at, "${s.folder}/boards/deleted/$file.board")) }
+        }
+        std.sort.sort_by_key(mut files) { one => 0 - one.0 }
+    } else { for at in bloodql.library.versions(s.folder, name) { files.push((at, "${s.folder}/versions/$name/$at.sql")) } }
+    if files.len() == 0 { return "No earlier version of $name is kept." }
+    let which = text_of(args, "version")
+    if which != "" {
+        let n = std.num.parse_u64(which) catch { _ => fail No { why: "version is a number from the list, where 1 is the newest." } }
+        if n == 0 || n > files.len() { fail No { why: "There are ${files.len()} earlier versions of $name." } }
+        return std.sys.Fs.read_text(files[n - 1].1) catch { _ => fail No { why: "This version could not be read." } }
+    }
+    let out = ""
+    let n = 0u64
+    for (at, _) in files { n += 1; out.push("$n, ${told_time(at)}\n") }
+    out
+}
+
+/// What ran, by whom and how it went. Only where agents may look.
+priv fn history(s: Server, args: std.json.Value) -> str needs { std.sys.Fs } fails { No } {
+    let open: std.Map<str, bool> = std.Map.new()
+    let only = text_of(args, "connection")
+    if only != "" { open.insert(readable(s, args)?.name.clone(), true) } else { for c in connections(s)? { if c.agents != .Off { open.insert(c.name.clone(), true) } } }
+    // Two connections can have the same name, and one of them may be closed to agents.
+    for c in connections(s)? { if c.agents == .Off { let _ = open.remove(c.name) } }
+    let wanted = std.text.trim(text_of(args, "search")).clone()
+    let most = number_of(args, "rows", 50, 500)
+    let out = ""
+    let n = 0u64
+    for r in bloodql.library.history(s.folder, 20_000) {
+        if n >= most || out.len() > MOST_TEXT { break }
+        if !open.contains(r.connection) || !bloodql.library.fits(wanted, r.sql) { continue }
+        n += 1
+        out.push("${told_time(r.at)}, ${r.connection}, ${if !r.ok { "failed" } else { "${if r.counted { "${bloodql.rows_text(r.rows)}, " } else { "" }}${bloodql.ms_text(r.micros.to_f64() / 1000.0)}" }}${if r.by() == "" { "" } else { ", ${r.by()}" }}. ${bloodql.grid.one_line(bloodql.grid.start(r.sql, 1000))}\n")
+    }
+    if out == "" { "Nothing in the history fits." } else { out }
+}
+
+/// Stops what somebody runs on the server, or ends the session, once the person has seen the statement for it.
+priv fn stop_query(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let c = readable(s, args)?
+    if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
+    if c.access == .ReadOnly { fail No { why: "${c.name} is set to never change, so nothing can be stopped from here." } }
+    if c.kind == .Sqlite { fail No { why: "SQLite is a file, so there is no server where something runs." } }
+    let id = std.text.trim(text_of(args, "id")).clone()
+    let all = text_of(args, "end_session") == "yes"
+    if all && c.kind == .ClickHouse { fail No { why: "ClickHouse has no sessions to end. Leave end_session out." } }
+    let sql = bloodql.server.stop(c.kind, id, all)
+    if id == "" || sql == "" { fail No { why: "id is what get_activity shows at the start of a line." } }
+    let doing: Option<str> = .None
+    for one in bloodql.server.busy(told_rows(mut s, c, bloodql.server.running(c.kind), 200)?) { if one.id == id { doing = .Some("${one.user}, ${one.state} for ${bloodql.ms_text(one.ms)}\n${bloodql.grid.start(one.sql, 1000)}") } }
+    let .Some(what) = doing else { fail No { why: "Nothing with the id $id runs any more. get_activity shows what does." } }
+    let r = request(s, args)?
+    r.connection = c.id.clone()
+    r.wants = if all { "end session $id" } else { "stop a statement in session $id" }
+    r.settings = what
+    r.changes.push(bloodql.requests.Change { sql: sql.clone(), rows: .None })
+    allowed(s, r)?
+    let done = run(mut s, c, .Plain, 1, [bloodql.db.Statement.of(sql)]) catch { No { why } => { noted(mut s, c, sql, 0, 0, false, false); fail No { why: why.clone() } } }
+    let said = if done.rows > 0 { bloodql.db.cell(done.handle, 0, 0) ?? "" } else { "" }
+    noted(mut s, c, sql, done.micros, 0, true, false)
+    bloodql.db.Engines.free(done.handle)
+    if said == "f" { fail No { why: "It had ended already." } }
+    if all { "The session was ended." } else { "The statement was told to stop." }
+}
+
+/// What an agent reads after a call, for the tests.
+priv fn tried(mut s: Server, tool: str, json: str) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    call(mut s, tool, std.json.Value.parse(json) catch { _ => std.json.Value.Null }) catch { No { why } => why.clone() }
+}
+
+test "AGENT-18 an agent sees the history of open connections only, and asks before anything saved changes" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Random.Fixed, bloodql.picture.Pictures, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_saved")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let open = bloodql.connection.Connection { id: "a", name: "Shop", kind: .Sqlite, file: "$dir/shop.db", agents: .Ask, access: .Ask }
+        assert bloodql.store.save(dir, [open.clone(), bloodql.connection.Connection { id: "b", name: "Closed", kind: .Sqlite, file: "$dir/b.db", agents: .Off }])
+        for (at, name, sql) in [(1i64, "Shop", "select 1 as mine"), (2i64, "Closed", "select secret"), (3i64, "Gone", "select old"), (4i64, "Shop", "delete from people")] { bloodql.library.remember(dir, bloodql.library.Run { at: at * 1_000_000_000, connection: name.clone(), micros: 5000, rows: 1, ok: true, sql: sql.clone() }) }
+        let s = Server { folder: dir.clone(), home: dir.clone() }
+        let all = tried(mut s, "list_history", "{}")
+        assert std.text.contains(all, "mine") && std.text.contains(all, "people") && !std.text.contains(all, "secret") && !std.text.contains(all, "old")
+        assert !std.text.contains(tried(mut s, "list_history", "{\"search\":\"mine\"}"), "people") && std.text.contains(tried(mut s, "list_history", "{\"connection\":\"Closed\"}"), "may not use")
+        assert bloodql.library.write(dir, "Late", "select 1") && bloodql.library.write(dir, "Other", "select 9")
+        bloodql.library.keep_version(dir, "Late", "select 2", 5_000_000_000, true)
+        assert bloodql.library.write(dir, "Late", "select 2")
+        assert std.text.starts_with(tried(mut s, "old_versions", "{\"name\":\"Late\"}"), "1, ") && tried(mut s, "old_versions", "{\"name\":\"Late\",\"version\":\"1\"}") == "select 1"
+        assert std.text.contains(tried(mut s, "old_versions", "{\"name\":\"Late\",\"version\":\"2\"}"), "There are 1") && std.text.contains(tried(mut s, "old_versions", "{\"name\":\"Other\"}"), "No earlier")
+        for (tool, json, want) in [("delete_saved", "{\"name\":\"Late\",\"reason\":\"r\"}", "not open"), ("delete_saved", "{\"name\":\"../connections\",\"reason\":\"r\"}", "no saved query"), ("delete_saved", "{\"name\":\"Late\",\"kind\":\"board\",\"reason\":\"r\"}", "no saved board"), ("delete_saved", "{\"name\":\"Late\",\"kind\":\"table\",\"reason\":\"r\"}", "query or board"), ("delete_saved", "{\"name\":\"dark\",\"kind\":\"theme\",\"reason\":\"r\"}", "no theme of their own"), ("rename_saved", "{\"name\":\"Late\",\"to\":\"Later\",\"reason\":\"r\"}", "not open"), ("rename_saved", "{\"name\":\"Late\",\"to\":\"Other\",\"reason\":\"r\"}", "taken"), ("remove_connection", "{\"connection\":\"Shop\",\"reason\":\"r\"}", "not open"), ("remove_connection", "{\"connection\":\"Closed\",\"reason\":\"r\"}", "may not use"), ("stop_query", "{\"connection\":\"Shop\",\"id\":\"1\",\"reason\":\"r\"}", "no server")] {
+            assert "$tool $json ${std.text.contains(tried(mut s, tool, json), want)}" == "$tool $json true"
+        }
+        assert bloodql.library.there(dir, "Late")
+    }
+}

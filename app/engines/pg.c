@@ -71,6 +71,15 @@ static bool addresses(const char *host, const char *port, const char *name, char
     return true;
 }
 
+// The number of the reason why a certificate was refused, or 0 when it was something else. Ours is in the message since
+// patches/postgres, and two reasons the library words by itself.
+static long certificate_refused(const char *message) {
+    const char *at = strstr(message, "certificate verify failed (");
+    if (at) return strtol(strchr(at, '(') + 1, NULL, 10);
+    if (strstr(message, "certificate verify failed:")) return X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY;
+    return strstr(message, "does not match host name") ? X509_V_ERR_HOSTNAME_MISMATCH : 0;
+}
+
 static bool pg_open(Session *s, Result *r) {
     if (!papers_there(s, r)) return false;
     Tunnel *tunnel = NULL;
@@ -125,8 +134,13 @@ static bool pg_open(Session *s, Result *r) {
         PQclear(PQexec(c, "SET datestyle = 'ISO, YMD'; SET intervalstyle = 'postgres'; SET extra_float_digits = 1; SET bytea_output = 'hex'"));
     }
     if (!c || PQstatus(c) != CONNECTION_OK) {
-        result_fail(r, BQL_LOST, c ? PQerrorMessage(c) : "Out of memory.");
-        if (c && PQconnectionNeedsPassword(c)) r->code = copy_text("password");
+        const char *said = c ? PQerrorMessage(c) : "Out of memory.";
+        char words[600];
+        long refused = certificate_refused(said);
+        if (refused) papers_say(refused, s->server_name ? s->server_name : c ? PQhost(c) : NULL, words, sizeof words);
+        result_fail(r, BQL_LOST, refused ? words : said);
+        if (refused) { free(r->code); r->code = copy_text("certificate"); }
+        else if (c && PQconnectionNeedsPassword(c)) r->code = copy_text("password");
         else if (c && !greeted && PQconnectionUsedPassword(c)) r->code = copy_text("28P01");
         if (c) PQfinish(c);
         tunnel_close(tunnel);

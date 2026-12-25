@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = os.path.join(ROOT, "build", "regression")
 # These need a clean machine or a Mac. The Mac workflow on GitHub runs them for every pull request.
 ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RENEW-19"}
-ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood")
+ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 
 
@@ -111,6 +111,12 @@ def misplaced_handlers():
     return [("SCROLL-06", "Every handler of the wheel belongs to an element", not lost, "\n".join(lost))]
 
 
+def agents_can_too():
+    """Every command, tool and setting against docs/COMMANDS.md."""
+    ran = run(sys.executable, "tools/commands.py")
+    return [("AGENT-19", "Whatever the window can do, an agent can do or the page says why not", ran.returncode == 0, ran.stdout + ran.stderr)]
+
+
 def ending_with_threads():
     """Ends a small program, with the same library and the app's own `ending.c`, while its threads end too."""
     import concurrent.futures, random
@@ -138,7 +144,7 @@ def files_with_tests():
 
 def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
-    lab = run("bin/lab", "up", "pg14", "pg19", "my80", "my84", "my9", "ch24", "ch26")
+    lab = run("bin/lab", "up", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ch24", "ch26")
     results = []
     files = files_with_tests()
 
@@ -149,6 +155,8 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py", "far")
         if path == "app/ways_tests.blood":
             return path, run(sys.executable, "tools/private.py", "ways")
+        if path == "app/trust_tests.blood":
+            return path, run(sys.executable, "tools/private.py", "trust")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
     # This one drops and makes again what others look at in the same databases, so it runs on its own.
@@ -190,6 +198,7 @@ def main():
         asking = pool.submit(database_checks)
         setup = checking.result() + asking.result()
     setup += misplaced_handlers()
+    setup += agents_can_too()
     setup += ending_with_threads()
     setup += speed_checks()
     setup += schedule_checks()

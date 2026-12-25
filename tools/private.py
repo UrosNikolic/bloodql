@@ -1,8 +1,10 @@
 """Runs the tests of the keyring, SSH, proxies and client keys with all of these made only for this run."""
 
+import concurrent.futures
 import contextlib
 import glob
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -181,6 +183,68 @@ def far(home):
     sys.exit(ran.returncode)
 
 
+def ends_soon(home):
+    """A certificate for the server that ends in a few seconds. Gives its name from where the others are."""
+    others = os.path.join(ROOT, "build", "lab", "certificates")
+    with open(f"{home}/brief.ext", "w") as f:
+        f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
+    until = time.strftime("%Y%m%d%H%M%SZ", time.gmtime(time.time() + 4))
+    for words in (["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=brief", "-keyout", "brief.key", "-out", "brief.csr"],
+                  ["x509", "-req", "-in", "brief.csr", "-CA", f"{others}/ca.crt", "-CAkey", f"{others}/ca.key", "-set_serial", "8", "-not_before", "20240101000000Z", "-not_after", until, "-extfile", "brief.ext", "-out", "brief.crt"]):
+        subprocess.run(["openssl", *words], check=True, capture_output=True, cwd=home)
+    return os.path.join(home, "brief")
+
+
+def trust(home):
+    """Runs the tests of certificates. A file called `swap-`, a server and what it shall have is done and then removed."""
+    import lab
+    over = threading.Event()
+
+    def asks(sql):
+        lab.docker("exec", "-i", lab.ours("pg14"), "psql", "-X", "-U", "postgres", "-q", input=sql)
+
+    def swap(asked):
+        server, what = asked.removeprefix("swap-").split("-", 1)
+        if what == "any" or what.startswith("TLS"):
+            lowest, highest = ("TLSv1.2", "") if what == "any" else (what, what)
+            asks(f"alter system set ssl_min_protocol_version = '{lowest}';\nalter system set ssl_max_protocol_version = '{highest}';\nselect pg_reload_conf();")
+        else:
+            if lab.is_mysql(server) and what == "expired":
+                # MySQL refuses to take one that is over already, so it gets one that ends right after.
+                what = ends_soon(home)
+            lab.use_certificate(server, what)
+        # A reload is only asked for, and takes a moment to arrive.
+        time.sleep(5 if what.endswith("brief") else 0.5)
+        os.unlink(f"{home}/{asked}")
+
+    def swaps():
+        begun = {}
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            while not over.wait(0.02):
+                for asked in os.listdir(home):
+                    if re.fullmatch(r"swap-\w+-(any|TLSv1\.\d|good|expired|self-signed|wrong-name|unknown)", asked) and (asked not in begun or begun[asked].done()):
+                        if asked in begun and begun[asked].exception():
+                            print(asked, begun[asked].exception(), flush=True)
+                            return
+                        begun[asked] = pool.submit(swap, asked)
+
+    rules = "/var/lib/postgresql/data/pg_hba.conf"
+    line = "host all md5_test all md5"
+    asks("drop role if exists md5_test;\nset password_encryption = 'md5';\ncreate role md5_test login password 'lab-only';")
+    lab.docker("exec", "-u", "postgres", lab.ours("pg14"), "sh", "-c", f"grep -q '{line}' {rules} || sed -i '1i {line}' {rules}")
+    asks("select pg_reload_conf();")
+    proxies.serve(56515, lambda s: proxies.pump(s, proxies.reach("127.0.0.1", 56414)), "::1")
+    threading.Thread(target=swaps, daemon=True).start()
+    try:
+        ran = with_keyring(home, "app/trust_tests.blood")
+    finally:
+        over.set()
+        for server in ("pg14", "my84", "ch24"):
+            lab.use_certificate(server, "good")
+        asks("alter system reset ssl_min_protocol_version;\nalter system reset ssl_max_protocol_version;\ndrop role if exists md5_test;\nselect pg_reload_conf();")
+    sys.exit(ran.returncode)
+
+
 def with_keyring(home, tests):
     env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
            "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home",
@@ -197,6 +261,8 @@ def main():
         os.chmod(home, 0o700)
         if sys.argv[1:] == ["ways"]:
             ways(home)
+        if sys.argv[1:] == ["trust"]:
+            trust(home)
         if sys.argv[1:] == ["far"]:
             far(home)
         with ssh_server(home):

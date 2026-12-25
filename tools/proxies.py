@@ -94,8 +94,8 @@ def http(s, signed):
     pump(s, there)
 
 
-def serve(port, what):
-    door = socket.create_server(("127.0.0.1", port))
+def serve(port, what, host="127.0.0.1"):
+    door = socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
 
     def guest(s):
         try:

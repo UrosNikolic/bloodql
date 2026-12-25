@@ -1,0 +1,124 @@
+Let a view know how far a list is scrolled, so a long one declares only what shows.
+
+diff -ru a/pkg/ui/step.blood b/pkg/ui/step.blood
+--- a/pkg/ui/step.blood
++++ b/pkg/ui/step.blood
+@@ -618,6 +618,7 @@
+     w.staged_measure_dropped = false
+     if w.staged && !measure_dropped && w.draft.now_ns == w.now_ns && w.draft.vw == w.slab.v.vw && w.draft.vh == w.slab.v.vh
+         && (!w.draft.reads_hover || w.draft.hovered == w.eph.hover)
++        && (!w.draft.reads_scroll || w.draft.scroll_clock == w.eph.scroll_clock)
+         && !w.draft.measure_stale() && !(w.draft.springs.moving && w.draft.springs.pref != w.motion.pref) {
+         swap_draw_target(mut w)
+         w.staged = false
+@@ -637,6 +638,7 @@
+         w.slab.v.clear_simple_field_rollback()
+         w.slab.v.purge_retired_simple_fields(w.authority, w.routing.window)
+         w.slab.v.begin_with_hover(w.eph.hover)
++        w.slab.v.seed_scrolls(w.eph, w.now_ns)
+         w.slab.v.window = w.routing.window
+         w.slab.v.now_ns = w.now_ns
+         true
+@@ -688,6 +690,7 @@
+     w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
+     w.draft.begin()
+     w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
++    w.draft.seed_scrolls(w.eph, w.now_ns)
+     w.draft.window = w.routing.window
+     w.draft.vw = w.slab.v.vw
+     w.draft.vh = w.slab.v.vh
+@@ -777,6 +780,7 @@
+     w.draft.begin()
+     w.draft.is_probe = true
+     w.draft.seed_hover(w.slab.v.decl, w.eph.hover)
++    w.draft.seed_scrolls(w.eph, w.now_ns)
+     w.draft.take_simple_fields(mut w.slab.v)
+     w.draft.take_measure_for_probe(mut w.slab.v)
+     w.draft.purge_retired_simple_fields(w.authority, w.routing.window)
+@@ -925,6 +929,7 @@
+         kind = kind.join(ui.engine.FrameKind.Paint)
+         hover_only = false
+         w.scroll_moved = true
++        if if w.staged { w.draft.reads_scroll } else { w.slab.v.reads_scroll } { kind = kind.join(ui.engine.FrameKind.Rebuild { cause: .Msg }) }
+     }
+     let hover_stale = if w.staged {
+         w.draft.reads_hover && w.eph.hover != w.draft.hovered
+diff -ru a/pkg/ui/view.blood b/pkg/ui/view.blood
+--- a/pkg/ui/view.blood
++++ b/pkg/ui/view.blood
+@@ -9,12 +9,22 @@
+ 
+ namespace ui
+ 
++/// How far one area is scrolled, see `View.scrolled`.
++@derive(Copy)
++pub struct Scrolled { id: ui.Id, least: f32, most: f32 }
++
+ /// Phase 1's writer. Only this draw's declaration and message slots are published.
+ pub struct View<Msg> {
+     window: u64 = 1
+     decl: ui.engine.Decl
+     priv memo: ui.engine.MemoBook<Msg> = ui.engine.MemoBook<Msg> { entries: [] }
+     priv simple_fields: ui.engine.SimpleFieldBook = ui.engine.SimpleFieldBook {}
++    /// How far each scrolled area is scrolled, from where it shows now to where it comes to rest.
++    priv scrolls: Vec<ui.Scrolled> = []
++    /// `eph.scroll_clock` when this draw began.
++    scroll_clock: u64 = 0u64
++    /// Set when `draw` asked how far something is scrolled, so scrolling rebuilds instead of moving what is there.
++    reads_scroll: bool = false
+     /// The numbers `View.spring` keeps moving. Only one of a scene's two views holds any.
+     springs: ui.engine.SpringBook = ui.engine.SpringBook {}
+     msgs: Vec<Msg>
+@@ -164,6 +174,7 @@
+     v.hover_trail.clear()
+     v.hovered = ui.Id.none()
+     v.reads_viewport = false
++    v.reads_scroll = false
+     v.reads_hover = false
+     v.reads_measure = false
+     v.measure_miss = false
+@@ -202,6 +213,26 @@
+     v.vh
+ }
+ 
++/// How far `id` is scrolled, as the least and the most until it rests; marks the frame so that scrolling rebuilds it.
++/// A long list declares only the rows that show, and one spacer for all that are above and below them.
++@budget(max_heap_allocs: 0)
++pub fn View.scrolled<Msg>(mut v: ui.View<Msg>, id: ui.Id) -> (f32, f32) {
++    v.reads_scroll = true
++    for one in v.scrolls { if one.id == id { return (one.least, one.most) } }
++    (0.0, 0.0)
++}
++
++/// Internal to `pkg/ui`: takes over where everything is scrolled to, for `View.scrolled`.
++fn View.seed_scrolls<Msg>(mut v: ui.View<Msg>, e: ui.engine.Ephemera, t_ns: u64) {
++    v.scroll_clock = e.scroll_clock
++    v.scrolls.clear()
++    for one in e.scroll {
++        let now = one.y.at(t_ns).x
++        let rest = one.y.seg.target
++        v.scrolls.push(ui.Scrolled { id: one.id, least: std.num.min<f32>(now, rest), most: std.num.max<f32>(now, rest) })
++    }
++}
++
+ /// The control `Id` currently under the pointer (`ui.Id.none()` when none); marks the frame
+ /// hover-dependent so hover changes rebuild `draw` instead of taking the paint-only fast path.
+ /// Tracks enabled interactive controls from the last published frame, not plain containers.
+@@ -1054,6 +1085,8 @@
+         msg_floor
+         last_closed: ui.NO_NODE
+         hover_trail: std.mem.replace(mut v.hover_trail, [])
++        scrolls: std.mem.replace(mut v.scrolls, [])
++        scroll_clock: v.scroll_clock
+         measure: std.mem.replace(mut v.measure, ui.engine.TextMeasureCache.empty())
+         vw: v.vw
+         vh: v.vh
+@@ -1103,6 +1136,8 @@
+         v.input_request = std.mem.replace(mut child.input_request, .None)
+     }
+     v.hover_trail = std.mem.replace(mut child.hover_trail, [])
++    v.scrolls = std.mem.replace(mut child.scrolls, [])
++    v.reads_scroll = v.reads_scroll || child.reads_scroll
+     v.measure = std.mem.replace(mut child.measure, ui.engine.TextMeasureCache.empty())
+     v.reads_viewport = v.reads_viewport || child.reads_viewport
+     v.reads_hover = v.reads_hover || child.reads_hover

@@ -89,7 +89,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | C5 | Connections have a name, a label such as Production, a colour and a folder. | The label is visible on every tab and in every save window. |
 | C6 | Each connection has a safety level, described in the next section. | Read only is enforced in the database session, not only in the interface. |
 | C7 | Reconnects by itself after sleep or a network change and keeps unsaved edits. | Closing a laptop for an hour loses nothing. |
-| C8 | Import connections from TablePlus, DBeaver, DataGrip, DBX, pgAdmin, `pg_service.conf`, `.pgpass` and `.env` files. | A preview lists what will be imported. Passwords are imported only where the other app allows it, which is where they are plain text. |
+| C8 | Import connections from TablePlus, DBeaver, DataGrip, DBX, pgAdmin, `pg_service.conf`, `.pgpass` and `.env` files. | A preview lists what will be imported. Passwords come along where they are plain text, and from an encrypted DBX export with its passphrase. |
 | C9 | Export and share a connection without its secrets. | The exported file contains no password, key or token. |
 | C10 | Limits per connection for statement time, idle time, rows fetched and number of open sessions. | Defaults are safe for production. |
 | C11 | Start-up SQL per connection, plus role, search path and time zone. | Runs after every reconnect. |

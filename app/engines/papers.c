@@ -69,6 +69,22 @@ static void name_of(X509_NAME *from, char *out, int room) {
     for (char *p = out; *p; p++) if ((unsigned char)*p < 32) *p = ' ';
 }
 
+void papers_say(long check, const char *host, char *text, size_t room) {
+    switch (check) {
+    case X509_V_ERR_CERT_HAS_EXPIRED: snprintf(text, room, "The certificate of this server has expired."); break;
+    case X509_V_ERR_CERT_NOT_YET_VALID: snprintf(text, room, "The certificate of this server is not valid yet, or a clock is wrong."); break;
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: snprintf(text, room, "The certificate of this server is self-signed, so nobody else vouches for it."); break;
+    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+    case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+    case X509_V_ERR_CERT_UNTRUSTED: snprintf(text, room, "The certificate of this server is from an issuer this connection does not trust."); break;
+    case X509_V_ERR_HOSTNAME_MISMATCH:
+    case X509_V_ERR_IP_ADDRESS_MISMATCH: snprintf(text, room, "The certificate of this server is for another name than %s.", host && *host ? host : "this host"); break;
+    default: snprintf(text, room, "The certificate of this server was refused. %s.", X509_verify_cert_error_string(check));
+    }
+}
+
 void papers_keep(Session *s, SSL *ssl) {
     if (!ssl) return;
     char text[900], who[300] = "", by[300] = "";

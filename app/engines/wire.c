@@ -159,12 +159,13 @@ bool wire_open(Wire *w, Session *s, const char *port, Result *r) {
     return true;
 }
 
-static bool tls_failed(Wire *w, const char *what, Result *r) {
+static bool tls_failed(Wire *w, const char *what, const char *host, Result *r) {
     char text[600];
     long check = w->ssl ? SSL_get_verify_result(w->ssl) : X509_V_OK;
     unsigned long e = ERR_peek_last_error();
-    const char *why = check != X509_V_OK ? X509_verify_cert_error_string(check) : e ? ERR_reason_error_string(e) : NULL;
-    if (why && (strstr(why, "wrong version number") || strstr(why, "packet length too long"))) snprintf(text, sizeof text, "This port does not take encrypted connections. Use the port that does, or turn encryption off for this connection.");
+    const char *why = e ? ERR_reason_error_string(e) : NULL;
+    if (check != X509_V_OK) papers_say(check, host, text, sizeof text);
+    else if (why && (strstr(why, "wrong version number") || strstr(why, "packet length too long"))) snprintf(text, sizeof text, "This port does not take encrypted connections. Use the port that does, or turn encryption off for this connection.");
     else snprintf(text, sizeof text, "%s %s.", what, why ? why : "The server hung up");
     result_fail(r, BQL_LOST, text);
     free(r->code);
@@ -187,7 +188,7 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
     if (check) {
         SSL_CTX_set_verify(w->ctx, SSL_VERIFY_PEER, NULL);
         bool own = *ca && strcmp(ca, "system") != 0;
-        if ((own ? SSL_CTX_load_verify_locations(w->ctx, ca, NULL) : SSL_CTX_set_default_verify_paths(w->ctx)) != 1) ok = tls_failed(w, "The CA file could not be read.", r);
+        if ((own ? SSL_CTX_load_verify_locations(w->ctx, ca, NULL) : SSL_CTX_set_default_verify_paths(w->ctx)) != 1) ok = tls_failed(w, "The CA file could not be read.", host, r);
     }
     if (ok && *certificate) {
         char why[500], *opens = secret_of(s, s->key_password, "#key");
@@ -197,7 +198,7 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
         SSL_CTX_set_default_passwd_cb_userdata(w->ctx, opens);
     }
     if (ok && *certificate && (SSL_CTX_use_certificate_chain_file(w->ctx, certificate) != 1 || SSL_CTX_use_PrivateKey_file(w->ctx, key, SSL_FILETYPE_PEM) != 1)) {
-        ok = tls_failed(w, "The client certificate or its key could not be used.", r);
+        ok = tls_failed(w, "The client certificate or its key could not be used.", host, r);
     }
     SSL_CTX_set_default_passwd_cb_userdata(w->ctx, NULL);
     secret_wipe(unlocked);
@@ -213,7 +214,7 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
         }
         SSL_set_fd(w->ssl, w->fd);
         SSL_set_mode(w->ssl, SSL_MODE_AUTO_RETRY);
-        if (SSL_connect(w->ssl) != 1) ok = tls_failed(w, "Could not start an encrypted connection.", r);
+        if (SSL_connect(w->ssl) != 1) ok = tls_failed(w, "Could not start an encrypted connection.", host, r);
         else papers_keep(s, w->ssl);
     }
     free(mode);

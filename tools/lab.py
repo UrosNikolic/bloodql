@@ -18,6 +18,8 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CERTIFICATES = os.path.join(ROOT, "build", "lab", "certificates")
+# The image that has tc in it.
+HELPER = "bloodql-lab-helper"
 LABEL = "co.bloodql.lab"
 PASSWORD = "lab-only"
 ORDERS = 10_000
@@ -280,9 +282,11 @@ def down(name):
 
 def network(name, *arguments, check=True):
     """Runs tc inside the server's own network, so nothing outside this one container slows down."""
+    # Made once and with a good line, because over the slow one it would take minutes to get tc.
+    if docker("image", "inspect", HELPER, check=False).returncode:
+        docker("build", "-q", "-t", HELPER, "--label", f"{LABEL}=helper", "-", input=f"FROM {SERVERS['pg18'][1]}\nRUN apk add -q --no-cache iproute2-tc\n")
     return docker("run", "--rm", "--label", f"{LABEL}=helper", "--network", f"container:{ours(name)}", "--cap-add", "NET_ADMIN",
-                  "--entrypoint", "sh", SERVERS[name][1], "-c",
-                  "command -v tc >/dev/null || apk add -q --no-cache iproute2-tc; tc " + " ".join(arguments), check=check)
+                  "--entrypoint", "tc", HELPER, *[word for part in arguments for word in part.split()], check=check)
 
 
 def break_it(name, how):

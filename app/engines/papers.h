@@ -7,5 +7,7 @@
 bool key_opens(const char *path, const char *password, char *why, size_t room);
 // Whether the certificate files that this connection names are there. Fails `r` with the one that is not.
 bool papers_there(Session *s, Result *r);
+// Why the certificate of `host` was refused, in words, from the number OpenSSL gives the reason.
+void papers_say(long check, const char *host, char *text, size_t room);
 // Keeps with the session how the server showed itself, for `bql_papers`.
 void papers_keep(Session *s, SSL *ssl);

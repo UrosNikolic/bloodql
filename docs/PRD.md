@@ -296,7 +296,7 @@ Vim mode is part of the editor, not an add-on. It is off by default and can be t
 | Marks and jumps | `m`, backtick, quote, `Ctrl o`, `Ctrl i` |
 | Undo | `u` and `Ctrl r`, with an insert counted as one step |
 | Command line | `:w`, `:q`, `:wq`, `:s` with ranges and flags, `:g`, `:noh`, `:set`, `:run`, `:runall`, and line numbers |
-| Extras | Surround, comment toggle, `gd` to a table's structure, `K` for details |
+| Extras | Surround, comment toggle, `gd` to a table's structure, `K` for details, `]d` and `[d` to the next mistake and the one before |
 | ID | Requirement | Done when |
 | V1 | The mode, pending keys and position are always visible in the editor. Each mode has its own cursor shape. | A person can tell the mode without typing. |
 | V2 | Selections are highlighted exactly, including blocks and line ends. | Compared with Neovim on a shared set of cases. |

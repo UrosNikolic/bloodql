@@ -8942,6 +8942,80 @@ def going_through_pages(display, mouse, system, env):
         confirm("VIM-32", "The app is still there", run.alive())
 
 
+def from_cell_and_mistakes(display, mouse, system, env):
+    """The right-click menu of a cell looks for its value everywhere, and Vim keys walk through mistakes."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text, wait=0.4):
+        subprocess.run(["wtype", "-s", "150", "-d", "15", "--", text], env=display.env, check=True)
+        time.sleep(wait)
+
+    def copied():
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "c", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(os.path.join(home, "queries"), exist_ok=True)
+    path = os.path.join(home, "mails.db")
+    with sqlite3.connect(path) as db:
+        db.executescript("""create table accounts (id integer primary key, mail text);
+            create table letters (id integer primary key, sent_to text);
+            insert into accounts values (1, 'ana@example.com'), (2, 'ben@example.com');
+            insert into letters values (1, 'someone'), (2, 'ana@example.com'), (3, 'to ana@example.com and others');""")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "m"\nname = "mails"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write("vim = true\n")
+    with open(os.path.join(home, "queries", "Wrong.sql"), "w") as f:
+        f.write("select id\nfrom acounts;\n\nselect id\nfrom leters;\n")
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.2)
+        mouse.click(560, 151, RIGHT)
+        look("cell-menu")
+        write("find in")
+        display.keys("Return")
+        time.sleep(0.6)
+        look("cell-asks")
+        display.keys("Return")
+        time.sleep(1.0)
+        look("cell-found")
+        display.keys("Down", "Down", "Down", "Return")
+        time.sleep(0.9)
+        look("cell-opened")
+        text = copied()
+        display.keys("Left")
+        # Row 2 of the other table. The cell it started from is in row 1, and row 3 only contains the value.
+        number = copied()
+        confirm("SWEEP-09", "The value of a cell is found in the other table, and only as a whole", (text, number) == ("ana@example.com", "2"), (text, number))
+        mouse.click(33, 176)
+        time.sleep(0.8)
+        mouse.click(150, 153)
+        time.sleep(0.6)
+        mouse.click(700, 260)
+        write("gg")
+        write("]d")
+        look("mistake-first")
+        write("yiw")
+        text = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True).stdout
+        write("]dx")
+        look("mistake-second")
+        write("[dx:w")
+        display.keys("Return")
+        time.sleep(0.6)
+        look("mistake-before")
+        now = open(os.path.join(home, "queries", "Wrong.sql")).read()
+        confirm("VIM-33", "The keys go to the next mistake and to the one before", now == "select id\nfrom counts;\n\nselect id\nfrom eters;\n", now)
+        confirm("VIM-33", "The app is still there", run.alive())
+
+
 def boards_of_a_connection(display, mouse, system, env):
     """A board belongs to a connection, and switching the connection switches the boards."""
     import sqlite3
@@ -9651,6 +9725,7 @@ def main():
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
+        (None, from_cell_and_mistakes),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),
         (None, hunting),

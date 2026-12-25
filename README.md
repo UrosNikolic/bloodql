@@ -154,7 +154,7 @@ Put two schemas side by side and get the SQL that makes them match. If something
 
 ## 41 themes and zero ugly ones
 
-Or [bring your own](docs/THEMES.md) from Ghostty, kitty, iTerm2, Vim or Neovim.
+Or pick three colours and get your own, or [bring one](docs/THEMES.md) from Ghostty, kitty, iTerm2, Vim or Neovim.
 
 <img src="docs/pictures/themes.webp" width="100%" alt="The same query in Tokyo Night, Dark red, Gruvbox, Rosé Pine Dawn, Catppuccin Mocha, Sky, Nord and Light">
 
@@ -181,6 +181,8 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **Watch a table** and new rows come in on top while you look
 - **Plan a schema before it exists**. Open DBML or a dump as a diagram, get the SQL for any of the four databases, or save yours as PDF, PNG or SVG
 - **Links your database never told you about**. No foreign keys, as in ClickHouse? BloodQL finds the links from names and types, draws them dashed and joins with the ones you keep
+- **As many windows as you like**. Pull a tab out and it gets its own, and all of them are back after a restart
+- **Your shortcuts, your fonts, your sizes**. Change the keys of any command, make text as large as you want and drag the panels where you need them
 - **Vim keys** in the editor and in the table, with your own `.vimrc`
 - **Hands on the keyboard** the whole way, diagram included, and a screen reader on Linux can read all of it
 - **Encrypted columns** read through any SQL function, with the key in your keyring

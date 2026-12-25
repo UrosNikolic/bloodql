@@ -62,6 +62,7 @@ def about_file():
   <description><p>{safe(LONG)}</p></description>
   <launchable type="desktop-id">bloodql.desktop</launchable>
   <icon type="stock">bloodql</icon>
+  <categories><category>Development</category><category>Database</category></categories>
   <url type="homepage">{SITE}</url>
   <url type="bugtracker">{SOURCE}/issues</url>
   <url type="vcs-browser">{SOURCE}</url>

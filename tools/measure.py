@@ -3623,11 +3623,11 @@ def an_agent_at_work(display, mouse, system, env):
             waits, said = agent.later("add_connection", link=link, reason="You asked for the shop database.", name="Shop", label="local")
             time.sleep(1)
             picture("agent-connection")
-            mouse.click(860, 527)
+            mouse.click(870, 543)
             time.sleep(0.3)
             subprocess.run(["wtype", "-s", "150", "--", lab.PASSWORD], env=display.env, check=True)
             time.sleep(0.3)
-            click(940, 654, 1.5)
+            click(942, 638, 1.5)
             waits.join(3)
             confirm("AGENT-01", "A connection an agent prepared is saved once a person adds the password", bool(said) and said[0] and '"Shop"' in agent.call("list_connections")[1])
             confirm("AGENT-02", "A new connection is closed to agents", not agent.call("run_query", connection="Shop", sql="select 1")[0])
@@ -5038,13 +5038,13 @@ def setting_up_agents(display, mouse, system, env):
         there = os.path.join(home, "connections.toml")
         waits, said = moves("localhost")
         look("agents-moved")
-        click(880, 517)
+        click(870, 543)
         write(lab.PASSWORD)
-        click(971, 663, 1.2)
+        click(971, 638, 1.2)
         waits.join(3)
         confirm("AGENT-15", "With the password typed again the new address is saved, and the agent hears about it", bool(said) and said[0] and 'host = "localhost"' in read(there) and read(kept) == lab.PASSWORD, said)
         waits, said = moves("elsewhere.test")
-        click(971, 663, 1.2)
+        click(971, 638, 1.2)
         waits.join(3)
         look("agents-moved-without")
         confirm("AGENT-15", "Without it the old password is thrown away, so it never goes to the new address", bool(said) and said[0] and "elsewhere.test" in read(there) and not os.path.exists(kept), os.listdir(ring))
@@ -5925,14 +5925,14 @@ def connection_folders(display, mouse, system, env):
         mouse.click(873, 658)
         time.sleep(0.4)
         first = look("folders-sheet")
-        menu(600, 285, *["Down"] * 5, "Return")
+        menu(600, 285, *["Down"] * 6, "Return")
         look("folders-colours")
         display.keys(*["Down"] * 3, "Return")
         time.sleep(0.5)
         look("folders-coloured")
         tint = saved()["alpha"].get("color", "")
         confirm("CONN-22", "A colour from the list is written to the file", tint != "", tint)
-        menu(600, 285, *["Down"] * 6, "Return")
+        menu(600, 285, *["Down"] * 7, "Return")
         look("folders-move")
         display.keys(*["Down"] * 2, "Return")
         time.sleep(0.5)
@@ -5951,7 +5951,7 @@ def connection_folders(display, mouse, system, env):
         reopened = look("folders-reopened")
         confirm("CONN-25", "The same place closes and opens a folder, and all of it is back", shut.area(420, 260, 1020, 540) != whole.area(420, 260, 1020, 540) and reopened.area(420, 260, 1020, 540) == whole.area(420, 260, 1020, 540))
         # Beta is the first row now. New folder is the last line, and typing goes right into it.
-        menu(600, 285, *["Down"] * 6, "Return")
+        menu(600, 285, *["Down"] * 7, "Return")
         display.keys(*["Down"] * 3, "Return")
         time.sleep(0.6)
         subprocess.run(["wtype", "-s", "150", "Night shift"], env=display.env, check=True)
@@ -6695,7 +6695,8 @@ def main():
                 smooth("SCROLL-02", "Scrolling with the wheel", with_the_wheel, refresh)
         finally:
             display.close()
-    on_its_own_display(None, typing_in_a_long_query)
+    for timed_window in (typing_in_a_long_query, schema_diagram, large_schema, comparing_many):
+        on_its_own_display(None, timed_window)
 
     # Only after everything that is timed, so the timings have the machine to themselves.
     jobs = [
@@ -6705,8 +6706,6 @@ def main():
         (None, query_editor),
         (None, saved_queries),
         (None, talking),
-        (None, schema_diagram),
-        (None, large_schema),
         (None, links_into_the_app),
         (None, objects_and_structure),
         (None, row_editing),
@@ -6754,7 +6753,6 @@ def main():
         (None, picking),
         (None, crowded_boards),
         (None, scheduling),
-        (None, comparing_many),
         (None, blinking_caret),
         (None, an_agent_at_work),
         (None, setting_up_agents),
@@ -6766,7 +6764,8 @@ def main():
         ((1000, 560), small_window),
         ((1000, 560), small_window, True),
     ]
-    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+    # With all of them at once a window is now and then too late for a click.
+    with concurrent.futures.ThreadPoolExecutor(32) as pool:
         list(pool.map(lambda job: on_its_own_display(*job), jobs))
 
     sys.path.insert(0, os.path.join(ROOT, "tools"))

@@ -9116,12 +9116,18 @@ def opening_from_a_terminal(display, mouse, system, env):
             confirm("CALL-05", f"A SQLite file opens the {turn} time", f"{folder}/my shop.db" in reads and run.alive())
     confirm("CALL-05", "And it is in the list once", saved().count("[[connection]]") == 1 and "my shop" in saved(), saved())
     with Run(display, "late.sql", env=env) as run:
-        time.sleep(1.8)
+        time.sleep(1.2)
+        look("terminal-sql-waits")
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.6)
         look("terminal-sql")
         names = [f for _, _, files in os.walk(f"{home}/queries") for f in files]
         confirm("CALL-05", "A file of SQL is a query with its name", any(f.startswith("late") for f in names), names)
     with Run(display, "plan.dbml", env=env) as run:
-        time.sleep(1.8)
+        time.sleep(1.2)
+        look("terminal-plan-waits")
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.6)
         look("terminal-plan")
         confirm("CALL-05", "A schema from a file is drawn", run.alive())
     with Run(display, "postgres://ana@db.example.com/shop", env=env) as run:

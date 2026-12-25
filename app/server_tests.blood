@@ -7,9 +7,10 @@ priv fn tell_all(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { b
     r.failure.message.clone()
 }
 
-priv fn table(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Stdio } {
+priv fn table(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
     assert bloodql.db.run(session, 3, .Read, EVERYTHING, [bloodql.db.Statement.of(sql)])
-    let r = bloodql.db.wait()
+    // Only its own answer, since one of another server may still come in late.
+    let r = bloodql.db.wait_for(session, 3, 30_000)
     if r.failure.message != "" { std.sys.Stdio.eprintln("$sql ${r.failure.message}") }
     assert r.status == .Ok
     let rows: Vec<Vec<Option<str>>> = []
@@ -77,28 +78,34 @@ test "SERVER-02 what runs right now shows who keeps whom waiting, and can be sto
             defer bloodql.db.Engines.close(look)
             defer bloodql.db.Engines.close(first)
             defer bloodql.db.Engines.close(second)
+            // A number of its own, since one that was stopped before may take a moment to leave.
+            let mark = "${std.sys.Clock.wall().ns % 1_000_000_000}"
             if kind == .ClickHouse {
-                assert bloodql.db.run(first, 7, .Read, 0, [bloodql.db.Statement.of("select count() from numbers(100000000000) where sipHash64(number) = 5117")])
+                assert bloodql.db.run(first, 7, .Read, 0, [bloodql.db.Statement.of("select count() from numbers(100000000000) where sipHash64(number) = $mark")])
             } else {
                 assert tell_all(look, .Plain, "drop table if exists wait_test") == "" && tell_all(look, .Plain, "create table wait_test (id int primary key, n int)") == "" && tell_all(look, .Plain, "insert into wait_test values (1, 1)") == ""
                 for sql in ["begin", "update wait_test set n = 2 where id = 1"] { assert tell_all(first, .Hand, sql) == "" }
                 assert bloodql.db.run(second, 7, .Plain, 0, [bloodql.db.Statement.of("update wait_test set n = 3 where id = 1")])
             }
             let list: Vec<Busy> = []
-            for _ in 0..50 {
+            for _ in 0..200 {
                 // Other tests are busy on the same server.
                 list = []
-                for one in busy(table(look, running(kind))) { if one.holds == "wait_test" || std.text.contains(one.sql, "wait_test") || std.text.contains(one.sql, "5117") { list.push(one.clone()) } }
+                for one in busy(table(look, running(kind))) { if one.holds == "wait_test" || std.text.contains(one.sql, "wait_test") || kind == .ClickHouse && std.text.contains(one.sql, mark) { list.push(one.clone()) } }
                 let waiting = 0u64
                 for one in list { waiting += one.behind.len() }
-                // It has just begun, and may not have taken any time yet.
-                if kind == .ClickHouse && list.len() > 0 && list[0].ms > 0.0 || waiting > 0 { break }
+                // It has just begun, and may not have taken any time yet. MySQL lists a session as waiting a moment before
+                // it knows the new statement, and as busy a moment after it answered. The next look has all of it.
+                let idle = false
+                let whole = false
+                for one in list { if std.text.starts_with(one.state, "idle in transaction") { idle = true }; if std.text.contains(one.sql, "n = 3") { whole = true } }
+                if kind == .ClickHouse && list.len() > 0 && list[0].ms > 0.0 || waiting > 0 && idle && whole { break }
                 bloodql.db.Engines.free(0)
                 let _ = tell_all(look, .Read, if kind == .MySql { "select sleep(0.1)" } else if kind == .Postgres { "select pg_sleep(0.1)" } else { "select sleep(0.1)" })
             }
             let order = chains(list)
             if kind == .ClickHouse {
-                assert list.len() == 1 && std.text.contains(list[0].sql, "5117") && list[0].ms > 0.0
+                assert list.len() == 1 && std.text.contains(list[0].sql, mark) && list[0].ms > 0.0
                 assert bloodql.db.run(look, 9, .Plain, 0, [bloodql.db.Statement.of(stop(kind, list[0].id, false))])
             } else {
                 assert list.len() == 2 && order[0].1 == 0 && order[1].1 == 1

@@ -2,14 +2,18 @@
 namespace bloodql
 
 @derive(Copy, Eq)
-pub enum Slot { Name, Folder, File, PasswordFrom, Begins, Host, Port, Database, User, Password, Ssh, SshKey, Ca, Certificate, CertificateKey, Clock, Minute, CronLine, Zone, To, Hook, MailHost, MailPort, MailUser, MailFrom, MailPassword, Line, TileName, RuleColumns(u64), RuleWith(u64), Given(u64), SendPath, BringPath, BringTable, BringName(u64), BackPath, BackTools, BackFrom, BackFolder, Keeps, GatherPath, AlsoHide, NeverHide, AskKey, AskAddress, AskModel, KeepFrom }
+pub enum Slot { Name, Folder, File, PasswordFrom, Begins, Host, Port, Database, User, Password, Ssh, SshKey, Proxy, ProxyPassword, ProxyCommand, ServerName, KeyPassword, Ca, Certificate, CertificateKey, Clock, Minute, CronLine, Zone, To, Hook, MailHost, MailPort, MailUser, MailFrom, MailPassword, Line, TileName, RuleColumns(u64), RuleWith(u64), Given(u64), SendPath, BringPath, BringTable, BringName(u64), BackPath, BackTools, BackFrom, BackFolder, Keeps, GatherPath, AlsoHide, NeverHide, AskKey, AskAddress, AskModel, KeepFrom }
 
 @derive(Copy, Eq)
-pub enum Page { Server, Ssh, Certificates, Session, Columns, Safety }
+pub enum Page { Server, Network, Certificates, Session, Columns, Safety }
 
 /// A choice in the form, by its place in the row of buttons.
 @derive(Copy, Eq)
-pub enum Choice { Kind, Label, Tls, StopAfter, RestAfter, Single, Access, Agents, Every, Tells, Crosses, Thens, Forms, Lates, Changes, SendForm, SendWay, SendApart, SendNames, BringSkip, BringThere, TripThere, TripAll, TripSkip, BackForm, BackWhat, BackOwners, Level, Copies, Personal, LockAfter, Assistant, PasteAs, PasteNames, PasteOnly }
+pub enum Choice { Kind, Label, Tls, Way, StopAfter, RestAfter, Single, Access, Agents, Every, Tells, Crosses, Thens, Forms, Lates, Changes, SendForm, SendWay, SendApart, SendNames, BringSkip, BringThere, TripThere, TripAll, TripSkip, BackForm, BackWhat, BackOwners, Level, Copies, Personal, LockAfter, Assistant, PasteAs, PasteNames, PasteOnly }
+
+/// How a server is reached.
+@derive(Copy, Eq)
+pub enum Route { Straight, Ssh, Proxy, Command }
 
 priv const LOCKS: [u64; 4] = [0, 5, 15, 60]
 /// After how many seconds reading may be stopped, and after how many minutes a connection may rest.
@@ -21,6 +25,11 @@ priv fn which_of(list: [u64], value: u64) -> u64 { for i in 0..list.len { if lis
 pub struct Form {
     pub c: bloodql.connection.Connection
     pub password: str = ""
+    /// For the proxy and for the client key.
+    pub proxy_password: str = ""
+    pub key_password: str = ""
+    /// The way that was chosen, before anything is filled in for it.
+    pub way: Option<Route> = .None
     pub page: Page = .Server
     /// Which saved connection is being changed, or nothing for a new one.
     pub saved: Option<u64> = .None
@@ -28,6 +37,9 @@ pub struct Form {
     pub testing: u64 = 0
     pub said: str = ""
     pub good: bool = false
+    /// How far the last test came.
+    pub steps: Vec<Tried> = []
+    pub advice: str = ""
     /// The agent that prepared this and waits for an answer.
     pub from: Option<bloodql.requests.Request> = .None
     /// An agent wrote where a saved connection goes.
@@ -39,10 +51,15 @@ fn leads_away(s: State, f: Form) -> bool {
     if !f.theirs { return false }
     let .Some(i) = f.saved else { return false }
     let a: view bloodql.connection.Connection = s.connections[i]
-    a.kind != .Sqlite && (a.host != f.c.host || a.port != f.c.port || a.ssh != f.c.ssh || a.ca != f.c.ca || tls_rank(f.c.tls) < tls_rank(a.tls))
+    a.kind != .Sqlite && (a.host != f.c.host || a.port != f.c.port || a.ssh != f.c.ssh || a.proxy != f.c.proxy || a.proxy_command != f.c.proxy_command || a.server_name != f.c.server_name || a.ca != f.c.ca || tls_rank(f.c.tls) < tls_rank(a.tls))
 }
 
 priv fn tls_rank(t: bloodql.connection.Tls) -> u64 { match t { .Off => 0, .Required => 1, .CheckCertificate => 2, .Full => 3 } }
+
+fn Form.goes(f: Form) -> Route {
+    if f.way is .Some(w) { return w }
+    if f.c.proxy_command != "" { .Command } else if f.c.proxy != "" { .Proxy } else if f.c.ssh != "" { .Ssh } else { .Straight }
+}
 
 /// The command for the password, unless it is still the one that was meant for another place.
 fn own_command(s: State, f: Form) -> str {
@@ -63,8 +80,9 @@ fn changed_words(a: bloodql.connection.Connection, b: bloodql.connection.Connect
     if a.tint != b.tint { out.push("colour") }
     if a.folder != b.folder { out.push("folder") }
     if a.tls != b.tls { out.push("encryption") }
-    if a.ca != b.ca || a.certificate != b.certificate || a.key != b.key { out.push("certificates") }
+    if a.ca != b.ca || a.certificate != b.certificate || a.key != b.key || a.server_name != b.server_name { out.push("certificates") }
     if a.ssh != b.ssh || a.ssh_key != b.ssh_key { out.push("SSH server") }
+    if a.proxy != b.proxy || a.proxy_command != b.proxy_command { out.push("proxy") }
     if a.begins != b.begins { out.push("SQL after connecting") }
     if a.stop_after != b.stop_after || a.rest_after != b.rest_after || a.single != b.single { out.push("limits") }
     let last = out.pop() catch { _ => return "" }
@@ -123,6 +141,7 @@ fn dots(password: str) -> str {
 
 fn fill(mut f: Form, slot: Slot, text: str) {
     f.said = ""
+    f.steps = []
     let clean = std.text.trim(text).clone()
     match slot {
         .Name => f.c.name = text.clone()
@@ -140,6 +159,11 @@ fn fill(mut f: Form, slot: Slot, text: str) {
         .Password => f.password = unmask(f.password, text)
         .Ssh => f.c.ssh = move clean
         .SshKey => f.c.ssh_key = move clean
+        .Proxy => f.c.proxy = move clean
+        .ProxyPassword => f.proxy_password = unmask(f.proxy_password, text)
+        .ProxyCommand => f.c.proxy_command = text.clone()
+        .ServerName => f.c.server_name = move clean
+        .KeyPassword => f.key_password = unmask(f.key_password, text)
         .PasswordFrom => f.c.password_from = text.clone()
         .Begins => f.c.begins = text.clone()
         .Ca => f.c.ca = move clean
@@ -198,6 +222,7 @@ priv fn is_kept(s: State, f: Form, name: str) -> bool {
 
 fn choose(mut f: Form, what: Choice, at: u64) {
     f.said = ""
+    f.steps = []
     match what {
         .Kind => {
             f.c.kind = if at == 0 { .Postgres } else if at == 1 { .MySql } else if at == 2 { .ClickHouse } else { .Sqlite }
@@ -211,6 +236,7 @@ fn choose(mut f: Form, what: Choice, at: u64) {
             if f.c.label == .Production { f.c.access = .ReadOnly; if f.c.copies == .Open { f.c.copies = .Ask } }
         }
         .Tls => f.c.tls = if at == 0 { .Off } else if at == 1 { .Required } else if at == 2 { .CheckCertificate } else { .Full }
+        .Way => f.way = .Some(match at { 0 => .Straight, 1 => .Ssh, 2 => .Proxy, _ => .Command })
         .Access => f.c.access = if at == 0 { .ReadOnly } else if at == 1 { .Name } else { .Ask }
         .Level => f.c.guard(match at { 0 => .Open, 1 => .Careful, _ => .Paranoid })
         .Copies => f.c.copies = match at { 0 => .Never, 1 => .Name, 2 => .Ask, _ => .Open }
@@ -231,8 +257,31 @@ priv fn names_of(list: Vec<str>) -> Vec<str> {
     out
 }
 
+/// The address of a proxy without its password, and the password.
+fn apart(proxy: str) -> (str, str) {
+    let from = std.text.find(proxy, "://") catch { _ => return (proxy.clone(), "") }
+    let at = std.text.rfind(proxy, "@") catch { _ => return (proxy.clone(), "") }
+    let colon = std.text.find_from(proxy, ":", from + 3) catch { _ => return (proxy.clone(), "") }
+    if colon > at { return (proxy.clone(), "") }
+    ("${proxy[0..colon]}${proxy[at..proxy.len()]}", bloodql.connection.decode(proxy[colon + 1..at]))
+}
+
 /// Fills in what was left empty, or says what is missing.
 fn ready(mut f: Form) -> bool {
+    // Only the way that was chosen is kept, and a password never stays in an address.
+    let way = f.goes()
+    if way != .Ssh { f.c.ssh = ""; f.c.ssh_key = "" }
+    if way != .Proxy { f.c.proxy = ""; f.proxy_password = "" }
+    f.c.proxy_command = if way == .Command { std.text.trim(f.c.proxy_command).clone() } else { "" }
+    let (proxy, secret) = apart(f.c.proxy)
+    if secret != "" { f.c.proxy = move proxy; f.proxy_password = move secret }
+    let empty = match way { .Ssh => f.c.ssh == "", .Proxy => f.c.proxy == "", .Command => f.c.proxy_command == "", .Straight => false }
+    if empty && f.c.kind != .Sqlite {
+        f.said = match way { .Ssh => "Fill in the SSH host, or choose Directly.", .Proxy => "Fill in the proxy, or choose Directly.", _ => "Fill in the command, or choose Directly." }
+        f.good = false
+        f.page = .Network
+        return false
+    }
     if f.c.problem() is .Some(why) {
         f.said = why.clone()
         f.good = false
@@ -259,20 +308,34 @@ fn test_form(mut s: State) needs { bloodql.db.Engines } {
         let to = g.c.clone()
         if leads_away(s, g) { to.id = ""; to.password_from = own_command(s, g) }
         g.testing = to.open(g.password)
+        for (what, text) in [(3u32, g.proxy_password.clone()), (4u32, g.key_password.clone())] { bloodql.db.Engines.way(g.testing, what, text) }
         g.said = ""
+        g.steps = []
         let sql = if g.c.kind == .Sqlite { "select 'SQLite ' || sqlite_version() || ', ' || (select count(*) from sqlite_schema where type = 'table') || ' tables'" } else if g.c.kind == .MySql { "select concat('MySQL ', version(), ', signed in as ', current_user(), coalesce(concat(' on ', database()), ''), ', ', if((select variable_value from performance_schema.session_status where variable_name = 'Ssl_version') <> '', 'encrypted', 'not encrypted'))" } else if g.c.kind == .ClickHouse { "select concat('ClickHouse ', version(), ', signed in as ', currentUser(), ' on ', currentDatabase(), '${if g.c.tls == .Off { ", not encrypted" } else { ", encrypted" }}')" } else { "select 'PostgreSQL ' || current_setting('server_version') || ', signed in as ' || current_user || ' on ' || current_database() || coalesce((select ', encrypted with ' || version from pg_stat_ssl where pid = pg_backend_pid() and ssl), ', not encrypted')" }
         let _ = bloodql.db.run(g.testing, TEST, .Read, 1, [bloodql.db.Statement.of(sql)])
     }
     s.form = .Some(move g)
 }
 
-fn tested(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+fn tested(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock } {
+    let papers = bloodql.db.papers(done.session)
     bloodql.db.Engines.close(done.session)
     let .Some(f) = s.form else { return }
     let g = f.clone()
     g.testing = 0
     g.good = done.status == .Ok
-    g.said = if g.good { bloodql.db.cell(done.handle, 0, 0) ?? "Connected" } else { done.failure.message.clone() }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if g.good {
+        g.said = bloodql.db.cell(done.handle, 0, 0) ?? "Connected"
+        if papers is .Some(p) { let words = paper_words(p, now); if words != "" { g.said = "${g.said}. $words" } }
+        g.steps = steps_of(g.c, .None)
+    } else {
+        let stage = stage_of(done.failure.code, done.failure.message)
+        let words = to_try(g.c, stage, done.failure.message)
+        g.said = plain_failure(done.failure.message)
+        g.advice = words
+        g.steps = steps_of(g.c, .Some(stage))
+    }
     s.form = .Some(move g)
 }
 
@@ -378,11 +441,16 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
         g.from = .None
         s.form = .Some(move g)
     }
-    if f.password != "" { keep_password(f.c.id, f.password) } else if away {
+    if f.password != "" { keep_password(f.c.id, f.password); remember_password(mut s, f.c.id, f.password) } else if away {
         forget_password(f.c.id)
         let rest: Vec<(str, str)> = []
         for (id, old_one) in s.known { if id != f.c.id { rest.push((id.clone(), old_one.clone())) } }
         s.known = move rest
+    }
+    for (mark, text, kept) in [("#proxy", f.proxy_password.clone(), f.c.proxy != "" && !away), ("#key", f.key_password.clone(), f.c.key != "")] {
+        if text == "" && kept || text == "" && f.saved is .None { continue }
+        bloodql.db.Engines.keep_secret("${f.c.id}$mark", text)
+        if text != "" { keep_password("${f.c.id}$mark", text) } else { forget_password("${f.c.id}$mark") }
     }
     for (name, text) in secrets { keep_password("${f.c.id}/$name", text); remember_password(mut s, "${f.c.id}/$name", text) }
     for name in gone { forget_password("${f.c.id}/$name") }
@@ -392,7 +460,7 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
     s.link = ""
     // A new one opens at once. The open one starts again with its new settings.
     let open = f.saved is .None || connection_id(s) == f.c.id
-    if open && f.password == "" { if s.current is .Some(now) { if same_server(now, f.c) {
+    if open && f.password == "" && f.proxy_password == "" && f.key_password == "" { if s.current is .Some(now) { if same_server(now, f.c) {
         // Nothing about the way there changed, so everything stays open.
         take_guard(mut s, f.c)
         rules_changed(mut s)
@@ -404,6 +472,7 @@ fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
 /// Whether two versions of a connection go to the same place in the same way.
 fn same_server(a: bloodql.connection.Connection, b: bloodql.connection.Connection) -> bool {
     a.id == b.id && a.kind == b.kind && a.target() == b.target() && a.ssh == b.ssh && a.ssh_key == b.ssh_key
+        && a.proxy == b.proxy && a.proxy_command == b.proxy_command && a.server_name == b.server_name
         && a.password_from == b.password_from && a.begins == b.begins && a.stop_after == b.stop_after && a.rest_after == b.rest_after && a.single == b.single
         // What runs after connecting may change something only where changes are allowed.
         && (a.begins == "" || (a.access == .ReadOnly) == (b.access == .ReadOnly))
@@ -459,6 +528,12 @@ fn choice_row(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, label: str,
     }
 }
 
+/// What stands below the buttons, which is how a test went or who prepared this.
+priv fn form_words(s: State, f: Form) -> str {
+    if f.said != "" { return if f.good || f.steps.len() == 0 || f.advice == "" { f.said.clone() } else { "${f.said}\n${f.advice}" } }
+    if f.from is .Some(r) { "${r.agent} ${if f.saved is .Some(i) { "wants to change the ${changed_words(s.connections[i], f.c)}" } else { "prepared this" }}${if r.reason == "" { "." } else { ". ${r.reason}" }}${if leads_away(s, f) && f.password == "" && f.c.kind != .Sqlite { " Type the password again, because it would go somewhere else now." } else { "" }}" } else { "" }
+}
+
 fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
     let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
@@ -471,9 +546,17 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let tab_off = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(11.0, 0.0) })
     let bright = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
     let c: view bloodql.connection.Connection = f.c
+    let tall = if f.page == .Safety { std.num.max<f32>(std.num.min<f32>((if f.c.hides { 490.0 } else { 384.0 }) + (if f.c.assistant != .Nothing { 114.0 } else { 48.0 }), v.vp().h - 230.0), 268.0) } else if f.page == .Session && c.kind != .Sqlite { std.num.max<f32>(std.num.min<f32>(318.0, v.vp().h - 230.0), 268.0) } else { 268.0 }
+    // What a test says comes below the buttons, so nothing moves from under the pointer.
+    let words = form_words(s, f)
+    let lines = 0.0f32
+    if words != "" { for part in std.text.split(words, "\n") { lines += 1.0 + (part.len() / 84).to_f32() } }
+    let below = if words == "" { 0.0f32 } else { lines * 18.0 + 28.0 + (if f.steps.len() > 1 { 28.0f32 } else { 0.0f32 }) }
+    let whole = tall + 170.0
+    let top = std.num.max<f32>(std.num.min<f32>((v.vp().h - whole) / 2.0, v.vp().h - whole - below - 12.0), 0.0)
     // What was typed is not lost to a click beside the window.
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing) }
-    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
+    v.col("place", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 }, style: float }) { mut v =>
         v.col("form", ui.Box { w: fixed(600.0), h: .Hug, style: panel }) { mut v =>
             v.on_click(.Nothing)
             v.row("title", ui.Box { h: fixed(68.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
@@ -483,9 +566,9 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             }
             v.row("tabs", ui.Box { h: fixed(38.0), gap: 2.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 10.0 } }) { mut v =>
                 for i in 0..6 {
-                    let page: Page = if i == 0 { .Server } else if i == 1 { .Ssh } else if i == 2 { .Certificates } else if i == 3 { .Session } else if i == 4 { .Columns } else { .Safety }
-                    if c.kind == .Sqlite && (page == .Ssh || page == .Certificates) { continue }
-                    let name = match page { .Server => if c.kind == .Sqlite { "File" } else { "Server" }, .Ssh => "SSH", .Certificates => "Encryption", .Session => "Session", .Columns => "Columns", .Safety => "Safety" }
+                    let page: Page = if i == 0 { .Server } else if i == 1 { .Network } else if i == 2 { .Certificates } else if i == 3 { .Session } else if i == 4 { .Columns } else { .Safety }
+                    if c.kind == .Sqlite && (page == .Network || page == .Certificates) { continue }
+                    let name = match page { .Server => if c.kind == .Sqlite { "File" } else { "Server" }, .Network => "Network", .Certificates => "Encryption", .Session => "Session", .Columns => "Columns", .Safety => "Safety" }
                     let on = f.page == page
                     v.row_at("tab", i, ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: if on { tab_on } else { tab_off } }) { mut v =>
                         v.on_click(.Turn(page))
@@ -494,7 +577,7 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
             rule(mut v, "tab-line", t.line)
-            v.col("fields", ui.Box { h: fixed(if f.page == .Safety { std.num.max<f32>(std.num.min<f32>((if f.c.hides { 490.0 } else { 384.0 }) + (if f.c.assistant != .Nothing { 114.0 } else { 48.0 }), v.vp().h - 230.0), 268.0) } else if f.page == .Session && c.kind != .Sqlite { std.num.max<f32>(std.num.min<f32>(318.0, v.vp().h - 230.0), 268.0) } else { 268.0 }), gap: 14.0, pad: ui.Insets.xy(22.0, 18.0) }) { mut v =>
+            v.col("fields", ui.Box { h: fixed(tall), gap: 14.0, pad: ui.Insets.xy(22.0, 18.0) }) { mut v =>
                 match f.page {
                     .Server => {
                         v.row("called", ui.Box { gap: 12.0 }) { mut v =>
@@ -517,17 +600,35 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                             }
                         }
                     }
-                    .Ssh => {
-                        v.text_box("about", "Goes through another computer first, with your own SSH settings, keys and agent. Leave it empty to connect directly.", .Fill, .Hug, mid)
-                        entry(mut v, t, "ssh", "SSH host", "you@bastion.example.com", c.ssh, .Fill, .Ssh)
-                        entry(mut v, t, "ssh-key", "Key file", "The ones in your SSH settings", c.ssh_key, .Fill, .SshKey)
+                    .Network => {
+                        let way = f.goes()
+                        choice_row(mut v, t, "way", "Reach the server", ["Directly", "SSH", "Proxy", "Command"], match way { .Straight => 0, .Ssh => 1, .Proxy => 2, .Command => 3 }, .Way)
+                        match way {
+                            .Straight => v.text_box("about", "Connects from this computer to ${if c.host == "" { "localhost" } else { c.host.clone() }}. A VPN such as Tailscale or WireGuard needs nothing here.", .Fill, .Hug, mid)
+                            .Ssh => {
+                                entry(mut v, t, "ssh", "SSH host", "you@bastion.example.com", c.ssh, .Fill, .Ssh)
+                                entry(mut v, t, "ssh-key", "Key file", "The ones in your SSH settings", c.ssh_key, .Fill, .SshKey)
+                            }
+                            .Proxy => {
+                                entry(mut v, t, "proxy", "Proxy", "socks5://you@proxy.example.com:1080", c.proxy, .Fill, .Proxy)
+                                entry(mut v, t, "proxy-password", "Password", if leads_away(s, f) { "Type it again" } else if f.saved is .Some(_) { "Unchanged" } else { "" }, dots(f.proxy_password), .Fill, .ProxyPassword)
+                            }
+                            .Command => {
+                                entry(mut v, t, "proxy-command", "Command", "cloudflared access tcp --hostname {host} --url localhost:{port}", c.proxy_command, .Fill, .ProxyCommand)
+                                v.text_box("about", "Runs while the connection is open. {port} is a free port on this computer, where BloodQL connects.", .Fill, .Hug, mid)
+                            }
+                        }
                     }
                     .Certificates => {
                         choice_row(mut v, t, "tls", "Encryption", ["Off", "Required", "Check issuer", "Full check"], match c.tls { .Off => 0, .Required => 1, .CheckCertificate => 2, .Full => 3 }, .Tls)
-                        entry(mut v, t, "ca", "CA certificate", "The ones this computer trusts", c.ca, .Fill, .Ca)
+                        v.row("server", ui.Box { gap: 12.0 }) { mut v =>
+                            entry(mut v, t, "ca", "CA certificate", "The ones this computer trusts", c.ca, .Fill, .Ca)
+                            entry(mut v, t, "server-name", "Name on the certificate", if c.host == "" { "localhost" } else { c.host.clone() }, c.server_name, .Fill, .ServerName)
+                        }
                         v.row("own", ui.Box { gap: 12.0 }) { mut v =>
                             entry(mut v, t, "certificate", "Client certificate", "", c.certificate, .Fill, .Certificate)
                             entry(mut v, t, "key", "Client key", "", c.key, .Fill, .CertificateKey)
+                            entry(mut v, t, "key-password", "Its passphrase", if f.saved is .Some(_) && c.key != "" { "Unchanged" } else { "None" }, dots(f.key_password), .Fill, .KeyPassword)
                         }
                     }
                     .Session => v.scroll("session", ui.Box { h: .Fill }) { mut v => v.col("all", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
@@ -559,16 +660,21 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
             rule(mut v, "foot-line", t.line)
-            // Who prepared this stays in sight while a person fills in the rest.
-            let from = if f.from is .Some(r) { "${r.agent} ${if f.saved is .Some(i) { "wants to change the ${changed_words(s.connections[i], f.c)}" } else { "prepared this" }}${if r.reason == "" { "." } else { ". ${r.reason}" }}${if leads_away(s, f) && f.password == "" && f.c.kind != .Sqlite { " Type the password again, because it would go somewhere else now." } else { "" }}" } else { "" }
-            if f.said != "" || from != "" {
-                v.col("said", ui.Box { pad: ui.Insets { left: 22.0, top: 14.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", if f.said != "" { f.said } else { from }, .Fill, .Hug, if f.said == "" { mid } else if f.good { green } else { red }) }
-            }
             v.row("foot", ui.Box { h: fixed(62.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
                 if f.testing != 0 { v.text("busy", "Connecting", mid) } else { button(mut v, t, "test", "Test connection", false, .Test) }
                 v.spacer("push", .Fill, fixed(1.0))
                 button(mut v, t, "back", "Back", false, .Back)
                 button(mut v, t, "save", if f.saved is .Some(_) { "Save" } else { "Save and open" }, true, .SaveForm)
+            }
+            // Who prepared this stays in sight while a person fills in the rest.
+            if words != "" {
+                rule(mut v, "said-line", t.line)
+                v.col("said", ui.Box { h: .Hug, gap: 8.0, pad: ui.Insets.xy(22.0, 14.0) }) { mut v =>
+                    if f.said != "" && f.steps.len() > 1 { step_row(f.steps, t, mut v) }
+                    let tip = !f.good && f.steps.len() > 0 && f.advice != ""
+                    v.text_box("text", if tip { f.said } else { words }, .Fill, .Hug, if f.said == "" { mid } else if f.good { green } else { red })
+                    if tip { v.text_box("advice", f.advice, .Fill, .Hug, mid) }
+                }
             }
         }
     }

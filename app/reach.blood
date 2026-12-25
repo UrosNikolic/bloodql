@@ -1,0 +1,167 @@
+/// What a test of a connection found, step by step, with something to try where it stopped.
+namespace bloodql
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Way, Network, Encryption, SignIn, Start }
+
+pub struct Tried { name: str, ok: Option<bool> = .None }
+
+/// Where a connection stopped, from what the engine or the server said.
+fn stage_of(code: str, message: str) -> Stage {
+    match code {
+        "ssh" | "proxy" => return .Way
+        "key" | "certificate" | "tls" => return .Encryption
+        "start" => return .Start
+        "command" | "password" | "28P01" | "28000" => return .SignIn
+        _ => ()
+    }
+    let text = std.text.lower(message)
+    let has = [("fatal:", Stage.SignIn), ("access denied", .SignIn), ("authentication failed", .SignIn), ("unknown database", .SignIn), ("no password", .SignIn), ("not allowed to connect", .SignIn)
+        ("certificate", .Encryption), ("ssl", .Encryption), ("encrypt", .Encryption), ("tls", .Encryption)
+        ("could not translate", .Network), ("could not find", .Network), ("could not connect", .Network), ("refused", .Network), ("timed out", .Network), ("timeout", .Network), ("unreachable", .Network), ("no route", .Network), ("while signing in", .SignIn), ("hung up", .Network), ("closed the connection", .Network), ("no such file", .Network)]
+    for (word, stage) in has { if std.text.contains(text, word) { return stage } }
+    .SignIn
+}
+
+/// What the library of PostgreSQL puts before the reason is only where it went, which the form shows anyway.
+fn plain_failure(message: str) -> str {
+    let text = std.text.trim(message).clone()
+    if std.text.starts_with(text, "connection to server at ") && !std.text.contains(text, "\n") {
+        if (try std.text.find(text, " failed: ")).ok() is .Some(i) { text = text[i + 9..text.len()].clone() }
+    }
+    if std.text.starts_with(text, "FATAL:") { text = std.text.trim(text[6..text.len()]).clone() }
+    if std.text.contains(text, "no password supplied") { return "The server wants a password." }
+    if text.len() == 0 { return "It says nothing about why." }
+    if text.byte(0) >= 'a' && text.byte(0) <= 'z' { text = "${std.text.upper(text[0..1])}${text[1..text.len()]}" }
+    if !std.text.ends_with(text, ".") && !std.text.ends_with(text, "?") { text.push(".") }
+    text
+}
+
+priv fn among_words(text: str, words: [str]) -> bool { for w in words { if std.text.contains(text, w) { return true } }; false }
+
+/// One thing to try, or nothing when the message says it already.
+fn to_try(c: bloodql.connection.Connection, stage: Stage, message: str) -> str {
+    let text = std.text.lower(message)
+    match stage {
+        .Way => if c.ssh != "" && among_words(text, ["could not connect"]) { "Try ssh ${bloodql.connection.ssh_words(c.ssh)} in a terminal. It has to work there first." } else { "" }
+        .Network => if among_words(text, ["could not translate", "could not find"]) { "Check how the host is written. A private name may need a VPN, SSH or a proxy." } else if among_words(text, ["refused"]) { "Check the port, and that the server runs and takes connections from other computers." } else if among_words(text, ["timed out", "timeout", "unreachable", "no route"]) { "A firewall may be in between. Ask whether your address is let in, or go through SSH." } else if among_words(text, ["no such file"]) { "Is the server running on this computer?" } else { "Check that this port belongs to ${c.kind.name()}." }
+        .Encryption => if among_words(text, ["passphrase", "client key", "could not be read"]) { "" } else if among_words(text, ["expired"]) { "Whoever runs the server has to renew its certificate." } else if among_words(text, ["mismatch", "does not match"]) { "When this is the right server, type the name from its certificate on the Encryption page." } else if among_words(text, ["self-signed", "self signed", "unable to get", "verify failed", "unknown ca"]) { "Choose the CA certificate of this server on the Encryption page." } else if among_words(text, ["does not support", "does not take", "not supported"]) { if c.kind == .ClickHouse || std.text.contains(text, "turn encryption off") { "" } else { "The server has no encryption. Turn it off here if you trust the network." } } else { "" }
+        .SignIn => if c.certificate != "" && among_words(text, ["hung up", "closed the connection"]) { "It may not accept your client certificate. Ask whether it is the right one." } else if among_words(text, ["pg_hba", "is not allowed to connect"]) { "The server does not let this user in from your address. Whoever runs it can change that." } else if among_words(text, ["does not exist", "unknown database"]) { "Check the name of the database and the user." } else if among_words(text, ["password", "access denied", "authentication failed"]) && !among_words(text, ["command for the password"]) { "Check the user and the password." } else { "" }
+        .Start => "It is on the Session page."
+    }
+}
+
+/// The steps of a test. Where it stopped is false, and what comes after was not tried.
+fn steps_of(c: bloodql.connection.Connection, stopped: Option<Stage>) -> Vec<Tried> {
+    let out: Vec<Tried> = []
+    if c.kind == .Sqlite { return out }
+    let all: Vec<(Stage, str)> = []
+    if c.ssh != "" { all.push((.Way, "SSH")) } else if c.proxy != "" { all.push((.Way, "Proxy")) } else if c.proxy_command != "" { all.push((.Way, "Tunnel")) }
+    all.push((.Network, "Network"))
+    if c.tls != .Off { all.push((.Encryption, "Encryption")) }
+    all.push((.SignIn, "Sign in"))
+    if c.begins != "" { all.push((.Start, "Your SQL")) }
+    let past = false
+    for (stage, name) in all {
+        let here = match stopped { .Some(x) => x == stage, .None => false }
+        out.push(Tried { name: name.clone(), ok: if past { .None } else { .Some(!here) } })
+        if here { past = true }
+    }
+    out
+}
+
+/// A day such as 3 March 2027, from seconds since 1970.
+fn day_words(at: i64) -> str {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let (y, m, d) = bloodql.board.civil(at / 86_400)
+    "$d ${names[(m - 1).to_u64()]} $y"
+}
+
+/// How long something still lasts, such as `in 9 days`.
+fn days_left(ends: i64, now: i64) -> str {
+    let n = (ends - now) / 86_400
+    if n <= 0 { "today" } else if n == 1 { "tomorrow" } else { "in $n days" }
+}
+
+/// Whose certificate it was and until when.
+fn paper_words(p: bloodql.db.Papers, now: i64) -> str {
+    if p.ends == 0 { return "" }
+    let from = if p.by == "" { "" } else if p.by == p.who { " is signed by itself and" } else { " is from ${p.by} and" }
+    if p.ends < now { return "Its certificate$from ended on ${day_words(p.ends)}." }
+    "Its certificate$from ends ${if p.ends - now < 30 * 86_400 { days_left(p.ends, now) } else { "on ${day_words(p.ends)}" }}."
+}
+
+priv const WARN_BEFORE: i64 = 1_209_600
+
+/// Whether the certificate that a person signs in with ends within two weeks.
+fn ends_soon(c: bloodql.connection.Connection, ends: i64, now: i64) -> str {
+    if c.certificate == "" || ends == 0 || ends - now > WARN_BEFORE { return "" }
+    if ends < now { "Your client certificate for ${c.name} ended on ${day_words(ends)}" } else { "Your client certificate for ${c.name} ends ${days_left(ends, now)}" }
+}
+
+fn step_row(steps: Vec<Tried>, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
+    let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    v.row("steps", ui.Box { h: fixed(20.0), align: .Center, gap: 16.0 }) { mut v =>
+        for i in 0..steps.len() {
+            v.row_at("step", i, ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                match steps[i].ok {
+                    .Some(true) => { bloodql.icons.draw(mut v, "icon", .Check, 13.0, t.quote); v.text("name", steps[i].name, mid) }
+                    .Some(false) => { bloodql.icons.draw(mut v, "icon", .Close, 13.0, t.red); v.text("name", steps[i].name, red) }
+                    .None => v.text("name", steps[i].name, dim)
+                }
+            }
+        }
+    }
+}
+
+test "CONN-26 a failed test names the step, the cause and one thing to try" {
+    let c = bloodql.connection.Connection { host: "db", tls: .Full }
+    let said: [(str, str, Stage, str); 11] = [
+        ("08001", "could not translate host name \"db\" to address: Name or service not known", .Network, "Check how the host is written"),
+        ("08001", "connection to server at \"127.0.0.1\", port 1 failed: Connection refused", .Network, "Check the port"),
+        ("08001", "connection to server at \"10.0.0.1\", port 5432 failed: timeout expired", .Network, "A firewall may be"),
+        ("", "connection to server at \"::1\", port 5432 failed: server does not support SSL, but SSL was required", .Encryption, "The server has no encryption"),
+        ("", "connection failed: SSL error: certificate verify failed: self-signed certificate in certificate chain", .Encryption, "Choose the CA certificate"),
+        ("certificate", "Could not start an encrypted connection. hostname mismatch.", .Encryption, "When this is the right server"),
+        ("key", "This is not the passphrase of the client key.", .Encryption, ""),
+        ("28P01", "FATAL:  password authentication failed for user \"ana\"", .SignIn, "Check the user and the password"),
+        ("", "FATAL:  database \"nope\" does not exist", .SignIn, "Check the name of the database"),
+        ("", "FATAL:  no pg_hba.conf entry for host \"10.0.0.7\", user \"ana\", no encryption", .SignIn, "The server does not let this user in"),
+        ("start", "What runs after connecting did not work. role \"analyst\" does not exist", .Start, "It is on the Session page"),
+    ]
+    for (code, message, stage, tip) in said {
+        let found = stage_of(code, message)
+        assert found == stage
+        let words = to_try(c, found, message)
+        assert if tip == "" { words == "" } else { std.text.starts_with(words, tip) }
+    }
+    assert plain_failure("connection to server at \"127.0.0.1\", port 47059 failed: fe_sendauth: no password supplied\n") == "The server wants a password."
+    assert plain_failure("connection to server at \"10.0.0.1\", port 5432 failed: FATAL:  database \"nope\" does not exist") == "Database \"nope\" does not exist."
+    assert plain_failure("The client key is locked.") == "The client key is locked."
+    let far = c.clone()
+    far.proxy = "socks5://p:1"
+    let steps = steps_of(far, .Some(.Encryption))
+    assert steps.len() == 4 && steps[0].name == "Proxy" && steps[1].ok == .Some(true) && steps[2].ok == .Some(false) && steps[3].ok is .None
+}
+
+test "CONN-27 a certificate says whom it is from and warns two weeks before it ends" {
+    let day = 86_400i64
+    let now = 1_798_160_400i64
+    assert day_words(1_804_084_800) == "3 March 2027"
+    let p = bloodql.db.Papers { secured: "TLSv1.3", who: "db", by: "Lab", ends: now + 200 * day }
+    assert std.text.starts_with(paper_words(p, now), "Its certificate is from Lab and ends on ")
+    p.ends = now + 9 * day + 5
+    assert paper_words(p, now) == "Its certificate is from Lab and ends in 9 days."
+    p.by = "db"
+    p.ends = now - day
+    assert std.text.starts_with(paper_words(p, now), "Its certificate is signed by itself and ended on ")
+    let c = bloodql.connection.Connection { name: "Shop", certificate: "/a.crt" }
+    assert ends_soon(c, now + 15 * day, now) == ""
+    assert ends_soon(c, now + 13 * day, now) == "Your client certificate for Shop ends in 13 days"
+    assert ends_soon(c, now + day, now) == "Your client certificate for Shop ends tomorrow"
+    assert std.text.starts_with(ends_soon(c, now - day, now), "Your client certificate for Shop ended on ")
+    c.certificate = ""
+    assert ends_soon(c, now, now) == ""
+}

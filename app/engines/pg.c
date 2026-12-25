@@ -3,9 +3,11 @@
 #include "pack.h"
 #include "begin.h"
 #include "engine.h"
+#include "papers.h"
 #include "tunnel.h"
 
 #include <libpq-fe.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,10 +45,36 @@ static void notice(void *arg, const PGresult *res) {
     free(all);
 }
 
+// Where `host` is, with `name` once for each address. The library then goes there and expects that name on the certificate.
+static bool addresses(const char *host, const char *port, const char *name, char **names, char **places, Result *r) {
+    struct addrinfo want = { .ai_socktype = SOCK_STREAM }, *list = NULL;
+    int bad = getaddrinfo(host, port, &want, &list);
+    if (bad) {
+        char why[600];
+        snprintf(why, sizeof why, "Could not find the server %s. %s.", host, gai_strerror(bad));
+        result_fail(r, BQL_LOST, why);
+        return false;
+    }
+    Buf n = { 0 }, p = { 0 };
+    for (struct addrinfo *a = list; a; a = a->ai_next) {
+        char text[100];
+        if (getnameinfo(a->ai_addr, a->ai_addrlen, text, sizeof text, NULL, 0, NI_NUMERICHOST) != 0) continue;
+        if (n.len) { buf_say(&n, ","); buf_say(&p, ","); }
+        buf_say(&n, name);
+        buf_say(&p, text);
+    }
+    freeaddrinfo(list);
+    buf_add(&n, "", 1);
+    buf_add(&p, "", 1);
+    *names = n.data;
+    *places = p.data;
+    return true;
+}
+
 static bool pg_open(Session *s, Result *r) {
     Tunnel *tunnel = NULL;
     char local[8] = "";
-    if (*s->ssh) {
+    if (tunnel_wanted(s)) {
         char *host = setting(s->target, "host", "localhost"), *port = setting(s->target, "port", "5432");
         tunnel = tunnel_open(s, host, port, r);
         free(host);
@@ -54,15 +82,40 @@ static bool pg_open(Session *s, Result *r) {
         if (!tunnel) return false;
         snprintf(local, sizeof local, "%d", tunnel_port(tunnel));
     }
+    char *names = NULL, *places = NULL, *key = setting(s->target, "sslkey", ""), *opens = copy_text("");
+    if (s->server_name && !tunnel) {
+        char *host = setting(s->target, "host", "localhost"), *port = setting(s->target, "port", "5432");
+        bool found = *host == '/' || addresses(host, port, s->server_name, &names, &places, r);
+        free(host);
+        free(port);
+        if (!found) { free(key); free(opens); return false; }
+    }
+    if (*key) {
+        char why[500];
+        free(opens);
+        opens = secret_of(s, s->key_password, "#key");
+        if (!key_opens(key, opens, why, sizeof why)) {
+            result_fail(r, BQL_LOST, why);
+            r->code = copy_text("key");
+            free(names); free(places); free(key);
+            secret_wipe(opens);
+            tunnel_close(tunnel);
+            return false;
+        }
+    }
+    free(key);
     // Values given later win, so a connection text cannot turn off what BloodQL relies on.
     // What comes before it is only used when the text does not say it. A silent server is given up after ten seconds.
     const char *keys[] = { "connect_timeout", "dbname", "password", "client_encoding", "application_name", "fallback_application_name",
                            "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout",
-                           tunnel ? "hostaddr" : NULL, "port", NULL };
+                           "sslpassword", "host", "hostaddr", tunnel ? "port" : NULL, NULL };
     const char *values[] = { "10", s->target, s->password && *s->password ? s->password : NULL, "UTF8", "BloodQL", "BloodQL",
                              "30", "10", "3", "30000",
-                             "127.0.0.1", local, NULL };
+                             *opens ? opens : NULL, tunnel ? s->server_name : names, tunnel ? "127.0.0.1" : places, local, NULL };
     PGconn *c = PQconnectdbParams(keys, values, 1);
+    free(names);
+    free(places);
+    secret_wipe(opens);
     bool greeted = c && PQstatus(c) == CONNECTION_OK;
     if (greeted) {
         PQsetNoticeReceiver(c, notice, s);
@@ -78,6 +131,7 @@ static bool pg_open(Session *s, Result *r) {
         tunnel_close(tunnel);
         return false;
     }
+    papers_keep(s, PQsslStruct(c, "OpenSSL"));
     Extra *e = calloc(1, sizeof *e);
     if (!e) abort();
     e->cancel = PQcancelCreate(c);

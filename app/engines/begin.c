@@ -25,6 +25,53 @@ static Given *given;
 
 static void wipe(char *text, size_t len) { for (volatile char *p = text; len--; p++) *p = 0; }
 
+void secret_wipe(char *text) {
+    if (!text) return;
+    wipe(text, strlen(text));
+    free(text);
+}
+
+// What was saved since this program started. The keyring gets it a little later.
+typedef struct Saved {
+    struct Saved *next;
+    char *name, *text;
+} Saved;
+
+static pthread_mutex_t saving = PTHREAD_MUTEX_INITIALIZER;
+static Saved *saved;
+
+char *secret_of(Session *s, const char *typed, const char *mark) {
+    if (typed) return copy_text(typed);
+    if (!*s->secret) return copy_text("");
+    char name[400];
+    snprintf(name, sizeof name, "%.300s%s", s->secret, mark);
+    char *out = NULL;
+    pthread_mutex_lock(&saving);
+    for (Saved *k = saved; k && !out; k = k->next) if (!strcmp(k->name, name)) out = copy_text(k->text);
+    pthread_mutex_unlock(&saving);
+    if (!out) out = keyring_read(name);
+    return out ? out : copy_text("");
+}
+
+// From now on `name` has this text for every session. An empty one is nothing.
+void bql_keep_secret(const uint8_t *name, size_t name_len, const uint8_t *text, size_t len) {
+    char *which = copy_bytes(name, name_len);
+    pthread_mutex_lock(&saving);
+    Saved *k = saved;
+    while (k && strcmp(k->name, which)) k = k->next;
+    if (!k) {
+        k = calloc(1, sizeof *k);
+        if (!k) abort();
+        k->name = copy_text(which);
+        k->next = saved;
+        saved = k;
+    }
+    secret_wipe(k->text);
+    k->text = copy_bytes(text, len);
+    pthread_mutex_unlock(&saving);
+    free(which);
+}
+
 static bool leaving(Session *s) {
     pthread_mutex_lock(&s->lock);
     bool yes = s->closing || s->cancelled;

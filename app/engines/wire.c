@@ -1,4 +1,6 @@
 #include "wire.h"
+#include "begin.h"
+#include "papers.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -142,7 +144,7 @@ bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunne
 
 bool wire_open(Wire *w, Session *s, const char *port, Result *r) {
     Tunnel *tunnel = NULL;
-    if (*s->ssh) {
+    if (tunnel_wanted(s)) {
         char *host = wire_setting(s->target, "host", "localhost"), *asked = wire_setting(s->target, "port", port);
         tunnel = tunnel_open(s, host, asked, r);
         free(host);
@@ -174,8 +176,9 @@ static bool tls_failed(Wire *w, const char *what, Result *r) {
 bool wire_encrypt(Wire *w, Session *s, Result *r) {
     char *mode = wire_setting(s->target, "sslmode", "require"), *ca = wire_setting(s->target, "sslrootcert", "");
     char *certificate = wire_setting(s->target, "sslcert", ""), *key = wire_setting(s->target, "sslkey", "");
-    char *host = wire_setting(s->target, "host", "localhost");
+    char *host = s->server_name ? copy_text(s->server_name) : wire_setting(s->target, "host", "localhost");
     bool full = strcmp(mode, "verify-full") == 0, check = full || strcmp(mode, "verify-ca") == 0, ok = true;
+    char *unlocked = NULL;
     ERR_clear_error();
     w->ctx = SSL_CTX_new(TLS_client_method());
     if (!w->ctx) abort();
@@ -185,9 +188,18 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
         bool own = *ca && strcmp(ca, "system") != 0;
         if ((own ? SSL_CTX_load_verify_locations(w->ctx, ca, NULL) : SSL_CTX_set_default_verify_paths(w->ctx)) != 1) ok = tls_failed(w, "The CA file could not be read.", r);
     }
+    if (ok && *certificate) {
+        char why[500], *opens = secret_of(s, s->key_password, "#key");
+        ok = key_opens(key, opens, why, sizeof why);
+        if (!ok) { result_fail(r, BQL_LOST, why); free(r->code); r->code = copy_text("key"); }
+        unlocked = opens;
+        SSL_CTX_set_default_passwd_cb_userdata(w->ctx, opens);
+    }
     if (ok && *certificate && (SSL_CTX_use_certificate_chain_file(w->ctx, certificate) != 1 || SSL_CTX_use_PrivateKey_file(w->ctx, key, SSL_FILETYPE_PEM) != 1)) {
         ok = tls_failed(w, "The client certificate or its key could not be used.", r);
     }
+    SSL_CTX_set_default_passwd_cb_userdata(w->ctx, NULL);
+    secret_wipe(unlocked);
     if (ok) {
         w->ssl = SSL_new(w->ctx);
         if (!w->ssl) abort();
@@ -201,6 +213,7 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
         SSL_set_fd(w->ssl, w->fd);
         SSL_set_mode(w->ssl, SSL_MODE_AUTO_RETRY);
         if (SSL_connect(w->ssl) != 1) ok = tls_failed(w, "Could not start an encrypted connection.", r);
+        else papers_keep(s, w->ssl);
     }
     free(mode);
     free(ca);

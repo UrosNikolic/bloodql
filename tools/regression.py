@@ -145,6 +145,8 @@ def database_checks():
     def test(path):
         if path == "app/secret_tests.blood":
             return path, run(sys.executable, "tools/private.py")
+        if path == "app/ways_tests.blood":
+            return path, run(sys.executable, "tools/private.py", "ways")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
     # This one drops and makes again what others look at in the same databases, so it runs on its own.
@@ -158,6 +160,8 @@ def database_checks():
                 named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
             if path == "app/secret_tests.blood":
                 results.append(("SSH-03", "A tunnel never outlives the app", "SSH-03 pass" in ran.stdout, log))
+            if path == "app/ways_tests.blood":
+                results.append(("NET-07", "A tunnel ends with everything it started", "NET-07 pass" in ran.stdout, log))
             for name, title in named:
                 # A failure names its test. If none is named, nothing ran, so nothing passed.
                 # It may live in another file that this one also runs, which then reports it.

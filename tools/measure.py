@@ -6773,6 +6773,76 @@ def exporting(display, mouse, system, env):
     lab.psql("pg19", "-qc", "drop database if exists window_export with (force)", database="postgres")
 
 
+def keeping_every_word(display, mouse, system, env):
+    """What somebody wrote stays, when a file cannot be written and when one cannot be read."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    broken = 'theme = "moss"\nagents = "never"\n<<<<<<< HEAD\nrows = 5000\n'
+    odd = b"-- Ums\xe4tze\nselect 1\n"
+    with open(f"{home}/settings.toml", "w") as f:
+        f.write(broken)
+    with open(f"{home}/queries/Umsatz.sql", "wb") as f:
+        f.write(odd)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "-d", "12", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def read(name, folder="queries"):
+        try:
+            with open(f"{home}/{folder}/{name}.sql") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    with Run(display, "--rows", "200") as run:
+        time.sleep(1)
+        # Another setting is chosen, which is where the old file used to go.
+        control("comma")
+        mouse.click(1077, 680)
+        time.sleep(0.5)
+        display.keys("Escape")
+        control("2")
+        mouse.click(136, 162)
+        time.sleep(0.5)
+        with open(f"{home}/settings.toml") as f:
+            same = f.read() == broken
+        with open(f"{home}/queries/Umsatz.sql", "rb") as f:
+            whole = f.read() == odd
+        confirm("SET-03", "A settings file with a mistake in it stays as it is", same)
+        confirm("SAVE-06", "A query that is not UTF-8 stays as it is", whole)
+        write("select 1 as before")
+        time.sleep(1)
+        ours = [n[:-4] for n in os.listdir(f"{home}/queries") if n.endswith(".sql") and n != "Umsatz.sql"]
+        name = ours[0] if ours else ""
+        confirm("SAVE-04", "The query was saved while that was possible", read(name) == "select 1 as before", ours)
+        # Something else is in the place of the folder, so nothing can be written.
+        os.rename(f"{home}/queries", f"{home}/queries.away")
+        with open(f"{home}/queries", "w"):
+            pass
+        write(", 2 as during")
+        time.sleep(1)
+        control("q")
+        time.sleep(0.8)
+        confirm("SAVE-04", "Quit does not end it while a text is not saved", run.process.poll() is None)
+        os.remove(f"{home}/queries")
+        os.rename(f"{home}/queries.away", f"{home}/queries")
+        waited = time.time()
+        while read(name) != "select 1 as before, 2 as during" and time.time() - waited < 8:
+            time.sleep(0.2)
+        confirm("SAVE-04", "It is saved by itself as soon as that is possible", read(name) == "select 1 as before, 2 as during", read(name))
+        control("q")
+        try:
+            run.process.wait(4)
+        except subprocess.TimeoutExpired:
+            pass
+        confirm("SAVE-04", "Then Quit ends it", run.process.poll() == 0)
+
+
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
@@ -6984,6 +7054,7 @@ def main():
         (None, table_tools),
         (None, query_editor),
         (None, saved_queries),
+        (None, keeping_every_word),
         (None, talking),
         (None, links_into_the_app),
         (None, joining_tables),

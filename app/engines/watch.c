@@ -1,10 +1,13 @@
 // Tells the window when files in a folder change, so nothing has to look again and again.
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -72,6 +75,52 @@ uint32_t bql_present(const uint8_t *path, size_t len, uint32_t hold) {
     uint32_t held = flock(file, LOCK_EX | LOCK_NB) != 0;
     close(file);
     return held;
+}
+
+// Files on their way to the disk. A rename alone may reach it before what is in the file does.
+static pthread_mutex_t settling_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t settling_none = PTHREAD_COND_INITIALIZER;
+static int settling;
+
+static void *settle_one(void *arg) {
+    int file = open(arg, O_RDONLY | O_CLOEXEC);
+    if (file >= 0) { fsync(file); close(file); }
+    free(arg);
+    pthread_mutex_lock(&settling_lock);
+    if (--settling == 0) pthread_cond_broadcast(&settling_none);
+    pthread_mutex_unlock(&settling_lock);
+    return NULL;
+}
+
+void bql_settle(const uint8_t *path, size_t len) {
+    char *name = malloc(len + 1);
+    if (!name) return;
+    memcpy(name, path, len);
+    name[len] = 0;
+    pthread_mutex_lock(&settling_lock);
+    // On a disk that hangs they would only pile up, and the system writes them by itself in the end.
+    bool go = settling < 16;
+    if (go) settling++;
+    pthread_mutex_unlock(&settling_lock);
+    pthread_t one;
+    if (go && pthread_create(&one, NULL, settle_one, name) == 0) { pthread_detach(one); return; }
+    free(name);
+    if (!go) return;
+    pthread_mutex_lock(&settling_lock);
+    settling--;
+    pthread_mutex_unlock(&settling_lock);
+}
+
+// Before the program ends, but never longer than somebody would notice.
+void bql_settled(uint32_t ms) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += ms / 1000;
+    until.tv_nsec += (long)(ms % 1000) * 1000000;
+    if (until.tv_nsec >= 1000000000) { until.tv_nsec -= 1000000000; until.tv_sec++; }
+    pthread_mutex_lock(&settling_lock);
+    while (settling > 0 && pthread_cond_timedwait(&settling_none, &settling_lock, &until) == 0) {}
+    pthread_mutex_unlock(&settling_lock);
 }
 
 // Whether the program that started this one has gone away and will not read an answer.

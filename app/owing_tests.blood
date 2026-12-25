@@ -1,0 +1,227 @@
+/// What happens to somebody's work when a file cannot be written or read.
+namespace bloodql
+
+priv fn put_down(path: str, text: str) needs { std.sys.Fs } { std.sys.Fs.write_atomic(path, text) catch { _ => assert false } }
+priv fn on_disk(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "(nothing)" } }
+
+/// Letters as other programs may have saved them, which are no UTF-8.
+priv fn put_odd(path: str, text: str) needs { std.sys.Fs } {
+    let raw = std.bytes.of_str("-- Ums")
+    raw.push_byte(0xE4)
+    raw.push_str(text)
+    std.sys.Fs.write(path, raw) catch { _ => assert false }
+}
+
+/// Takes a folder away, with a file in its place, so nothing can be written there. `mend` brings it back.
+priv fn spoil(folder: str) needs { std.sys.Fs } { std.sys.Fs.rename(folder, "$folder.away") catch { _ => assert false }; put_down(folder, "") }
+priv fn mend(folder: str) needs { std.sys.Fs } { std.sys.Fs.remove(folder) catch { _ => assert false }; std.sys.Fs.rename("$folder.away", folder) catch { _ => assert false } }
+
+test "SAVE-04 what could not be saved is kept, tried again and asked about before quitting" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live, bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed, std.sys.Stdio = std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_owing")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        for d in ["queries", "boards"] { std.sys.Fs.make_dir_all("$dir/$d") catch { _ => assert false } }
+        put_down("$dir/queries/A.sql", "select 1")
+        put_down("$dir/queries/B.sql", "select 2")
+        put_down("$dir/boards/A.board", "words \"a\"\n")
+        put_down("$dir/boards/B.board", "words \"b\"\n")
+        let mine = "select 1 -- an hour of work"
+        let s = State { folder: dir.clone(), screen: .Queries }
+        learn_queries(mut s)
+        open_query(mut s, 0)
+        s.fresh = false
+        spoil("$dir/queries")
+        s.code.exchange(0, s.code.text.len(), mine)
+        s.unkept = true
+        let c = ui.Cmds.new<Msg>()
+        on(mut s, .Keep, mut c)
+        // It says so, whatever else is done next.
+        assert s.owed.len() == 1
+        let told = if s.undone is .Some(u) { u.text.clone() } else { "" }
+        assert std.text.contains(told, "A could not be saved") && std.text.contains(told, dir)
+        // Closing its tab loses nothing either, and opening it again shows what was typed.
+        close_desk(mut s, s.desk)
+        assert s.code.text != mine
+        assert query_text(s, "A") == .Some(mine.clone())
+        // Quit asks once, and stays when the answer is no.
+        on(mut s, .Quit, mut c)
+        assert s.quit_owing
+        let asked = if s.undone is .Some(u) { u.text.clone() } else { "" }
+        assert std.text.contains(asked, "Quit again")
+        mend("$dir/queries")
+        on(mut s, .PayOwed, mut c)
+        assert s.owed.len() == 0 && !s.quit_owing
+        assert on_disk("$dir/queries/A.sql") == mine
+        let good = if s.undone is .Some(u) { u.text.clone() } else { "" }
+        assert good == "Everything is saved now"
+
+        // The same for a board, where another one takes its place at once.
+        s.screen = .Boards
+        open_board(mut s, "A")
+        spoil("$dir/boards")
+        let words = "words \"an hour of work\"\n"
+        s.code.exchange(0, s.code.text.len(), words)
+        s.boards.unkept = true
+        keep_board(mut s)
+        mend("$dir/boards")
+        open_board(mut s, "B")
+        assert s.code.text == "words \"b\"\n"
+        open_board(mut s, "A")
+        assert s.code.text == words
+        // Somebody else changing a file in the folder does not bring the old text back.
+        board_changed(mut s)
+        assert s.code.text == words
+        assert pay(mut s) && on_disk("$dir/boards/A.board") == words
+        // Under its new name it is written there, and a deleted one is not written again.
+        spoil("$dir/boards")
+        s.code.exchange(0, s.code.text.len(), "words \"c\"\n")
+        s.boards.unkept = true
+        keep_board(mut s)
+        assert s.owed.len() == 1
+        mend("$dir/boards")
+        s.naming = .Some("C")
+        assert rename_board(mut s)
+        assert pay(mut s) && on_disk("$dir/boards/C.board") == "words \"c\"\n" && on_disk("$dir/boards/A.board") == "(nothing)"
+    }
+}
+
+test "SAVE-05 changes that wait for review are never lost without a word" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live, bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed, std.sys.Stdio = std.sys.SystemStdio } {
+        let top = std.os.temp_dir("/tmp", "bloodql_waiting")?
+        defer { let _ = (try std.os.remove_all(top)).ok() }
+        let dir = "$top/config"
+        std.sys.Fs.make_dir_all(dir) catch { _ => assert false }
+        let c = bloodql.connection.from_file("/tmp/x.db")
+        c.id = "a"
+        let s = State { folder: dir.clone(), keeps: true, connections: [c.clone()] }
+        s.edits.push(bloodql.edits.Edit { connection: "a", path: "p", table: "people", act: .Change, keys: [bloodql.edits.Part { column: "id", old: .Some("1") }], parts: [bloodql.edits.Part { column: "name", new: .Some("Ada") }] })
+        spoil(dir)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Nothing, mut cmds)
+        assert s.owes_changes
+        let told = if s.undone is .Some(u) { u.text.clone() } else { "" }
+        assert std.text.contains(told, "changes that wait for review could not be saved")
+        on(mut s, .Quit, mut cmds)
+        assert s.quit_owing && !s.quitting
+        // It was asked already, so the second time it leaves.
+        on(mut s, .Quit, mut cmds)
+        assert !s.quitting
+        mend(dir)
+        on(mut s, .PayOwed, mut cmds)
+        assert !s.owes_changes && bloodql.keeping.load(dir, [c.clone()]).edits.len() == 1
+        // A file that nobody can read any more is put aside, and new changes have a place.
+        put_down("$dir/waiting.json", "{\"edits\": [")
+        assert bloodql.keeping.put_aside(dir, 7) == .Some("waiting unread 7.json")
+        assert on_disk("$dir/waiting unread 7.json") == "{\"edits\": ["
+        assert bloodql.keeping.put_aside(dir, 8) is .None
+        assert bloodql.keeping.save(dir, s.kept)
+        assert bloodql.keeping.put_aside(dir, 9) is .None
+    }
+}
+
+test "SAVE-06 a file that cannot be read is never written over" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live, bloodql.db.Engines } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_unread")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        for d in ["queries", "boards"] { std.sys.Fs.make_dir_all("$dir/$d") catch { _ => assert false } }
+        put_odd("$dir/queries/Sales.sql", "tze\nselect 1")
+        put_odd("$dir/boards/Sales.board", "tze\n")
+        let was = std.sys.Fs.read("$dir/queries/Sales.sql")?
+        let board = std.sys.Fs.read("$dir/boards/Sales.board")?
+        let s = State { folder: dir.clone(), screen: .Queries }
+        learn_queries(mut s)
+        assert s.queries == ["Sales"]
+        belong(mut s, 0, "Shop")
+        let told = if s.undone is .Some(u) { u.text.clone() } else { "" }
+        assert told == "Sales could not be changed"
+        open_query(mut s, 0)
+        assert s.note == "Sales cannot be read as text. It may need saving as UTF-8."
+        assert s.prefs.query == ""
+        assert !bloodql.library.write(dir, "Sales", "select 2") && !write_board(s, "Sales", "words \"x\"\n")
+        assert std.sys.Fs.read("$dir/queries/Sales.sql")? == was && std.sys.Fs.read("$dir/boards/Sales.board")? == board
+        for name in ["connections.toml", "schedules.toml", "waiting.json", "vimrc"] { put_odd("$dir/$name", "x") }
+        assert !bloodql.store.save(dir, []) && !bloodql.schedules.save(dir, []) && !bloodql.settings.save(dir, bloodql.settings.Settings { vim_keys: "set nu" })
+        assert bloodql.store.locked("$dir/connections.toml") && bloodql.store.locked("$dir/waiting.json")
+    }
+}
+
+test "SET-03 a mistake in the settings changes nothing in their file" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_settings")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        assert bloodql.settings.broken(dir) is .None
+        let text = "theme = \"moss\"\nagents = \"never\"\nmail_host = \"mail.example.com\"\n<<<<<<< HEAD\nrows = 5000\n"
+        put_down("$dir/settings.toml", text)
+        assert bloodql.settings.broken(dir) == .Some("settings.toml")
+        let now = bloodql.settings.load(dir)
+        // Nobody can tell what it said about agents, so they stay out.
+        assert now.agents == "never" && now.theme == "dark"
+        assert !bloodql.settings.save(dir, now) && !bloodql.settings.save(dir, now, true)
+        assert on_disk("$dir/settings.toml") == text
+        put_down("$dir/settings.toml", std.text.replace(text, "<<<<<<< HEAD\n", ""))
+        let good = bloodql.settings.load(dir)
+        assert good.theme == "moss" && good.rows == 5000 && bloodql.settings.save(dir, good)
+        assert bloodql.settings.load(dir).mail_host == "mail.example.com"
+    }
+}
+
+test "LIB-09 the history survives a full disk and half a line" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_torn")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let run = bloodql.library.Run { at: 1, connection: "Shop", micros: 1, rows: 1, ok: true, sql: "select 1" }
+        for i in 1..6i64 { let one = run.clone(); one.at = i; bloodql.library.remember(dir, one) }
+        // No room for the new file, since something else is in its place.
+        std.sys.Fs.make_dir_all("$dir/history.tsv.new/x") catch { _ => assert false }
+        assert !bloodql.library.forget_run(dir, 3)
+        assert bloodql.library.history(dir, 100).len() == 5
+        let _ = (try std.os.remove_all("$dir/history.tsv.new")).ok()
+        assert bloodql.library.forget_run(dir, 3)
+        assert bloodql.library.history(dir, 100).len() == 4
+        // A line that ends in the middle of a letter.
+        let raw = std.sys.Fs.read("$dir/history.tsv")?
+        raw.push_str("6\tShop\t1\t1\tok\tselect '")
+        raw.push_byte(0xE6)
+        std.sys.Fs.write("$dir/history.tsv", raw)?
+        assert bloodql.library.history(dir, 100).len() >= 4
+        let next = run.clone()
+        next.at = 7
+        next.sql = "select 'after it'"
+        bloodql.library.remember(dir, next)
+        assert bloodql.library.history(dir, 1)[0] == next
+        assert bloodql.library.forget_run(dir, 1)
+        assert bloodql.library.history(dir, 1)[0] == next
+    }
+}
+
+test "LIB-10 a query never gets the versions of another one" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_mixed")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let make = 1_000_000_000_000i64
+        for name in ["A", "B", "Reports", "Reports/weekly"] {
+            assert bloodql.library.write(dir, name, "select 'old $name'")
+            bloodql.library.keep_version(dir, name, "select 'new $name'", make, false)
+            assert bloodql.library.write(dir, name, "select 'new $name'")
+        }
+        assert bloodql.library.delete(dir, "B", 2 * make)
+        assert bloodql.library.rename(dir, "A", "B")
+        assert bloodql.library.versions(dir, "B") == [make] && bloodql.library.version(dir, "B", make) == .Some("select 'old A'")
+        // The deleted one comes back with its own.
+        assert bloodql.library.bring_back(dir, bloodql.library.gone(dir)[0]) == .Some("B 2")
+        assert bloodql.library.version(dir, "B 2", make) == .Some("select 'old B'")
+        // A folder with the same name as a query keeps what is in it.
+        assert bloodql.library.delete(dir, "Reports", 3 * make)
+        assert bloodql.library.version(dir, "Reports/weekly", make) == .Some("select 'old Reports/weekly'")
+        // What an earlier BloodQL left behind steps aside.
+        std.sys.Fs.make_dir_all("$dir/versions/C") catch { _ => assert false }
+        put_down("$dir/versions/C/5.sql", "select 'somebody else'")
+        assert bloodql.library.rename(dir, "B", "C")
+        assert bloodql.library.versions(dir, "C") == [make]
+        assert on_disk("$dir/versions/deleted/C 5/5.sql") == "select 'somebody else'"
+        // After a month they go, and those of queries that are there stay.
+        bloodql.library.purge(dir, 4 * make)
+        assert on_disk("$dir/versions/deleted/C 5/5.sql") == "(nothing)" && on_disk("$dir/versions/deleted/Reports ${3 * make}/$make.sql") == "(nothing)"
+        assert bloodql.library.versions(dir, "C") == [make]
+    }
+}

@@ -393,6 +393,8 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         if s.full_row == s.selected { react(mut s, move next, mut c) }
     }
     keep_changes(mut s)
+    mind_owed(mut s, mut c)
+    for path in std.mem.replace(mut s.settle, []) { bloodql.db.Engines.settle(path) }
     if s.send is .Some(_) { show_sample(mut s) }
     if s.row_open && s.wants_full == 0 && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .None) }
     more_rows(mut s)
@@ -824,10 +826,10 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .DeleteMarked => { let all = s.marked.clone(); delete_saved(mut s, s.screen == .Boards, all) }
         .OpenMarked => { let all = s.marked.clone(); for name in all { for k in 0..s.queries.len() { if s.queries[k] == name { open_query(mut s, k); s.fresh = false; break } } }; s.marked = [] }
         .Duplicate(board, i) => duplicate(mut s, board, i)
-        .CopyQuery(i) => { keep_query(mut s); if i < s.queries.len() { if bloodql.library.read(s.folder, s.queries[i]) is .Some(sql) { copy_out(mut s, sql, "Copied the SQL") } } }
+        .CopyQuery(i) => { keep_query(mut s); if i < s.queries.len() { if query_text(s, s.queries[i]) is .Some(sql) { copy_out(mut s, sql, "Copied the SQL") } } }
         .Put(text) => copy_out(mut s, text, if std.text.contains(text, " ") || text.len() > 60 { "Copied" } else { "Copied $text" })
         .NewWith(sql) => { if s.screen != .Queries { react(mut s, .Show(.Queries), mut c) }; new_query(mut s, sql); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
-        .ForgetRun(i) => { if i < s.runs.len() { bloodql.library.forget_run(s.folder, s.runs[i].at); let _ = s.runs.remove(i) catch { _ => return } } }
+        .ForgetRun(i) => { if i < s.runs.len() { if bloodql.library.forget_run(s.folder, s.runs[i].at) { let _ = s.runs.remove(i) catch { _ => return } } else { tell(mut s, "It could not be removed, so the history stays as it was") } } }
         .ClearHistory => { clear_history(mut s) }
         .Retitle(board, i) => {
             let name = if board { s.boards.names[i].clone() } else { s.queries[i].clone() }
@@ -1176,6 +1178,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .MapCopy(sql) => { let text = map_text(s, sql); copy_out(mut s, text, if sql { "Copied as SQL" } else { "Copied as Mermaid" }); s.map.menu = false }
         .OpenRows(i) => { s.trail = []; open_table(mut s, i) }
         .Keep => keep_query(mut s)
+        .PayOwed => { s.owed_waits = false; if pay(mut s) { tell(mut s, "Everything is saved now") } }
         .NewQuery => { new_query(mut s, ""); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenQuery(i) => { open_query(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .OpenRun(i) => { new_query(mut s, s.runs[i].sql.clone()); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
@@ -1349,6 +1352,12 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Quit => {
             keep_query(mut s)
             keep_board(mut s)
+            if !pay(mut s) && !s.quit_owing && !s.review {
+                s.quit_owing = true
+                s.renew.going = 0
+                s.note = "${owed_words(s)} could not be saved in ${s.folder}. Quit again and what you wrote is lost."
+                return
+            }
             // An update can wait for work that goes on. Nobody has to give that up for it.
             if jobs_going(s) > 0 && s.renew.going != 0 { s.renew.going = 0; tell(mut s, "Something is still being written. The new version waits until that is done."); return }
             if jobs_going(s) > 0 && !s.quit_twice {
@@ -1435,7 +1444,7 @@ priv fn renew_last(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
         let _ = bloodql.db.Engines.renew(s.renew.home, bloodql.news.VERSION, 1)
     } else if s.renew.ready != "" && s.prefs.updates != "off" { let _ = bloodql.db.Engines.renew(s.renew.home, bloodql.news.VERSION, 0) }
     if going == 0 { return }
-    bloodql.store.write_private("${s.folder}/resume.txt", renew_mark(s))
+    let _ = bloodql.store.write_private("${s.folder}/resume.txt", renew_mark(s))
     bloodql.db.Engines.finish()
     bloodql.db.Engines.again(s.renew.home, "--resume")
 }
@@ -1507,12 +1516,15 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
             let _ = bloodql.settings.save(state.folder, state.prefs)
             if before != "" { was = before }
         }
+        let bad = bloodql.settings.broken(state.folder)
         if args.len() > 0 && args[0] == "--resume" {
             let mark = "${state.folder}/resume.txt"
             renew_return(mut state, std.sys.Fs.read_text(mark) catch { _ => "" })
             std.sys.Fs.remove(mark) catch { _ => () }
         }
         if was != "" { say_version(mut state, was) }
+        if bad is .Some(file) { state.note = "${broken_file(file)}. BloodQL uses the usual settings and leaves the file alone until it is mended." }
+        if state.note != "" { say_refused(mut state); state.greeting = state.undone_count }
         state.timers = bloodql.timers.here()
         {
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -1577,6 +1589,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
             if r.open_error_count() > 0 { return 2 }
         }
         renew_last(mut state)
+        bloodql.db.Engines.settled(1000)
         // The window is gone by now, so nobody waits for what still has to be cleared away.
         bloodql.db.Engines.finish()
     }

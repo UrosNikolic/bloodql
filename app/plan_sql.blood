@@ -69,7 +69,7 @@ pub struct Read {
 }
 
 /// A link before every table is known.
-priv struct Toward { from: u64, mine: Vec<str>, schema: str, table: str, theirs: Vec<str> }
+priv struct Toward { from: u64, mine: Vec<str>, schema: str, table: str, theirs: Vec<str>, deleted: bloodql.diagram.Then = .Nothing, changed: bloodql.diagram.Then = .Nothing }
 
 /// What the text says about the database it is for.
 pub fn meant_for(text: str, usual: bloodql.db.Kind) -> bloodql.db.Kind {
@@ -167,7 +167,23 @@ priv fn toward(s: str, at: u64, end: u64, from: u64, mine: Vec<str>) -> Toward {
     let (path, i) = path_at(s, at)
     let (schema, table) = home_and_name(path)
     let next = token(s, i)
-    Toward { from, mine: mine.clone(), schema, table, theirs: if next.from < end && is(s, next, "(") { names_in(s, next) } else { [] } }
+    let named = next.from < end && is(s, next, "(")
+    let out = Toward { from, mine: mine.clone(), schema, table, theirs: if named { names_in(s, next) } else { [] } }
+    // What follows says what becomes of these rows, until something else about the column begins.
+    let k = if named { past_bracket(s, next) } else { i }
+    while k < end {
+        let t = token(s, k)
+        if t.to == t.from || t.from >= end || is(s, t, ",") { break }
+        k = t.to
+        if !is(s, t, "on") { continue }
+        let when = token(s, k)
+        let one = token(s, when.to)
+        let two = token(s, one.to)
+        let then: bloodql.diagram.Then = if is(s, one, "cascade") { .Follow } else if is(s, one, "restrict") { .Refuse } else if is(s, one, "set") && is(s, two, "null") { .Empty } else if is(s, one, "set") && is(s, two, "default") { .Usual } else { .Nothing }
+        if is(s, when, "delete") { out.deleted = then } else if is(s, when, "update") { out.changed = then } else { continue }
+        k = one.to
+    }
+    out
 }
 
 /// One definition between the brackets of a table, or behind `add`. Says whether it was a column.
@@ -223,6 +239,11 @@ priv fn define(s: str, d: Span, mut n: bloodql.diagram.Node, me: u64, mut links:
         else if is(s, t, "unique") { f.unique = true }
         else if any(s, t, ["auto_increment", "autoincrement"]) { f.counts = true }
         else if is(s, t, "references") { links.push(toward(s, at, d.to, me, [f.name.clone()])); at = path_at(s, at).1 }
+        else if is(s, t, "on") {
+            // The rule of a link, which was read with it. Its `set default` is no default of the column.
+            let one = token(s, token(s, at).to)
+            at = if is(s, one, "set") || is(s, one, "no") { token(s, one.to).to } else { one.to }
+        }
         else if is(s, t, "generated") {
             // Either a number that counts on, or something worked out from other columns.
             let i = at
@@ -279,7 +300,7 @@ pub fn read_plan(text: str, usual: bloodql.db.Kind) -> Read {
             if a is .Some(x) { if b is .Some(y) { pairs.push((x, y)) } }
         }
         if pairs.len() == 0 || pairs.len() != l.mine.len() { out.lost += 1; continue }
-        for (field, target) in pairs { out.d.nodes[l.from].fields[field].linked = true; out.d.links.push(bloodql.diagram.Link { from: l.from, field, to, target, key }) }
+        for (field, target) in pairs { out.d.nodes[l.from].fields[field].linked = true; out.d.links.push(bloodql.diagram.Link { from: l.from, field, to, target, key, deleted: l.deleted, changed: l.changed }) }
         key += 1
     }
     out
@@ -405,4 +426,23 @@ test "PLAN-01 tables are read from SQL as people and databases write it" {
     assert ch.kind == .ClickHouse && ch.d.nodes[0].fields.len() == 3 && ch.d.nodes[0].fields[0].primary && ch.d.nodes[0].fields[2].kind == "Map(String, Int32)"
     // Text that is no SQL, or that breaks off, is no reason to fail.
     for odd in ["", "create", "create table", "create table (", "create table a", "create table a (", "create table a (b", "create table a (b int, '", "((((", "'", "\"", "/*", "-- x", "create type x as enum (", "alter table a add foreign key ("] { assert read_plan(odd, .Postgres).d.links.len() == 0 }
+}
+
+test "PLAN-08 what becomes of the rows is read, written and kept in every form" {
+    let text = "create table a (id int primary key);\ncreate table b (id int primary key, a_id int default 5 references a (id) on delete cascade on update set null, a2 int references a on update restrict on delete set default not null, a3 int);\nalter table only b add constraint x foreign key (a3) references a (id) on delete set null deferrable;"
+    let d = read_plan(text, .Postgres).d
+    let got: Vec<str> = []
+    for l in d.links { got.push("${d.nodes[l.from].fields[l.field].name} ${l.deleted.words()}, ${l.changed.words()}") }
+    assert got == ["a_id cascade, set null", "a2 set default, restrict", "a3 set null, no action"]
+    assert d.nodes[1].fields[1].usual == "5" && d.nodes[1].fields[2].usual == "" && !d.nodes[1].fields[2].nullable
+    let sql = bloodql.diagram.script(d, .Postgres)
+    assert std.text.contains(sql, "foreign key (a_id) references a (id) on delete cascade on update set null") && std.text.contains(sql, "(id) on delete set default on update restrict")
+    // MySQL refuses a table with such a default.
+    assert !std.text.contains(bloodql.diagram.script(d, .MySql, .Some(.Postgres)), "set default")
+    let again = read_plan(sql, .Postgres).d
+    assert again.links == d.links
+    let dbml = bloodql.dbml.write(d)
+    assert std.text.contains(dbml, "Ref: b.a_id > a.id [delete: cascade, update: set null]")
+    assert bloodql.dbml.read(dbml)?.links == d.links
+    assert bloodql.dbml.read("Table a {\n id int [pk]\n}\nTable b {\n a_id int\n}\nRef: a.id < b.a_id [color: #aabbcc, Delete: Set Null]\n")?.links[0].deleted == .Empty
 }

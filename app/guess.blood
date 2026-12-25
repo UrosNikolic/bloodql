@@ -1,0 +1,328 @@
+/// Links that nobody wrote down. ClickHouse has no foreign keys, and many other databases do without them, but the
+/// names and types of the columns still say what belongs together.
+namespace bloodql.diagram
+
+/// How sure a link is. The database knows it, somebody said so here, or the names suggest it.
+@derive(Copy, Eq)
+pub enum Sure { Key, Said, Guess }
+
+/// What becomes of the rows that point at one that is deleted, or whose key changes.
+@derive(Copy, Eq)
+pub enum Then { Nothing, Refuse, Follow, Empty, Usual }
+
+/// As a database writes it, which is in words, or one letter in Postgres.
+pub fn then_of(word: str) -> Then {
+    match std.text.lower(word) { "c" | "cascade" => .Follow, "n" | "set null" => .Empty, "d" | "set default" => .Usual, "r" | "restrict" => .Refuse, _ => .Nothing }
+}
+
+pub fn Then.words(t: Then) -> str { match t { .Follow => "cascade", .Empty => "set null", .Usual => "set default", .Refuse => "restrict", .Nothing => "no action" } }
+
+/// What somebody said about a link, with the tables by schema and name.
+@derive(Eq)
+pub struct Word { pub yes: bool, pub from: (str, str, str), pub to: (str, str, str) }
+
+/// Adds what the names suggest, and what somebody said before. Views only repeat what the tables behind them have.
+pub fn suppose(mut d: Diagram, said: [Word], views: std.Map<str, bool>, guessing: bool) {
+    let old: Vec<Link> = []
+    for l in d.links { if l.sure == .Key { old.push(l) } }
+    d.links = move old
+    let taken: std.Map<str, bool> = std.Map.new()
+    for l in d.links { if l.field != NO_FIELD { taken.insert("${l.from} ${l.field}", true) } }
+    for w in said {
+        let .Some((from, field)) = spot_of(d, w.from) else { continue }
+        let .Some((to, target)) = spot_of(d, w.to) else { continue }
+        // The database may have learned of it since.
+        if w.yes && !(taken.lookup("$from $field") ?? false) { d.links.push(Link { from, field, to, target, sure: .Said }); taken.insert("$from $field", true) }
+    }
+    if !guessing { return }
+    for g in guesses(d, taken, views) {
+        let no = false
+        for w in said { if !w.yes && w == word_of(d, g, false) { no = true } }
+        if !no { d.links.push(g) }
+    }
+}
+
+/// A link in words, to keep in a file.
+pub fn word_of(d: Diagram, l: Link, yes: bool) -> Word {
+    let a: view Node = d.nodes[l.from]
+    let b: view Node = d.nodes[l.to]
+    Word { yes, from: (a.schema.clone(), a.name.clone(), a.fields[l.field].name.clone()), to: (b.schema.clone(), b.name.clone(), b.fields[l.target].name.clone()) }
+}
+
+priv fn spot_of(d: Diagram, at: (str, str, str)) -> Option<(u64, u64)> {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].name != at.1 || d.nodes[i].schema != at.0 { continue }
+        for k in 0..d.nodes[i].fields.len() { if d.nodes[i].fields[k].name == at.2 { return .Some((i, k)) } }
+        return .None
+    }
+    .None
+}
+
+/// One line for each. Signs that would break a line are written as `\t`, `\n` and `\\`.
+pub fn write_words(said: [Word]) -> str {
+    let out = ""
+    for w in said { out.push("${if w.yes { "yes" } else { "no" }}\t${held(w.from.0)}\t${held(w.from.1)}\t${held(w.from.2)}\t${held(w.to.0)}\t${held(w.to.1)}\t${held(w.to.2)}\n") }
+    out
+}
+
+pub fn read_words(text: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for line in std.text.split(text, "\n") {
+        let p = std.text.split(line, "\t")
+        if p.len() != 7 || p[0] != "yes" && p[0] != "no" { continue }
+        out.push(Word { yes: p[0] == "yes", from: (loose(p[1]), loose(p[2]), loose(p[3])), to: (loose(p[4]), loose(p[5]), loose(p[6])) })
+    }
+    out
+}
+
+priv fn held(name: str) -> str { std.text.replace(std.text.replace(std.text.replace(name, "\\", "\\\\"), "\t", "\\t"), "\n", "\\n") }
+
+priv fn loose(name: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < name.len() {
+        if name.byte(i) == '\\' && i + 1 < name.len() {
+            out.push(match name.byte(i + 1) { 't' => "\t", 'n' => "\n", _ => "\\" })
+            i += 2
+        } else {
+            let from = i
+            while i < name.len() && (name.byte(i) != '\\' || i + 1 == name.len()) { i += 1 }
+            out.push(name[from..i])
+        }
+    }
+    out
+}
+
+/// A name as small words with lines between them, so `customerId`, `CustomerID` and `customer_id` are one.
+pub fn even(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let big = b >= 'A' && b <= 'Z'
+        if big && i > 0 {
+            let before = name.byte(i - 1)
+            let small_before = before >= 'a' && before <= 'z' || before >= '0' && before <= '9'
+            let small_after = i + 1 < name.len() && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z'
+            if small_before || before >= 'A' && before <= 'Z' && small_after { out.push("_") }
+        }
+        if b == ' ' || b == '-' || b == '.' { out.push("_") } else if big { out.push(std.text.lower(name[i..i + 1])) } else if b < 128 { out.push(name[i..i + 1]) } else {
+            // The rest of a letter that takes several bytes comes with its first.
+            if b >= 0xc0 { let end = i + 1; while end < name.len() && name.byte(end) >= 128 && name.byte(end) < 0xc0 { end += 1 }; out.push(name[i..end]) }
+        }
+    }
+    out
+}
+
+/// One of many, for the plurals that table names have. It is only for comparing, so `movies` and `movie` both give `movy`.
+pub fn single(name: str) -> str {
+    let n = name.len()
+    for (many, one) in [("statuses", "status"), ("addresses", "address"), ("people", "person"), ("children", "child"), ("indices", "index"), ("analyses", "analysis")] { if std.text.ends_with(name, many) { return "${name[0..n - many.len()]}$one" } }
+    for same in ["status", "address", "news", "series", "analysis", "business", "access", "process", "class"] { if std.text.ends_with(name, same) { return name.clone() } }
+    if n > 4 && std.text.ends_with(name, "ies") { return "${name[0..n - 3]}y" }
+    for end in ["sses", "xes", "ches", "shes", "zes"] { if n > end.len() + 1 && std.text.ends_with(name, end) { return name[0..n - 2].clone() } }
+    if n > 4 && std.text.ends_with(name, "ie") { return "${name[0..n - 2]}y" }
+    for end in ["sse", "xe", "che", "she", "ze"] { if n > end.len() + 1 && std.text.ends_with(name, end) { return name[0..n - 1].clone() } }
+    if n > 2 && std.text.ends_with(name, "s") && !std.text.ends_with(name, "ss") && !std.text.ends_with(name, "us") && !std.text.ends_with(name, "is") { return name[0..n - 1].clone() }
+    name.clone()
+}
+
+/// What a column that points somewhere is called after, or nothing when its name says no such thing.
+priv fn stem(column: str) -> str {
+    for end in ["_id", "_uuid", "_guid", "_key", "_fk", "_ref", "_pk", "_sk"] { if column.len() > end.len() && std.text.ends_with(column, end) {
+        let rest = column[0..column.len() - end.len()].clone()
+        return if std.text.starts_with(rest, "fk_") && rest.len() > 3 { rest[3..rest.len()].clone() } else { rest }
+    } }
+    for start in ["id_", "fk_"] { if column.len() > start.len() && std.text.starts_with(column, start) { return column[start.len()..column.len()].clone() } }
+    // Written as one word, such as customerid.
+    if column.len() > 5 && std.text.ends_with(column, "id") && !std.text.contains(column, "_") { return column[0..column.len() - 2].clone() }
+    ""
+}
+
+/// Whole numbers, texts and ids are each one family. Values of two families never meet.
+pub fn family(kind: str) -> str {
+    let k = std.text.lower(std.text.trim(kind))
+    for around in ["nullable(", "lowcardinality("] { if std.text.starts_with(k, around) && std.text.ends_with(k, ")") { return family(k[around.len()..k.len() - 1].clone()) } }
+    let bare = k.clone()
+    for i in 0..k.len() { if k.byte(i) == '(' || k.byte(i) == ' ' { bare = k[0..i].clone(); break } }
+    if std.text.contains(k, "[]") || std.text.starts_with(bare, "array") { return "list" }
+    if std.text.starts_with(bare, "int") && bare != "interval" || std.text.starts_with(bare, "uint") || std.Vec.contains(["bigint", "smallint", "tinyint", "mediumint", "serial", "bigserial", "smallserial"].to_vec(), bare) { return "number" }
+    if bare == "uuid" || bare == "uniqueidentifier" { return "uuid" }
+    if std.text.contains(bare, "char") || std.text.contains(bare, "text") || bare == "string" || bare == "fixedstring" || bare == "citext" || bare == "name" { return "text" }
+    if bare == "binary" || bare == "varbinary" || bare == "blob" || bare == "bytea" { return "bytes" }
+    if std.text.starts_with(bare, "decimal") || std.text.starts_with(bare, "numeric") { return "decimal" }
+    bare
+}
+
+/// The only column of the key of a table.
+priv fn alone(n: Node) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..n.fields.len() { if n.fields[i].primary { if found is .Some(_) { return .None }; found = .Some(i) } }
+    found
+}
+
+/// The columns by which rows of a table are found, with the one that says it best first.
+priv fn heads(n: Node, called: str) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for i in 0..n.fields.len() { if n.fields[i].primary { keys.push(i) } }
+    let out: Vec<u64> = []
+    if keys.len() == 1 { out.push(keys[0]) }
+    for wanted in ["id", "${called}_id", "${called}id", "id_$called", "uuid", "guid", "${called}_uuid", "${called}_key", "${called}_sk"] {
+        for i in 0..n.fields.len() { if even(n.fields[i].name) == wanted && !std.Vec.contains(out, i) { out.push(i) } }
+    }
+    out
+}
+
+priv fn guesses(d: Diagram, taken: std.Map<str, bool>, views: std.Map<str, bool>) -> Vec<Link> {
+    let out: Vec<Link> = []
+    // Every table under its own name, and under each shorter one it ends with, such as customer for dim_customers.
+    let whole: std.Map<str, Vec<u64>> = std.Map.new()
+    let short: std.Map<str, Vec<u64>> = std.Map.new()
+    let called: Vec<str> = []
+    let is_view: Vec<bool> = []
+    for i in 0..d.nodes.len() {
+        let name = single(even(d.nodes[i].name))
+        let hidden = views.lookup("${d.nodes[i].schema}\n${d.nodes[i].name}") ?? false
+        if !hidden {
+            also(mut whole, name, i)
+            for k in 1..name.len() { if name.byte(k - 1) == '_' { also(mut short, name[k..name.len()].clone(), i) } }
+        }
+        called.push(move name)
+        is_view.push(hidden)
+    }
+    for i in 0..d.nodes.len() {
+        if is_view[i] { continue }
+        let keys = 0u64
+        for f in d.nodes[i].fields { if f.primary { keys += 1 } }
+        for k in 0..d.nodes[i].fields.len() {
+            if taken.lookup("$i $k") ?? false { continue }
+            let f: view Field = d.nodes[i].fields[k]
+            let column = even(f.name)
+            let about = stem(column)
+            // A column that is just called coupon, with the kind of value that finds a coupon.
+            if about == "" && !f.primary && !f.counts {
+                let list = if column == "parent" { [i].to_vec() } else { whole.lookup(single(column)) ?? [] }
+                if list.len() == 1 && alone(d.nodes[list[0]]) is .Some(target) {
+                    if family(d.nodes[list[0]].fields[target].kind) == family(f.kind) { out.push(Link { from: i, field: k, to: list[0], target, sure: .Guess }) }
+                }
+                continue
+            }
+            if about == "" || f.counts { continue }
+            // The own key of a table, such as customer_id in customers, points nowhere.
+            if about == called[i] || std.text.ends_with(called[i], "_$about") && f.primary && keys == 1 { continue }
+            if about == "parent" || std.text.starts_with(about, "parent_") && single(about[7..about.len()].clone()) == called[i] {
+                if fit(d, f, i, called[i], column) is .Some(target) { if target != k { out.push(Link { from: i, field: k, to: i, target, sure: .Guess }); continue } }
+            }
+            let to = meant(d, whole, short, i, f, single(about), column)
+            if to is .None && bare(about) != about { to = meant(d, whole, short, i, f, single(bare(about)), column) }
+            if to is .Some(to) { out.push(Link { from: i, field: k, to: to.0, target: to.1, sure: .Guess }) }
+        }
+    }
+    out
+}
+
+priv fn also(mut all: std.Map<str, Vec<u64>>, name: str, i: u64) {
+    let list = all.lookup(name) ?? []
+    list.push(i)
+    all.insert(name.clone(), move list)
+}
+
+/// The table and column that a column is about. Of `billing_customer_id` first the whole is tried, then `customer`.
+priv fn meant(d: Diagram, whole: std.Map<str, Vec<u64>>, short: std.Map<str, Vec<u64>>, from: u64, f: Field, about: str, column: str) -> Option<(u64, u64)> {
+    let start = 0u64
+    while start < about.len() {
+        let rest = about[start..about.len()].clone()
+        for step in 0..2 {
+            let list = (if step == 0 { whole.lookup(rest) } else { short.lookup(rest) }) ?? []
+            let found: Vec<(u64, u64)> = []
+            let near: Vec<(u64, u64)> = []
+            for i in list {
+                // The shorter name of a table is too weak a sign for a link to itself.
+                if i == from && step == 1 { continue }
+                let .Some(target) = fit(d, f, i, rest, column) else { continue }
+                if i == from && d.nodes[i].fields[target].name == f.name { continue }
+                found.push((i, target))
+                if d.nodes[i].schema == d.nodes[from].schema { near.push((i, target)) }
+            }
+            if near.len() == 1 { return .Some(near[0]) }
+            if near.len() == 0 && found.len() == 1 { return .Some(found[0]) }
+            // Two that fit as well as each other are no guess, but a coin toss.
+            if found.len() > 1 { return .None }
+        }
+        let next = about.len()
+        for k in start..about.len() { if about.byte(k) == '_' { next = k + 1; break } }
+        start = next
+    }
+    .None
+}
+
+/// A name without the number at its end, as in player_2 and player2.
+priv fn bare(name: str) -> str {
+    let to = name.len()
+    while to > 0 && name.byte(to - 1) >= '0' && name.byte(to - 1) <= '9' { to -= 1 }
+    if to == name.len() { return name.clone() }
+    while to > 0 && name.byte(to - 1) == '_' { to -= 1 }
+    name[0..to].clone()
+}
+
+/// The column of a table that this one can point at.
+priv fn fit(d: Diagram, f: Field, to: u64, name: str, column: str) -> Option<u64> {
+    let n: view Node = d.nodes[to]
+    let kind = family(f.kind)
+    // The same name on both sides says it best.
+    for i in 0..n.fields.len() { if even(n.fields[i].name) == column && (n.fields[i].primary || n.fields[i].unique) && family(n.fields[i].kind) == kind { return .Some(i) } }
+    for i in heads(n, name) { if family(n.fields[i].kind) == kind { return .Some(i) } }
+    .None
+}
+
+test "MAP-25 links are guessed from names and types" {
+    let d = Diagram {}
+    let all: Vec<(str, str, Vec<(str, str, bool)>)> = [
+        ("shop", "customers", [("id", "UInt64", true), ("name", "String", false)]),
+        ("shop", "orders", [("id", "UInt64", true), ("customer_id", "Nullable(UInt32)", false), ("billing_customer_id", "UInt64", false), ("status", "String", false), ("external_id", "String", false)]),
+        ("shop", "order_items", [("orderId", "UInt64", true), ("ProductID", "UInt64", true), ("customer_id", "String", false)]),
+        ("shop", "dim_products", [("product_id", "UInt64", true), ("category_id", "UInt64", false)]),
+        ("shop", "categories", [("id", "UInt64", true), ("parent_id", "UInt64", false)]),
+        ("other", "customers", [("id", "UInt64", true)]),
+        ("other", "visits", [("id", "UInt64", true), ("customer_id", "UInt64", false), ("order_id", "UInt64", false)]),
+        ("shop", "newest", [("customer_id", "UInt64", false)])
+    ]
+    for (schema, name, fields) in all {
+        let n = Node { schema: schema.clone(), name: name.clone() }
+        for (called, kind, primary) in fields { n.fields.push(Field { name: called.clone(), kind: kind.clone(), nullable: false, primary, unique: false, linked: false }) }
+        d.nodes.push(move n)
+    }
+    let views: std.Map<str, bool> = std.Map.new()
+    views.insert("shop\nnewest", true)
+    suppose(mut d, [], views, true)
+    let got: Vec<str> = []
+    for l in d.links { assert l.sure == .Guess; got.push("${d.nodes[l.from].schema}.${d.nodes[l.from].name}.${d.nodes[l.from].fields[l.field].name} ${d.nodes[l.to].schema}.${d.nodes[l.to].name}.${d.nodes[l.to].fields[l.target].name}") }
+    assert got == [
+        "shop.orders.customer_id shop.customers.id",
+        "shop.orders.billing_customer_id shop.customers.id",
+        "shop.order_items.orderId shop.orders.id",
+        "shop.order_items.ProductID shop.dim_products.product_id",
+        "shop.dim_products.category_id shop.categories.id",
+        "shop.categories.parent_id shop.categories.id",
+        "other.visits.customer_id other.customers.id",
+        "other.visits.order_id shop.orders.id"
+    ]
+    // What somebody said counts for more, and is kept in a file.
+    let said = [word_of(d, d.links[0], true), word_of(d, d.links[1], false)]
+    assert read_words(write_words(said)) == said
+    suppose(mut d, said, views, true)
+    assert d.links.len() == 7 && d.links[0].sure == .Said && d.links[0].field == 1
+    for l in d.links { assert !(l.from == 1 && l.field == 2) }
+    // Without guessing only that is left.
+    suppose(mut d, said, views, false)
+    assert d.links.len() == 1
+    // Odd names come back whole from the file.
+    let odd = [Word { yes: true, from: ("a\tb", "c\nd", "e\\f"), to: ("", "ž\\n", "\\") }]
+    assert read_words(write_words(odd)) == odd
+    assert read_words("yes\tonly\ntwo") == []
+}
+
+test "MAP-26 names of tables are made singular" {
+    for (many, one) in [("customers", "customer"), ("categories", "category"), ("boxes", "box"), ("addresses", "address"), ("status", "status"), ("order_statuses", "order_status"), ("people", "person"), ("branches", "branch"), ("news", "news"), ("class", "class"), ("movies", "movy"), ("movie", "movy"), ("caches", "cach"), ("cache", "cach"), ("sizes", "siz"), ("size", "siz"), ("invoices", "invoice"), ("warehouses", "warehouse"), ("bus", "bus"), ("s", "s"), ("", "")] { assert single(many) == one }
+    for (name, plain) in [("customerId", "customer_id"), ("CustomerID", "customer_id"), ("customer_id", "customer_id"), ("HTTPServerId", "http_server_id"), ("order id", "order_id"), ("X", "x"), ("žUrnal", "žurnal"), ("", "")] { assert even(name) == plain }
+    for (kind, like) in [("int4", "number"), ("bigint unsigned", "number"), ("Nullable(UInt64)", "number"), ("LowCardinality(Nullable(String))", "text"), ("varchar(20)", "text"), ("uuid", "uuid"), ("integer[]", "list"), ("numeric(10,2)", "decimal"), ("interval", "interval")] { assert family(kind) == like }
+}

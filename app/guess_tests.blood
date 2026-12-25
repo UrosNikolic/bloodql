@@ -1,0 +1,113 @@
+/// How good the guesses are, against databases that know their links.
+namespace bloodql.diagram
+
+test "MAP-27 most links of real schemas are guessed right" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let all = 0u64
+        let found = 0u64
+        for name in ["pg_roastery", "pg_shop", "pg_objects", "pg_compare", "my_shop", "my_objects", "lite_library"] {
+            let d = bloodql.ddl.read_plan(std.sys.Fs.read_text("tests/plans/$name.sql")?, .Postgres).d
+            let real: std.Map<str, str> = std.Map.new()
+            for l in d.links { if l.key == NO_FIELD || together(d, 0).len() == 1 { real.insert("${l.from} ${l.field}", "${l.to} ${l.target}"); all += 1 } }
+            d.links = []
+            suppose(mut d, [], std.Map.new(), true)
+            for l in d.links {
+                if real.lookup("${l.from} ${l.field}") is .Some(to) {
+                    // One that leads somewhere else than the real one is worse than none.
+                    assert "$name ${d.nodes[l.from].name}.${d.nodes[l.from].fields[l.field].name} $to" == "$name ${d.nodes[l.from].name}.${d.nodes[l.from].fields[l.field].name} ${l.to} ${l.target}"
+                    found += 1
+                }
+            }
+        }
+        // The others have names that say nothing of the table, such as lead or owner_id.
+        assert "$found of $all" == "17 of 25"
+    }
+}
+
+test "MAP-28 guesses hold up against the names that well-known schemas use" {
+    let text = "
+Table film { film_id integer [pk]\n title varchar\n language_id integer\n original_language_id integer }
+Table language { language_id integer [pk]\n name varchar }
+Table staff { staff_id integer [pk]\n address_id integer\n store_id integer\n username varchar }
+Table store { store_id integer [pk]\n manager_staff_id integer\n address_id integer }
+Table address { address_id integer [pk]\n city_id integer\n phone varchar }
+Table city { city_id integer [pk]\n city varchar }
+Table film_actor { actor_id integer [pk]\n film_id integer [pk] }
+Table actor { actor_id integer [pk] }
+Table wp_posts { ID bigint [pk]\n post_author bigint\n post_parent bigint\n guid varchar }
+Table wp_users { ID bigint [pk]\n user_login varchar }
+Table wp_postmeta { meta_id bigint [pk]\n post_id bigint }
+Table wp_usermeta { umeta_id bigint [pk]\n user_id bigint }
+Table wp_comments { comment_ID bigint [pk]\n comment_post_ID bigint\n user_id bigint }
+Table Album { AlbumId int [pk]\n ArtistId int }
+Table Artist { ArtistId int [pk] }
+Table InvoiceLine { InvoiceLineId int [pk]\n InvoiceId int\n TrackId int }
+Table Invoice { InvoiceId int [pk]\n BillingCity varchar }
+Table Track { TrackId int [pk]\n AlbumId int\n MediaTypeId int }
+Table MediaType { MediaTypeId int [pk] }
+Table payments { id uuid [pk]\n stripe_id varchar\n session_id varchar\n paid boolean\n grid varchar\n transaction_id varchar }
+Table sessions { id uuid [pk]\n device_id varchar }
+Table games { id int [pk]\n player1_id int\n player_2_id int\n 7_id int }
+Table players { id int [pk]\n country char(2)\n town text }
+Table countries { code char(2) [pk] }
+Table towns { id int [pk] }
+Table folders { id int [pk]\n parent int\n children int }
+Table events { event_id uuid [pk]\n session_id uuid\n user_id uuid }
+"
+    let d = bloodql.dbml.read(text)?
+    d.links = []
+    suppose(mut d, [], std.Map.new(), true)
+    let got: Vec<str> = []
+    for l in d.links { got.push("${d.nodes[l.from].name}.${d.nodes[l.from].fields[l.field].name} ${d.nodes[l.to].name}") }
+    assert std.text.join(got, "\n") == "film.language_id language
+film.original_language_id language
+staff.address_id address
+staff.store_id store
+store.manager_staff_id staff
+store.address_id address
+address.city_id city
+film_actor.actor_id actor
+film_actor.film_id film
+wp_postmeta.post_id wp_posts
+wp_usermeta.user_id wp_users
+wp_comments.comment_post_ID wp_posts
+wp_comments.user_id wp_users
+Album.ArtistId Artist
+InvoiceLine.InvoiceId Invoice
+InvoiceLine.TrackId Track
+Track.AlbumId Album
+Track.MediaTypeId MediaType
+games.player1_id players
+games.player_2_id players
+players.country countries
+folders.parent folders
+events.session_id sessions"
+}
+
+test "MAP-31 files say what the database has" {
+    let d = bloodql.dbml.read("Table people {\n  id integer [pk]\n}\nTable visits {\n  id integer [pk]\n  person_id integer\n  host_id integer [ref: > people.id]\n}\n")?
+    suppose(mut d, [], std.Map.new(), true)
+    assert d.links.len() == 2 && d.links[1].sure == .Guess
+    let sql = script(d, .Postgres)
+    assert std.text.contains(sql, "foreign key (host_id)") && !std.text.contains(sql, "foreign key (person_id)")
+    assert !std.text.contains(bloodql.dbml.write(d), "visits.person_id")
+    assert std.text.contains(bloodql.agents.mermaid(d, ""), "people ||..o{ visits : person_id") && std.text.contains(bloodql.agents.mermaid(d, ""), "people ||--o{ visits : host_id")
+    // With only the keys of each table on screen, a guessed column is there as well.
+    let few = part(d, [true, true], .Keys, std.Map.new())
+    assert few.nodes[1].fields.len() == 3 && few.links[1].sure == .Guess
+    suppose(mut d, [word_of(d, d.links[1], true)], std.Map.new(), true)
+    assert std.text.contains(bloodql.dbml.write(d), "Ref: visits.person_id > people.id") && !std.text.contains(script(d, .Postgres), "foreign key (person_id)")
+}
+
+test "MAP-30 joins use guesses only where no real link leads" {
+    // From a to c there is a guess, and a longer way over b with foreign keys.
+    let d = bloodql.dbml.read("Table a {\n  id integer [pk]\n  c_id integer\n}\nTable b {\n  id integer [pk]\n  one integer [ref: > a.id]\n  two integer [ref: > c.id]\n}\nTable c {\n  id integer [pk]\n}\nTable e {\n  id integer [pk]\n  a_id integer\n}\n")?
+    suppose(mut d, [], std.Map.new(), true)
+    assert d.links.len() == 4
+    assert (bloodql.asking.path(d, 0, 2) ?? []).len() == 2
+    assert bloodql.asking.joined(d, .Postgres, [0, 2]).tables == [0, 1, 2]
+    let way = bloodql.asking.joined(d, .Postgres, [3, 0])
+    assert way.lost is .None && way.links.len() == 1 && d.links[way.links[0]].sure == .Guess
+    suppose(mut d, [], std.Map.new(), false)
+    assert bloodql.asking.joined(d, .Postgres, [3, 0]).lost == .Some(0)
+}

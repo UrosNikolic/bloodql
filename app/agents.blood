@@ -72,7 +72,8 @@ priv fn tools() -> Vec<Tool> {
         Tool { name: "get_diagram", about: "Tables and the links between them, as Mermaid or DBML for you, or as a picture or PDF in a new file for the person.", takes: [on.clone(), ("tables", "Only these, with commas between"), ("columns", "all, keys or none. All by default"), ("format", "mermaid, dbml, svg, png or pdf. Mermaid by default. The last three are files")], needs: 1, reads: true },
         Tool { name: "plan_schema", about: "Draws a schema that does not exist yet, from DBML or from SQL with its tables. Nothing is run. Returns SQL that makes it, in any of the four kinds of databases, or DBML or Mermaid, or draws it into a new file. Use propose_change with the SQL to really make it.", takes: [("code", "The DBML or SQL. Or pass file"), ("file", "A whole path to a file with DBML or SQL"), ("engine", "postgres, mysql, sqlite or clickhouse, for the SQL. What the plan was written for by default"), ("format", "sql, dbml, mermaid, svg, png or pdf. SQL by default. The last three are files")], needs: 0, reads: true },
         Tool { name: "make_link", about: "A link that opens BloodQL at a table, for a note, a ticket or a chat. It asks before it opens anything, and a filter in it waits until the person applies it. It works for everybody who has a connection with the same name.", takes: [on.clone(), ("table", "Such as public.orders. Leave it out to open the connection alone"), ("filter", "What to put in the filter, such as total > 100")], needs: 1, reads: true },
-        Tool { name: "find_path", about: "The shortest way to join two or more tables, as SQL.", takes: [on.clone(), ("from", "First table"), ("to", "Second table, or several with commas between")], needs: 3, reads: true },
+        Tool { name: "settle_link", about: "Says whether a link between two columns is real, where the database has no foreign key for it. get_diagram shows guessed links dotted. A kept one is used for diagrams and joins, a removed one is not guessed again. Nothing changes in the database.", takes: [on.clone(), ("from", "The column that points, such as orders.customer_id"), ("to", "The column it points at, such as customers.id"), ("keep", "true or false")], needs: 3, reads: true },
+        Tool { name: "find_path", about: "The shortest way to join two or more tables, as SQL. It says when a link is only guessed from the names.", takes: [on.clone(), ("from", "First table"), ("to", "Second table, or several with commas between")], needs: 3, reads: true },
         Tool { name: "compare_schemas", about: "What differs between two schemas, and the SQL that makes the first match the second. Nothing is changed. Pass the statements to propose_change if the person wants them to run.", takes: [on.clone(), ("with", "Name or id of the connection to match. The same one for two schemas of one database"), ("schema", "The schema that would change, when there is more than one"), ("with_schema", "The schema to match, by default one with the same name")], needs: 2, reads: true },
         Tool { name: "run_query", about: "Runs one statement that only reads. The database itself refuses every change. Use propose_change to change something.", takes: [on.clone(), ("sql", "The statement"), ("rows", "Rows to return at most, 100 unless said, never over 2000"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line. null means null, and a list is a, b, c. They are sent beside the SQL")], needs: 2, reads: true },
         Tool { name: "export_rows", about: "Writes everything a statement returns to a new file for the person, however many rows it is, without them passing through you. It only reads. The answer says where the file is.", takes: [on.clone(), ("sql", "The statement"), ("format", "csv, tsv, json, jsonl, xlsx, parquet, md or sql"), ("name", "What to call the file, without its ending"), ("values", "Values for names such as :country in the SQL, as name = value with one on each line"), ("table", "For sql, the table its statements add to")], needs: 3, reads: true },
@@ -298,10 +299,13 @@ priv fn contents(mut s: Server, c: bloodql.connection.Connection) -> bloodql.cat
     out
 }
 
-priv fn drawing(mut s: Server, c: bloodql.connection.Connection) -> bloodql.diagram.Diagram needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+priv fn drawing(mut s: Server, c: bloodql.connection.Connection) -> bloodql.diagram.Diagram needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
     let done = run(mut s, c, .Read, 200_000, [bloodql.diagram.statement(c.kind)])?
     let out = bloodql.diagram.read(done.handle, done.rows)
     bloodql.db.Engines.free(done.handle)
+    let views: std.Map<str, bool> = std.Map.new()
+    for o in contents(mut s, c)?.objects { if o.form == .View { views.insert("${o.schema}\n${o.name}", true) } }
+    bloodql.diagram.suppose(mut out, bloodql.diagram.read_words(std.sys.Fs.read_text(bloodql.words_file(s.folder, c.id)) catch { _ => "" }), views, bloodql.settings.load(s.folder).guess_links)
     out
 }
 
@@ -421,7 +425,7 @@ pub fn mermaid(d: bloodql.diagram.Diagram, only: str) -> str {
         for f in d.nodes[i].fields { out.push("        ${plain(f.kind)} ${plain(f.name)}${if f.primary { " PK" } else if f.linked { " FK" } else { "" }}\n") }
         out.push("    }\n")
     }
-    for l in d.links { if shows[l.from] && shows[l.to] { out.push("    ${plain(d.nodes[l.to].name)} ||--o{ ${plain(d.nodes[l.from].name)} : ${if l.field < d.nodes[l.from].fields.len() { plain(d.nodes[l.from].fields[l.field].name) } else { "link" }}\n") } }
+    for l in d.links { if shows[l.from] && shows[l.to] { out.push("    ${plain(d.nodes[l.to].name)} ||${if l.sure == .Guess { ".." } else { "--" }}o{ ${plain(d.nodes[l.from].name)} : ${if l.field < d.nodes[l.from].fields.len() { plain(d.nodes[l.from].fields[l.field].name) } else { "link" }}\n") } }
     out
 }
 
@@ -441,7 +445,9 @@ priv fn join_path(d: bloodql.diagram.Diagram, kind: bloodql.db.Kind, from: str, 
     for one in std.text.split(to, ",") { if std.text.trim(one) != "" { all.push(node_called(d, std.text.trim(one))?) } }
     let way = bloodql.asking.joined(d, kind, all)
     if way.lost is .Some(i) { fail No { why: "No links connect $from and ${full_name(d.nodes[i].schema, d.nodes[i].name)}." } }
-    way.sql
+    let guessed: Vec<str> = []
+    for k in way.links { let l = d.links[k]; if l.sure == .Guess { guessed.push("${full_name(d.nodes[l.from].schema, d.nodes[l.from].name)}.${d.nodes[l.from].fields[l.field].name}") } }
+    if guessed.len() == 0 { way.sql } else { "${way.sql}\n\nThe database has no foreign key for ${std.text.join(guessed, ", ")}. ${if guessed.len() == 1 { "That link is" } else { "Those links are" }} guessed from the names." }
 }
 
 priv fn node_called(d: bloodql.diagram.Diagram, name: str) -> u64 fails { No } {
@@ -1072,6 +1078,7 @@ priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloo
         "update_connection" => update(s, args)?
         "list_themes" => themes(s)
         "save_theme" => save_theme(s, args)?
+        "settle_link" => settle_link(mut s, args)?
         "make_link" => {
             let c = readable(s, args)?
             let table = text_of(args, "table")
@@ -1328,7 +1335,7 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
         std.sys.Fs.write_atomic("$dir/shop.db", "")?
         std.sys.Fs.write_atomic("$dir/new people.csv", "Id,Full Name\n1,Ana\n2,Bo\n")?
         let made = bloodql.db.Engines.open(c.kind.number(), c.target(), "", "", "", "")
-        assert bloodql.db.run(made, 1, .Whole, 10, [bloodql.db.Statement.of("create table people (id integer primary key, name text)"), bloodql.db.Statement.of("create table orders (id integer primary key, person_id int references people (id))"), bloodql.db.Statement.of("insert into people values (1, 'Ana')")])
+        assert bloodql.db.run(made, 1, .Whole, 10, [bloodql.db.Statement.of("create table people (id integer primary key, name text)"), bloodql.db.Statement.of("create table orders (id integer primary key, person_id int references people (id))"), bloodql.db.Statement.of("create table notes (id integer primary key, person_id int)"), bloodql.db.Statement.of("insert into people values (1, 'Ana')")])
         let done = bloodql.db.wait_for(made, 1, 5000)
         assert done.status == .Ok
         bloodql.db.Engines.free(done.handle)
@@ -1350,6 +1357,15 @@ test "AGENT-07 every tool answers over a SQLite file, and mistakes are explained
             ("search_schema", "\"text\":\"person\"", "orders"),
             ("get_diagram", "", "erDiagram"),
             ("find_path", "\"from\":\"orders\",\"to\":\"people\"", "join"),
+            ("get_diagram", "\"tables\":\"notes,people\"", "people ||..o{ notes"),
+            ("find_path", "\"from\":\"notes\",\"to\":\"people\"", "no foreign key for notes.person_id. That link is guessed"),
+            ("settle_link", "\"from\":\"notes.person_id\",\"to\":\"people.id\",\"keep\":\"true\"", "Kept."),
+            ("get_diagram", "\"tables\":\"notes,people\"", "people ||--o{ notes"),
+            ("settle_link", "\"from\":\"notes.person_id\",\"to\":\"people.id\",\"keep\":false", "Removed."),
+            ("find_path", "\"from\":\"notes\",\"to\":\"people\"", "No links connect notes and people"),
+            ("settle_link", "\"from\":\"orders.person_id\",\"to\":\"people.id\",\"keep\":true", "has a foreign key for that already"),
+            ("settle_link", "\"from\":\"notes.nobody\",\"to\":\"people.id\",\"keep\":true", "no column called notes.nobody"),
+            ("settle_link", "\"from\":\"notes.person_id\",\"to\":\"people.id\"", "keep is true or false"),
             ("plan_schema", "\"code\":\"Table a {\\n id int [pk]\\n}\"", "create table a ("),
             ("plan_schema", "\"code\":\"create table a (id int primary key, at timestamptz default now());\",\"engine\":\"mysql\"", "datetime(6) default current_timestamp(6)"),
             ("plan_schema", "\"code\":\"create table a (id int references b (id));\"", "1 link points at a table or column that is not in the plan"),

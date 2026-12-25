@@ -62,6 +62,13 @@ pub struct Map {
     typing: Option<str> = .None
     /// How the selected tables are joined, while that is shown.
     way: Option<bloodql.asking.Joined> = .None
+    /// The line that was clicked, by its place in the whole schema, and where. The one under the pointer is only lit up.
+    link: Option<u64> = .None
+    link_x: f32 = 0.0
+    link_y: f32 = 0.0
+    over_link: Option<u64> = .None
+    /// What somebody said about links that the database does not have.
+    words: Vec<bloodql.diagram.Word> = []
     /// The tables that fit the search, each with the first column that does, or nothing when its name does.
     hits: std.Map<str, str> = std.Map.new()
 }
@@ -95,6 +102,8 @@ fn map_fresh(mut s: State, first: bool) needs { std.sys.Fs } {
     s.map.way = .None
     map_seek(mut s)
     if first { read_views(mut s) }
+    read_words(mut s)
+    suppose_here(mut s)
     redraw_map(mut s)
     if first { map_fit(mut s); s.map.aim = .None; map_open(mut s) }
 }
@@ -242,6 +251,8 @@ fn redraw_map(mut s: State) needs { std.sys.Fs } {
     choose_columns(mut s, wanted, count)
     s.map.d = bloodql.diagram.part(schema_here(s), wanted, map_columns(s, count), s.map.said)
     s.map.over = .None
+    s.map.over_link = .None
+    s.map.link = .None
     s.map.hold = .None
     bloodql.diagram.arrange(mut s.map.d)
     if s.map.only {
@@ -280,6 +291,56 @@ fn map_tidy(mut s: State) needs { std.sys.Fs } {
     keep_places(mut s)
     if s.map.only { s.map.places = "" }
     map_fit(mut s)
+}
+
+/// The links that only names suggest, and those that somebody said yes to, next to the ones of the database.
+fn suppose_here(mut s: State) {
+    let views: std.Map<str, bool> = std.Map.new()
+    for o in things_here(s).objects { if o.form == .View { views.insert(table_key(o.schema, o.name), true) } }
+    let guessing = s.prefs.guess_links
+    let words = s.map.words.clone()
+    if s.sketch.len() > 0 { bloodql.diagram.suppose(mut s.sketch[0].d, words, views, guessing) } else { bloodql.diagram.suppose(mut s.map.whole, words, views, guessing) }
+}
+
+/// Where the answers about guessed links are kept.
+pub fn words_file(folder: str, id: str) -> str { "$folder/links/$id.tsv" }
+
+fn read_words(mut s: State) needs { std.sys.Fs } {
+    let id = kept_under(s)
+    s.map.words = if id == "" { [] } else { bloodql.diagram.read_words(std.sys.Fs.read_text(words_file(s.folder, id)) catch { _ => "" }) }
+}
+
+fn keep_words(s: State) needs { std.sys.Fs } {
+    let id = kept_under(s)
+    if id == "" { return }
+    bloodql.store.make_folder("${s.folder}/links")
+    std.sys.Fs.write_atomic(words_file(s.folder, id), bloodql.diagram.write_words(s.map.words)) catch { _ => () }
+}
+
+/// Somebody says whether a guessed link is one.
+fn say_link(mut s: State, i: u64, yes: bool) needs { std.sys.Fs } {
+    if i >= schema_here(s).links.len() { return }
+    let l = schema_here(s).links[i]
+    if l.sure == .Key { return }
+    let was = s.map.words.clone()
+    let word = bloodql.diagram.word_of(schema_here(s), l, yes)
+    let next: Vec<bloodql.diagram.Word> = []
+    for w in was { if w.from != word.from || w.to != word.to { next.push(w.clone()) } }
+    let name = "${word.from.1}.${word.from.2}"
+    let open = s.map.link is .Some(_)
+    next.push(move word)
+    s.map.words = move next
+    keep_words(s)
+    suppose_here(mut s)
+    s.map.way = .None
+    // Nothing moves while somebody goes through the guesses.
+    let places = bloodql.diagram.write_places(s.map.d)
+    redraw_map(mut s)
+    bloodql.diagram.read_places(mut s.map.d, places)
+    s.map.ways = bloodql.diagram.ways(s.map.d)
+    if open && yes { for k in 0..schema_here(s).links.len() { let o = schema_here(s).links[k]; if o.from == l.from && o.field == l.field && o.to == l.to && o.target == l.target { s.map.link = .Some(k) } } }
+    say_gone(mut s, if yes { "Kept the link of $name" } else { "Removed the link of $name" }, [])
+    if s.undone.take() is .Some(u) { let one = u; one.links = .Some(move was); s.undone = .Some(move one) }
 }
 
 priv fn views_file(s: State) -> str {
@@ -508,6 +569,7 @@ fn list_shown(s: State) -> bool { s.sidebar && !(s.screen == .Schema && s.map.pi
 /// Picks a table or none, without anything moving on screen when the list goes or comes back. A part of
 /// the schema that was shown whole is shown whole again in the new room.
 fn map_choose(mut s: State, table: Option<u64>) needs { std.sys.Fs } {
+    s.map.link = .None
     if table == s.map.picked { return }
     let whole = s.map.only && (goal(s).z - fitting(s)).abs() < 0.005
     let list = list_shown(s)
@@ -653,6 +715,7 @@ fn map_move(mut s: State, x: f32, y: f32) {
     if s.map.hold == .Small { return }
     if s.map.hold == .None {
         s.map.over = bloodql.diagram.node_at(s.map.d, (x - s.map.x) / s.map.z, (y - s.map.y) / s.map.z)
+        s.map.over_link = if s.map.over is .None && !s.map.lasso { link_near(s, x, y) } else { .None }
         s.map.px = x
         s.map.py = y
         return
@@ -697,7 +760,19 @@ fn map_up(mut s: State) needs { std.sys.Fs } {
         if held is .One(_) { s.map.ways = bloodql.diagram.ways(s.map.d); keep_places(mut s) }
         return
     }
-    if held is .One(i) { let t = table_of(s, i); map_choose(mut s, t) } else if held == .All { map_choose(mut s, .None) }
+    if held is .One(i) { let t = table_of(s, i); map_choose(mut s, t) } else if held == .All {
+        if link_near(s, s.map.px, s.map.py) is .Some(k) {
+            s.map.link = .Some(k)
+            s.map.link_x = (s.map.px - s.map.x) / s.map.z
+            s.map.link_y = (s.map.py - s.map.y) / s.map.z
+        } else { map_choose(mut s, .None) }
+    }
+}
+
+/// The link whose line runs under this place on screen. From very far away the lines are too close to each other.
+priv fn link_near(s: State, x: f32, y: f32) -> Option<u64> {
+    if s.map.z < 0.2 || s.map.ways.len() != s.map.d.links.len() { return .None }
+    match bloodql.diagram.way_at(s.map.ways, (x - s.map.x) / s.map.z, (y - s.map.y) / s.map.z, 6.0 / s.map.z) { .Some(i) => .Some(s.map.d.links[i].of), .None => .None }
 }
 
 /// Selects what the drag went around. In a part of the schema, that is what stays.
@@ -737,11 +812,11 @@ fn map_keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .MapZoom(1))
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .MapZoom(-1))
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .MapFit)
-    if s.map.only { v.key(.Escape, ui.Mods {}, if s.map.picked is .Some(_) || s.map.menu || s.map.way is .Some(_) || s.map.typing is .Some(_) { .Close } else { .MapEverything }) } else { v.key(.Enter, ui.Mods {}, .MapOnly); v.key(.Escape, ui.Mods {}, .Close) }
+    if s.map.only { v.key(.Escape, ui.Mods {}, if s.map.picked is .Some(_) || s.map.menu || s.map.link is .Some(_) || s.map.way is .Some(_) || s.map.typing is .Some(_) { .Close } else { .MapEverything }) } else { v.key(.Enter, ui.Mods {}, .MapOnly); v.key(.Escape, ui.Mods {}, .Close) }
 }
 
 fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
-    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let panel = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true, cursor: .Some(if s.map.over_link is .Some(_) && s.map.hold == .None { .Pointer } else { .Default }) })
     let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
     let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
     let room = map_size(s)
@@ -759,7 +834,7 @@ fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 if s.map.problem != "" { v.text("problem", s.map.problem, red) } else { map_bones(s, t, mut v) }
             }
         }
-        if s.map.loaded { map_tools(s, t, mut v); small_map(s, t, mut v, room); way_card(s, t, mut v); map_bar(s, t, mut v, room) }
+        if s.map.loaded { map_tools(s, t, mut v); small_map(s, t, mut v, room); link_card(s, t, mut v, room); way_card(s, t, mut v); map_bar(s, t, mut v, room) }
     }
     // On the whole panel, since the buttons lie on top of the drawing.
     v.on_input { move e =>
@@ -915,13 +990,15 @@ priv fn way_card(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let quiet = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
     let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, cursor: .Some(.Pointer) })
     let joins = way.tables.len() - 1
+    let guessed = 0u64
+    for k in way.links { if schema_here(s).links[k].sure == .Guess { guessed += 1 } }
     let lines = way_lines(way.sql, ((w - 28.0) / 7.3).to_u64())
     v.col("way", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: lift } }) { mut v =>
         v.col("card", ui.Box { w: fixed(w), h: fixed(h), style: card }) { mut v =>
             v.on_click(.Nothing)
             v.row("head", ui.Box { h: fixed(42.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
                 v.text("title", "${way.tables.len()} tables", title)
-                v.text("joins", if joins == 1 { "1 join" } else { "$joins joins" }, quiet)
+                v.text("joins", "${if joins == 1 { "1 join" } else { "$joins joins" }}${if guessed == 0 { "" } else { ", $guessed guessed" }}", quiet)
                 v.spacer("apart", .Fill, fixed(1.0))
                 bar_button(mut v, t, "copy", "Copy", .Some(.Copy), false, .MapJoinCopy)
                 bar_button(mut v, t, "open", "Run as a query", .None, true, .MapJoinOpen)
@@ -1138,10 +1215,13 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     // The ones on screen, with those of the picked table last, so they are on top.
     let shown: Vec<(u64, bool)> = []
     if s.map.ways.len() != s.map.d.links.len() { return }
+    // All the columns of a key belong together.
+    let lit: Vec<u64> = []
+    for one in [s.map.link, s.map.over_link] { if one is .Some(k) { if k < schema_here(s).links.len() { for i in bloodql.diagram.together(schema_here(s), k) { lit.push(i) } } } }
     for pass in 0..2 {
         for i in 0..s.map.d.links.len() {
             let l = s.map.d.links[i]
-            let bright = picked == .Some(l.from) || picked == .Some(l.to) || s.map.over == .Some(l.from) || s.map.over == .Some(l.to) || way[i]
+            let bright = picked == .Some(l.from) || picked == .Some(l.to) || s.map.over == .Some(l.from) || s.map.over == .Some(l.to) || way[i] || std.Vec.contains(lit, l.of)
             if bright != (pass == 1) { continue }
             let low = 1.0e9f32
             let high = -1.0e9f32
@@ -1170,7 +1250,7 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
                 let y0 = r.points[0].1 * z + oy
                 let x1 = r.points[n - 1].0 * z + ox
                 let y1 = r.points[n - 1].1 * z + oy
-                let st = ui.canvas.StrokeStyle { width: if bright { 1.6 } else { 1.1 }, ink: if bright { t.blue } else if z < 0.3 || z < 0.67 && s.map.d.links.len() > 60 { t.line } else { t.edge }, caps: ui.CAP_ROUND }
+                let st = ui.canvas.StrokeStyle { width: if bright { 1.6 } else { 1.1 }, ink: if bright { t.blue } else if z < 0.3 || z < 0.67 && s.map.d.links.len() > 60 { t.line } else { t.edge }, caps: if l.sure == .Guess { 0 } else { ui.CAP_ROUND }, dash_period: if l.sure == .Guess && z >= 0.3 { 7.0 } else { 0.0 }, dash_duty: if l.sure == .Guess && z >= 0.3 { 0.55 } else { 1.0 } }
                 // Rounded corners, smaller when there is little room.
                 let at_x = x0
                 let at_y = y0
@@ -1205,6 +1285,61 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
         }
         part += 1
     }
+}
+
+priv const LINK_W: f32 = 318.0
+
+/// What a link means for its rows, in plain words.
+fn link_words(d: bloodql.diagram.Diagram, i: u64) -> Vec<str> {
+    let l = d.links[i]
+    let out: Vec<str> = []
+    if l.sure == .Guess { out.push("Guessed from the names. The database does not check it") }
+    if l.sure == .Said { out.push("Kept by you. The database does not check it") }
+    let empty = false
+    for k in bloodql.diagram.together(d, i) { if d.nodes[l.from].fields[d.links[k].field].nullable { empty = true } }
+    out.push(if empty { "Can be empty" } else { "Always filled in" })
+    if l.sure != .Key { return out }
+    out.push(match l.deleted { .Follow => "Deleted together with the row it points at", .Empty => "Emptied when that row is deleted", .Usual => "Back to its default when that row is deleted", _ => "A row that is pointed at cannot be deleted" })
+    match l.changed { .Follow => out.push("Follows when the key changes"), .Empty => out.push("Emptied when the key changes"), .Usual => out.push("Back to its default when the key changes"), _ => () }
+    out
+}
+
+/// The line that was clicked, with both of its ends.
+priv fn link_card(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let .Some(i) = s.map.link else { return }
+    if i >= schema_here(s).links.len() || s.map.way is .Some(_) { return }
+    let d: view bloodql.diagram.Diagram = schema_here(s)
+    let l = d.links[i]
+    let card = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 9.0, clip_children: true, pad: ui.Insets.xy(5.0, 5.0), cursor: .Some(.Default) })
+    let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer) })
+    let name = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let quiet = ink(mut v, 12.5, bloodql.theme.SANS, t.mid)
+    let words = link_words(d, i)
+    let h = 10.0 + 64.0 + 11.0 + words.len().to_f32() * 22.0 + 8.0 + (if l.sure == .Key { 0.0 } else { 38.0 })
+    let x = std.num.max<f32>(std.num.min<f32>(s.map.link_x * s.map.z + s.map.x + 12.0, room.w - LINK_W - 12.0), 12.0)
+    let y = std.num.max<f32>(std.num.min<f32>(s.map.link_y * s.map.z + s.map.y + 12.0, room.h - h - 60.0), bars_h(s))
+    let all = bloodql.diagram.together(d, i)
+    let mine: Vec<str> = []
+    let theirs: Vec<str> = []
+    for k in all { mine.push(d.nodes[l.from].fields[d.links[k].field].name.clone()); theirs.push(d.nodes[l.to].fields[d.links[k].target].name.clone()) }
+    v.col("link", down_to(y, h)) { mut v => v.row("line", along_to(x, LINK_W, h)) { mut v =>
+        v.col("card", ui.Box { w: fixed(LINK_W), h: fixed(h), style: card }) { mut v =>
+            v.on_click(.Nothing)
+            for (at, node, columns) in [(0u64, l.from, mine), (1, l.to, theirs)] {
+                v.row_at("end", at, ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, style: row }) { mut v =>
+                    if object_of(s, d.nodes[node]) is .Some(k) { v.on_click(.MapPick(k)) }
+                    bloodql.icons.draw(mut v, "icon", if at == 0 { .Link } else { .Key }, 13.0, t.mid)
+                    line(mut v, "name", "${d.nodes[node].name}.${std.text.join(columns, ", ")}", name)
+                }
+            }
+            v.col("apart", ui.Box { pad: ui.Insets.xy(4.0, 5.0) }) { mut v => rule(mut v, "line", t.edge) }
+            for k in 0..words.len() { v.row_at("word", k, ui.Box { h: fixed(22.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => line(mut v, "text", words[k], quiet) } }
+            if l.sure != .Key { v.row("say", ui.Box { h: fixed(38.0), align: .End, gap: 6.0, pad: ui.Insets.xy(5.0, 2.0) }) { mut v =>
+                if l.sure == .Guess { button(mut v, t, "keep", "Keep", true, .SayLink { link: i, yes: true }) }
+                button(mut v, t, "remove", "Remove", false, .SayLink { link: i, yes: false })
+            } }
+        }
+    } }
 }
 
 /// Which links on screen belong to the join that is shown.
@@ -1373,10 +1508,16 @@ fn map_panel(s: State, table: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                             any = true
                         }
                         let other = if way == 0 { l.to } else { l.from }
-                        v.col_at("link", i * 2 + way, ui.Box { h: fixed(46.0), justify: .Center, gap: 2.0, style: row }) { mut v =>
+                        v.col_at("link", i * 2 + way, ui.Box { h: fixed(if l.sure == .Key { 46.0 } else { 70.0 }), justify: .Center, gap: 2.0, style: row }) { mut v =>
                             if object_of(s, schema_here(s).nodes[other]) is .Some(k) { v.on_click(.MapPick(k)) }
                             line(mut v, "name", if schema_here(s).nodes[other].schema != n.schema { "${schema_here(s).nodes[other].schema}.${schema_here(s).nodes[other].name}" } else { schema_here(s).nodes[other].name }, name)
                             line(mut v, "how", std.text.join(how, ", "), mono)
+                            if l.sure != .Key { v.row("said", ui.Box { h: fixed(24.0), align: .Center, gap: 2.0 }) { mut v =>
+                                v.text("text", if l.sure == .Guess { "Guessed" } else { "Kept by you" }, dim)
+                                v.spacer("apart", .Fill, fixed(1.0))
+                                if l.sure == .Guess { word_button(mut v, t, "keep", "Keep", .SayLink { link: i, yes: true }) }
+                                word_button(mut v, t, "remove", "Remove", .SayLink { link: i, yes: false })
+                            } }
                         }
                     }
                 }
@@ -1483,4 +1624,40 @@ test "MAP-20 the small map goes where it is pressed, and is gone when all is on 
     s.map.x = 100.0
     s.map.y = 200.0
     assert small_scale(s) is .None
+}
+
+test "MAP-29 a guess is kept or removed, and that is remembered" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } { provide { bloodql.db.Engines } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_guess")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = State { folder: dir.clone(), screen: .Schema, sidebar: true, current: .Some(bloodql.connection.Connection { id: "one", name: "Shop" }) }
+        s.win = ui.Size { w: 1440.0, h: 900.0 }
+        s.map.whole = bloodql.dbml.read("Table people {\n  id integer [pk]\n}\nTable visits {\n  id integer [pk]\n  person_id integer\n  people_id integer\n}\n")?
+        s.map.loaded = true
+        map_fresh(mut s, true)
+        assert s.map.whole.links.len() == 2 && s.map.d.links.len() == 2 && s.map.ways.len() == 2
+        s.map.d.nodes[1].x = 777.0
+        say_link(mut s, 0, true)
+        // Nothing moves, and the answer is told with a way back.
+        assert s.map.d.nodes[1].x == 777.0 && s.map.whole.links.len() == 2
+        assert s.undone is .Some(u) && u.back()
+        let kept = 0u64
+        for l in s.map.whole.links { if l.sure == .Said { kept += 1 } }
+        assert kept == 1
+        for i in 0..2 { if s.map.whole.links[i].sure == .Guess { say_link(mut s, i, false); break } }
+        assert s.map.whole.links.len() == 1 && s.map.d.links.len() == 1
+        // After a restart it is all the same.
+        s.map.words = []
+        s.map.whole.links = []
+        map_fresh(mut s, true)
+        assert s.map.whole.links.len() == 1 && s.map.whole.links[0].sure == .Said && s.map.words.len() == 2
+        // Without guessing the kept one stays. One that somebody removes is gone for good.
+        s.prefs.guess_links = false
+        suppose_here(mut s)
+        assert s.map.whole.links.len() == 1
+        say_link(mut s, 0, false)
+        s.prefs.guess_links = true
+        suppose_here(mut s)
+        assert s.map.whole.links.len() == 0
+    } }
 }

@@ -1,0 +1,149 @@
+Let a window zoom in place on Linux too, with the boxes for a screen reader where they are on screen.
+
+diff -ruN a/pkg/ui/linux/a11y_linux.c b/pkg/ui/linux/a11y_linux.c
+--- a/pkg/ui/linux/a11y_linux.c	2026-12-25 18:32:49.013360283 +0100
++++ b/pkg/ui/linux/a11y_linux.c	2026-12-25 18:32:49.021473594 +0100
+@@ -106,6 +106,7 @@
+     uint32_t len, cap;
+     uint32_t *slots, slot_cap;
+     bool     linked;
++    float    scale; // how large the window draws its points
+     int32_t  first_top, last_top, tops;
+     uint64_t focus_id;
+     char     title[256];
+@@ -352,6 +353,13 @@
+     return true;
+ }
+ 
++void ui_linux_a11y_scale(UiLinuxA11y *a, float scale) {
++    if (!a) return;
++    pthread_mutex_lock(&a->mu);
++    a->scale = scale;
++    pthread_mutex_unlock(&a->mu);
++}
++
+ void ui_linux_a11y_window(UiLinuxA11y *a, bool on) {
+     if (!a) return;
+     atomic_store(&a->window_on, on);
+@@ -559,7 +567,7 @@
+ }
+ 
+ // Where it is in the window. Wayland tells nobody where the window itself is.
+-static UiA11yNode box_of(UiLinuxA11y *a, int32_t at) {
++static UiA11yNode points_of(UiLinuxA11y *a, int32_t at) {
+     UiA11yNode b = { 0 };
+     if (at < 0) {
+         for (uint32_t i = 0; i < a->len; i++) if (!a->entries[i].node.parent) {
+@@ -579,6 +587,13 @@
+     return b;
+ }
+ 
++// A box as it is on screen, where a zoomed window draws a point larger than one.
++static UiA11yNode box_of(UiLinuxA11y *a, int32_t at) {
++    UiA11yNode b = points_of(a, at);
++    b.x *= a->scale; b.y *= a->scale; b.w *= a->scale; b.h *= a->scale;
++    return b;
++}
++
+ static dbus_int32_t arg_i32(DBusMessage *m, int which) {
+     It it;
+     if (!d.dbus_message_iter_init(m, &it)) return 0;
+@@ -1038,6 +1053,7 @@
+ 
+ UiLinuxA11y *ui_linux_a11y_create(const char *title, bool window_on, UiLinuxA11yAct act, void *ctx) {
+     UiLinuxA11y *a = calloc(1, sizeof *a);
++    if (a) a->scale = 1.0f;
+     if (!a) return NULL;
+     snprintf(a->title, sizeof a->title, "%s", title && title[0] ? title : "Blood");
+     a->first_top = a->last_top = NONE;
+@@ -1081,5 +1097,6 @@
+ }
+ bool ui_linux_a11y_announce(UiLinuxA11y *a, const uint8_t *text, uint64_t text_len, bool polite) { (void)a; (void)text; (void)text_len; (void)polite; errno = ENOSYS; return false; }
+ void ui_linux_a11y_window(UiLinuxA11y *a, bool on) { (void)a; (void)on; }
++void ui_linux_a11y_scale(UiLinuxA11y *a, float scale) { (void)a; (void)scale; }
+ void ui_linux_a11y_destroy(UiLinuxA11y *a) { (void)a; }
+ #endif
+diff -ruN a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+--- a/pkg/ui/linux/shell_linux.c	2026-12-25 18:32:49.013250607 +0100
++++ b/pkg/ui/linux/shell_linux.c	2026-12-25 18:32:49.021215829 +0100
+@@ -1485,11 +1485,19 @@
+     if (scale_milli > 1600uLL) scale_milli = 1600uLL;
+     float next_ui = (float)scale_milli / 1000.0f;
+     if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
++    // Zooms in place, as document windows do on a Mac. The window keeps its size and has more or less room inside.
++    float w = (float)s->w_pt * ui_scale_of(s), h = (float)s->h_pt * ui_scale_of(s);
++    if (s->pending_w > 0 && s->pending_h > 0) { w = (float)s->pending_w; h = (float)s->pending_h; }
+     s->ui_scale = next_ui;
+-    sync_wayland_min_size(s);
+-    sync_x11_min_size(s);
+-    configure_x11_window_size(s);
+-    resize_gpu_for_shell(s);
++#if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
++    pthread_mutex_lock(&g_linux_a11y_mu);
++    if (s->a11y) ui_linux_a11y_scale(s->a11y, next_ui);
++    pthread_mutex_unlock(&g_linux_a11y_mu);
++#endif
++    long nw = lroundf(w / next_ui), nh = lroundf(h / next_ui);
++    uint32_t w_was = s->w_pt, h_was = s->h_pt;
++    set_size(s, nw < 1L ? 1u : (uint32_t)nw, nh < 1L ? 1u : (uint32_t)nh);
++    if (s->w_pt == w_was && s->h_pt == h_was) resize_gpu_for_shell(s);
+     return 1u;
+ }
+ 
+@@ -1546,7 +1554,7 @@
+     BORROW_SHELL(s, host);
+     if (!s || s->dead) return 0u;
+     pthread_mutex_lock(&g_linux_a11y_mu);
+-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title, s->focused, on_a11y_act, s);
++    if (!s->a11y) { s->a11y = ui_linux_a11y_create(s->title, s->focused, on_a11y_act, s); if (s->a11y) ui_linux_a11y_scale(s->a11y, ui_scale_of(s)); }
+     uint64_t ok = 0u;
+     if (s->a11y) {
+         ok = ui_linux_a11y_update(
+@@ -1569,7 +1577,7 @@
+     BORROW_SHELL(s, host);
+     if (!s || s->dead || !text || text_len == 0u) return 0u;
+     pthread_mutex_lock(&g_linux_a11y_mu);
+-    if (!s->a11y) s->a11y = ui_linux_a11y_create(s->title, s->focused, on_a11y_act, s);
++    if (!s->a11y) { s->a11y = ui_linux_a11y_create(s->title, s->focused, on_a11y_act, s); if (s->a11y) ui_linux_a11y_scale(s->a11y, ui_scale_of(s)); }
+     uint64_t ok = 0u;
+     if (s->a11y) ok = ui_linux_a11y_announce(s->a11y, text, text_len, polite != 0uLL) ? 1u : 0u;
+     pthread_mutex_unlock(&g_linux_a11y_mu);
+diff -ruN a/pkg/ui/linux/ui_linux.h b/pkg/ui/linux/ui_linux.h
+--- a/pkg/ui/linux/ui_linux.h	2026-12-25 18:32:49.013295381 +0100
++++ b/pkg/ui/linux/ui_linux.h	2026-12-25 18:32:49.021271905 +0100
+@@ -140,6 +140,7 @@
+ typedef void (*UiLinuxA11yAct)(void *ctx, uint32_t action, uint64_t node);
+ UiLinuxA11y *ui_linux_a11y_create(const char *title, bool window_on, UiLinuxA11yAct act, void *ctx);
+ void         ui_linux_a11y_window(UiLinuxA11y *a, bool on);
++void         ui_linux_a11y_scale(UiLinuxA11y *a, float scale);
+ bool         ui_linux_a11y_update(
+     UiLinuxA11y *a,
+     const UiA11yNode *nodes, uint64_t node_count,
+diff -ruN a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+--- a/pkg/ui/linux/wayland_linux.c	2026-12-25 18:32:49.013332661 +0100
++++ b/pkg/ui/linux/wayland_linux.c	2026-12-25 18:32:49.021438097 +0100
+@@ -345,9 +345,9 @@
+ 
+ UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
+     if (!s || s->kind != UI_SURFACE_WAYLAND || !s->xdg_top) return;
+-    float ui_sc = ui_scale_of(s);
+-    int32_t mw = s->min_w_pt > 0.0f ? (int32_t)lroundf(s->min_w_pt * ui_sc) : 0;
+-    int32_t mh = s->min_h_pt > 0.0f ? (int32_t)lroundf(s->min_h_pt * ui_sc) : 0;
++    // The smallest size is one of the window, and stays the same however much it zooms.
++    int32_t mw = s->min_w_pt > 0.0f ? (int32_t)lroundf(s->min_w_pt) : 0;
++    int32_t mh = s->min_h_pt > 0.0f ? (int32_t)lroundf(s->min_h_pt) : 0;
+     xdg_toplevel_set_min_size(s->xdg_top, mw, mh);
+     if (s->wl_surf) wl_surface_commit(s->wl_surf);
+     if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
+diff -ruN a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+--- a/pkg/ui/linux/x11_linux.c	2026-12-25 18:32:49.013223446 +0100
++++ b/pkg/ui/linux/x11_linux.c	2026-12-25 18:32:49.021176766 +0100
+@@ -125,7 +125,7 @@
+ 
+ static void x11_apply_min_size(LinuxShell *s) {
+     uint32_t hints[18];
+-    x11_pack_size_hints(s->min_w_pt, s->min_h_pt, effective_scale(s), hints);
++    x11_pack_size_hints(s->min_w_pt, s->min_h_pt, s->scale, hints);
+     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin,
+                         XCB_ATOM_WM_NORMAL_HINTS, XCB_ATOM_WM_SIZE_HINTS, 32u, 18u, hints);
+     xcb_flush(s->xcb);

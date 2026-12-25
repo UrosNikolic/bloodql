@@ -25,11 +25,12 @@ def tell(*words):
 def build(folder, name):
     out = os.path.join(folder, name)
     with open(out + ".c", "w") as f:
-        f.write('#include "engine.h"\n'
+        f.write('#include "engine.h"\n#include <stdlib.h>\n'
                 "void result_fail(Result *r, uint32_t status, const char *message) { (void)r; (void)status; (void)message; }\n"
                 "void result_columns(Result *r, uint32_t n) { (void)r; (void)n; }\n"
                 "void result_value(Result *r, const char *data, size_t len, bool null) { (void)r; (void)data; (void)len; (void)null; }\n"
-                "char *copy_text(const char *s) { return strdup(s); }\n")
+                "char *copy_text(const char *s) { return strdup(s); }\n"
+                "void secret_wipe(char *text) { free(text); }\n")
     engines = os.path.join(ROOT, "app", "engines")
     subprocess.run(["clang", "-std=gnu17", "-Wno-deprecated-declarations", f'-DBUILD="{name}"', "-I", engines, "-I", os.path.join(ROOT, "app", "vendor", "include"), "-include", "string.h",
                     os.path.join(engines, "keyring.c"), os.path.join(engines, "process.c"), os.path.join(ROOT, "tools", "keychain_mac.c"), out + ".c",

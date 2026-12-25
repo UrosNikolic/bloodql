@@ -25,7 +25,7 @@ A new command goes into the first table when it does something. The second table
 | `look_at_file` `import_file` | Bring Pasted PasteHere Pasting |
 | `copy_table` `copy_tables` | Trip |
 | `back_up` `list_backups` `restore_backup` | Backup |
-| `propose_change` | Begin Draft Done DoneAside Null AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch |
+| `propose_change` | Begin Draft Done DoneAside Null AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make |
 | `get_diagram` | MapCopy MapSave MapOnly MapEverything MapReach MapAround MapColumns |
 | `settle_link` | SayLink |
 | `find_path` | MapJoin MapJoinOpen MapJoinCopy |

@@ -7081,6 +7081,73 @@ def choosing_filters(display, mouse, system, env):
         confirm("FILTER-08", "The app is still there", run.alive())
 
 
+def making_tables(display, mouse, system, env):
+    """A new table through the form, with the mouse and the keyboard, in a SQLite file."""
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "making.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, status text)")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "making"\nname = "making"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{file}"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.4)
+        mouse.click(290, 114)
+        time.sleep(0.4)
+        look("making-menu")
+        mouse.click(320, 161)
+        time.sleep(0.5)
+        look("making-empty")
+        write("customers")
+        display.keys("Return")
+        time.sleep(0.2)
+        write("email")
+        display.keys("Return")
+        time.sleep(0.2)
+        write("created_at")
+        look("making-typed")
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(1.2)
+        look("making-made")
+        with sqlite3.connect(file) as db:
+            columns = [(row[1], row[2].lower(), row[5]) for row in db.execute("pragma table_info(customers)")]
+        db.close()
+        confirm("ALTER-08", "A table typed into the form is in the file", columns == [("id", "integer", 1), ("email", "text", 0), ("created_at", "datetime", 0)], columns)
+        # More columns than fit, in a short window, where Enter has to bring the next line along.
+        display.resize(820, 560)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "k", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(0.3)
+        write("new table")
+        display.keys("Return")
+        time.sleep(0.5)
+        write("many")
+        display.keys("Return")
+        for i in range(12):
+            write(f"column_{i}")
+            display.keys("Return")
+        look("making-many")
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(1.2)
+        with sqlite3.connect(file) as db:
+            columns = [row[1] for row in db.execute("pragma table_info(many)")]
+        db.close()
+        confirm("ALTER-08", "Twelve columns typed in a short window are all in the file", columns == ["id"] + [f"column_{i}" for i in range(12)], columns)
+        confirm("ALTER-08", "The app is still there", run.alive())
+
+
 def going_through_pages(display, mouse, system, env):
     """The arrows below the rows, their keys, a row that is typed, and a table page by page."""
     import sqlite3
@@ -7858,6 +7925,7 @@ def main():
         (None, arranging_boards),
         (None, boards_of_a_connection),
         (None, choosing_filters),
+        (None, making_tables),
         (None, going_through_pages),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),

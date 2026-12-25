@@ -8151,7 +8151,7 @@ def server_care(display, mouse, system, env):
             write("window_moved")
             look("delete-database")
             press("Delete", True)
-            gone = until(lambda: not there("window_moved"))
+            gone = until(lambda: not there("window_moved"), 30)
             confirm("PLACES-03", "A database is made, renamed, and deleted only once its name is typed", refused and made and moved and asked and still and gone, str((refused, made, moved, asked, still, gone)))
             time.sleep(0.5)
             press(base)

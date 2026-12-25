@@ -30,8 +30,11 @@ def recipe(address, good, version):
   end
 
   depends_on arch: :arm64
-  depends_on macos: :sequoia
   depends_on :macos
+
+  on_macos do
+    depends_on macos: :sequoia
+  end
 
   def install
     # Homebrew steps into the only folder of an archive, which is the app itself.

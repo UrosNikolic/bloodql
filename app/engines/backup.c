@@ -2,6 +2,7 @@
 // command line, where every program on the computer could read it.
 #include "backup.h"
 #include "cross.h"
+#include "far.h"
 #include "pack.h"
 #include "process.h"
 #include "script.h"
@@ -11,7 +12,6 @@
 #include <fcntl.h>
 #include <glob.h>
 #include <poll.h>
-#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -282,22 +282,38 @@ static bool pages(Session *s, Result *r, sqlite3 *from, sqlite3 *to, sqlite3 *ot
 }
 
 static bool lite_save(Session *s, Result *r, const char *part) {
+    Lite *db = s->conn;
+    if (db->there) {
+        int fd = open(part, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) { result_fail(r, BQL_ERROR, "The backup could not be written there."); return false; }
+        bool ok = lite_fetch(s, db, fd, r);
+        if (close(fd) != 0 && ok) { result_fail(r, BQL_ERROR, strerror(errno)); ok = false; }
+        return ok;
+    }
     sqlite3 *to = NULL;
     if (sqlite3_open_v2(part, &to, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) return lite_fail(r, to, to);
-    if (!pages(s, r, s->conn, to, to)) return false;
+    if (!pages(s, r, db->here, to, to)) return false;
     // A backup is one file, without the one for writing ahead beside it.
     sqlite3_exec(to, "pragma journal_mode = delete", NULL, NULL, NULL);
     return sqlite3_close(to) == SQLITE_OK || lite_fail(r, to, to);
 }
 
 static bool lite_back(Session *s, Result *r, const char *path) {
+    Lite *db = s->conn;
+    if (db->there) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) { result_fail(r, BQL_ERROR, "The file could not be read."); return false; }
+        bool ok = lite_send(s, db, fd, r);
+        close(fd);
+        return ok;
+    }
     sqlite3 *from = NULL;
     if (sqlite3_open_v2(path, &from, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) return lite_fail(r, from, from);
     sqlite3_stmt *q = NULL;
     bool whole = sqlite3_prepare_v2(from, "pragma quick_check(1)", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW && !strcmp((const char *)sqlite3_column_text(q, 0), "ok");
     sqlite3_finalize(q);
     if (!whole) { result_fail(r, BQL_ERROR, "This file is damaged or is no SQLite database, so nothing was changed."); sqlite3_close(from); return false; }
-    if (!pages(s, r, from, s->conn, from)) return false;
+    if (!pages(s, r, from, db->here, from)) return false;
     sqlite3_close(from);
     return true;
 }
@@ -448,7 +464,7 @@ static void restore(Session *s, Reach *to, Request *q, Result *r) {
     Buf words = { 0 };
     bool made = false;
     if (new && *database) {
-        if (lite) made = make_file(database, r);
+        if (lite) made = *s->ssh ? lite_make(s, database, r) : make_file(database, r);
         else {
             buf_say(&words, "create database ");
             quoted(&words, database, pg ? '"' : '`');
@@ -489,7 +505,11 @@ static void restore(Session *s, Reach *to, Request *q, Result *r) {
     } else if (good) {
         // What was there before stays beside it, as this is the one restore that cannot be taken back.
         char *kept = NULL;
-        if (!new) {
+        bool far = *s->ssh != 0;
+        if (!new && far) {
+            kept = lite_keep(s, s->conn, s->target, r);
+            good = kept != NULL;
+        } else if (!new) {
             kept = malloc(strlen(s->target) + 32);
             if (!kept) abort();
             sprintf(kept, "%s.before", s->target);
@@ -497,7 +517,7 @@ static void restore(Session *s, Reach *to, Request *q, Result *r) {
             good = lite_save(s, r, kept);
         }
         good = good && lite_back(s, r, value(st, 0));
-        if (kept && !good) unlink(kept);
+        if (kept && !good) { if (far) lite_unmake(s, kept); else unlink(kept); }
         if (kept && good) { free(r->command); r->command = kept; } else free(kept);
     }
     if (!good && made) {
@@ -509,7 +529,7 @@ static void restore(Session *s, Reach *to, Request *q, Result *r) {
         pthread_mutex_unlock(&s->lock);
         if (lite) {
             if (s->conn) s->engine->close(s);
-            unlink(database);
+            if (*s->ssh) lite_unmake(s, database); else unlink(database);
         } else if (go_to(s, home, none)) {
             words.len = 0;
             buf_say(&words, "drop database ");

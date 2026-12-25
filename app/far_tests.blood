@@ -1,0 +1,174 @@
+/// A SQLite file on another computer. Runs through `tools/private.py far`, which makes an SSH server, a file with many kinds
+/// of values, and breaks the line when it finds a file called `break`.
+namespace bloodql.db
+
+priv fn home_here() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "" }
+
+priv fn all_of(s: u64, sql: str) -> str needs { Engines } {
+    assert run(s, 1, .Read, 0, [Statement.of(sql)])
+    let r = wait()
+    let out = "${r.status} ${r.failure.message} ${r.failure.code} ${r.failure.position} ${r.rows} ${r.truncated}\n"
+    for c in r.columns { out.push("${c.name} ${c.kind} ${c.place}\n") }
+    for y in 0..r.rows { for x in 0..r.columns.len() { out.push("${cell(r.handle, y, x) ?? "null"}|") }; out.push("\n") }
+    Engines.free(r.handle)
+    out
+}
+
+/// Runs these and gives what went wrong, with how much changed.
+priv fn change(s: u64, mode: Mode, list: [Statement]) -> str needs { Engines } {
+    assert run(s, 1, mode, 0, list)
+    let r = wait()
+    let out = if r.status == .Ok { "ok ${r.affected}" } else { r.failure.message.clone() }
+    Engines.free(r.handle)
+    out
+}
+
+/// Breaks every line and waits until that has happened.
+priv fn break_it(home: str) needs { std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.write_atomic("$home/break", "now") catch { _ => () }
+    let from = std.sys.Clock.now()
+    while (std.sys.Fs.exists("$home/break") catch { _ => false }) && std.sys.Clock.now() - from < 5_000_000_000 { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+}
+
+test "FAR-01 a file on another computer answers like one here" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv } {
+        let file = "${home_here()}/shop.db"
+        let near = Engines.open(1, file, "", "", "", "")
+        let far = Engines.open(1, file, "", "", "lab", "")
+        for sql in ["select * from kinds", "select id, name, price * 2 as twice from orders order by id limit 3", "select count(*), sum(price) from orders", "select * from orders", "select 1 where 0",
+                    "select nothing from orders", "select 1; select 2", "select x'00ff', 0.1 + 0.2, 1e300, -0.0, 9223372036854775807, 'a' || char(0) || 'b', ''", "-- only words", "pragma table_info(orders)", "delete from orders", "select * from \"Ünïcode täble\""] {
+            assert all_of(near, sql) == all_of(far, sql)
+        }
+        // A page of rows says that there are more, just like here.
+        for s in [near, far] {
+            assert run(s, 1, .Read, 200, [Statement.of("select * from orders")])
+            let r = wait()
+            assert r.rows == 200 && r.truncated
+            Engines.free(r.handle)
+        }
+        Engines.close(near)
+        Engines.close(far)
+        // The way home is the one of that computer.
+        let own = Engines.open(1, "~/shop.db", "", "", "lab", "")
+        assert std.text.contains(all_of(own, "select 7"), "There is no file at")
+        Engines.close(own)
+    }
+}
+
+test "FAR-02 changes go in as a whole or not at all, and a program that has the file is respected" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv } {
+        let file = "${home_here()}/edit.db"
+        let near = Engines.open(1, file, "", "", "", "")
+        let far = Engines.open(1, file, "", "", "lab", "")
+        let two = [Statement { sql: "update t set v = @v1 where id = @v2", values: [.Some("new"), .Some("1")], expected: .Some(1) }, Statement { sql: "update t set v = 'x' where id = 99", expected: .Some(1) }]
+        assert std.text.starts_with(change(far, .Whole, two), "This would have changed 0 rows instead of 1")
+        assert std.text.contains(all_of(near, "select v from t where id = 1"), "one|")
+        assert change(far, .Whole, [two[0].clone()]) == "ok 1"
+        assert std.text.contains(all_of(near, "select v from t where id = 1"), "new|")
+        assert std.text.contains(change(far, .Whole, [Statement.of("insert into t values (1, 'again')")]), "UNIQUE constraint failed")
+        // Somebody here is in the middle of a change, so the one there waits its turn and then says so.
+        assert change(near, .Hand, [Statement.of("begin immediate")]) == "ok 0"
+        assert change(far, .Whole, [Statement.of("insert into t values (5, 'five')")]) == "database is locked"
+        assert change(near, .Hand, [Statement.of("rollback")]) == "ok 0"
+        assert change(far, .Whole, [Statement.of("insert into t values (5, 'five')")]) == "ok 1"
+        assert std.text.contains(all_of(near, "pragma integrity_check"), "ok|")
+        Engines.close(near)
+        Engines.close(far)
+    }
+}
+
+test "FAR-03 a line that breaks damages nothing and lets go of the file" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let home = home_here()
+        for name in ["break.db", "wal.db"] {
+            let file = "$home/$name"
+            let far = Engines.open(1, file, "", "", "breaks", "")
+            // Half of a big change is written when it happens.
+            assert change(far, .Hand, [Statement.of("begin immediate")]) == "ok 0"
+            assert change(far, .Hand, [Statement.of("update t set v = v || 'changed'")]) == "ok 20000"
+            break_it(home)
+            assert std.text.contains(change(far, .Hand, [Statement.of("commit")]), "nothing was kept that was not committed")
+            let near = Engines.open(1, file, "", "", "", "")
+            assert change(near, .Whole, [Statement.of("insert into t values (50000, 'here')")]) == "ok 1"
+            assert std.text.contains(all_of(near, "select count(*) from t where v like '%changed'"), "0|")
+            assert std.text.contains(all_of(near, "pragma integrity_check"), "ok|")
+            // Reading makes a new line by itself.
+            assert std.text.contains(all_of(far, "select v from t where id = 50000"), "here|")
+            break_it(home)
+            assert std.text.contains(all_of(far, "select count(*) from t"), "20001|")
+            Engines.close(far)
+            Engines.close(near)
+        }
+    }
+}
+
+test "FAR-04 a long answer is stopped, and the next one comes" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } {
+        let far = Engines.open(1, "${home_here()}/shop.db", "", "", "lab", "")
+        assert std.text.contains(all_of(far, "select 1"), "1|")
+        assert run(far, 2, .Read, 0, [Statement.of("with recursive n(i) as (select 1 union all select i + 1 from n) select count(*) from n")])
+        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+        let from = std.sys.Clock.now()
+        Engines.cancel(far, 2)
+        let r = wait()
+        assert r.status == .Stopped && std.sys.Clock.now() - from < 1_000_000_000
+        Engines.free(r.handle)
+        assert std.text.contains(all_of(far, "select 2"), "2|")
+        Engines.close(far)
+    }
+}
+
+test "FAR-05 backups come here and go back there" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs } {
+        let home = home_here()
+        let file = "$home/back.db"
+        let far = Engines.open(1, file, "", "", "lab", "")
+        let path = "$home/copy.db"
+        assert backup(far, 3, bloodql.backup.save(bloodql.backup.Plan { kind: .Sqlite, database: "back", path: path.clone() }))
+        let r = wait()
+        assert r.failure.message == ""
+        Engines.free(r.handle)
+        assert change(far, .Whole, [Statement.of("delete from t")]) == "ok 20000"
+        let inside = bloodql.backup.Inside { kind: "sqlite" }
+        assert backup(far, 4, bloodql.backup.restore(bloodql.backup.Back { kind: .Sqlite, path: path.clone(), inside: inside.clone(), database: file.clone(), new: false }))
+        let b = wait()
+        assert b.failure.message == "" && b.command == "$file.before"
+        Engines.free(b.handle)
+        assert std.text.contains(all_of(far, "select count(*) from t"), "20000|")
+        let kept = Engines.open(1, "$file.before", "", "", "lab", "")
+        assert std.text.contains(all_of(kept, "select count(*) from t"), "0|")
+        Engines.close(kept)
+        // Into a new file there, which nothing is written over.
+        assert backup(far, 5, bloodql.backup.restore(bloodql.backup.Back { kind: .Sqlite, path: path.clone(), inside: inside.clone(), database: "$home/new.db", new: true }))
+        let n = wait()
+        assert n.failure.message == ""
+        Engines.free(n.handle)
+        let again = Engines.open(1, file, "", "", "lab", "")
+        assert backup(again, 6, bloodql.backup.restore(bloodql.backup.Back { kind: .Sqlite, path: path.clone(), inside: inside.clone(), database: "$home/new.db", new: true }))
+        let no = wait()
+        assert std.text.contains(no.failure.message, "There is a file called $home/new.db already.")
+        Engines.free(no.handle)
+        Engines.close(again)
+        // A file that is no database changes nothing.
+        std.sys.Fs.write_atomic("$home/no.db", "SQLite format 3 but not really, and long enough to be looked at")?
+        let last = Engines.open(1, file, "", "", "lab", "")
+        assert backup(last, 7, bloodql.backup.restore(bloodql.backup.Back { kind: .Sqlite, path: "$home/no.db", inside: move inside, database: file.clone(), new: false }))
+        let bad = wait()
+        assert bad.status != .Ok
+        Engines.free(bad.handle)
+        assert std.text.contains(all_of(last, "select count(*) from t"), "20000|")
+        Engines.close(last)
+        Engines.close(far)
+    }
+}
+
+test "FAR-06 what stands in the way is said in words" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv } {
+        let file = "${home_here()}/shop.db"
+        for (server, path, says) in [("lab", "/nowhere/x.db", "There is no file at /nowhere/x.db on that computer."), ("bare", file.clone(), "There is no python3 on that computer."), ("-oProxyCommand=x", file.clone(), "The SSH server is not written as user@host."), ("lab", "${home_here()}/client.txt", "file is not a database")] {
+            let s = Engines.open(1, path, "", "", server, "")
+            assert std.text.contains(all_of(s, "select 1"), says)
+            Engines.close(s)
+        }
+    }
+}

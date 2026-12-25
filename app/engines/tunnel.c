@@ -67,7 +67,7 @@ static void leave(Tunnel *t) {
     free(t);
 }
 
-static bool leaving(Session *s) {
+bool ssh_leaving(Session *s) {
     pthread_mutex_lock(&s->lock);
     bool yes = s->closing || s->cancelled;
     pthread_mutex_unlock(&s->lock);
@@ -123,7 +123,7 @@ static Program run_command(Session *s, const char *command, const char *host, co
             if (got <= 0) talks = false;
             else { len += (size_t)got; said[len] = 0; if (len > sizeof said - 200) { memmove(said, said + 700, len - 699); len -= 700; } }
         }
-        *left = leaving(s);
+        *left = ssh_leaving(s);
         *ready = answers(local);
         siginfo_t over = { 0 };
         // Looks without collecting it, so its number stays its own until it is ended.
@@ -137,11 +137,23 @@ static Program run_command(Session *s, const char *command, const char *host, co
 }
 
 // What ssh said, as something a person can use.
-static void explain(char *out, size_t cap, const char *said, const Asking *a) {
+void ssh_explain(char *out, size_t cap, const char *said, const Asking *a) {
     if (asking_refused(a)) snprintf(out, cap, "SSH was not signed in.");
     else if (asking_unanswered(a)) snprintf(out, cap, "SSH wants a password or a code. Open this connection in the BloodQL window and type it there.");
     else if (strstr(said, "IDENTIFICATION HAS CHANGED")) snprintf(out, cap, "The SSH server shows another key than before. Somebody may be in between, or the server was set up again. If it was, run ssh-keygen -R with its name in a terminal and connect once more.");
     else snprintf(out, cap, "SSH could not connect. %s", *said ? said : "It did not answer in time, or ssh is not installed.");
+}
+
+bool ssh_place(const char *ssh, char *where, size_t room, char *port, size_t port_room) {
+    snprintf(where, room, "%s", ssh);
+    *port = 0;
+    char *colon = strrchr(where, ':');
+    if (colon && strspn(colon + 1, "0123456789") == strlen(colon + 1) && colon[1] && strlen(colon + 1) < port_room) {
+        strcpy(port, colon + 1);
+        *colon = 0;
+    }
+    // Something starting with a dash would be read by ssh as an option.
+    return where[0] && where[0] != '-';
 }
 
 // The server is `user@host`, `user@host:port` or a name from ~/.ssh/config, and its key an optional file.
@@ -169,15 +181,9 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
         if (!again) { pthread_mutex_unlock(&lock); secret_wipe(password); return NULL; }
         t = tunnels;
     }
-    char where[600], forward[700], ssh_port[8] = "";
-    snprintf(where, sizeof where, "%s", ssh);
-    char *colon = strrchr(where, ':');
-    if (colon && strspn(colon + 1, "0123456789") == strlen(colon + 1) && colon[1] && strlen(colon + 1) < sizeof ssh_port) {
-        strcpy(ssh_port, colon + 1);
-        *colon = 0;
-    }
-    // Something starting with a dash would be read by ssh as an option.
-    if (!proxy && !command && (where[0] == '-' || host[0] == '-' || !where[0])) {
+    char where[600], forward[700], ssh_port[8];
+    bool named = ssh_place(ssh, where, sizeof where, ssh_port, sizeof ssh_port);
+    if (!proxy && !command && (!named || host[0] == '-')) {
         pthread_mutex_unlock(&lock);
         secret_wipe(password);
         result_fail(r, BQL_LOST, "The SSH server is not written as user@host.");
@@ -202,7 +208,7 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
         if (proxy) {
             relay = relay_open(proxy, password, host, port, &at, why, sizeof why);
             ready = relay != NULL;
-            left = leaving(s);
+            left = ssh_leaving(s);
             secret_wipe(password);
         } else {
             at = free_port();
@@ -254,11 +260,11 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
             else { len += (size_t)got; said[len] = 0; if (len > sizeof said - 200) len = 0; }
         }
         if (asking_step(ask)) tries = 0;
-        left = leaving(s);
+        left = ssh_leaving(s);
         ready = !gone && answers(local);
     }
     char why[1700];
-    explain(why, sizeof why, said, ask);
+    ssh_explain(why, sizeof why, said, ask);
     if (ready) asking_worked(ask);
     asking_close(ask);
     // What ssh says from here on must not fill its pipe, since it would stop then.

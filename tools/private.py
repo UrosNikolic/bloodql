@@ -1,11 +1,15 @@
 """Runs the tests of the keyring, SSH, proxies and client keys with all of these made only for this run."""
 
 import contextlib
+import glob
 import os
+import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import proxies
@@ -56,10 +60,12 @@ def killed_with_the_app(home):
 @contextlib.contextmanager
 def ssh_server(home):
     """An SSH server that only this run can use, and an `ssh` of its own in `home`/bin that knows it under a few names."""
-    for key, phrase in (("host", ""), ("person", ""), ("locked", PHRASE)):
+    for key, phrase in (("host", ""), ("person", ""), ("locked", PHRASE), ("bare", "")):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", phrase, "-f", f"{home}/{key}"], check=True)
     port = free_port()
     allowed = "".join(open(f"{home}/{key}.pub").read() for key in ("person", "locked"))
+    # Whoever comes with this key finds a computer without Python.
+    allowed += 'command="echo sh: python3: not found >&2; exit 127" ' + open(f"{home}/bare.pub").read()
     with open(f"{home}/host.pub") as f:
         host = f.read()
     files = {
@@ -71,7 +77,9 @@ def ssh_server(home):
                   f"Host bloodql-refused\n HostName 127.0.0.1\n Port 1\n"
                   f"Host bloodql-locked\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/locked\n"
                   f"Host bloodql-new\n HostName 127.0.0.1\n Port {port}\n HostKeyAlias new.example.com\n"
-                  f"Host * !bloodql-locked\n IdentityFile {home}/person\n"
+                  f"Host lab breaks\n HostName 127.0.0.1\n Port {port}\n"
+                  f"Host bare\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/bare\n"
+                  f"Host * !bloodql-locked !bare\n IdentityFile {home}/person\n"
                   f"Host *\n IdentitiesOnly yes\n IdentityAgent none\n StrictHostKeyChecking ask\n UserKnownHostsFile {home}/known\n GlobalKnownHostsFile none\n",
     }
     for name, text in files.items():
@@ -118,6 +126,41 @@ def ways(home):
     sys.exit(ran.returncode)
 
 
+def far(home):
+    """Runs the tests of a SQLite file on another computer. The line breaks whenever there is a file called `break`."""
+    make = {
+        "shop.db": "create table orders (id integer primary key, name text not null, price real, note);"
+                   "with recursive n(i) as (select 1 union all select i + 1 from n where i < 5000) insert into orders select i, 'order ' || i, i * 1.1, case i % 5 when 0 then null when 1 then i when 2 then i / 3.0 when 3 then x'00ff10' else 'words' end from n;"
+                   "create table kinds (a integer, b REAL, c TEXT, d BLOB, e DECIMAL(10,2), f, g boolean);"
+                   "insert into kinds values (1, 1.5, 'x', x'deadbeef', 12.30, null, 1), (-9223372036854775808, 0.1, 'naïve ☂', x'', '1e5', 'mixed', 0), (null, null, null, null, null, null, null), ('text', 'text', 5, 5, 5, 5.0, 5);"
+                   "create table \"Ünïcode täble\" (\"a b\" text); insert into \"Ünïcode täble\" values ('ok');",
+        "edit.db": "create table t (id integer primary key, v text); insert into t values (1, 'one'), (2, 'two');",
+    }
+    many = "create table t (id integer primary key, v text); with recursive n(i) as (select 1 union all select i + 1 from n where i < 20000) insert into t select i, 'row ' || i || hex(randomblob(40)) from n;"
+    make.update({"break.db": many, "back.db": many, "wal.db": "pragma journal_mode = wal;" + many})
+    for name, sql in make.items():
+        with contextlib.closing(sqlite3.connect(f"{home}/{name}")) as db:
+            db.executescript(sql)
+    with open(f"{home}/client.txt", "w") as f:
+        f.write("These are words and no database. " * 40)
+    over = threading.Event()
+
+    def breaks():
+        while not over.wait(0.02):
+            if os.path.exists(f"{home}/break"):
+                for pid in running(f"ssh -F {home}/config.* breaks "):
+                    os.kill(int(pid), signal.SIGKILL)
+                os.unlink(f"{home}/break")
+
+    threading.Thread(target=breaks, daemon=True).start()
+    with ssh_server(home):
+        ran = with_keyring(home, "app/far_tests.blood")
+        # Neither here nor there anything goes on running, and no copy lies around.
+        print("FAR-07 pass" if soon(lambda: not running(f"ssh -F {home}/config") and not running("compile.b.read.int.b.readline")) and not glob.glob("/tmp/bloodql-copy-*") else "FAR-07 FAIL", flush=True)
+    over.set()
+    sys.exit(ran.returncode)
+
+
 def with_keyring(home, tests):
     env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
            "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home",
@@ -134,6 +177,8 @@ def main():
         os.chmod(home, 0o700)
         if sys.argv[1:] == ["ways"]:
             ways(home)
+        if sys.argv[1:] == ["far"]:
+            far(home)
         with ssh_server(home):
             ran = with_keyring(home, "app/secret_tests.blood")
             print("SSH-03 pass" if nothing_left(home) and killed_with_the_app(home) else "SSH-03 FAIL", flush=True)

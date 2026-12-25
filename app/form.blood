@@ -51,7 +51,8 @@ fn leads_away(s: State, f: Form) -> bool {
     if !f.theirs { return false }
     let .Some(i) = f.saved else { return false }
     let a: view bloodql.connection.Connection = s.connections[i]
-    a.kind != .Sqlite && (a.host != f.c.host || a.port != f.c.port || a.ssh != f.c.ssh || a.proxy != f.c.proxy || a.proxy_command != f.c.proxy_command || a.server_name != f.c.server_name || a.ca != f.c.ca || tls_rank(f.c.tls) < tls_rank(a.tls))
+    if a.kind == .Sqlite { return a.ssh != f.c.ssh }
+    (a.host != f.c.host || a.port != f.c.port || a.ssh != f.c.ssh || a.proxy != f.c.proxy || a.proxy_command != f.c.proxy_command || a.server_name != f.c.server_name || a.ca != f.c.ca || tls_rank(f.c.tls) < tls_rank(a.tls))
 }
 
 priv fn tls_rank(t: bloodql.connection.Tls) -> u64 { match t { .Off => 0, .Required => 1, .CheckCertificate => 2, .Full => 3 } }
@@ -229,6 +230,7 @@ fn choose(mut f: Form, what: Choice, at: u64) {
             if f.c.kind == .Sqlite {
                 f.c.tls = .Off
                 f.page = .Server
+                f.way = .Some(if f.c.ssh != "" { .Ssh } else { .Straight })
             }
         }
         .Label => {
@@ -276,10 +278,10 @@ fn ready(mut f: Form) -> bool {
     let (proxy, secret) = apart(f.c.proxy)
     if secret != "" { f.c.proxy = move proxy; f.proxy_password = move secret }
     let empty = match way { .Ssh => f.c.ssh == "", .Proxy => f.c.proxy == "", .Command => f.c.proxy_command == "", .Straight => false }
-    if empty && f.c.kind != .Sqlite {
-        f.said = match way { .Ssh => "Fill in the SSH host, or choose Directly.", .Proxy => "Fill in the proxy, or choose Directly.", _ => "Fill in the command, or choose Directly." }
+    if empty {
+        f.said = if f.c.kind == .Sqlite { "Fill in the SSH host, or choose This computer." } else { match way { .Ssh => "Fill in the SSH host, or choose Directly.", .Proxy => "Fill in the proxy, or choose Directly.", _ => "Fill in the command, or choose Directly." } }
         f.good = false
-        f.page = .Network
+        f.page = if f.c.kind == .Sqlite { .Server } else { .Network }
         return false
     }
     if f.c.problem() is .Some(why) {
@@ -302,8 +304,8 @@ fn test_form(mut s: State) needs { bloodql.db.Engines } {
     let .Some(f) = s.form else { return }
     if f.testing != 0 { return }
     let g = f.clone()
-    whole_files(s, mut g.c)
     if ready(mut g) {
+        whole_files(s, mut g.c)
         // Without its id nobody finds the password that was saved for another place.
         let to = g.c.clone()
         if leads_away(s, g) { to.id = ""; to.password_from = own_command(s, g) }
@@ -330,8 +332,9 @@ fn tested(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, st
         if papers is .Some(p) { let words = paper_words(p, now); if words != "" { g.said = "${g.said}. $words" } }
         g.steps = steps_of(g.c, .None)
     } else {
-        let stage = stage_of(done.failure.code, done.failure.message)
-        let words = to_try(g.c, stage, done.failure.message)
+        // A file has no network of its own, so whatever is not the way there is the file.
+        let stage = { let x = stage_of(done.failure.code, done.failure.message); if g.c.kind == .Sqlite && x != .Way && x != .Start { Stage.SignIn } else { x } }
+        let words = if g.c.kind == .Sqlite && stage == .SignIn { "" } else { to_try(g.c, stage, done.failure.message) }
         g.said = plain_failure(done.failure.message)
         g.advice = words
         g.steps = steps_of(g.c, .Some(stage))
@@ -371,7 +374,7 @@ fn close_form(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
 
 /// Paths that begin at the home folder, written out, since only a shell understands them.
 fn whole_files(s: State, mut c: bloodql.connection.Connection) {
-    c.file = whole_path(s, c.file)
+    if c.ssh == "" { c.file = whole_path(s, c.file) }
     c.ca = whole_path(s, c.ca)
     c.certificate = whole_path(s, c.certificate)
     c.key = whole_path(s, c.key)
@@ -381,11 +384,11 @@ fn whole_files(s: State, mut c: bloodql.connection.Connection) {
 fn save_form(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let .Some(old) = s.form else { return }
     let f = old.clone()
-    whole_files(s, mut f.c)
     if !ready(mut f) {
         s.form = .Some(move f)
         return
     }
+    whole_files(s, mut f.c)
     if s.unreadable {
         f.said = "Your saved connections could not be read, so nothing is written over them. Fix or move ${s.folder}/connections.toml first."
         f.good = false
@@ -586,7 +589,15 @@ fn form_sheet(s: State, f: Form, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                             entry(mut v, t, "folder", "Folder", "None", c.folder, fixed(170.0), .Folder)
                         }
                         if c.kind == .Sqlite {
-                            entry(mut v, t, "file", "Database file", "/path/to/shop.db", c.file, .Fill, .File)
+                            let far = f.goes() == .Ssh
+                            choice_row(mut v, t, "where", "The file is on", ["This computer", "Another computer"], if far { 1 } else { 0 }, .Way)
+                            if far {
+                                v.row("there", ui.Box { gap: 12.0 }) { mut v =>
+                                    entry(mut v, t, "ssh", "SSH host", "you@server.example.com", c.ssh, .Fill, .Ssh)
+                                    entry(mut v, t, "ssh-key", "Key file", "The ones in your SSH settings", c.ssh_key, .Fill, .SshKey)
+                                }
+                            }
+                            entry(mut v, t, "file", "Database file", if far { "/var/lib/shop/shop.db" } else { "/path/to/shop.db" }, c.file, .Fill, .File)
                         } else {
                             v.row("where", ui.Box { gap: 12.0 }) { mut v =>
                                 entry(mut v, t, "host", "Host", "localhost", c.host, .Fill, .Host)

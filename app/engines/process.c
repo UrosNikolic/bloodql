@@ -192,16 +192,18 @@ void end_program(Program *p) {
     if (p->errors >= 0) close(p->errors);
 }
 
-Pipes start_pipes(const char *const *args) {
+static Pipes start_both(const char *const *args, char *const *env, int *errors) {
     Pipes p = { -1, -1, -1 };
-    int in[2], out[2];
+    int in[2], out[2], err[2] = { -1, -1 };
     pthread_mutex_lock(&starting);
     private_pipe(in);
     private_pipe(out);
+    if (errors) private_pipe(err);
     posix_spawn_file_actions_t act;
     posix_spawn_file_actions_init(&act);
     posix_spawn_file_actions_adddup2(&act, in[0], 0);
     posix_spawn_file_actions_adddup2(&act, out[1], 1);
+    if (errors) posix_spawn_file_actions_adddup2(&act, err[1], 2);
     // In a group of its own, so a key pressed in the terminal only ends this program, and the other sees its input close.
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
@@ -210,16 +212,21 @@ Pipes start_pipes(const char *const *args) {
     sigaddset(&usual, SIGPIPE);
     posix_spawnattr_setsigdefault(&attr, &usual);
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF);
-    if (in[0] < 0 || out[0] < 0 || posix_spawn(&p.pid, args[0], &act, &attr, (char *const *)args, environ) != 0) p.pid = -1;
+    if (in[0] < 0 || out[0] < 0 || (errors ? posix_spawnp : posix_spawn)(&p.pid, args[0], &act, &attr, (char *const *)args, env) != 0) p.pid = -1;
     pthread_mutex_unlock(&starting);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&act);
     if (in[0] >= 0) close(in[0]);
     if (out[1] >= 0) close(out[1]);
+    if (errors) { if (err[1] >= 0) close(err[1]); *errors = err[0]; }
     p.in = in[1];
     p.out = out[0];
     return p;
 }
+
+Pipes start_pipes(const char *const *args) { return start_both(args, environ, NULL); }
+
+Pipes start_talk(const char *const *args, char *const *env, int *errors) { return start_both(args, env, errors); }
 
 void end_pipes(Pipes *p) {
     if (p->in >= 0) close(p->in);

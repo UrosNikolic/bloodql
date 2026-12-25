@@ -34,5 +34,7 @@ typedef struct { pid_t pid; int in, out; } Pipes;
 
 // The pid is -1 when it could not be started. Either way it needs `end_pipes`.
 Pipes start_pipes(const char *const *args);
+// The same for a program on the PATH, with an environment of its own, and `errors` gives what it reports.
+Pipes start_talk(const char *const *args, char *const *env, int *errors);
 // Closes its input and gives it a moment to finish what it is doing.
 void end_pipes(Pipes *p);

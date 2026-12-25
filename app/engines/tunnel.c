@@ -156,13 +156,33 @@ bool ssh_place(const char *ssh, char *where, size_t room, char *port, size_t por
     return where[0] && where[0] != '-';
 }
 
+bool ssh_more(const Session *s, SshMore *more, char *why, size_t cap) {
+    *more = (SshMore){ 0 };
+    size_t n = 0;
+    // ssh puts these into a command of its own, so only what a server can be called gets there.
+    bool good = true, begins = true;
+    for (const char *p = s->ssh_jump ? s->ssh_jump : ""; *p && good; p++) {
+        if (*p == ' ') continue;
+        good = n + 1 < sizeof more->jump && strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:_-@[],", *p) && !(begins && strchr("-,@:", *p));
+        begins = *p == ',' || *p == '@';
+        if (good) more->jump[n++] = *p;
+    }
+    if (!good || (n && begins)) { snprintf(why, cap, "The jump servers of SSH are not written as user@host, with commas between."); return false; }
+    if (!s->ssh_agent) return true;
+    const char *from = s->ssh_agent;
+    // ssh reads quotes, and signs of its own, in a path.
+    if (*from != '/' || strpbrk(from, "\"\\%$\n") || strlen(from) > 200) { snprintf(why, cap, "The agent socket of SSH has to be a whole path, without quotes, %% or $."); return false; }
+    snprintf(more->agent, sizeof more->agent, "IdentityAgent=\"%s\"", from);
+    return true;
+}
+
 // The server is `user@host`, `user@host:port` or a name from ~/.ssh/config, and its key an optional file.
 Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     const char *ssh = s->ssh, *key = s->ssh_key, *command = *ssh ? NULL : s->proxy_command, *proxy = *ssh || command ? NULL : s->proxy;
-    char name[6400];
+    char name[7600];
     // Another password is another way, or a wrong one would seem right while somebody is connected with the right one.
     char *password = proxy ? secret_of(s, s->proxy_password, "#proxy") : copy_text("");
-    snprintf(name, sizeof name, "%s|%s|%s|%s|%s|%s|%.300s", ssh, key, host, port, proxy ? proxy : "", command ? command : "", password);
+    snprintf(name, sizeof name, "%s|%s|%.600s|%.300s|%s|%s|%s|%s|%.300s", ssh, key, s->ssh_jump ? s->ssh_jump : "", s->ssh_agent ? s->ssh_agent : "", host, port, proxy ? proxy : "", command ? command : "", password);
     pthread_mutex_lock(&lock);
     for (Tunnel *t = tunnels; t; ) {
         // Once collected its number is free for another program, so it is forgotten at once.
@@ -181,12 +201,19 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
         if (!again) { pthread_mutex_unlock(&lock); secret_wipe(password); return NULL; }
         t = tunnels;
     }
-    char where[600], forward[700], ssh_port[8];
+    char where[600], forward[700], ssh_port[8], wrong[200];
+    SshMore more = { 0 };
     bool named = ssh_place(ssh, where, sizeof where, ssh_port, sizeof ssh_port);
     if (!proxy && !command && (!named || host[0] == '-')) {
         pthread_mutex_unlock(&lock);
         secret_wipe(password);
         result_fail(r, BQL_LOST, "The SSH server is not written as user@host.");
+        return NULL;
+    }
+    if (!proxy && !command && !ssh_more(s, &more, wrong, sizeof wrong)) {
+        pthread_mutex_unlock(&lock);
+        secret_wipe(password);
+        fail(s, r, wrong);
         return NULL;
     }
     Tunnel *t = calloc(1, sizeof *t);
@@ -229,7 +256,7 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     char way[900], secret[300] = "";
     snprintf(way, sizeof way, "%s|%s", ssh, key);
     if (*s->secret) snprintf(secret, sizeof secret, "%.280s#ssh", s->secret);
-    Asking *ask = asking_open(s->window, ssh, way, secret);
+    Asking *ask = asking_open(s->window, ssh, way, secret, s->ssh_agent, *more.jump);
     int local = free_port();
     snprintf(forward, sizeof forward, "127.0.0.1:%d:%s:%s", local, host, port);
     const char *args[24];
@@ -242,6 +269,8 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     args[n++] = "-o"; args[n++] = "ServerAliveInterval=15";
     if (*key) { args[n++] = "-i"; args[n++] = key; }
     if (*ssh_port) { args[n++] = "-p"; args[n++] = ssh_port; }
+    if (*more.jump) { args[n++] = "-J"; args[n++] = more.jump; }
+    if (*more.agent) { args[n++] = "-o"; args[n++] = more.agent; }
     args[n++] = "-L"; args[n++] = forward;
     // Never let a host that begins with a dash become an option.
     args[n++] = "--";

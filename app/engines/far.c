@@ -190,9 +190,11 @@ static bool far_fail(Session *s, Result *r, const char *why) {
 static bool far_start(Session *s, Far *f, char *why, size_t cap, bool *left) {
     char where[600], port[8], way[900], secret[300] = "", size[32];
     if (!ssh_place(s->ssh, where, sizeof where, port, sizeof port)) { snprintf(why, cap, "The SSH server is not written as user@host."); return false; }
+    SshMore more;
+    if (!ssh_more(s, &more, why, cap)) return false;
     snprintf(way, sizeof way, "%s|%s", s->ssh, s->ssh_key);
     if (*s->secret) snprintf(secret, sizeof secret, "%.280s#ssh", s->secret);
-    Asking *ask = asking_open(s->window, s->ssh, way, secret);
+    Asking *ask = asking_open(s->window, s->ssh, way, secret, s->ssh_agent, *more.jump);
     const char *args[32];
     int n = 0, errors = -1;
     args[n++] = "ssh";
@@ -203,6 +205,8 @@ static bool far_start(Session *s, Far *f, char *why, size_t cap, bool *left) {
     args[n++] = "-o"; args[n++] = "RemoteCommand=none";
     if (*s->ssh_key) { args[n++] = "-i"; args[n++] = s->ssh_key; }
     if (*port) { args[n++] = "-p"; args[n++] = port; }
+    if (*more.jump) { args[n++] = "-J"; args[n++] = more.jump; }
+    if (*more.agent) { args[n++] = "-o"; args[n++] = more.agent; }
     args[n++] = "--";
     args[n++] = where;
     // Every shell reads this the same way. The helper itself follows on its input.
@@ -267,8 +271,8 @@ static bool far_start(Session *s, Far *f, char *why, size_t cap, bool *left) {
 
 // The line to the computer of this session, which is shared.
 static Far *far_open(Session *s, Result *r) {
-    char name[1700];
-    snprintf(name, sizeof name, "%s|%s", s->ssh, s->ssh_key);
+    char name[2700];
+    snprintf(name, sizeof name, "%s|%s|%.600s|%.300s", s->ssh, s->ssh_key, s->ssh_jump ? s->ssh_jump : "", s->ssh_agent ? s->ssh_agent : "");
     pthread_mutex_lock(&lock);
     for (Far *f = lines; f; ) {
         if (strcmp(f->key, name) || f->broken || f->over || f->state > OPEN) { f = f->next; continue; }

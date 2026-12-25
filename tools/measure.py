@@ -7233,6 +7233,80 @@ def renaming_things(display, mouse, system, env):
     lab.psql("pg18", "-qc", "drop database if exists window_names with (force)", database="postgres")
 
 
+def making_triggers(display, mouse, system, env):
+    """A trigger is made in the form, runs, and goes away again after a review. A small window has it too."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def answer(sql):
+        return lab.psql("pg18", "-Atqc", sql, database="window_fires").stdout.strip()
+
+    names = "select coalesce(string_agg(tgname, ',' order by tgname), '') from pg_trigger where not tgisinternal"
+    lab.psql("pg18", "-qc", "drop database if exists window_fires with (force)", database="postgres")
+    lab.psql("pg18", "-qc", "create database window_fires", database="postgres")
+    lab.psql("pg18", "-qc", "create table orders (id int primary key, total int)", database="window_fires")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56418"\ndatabase = "window_fires"\nuser = "postgres"\ntls = "off"\npassword_from = "echo lab-only"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.4)
+        control("k")
+        write("orders")
+        display.keys("Return")
+        time.sleep(0.9)
+        mouse.click(1378, 69)
+        time.sleep(0.8)
+        mouse.click(1380, 117)
+        time.sleep(0.5)
+        look("firing-empty")
+        write("new.total = new.total * 2;")
+        look("firing-typed")
+        display.keys("Return")
+        time.sleep(1.2)
+        look("firing-made")
+        made = answer(names)
+        doubled = answer("insert into orders values (1, 5); update orders set total = 21; select total from orders")
+        confirm("ALTER-10", "A trigger from the form is in the database and does what was typed", made == "orders_before_update" and doubled == "42", f"{made} {doubled}")
+        mouse.click(1387, 441)
+        time.sleep(0.4)
+        look("firing-deleted")
+        control("s")
+        time.sleep(0.4)
+        look("firing-review")
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(1.2)
+        look("firing-gone")
+        left = answer(names)
+        confirm("ALTER-10", "Delete beside a trigger takes it away after the review", left == "", left)
+        display.resize(820, 560)
+        time.sleep(0.5)
+        look("firing-small")
+        mouse.click(641, 69)
+        time.sleep(0.5)
+        mouse.click(484, 424)
+        time.sleep(0.5)
+        write("new.total = 1")
+        look("firing-small-form")
+        confirm("ALTER-10", "The app is still there", run.alive())
+    lab.psql("pg18", "-qc", "drop database if exists window_fires with (force)", database="postgres")
+
+
 def going_through_pages(display, mouse, system, env):
     """The arrows below the rows, their keys, a row that is typed, and a table page by page."""
     import sqlite3
@@ -8012,6 +8086,7 @@ def main():
         (None, choosing_filters),
         (None, making_tables),
         (None, renaming_things),
+        (None, making_triggers),
         (None, going_through_pages),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),

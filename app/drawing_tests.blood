@@ -1,0 +1,88 @@
+namespace bloodql
+
+/// Everything that was asked for the diagram and for the review is there.
+priv fn drawn_here(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for _k in 0..4000 {
+        collect(mut s)
+        if s.wants_map == 0 && s.wants_save == 0 && s.wire.ticket == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    all_here(mut s)
+}
+
+priv fn drawn_spot(s: State, schema: str, table: str, field: str) -> (u64, u64) {
+    for i in 0..s.map.d.nodes.len() {
+        let n: view bloodql.diagram.Node = s.map.d.nodes[i]
+        if n.name != table || schema != "" && n.schema != schema { continue }
+        for k in 0..n.fields.len() { if n.fields[k].name == field { return (i, k) } }
+    }
+    (99_999, 99_999)
+}
+
+/// Lets a line go over a column.
+priv fn wire_to(mut s: State, from: (u64, u64), to: (u64, u64)) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let (x, y) = wire_spot(s, to.0, to.1)
+    s.map.px = x + 40.0
+    s.map.py = y
+    wire_done(mut s, from.0, from.1)
+    drawn_here(mut s)
+    draw_again(mut s)
+}
+
+@tag("lab")
+test "MAP-39 links, names and columns from the diagram are saved, and the diagram shows them" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let file = "/tmp/bloodql-drawing-test.db"
+        std.sys.Fs.remove(file) catch { _ => () }
+        for (kind, number, port, first, user) in [(bloodql.db.Kind.Postgres, 0u32, "56416", "postgres", "postgres"), (.MySql, 3, "56484", "mysql", "root"), (.Sqlite, 1, "0", "", "")] {
+            let c = lab(port, kind, "drawing_test", user)
+            let drop = if kind == .Postgres { "drop database if exists drawing_test with (force)" } else { "drop database if exists drawing_test" }
+            if kind == .Sqlite { c.file = file.clone(); std.sys.Fs.write(file, Vec.new<u8>()) catch { _ => () } } else { make(number, lab(port, kind, first, user).target(), [drop.clone(), "create database drawing_test"]) }
+            make(number, c.target(), ["create table people (id int primary key, name varchar(20))", "create table orders (id int primary key, person int, total int)", "insert into people values (1, 'Mira')", "insert into orders values (1, 1, 20)"])
+            let s = State { folder: "" }
+            enter(mut s, c, "lab-only")
+            all_here(mut s)
+            s.screen = .Schema
+            s.map.columns = .Some(.All)
+            load_map(mut s)
+            drawn_here(mut s)
+            s.map.z = 1.0
+            let schema = match kind { .Postgres => "public", .MySql => "drawing_test", _ => "" }
+            let (person, name, id) = (drawn_spot(s, schema, "orders", "person"), drawn_spot(s, schema, "people", "name"), drawn_spot(s, schema, "people", "id"))
+            assert person.0 != 99_999 && id.0 != 99_999
+            wire_to(mut s, person, name)
+            assert "$kind ${s.changes.len()}" == "$kind 0"
+            // From the key to the column means the same as the other way round.
+            wire_to(mut s, id, person)
+            if s.changes.len() != 1 { std.sys.Stdio.eprintln("WHY $kind") }
+            assert "$kind ${s.changes.len()}" == "$kind 1"
+            assert s.changes[0].table == "orders" && s.changes[0].columns == ["person"]
+            wire_to(mut s, person, id)
+            assert s.changes.len() == 1
+            let seen = false
+            for l in s.map.d.links { if l.sure == .Drawn && l.from == person.0 && l.to == id.0 { seen = true } }
+            assert seen
+            for (of, field, text) in [(QuillOf.Field, "total", "price"), (.Fresh, "", "note varchar(20) not null default 'x'")] {
+                let q = Quill { connection: connection_id(s), schema: s.map.d.nodes[person.0].schema.clone(), table: "orders", of, field: field.clone(), name: ui.TextField {} }
+                q.name.set(text)
+                s.quill = .Some(move q)
+                quill_keep(mut s)
+                assert s.quill is .None
+            }
+            assert s.changes.len() == 3
+            save(mut s)
+            drawn_here(mut s)
+            if s.save_problem != "" { std.sys.Stdio.eprintln("WHY $kind ${s.save_problem}") }
+            assert s.save_problem == "" && s.changes.len() == 0
+            // The diagram was read again on its own.
+            let (at, price) = drawn_spot(s, schema, "orders", "price")
+            assert "$kind $price" == "$kind 2"
+            assert drawn_spot(s, schema, "orders", "note").1 == 3 && !s.map.d.nodes[at].fields[3].fresh
+            let linked = false
+            for l in s.map.d.links { if l.sure == .Key && l.from == at && l.field == 1 { linked = true } }
+            assert "$kind $linked" == "$kind true"
+            if kind != .Sqlite { make(number, lab(port, kind, first, user).target(), [drop]) }
+        }
+        std.sys.Fs.remove(file) catch { _ => () }
+    }
+}

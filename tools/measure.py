@@ -974,9 +974,12 @@ def schema_diagram(display, mouse, system, env):
         time.sleep(1.2)
         mouse.click(33, 125)
         time.sleep(0.8)
-        mouse.click(1314, 860)
-        time.sleep(0.4)
-        confirm("MAP-07", "Tidy up puts the moved table back, and that is kept", open(glob.glob(f"{home}/places/*.tsv")[0]).read() != places)
+        mouse.click(1262, 860)
+        time.sleep(0.3)
+        display.keys("Down")
+        display.keys("Return")
+        time.sleep(0.7)
+        confirm("MAP-07", "Arranging by links puts the moved table back, and that is kept", open(glob.glob(f"{home}/places/*.tsv")[0]).read() != places)
         confirm("RUN-01", "The app is still running after using the diagram", run.alive())
 
 
@@ -2226,7 +2229,7 @@ def structure_editing(display, mouse, system, env):
         # Renames a column and makes it required, then adds one, and saves both together.
         click((400, 214))
         write("_cm")
-        click((480, 365), (1380, 365), (1236, 116))
+        click((480, 365), (1380, 365), (1158, 116))
         write("tag")
         click((870, 152))
         write("text")
@@ -2241,9 +2244,9 @@ def structure_editing(display, mouse, system, env):
         after = ask("select string_agg(attname || case when attnotnull then '!' else '' end, ' ' order by attnum) from pg_attribute where attrelid = 'items'::regclass and attnum > 0")
         confirm("ALTER-06", "A column renamed, made required and another added in the window arrive in Postgres together", (before, after) == ("id name size old", "id! name! size_cm! old tag"))
         # A check and an index, where the index is built by itself afterwards.
-        click((1378, 116), (513, 196), (1140, 152))
+        click((1303, 116), (513, 196), (1140, 152))
         write("size_cm > 0")
-        click((1380, 196), (1314, 148))
+        click((1380, 196), (1236, 148))
         write("by_name")
         click((1140, 152))
         write("name")
@@ -7412,6 +7415,87 @@ def arranging_tables(display, mouse, system, env):
         confirm("MAP-37", "The app is still there", run.alive())
 
 
+def drawing_changes(display, mouse, system, env):
+    """A link is drawn, a column renamed, one added and a table renamed in the diagram, and all of it is saved."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def drag(x, y, to_x, to_y, name=""):
+        mouse.move(x, y)
+        time.sleep(0.3)
+        mouse.button(True)
+        for k in range(1, 11):
+            mouse.move(x + (to_x - x) * k // 10, y + (to_y - y) * k // 10)
+            time.sleep(0.02)
+        if name:
+            look(name)
+        mouse.button(False)
+        time.sleep(0.6)
+
+    def menu(x, y, line, text):
+        mouse.click(x, y, 0x111)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", line, "-s", "80"], env=display.env)
+        display.keys("Return")
+        time.sleep(0.7)
+        subprocess.run(["wtype", "-s", "150", text, "-s", "80"], env=display.env)
+        display.keys("Return")
+        time.sleep(0.6)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = f"{home}/draw.db"
+    db = sqlite3.connect(file)
+    db.executescript("""create table people (id integer primary key, name text, city text);
+        create table orders (id integer primary key, person int, total int);
+        create table lines (id integer primary key, order_id int, amount int);
+        insert into people values (1, 'Mira', 'Oslo'); insert into orders values (1, 1, 20)""")
+    db.commit()
+    db.close()
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "draw"\nengine = "sqlite"\nfile = "{file}"\nchanges = "ask"\nlabel = "local"\n')
+
+    def sql(text):
+        with sqlite3.connect(file) as c:
+            return c.execute(text).fetchall()
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(38, 122)
+        time.sleep(1.2)
+        drag(753, 511, 640, 511)
+        look("draw-refused")
+        drag(753, 511, 640, 489, "draw-line")
+        look("draw-linked")
+        menu(850, 535, "rename total", "price")
+        menu(1200, 535, "add c", "note text not null default 'x'")
+        menu(1200, 463, "rename", "order_lines")
+        look("draw-all")
+        confirm("MAP-39", "Nothing is written before the review", sql("pragma foreign_key_list(orders)") == [] and sql("select count(*) from sqlite_schema where name = 'order_lines'") == [(0,)])
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "s", "-m", "ctrl", "-s", "80"], env=display.env)
+        look("draw-review")
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "80"], env=display.env)
+        time.sleep(1.5)
+        look("draw-saved")
+        mouse.click(1200, 463, 0x111)
+        look("draw-stays")
+        display.keys("Escape")
+        time.sleep(0.3)
+        keys = sql("pragma foreign_key_list(orders)")
+        confirm("MAP-39", "A line from one column to another is a foreign key after saving", len(keys) == 1 and keys[0][2:5] == ("people", "person", "id"), str(keys))
+        names = [r[1] for r in sql("pragma table_info(orders)")]
+        fresh = [r[1:5] for r in sql("pragma table_info(order_lines)")]
+        confirm("MAP-39", "Names typed in the diagram are there, with a new column", names == ["id", "person", "price"] and [(r[0], r[1].lower(), r[2]) for r in fresh[3:]] == [("note", "text", 1)], f"{names} {fresh}")
+        confirm("MAP-39", "The rows are still there", sql("select id, person, price from orders") == [(1, 1, 20)])
+        confirm("MAP-39", "The app is still there", run.alive())
+
+
 def going_through_pages(display, mouse, system, env):
     """The arrows below the rows, their keys, a row that is typed, and a table page by page."""
     import sqlite3
@@ -8193,6 +8277,7 @@ def main():
         (None, renaming_things),
         (None, making_triggers),
         (None, arranging_tables),
+        (None, drawing_changes),
         (None, going_through_pages),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),

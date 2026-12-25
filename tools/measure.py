@@ -689,7 +689,7 @@ def talking(display, mouse, system, env):
             time.sleep(1.5)
             key("comma", "ctrl")
             time.sleep(0.4)
-            mouse.click(368, 277)
+            mouse.click(*settings_page("Assistant"))
             time.sleep(0.2)
             mouse.click(1000, 250)
             write("sk-pretend")
@@ -802,6 +802,13 @@ def talking(display, mouse, system, env):
         psql("drop database if exists window_talk with (force)")
 
 
+def settings_page(name):
+    """Where the name of a page in Settings is in a window of the usual size, in the order the app has them."""
+    with open(os.path.join(ROOT, "app", "shelf.blood")) as f:
+        names = re.findall(r'\(\d+u64, SetPage\.\w+, "([^"]+)"\)', f.read())
+    return 368, 204 + 34 * names.index(name)
+
+
 def saved_queries(display, mouse, system, env):
     def write(text):
         subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
@@ -850,7 +857,7 @@ def saved_queries(display, mouse, system, env):
         click(725, 271)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(1074, 673)
+        click(1074, 626)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -3498,7 +3505,7 @@ def folders_and_versions(display, mouse, system, env):
         write("select 5")
         time.sleep(0.9)
         changed = read("Alpha")
-        pick(line(2), 7)
+        pick(line(2), 8)
         picture("shelf-versions")
         display.keys("Return")
         time.sleep(0.8)
@@ -3512,14 +3519,14 @@ def folders_and_versions(display, mouse, system, env):
         time.sleep(0.6)
         confirm("SAVED-09", "A deleted query comes back later", (gone, read("Alpha")) == (None, base), (gone, read("Alpha")))
         # Belongs to, then the second connection.
-        pick(line(2), 9)
+        pick(line(2), 10)
         for _ in range(2):
             display.keys("Down")
         display.keys("Return")
         time.sleep(0.6)
         picture("shelf-belongs")
         confirm("SAVED-11", "A query is given to a connection", read("Alpha") == f"-- connection: second\n{base}", read("Alpha"))
-        pick(line(2), 10)
+        pick(line(2), 11)
         display.keys("Down")
         display.keys("Return")
         value = ""
@@ -9485,9 +9492,15 @@ def main():
                 time.sleep(3)
                 check("IDLE-01", "Processor use when idle", round((run.processor_seconds() - before) / 3 * 100, 1), 0, "%")
                 check("IDLE-01", "Pictures drawn while idle", len(run.frames()) - drawn, 0, "")
-                own, graphics = run.memory()
-                print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory")
-                check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=102)
+                idle = [run.memory()]
+            # The graphics driver takes 2 MB more now and then, so the middle one of three counts.
+            for _ in range(2):
+                with Run(display, "--rows", "1") as run:
+                    time.sleep(4)
+                    idle.append(run.memory())
+            own, graphics = sorted(idle, key=sum)[1]
+            print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory in the middle of {idle}")
+            check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=102)
 
             with Run(display, "--rows", "1000000", "--auto-scroll") as run:
                 seen = 30

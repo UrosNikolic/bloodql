@@ -2638,7 +2638,7 @@ def writing_from_the_editor(display, mouse, system, env):
 # Where to click on the Agents screen and in the windows an agent opens.
 AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 572), (990, 572), (990, 537)
 AGENT_READS, AGENT_ASKS = (1122, 397), (1198, 397)
-AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
+AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 588), (990, 588), (990, 562), (990, 537)
 
 
 class Agent:
@@ -4301,6 +4301,7 @@ def an_agent_at_work(display, mouse, system, env):
         return lab.psql("pg19", "-tAc", sql, database="window_agent").stdout.strip()
 
     lab.psql("pg19", "-qc", "drop database if exists window_agent with (force)", database="postgres")
+    lab.psql("pg19", "-qc", "drop database if exists window_agent_made", database="postgres")
     lab.psql("pg19", "-qc", "create database window_agent", database="postgres")
     ask("create table people (id int primary key, name text not null); create table orders (id int primary key, person_id int references people, total numeric); insert into people values (1, 'Ana'), (2, 'Bo'); insert into orders values (1, 1, 9.5)")
     link = "postgres://postgres@127.0.0.1:56419/window_agent"
@@ -4384,6 +4385,20 @@ def an_agent_at_work(display, mouse, system, env):
             click(*AGENT_ALLOWS_ONE)
             waits.join(3)
             confirm("AGENT-04", "Another number of rows than allowed changes nothing", said[:1] == [False] and ask("select count(*) from orders") == "1")
+            # PostgreSQL refuses these inside of a transaction.
+            alone = []
+            for sql, there in (("create database window_agent_made", "1"), ("drop database window_agent_made", "0"), ("create index concurrently people_name on people (name)", "1")):
+                waits, said = agent.later("propose_change", connection="Shop", reason="You asked for it.", changes=[{"sql": sql}])
+                time.sleep(1.2)
+                picture("agent-alone")
+                shot = display.picture()
+                light = [y for y in range(400, 800) if min(shot.at(1030, y)[:3]) > 200]
+                click(990, light[len(light) // 2] if light else 0)
+                waits.join(6)
+                found = ask("select count(*) from pg_database where datname = 'window_agent_made'") if "database" in sql else ask("select count(*) from pg_indexes where indexname = 'people_name'")
+                alone.append((said, found == there))
+            both = agent.call("propose_change", connection="Shop", reason="x", changes=[{"sql": "create database window_agent_made"}, {"sql": "drop table orders"}])
+            confirm("AGENT-24", "An agent makes and deletes a database, and builds an index while others work", all(one and one[0] and right for one, right in alone) and not both[0] and "on its own" in both[1], (alone, both))
             waits, said = agent.later("change_setting", name="theme", value="light", reason="You like it bright.")
             time.sleep(1.2)
             picture("agent-setting")
@@ -7427,6 +7442,8 @@ def server_care(display, mouse, system, env):
     sql(f"drop database if exists {base} with (force)", "postgres")
     for who in ("window_ana", "window_staff", "window_new"):
         sql(f'drop role if exists "{who}"', "postgres")
+    for one in ("window_beside", "window_moved"):
+        sql(f"drop database if exists {one}", "postgres")
     sql(f"create database {base}", "postgres")
     sql("""create table orders (id bigint generated always as identity primary key, note text);
         create table small (id int primary key);
@@ -7536,6 +7553,42 @@ def server_care(display, mouse, system, env):
             press("Databases", True)
             confirm("SPACE-03", "Databases lists the others too", sees("postgres", 4) and "This one" in words(), words()[-500:])
             look("databases")
+            there = lambda name: sql(f"select count(*) from pg_database where datname = '{name}'", "postgres") == "1"
+            press("New database", True)
+            time.sleep(0.4)
+            write(base)
+            key("Return")
+            refused = sees("There is a database called", 3)
+            key("ctrl+a")
+            write("window_beside")
+            look("new-database")
+            key("Return")
+            made = until(lambda: there("window_beside"))
+            press("window_beside")
+            sees("Rename", 3)
+            press("window_beside") if "Rename" not in words() else None
+            look("database")
+            press("Rename", True)
+            time.sleep(0.4)
+            key("ctrl+a")
+            write("window_moved")
+            key("Return")
+            moved = until(lambda: there("window_moved") and not there("window_beside"))
+            time.sleep(0.6)
+            press("Delete", True)
+            asked = sees("Delete window_moved?", 3)
+            key("Return")
+            time.sleep(0.5)
+            still = there("window_moved")
+            write("window_moved")
+            look("delete-database")
+            press("Delete", True)
+            gone = until(lambda: not there("window_moved"))
+            confirm("PLACES-03", "A database is made, renamed, and deleted only once its name is typed", refused and made and moved and asked and still and gone, str((refused, made, moved, asked, still, gone)))
+            time.sleep(0.5)
+            press(base)
+            sees("This connection is using it", 3)
+            confirm("PLACES-03", "The database in use can be neither renamed nor deleted", "This connection is using it" in words() and not any(n["name"] in ("Delete", "Rename") for n in tree()), words()[-400:])
             # Users.
             press("Users")
             sees("window_ana")
@@ -7617,11 +7670,24 @@ def server_care(display, mouse, system, env):
             sql("select pg_notify('window_news', 'too late')")
             time.sleep(0.8)
             confirm("NEWS-02", "Notifications come in, go on behind another page, and end when listening stops", first and away and "too late" not in words(), str((first, away)))
+            # Another database of the same server opens with one click and stays in the list of connections.
+            press("Space")
+            press("Databases", True)
+            press("postgres")
+            sees("Open", 3)
+            press("Open", True)
+            opened = until(lambda: sql("select count(*) from pg_stat_activity where datname = 'postgres' and application_name ilike 'bloodql%'") != "0", 6)
+            time.sleep(1.0)
+            look("opened")
+            with open(os.path.join(home, "connections.toml")) as f:
+                saved = f.read()
+            confirm("PLACES-04", "Another database opens from the list, protected the same way", opened and saved.count("[[connection]]") == 2 and saved.count('database = "postgres"') == 1 and saved.count('changes = "ask"') == 2, str((opened, saved[-400:])))
             confirm("READER-01", "Every control on the pages of the server has a name", not nameless, str(nameless[:6]))
             confirm("RUN-01", "The app is still running after the pages of the server", run.alive())
     finally:
         ear.close()
-        sql(f"drop database if exists {base} with (force)", "postgres")
+        for one in (base, "window_beside", "window_moved"):
+            sql(f"drop database if exists {one} with (force)", "postgres")
         for who in ("window_ana", "window_staff", "window_new"):
             sql(f'drop role if exists "{who}"', "postgres")
 

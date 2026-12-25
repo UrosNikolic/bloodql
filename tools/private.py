@@ -252,8 +252,8 @@ def with_keyring(home, tests):
     for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
         env.pop(name, None)
     script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "
-              f". bin/env; blood test {tests}")
-    return subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=170)
+              f". bin/env; blood test {tests} --timeout=120")
+    return subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=400)
 
 
 def main():

@@ -517,14 +517,58 @@ priv fn propose(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
         work.push(bloodql.db.Statement { sql, expected: rows })
     }
     if work.len() == 0 { fail No { why: "Say what to change." } }
+    let lone = false
+    for one in work { if c.kind == .Postgres && stands_alone(one.sql) { lone = true } }
+    if lone && work.len() > 1 { fail No { why: "One of these cannot run together with anything else on PostgreSQL, such as create database, vacuum or anything concurrently. Propose it on its own." } }
     allowed(s, r)?
     let all = ""
     for one in work { all.push("${if all == "" { "" } else { "\n" }}${one.sql}${if std.text.ends_with(std.text.trim(one.sql), ";") { "" } else { ";" }}") }
-    let done = run(mut s, c, .Whole, 0, work) catch { No { why } => { noted(mut s, c, all, 0, 0, false, false); fail No { why: why.clone() } } }
+    let done = apply_allowed(mut s, c, work, lone) catch { No { why } => { noted(mut s, c, all, 0, 0, false, false); fail No { why: why.clone() } } }
     let n = done.affected
     noted(mut s, c, all, done.micros, n, true, n > 0)
     bloodql.db.Engines.free(done.handle)
     "Done. The person allowed it${if n > 0 { ", and the last statement changed $n ${if n == 1 { "row" } else { "rows" }}" } else { "" }}."
+}
+
+/// Whether PostgreSQL refuses to run this inside of a transaction.
+priv fn stands_alone(sql: str) -> bool {
+    let words: Vec<str> = []
+    let at = 0u64
+    while words.len() < 12 {
+        let t = bloodql.ddl.token(sql, at)
+        if t.to <= t.from { break }
+        words.push(std.text.lower(sql[t.from..t.to]).clone())
+        at = t.to
+    }
+    if words.len() < 2 { return words.len() == 1 && words[0] == "vacuum" }
+    let second = words[1].clone()
+    match words[0] {
+        "vacuum" => true
+        "create" | "drop" => second == "database" || second == "tablespace" || (second == "index" || second == "unique") && std.Vec.contains(words, "concurrently")
+        "reindex" => std.Vec.contains(words, "concurrently") || second == "database" || second == "system"
+        "alter" => second == "system" || second == "database" && std.Vec.contains(words, "tablespace")
+        _ => false
+    }
+}
+
+priv fn apply_allowed(mut s: Server, c: bloodql.connection.Connection, work: [bloodql.db.Statement], lone: bool) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    if lone { run_alone(mut s, c, work[0].sql)? } else { run(mut s, c, .Whole, 0, work)? }
+}
+
+/// In a session of its own, since building an index can take minutes.
+priv fn run_alone(mut s: Server, c: bloodql.connection.Connection, sql: str) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let session = own_session(c)
+    s.ticket += 1
+    if !bloodql.db.run(session, s.ticket, .Plain, 0, [bloodql.db.Statement.of(sql)]) { bloodql.db.Engines.close(session); fail No { why: "The database could not be reached." } }
+    let raw = bloodql.db.wait_for(session, s.ticket, LONG_PATIENCE)
+    let done = settled(mut s, c, session, move raw, "This took longer than ten minutes and was stopped.") catch { No { why } => { bloodql.db.Engines.close(session); fail No { why: why.clone() } } }
+    bloodql.db.Engines.close(session)
+    done
+}
+
+test "AGENT-24 what cannot run in a transaction is known by its words" {
+    for one in ["create database shop", "DROP DATABASE shop;", "create unique index concurrently a on b (c)", "drop index concurrently a", "vacuum", "vacuum full orders", "-- why\nreindex table concurrently a", "alter system set work_mem = '8MB'"] { assert stands_alone(one) }
+    for one in ["create index a on b (c)", "create table \"database\" (id int)", "drop table a", "alter database a rename to b", "reindex table a", "update a set concurrently = 1"] { assert !stands_alone(one) }
 }
 
 priv fn add(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {

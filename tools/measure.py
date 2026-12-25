@@ -7942,6 +7942,15 @@ def own_panels(display, mouse, system, env):
         time.sleep(1)
         look("panels-again")
         confirm("PANEL-02", "It is the same after a start", kept("side_wide") == 180 and lines()["one"][4] == "true" and run.alive(), lines())
+        chord("b")
+        look("panels-without")
+        hidden = lines()["one"][3]
+        mouse.click(75, 22)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "two", "-s", "250", "-k", "Return"], env=display.env, check=True)
+        time.sleep(1)
+        chord("b")
+        confirm("PANEL-03", "Without the sidebar the name in the top bar switches the database", hidden == "false" and lines()["two"][3] == "false" and run.alive(), lines())
 
 
 def server_care(display, mouse, system, env):

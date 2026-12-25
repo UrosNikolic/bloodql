@@ -2117,6 +2117,16 @@ def session_page(display, mouse, system, env):
         control("Return")
         time.sleep(0.6)
         look("session-goes-on")
+        control("a")
+        write("select pg_sleep(2.5)")
+        control("Return")
+        time.sleep(0.5)
+        mouse.click(1387, 68)
+        time.sleep(0.5)
+        look("session-stopped-by-hand")
+        with open(os.path.join(os.path.dirname(file), "history.tsv")) as f:
+            ends = [line.split("\t")[4] for line in f.read().splitlines()]
+        confirm("LIB-11", "The history tells what somebody stopped from what failed", ends[-3:] == ["failed", "ok", "stopped"], ends)
         confirm("BEGIN-08", "The app is still running", run.alive())
 
 

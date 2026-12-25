@@ -163,8 +163,8 @@ def database_checks():
             if path == "app/secret_tests.blood":
                 results.append(("SSH-03", "A tunnel never outlives the app", "SSH-03 pass" in ran.stdout, log))
             if path == "app/far_tests.blood":
-            return path, run(sys.executable, "tools/private.py", "far")
-        if path == "app/ways_tests.blood":
+                results.append(("FAR-07", "Nothing stays behind over there", "FAR-07 pass" in ran.stdout, log))
+            if path == "app/ways_tests.blood":
                 results.append(("NET-07", "A tunnel ends with everything it started", "NET-07 pass" in ran.stdout, log))
             for name, title in named:
                 # A failure names its test. If none is named, nothing ran, so nothing passed.

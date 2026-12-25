@@ -6846,7 +6846,8 @@ def keeping_every_word(display, mouse, system, env):
 def on_its_own_display(size, body, x11=False):
     """Behaviour does not depend on timing, so these run side by side, each on a private display."""
     system = "X11" if x11 else "Wayland"
-    with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
+    # A helper that ends a moment later may still write a line while the folder goes. That is no reason to stop.
+    with tempfile.TemporaryDirectory(prefix="bloodql-", ignore_cleanup_errors=True) as folder:
         try:
             display = Display(folder)
         except RuntimeError as error:

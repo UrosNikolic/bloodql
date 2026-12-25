@@ -38,6 +38,8 @@ struct Asking {
     bool tried;
     char *typed;
     char last[MOST_ASKED + 1];
+    // More than one server may ask, so what was typed belongs to none for sure.
+    bool several;
 };
 
 typedef struct Known { struct Known *next; char *name, *text; } Known;
@@ -104,10 +106,11 @@ __attribute__((constructor)) static void pass_on(int argc, char **argv, char **e
     _exit(send_all(1, answer + 1, n) ? 0 : 1);
 }
 
-Asking *asking_open(uint32_t window, const char *server, const char *name, const char *secret) {
+Asking *asking_open(uint32_t window, const char *server, const char *name, const char *secret, const char *agent, bool several) {
     Asking *a = calloc(1, sizeof *a);
     if (!a) abort();
     a->window = window;
+    a->several = several;
     a->door = a->line = -1;
     a->server = copy_text(server);
     a->name = copy_text(name);
@@ -131,16 +134,19 @@ Asking *asking_open(uint32_t window, const char *server, const char *name, const
     }
     size_t n = 0;
     while (environ[n]) n++;
-    a->env = calloc(n + 6, sizeof *a->env);
+    a->env = calloc(n + 7, sizeof *a->env);
     if (!a->env) abort();
     size_t k = 0;
     bool display = false;
     for (size_t i = 0; i < n; i++) {
         if (!strncmp(environ[i], "SSH_ASKPASS", 11) || !strncmp(environ[i], "BLOODQL_ASKS=", 13)) continue;
+        if (agent && !strncmp(environ[i], "SSH_AUTH_SOCK=", 14)) continue;
         if (!strncmp(environ[i], "DISPLAY=", 8)) display = true;
         a->env[k++] = copy_text(environ[i]);
     }
     char text[4200], own[4096];
+    // An ssh that this one starts for a server on the way only learns of the agent from here.
+    if (agent) { snprintf(text, sizeof text, "SSH_AUTH_SOCK=%s", agent); a->env[k++] = copy_text(text); }
     int64_t wide = bql_program((uint8_t *)own, sizeof own - 1);
     if (a->door >= 0 && wide > 0 && wide < (int64_t)sizeof own) {
         own[wide] = 0;
@@ -202,7 +208,7 @@ bool asking_step(Asking *a) {
         char prompt[MOST_ASKED + 1];
         read_all(fd, prompt, MOST_ASKED);
         a->line = fd;
-        if (lasts(prompt) && !a->tried) {
+        if (lasts(prompt) && !a->tried && !a->several) {
             a->tried = true;
             pthread_mutex_lock(&lock);
             char *kept = remembered(a);
@@ -257,7 +263,7 @@ static void *keep(void *arg) {
 }
 
 void asking_worked(Asking *a) {
-    if (!a->typed) return;
+    if (!a->typed || a->several) return;
     pthread_mutex_lock(&lock);
     Known *k = known;
     while (k && strcmp(k->name, a->name)) k = k->next;

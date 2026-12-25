@@ -122,6 +122,8 @@ struct Session {
     bool always;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
+    // The SSH servers on the way to that one, with commas between, and the socket of the agent that has the keys, or null.
+    char *ssh_jump, *ssh_agent;
     // The other ways there, which are a proxy and a program that makes a tunnel on the port it is told, or null.
     char *proxy, *proxy_command;
     // The name that the certificate of the server has to show when it is not the host, or null.

@@ -603,6 +603,8 @@ static void *session_main(void *arg) {
     free(s->hides);
     free(s->ssh);
     free(s->ssh_key);
+    free(s->ssh_jump);
+    free(s->ssh_agent);
     free(s->proxy);
     free(s->proxy_command);
     free(s->server_name);
@@ -819,13 +821,14 @@ void bql_password_from(uint64_t id, const uint8_t *command, size_t len) {
 }
 
 // More about the way there, which has to be said before the first request. `what` is 0 for a proxy, 1 for a program that
-// makes a tunnel, 2 for the name on the certificate, 3 for the password of the proxy and 4 for the one of the client key.
+// makes a tunnel, 2 for the name on the certificate, 3 for the password of the proxy, 4 for the one of the client key, 5 for
+// the SSH servers on the way to the last one and 6 for the socket of the SSH agent.
 void bql_way(uint64_t id, uint32_t what, const uint8_t *text, size_t len) {
     pthread_mutex_lock(&all);
     Session *s = find(id);
     if (s && len) {
         pthread_mutex_lock(&s->lock);
-        char **to = what == 0 ? &s->proxy : what == 1 ? &s->proxy_command : what == 2 ? &s->server_name : what == 3 ? &s->proxy_password : &s->key_password;
+        char **to = what == 0 ? &s->proxy : what == 1 ? &s->proxy_command : what == 2 ? &s->server_name : what == 3 ? &s->proxy_password : what == 4 ? &s->key_password : what == 5 ? &s->ssh_jump : &s->ssh_agent;
         if (!*to) *to = copy_bytes(text, len);
         pthread_mutex_unlock(&s->lock);
     }

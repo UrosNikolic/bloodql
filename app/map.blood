@@ -44,6 +44,11 @@ pub struct Map {
     fx: f32 = 0.0
     fy: f32 = 0.0
     moved: bool = false
+    /// Where a dragged table would be without snapping, and the tables it is in line with.
+    raw_x: f32 = 0.0
+    raw_y: f32 = 0.0
+    with_x: Option<u64> = .None
+    with_y: Option<u64> = .None
     /// The next drag selects what it goes around.
     lasso: bool = false
     /// The table under the pointer, while names are too small to be written.
@@ -284,15 +289,6 @@ fn keep_places(mut s: State) needs { std.sys.Fs } {
     if places_file(s) == "" { return }
     bloodql.store.make_folder("${s.folder}/places")
     std.sys.Fs.write_atomic(places_file(s), bloodql.diagram.write_places(s.map.d)) catch { _ => () }
-}
-
-/// Puts everything back where it belongs.
-fn map_tidy(mut s: State) needs { std.sys.Fs } {
-    bloodql.diagram.arrange(mut s.map.d)
-    s.map.ways = bloodql.diagram.ways(s.map.d)
-    keep_places(mut s)
-    if s.map.only { s.map.places = "" }
-    map_fit(mut s)
 }
 
 /// The links that only names suggest, and those that somebody said yes to, next to the ones of the database.
@@ -711,6 +707,8 @@ fn map_down(mut s: State, x: f32, y: f32, clicks: u32, more: bool) needs { blood
         }
         if clicks == 2 { open_node(mut s, i); return }
         s.map.hold = .One(i)
+        s.map.raw_x = s.map.d.nodes[i].x
+        s.map.raw_y = s.map.d.nodes[i].y
     } else {
         s.map.hold = if more { .Area } else { .All }
     }
@@ -760,14 +758,16 @@ fn map_move(mut s: State, x: f32, y: f32) {
             // A selected table takes the others along.
             let along = !s.map.only && is_ticked(s, table_key(s.map.d.nodes[i].schema, s.map.d.nodes[i].name))
             let moved: Vec<bool> = []
-            for k in 0..s.map.d.nodes.len() {
-                moved.push(false)
-                if k == i || along && is_ticked(s, table_key(s.map.d.nodes[k].schema, s.map.d.nodes[k].name)) {
-                    s.map.d.nodes[k].x += dx / z
-                    s.map.d.nodes[k].y += dy / z
-                    moved[k] = true
-                }
-            }
+            for k in 0..s.map.d.nodes.len() { moved.push(k == i || along && is_ticked(s, table_key(s.map.d.nodes[k].schema, s.map.d.nodes[k].name))) }
+            // The hand goes on where it is while the table holds on to a line.
+            s.map.raw_x += dx / z
+            s.map.raw_y += dy / z
+            let (x1, y1, with_x, with_y) = bloodql.spots.snap(s.map.d, i, moved, s.map.raw_x, s.map.raw_y, 6.0 / z)
+            s.map.with_x = with_x
+            s.map.with_y = with_y
+            let by_x = x1 - s.map.d.nodes[i].x
+            let by_y = y1 - s.map.d.nodes[i].y
+            for k in 0..s.map.d.nodes.len() { if moved[k] { s.map.d.nodes[k].x += by_x; s.map.d.nodes[k].y += by_y } }
             bloodql.diagram.ways_again(s.map.d, mut s.map.ways, moved)
         }
         .Area => ()
@@ -781,6 +781,8 @@ fn map_move(mut s: State, x: f32, y: f32) {
 fn map_up(mut s: State) needs { std.sys.Fs } {
     let held = s.map.hold
     s.map.hold = .None
+    s.map.with_x = .None
+    s.map.with_y = .None
     if held == .Area { if s.map.moved { take_area(mut s) }; return }
     if s.map.moved {
         if held is .One(_) { s.map.ways = bloodql.diagram.ways(s.map.d); keep_places(mut s) }
@@ -852,6 +854,7 @@ fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 regions(s, t, mut v, room)
                 links(s, t, mut v, room)
                 nodes(s, t, mut v, room)
+                guides(s, t, mut v, room)
                 if s.map.hold == .Area && s.map.moved { area(s, t, mut v) }
                 if s.map.z < 0.3 && s.map.over is .Some(i) && s.map.hold == .None && i < s.map.d.nodes.len() { name_tag(s, i, t, mut v, room) }
             }
@@ -891,12 +894,37 @@ priv fn area(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
 }
 
 /// The name of a table that is too far away to have it written on.
+/// Thin lines along the edges that a dragged table is in line with.
+priv fn guides(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let .One(i) = s.map.hold else { return }
+    if i >= s.map.d.nodes.len() { return }
+    let thin = v.style(ui.Style { bg: .Some(t.blue) })
+    let n: view bloodql.diagram.Node = s.map.d.nodes[i]
+    if s.map.with_x is .Some(k) {
+        let o: view bloodql.diagram.Node = s.map.d.nodes[k]
+        let from = between(std.num.min<f32>(n.y, o.y) * s.map.z + s.map.y, 0.0, room.h)
+        let to = between(std.num.max<f32>(n.y + n.height(), o.y + o.height()) * s.map.z + s.map.y, 0.0, room.h)
+        let x = n.x * s.map.z + s.map.x
+        if x >= 0.0 && x < room.w && to > from { v.col("guide-x", down_to(from, to - from)) { mut v => v.row("line", along_to(x, 1.0, to - from)) { mut v => v.rect("it", ui.Box { w: fixed(1.0), h: fixed(to - from), style: thin }) } } }
+    }
+    if s.map.with_y is .Some(k) {
+        let o: view bloodql.diagram.Node = s.map.d.nodes[k]
+        let from = between(std.num.min<f32>(n.x, o.x) * s.map.z + s.map.x, 0.0, room.w)
+        let to = between((std.num.max<f32>(n.x, o.x) + bloodql.diagram.WIDTH) * s.map.z + s.map.x, 0.0, room.w)
+        let y = n.y * s.map.z + s.map.y
+        if y >= 0.0 && y < room.h && to > from { v.col("guide-y", down_to(y, 1.0)) { mut v => v.row("line", along_to(from, to - from, 1.0)) { mut v => v.rect("it", ui.Box { w: fixed(to - from), h: fixed(1.0), style: thin }) } } }
+    }
+}
+
 priv fn name_tag(s: State, i: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
     let look = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
     let text = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
     let x = std.num.min<f32>(s.map.px + 14.0, room.w - 240.0)
     v.col("tag", down_to(s.map.py + 18.0, 28.0)) { mut v => v.row("line", along_to(x, 220.0, 28.0)) { mut v =>
-        v.row("it", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: look }) { mut v => v.text("name", s.map.d.nodes[i].name, text) }
+        v.row("it", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: look }) { mut v => v.text("name", s.map.d.nodes[i].name, text)
+            if s.weigh.shown != .Plain && s.weigh.shown == s.weigh.what { v.spacer("gap", fixed(8.0), fixed(1.0)); v.text("weight", weight_text(s.weigh.what, heft_of(s, s.map.d.nodes[i])), quiet) }
+        }
     } }
 }
 
@@ -996,10 +1024,17 @@ priv fn chosen_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, bar: u
         return
     }
     if !s.map.only && count == 0 { return }
+    let tight = map_size(s).w < 560.0
+    let strong = ink(mut v, 12.5, bloodql.theme.SANS_MEDIUM, t.ink)
+    let lift = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0), cursor: .Some(.Pointer) })
     v.row("chosen", ui.Box { w: .Hug, h: fixed(36.0), align: .Center, gap: 2.0, style: bar }) { mut v =>
         v.row("count", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("text", if s.map.only { "${s.map.d.nodes.len()} of ${schema_here(s).nodes.len()} tables" } else { "$count selected" }, quiet) }
-        if !s.map.only { bar_button(mut v, t, "only", "Show only these", .None, true, .MapOnly) }
-        bar_button(mut v, t, "linked", "Add linked tables", .Some(.Link), false, .MapReach)
+        if !s.map.only && count > 1 {
+            v.row("align", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: lift }) { mut v => v.text("name", "Align", strong) }
+            v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Menu { about: .Aligned, x: e.rect.x, y: e.rect.y + e.rect.h + 5.0 }), _ => .Pass } }
+        }
+        if !s.map.only { bar_button(mut v, t, "only", if tight { "Show only" } else { "Show only these" }, .None, true, .MapOnly) }
+        bar_button(mut v, t, "linked", if tight { "Add linked" } else { "Add linked tables" }, .Some(.Link), false, .MapReach)
         if count > 1 && count <= MOST_JOINED && schema_here(s).links.len() > 0 && s.map.way is .None && s.sketch.len() == 0 { bar_button(mut v, t, "join", "Join them", .None, false, .MapJoin) }
         if s.map.only {
             if s.map.view_name == "" { bar_button(mut v, t, "save", "Save view", .Some(.Save), false, .MapName) }
@@ -1123,10 +1158,9 @@ priv fn map_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 v.on_click(.MapFit)
                 bloodql.icons.draw(mut v, "icon", .Fit, 14.0, t.mid)
             }
-            v.row("tidy", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: word }) { mut v =>
-                v.on_click(.MapTidy)
-                v.text("name", "Tidy up", name)
-            }
+            v.row("tidy", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: word }) { mut v => v.text("name", "Arrange", name) }
+            v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Menu { about: .Arranged, x: e.rect.x, y: e.rect.y - 5.0 }), _ => .Pass } }
+            if s.sketch.len() == 0 { weight_button(s, t, mut v, word, name) }
             if s.sketch.len() == 0 { v.row("compare", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: word }) { mut v =>
                 v.on_click(.Compare)
                 v.text("name", "Compare", name)
@@ -1456,6 +1490,17 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     let name_hit = ink(mut v, 12.0 * z, bloodql.theme.MONO, t.ink)
     let name_off = ink(mut v, 12.0 * z, bloodql.theme.MONO, t.dim)
     let far_off = v.style(ui.Style { color: .Some(t.dim), font: ui.Font.aligned(if z >= 0.5 { 13.0 } else { 11.0 }, bloodql.theme.SANS_MEDIUM, .Center) })
+    let heavy_ink = ink(mut v, 11.5 * z, bloodql.theme.SANS_MEDIUM, t.ink)
+    let heavy_soft = ink(mut v, 11.5 * z, bloodql.theme.SANS, t.mid)
+    // One look for each step of the colours, near and far.
+    let heavy_head: Vec<ui.StyleId> = []
+    let heavy_box: Vec<ui.StyleId> = []
+    if s.weigh.shown != .Plain {
+        for k in 0..6 {
+            heavy_head.push(v.style(ui.Style { bg: .Some(weight_ink(t, t.select, k)), pad: ui.Insets.xy(12.0 * z, 0.0) }))
+            heavy_box.push(v.style(ui.Style { bg: .Some(weight_ink(t, t.frame, k)), border: .Some(t.edge), border_w: 1.0, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) }))
+        }
+    }
     for i in 0..s.map.d.nodes.len() {
         let n: view bloodql.diagram.Node = s.map.d.nodes[i]
         let x = n.x * z + s.map.x
@@ -1468,13 +1513,17 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
         let hue = t.mid
         let hit: Option<str> = if seeking { s.map.hits.lookup(table_key(n.schema, n.name)) } else { .None }
         let off = seeking && hit is .None
+        let step = if heavy_box.len() > 0 && !off { weight_step(s, n) } else { 0 }
+        let said = if step > 0 && near { weight_text(s.weigh.what, heft_of(s, n)) } else { "" }
         v.col_at("node", i, down_to(y, h)) { mut v =>
             v.row("line", along_to(x, w, h)) { mut v =>
-                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if chosen { if near { box_ticked } else { far_ticked } } else if off { box_off } else if seeking { if near { box_ticked } else if z >= 0.3 { far_ticked } else { box_hit } } else if near { box } else { box_far } }) { mut v =>
+                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if chosen { if near { box_ticked } else { far_ticked } } else if off { box_off } else if seeking { if near { box_ticked } else if z >= 0.3 { far_ticked } else { box_hit } } else if near { box } else if heavy_box.len() > 0 { heavy_box[step] } else { box_far } }) { mut v =>
                     if near {
-                        v.row("head", ui.Box { h: fixed(bloodql.diagram.HEAD * z), align: .Center, gap: 7.0 * z, style: if hit == .Some("") { row_hit } else { head } }) { mut v =>
+                        v.row("head", ui.Box { h: fixed(bloodql.diagram.HEAD * z), align: .Center, gap: 7.0 * z, style: if hit == .Some("") { row_hit } else if heavy_head.len() > 0 && !off { heavy_head[step] } else { head } }) { mut v =>
                             bloodql.icons.draw(mut v, "icon", if view_here { .Eye } else { .Table }, 14.0 * z, hue)
-                            line_in(mut v, "name", bloodql.board.fit(n.name, (bloodql.diagram.WIDTH - 48.0).to_f64(), 13.0, 1), if off { title_off } else { title }, bloodql.diagram.HEAD * z)
+                            line_in(mut v, "name", bloodql.board.fit(n.name, (bloodql.diagram.WIDTH - 48.0 - said.len().to_f32() * 7.0 - (if n.pinned { 18.0 } else { 0.0 })).to_f64(), 13.0, 1), if off { title_off } else { title }, bloodql.diagram.HEAD * z)
+                            if said != "" { v.text("weight", said, if step > 3 { heavy_ink } else { heavy_soft }) }
+                            if n.pinned { bloodql.icons.draw(mut v, "pin", .Pin, 12.0 * z, t.dim) }
                         }
                         for k in 0..n.fields.len() {
                             // Only the ones on screen.

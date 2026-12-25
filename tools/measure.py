@@ -7307,6 +7307,111 @@ def making_triggers(display, mouse, system, env):
     lab.psql("pg18", "-qc", "drop database if exists window_fires with (force)", database="postgres")
 
 
+def arranging_tables(display, mouse, system, env):
+    """Tables are arranged, lined up, pinned and dragged into line, and each of it can be undone."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def choose(at, line):
+        mouse.click(*at)
+        time.sleep(0.3)
+        for _ in range(line):
+            display.keys("Down")
+        display.keys("Return")
+        time.sleep(0.7)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = f"{home}/lay.db"
+    db = sqlite3.connect(file)
+    db.executescript("""create table people (id integer primary key, name text, city text);
+        create table orders (id integer primary key, person_id int references people (id), note text);
+        create table lines (id integer primary key, order_id int references orders (id));
+        create table archive (id integer primary key, note text)""")
+    db.executemany("insert into archive (note) values (?)", [("x" * 300,)] * 4000)
+    db.executemany("insert into orders (note) values (?)", [("y" * 100,)] * 1000)
+    db.commit()
+    db.close()
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "lay"\nengine = "sqlite"\nfile = "{file}"\n')
+
+    def places():
+        out = {}
+        for line in open(f"{home}/places/a.tsv").read().splitlines():
+            part = line.split("\t")
+            out[part[1]] = (int(part[2]), int(part[3]), len(part) == 5)
+        return out
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(38, 122)
+        time.sleep(1.2)
+        look("lay-start")
+        choose((1262, 860), 1)
+        links = places()
+        choose((1262, 860), 3)
+        look("lay-size")
+        sizes = places()
+        order = sorted(sizes, key=lambda name: sizes[name][:2])
+        confirm("MAP-37", "By size puts the largest table first", order[:2] == ["archive", "orders"], str(order))
+        choose((1262, 860), 1)
+        confirm("MAP-37", "By links gives the same places every time", places() == links)
+        mouse.click(1068, 860)
+        time.sleep(0.3)
+        mouse.move(330, 110)
+        mouse.button(True)
+        for k in range(12):
+            mouse.move(330 + k * 95, 110 + k * 64)
+            time.sleep(0.02)
+        mouse.button(False)
+        time.sleep(0.5)
+        look("lay-chosen")
+        choose((759, 74), 1)
+        look("lay-lined")
+        lined = places()
+        confirm("MAP-37", "Left edges puts the selected tables on one line", len({one[0] for one in lined.values()}) == 1 and len({one[1] for one in lined.values()}) == 4, str(lined))
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "z", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(0.6)
+        confirm("MAP-37", "Undo puts them back", places() == links, str(places()))
+        mouse.click(1118, 74)
+        time.sleep(0.3)
+        mouse.move(1250, 463)
+        mouse.button(True)
+        for by in (10, 30, 60, 90, 60, 30, 10, 4):
+            mouse.move(1250, 463 + by)
+            time.sleep(0.03)
+        look("lay-dragged")
+        mouse.button(False)
+        time.sleep(0.5)
+        confirm("MAP-37", "A table dragged nearly into line with another one snaps to it", places()["archive"][1] == links["archive"][1], str(places()))
+        mouse.move(1250, 463)
+        mouse.button(True)
+        for by in (10, 60, 120, 200):
+            mouse.move(1250 - by, 463 + by)
+            time.sleep(0.03)
+        mouse.button(False)
+        time.sleep(0.4)
+        put = places()["archive"]
+        mouse.click(1050, 665, 0x111)
+        time.sleep(0.4)
+        look("lay-menu")
+        display.keys("p")
+        display.keys("Return")
+        time.sleep(0.5)
+        look("lay-pinned")
+        choose((1262, 860), 3)
+        look("lay-around")
+        kept = places()["archive"]
+        confirm("MAP-37", "A pinned table stays while the others are arranged", kept == (put[0], put[1], True) and places()["orders"][:2] != links["orders"][:2], f"{put} {places()}")
+        confirm("MAP-37", "The app is still there", run.alive())
+
+
 def going_through_pages(display, mouse, system, env):
     """The arrows below the rows, their keys, a row that is typed, and a table page by page."""
     import sqlite3
@@ -8087,6 +8192,7 @@ def main():
         (None, making_tables),
         (None, renaming_things),
         (None, making_triggers),
+        (None, arranging_tables),
         (None, going_through_pages),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),

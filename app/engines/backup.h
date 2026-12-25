@@ -12,8 +12,10 @@ typedef struct {
     char named[64];
     // Lines such as NAME=value for its environment, one after another with a zero behind each and one more at the end.
     Buf env;
-    // The options file of MySQL, or empty.
+    // What it reads as its third file, which is the options file of MySQL or the service file of PostgreSQL, or empty.
     Buf options;
+    // The client key has a passphrase that the program has no way to take.
+    bool locked;
 } Reach;
 
 // Both are filled by the engine that holds the connection.

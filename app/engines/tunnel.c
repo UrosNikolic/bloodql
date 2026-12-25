@@ -62,7 +62,7 @@ static void leave(Tunnel *t) {
     if (--t->users) return;
     for (Tunnel **at = &tunnels; *at; at = &(*at)->next) if (*at == t) { *at = t->next; break; }
     if (t->relay) relay_close(t->relay); else end_program(&t->ssh);
-    free(t->key);
+    secret_wipe(t->key);
     free(t->why);
     free(t);
 }
@@ -147,8 +147,10 @@ static void explain(char *out, size_t cap, const char *said, const Asking *a) {
 // The server is `user@host`, `user@host:port` or a name from ~/.ssh/config, and its key an optional file.
 Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     const char *ssh = s->ssh, *key = s->ssh_key, *command = *ssh ? NULL : s->proxy_command, *proxy = *ssh || command ? NULL : s->proxy;
-    char name[6000];
-    snprintf(name, sizeof name, "%s|%s|%s|%s|%s|%s", ssh, key, host, port, proxy ? proxy : "", command ? command : "");
+    char name[6400];
+    // Another password is another way, or a wrong one would seem right while somebody is connected with the right one.
+    char *password = proxy ? secret_of(s, s->proxy_password, "#proxy") : copy_text("");
+    snprintf(name, sizeof name, "%s|%s|%s|%s|%s|%s|%.300s", ssh, key, host, port, proxy ? proxy : "", command ? command : "", password);
     pthread_mutex_lock(&lock);
     for (Tunnel *t = tunnels; t; ) {
         // Once collected its number is free for another program, so it is forgotten at once.
@@ -160,11 +162,11 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
         t->users++;
         // Two sessions that start together make one tunnel, and the person is asked once.
         while (t->state == OPENING) pthread_cond_wait(&changed, &lock);
-        if (t->state == OPEN) { pthread_mutex_unlock(&lock); return t; }
+        if (t->state == OPEN) { pthread_mutex_unlock(&lock); secret_wipe(password); return t; }
         bool again = t->state == GIVEN_UP;
         if (!again) fail(s, r, t->why);
         leave(t);
-        if (!again) { pthread_mutex_unlock(&lock); return NULL; }
+        if (!again) { pthread_mutex_unlock(&lock); secret_wipe(password); return NULL; }
         t = tunnels;
     }
     char where[600], forward[700], ssh_port[8] = "";
@@ -177,6 +179,7 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     // Something starting with a dash would be read by ssh as an option.
     if (!proxy && !command && (where[0] == '-' || host[0] == '-' || !where[0])) {
         pthread_mutex_unlock(&lock);
+        secret_wipe(password);
         result_fail(r, BQL_LOST, "The SSH server is not written as user@host.");
         return NULL;
     }
@@ -189,6 +192,7 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     tunnels = t;
     pthread_mutex_unlock(&lock);
 
+    if (!proxy) { secret_wipe(password); password = NULL; }
     if (proxy || command) {
         char why[1700] = "";
         bool ready = false, left = false;
@@ -196,11 +200,10 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
         Relay *relay = NULL;
         Program run = { -1, -1, -1, -1, false };
         if (proxy) {
-            char *password = secret_of(s, s->proxy_password, "#proxy");
             relay = relay_open(proxy, password, host, port, &at, why, sizeof why);
-            secret_wipe(password);
             ready = relay != NULL;
             left = leaving(s);
+            secret_wipe(password);
         } else {
             at = free_port();
             run = run_command(s, command, host, port, at, &ready, &left, why, sizeof why);

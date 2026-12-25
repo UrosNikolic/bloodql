@@ -170,6 +170,17 @@ void pg_reach(Session *s, Reach *to) {
         buf_add(&to->env, "=", 1);
         buf_add(&to->env, o->val, strlen(o->val) + 1);
     }
+    // The passphrase of a client key has no name there, so the program reads it as a service that only it can see.
+    char *key = setting(s->target, "sslkey", ""), *opens = *key ? secret_of(s, s->key_password, "#key") : copy_text("");
+    if (*opens) {
+        const char more[] = "PGSERVICE=bloodql\0PGSERVICEFILE=/dev/fd/3";
+        buf_add(&to->env, more, sizeof more);
+        buf_say(&to->options, "[bloodql]\nsslpassword=");
+        buf_say(&to->options, opens);
+        buf_add(&to->options, "\n", 2);
+    }
+    free(key);
+    secret_wipe(opens);
     buf_add(&to->env, "", 1);
     PQconninfoFree(all);
 }

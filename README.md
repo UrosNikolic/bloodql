@@ -205,7 +205,16 @@ curl -fsSL https://bloodql.com/install.sh | sh
 
 On a Mac, paste it into Terminal, then open BloodQL from Applications.
 
-Or take the file for [Linux](https://bloodql.com/download/linux) or [macOS](https://bloodql.com/download/macos). macOS blocks the file at first, since we skip Apple’s $99 a year club. Open BloodQL once and press Done, then press Open Anyway in System Settings, at the bottom of Privacy & Security. The line above needs none of that.
+Rather have a file? Pick yours.
+
+| | |
+| --- | --- |
+| macOS | [dmg](https://bloodql.com/download/dmg) |
+| Ubuntu, Debian, Mint | [deb](https://bloodql.com/download/deb) |
+| Fedora, openSUSE | [rpm](https://bloodql.com/download/rpm) |
+| Any Linux | [AppImage](https://bloodql.com/download/appimage) or [tar.gz](https://bloodql.com/download/linux) |
+
+macOS blocks the dmg at first, since we skip Apple’s $99 a year club. Open BloodQL once and press Done, then press Open Anyway in System Settings, at the bottom of Privacy & Security. The line above needs none of that.
 
 Want to build it yourself? Three lines and it’s yours.
 

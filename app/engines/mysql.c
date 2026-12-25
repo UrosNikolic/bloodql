@@ -992,7 +992,8 @@ static bool mysql_load_begin(Session *s, Load *l, Result *r) {
     Statement ask = { .sql = "SELECT @@max_allowed_packet", .expected = -1 };
     Request q = { .flags = BQL_READ_ONLY };
     Result *said = result_new();
-    if (one(s, &q, &ask, said) && said->rows == 1 && said->text.len > 1) l->largest = strtoull(said->text.data + 1, NULL, 10);
+    uint64_t most = 0;
+    if (one(s, &q, &ask, said) && result_number(said, &most)) l->largest = most;
     result_drop(said);
     if (l->there) {
         // The rows wait in a table of this session. It is made before the transaction and goes away at the end.

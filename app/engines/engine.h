@@ -169,6 +169,8 @@ void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
+// The first value of an answer as a whole number. Values have no end mark, only a length.
+bool result_number(const Result *r, uint64_t *out);
 char *copy_text(const char *s);
 char *copy_bytes(const uint8_t *p, size_t len);
 // Hands over the answer of statement `i` when each one was asked for and more follow. `r` is empty after that.

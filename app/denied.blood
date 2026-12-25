@@ -1,0 +1,42 @@
+/// What somebody sees who may not read a table, and the line that would let them.
+namespace bloodql
+
+/// Whether the database refused for want of a right, and not for anything in the question.
+fn is_denied(kind: bloodql.db.Kind, why: str) -> bool {
+    let low = std.text.lower(why)
+    match kind {
+        .Postgres => std.text.contains(low, "permission denied for")
+        .MySql => std.text.contains(low, "command denied to user")
+        .ClickHouse => std.text.contains(low, "not enough privileges")
+        _ => false
+    }
+}
+
+/// The statement somebody with more rights has to run. Empty when nobody is known to give the right to.
+fn grant_for(kind: bloodql.db.Kind, o: bloodql.catalog.Object, user: str, why: str) -> str {
+    if user == "" { return "" }
+    let to = if kind == .MySql { "'${std.text.replace(user, "'", "''")}'@'%'" } else { bloodql.catalog.easy_name(kind, user) }
+    let of = if o.schema == "" { "" } else { "${bloodql.catalog.easy_name(kind, o.schema)}." }
+    let table = "grant select on $of${bloodql.catalog.easy_name(kind, o.name)} to $to;"
+    if kind != .Postgres || !std.text.contains(std.text.lower(why), "denied for schema") { return table }
+    "grant usage on schema ${bloodql.catalog.easy_name(kind, o.schema)} to $to;\n$table"
+}
+
+/// The grant for the open table, when a missing right is why it stays closed.
+fn missing_grant(s: State) -> Option<str> {
+    let .Some(i) = s.table else { return .None }
+    let user = match s.current { .Some(c) => c.user.clone(), .None => "" }
+    if s.problem == "" || !is_denied(kind_of(s), s.problem) { return .None }
+    .Some(grant_for(kind_of(s), s.has.objects[i], user, s.problem))
+}
+
+test "RIGHTS-01 a missing right is told apart from other errors, and the grant names the right thing" {
+    let o = bloodql.catalog.Object { schema: "public", name: "Pay slips" }
+    assert is_denied(.Postgres, "permission denied for table Pay slips") && is_denied(.MySql, "SELECT command denied to user 'reader'@'localhost' for table 'user'")
+    assert is_denied(.ClickHouse, "Code: 497. DB::Exception: reader: Not enough privileges. To execute this query, it's necessary to have the grant SELECT ON shop.x. (ACCESS_DENIED)")
+    assert !is_denied(.Postgres, "relation \"x\" does not exist") && !is_denied(.Sqlite, "permission denied for table x")
+    assert grant_for(.Postgres, o, "reader", "permission denied for table Pay slips") == "grant select on public.\"Pay slips\" to reader;"
+    assert grant_for(.Postgres, o, "read er", "permission denied for schema public") == "grant usage on schema public to \"read er\";\ngrant select on public.\"Pay slips\" to \"read er\";"
+    assert std.text.ends_with(grant_for(.MySql, o, "reader", "command denied to user"), " to 'reader'@'%';")
+    assert grant_for(.Postgres, o, "", "permission denied for table x") == ""
+}

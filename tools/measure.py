@@ -1173,6 +1173,12 @@ def joining_tables(display, mouse, system, env):
         click(*join, 0.9)
         card = look("join-card")
         confirm("MAP-18", "The way between the tables lights up", blue(card, 330, 100, 1420, 500) > 40, blue(card, 330, 100, 1420, 500))
+        mouse.move(1200, 300)
+        card = look("join-card")
+        click(780, 717)
+        mouse.move(1200, 300)
+        told = look("join-told")
+        confirm("MAP-36", "What was copied is told above the join, not over its buttons", told.area(330, 700, 960, 874) == card.area(330, 700, 960, 874) and told.area(560, 620, 900, 690) != card.area(560, 620, 900, 690))
         display.keys("Escape")
         shut = look("join-shut")
         confirm("MAP-18", "Escape closes the join, and the tables stay", blue(shut, 330, 100, 1420, 780) == 0 and shut.area(100, 200, 118, 220) == card.area(100, 200, 118, 220))
@@ -2627,7 +2633,7 @@ def writing_from_the_editor(display, mouse, system, env):
 
 
 # Where to click on the Agents screen and in the windows an agent opens.
-AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 590), (990, 590), (990, 537)
+AGENT_DENIES_SCHEDULE, AGENT_ALLOWS_SCHEDULE, AGENT_ALLOWS_END = (900, 572), (990, 572), (990, 537)
 AGENT_READS, AGENT_ASKS = (1122, 397), (1198, 397)
 AGENT_DENIES, AGENT_ALLOWS, AGENT_ALLOWS_ONE, AGENT_ALLOWS_SETTING = (900, 608), (990, 608), (990, 581), (990, 537)
 
@@ -3097,6 +3103,9 @@ def scheduling(display, mouse, system, env):
                 picture("agent-" + tool.replace("_", "-") + ("" if where[0] > 950 else "-no"))
                 mouse.click(*where)
                 waits.join(4)
+                if waits.is_alive():
+                    # Without an answer the agent waits for minutes, and so would everything after this.
+                    raise RuntimeError(f"nobody answered {tool}")
                 return said
 
             no = asks("create_schedule", AGENT_DENIES_SCHEDULE, **take)
@@ -7072,6 +7081,96 @@ def choosing_filters(display, mouse, system, env):
         confirm("FILTER-08", "The app is still there", run.alive())
 
 
+def going_through_pages(display, mouse, system, env):
+    """The arrows below the rows, their keys, a row that is typed, and a table page by page."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def click(x, y, wait=0.5):
+        mouse.click(x, y)
+        time.sleep(wait)
+        mouse.move(700, 500)
+
+    def chord(mod, key):
+        subprocess.run(["wtype", "-s", "120", "-M", mod, "-k", key, "-m", mod, "-s", "80"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def copied():
+        """The selected cell, as Ctrl C copies it."""
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "c", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(0.3)
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "pages.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table orders (id integer primary key, status text, total numeric)")
+        db.executemany("insert into orders values (?, ?, ?)", [(i, ("paid", "open", "sent")[i % 3], i / 2) for i in range(1, 100_001)])
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "pages"\nname = "pages"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        click(860, 525, 1.6)
+        look("pages-first")
+        chord("ctrl", "End")
+        look("pages-last")
+        text = copied()
+        confirm("PAGE-06", "Ctrl End goes to the last row", text == "100000", text)
+        mouse.move(700, 500)
+        for _ in range(6):
+            mouse.wheel(-1500)
+            time.sleep(0.35)
+        look("pages-scrolled")
+        text = copied()
+        confirm("PAGE-07", "Scrolling up from the end keeps the last row selected", text == "100000", text)
+        chord("ctrl", "End")
+        chord("alt", "Prior")
+        look("pages-before")
+        chord("ctrl", "Home")
+        look("pages-home")
+        text = copied()
+        confirm("PAGE-06", "Ctrl Home goes to the first row", text == "1", text)
+        # The arrows stay in one place, so clicking on without moving hits the same one again.
+        first, before, after, last = ((335 + 27 * i, 876) for i in range(4))
+        said = []
+        for where in (after, after, after, before, last, before, first):
+            click(*where)
+            said.append(copied())
+        look("pages-clicked")
+        confirm("PAGE-06", "Each arrow goes where it points", said == ["201", "401", "601", "401", "100000", "99601", "1"], " ".join(said))
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "g", "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(0.4)
+        look("pages-field")
+        subprocess.run(["wtype", "-s", "120", "--", "54,321"], env=display.env, check=True)
+        look("pages-typed")
+        display.keys("Return")
+        time.sleep(0.6)
+        look("pages-row")
+        text = copied()
+        confirm("PAGE-06", "A row that is typed is selected", text == "54321", text)
+        confirm("PAGE-06", "The app is still there", run.alive())
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('vim = true\npaging = "pages"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        click(860, 525, 1.6)
+        look("pages-by-page")
+        for keys, want in (("G", "100000"), ("gg", "1"), ("54321G", "54321")):
+            subprocess.run(["wtype", "-s", "120", "-d", "20", "--", keys], env=display.env, check=True)
+            time.sleep(0.6)
+            look("pages-vim-" + keys)
+            text = copied()
+            confirm("VIM-32", f"{keys} goes to row {want}", text == want, text)
+        confirm("VIM-32", "The app is still there", run.alive())
+
+
 def boards_of_a_connection(display, mouse, system, env):
     """A board belongs to a connection, and switching the connection switches the boards."""
     import sqlite3
@@ -7759,6 +7858,7 @@ def main():
         (None, arranging_boards),
         (None, boards_of_a_connection),
         (None, choosing_filters),
+        (None, going_through_pages),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),
         (None, hunting),

@@ -19,7 +19,7 @@ A new command goes into the first table when it does something. The second table
 | `search_schema` | Search OpenFound Hunt |
 | `find_value` | Sweep |
 | `arrange_columns` | Columns |
-| `run_query` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField LoadAll OpenRows BoardRows Read Pin Unpin PinOnly Explain |
+| `run_query` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain |
 | `explain_query` | PlanAdvice TurnPlan CopyPlan TryFix StopTrial OpenFix UseFix CopyFix |
 | `export_rows` | SendOpen SendColumn SendGo Copy CopyNamed CopyAs CopyField CopyRow CopyLines ReadCopy |
 | `look_at_file` `import_file` | Bring Pasted PasteHere Pasting |
@@ -54,6 +54,7 @@ A new command goes into the first table when it does something. The second table
 | setting `motion` | Motion |
 | setting `mascot` | Mascot |
 | setting `rows` | Rows |
+| setting `paging` `page` | Paging PageSize |
 | setting `guess_links` | GuessLinks |
 | setting `split` | Split |
 | setting `go_on` | GoOn |

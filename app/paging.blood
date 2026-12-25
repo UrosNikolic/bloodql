@@ -2,8 +2,7 @@
 /// only the start of a large value is fetched until somebody wants all of it.
 namespace bloodql
 
-/// How many rows come first, how many at most after that, and how much of a large value.
-priv const FIRST: u64 = 200
+/// How many rows come at once while scrolling, and how much of a large value.
 priv const MOST_AT_ONCE: u64 = 5000
 priv const START: u64 = 1000
 
@@ -55,76 +54,44 @@ fn column_list(s: State, short: bool, mut values: Vec<Option<str>>) -> str needs
 }
 
 /// Rows need a fixed order, or they jump around between two loads. Nothing when the table has no key.
-fn order_of(s: State) -> str needs { bloodql.db.Engines } {
+fn order_of(s: State, up: bool = false) -> str needs { bloodql.db.Engines } {
     let kind = kind_of(s)
-    let path = open_path(s)
     // The column itself and not its start, so an index is used.
-    let from = if kind == .Postgres || kind == .MySql { "$path." } else { "" }
+    let from = if kind == .Postgres || kind == .MySql { "${open_path(s)}." } else { "" }
     let out = ""
-    let had: Vec<str> = []
-    for (name, down) in s.sorts {
-        if hides_name(s, name) { continue }
-        had.push(name.clone())
+    for (name, down) in ways(s, up) {
         if out != "" { out.push(", ") }
-        out.push("$from${bloodql.catalog.name_in(kind, name)}${if down { " desc" } else { "" }}")
-    }
-    for f in s.fields {
-        if !f.primary || std.Vec.contains(had, f.name) || hides_name(s, f.name) { continue }
-        if out != "" { out.push(", ") }
-        out.push("$from${bloodql.catalog.name_in(kind, f.name)}")
+        out.push("$from${bloodql.catalog.name_in(kind, name)}${if down { " desc" } else { "" }}${if up && kind == .ClickHouse && ends_empty(s, name) { " nulls first" } else { "" }}")
     }
     if out == "" { "" } else { " order by $out" }
 }
 
-/// The statement for `most` rows after the ones that are here. `after` is the key of the last one, where the order allows going on from it.
-fn page_statement(s: State, skip: u64, after: Vec<Option<str>>, most: u64) -> bloodql.db.Statement needs { bloodql.db.Engines } {
+/// ClickHouse puts what is empty, or no number, at the end in both directions. So from the end it has to come first.
+priv fn ends_empty(s: State, name: str) -> bool {
+    for f in s.fields { if f.name == name { return f.nullable || std.text.contains(f.kind, "Nullable") || std.text.contains(f.kind, "Float") } }
+    true
+}
+
+/// The statement for `most` rows, after so many others or behind the row with these values. `up` reads towards the start.
+fn page_statement(s: State, skip: u64, after: [Edge], most: u64, up: bool = false) -> bloodql.db.Statement needs { bloodql.db.Engines } {
     // On a line of its own, so a comment in the filter cannot hide the rest.
     let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
     let values: Vec<Option<str>> = []
     let list = column_list(s, true, mut values)
-    let gone = if skip == 0 { "" } else { " offset $skip" }
-    if after.len() > 0 {
-        let names = ""
-        let marks = ""
-        let n = values.len()
-        for f in s.fields {
-            if !f.primary { continue }
-            n += 1
-            if names != "" { names.push(", "); marks.push(", ") }
-            names.push("${open_path(s)}.${bloodql.catalog.name_in(.Postgres, f.name)}")
-            marks.push("$$$n")
-        }
-        only.push("${if only == "" { " where" } else { " and" }} ($names) > ($marks)")
-        for one in after { values.push(one.clone()) }
-        gone = ""
-    }
+    if after.len() > 0 { only.push("${if only == "" { " where" } else { " and" }} ${behind(s, after, up, mut values)}") }
     // One row more than is kept, which tells whether there are any more.
-    bloodql.db.Statement { sql: "select $list from ${open_path(s)}$only${order_of(s)} limit ${most + 1}$gone", values }
-}
-
-/// The key of the last row, when going on from it finds the next ones faster than counting past all before.
-priv fn last_key(s: State) -> Vec<Option<str>> needs { bloodql.db.Engines } {
-    let out: Vec<Option<str>> = []
-    if kind_of(s) != .Postgres || s.sorts.len() > 0 || s.grid.rows == 0 { return out }
-    for f in s.fields { if f.primary && hides_name(s, f.name) { return out } }
-    for f in s.fields {
-        if !f.primary { continue }
-        for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == f.name { out.push(bloodql.db.cell(s.grid.handle, s.grid.rows - 1, i)) } }
-    }
-    out
+    bloodql.db.Statement { sql: "select $list from ${open_path(s)}$only${order_of(s, up)} limit ${most + 1}${if skip == 0 || after.len() > 0 { "" } else { " offset $skip" }}", values }
 }
 
 fn load_rows(mut s: State) needs { bloodql.db.Engines } {
     if s.table is .None { return }
-    if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
-    stop_more(mut s)
-    forget_full(mut s)
-    s.problem = ""
+    let size = page_size(s)
     // Somebody who scrolled far down stays there when the rows are read again.
-    let most = if s.at == 0 { FIRST } else { std.num.max<u64>(FIRST, std.num.max<u64>(s.grid.rows, s.least)) }
+    let most = if s.at == 0 || by_pages(s) { size } else { std.num.max<u64>(size, std.num.max<u64>(s.grid.rows, s.least)) }
     s.least = 0
-    let work = page_statement(s, 0, [], most)
-    s.wants_rows = ask(mut s, move work, most)
+    let spot = spot_now(s)
+    let (skip, up) = (spot.from, spot.back)
+    turn(mut s, spot, up, .Stay, skip, [], most)
 }
 
 fn stop_more(mut s: State) needs { bloodql.db.Engines } {
@@ -136,16 +103,51 @@ fn stop_more(mut s: State) needs { bloodql.db.Engines } {
 
 /// Reads the next rows when the end comes near, or when all of them were asked for.
 fn more_rows(mut s: State) needs { bloodql.db.Engines } {
-    if s.screen != .Data || s.table is .None || !s.grid.more || s.wants_more != 0 || s.wants_rows != 0 || s.stuck || s.problem != "" || s.session == 0 { return }
+    if s.screen != .Data || s.table is .None || !s.grid.more && !has_before(s) || s.wants_more != 0 || s.wants_rows != 0 || s.stuck || s.problem != "" || s.session == 0 { return }
     // New rows stand below the last one, so the end stays where it is until they are saved.
     if adds(s).len() > 0 { return }
     let view_h = table_height(s.win.h - sift_height(s))
     let see = bloodql.scroll.shown(bloodql.scroll.clamp(s.at, s.grid.rows, view_h), s.grid.rows, view_h)
-    if !s.every && see.end + 120 < s.grid.rows { return }
-    let most = if s.every { MOST_AT_ONCE } else { std.num.min<u64>(std.num.max<u64>(FIRST, s.grid.rows), MOST_AT_ONCE) }
-    let key = last_key(s)
-    let work = page_statement(s, s.grid.rows, key, most)
+    s.more_before = false
+    // Upwards as well, for somebody who went to the end or into the middle.
+    if !s.every && !by_pages(s) && has_before(s) && see.first < 60 && s.grid.rows > 0 && !s.editing && s.held == 0.0 && s.wants_full == 0 { rows_before(mut s); return }
+    if !s.grid.more || !s.every && (by_pages(s) || see.end + 120 < s.grid.rows) { return }
+    let most = if s.every { MOST_AT_ONCE } else { std.num.min<u64>(std.num.max<u64>(page_size(s), s.grid.rows), MOST_AT_ONCE) }
+    let at = spot_now(s)
+    let key = edge(s, true)
+    s.more_up = false
+    let skip = at.from + s.grid.rows
+    if at.back {
+        most = std.num.min<u64>(most, at.from)
+        skip = at.from - most
+        s.more_up = key.len() == 0
+    }
+    let work = page_statement(s, skip, key, most, s.more_up)
     s.wants_more = ask(mut s, move work, most)
+}
+
+priv fn rows_before(mut s: State) needs { bloodql.db.Engines } {
+    let at = spot_now(s)
+    let most = std.num.min<u64>(std.num.max<u64>(page_size(s), s.grid.rows), MOST_AT_ONCE)
+    if !at.back { most = std.num.min<u64>(most, at.from) }
+    let key = edge(s, false)
+    s.more_before = true
+    s.more_up = at.back || key.len() > 0
+    let work = page_statement(s, if at.back { at.from + s.grid.rows } else { at.from - most }, key, most, s.more_up)
+    s.wants_more = ask(mut s, move work, most)
+}
+
+/// Rows that stand before the loaded ones are here. What is on screen stays where it is.
+priv fn before_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let n = done.rows
+    s.grid.rows = bloodql.db.Engines.prepend(s.grid.handle, done.handle)
+    s.at += bloodql.scroll.units(n.to_f32() * bloodql.scroll.ROW_H)
+    s.selected += n
+    s.full_row += n
+    if s.span is .Some(p) { s.span = .Some(Span { row: p.row + n, column: p.column, to_row: p.to_row + n, to_column: p.to_column, lines: p.lines }) }
+    if s.spot.back {
+        if !done.truncated { s.grid.more = s.spot.from > 0; s.spot = Spot { of: s.spot.of.clone() } }
+    } else { s.spot.from = if n == 0 { 0 } else { s.spot.from - std.num.min<u64>(s.spot.from, n) } }
 }
 
 fn more_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
@@ -153,8 +155,10 @@ fn more_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines 
     if away { swap(mut s) }
     if done.status == .Ok && done.columns.len() == s.grid.columns.len() {
         s.grid.like(done.handle)
+        if s.more_up { bloodql.db.Engines.reverse(done.handle) }
+        if s.more_before { before_came(mut s, done); if away { swap(mut s) }; return }
         s.grid.rows = bloodql.db.Engines.append(s.grid.handle, done.handle)
-        s.grid.more = done.truncated
+        if s.spot.back { s.spot.from -= std.num.min<u64>(s.spot.from, done.rows); s.grid.more = s.spot.from > 0 && done.rows > 0 } else { s.grid.more = done.truncated }
         if !s.grid.more { s.every = false }
     } else {
         s.every = false
@@ -244,7 +248,9 @@ fn ask_full(mut s: State, then: Option<Msg>) needs { bloodql.db.Engines } {
     let sql = "select ${column_list(s, false, mut values)} from ${open_path(s)}"
     if e.keys.len() > 0 { bloodql.edits.push_where(mut sql, mut values, kind, e) } else {
         // Without a key it is found by its place, and compared with the row on screen when it comes.
-        sql.push("${if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }}${order_of(s)} limit 1 offset ${s.selected}")
+        let at = spot_now(s)
+        let place = at.from + (if at.back { std.num.max<u64>(s.grid.rows, s.selected + 1) - 1 - s.selected } else { s.selected })
+        sql.push("${if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }}${order_of(s, at.back)} limit 1 offset $place")
     }
     s.wants_full = ask(mut s, bloodql.db.Statement { sql: move sql, values: move values }, 1)
 }

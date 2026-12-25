@@ -245,6 +245,61 @@ uint64_t bql_append(uint64_t to, uint64_t from) {
     return a->rows;
 }
 
+// Puts the rows of another answer before the first one. The other one is left with nothing of use.
+uint64_t bql_prepend(uint64_t to, uint64_t from) {
+    Result *a = (Result *)(uintptr_t)to, *b = (Result *)(uintptr_t)from;
+    if (!a || !b || a == b || a->columns != b->columns || a->order || b->order) return a ? a->rows : 0;
+    bql_append(from, to);
+    Buf text = a->text;
+    uint64_t *marks = a->marks, rows = a->rows;
+    size_t cap = a->marks_cap;
+    a->text = b->text; a->marks = b->marks; a->marks_cap = b->marks_cap; a->rows = b->rows;
+    b->text = text; b->marks = marks; b->marks_cap = cap; b->rows = rows;
+    return a->rows;
+}
+
+// Turns the rows around, for what was read from the end of a table.
+void bql_reverse(uint64_t handle) {
+    Result *r = (Result *)(uintptr_t)handle;
+    if (!r || r->rows < 2 || !r->columns || r->order) return;
+    size_t *starts = must(malloc((r->rows + 1) * sizeof *starts));
+    const uint8_t *p = (const uint8_t *)r->text.data;
+    for (uint64_t row = 0; row < r->rows; row++) {
+        starts[row] = (size_t)((const char *)p - r->text.data);
+        for (uint32_t i = 0; i < r->columns; i++) {
+            uint64_t len = 0;
+            for (int shift = 0;; shift += 7) {
+                len |= (uint64_t)(*p & 127) << shift;
+                if (*p++ < 128) break;
+            }
+            if (len) p += len - 1;
+        }
+    }
+    starts[r->rows] = (size_t)((const char *)p - r->text.data);
+    char *next = must(malloc(r->text.cap));
+    size_t at = 0;
+    for (uint64_t row = r->rows; row-- > 0;) {
+        size_t size = starts[row + 1] - starts[row];
+        memcpy(next + at, r->text.data + starts[row], size);
+        at += size;
+    }
+    free(starts);
+    free(r->text.data);
+    r->text.data = next;
+    r->text.len = at;
+    // The marks stand in the same order, at other places.
+    p = (const uint8_t *)next;
+    for (uint64_t i = 0; i < r->rows * r->columns; i++) {
+        if (i % STEP == 0) r->marks[i / STEP] = (size_t)((const char *)p - next);
+        uint64_t len = 0;
+        for (int shift = 0;; shift += 7) {
+            len |= (uint64_t)(*p & 127) << shift;
+            if (*p++ < 128) break;
+        }
+        if (len) p += len - 1;
+    }
+}
+
 static void free_result(Result *r) {
     if (r->source) free_result(r->source);
     clear_rows(r);

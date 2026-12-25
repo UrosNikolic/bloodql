@@ -1,0 +1,354 @@
+/// Going through the rows of a table from both ends, a page at a time or to any row. Nothing here counts a whole table
+/// that has an order, so the last page of a hundred million rows comes as fast as the first.
+namespace bloodql
+
+/// Where the loaded rows stand in the table. Counted from the first row, or `back` from the last one.
+@derive(Eq)
+pub struct Spot {
+    pub from: u64 = 0
+    pub back: bool = false
+    /// The table, the filter and the order this was counted for. With others it means nothing.
+    pub of: str = ""
+}
+
+/// What is selected once the rows of another page are here.
+@derive(Copy, Eq)
+pub enum Land { Stay, Top, Bottom, Row(u64) }
+
+/// A page that was asked for. `up` when the rows come in reverse and are turned around here.
+@derive(Eq)
+pub struct PageTurn { pub spot: Spot, pub up: bool, pub land: Land }
+
+pub enum PageDo { First, Before, Next, Last, Ask, Typed(str), Go, Leave, Focus }
+
+/// A column rows are ordered by, and its value in the first or last loaded row.
+struct Edge { name: str, value: Option<str> }
+
+fn page_size(s: State) -> u64 { std.num.clamp<u64>(s.prefs.page, 20, 5000) }
+
+fn by_pages(s: State) -> bool { s.prefs.paging == "pages" }
+
+fn spot_of(s: State) -> str {
+    let out = "${match s.table { .Some(i) => "${s.has.objects[i].schema}\n${s.has.objects[i].name}", .None => "" }}\n${s.filtered}"
+    for (name, down) in s.sorts { out.push("\n$name $down") }
+    out
+}
+
+/// Where the loaded rows stand, which is at the start when the filter or the order is another one by now.
+fn spot_now(s: State) -> Spot {
+    let of = spot_of(s)
+    if s.spot.of == of { s.spot.clone() } else { Spot { of } }
+}
+
+/// The columns rows are ordered by, and which of them go down. `up` turns all of them around.
+fn ways(s: State, up: bool) -> Vec<(str, bool)> needs { bloodql.db.Engines } {
+    let out: Vec<(str, bool)> = []
+    let had: Vec<str> = []
+    let last = false
+    for (name, down) in s.sorts {
+        if hides_name(s, name) { continue }
+        had.push(name.clone())
+        last = down
+        out.push((name.clone(), down != up))
+    }
+    // The key goes the way of the last sort, so one index can serve all of it.
+    for f in s.fields { if f.primary && !std.Vec.contains(had, f.name) && !hides_name(s, f.name) { out.push((f.name.clone(), last != up)) } }
+    out
+}
+
+/// Whether a value of this column, sent as text, finds its exact place in the order again.
+fn finds_place(kind: bloodql.db.Kind, f: bloodql.catalog.Field) -> bool {
+    let k = std.text.lower(f.kind)
+    let whole = std.text.contains(k, "int")
+    if f.nullable && !(kind == .Sqlite && f.primary && k == "integer") { return false }
+    match kind {
+        .Postgres => !std.text.ends_with(k, "[]") && !std.text.contains(k, "json")
+        .MySql => {
+            if whole { return true }
+            for one in ["decimal", "date", "time", "char", "varchar", "year"] { if std.text.starts_with(k, one) { return true } }
+            false
+        }
+        .Sqlite => {
+            if whole { return true }
+            for one in ["text", "char", "varchar", "date", "clob"] { if std.text.contains(k, one) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// The values to go on from, after the last loaded row or before the first. Empty when only counting finds the place.
+fn edge(s: State, last: bool) -> Vec<Edge> needs { bloodql.db.Engines } {
+    let out: Vec<Edge> = []
+    let kind = kind_of(s)
+    if s.grid.rows == 0 { return out }
+    let keyed = false
+    for f in s.fields { if f.primary { if hides_name(s, f.name) { return out }; keyed = true } }
+    if !keyed { return out }
+    let all = ways(s, false)
+    let row = if last { s.grid.rows - 1 } else { 0 }
+    for (name, down) in all {
+        // One comparison covers all of them only when they go the same way.
+        if down != all[0].1 { return [] }
+        let field: Option<bloodql.catalog.Field> = .None
+        for f in s.fields { if f.name == name { field = .Some(f.clone()) } }
+        let .Some(f) = field else { return [] }
+        if !finds_place(kind, f) || rule_for(s, f) is .Some(_) { return [] }
+        let at: Option<u64> = .None
+        for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == name { at = .Some(i) } }
+        let .Some(i) = at else { return [] }
+        if is_start(s, row, i) { return [] }
+        let value = bloodql.db.cell(s.grid.handle, row, i)
+        if value is .None { return [] }
+        out.push(Edge { name: name.clone(), value })
+    }
+    out
+}
+
+/// The condition for the rows behind an edge.
+fn behind(s: State, all: [Edge], up: bool, mut values: Vec<Option<str>>) -> str needs { bloodql.db.Engines } {
+    let kind = kind_of(s)
+    let from = if kind == .Sqlite { "" } else { "${open_path(s)}." }
+    let sign = if ways(s, up)[0].1 { "<" } else { ">" }
+    let names = ""
+    let marks = ""
+    // MySQL uses an index for the first column alone, and not for a comparison of several.
+    let first = if kind == .MySql && all.len() > 1 { "$from${bloodql.catalog.name_in(kind, all[0].name)} $sign= ${bloodql.edits.place(mut values, kind, all[0].value.clone())} and " } else { "" }
+    for one in all {
+        if names != "" { names.push(", "); marks.push(", ") }
+        names.push("$from${bloodql.catalog.name_in(kind, one.name)}")
+        marks.push(bloodql.edits.place(mut values, kind, one.value.clone()))
+    }
+    if all.len() == 1 { "$names $sign $marks" } else { "$first($names) $sign ($marks)" }
+}
+
+/// Asks for a page. What is there stays on screen until it comes.
+fn turn(mut s: State, spot: Spot, up: bool, land: Land, skip: u64, after: Vec<Edge>, most: u64) needs { bloodql.db.Engines } {
+    if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
+    if s.wants_count != 0 { bloodql.db.Engines.cancel(s.session, s.wants_count); s.wants_count = 0 }
+    stop_more(mut s)
+    forget_full(mut s)
+    s.problem = ""
+    s.span = .None
+    let work = page_statement(s, skip, after, most, up)
+    s.turning = .Some(PageTurn { spot: spot.clone(), up, land })
+    s.wants_rows = ask(mut s, move work, most)
+}
+
+/// A page behind the last row leads to the last one, and what was there stays until it comes.
+fn past_the_end(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    let .Some(t) = s.turning.clone() else { return false }
+    if done.status != .Ok || done.rows > 0 || t.up || t.spot.back || t.spot.from == 0 { return false }
+    s.turning = .None
+    tell(mut s, "There are fewer rows than that")
+    last_page(mut s)
+    true
+}
+
+/// The rows of a page are here, already in `s.grid`. `cut` says that the database had more of them.
+fn turned(mut s: State, cut: bool) needs { bloodql.db.Engines } {
+    let .Some(t) = s.turning.clone() else { return }
+    s.turning = .None
+    s.spot = t.spot.clone()
+    s.grid.more = if t.spot.back { t.spot.from > 0 } else if t.up { true } else { cut }
+    // Coming from the end, the first row of the table was reached.
+    if t.up && !cut { s.spot = Spot { of: t.spot.of.clone() } }
+    match t.land {
+        .Stay => ()
+        .Top => { s.at = 0; s.selected = 0 }
+        .Bottom => { s.at = std.i64.MAX / 2; s.selected = if s.grid.rows == 0 { 0 } else { s.grid.rows - 1 } }
+        .Row(k) => { s.selected = std.num.min<u64>(k, if s.grid.rows == 0 { 0 } else { s.grid.rows - 1 }); center_row(mut s) }
+    }
+}
+
+fn center_row(mut s: State) needs { bloodql.db.Engines } {
+    let high = table_height(s.win.h - sift_height(s))
+    s.at = bloodql.scroll.clamp(bloodql.scroll.units(s.selected.to_f32() * bloodql.scroll.ROW_H - high / 2.0), total(s), high)
+}
+
+fn last_page(mut s: State) needs { bloodql.db.Engines } {
+    let of = spot_of(s)
+    if ways(s, true).len() > 0 { turn(mut s, Spot { back: true, of }, true, .Bottom, 0, [], page_size(s)); return }
+    // Without an order there is no other end to begin at, so here the rows are counted.
+    if s.wants_count != 0 { return }
+    let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
+    s.wants_count = ask(mut s, bloodql.db.Statement.of("select count(*) from ${open_path(s)}$only"), 1)
+    s.count_of = move of
+}
+
+fn rows_counted(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    s.wants_count = 0
+    if done.status != .Ok { if done.status != .Stopped { s.note = done.failure.message.clone() }; return }
+    if s.count_of != spot_of(s) { return }
+    let n = std.num.parse_u64(bloodql.db.cell(done.handle, 0, 0) ?? "0") catch { _ => 0 }
+    if n == 0 { return }
+    let size = page_size(s)
+    let from = (n - 1) / size * size
+    let of = spot_of(s)
+    turn(mut s, Spot { from, of }, false, .Bottom, from, [], size)
+}
+
+/// Whether there are rows before the loaded ones.
+fn has_before(s: State) -> bool { let at = spot_now(s); at.back || at.from > 0 }
+
+/// Whether going from page to page makes sense here at all.
+fn has_pages(s: State) -> bool { s.screen == .Data && s.grid.rows > 0 && (s.grid.more || has_before(s)) }
+
+fn page_do(mut s: State, move what: PageDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    match what {
+        .Ask => { s.jump = .Some(""); c.after(std.time.Duration { ns: 0 }, .Page(.Focus)); return }
+        .Typed(text) => { if s.jump is .Some(_) { s.jump = .Some(text.clone()) }; return }
+        .Leave => { s.jump = .None; c.after(std.time.Duration { ns: 0 }, .FocusTable); return }
+        .Focus => { c.focus(ui.key("root").child("app").child("main").child("content").child("table").child("foot").child("jump").child("text")); return }
+        .Go => { if page_go(mut s, .Go) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
+        _ => { let _ = page_go(mut s, move what) }
+    }
+}
+
+/// Goes to a page or a row, and says whether that was understood.
+fn page_go(mut s: State, move what: PageDo) -> bool needs { bloodql.db.Engines } {
+    if s.screen != .Data || s.table is .None || s.session == 0 || s.fields.len() == 0 || !commit(mut s) { return false }
+    let high = table_height(s.win.h - sift_height(s))
+    let see = bloodql.scroll.shown(bloodql.scroll.clamp(s.at, s.grid.rows, high), s.grid.rows, high)
+    let first = if see.top < 0.0 && see.first + 1 < s.grid.rows { see.first + 1 } else { see.first }
+    let size = page_size(s)
+    let at = spot_now(s)
+    let of = at.of.clone()
+    match what {
+        .First => if at.back || at.from > 0 { turn(mut s, Spot { of }, false, .Top, 0, [], size) } else { s.at = 0; s.selected = 0 }
+        .Last => if s.grid.more { last_page(mut s) } else { s.at = std.i64.MAX / 2; s.selected = std.num.max<u64>(s.grid.rows, 1) - 1 }
+        .Next => {
+            let to = (first / size + 1) * size
+            if to < s.grid.rows && see.end < s.grid.rows { s.selected = to; s.at = bloodql.scroll.clamp(bloodql.scroll.units(to.to_f32() * bloodql.scroll.ROW_H), s.grid.rows, high); return true }
+            if !s.grid.more { s.at = std.i64.MAX / 2; s.selected = std.num.max<u64>(s.grid.rows, 1) - 1; return true }
+            let from_here = edge(s, true)
+            if at.back {
+                let k = std.num.min<u64>(size, at.from)
+                let left = at.from - k
+                if from_here.len() > 0 { turn(mut s, Spot { from: left, back: true, of }, false, .Top, 0, from_here, k) } else { turn(mut s, Spot { from: left, back: true, of }, true, .Top, left, [], k) }
+            } else {
+                let from = at.from + s.grid.rows
+                turn(mut s, Spot { from, of }, false, .Top, from, from_here, size)
+            }
+        }
+        .Before => {
+            if first >= size { let to = (first / size - 1) * size; s.selected = to; s.at = bloodql.scroll.units(to.to_f32() * bloodql.scroll.ROW_H); return true }
+            if !at.back && at.from == 0 { s.at = 0; s.selected = 0; return true }
+            let from_here = edge(s, false)
+            if at.back {
+                let from = at.from + s.grid.rows
+                turn(mut s, Spot { from, back: true, of }, true, .Top, if from_here.len() > 0 { 0 } else { from }, from_here, size)
+            } else if at.from <= size {
+                if at.from > 0 { turn(mut s, Spot { of }, false, .Top, 0, [], size) }
+            } else {
+                let from = at.from - size
+                if from_here.len() > 0 { turn(mut s, Spot { from, of }, true, .Top, 0, from_here, size) } else { turn(mut s, Spot { from, of }, false, .Top, from, [], size) }
+            }
+        }
+        .Go => {
+            let .Some(text) = s.jump.clone() else { return false }
+            let digits = ""
+            for i in 0..text.len() { let b = text.byte(i); if b >= '0' && b <= '9' { digits.push(text[i..i + 1]) } }
+            let n = std.num.parse_u64(digits) catch { _ => { tell(mut s, "Type a number"); return false } }
+            n = std.num.clamp<u64>(n, 1, 1_000_000_000_000)
+            s.jump = .None
+            if by_pages(s) { let from = (n - 1) * size; turn(mut s, Spot { from, of }, false, .Top, from, [], size) } else { go_row(mut s, n) }
+        }
+        _ => ()
+    }
+    true
+}
+
+/// Selects a row counted from the start of the table. One that is here already is only scrolled to.
+fn go_row(mut s: State, n: u64) needs { bloodql.db.Engines } {
+    let at = spot_now(s)
+    if !at.back && n > at.from && n <= at.from + s.grid.rows { s.selected = n - 1 - at.from; center_row(mut s); return }
+    let size = page_size(s)
+    let from = (std.num.max<u64>(n, 1) - 1) / size * size
+    turn(mut s, Spot { from, of: at.of.clone() }, false, .Row(std.num.max<u64>(n, 1) - 1 - from), from, [], size)
+}
+
+/// Which rows are on screen, in words.
+fn range_words(at: Spot, first: u64, last: u64, rows: u64, more: bool, tight: bool, about: Option<u64>) -> str {
+    if at.back { return "${bloodql.data.grouped(at.from + rows + 1 - first)} to ${bloodql.data.grouped(at.from + rows + 1 - last)} from the end" }
+    let out = "${bloodql.data.grouped(at.from + first)} to ${bloodql.data.grouped(at.from + last)}"
+    if tight { return out }
+    if at.from == 0 && more { return "$out of ${bloodql.data.grouped(rows)} loaded" }
+    if !more { return "$out of ${bloodql.data.grouped(at.from + rows)}" }
+    match about { .Some(k) => if k > at.from + rows { "$out of about ${bloodql.data.grouped(k)}" } else { out }, .None => out }
+}
+
+/// The rows on screen in words, which open a field to go to another one, and the arrows beside it.
+fn foot_range(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, first: u64, last: u64, rows: u64, tight: bool, dim: ui.StyleId) {
+    if s.screen != .Data { line_hug(mut v, "range", "${bloodql.data.grouped(first)} to ${bloodql.data.grouped(last)}${if tight { "" } else { " of ${bloodql.data.grouped(rows)}" }}", dim); return }
+    // First and always in the same place, so clicking on hits the same arrow again.
+    if has_pages(s) || s.jump is .Some(_) { pager(s, t, mut v); v.spacer("after-pager", fixed(6.0), fixed(1.0)) }
+    if s.jump is .Some(text) {
+        let field = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+        let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if text == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
+        v.row("jump", ui.Box { w: fixed(136.0), h: fixed(26.0), align: .Center, style: field }) { mut v =>
+            v.field("text", if by_pages(s) { "Go to page" } else { "Go to row" }, text, ui.FieldSpec { h: fixed(24.0), style: typed }) { move text => .Page(.Typed(move text)) }
+            v.on_key(.Enter, ui.Mods {}, .Page(.Go))
+            v.on_key(.Escape, ui.Mods {}, .Page(.Leave))
+        }
+        return
+    }
+    let at = spot_now(s)
+    let about: Option<u64> = if s.filtered != "" { .None } else { match s.table { .Some(i) => s.has.objects[i].rows, .None => .None } }
+    let words = range_words(at, first, last, rows, s.grid.more, tight || by_pages(s), about)
+    let size = page_size(s)
+    if by_pages(s) && !at.back && has_pages(s) && !tight { words = "Page ${bloodql.data.grouped(at.from / size + 1)}, $words" }
+    if !has_pages(s) { line_hug(mut v, "range", words, dim); return }
+    let quiet = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(7.0, 0.0) })
+    v.row("range", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: quiet }) { mut v =>
+        v.on_click(.Page(.Ask))
+        v.text("text", words, dim)
+    }
+}
+
+priv fn line_hug(mut v: ui.View<Msg>, key: str, words: str, look: ui.StyleId) { v.text(key, words, look) }
+
+/// The four arrows.
+fn pager(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
+    let still = v.style(ui.Style { radius: 5.0 })
+    let up = has_before(s) || s.at > 0
+    let down = s.grid.more || s.at < bloodql.scroll.clamp(std.i64.MAX / 2, s.grid.rows, table_height(s.win.h - sift_height(s)))
+    v.row("pager", ui.Box { w: .Hug, align: .Center, gap: 1.0 }) { mut v =>
+        page_button(mut v, if up { look } else { still }, "first", .First, if up { t.mid } else { t.edge }, if up { .Some(.First) } else { .None })
+        page_button(mut v, if up { look } else { still }, "before", .Left, if up { t.mid } else { t.edge }, if up { .Some(.Before) } else { .None })
+        page_button(mut v, if down { look } else { still }, "next", .Right, if down { t.mid } else { t.edge }, if down { .Some(.Next) } else { .None })
+        page_button(mut v, if down { look } else { still }, "last", .Last, if down { t.mid } else { t.edge }, if down { .Some(.Last) } else { .None })
+    }
+}
+
+priv fn page_button(mut v: ui.View<Msg>, look: ui.StyleId, key: str, icon: bloodql.icons.Icon, color: ui.Color, does: Option<PageDo>) {
+    v.row(key, ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        if does is .Some(d) { v.on_click(.Page(d.clone())) }
+        bloodql.icons.draw(mut v, "icon", icon, 14.0, color)
+    }
+}
+
+test "PAGE-04 the words for the rows on screen say from which end they are counted" {
+    let head = Spot {}
+    assert range_words(head, 1, 22, 200, true, false, .Some(5000)) == "1 to 22 of 200 loaded"
+    assert range_words(head, 1, 22, 120, false, false, .None) == "1 to 22 of 120"
+    let far = Spot { from: 1_000_000 }
+    assert range_words(far, 1, 22, 200, true, false, .Some(10_000_000)) == "1,000,001 to 1,000,022 of about 10,000,000"
+    assert range_words(far, 1, 22, 200, true, false, .Some(900)) == "1,000,001 to 1,000,022" && range_words(far, 1, 22, 200, false, false, .None) == "1,000,001 to 1,000,022 of 1,000,200"
+    let end = Spot { back: true }
+    assert range_words(end, 179, 200, 200, false, false, .None) == "22 to 1 from the end" && range_words(Spot { from: 200, back: true }, 1, 22, 200, true, true, .None) == "400 to 379 from the end"
+}
+
+test "PAGE-05 only columns whose order a text finds again are gone on from" {
+    let f = bloodql.catalog.Field { name: "a", kind: "bigint", nullable: false, primary: false, link: "" }
+    for (kind, of, want) in [(bloodql.db.Kind.Postgres, "bigint", true), (.Postgres, "timestamp with time zone", true), (.Postgres, "text[]", false), (.Postgres, "jsonb", false), (.MySql, "int unsigned", true), (.MySql, "double", false), (.MySql, "varchar(40)", true), (.MySql, "bit(8)", false), (.Sqlite, "INTEGER", true), (.Sqlite, "REAL", false), (.Sqlite, "", false), (.ClickHouse, "UInt64", false)] {
+        f.kind = of.clone()
+        f.nullable = false
+        assert "$of ${finds_place(kind, f)}" == "$of $want"
+        f.nullable = true
+        assert !finds_place(kind, f)
+    }
+    // SQLite calls its row number nullable, and it never is.
+    assert finds_place(.Sqlite, bloodql.catalog.Field { name: "id", kind: "INTEGER", nullable: true, primary: true, link: "" })
+}

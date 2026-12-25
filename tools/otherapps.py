@@ -47,3 +47,37 @@ def fill(home, port, password):
     """)
     own.commit()
     own.close()
+    fill_dbx(f"{home}/.local/share/com.dbx.app/dbx.db", dbx(home))
+
+
+def dbx(home):
+    """Connections of DBX, the way it writes them down."""
+    usual = {"password": "", "color": "", "ssl": False, "connect_timeout_secs": 10, "query_timeout_secs": 30}
+    return {
+        "connections": [
+            {**usual, "id": "d1", "name": "Warehouse", "db_type": "postgres", "host": "warehouse.example.com", "port": 5432, "username": "ana", "database": "stock", "read_only": True,
+             "transport_layers": [{"type": "ssh", "profile_id": "t1", "enabled": True}]},
+            {**usual, "id": "d2", "name": "Events", "db_type": "clickhouse", "host": "events.example.com", "port": 8443, "username": "default", "database": None, "ssl": True, "ca_cert_path": "/etc/ca.pem"},
+            {**usual, "id": "d3", "name": "Diary", "db_type": "sqlite", "host": f"{home}/diary.db", "port": 0, "username": "", "database": None},
+            {**usual, "id": "d4", "name": "Sessions", "db_type": "redis", "host": "localhost", "port": 6379, "username": ""},
+        ],
+        "tunnelProfiles": [{"type": "ssh", "id": "t1", "name": "Office", "enabled": True, "host": "hop.example.com", "port": 2222, "user": "op", "key_path": "/k/id"}],
+        "layout": {"groups": [{"id": "g1", "name": "Work", "collapsed": False}, {"id": "g2", "name": "Data", "collapsed": True}],
+                   "order": [{"type": "group", "id": "g1", "children": [{"type": "connection", "id": "d1"}, {"type": "group", "id": "g2", "children": [{"type": "connection", "id": "d2"}]}]}, {"type": "connection", "id": "d3"}]},
+    }
+
+
+def fill_dbx(path, what, old=False):
+    """The database of DBX itself. An older one has no shared tunnels and no folders."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    own = sqlite3.connect(path)
+    own.execute("create table connections (id text primary key, config_json text not null)")
+    own.execute("create table connection_secrets (connection_id text not null, key text not null, secret text not null, secret_enc text, primary key (connection_id, key))")
+    own.executemany("insert into connections values (?, ?)", [(one["id"], json.dumps(one)) for one in what["connections"]])
+    if not old:
+        own.execute("create table tunnel_profiles (id text primary key, config_json text not null)")
+        own.execute("create table sidebar_layout (id integer primary key check (id = 1), layout_json text not null)")
+        own.executemany("insert into tunnel_profiles values (?, ?)", [(one["id"], json.dumps(one)) for one in what["tunnelProfiles"]])
+        own.execute("insert into sidebar_layout values (1, ?)", [json.dumps(what["layout"])])
+    own.commit()
+    own.close()

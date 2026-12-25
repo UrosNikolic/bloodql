@@ -3,10 +3,10 @@
 namespace bloodql.others
 
 @derive(Copy, Eq, Show)
-pub enum App { BloodQL, TablePlus, DBeaver, DataGrip, PgAdmin, Service, PassFile, Env }
+pub enum App { BloodQL, TablePlus, DBeaver, DataGrip, PgAdmin, Dbx, Service, PassFile, Env }
 
 pub fn App.name(a: App) -> str {
-    match a { .BloodQL => "BloodQL", .TablePlus => "TablePlus", .DBeaver => "DBeaver", .DataGrip => "DataGrip", .PgAdmin => "pgAdmin", .Service => "pg_service.conf", .PassFile => ".pgpass", .Env => ".env" }
+    match a { .BloodQL => "BloodQL", .TablePlus => "TablePlus", .DBeaver => "DBeaver", .DataGrip => "DataGrip", .PgAdmin => "pgAdmin", .Dbx => "DBX", .Service => "pg_service.conf", .PassFile => ".pgpass", .Env => ".env" }
 }
 
 /// One connection that was found, or one that this app cannot use and why.
@@ -331,9 +331,114 @@ pub fn from_pgadmin_rows(names: [str], rows: [Vec<str>]) -> Vec<Found> {
     out
 }
 
+/// Asks the database in which DBX keeps its connections for what an export of them would hold. The passwords stay locked
+/// in there, so they are typed once more.
+pub const DBX_SQL: str = "select json_object('connections', json((select json_group_array(json(config_json)) from (select config_json from connections where json_valid(config_json) order by rowid))), 'tunnelProfiles', json((select json_group_array(json(config_json)) from tunnel_profiles where json_valid(config_json))), 'layout', json((select layout_json from sidebar_layout where json_valid(layout_json))))"
+
+/// The same from an older DBX, which has no folders and no tunnels to share.
+pub const DBX_OLD_SQL: str = "select json_object('connections', json((select json_group_array(json(config_json)) from (select config_json from connections where json_valid(config_json) order by rowid))))"
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v { .List { items } => { for i in 0..items.len() { out.push(items[i].clone()) } }, _ => () }
+    out
+}
+
+/// The name of the folder that holds this connection. A folder in another one keeps its own name.
+priv fn dbx_folder(layout: std.json.Value, order: [std.json.Value], id: str, deep: u64) -> str {
+    if deep > 20 { return "" }
+    for one in order {
+        if field(one, "type") != "group" { continue }
+        let children = items_of(inner(one, "children"))
+        let has = false
+        for c in children { if field(c, "type") == "connection" && field(c, "id") == id { has = true } }
+        for c in items_of(inner(one, "connectionIds")) { match c { .Str { value } => { if value == id { has = true } }, _ => () } }
+        if has { for g in items_of(inner(layout, "groups")) { if field(g, "id") == field(one, "id") { return field(g, "name") } } }
+        let below = dbx_folder(layout, children, id, deep + 1)
+        if below != "" { return below }
+    }
+    ""
+}
+
+/// How a link of DBX says to encrypt, where it does.
+priv fn dbx_mode(params: str) -> str {
+    for part in std.text.split(params, "&") {
+        let equal = std.text.find(part, "=") catch { _ => continue }
+        let name = std.text.replace(std.text.lower(std.text.trim(part[0..equal])), "?", "")
+        if name == "sslmode" || name == "ssl-mode" { return part[equal + 1..part.len()].clone() }
+    }
+    ""
+}
+
+/// The connections of DBX, as it exports them.
+pub fn from_dbx(text: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let doc = std.json.Value.parse(text) catch { _ => return out }
+    let shared = items_of(inner(doc, "tunnelProfiles"))
+    let layout = inner(doc, "layout")
+    let order = items_of(inner(layout, "order"))
+    // Older exports are only the list.
+    let list = items_of(doc)
+    if list.len() == 0 { list = items_of(inner(doc, "connections")) }
+    for one in list {
+        let word = field(one, "db_type")
+        if word == "" { continue }
+        let c = bloodql.connection.Connection { name: field(one, "name"), folder: dbx_folder(layout, order, field(one, "id"), 0) }
+        let known: Option<bloodql.db.Kind> = match word { "postgres" => .Some(.Postgres), "mysql" => .Some(.MySql), "clickhouse" => .Some(.ClickHouse), "sqlite" => .Some(.Sqlite), _ => .None }
+        let .Some(kind) = known else {
+            out.push(Found { c: move c, app: .Dbx, cannot: written(word) })
+            continue
+        }
+        c.kind = kind
+        if kind == .Sqlite {
+            // The path stands where others have the server.
+            c.file = field(one, "host")
+            c.tls = .Off
+        } else {
+            c.host = field(one, "host")
+            c.port = field(one, "port")
+            c.database = field(one, "database")
+            c.user = field(one, "username")
+            let on = is_on(one, "ssl")
+            // For ClickHouse this says which of its two ports it is.
+            c.tls = tls_of(dbx_mode(field(one, "url_params")), if on { .Required } else if kind == .ClickHouse { .Off } else { usual_tls(c.host) })
+            if on {
+                c.ca = field(one, "ca_cert_path")
+                c.certificate = field(one, "client_cert_path")
+                c.key = field(one, "client_key_path")
+            }
+        }
+        let cannot = ""
+        let ways = 0u64
+        for way in items_of(inner(one, "transport_layers")) {
+            if field(way, "enabled") == "false" { continue }
+            let w = way.clone()
+            // Several connections may share one.
+            if field(way, "profile_id") != "" { for s in shared { if field(s, "id") == field(way, "profile_id") { w = s.clone() } } }
+            ways += 1
+            match field(w, "type") {
+                "ssh" => {
+                    c.ssh = way_in(field(w, "user"), field(w, "host"), field(w, "port"))
+                    c.ssh_key = field(w, "key_path")
+                }
+                "proxy" => {
+                    let user = field(w, "username")
+                    c.proxy = "${if field(w, "proxy_type") == "http" { "http" } else { "socks5" }}://${if user == "" { "" } else { "$user@" }}${field(w, "host")}:${field(w, "port")}"
+                }
+                _ => cannot = "An HTTP tunnel"
+            }
+        }
+        if ways > 1 { cannot = "More than one tunnel" }
+        careful(mut c, is_on(one, "read_only"))
+        out.push(Found { c: move c, app: .Dbx, password: field(one, "password"), cannot })
+    }
+    out
+}
+
 /// Where the apps keep their files, below the home folder. Those of both systems are tried, as only one can be there.
 pub const TABLEPLUS: [str; 3] = [".tableplus/settings/connections.json", "Library/Application Support/com.tinyapp.TablePlus/Data/Connections.plist", "Library/Application Support/com.tinyapp.TablePlus-setapp/Data/Connections.plist"]
 pub const DBEAVER: [str; 4] = [".local/share", "Library", "snap/dbeaver-ce/current/.local/share", ".var/app/io.dbeaver.DBeaverCommunity/data"]
+pub const DBX: [str; 2] = [".local/share/com.dbx.app/dbx.db", "Library/Application Support/com.dbx.app/dbx.db"]
 pub const JETBRAINS: [str; 2] = [".config", "Library/Application Support"]
 
 /// One element of an XML file, with what is directly in it.

@@ -2,6 +2,9 @@
 /// and a person ticks what to add.
 namespace bloodql
 
+/// A database of another app. When it does not know the question, it is asked the older one.
+pub struct OtherDb { app: bloodql.others.App, path: str, session: u64 = 0, older: bool = false }
+
 pub struct Gathered { f: bloodql.others.Found, on: bool = false, here: bool = false }
 
 pub struct Gather {
@@ -12,9 +15,8 @@ pub struct Gather {
     path: str = ""
     said: str = ""
     bad: bool = false
-    /// pgAdmin keeps its servers in a database of its own, which answers a little later.
-    session: u64 = 0
-    wants: u64 = 0
+    /// Apps that keep them in a database of their own, which answers a little later.
+    asks: Vec<OtherDb> = []
 }
 
 @derive(Copy, Eq)
@@ -73,6 +75,59 @@ pub fn gathered_from(home: str) -> Vec<bloodql.others.Found> needs { std.sys.Fs 
     out
 }
 
+/// The databases of other apps in one home folder.
+fn places_to_ask(home: str) -> Vec<OtherDb> needs { std.sys.Fs } {
+    let out: Vec<OtherDb> = []
+    for (app, path) in [(bloodql.others.App.PgAdmin, ".pgadmin/pgadmin4.db"), (.Dbx, bloodql.others.DBX[0]), (.Dbx, bloodql.others.DBX[1])] {
+        if std.sys.Fs.exists("$home/$path") catch { _ => false } { out.push(OtherDb { app, path: "$home/$path" }) }
+    }
+    out
+}
+
+/// Which app keeps its connections in a file with this name.
+fn asked_of(path: str) -> Option<bloodql.others.App> { match last_part(path) { "pgadmin4.db" => .Some(.PgAdmin), "dbx.db" => .Some(.Dbx), _ => .None } }
+
+/// Puts the question to it. Nothing is ever written there.
+fn put_question(mut a: OtherDb) needs { bloodql.db.Engines } {
+    if a.session == 0 {
+        let link = std.text.replace(std.text.replace(std.text.replace(a.path, "%", "%25"), "?", "%3f"), "#", "%23")
+        a.session = bloodql.db.Engines.open(bloodql.db.Kind.Sqlite.number(), "file:$link?mode=ro", "", "", "", "")
+    }
+    let sql = if a.app == .PgAdmin { "select * from server" } else if a.older { bloodql.others.DBX_OLD_SQL } else { bloodql.others.DBX_SQL }
+    let _ = bloodql.db.run(a.session, 1, .Whole, 1000, [bloodql.db.Statement.of(sql)])
+}
+
+fn answered(a: OtherDb, done: bloodql.db.Outcome) -> Vec<bloodql.others.Found> needs { bloodql.db.Engines } {
+    if done.failure.message != "" { return [] }
+    if a.app == .Dbx { return bloodql.others.from_dbx(bloodql.db.cell(done.handle, 0, 0) ?? "") }
+    let names: Vec<str> = []
+    for one in done.columns { names.push(one.name.clone()) }
+    let rows: Vec<Vec<str>> = []
+    for r in 0..done.rows { let row: Vec<str> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i) ?? "") }; rows.push(move row) }
+    bloodql.others.from_pgadmin_rows(names, rows)
+}
+
+/// The same for an agent, which waits for it.
+pub fn asked_now(home: str, path: str) -> Vec<bloodql.others.Found> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let out: Vec<bloodql.others.Found> = []
+    let list: Vec<OtherDb> = []
+    if path == "" { list = places_to_ask(home) } else if asked_of(path) is .Some(app) { list.push(OtherDb { app, path: path.clone() }) }
+    for one in list {
+        let a = one.clone()
+        loop {
+            put_question(mut a)
+            let done = bloodql.db.wait_for(a.session, 1, 5000)
+            let again = done.failure.message != "" && a.app == .Dbx && !a.older
+            for f in answered(a, done) { out.push(f.clone()) }
+            bloodql.db.Engines.free(done.handle)
+            if !again { break }
+            a.older = true
+        }
+        bloodql.db.Engines.close(a.session)
+    }
+    out
+}
+
 /// Everything in one file, or in the files of a project that usually name its databases.
 pub fn gathered_in(path: str, home: str) -> Vec<bloodql.others.Found> needs { std.sys.Fs } {
     let is = std.sys.Fs.stat(path) catch { _ => return [] }
@@ -94,7 +149,8 @@ pub fn gathered_in(path: str, home: str) -> Vec<bloodql.others.Found> needs { st
     if std.text.contains(text, "ConnectionName") { return bloodql.others.from_tableplus(text) }
     let start = std.text.trim(text)
     if std.text.starts_with(start, "{") && std.text.contains(start, "\"db-driver\"") { return bloodql.others.from_tableplus(start) }
-    if std.text.starts_with(start, "{") { return if std.text.contains(start, "\"Servers\"") { bloodql.others.from_pgadmin(start) } else { bloodql.others.from_dbeaver(start) } }
+    if std.text.starts_with(start, "[") && std.text.contains(start, "\"db_type\"") { return bloodql.others.from_dbx(start) }
+    if std.text.starts_with(start, "{") { return if std.text.contains(start, "\"Servers\"") { bloodql.others.from_pgadmin(start) } else if std.text.contains(start, "\"db_type\"") { bloodql.others.from_dbx(start) } else { bloodql.others.from_dbeaver(start) } }
     if std.text.contains(name, "pgpass") { return bloodql.others.from_passes(text) }
     let services = bloodql.others.from_services(text)
     if services.len() > 0 { return services }
@@ -148,39 +204,42 @@ fn gather_open(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     hang_up_gather(mut s)
     let g = Gather {}
     let _ = gather_more(mut g, s.connections, gathered_from(s.home))
-    let own = "${s.home}/.pgadmin/pgadmin4.db"
-    if std.sys.Fs.exists(own) catch { _ => false } {
-        let link = std.text.replace(std.text.replace(std.text.replace(own, "%", "%25"), "?", "%3f"), "#", "%23")
-        g.session = bloodql.db.Engines.open(bloodql.db.Kind.Sqlite.number(), "file:$link?mode=ro", "", "", "", "")
-        s.tickets += 1
-        g.wants = s.tickets
-        let _ = bloodql.db.run(g.session, g.wants, .Whole, 1000, [bloodql.db.Statement.of("select * from server")])
-    }
+    g.asks = places_to_ask(s.home)
+    for i in 0..g.asks.len() { put_question(mut g.asks[i]) }
     s.sheet = false
     s.pop = .None
     s.gather = .Some(move g)
 }
 
 fn hang_up_gather(mut s: State) needs { bloodql.db.Engines } {
-    if s.gather is .Some(g) { if g.session != 0 { bloodql.db.Engines.close(g.session) } }
+    if s.gather is .Some(g) { for a in g.asks { bloodql.db.Engines.close(a.session) } }
     s.gather = .None
 }
 
-/// Takes the servers of pgAdmin, if this answer has them.
+/// Takes what the database of another app knows, if this answer comes from one.
 fn gather_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
     let .Some(old) = s.gather else { return false }
-    if old.session == 0 || old.session != done.session { return false }
+    let from: Option<u64> = .None
+    for i in 0..old.asks.len() { if old.asks[i].session == done.session { from = .Some(i) } }
+    let .Some(i) = from else { return false }
     let g = old.clone()
-    if done.failure.message == "" {
-        let names: Vec<str> = []
-        for one in done.columns { names.push(one.name.clone()) }
-        let rows: Vec<Vec<str>> = []
-        for r in 0..done.rows { let row: Vec<str> = []; for i in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, r, i) ?? "") }; rows.push(move row) }
-        let _ = gather_more(mut g, s.connections, bloodql.others.from_pgadmin_rows(names, rows))
+    if done.failure.message != "" && g.asks[i].app == .Dbx && !g.asks[i].older {
+        g.asks[i].older = true
+        put_question(mut g.asks[i])
+        s.gather = .Some(move g)
+        return true
     }
-    bloodql.db.Engines.close(g.session)
-    g.session = 0
-    g.wants = 0
+    let a = g.asks[i].clone()
+    let rest: Vec<OtherDb> = []
+    for j in 0..g.asks.len() { if j != i { rest.push(g.asks[j].clone()) } }
+    g.asks = move rest
+    let new = gather_more(mut g, s.connections, answered(a, done))
+    bloodql.db.Engines.close(a.session)
+    if a.path == whole_path(s, std.text.trim(g.path)) {
+        g.said = if done.failure.message != "" { "${a.app.name()} could not be read. ${done.failure.message}" } else if new == 0 { "Everything ${a.app.name()} has is in the list already." } else { "" }
+        g.bad = done.failure.message != ""
+        if new > 0 { g.path = "" }
+    }
     s.gather = .Some(move g)
     true
 }
@@ -218,10 +277,19 @@ fn gather_step(mut s: State, step: GatherStep, mut c: ui.Cmds<Msg>) needs { bloo
 }
 
 /// Reads the file or folder that is typed.
-priv fn gather_file(s: State, mut g: Gather) needs { std.sys.Fs } {
+priv fn gather_file(s: State, mut g: Gather) needs { bloodql.db.Engines, std.sys.Fs } {
     let path = whole_path(s, std.text.trim(g.path))
     g.bad = true
     if !(std.sys.Fs.exists(path) catch { _ => false }) { g.said = "There is nothing at ${bloodql.board.fit(g.path, 440.0, 13.0, 1)}."; return }
+    if asked_of(path) is .Some(app) {
+        let a = OtherDb { app, path: path.clone() }
+        put_question(mut a)
+        g.asks.push(move a)
+        g.bad = false
+        g.said = ""
+        return
+    }
+    if std.text.contains(text_at(path), "\"dbx-encrypted\"") { g.said = "DBX locked this file. Choose plain text when you export it."; return }
     let found = gathered_in(path, s.home)
     if found.len() == 0 { g.said = "No connections were found in ${bloodql.board.fit(last_part(path), 380.0, 13.0, 1)}."; return }
     let before = 0u64
@@ -309,5 +377,32 @@ test "OTHERS-14 the same database twice is one line, and what is saved already c
         let big = Gather {}
         assert gather_more(mut big, [], all) == 5000
         assert std.sys.Clock.now() - from < 100_000_000
+    }
+}
+
+test "OTHERS-16 the database of DBX is read where it lies, a new one and an older one, and pgAdmin's for an agent" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql dbx?")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let make = "$dir/.local/share/com.dbx.app"
+        for part in ["$dir/.local", "$dir/.local/share", make.clone()] { std.sys.Fs.create_dir_mode(part, 0o700)? }
+        let one = "{\"id\":\"a\",\"name\":\"Shop\",\"db_type\":\"mysql\",\"host\":\"db.example.com\",\"port\":3306,\"username\":\"ana\"}"
+        std.sys.Fs.write_atomic("$make/dbx.db", "")?
+        for older in [true, false] {
+            let made = bloodql.db.Engines.open(1, "$make/dbx.db", "", "", "", "")
+            let list = if older { [bloodql.db.Statement.of("create table connections (id text primary key, config_json text not null)"), bloodql.db.Statement.of("insert into connections values ('a', '$one'), ('b', 'broken')"), bloodql.db.Statement.of("pragma user_version = 3")] } else { [bloodql.db.Statement.of("create table tunnel_profiles (id text primary key, config_json text not null)"), bloodql.db.Statement.of("create table sidebar_layout (id integer primary key, layout_json text not null)"), bloodql.db.Statement.of("insert into sidebar_layout values (1, '{\"groups\":[{\"id\":\"g\",\"name\":\"Work\"}],\"order\":[{\"type\":\"group\",\"id\":\"g\",\"connectionIds\":[\"a\"]}]}')")] }
+            assert bloodql.db.run(made, 1, .Whole, 10, list)
+            let done = bloodql.db.wait_for(made, 1, 5000)
+            assert done.failure.message == ""
+            bloodql.db.Engines.free(done.handle)
+            bloodql.db.Engines.close(made)
+            // By itself, and by the path somebody typed.
+            for path in ["", "$make/dbx.db"] {
+                let found = asked_now(dir, path)
+                assert found.len() == 1 && found[0].c.name == "Shop" && found[0].app == .Dbx
+                assert found[0].c.folder == (if older { "" } else { "Work" })
+            }
+        }
+        assert asked_now("$dir/nothing", "").len() == 0 && asked_now(dir, "$dir/other.db").len() == 0
     }
 }

@@ -118,7 +118,8 @@ fn open_first(mut s: State) needs { bloodql.db.Engines } {
     let first: Option<u64> = .None
     for i in 0..s.has.objects.len() {
         if s.has.objects[i].form == .Other { continue }
-        if first is .None || s.has.objects[i].name == s.first { first = .Some(i) }
+        if first is .None { first = .Some(i) }
+        if s.has.objects[i].name == s.first && (s.first_in == "" || s.has.objects[i].schema == s.first_in) { first = .Some(i) }
     }
     if first is .Some(i) {
         for heading in bloodql.catalog.way_to(s.has, s.flipped, s.has.objects[i]) { s.flipped.push(heading.clone()) }
@@ -725,7 +726,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .ReviewSql => s.review_sql = !s.review_sql
         .Undo { edit, part } => undo(mut s, edit, part)
         .UndoAll => {
-            if s.wants_save != 0 { return }
+            if saving(s) { return }
             let all = mine(s)
             for k in 0..all.len() { let _ = s.edits.remove(all[all.len() - 1 - k]) catch { _ => continue } }
             let shapes = shaped(s)
@@ -735,7 +736,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.selected >= total(s) { s.selected = 0 }
         }
         .Save => save(mut s)
-        .QuitNow => c.quit()
+        .QuitNow => if s.others { s.leaves = .All } else { c.quit() }
         .Resize { column, by, start, end } => {
             if column >= s.grid.widths.len() { return }
             if start {
@@ -803,7 +804,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .KeepShape => keep_draft(mut s)
         .CloseShape => { s.shape = .None; s.note = "" }
         .Gone { what, name } => mark_gone(mut s, what, name)
-        .UndoShape(i) => if s.wants_save == 0 && i < s.changes.len() {
+        .UndoShape(i) => if !saving(s) && i < s.changes.len() {
             let _ = s.changes.remove(i) catch { _ => return }
             s.save_problem = ""
             if waiting(s) == 0 { s.review = false }
@@ -1032,7 +1033,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Woke => {
             listen_in(mut s)
             hear_news(mut s)
-            { let link = bloodql.db.link_next(); if link != "" { link_came(mut s, link) } }
+            if s.front { let link = bloodql.db.link_next(); if link != "" { link_came(mut s, link) } }
             collect(mut s)
             pick_go_on(mut s, mut c)
             if sign_look(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusSign) }
@@ -1076,7 +1077,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.send is .Some(_) { s.send = .None; c.after(std.time.Duration { ns: 0 }, .FocusBack(s.screen != .Queries)); return }
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
             if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusBack(true)); return }
-            if s.wants_save != 0 { return }
+            if saving(s) { return }
             close_form(mut s)
             s.plan = .None
             s.sheet = false
@@ -1459,29 +1460,44 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.at != next { s.auto = 0 - s.auto }
         }
         .Quit => {
-            keep_query(mut s)
-            keep_board(mut s)
-            if !pay(mut s) && !s.quit_owing && !s.review {
-                s.quit_owing = true
-                s.renew.going = 0
-                s.note = "${owed_words(s)} could not be saved in ${s.folder}. Quit again and what you wrote is lost."
-                return
-            }
-            // An update can wait for work that goes on. Nobody has to give that up for it.
-            if jobs_going(s) > 0 && s.renew.going != 0 { s.renew.going = 0; tell(mut s, "Something is still being written. The new version waits until that is done."); return }
-            if jobs_going(s) > 0 && !s.quit_twice {
-                s.quit_twice = true
-                tell(mut s, unfinished(s))
-                return
-            }
-            end_jobs(s)
+            if !may_go(mut s, false) { return }
             // They are there again next time. A second window cannot promise that, so losing them takes a second answer.
-            if s.keeps && s.wants_save == 0 || s.edits.len() == 0 && s.changes.len() == 0 { c.quit(); return }
+            if s.keeps && s.wants_save == 0 || s.edits.len() == 0 && s.changes.len() == 0 { if s.others { s.leaves = .All } else { c.quit() }; return }
             s.editing = false
             s.review = true
             s.quitting = true
         }
+        .ShutWindow => {
+            // The last window is the app.
+            if !s.others { react(mut s, .Quit, mut c); return }
+            if s.wants_save != 0 { tell(mut s, "Saving. One moment."); return }
+            if may_go(mut s, true) { s.leaves = .Window }
+        }
+        .Window(does) => window_do(mut s, move does, mut c)
+        .Return(on) => { s.prefs.start = if on { "return" } else { "connections" }; keep_settings(mut s) }
     }
+}
+
+/// Everything that was typed is in its file, and nothing is being written any more. When that is not so, somebody has to
+/// ask twice.
+priv fn may_go(mut s: State, closing: bool) -> bool needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    keep_query(mut s)
+    keep_board(mut s)
+    if !pay(mut s) && !s.quit_owing && !s.review {
+        s.quit_owing = true
+        s.renew.going = 0
+        s.note = "${owed_words(s)} could not be saved in ${s.folder}. ${if closing { "Close the window" } else { "Quit" }} again and what you wrote is lost."
+        return false
+    }
+    // An update can wait for work that goes on. Nobody has to give that up for it.
+    if jobs_going(s) > 0 && s.renew.going != 0 { s.renew.going = 0; tell(mut s, "Something is still being written. The new version waits until that is done."); return false }
+    if jobs_going(s) > 0 && !s.quit_twice {
+        s.quit_twice = true
+        tell(mut s, if closing { std.text.replace(unfinished(s), "Quit again", "Close the window again") } else { unfinished(s) })
+        return false
+    }
+    end_jobs(s)
+    true
 }
 
 /// Gives the keyboard back to where it was.
@@ -1558,6 +1574,36 @@ priv fn renew_last(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     bloodql.db.Engines.again(s.renew.home, "--resume")
 }
 
+/// One window with everything that comes to it by itself. The names of the timers have its number in front, since all
+/// windows share them.
+fn declare(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    let n = s.place
+    sh.window_with(Win { n }, window_title(s), ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(s.born.w, s.born.h), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {}, close: .Ask }
+        motion: if s.prefs.motion { .Full } else { .Instant }
+        capacity: 2048
+    })
+    sh.on_change { info => .Sized { w: info.w, h: info.h, here: info.focused } }
+    sh.on_close(.ShutWindow)
+    // It rests after half a minute, so an idle window can sleep.
+    if (s.screen == .Queries && s.session != 0 || s.screen == .Boards && s.boards.coding || s.asker.typing) && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_) || s.plan is .Some(_)) {
+        let step = s.beat % 8
+        sh.every("$n caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
+    }
+    if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(wait) { sh.every("$n board ${s.boards.name} $wait", std.time.millis(wait.to_i64() * 1000), .BoardTime) } }
+    if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("$n busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
+    if s.screen == .Data && s.session != 0 && !s.inside && s.vigil is .Some(_) { sh.every("$n vigil", std.time.millis(VIGIL_EVERY), .Vigil(.Look)) }
+    if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("$n glide", std.time.millis(8), .MapStep) }
+    if s.current is .Some(c) { if c.lock != 0 && s.door is .None && s.session != 0 { sh.every("$n lock", std.time.millis(5000), .LockTick) } }
+    // What a new version says goes away by itself, like everything that is said later.
+    if s.undone is .Some(u) { if u.number == s.greeting { sh.every("$n greeting", std.time.millis(8_000), .UndoneOver(u.number)) } }
+    if s.main && renews(s) { sh.every("$n renew ${s.renew.looks}", std.time.millis(renew_rest(s)), .Renew(.Look(false))) }
+    if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("$n jobs", std.time.millis(120), .JobStep) }
+    if wait_goes_on(s) { sh.every("$n wait", std.time.millis(WAIT_STEP), .WaitStep) }
+    if s.prefs.motion && asker_shows(s) && asker_busy(s) { sh.every("$n thinking", std.time.millis(160), .Talk(.Step)) }
+    if s.auto != 0 { sh.every("$n scroll", std.time.millis(4), .Tick) }
+}
+
 /// `bloodql [--rows N] [--auto-scroll]`
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = 0u64
@@ -1610,6 +1656,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
     open_library(mut state)
     state.schedules = bloodql.schedules.load(state.folder) catch { _ => [] }
     provide { ui.WindowHost, bloodql.db.Engines, bloodql.picture.Pictures } {
+        bloodql.db.Engines.window(1)
         if rows > 0 { sample(mut state, rows) }
         listen(mut state)
         bloodql.db.Engines.links_hear()
@@ -1635,79 +1682,79 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         if bad is .Some(file) { state.note = "${broken_file(file)}. BloodQL uses the usual settings and leaves the file alone until it is mended." }
         if state.note != "" { say_refused(mut state); state.greeting = state.undone_count }
         state.timers = bloodql.timers.here()
+        let back = args.len() > 0 && args[0] == "--resume" || args.len() == 0 && state.prefs.start == "return"
+        let a = App { wins: [move state] }
+        if back { windows_back(mut a) }
         {
-            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            let r = ui.app.Runner.open<Win, Msg>()
             defer r.close()
             let fonts = bloodql.picture.fonts()
-            letters_begin(mut state)
-            for (face, file) in letters_worn(state, fonts) { r.font(face, file) }
+            letters_begin(mut a.wins[0])
+            for (face, file) in letters_worn(a.wins[0], fonts) { r.font(face, file) }
             let buffer = std.bytes.Bytes.zeroed(1_048_576)
             let wake = bloodql.db.Engines.wake_fd()
             bloodql.db.Engines.shows_questions()
+            let failed = 0u64
             while r.next(
-                mut state,
-                { s, mut sh =>
-                    sh.window_with(ui.app.Main {}, "BloodQL", ui.app.WindowSpec {
-                        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 900.0), min: .Some(ui.app.Size.new(900.0, 520.0)), toolbar: .Unified {}, close: .Ask }
-                        motion: if s.prefs.motion { .Full } else { .Instant }
-                        capacity: 2048
-                    })
-                    sh.on_change { info => .Sized { w: info.w, h: info.h, here: info.focused } }
-                    sh.on_close(.Quit)
+                mut a,
+                { a, mut sh =>
+                    for i in 0..a.wins.len() { declare(a.wins[i], mut sh) }
                     sh.on_quit(.Quit)
                     sh.fd(wake, .Woke)
-                    if s.changed_fd >= 0 { sh.fd(s.changed_fd, .Changed) }
-                    // It rests after half a minute, so an idle window can sleep.
-                    if (s.screen == .Queries && s.session != 0 || s.screen == .Boards && s.boards.coding || s.asker.typing) && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_) || s.plan is .Some(_)) {
-                        let step = s.beat % 8
-                        sh.every("caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
-                    }
-                    if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(n) { sh.every("board ${s.boards.name} $n", std.time.millis(n.to_i64() * 1000), .BoardTime) } }
-                    if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
-                    if s.screen == .Data && s.session != 0 && !s.inside && s.vigil is .Some(_) { sh.every("vigil", std.time.millis(VIGIL_EVERY), .Vigil(.Look)) }
-                    if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("glide", std.time.millis(8), .MapStep) }
-                    if s.current is .Some(c) { if c.lock != 0 && s.door is .None && s.session != 0 { sh.every("lock", std.time.millis(5000), .LockTick) } }
-                    // What a new version says goes away by itself, like everything that is said later.
-                    if s.undone is .Some(u) { if u.number == s.greeting { sh.every("greeting", std.time.millis(8_000), .UndoneOver(u.number)) } }
-                    if renews(s) { sh.every("renew ${s.renew.looks}", std.time.millis(renew_rest(s)), .Renew(.Look(false))) }
-                    if s.jobs.len() > 0 && jobs_going(s) > 0 { sh.every("jobs", std.time.millis(120), .JobStep) }
-                    if wait_goes_on(s) { sh.every("wait", std.time.millis(WAIT_STEP), .WaitStep) }
-                    if s.prefs.motion && asker_shows(s) && asker_busy(s) { sh.every("thinking", std.time.millis(160), .Talk(.Step)) }
-                    if s.auto != 0 { sh.every("scroll", std.time.millis(4), .Tick) }
+                    if a.wins[0].changed_fd >= 0 { sh.fd(a.wins[0].changed_fd, .Changed) }
                 },
-                { _w, s, mut v => draw(s, mut v) },
-                { mut s, move m, mut c => on(mut s, m, mut c) },
+                { w, a, mut v => if win_at(a, w.n) is .Some(i) { draw(a.wins[i], mut v) } },
+                { who, mut a, move m, mut c => app_on(mut a, who, move m, mut c) },
             ) {
-                // Without a display there is nothing to wait for.
-                if r.open_error_count() > 0 { return 2 }
-                if state.letters.new {
-                    state.letters.new = false
-                    for (face, file) in letters_worn(state, fonts) { r.font(face, file) }
+                if r.open_error_count() > failed {
+                    failed = r.open_error_count()
+                    // Without a display there is nothing to wait for.
+                    if a.wins.len() < 2 { return 2 }
+                    let k = a.wins.len()
+                    while k > 0 { k -= 1; if a.wins.len() > 1 && r.window_handle(Win { n: a.wins[k].place }) == 0 { shut_window(mut a, k); tell(mut a.wins[0], "The window could not be opened") } }
                 }
-                let size = size_that_fits(state.prefs.size, state.letters.size, state.win)
-                if state.letters.size != size {
-                    let grown = size.to_f32() / state.letters.size.to_f32()
-                    state.win = ui.Size { w: state.win.w / grown, h: state.win.h / grown }
-                    state.letters.size = size
-                    let _ = r.with_window(ui.app.Main {}) { mut w => let _ = w.set_ui_scale(size * 10) }
+                if a.wins[0].letters.new {
+                    a.wins[0].letters.new = false
+                    for (face, file) in letters_worn(a.wins[0], fonts) { r.font(face, file) }
                 }
-                if state.copied is .Some(text) {
-                    let _ = ui.WindowHost.clipboard_write(r.window_handle(ui.app.Main {}), text)
-                    state.copied = .None
+                for k in 0..a.wins.len() {
+                    let w = Win { n: a.wins[k].place }
+                    // A new window is there from the next round on.
+                    let handle = r.window_handle(w)
+                    if handle == 0 { continue }
+                    let size = size_that_fits(a.wins[k].prefs.size, a.wins[k].letters.size, a.wins[k].win)
+                    if a.wins[k].letters.size != size {
+                        let grown = size.to_f32() / a.wins[k].letters.size.to_f32()
+                        a.wins[k].win = ui.Size { w: a.wins[k].win.w / grown, h: a.wins[k].win.h / grown }
+                        a.wins[k].letters.size = size
+                        let _ = r.with_window(w) { mut w => let _ = w.set_ui_scale(size * 10) }
+                    }
+                    if a.wins[k].copied is .Some(text) {
+                        let _ = ui.WindowHost.clipboard_write(handle, text)
+                        a.wins[k].copied = .None
+                    }
+                    if a.wins[k].paste {
+                        a.wins[k].paste = false
+                        let n = ui.WindowHost.clipboard_read(handle, mut buffer.slice_mut(0, buffer.len()))
+                        // Something large is read again, with room for all of it.
+                        if n > buffer.len() && n <= 67_108_864 { buffer = std.bytes.Bytes.zeroed(n); let _ = ui.WindowHost.clipboard_read(handle, mut buffer.slice_mut(0, buffer.len())) }
+                        let size = if n > buffer.len() { 0 } else { n }
+                        if n > buffer.len() { tell(mut a.wins[k], "This is too large to paste") }
+                        if size > 0 { a.sends.push((w.n, .Pasted(std.text.from_utf8_lossy(buffer.view_of()[0..size])))) }
+                    }
                 }
-                if state.paste {
-                    state.paste = false
-                    let n = ui.WindowHost.clipboard_read(r.window_handle(ui.app.Main {}), mut buffer.slice_mut(0, buffer.len()))
-                    // Something large is read again, with room for all of it.
-                    if n > buffer.len() && n <= 67_108_864 { buffer = std.bytes.Bytes.zeroed(n); let _ = ui.WindowHost.clipboard_read(r.window_handle(ui.app.Main {}), mut buffer.slice_mut(0, buffer.len())) }
-                    let size = if n > buffer.len() { 0 } else { n }
-                    if n > buffer.len() { tell(mut state, "This is too large to paste") }
-                    if size > 0 { r.send(mut state, ui.app.Main {}, .Pasted(std.text.from_utf8_lossy(buffer.view_of()[0..size])), { mut s, move m, mut c => on(mut s, m, mut c) }) }
+                while a.sends.len() > 0 {
+                    let (n, m) = a.sends.remove(0) catch { _ => break }
+                    let _ = r.send(mut a, Win { n }, move m, { mut a, move m, mut c => app_step(mut a, n, move m, mut c) })
                 }
             }
-            if r.open_error_count() > 0 { return 2 }
+            if a.wins.len() < 2 && r.open_error_count() > failed { return 2 }
         }
-        renew_last(mut state)
+        bloodql.db.Engines.window(0)
+        // The one that asked for the other version, or the first.
+        let last = 0u64
+        for k in 0..a.wins.len() { if a.wins[k].renew.going != 0 { last = k } }
+        renew_last(mut a.wins[last])
         bloodql.db.Engines.settled(1000)
         // The window is gone by now, so nobody waits for what still has to be cleared away.
         bloodql.db.Engines.finish()

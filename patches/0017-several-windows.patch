@@ -1,0 +1,285 @@
+Lets windows wake each other, tells the app which window a message is for, and makes Ctrl Q quit all of them at once.
+
+diff -ruN a/pkg/ui/app/runner.blood b/pkg/ui/app/runner.blood
+--- a/pkg/ui/app/runner.blood	2026-12-25 19:11:45.354702866 +0100
++++ b/pkg/ui/app/runner.blood	2026-12-25 19:11:45.361642764 +0100
+@@ -1196,8 +1196,8 @@
+     } else {
+         r.idle_wait_ms
+     }
+-    // Cap multi-window wait so secondary windows without a shared wake queue do not stall indefinitely.
+-    if r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
++    // Windows on a screen wake each other. Headless ones have no queue in common, so they take short turns.
++    if r.headless && r.live.len() > 1u64 && cap > ui.app.ACTIVE_WAIT_MS {
+         cap = ui.app.ACTIVE_WAIT_MS
+     }
+     let best = ui.Wakeup.wait_ms(r.sh.wakeup(), r.now_ns(), cap)
+@@ -1492,7 +1492,17 @@
+     false
+ }
+ 
+-priv fn fire_due_shell_timers<WinId, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
++/// `UI_QUIT_APP` in `ui_host_abi.h`.
++priv const QUIT_APP: u32 = 1u32
++
++/// The live window that a timer was declared under, or zero for the one in front.
++priv fn owner_seq<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, owner: Option<u64>) -> u64 {
++    let .Some(ix) = owner else { return 0u64 }
++    if ix >= r.sh.items.len() { return 0u64 }
++    match find_live(r, r.sh.items[ix].id) { .Some(slot) => r.live[slot].seq, .None => 0u64 }
++}
++
++priv fn fire_due_shell_timers<WinId: std.Eq, Msg: std.Clone>(mut r: ui.app.Runner<WinId, Msg>, now: u64) {
+     let di: u64 = 0u64
+     while di < r.sh.everies.len() {
+         let d = r.sh.everies[di]
+@@ -1520,7 +1530,7 @@
+                     }
+                     if !every_queued_or_inflight(r, t) {
+                         let msg = r.sh.msgs[d.msg_idx].clone()
+-                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: 0u64, commit: .Every { idx: t, new_due_ns }, msg: move msg })
++                        r.pending_shell.push(PendingShell<Msg>.Msg { seq: owner_seq(r, d.owner), commit: .Every { idx: t, new_due_ns }, msg: move msg })
+                     }
+                 }
+             }
+@@ -1963,6 +1973,12 @@
+             .Some(v) => v
+             .None => continue
+         }
++        // The whole app is asked to quit, which every window hears. It is one question and not one for each.
++        if ev.kind == ui.engine.EV_QUIT && ev.mods == QUIT_APP && r.live.len() > 1u64 && r.sh.quit_msg is .Some(_) {
++            r.quit_fired = false
++            let _ = queue_on_quit_once(mut r)
++            continue
++        }
+         if ev.kind == ui.engine.EV_QUIT {
+             let wid = r.live[ix].id
+             let slot_seq = r.live[ix].seq
+@@ -2445,6 +2461,11 @@
+     .Draw { slot }
+ }
+ 
++/// The window a message is for, or none while no window is open.
++pub fn Runner.slot_who<WinId: std.Copy, Msg>(r: ui.app.Runner<WinId, Msg>, slot: Option<u64>) -> Option<WinId> {
++    match slot { .Some(ix) => .Some(r.slot_id(ix)), .None => .None }
++}
++
+ pub fn Runner.begin_on_any<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>) -> ui.Cmds<Msg> {
+     r.shell_dirty = true
+     match slot {
+@@ -2657,7 +2678,7 @@
+     mut state: S,
+     shell: |S, mut ui.app.Shell<WinId, Msg>| -> (),
+     draw: |WinId, S, mut ui.View<Msg>| -> (),
+-    update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
++    update: |Option<WinId>, mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+ ) -> bool from {} needs { ui.WindowHost } {
+     if r.should_exit() { return false }
+     let clean = false
+@@ -2722,8 +2743,9 @@
+                 pump = r.after_draw()
+             }
+             .On { slot, msg } => {
++                let who = r.slot_who(slot)
+                 let sink = r.begin_on_any(slot)
+-                update(mut state, move msg, mut sink)
++                update(who, mut state, move msg, mut sink)
+                 pump = r.end_on_any(slot, move sink)
+             }
+             .ShellChange { slot, info } => {
+diff -ruN a/pkg/ui/app/sinks.blood b/pkg/ui/app/sinks.blood
+--- a/pkg/ui/app/sinks.blood	2026-12-25 19:11:45.354684331 +0100
++++ b/pkg/ui/app/sinks.blood	2026-12-25 19:11:45.361596738 +0100
+@@ -18,6 +18,8 @@
+     name_len: u64
+     interval_ns: u64
+     msg_idx: u64
++    /// The window that was declared last, which gets the message.
++    owner: Option<u64> = .None
+ }
+ 
+ @derive(Copy, Eq)
+@@ -54,6 +56,7 @@
+     fds: Vec<FdDecl> = []
+     hint: ui.Wakeup = .Idle
+     priv last_win: Option<u64> = .None
++    priv owner: Option<u64> = .None
+     priv probe: ShellProbe<WinId> = .None
+     priv probe_win: Option<WinId> = .None
+     priv probe_reply: Option<Msg> = .None
+@@ -75,6 +78,7 @@
+     sh.fds.clear()
+     sh.hint = .Idle
+     sh.last_win = .None
++    sh.owner = .None
+     sh.probe = .None
+     sh.probe_win = .None
+     sh.probe_reply = .None
+@@ -165,12 +169,14 @@
+             sh.items[j].close_msg = .None
+             sh.items[j].has_change = false
+             sh.last_win = .Some(j)
++            sh.owner = .Some(j)
+             return
+         }
+         j += 1u64
+     }
+     sh.items.push(WinDecl<WinId> { id, title_off: off, title_len: n, spec })
+     sh.last_win = .Some(sh.items.len() - 1u64)
++    sh.owner = sh.last_win
+ }
+ 
+ /// Shorthand declaring a standard dark window keyed by `id` with `title` and size `(w, h)`.
+@@ -234,12 +240,13 @@
+         if str_eq_slice(name, sh.name_bytes, d.name_off, d.name_len) {
+             sh.everies[j].interval_ns = interval_ns
+             sh.everies[j].msg_idx = m
++            sh.everies[j].owner = sh.owner
+             return
+         }
+         j += 1u64
+     }
+     let (off, n) = push_str_bytes(mut sh.name_bytes, name)
+-    sh.everies.push(EveryDecl { name_off: off, name_len: n, interval_ns, msg_idx: m })
++    sh.everies.push(EveryDecl { name_off: off, name_len: n, interval_ns, msg_idx: m, owner: sh.owner })
+ }
+ 
+ /// Declares a one-shot timer named `name` due at monotonic `deadline_ns`, sending `msg`.
+diff -ruN a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+--- a/pkg/ui/linux/shell_linux.c	2026-12-25 19:11:45.356559156 +0100
++++ b/pkg/ui/linux/shell_linux.c	2026-12-25 19:11:45.364463427 +0100
+@@ -519,7 +519,8 @@
+     // and nowhere else.
+     bool primary = (mods & MOD_PRIMARY) != 0;
+     if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
+-        push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
++        // This is for the whole app and not only for the window that has the keyboard, as it is on a Mac.
++        push(s, (HostEvent){ .kind = EV_QUIT, .mods = 1u, .t_ns = ts });
+     } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
+         (void)toggle_fullscreen(s);
+     } else if (named != 0) {
+@@ -834,6 +835,43 @@
+     return ok ? 1u : 0u;
+ }
+ 
++LinuxOthers linux_others;
++typedef struct { LinuxShell *asleep; uint64_t now; int timeout; } LinuxOthersAsk;
++
++// Adds one other window to what the wait listens to. One that has something to say already ends the wait at once.
++static bool ask_other(void *ptr, void *ctx) {
++    LinuxShell *o = ptr;
++    LinuxOthersAsk *ask = ctx;
++    if (o == ask->asleep || o->kind == UI_SURFACE_HEADLESS || atomic_load_explicit(&o->dead, memory_order_acquire)
++        || ui_shell_core_is_closing(&o->core)) return false;
++    int fd = -1;
++    bool waits = false;
++    if (o->kind == UI_SURFACE_WAYLAND) {
++        if (wl_display_prepare_read(o->wl_dpy) != 0) waits = true; else wl_display_cancel_read(o->wl_dpy);
++        (void)wl_display_flush(o->wl_dpy);
++        fd = wl_display_get_fd(o->wl_dpy);
++    } else {
++        pump_x11(o);
++        fd = xcb_get_file_descriptor(o->xcb);
++    }
++    pthread_mutex_lock(&o->mu);
++    if (o->head != o->tail || o->quit_pending || (o->repaint_pending && ui_shell_core_is_visible(&o->core))) waits = true;
++    bool ticks = linux_live_drive_ticks(o->animating, o->live_frame_limit, o->live_quit_sent, !ui_shell_core_is_visible(&o->core), false);
++    pthread_mutex_unlock(&o->mu);
++    if (ticks) {
++        int t = o->next_tick_ns ? ms_until(o->next_tick_ns, ask->now) : 0;
++        if (t < ask->timeout) ask->timeout = t;
++    }
++    if (o->rep_active) {
++        int t = ms_until(o->rep_next_ns, ask->now);
++        if (t < ask->timeout) ask->timeout = t;
++    }
++    if (waits) ask->timeout = 0;
++    linux_others.fds[linux_others.n++] = (struct pollfd){ .fd = fd, .events = POLLIN };
++    linux_others.fds[linux_others.n++] = (struct pollfd){ .fd = o->wake_fds[0], .events = POLLIN };
++    return false;
++}
++
+ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
+     BORROW_SHELL(s, host);
+     if (!s || !ev_buf || ev_cap == 0) return 0;
+@@ -875,6 +913,11 @@
+             int t = ms_until(s->rep_next_ns, now);
+             if (t < timeout) timeout = t;
+         }
++        if (timeout > 0) {
++            LinuxOthersAsk ask = { .asleep = s, .now = now, .timeout = timeout };
++            (void)ui_host_table_for_each(&g_shells, ask_other, &ask);
++            timeout = ask.timeout;
++        }
+         if (s->dead) {
+             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
+             sleep_or_wake(s, timeout);
+@@ -883,6 +926,7 @@
+         } else {
+             x11_wait(s, timeout);
+         }
++        linux_others.n = 0u;
+     } else {
+         drain_wake(s);
+     }
+diff -ruN a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+--- a/pkg/ui/linux/shell_linux.h	2026-12-25 19:11:45.356526014 +0100
++++ b/pkg/ui/linux/shell_linux.h	2026-12-25 19:11:45.364398726 +0100
+@@ -253,6 +253,9 @@
+ UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
+ UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
+ UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);
++// What the other windows wait for, so the one that sleeps wakes for them too. Every window has a connection of its own.
++typedef struct { struct pollfd fds[2u * UI_MAX_WINDOWS]; uint32_t n; } LinuxOthers;
++extern LinuxOthers linux_others;
+ UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
+ UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
+ UI_LINUX_INTERNAL void     push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt);
+diff -ruN a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+--- a/pkg/ui/linux/wayland_linux.c	2026-12-25 19:11:45.356635991 +0100
++++ b/pkg/ui/linux/wayland_linux.c	2026-12-25 19:11:45.364590476 +0100
+@@ -942,17 +942,18 @@
+         }
+         wl_events |= POLLOUT;
+     }
+-    struct pollfd pfds[2] = {
++    // `poll` leaves out what is below zero.
++    struct pollfd pfds[2u + 2u * UI_MAX_WINDOWS] = {
+         { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events },
+         { .fd = s->wake_fds[0], .events = POLLIN },
+     };
+-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
+-    int n = poll(pfds, nfds, timeout);
++    memcpy(pfds + 2, linux_others.fds, linux_others.n * sizeof *pfds);
++    int n = poll(pfds, 2u + linux_others.n, timeout);
+     if (n < 0) {
+         wl_display_cancel_read(s->wl_dpy);
+         return errno == EINTR;
+     }
+-    if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
++    if (pfds[1].revents & POLLIN) drain_wake(s);
+     if (n > 0 && (pfds[0].revents & POLLIN)) return wl_display_read_events(s->wl_dpy) >= 0;
+     wl_display_cancel_read(s->wl_dpy);
+     // A hung-up display reports readable forever: the caller quits instead of polling it again.
+diff -ruN a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+--- a/pkg/ui/linux/x11_linux.c	2026-12-25 19:11:45.356534530 +0100
++++ b/pkg/ui/linux/x11_linux.c	2026-12-25 19:11:45.364425967 +0100
+@@ -1440,14 +1440,14 @@
+ }
+ 
+ UI_LINUX_INTERNAL void x11_wait(LinuxShell *s, int timeout) {
+-    struct pollfd pfds[2] = {
++    struct pollfd pfds[2u + 2u * UI_MAX_WINDOWS] = {
+         { .fd = xcb_get_file_descriptor(s->xcb), .events = POLLIN },
+         { .fd = s->wake_fds[0], .events = POLLIN },
+     };
+-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
++    memcpy(pfds + 2, linux_others.fds, linux_others.n * sizeof *pfds);
+     // A closed X server hangs its connection up and never sends another event.
+-    if (poll(pfds, nfds, timeout) > 0) {
+-        if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
++    if (poll(pfds, 2u + linux_others.n, timeout) > 0) {
++        if (pfds[1].revents & POLLIN) drain_wake(s);
+         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) shell_die(s);
+     }
+ }

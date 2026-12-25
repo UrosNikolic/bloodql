@@ -7614,6 +7614,157 @@ def own_text(display, mouse, system, env):
     finally:
         ear.close()
 
+def several_windows(display, mouse, system, env):
+    """Windows beside each other, a tab that is pulled out, and everything back after a restart."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table orders (id integer primary key, person_id integer references people, total real)")
+        db.execute("create table people (id integer primary key, name text)")
+        db.executemany("insert into people (name) values (?)", [(f"Person {i}",) for i in range(1, 201)])
+        db.executemany("insert into orders (person_id, total) values (?, ?)", [(1 + i % 200, i * 1.5) for i in range(900)])
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    # Two windows of the usual size fit beside each other.
+    display.resize(2 * WIDTH, HEIGHT)
+    program = os.path.join(ROOT, "build", "bloodql")
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def windows():
+        found = []
+
+        def walk(node):
+            if node.get("pid"):
+                found.append((node["rect"]["x"], node["name"], node["focused"]))
+            for inner in node.get("nodes", []) + node.get("floating_nodes", []):
+                walk(inner)
+
+        walk(json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout))
+        return sorted(found)
+
+    def names():
+        return [name for _x, name, _on in windows()]
+
+    def until(what, seconds=6):
+        end = time.time() + seconds
+        while time.time() < end and not what():
+            time.sleep(0.05)
+        return what()
+
+    def keys(*all):
+        subprocess.run(["wtype", "-s", "150", *all], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def ctrl(key):
+        keys("-M", "ctrl", "-k", key, "-m", "ctrl")
+
+    def lines():
+        with open(os.path.join(home, "windows.tsv")) as f:
+            return [line.rstrip("\n").split("\t") for line in f]
+
+    def said(file):
+        if not os.path.exists(os.path.join(home, file)):
+            return ""
+        with open(os.path.join(home, file)) as f:
+            return f.read()
+
+    app = subprocess.Popen([program], env=display.env)
+    try:
+        until(lambda: len(windows()) == 1)
+        time.sleep(0.8)
+        mouse.click(WIDTH, 525)
+        time.sleep(0.8)
+        keys("-M", "ctrl", "-M", "shift", "-k", "n", "-m", "shift", "-m", "ctrl")
+        confirm("WINDOW-01", "Ctrl Shift N opens another window on the same table", until(lambda: names() == ["orders · Shop · BloodQL"] * 2), windows())
+        mouse.click(WIDTH + 140, 295)
+        confirm("WINDOW-01", "Each of them is somewhere else", until(lambda: names() == ["orders · Shop · BloodQL", "people · Shop · BloodQL"]), names())
+        # A value changed on the right waits on the left too, and both show it once it is saved.
+        mouse.click(WIDTH + 480, 143)
+        keys("-k", "Return")
+        ctrl("a")
+        keys("Ada", "-k", "Return")
+        look("windows-edit")
+        mouse.click(140, 295)
+        time.sleep(0.5)
+        look("windows-both")
+        ctrl("s")
+        look("windows-review")
+        ctrl("Return")
+        time.sleep(0.6)
+        with sqlite3.connect(path) as db:
+            name = db.execute("select name from people where id = 1").fetchone()[0]
+        confirm("WINDOW-02", "A change made in one window is saved from another", name == "Ada", name)
+        look("windows-saved")
+        # A tab with something running is pulled into a window of its own, and goes on there.
+        ctrl("2")
+        keys("with recursive n(i) as (select 1 union all select i + 1 from n where i < 45000000) select count(*) as many from n")
+        ctrl("Return")
+        mouse.move(110, 22)
+        time.sleep(0.2)
+        mouse.button(1)
+        for y in range(24, 330, 18):
+            mouse.move(110 + y // 2, y)
+            time.sleep(0.015)
+        time.sleep(0.2)
+        look("windows-pull")
+        mouse.button(0)
+        confirm("WINDOW-03", "A tab that is pulled out has a window of its own", until(lambda: len(windows()) == 3), windows())
+        time.sleep(0.3)
+        look("windows-pulled")
+        until(lambda: "45000000" in said("history.tsv"), 15)
+        confirm("WINDOW-03", "What ran in it goes on there", "45000000" in said("history.tsv"), said("history.tsv")[-300:])
+        time.sleep(0.3)
+        look("windows-came")
+        before = lines()
+        confirm("WINDOW-04", "The file says where every window is", [(line[0], line[1]) for line in before] == [("shop", "queries"), ("shop", "data"), ("shop", "queries")] and before[2][6] == "Query 1" and before[0][7] == "", before)
+        # Closing one leaves the others alone.
+        subprocess.run(["swaymsg", "kill"], env=display.env, capture_output=True)
+        confirm("WINDOW-05", "Closing a window leaves the others open", until(lambda: len(windows()) == 2) and app.poll() is None, windows())
+        keys("-M", "ctrl", "-M", "shift", "-k", "n", "-m", "shift", "-m", "ctrl")
+        until(lambda: len(windows()) == 3)
+        time.sleep(0.5)
+        there = names()
+        ctrl("q")
+        confirm("WINDOW-05", "Ctrl Q quits all of them", until(lambda: app.poll() == 0), app.poll())
+        app = subprocess.Popen([program], env=display.env)
+        confirm("WINDOW-04", "All of them are back after a restart", until(lambda: sorted(names()) == sorted(there)), (names(), there))
+        time.sleep(0.6)
+        look("windows-back")
+
+        def ticks():
+            with open(f"/proc/{app.pid}/stat") as f:
+                return sum(int(n) for n in f.read().rsplit(")", 1)[1].split()[11:13])
+
+        # A caret blinks for half a minute, so none of them stays in the editor.
+        ctrl("1")
+        mouse.click(33, 65)
+        time.sleep(1)
+        start = ticks()
+        time.sleep(4)
+        confirm("WINDOW-06", "Windows nobody uses do no work", ticks() - start <= 2, f"{ticks() - start} ticks in 4 seconds")
+        ctrl("q")
+        until(lambda: app.poll() is not None)
+        with open(os.path.join(home, "settings.toml")) as f:
+            text = f.read()
+        with open(os.path.join(home, "settings.toml"), "w") as f:
+            f.write(text.replace('start = "return"', 'start = "connections"'))
+        app = subprocess.Popen([program], env=display.env)
+        until(lambda: len(windows()) == 1)
+        time.sleep(0.8)
+        confirm("WINDOW-04", "Somebody who wants the connections first gets them", names() == ["BloodQL"], names())
+        look("windows-first")
+    finally:
+        if app.poll() is None:
+            app.terminate()
+            app.wait()
+        display.resize(WIDTH, HEIGHT)
+
 
 def own_panels(display, mouse, system, env):
     """The edges of the panels, dragged and brought back with each connection."""
@@ -9340,6 +9491,7 @@ def main():
         (None, own_theme),
         (None, own_text),
         (None, own_panels),
+        (None, several_windows),
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),

@@ -15,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { MAX_SESSIONS = 64 };
+enum { MAX_SESSIONS = 512 };
 static const size_t MAX_RESULT = 512u << 20;
 
 static pthread_mutex_t all = PTHREAD_MUTEX_INITIALIZER;
@@ -23,6 +23,10 @@ static Session *sessions[MAX_SESSIONS];
 static uint64_t next_id = 1;
 static Result *ready_first, *ready_last;
 static int wake_pipe[2] = { -1, -1 };
+// The window that is at work, and those that are gone, whose answers nobody reads any more.
+static uint32_t at_work;
+static bool several;
+static uint32_t *gone, gone_count;
 
 char *copy_text(const char *s) {
     if (!s) s = "";
@@ -325,8 +329,15 @@ static void free_request(Request *q) {
     free(q);
 }
 
+// The caller holds `all`.
+static bool is_gone(uint32_t window) {
+    for (uint32_t i = 0; i < gone_count; i++) if (gone[i] == window) return true;
+    return false;
+}
+
 static void deliver(Result *r) {
     pthread_mutex_lock(&all);
+    if (is_gone(r->window)) { pthread_mutex_unlock(&all); free_result(r); return; }
     if (ready_last) ready_last->next = r; else ready_first = r;
     ready_last = r;
     int fd = wake_pipe[1];
@@ -364,6 +375,7 @@ void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     pthread_mutex_lock(&s->lock);
     bool closing = s->closing;
     pthread_mutex_unlock(&s->lock);
+    out->window = s->window;
     if (closing) free_result(out); else deliver(out);
 }
 
@@ -569,6 +581,7 @@ static void *session_main(void *arg) {
         // A restore that was stopped still has to take away the half it made.
         bool waited = s->engine->finishes || q->backup;
         free_request(q);
+        r->window = s->window;
         if (closing) free_result(r); else deliver(r);
         if (waited) one_finished();
     }
@@ -644,6 +657,7 @@ uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
     s->engine = engines[kind];
+    s->window = at_work;
     s->target = copy_bytes(target, target_len);
     s->password = copy_bytes(password, password_len);
     s->secret = copy_bytes(secret, secret_len);
@@ -928,6 +942,7 @@ static void *look_main(void *arg) {
     uint64_t began = now_micros();
     Result *r = look_at(&q->list[0]);
     r->ticket = q->ticket;
+    r->window = q->window;
     r->micros = now_micros() - began;
     free_request(q);
     deliver(r);
@@ -938,6 +953,7 @@ static void *look_main(void *arg) {
 uint32_t bql_look(uint64_t ticket, const uint8_t *block, size_t len) {
     Request *q = unpacked(ticket, 1, block, len);
     if (!q) return 0;
+    q->window = at_work;
     pthread_t thread;
     if (q->list[0].params < 7 || pthread_create(&thread, NULL, look_main, q) != 0) {
         free_request(q);
@@ -1126,6 +1142,7 @@ uint32_t bql_write(uint64_t handle, uint64_t ticket, uint32_t form, uint32_t eng
     if (many) { w->rows = must(malloc(many * sizeof *rows)); memcpy(w->rows, rows, many * sizeof *rows); }
     w->out = result_new();
     w->out->ticket = ticket;
+    w->out->window = at_work;
     pthread_t thread;
     if (pthread_create(&thread, NULL, writing_main, w) != 0) {
         flow_free(w->flow);
@@ -1180,9 +1197,11 @@ static void start_cancel(Session *s) {
 // Stops `ticket`, whether it is running or still waiting its turn.
 void bql_cancel(uint64_t id, uint64_t ticket) {
     Request *dropped = NULL;
+    uint32_t window = 0;
     pthread_mutex_lock(&all);
     Session *s = find(id);
     if (s) {
+        window = s->window;
         pthread_mutex_lock(&s->lock);
         if (s->busy && s->running == ticket) {
             start_cancel(s);
@@ -1202,6 +1221,7 @@ void bql_cancel(uint64_t id, uint64_t ticket) {
         Result *r = must(calloc(1, sizeof *r));
         r->session = id;
         r->ticket = ticket;
+        r->window = window;
         result_fail(r, BQL_CANCELLED, "Stopped before it started.");
         free_request(dropped);
         deliver(r);
@@ -1241,16 +1261,68 @@ void bql_finish(void) {
 // Blood holds results as plain numbers.
 static Result *held(uint64_t handle) { return (Result *)(uintptr_t)handle; }
 
-// Takes the next finished result, or zero. The caller frees it.
+// Empties the pipe before the windows look, so what comes while they do wakes them again.
+void bql_woken(void) {
+    char junk[64];
+    while (read(wake_pipe[0], junk, sizeof junk) > 0) {}
+}
+
+// Which window is at work from now on. Sessions it opens and files it reads or writes belong to it.
+void bql_window(uint32_t window) {
+    pthread_mutex_lock(&all);
+    at_work = window;
+    if (window > 1) several = true;
+    pthread_mutex_unlock(&all);
+}
+
+uint32_t window_at_work(void) {
+    pthread_mutex_lock(&all);
+    uint32_t window = at_work;
+    pthread_mutex_unlock(&all);
+    return window;
+}
+
+// Hands a session over to another window, with the answers that are ready.
+void bql_give(uint64_t id, uint32_t window) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) s->window = window;
+    for (Result *r = ready_first; r; r = r->next) if (r->session == id && id) r->window = window;
+    pthread_mutex_unlock(&all);
+    session_wake();
+}
+
+// The window is gone, and with it everybody who would read its answers.
+void bql_window_gone(uint32_t window) {
+    Result *drop = NULL;
+    pthread_mutex_lock(&all);
+    gone = must(realloc(gone, (gone_count + 1) * sizeof *gone));
+    gone[gone_count++] = window;
+    ready_last = NULL;
+    for (Result **at = &ready_first; *at;) {
+        Result *r = *at;
+        if (r->window != window) { ready_last = r; at = &r->next; continue; }
+        *at = r->next;
+        r->next = drop;
+        drop = r;
+    }
+    pthread_mutex_unlock(&all);
+    while (drop) { Result *next = drop->next; free_result(drop); drop = next; }
+}
+
+// Takes the next finished result of the window at work, or zero. The caller frees it. With several windows none of them
+// may empty the pipe here, since what is in it may be for another one.
 uint64_t bql_take(void) {
     char junk[64];
     pthread_mutex_lock(&all);
-    Result *r = ready_first;
+    Result **at = &ready_first, *before = NULL;
+    while (*at && (*at)->window != at_work) { before = *at; at = &(*at)->next; }
+    Result *r = *at;
     if (r) {
-        ready_first = r->next;
-        if (!ready_first) ready_last = NULL;
+        *at = r->next;
+        if (ready_last == r) ready_last = before;
         r->next = NULL;
-    } else {
+    } else if (!several) {
         while (read(wake_pipe[0], junk, sizeof junk) > 0) {}
     }
     pthread_mutex_unlock(&all);

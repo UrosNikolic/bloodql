@@ -1,0 +1,169 @@
+/// Several windows, from the messages they get and without a screen.
+namespace bloodql
+
+priv fn one_window(dir: str) -> App needs { std.sys.Fs, std.sys.Clock, bloodql.db.Engines } {
+    for d in ["queries", "boards"] { std.sys.Fs.make_dir_all("$dir/$d") catch { _ => assert false } }
+    for (name, text) in [("A", "select 1"), ("B", "select 2"), ("C", "select 3")] { std.sys.Fs.write_atomic("$dir/queries/$name.sql", text) catch { _ => assert false } }
+    // A file with nothing in it is an empty database.
+    std.sys.Fs.write_atomic("$dir/shop.db", "") catch { _ => assert false }
+    bloodql.db.Engines.window(1)
+    let c = bloodql.connection.from_file("$dir/shop.db")
+    c.id = "shop"
+    c.name = "Shop"
+    let session = c.open("")
+    let _ = bloodql.db.run(session, 1, .Whole, 0, [bloodql.db.Statement.of("create table orders (id integer primary key)"), bloodql.db.Statement.of("create table people (id integer primary key, name text)")])
+    bloodql.db.Engines.free(bloodql.db.wait_for(session, 1, 5000).handle)
+    bloodql.db.Engines.close(session)
+    assert bloodql.store.save(dir, [c.clone()])
+    let s = State { folder: dir.clone(), keeps: true, connections: [c.clone()] }
+    s.prefs.updates = "off"
+    open_library(mut s)
+    enter(mut s, c, "")
+    App { wins: [move s] }
+}
+
+/// What the runner does, until nobody waits for anything.
+priv fn go_round(mut a: App) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let c = ui.Cmds.new<Msg>()
+    let until = std.sys.Clock.now() + 3_000_000_000
+    loop {
+        while a.sends.len() > 0 { let (n, m) = a.sends.remove(0) catch { _ => break }; app_step(mut a, n, move m, mut c) }
+        let busy = false
+        for s in a.wins { if s.wants_tables != 0 || s.wants_rows != 0 || s.wants_fields != 0 || s.wants_query != 0 || s.wants_save != 0 { busy = true } }
+        if !busy || std.sys.Clock.now() > until { return }
+        bloodql.db.Engines.wait(200)
+        app_on(mut a, .None, .Woke, mut c)
+    }
+}
+
+priv fn tell_app(mut a: App, n: u64, move m: Msg) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let c = ui.Cmds.new<Msg>()
+    app_on(mut a, .Some(Win { n }), move m, mut c)
+    go_round(mut a)
+}
+
+test "WINDOW-07 windows share what waits for review and the texts of queries, and nothing else" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live, bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed, std.sys.Stdio = std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_windows")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let a = one_window(dir)
+        go_round(mut a)
+        assert a.wins[0].has.objects.len() == 2
+        let people = if a.wins[0].has.objects[0].name == "people" { 0u64 } else { 1u64 }
+        tell_app(mut a, 1, .Window(.Thing(people)))
+        assert a.wins.len() == 2 && a.wins[1].place == 2 && !a.wins[1].main && a.wins[0].main
+        assert window_title(a.wins[1]) == "people · Shop · BloodQL"
+        // Only the one somebody is in hears agents.
+        assert a.wins[1].front && !a.wins[0].front
+        // An edit is in both, and saving in one holds back the other on the same connection.
+        a.wins[1].edits.push(bloodql.edits.Edit { connection: "shop", path: "\"people\"", table: "people", act: .Add, parts: [bloodql.edits.Part { column: "name", new: .Some("Ada") }] })
+        tell_app(mut a, 2, .Nothing)
+        assert a.wins[0].edits.len() == 1 && waiting(a.wins[0]) == 1
+        a.wins[1].wants_save = 77
+        let c = ui.Cmds.new<Msg>()
+        app_step(mut a, 2, .Nothing, mut c)
+        assert saving(a.wins[0]) && !can_arrange(a.wins[0])
+        assert bloodql.keeping.load(dir, a.wins[0].connections).sent == "shop"
+        app_step(mut a, 1, .Nothing, mut c)
+        assert bloodql.keeping.load(dir, a.wins[0].connections).sent == "shop"
+        a.wins[1].wants_save = 0
+        app_step(mut a, 2, .Nothing, mut c)
+        assert !saving(a.wins[0]) && bloodql.keeping.load(dir, a.wins[0].connections).sent == ""
+        a.sends = []
+        // The same query in both. What is typed in one is read again in the other.
+        tell_app(mut a, 1, .Show(.Queries))
+        tell_app(mut a, 2, .Show(.Queries))
+        tell_app(mut a, 1, .OpenQuery(0))
+        tell_app(mut a, 2, .OpenQuery(0))
+        tell_app(mut a, 2, .OpenQuery(1))
+        assert a.wins[0].code.text == "select 1" && a.wins[1].code.text == "select 2"
+        a.wins[0].code.exchange(0, 8, "select 100")
+        a.wins[0].unkept = true
+        tell_app(mut a, 1, .Keep)
+        tell_app(mut a, 2, .OpenQuery(0))
+        assert a.wins[1].code.text == "select 100"
+        a.wins[1].code.exchange(0, 10, "select 5")
+        a.wins[1].unkept = true
+        tell_app(mut a, 2, .Keep)
+        assert a.wins[0].code.text == "select 5" && a.wins[1].prefs.query == "A"
+        // The settings in the file keep the query of the first window.
+        assert bloodql.settings.load(dir).query == a.wins[0].prefs.query
+        for s in a.wins { assert s.queries == ["A", "B", "C"] }
+    }
+}
+
+test "WINDOW-08 a tab moves with its text and its connection, and the last window is the app" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live, bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed, std.sys.Stdio = std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_tabs")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let a = one_window(dir)
+        go_round(mut a)
+        tell_app(mut a, 1, .Show(.Queries))
+        for i in 0..3 { tell_app(mut a, 1, .OpenQuery(i)); a.wins[0].fresh = false }
+        assert a.wins[0].desks.len() == 3 && a.wins[0].desk == 2
+        // A transaction stays open while its tab moves.
+        tell_app(mut a, 1, .ShowDesk(1))
+        a.wins[0].code.exchange(0, 8, "create temp table mine as select 42 as x")
+        tell_app(mut a, 1, .Run)
+        // It changes something, so a person says yes first.
+        tell_app(mut a, 1, .RunAnyway)
+        let session = a.wins[0].own
+        assert session != 0
+        tell_app(mut a, 1, .Window(.Desk(1)))
+        assert a.wins.len() == 2 && a.wins[0].desks.len() == 2 && a.wins[1].desks.len() == 1
+        assert desk_name(a.wins[0], 0) == "A" && desk_name(a.wins[0], 1) == "C" && a.wins[1].prefs.query == "B"
+        assert a.wins[1].own == session && a.wins[1].screen == .Queries && a.wins[1].session != session
+        a.wins[1].code.exchange(0, a.wins[1].code.text.len(), "select x from mine")
+        tell_app(mut a, 2, .Run)
+        assert !a.wins[1].failed && a.wins[1].grid.rows == 1
+        // A tab nobody looked at yet brings its text as well.
+        a.wins[0].desks[0].asleep = true
+        a.wins[0].desks[0].code = bloodql.editor.empty()
+        tell_app(mut a, 1, .Window(.Desk(0)))
+        assert a.wins[2].prefs.query == "A" && a.wins[2].code.text == "select 1"
+        // The file has a line for each, and brings the same back.
+        let text = windows_text(a)
+        assert (std.sys.Fs.read_text("$dir/windows.tsv") catch { _ => "" }) == text
+        assert std.text.split(text, "\n").len() == 4
+        // The first one closes, and the next takes over its files.
+        tell_app(mut a, 1, .ShutWindow)
+        assert a.wins.len() == 2 && a.wins[0].place == 2 && a.wins[0].main && a.wins[0].others
+        assert (std.sys.Fs.read_text("$dir/open.txt") catch { _ => "" }) == "B"
+        // Quitting asks every window. One with something open holds back all of them.
+        a.wins[1].uncommitted = true
+        a.wins[1].hand = true
+        tell_app(mut a, 2, .Quit)
+        assert a.wins[1].leaving is .Some(_) && a.wins[1].place == 3
+        let c = ui.Cmds.new<Msg>()
+        app_on(mut a, .Some(Win { n: 2 }), .Quit, mut c)
+        assert a.sends.len() == 1 && a.sends[0].0 == 3
+        a.sends = []
+        a.wins[1].uncommitted = false
+        a.wins[1].leaving = .None
+        tell_app(mut a, 3, .ShutWindow)
+        assert a.wins.len() == 1 && !a.wins[0].others
+        // The same place again, from the file.
+        let b = App { wins: [State { folder: dir.clone(), keeps: true, connections: a.wins[0].connections.clone(), place: 7 }], next: 8 }
+        b.wins[0].prefs.updates = "off"
+        std.sys.Fs.write_atomic("$dir/windows.tsv", "shop\tdata\t\tpeople\t1200\t700\t\t\nshop\tqueries\t\torders\t99999\t700\tC\tA\u{1f}C\ngone\tdata\t\tx\t1200\t700\t\t\nbroken\n") catch { _ => assert false }
+        open_library(mut b.wins[0])
+        windows_back(mut b)
+        go_round(mut b)
+        assert b.wins.len() == 2 && b.wins[0].born.w == 1200.0 && b.wins[1].born.w == 1200.0
+        assert window_title(b.wins[0]) == "people · Shop · BloodQL"
+        assert b.wins[1].code.text == "select 3" && desk_name(b.wins[1], 0) == "A" && b.wins[1].desk == 1 && b.wins[1].screen == .Queries
+    }
+}
+
+test "WINDOW-09 a window keeps its own widths when another one writes them down" {
+    let s = State { folder: "" }
+    s.prefs.side_wide = 300
+    s.prefs.query = "mine"
+    s.beside = [(200, 320, 42, 400)]
+    let file = bloodql.settings.Settings { side_wide: 200, theme: "moss", query: "theirs" }
+    let now = my_own(s, file.clone())
+    assert now.side_wide == 300 && now.theme == "moss" && now.query == "mine"
+    // What an agent sets is for everybody.
+    file.side_wide = 260
+    assert my_own(s, move file).side_wide == 260
+}

@@ -62,6 +62,7 @@ A new command goes into the first table when it does something. The second table
 | setting `size` `row_height` `text_font` `code_font` | Letters |
 | setting `rows` | Rows |
 | setting `paging` `page` | Paging PageSize |
+| setting `start` | Return |
 | setting `guess_links` | GuessLinks |
 | setting `split` | Split |
 | setting `side_wide` `aside_wide` | Panel |

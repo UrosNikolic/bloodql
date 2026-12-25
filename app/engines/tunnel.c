@@ -229,7 +229,7 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     char way[900], secret[300] = "";
     snprintf(way, sizeof way, "%s|%s", ssh, key);
     if (*s->secret) snprintf(secret, sizeof secret, "%.280s#ssh", s->secret);
-    Asking *ask = asking_open(ssh, way, secret);
+    Asking *ask = asking_open(s->window, ssh, way, secret);
     int local = free_port();
     snprintf(forward, sizeof forward, "127.0.0.1:%d:%s:%s", local, host, port);
     const char *args[24];

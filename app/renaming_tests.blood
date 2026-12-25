@@ -1,0 +1,168 @@
+namespace bloodql
+
+priv fn named(mut s: State, to: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let r = (s.renaming ?? { assert false; return }).clone()
+    r.name = to.clone()
+    s.renaming = .Some(move r)
+    for _k in 0..2000 { if s.uses.ticket == 0 { break }; collect(mut s); std.sys.Clock.sleep(std.time.millis(5)) }
+    rename_go(mut s)
+    for _k in 0..4000 {
+        if !(match s.renaming { .Some(m) => m.ticket != 0, .None => false }) { break }
+        collect(mut s)
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    all_here(mut s)
+}
+
+priv fn open_name(mut s: State, name: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for i in 0..s.has.objects.len() {
+        if s.has.objects[i].name != name { continue }
+        rename_open(mut s, Renaming { connection: connection_id(s), what: .Object, of: s.has.objects[i].clone(), old: name.clone(), name: name.clone() })
+        return
+    }
+    std.sys.Stdio.eprintln("no $name")
+    assert false
+}
+
+priv fn has_named(s: State, name: str) -> bool { for o in s.has.objects { if o.name == name { return true } }; false }
+
+priv fn used(s: State) -> str {
+    let out = ""
+    for u in s.uses.found { out.push("${u.kind} ${u.name}${if u.follows { "+" } else { "" }}; ") }
+    out
+}
+
+priv fn renames(mut s: State, kinds: [(str, str)]) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for (name, to) in kinds {
+        open_name(mut s, name)
+        if s.renaming is .None { std.sys.Stdio.eprintln("$name cannot be renamed"); assert false }
+        named(mut s, to)
+        if s.renaming is .Some(r) { std.sys.Stdio.eprintln("$name ${r.problem} ${rename_sql(kind_of(s), r)}"); assert false }
+        if !has_named(s, to) || has_named(s, name) { let all = ""; for o in s.has.objects { all.push("${o.kind} ${o.name}, ") }; std.sys.Stdio.eprintln("$name is not $to in the list $all said ${s.said} problem ${s.problem} sql ${s.uses.problem}"); assert false }
+    }
+}
+
+priv fn part_renamed(mut s: State, table: str, what: NameWhat, name: str, to: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for o in s.has.objects {
+        if o.name != table { continue }
+        s.facts = []
+        rename_open(mut s, Renaming { connection: connection_id(s), what: what.clone(), of: o.clone(), old: name.clone(), name: name.clone() })
+        break
+    }
+    if s.renaming is .None { std.sys.Stdio.eprintln("$name of $table cannot be renamed"); assert false }
+    named(mut s, to)
+    if s.renaming is .Some(r) { std.sys.Stdio.eprintln("$name ${r.problem} ${rename_sql(kind_of(s), r)}"); assert false }
+}
+
+@tag("lab")
+test "ALTER-09 everything with a name gets another one in PostgreSQL, and what uses it is listed" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let folder = "/tmp/bloodql-renaming-test"
+        bloodql.store.make_folder(folder)
+        bloodql.store.make_folder("$folder/queries")
+        bloodql.store.make_folder("$folder/boards")
+        std.sys.Fs.write_atomic("$folder/queries/Days.sql", "select * from \"Daily\" limit 5") catch { _ => assert false }
+        std.sys.Fs.write_atomic("$folder/queries/Other.sql", "select * from daily_old") catch { _ => assert false }
+        std.sys.Fs.write_atomic("$folder/queries/Elsewhere.sql", "-- connection: Somewhere else\nselect * from daily") catch { _ => assert false }
+        std.sys.Fs.write_atomic("$folder/boards/Shop.board", "number \"Today\"\n  select count(*) from daily\n") catch { _ => assert false }
+        make(0, lab("56416", .Postgres, "postgres", "postgres").target(), ["drop database if exists renaming_test with (force)", "create database renaming_test"])
+        let c = lab("56416", .Postgres, "renaming_test", "postgres")
+        make(0, c.target(), [
+            "create schema shop"
+            "create type shop.state as enum ('new', 'it''s done')"
+            "create domain shop.price as numeric check (value >= 0)"
+            "create type shop.pair as (a int, b int)"
+            "create type shop.span as range (subtype = int4)"
+            "create table shop.orders (id int constraint orders_id primary key, total shop.price, state shop.state)"
+            "create index by_total on shop.orders (total)"
+            "create view shop.daily as select state, sum(total) as total from shop.orders group by 1"
+            "create view shop.weekly as select * from shop.daily"
+            "create materialized view shop.kept as select * from shop.orders"
+            "create sequence shop.ticket"
+            "create function shop.today(a int, b text) returns bigint language sql as 'select count(*) from shop.daily'"
+            "create procedure shop.tidy(a int) language sql as 'select 1'"
+            "create aggregate shop.most(int) (sfunc = int4larger, stype = int)"
+            "create function shop.noted() returns trigger language plpgsql as 'begin return new; end'"
+            "create trigger on_orders before insert on shop.orders for each row execute function shop.noted()"
+            "create collation shop.plain from \"C\""
+            "create text search configuration shop.words (copy = simple)"
+            "create table shop.log (at date) partition by range (at)"
+            "create table shop.log_26 partition of shop.log for values from ('2026-01-01') to ('2027-01-01')"
+            "create publication renaming_out for table shop.orders"
+        ])
+        let s = State { folder: folder.clone() }
+        enter(mut s, c, "lab-only")
+        all_here(mut s)
+        // Everything that says the old name is there, and nothing else.
+        open_name(mut s, "daily")
+        for _k in 0..2000 { if s.uses.ticket == 0 { break }; collect(mut s); std.sys.Clock.sleep(std.time.millis(5)) }
+        assert used(s) == "function shop.today; saved query Days; board Shop; view shop.weekly+; "
+        // A name that is taken is refused before it is sent, and what the server refuses is said.
+        named(mut s, "weekly")
+        assert s.renaming is .Some(r) && std.text.contains(r.problem, "already")
+        rename_close(mut s)
+        renames(mut s, [("daily", "Per day"), ("kept", "stored"), ("ticket", "ticket no"), ("today", "now_open"), ("tidy", "sweep"), ("most", "largest"), ("state", "Stage"), ("price", "amount"), ("pair", "two"), ("span", "reach"), ("plain", "bare"), ("words", "terms"), ("log_26", "log_2026"), ("log", "journal"), ("renaming_out", "going_out")])
+        part_renamed(mut s, "Stage", .Value, "it's done", "over")
+        part_renamed(mut s, "orders", .Index, "by_total", "orders by total")
+        part_renamed(mut s, "orders", .Rule, "orders_id", "orders_key")
+        part_renamed(mut s, "orders", .Trigger, "on_orders", "before_orders")
+        // A table that is open stays open when its schema gets another name.
+        for i in 0..s.has.schemas.len() { if s.has.schemas[i] == "shop" { let of = bloodql.catalog.Object {}; rename_open(mut s, Renaming { connection: connection_id(s), what: .Schema, of: move of, old: "shop", name: "shop" }); break } }
+        named(mut s, "Store")
+        assert s.renaming is .None
+        let mine = false
+        for one in s.has.schemas { if one == "Store" { mine = true } }
+        assert mine
+        let session = bloodql.db.Engines.open(0, c.target(), "lab-only", "", "", "")
+        assert bloodql.db.run(session, 1, .Plain, 10, [bloodql.db.Statement.of("select (select string_agg(enumlabel, ',' order by enumsortorder) from pg_enum) || (select string_agg(conname, ',' order by conname) from pg_constraint where conrelid = '\"Store\".orders'::regclass) || to_regclass('\"Store\".\"orders by total\"')::text || (select tgname from pg_trigger where not tgisinternal)")])
+        let done = bloodql.db.wait()
+        assert (bloodql.db.cell(done.handle, 0, 0) ?? "") == "new,overorders_key\"Store\".\"orders by total\"before_orders"
+        bloodql.db.Engines.free(done.handle)
+        bloodql.db.Engines.close(session)
+        make(0, lab("56416", .Postgres, "postgres", "postgres").target(), ["drop database if exists renaming_test with (force)"])
+    }
+}
+
+@tag("lab")
+test "ALTER-09 views, events, indexes and dictionaries get other names in MySQL and ClickHouse" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let c = lab("56484", .MySql, "renaming_test", "root")
+        make(3, lab("56484", .MySql, "mysql", "root").target(), ["drop database if exists renaming_test", "create database renaming_test"])
+        make(3, c.target(), [
+            "create table orders (id int primary key, total int, key by_total (total))"
+            "create view daily as select * from orders"
+            "create view weekly as select * from daily"
+            "create event nightly on schedule every 1 day disable do delete from daily where id < 0"
+        ])
+        let s = State { folder: "" }
+        enter(mut s, c, "lab-only")
+        all_here(mut s)
+        open_name(mut s, "daily")
+        for _k in 0..2000 { if s.uses.ticket == 0 { break }; collect(mut s); std.sys.Clock.sleep(std.time.millis(5)) }
+        std.sys.Stdio.eprintln("MYSQL ${used(s)} ${s.uses.problem}")
+        assert used(s) == "event renaming_test.nightly; view renaming_test.weekly; "
+        rename_close(mut s)
+        renames(mut s, [("weekly", "per week"), ("nightly", "each night")])
+        part_renamed(mut s, "orders", .Index, "by_total", "orders by total")
+        make(3, c.target(), ["alter table orders drop index `orders by total`", "drop database renaming_test"])
+
+        let h = lab("56426", .ClickHouse, "renaming_test", "default")
+        make(4, lab("56426", .ClickHouse, "default", "default").target(), ["drop database if exists renaming_test", "drop database if exists renaming_next", "create database renaming_test"])
+        make(4, h.target(), [
+            "create table renaming_test.orders (id UInt32, total UInt32) engine = MergeTree order by id"
+            "create view renaming_test.daily as select * from renaming_test.orders"
+            "create view renaming_test.weekly as select * from renaming_test.daily"
+            "create dictionary renaming_test.rates (id UInt64, total UInt32) primary key id source(clickhouse(table 'orders' db 'renaming_test')) layout(flat()) lifetime(0)"
+        ])
+        let k = State { folder: "" }
+        enter(mut k, h, "lab-only")
+        all_here(mut k)
+        open_name(mut k, "daily")
+        for _k in 0..2000 { if k.uses.ticket == 0 { break }; collect(mut k); std.sys.Clock.sleep(std.time.millis(5)) }
+        std.sys.Stdio.eprintln("CLICKHOUSE ${used(k)} ${k.uses.problem}")
+        assert used(k) == "view renaming_test.weekly; "
+        rename_close(mut k)
+        renames(mut k, [("weekly", "per week"), ("rates", "tariffs")])
+        make(4, lab("56426", .ClickHouse, "default", "default").target(), ["drop database if exists renaming_test"])
+    }
+}

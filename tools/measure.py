@@ -7148,6 +7148,91 @@ def making_tables(display, mouse, system, env):
         confirm("ALTER-08", "The app is still there", run.alive())
 
 
+def renaming_things(display, mouse, system, env):
+    """A view and a table get other names, and what uses the old ones is shown first."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def look(name):
+        time.sleep(0.4)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "80"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def find(name):
+        control("k")
+        write(name)
+        display.keys("Return")
+        time.sleep(0.9)
+
+    def answer(sql):
+        return lab.psql("pg18", "-Atqc", sql, database="window_names").stdout.strip()
+
+    lab.psql("pg18", "-qc", "drop database if exists window_names with (force)", database="postgres")
+    lab.psql("pg18", "-qc", "create database window_names", database="postgres")
+    lab.psql("pg18", "-qc", """create table orders (id int primary key, total int);
+        create view daily as select count(*) as n from orders;
+        create view weekly as select * from daily;
+        create function today() returns bigint language sql as 'select n from daily';
+        create function largest() returns int language sql as 'select max(total) from orders'""", database="window_names")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56418"\ndatabase = "window_names"\nuser = "postgres"\ntls = "off"\npassword_from = "echo lab-only"\n')
+    with open(f"{home}/queries/Every day.sql", "w") as f:
+        f.write("select * from daily")
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.4)
+        find("daily")
+        mouse.click(1378, 69)
+        time.sleep(0.8)
+        mouse.click(1046, 69)
+        time.sleep(0.6)
+        look("naming-view")
+        write("per day")
+        look("naming-typed")
+        display.keys("Return")
+        time.sleep(0.9)
+        look("naming-done")
+        views = answer("select string_agg(viewname, ',' order by viewname) from pg_views where schemaname = 'public'")
+        confirm("ALTER-09", "A view typed over in the window has its new name in the database", views == "per day,weekly", views)
+        find("orders")
+        mouse.click(951, 69)
+        time.sleep(0.5)
+        look("naming-draft")
+        control("a")
+        write("sales")
+        display.keys("Return")
+        time.sleep(0.4)
+        control("s")
+        time.sleep(0.5)
+        look("naming-review")
+        display.resize(820, 560)
+        look("naming-review-small")
+        display.resize(1440, 900)
+        time.sleep(0.5)
+        mouse.click(1035, 581)
+        time.sleep(1.2)
+        look("naming-saved")
+        tables = answer("select string_agg(tablename, ',') from pg_tables where schemaname = 'public'")
+        confirm("ALTER-09", "Ctrl S on the structure page reviews a new table name, and Save gives it to the table", tables == "sales", tables)
+        display.resize(820, 560)
+        time.sleep(0.4)
+        mouse.click(641, 69)
+        look("naming-dots")
+        confirm("ALTER-09", "The app is still there", run.alive())
+    lab.psql("pg18", "-qc", "drop database if exists window_names with (force)", database="postgres")
+
+
 def going_through_pages(display, mouse, system, env):
     """The arrows below the rows, their keys, a row that is typed, and a table page by page."""
     import sqlite3
@@ -7926,6 +8011,7 @@ def main():
         (None, boards_of_a_connection),
         (None, choosing_filters),
         (None, making_tables),
+        (None, renaming_things),
         (None, going_through_pages),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),

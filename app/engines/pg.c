@@ -1,6 +1,7 @@
 #include "backup.h"
 #include "load.h"
 #include "pack.h"
+#include "begin.h"
 #include "engine.h"
 #include "tunnel.h"
 
@@ -182,7 +183,8 @@ static bool simple(Session *s, Result *r, const char *sql) {
 // Runs one statement and keeps its rows up to `max_rows`.
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     PGconn *c = s->conn;
-    const char *no = q->flags & BQL_READ_ONLY ? reaches_out(st->sql, 'p') : NULL;
+    const char *plain = PQparameterStatus(c, "standard_conforming_strings");
+    const char *no = q->flags & BQL_READ_ONLY ? reaches_out(st->sql, 'p', plain && !strcmp(plain, "off"), false) : NULL;
     if (no) {
         result_fail(r, BQL_ERROR, no);
         free(r->code);
@@ -351,7 +353,7 @@ static void pg_run(Session *s, Request *q, Result *r) {
     if (PQstatus(s->conn) != CONNECTION_OK) {
         pg_close(s);
         if (s->open) { result_undone(s, r); return; }
-        if (!pg_open(s, r)) return;
+        if (!session_open(s, r)) return;
         fresh = true;
     }
     bool was = s->open;
@@ -362,7 +364,7 @@ static void pg_run(Session *s, Request *q, Result *r) {
     // A server that restarted closes idle connections. Reading again is always safe, writing is not.
     if (fresh || s->cancelled || !(q->flags & BQL_READ_ONLY)) return;
     r->status = BQL_OK;
-    if (pg_open(s, r)) attempt(s, q, r);
+    if (session_open(s, r)) attempt(s, q, r);
 }
 
 // ---- rows from a file

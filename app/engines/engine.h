@@ -115,6 +115,16 @@ struct Session {
     bool always;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
+    // A command that prints the password, or null, and what runs in every session before anything else, or null.
+    char *asks;
+    struct Request *start;
+    bool starting;
+    // How long reading may take, and after how many seconds without work the connection is closed. Zero is no limit.
+    uint64_t most;
+    uint32_t rest;
+    // When the running statement has had its time, and whether that is why it was stopped.
+    uint64_t until;
+    bool overdue;
     void *conn;
     void *extra;
     pthread_mutex_t lock;
@@ -158,7 +168,7 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i);
 void result_piece(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
-const char *reaches_out(const char *sql, char engine);
+const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double);
 // Whether a statement opens, ends or marks a transaction itself. In `reading.c`.
 bool controls(const char *sql, char engine);
 // The answer when a connection went away with a transaction that was not committed.

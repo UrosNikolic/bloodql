@@ -1248,7 +1248,7 @@ def connection_form(display, mouse, system, env):
         picture("form-encryption")
         click(518, 297)
         picture("form-ssh")
-        click(730, 297)
+        click(800, 297)
         picture("form-safety")
         display.keys("Return")
         time.sleep(1.2)
@@ -1260,7 +1260,7 @@ def connection_form(display, mouse, system, env):
         listed = picture("form-list")
         confirm("FORM-04", "The pasted link is gone after saving", max(max(listed.at(x, 494)) for x in range(620, 860)) < 0xC0)
         click(964, 399)
-        click(734, 313)
+        click(802, 313)
         click(722, 364)
         picture("form-edit")
         click(971, 752, 1.2)
@@ -1277,6 +1277,96 @@ def connection_form(display, mouse, system, env):
         click(958, 399)
         confirm("FORM-05", "Removing a connection takes a second click", still and "[[connection]]" not in file())
         confirm("RUN-01", "The app is still running after using the form", run.alive())
+
+
+def session_page(display, mouse, system, env):
+    """A password from a command, SQL after connecting and limits, typed on the Session page and used."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    def look(name):
+        mouse.move(700, 20)
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def control(*keys):
+        for key in keys:
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+            time.sleep(0.35)
+
+    def click(x, y, wait=0.4):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def edit():
+        control("k")
+        write("Add a data")
+        display.keys("Return")
+        time.sleep(0.5)
+        click(964, 399)
+        click(661, 313)
+
+    def here(more=""):
+        return int(lab.psql("pg19", "-tAc", f"select count(*) from pg_stat_activity where application_name = 'begun' {more}").stdout.strip())
+
+    home = display.env["BLOODQL_HOME"]
+    file = os.path.join(home, "connections.toml")
+    os.makedirs(home, exist_ok=True)
+    with open(file, "w") as f:
+        f.write('[[connection]]\nid = "p"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "127.0.0.1"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "off"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.9)
+        edit()
+        click(720, 378)
+        write("echo " + lab.PASSWORD)
+        click(720, 451)
+        write("set application_name = 'begun'")
+        click(787, 505)
+        click(829, 549)
+        click(977, 593)
+        look("session-page")
+        click(462, 294)
+        look("session-server")
+        click(662, 288)
+        display.keys("Return")
+        time.sleep(1)
+        with open(file, "rb") as f:
+            kept = tomllib.load(f)["connection"][0]
+        want = {"password_from": "echo " + lab.PASSWORD, "begins_with": "set application_name = 'begun'", "stop_after": 10, "rest_after": 15, "sessions": "one"}
+        confirm("BEGIN-08", "The Session page keeps everything that was chosen", {k: kept.get(k) for k in want} == want, kept)
+        edit()
+        look("session-again")
+        display.keys("Escape")
+    with open(file) as f:
+        text = f.read()
+    with open(file, "w") as f:
+        f.write(text.replace("stop_after = 10", "stop_after = 3"))
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 523)
+        time.sleep(1.8)
+        look("session-open")
+        confirm("BEGIN-08", "The command gives the password and the SQL has run", here() == 1, here())
+        control("2", "n")
+        write("select pg_sleep(30)")
+        control("Return")
+        time.sleep(0.5)
+        slow = here("and query like '%pg_sleep%' and state = 'active'")
+        time.sleep(3)
+        look("session-stopped")
+        confirm("BEGIN-08", "A question that takes too long is stopped, all through one connection", slow == 1 and here() == 1 and here("and state = 'active'") == 0, (slow, here()))
+        control("a")
+        write("select 42 as answer")
+        control("Return")
+        time.sleep(0.6)
+        look("session-goes-on")
+        confirm("BEGIN-08", "The app is still running", run.alive())
 
 
 def mysql_in_the_window(display, mouse, system, env):
@@ -6200,7 +6290,7 @@ def everything_scrolls(display, mouse, system, env):
         time.sleep(0.6)
         scrolls("SCROLL-05", "the sheet of connections", 400, 175)
         click(694, 169)
-        click(312, 118)
+        click(380, 118)
         scrolls("SCROLL-05", "the safety of a connection", 200, 300)
         look("w3")
         keys("Escape")
@@ -6476,6 +6566,7 @@ def main():
         (None, objects_and_structure),
         (None, row_editing),
         (None, connection_form),
+        (None, session_page),
         (None, ask_for_a_password),
         (None, reading_through_rules),
         (None, mysql_in_the_window),

@@ -59,8 +59,9 @@ const char *over_quote(const char *p, bool slashes) {
     return *p ? p + 1 : p;
 }
 
-// `engine` is p for PostgreSQL, m for MySQL and c for ClickHouse. NULL when the statement only reads.
-const char *reaches_out(const char *sql, char engine) {
+// `engine` is p for PostgreSQL, m for MySQL and c for ClickHouse. NULL when the statement only reads. `slashes` says that a
+// backslash keeps the quote behind it from ending a text, and `in_double` the same for double quotes in MySQL.
+const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double) {
     static const char *const no = "Only reading is allowed here, and this can reach files, programs or other servers.";
     const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : CLICKHOUSE;
     bool first = true;
@@ -68,8 +69,10 @@ const char *reaches_out(const char *sql, char engine) {
         const char *from = p;
         size_t n = 0;
         if (*p == '\'' || (*p == '"' && engine == 'm')) {
-            p = over_quote(p, engine != 'p');
+            p = over_quote(p, *from == '"' ? in_double : slashes);
             first = false;
+            // With ANSI quotes this is a name.
+            if (*from == '"' && p > from + 1 && *over_space(p, engine) == '(' && named(from + 1, (size_t)(p - from) - 2, list)) return no;
             continue;
         }
         if (*p == '"' || (*p == '`' && engine != 'p')) {

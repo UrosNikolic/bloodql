@@ -9538,6 +9538,13 @@ def starts(display, count, before=lambda: None):
             until = time.time() + 5
             while not run.frames() and time.time() < until:
                 time.sleep(0.05)
+            if not run.frames():
+                # What it said is worth more than the number, and everything else still has to be checked.
+                with open(run.path, errors="replace") as f:
+                    said = [line for line in f.read().splitlines() if " -> " not in line and "wl_" not in line]
+                print(f"      no picture after 5 s, and the program {'runs' if run.process.poll() is None else 'ended with ' + str(run.process.poll())}. {' '.join(said[-6:])[:600]}", flush=True)
+                out.append(5000.0)
+                continue
             out.append(run.frames()[0])
     return sorted(out)
 

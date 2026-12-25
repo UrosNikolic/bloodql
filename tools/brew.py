@@ -16,8 +16,10 @@ failed = 0
 
 
 def recipe(address, good, version):
+    # A description may not begin with an article there.
+    about = systems.ABOUT.removeprefix("The ")
     return f'''class Bloodql < Formula
-  desc "{systems.ABOUT}"
+  desc "{about[0].upper() + about[1:]}"
   homepage "{systems.SITE}"
   url "{address}"
   version "{version}"

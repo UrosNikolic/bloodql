@@ -225,7 +225,76 @@ priv fn diagram_for(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     if !std.Vec.contains(known, form) { fail No { why: "format is one of mermaid, dbml, svg, png and pdf." } }
     let d = asked_part(drawing(mut s, c)?, text_of(args, "tables"), columns_wanted(args)?)?
     if d.nodes.len() == 0 { fail No { why: "This database has no tables." } }
+    let (groups, remarks) = bloodql.diagram.read_remarks(std.sys.Fs.read_text(bloodql.marked_file(s.folder, c.id)) catch { _ => "" })
+    d.groups = move groups
+    d.remarks = move remarks
     drawn_as(s, move d, form, c.name, c.kind)?
+}
+
+/// The groups and notes in words, for the forms that have no picture.
+priv fn marks_said(d: bloodql.diagram.Diagram) -> str {
+    let out = ""
+    let owner = bloodql.diagram.owners(d)
+    for g in 0..d.groups.len() {
+        let names: Vec<str> = []
+        for i in 0..d.nodes.len() { if owner[i] == .Some(g) { names.push(d.nodes[i].name.clone()) } }
+        if names.len() > 0 { out.push("\n%% Group ${plain_line(d.groups[g].name)}: ${std.text.join(names, ", ")}") }
+    }
+    for r in d.remarks { for n in d.nodes { if bloodql.diagram.node_key(n) == r.at { out.push("\n%% Note on ${n.name}: ${plain_line(r.text)}") } } }
+    out
+}
+
+priv fn plain_line(text: str) -> str { std.text.replace(text, "\n", " ") }
+
+/// Groups and notes are BloodQL's own, so this needs no permission to write to the database.
+priv fn mark_diagram(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
+    let c = readable(s, args)?
+    let group = bloodql.diagram.flat(text_of(args, "group"))
+    let note = std.text.trim(text_of(args, "note")).clone()
+    if (group == "") == (note == "") { fail No { why: "Give either group or note." } }
+    if group.len() > 80 || note.len() > 600 { fail No { why: "That is too long to read in a diagram." } }
+    let color = text_of(args, "color")
+    let tint = if color == "" { if group == "" { bloodql.connection.Tint.Yellow } else { bloodql.connection.Tint.Blue } } else { bloodql.connection.tint_of(color) ?? fail No { why: "color is one of red, orange, yellow, green, teal, blue, purple and pink." } }
+    let path = bloodql.marked_file(s.folder, c.id)
+    let (groups, remarks) = bloodql.diagram.read_remarks(std.sys.Fs.read_text(path) catch { _ => "" })
+    let gone = text_of(args, "remove") == "true"
+    let said = "Removed."
+    if gone {
+        let before = groups.len() + remarks.len()
+        let left: Vec<bloodql.diagram.Group> = []
+        for g in groups { if group == "" || std.text.lower(g.name) != std.text.lower(group) { left.push(g.clone()) } }
+        let kept: Vec<bloodql.diagram.Remark> = []
+        for r in remarks { if note == "" || r.text != note { kept.push(r.clone()) } }
+        if left.len() + kept.len() == before { fail No { why: if note == "" { "There is no group called $group." } else { "There is no such note. Give its words as they are." } } }
+        groups = move left
+        remarks = move kept
+    } else if group != "" {
+        let d = asked_part(drawing(mut s, c)?, text_of(args, "tables"), .Names)?
+        if std.text.trim(text_of(args, "tables")) == "" { fail No { why: "Name the tables of the group in tables." } }
+        let keys: Vec<str> = []
+        for n in d.nodes { keys.push(bloodql.diagram.node_key(n)) }
+        // A table is in one group at most.
+        let left: Vec<bloodql.diagram.Group> = []
+        for g in groups {
+            if std.text.lower(g.name) == std.text.lower(group) { continue }
+            let one = g.clone()
+            one.tables = []
+            for k in g.tables { if !std.Vec.contains(keys, k) { one.tables.push(k.clone()) } }
+            if one.tables.len() > 0 { left.push(move one) }
+        }
+        said = "$group has ${keys.len()} ${if keys.len() == 1 { "table" } else { "tables" }}."
+        left.push(bloodql.diagram.Group { name: group.clone(), tint, tables: move keys })
+        groups = move left
+    } else {
+        let wanted = std.text.trim(text_of(args, "table")).clone()
+        if wanted == "" { fail No { why: "Name the table of the note in table." } }
+        let d = asked_part(drawing(mut s, c)?, wanted, .Names)?
+        said = "The note is on ${d.nodes[0].name}."
+        remarks.push(bloodql.diagram.Remark { text: note.clone(), tint, at: bloodql.diagram.node_key(d.nodes[0]), low: true, dy: 16.0, fresh: true })
+    }
+    bloodql.store.make_folder("${s.folder}/remarks")
+    std.sys.Fs.write_atomic(path, bloodql.diagram.write_remarks(groups, remarks)) catch { _ => fail No { why: "This could not be saved." } }
+    said
 }
 
 /// Where a column written as `table.column` or `schema.table.column` is.
@@ -287,12 +356,14 @@ priv fn kept_text(s: Server, name: str, form: str, text: str) -> str needs { std
 priv fn drawn_as(s: Server, move whole: bloodql.diagram.Diagram, form: str, called: str, kind: bloodql.db.Kind) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Fs } fails { No } {
     let d = move whole
     if form == "" || form == "mermaid" || form == "dbml" {
-        let out = if form == "dbml" { bloodql.dbml.write(d, kind) } else { mermaid(d, "") }
+        let out = if form == "dbml" { bloodql.dbml.write(d, kind) } else { "${mermaid(d, "")}${marks_said(d)}" }
         if out.len() > MOST_TEXT && form == "dbml" { return "It is too long to read here. ${kept_text(s, "$called diagram", "dbml", out)?}" }
         if out.len() > MOST_TEXT { fail No { why: "This diagram is too large for you. Name the tables you need, pass columns keys, or take format svg, png or pdf, which go to a file." } }
         return out
     }
     bloodql.diagram.arrange(mut d)
+    for g in 0..d.groups.len() { if bloodql.diagram.ground_of(d, bloodql.diagram.owners(d), g) is .Some(b) { if !b.clear { bloodql.diagram.gather(mut d, g) } } }
+    let _ = bloodql.diagram.settle_new(mut d)
     let name = "$called diagram"
     let data = bloodql.diagram_file(d, std.text.upper(form), name, "light") catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }
     let path = bloodql.put_file(s.saves, name, form, data.view_of()) catch { bloodql.NotSaved { why } => fail No { why: why.clone() } }

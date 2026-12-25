@@ -28,6 +28,7 @@ A new command goes into the first table when it does something. The second table
 | `propose_change` | Begin Draft Done DoneAside Null AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make NewName Fire |
 | `get_diagram` | MapCopy MapSave MapOnly MapEverything MapReach MapAround MapColumns |
 | `settle_link` | SayLink |
+| `mark_diagram` | Scribe |
 | `find_path` | MapJoin MapJoinOpen MapJoinCopy |
 | `plan_schema` | DraftAsk DraftSql |
 | `compare_schemas` | Compare CompareMine CompareWith CompareModel CompareAgain CompareScript CompareCopy CompareApply CompareUnsure |

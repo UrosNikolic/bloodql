@@ -17,7 +17,7 @@ fn bars_narrow(s: State) -> bool { map_size(s).w < (if s.sketch.len() > 0 { 970.
 priv fn bars_h(s: State) -> f32 { if bars_narrow(s) && (s.map.only || ticked(s) > 0) { BAR + 44.0 } else { BAR } }
 
 @derive(Copy, Eq)
-pub enum Hold { None, All, One(u64), Area, Small, Wire(u64, u64) }
+pub enum Hold { None, All, One(u64), Area, Small, Wire(u64, u64), Group(u64), Remark(u64) }
 
 /// Where the diagram is on its way to.
 @derive(Copy)
@@ -117,6 +117,7 @@ fn map_fresh(mut s: State, first: bool) needs { std.sys.Fs } {
     s.map.way = .None
     map_seek(mut s)
     if first { read_views(mut s) }
+    if !s.map.only { remarks_read(mut s) }
     read_words(mut s)
     suppose_here(mut s)
     redraw_map(mut s)
@@ -263,8 +264,12 @@ fn redraw_map(mut s: State) needs { std.sys.Fs } {
     let wanted = wanted_tables(s)
     let count = 0u64
     for yes in wanted { if yes { count += 1 } }
+    // Both of the next steps make the diagram anew.
+    let (groups, remarks) = (s.map.d.groups.clone(), s.map.d.remarks.clone())
     choose_columns(mut s, wanted, count)
     s.map.d = bloodql.diagram.part(schema_here(s), wanted, map_columns(s, count), s.map.said)
+    s.map.d.groups = move groups
+    s.map.d.remarks = move remarks
     s.map.over = .None
     s.map.over_field = .None
     s.map.over_link = .None
@@ -276,6 +281,7 @@ fn redraw_map(mut s: State) needs { std.sys.Fs } {
     } else if places_file(s) != "" { bloodql.diagram.read_places(mut s.map.d, std.sys.Fs.read_text(places_file(s)) catch { _ => "" }) }
     draw_waiting(mut s)
     s.map.ways = bloodql.diagram.ways(s.map.d)
+    if bloodql.diagram.settle_new(mut s.map.d) { remarks_keep(mut s) }
 }
 
 /// Tables with all their columns need other places than names alone.
@@ -382,7 +388,7 @@ fn keep_view(mut s: State, name: str) needs { std.sys.Fs } {
     if called == "" || !s.map.only { return }
     // An agent may have added some since.
     read_views(mut s)
-    let one = bloodql.diagram.Kept { name: called.clone(), columns: match s.map.columns { .Some(.All) => "all", .Some(.Keys) => "keys", .Some(.Names) => "names", .None => "" }, places: s.map.places.clone() }
+    let one = bloodql.diagram.Kept { name: called.clone(), columns: match s.map.columns { .Some(.All) => "all", .Some(.Keys) => "keys", .Some(.Names) => "names", .None => "" }, places: s.map.places.clone(), remarks: remarks_now(s) }
     for n in schema_here(s).nodes { let k = table_key(n.schema, n.name); if is_ticked(s, k) { one.tables.push(move k) } }
     for k in s.map.said.keys() { one.said.push((k.clone(), s.map.said.lookup(k) ?? false)) }
     let at: Option<u64> = .None
@@ -418,6 +424,10 @@ fn open_view(mut s: State, i: u64) needs { std.sys.Fs } {
     for (k, yes) in one.said { s.map.said.insert(k.clone(), yes) }
     s.map.columns = match one.columns { "all" => .Some(.All), "keys" => .Some(.Keys), "names" => .Some(.Names), _ => .None }
     s.map.places = one.places.clone()
+    let (groups, remarks) = bloodql.diagram.read_remarks(one.remarks)
+    s.map.d.groups = move groups
+    s.map.d.remarks = move remarks
+    s.pen = .None
     s.map.way = .None
     s.map.view_name = one.name.clone()
     s.map.only = true
@@ -428,7 +438,7 @@ fn open_view(mut s: State, i: u64) needs { std.sys.Fs } {
 }
 
 /// Back to every table, with nothing selected.
-priv fn leave_view(mut s: State) {
+priv fn leave_view(mut s: State) needs { std.sys.Fs } {
     s.map.only = false
     s.map.ticks = std.Map.new()
     s.map.said = std.Map.new()
@@ -437,6 +447,7 @@ priv fn leave_view(mut s: State) {
     s.map.view_name = ""
     s.map.typing = .None
     s.map.way = .None
+    remarks_read(mut s)
 }
 
 fn show_everything(mut s: State) needs { std.sys.Fs } {
@@ -708,6 +719,8 @@ fn map_down(mut s: State, x: f32, y: f32, clicks: u32, more: bool) needs { blood
     let at = bloodql.diagram.node_at(s.map.d, (x - s.map.x) / z, (y - s.map.y) / z)
     if s.map.lasso { s.map.hold = .Area; return }
     s.quill = .None
+    if s.pen is .Some(_) { pen_done(mut s) }
+    if !more { if remark_under(s, x, y) is .Some(i) { s.map.hold = .Remark(i); return } }
     if !more { if edge_at(s, x, y) is .Some((i, k)) { s.map.hold = .Wire(i, k); s.map.over_field = .None; return } }
     if at is .Some(i) {
         if more {
@@ -722,6 +735,7 @@ fn map_down(mut s: State, x: f32, y: f32, clicks: u32, more: bool) needs { blood
         s.map.raw_x = s.map.d.nodes[i].x
         s.map.raw_y = s.map.d.nodes[i].y
     } else {
+        if !more { if title_at(s, x, y) is .Some(g) { s.map.hold = .Group(g); return } }
         s.map.hold = if more { .Area } else { .All }
     }
 }
@@ -784,6 +798,7 @@ fn map_move(mut s: State, x: f32, y: f32) {
             bloodql.diagram.ways_again(s.map.d, mut s.map.ways, moved)
         }
         .Area | .Wire(_, _) => ()
+        .Group(_) | .Remark(_) => { let held = s.map.hold; remark_drag(mut s, held, dx / z, dy / z) }
         _ => {
             s.map.x += dx
             s.map.y += dy
@@ -798,6 +813,10 @@ fn map_up(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.map.with_y = .None
     if held == .Area { if s.map.moved { take_area(mut s) }; return }
     if held is .Wire(i, k) { if s.map.moved { wire_done(mut s, i, k) }; return }
+    if held is .Group(_) | .Remark(_) {
+        if s.map.moved { remark_dropped(mut s, held) } else if held is .Group(g) { group_pick(mut s, g) }
+        return
+    }
     if s.map.moved {
         if held is .One(_) { s.map.ways = bloodql.diagram.ways(s.map.d); keep_places(mut s) }
         return
@@ -867,8 +886,10 @@ fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         if s.map.loaded {
             v.stack("space", ui.Box { h: .Fill }) { mut v =>
                 regions(s, t, mut v, room)
+                grounds(s, t, mut v, room)
                 links(s, t, mut v, room)
                 nodes(s, t, mut v, room)
+                stickers(s, t, mut v, room)
                 guides(s, t, mut v, room)
                 wires(s, t, mut v, room)
                 quill_field(s, t, mut v)
@@ -887,8 +908,15 @@ fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         if !s.map.loaded { return .Pass }
         match e.kind {
             .Down { button: .Right, .. } => {
-                let .Some(i) = bloodql.diagram.node_at(s.map.d, (e.x - s.map.x) / s.map.z, (e.y - s.map.y) / s.map.z) else { return .Send(.Menu { about: .Ground(((e.x - s.map.x) / s.map.z).to_i64(), ((e.y - s.map.y) / s.map.z).to_i64()), x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+                if remark_under(s, e.x, e.y) is .Some(i) { return .Send(.Menu { about: .NoteOf(i), x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+                let .Some(i) = bloodql.diagram.node_at(s.map.d, (e.x - s.map.x) / s.map.z, (e.y - s.map.y) / s.map.z) else {
+                    if title_at(s, e.x, e.y) is .Some(g) { return .Send(.Menu { about: .GroupOf(g), x: e.rect.x + e.x, y: e.rect.y + e.y }) }
+                    return .Send(.Menu { about: .Ground(((e.x - s.map.x) / s.map.z).to_i64(), ((e.y - s.map.y) / s.map.z).to_i64()), x: e.rect.x + e.x, y: e.rect.y + e.y })
+                }
                 match table_of(s, i) { .Some(k) => .Send(.Menu { about: if can_draw(s) { match field_at(s, e.x, e.y) { .Some((_, f)) => .Drawn(k, field_place(s, i, f)), .None => .Object(k) } } else { .Object(k) }, x: e.rect.x + e.x, y: e.rect.y + e.y }), .None => .Take }
+            }
+            .Down { button: .Left, clicks: 2 } if remark_under(s, e.x, e.y) is .Some(_) || title_at(s, e.x, e.y) is .Some(_) && bloodql.diagram.node_at(s.map.d, (e.x - s.map.x) / s.map.z, (e.y - s.map.y) / s.map.z) is .None => {
+                match remark_under(s, e.x, e.y) { .Some(i) => .Send(.Scribe(.Edit(i))), .None => match title_at(s, e.x, e.y) { .Some(g) => .Send(.Scribe(.Name(g))), .None => .Pass } }
             }
             .Down { button: .Left, clicks } => .Send(.MapDown { x: e.x, y: e.y, clicks, more: e.mods.cmd || e.mods.ctrl || e.mods.shift })
             .Move => if s.map.hold != .None || schema_here(s).links.len() > 0 || can_wire(s) { .Send(.MapMove { x: e.x, y: e.y }) } else { .Pass }
@@ -1050,6 +1078,7 @@ priv fn chosen_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, bar: u
             v.row("align", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, style: lift }) { mut v => v.text("name", "Align", strong) }
             v.on_input { move e => match e.kind { .Down { button: .Left, .. } => .Send(.Menu { about: .Aligned, x: e.rect.x, y: e.rect.y + e.rect.h + 5.0 }), _ => .Pass } }
         }
+        if !s.map.only && !tight { bar_button(mut v, t, "group", "Group", .None, false, .Scribe(.Group)) }
         if !s.map.only { bar_button(mut v, t, "only", if tight { "Show only" } else { "Show only these" }, .None, true, .MapOnly) }
         bar_button(mut v, t, "linked", if tight { "Add linked" } else { "Add linked tables" }, .Some(.Link), false, .MapReach)
         if count > 1 && count <= MOST_JOINED && schema_here(s).links.len() > 0 && s.map.way is .None && s.sketch.len() == 0 { bar_button(mut v, t, "join", "Join them", .None, false, .MapJoin) }
@@ -1514,6 +1543,13 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     let heavy_ink = ink(mut v, 11.5 * z, bloodql.theme.SANS_MEDIUM, t.ink)
     let heavy_soft = ink(mut v, 11.5 * z, bloodql.theme.SANS, t.mid)
     // One look for each step of the colours, near and far.
+    let owner = bloodql.diagram.owners(s.map.d)
+    let group_head: Vec<ui.StyleId> = []
+    let group_box: Vec<ui.StyleId> = []
+    for g in s.map.d.groups {
+        group_head.push(v.style(ui.Style { bg: .Some(group_shade(t, t.select, g.tint, 0.26)), pad: ui.Insets.xy(12.0 * z, 0.0) }))
+        group_box.push(v.style(ui.Style { bg: .Some(group_shade(t, if z < 0.3 { t.edge } else { t.on }, g.tint, 0.32)), border: .Some(t.edge), border_w: 1.0, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) }))
+    }
     let heavy_head: Vec<ui.StyleId> = []
     let heavy_box: Vec<ui.StyleId> = []
     if s.weigh.shown != .Plain {
@@ -1538,9 +1574,9 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
         let said = if step > 0 && near { weight_text(s.weigh.what, heft_of(s, n)) } else { "" }
         v.col_at("node", i, down_to(y, h)) { mut v =>
             v.row("line", along_to(x, w, h)) { mut v =>
-                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if chosen { if near { box_ticked } else { far_ticked } } else if off { box_off } else if seeking { if near { box_ticked } else if z >= 0.3 { far_ticked } else { box_hit } } else if near { box } else if heavy_box.len() > 0 { heavy_box[step] } else { box_far } }) { mut v =>
+                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if chosen { if near { box_ticked } else { far_ticked } } else if off { box_off } else if seeking { if near { box_ticked } else if z >= 0.3 { far_ticked } else { box_hit } } else if near { box } else if heavy_box.len() > 0 { heavy_box[step] } else if owner[i] is .Some(g) { group_box[g] } else { box_far } }) { mut v =>
                     if near {
-                        v.row("head", ui.Box { h: fixed(bloodql.diagram.HEAD * z), align: .Center, gap: 7.0 * z, style: if hit == .Some("") { row_hit } else if heavy_head.len() > 0 && !off { heavy_head[step] } else { head } }) { mut v =>
+                        v.row("head", ui.Box { h: fixed(bloodql.diagram.HEAD * z), align: .Center, gap: 7.0 * z, style: if hit == .Some("") { row_hit } else if heavy_head.len() > 0 && !off { heavy_head[step] } else if owner[i] is .Some(g) { if off { head } else { group_head[g] } } else { head } }) { mut v =>
                             bloodql.icons.draw(mut v, "icon", if view_here { .Eye } else { .Table }, 14.0 * z, hue)
                             line_in(mut v, "name", bloodql.board.fit(if n.soon != "" { n.soon.clone() } else { n.name.clone() }, (bloodql.diagram.WIDTH - 48.0 - said.len().to_f32() * 7.0 - (if n.pinned { 18.0 } else { 0.0 })).to_f64(), 13.0, 1), if off { title_off } else if n.gone { title_gone } else if n.soon != "" { title_soon } else { title }, bloodql.diagram.HEAD * z)
                             if said != "" { v.text("weight", said, if step > 3 { heavy_ink } else { heavy_soft }) }

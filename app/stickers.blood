@@ -1,0 +1,330 @@
+/// Groups of tables and notes, which somebody puts into a diagram. The database knows nothing of them.
+namespace bloodql.diagram
+
+/// Tables that belong together, by schema and name with a line break between.
+pub struct Group { pub name: str, pub tint: bloodql.connection.Tint = .Blue, pub tables: Vec<str> = [] }
+
+/// A few words on the diagram. They keep their distance to a table, and go where it goes.
+pub struct Remark {
+    pub text: str
+    pub tint: bloodql.connection.Tint = .Yellow
+    /// The table, and whether the distance counts from its lower edge, since tables grow downwards.
+    pub at: str = ""
+    pub low: bool = false
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    /// An agent wrote it and could not see where there is room. The diagram finds a place for it.
+    pub fresh: bool = false
+}
+
+pub const REMARK_W: f32 = 200.0
+pub const REMARK_LINE: f32 = 17.0
+/// Room around the tables of a group, and above them for its name.
+pub const GROUP_SIDE: f32 = 18.0
+pub const GROUP_HEAD: f32 = 40.0
+
+pub fn node_key(n: Node) -> str { "${n.schema}\n${n.name}" }
+
+pub fn hex6(color: u32) -> str {
+    let out = ""
+    for k in 0..6u32 { let d = (color >> (20 - k * 4) & 15).to_u64(); out.push("0123456789abcdef"[d..d + 1]) }
+    out
+}
+
+priv fn one_line(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(text, "\\", "\\\\"), "\n", "\\n"), "\t", " ") }
+
+priv fn all_lines(text: str) -> str {
+    let out = ""
+    let after = false
+    for c in text.chars() {
+        if after { after = false; if c == 'n' { out.push("\n") } else { out.push_char(c) }; continue }
+        if c == '\\' { after = true; continue }
+        out.push_char(c)
+    }
+    out
+}
+
+pub fn write_remarks(groups: [Group], remarks: [Remark]) -> str {
+    let out = ""
+    for g in groups { out.push("group\t${g.tint.name()}\t${flat(g.name)}"); for k in g.tables { out.push("\t${std.text.replace(k, "\n", "\t")}") }; out.push("\n") }
+    for r in remarks { out.push("note\t${r.tint.name()}\t${if r.fresh { "new" } else if r.low { "low" } else { "top" }}\t${if r.at == "" { "\t" } else { std.text.replace(r.at, "\n", "\t") }}\t${r.dx.to_i64()}\t${r.dy.to_i64()}\t${one_line(r.text)}\n") }
+    out
+}
+
+pub fn read_remarks(text: str) -> (Vec<Group>, Vec<Remark>) {
+    let groups: Vec<Group> = []
+    let remarks: Vec<Remark> = []
+    for line in std.text.split(text, "\n") {
+        let p = std.text.split(line, "\t")
+        if p.len() >= 3 && p[0] == "group" {
+            let g = Group { name: p[2].clone(), tint: bloodql.connection.tint_of(p[1]) ?? .Blue }
+            let k = 3u64
+            while k + 1 < p.len() { g.tables.push("${p[k]}\n${p[k + 1]}"); k += 2 }
+            if g.tables.len() > 0 { groups.push(move g) }
+        }
+        if p.len() == 8 && p[0] == "note" {
+            let dx = std.num.parse_i64(p[5]) catch { _ => continue }
+            let dy = std.num.parse_i64(p[6]) catch { _ => continue }
+            remarks.push(Remark { text: all_lines(p[7]), tint: bloodql.connection.tint_of(p[1]) ?? .Yellow, low: p[2] != "top", fresh: p[2] == "new", at: if p[4] == "" { "" } else { "${p[3]}\n${p[4]}" }, dx: dx.to_f32(), dy: dy.to_f32() })
+        }
+    }
+    (groups, remarks)
+}
+
+/// The group of each table.
+pub fn owners(d: Diagram) -> Vec<Option<u64>> {
+    let of: std.Map<str, u64> = std.Map.new()
+    for g in 0..d.groups.len() { for k in d.groups[g].tables { of.insert(k.clone(), g) } }
+    let out: Vec<Option<u64>> = []
+    for n in d.nodes { out.push(if d.groups.len() == 0 { .None } else { of.lookup(node_key(n)) }) }
+    out
+}
+
+/// The corners around the tables of a group on screen, its topmost table, and whether nothing else stands among them.
+pub struct Ground { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32, pub first: u64, pub clear: bool }
+
+pub fn ground_of(d: Diagram, owner: [Option<u64>], g: u64) -> Option<Ground> {
+    let out: Option<Ground> = .None
+    for i in 0..d.nodes.len() {
+        if owner[i] != .Some(g) { continue }
+        let n: view Node = d.nodes[i]
+        let one = out ?? Ground { left: n.x, top: n.y, right: n.x + WIDTH, bottom: n.y + n.height(), first: i, clear: true }
+        if n.y < d.nodes[one.first].y || n.y == d.nodes[one.first].y && n.x < d.nodes[one.first].x { one.first = i }
+        one.left = std.num.min<f32>(one.left, n.x)
+        one.top = std.num.min<f32>(one.top, n.y)
+        one.right = std.num.max<f32>(one.right, n.x + WIDTH)
+        one.bottom = std.num.max<f32>(one.bottom, n.y + n.height())
+        out = .Some(move one)
+    }
+    let .Some(all) = out else { return .None }
+    all.clear = is_clear(d, owner, g, all)
+    if !all.clear { return .Some(move all) }
+    // Notes of its tables that reach over the edge get room as well, as long as nothing else stands there.
+    let wide = all.clone()
+    for r in d.remarks {
+        if !std.Vec.contains(d.groups[g].tables, r.at) { continue }
+        let .Some((x, y)) = remark_at(d, r) else { continue }
+        let h = r.height()
+        if x > wide.right + GROUP_SIDE || x + REMARK_W < wide.left - GROUP_SIDE || y > wide.bottom + GROUP_SIDE || y + h < wide.top - GROUP_HEAD { continue }
+        wide.left = std.num.min<f32>(wide.left, x)
+        wide.top = std.num.min<f32>(wide.top, y)
+        wide.right = std.num.max<f32>(wide.right, x + REMARK_W)
+        wide.bottom = std.num.max<f32>(wide.bottom, y + h)
+    }
+    .Some(if is_clear(d, owner, g, wide) { wide } else { all })
+}
+
+priv fn is_clear(d: Diagram, owner: [Option<u64>], g: u64, b: Ground) -> bool {
+    for i in 0..d.nodes.len() {
+        if owner[i] == .Some(g) { continue }
+        let n: view Node = d.nodes[i]
+        if n.x < b.right + GROUP_SIDE && n.x + WIDTH > b.left - GROUP_SIDE && n.y < b.bottom + GROUP_SIDE && n.y + n.height() > b.top - GROUP_HEAD { return false }
+    }
+    true
+}
+
+/// Puts the tables of a group next to each other, below whatever stands there.
+pub fn gather(mut d: Diagram, g: u64) {
+    let owner = owners(d)
+    let .Some(at) = ground_of(d, owner, g) else { return }
+    let list: Vec<u64> = []
+    let sum = 0.0f32
+    for i in 0..d.nodes.len() { if owner[i] == .Some(g) { list.push(i); sum += d.nodes[i].height() + GAP_Y } }
+    // About as wide as it is high.
+    let across = 1u64
+    while across < list.len() && across.to_f32() * (WIDTH + GAP_Y) < sum / across.to_f32() { across += 1 }
+    let tall = sum / across.to_f32()
+    let (x0, y0) = (d.nodes[at.first].x, d.nodes[at.first].y)
+    let x = x0
+    let y = y0
+    let right = x0 + WIDTH
+    let bottom = y0
+    for i in list {
+        if y > y0 && y - y0 + d.nodes[i].height() / 2.0 > tall { x += WIDTH + GAP_Y; y = y0 }
+        d.nodes[i].x = x
+        d.nodes[i].y = y
+        y += d.nodes[i].height() + GAP_Y
+        right = std.num.max<f32>(right, x + WIDTH)
+        bottom = std.num.max<f32>(bottom, y - GAP_Y)
+    }
+    let down = 0.0f32
+    for _k in 0..d.nodes.len() {
+        let hit = false
+        for i in 0..d.nodes.len() {
+            if owner[i] == .Some(g) { continue }
+            let n: view Node = d.nodes[i]
+            if n.x < right + GROUP_SIDE && n.x + WIDTH > x0 - GROUP_SIDE && n.y < bottom + down + GROUP_SIDE && n.y + n.height() > y0 + down - GROUP_HEAD { down = n.y + n.height() + GROUP_HEAD + 8.0 - y0; hit = true }
+        }
+        if !hit { break }
+    }
+    for i in list { d.nodes[i].y += down }
+}
+
+/// Lines of a note, no wider than it is.
+pub fn remark_lines(text: str) -> Vec<str> { bloodql.board.wrapped(text, (REMARK_W - 34.0).to_f64(), 12.5, 0) }
+
+pub fn Remark.height(r: Remark) -> f32 { std.num.max<u64>(remark_lines(r.text).len(), 1).to_f32() * REMARK_LINE + 18.0 }
+
+/// Where a note stands, and nothing when its table is not shown.
+pub fn remark_at(d: Diagram, r: Remark) -> Option<(f32, f32)> {
+    if r.at == "" { return .Some((r.dx, r.dy)) }
+    for n in d.nodes { if n.name.len() + n.schema.len() + 1 == r.at.len() && node_key(n) == r.at { return .Some((n.x + r.dx, n.y + (if r.low { n.height() } else { 0.0 }) + r.dy)) } }
+    .None
+}
+
+/// Hangs a note at this place on the nearest table.
+pub fn hang(d: Diagram, mut r: Remark, x: f32, y: f32) {
+    let h = r.height()
+    let best = 1.0e12f32
+    r.at = ""
+    r.low = false
+    r.dx = x
+    r.dy = y
+    for n in d.nodes {
+        let gx = std.num.max<f32>(std.num.max<f32>(n.x - (x + REMARK_W), x - (n.x + WIDTH)), 0.0)
+        let gy = std.num.max<f32>(std.num.max<f32>(n.y - (y + h), y - (n.y + n.height())), 0.0)
+        let far = gx * gx + gy * gy
+        if far >= best { continue }
+        best = far
+        r.at = node_key(n)
+        r.low = y >= n.y + n.height()
+        r.dx = x - n.x
+        r.dy = y - n.y - (if r.low { n.height() } else { 0.0 })
+    }
+}
+
+/// Gives every new note a free place near its table. Says whether there was one to place.
+pub fn settle_new(mut d: Diagram) -> bool {
+    let any = false
+    for i in 0..d.remarks.len() {
+        if !d.remarks[i].fresh { continue }
+        let one = d.remarks[i].clone()
+        let .Some((x0, y0)) = remark_at(d, one) else { continue }
+        any = true
+        one.fresh = false
+        let h = one.height()
+        let best: Option<(f32, f32)> = if is_free(d, i, x0, y0, h) { .Some((x0, y0)) } else { .None }
+        for ring in 1..21 {
+            if best is .Some(_) { break }
+            let far = ring.to_f32() * 30.0
+            for (dx, dy) in [(0.0f32, 1.0f32), (0.0f32, -1.0f32), (1.0f32, 0.0f32), (-1.0f32, 0.0f32), (1.0f32, 1.0f32), (-1.0f32, 1.0f32), (1.0f32, -1.0f32), (-1.0f32, -1.0f32)] {
+                if is_free(d, i, x0 + dx * far, y0 + dy * far, h) { best = .Some((x0 + dx * far, y0 + dy * far)); break }
+            }
+        }
+        // It stays with its table, also when another one is nearer to this place.
+        if best is .Some((x, y)) { one.dx += x - x0; one.dy += y - y0 }
+        d.remarks[i] = move one
+    }
+    any
+}
+
+priv fn is_free(d: Diagram, own: u64, x: f32, y: f32, h: f32) -> bool {
+    for n in d.nodes { if n.x < x + REMARK_W + 8.0 && n.x + WIDTH > x - 8.0 && n.y < y + h + 8.0 && n.y + n.height() > y - 8.0 { return false } }
+    for i in 0..d.remarks.len() {
+        if i == own { continue }
+        if remark_at(d, d.remarks[i]) is .Some((a, b)) { if a < x + REMARK_W + 8.0 && a + REMARK_W > x - 8.0 && b < y + h + 8.0 && b + d.remarks[i].height() > y - 8.0 { return false } }
+    }
+    true
+}
+
+/// The corners with the groups and notes in them.
+pub fn with_remarks(d: Diagram, all: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let (left, top, right, bottom) = all
+    if d.groups.len() > 0 {
+        let owner = owners(d)
+        for g in 0..d.groups.len() {
+            let .Some(b) = ground_of(d, owner, g) else { continue }
+            left = std.num.min<f32>(left, b.left - GROUP_SIDE)
+            top = std.num.min<f32>(top, b.top - GROUP_HEAD)
+            right = std.num.max<f32>(right, b.right + GROUP_SIDE)
+            bottom = std.num.max<f32>(bottom, b.bottom + GROUP_SIDE)
+        }
+    }
+    for r in d.remarks {
+        let .Some((x, y)) = remark_at(d, r) else { continue }
+        left = std.num.min<f32>(left, x)
+        top = std.num.min<f32>(top, y)
+        right = std.num.max<f32>(right, x + REMARK_W)
+        bottom = std.num.max<f32>(bottom, y + r.height())
+    }
+    (left, top, right, bottom)
+}
+
+/// A table keeps its group and its notes under a new name.
+pub fn remarks_renamed(mut d: Diagram, old: str, new: str) {
+    for g in 0..d.groups.len() { for k in 0..d.groups[g].tables.len() { if d.groups[g].tables[k] == old { d.groups[g].tables[k] = new.clone() } } }
+    for r in 0..d.remarks.len() { if d.remarks[r].at == old { d.remarks[r].at = new.clone() } }
+}
+
+priv fn some_tables(count: u64) -> Diagram {
+    let d = Diagram {}
+    for i in 0..count { let n = table("t$i", 3); n.x = (i % 4).to_f32() * 320.0; n.y = (i / 4).to_f32() * 200.0; d.nodes.push(move n) }
+    d
+}
+
+test "MAP-40 the ground of a group has room for the notes of its tables" {
+    let d = some_tables(8)
+    d.groups = [Group { name: "Two", tables: [node_key(d.nodes[0]), node_key(d.nodes[1])] }]
+    let plain = ground_of(d, owners(d), 0) ?? return
+    d.remarks = [Remark { text: "Below", at: node_key(d.nodes[0]), low: true, dy: 16.0 }]
+    let one = ground_of(d, owners(d), 0) ?? return
+    assert plain.clear && one.clear && one.bottom == plain.bottom + 16.0 + d.remarks[0].height()
+    // A note far away, or one of another table, has nothing to do with it.
+    d.remarks[0].dy = 900.0
+    assert (ground_of(d, owners(d), 0) ?? return).bottom == plain.bottom
+    d.remarks[0].dy = 16.0
+    d.remarks[0].at = node_key(d.nodes[4])
+    assert (ground_of(d, owners(d), 0) ?? return).bottom == plain.bottom
+    // Where another table stands in the way, it stays as it was.
+    d.remarks = [Remark { text: "A\nlong\nnote\nthat\ngoes\nfar\ndown", at: node_key(d.nodes[0]), low: true, dy: 16.0 }]
+    let last = ground_of(d, owners(d), 0) ?? return
+    assert last.clear && last.bottom == plain.bottom
+}
+
+test "MAP-40 a note of an agent never covers a table or another note" {
+    let d = some_tables(12)
+    for i in 0..12 { d.nodes[i].y = (i / 4).to_f32() * (d.nodes[i].height() + 20.0) }
+    let key = node_key(d.nodes[5])
+    let said = write_remarks([], [Remark { text: "One", at: key.clone(), low: true, dy: 16.0, fresh: true }, Remark { text: "Two", at: key.clone(), low: true, dy: 16.0, fresh: true }])
+    let (_, remarks) = read_remarks(said)
+    d.remarks = move remarks
+    assert d.remarks[0].fresh && settle_new(mut d) && !settle_new(mut d)
+    for i in 0..2 {
+        let (x, y) = remark_at(d, d.remarks[i]) ?? return
+        assert !d.remarks[i].fresh && d.remarks[i].at == key && is_free(d, i, x, y, d.remarks[i].height())
+    }
+}
+
+test "MAP-40 groups and notes are kept as they were typed" {
+    let text = write_remarks([Group { name: "Money\tin", tint: .Green, tables: ["public\norders", "\nlines"] }], [Remark { text: "Two\nlines \\n", at: "public\norders", low: true, dx: -12.0, dy: 30.0 }, Remark { text: "free", dx: 5.0, dy: 6.0 }])
+    let (groups, remarks) = read_remarks(text)
+    assert groups.len() == 1 && groups[0].name == "Money in" && groups[0].tint == .Green && groups[0].tables == ["public\norders", "\nlines"]
+    assert remarks.len() == 2 && remarks[0].text == "Two\nlines \\n" && remarks[0].at == "public\norders" && remarks[0].low && remarks[0].dx == -12.0 && remarks[0].dy == 30.0
+    assert remarks[1].at == "" && remarks[1].dy == 6.0
+    assert write_remarks(groups, remarks) == text
+    let (none, nothing) = read_remarks("place\tx\ngroup\tRed\tempty\nnote\tRed\ttop\t\t\tx\ty\tz\n")
+    assert none.len() == 0 && nothing.len() == 0
+}
+
+test "MAP-40 a group comes together where nothing else stands" {
+    let d = some_tables(12)
+    d.groups.push(Group { name: "g", tables: ["\nt0", "\nt5", "\nt11"] })
+    assert !(ground_of(d, owners(d), 0) ?? return).clear
+    gather(mut d, 0)
+    assert (ground_of(d, owners(d), 0) ?? return).clear
+    for i in 0..12 { for j in 0..i { assert d.nodes[i].x + WIDTH <= d.nodes[j].x || d.nodes[j].x + WIDTH <= d.nodes[i].x || d.nodes[i].y + d.nodes[i].height() <= d.nodes[j].y || d.nodes[j].y + d.nodes[j].height() <= d.nodes[i].y } }
+}
+
+test "MAP-40 a note goes with its table and keeps its distance when the table grows" {
+    let d = some_tables(4)
+    let r = Remark { text: "look here" }
+    hang(d, mut r, 650.0, d.nodes[2].height() + 20.0)
+    assert r.at == "\nt2" && r.low && r.dy == 20.0
+    d.nodes[2].x += 100.0
+    d.nodes[2].fields.push(d.nodes[2].fields[0].clone())
+    let .Some((x, y)) = remark_at(d, r) else { assert false; return }
+    assert x == 750.0 && y == d.nodes[2].height() + 20.0
+    remarks_renamed(mut d, "\nt2", "\nother")
+    d.nodes[2].name = "gone"
+    assert remark_at(d, r) is .None
+}

@@ -62,10 +62,10 @@ def killed_with_the_app(home):
 @contextlib.contextmanager
 def ssh_server(home):
     """An SSH server that only this run can use, and an `ssh` of its own in `home`/bin that knows it under a few names."""
-    for key, phrase in (("host", ""), ("person", ""), ("locked", PHRASE), ("bare", "")):
+    for key, phrase in (("host", ""), ("person", ""), ("locked", PHRASE), ("bare", ""), ("carried", "")):
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", phrase, "-f", f"{home}/{key}"], check=True)
     port = free_port()
-    allowed = "".join(open(f"{home}/{key}.pub").read() for key in ("person", "locked"))
+    allowed = "".join(open(f"{home}/{key}.pub").read() for key in ("person", "locked", "carried"))
     # Whoever comes with this key finds a computer without Python.
     allowed += 'command="echo sh: python3: not found >&2; exit 127" ' + open(f"{home}/bare.pub").read()
     with open(f"{home}/host.pub") as f:
@@ -82,7 +82,8 @@ def ssh_server(home):
                   f"Host lab breaks\n HostName 127.0.0.1\n Port {port}\n"
                   f"Host slow\n HostName 127.0.0.1\n Port {port}\n ProxyCommand python3 {ROOT}/tools/slow_line.py %h %p 40\n"
                   f"Host bare\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/bare\n"
-                  f"Host * !bloodql-locked !bare\n IdentityFile {home}/person\n"
+                  f"Host carried\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/carried.pub\n IdentityAgent SSH_AUTH_SOCK\n"
+                  f"Host * !bloodql-locked !bare !carried\n IdentityFile {home}/person\n"
                   f"Host *\n IdentitiesOnly yes\n IdentityAgent none\n StrictHostKeyChecking ask\n UserKnownHostsFile {home}/known\n GlobalKnownHostsFile none\n",
     }
     for name, text in files.items():
@@ -102,13 +103,19 @@ esac
 exec /usr/bin/ssh -F {home}/config "$@"
 """)
     os.chmod(f"{home}/bin/ssh", 0o700)
+    # Only the agent has this key, so nobody gets in with it who does not ask that one.
+    agent = subprocess.Popen(["ssh-agent", "-D", "-a", f"{home}/agent"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    soon(lambda: os.path.exists(f"{home}/agent"))
+    subprocess.run(["ssh-add", "-q", f"{home}/carried"], check=True, env={**os.environ, "SSH_AUTH_SOCK": f"{home}/agent"})
+    os.unlink(f"{home}/carried")
     server = subprocess.Popen(["/usr/bin/sshd", "-D", "-e", "-f", f"{home}/server"], stderr=subprocess.DEVNULL)
     try:
         time.sleep(0.5)
         yield
     finally:
-        server.terminate()
-        server.wait()
+        for one in (server, agent):
+            one.terminate()
+            one.wait()
 
 
 def client_key(home):

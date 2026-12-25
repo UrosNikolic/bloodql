@@ -1,0 +1,9 @@
+CREATE VIEW objects.busy (`day` Date, `n` UInt64) AS SELECT day, count() AS n FROM objects.visits GROUP BY day;
+CREATE MATERIALIZED VIEW objects.count_days TO objects.per_day (`day` Date, `n` UInt64) AS SELECT day, count() AS n FROM objects.visits GROUP BY day;
+CREATE TABLE objects.light (`id` UInt64, `n` Int32, `note` Nullable(String)) ENGINE = MergeTree ORDER BY id SETTINGS enable_block_number_column = 1, enable_block_offset_column = 1, index_granularity = 8192;
+CREATE TABLE objects.log (`line` String) ENGINE = Log;
+CREATE DICTIONARY objects.names (`id` UInt64, `name` String DEFAULT 'nobody') PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'newest' DB 'objects')) LIFETIME(MIN 60 MAX 120) LAYOUT(FLAT()) COMMENT 'Looked up often';
+CREATE TABLE objects.newest (`id` UInt64, `name` String, `version` UInt32) ENGINE = ReplacingMergeTree(version) ORDER BY id SETTINGS index_granularity = 8192;
+CREATE TABLE objects.per_day (`day` Date, `n` UInt64) ENGINE = SummingMergeTree ORDER BY day SETTINGS index_granularity = 8192;
+CREATE TABLE objects.stream (`id` UInt64, `name` String) ENGINE = Kafka SETTINGS kafka_broker_list = '127.0.0.1:1', kafka_topic_list = 'news', kafka_group_name = 'lab', kafka_format = 'JSONEachRow';
+CREATE TABLE objects.visits (`day` Date, `shop` LowCardinality(String), `visitor` UInt64 COMMENT 'Never a real person', `page` String CODEC(ZSTD(3)), `took` UInt32 DEFAULT 0, `twice` UInt32 MATERIALIZED took * 2, `loud` String ALIAS upper(page), `secret` String TTL day + toIntervalMonth(1), INDEX by_page page TYPE bloom_filter(0.01) GRANULARITY 4, CONSTRAINT sane CHECK took < 1000000, PROJECTION by_visitor (SELECT * ORDER BY visitor)) ENGINE = MergeTree PARTITION BY toYYYYMM(day) PRIMARY KEY (shop, day, visitor) ORDER BY (shop, day, visitor, page) SAMPLE BY visitor TTL day + toIntervalYear(1) SETTINGS index_granularity = 4096 COMMENT 'Everybody who came by';

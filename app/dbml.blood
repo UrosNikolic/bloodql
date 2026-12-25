@@ -16,9 +16,39 @@ priv fn easy(name: str) -> str { if plain(name) { name.clone() } else { quoted(n
 
 priv fn called(n: bloodql.diagram.Node) -> str { if n.schema == "" { easy(n.name) } else { "${easy(n.schema)}.${easy(n.name)}" } }
 
+priv fn easy_path(name: str) -> str { let parts: Vec<str> = []; for one in std.text.split(name, ".") { parts.push(easy(one)) }; std.text.join(parts, ".") }
+
+/// A default as DBML has it. Plain values stand as they are, and what a database works out stands between backticks.
+priv fn usual(text: str) -> str {
+    if bloodql.ddl.simple(text) is .Some(one) {
+        if one.byte(0) == '\'' { return "'${std.text.replace(std.text.replace(bloodql.ddl.plain(one), "\\", "\\\\"), "'", "\\'")}'" }
+        if one != "current_timestamp" { return move one }
+    }
+    // A backtick would end it.
+    "`${std.text.replace(std.text.replace(text, "\\", "\\\\"), "`", "\\`")}`"
+}
+
+/// The kind of database it was written for. Most who write DBML mean Postgres, unless they say or show something else.
+pub fn meant_for(text: str, d: bloodql.diagram.Diagram) -> bloodql.db.Kind {
+    let lower = std.text.lower(text)
+    if (try std.text.find(lower, "database_type")).ok() is .Some(at) {
+        let end = at
+        while end < lower.len() && lower.byte(end) != '\n' { end += 1 }
+        for (word, kind) in [("mysql", bloodql.db.Kind.MySql), ("maria", .MySql), ("sqlite", .Sqlite), ("clickhouse", .ClickHouse), ("postgres", .Postgres)] { if std.text.contains(lower[at..end], word) { return kind } }
+    }
+    for n in d.nodes { for f in n.fields { let k = std.text.lower(f.kind); for one in ["datetime", "tinyint", "mediumint", "longtext", "mediumtext", "tinytext", "longblob", "double"] { if k == one || std.text.starts_with(k, "$one(") { return .MySql } }; if std.text.contains(k, "unsigned") { return .MySql } } }
+    .Postgres
+}
+
 /// Everything the diagram knows, with links over several columns kept together.
-pub fn write(d: bloodql.diagram.Diagram) -> str {
-    let out = ""
+pub fn write(d: bloodql.diagram.Diagram, kind: bloodql.db.Kind = .Postgres) -> str {
+    let out = match kind { .MySql => "Project {\n  database_type: 'MySQL'\n}\n", .Sqlite => "Project {\n  database_type: 'SQLite'\n}\n", .ClickHouse => "Project {\n  database_type: 'ClickHouse'\n}\n", _ => "" }
+    for one in d.named {
+        if out != "" { out.push("\n") }
+        out.push("Enum ${easy_path(one.name)} {\n")
+        for value in one.values { out.push("  ${easy(value)}\n") }
+        out.push("}\n")
+    }
     for n in d.nodes {
         if out != "" { out.push("\n") }
         out.push("Table ${called(n)} {\n")
@@ -29,8 +59,9 @@ pub fn write(d: bloodql.diagram.Diagram) -> str {
             if f.primary && keys.len() == 1 { marks.push("pk") }
             if !f.nullable && !(f.primary && keys.len() == 1) { marks.push("not null") }
             if f.unique && !f.primary { marks.push("unique") }
+            if f.counts { marks.push("increment") } else if f.usual != "" { marks.push("default: ${usual(f.usual)}") }
             let kind = if f.kind == "" { "unknown" } else { f.kind.clone() }
-            out.push("  ${easy(f.name)} ${easy(kind)}${if marks.len() == 0 { "" } else { " [${std.text.join(marks, ", ")}]" }}\n")
+            out.push("  ${easy(f.name)} ${match bloodql.diagram.named_of(d, kind) { .Some(k) => if std.text.ends_with(kind, "[]") { "${easy_path(d.named[k].name)}[]" } else { easy_path(d.named[k].name) }, .None => easy(kind) }}${if marks.len() == 0 { "" } else { " [${std.text.join(marks, ", ")}]" }}\n")
         }
         if keys.len() > 1 { out.push("\n  indexes {\n    (${std.text.join(keys, ", ")}) [pk]\n  }\n") }
         out.push("}\n")
@@ -59,7 +90,7 @@ pub fn write(d: bloodql.diagram.Diagram) -> str {
 priv fn group(names: Vec<str>) -> str { if names.len() == 1 { names[0].clone() } else { "(${std.text.join(names, ", ")})" } }
 
 /// A word, a sign, or a text between quotes, and the line it is on.
-pub struct Word { text: str, name: bool = false, note: bool = false, line: u64 = 1, tight: bool = false }
+pub struct Word { text: str, name: bool = false, note: bool = false, code: bool = false, line: u64 = 1, tight: bool = false }
 
 priv fn words(text: str) -> Vec<Word> fails { Wrong } {
     let out: Vec<Word> = []
@@ -105,7 +136,7 @@ priv fn words(text: str) -> Vec<Word> fails { Wrong } {
             }
             said.push(text[start..i])
             i += if long { 3 } else { 1 }
-            out.push(Word { text: move said, name: b == '"', note: b != '"', line: from, tight })
+            out.push(Word { text: move said, name: b == '"', note: b != '"', code: b == '`', line: from, tight })
             tight = true
             continue
         }
@@ -205,7 +236,7 @@ priv fn find(d: bloodql.diagram.Diagram, names: [(str, str, u64)], s: Side) -> u
     fail Wrong { line: s.line, why: "There is no table called ${if s.schema == "" { "" } else { "${s.schema}." }}${s.table}." }
 }
 
-/// Reads tables, columns, keys and links. Notes, colours, groups and enums are left out.
+/// Reads tables, columns, keys and links. Notes, colours and groups are left out.
 pub fn read(text: str) -> bloodql.diagram.Diagram fails { Wrong } {
     let r = Reader { w: words(text)? }
     let d = bloodql.diagram.Diagram {}
@@ -229,8 +260,18 @@ pub fn read(text: str) -> bloodql.diagram.Diagram fails { Wrong } {
                 refs.push((move a, move how, move b))
                 if !many { break }
             }
+        } else if what == "enum" {
+            let one = bloodql.diagram.Named { name: std.text.join(r.path()?, ".") }
+            r.expect("{")?
+            while !r.at("}") {
+                if !r.more() { fail Wrong { line, why: "The enum ${one.name} is never closed." } }
+                if r.at("[") { r.skip("[", "]")?; continue }
+                one.values.push(r.name()?)
+            }
+            r.i += 1
+            d.named.push(move one)
         } else {
-            // Enums, groups, notes and the project have no place in a diagram.
+            // Groups, notes and the project have no place in a diagram.
             while r.more() && !r.at("{") && !r.at(":") && r.line() == line { r.i += 1 }
             if r.at("{") { r.skip("{", "}")? } else if r.at(":") { r.i += 2 } else { fail Wrong { line, why: "Nothing here is called $what. Tables begin with Table and links with Ref." } }
         }
@@ -292,6 +333,16 @@ priv fn table(mut r: Reader, mut d: bloodql.diagram.Diagram, mut names: Vec<(str
                     refs.push((Side { schema: n.schema.clone(), table: n.name.clone(), columns: [f.name.clone()], line: row }, move how, r.side()?))
                 } else if r.says("pk") || r.says("primary") { f.primary = true; f.nullable = false }
                 else if r.says("unique") { f.unique = true }
+                else if r.says("increment") { f.counts = true }
+                else if r.says("default") && r.i + 1 < r.w.len() && r.w[r.i + 1].text == ":" {
+                    r.i += 2
+                    while r.more() && !r.at(",") && !r.at("]") {
+                        let w: view Word = r.w[r.i]
+                        f.usual.push(if w.note && !w.code { "'${std.text.replace(w.text, "'", "''")}'" } else { w.text.clone() })
+                        r.i += 1
+                    }
+                    f.usual = bloodql.ddl.given(f.usual)
+                }
                 else if r.says("not") { f.nullable = false }
                 // Everything else in here, such as a default, is left out.
                 let deep = 0u64
@@ -309,8 +360,10 @@ priv fn table(mut r: Reader, mut d: bloodql.diagram.Diagram, mut names: Vec<(str
 /// A type with what belongs to it, such as numeric(10, 2) or text[].
 priv fn kind_of(mut r: Reader) -> str fails { Wrong } {
     let out = r.name()?
+    // With dots between them these are names, and each keeps the quotes it needs.
+    if r.at(".") { out = bloodql.catalog.easy_name(.Postgres, out) }
     loop {
-        if r.at(".") { r.i += 1; out.push("."); out.push(r.name()?); continue }
+        if r.at(".") { r.i += 1; out.push("."); let next = r.name()?; out.push(bloodql.catalog.easy_name(.Postgres, next)); continue }
         if r.at("(") {
             let from = r.line()
             r.i += 1
@@ -386,6 +439,9 @@ test "DBML-02 what people and other tools write is understood" {
     let kinds: Vec<str> = []
     for f in d.nodes[0].fields { kinds.push("${f.name} ${f.kind}${if f.primary { " pk" } else { "" }}${if f.unique { " u" } else { "" }}${if f.nullable { "" } else { " nn" }}") }
     assert std.text.join(kinds, ", ") == "id integer pk nn, email varchar(255) u nn, status order_status u, made timestamp, tags text[], price decimal(10, 2), note text"
+    assert d.named.len() == 1 && d.named[0].name == "order_status" && d.named[0].values == ["new", "done"]
+    assert d.nodes[0].fields[0].counts && d.nodes[0].fields[2].usual == "'new'" && d.nodes[0].fields[3].usual == "now()" && d.nodes[0].fields[5].usual == "0.5"
+    assert meant_for(text, d) == .Postgres && write(read(write(d))?) == write(d)
     assert d.links.len() == 3 && d.links[0].from == 1 && d.links[0].to == 0 && d.links[2].from == 1 && d.links[2].to == 0 && d.links[1].to == 1
 }
 

@@ -1,0 +1,408 @@
+/// Reads the tables, keys and links that SQL would make, without a database. Files that pg_dump, mysqldump and
+/// SQLite write are understood as well as those somebody wrote by hand.
+namespace bloodql.ddl
+
+/// A name as a database says it, without the quotes around each of its parts.
+pub fn bare_name(name: str) -> str {
+    let out = ""
+    let at = 0u64
+    loop {
+        let t = token(name, at)
+        if t.to == t.from { return out }
+        out.push(plain(name[t.from..t.to].clone()))
+        at = t.to
+    }
+}
+
+/// The same name for SQL, with quotes only where they are needed.
+pub fn easy_path(kind: bloodql.db.Kind, name: str) -> str {
+    let parts: Vec<str> = []
+    for one in std.text.split(name, ".") { parts.push(bloodql.catalog.easy_name(kind, one)) }
+    std.text.join(parts, ".")
+}
+
+/// The texts in quotes of a list, such as `'new', 'done'`.
+pub fn values(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = 0u64
+    loop {
+        let t = token(list, at)
+        if t.to == t.from { return out }
+        if list.byte(t.from) == '\'' { out.push(plain(list[t.from..t.to].clone())) }
+        at = t.to
+    }
+}
+
+/// A default without the type that Postgres writes behind it, when it is a plain value or the present moment.
+pub fn simple(usual: str) -> Option<str> {
+    let text = std.text.trim(usual).clone()
+    let t = token(text, 0)
+    if t.to == t.from { return .None }
+    let end = past_value(text, 0)
+    let b = text.byte(t.from)
+    let rest = std.text.trim(text[end..text.len()])
+    if rest != "" && !std.text.starts_with(rest, "::") { return .None }
+    let lower = std.text.lower(text[t.from..end])
+    if b == '\'' || b == '-' || b >= '0' && b <= '9' { return .Some(text[t.from..end].clone()) }
+    if any(text, t, ["true", "false", "null"]) && end == t.to { return .Some(lower) }
+    if std.text.starts_with(lower, "now(") || std.text.starts_with(lower, "current_timestamp") { return .Some("current_timestamp") }
+    .None
+}
+
+/// What a default becomes in another kind of database. Nothing when only the first one understands it.
+pub fn usual_in(was: bloodql.db.Kind, kind: bloodql.db.Kind, usual: str) -> str {
+    if was == kind || usual == "" { return usual.clone() }
+    let .Some(one) = simple(usual) else { return "" }
+    if one == "current_timestamp" { return if kind == .ClickHouse { "now()" } else if kind == .MySql { "current_timestamp(6)" } else { one } }
+    one
+}
+
+/// A default of null is no default.
+pub fn given(text: str) -> str { let low = std.text.lower(std.text.trim(text)); if low == "null" || low == "(null)" || std.text.starts_with(low, "null::") { "" } else { text.clone() } }
+
+pub struct Read {
+    pub d: bloodql.diagram.Diagram = bloodql.diagram.Diagram {}
+    /// The kind of database the file was written for, as far as it shows.
+    pub kind: bloodql.db.Kind = .Postgres
+    /// Links to tables that the file does not have.
+    pub lost: u64 = 0
+}
+
+/// A link before every table is known.
+priv struct Toward { from: u64, mine: Vec<str>, schema: str, table: str, theirs: Vec<str> }
+
+/// What the text says about the database it is for.
+pub fn meant_for(text: str, usual: bloodql.db.Kind) -> bloodql.db.Kind {
+    let lower = std.text.lower(text)
+    for (kind, signs) in [(bloodql.db.Kind.ClickHouse, ["mergetree", "lowcardinality(", "nullable("]), (bloodql.db.Kind.MySql, ["auto_increment", "engine=", "engine ="]), (bloodql.db.Kind.Sqlite, ["autoincrement", "pragma ", "without rowid"]), (bloodql.db.Kind.Postgres, ["pg_catalog", "::", "serial"])] {
+        for one in signs { if std.text.contains(lower, one) { return kind } }
+    }
+    if usual != .MySql && std.text.contains(text, "`") { return .MySql }
+    // Types that only one of them has.
+    for (kind, signs) in [(bloodql.db.Kind.Postgres, ["timestamptz", "jsonb", "bytea"]), (bloodql.db.Kind.MySql, [" unsigned", "tinyint(", "longtext"])] {
+        for one in signs { if std.text.contains(lower, one) { return kind } }
+    }
+    usual
+}
+
+/// MySQL and ClickHouse also write a quote in a text with a backslash. From here on only two quotes mean that.
+priv fn doubled(s: str) -> str {
+    if !std.text.contains(s, "\\") { return s.clone() }
+    let out = ""
+    let at = 0u64
+    let copied = 0u64
+    while at < s.len() {
+        let b = s.byte(at)
+        if b != '\'' {
+            // A quote in a comment or in a name begins no text.
+            if b == '"' || b == '`' || b == '-' || b == '/' { let t = token(s, at); at = if t.from > at { t.from } else { t.to } } else { at += 1 }
+            continue
+        }
+        at += 1
+        while at < s.len() && s.byte(at) != '\'' {
+            if s.byte(at) != '\\' || at + 1 >= s.len() { at += 1; continue }
+            out.push(s[copied..at])
+            if s.byte(at + 1) == '\'' { out.push("''"); at += 2 } else if s.byte(at + 1) == '\\' { out.push("\\"); at += 2 } else { out.push("\\"); at += 1 }
+            copied = at
+        }
+        at += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// Names with dots between, and where they end.
+priv fn path_at(s: str, at: u64) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let i = at
+    loop {
+        let t = token(s, i)
+        if t.to == t.from { return (out, i) }
+        out.push(plain(s[t.from..t.to].clone()))
+        i = t.to
+        let dot = token(s, i)
+        if !is(s, dot, ".") { return (out, i) }
+        i = dot.to
+    }
+}
+
+/// Past these words when they are all there, one after another.
+priv fn past(s: str, at: u64, words: [str]) -> Option<u64> {
+    let i = at
+    for one in words { let t = token(s, i); if !is(s, t, one) { return .None }; i = t.to }
+    .Some(i)
+}
+
+/// The names between brackets. What stands behind a name, such as a length or an order, is left out.
+priv fn names_in(s: str, open: Span) -> Vec<str> {
+    let out: Vec<str> = []
+    let end = past_bracket(s, open)
+    let at = open.to
+    let first = true
+    while at < end {
+        let t = token(s, at)
+        if t.to >= end || t.to == t.from { break }
+        if is(s, t, ",") { first = true; at = t.to; continue }
+        if first { out.push(plain(s[t.from..t.to].clone())); first = false }
+        at = if is(s, t, "(") { past_bracket(s, t) } else { t.to }
+    }
+    out
+}
+
+/// The next bracket before the end of this part.
+priv fn bracket(s: str, at: u64, end: u64) -> Option<Span> {
+    let i = at
+    loop {
+        let t = token(s, i)
+        if t.to == t.from || t.from >= end { return .None }
+        if is(s, t, "(") { return .Some(t) }
+        i = t.to
+    }
+}
+
+priv fn home_and_name(path: [str]) -> (str, str) { let n = path.len; (if n > 1 { path[n - 2].clone() } else { "" }, if n > 0 { path[n - 1].clone() } else { "" }) }
+
+/// Where `references` leads, with the columns if they are named.
+priv fn toward(s: str, at: u64, end: u64, from: u64, mine: Vec<str>) -> Toward {
+    let (path, i) = path_at(s, at)
+    let (schema, table) = home_and_name(path)
+    let next = token(s, i)
+    Toward { from, mine: mine.clone(), schema, table, theirs: if next.from < end && is(s, next, "(") { names_in(s, next) } else { [] } }
+}
+
+/// One definition between the brackets of a table, or behind `add`. Says whether it was a column.
+priv fn define(s: str, d: Span, mut n: bloodql.diagram.Node, me: u64, mut links: Vec<Toward>, kind: bloodql.db.Kind) {
+    let at = d.from
+    let one = token(s, at)
+    if is(s, one, "constraint") { let name = token(s, one.to); at = if any(s, name, ["primary", "foreign", "unique", "check"]) { name.from } else { name.to }; one = token(s, at); if any(s, one, ["check", "assume", "exclude"]) { return } }
+    let two = token(s, one.to)
+    if is(s, one, "primary") && is(s, two, "key") {
+        if bracket(s, two.to, d.to) is .Some(open) { mark(mut n, names_in(s, open), true) }
+        return
+    }
+    if is(s, one, "foreign") && is(s, two, "key") {
+        let .Some(open) = bracket(s, two.to, d.to) else { return }
+        let mine = names_in(s, open)
+        let word = token(s, past_bracket(s, open))
+        if is(s, word, "references") { links.push(toward(s, word.to, d.to, me, mine)) }
+        return
+    }
+    let three = token(s, two.to)
+    if is(s, one, "unique") && (is(s, two, "(") || any(s, two, ["key", "index"]) || is(s, three, "(") && kind == .MySql) {
+        if bracket(s, one.to, d.to) is .Some(open) { mark(mut n, names_in(s, open), false) }
+        return
+    }
+    if (is(s, one, "check") || is(s, one, "exclude") || is(s, one, "like")) && (is(s, two, "(") || is(s, one, "like") || is(s, two, "using")) { return }
+    // A column may be called `key` or `index`. An index names columns between its brackets, and a type has a number there.
+    if any(s, one, ["key", "index", "fulltext", "spatial", "projection"]) {
+        if kind == .ClickHouse { let i = two.to; while i < d.to { let w = token(s, i); if w.to == w.from || w.from >= d.to { break }; if is(s, w, "type") { return }; i = if is(s, w, "(") { past_bracket(s, w) } else { w.to } } }
+        if any(s, two, ["key", "index"]) || is(s, two, "(") || is(s, one, "projection") || any(s, three, ["using", "type"]) { return }
+        if is(s, three, "(") { let inside = token(s, three.to); let b = if inside.to > inside.from { s.byte(inside.from) } else { 0u8 }; if !(b >= '0' && b <= '9') && b != '\'' { return } }
+    }
+    let f = bloodql.diagram.Field { name: plain(s[one.from..one.to].clone()), kind: "", nullable: true, primary: false, unique: false, linked: false }
+    at = one.to
+    let begin = token(s, at).from
+    let end = begin
+    while at < d.to {
+        let t = token(s, at)
+        if t.from >= d.to || t.to == t.from || any(s, t, CLAUSES) || any(s, t, ["codec", "ttl", "materialized", "alias", "virtual", "stored", "encode", "compression"]) { break }
+        if t.from != begin && (is(s, t, "character") || is(s, t, "charset")) { break }
+        at = if is(s, t, "(") { past_bracket(s, t) } else { t.to }
+        end = at
+    }
+    f.kind = one_line(s[begin..end])
+    let counts = std.text.lower(f.kind)
+    if std.text.contains(counts, "serial") && kind != .Sqlite { f.counts = true; f.nullable = false; f.kind = std.text.replace(counts, "serial", if std.text.starts_with(counts, "serial") { "integer" } else { "int" }) }
+    if kind == .ClickHouse { f.nullable = std.text.starts_with(f.kind, "Nullable(") || std.text.starts_with(f.kind, "LowCardinality(Nullable(") }
+    while at < d.to {
+        let t = token(s, at)
+        if t.from >= d.to || t.to == t.from { break }
+        at = t.to
+        if is(s, t, "not") { if past(s, at, ["null"]) is .Some(i) { f.nullable = false; at = i } }
+        else if is(s, t, "primary") { f.primary = true; f.nullable = false; if past(s, at, ["key"]) is .Some(i) { at = i } }
+        else if is(s, t, "unique") { f.unique = true }
+        else if any(s, t, ["auto_increment", "autoincrement"]) { f.counts = true }
+        else if is(s, t, "references") { links.push(toward(s, at, d.to, me, [f.name.clone()])); at = path_at(s, at).1 }
+        else if is(s, t, "generated") {
+            // Either a number that counts on, or something worked out from other columns.
+            let i = at
+            while i < d.to { let w = token(s, i); if w.to == w.from || is(s, w, "(") { break }; if is(s, w, "identity") { f.counts = true }; i = w.to }
+            at = i
+        }
+        else if is(s, t, "default") {
+            at = past_value(s, at)
+            // Postgres says the type again behind the value.
+            while past(s, at, [":", ":"]) is .Some(i) { at = past_value(s, i); if past(s, at, ["varying"]) is .Some(k) { at = k } }
+            f.usual = given(one_line(s[t.to..at]))
+            if std.text.starts_with(std.text.lower(f.usual), "nextval(") { f.counts = true; f.usual = "" }
+        }
+        else if is(s, t, "(") { at = past_bracket(s, t) }
+    }
+    for old in mut n.fields { if old.name == f.name { old = f.clone(); return } }
+    n.fields.push(move f)
+}
+
+priv fn one_line(text: str) -> str { std.text.trim(std.text.replace(std.text.replace(text, "\r", ""), "\n", " ")).clone() }
+
+priv fn same(a: str, b: str) -> bool { a == b || std.text.lower(a) == std.text.lower(b) }
+
+priv fn mark(mut n: bloodql.diagram.Node, names: [str], primary: bool) {
+    for f in mut n.fields { for one in names { if same(f.name, one) { if primary { f.primary = true; f.nullable = false } else if names.len == 1 { f.unique = true } } } }
+}
+
+priv fn find_table(d: bloodql.diagram.Diagram, schema: str, name: str) -> Option<u64> {
+    for i in 0..d.nodes.len() { if same(d.nodes[i].name, name) && same(d.nodes[i].schema, schema) { return .Some(i) } }
+    // With and without the usual schema in front it is the same table, as long as there is only one.
+    let found: Option<u64> = .None
+    for i in 0..d.nodes.len() { if same(d.nodes[i].name, name) && (schema == "" || d.nodes[i].schema == "") { if found is .Some(_) { return .None }; found = .Some(i) } }
+    found
+}
+
+pub fn read_plan(text: str, usual: bloodql.db.Kind) -> Read {
+    let kind = meant_for(text, usual)
+    let out = Read { kind }
+    let links: Vec<Toward> = []
+    for piece in bloodql.editor.statements(text, kind) {
+        let s = if kind == .MySql || kind == .ClickHouse { doubled(text[piece.from..piece.to].clone()) } else { text[piece.from..piece.to].clone() }
+        let first = token(s, 0)
+        if is(s, first, "create") { made(mut out, mut links, s, first.to) } else if is(s, first, "alter") { altered(mut out, mut links, s, first.to) }
+    }
+    let key = 0u64
+    for l in links {
+        let .Some(to) = find_table(out.d, l.schema, l.table) else { out.lost += 1; continue }
+        let theirs = l.theirs.clone()
+        if theirs.len() == 0 { for f in out.d.nodes[to].fields { if f.primary { theirs.push(f.name.clone()) } } }
+        let pairs: Vec<(u64, u64)> = []
+        for k in 0..std.num.min<u64>(l.mine.len(), theirs.len()) {
+            let a = place(out.d.nodes[l.from], l.mine[k])
+            let b = place(out.d.nodes[to], theirs[k])
+            if a is .Some(x) { if b is .Some(y) { pairs.push((x, y)) } }
+        }
+        if pairs.len() == 0 || pairs.len() != l.mine.len() { out.lost += 1; continue }
+        for (field, target) in pairs { out.d.nodes[l.from].fields[field].linked = true; out.d.links.push(bloodql.diagram.Link { from: l.from, field, to, target, key }) }
+        key += 1
+    }
+    out
+}
+
+priv fn place(n: bloodql.diagram.Node, name: str) -> Option<u64> { for i in 0..n.fields.len() { if same(n.fields[i].name, name) { return .Some(i) } }; .None }
+
+priv fn made(mut out: Read, mut links: Vec<Toward>, s: str, from: u64) {
+    let at = from
+    let unique = false
+    loop {
+        let t = token(s, at)
+        if t.to == t.from { return }
+        if is(s, t, "unique") { unique = true }
+        if any(s, t, ["or", "replace", "global", "local", "temporary", "temp", "unlogged", "foreign", "unique"]) { at = t.to; continue }
+        if is(s, t, "type") {
+            let (path, i) = path_at(s, t.to)
+            let .Some(k) = past(s, i, ["as", "enum"]) else { return }
+            out.d.named.push(bloodql.diagram.Named { name: std.text.join(path, "."), values: values(s[k..s.len()]) })
+            return
+        }
+        if is(s, t, "index") && unique {
+            // An index with a condition does not hold for every row.
+            let i = t.to
+            let .Some(open) = bracket(s, i, s.len()) else { return }
+            while i < open.from { let w = token(s, i); i = w.to; if is(s, w, "on") { break } }
+            if past(s, i, ["only"]) is .Some(k) { i = k }
+            let (schema, name) = home_and_name(path_at(s, i).0)
+            let rest = past_bracket(s, open)
+            while rest < s.len() { let w = token(s, rest); if w.to == w.from { break }; if is(s, w, "where") { return }; rest = w.to }
+            if find_table(out.d, schema, name) is .Some(k) { mark(mut out.d.nodes[k], names_in(s, open), false) }
+            return
+        }
+        if !is(s, t, "table") { return }
+        at = t.to
+        break
+    }
+    if past(s, at, ["if", "not", "exists"]) is .Some(i) { at = i }
+    let (schema, name) = home_and_name(path_at(s, at).0)
+    let n = bloodql.diagram.Node { schema, name }
+    let me = out.d.nodes.len()
+    let all = definitions(s)
+    let own: Vec<Toward> = []
+    for d in all { define(s, d, mut n, me, mut own, out.kind) }
+    if n.name == "" || n.fields.len() == 0 { return }
+    if out.kind == .ClickHouse {
+        let i = all[all.len() - 1].to
+        let key: Vec<str> = []
+        while i < s.len() {
+            let t = token(s, i)
+            if t.to == t.from { break }
+            i = t.to
+            let next: Option<u64> = if is(s, t, "primary") { past(s, i, ["key"]) } else if is(s, t, "order") && key.len() == 0 { past(s, i, ["by"]) } else { .None }
+            if next is .Some(k) { let o = token(s, k); key = if is(s, o, "(") { names_in(s, o) } else { [plain(s[o.from..o.to].clone())] } }
+        }
+        for f in mut n.fields { for one in key { if f.name == one { f.primary = true } } }
+    }
+    // SQLite keeps its own tables under such names, and nobody else may make one.
+    if std.text.starts_with(n.name, "sqlite_") { return }
+    for i in 0..out.d.nodes.len() { if out.d.nodes[i].name == n.name && out.d.nodes[i].schema == n.schema { return } }
+    out.d.nodes.push(move n)
+    for one in own { links.push(one.clone()) }
+}
+
+/// Keys and links often come after the tables, which is how every dump writes them.
+priv fn altered(mut out: Read, mut links: Vec<Toward>, s: str, from: u64) {
+    let .Some(at) = past(s, from, ["table"]) else { return }
+    if past(s, at, ["if", "exists"]) is .Some(i) { at = i }
+    if past(s, at, ["only"]) is .Some(i) { at = i }
+    let (path, begin) = path_at(s, at)
+    let (schema, name) = home_and_name(path)
+    let .Some(k) = find_table(out.d, schema, name) else { return }
+    let i = begin
+    while i < s.len() {
+        let start = i
+        let end = s.len()
+        while i < s.len() {
+            let t = token(s, i)
+            if t.to == t.from { i = s.len(); break }
+            if is(s, t, ",") { end = t.from; i = t.to; break }
+            i = if is(s, t, "(") { past_bracket(s, t) } else { t.to }
+        }
+        let word = token(s, start)
+        if is(s, word, "add") {
+            let body = word.to
+            if past(s, body, ["column"]) is .Some(x) { body = x }
+            if past(s, body, ["if", "not", "exists"]) is .Some(x) { body = x }
+            define(s, Span { from: token(s, body).from, to: end }, mut out.d.nodes[k], k, mut links, out.kind)
+        } else if past(s, start, ["alter", "column"]) is .Some(x) {
+            // pg_dump gives a counting column its default like this.
+            let c = token(s, x)
+            let column = plain(s[c.from..c.to].clone())
+            let what = past(s, c.to, ["set", "default"]) ?? 0
+            let counts = what > 0 && std.text.starts_with(std.text.lower(std.text.trim(s[what..end])), "nextval(") || past(s, c.to, ["add", "generated"]) is .Some(_)
+            for f in mut out.d.nodes[k].fields { if f.name == column { if counts { f.counts = true } else if what > 0 { f.usual = given(one_line(s[what..end])) } } }
+        } else if past(s, start, ["modify"]) is .Some(x) {
+            // And mysqldump this.
+            let c = token(s, x)
+            let column = plain(s[c.from..c.to].clone())
+            if std.text.contains(std.text.lower(s[c.to..end]), "auto_increment") { for f in mut out.d.nodes[k].fields { if f.name == column { f.counts = true } } }
+        }
+    }
+}
+
+test "PLAN-01 tables are read from SQL as people and databases write it" {
+    let text = "-- A shop; with a semicolon\ncreate schema sales;\ncreate type sales.mood as enum ('ok', 'it''s; bad');\n/* create table no (id int); */\nCREATE TABLE IF NOT EXISTS sales.shops (\n  id serial primary key,\n  \"Full Name\" varchar(40) not null default 'a, b',\n  mood sales.mood default 'ok'\n);\ncreate table items (\n  shop int not null references sales.shops,\n  nr int, price numeric(10, 2) check (price > 0),\n  code text unique,\n  constraint items_key primary key (shop, nr)\n);\ninsert into items values (1, 'create table wrong (id int);');\nalter table items add constraint more foreign key (nr) references gone (id);"
+    let r = read_plan(text, .Postgres)
+    assert r.kind == .Postgres && r.d.nodes.len() == 2 && r.lost == 1
+    let shops: view bloodql.diagram.Node = r.d.nodes[0]
+    assert shops.schema == "sales" && shops.name == "shops" && shops.fields.len() == 3 && shops.fields[0].primary && shops.fields[0].counts
+    assert shops.fields[1].name == "Full Name" && shops.fields[1].kind == "varchar(40)" && !shops.fields[1].nullable && shops.fields[1].usual == "'a, b'"
+    assert r.d.named.len() == 1 && r.d.named[0].values == ["ok", "it's; bad"]
+    let items: view bloodql.diagram.Node = r.d.nodes[1]
+    assert items.fields.len() == 4 && items.fields[0].primary && items.fields[1].primary && items.fields[2].kind == "numeric(10, 2)" && items.fields[3].unique
+    // A link without a column goes to the key.
+    assert r.d.links.len() == 1 && r.d.links[0].from == 1 && r.d.links[0].to == 0 && r.d.links[0].target == 0
+
+    let my = read_plan("CREATE TABLE `a``b` (`id` int unsigned NOT NULL AUTO_INCREMENT, `note` varchar(9) DEFAULT 'it\\'s' COMMENT 'x, y', `gone` int DEFAULT NULL, PRIMARY KEY (`id`), KEY `k` (`note`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;", .Postgres)
+    assert my.kind == .MySql && my.d.nodes[0].name == "a`b" && my.d.nodes[0].fields.len() == 3 && my.d.nodes[0].fields[0].counts
+    assert my.d.nodes[0].fields[1].usual == "'it''s'" && my.d.nodes[0].fields[2].usual == ""
+
+    let ch = read_plan("CREATE TABLE d.hits (`day` Date, `n` Nullable(Int32), `m` Map(String, Int32), INDEX page (day) TYPE minmax GRANULARITY 1) ENGINE = MergeTree ORDER BY (day, n);", .Postgres)
+    assert ch.kind == .ClickHouse && ch.d.nodes[0].fields.len() == 3 && ch.d.nodes[0].fields[0].primary && ch.d.nodes[0].fields[2].kind == "Map(String, Int32)"
+    // Text that is no SQL, or that breaks off, is no reason to fail.
+    for odd in ["", "create", "create table", "create table (", "create table a", "create table a (", "create table a (b", "create table a (b int, '", "((((", "'", "\"", "/*", "-- x", "create type x as enum (", "alter table a add foreign key ("] { assert read_plan(odd, .Postgres).d.links.len() == 0 }
+}

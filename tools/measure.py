@@ -1159,6 +1159,104 @@ def joining_tables(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after joining tables", run.alive())
 
 
+def opening_a_plan(display, mouse, system, env):
+    """A schema from a file is shown as a diagram, taken elsewhere, written as SQL and made in the database."""
+    base = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(base) as shop:
+        shop.executescript("create table people (id integer primary key, name text); create table visits (id integer primary key, person_id integer references people (id));")
+    plan = os.path.join(display.folder, "plans")
+    os.makedirs(plan)
+    shutil.copy(os.path.join(ROOT, "tests", "plans", "shop.dbml"), plan)
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nfile = "{base}"\n')
+
+    def picture(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def control(letter, *more):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *more, "-k", letter, "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+
+    def copied():
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def until(true, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end:
+            if true():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def menu(y, x=432):
+        mouse.click(385, 74)
+        time.sleep(0.4)
+        mouse.click(x, y)
+        time.sleep(0.5)
+
+    def tables():
+        with sqlite3.connect(base) as shop:
+            return sorted(row[0] for row in shop.execute("select name from sqlite_schema where type = 'table' and name not like 'sqlite_%'"))
+
+    # The rows of the menu, below the line with all tables.
+    COPY, SAVE, OPEN = 166, 198, 239
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.2)
+        mouse.click(33, 125)
+        time.sleep(1)
+        own = picture("plan-own")
+        menu(COPY, 442)
+        confirm("MAP-23", "The diagram is copied as DBML", "Table people {" in copied() and "Ref: visits.person_id > people.id" in copied(), copied())
+        menu(COPY, 400)
+        confirm("MAP-23", "The diagram is copied as SQL", "create table people (" in copied(), copied())
+        for x, end, first in ((397, "pdf", b"%PDF-"), (435, "png", b"\x89PNG"), (478, "svg", b"<svg"), (521, "dbml", b"Project")):
+            menu(SAVE, x)
+            found = []
+            until(lambda: found.extend(glob.glob(f"{home}/exports/*.{end}")) or found)
+            start = open(found[0], "rb").read(5) if found else b""
+            confirm("MAP-23", f"The diagram is saved as {end.upper()}", bool(found) and first.startswith(start[:4]), (found, start))
+        menu(OPEN)
+        subprocess.run(["wl-copy"], input=os.path.join(plan, "shop.dbml"), env=display.env, text=True, check=True)
+        control("a")
+        control("v")
+        display.keys("Return")
+        time.sleep(1)
+        shown = picture("plan-open")
+        # Only a plan has this button.
+        button = (670, 62, 740, 86)
+        confirm("PLAN-07", "A DBML file is opened as a diagram", shown.area(*button) != own.area(*button))
+        confirm("PLAN-07", "Opening it changes nothing in the database", tables() == ["people", "visits"], tables())
+        with open(os.path.join(plan, "shop.dbml"), "a") as f:
+            f.write("\nTable coupons {\n  id integer [pk]\n  order_id integer [ref: > orders.id]\n}\n")
+        display.keys("F5")
+        time.sleep(0.8)
+        more = picture("plan-again")
+        confirm("PLAN-07", "What changed in the file is drawn", more.area(330, 300, 1400, 700) != shown.area(330, 300, 1400, 700))
+        mouse.click(700, 74)
+        time.sleep(1)
+        picture("plan-sql")
+        control("a")
+        control("c")
+        sql = copied()
+        confirm("PLAN-07", "Its SQL is written for the database that is open", "integer primary key autoincrement" in sql and "create type" not in sql and sql.count("create table ") == 5, sql)
+        control("Return", "-M", "shift")
+        want = ["coupons", "customers", "order_items", "orders", "people", "products", "visits"]
+        until(lambda: tables() == want, 4)
+        picture("plan-made")
+        confirm("PLAN-07", "Running it makes the tables", tables() == want, tables())
+        mouse.click(33, 125)
+        time.sleep(0.6)
+        mouse.click(289, 68)
+        time.sleep(1.2)
+        after = picture("plan-left")
+        confirm("PLAN-07", "Closing the plan leads back to the database", after.area(*button) == own.area(*button) and run.alive())
+
+
 def searching_a_large_diagram(display, mouse, system, env):
     """How long after a key the picture is ready, while a search goes over 640 tables with 10,240 columns."""
     path = os.path.join(display.folder, "wide.db")
@@ -7059,6 +7157,7 @@ def main():
         (None, talking),
         (None, links_into_the_app),
         (None, joining_tables),
+        (None, opening_a_plan),
         (None, objects_and_structure),
         (None, row_editing),
         (None, connection_form),

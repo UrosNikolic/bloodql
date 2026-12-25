@@ -174,6 +174,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 ## Oh, and all this shit too
 
 - **Spreadsheet editing** where fat fingers are welcome, since you see every change and its SQL before you save
+- **Plan a schema before it exists**. Open DBML or a dump as a diagram, get the SQL for any of the four databases, or save yours as PDF, PNG or SVG
 - **Vim keys** in the editor and in the table, with your own `.vimrc`
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have

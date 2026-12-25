@@ -354,7 +354,8 @@ BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and othe
 | `list_tables`, `describe_table`, `search_schema` | Columns, indexes, links, sizes, notes | Read |
 | `find_value` | Which columns of which tables have a value | Read |
 | `make_link` | A link that opens the app at a table, for a note or a chat | Read |
-| `find_path`, `get_diagram` | The joins between tables, and a diagram as Mermaid or SVG | Read |
+| `find_path`, `get_diagram` | The joins between tables, and a diagram as Mermaid, DBML, SVG, PNG or PDF | Read |
+| `plan_schema` | A schema from DBML or SQL that does not exist yet, as SQL for any of the four databases or as a diagram | Nothing |
 | `run_query`, `explain_query` | Rows in pages, or the plan | Read |
 | `propose_change` | A row or table change with its SQL and row count | Your approval |
 | `list_queries`, `save_query`, `run_saved_query` | Saved queries and snippets | Read |

@@ -1,0 +1,242 @@
+/// Schemas that are only planned. A file with DBML or SQL is drawn as a diagram, and nothing is run.
+namespace bloodql
+
+/// A schema out of a file, and the kind of database it was written for.
+pub struct Drafted { pub d: bloodql.diagram.Diagram, pub kind: bloodql.db.Kind, pub lost: u64 = 0 }
+pub struct Unclear { pub why: str }
+
+/// Whether this is DBML and not SQL, which show it with their first word.
+priv fn is_dbml(text: str) -> bool {
+    let t = bloodql.ddl.token(text, 0)
+    let at = 0u64
+    // Comments begin differently in each of them.
+    let rest = std.text.trim_start_view(text).clone()
+    while std.text.starts_with(rest, "//") { let end = std.text.find(rest, "\n") catch { _ => return true }; rest = std.text.trim_start_view(rest[end..rest.len()]).clone(); at = 1 }
+    if at > 0 { return true }
+    let first = std.text.lower(text[t.from..t.to])
+    for one in ["table", "ref", "enum", "project", "tablegroup", "tablepartial", "note"] { if first == one { return true } }
+    false
+}
+
+/// Reads a plan. `usual` is what plain SQL is taken for when nothing in it says which database it is for.
+pub fn read_draft(text: str, usual: bloodql.db.Kind) -> Drafted fails { Unclear } {
+    if is_dbml(text) {
+        let d = bloodql.dbml.read(text) catch { bloodql.dbml.Wrong { line, why } => fail Unclear { why: "Line $line. $why" } }
+        if d.nodes.len() == 0 { fail Unclear { why: "There is no table in this DBML." } }
+        let kind = bloodql.dbml.meant_for(text, d)
+        return Drafted { d: move d, kind }
+    }
+    let r = bloodql.ddl.read_plan(text, usual)
+    if r.d.nodes.len() == 0 { fail Unclear { why: "There is no create table in this SQL." } }
+    Drafted { d: r.d.clone(), kind: r.kind, lost: r.lost }
+}
+
+/// A schema from a file that is open in place of the one in the database, which waits below it.
+pub struct Sketch {
+    path: str
+    name: str
+    d: bloodql.diagram.Diagram
+    kind: bloodql.db.Kind
+    has: bloodql.catalog.Contents = bloodql.catalog.Contents {}
+    /// When the file was last written, so a change to it is seen.
+    at: i64 = 0
+    /// How the diagram of the database was left.
+    map: Map = Map {}
+    search: str = ""
+    flipped: Vec<str> = []
+    /// The tables of the database came while the plan was open.
+    late: bool = false
+}
+
+/// The schema the diagram is about, and the list beside it.
+fn schema_here(s: State) -> view bloodql.diagram.Diagram from { s } { if s.sketch.len() > 0 { s.sketch[0].d } else { s.map.whole } }
+fn things_here(s: State) -> view bloodql.catalog.Contents from { s } { if s.sketch.len() > 0 { s.sketch[0].has } else { s.has } }
+fn kind_here(s: State) -> bloodql.db.Kind { if s.sketch.len() > 0 { s.sketch[0].kind } else { kind_of(s) } }
+fn in_draft(s: State) -> bool { s.screen == .Schema && s.sketch.len() > 0 }
+
+/// The list beside a plan, as a database would have it.
+priv fn draft_list(d: bloodql.diagram.Diagram) -> bloodql.catalog.Contents {
+    let out = bloodql.catalog.Contents {}
+    for n in d.nodes {
+        if n.schema != "" && !std.Vec.contains(out.schemas, n.schema) { out.schemas.push(n.schema.clone()) }
+        out.objects.push(bloodql.catalog.Object { schema: n.schema.clone(), section: "Tables", kind: "table", name: n.name.clone() })
+    }
+    std.sort.sort_by_key(mut out.schemas) { one => std.text.lower(one) }
+    // What belongs to no schema comes last.
+    std.sort.sort_by_key(mut out.objects) { o => "${if o.schema == "" { "1" } else { "0" }}${std.text.lower(o.schema)}\n${std.text.lower(o.name)}" }
+    out
+}
+
+/// A short name for a file, under which its places and views are kept.
+fn draft_mark(path: str) -> str {
+    let h: u64 = std.hash.FNV_BASIS
+    for i in 0..path.len() { h = (h ^ path.byte(i).to_u64()).wrapping_mul(std.hash.FNV_PRIME) }
+    "plan-$h"
+}
+
+/// A plan of this size is still read at once.
+priv const MOST_PLAN: u64 = 64_000_000
+
+priv fn read_file(s: State, path: str) -> (Drafted, i64) needs { std.sys.Fs } fails { Unclear } {
+    let name = cut_path(path).1
+    let is = std.sys.Fs.stat(path) catch { _ => fail Unclear { why: "There is no file ${short_path(path, s.home)}." } }
+    if is.kind == .Dir { fail Unclear { why: "$name is a folder." } }
+    if is.len > MOST_PLAN { fail Unclear { why: "$name is too large to be a schema. Export it without its rows." } }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail Unclear { why: "$name cannot be read as text." } }
+    (read_draft(text, kind_of(s))?, is.modified.ns)
+}
+
+/// Opens a file as a diagram. Says why when that cannot be done.
+fn open_draft(mut s: State, path: str) -> str needs { bloodql.db.Engines, std.sys.Fs } {
+    let (r, at) = read_file(s, path) catch { Unclear { why } => return why.clone() }
+    close_draft(mut s)
+    close_compare(mut s)
+    s.map.menu = false
+    let old = std.mem.replace(mut s.map, Map {})
+    // The database keeps its tables, since everything else asks for them.
+    s.map.whole = std.mem.replace(mut old.whole, bloodql.diagram.Diagram {})
+    s.map.loaded = old.loaded
+    let p = Sketch { path: path.clone(), name: cut_path(path).1.clone(), has: draft_list(r.d), d: r.d.clone(), kind: r.kind, at, map: move old, search: s.search.clone(), flipped: s.flipped.clone() }
+    s.search = ""
+    s.flipped = []
+    s.sketch = [move p]
+    show(mut s, .Schema)
+    read_views(mut s)
+    redraw_map(mut s)
+    map_fit(mut s)
+    s.map.aim = .None
+    map_open(mut s)
+    tell(mut s, if r.lost == 0 { "Opened ${count_of(r.d.nodes.len(), "table", "tables")}. Nothing was changed in the database" } else { "${count_of(r.lost, "link points", "links point")} at something that is not in the file" })
+    ""
+}
+
+fn count_of(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "${bloodql.data.grouped(n)} $many" } }
+
+/// Back to the diagram of the database, the way it was left.
+fn close_draft(mut s: State) needs { std.sys.Fs } {
+    if s.sketch.len() == 0 { return }
+    let p = s.sketch[0].clone()
+    s.sketch = []
+    let old = p.map.clone()
+    old.whole = std.mem.replace(mut s.map.whole, bloodql.diagram.Diagram {})
+    old.loaded = s.map.loaded
+    // The list may have others in it by now.
+    old.picked = .None
+    old.over = .None
+    old.menu = false
+    s.map = move old
+    s.search = p.search.clone()
+    s.flipped = p.flipped.clone()
+    if p.late { map_fresh(mut s, true) } else { map_seek(mut s) }
+}
+
+/// Reads the file again when somebody wrote to it. A file with a mistake in it leaves the diagram as it was.
+fn draft_again(mut s: State) needs { std.sys.Fs } {
+    if s.sketch.len() == 0 { return }
+    let p = s.sketch[0].clone()
+    let path = p.path.clone()
+    let is = std.sys.Fs.stat(path) catch { _ => return }
+    if is.modified.ns == p.at { return }
+    let next = p.clone()
+    let said = ""
+    match (try read_file(s, path)) {
+        .Ok((r, at)) => {
+            next.at = at
+            next.has = draft_list(r.d)
+            next.d = r.d.clone()
+            next.kind = r.kind
+            said = "Read ${p.name} again"
+        }
+        .Err(e) => { next.at = is.modified.ns; said = "${p.name} has a mistake in it. ${e.why}" }
+    }
+    let same = next.d.nodes.len()
+    s.sketch = [move next]
+    if !std.text.starts_with(said, "Read") { tell(mut s, said); return }
+    s.map.picked = .None
+    s.map.way = .None
+    map_seek(mut s)
+    redraw_map(mut s)
+    if same > 0 { tell(mut s, said) }
+}
+
+/// SQL that makes the plan in this kind of database.
+fn draft_sql(s: State) -> str {
+    if s.sketch.len() == 0 { return "" }
+    let p: view Sketch = s.sketch[0]
+    bloodql.diagram.script(bloodql.diagram.part(p.d, wanted_tables(s), .All, std.Map.new<str, bool>()), kind_of(s), .Some(p.kind))
+}
+
+priv fn plan_state(dir: str) -> State {
+    let s = State { folder: dir.clone(), home: dir.clone(), saves: dir.clone(), screen: .Schema, sidebar: true, current: .Some(bloodql.connection.Connection { id: "one", name: "Shop" }) }
+    s.win = ui.Size { w: 1440.0, h: 900.0 }
+    for name in ["people", "visits"] {
+        s.map.whole.nodes.push(bloodql.diagram.Node { schema: "public", name: name.clone(), fields: [bloodql.diagram.Field { name: "id", kind: "integer", primary: true, nullable: false, unique: false, linked: false }] })
+        s.has.objects.push(bloodql.catalog.Object { schema: "public", section: "Tables", kind: "table", name: name.clone() })
+    }
+    s.has.schemas = ["public"]
+    s.map.loaded = true
+    s
+}
+
+test "PLAN-05 a plan is shown in place of the database, which comes back the way it was" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } { provide { bloodql.db.Engines } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_plan")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = "$dir/new.dbml"
+        std.sys.Fs.write_atomic(path, "Table a {\n  id integer [pk]\n}\nTable b {\n  id integer [pk]\n  a_id integer [ref: > a.id]\n}\n")?
+        let s = plan_state(dir)
+        redraw_map(mut s)
+        s.search = "vis"
+        map_seek(mut s)
+        tick_table(mut s, 1)
+        let (x, z) = (s.map.d.nodes[0].x, s.map.z)
+
+        assert open_draft(mut s, path) == ""
+        assert schema_here(s).nodes.len() == 2 && things_here(s).objects[1].name == "b" && s.search == "" && ticked(s) == 0
+        // Everything else still asks the database.
+        assert s.map.whole.nodes[0].name == "people" && s.has.objects.len() == 2 && s.has.objects[0].name == "people"
+        assert std.text.contains(draft_sql(s), "foreign key (a_id) references a (id)")
+        // Only what is on screen is written, once somebody chose it.
+        tick_table(mut s, 0)
+        show_only(mut s)
+        assert !std.text.contains(draft_sql(s), "create table b")
+        show_everything(mut s)
+
+        // The tables of the database can come again in the meantime.
+        s.map.whole.nodes[0].name = "persons"
+        close_draft(mut s)
+        assert s.sketch.len() == 0 && s.search == "vis" && ticked(s) == 1 && s.map.d.nodes[0].x == x && s.map.z == z
+        assert schema_here(s).nodes[0].name == "persons" && s.map.hits.len() == 1
+        close_draft(mut s)
+
+        // A file with a mistake changes nothing, and neither does one that is not there.
+        std.sys.Fs.write_atomic("$dir/bad.dbml", "Table a {\n  id integer [pk\n}\n")?
+        assert std.text.contains(open_draft(mut s, "$dir/bad.dbml"), "Line 2") && s.sketch.len() == 0
+        assert std.text.contains(open_draft(mut s, "$dir/none.dbml"), "There is no file") && s.sketch.len() == 0
+        std.sys.Fs.write_atomic("$dir/empty.sql", "select 1;")?
+        assert std.text.contains(open_draft(mut s, "$dir/empty.sql"), "no create table")
+    } }
+}
+
+test "PLAN-06 a plan follows its file" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } { provide { bloodql.db.Engines } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_plan")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = "$dir/new.dbml"
+        std.sys.Fs.write_atomic(path, "Table a {\n  id integer [pk]\n}\n")?
+        let s = plan_state(dir)
+        assert open_draft(mut s, path) == ""
+        std.sys.Fs.write_atomic(path, "Table a {\n  id integer [pk]\n}\nTable c {\n  id integer [pk]\n}\n")?
+        // Two writes can happen in one tick of the clock of a file.
+        s.sketch[0].at = 1
+        draft_again(mut s)
+        assert schema_here(s).nodes.len() == 2 && things_here(s).objects.len() == 2 && s.map.d.nodes.len() == 2
+        // Half a line is what an editor saves now and then. The diagram stays until the file is right again.
+        std.sys.Fs.write_atomic(path, "Table a {")?
+        s.sketch[0].at = 1
+        draft_again(mut s)
+        assert schema_here(s).nodes.len() == 2
+        // Places are kept with the file, and apart from those of the database.
+        assert places_file(s) != "" && !std.text.contains(places_file(s), "/one")
+    } }
+}

@@ -485,7 +485,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | L8 | Everything works with the keyboard alone, with a visible focus and a sensible order. |
 | L9 | Works with VoiceOver on macOS and Orca on Linux, including the grid and the editor. |
 | L10 | Input methods for Chinese, Japanese and Korean, right-to-left text in data, and sharp text at any screen scale. |
-| L11 | English in 1.0. All text sits in one file so other languages can follow. |
+| L11 | English in 1.0. |
 
 ## Safety and privacy
 
@@ -716,7 +716,7 @@ Each of these runs on every supported version of PostgreSQL, MySQL, SQLite and C
 
 | ID | Requirement |
 | --- | --- |
-| R1 | macOS gets a signed and notarized `.dmg`, a zip and a Homebrew cask. One line in a terminal installs it as well. |
+| R1 | macOS gets a `.dmg`, a zip and a Homebrew formula in a list of our own. One line in a terminal installs it as well, and neither that nor Homebrew makes the Mac ask anything. |
 | R2 | Linux gets a tarball with an installer, AppImage, `.deb`, `.rpm` and an AUR package. One line in a terminal installs it for one user, without a password. It runs on systems from 2022 on. |
 | R3 | The app looks for a new version a few seconds after it opened and every four hours. It fetches it in the background, checks the signature, tries it out, and shows one small button. A click restarts into it with the same table open. Left alone, it is there at the next start. One click goes back. A version that turned out bad can be called back from here. Package manager installs leave updates to the package manager. |
 | R4 | A release builds from a tag with one command, and lists every included library and licence. |

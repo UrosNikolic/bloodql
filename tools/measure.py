@@ -6290,7 +6290,7 @@ def everything_scrolls(display, mouse, system, env):
         time.sleep(0.6)
         scrolls("SCROLL-05", "the sheet of connections", 400, 175)
         click(694, 169)
-        click(312, 118)
+        click(380, 118)
         scrolls("SCROLL-05", "the safety of a connection", 200, 300)
         look("w3")
         keys("Escape")

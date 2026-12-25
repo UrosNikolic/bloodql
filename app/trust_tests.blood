@@ -1,0 +1,72 @@
+/// Whom a connection trusts. Runs through `tools/private.py trust`, which gives a server another certificate or other
+/// settings whenever it finds a file that is called `swap-`, the server and what it shall have.
+namespace bloodql.db
+
+priv fn swap(home: str, server: str, what: str) needs { std.sys.Fs, std.sys.Clock } {
+    let asked = "$home/swap-$server-$what"
+    std.sys.Fs.write_atomic(asked, "now") catch { _ => () }
+    let from = std.sys.Clock.now()
+    while (std.sys.Fs.exists(asked) catch { _ => false }) && std.sys.Clock.now() - from < 30_000_000_000 { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }
+    assert !(std.sys.Fs.exists(asked) catch { _ => true })
+}
+
+priv fn greeted(kind: u32, target: str) -> str needs { Engines } {
+    let s = Engines.open(kind, target, "lab-only", "", "", "")
+    assert run(s, 1, .Read, 1, [Statement.of("select 40 + 2")])
+    let r = wait()
+    let out = if r.status == .Ok { cell(r.handle, 0, 0) ?? "null" } else { r.failure.message.clone() }
+    Engines.free(r.handle)
+    Engines.close(s)
+    out
+}
+
+/// What each check says to each certificate of one server.
+priv fn judged(kind: u32, server: str, place: str) needs { Engines, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let home = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+    let ca = "sslrootcert='${std.sys.Env.var_non_empty("BLOODQL_LAB_CERTIFICATES") ?? ""}/ca.crt'"
+    let near = "host='127.0.0.1' $place"
+    let cases: Vec<(str, str, bool)> = [("expired", "has expired.", false), ("self-signed", "is self-signed, so nobody else vouches for it.", false), ("wrong-name", "is for another name than 127.0.0.1.", true), ("unknown", "is from an issuer this connection does not trust.", false)]
+    for (which, says, chained) in cases {
+        swap(home, server, which)
+        let full = greeted(kind, "$near sslmode='verify-full' $ca")
+        let chain = greeted(kind, "$near sslmode='verify-ca' $ca")
+        assert full == "The certificate of this server $says"
+        // Only the name differs, which the smaller check does not look at.
+        assert (chain == "42") == chained
+        // Encryption without a check is what it says.
+        assert greeted(kind, "$near sslmode='require'") == "42"
+    }
+    swap(home, server, "good")
+    assert greeted(kind, "$near sslmode='verify-full' $ca") == "42"
+}
+
+test "TRUST-01 a bad certificate is refused by Postgres connections, each with its own reason" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } { judged(0, "pg14", "port='56414' dbname='shop' user='postgres'") }
+}
+
+test "TRUST-02 a bad certificate is refused by MySQL connections, each with its own reason" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } { judged(3, "my84", "port='56484' dbname='shop' user='root'") }
+}
+
+test "TRUST-03 a bad certificate is refused by ClickHouse connections, each with its own reason" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } { judged(4, "ch24", "port='56444' dbname='default' user='default'") }
+}
+
+test "TRUST-04 old and new encryption, MD5 passwords and IPv6 all connect" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let home = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+        let near = "host='127.0.0.1' port='56414' dbname='shop' user='postgres' sslmode='require'"
+        for version in ["TLSv1.2", "TLSv1.3"] {
+            swap(home, "pg14", version)
+            let s = Engines.open(0, near, "lab-only", "", "", "")
+            assert run(s, 1, .Read, 1, [Statement.of("select version from pg_stat_ssl where pid = pg_backend_pid()")])
+            let r = wait()
+            assert (cell(r.handle, 0, 0) ?? "") == version
+            Engines.free(r.handle)
+            Engines.close(s)
+        }
+        swap(home, "pg14", "any")
+        assert greeted(0, "host='127.0.0.1' port='56414' dbname='shop' user='md5_test' sslmode='disable'") == "42"
+        assert greeted(0, "host='::1' port='56515' dbname='shop' user='postgres' sslmode='disable'") == "42"
+    }
+}

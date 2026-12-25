@@ -980,6 +980,51 @@ def schema_diagram(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the diagram", run.alive())
 
 
+def many_tables(display, mouse, system, env):
+    """The list of a database with 5,000 tables, scrolled with the wheel, and a table far down that is searched for."""
+    path = os.path.join(display.folder, "many.db")
+    with sqlite3.connect(path) as shop:
+        shop.executescript("begin;" + "".join(f"create table thing_{i:04} (id integer primary key, note text);" for i in range(1, 5001)) + "commit;")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(f"{home}/connections.toml", "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Many"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{path}"\n')
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.5)
+        top = look("many-top")
+        mouse.move(180, 600)
+        best = None
+        for _ in range(3):
+            before = len(run.frames())
+            for _ in range(150):
+                mouse.wheel(60)
+                time.sleep(0.008)
+            time.sleep(0.2)
+            drawn = run.frames()[before:]
+            gaps = [b - a for a, b in zip(drawn, drawn[1:])]
+            if gaps:
+                middle = statistics.median(gaps)
+                best = middle if best is None else min(best, middle)
+        check("LONG-01", "Scrolling through 5,000 tables, middle frame time", round(best or 999, 1), 8.5, "ms")
+        far = look("many-far")
+        # Every place in the list has a name on it, also right after a long way.
+        written = sum(1 for y in range(160, 860, 28) if far.area(120, y, 280, y + 28) != far.area(120, y, 121, y + 28) and len(set(far.at(x, y + d) for x in range(130, 230, 2) for d in range(0, 28, 2))) > 3)
+        confirm("LONG-01", "No row is empty after scrolling far", written >= 24 and far.area(70, 150, 300, 880) != top.area(70, 150, 300, 880), written)
+        subprocess.run(["wtype", "-s", "60", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "300", "thing_0042", "-s", "500", "-k", "Return"], env=display.env, check=True)
+        time.sleep(1)
+        found = look("many-found")
+        on = [y for y in range(150, 880) if found.at(290, y) != found.at(306, 100) and sum(found.at(290, y)) > 100]
+        confirm("LONG-02", "A table that is opened from the search is scrolled into view in the long list", len(on) >= 20 and run.alive(), len(on))
+
+
 def large_schema(display, mouse, system, env):
     """A company of 640 tables, opened, seen whole, and read close by."""
     path = os.path.join(display.folder, "company.db")
@@ -1157,6 +1202,105 @@ def joining_tables(display, mouse, system, env):
         time.sleep(0.5)
         confirm("MAP-19", "Enter opens the table beside the diagram", look("seek-there").area(1140, 60, 1420, 90) != found.area(1140, 60, 1420, 90))
         confirm("RUN-01", "The app is still running after joining tables", run.alive())
+
+
+def a_bad_line(display, mouse, system, env):
+    """A server that is two seconds away and loses packets, and one that stops while it is asked."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+    name, port = "pg15", lab.SERVERS["pg15"][0]
+    lab.up(name)
+    # What an earlier run left behind when it was cut short.
+    lab.psql(name, "-qAtc", "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'BloodQL'")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "never"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "shop"\nuser = "postgres"\nencryption = "required"\n')
+    display.env["PGPASSWORD"] = lab.PASSWORD
+
+    def look(called):
+        time.sleep(0.3)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], called + ".png")], env=display.env)
+        return display.picture()
+
+    def control(key):
+        subprocess.run(["wtype", "-s", "60", "-M", "ctrl", "-k", key, "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.15)
+
+    def write(text):
+        control("a")
+        subprocess.run(["wtype", "-s", "60", "--", text], env=display.env, check=True)
+        time.sleep(0.15)
+
+    def until(what, seconds):
+        end = time.time() + seconds
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        return what()
+
+    def history():
+        path = f"{home}/history.tsv"
+        return open(path).read() if os.path.exists(path) else ""
+
+    def active():
+        return int(lab.psql(name, "-qAtc", "select count(*) from pg_stat_activity where state = 'active' and query like '%600%' and pid <> pg_backend_pid()").stdout)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1.5)
+            control("2")
+            write("select pg_sleep(600)")
+            control("Return")
+            began = until(lambda: active() == 1, 5)
+            asked = time.time()
+            mouse.click(1386, 68)
+            gone = until(lambda: active() == 0, 5)
+            took = time.time() - asked
+            look("line-cancelled")
+            confirm("LINE-01", "A query of ten minutes is gone from the server within two seconds of cancelling", began and gone and took < 2, (began, gone, took))
+
+            lab.break_it(name, "slow")
+            write("select 'far away' as answer")
+            control("Return")
+            before, waits = len(run.frames()), []
+            # Keys go on being drawn while the answer is on its way.
+            for letter in ", still here":
+                was, at = len(run.frames()), time.time()
+                # A keyboard that comes and goes too fast loses keys before the app hears of them.
+                subprocess.run(["wtype", "-s", "40", letter, "-s", "20"], env=display.env, check=True)
+                until(lambda: len(run.frames()) > was, 1)
+                waits.append(1000 * (time.time() - at) - 60)
+            pending = "far away" not in history()
+            control("a")
+            control("c")
+            typed = subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+            confirm("LINE-02", "No letter is lost meanwhile", typed == "select 'far away' as answer, still here", typed)
+            look("line-slow")
+            confirm("LINE-02", f"The window answers every key while the line is slow and loses packets, {max(waits):.0f} ms for the slowest", pending and max(waits) < 150, (pending, waits))
+            came = until(lambda: "far away" in history(), 40)
+            look("line-slow-came")
+            confirm("LINE-02", "The answer comes in the end, and it is right", came, history()[-300:])
+            lab.network(name, "qdisc del dev eth0 root")
+
+            write("select pg_sleep(600), 'cut'")
+            control("Return")
+            until(lambda: active() == 1, 5)
+            lab.break_it(name, "stop")
+            until(lambda: "cut" in history(), 12)
+            said = look("line-stopped")
+            confirm("LINE-03", "A server that stops while it is asked is said at once", "cut" in history() and run.alive(), history()[-300:])
+            lab.docker("start", lab.ours(name))
+            lab.wait_until_ready(name)
+            write("select 'back again' as answer")
+            control("Return")
+            back = until(lambda: "back again" in history(), 12)
+            look("line-back")
+            confirm("LINE-03", "Once it runs again the next question just works", back and run.alive(), history()[-300:])
+    finally:
+        lab.fix(name)
 
 
 def lines_that_answer(display, mouse, system, env):
@@ -7265,7 +7409,7 @@ def main():
                 smooth("SCROLL-02", "Scrolling with the wheel", with_the_wheel, refresh)
         finally:
             display.close()
-    for timed_window in (typing_in_a_long_query, searching_a_large_diagram, schema_diagram, large_schema, comparing_many):
+    for timed_window in (typing_in_a_long_query, searching_a_large_diagram, schema_diagram, large_schema, many_tables, comparing_many):
         quiet()
         work = lambda body=timed_window: on_its_own_display(None, body)
         again(work, attempt(work))
@@ -7282,6 +7426,7 @@ def main():
         (None, links_into_the_app),
         (None, joining_tables),
         (None, lines_that_answer),
+        (None, a_bad_line),
         (None, opening_a_plan),
         (None, objects_and_structure),
         (None, row_editing),

@@ -149,6 +149,8 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py", "far")
         if path == "app/ways_tests.blood":
             return path, run(sys.executable, "tools/private.py", "ways")
+        if path == "app/trust_tests.blood":
+            return path, run(sys.executable, "tools/private.py", "trust")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
     # This one drops and makes again what others look at in the same databases, so it runs on its own.

@@ -24,7 +24,7 @@ It takes x86-64, clang, Rust, Perl, make, bison and flex, plus the usual desktop
 
 ## Your old connections
 
-The start page pulls over the connections you have in TablePlus, DBeaver, DataGrip or pgAdmin.
+The start page pulls over the connections you have in TablePlus, DBeaver, DataGrip, DBX or pgAdmin.
 
 ## Tests
 

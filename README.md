@@ -177,7 +177,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **Vim keys** in the editor and in the table, with your own `.vimrc`
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have
-- **Your old connections** pulled over from DBeaver, DataGrip, pgAdmin and TablePlus
+- **Your old connections** pulled over from DBeaver, DataGrip, DBX, pgAdmin and TablePlus
 - **Any database into any other**, so PostgreSQL to ClickHouse is one table and one press on Copy
 - **Reports while you sleep** by email or webhook, from a query or a dashboard
 - **Backups** made with each database’s own tools, restored where nothing gets hurt

@@ -4289,12 +4289,15 @@ def gather(display, mouse, system, env):
         time.sleep(0.5)
         picture("gathered")
         got = saved()
-        names = {"Billing", "Billing production", "Field notes", "Shop 1", "Shop 12", "Ledger", "Clinic notes", "clinic", "reports", "Analytics", "shop"}
+        names = {"Billing", "Billing production", "Field notes", "Shop 1", "Shop 12", "Ledger", "Clinic notes", "clinic", "reports", "Analytics", "shop", "Warehouse", "Events", "Diary"}
         confirm("OTHERS-10", "Every app's connections are found, and those that are ticked are saved", names <= set(got) and "Storefront" not in got and "Old warehouse" not in got, sorted(got))
         far = got.get("Billing production", {})
         ledger = got.get("Ledger", {})
         confirm("OTHERS-10", "The way there comes along, and what was read only stays so", far.get("ssh") == "bastion.example.com" and far.get("changes") == "never" and far.get("label") == "production"
                 and ledger.get("ssh") == "ana@hop.example.com" and ledger.get("ssh_key") == f"{person}/.ssh/id" and got.get("Clinic notes", {}).get("file") == f"{person}/code/clinic/notes.sqlite", (far, ledger))
+        stock = got.get("Warehouse", {})
+        confirm("OTHERS-17", "What DBX has comes along with its tunnel and folder, without what BloodQL cannot open", stock.get("ssh") == "op@hop.example.com:2222" and stock.get("folder") == "Work" and stock.get("changes") == "never"
+                and got.get("Events", {}).get("folder") == "Data" and got.get("Diary", {}).get("file") == f"{person}/diary.db" and "Sessions" not in got, (stock, got.get("Events"), got.get("Diary")))
         kept = {}
         for path in glob.glob(f"{home}/kept-*"):
             with open(path) as f:

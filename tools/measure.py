@@ -1279,6 +1279,69 @@ def connection_form(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the form", run.alive())
 
 
+def share_page(display, mouse, system, env):
+    """Every connection goes to a file from the list, and comes back from it after they were removed."""
+    import tomllib
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "connections.toml")
+
+    def look(name):
+        mouse.move(700, 20)
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def click(x, y, wait=0.5):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def saved():
+        with open(file, "rb") as f:
+            return {one["name"]: one for one in tomllib.load(f).get("connection", [])}
+
+    with open(file, "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "Shop"\nengine = "postgres"\nlabel = "production"\nchanges = "never"\nagents = "read"\nhost = "db.example.com"\nport = "5432"\ndatabase = "shop"\nuser = "ana"\nencryption = "full"\npassword_from = "op read hidden"\nfolder = "Work"\n')
+        f.write('\n[[connection]]\nid = "b"\nname = "Events"\nengine = "clickhouse"\nlabel = "local"\nchanges = "allow"\nhost = "localhost"\nport = "8123"\nuser = "default"\nencryption = "off"\nbegins_with = "set max_threads = 2"\n')
+    before = saved()
+    os.makedirs(f"{home}/person")
+    display.env["HOME"] = f"{home}/person"
+    with Run(display, "--empty") as run:
+        time.sleep(0.9)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", "Add a data"], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(0.6)
+        look("share-list")
+        click(980, 314, 0.8)
+        look("share-saved")
+        out = os.path.join(home, "exports", "Connections.toml")
+        text = open(out).read() if os.path.exists(out) else ""
+        confirm("CONN-30", "The file has every connection and no command", "db.example.com" in text and "localhost" in text and "op read" not in text and "agents = \"read\"" not in text, text)
+        # Somebody else has none of them.
+        with open(file, "w") as f:
+            f.write("")
+        time.sleep(1.2)
+        look("share-none")
+        click(616, 517, 1.0)
+        subprocess.run(["wtype", "-s", "150", "--", out], env=display.env, check=True)
+        time.sleep(0.4)
+        display.keys("Return")
+        time.sleep(0.7)
+        look("share-found")
+        click(411, 429)
+        look("share-ticked")
+        display.keys("Return")
+        time.sleep(0.9)
+        look("share-back")
+        now = saved()
+        same = all(now.get(n, {}).get(k) == before[n].get(k) for n in before for k in ("engine", "label", "changes", "host", "port", "user", "encryption", "folder", "begins_with", "stop_after"))
+        confirm("CONN-30", "Both come back as they were, and agents may do nothing", set(now) == set(before) and same and all(one["agents"] == "off" for one in now.values()), now)
+        confirm("CONN-30", "The app is still running", run.alive())
+
+
 def network_page(display, mouse, system, env):
     """A proxy with a password and a certificate with another name, typed in the form, tested, saved and used."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -6647,6 +6710,7 @@ def main():
         (None, connection_form),
         (None, session_page),
         (None, network_page),
+        (None, share_page),
         (None, ask_for_a_password),
         (None, reading_through_rules),
         (None, mysql_in_the_window),

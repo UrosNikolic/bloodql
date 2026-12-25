@@ -1,5 +1,7 @@
 #include "papers.h"
+#include "wire.h"
 
+#include <errno.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -32,6 +34,27 @@ bool key_opens(const char *path, const char *password, char *why, size_t room) {
     // It may be a form that only the library reads, which says for itself what is wrong with it.
     else return true;
     return false;
+}
+
+static bool there(const char *what, const char *path, Result *r) {
+    FILE *f = fopen(path, "r");
+    if (f) { fclose(f); return true; }
+    char why[1200];
+    snprintf(why, sizeof why, errno == ENOENT ? "The %s %s is not on this computer." : "The %s %s could not be read.", what, path);
+    result_fail(r, BQL_LOST, why);
+    free(r->code);
+    r->code = copy_text("certificate");
+    return false;
+}
+
+bool papers_there(Session *s, Result *r) {
+    char *mode = wire_setting(s->target, "sslmode", "require"), *ca = wire_setting(s->target, "sslrootcert", ""), *own = wire_setting(s->target, "sslcert", "");
+    bool check = strncmp(mode, "verify-", 7) == 0, ok = true;
+    if (check && *ca && strcmp(ca, "system")) ok = there("CA certificate", ca, r);
+    // Without this the library of PostgreSQL goes on as if no certificate had been chosen.
+    if (ok && *own && strcmp(mode, "disable")) ok = there("client certificate", own, r);
+    free(mode); free(ca); free(own);
+    return ok;
 }
 
 static time_t ends(const X509 *cert) {

@@ -72,6 +72,7 @@ static bool addresses(const char *host, const char *port, const char *name, char
 }
 
 static bool pg_open(Session *s, Result *r) {
+    if (!papers_there(s, r)) return false;
     Tunnel *tunnel = NULL;
     char local[8] = "";
     if (tunnel_wanted(s)) {

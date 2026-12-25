@@ -210,6 +210,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             if s.still_asked != 0 && s.still_asked == done.session { still_came(mut s, done); continue }
             if s.dark_asked != 0 && s.dark_asked == done.session { dark_came(mut s, done); continue }
             if s.theme_asked != 0 && s.theme_asked == done.session { nvim_came(mut s, done) }
+            if done.session != 0 && (s.letters.asked == done.session || s.letters.fits == done.session) { letters_came(mut s, done) }
             if ticket == TEST { if s.form is .Some(f) { if f.testing == done.session { tested(mut s, done) } } }
             bloodql.db.Engines.free(done.handle)
             continue
@@ -560,7 +561,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             let to = s.selected.to_i64() + by
             let last = rows.to_i64() - 1
             s.selected = (if to < 0 { 0 } else if to > last { last } else { to }).to_u64()
-            s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h), rows, view_h)
+            s.at = bloodql.scroll.clamp(bloodql.scroll.reveal(s.at, s.selected, view_h, row_h(s)), rows, view_h, row_h(s))
         }
         .Table(i) => if s.table == .Some(i) && s.problem == "" { s.open = !s.open } else { s.trail = []; open_table(mut s, i); if s.table == .Some(i) && !is_other(s) { c.after(std.time.Duration { ns: 0 }, .FocusTable) } }
         .Sort(i) => {
@@ -863,7 +864,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if to < 0 || to >= rows.to_i64() { return }
             s.selected = to.to_u64()
             let view_h = table_height(s.win.h - (if s.screen == .Queries { code_height(s.win.h, s.prefs.split) + EDGE + remarks_h(s) } else { sift_height(s) }))
-            s.at = bloodql.scroll.reveal(s.at, s.selected, view_h)
+            s.at = bloodql.scroll.reveal(s.at, s.selected, view_h, row_h(s))
             c.send(.Read)
         }
         .ReadPart(line, path) => {
@@ -1325,7 +1326,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .PickAnswer(i) => pick_answer(mut s, i)
         .NextAnswer(by) => next_answer(mut s, by)
         .VimLate(n) => if n == s.vim_wait && s.prefs.vim { let before = s.vim.changes; s.vim.time(mut s.code); vim_after(mut s, before, false, mut c) }
-        .SettingsPage(page) => { if page == .Safety { bloodql.taken.prune(s.folder, s.prefs.log_days, s.now); s.taken = bloodql.taken.load(s.folder) }; if s.set_page == .Vim { keep_settings(mut s) }; s.set_page = page; vim_page(mut s) }
+        .SettingsPage(page) => { if page == .Letters { letters_look(mut s) }; if page == .Safety { bloodql.taken.prune(s.folder, s.prefs.log_days, s.now); s.taken = bloodql.taken.load(s.folder) }; if s.set_page == .Vim { keep_settings(mut s) }; s.set_page = page; vim_page(mut s) }
         .TidySet(name, value) => { if bloodql.settings.with(s.prefs, name, value) is .Some(new) { s.prefs = move new; keep_settings(mut s) } }
         .VimFirst(on) => { s.prefs.vim_first = on; keep_settings(mut s) }
         .VimCursor(mode) => { s.prefs.vim_cursor = if mode { "mode" } else { "line" }; keep_settings(mut s) }
@@ -1447,10 +1448,11 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .ThemeText(text) => { s.theme_text = move text; s.theme_problem = "" }
         .DropTheme(name) => drop_theme(mut s, name)
         .Dye(what) => dye_do(mut s, what)
+        .Letters(what) => letters_do(mut s, what)
         .Beat => s.beat += if s.prefs.motion || s.beat % 4 != 0 { 1 } else { 4 }
         .Tick => {
             let next = s.at + s.auto
-            s.at = bloodql.scroll.clamp(next, rows, 0.0)
+            s.at = bloodql.scroll.clamp(next, rows, 0.0, row_h(s))
             if s.at != next { s.auto = 0 - s.auto }
         }
         .Quit => {
@@ -1634,10 +1636,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
             let r = ui.app.Runner.open<ui.app.Main, Msg>()
             defer r.close()
             let fonts = bloodql.picture.fonts()
-            r.font(bloodql.theme.SANS, "$fonts/IBMPlexSans-Regular.ttf")
-            r.font(bloodql.theme.SANS_MEDIUM, "$fonts/IBMPlexSans-Medium.ttf")
-            r.font(bloodql.theme.SANS_SEMIBOLD, "$fonts/IBMPlexSans-SemiBold.ttf")
-            r.font(bloodql.theme.MONO, "$fonts/IBMPlexMono-Regular.ttf")
+            letters_begin(mut state)
+            for (face, file) in letters_worn(state, fonts) { r.font(face, file) }
             let buffer = std.bytes.Bytes.zeroed(1_048_576)
             let wake = bloodql.db.Engines.wake_fd()
             bloodql.db.Engines.shows_questions()
@@ -1677,6 +1677,17 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
             ) {
                 // Without a display there is nothing to wait for.
                 if r.open_error_count() > 0 { return 2 }
+                if state.letters.new {
+                    state.letters.new = false
+                    for (face, file) in letters_worn(state, fonts) { r.font(face, file) }
+                }
+                let size = size_that_fits(state.prefs.size, state.letters.size, state.win)
+                if state.letters.size != size {
+                    let grown = size.to_f32() / state.letters.size.to_f32()
+                    state.win = ui.Size { w: state.win.w / grown, h: state.win.h / grown }
+                    state.letters.size = size
+                    let _ = r.with_window(ui.app.Main {}) { mut w => let _ = w.set_ui_scale(size * 10) }
+                }
                 if state.copied is .Some(text) {
                     let _ = ui.WindowHost.clipboard_write(r.window_handle(ui.app.Main {}), text)
                     state.copied = .None

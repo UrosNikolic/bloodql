@@ -7527,6 +7527,94 @@ def own_theme(display, mouse, system, env):
         ear.close()
 
 
+def own_text(display, mouse, system, env):
+    """Size, row height and fonts, chosen in Settings and with keys."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import reader
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    settings = os.path.join(home, "settings.toml")
+    with open(settings, "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def find(name, role=None, tries=25):
+        for _ in range(tries):
+            for n in tree():
+                if n["name"] == name and (n["role"] == role if role else n["role"] != "label"):
+                    return n
+            time.sleep(0.1)
+        return None
+
+    def press(name):
+        n = find(name)
+        if n:
+            ear.ask("press", n["key"])
+        time.sleep(0.4)
+        return n is not None
+
+    def kept(name):
+        return next((line.split(" = ")[1].strip('"') for line in open(settings).read().split("\n") if line.startswith(name + " =")), "")
+
+    def key(*more):
+        subprocess.run(["wtype", "-s", "150", *more], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def print_of(x, y, w, h):
+        p = display.picture()
+        return [p.at(i, j)[:3] for j in range(y, y + h, 2) for i in range(x, x + w, 2)]
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            before = find("Settings")["box"]
+            key("-M", "ctrl", "-k", "equal", "-k", "equal", "-m", "ctrl")
+            after = find("Settings")["box"]
+            confirm("TEXT-02", "Ctrl and plus makes everything larger", kept("size") == "125" and after != before, (kept("size"), before, after))
+            key("-M", "ctrl", "-k", "0", "-m", "ctrl")
+            confirm("TEXT-02", "Ctrl and 0 brings the usual size back", kept("size") == "100" and find("Settings")["box"] == before, (kept("size"), find("Settings")["box"]))
+            press("Settings")
+            press("Text and size")
+            press("160%")
+            confirm("TEXT-02", "A size is chosen in Settings", kept("size") == "160", kept("size"))
+            press("100%")
+            for name, high in (("Close", "26"), ("Roomy", "40"), ("Usual", "32")):
+                press(name)
+                confirm("TEXT-03", f"{name} rows are {high} high", kept("row_height") == high, kept("row_height"))
+            plain = print_of(300, 100, 900, 700)
+            press("Liberation Mono")
+            for _ in range(30):
+                if os.path.exists(os.path.join(home, "fonts", "made.txt")):
+                    break
+                time.sleep(0.1)
+            time.sleep(0.4)
+            other = print_of(300, 100, 900, 700)
+            confirm("TEXT-04", "A font for code is worn at once", kept("code_font") == "Liberation Mono" and other != plain and os.path.exists(os.path.join(home, "fonts", "code.ttf")), kept("code_font"))
+            names = [n["name"] for n in tree()]
+            confirm("TEXT-04", "Only fonts of one width are offered for code", "Liberation Mono" in names and "Liberation Serif" not in names)
+            press("Everything else")
+            press("Liberation Serif")
+            time.sleep(0.8)
+            confirm("TEXT-04", "A font for everything else is worn", kept("text_font") == "Liberation Serif" and os.path.exists(os.path.join(home, "fonts", "text-semibold.ttf")), kept("text_font"))
+            worn = print_of(300, 100, 900, 700)
+            confirm("TEXT-04", "The app is still there", run.alive() and worn != other)
+        with open(settings) as f:
+            text = f.read()
+        with open(settings, "w") as f:
+            f.write(text.replace("Liberation Serif", "No Such Font"))
+        with Run(display, "--empty") as run:
+            time.sleep(1.5)
+            said = [n["name"] for n in tree()]
+            confirm("TEXT-04", "A font that is not there is refused with the reason", any("does not have this font" in n for n in said) and kept("text_font") == "" and run.alive(), (kept("text_font"), said[-6:]))
+    finally:
+        ear.close()
+
+
 def server_care(display, mouse, system, env):
     """The Server page and the watching of a table, with controls found by their names."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -9167,6 +9255,7 @@ def main():
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),
+        (None, own_text),
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),

@@ -59,6 +59,7 @@ A new command goes into the first table when it does something. The second table
 | setting `theme` `follow` `theme_light` `theme_dark` | Theme FollowSystem WearFor WearSame NvimTheme |
 | setting `motion` | Motion |
 | setting `mascot` | Mascot |
+| setting `size` `row_height` `text_font` `code_font` | Letters |
 | setting `rows` | Rows |
 | setting `paging` `page` | Paging PageSize |
 | setting `guess_links` | GuessLinks |

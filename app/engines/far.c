@@ -192,7 +192,7 @@ static bool far_start(Session *s, Far *f, char *why, size_t cap, bool *left) {
     if (!ssh_place(s->ssh, where, sizeof where, port, sizeof port)) { snprintf(why, cap, "The SSH server is not written as user@host."); return false; }
     snprintf(way, sizeof way, "%s|%s", s->ssh, s->ssh_key);
     if (*s->secret) snprintf(secret, sizeof secret, "%.280s#ssh", s->secret);
-    Asking *ask = asking_open(s->ssh, way, secret);
+    Asking *ask = asking_open(s->window, s->ssh, way, secret);
     const char *args[32];
     int n = 0, errors = -1;
     args[n++] = "ssh";

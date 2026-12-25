@@ -1,0 +1,486 @@
+/// Several windows of one app. Each has a state of its own, with its own connection, tabs and place, and what belongs
+/// to the person and not to a window, such as changes that wait for review, is the same in all of them.
+namespace bloodql
+
+@derive(Copy, Eq)
+pub struct Win { pub n: u64 }
+
+/// What a new window shows.
+pub enum WinDo {
+    /// The same database once more, or its diagram.
+    Same, Diagram
+    /// A saved connection, a table, a saved query and a board, by their place in their lists.
+    Place(u64), Thing(u64), Query(u64), Board(u64)
+    /// An open tab, which moves there with its rows and whatever runs in it.
+    Desk(u64)
+    /// A tab that is held by the mouse, how far it is from where it was taken, and whether it was let go.
+    Pull { desk: u64, x: f32, y: f32, far: f32, done: bool, over: bool }
+}
+
+/// Whether a window may close now, either alone or because the whole app quits.
+@derive(Copy, Eq)
+pub enum Leaves { No, Window, All }
+
+/// A tab on its way out of its strip.
+pub struct Pulled { pub desk: u64, pub x: f32, pub y: f32, pub out: bool }
+
+pub struct App {
+    pub wins: Vec<State>
+    /// The number of the next window. The first one is one, zero is everything outside of windows, and none is used twice.
+    pub next: u64 = 2
+    /// Messages for certain windows, which go out once the one at work is done.
+    pub sends: Vec<(u64, Msg)> = []
+    /// What the file of open windows says.
+    pub wrote: str = ""
+}
+
+/// The library opens sixteen at most.
+const MOST_WINDOWS: u64 = 12
+/// How far down a tab is pulled before it leaves its window.
+const PULL_FAR: f32 = 44.0
+
+fn win_at(a: App, n: u64) -> Option<u64> { for i in 0..a.wins.len() { if a.wins[i].place == n { return .Some(i) } }; .None }
+
+/// Something is being saved, here or by another window on the same connection.
+fn saving(s: State) -> bool { s.wants_save != 0 || (s.elsewhere != "" && s.elsewhere == connection_id(s)) }
+
+/// The settings as the file has them. The open query in there is the one of the first window.
+fn prefs_to_keep(s: State) -> bloodql.settings.Settings needs { std.sys.Fs } {
+    let out = s.prefs.clone()
+    if !s.main { out.query = bloodql.settings.load(s.folder).query }
+    out
+}
+
+fn window_do(mut s: State, move does: WinDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if does is .Pull { desk, x, y, far, done, over } {
+        s.pull = .None
+        if over || desk >= s.desks.len() { return }
+        let out = far > PULL_FAR
+        if !done { s.pull = .Some(Pulled { desk, x, y, out }); return }
+        if out { window_do(mut s, .Desk(desk), mut c) }
+        return
+    }
+    s.pop = .None
+    if window_no(s, does) is .Some(why) { tell(mut s, why); return }
+    s.opens = .Some(move does)
+}
+
+/// Why that cannot be in another window, if it cannot.
+fn window_no(s: State, does: WinDo) -> Option<str> {
+    let own = match does { .Same | .Place(_) | .Pull { .. } => false, _ => true }
+    let .Some(c) = s.current else { return if own { .Some("Open a database first") } else { .None } }
+    if !own { return .None }
+    if c.id == "" { return .Some("${c.name} is only in this window") }
+    if c.single { return .Some("${c.name} allows one connection, and this window has it") }
+    .None
+}
+
+/// Whether what is open here can also be open in another window.
+fn can_part(s: State) -> bool { !in_draft(s) && window_no(s, .Diagram) is .None }
+
+/// A window beside another one, which knows what that one knows and has nothing open yet.
+fn sibling(of: State, n: u64) -> State {
+    let s = State { folder: of.folder.clone(), home: of.home.clone(), agent_homes: of.agent_homes.clone(), saves: of.saves.clone(), round: of.round, place: n, main: false, others: true, front: false }
+    s.connections = of.connections.clone()
+    s.unreadable = of.unreadable
+    s.prefs = of.prefs.clone()
+    s.prefs.query = ""
+    s.keys = of.keys.clone()
+    s.most = of.most
+    s.program = of.program.clone()
+    s.timers = of.timers.clone()
+    s.schedules = of.schedules.clone()
+    s.news = of.news.clone()
+    s.changed_fd = of.changed_fd
+    s.own_themes = of.own_themes.clone()
+    s.keeps = of.keeps
+    s.shut = of.shut.clone()
+    s.shut_places = of.shut_places.clone()
+    s.runs = of.runs.clone()
+    s.renew = Renewal { home: of.renew.home.clone(), place: of.renew.place.clone(), key: of.renew.key.clone(), can: of.renew.can }
+    s.born = ui.Size { w: of.win.w * of.letters.size.to_f32() / 100.0, h: of.win.h * of.letters.size.to_f32() / 100.0 }
+    s.win = s.born
+    s.now = of.now
+    s.letters.text = of.letters.text.clone()
+    s.letters.code = of.letters.code.clone()
+    s.letters.all = of.letters.all.clone()
+    vim_start(mut s)
+    belongs_to_all(of, mut s)
+    s
+}
+
+/// Opens the window somebody asked for in window `i`.
+fn open_window(mut a: App, i: u64, does: WinDo) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if a.wins.len() >= MOST_WINDOWS { tell(mut a.wins[i], "$MOST_WINDOWS windows are open. Close one of them first"); return }
+    let n = a.next
+    let s = sibling(a.wins[i], n)
+    a.next += 1
+    let tab: Option<u64> = match does { .Desk(k) => .Some(k), .Query(k) => open_as(a.wins[i], k), _ => .None }
+    let named = match does { .Query(k) => a.wins[i].queries[k].clone(), .Board(k) => a.wins[i].boards.names[k].clone(), _ => "" }
+    let c: Option<bloodql.connection.Connection> = match does { .Place(k) => .Some(a.wins[i].connections[k].clone()), _ => if a.wins[i].current is .Some(now) { if now.id != "" { .Some(now.clone()) } else { .None } } else { .None } }
+    match does {
+        .Same => if a.wins[i].table is .Some(k) { stand(mut s, a.wins[i], k) }
+        .Thing(k) => stand(mut s, a.wins[i], k)
+        .Diagram => s.screen = .Schema
+        .Query(_) | .Desk(_) => s.screen = .Queries
+        .Board(_) => s.screen = .Boards
+        _ => ()
+    }
+    // A tab takes its connection along, so what runs in it goes on.
+    let taken: Option<Desk> = match tab { .Some(k) => .Some(lift_desk(mut a.wins[i], k)), .None => .None }
+    bloodql.db.Engines.window(n.to_u32())
+    if c is .Some(one) { enter(mut s, one, "") } else { s.screen = .Data }
+    if move taken is .Some(d) {
+        let asleep = d.asleep
+        if d.session != 0 { bloodql.db.Engines.give(d.session, n.to_u32()) }
+        s.tickets = std.num.max<u64>(s.tickets, a.wins[i].tickets)
+        exchange(mut s, mut d)
+        if asleep { if query_text(s, s.prefs.query) is .Some(sql) { set_code(mut s, sql) } }
+        s.desks = [Desk {}]
+        s.desk = 0
+    } else if named != "" {
+        if s.screen == .Boards { open_board(mut s, named) }
+        else { for k in 0..s.queries.len() { if s.queries[k] == named { open_query(mut s, k); s.fresh = false; break } } }
+    }
+    bloodql.db.Engines.window(a.wins[i].place.to_u32())
+    for k in 0..a.wins.len() { a.wins[k].others = true }
+    a.wins.push(move s)
+    let last = a.wins.len() - 1
+    in_front(mut a, last)
+}
+
+/// The tab a saved query is open in.
+priv fn open_as(s: State, i: u64) -> Option<u64> {
+    for k in 0..s.desks.len() { if i < s.queries.len() && desk_name(s, k) == s.queries[i] { return .Some(k) } }
+    .None
+}
+
+/// The new window opens the same table once it knows the list.
+priv fn stand(mut s: State, of: State, i: u64) {
+    if i >= of.has.objects.len() { return }
+    s.first = of.has.objects[i].name.clone()
+    s.first_in = of.has.objects[i].schema.clone()
+    s.inside = of.inside
+}
+
+/// Takes a tab out of its window as it is.
+fn lift_desk(mut s: State, i: u64) -> Desk needs { std.sys.Clock, std.sys.Fs } {
+    keep_query(mut s)
+    let was = s.desk
+    let asleep = s.desks[i].asleep
+    turn_to(mut s, i)
+    let d = Desk {}
+    exchange(mut s, mut d)
+    d.asleep = asleep
+    s.desks[i].asleep = false
+    s.naming = .None
+    s.note = ""
+    if s.desks.len() > 1 {
+        let last = s.desks.len() - 1
+        let to = if i != was { was } else if i < last { i + 1 } else { i - 1 }
+        show_desk(mut s, to)
+        let _ = s.desks.remove(i) catch { _ => Desk {} }
+        if to > i { s.desk = to - 1 }
+    }
+    keep_settings(mut s, true)
+    keep_desks(s)
+    d
+}
+
+/// Only the window somebody is in shows what agents ask for and follows links.
+fn in_front(mut a: App, i: u64) {
+    if a.wins[i].front { return }
+    // What is being read stays where it is until it is answered.
+    for k in 0..a.wins.len() { if a.wins[k].front && a.wins[k].asked.len() > 0 { return } }
+    for k in 0..a.wins.len() { a.wins[k].front = k == i }
+}
+
+/// A message for one window, and what it means for the others.
+fn app_step(mut a: App, n: u64, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some(i) = win_at(a, n) else { return }
+    bloodql.db.Engines.window(n.to_u32())
+    if msg is .Sized { here, .. } { if here { in_front(mut a, i) } }
+    let sizing = msg is .Sized { .. }
+    let (saves, shapes) = (a.wins[i].wants_save, shaped(a.wins[i]).len())
+    a.wins[i].leaves = .No
+    on(mut a.wins[i], move msg, mut c)
+    if a.wins[i].opens.take() is .Some(does) {
+        let said = a.wins[i].undone_count
+        open_window(mut a, i, does)
+        // That it did not work is said like everything else.
+        if a.wins[i].undone_count != said { c.after(std.time.millis(4_000), .UndoneOver(a.wins[i].undone_count)) }
+    }
+    if a.wins.len() > 1 {
+        // It is taken out while the others look at it.
+        let of = std.mem.replace(mut a.wins[i], State { folder: "" })
+        for k in 0..a.wins.len() { if k != i { belongs_to_all(of, mut a.wins[k]); follow_texts(of, mut a.wins[k]) } }
+        of.stirred = []
+        of.moved = []
+        a.wins[i] = move of
+        if saves != 0 && a.wins[i].wants_save == 0 { read_again(mut a, i, shapes != shaped(a.wins[i]).len()) }
+    }
+    match a.wins[i].leaves {
+        .No => ()
+        .Window => shut_window(mut a, i)
+        .All => {
+            let next: Option<u64> = .None
+            for k in 0..a.wins.len() { if next is .None && a.wins[k].leaves != .All { next = .Some(a.wins[k].place) } }
+            if next is .Some(k) { a.sends.push((k, .Quit)) } else { c.quit() }
+        }
+    }
+    if !sizing { keep_windows(mut a) }
+}
+
+/// A message as it comes from the system or from a person.
+fn app_on(mut a: App, who: Option<Win>, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let n = match who { .Some(w) => w.n, .None => a.wins[0].place }
+    if msg is .Woke { bloodql.db.Engines.woken() }
+    // Somebody begins to quit, so whatever was said about it earlier is over.
+    if msg is .Quit { for k in 0..a.wins.len() { a.wins[k].leaves = .No; a.wins[k].renew.going = 0 } }
+    if msg is .Woke | .Changed {
+        if a.wins.len() > 1 && msg is .Changed { widths_apart(mut a) }
+        for s in a.wins { if s.place != n { a.sends.push((s.place, msg.clone())) } }
+    }
+    app_step(mut a, n, move msg, mut c)
+}
+
+/// The window is closed, and its tabs and its connection with it.
+fn shut_window(mut a: App, i: u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let n = a.wins[i].place
+    let s = a.wins.remove(i) catch { _ => return }
+    leave(mut s)
+    if s.renew.session != 0 { bloodql.db.Engines.close(s.renew.session) }
+    bloodql.db.Engines.window_gone(n.to_u32())
+    let front = s.front
+    if a.wins.len() == 0 { return }
+    for k in 0..a.wins.len() { a.wins[k].others = a.wins.len() > 1 }
+    if front {
+        a.wins[a.wins.len() - 1].front = true
+        // What an agent asked in the window that is gone is asked again in another one.
+        a.sends.push((a.wins[a.wins.len() - 1].place, .Changed))
+    }
+    bloodql.db.Engines.window(a.wins[0].place.to_u32())
+    if !a.wins[0].main {
+        // The next one looks after the files now.
+        a.wins[0].main = true
+        keep_settings(mut a.wins[0], true)
+        keep_desks(a.wins[0])
+    }
+    keep_windows(mut a)
+}
+
+/// What belongs to the person and not to a window.
+fn belongs_to_all(of: State, mut s: State) {
+    if s.edits != of.edits { s.edits = of.edits.clone() }
+    if s.changes != of.changes { s.changes = of.changes.clone() }
+    if s.from_last != of.from_last { s.from_last = of.from_last.clone() }
+    if s.kept != of.kept { s.kept = of.kept.clone() }
+    s.owes_changes = of.owes_changes
+    s.elsewhere = if of.wants_save != 0 { connection_id(of) } else if of.elsewhere != "" && s.wants_save == 0 { of.elsewhere.clone() } else { "" }
+    if s.known != of.known { s.known = of.known.clone() }
+    if s.used != of.used { s.used = of.used.clone() }
+    if s.queries != of.queries || s.folders != of.folders {
+        s.queries = of.queries.clone()
+        s.folders = of.folders.clone()
+        s.hints = of.hints.clone()
+        s.homes = of.homes.clone()
+        s.snippets = of.snippets.clone()
+    }
+    if s.renew.ready != of.renew.ready || s.renew.looked != of.renew.looked || s.renew.looks != of.renew.looks || s.renew.problem != of.renew.problem {
+        s.renew.ready = of.renew.ready.clone()
+        s.renew.before = of.renew.before.clone()
+        s.renew.news = of.renew.news.clone()
+        s.renew.looks = of.renew.looks
+        s.renew.looked = of.renew.looked
+        s.renew.problem = of.renew.problem.clone()
+    }
+    s.renew.elsewhere = of.renew.busy != 0
+    // The first window makes the fonts fit, for all of them.
+    if of.main && (s.letters.text != of.letters.text || s.letters.code != of.letters.code || s.letters.problem != of.letters.problem) {
+        s.letters.text = of.letters.text.clone()
+        s.letters.code = of.letters.code.clone()
+        s.letters.problem = of.letters.problem.clone()
+    }
+}
+
+/// A query that was written or renamed in one window is the same in the tabs of the others.
+fn follow_texts(of: State, mut s: State) needs { std.sys.Fs } {
+    for (from, to) in of.moved {
+        for k in 0..s.desks.len() { if k != s.desk && s.desks[k].query == from { s.desks[k].query = to.clone() } }
+        if s.prefs.query == from { s.prefs.query = to.clone() }
+    }
+    for name in of.stirred {
+        // The others are read again when somebody looks at them.
+        for k in 0..s.desks.len() { if k != s.desk && s.desks[k].query == name && !s.desks[k].unkept { s.desks[k].asleep = true } }
+        if s.prefs.query != name || s.unkept { continue }
+        let .Some(text) = query_text(of, name) else { continue }
+        if s.screen == .Boards {
+            if s.spare.text == text { continue }
+            s.spare = bloodql.editor.empty()
+            s.spare.insert(text)
+            s.spare.put(0, false)
+        } else if s.code.text != text {
+            let top = s.code_top
+            set_code(mut s, text)
+            s.code_top = top
+        }
+    }
+}
+
+/// The others show what was just saved as well.
+priv fn read_again(mut a: App, i: u64, shapes: bool) {
+    let id = connection_id(a.wins[i])
+    if id == "" { return }
+    for k in 0..a.wins.len() {
+        if k == i || connection_id(a.wins[k]) != id { continue }
+        if shapes { a.sends.push((a.wins[k].place, .Reload)); continue }
+        a.wins[k].stale = true
+        if a.wins[k].screen == .Data && !a.wins[k].editing { a.sends.push((a.wins[k].place, .Show(.Data))) }
+    }
+}
+
+/// Every window has widths of its own, so what one of them writes down is not for the others.
+priv fn widths_apart(mut a: App) {
+    let all: Vec<(u64, (u64, u64, u64, u64))> = []
+    for s in a.wins { all.push((s.place, widths_of(s.prefs))) }
+    for k in 0..a.wins.len() {
+        a.wins[k].beside = []
+        for (place, w) in all { if place != a.wins[k].place { a.wins[k].beside.push(w) } }
+    }
+}
+
+fn widths_of(p: bloodql.settings.Settings) -> (u64, u64, u64, u64) { (p.side_wide, p.aside_wide, p.split, p.assistant_wide) }
+
+/// The settings that were just read, with what belongs to this window alone.
+fn my_own(s: State, move read: bloodql.settings.Settings) -> bloodql.settings.Settings {
+    read.query = s.prefs.query.clone()
+    for one in s.beside {
+        if one == widths_of(read) {
+            read.side_wide = s.prefs.side_wide
+            read.aside_wide = s.prefs.aside_wide
+            read.split = s.prefs.split
+            read.assistant_wide = s.prefs.assistant_wide
+            break
+        }
+    }
+    read
+}
+
+// Windows come back when the app starts again. The file has a line for each of them.
+
+priv fn plain(text: str) -> str { std.text.replace(std.text.replace(text, "\t", " "), "\n", " ") }
+
+priv fn screen_name(s: Screen) -> str { match s { .Data => "data", .Schema => "schema", .Queries => "queries", .Boards => "boards", .Server => "server", .Agents => "agents" } }
+
+fn screen_named(name: str) -> Screen { match name { "schema" => .Schema, "queries" => .Queries, "boards" => .Boards, "server" => .Server, "agents" => .Agents, _ => .Data } }
+
+fn window_line(s: State) -> str {
+    let schema = ""
+    let thing = ""
+    if s.screen == .Boards { thing = s.boards.name.clone() } else if s.table is .Some(i) { if i < s.has.objects.len() { schema = s.has.objects[i].schema.clone(); thing = s.has.objects[i].name.clone() } } else { schema = s.first_in.clone(); thing = s.first.clone() }
+    let tabs = ""
+    for k in 0..s.desks.len() { let name = desk_name(s, k); if name != "" { if tabs != "" { tabs.push("\u{1f}") }; tabs.push(plain(name)) } }
+    let at = if s.stands is .Some(p) { "${p.0}\t${p.1}" } else { "\t" }
+    // Its size does not depend on how large everything is drawn.
+    let (w, h) = (s.win.w * s.letters.size.to_f32() / 100.0, s.win.h * s.letters.size.to_f32() / 100.0)
+    "${connection_id(s)}\t${screen_name(s.screen)}\t${plain(schema)}\t${plain(thing)}\t${(w + 0.5).to_u64()}\t${(h + 0.5).to_u64()}\t${plain(s.prefs.query)}\t$tabs\t$at"
+}
+
+fn windows_text(a: App) -> str {
+    let out = ""
+    for s in a.wins { out.push(window_line(s)); out.push("\n") }
+    out
+}
+
+fn keep_windows(mut a: App) needs { std.sys.Fs } {
+    // A second app that runs beside this one leaves the file to the first.
+    if !a.wins[0].keeps { return }
+    let text = windows_text(a)
+    if text == a.wrote { return }
+    std.sys.Fs.write_atomic("${a.wins[0].folder}/windows.tsv", text) catch { _ => return }
+    a.wrote = move text
+}
+
+/// Puts one window back to where it was. False when its connection is gone or has to be unlocked by somebody.
+fn window_back(mut s: State, line: str) -> bool needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let p = std.text.split(line, "\t")
+    if p.len() != 10 { return false }
+    let w = std.num.parse_u64(p[4]) catch { _ => 0 }
+    let h = std.num.parse_u64(p[5]) catch { _ => 0 }
+    if w >= 900 && h >= 520 && w <= 16_000 && h <= 16_000 { s.born = ui.Size { w: w.to_f32(), h: h.to_f32() }; s.win = s.born }
+    let x = std.num.parse_i64(p[8]) catch { _ => i64.MAX }
+    let y = std.num.parse_i64(p[9]) catch { _ => i64.MAX }
+    if x > -100_000 && x < 100_000 && y > -100_000 && y < 100_000 { s.stood = .Some((x, y)) }
+    let c: Option<bloodql.connection.Connection> = .None
+    for one in s.connections { if one.id == p[0] && p[0] != "" && one.lock == 0 { c = .Some(one.clone()) } }
+    let .Some(one) = c else { return false }
+    let to = screen_named(p[1])
+    s.screen = .Data
+    show(mut s, to)
+    if !s.main {
+        for name in std.text.split(p[7], "\u{1f}") { for q in s.queries { if q == name && q != "" {
+            if q == p[6] { s.prefs.query = q.clone(); s.desk = s.desks.len(); s.desks.push(Desk {}) } else { s.desks.push(Desk { query: q.clone(), asleep: true }) }
+        } } }
+        // The empty tab it began with goes when there are others.
+        if s.desks.len() > 1 {
+            if s.prefs.query == "" { s.desk = 0 } else {
+                let _ = s.desks.remove(0) catch { _ => Desk {} }
+                s.desk -= 1
+                if query_text(s, s.prefs.query) is .Some(sql) { if s.screen == .Boards { s.spare.insert(sql); s.spare.put(0, false) } else { set_code(mut s, sql) } }
+            }
+        }
+    }
+    enter(mut s, one, "")
+    if to == .Boards { for name in s.boards.names.clone() { if name == p[3] { open_board(mut s, name) } } } else { s.first_in = p[2].clone(); s.first = p[3].clone() }
+    true
+}
+
+/// Opens what was open last time.
+fn windows_back(mut a: App) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if !a.wins[0].keeps { return }
+    let lines = std.text.split(std.sys.Fs.read_text("${a.wins[0].folder}/windows.tsv") catch { _ => return }, "\n")
+    bloodql.db.Engines.window(a.wins[0].place.to_u32())
+    for i in 0..lines.len() {
+        if lines[i] == "" { continue }
+        if i == 0 { if a.wins[0].current is .None { let _ = window_back(mut a.wins[0], lines[0]) }; continue }
+        if a.wins.len() >= MOST_WINDOWS { break }
+        let s = sibling(a.wins[0], a.next)
+        bloodql.db.Engines.window(a.next.to_u32())
+        if window_back(mut s, lines[i]) { a.wins.push(move s); a.next += 1 }
+    }
+    bloodql.db.Engines.window(a.wins[0].place.to_u32())
+    for k in 0..a.wins.len() { a.wins[k].others = a.wins.len() > 1; a.wins[k].front = k == 0 }
+}
+
+/// The name in the title of the window, for whoever chooses among several.
+fn window_title(s: State) -> str {
+    if !s.others { return "BloodQL" }
+    let .Some(c) = s.current else { return "BloodQL" }
+    let what = match s.screen {
+        .Data => if s.table is .Some(i) { if i < s.has.objects.len() { s.has.objects[i].name.clone() } else { "" } } else { "" }
+        .Queries => bloodql.library.split_name(s.prefs.query).1
+        .Boards => s.boards.name.clone()
+        .Schema => "Diagram"
+        .Server => "Server"
+        .Agents => "Agents"
+    }
+    if what == "" { "${c.name} · BloodQL" } else { "$what · ${c.name} · BloodQL" }
+}
+
+/// A tab that is pulled out follows the pointer.
+fn pulled_tab(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let .Some(p) = s.pull else { return }
+    if !p.out || p.desk >= s.desks.len() { return }
+    let name = desk_name(s, p.desk)
+    let label = if name == "" { "New query" } else { bloodql.library.split_name(name).1 }
+    let x = std.num.clamp<f32>(p.x + 12.0, 0.0, std.f32.max(s.win.w - 300.0, 0.0))
+    let y = std.num.clamp<f32>(p.y + 12.0, 0.0, std.f32.max(s.win.h - 50.0, 0.0))
+    v.col("pulled", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(t.on), border: .Some(t.edge), border_w: 1.0, radius: 15.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 13.0, bottom: 0.0 } })
+        v.row("tab", ui.Box { w: .Hug, h: fixed(30.0), align: .Center, gap: 7.0, style: card }) { mut v =>
+            bloodql.icons.draw(mut v, "icon", .Query, 15.0, t.mid)
+            v.text("name", bloodql.board.fit(label, 160.0, 13.0, 1), ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink))
+            v.text("where", "New window", ink(mut v, 12.5, bloodql.theme.SANS, t.mid))
+        }
+    }
+}

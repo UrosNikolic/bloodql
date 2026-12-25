@@ -689,7 +689,7 @@ def talking(display, mouse, system, env):
             time.sleep(1.5)
             key("comma", "ctrl")
             time.sleep(0.4)
-            mouse.click(368, 277)
+            mouse.click(*settings_page("Assistant"))
             time.sleep(0.2)
             mouse.click(1000, 250)
             write("sk-pretend")
@@ -802,6 +802,13 @@ def talking(display, mouse, system, env):
         psql("drop database if exists window_talk with (force)")
 
 
+def settings_page(name):
+    """Where the name of a page in Settings is in a window of the usual size, in the order the app has them."""
+    with open(os.path.join(ROOT, "app", "shelf.blood")) as f:
+        names = re.findall(r'\(\d+u64, SetPage\.\w+, "([^"]+)"\)', f.read())
+    return 368, 204 + 34 * names.index(name)
+
+
 def saved_queries(display, mouse, system, env):
     def write(text):
         subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
@@ -850,7 +857,7 @@ def saved_queries(display, mouse, system, env):
         click(725, 271)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(1074, 673)
+        click(1074, 626)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -3498,7 +3505,7 @@ def folders_and_versions(display, mouse, system, env):
         write("select 5")
         time.sleep(0.9)
         changed = read("Alpha")
-        pick(line(2), 7)
+        pick(line(2), 8)
         picture("shelf-versions")
         display.keys("Return")
         time.sleep(0.8)
@@ -3512,14 +3519,14 @@ def folders_and_versions(display, mouse, system, env):
         time.sleep(0.6)
         confirm("SAVED-09", "A deleted query comes back later", (gone, read("Alpha")) == (None, base), (gone, read("Alpha")))
         # Belongs to, then the second connection.
-        pick(line(2), 9)
+        pick(line(2), 10)
         for _ in range(2):
             display.keys("Down")
         display.keys("Return")
         time.sleep(0.6)
         picture("shelf-belongs")
         confirm("SAVED-11", "A query is given to a connection", read("Alpha") == f"-- connection: second\n{base}", read("Alpha"))
-        pick(line(2), 10)
+        pick(line(2), 11)
         display.keys("Down")
         display.keys("Return")
         value = ""
@@ -7430,6 +7437,529 @@ def arranging_tables(display, mouse, system, env):
         confirm("MAP-37", "The app is still there", run.alive())
 
 
+def own_theme(display, mouse, system, env):
+    """A theme made in Settings, with controls found by their names."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import reader
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+    themes = os.path.join(home, "themes")
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def find(name, role=None):
+        for _ in range(25):
+            for n in tree():
+                if n["name"] == name and (n["role"] == role if role else n["role"] != "label"):
+                    return n
+            time.sleep(0.1)
+        return None
+
+    def press(name):
+        n = find(name)
+        if n:
+            ear.ask("press", n["key"])
+        time.sleep(0.4)
+        return n is not None
+
+    def bar(name, share):
+        x, y, w, h = find(name)["box"]
+        mouse.click(int(x + w * share), int(y + h / 2))
+        time.sleep(0.3)
+
+    def names():
+        return [n["name"] for n in tree()]
+
+    def rename(text):
+        x, y, w, h = find("My theme", "entry")["box"]
+        mouse.click(int(x + w / 2), int(y + h / 2))
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "60", text], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def ground():
+        return tuple(display.picture().at(20, 700)[:3])
+
+    def files():
+        return sorted(f for f in os.listdir(themes) if f.endswith(".toml")) if os.path.isdir(themes) else []
+
+    def worn():
+        return next((line for line in open(os.path.join(home, "settings.toml")).read().split("\n") if line.startswith("theme =")), "")
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            usual = ground()
+            press("Settings")
+            press("New theme")
+            bar("Hue", 0.62)
+            bar("Saturation", 0.6)
+            bar("Lightness", 0.3)
+            blue = ground()
+            confirm("THEME-06", "The window wears the theme while it is made", blue != usual and blue[2] > blue[0] + 10 and files() == [], (usual, blue))
+            before = find("Lightness")["about"]
+            subprocess.run(["wtype", "-s", "150", "-k", "Right", "-k", "Right"], env=display.env, check=True)
+            time.sleep(0.3)
+            confirm("THEME-06", "A bar moves with the arrow keys", find("Lightness")["about"] != before, (before, find("Lightness")["about"]))
+            display.keys("Escape")
+            time.sleep(0.5)
+            press("Settings")
+            confirm("THEME-06", "What was begun is still there when Settings open again", "New theme" in names() and "Save" in names() and ground() != usual)
+            rename("nord")
+            press("Save")
+            confirm("THEME-06", "A name that is taken is refused with the reason", files() == [] and any("comes with BloodQL" in n for n in names()), files())
+            rename("Deep blue") if find("My theme", "entry") else None
+            press("Save")
+            time.sleep(0.4)
+            said = names()
+            confirm("THEME-06", "A theme of three colours is kept and worn", files() == ["Deep blue.toml"] and "@Deep blue" in worn() and worn().count("#") == 3 and "Added Deep blue" in said, (files(), worn()))
+            press("Change")
+            press("Choose the colours of SQL too")
+            press("Keywords")
+            bar("Hue", 0.3)
+            press("Save")
+            confirm("THEME-06", "A changed theme keeps its file, with all seven colours", files() == ["Deep blue.toml"] and worn().count("#") == 7, (files(), worn()))
+            wearing = ground()
+            press("New theme")
+            bar("Lightness", 0.9)
+            light = ground()
+            press("Cancel")
+            confirm("THEME-06", "Cancel goes back to the theme before", light != wearing and ground() == wearing and run.alive(), (light, wearing, ground()))
+    finally:
+        ear.close()
+
+
+def own_text(display, mouse, system, env):
+    """Size, row height and fonts, chosen in Settings and with keys."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import reader
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    settings = os.path.join(home, "settings.toml")
+    with open(settings, "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def find(name, role=None, tries=25):
+        for _ in range(tries):
+            for n in tree():
+                if n["name"] == name and (n["role"] == role if role else n["role"] != "label"):
+                    return n
+            time.sleep(0.1)
+        return None
+
+    def press(name):
+        n = find(name)
+        if n:
+            ear.ask("press", n["key"])
+        time.sleep(0.4)
+        return n is not None
+
+    def kept(name):
+        return next((line.split(" = ")[1].strip('"') for line in open(settings).read().split("\n") if line.startswith(name + " =")), "")
+
+    def key(*more):
+        subprocess.run(["wtype", "-s", "150", *more], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def print_of(x, y, w, h):
+        p = display.picture()
+        return [p.at(i, j)[:3] for j in range(y, y + h, 2) for i in range(x, x + w, 2)]
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            before = find("Settings")["box"]
+            key("-M", "ctrl", "-k", "equal", "-k", "equal", "-m", "ctrl")
+            after = find("Settings")["box"]
+            confirm("TEXT-02", "Ctrl and plus makes everything larger", kept("size") == "125" and after != before, (kept("size"), before, after))
+            key("-M", "ctrl", "-k", "0", "-m", "ctrl")
+            confirm("TEXT-02", "Ctrl and 0 brings the usual size back", kept("size") == "100" and find("Settings")["box"] == before, (kept("size"), find("Settings")["box"]))
+            press("Settings")
+            press("Text and size")
+            press("160%")
+            confirm("TEXT-02", "A size is chosen in Settings", kept("size") == "160", kept("size"))
+            press("100%")
+            for name, high in (("Close", "26"), ("Roomy", "40"), ("Usual", "32")):
+                press(name)
+                confirm("TEXT-03", f"{name} rows are {high} high", kept("row_height") == high, kept("row_height"))
+            plain = print_of(300, 100, 900, 700)
+            press("Liberation Mono")
+            for _ in range(30):
+                if os.path.exists(os.path.join(home, "fonts", "made.txt")):
+                    break
+                time.sleep(0.1)
+            time.sleep(0.4)
+            other = print_of(300, 100, 900, 700)
+            confirm("TEXT-04", "A font for code is worn at once", kept("code_font") == "Liberation Mono" and other != plain and os.path.exists(os.path.join(home, "fonts", "code.ttf")), kept("code_font"))
+            names = [n["name"] for n in tree()]
+            confirm("TEXT-04", "Only fonts of one width are offered for code", "Liberation Mono" in names and "Liberation Serif" not in names)
+            press("Everything else")
+            press("Liberation Serif")
+            time.sleep(0.8)
+            confirm("TEXT-04", "A font for everything else is worn", kept("text_font") == "Liberation Serif" and os.path.exists(os.path.join(home, "fonts", "text-semibold.ttf")), kept("text_font"))
+            worn = print_of(300, 100, 900, 700)
+            confirm("TEXT-04", "The app is still there", run.alive() and worn != other)
+        with open(settings) as f:
+            text = f.read()
+        with open(settings, "w") as f:
+            f.write(text.replace("Liberation Serif", "No Such Font"))
+        with Run(display, "--empty") as run:
+            time.sleep(1.5)
+            said = [n["name"] for n in tree()]
+            confirm("TEXT-04", "A font that is not there is refused with the reason", any("does not have this font" in n for n in said) and kept("text_font") == "" and run.alive(), (kept("text_font"), said[-6:]))
+    finally:
+        ear.close()
+
+def several_windows(display, mouse, system, env):
+    """Windows beside each other, a tab that is pulled out, and everything back after a restart."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table orders (id integer primary key, person_id integer references people, total real)")
+        db.execute("create table people (id integer primary key, name text)")
+        db.executemany("insert into people (name) values (?)", [(f"Person {i}",) for i in range(1, 201)])
+        db.executemany("insert into orders (person_id, total) values (?, ?)", [(1 + i % 200, i * 1.5) for i in range(900)])
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    # Two windows of the usual size fit beside each other.
+    display.resize(2 * WIDTH, HEIGHT)
+    program = os.path.join(ROOT, "build", "bloodql")
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def windows():
+        found = []
+
+        def walk(node):
+            if node.get("pid"):
+                found.append((node["rect"]["x"], node["name"], node["focused"]))
+            for inner in node.get("nodes", []) + node.get("floating_nodes", []):
+                walk(inner)
+
+        walk(json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout))
+        return sorted(found)
+
+    def names():
+        return [name for _x, name, _on in windows()]
+
+    def until(what, seconds=6):
+        end = time.time() + seconds
+        while time.time() < end and not what():
+            time.sleep(0.05)
+        return what()
+
+    def keys(*all):
+        subprocess.run(["wtype", "-s", "150", *all], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def ctrl(key):
+        keys("-M", "ctrl", "-k", key, "-m", "ctrl")
+
+    def lines():
+        with open(os.path.join(home, "windows.tsv")) as f:
+            return [line.rstrip("\n").split("\t") for line in f]
+
+    def said(file):
+        if not os.path.exists(os.path.join(home, file)):
+            return ""
+        with open(os.path.join(home, file)) as f:
+            return f.read()
+
+    app = subprocess.Popen([program], env=display.env)
+    try:
+        until(lambda: len(windows()) == 1)
+        time.sleep(0.8)
+        mouse.click(WIDTH, 525)
+        time.sleep(0.8)
+        keys("-M", "ctrl", "-M", "shift", "-k", "n", "-m", "shift", "-m", "ctrl")
+        confirm("WINDOW-01", "Ctrl Shift N opens another window on the same table", until(lambda: names() == ["orders · Shop · BloodQL"] * 2), windows())
+        mouse.click(WIDTH + 140, 295)
+        confirm("WINDOW-01", "Each of them is somewhere else", until(lambda: names() == ["orders · Shop · BloodQL", "people · Shop · BloodQL"]), names())
+        # A value changed on the right waits on the left too, and both show it once it is saved.
+        mouse.click(WIDTH + 480, 143)
+        keys("-k", "Return")
+        ctrl("a")
+        keys("Ada", "-k", "Return")
+        look("windows-edit")
+        mouse.click(140, 295)
+        time.sleep(0.5)
+        look("windows-both")
+        ctrl("s")
+        look("windows-review")
+        ctrl("Return")
+        time.sleep(0.6)
+        with sqlite3.connect(path) as db:
+            name = db.execute("select name from people where id = 1").fetchone()[0]
+        confirm("WINDOW-02", "A change made in one window is saved from another", name == "Ada", name)
+        look("windows-saved")
+        # A tab with something running is pulled into a window of its own, and goes on there.
+        ctrl("2")
+        keys("with recursive n(i) as (select 1 union all select i + 1 from n where i < 45000000) select count(*) as many from n")
+        ctrl("Return")
+        mouse.move(110, 22)
+        time.sleep(0.2)
+        mouse.button(1)
+        for y in range(24, 330, 18):
+            mouse.move(110 + y // 2, y)
+            time.sleep(0.015)
+        time.sleep(0.2)
+        look("windows-pull")
+        mouse.button(0)
+        confirm("WINDOW-03", "A tab that is pulled out has a window of its own", until(lambda: len(windows()) == 3), windows())
+        time.sleep(0.3)
+        look("windows-pulled")
+        until(lambda: "45000000" in said("history.tsv"), 15)
+        confirm("WINDOW-03", "What ran in it goes on there", "45000000" in said("history.tsv"), said("history.tsv")[-300:])
+        time.sleep(0.3)
+        look("windows-came")
+        before = lines()
+        confirm("WINDOW-04", "The file says where every window is", [(line[0], line[1]) for line in before] == [("shop", "queries"), ("shop", "data"), ("shop", "queries")] and before[2][6] == "Query 1" and before[0][7] == "", before)
+        # Closing one leaves the others alone.
+        subprocess.run(["swaymsg", "kill"], env=display.env, capture_output=True)
+        confirm("WINDOW-05", "Closing a window leaves the others open", until(lambda: len(windows()) == 2) and app.poll() is None, windows())
+        keys("-M", "ctrl", "-M", "shift", "-k", "n", "-m", "shift", "-m", "ctrl")
+        until(lambda: len(windows()) == 3)
+        time.sleep(0.5)
+        there = names()
+        ctrl("q")
+        confirm("WINDOW-05", "Ctrl Q quits all of them", until(lambda: app.poll() == 0), app.poll())
+        app = subprocess.Popen([program], env=display.env)
+        confirm("WINDOW-04", "All of them are back after a restart", until(lambda: sorted(names()) == sorted(there)), (names(), there))
+        time.sleep(0.6)
+        look("windows-back")
+
+        def ticks():
+            with open(f"/proc/{app.pid}/stat") as f:
+                return sum(int(n) for n in f.read().rsplit(")", 1)[1].split()[11:13])
+
+        # A caret blinks for half a minute, so none of them stays in the editor.
+        ctrl("1")
+        mouse.click(33, 65)
+        time.sleep(1)
+        start = ticks()
+        time.sleep(4)
+        confirm("WINDOW-06", "Windows nobody uses do no work", ticks() - start <= 2, f"{ticks() - start} ticks in 4 seconds")
+        ctrl("q")
+        until(lambda: app.poll() is not None)
+        with open(os.path.join(home, "settings.toml")) as f:
+            text = f.read()
+        with open(os.path.join(home, "settings.toml"), "w") as f:
+            f.write(text.replace('start = "return"', 'start = "connections"'))
+        app = subprocess.Popen([program], env=display.env)
+        until(lambda: len(windows()) == 1)
+        time.sleep(0.8)
+        confirm("WINDOW-04", "Somebody who wants the connections first gets them", names() == ["BloodQL"], names())
+        look("windows-first")
+    finally:
+        if app.poll() is None:
+            app.terminate()
+            app.wait()
+        display.resize(WIDTH, HEIGHT)
+
+
+def own_shortcuts(display, mouse, system, env):
+    """Shortcuts that somebody chose on the page in Settings."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(display.folder, "shop.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table people (id integer primary key, name text)")
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "shop"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def keys(*all):
+        subprocess.run(["wtype", "-s", "150", *all], env=display.env, check=True)
+        time.sleep(0.45)
+
+    def ctrl(key, *more):
+        held = ["ctrl", *more]
+        keys(*[x for one in held for x in ("-M", one)], "-k", key, *[x for one in reversed(held) for x in ("-m", one)])
+
+    def chosen():
+        path = os.path.join(home, "keys")
+        return open(path).read().split("\n")[:-1] if os.path.exists(path) else []
+
+    def windows():
+        found = []
+
+        def walk(node):
+            if node.get("pid"):
+                found.append(node["name"])
+            for inner in node.get("nodes", []) + node.get("floating_nodes", []):
+                walk(inner)
+
+        walk(json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout))
+        return len(found)
+
+    def page():
+        ctrl("k")
+        keys("shortcuts", "-s", "250", "-k", "Return")
+
+    def choose(name):
+        """The first command that is called so."""
+        mouse.click(800, 164)
+        ctrl("a")
+        keys(name)
+        mouse.click(700, 238)
+        time.sleep(0.4)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(870, 500)
+        time.sleep(1)
+        page()
+        choose("new window")
+        keys("-k", "F7")
+        confirm("SHORTCUT-04", "New keys are written down at once", chosen() == ["new_window = F7"], chosen())
+        choose("agents")
+        ctrl("g", "alt")
+        choose("read everything")
+        ctrl("e")
+        look("shortcuts-taken")
+        confirm("SHORTCUT-04", "Keys that belong to another command are not taken without a word", len(chosen()) == 2, chosen())
+        keys("-k", "Return")
+        confirm("SHORTCUT-04", "Use it here takes them from the other", sorted(chosen()) == ["agents = Ctrl Alt G", "explain = none", "new_window = F7", "reload = Ctrl E"], chosen())
+        full = chosen()
+        look("shortcuts-page")
+        mouse.click(800, 164)
+        ctrl("a")
+        keys("-k", "BackSpace")
+        mouse.click(1060, 164)
+        time.sleep(0.5)
+        confirm("SHORTCUT-05", "Usual shortcuts brings all of them back", chosen() == [], chosen())
+        look("shortcuts-usual")
+        ctrl("z")
+        confirm("SHORTCUT-05", "And Undo brings back what was chosen", sorted(chosen()) == sorted(full), chosen())
+        keys("-k", "Escape")
+        ctrl("n", "shift")
+        confirm("SHORTCUT-04", "The old keys do nothing any more", windows() == 1, windows())
+        ctrl("g", "alt")
+        time.sleep(0.3)
+        look("shortcuts-agents")
+        confirm("SHORTCUT-04", "The app is still there", run.alive())
+    with Run(display, "--empty") as run:
+        time.sleep(1.2)
+        before = windows()
+        keys("-k", "F7")
+        time.sleep(0.6)
+        confirm("SHORTCUT-04", "Chosen keys work after a start", (before, windows()) == (1, 2), (before, windows()))
+        confirm("SHORTCUT-04", "They are still written down", sorted(chosen()) == sorted(full) and run.alive(), chosen())
+
+
+def own_panels(display, mouse, system, env):
+    """The edges of the panels, dragged and brought back with each connection."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    for name in ("one", "two"):
+        path = os.path.join(display.folder, f"{name}.db")
+        with sqlite3.connect(path) as db:
+            db.execute("create table people (id integer primary key, name text)")
+            db.executemany("insert into people (name) values (?)", [(f"Person {i}",) for i in range(50)])
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        for name in ("one", "two"):
+            f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nfile = "{os.path.join(display.folder, name + ".db")}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+
+    def kept(name):
+        with open(os.path.join(home, "settings.toml")) as f:
+            return next((int(line.split("=")[1]) for line in f if line.startswith(name + " =")), 0)
+
+    def lines():
+        path = os.path.join(home, "panels.tsv")
+        return {line.split("\t")[0]: line.strip().split("\t")[1:] for line in open(path)} if os.path.exists(path) else {}
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def chord(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.4)
+
+    def drag(x, to):
+        mouse.move(x, 450)
+        time.sleep(0.2)
+        mouse.button(1)
+        for i in range(1, 9):
+            mouse.move(x + (to - x) * i // 8, 450)
+            time.sleep(0.02)
+        mouse.button(0)
+        time.sleep(0.4)
+
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(870, 500)
+        time.sleep(1)
+        drag(309, 420)
+        wide = kept("side_wide")
+        confirm("PANEL-01", "The sidebar follows its edge", 340 <= wide <= 356, wide)
+        drag(309 + wide - 238, 60)
+        confirm("PANEL-01", "It stops where names would no longer fit", kept("side_wide") == 180, kept("side_wide"))
+        chord("i")
+        drag(1440 - 8 - 320 - 4, 900)
+        confirm("PANEL-01", "The panel for a row follows its edge", 520 <= kept("aside_wide") <= 540, kept("aside_wide"))
+        confirm("PANEL-02", "The look is written down for this connection", list(lines().values()) == [["180", str(kept("aside_wide")), "42", "true", "true"]], lines())
+        look("panels-one")
+        first = kept("aside_wide")
+
+        def go(name):
+            """To another connection with the search."""
+            chord("k")
+            subprocess.run(["wtype", "-s", "150", name, "-s", "250", "-k", "Return"], env=display.env, check=True)
+            time.sleep(1)
+
+        go("two")
+        confirm("PANEL-02", "A new connection starts with what is on screen", (kept("side_wide"), kept("aside_wide")) == (180, first), (kept("side_wide"), kept("aside_wide")))
+        chord("i")
+        drag(66 + 180 + 4, 400)
+        second = kept("side_wide")
+        look("panels-two")
+        go("one")
+        look("panels-back")
+        confirm("PANEL-02", "Going back brings back what the first one had", (kept("side_wide"), kept("aside_wide")) == (180, first) and lines()["one"][4] == "true" and lines()["two"][:1] == [str(second)] and lines()["two"][4] == "false", lines())
+        go("two")
+        confirm("PANEL-02", "And the second what it had", kept("side_wide") == second and lines()["two"][4] == "false", lines())
+        confirm("PANEL-02", "The app is still there", run.alive())
+    with Run(display, "--empty") as run:
+        time.sleep(1)
+        mouse.click(870, 500)
+        time.sleep(1)
+        look("panels-again")
+        confirm("PANEL-02", "It is the same after a start", kept("side_wide") == 180 and lines()["one"][4] == "true" and run.alive(), lines())
+        chord("b")
+        look("panels-without")
+        hidden = lines()["one"][3]
+        mouse.click(75, 22)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "two", "-s", "250", "-k", "Return"], env=display.env, check=True)
+        time.sleep(1)
+        chord("b")
+        confirm("PANEL-03", "Without the sidebar the name in the top bar switches the database", hidden == "false" and lines()["two"][3] == "false" and run.alive(), lines())
+
+
 def server_care(display, mouse, system, env):
     """The Server page and the watching of a table, with controls found by their names."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -8962,9 +9492,15 @@ def main():
                 time.sleep(3)
                 check("IDLE-01", "Processor use when idle", round((run.processor_seconds() - before) / 3 * 100, 1), 0, "%")
                 check("IDLE-01", "Pictures drawn while idle", len(run.frames()) - drawn, 0, "")
-                own, graphics = run.memory()
-                print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory")
-                check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=102)
+                idle = [run.memory()]
+            # The graphics driver takes 2 MB more now and then, so the middle one of three counts.
+            for _ in range(2):
+                with Run(display, "--rows", "1") as run:
+                    time.sleep(4)
+                    idle.append(run.memory())
+            own, graphics = sorted(idle, key=sum)[1]
+            print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory in the middle of {idle}")
+            check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=102)
 
             with Run(display, "--rows", "1000000", "--auto-scroll") as run:
                 seen = 30
@@ -9069,6 +9605,11 @@ def main():
         (None, marking_diagrams),
         (None, comparing_in_the_diagram),
         (None, by_ear),
+        (None, own_theme),
+        (None, own_text),
+        (None, own_panels),
+        (None, own_shortcuts),
+        (None, several_windows),
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),

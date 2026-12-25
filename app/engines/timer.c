@@ -1,5 +1,6 @@
 // Notifications, and timers of the system. systemd keeps them on Linux and launchd on a Mac.
 #include "engine.h"
+#include "letters.h"
 #include "process.h"
 
 #include <stdio.h>
@@ -220,6 +221,15 @@ static void timer_run(Session *s, Request *q, Result *r) {
         if (code == 9) result_fail(r, BQL_ERROR, "Neovim is not installed here.");
         else if (code == 3) result_fail(r, BQL_ERROR, "Neovim has no theme with this name.");
         else if (code != 0) result_fail(r, BQL_ERROR, "Neovim did not answer.");
+        return;
+    }
+    if (strcmp(st->sql, "fonts") == 0) {
+        if (fonts_write(s->target) < 0) result_fail(r, BQL_ERROR, "The fonts of this computer could not be read.");
+        return;
+    }
+    if (strcmp(st->sql, "letters") == 0) {
+        const char *wrong = st->params == 3 ? fonts_make(st->values[0], st->values[1], st->values[2], s->target) : "The fonts are missing.";
+        if (wrong) result_fail(r, BQL_ERROR, wrong);
         return;
     }
     if (strcmp(st->sql, "now") == 0) {

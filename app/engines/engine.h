@@ -27,6 +27,8 @@ typedef struct {
 typedef struct Result {
     struct Result *next;
     uint64_t session, ticket;
+    // The window that asked. Everything outside a window belongs to number zero.
+    uint32_t window;
     uint32_t status, columns;
     uint64_t rows, affected, micros;
     bool truncated;
@@ -75,6 +77,7 @@ typedef struct {
 typedef struct Request {
     struct Request *next;
     uint64_t ticket;
+    uint32_t window;
     uint32_t flags, statements;
     uint64_t max_rows;
     Statement *list;
@@ -108,6 +111,8 @@ typedef struct {
 
 struct Session {
     uint64_t id;
+    // The window whose work this is, which can change while it runs.
+    _Atomic uint32_t window;
     const Engine *engine;
     char *target, *password;
     // Where the password is kept, for when none was given.
@@ -166,6 +171,8 @@ char *keyring_read(const char *id);
 
 // Something a server said beside its answer. `level` is i for a remark, w for a warning and d for a detail.
 void session_note(Session *s, char level, const char *text);
+// The number of the window that is at work.
+uint32_t window_at_work(void);
 /* Asks the window to look again, from any thread. */
 void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);

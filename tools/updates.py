@@ -204,7 +204,7 @@ def goes_well(c, check):
     check("RENEW-07", "Nothing else is left behind", c.left() == [".BloodQL.old"] and not os.path.exists(f"{c.config}/resume.txt"), c.left())
     subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "comma"], env=c.display.env)
     time.sleep(0.5)
-    c.mouse.click(368, 379)
+    c.mouse.click(*measure.settings_page("Updates"))
     time.sleep(0.4)
     c.picture("renew-page")
     c.mouse.click(*GO_BACK)

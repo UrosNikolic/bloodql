@@ -24,6 +24,8 @@ enum { MOST_ASKED = 4000, MOST_ANSWERED = 4000 };
 struct Asking {
     struct Asking *next;
     uint64_t id;
+    // The window whose connection asks.
+    uint32_t window;
     char *server, *name, *secret;
     char folder[80], path[96];
     int door, line;
@@ -102,9 +104,10 @@ __attribute__((constructor)) static void pass_on(int argc, char **argv, char **e
     _exit(send_all(1, answer + 1, n) ? 0 : 1);
 }
 
-Asking *asking_open(const char *server, const char *name, const char *secret) {
+Asking *asking_open(uint32_t window, const char *server, const char *name, const char *secret) {
     Asking *a = calloc(1, sizeof *a);
     if (!a) abort();
+    a->window = window;
     a->door = a->line = -1;
     a->server = copy_text(server);
     a->name = copy_text(name);
@@ -305,14 +308,15 @@ void bql_shows_questions(void) {
     pthread_mutex_unlock(&lock);
 }
 
-// The question that waits longest, as its number, what kind it is (secret, code or choice), whether the last answer was
+// The question of this window that waits longest, as its number, what kind it is (secret, code or choice), whether the last answer was
 // wrong, the server and then the question itself, each on a line. Returns how long that is, and 0 when nothing waits.
 int64_t bql_question(uint8_t *out, size_t cap) {
+    uint32_t mine = window_at_work();
     char text[MOST_ASKED + 1200];
     int n = 0;
     pthread_mutex_lock(&lock);
     Asking *first = NULL;
-    for (Asking *a = all; a; a = a->next) if (a->open && !a->answered && (!first || a->id < first->id)) first = a;
+    for (Asking *a = all; a; a = a->next) if (a->window == mine && a->open && !a->answered && (!first || a->id < first->id)) first = a;
     if (first) {
         const char *kind = is_choice(first->prompt) ? "choice" : lasts(first->prompt) ? "secret" : "code";
         n = snprintf(text, sizeof text, "%llu\n%s\n%s\n%.900s\n%s", (unsigned long long)first->id, kind, first->again ? "again" : "", first->server, first->prompt);

@@ -4191,6 +4191,87 @@ def colours(png):
     return seen
 
 
+def an_agent_tidies(display, mouse, system, env):
+    """An agent deletes, renames, removes and stops, and a person allows each of them in the window."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+
+    home = display.env["BLOODQL_HOME"]
+    for folder in ("queries", "boards", "themes"):
+        os.makedirs(os.path.join(home, folder), exist_ok=True)
+    files = {"queries/Late.sql": "select 'late'", "queries/Keep.sql": "select 'keep'", "boards/Shop.board": 'words "Hi"', "boards/Old.board": 'words "Old"', "themes/Mine.toml": 'background = "#101418"\ntext = "#f0f0f0"\naccent = "#74b0ff"\n'}
+    for name, text in files.items():
+        with open(os.path.join(home, name), "w") as f:
+            f.write(text)
+    with open(f"{home}/connections.toml", "w") as f:
+        for one, port in (("a", 56418), ("b", 56417)):
+            f.write(f'[[connection]]\nid = "{one}"\nname = "Shop {one}"\nengine = "postgres"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "postgres"\nuser = "postgres"\nencryption = "off"\n')
+
+    def there(name):
+        return os.path.exists(os.path.join(home, name))
+
+    def allow(name):
+        """Presses the light button of the window an agent opened, wherever its words put it."""
+        time.sleep(0.9)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        shot = display.picture()
+        light = [y for y in range(400, 800) if min(shot.at(1030, y)[:3]) > 200]
+        if light:
+            mouse.click(990, light[len(light) // 2])
+        time.sleep(0.5)
+
+    def asked(shown, tool, **arguments):
+        waits, said = agent.later(tool, reason="You asked me to tidy up.", **arguments)
+        allow(shown)
+        waits.join(4)
+        return said or [False, "nobody answered"]
+
+    agent = Agent({**display.env, "PGPASSWORD": lab.PASSWORD})
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            done = asked("tidy-delete", "delete_saved", name="Late")
+            confirm("AGENT-20", "A query is deleted once a person allows it", done[0] and not there("queries/Late.sql") and there("queries/Keep.sql"), done)
+            shot = display.picture()
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "tidy-undo.png")], env=display.env)
+            subprocess.run(["wtype", "-M", "ctrl", "-k", "z", "-m", "ctrl"], env=display.env, check=True)
+            done = asked("tidy-board", "rename_saved", kind="board", name="Shop", to="Shop today")
+            confirm("AGENT-20", "A board gets its new name", done[0] and there("boards/Shop today.board") and not there("boards/Shop.board"), done)
+            done = asked("tidy-query", "rename_saved", name="Keep", to="Reports/Keep")
+            confirm("AGENT-20", "A query moves into a folder", done[0] and there("queries/Reports/Keep.sql"), done)
+            done = asked("tidy-theme", "delete_saved", kind="theme", name="Mine")
+            confirm("AGENT-20", "A theme of one's own goes, and none that comes with BloodQL", done[0] and not there("themes/Mine.toml") and not agent.call("delete_saved", kind="theme", name="Dark", reason="x")[0], done)
+            done = asked("tidy-connection", "remove_connection", connection="Shop b")
+            with open(f"{home}/connections.toml") as f:
+                left = f.read()
+            confirm("AGENT-20", "A connection is removed, and the other one stays", done[0] and '"Shop b"' not in left and '"Shop a"' in left, done)
+            busy = subprocess.Popen(["psql", "-h", "127.0.0.1", "-p", "56418", "-U", "postgres", "-qAtc", "select pg_sleep(60) /* tidy */"], env={**os.environ, "PGPASSWORD": lab.PASSWORD}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.8)
+            lines = [line for line in agent.call("get_activity", connection="Shop a")[1].split("\n") if "tidy */" in line]
+            which = lines[0].strip().split(",")[0] if lines else ""
+            done = asked("tidy-stop", "stop_query", connection="Shop a", id=which)
+            try:
+                ended = busy.wait(3)
+            except subprocess.TimeoutExpired:
+                busy.kill()
+                ended = None
+            confirm("AGENT-21", "What runs too long is stopped once a person allows it", done[0] and ended not in (None, 0), (which, done, ended))
+            again = agent.call("stop_query", connection="Shop a", id=which, reason="x")
+            confirm("AGENT-21", "What has ended already is said, and nobody is asked", not again[0] and "runs any more" in again[1] or "idle" in again[1], again)
+            waits, said = agent.later("delete_saved", name="Reports/Keep", reason="x")
+            time.sleep(0.9)
+            shot = display.picture()
+            light = [y for y in range(400, 800) if min(shot.at(1030, y)[:3]) > 200]
+            mouse.click(900, light[len(light) // 2] if light else 0)
+            waits.join(3)
+            confirm("AGENT-20", "A no leaves everything as it was", bool(said) and not said[0] and there("queries/Reports/Keep.sql"), said)
+            confirm("AGENT-20", "The app is still there", run.alive())
+    finally:
+        agent.process.kill()
+
+
 def an_agent_at_work(display, mouse, system, env):
     """An agent adds a connection, reads, and changes things a person allows."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -7688,6 +7769,7 @@ def main():
         (None, scheduling),
         (None, blinking_caret),
         (None, an_agent_at_work),
+        (None, an_agent_tidies),
         (None, setting_up_agents),
         (None, writing_from_the_editor),
         (None, refusing),

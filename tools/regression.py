@@ -111,6 +111,12 @@ def misplaced_handlers():
     return [("SCROLL-06", "Every handler of the wheel belongs to an element", not lost, "\n".join(lost))]
 
 
+def agents_can_too():
+    """Every command, tool and setting against docs/COMMANDS.md."""
+    ran = run(sys.executable, "tools/commands.py")
+    return [("AGENT-19", "Whatever the window can do, an agent can do or the page says why not", ran.returncode == 0, ran.stdout + ran.stderr)]
+
+
 def ending_with_threads():
     """Ends a small program, with the same library and the app's own `ending.c`, while its threads end too."""
     import concurrent.futures, random
@@ -192,6 +198,7 @@ def main():
         asking = pool.submit(database_checks)
         setup = checking.result() + asking.result()
     setup += misplaced_handlers()
+    setup += agents_can_too()
     setup += ending_with_threads()
     setup += speed_checks()
     setup += schedule_checks()

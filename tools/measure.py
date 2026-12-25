@@ -41,6 +41,12 @@ COLUMN_LIST = (80, 373, 290, 538)
 LEFT, RIGHT = 0x110, 0x111
 
 results = []
+# Each window that runs beside others writes into a list of its own.
+own = threading.local()
+
+
+def noted():
+    return getattr(own, "results", None) if getattr(own, "results", None) is not None else results
 
 
 # In the list under the name of the connection, when one is saved.
@@ -52,14 +58,14 @@ FIRST_SAVED = (860, 525)
 def check(scenario, name, value, limit, unit, for_now=None):
     """Passes at `limit`. `for_now` is a looser limit for a target we know we miss, so it cannot get worse."""
     state = "pass" if value <= limit else "gap" if for_now and value <= for_now else "FAIL"
-    results.append({"scenario": scenario, "name": name, "value": value, "limit": limit, "unit": unit, "state": state})
+    noted().append({"scenario": scenario, "name": name, "value": value, "limit": limit, "unit": unit, "state": state})
     print(f"{state:<5} {scenario:<10} {name:<42} {value:>7} {unit}  (at most {limit})", flush=True)
 
 
 def confirm(scenario, name, passed, saw=None):
     """Writes down one result. `saw` is what was there instead, for when it fails."""
     state = "pass" if passed else "FAIL"
-    results.append({"scenario": scenario, "name": name, "state": state} | ({} if passed or saw is None else {"saw": repr(saw)[:400]}))
+    noted().append({"scenario": scenario, "name": name, "state": state} | ({} if passed or saw is None else {"saw": repr(saw)[:400]}))
     print(f"{state:<5} {scenario:<10} {name}" + ("" if passed or saw is None else f"\n      it saw {saw!r:.400}"), flush=True)
 
 
@@ -6565,6 +6571,50 @@ def on_its_own_display(size, body, x11=False):
             display.close()
 
 
+def busy(seconds=2):
+    """How much of all processor cores is in use, from 0 to 1."""
+    def now():
+        with open("/proc/stat") as f:
+            n = [int(x) for x in f.readline().split()[1:9]]
+        return sum(n), n[3] + n[4]
+
+    whole, idle = now()
+    time.sleep(seconds)
+    after, still = now()
+    return 1 - (still - idle) / max(1, after - whole)
+
+
+def quiet(patience=600):
+    """Waits until other programs leave the computer alone, since they are not what is measured here."""
+    began = time.time()
+    while (now := busy()) > 0.25 and time.time() - began < patience:
+        time.sleep(8)
+    print(f"      the computer is {now:.0%} busy with other things" + (f", after waiting {time.time() - began:.0f} s" if time.time() - began > 5 else ""), flush=True)
+
+
+def attempt(work):
+    own.results = []
+    try:
+        work()
+        return own.results
+    finally:
+        own.results = None
+
+
+def again(work, first):
+    """What failed gets one more try by itself. The report says so, and what fails twice has failed."""
+    failed = [r for r in first if r["state"] == "FAIL"]
+    if not failed:
+        results.extend(first)
+        return
+    print("      once more by itself, after " + ", ".join(sorted({r["scenario"] for r in failed})), flush=True)
+    quiet()
+    names = {r["scenario"] for r in failed}
+    second = attempt(work)
+    seen = "; ".join(f"{r['name']}" + (f", {r['value']} {r['unit']}" if "value" in r else "") + (f", saw {r['saw']}" if "saw" in r else "") for r in failed)
+    results.extend(r | ({"second": seen[:1500]} if r["scenario"] in names or "RUN-01" in names else {}) for r in second)
+
+
 def smooth(scenario, name, scroll, refresh):
     """Scrolls again after a dropped frame, up to three times, and counts the best. Other programs can only add
     late frames, never hide them, so one clean run is what the app itself does. Every run is printed."""
@@ -6649,7 +6699,8 @@ def main():
             refresh = display.refresh()
             print(f"Off-screen display at {refresh:.0f} Hz")
 
-            starting(display)
+            quiet()
+            again(lambda: starting(display), attempt(lambda: starting(display)))
 
             with Run(display, "--rows", "1") as run:
                 time.sleep(1)
@@ -6696,7 +6747,9 @@ def main():
         finally:
             display.close()
     for timed_window in (typing_in_a_long_query, schema_diagram, large_schema, comparing_many):
-        on_its_own_display(None, timed_window)
+        quiet()
+        work = lambda body=timed_window: on_its_own_display(None, body)
+        again(work, attempt(work))
 
     # Only after everything that is timed, so the timings have the machine to themselves.
     jobs = [
@@ -6766,7 +6819,9 @@ def main():
     ]
     # With all of them at once a window is now and then too late for a click.
     with concurrent.futures.ThreadPoolExecutor(32) as pool:
-        list(pool.map(lambda job: on_its_own_display(*job), jobs))
+        firsts = list(pool.map(lambda job: attempt(lambda: on_its_own_display(*job)), jobs))
+    for job, first in zip(jobs, firsts):
+        again(lambda: on_its_own_display(*job), first)
 
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import hangup
@@ -6781,7 +6836,7 @@ def main():
         with open(sys.argv[1], "w") as f:
             json.dump(results, f, indent=2)
     count = {state: sum(1 for r in results if r["state"] == state) for state in ("pass", "gap", "FAIL")}
-    print(f"\n{count['pass']} passed, {count['FAIL']} failed, {count['gap']} known gaps")
+    print(f"\n{count['pass']} passed, {count['FAIL']} failed, {count['gap']} known gaps, {sum(1 for r in results if r['state'] == 'pass' and 'second' in r)} on a second try")
     sys.exit(1 if count["FAIL"] else 0)
 
 

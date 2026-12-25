@@ -216,12 +216,18 @@ def main():
     changed = " with uncommitted changes" if run("git", "status", "--porcelain").stdout.strip() else ""
     count = {state: sum(1 for r in results if r["state"] == state) for state in ("pass", "gap", "FAIL")}
     summary = f"{count['pass']} passed, {count['FAIL']} failed, {count['gap']} known gaps"
+    second = [r for r in results if r["state"] == "pass" and "second" in r]
+    if second:
+        summary += f", {len(second)} on a second try"
 
     lines = [f"# Regression run on {commit}{changed}", "", f"{summary}, in {time.time() - began:.0f} seconds.", "", "| Scenario | Check | Result |", "| --- | --- | --- |"]
     for r in sorted(results, key=lambda r: (r["state"] != "FAIL", r["scenario"])):
         value = f", {r['value']} {r['unit']} against {r['limit']}".replace("  ", " ") if "value" in r else ""
-        lines.append(f"| {r['scenario']} | {r['name']} | {r['state']}{value} |")
+        lines.append(f"| {r['scenario']} | {r['name']} | {r['state']}{' on a second try' if 'second' in r else ''}{value} |")
     lines += ["", f"Not run here: {', '.join(sorted(ON_GITHUB))}. The workflows on GitHub run them."]
+    if second:
+        lines += ["", "## On a second try", "", "These failed while everything ran at once, and passed by themselves. One that is here again and again is worth a look.", ""]
+        lines += [f"- {scenario}. {seen}" for scenario, seen in sorted({(r["scenario"], r["second"]) for r in second})]
     for r in results:
         if r["state"] == "FAIL" and r.get("log"):
             lines += ["", f"## {r['scenario']}", "", "```", r["log"].strip()[-4000:], "```"]

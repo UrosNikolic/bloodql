@@ -13,6 +13,8 @@ bar "Orders by country" {
 }
 ```
 
+SQL ends with its line. Longer SQL, or a brace behind it, needs braces of its own as in `sql { … }`.
+
 The board changes while you type. The width counts twelfths, the height is in points. Drag tiles to move them and pull their edges to resize them. New board offers a few that are ready, for sales, for the health of the database and for slow queries.
 
 ## Kinds of tiles
@@ -29,7 +31,7 @@ The board changes while you type. The width counts twelfths, the height is in po
 
 ```
 filter since "Since" { dates 30 }
-filter country "Country" { sql select distinct country from orders order by 1 }
+filter country "Country" { sql { select distinct country from orders order by 1 } }
 line "Orders" {
   sql select day, count(*) from orders where day >= :since [[ and country = :country ]] group by 1
 }
@@ -40,7 +42,7 @@ What stands in `[[ ]]` is left out while the filter says All.
 ## Compare and set a target
 
 ```
-number "Revenue" { target 50000; good up; sql select this_month, last_month from sums }
+number "Revenue" { target 50000; good up; sql { select this_month, last_month from sums } }
 ```
 
 With two values it shows the change. `good down` turns the colours around, for costs and errors.
@@ -53,8 +55,8 @@ With two values it shows the change. `good down` turns the colours around, for c
 
 ```
 line "Orders and visits" {
-  from "Shop" { sql select day, count(*) as orders from sales group by 1 }
-  from "Events" { sql select day, count(*) as visits from pages group by 1 }
+  from "Shop" { sql { select day, count(*) as orders from sales group by 1 } }
+  from "Events" { sql { select day, count(*) as visits from pages group by 1 } }
 }
 ```
 

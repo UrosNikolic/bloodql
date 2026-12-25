@@ -93,6 +93,8 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
     // A row more than what is shown says that there are more.
     uint32_t ahead = !lite_reads(stmt) || !q->max_rows || q->max_rows > 5000 ? 5000 : (uint32_t)q->max_rows + 1;
     int rc;
+    // What a column that was worked out holds. 1 is whole numbers, 2 is others, 4 is anything else.
+    uint8_t *holds = r->flow || !columns ? NULL : calloc((size_t)columns, 1);
     while ((rc = lite_step(stmt, ahead)) == SQLITE_ROW) {
         if ((q->max_rows && r->rows >= q->max_rows) || r->truncated) {
             r->truncated = true;
@@ -103,6 +105,7 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
             int kind = lite_kind(stmt, i);
             // What was worked out has no type of its own, so the first value tells a file what to expect.
             if (r->flow && r->rows == 0 && !*r->types[i]) { free(r->types[i]); r->types[i] = copy_text(kind == SQLITE_INTEGER ? "integer" : kind == SQLITE_FLOAT ? "real" : ""); }
+            if (holds && kind != SQLITE_NULL) holds[i] |= kind == SQLITE_INTEGER ? 1 : kind == SQLITE_FLOAT ? 2 : 4;
             if (kind == SQLITE_BLOB) {
                 // Shown the way it is written in SQL, since raw bytes are not text.
                 size_t n;
@@ -134,6 +137,9 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
             }
         }
     }
+    // A count or a sum has no type in SQLite. With nothing but numbers in it, it is one everywhere a number counts.
+    for (int i = 0; holds && i < columns; i++) if (!*r->types[i] && !r->places[i] && holds[i] && holds[i] < 4) { free(r->types[i]); r->types[i] = copy_text(holds[i] == 1 ? "integer" : "real"); }
+    free(holds);
     bool ok = rc == SQLITE_DONE;
     if (!ok) failure(db, r);
     r->affected = ok ? (lite_reads(stmt) ? r->rows : (uint64_t)(lite_changes(db) - before)) : 0;

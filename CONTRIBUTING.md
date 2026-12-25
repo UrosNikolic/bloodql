@@ -32,6 +32,6 @@ For anything bigger than a fix, open an issue first. It would be a shame to buil
 - **Agents can do it too.** Whatever you can click or set, an agent can do over MCP.
 - **It says things plainly.** Short words, no colons in the app, and an error always says what to do next.
 
-The complete check runs with `bin/regression`. It needs Docker for the test databases and takes about half an hour. The results for every version are in [docs/reports](docs/reports).
+The complete check runs with `bin/regression`. It needs Docker for the test databases and takes about half an hour. The results since 0.9.10 are in [docs/reports](docs/reports).
 
 By sending a change you agree that it goes out under the [MIT licence](LICENSE), like everything else here. Be nice while you're at it. [Here's what that means](CODE_OF_CONDUCT.md).

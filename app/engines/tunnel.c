@@ -141,7 +141,23 @@ void ssh_explain(char *out, size_t cap, const char *said, const Asking *a) {
     if (asking_refused(a)) snprintf(out, cap, "SSH was not signed in.");
     else if (asking_unanswered(a)) snprintf(out, cap, "SSH wants a password or a code. Open this connection in the BloodQL window and type it there.");
     else if (strstr(said, "IDENTIFICATION HAS CHANGED")) snprintf(out, cap, "The SSH server shows another key than before. Somebody may be in between, or the server was set up again. If it was, run ssh-keygen -R with its name in a terminal and connect once more.");
-    else snprintf(out, cap, "SSH could not connect. %s", *said ? said : "It did not answer in time, or ssh is not installed.");
+    else {
+        // With a jump server every ssh on the way adds that it was closed by UNKNOWN, which helps nobody.
+        char kept[1024] = { 0 };
+        size_t len = 0;
+        for (const char *line = said; *line;) {
+            size_t n = strcspn(line, "\n");
+            if (strncmp(line, "Connection closed by UNKNOWN", 28) && len + n + 2 < sizeof kept) {
+                if (len) kept[len++] = '\n';
+                memcpy(kept + len, line, n);
+                len += n;
+            }
+            line += n;
+            if (*line) line++;
+        }
+        kept[len] = 0;
+        snprintf(out, cap, "SSH could not connect. %s", len ? kept : *said ? "A server on the way closed the connection." : "It did not answer in time, or ssh is not installed.");
+    }
 }
 
 bool ssh_place(const char *ssh, char *where, size_t room, char *port, size_t port_room) {

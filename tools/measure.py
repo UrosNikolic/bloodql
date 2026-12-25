@@ -1187,7 +1187,7 @@ def lines_that_answer(display, mouse, system, env):
     home = display.env["BLOODQL_HOME"]
     os.makedirs(home, exist_ok=True)
     with open(f"{home}/connections.toml", "w") as f:
-        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nfile = "{base}"\n')
+        f.write(f'[[connection]]\nid = "a"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nagents = "read"\nfile = "{base}"\n')
     words = os.path.join(home, "links", "a.tsv")
 
     with Run(display, "--empty") as run:
@@ -1242,6 +1242,8 @@ def lines_that_answer(display, mouse, system, env):
         back = look("lines-back")
         said = open(words).read() if os.path.exists(words) else ""
         confirm("MENU-10", "Ctrl Z takes back what the Undo button would", blue(back, 320, 250, 1400, 524) < blue(kept, 320, 250, 1400, 524) and "buyer_id" not in said, said)
+        still = [(330, 436, 1400, 472)]
+        confirm("MAP-35", "Every table stays where it is after Keep and Ctrl Z", all(one.area(*at) == plain.area(*at) for one in (kept, back) for at in still), gaps)
         # In a query the same keys belong to the text, also while the button is there.
         click(gaps[0], y, 0.5)
         click(*keep, 0.5)
@@ -1269,6 +1271,15 @@ def lines_that_answer(display, mouse, system, env):
         mouse.move(700, 800)
         shut = look("lines-shut")
         confirm("MAP-35", "Escape closes the card", blue(shut, 320, 100, 1420, 830) == 0, blue(shut, 320, 100, 1420, 830))
+        # An agent says the kept link is not real, while the diagram is open.
+        import files
+        agent = files.Agent(display.env)
+        good, answer = agent.tool("settle_link", connection="Shop", **{"from": "sales.buyer_id", "to": "buyers.id", "keep": "false"})
+        agent.run.stdin.close()
+        agent.run.wait(20)
+        time.sleep(2.5)
+        look("lines-settled")
+        confirm("AGENT-17", "The open diagram follows what an agent settled, and no table moves", good and gap(gaps[0]) is None and gap(gaps[1]) is not None, answer)
         confirm("RUN-01", "The app is still running after clicking lines", run.alive())
 
 

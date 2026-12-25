@@ -138,6 +138,23 @@ def main():
                 if not kept or not gone or dotted != 2 or full != {("sales.buyer_id", "buyers.id")}:
                     wrong[f"{kind} settled"] = (kept, gone, dotted, full)
             files.check("MAP-34", "The same links are guessed in all four databases, and an answer is remembered", not wrong, wrong)
+
+            wrong = {}
+            for kind in kinds:
+                on = kind + "_bare"
+                at = f"{BASE['_bare']}." if kind in ("mysql", "clickhouse") else ""
+                way = {"from": f"{at}sale_lines", "to": f"{at}products"}
+                link = {"from": f"{at}sale_lines.product_id", "to": f"{at}products.id"}
+                before = agent.tool("find_path", connection=on, **way)
+                kept = agent.tool("settle_link", connection=on, keep="true", **link)
+                after = agent.tool("find_path", connection=on, **way)
+                odd = agent.tool("settle_link", connection=on, keep="true", **dict(link, **{"from": f"{at}sale_lines.nothing"}))
+                gone = agent.tool("settle_link", connection=on, keep="false", **link)
+                last = agent.tool("find_path", connection=on, **way)
+                if not (before[0] and "guessed from the names" in before[1] and kept[0] and after[0] and "join" in after[1] and "guessed" not in after[1]
+                        and not odd[0] and "nothing" in odd[1] and gone[0] and "product_id" not in last[1]):
+                    wrong[kind] = (before, kept, after, odd, gone, last)
+            files.check("AGENT-17", "An agent settles a guessed link in all four databases, and a path stops calling it a guess", not wrong, wrong)
         finally:
             if agent:
                 agent.run.stdin.close()

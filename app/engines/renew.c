@@ -168,8 +168,9 @@ static int hold(const char *home) {
     return fd;
 }
 
-// 0 when the app here can change itself, 1 when it is not one of our packages, 2 when this user may not write there, and
-// 3 when something of somebody else is in its folder.
+// 0 when the app here can change itself, 1 when it is not one of our packages, 2 when this user may not write there,
+// 3 when something of somebody else is in its folder, 4 when it is a file that people fetch and install themselves, and 5
+// when a package manager brings new versions.
 uint32_t bql_renews(const uint8_t *text, uint64_t len) {
     char home[PATH_ROOM], path[PATH_ROOM + 32];
     if (len == 0 || len >= sizeof home) return 1;
@@ -180,9 +181,10 @@ uint32_t bql_renews(const uint8_t *text, uint64_t len) {
 #else
     snprintf(path, sizeof path, "%s/package.txt", home);
 #endif
-    // A package of a system has its own word here, and is renewed by that system.
     char kind[64];
     read_text(path, kind, sizeof kind);
+    if (strcmp(kind, "file") == 0 || strcmp(kind, "appimage") == 0) return 4;
+    if (strcmp(kind, "manager") == 0) return 5;
     if (strcmp(kind, "folder") != 0) return 1;
     char *slash = strrchr(home, '/');
     if (!slash || slash == home) return 1;

@@ -12,7 +12,7 @@ priv const BAR: f32 = 56.0
 priv fn bars_h(s: State) -> f32 { if map_size(s).w < 850.0 && (s.map.only || ticked(s) > 0) { BAR + 44.0 } else { BAR } }
 
 @derive(Copy, Eq)
-pub enum Hold { None, All, One(u64), Area }
+pub enum Hold { None, All, One(u64), Area, Small }
 
 /// Where the diagram is on its way to.
 @derive(Copy)
@@ -55,6 +55,10 @@ pub struct Map {
     places: str = ""
     menu: bool = false
     typing: Option<str> = .None
+    /// How the selected tables are joined, while that is shown.
+    way: Option<bloodql.asking.Joined> = .None
+    /// The tables that fit the search, each with the first column that does, or nothing when its name does.
+    hits: std.Map<str, str> = std.Map.new()
 }
 
 fn load_map(mut s: State) needs { bloodql.db.Engines } {
@@ -77,6 +81,8 @@ fn map_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, 
     s.marks.old = true
     s.map.picked = .None
     s.map.over = .None
+    s.map.way = .None
+    map_seek(mut s)
     if first { read_views(mut s) }
     redraw_map(mut s)
     if first { map_fit(mut s); s.map.aim = .None; map_open(mut s) }
@@ -97,11 +103,105 @@ fn map_columns(s: State, count: u64) -> bloodql.diagram.Columns {
     s.map.columns ?? (if s.map.only || count <= 60 { s.map.auto } else { .Names })
 }
 
+/// Finds the tables and columns that have the text of the search in their names.
+fn map_seek(mut s: State) {
+    s.map.hits = std.Map.new()
+    let lower = std.text.lower(std.text.trim(s.search))
+    if lower == "" { return }
+    for n in s.map.whole.nodes {
+        let name = std.text.lower(n.name)
+        if std.text.contains(name, lower) || std.text.contains(lower, ".") && std.text.contains("${std.text.lower(n.schema)}.$name", lower) { s.map.hits.insert(table_key(n.schema, n.name), ""); continue }
+        for f in n.fields { if column_fits(name, f.name, lower) { s.map.hits.insert(table_key(n.schema, n.name), f.name.clone()); break } }
+    }
+}
+
+/// Whether a column has this in its name, also as `orders.customer_id`.
+priv fn column_fits(table: str, column: str, lower: str) -> bool {
+    let name = std.text.lower(column)
+    std.text.contains(name, lower) || std.text.contains(lower, ".") && std.text.contains("$table.$name", lower)
+}
+
+/// The table to go to for this search. Each time it is the next one, and after the last comes the first.
+fn next_found(s: State) -> Option<u64> {
+    let list: Vec<u64> = []
+    for line in bloodql.catalog.lines_with(s.has, s.flipped, s.search, true, s.map.hits) { if line is .Object(i) { list.push(i) } }
+    if list.len() == 0 { return .None }
+    for k in 0..list.len() { if s.map.picked == .Some(list[k]) { return .Some(list[(k + 1) % list.len()]) } }
+    // One that is called exactly this goes first, then one with it in its name, then one with such a column.
+    let lower = std.text.lower(std.text.trim(s.search))
+    for i in list { if std.text.lower(s.has.objects[i].name) == lower { return .Some(i) } }
+    for i in list { if s.map.hits.lookup(table_key(s.has.objects[i].schema, s.has.objects[i].name)) == .Some("") { return .Some(i) } }
+    .Some(list[0])
+}
+
+/// The most tables that are joined in one go. More than that is no query anybody would read.
+priv const MOST_JOINED: u64 = 12
+/// How wide the corner with the buttons is, with the room beside it.
+priv const CORNER: f32 = 370.0
+priv const WAY_LINE: f32 = 18.0
+
+/// Lights up the shortest way between the selected tables, with the tables on it, and writes the join out.
+fn map_join(mut s: State) needs { std.sys.Fs } {
+    let all: Vec<u64> = []
+    for i in 0..s.map.whole.nodes.len() { if is_ticked(s, table_key(s.map.whole.nodes[i].schema, s.map.whole.nodes[i].name)) { all.push(i) } }
+    if all.len() < 2 { return }
+    let way = bloodql.asking.joined(s.map.whole, kind_of(s), all)
+    if way.lost is .Some(i) { let (one, other) = (s.map.whole.nodes[all[0]].name.clone(), s.map.whole.nodes[i].name.clone()); tell(mut s, "No links lead from $one to $other"); return }
+    let more = !s.map.only
+    for i in way.tables {
+        let k = table_key(s.map.whole.nodes[i].schema, s.map.whole.nodes[i].name)
+        if !is_ticked(s, k) { more = true; tick(mut s, k, true) }
+    }
+    if more { s.map.places = ""; s.map.view_name = ""; s.map.only = true; s.map.lasso = false }
+    s.map.way = .Some(move way)
+    s.map.menu = false
+    if more { redraw_map(mut s); map_open(mut s) } else { map_fit(mut s) }
+}
+
+/// The lines of the join as they fit, with every condition on a line of its own where one is too long.
+fn way_lines(sql: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(sql, "\n") { break_join(mut out, line, most, [" on ", " and ", " = "], 0) }
+    out
+}
+
+/// Breaks a line before each of these words, from the first to the last, until every part fits.
+priv fn break_join(mut out: Vec<str>, line: str, most: u64, marks: [str], from: u64) {
+    if line.len() <= most || from >= marks.len { out.push(line.clone()); return }
+    let lead = 0u64
+    while lead < line.len() && line.byte(lead) == ' ' { lead += 1 }
+    let begin = line[0..lead].clone()
+    let start = lead
+    while (try std.text.find(line[start..line.len()], marks[from])).ok() is .Some(i) {
+        break_join(mut out, "$begin${line[start..start + i]}", most, marks, from + 1)
+        // What was broken off stands a little further in than what it belongs to.
+        if start == lead && marks[from] != " and " { begin = "${line[0..lead]}  " }
+        start += i + 1
+    }
+    break_join(mut out, "$begin${line[start..line.len()]}", most, marks, from + 1)
+}
+
+/// Where the join is written, and how much of the bottom it takes. In a narrow window it stands above the buttons.
+priv fn way_box(s: State) -> (f32, f32, f32) {
+    let .Some(way) = s.map.way else { return (0.0, 0.0, 0.0) }
+    let room = map_size(s)
+    let beside = std.num.min<f32>(room.w - CORNER - 24.0, 640.0)
+    let (w, lift) = if beside >= 420.0 { (beside, 14.0f32) } else { (room.w - 28.0, 60.0f32) }
+    let lines = way_lines(way.sql, ((w - 28.0) / 7.3).to_u64()).len()
+    (w, 42.0 + std.num.min<u64>(lines, if room.h > 700.0 { 12 } else { 7 }).to_f32() * WAY_LINE + 14.0, lift)
+}
+
+/// The room at the bottom that the join needs.
+priv fn way_h(s: State) -> f32 { let (_, h, lift) = way_box(s); if h == 0.0 { 0.0 } else { h + lift } }
+
+/// The room above the tables for the name of their schema, when there is more than one.
+priv fn names_h(s: State) -> f32 { if bloodql.diagram.regions(s.map.d).len() > 1 { 34.0 } else { 0.0 } }
+
 /// The size at which everything fits.
 priv fn fitting(s: State) -> f32 {
     let (left, top, right, bottom) = bloodql.diagram.bounds(s.map.d)
     let room = map_size(s)
-    std.num.max<f32>(std.num.min<f32>(std.num.min<f32>((room.w - 64.0) / (right - left), (room.h - bars_h(s) - 72.0) / (bottom - top)), 1.0), FAR)
+    std.num.max<f32>(std.num.min<f32>(std.num.min<f32>((room.w - 64.0) / (right - left), std.num.max<f32>(room.h - bars_h(s) - way_h(s) - 72.0 - names_h(s), 60.0) / (bottom - top)), 1.0), FAR)
 }
 
 /// The most that can be shown of these tables while everything fits and can still be read.
@@ -221,6 +321,7 @@ fn open_view(mut s: State, i: u64) needs { std.sys.Fs } {
     for (k, yes) in one.said { s.map.said.insert(k.clone(), yes) }
     s.map.columns = match one.columns { "all" => .Some(.All), "keys" => .Some(.Keys), "names" => .Some(.Names), _ => .None }
     s.map.places = one.places.clone()
+    s.map.way = .None
     s.map.view_name = one.name.clone()
     s.map.only = true
     s.map.menu = false
@@ -238,6 +339,7 @@ priv fn leave_view(mut s: State) {
     s.map.places = ""
     s.map.view_name = ""
     s.map.typing = .None
+    s.map.way = .None
 }
 
 fn show_everything(mut s: State) needs { std.sys.Fs } {
@@ -250,6 +352,7 @@ fn show_everything(mut s: State) needs { std.sys.Fs } {
 fn show_only(mut s: State) needs { std.sys.Fs } {
     if ticked(s) == 0 { return }
     s.map.only = true
+    s.map.way = .None
     s.map.places = ""
     s.map.view_name = ""
     s.map.lasso = false
@@ -262,12 +365,15 @@ fn tick(mut s: State, key: str, yes: bool) { s.map.ticks.insert(key.clone(), yes
 
 fn ticks_changed(mut s: State) needs { std.sys.Fs } {
     if !s.map.only { return }
+    s.map.way = .None
     redraw_map(mut s)
     if s.map.view_name != "" { keep_view(mut s, s.map.view_name.clone()) }
     map_fit(mut s)
 }
 
 fn tick_table(mut s: State, table: u64) needs { std.sys.Fs } {
+    // The diagram leaves out what an extension brought along.
+    if s.map.loaded && whole_of(s, table) is .None { let name = s.has.objects[table].name.clone(); tell(mut s, "$name belongs to an extension, so it is not in the diagram"); return }
     let k = table_key(s.has.objects[table].schema, s.has.objects[table].name)
     let yes = !is_ticked(s, k)
     tick(mut s, k, yes)
@@ -278,7 +384,7 @@ fn tick_table(mut s: State, table: u64) needs { std.sys.Fs } {
 fn listed(s: State, schema: str, section: str) -> Vec<str> {
     let out: Vec<str> = []
     let lower = std.text.lower(s.search)
-    for o in s.has.objects { if o.form != .Other && o.schema == schema && (section == "" || o.section == section) && bloodql.catalog.found(o, lower) { out.push(table_key(o.schema, o.name)) } }
+    for o in s.has.objects { if o.form != .Other && o.schema == schema && (section == "" || o.section == section) && (bloodql.catalog.found(o, lower) || s.map.hits.lookup(table_key(o.schema, o.name)) is .Some(_)) { out.push(table_key(o.schema, o.name)) } }
     out
 }
 
@@ -401,7 +507,7 @@ fn map_fit(mut s: State) {
     let (left, top, right, bottom) = bloodql.diagram.bounds(s.map.d)
     let room = map_size(s)
     let z = fitting(s)
-    glide(mut s, z, (room.w - (right - left) * z) / 2.0 - left * z, bars_h(s) + (room.h - bars_h(s) - (bottom - top) * z) / 2.0 - top * z)
+    glide(mut s, z, (room.w - (right - left) * z) / 2.0 - left * z, bars_h(s) + (room.h - bars_h(s) - way_h(s) + names_h(s) - (bottom - top) * z) / 2.0 - top * z)
 }
 
 /// A large schema opens close enough to read its names, from its first table.
@@ -492,6 +598,7 @@ fn node_of(s: State, table: u64) -> Option<u64> {
 }
 
 fn map_move(mut s: State, x: f32, y: f32) {
+    if s.map.hold == .Small { return }
     if s.map.hold == .None {
         s.map.over = bloodql.diagram.node_at(s.map.d, (x - s.map.x) / s.map.z, (y - s.map.y) / s.map.z)
         s.map.px = x
@@ -574,7 +681,7 @@ fn map_keys(s: State, mut v: ui.View<Msg>) {
     v.key(.Char { ch: '=' }, ui.Mods { cmd: true }, .MapZoom(1))
     v.key(.Char { ch: '-' }, ui.Mods { cmd: true }, .MapZoom(-1))
     v.key(.Char { ch: '0' }, ui.Mods { cmd: true }, .MapFit)
-    if s.map.only { v.key(.Escape, ui.Mods {}, if s.map.picked is .Some(_) || s.map.menu || s.map.typing is .Some(_) { .Close } else { .MapEverything }) } else { v.key(.Enter, ui.Mods {}, .MapOnly); v.key(.Escape, ui.Mods {}, .Close) }
+    if s.map.only { v.key(.Escape, ui.Mods {}, if s.map.picked is .Some(_) || s.map.menu || s.map.way is .Some(_) || s.map.typing is .Some(_) { .Close } else { .MapEverything }) } else { v.key(.Enter, ui.Mods {}, .MapOnly); v.key(.Escape, ui.Mods {}, .Close) }
 }
 
 fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
@@ -596,7 +703,7 @@ fn map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 if s.map.problem != "" { v.text("problem", s.map.problem, red) } else { map_bones(s, t, mut v) }
             }
         }
-        if s.map.loaded { map_tools(s, t, mut v); map_bar(s, t, mut v, room) }
+        if s.map.loaded { map_tools(s, t, mut v); small_map(s, t, mut v, room); way_card(s, t, mut v); map_bar(s, t, mut v, room) }
     }
     // On the whole panel, since the buttons lie on top of the drawing.
     v.on_input { move e =>
@@ -734,10 +841,40 @@ priv fn chosen_bar(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, bar: u
         v.row("count", ui.Box { w: .Hug, h: fixed(28.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("text", if s.map.only { "${s.map.d.nodes.len()} of ${s.map.whole.nodes.len()} tables" } else { "$count selected" }, quiet) }
         if !s.map.only { bar_button(mut v, t, "only", "Show only these", .None, true, .MapOnly) }
         bar_button(mut v, t, "linked", "Add linked tables", .Some(.Link), false, .MapReach)
+        if count > 1 && count <= MOST_JOINED && s.map.whole.links.len() > 0 && s.map.way is .None { bar_button(mut v, t, "join", "Join them", .None, false, .MapJoin) }
         if s.map.only {
             if s.map.view_name == "" { bar_button(mut v, t, "save", "Save view", .Some(.Save), false, .MapName) }
             bar_button(mut v, t, "all", "Show all", .None, false, .MapEverything)
         } else { bar_button(mut v, t, "clear", "Clear", .None, false, .MapEverything) }
+    }
+}
+
+/// The join between the selected tables, written out.
+priv fn way_card(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let .Some(way) = s.map.way else { return }
+    let (w, h, lift) = way_box(s)
+    let card = v.style(ui.Style { bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 9.0, clip_children: true, cursor: .Some(.Default) })
+    let title = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
+    let quiet = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, cursor: .Some(.Pointer) })
+    let joins = way.tables.len() - 1
+    let lines = way_lines(way.sql, ((w - 28.0) / 7.3).to_u64())
+    v.col("way", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 14.0, top: 0.0, right: 0.0, bottom: lift } }) { mut v =>
+        v.col("card", ui.Box { w: fixed(w), h: fixed(h), style: card }) { mut v =>
+            v.on_click(.Nothing)
+            v.row("head", ui.Box { h: fixed(42.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                v.text("title", "${way.tables.len()} tables", title)
+                v.text("joins", if joins == 1 { "1 join" } else { "$joins joins" }, quiet)
+                v.spacer("apart", .Fill, fixed(1.0))
+                bar_button(mut v, t, "copy", "Copy", .Some(.Copy), false, .MapJoinCopy)
+                bar_button(mut v, t, "open", "Run as a query", .None, true, .MapJoinOpen)
+                v.row("close", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: round }) { mut v =>
+                    v.on_click(.MapJoinClose)
+                    bloodql.icons.draw(mut v, "icon", .Close, 13.0, t.mid)
+                }
+            }
+            v.scroll("sql", ui.Box { h: .Fill, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 14.0 } }) { mut v => code_lines(lines, 0, t, mut v) }
+        }
     }
 }
 
@@ -820,6 +957,85 @@ priv fn map_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     }
 }
 
+/// The most room the small map takes, and the edge around it.
+priv const SMALL_W: f32 = 184.0
+priv const SMALL_H: f32 = 124.0
+priv const SMALL_PAD: f32 = 8.0
+
+/// How the small map is scaled, or nothing when everything is on screen already.
+fn small_scale(s: State) -> Option<f32> {
+    if s.map.d.nodes.len() == 0 || s.map.way is .Some(_) { return .None }
+    let room = map_size(s)
+    if room.w < 620.0 || room.h < 420.0 { return .None }
+    let (left, top, right, bottom) = bloodql.diagram.bounds(s.map.d)
+    let z = s.map.z
+    if left * z + s.map.x >= 0.0 && right * z + s.map.x <= room.w && top * z + s.map.y >= 0.0 && bottom * z + s.map.y <= room.h { return .None }
+    .Some(std.num.min<f32>((SMALL_W - SMALL_PAD * 2.0) / (right - left), (SMALL_H - SMALL_PAD * 2.0) / (bottom - top)))
+}
+
+/// Goes to a place in the small map, with that place in the middle.
+fn small_go(mut s: State, x: f32, y: f32) {
+    let .Some(k) = small_scale(s) else { return }
+    let (left, top, right, bottom) = bloodql.diagram.bounds(s.map.d)
+    let room = map_size(s)
+    let at_x = left + std.num.max<f32>(std.num.min<f32>((x - SMALL_PAD) / k, right - left), 0.0)
+    let at_y = top + std.num.max<f32>(std.num.min<f32>((y - SMALL_PAD) / k, bottom - top), 0.0)
+    s.map.aim = .None
+    s.map.x = room.w / 2.0 - at_x * s.map.z
+    s.map.y = bars_h(s) + (room.h - bars_h(s)) / 2.0 - at_y * s.map.z
+    // At the edge the tables stay in view, not the empty ground beyond them.
+    let z = s.map.z
+    if (right - left) * z > room.w - 80.0 { s.map.x = std.num.min<f32>(std.num.max<f32>(s.map.x, room.w - 40.0 - right * z), 40.0 - left * z) }
+    if (bottom - top) * z > room.h - bars_h(s) - 80.0 { s.map.y = std.num.min<f32>(std.num.max<f32>(s.map.y, room.h - 80.0 - bottom * z), bars_h(s) + 40.0 - top * z) }
+}
+
+/// Everything at once in the corner, with a frame around what is on screen.
+priv fn small_map(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Size) {
+    let .Some(k) = small_scale(s) else { return }
+    let (left, top, right, bottom) = bloodql.diagram.bounds(s.map.d)
+    let (w, h) = ((right - left) * k, (bottom - top) * k)
+    let card = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.edge), border_w: 1.0, radius: 8.0, clip_children: true, cursor: .Some(.Pointer) })
+    let frame = v.style(ui.Style { border: .Some(t.mid), border_w: 1.0, radius: 2.0 })
+    let picked: Option<u64> = match s.map.picked { .Some(i) => node_of(s, i), .None => .None }
+    let seeking = s.map.hits.len() > 0
+    let size = ui.Size { w, h }
+    // What is on screen, no further than the tables go.
+    let x0 = std.num.max<f32>((0.0 - s.map.x / s.map.z - left) * k, 0.0)
+    let y0 = std.num.max<f32>((0.0 - s.map.y / s.map.z - top) * k, 0.0)
+    let x1 = std.num.min<f32>(((room.w - s.map.x) / s.map.z - left) * k, w)
+    let y1 = std.num.min<f32>(((room.h - s.map.y) / s.map.z - top) * k, h)
+    v.col("small", ui.Box { h: .Fill, align: .End, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 14.0, bottom: 58.0 } }) { mut v =>
+        v.stack("card", ui.Box { w: fixed(w + SMALL_PAD * 2.0), h: fixed(h + SMALL_PAD * 2.0), pad: ui.Insets.xy(SMALL_PAD, SMALL_PAD), style: card }) { mut v =>
+            // A canvas holds a limited number of strokes, and of very many tables every few are enough.
+            let every = s.map.d.nodes.len() / 2000 + 1
+            let part = 0u64
+            while part * 240 * every < s.map.d.nodes.len() {
+                v.canvas_static("tables$part", size) { mut c =>
+                    let i = part * 240 * every
+                    while i < std.num.min<u64>((part + 1) * 240 * every, s.map.d.nodes.len()) {
+                        let n: view bloodql.diagram.Node = s.map.d.nodes[i]
+                        let lit = picked == .Some(i) || seeking && s.map.hits.lookup(table_key(n.schema, n.name)) is .Some(_)
+                        let x = (n.x - left + bloodql.diagram.WIDTH / 2.0) * k
+                        let y = (n.y - top) * k
+                        c.line(p(x, y), p(x, y + std.num.max<f32>(n.height() * k, 1.0)), ui.canvas.StrokeStyle { width: std.num.max<f32>(bloodql.diagram.WIDTH * k, 1.0), ink: if lit { t.blue } else { t.edge } })
+                        i += every
+                    }
+                }
+                part += 1
+            }
+            if x1 > x0 && y1 > y0 { v.col("seen", down_to(y0, y1 - y0)) { mut v => v.row("line", along_to(x0, x1 - x0, y1 - y0)) { mut v => v.rect("it", ui.Box { w: fixed(x1 - x0), h: fixed(y1 - y0), style: frame }) } } }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button: .Left, .. } => .Send(.MapSmall { x: e.x, y: e.y, press: true })
+                .Move => .Send(.MapSmall { x: e.x, y: e.y, press: false })
+                .Up { .. } => .Send(.MapUp)
+                _ => .Pass
+            }
+        }
+    }
+}
+
 /// A box to tick. `state` is 0 for empty, 1 for some of them and 2 for all.
 fn tick_box(mut v: ui.View<Msg>, t: bloodql.theme.Theme, state: u64, move msg: Msg) {
     let look = v.style(if state == 0 { ui.Style { border: .Some(t.dim), border_w: 1.0, radius: 4.0 } } else { ui.Style { bg: .Some(t.ink), radius: 4.0 } })
@@ -844,12 +1060,13 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     let ox = s.map.x
     let oy = s.map.y
     let picked: Option<u64> = match s.map.picked { .Some(i) => node_of(s, i), .None => .None }
+    let way: Vec<bool> = on_the_way(s)
     // The ones on screen, with those of the picked table last, so they are on top.
     let shown: Vec<(u64, bloodql.diagram.Route, bool)> = []
     for pass in 0..2 {
         for i in 0..s.map.d.links.len() {
             let l = s.map.d.links[i]
-            let bright = picked == .Some(l.from) || picked == .Some(l.to) || s.map.over == .Some(l.from) || s.map.over == .Some(l.to)
+            let bright = picked == .Some(l.from) || picked == .Some(l.to) || s.map.over == .Some(l.from) || s.map.over == .Some(l.to) || way[i]
             if bright != (pass == 1) { continue }
             let r = bloodql.diagram.route(s.map.d, i)
             let low = std.num.min<f32>(std.num.min<f32>(r.x0, r.x1), r.mid) * z + ox
@@ -911,6 +1128,22 @@ priv fn links(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     }
 }
 
+/// Which links on screen belong to the join that is shown.
+fn on_the_way(s: State) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for l in s.map.d.links {
+        let yes = false
+        if s.map.way is .Some(way) {
+            for k in way.links {
+                let w = s.map.whole.links[k]
+                if w.key == l.key && s.map.d.nodes[l.from].of == w.from && s.map.d.nodes[l.to].of == w.to { yes = true }
+            }
+        }
+        out.push(yes)
+    }
+    out
+}
+
 priv fn p(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
 
 priv fn one_key(n: bloodql.diagram.Node) -> bool {
@@ -940,6 +1173,16 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
     let row = v.style(ui.Style { pad: ui.Insets.xy(12.0 * z, 0.0) })
     let engine = kind_of(s)
     let w = bloodql.diagram.WIDTH * z
+    // While somebody searches, what does not fit steps back.
+    let seeking = s.map.hits.len() > 0
+    let lower = std.text.lower(std.text.trim(s.search))
+    let box_off = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
+    let box_hit = v.style(ui.Style { bg: .Some(t.blue), radius: 7.0 * z, clip_children: true, cursor: .Some(.Pointer) })
+    let row_hit = v.style(ui.Style { bg: .Some(t.mark), pad: ui.Insets.xy(12.0 * z, 0.0) })
+    let title_off = ink(mut v, 13.0 * z, bloodql.theme.SANS_SEMIBOLD, t.dim)
+    let name_hit = ink(mut v, 12.0 * z, bloodql.theme.MONO, t.ink)
+    let name_off = ink(mut v, 12.0 * z, bloodql.theme.MONO, t.dim)
+    let far_off = v.style(ui.Style { color: .Some(t.dim), font: ui.Font.aligned(if z >= 0.5 { 13.0 } else { 11.0 }, bloodql.theme.SANS_MEDIUM, .Center) })
     for i in 0..s.map.d.nodes.len() {
         let n: view bloodql.diagram.Node = s.map.d.nodes[i]
         let x = n.x * z + s.map.x
@@ -950,13 +1193,15 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
         let view_here = n.of < s.has.objects.len() && s.has.objects[n.of].name == n.name && s.has.objects[n.of].form == .View
         let chosen = !s.map.only && is_ticked(s, table_key(n.schema, n.name))
         let hue = t.mid
+        let hit: Option<str> = if seeking { s.map.hits.lookup(table_key(n.schema, n.name)) } else { .None }
+        let off = seeking && hit is .None
         v.col_at("node", i, down_to(y, h)) { mut v =>
             v.row("line", along_to(x, w, h)) { mut v =>
-                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if chosen { if near { box_ticked } else { far_ticked } } else if near { box } else { box_far } }) { mut v =>
+                v.col("box", ui.Box { w: fixed(w), h: fixed(h), style: if on { box_on } else if chosen { if near { box_ticked } else { far_ticked } } else if off { box_off } else if seeking { if near { box_ticked } else if z >= 0.3 { far_ticked } else { box_hit } } else if near { box } else { box_far } }) { mut v =>
                     if near {
-                        v.row("head", ui.Box { h: fixed(bloodql.diagram.HEAD * z), align: .Center, gap: 7.0 * z, style: head }) { mut v =>
+                        v.row("head", ui.Box { h: fixed(bloodql.diagram.HEAD * z), align: .Center, gap: 7.0 * z, style: if hit == .Some("") { row_hit } else { head } }) { mut v =>
                             bloodql.icons.draw(mut v, "icon", if view_here { .Eye } else { .Table }, 14.0 * z, hue)
-                            line_in(mut v, "name", n.name, title, bloodql.diagram.HEAD * z)
+                            line_in(mut v, "name", bloodql.board.fit(n.name, (bloodql.diagram.WIDTH - 48.0).to_f64(), 13.0, 1), if off { title_off } else { title }, bloodql.diagram.HEAD * z)
                         }
                         for k in 0..n.fields.len() {
                             // Only the ones on screen.
@@ -964,8 +1209,9 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
                             if top > room.h { break }
                             let f: view bloodql.diagram.Field = n.fields[k]
                             if top < 0.0 - bloodql.diagram.LINE * z { v.spacer("above", fixed(1.0), fixed(bloodql.diagram.LINE * z)); continue }
-                            v.row_at("field", k, ui.Box { h: fixed(bloodql.diagram.LINE * z), align: .Center, gap: 6.0 * z, style: row }) { mut v =>
-                                line_in(mut v, "name", f.name, name, bloodql.diagram.LINE * z)
+                            let fits = seeking && !off && column_fits(std.text.lower(n.name), f.name, lower)
+                            v.row_at("field", k, ui.Box { h: fixed(bloodql.diagram.LINE * z), align: .Center, gap: 6.0 * z, style: if fits { row_hit } else { row } }) { mut v =>
+                                line_in(mut v, "name", f.name, if fits { name_hit } else if off { name_off } else { name }, bloodql.diagram.LINE * z)
                                 if f.primary { bloodql.icons.draw(mut v, "key", .Key, 12.0 * z, t.dim) }
                                 if f.linked { bloodql.icons.draw(mut v, "link", .Link, 12.0 * z, t.dim) }
                                 v.text("kind", short_kind(f.kind, engine), kind)
@@ -973,7 +1219,7 @@ priv fn nodes(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>, room: ui.Si
                         }
                         if n.more > 0 && n.fields.len() > 0 { v.row("more", ui.Box { h: fixed(bloodql.diagram.LINE * z), align: .Center, style: row }) { mut v => v.text("text", if n.more == 1 { "1 more" } else { "${n.more} more" }, kind) } }
                     } else if z >= 0.3 {
-                        v.row("far", ui.Box { h: .Fill, align: .Center, style: far }) { mut v => v.text_box("name", bloodql.board.fit(n.name, (w - 12.0).to_f64(), if z >= 0.5 { 13.0 } else { 11.0 }, 1), .Fill, .Hug, far_title) }
+                        v.row("far", ui.Box { h: .Fill, align: .Center, style: far }) { mut v => v.text_box("name", bloodql.board.fit(n.name, (w - 12.0).to_f64(), if z >= 0.5 { 13.0 } else { 11.0 }, 1), .Fill, .Hug, if off { far_off } else { far_title }) }
                     }
                 }
             }
@@ -996,6 +1242,9 @@ fn map_panel(s: State, table: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
     let engine = kind_of(s)
     let o: view bloodql.catalog.Object = s.has.objects[table]
     let shown = node_of(s, table) is .Some(_)
+    let row_hit = v.style(ui.Style { bg: .Some(t.mark), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    let lower = if s.map.hits.len() > 0 { std.text.lower(std.text.trim(s.search)) } else { "" }
+    let mine = std.text.lower(o.name)
     v.col("map-panel", ui.Box { w: fixed(PANEL_W), h: .Fill, style: panel }) { mut v =>
         v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
             bloodql.icons.draw(mut v, "icon", icon_of(o), 15.0, t.mid)
@@ -1020,7 +1269,7 @@ fn map_panel(s: State, table: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                 for i in 0..n.fields.len() {
                     let f: view bloodql.diagram.Field = n.fields[i]
                     let yes = field_shown(s, me, i)
-                    v.row_at("field", i, ui.Box { h: fixed(27.0), align: .Center, gap: 5.0, style: row }) { mut v =>
+                    v.row_at("field", i, ui.Box { h: fixed(27.0), align: .Center, gap: 5.0, style: if lower != "" && column_fits(mine, f.name, lower) { row_hit } else { row } }) { mut v =>
                         v.on_click(.MapField { node: me, field: i })
                         tick_box(mut v, t, if yes { 2 } else { 0 }, .MapField { node: me, field: i })
                         line(mut v, "name", f.name, if yes { column } else { column_off })
@@ -1034,6 +1283,11 @@ fn map_panel(s: State, table: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                     for i in 0..s.map.whole.links.len() {
                         let l = s.map.whole.links[i]
                         if (if way == 0 { l.from } else { l.to }) != me { continue }
+                        // A key of several columns is one link.
+                        let parts = bloodql.diagram.together(s.map.whole, i)
+                        if parts[0] != i { continue }
+                        let how: Vec<str> = []
+                        for k in parts { let o = s.map.whole.links[k]; how.push("${s.map.whole.nodes[o.from].fields[o.field].name} = ${s.map.whole.nodes[o.to].fields[o.target].name}") }
                         if !any {
                             v.row_at("heading", way, ui.Box { h: fixed(38.0), align: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 6.0 } }) { mut v => v.text("text", if way == 0 { "Points at" } else { "Used by" }, dim) }
                             any = true
@@ -1041,8 +1295,8 @@ fn map_panel(s: State, table: u64, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                         let other = if way == 0 { l.to } else { l.from }
                         v.col_at("link", i * 2 + way, ui.Box { h: fixed(46.0), justify: .Center, gap: 2.0, style: row }) { mut v =>
                             if object_of(s, s.map.whole.nodes[other]) is .Some(k) { v.on_click(.MapPick(k)) }
-                            line(mut v, "name", s.map.whole.nodes[other].name, name)
-                            line(mut v, "how", "${s.map.whole.nodes[l.from].fields[l.field].name} = ${s.map.whole.nodes[l.to].fields[l.target].name}", mono)
+                            line(mut v, "name", if s.map.whole.nodes[other].schema != n.schema { "${s.map.whole.nodes[other].schema}.${s.map.whole.nodes[other].name}" } else { s.map.whole.nodes[other].name }, name)
+                            line(mut v, "how", std.text.join(how, ", "), mono)
                         }
                     }
                 }
@@ -1076,4 +1330,77 @@ test "MAP-16 in a narrow window the panel takes the place of the list" {
     s.map.picked = .Some(0)
     s.screen = .Data
     assert list_shown(s)
+}
+
+test "MAP-18 the join in the diagram fits its card" {
+    let sql = "select *\nfrom places\njoin stock on stock.shop = places.shop and stock.nr = places.nr"
+    assert way_lines(sql, 200).len() == 3
+    assert way_lines(sql, 40) == ["select *", "from places", "join stock", "  on stock.shop = places.shop", "  and stock.nr = places.nr"]
+    // Names that are too long together stand below each other.
+    assert way_lines("join b on b.first_long_name = a.second_long_name", 30) == ["join b", "  on b.first_long_name", "    = a.second_long_name"]
+    assert way_lines("join b\n  on b.first_long_name = a.second_long_name", 30) == ["join b", "  on b.first_long_name", "    = a.second_long_name"]
+}
+
+/// A schema of a few tables that all lie on one line.
+priv fn long_state() -> State {
+    let s = State { folder: "", screen: .Schema, sidebar: true }
+    s.win = ui.Size { w: 1440.0, h: 900.0 }
+    for i in 0..40 {
+        let n = bloodql.diagram.Node { schema: "", name: "table_$i", x: i.to_f32() * 400.0 }
+        n.fields.push(bloodql.diagram.Field { name: if i == 7 || i == 9 { "customer_id" } else { "id" }, kind: "bigint", nullable: false, primary: true, unique: true, linked: false })
+        s.map.whole.nodes.push(n.clone())
+        s.map.d.nodes.push(move n)
+        s.has.objects.push(bloodql.catalog.Object { section: "Tables", name: "table_$i" })
+    }
+    s.map.loaded = true
+    s
+}
+
+test "MAP-19 a search in the diagram finds tables and columns" {
+    let s = long_state()
+    s.search = "Customer"
+    map_seek(mut s)
+    assert s.map.hits.len() == 2 && s.map.hits.lookup("\ntable_7") == .Some("customer_id")
+    // Enter goes from one to the next, and round again.
+    assert next_found(s) == .Some(7)
+    s.map.picked = .Some(7)
+    assert next_found(s) == .Some(9)
+    s.map.picked = .Some(9)
+    assert next_found(s) == .Some(7)
+    s.search = "table_7.cust"
+    map_seek(mut s)
+    assert s.map.hits.len() == 1
+    // A table with this very name goes first, and its columns need no mention.
+    s.search = "table_3"
+    s.map.picked = .None
+    map_seek(mut s)
+    assert next_found(s) == .Some(3) && s.map.hits.lookup("\ntable_3") == .Some("") && s.map.hits.len() == 11
+    // The one that is called so goes before the one with such a column, although that is first in the list.
+    s.has.objects[20].name = "customers"
+    s.map.whole.nodes[20].name = "customers"
+    s.search = "customer"
+    s.map.picked = .None
+    map_seek(mut s)
+    assert next_found(s) == .Some(20)
+    s.map.picked = .Some(20)
+    assert next_found(s) == .Some(7)
+    s.search = "  "
+    map_seek(mut s)
+    assert s.map.hits.len() == 0
+}
+
+test "MAP-20 the small map goes where it is pressed, and is gone when all is on screen" {
+    let s = long_state()
+    s.map.z = 1.0
+    let .Some(k) = small_scale(s) else { assert false; return }
+    small_go(mut s, SMALL_PAD + 8000.0 * k, SMALL_PAD)
+    let middle = (map_size(s).w / 2.0 - s.map.x) / s.map.z
+    assert (middle - 8000.0).abs() < 1.0
+    // Beyond its edge is the last table, not the empty ground after it.
+    small_go(mut s, 5000.0, 0.0)
+    assert s.map.x + (39.0 * 400.0 + bloodql.diagram.WIDTH) * s.map.z > map_size(s).w - 80.0
+    s.map.z = 0.05
+    s.map.x = 100.0
+    s.map.y = 200.0
+    assert small_scale(s) is .None
 }

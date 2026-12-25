@@ -177,6 +177,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **Vim keys** in the editor and in the table, with your own `.vimrc`
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have
+- **SQLite files on another computer** over SSH. All it needs there is Python 3, and 50,000 rows went in in 0.8 seconds over a line of 80 ms
 - **Your old connections** pulled over from DBeaver, DataGrip, DBX, pgAdmin and TablePlus
 - **Any database into any other**, so PostgreSQL to ClickHouse is one table and one press on Copy
 - **Reports while you sleep** by email or webhook, from a query or a dashboard

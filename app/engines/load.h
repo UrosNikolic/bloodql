@@ -22,6 +22,10 @@ typedef struct Loader {
     // One statement of a script as it stands, and rows that follow a COPY of PostgreSQL. `begin` comes with the COPY itself.
     bool (*statement)(Session *s, Request *q, const Statement *st, Result *r);
     bool (*copied)(Session *s, const char *data, size_t n, bool done, bool begin, Result *r);
+    // Whether every statement by itself would be a journey, and many of them in one, each ending with a zero byte.
+    // `done` is how many went well before one did not.
+    bool (*far)(const Session *s);
+    bool (*together)(Session *s, const char *all, uint32_t count, uint32_t *done, Result *r);
 } Loader;
 
 typedef struct {

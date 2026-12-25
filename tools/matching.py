@@ -29,6 +29,8 @@ def main():
     large = int(sys.argv[sys.argv.index("--large") + 1]) if "--large" in sys.argv else 0
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         env = arriving.settle(home)
+        # Fresh memory is full of the digit 6 on Linux, so a number that is read past its end is wrong every time.
+        env["MALLOC_PERTURB_"] = "201"
         person = arriving.Person(f"{home}/config")
         agents = {kind: files.Agent(env) for kind in (*KINDS, "clickhouse")}
 
@@ -142,14 +144,18 @@ def main():
             want("nothing is left behind", rows(kind, left) == "[[0]]", rows(kind, left))
             return wrong
 
-        def big(kind, n):
+        def big(kind, n, before=0):
             fill(kind, n)
             path = write(kind, "big", "sku,name,price\n" + "".join(f"S{i},better {i},{i % 1000}\n" for i in range(n // 2, n // 2 + n)))
             began = time.monotonic()
             good, said, seen = bring(kind, path, rows_already_there="update")
             took = time.monotonic() - began
             fine = good and rows(kind, f"select count(*) from {T}") == f"[[{n // 2 + n - 1}]]"
-            files.check("IMPORT-14", f"{kind}, {n:,} rows of which half are there, counted and brought in within {took:.1f} s", fine and took < 5 + n / 15000, (said, seen))
+            # A server on a busy disk may stop for seconds, even for an empty table. Only slowness gets a second try, never a wrong result.
+            if fine and took >= 5 + n / 15000 and not before:
+                return big(kind, n, took)
+            tried = f", on a second try after {before:.1f} s" if before else ""
+            files.check("IMPORT-14", f"{kind}, {n:,} rows of which half are there, counted and brought in within {took:.1f} s{tried}", fine and took < 5 + n / 15000, (said, seen))
 
         try:
             with concurrent.futures.ThreadPoolExecutor(3) as pool:

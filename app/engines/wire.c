@@ -174,6 +174,7 @@ static bool tls_failed(Wire *w, const char *what, Result *r) {
 }
 
 bool wire_encrypt(Wire *w, Session *s, Result *r) {
+    if (!papers_there(s, r)) return false;
     char *mode = wire_setting(s->target, "sslmode", "require"), *ca = wire_setting(s->target, "sslrootcert", "");
     char *certificate = wire_setting(s->target, "sslcert", ""), *key = wire_setting(s->target, "sslkey", "");
     char *host = s->server_name ? copy_text(s->server_name) : wire_setting(s->target, "host", "localhost");

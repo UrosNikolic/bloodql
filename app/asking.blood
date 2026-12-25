@@ -523,14 +523,21 @@ pub fn seen_part(d: bloodql.diagram.Diagram, list: [str]) -> bloodql.diagram.Dia
         fields.push(move kept)
         out.nodes.push(move next)
     }
+    let lost: Vec<u64> = []
     for l in d.links {
         let .Some(from) = tables[l.from] else { continue }
         let .Some(to) = tables[l.to] else { continue }
         let field: Option<u64> = if l.field < fields[l.from].len() { fields[l.from][l.field] } else { .Some(l.field) }
         let target: Option<u64> = if l.target < fields[l.to].len() { fields[l.to][l.target] } else { .Some(l.target) }
-        let .Some(field) = field else { continue }
-        let .Some(target) = target else { continue }
-        out.links.push(bloodql.diagram.Link { from, field, to, target })
+        // Half of a key would join rows that do not belong together, so then all of it is left out.
+        let .Some(field) = field else { lost.push(l.key); continue }
+        let .Some(target) = target else { lost.push(l.key); continue }
+        out.links.push(bloodql.diagram.Link { from, field, to, target, key: l.key })
+    }
+    if lost.len() > 0 {
+        let whole: Vec<bloodql.diagram.Link> = []
+        for l in out.links { if l.key == bloodql.diagram.NO_FIELD || !std.Vec.contains(lost, l.key) { whole.push(l) } }
+        out.links = move whole
     }
     out
 }
@@ -733,20 +740,115 @@ pub fn path(d: bloodql.diagram.Diagram, from: u64, to: u64) -> Option<Vec<u64>> 
     .Some(move out)
 }
 
-priv fn joined_in(kind: bloodql.db.Kind, n: bloodql.diagram.Node) -> str { if n.schema == "" || n.schema == "public" { bloodql.catalog.easy_name(kind, n.name) } else { "${bloodql.catalog.easy_name(kind, n.schema)}.${bloodql.catalog.easy_name(kind, n.name)}" } }
+/// A table in a join. With `whole` its schema is always there, for when two tables have the same name.
+priv fn joined_in(kind: bloodql.db.Kind, n: bloodql.diagram.Node, whole: bool) -> str { if n.schema == "" || !whole && n.schema == "public" { bloodql.catalog.easy_name(kind, n.name) } else { "${bloodql.catalog.easy_name(kind, n.schema)}.${bloodql.catalog.easy_name(kind, n.name)}" } }
 
 /// The joins along such a way.
 pub fn path_sql(d: bloodql.diagram.Diagram, kind: bloodql.db.Kind, from: u64, steps: [u64]) -> str {
-    let out = "select *\nfrom ${joined_in(kind, d.nodes[from])}"
+    let met: Vec<u64> = [from]
+    let at = from
+    for i in steps { at = if d.links[i].from == at { d.links[i].to } else { d.links[i].from }; met.push(at) }
+    let whole = same_names(d, met)
+    let out = "select *\nfrom ${joined_in(kind, d.nodes[from], whole)}"
     let here = from
     for i in steps {
         let l = d.links[i]
         let next = if l.from == here { l.to } else { l.from }
-        if l.field >= d.nodes[l.from].fields.len() || l.target >= d.nodes[l.to].fields.len() { break }
-        out.push("\njoin ${joined_in(kind, d.nodes[next])} on ${joined_in(kind, d.nodes[l.from])}.${bloodql.catalog.easy_name(kind, d.nodes[l.from].fields[l.field].name)} = ${joined_in(kind, d.nodes[l.to])}.${bloodql.catalog.easy_name(kind, d.nodes[l.to].fields[l.target].name)}")
+        let on = on_words(d, kind, i, whole)
+        if on == "" { break }
+        out.push(join_line(joined_in(kind, d.nodes[next], whole), on))
         here = next
     }
     out
+}
+
+/// One join. A long one has each of its conditions on a line of its own.
+priv fn join_line(table: str, on: str) -> str {
+    if table.len() + on.len() < 100 { return "\njoin $table on $on" }
+    "\njoin $table\n  on ${std.text.replace(on, " and ", "\n  and ")}"
+}
+
+/// What has to be the same for this link, for every column of its key.
+priv fn on_words(d: bloodql.diagram.Diagram, kind: bloodql.db.Kind, i: u64, whole: bool) -> str {
+    let out: Vec<str> = []
+    for k in bloodql.diagram.together(d, i) {
+        let l = d.links[k]
+        if l.field >= d.nodes[l.from].fields.len() || l.target >= d.nodes[l.to].fields.len() { continue }
+        out.push("${joined_in(kind, d.nodes[l.from], whole)}.${bloodql.catalog.easy_name(kind, d.nodes[l.from].fields[l.field].name)} = ${joined_in(kind, d.nodes[l.to], whole)}.${bloodql.catalog.easy_name(kind, d.nodes[l.to].fields[l.target].name)}")
+    }
+    std.text.join(out, " and ")
+}
+
+/// How all of these tables are joined in few steps, with the tables on the way. The first table comes first. A table that
+/// no link leads to is given back instead.
+pub fn joined(d: bloodql.diagram.Diagram, kind: bloodql.db.Kind, all: [u64]) -> Joined {
+    let out = Joined {}
+    if all.len() == 0 { return out }
+    out.tables = [all[0]]
+    let steps: Vec<u64> = []
+    let left: Vec<u64> = []
+    for i in 1..all.len() { left.push(all[i]) }
+    while left.len() > 0 {
+        // The nearest one goes first, so tables on the way are used again.
+        let best: Option<(u64, u64, Vec<u64>)> = .None
+        for i in 0..left.len() {
+            if std.Vec.contains(out.tables, left[i]) { best = .Some((i, left[i], [])); break }
+            let .Some((from, way)) = nearest(d, out.tables, left[i]) else { out.lost = .Some(left[i]); return out }
+            let better = match best { .Some((_, _, old)) => way.len() < old.len(), .None => true }
+            if better { best = .Some((i, from, move way)) }
+        }
+        let .Some((at, from, way)) = best else { break }
+        let here = from
+        for i in way {
+            let next = if d.links[i].from == here { d.links[i].to } else { d.links[i].from }
+            steps.push(i)
+            out.tables.push(next)
+            for k in bloodql.diagram.together(d, i) { out.links.push(k) }
+            here = next
+        }
+        let _ = left.remove(at) catch { _ => break }
+    }
+    let whole = same_names(d, out.tables)
+    out.sql = "select *\nfrom ${joined_in(kind, d.nodes[all[0]], whole)}"
+    for k in 0..steps.len() { out.sql.push(join_line(joined_in(kind, d.nodes[out.tables[k + 1]], whole), on_words(d, kind, steps[k], whole))) }
+    out
+}
+
+/// Whether two of these tables are called the same, in different schemas.
+priv fn same_names(d: bloodql.diagram.Diagram, list: [u64]) -> bool {
+    for a in 0..list.len { for b in 0..a { if list[a] != list[b] && d.nodes[list[a]].name == d.nodes[list[b]].name { return true } } }
+    false
+}
+
+pub struct Joined { pub sql: str = "", pub tables: Vec<u64> = [], pub links: Vec<u64> = [], pub lost: Option<u64> = .None }
+
+/// The shortest way from any of these tables to one more, and where it starts.
+priv fn nearest(d: bloodql.diagram.Diagram, from: Vec<u64>, to: u64) -> Option<(u64, Vec<u64>)> {
+    let by: Vec<Option<u64>> = []
+    let known: Vec<bool> = []
+    for _i in 0..d.nodes.len() { by.push(.None); known.push(false) }
+    let queue: Vec<u64> = [to]
+    known[to] = true
+    let k = 0u64
+    while k < queue.len() {
+        let here = queue[k]
+        k += 1
+        if std.Vec.contains(from, here) {
+            let way: Vec<u64> = []
+            let at = here
+            while by[at] is .Some(i) { way.push(i); at = if d.links[i].from == at { d.links[i].to } else { d.links[i].from } }
+            return .Some((here, move way))
+        }
+        for i in 0..d.links.len() {
+            let l = d.links[i]
+            let next = if l.from == here { l.to } else if l.to == here { l.from } else { continue }
+            if known[next] { continue }
+            known[next] = true
+            by[next] = .Some(i)
+            queue.push(next)
+        }
+    }
+    .None
 }
 
 /// Whether a word in a question means this table. People write `customer` for `customers`.

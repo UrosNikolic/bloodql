@@ -535,9 +535,8 @@ static bool ask_number(Load *l, const char *sql, uint64_t *out) {
     Statement st = { .sql = sql, .expected = -1 };
     Request q = { .statements = 1, .max_rows = 1, .list = &st };
     Result *said = result_new();
-    bool ok = l->way->statement(l->s, &q, &st, said) && said->status == BQL_OK && said->rows == 1 && said->text.len > 1;
-    if (ok) *out = strtoull(said->text.data + 1, NULL, 10);
-    else result_fail(l->r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "The rows could not be counted.");
+    bool ok = l->way->statement(l->s, &q, &st, said) && said->status == BQL_OK && result_number(said, out);
+    if (!ok) result_fail(l->r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "The rows could not be counted.");
     result_drop(said);
     return ok;
 }

@@ -220,9 +220,15 @@ pub fn Connection.target(c: Connection) -> str {
     out
 }
 
+/// Whether it is a file on another computer, which ssh leads to.
+pub fn Connection.is_far(c: Connection) -> bool { c.kind == .Sqlite && c.ssh != "" }
+
+/// Whether two connections open the same file.
+pub fn Connection.same_file(a: Connection, b: Connection) -> bool { a.kind == .Sqlite && b.kind == .Sqlite && a.file == b.file && a.ssh == b.ssh }
+
 /// Where it goes, in one short line for lists.
 pub fn Connection.place(c: Connection) -> str {
-    if c.kind == .Sqlite { return c.file.clone() }
+    if c.kind == .Sqlite { return if c.ssh == "" { c.file.clone() } else { "${c.ssh}:${c.file}" } }
     let host = if c.host == "" { "localhost" } else { c.host }
     let port = if c.port == "" || c.port == c.first_port() { "" } else { ":${c.port}" }
     let database = if c.database == "" { first_database(c.kind) } else { c.database.clone() }
@@ -262,6 +268,23 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     }
     let kind: view str = text[0..scheme]
     if kind == "sqlite" || kind == "file" { return .Some((from_file(decode(text[scheme + 3..text.len()])), "")) }
+    if kind == "ssh" || kind == "sftp" {
+        // Such as ssh://you@server.example.com/var/lib/shop.db, where a path that begins with ~ starts at home there.
+        let whole: view str = text[scheme + 3..text.len()]
+        let slash = std.text.find(whole, "/") catch { _ => return .None }
+        if slash == 0 || slash + 1 >= whole.len() { return .None }
+        let path = decode(whole[slash..whole.len()])
+        let c = from_file(if std.text.starts_with(path, "/~/") { path[1..path.len()].clone() } else { path.clone() })
+        // A password in the link is not kept, as ssh asks for it itself.
+        let who = decode(whole[0..slash])
+        let at = std.text.rfind(who, "@") catch { _ => 0u64 }
+        let colon = std.text.find(who[0..at], ":") catch { _ => at }
+        c.ssh = if at > 0 && colon < at { "${who[0..colon]}${who[at..who.len()]}" } else { move who }
+        c.label = .Production
+        c.access = .ReadOnly
+        c.copies = .Ask
+        return .Some((move c, ""))
+    }
     let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
@@ -327,7 +350,13 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
 
 /// A link that somebody else can paste. The password and the paths of keys stay here, since they are of no use elsewhere.
 pub fn Connection.link(c: Connection) -> str {
-    if c.kind == .Sqlite { return c.file.clone() }
+    if c.kind == .Sqlite {
+        if c.ssh == "" { return c.file.clone() }
+        // Without a slash in front it starts at home there.
+        let far = "ssh://${c.ssh}${if std.text.starts_with(c.file, "/") || std.text.starts_with(c.file, "~/") { "" } else { "/~" }}"
+        for part in std.text.split(c.file, "/") { if part != "" { far.push("/"); if part == "~" { far.push("~") } else { std.enc.push_percent(mut far, part, .Component) } } }
+        return far
+    }
     let out = match c.kind { .MySql => "mysql://", .ClickHouse => "clickhouse://", _ => "postgres://" }
     if c.user != "" { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
     let host = if c.host == "" { "localhost" } else { c.host.clone() }
@@ -627,6 +656,25 @@ test "LINK-04 a MySQL link fills in everything" {
     assert bare.place() == "localhost"
     assert !std.text.contains(bare.target(), "dbname")
     assert read_all(write_all([c.clone()]))?[0] == c
+}
+
+test "LINK-08 a link leads to a SQLite file on another computer" {
+    let .Some((c, password)) = from_link("ssh://ana:hush@server.example.com:2222/var/lib/my%20shop/shop.db") else { assert false; return }
+    assert c.kind == .Sqlite && c.is_far() && password == ""
+    assert c.ssh == "ana@server.example.com:2222" && c.file == "/var/lib/my shop/shop.db" && c.name == "shop.db"
+    // It is as careful as with any other server.
+    assert c.label == .Production && c.access == .ReadOnly && c.copies == .Ask
+    assert c.place() == "ana@server.example.com:2222:/var/lib/my shop/shop.db"
+    for link in ["ssh://ana@server.example.com:2222/var/lib/my%20shop/shop.db", "ssh://box/~/data/x.db", "ssh://box/srv/%C3%BC.sqlite"] {
+        let .Some((one, _)) = from_link(link) else { assert false; return }
+        assert one.link() == link
+        assert read_all(write_all([one.clone()]))?[0].file == one.file
+    }
+    let .Some((home, _)) = from_link("sftp://box/~/data/x.db") else { assert false; return }
+    assert home.file == "~/data/x.db"
+    assert from_link("ssh://box") is .None && from_link("ssh://box/") is .None && from_link("ssh:///x.db") is .None
+    let near = from_file("/var/lib/my shop/shop.db")
+    assert !near.same_file(c) && near.same_file(near) && !near.is_far()
 }
 
 test "SAVE-01 saved connections come back the same, and never hold a password" {

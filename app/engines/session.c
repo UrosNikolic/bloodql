@@ -4,6 +4,7 @@
 #include "hiding.h"
 #include "script.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -208,6 +209,22 @@ void result_value(Result *r, const char *data, size_t len, bool null) {
         r->rows++;
         if (r->text.len > MAX_RESULT) r->truncated = true;
     }
+}
+
+bool result_number(const Result *r, uint64_t *out) {
+    if (!r->rows || r->text.len < 2) return false;
+    // More than 127 bytes are never a number, so the length is the one byte before it.
+    size_t n = (uint8_t)r->text.data[0];
+    char text[24];
+    if (n < 2 || n > sizeof text || n > r->text.len) return false;
+    memcpy(text, r->text.data + 1, n - 1);
+    text[n - 1] = 0;
+    char *end = text;
+    if (!isdigit((unsigned char)text[0])) return false;
+    uint64_t value = strtoull(text, &end, 10);
+    if (*end) return false;
+    *out = value;
+    return true;
 }
 
 // Puts the rows of one answer behind those of another with the same columns. Returns how many there are then.

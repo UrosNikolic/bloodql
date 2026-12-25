@@ -1,4 +1,4 @@
-"""Runs the keyring and SSH tests with a keyring, an SSH server and keys that exist only for this run."""
+"""Runs the tests of the keyring, SSH, proxies and client keys with all of these made only for this run."""
 
 import contextlib
 import os
@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import proxies
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Opens the key that is made for one run and thrown away after it.
@@ -98,17 +100,42 @@ exec /usr/bin/ssh -F {home}/config "$@"
         server.wait()
 
 
+def client_key(home):
+    """A client certificate that the servers of the lab accept, whose key is locked with a passphrase."""
+    ca = os.path.join(ROOT, "build", "lab", "certificates", "ca")
+    for words in (["req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-subj", "/CN=ana", "-passout", f"pass:{PHRASE}", "-keyout", "client.key", "-out", "client.csr"],
+                  ["x509", "-req", "-in", "client.csr", "-CA", f"{ca}.crt", "-CAkey", f"{ca}.key", "-set_serial", "7", "-days", "30", "-out", "client.crt"]):
+        subprocess.run(["openssl", *words], check=True, capture_output=True, cwd=home)
+    os.chmod(f"{home}/client.key", 0o600)
+
+
+def ways(home):
+    """Runs the tests of proxies and tunnels, and looks whether a program that made one is still there."""
+    client_key(home)
+    proxies.start()
+    ran = with_keyring(home, "app/ways_tests.blood")
+    print("NET-07 pass" if soon(lambda: not running("proxies.py (forward|work)")) else "NET-07 FAIL", flush=True)
+    sys.exit(ran.returncode)
+
+
+def with_keyring(home, tests):
+    env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
+           "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home",
+           "BLOODQL_LAB_TOOLS": os.path.join(ROOT, "tools"), "BLOODQL_LAB_CERTIFICATES": os.path.join(ROOT, "build", "lab", "certificates")}
+    for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
+        env.pop(name, None)
+    script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "
+              f". bin/env; blood test {tests}")
+    return subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=170)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         os.chmod(home, 0o700)
+        if sys.argv[1:] == ["ways"]:
+            ways(home)
         with ssh_server(home):
-            env = {**os.environ, "PATH": f"{home}/bin:{os.environ['PATH']}", "XDG_RUNTIME_DIR": home,
-                   "XDG_DATA_HOME": f"{home}/data", "XDG_CONFIG_HOME": f"{home}/config-home"}
-            for name in ("DBUS_SESSION_BUS_ADDRESS", "GNOME_KEYRING_CONTROL", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY", "DISPLAY"):
-                env.pop(name, None)
-            script = ("printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1; "
-                      ". bin/env; blood test app/secret_tests.blood")
-            ran = subprocess.run(["dbus-run-session", "--", "sh", "-c", script], cwd=ROOT, env=env, timeout=170)
+            ran = with_keyring(home, "app/secret_tests.blood")
             print("SSH-03 pass" if nothing_left(home) and killed_with_the_app(home) else "SSH-03 FAIL", flush=True)
     sys.exit(ran.returncode)
 

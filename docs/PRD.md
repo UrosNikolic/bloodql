@@ -348,6 +348,7 @@ BloodQL is an MCP server. Claude Code, Codex, Cursor, VS Code, OpenCode and othe
 | --- | --- | --- |
 | `list_connections`, `get_connection` | Names, engine, label and access level | Nothing |
 | `find_connections` | Connections that other apps have saved, without passwords | Nothing |
+| `export_connection` | A file that somebody else can import, without password, key or token | Nothing |
 | `add_connection`, `update_connection`, `test_connection` | Prepares a connection for your review | Your approval |
 | `protect_connection` | Changes the level or single settings of a connection | Your approval, only to protect it less |
 | `list_tables`, `describe_table`, `search_schema` | Columns, indexes, links, sizes, notes | Read |

@@ -359,7 +359,7 @@ static void save(Session *s, Reach *to, const Statement *st, Result *r) {
             uint32_t k = 0;
             args[k++] = best.path;
             // It has to come first, and a pipe is a file nobody else can open.
-            if (to->options.len) args[k++] = "--defaults-extra-file=/dev/fd/3";
+            if (to->options.len && s->engine == &mysql_engine) args[k++] = "--defaults-extra-file=/dev/fd/3";
             for (uint32_t i = 5; i < st->params; i++) {
                 const char *a = value(st, i), *sign = strchr(a, '%');
                 if (*a == '-' && sign && !sign[1] && strlen(a) < 60) { sprintf(spot, "%.*s%s", (int)(sign - a), a, part); a = spot; }
@@ -745,7 +745,8 @@ void backup_run(Session *s, Request *q, Result *r) {
     if (s->engine == &pg_engine) pg_reach(s, &to);
     else if (s->engine == &mysql_engine) mysql_reach(s, &to);
     else if (s->engine != &sqlite_engine) { result_fail(r, BQL_ERROR, "There are no backups of this."); return; }
-    if (!strcmp(st->sql, "find")) find(&to, st, r);
+    if (to.locked && (!strcmp(st->sql, "save") || !strcmp(st->sql, "restore"))) result_fail(r, BQL_ERROR, "The programs of MySQL cannot open a client key with a passphrase. Use a key without one for backups.");
+    else if (!strcmp(st->sql, "find")) find(&to, st, r);
     else if (!strcmp(st->sql, "look")) look(s, &to, st, r);
     else if (!strcmp(st->sql, "save")) save(s, &to, st, r);
     else if (!strcmp(st->sql, "restore")) restore(s, &to, q, r);

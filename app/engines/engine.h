@@ -115,6 +115,14 @@ struct Session {
     bool always;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
+    // The other ways there, which are a proxy and a program that makes a tunnel on the port it is told, or null.
+    char *proxy, *proxy_command;
+    // The name that the certificate of the server has to show when it is not the host, or null.
+    char *server_name;
+    // What a person typed for the proxy and for the client key. Null means the keyring is asked.
+    char *proxy_password, *key_password;
+    // How the server showed itself. See `papers.c`.
+    char *papers;
     // A command that prints the password, or null, and what runs in every session before anything else, or null.
     char *asks;
     struct Request *start;
@@ -162,6 +170,7 @@ void result_fail(Result *r, uint32_t status, const char *message);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
 char *copy_text(const char *s);
+char *copy_bytes(const uint8_t *p, size_t len);
 // Hands over the answer of statement `i` when each one was asked for and more follow. `r` is empty after that.
 void result_step(Session *s, Request *q, Result *r, uint32_t i);
 // Hands over what there is so far, always, and `r` is empty after that.

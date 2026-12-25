@@ -5,6 +5,7 @@
 #include "load.h"
 #include "pack.h"
 #include "wire.h"
+#include "papers.h"
 
 #include <ctype.h>
 #include <openssl/evp.h>
@@ -447,7 +448,9 @@ void mysql_reach(Session *s, Reach *to) {
     }
     if (*root && strcmp(root, "system")) option(b, "ssl-ca", root);
     if (*cert) option(b, "ssl-cert", cert);
+    char why[500];
     if (*key) option(b, "ssl-key", key);
+    to->locked = *key && !key_opens(key, NULL, why, sizeof why);
     buf_add(b, "", 1);
     free(host); free(port); free(user); free(mode); free(root); free(cert); free(key);
 }

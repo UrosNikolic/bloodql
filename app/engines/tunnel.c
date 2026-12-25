@@ -1,8 +1,11 @@
-// SSH tunnels through the system's own ssh, so keys, agents, jump hosts and ~/.ssh/config all work.
+// The ways to a server that is not reached directly. SSH goes through the system's own ssh, so keys, agents, jump hosts and
+// ~/.ssh/config all work.
 // Sessions of one connection share a tunnel.
 #include "asking.h"
+#include "begin.h"
 #include "engine.h"
 #include "process.h"
+#include "relay.h"
 #include "tunnel.h"
 
 #include <arpa/inet.h>
@@ -23,6 +26,8 @@ struct Tunnel {
     struct Tunnel *next;
     char *key;
     Program ssh;
+    // A proxy has no program.
+    Relay *relay;
     int port;
     uint32_t users;
     enum { OPENING, OPEN, FAILED, GIVEN_UP } state;
@@ -56,8 +61,8 @@ static bool answers(int port) {
 static void leave(Tunnel *t) {
     if (--t->users) return;
     for (Tunnel **at = &tunnels; *at; at = &(*at)->next) if (*at == t) { *at = t->next; break; }
-    end_program(&t->ssh);
-    free(t->key);
+    if (t->relay) relay_close(t->relay); else end_program(&t->ssh);
+    secret_wipe(t->key);
     free(t->why);
     free(t);
 }
@@ -69,10 +74,66 @@ static bool leaving(Session *s) {
     return yes;
 }
 
-static void fail(Result *r, const char *why) {
+static void fail(Session *s, Result *r, const char *why) {
     result_fail(r, BQL_LOST, why);
     free(r->code);
-    r->code = copy_text("ssh");
+    r->code = copy_text(*s->ssh ? "ssh" : "proxy");
+}
+
+bool tunnel_wanted(const Session *s) { return *s->ssh || s->proxy || s->proxy_command; }
+
+// The last line with something in it, which is where most programs say what went wrong.
+static const char *last_said(char *said) {
+    size_t end = strlen(said);
+    while (end && (unsigned char)said[end - 1] <= ' ') end--;
+    said[end] = 0;
+    while (end && said[end - 1] != '\n') end--;
+    return said + end;
+}
+
+// Runs the program of a person that makes a tunnel, and waits until something answers on the port that it was told.
+static Program run_command(Session *s, const char *command, const char *host, const char *port, int local, bool *ready, bool *left, char *why, size_t room) {
+    char line[4000], number[8];
+    size_t n = 0;
+    snprintf(number, sizeof number, "%d", local);
+    const struct { const char *word, *text; } words[] = { { "{port}", number }, { "{host}", host }, { "{server_port}", port } };
+    for (const char *p = command; *p && n + 1 < sizeof line; ) {
+        size_t k = 0;
+        while (k < 3 && strncmp(p, words[k].word, strlen(words[k].word))) k++;
+        if (k == 3) { line[n++] = *p++; continue; }
+        // What a server is called can come from a link, so the shell only ever sees it as a name.
+        if (strspn(words[k].text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.:_-") < strlen(words[k].text)) {
+            snprintf(why, room, "The host has letters in it that cannot go into a command.");
+            return (Program){ -1, -1, -1, -1, true };
+        }
+        n += (size_t)snprintf(line + n, sizeof line - n, "%s", words[k].text);
+        if (n >= sizeof line) n = sizeof line - 1;
+        p += strlen(words[k].word);
+    }
+    line[n] = 0;
+    Program run = start_line(line);
+    char said[1500] = "";
+    size_t len = 0;
+    bool gone = run.pid < 0, talks = !gone;
+    // Some of them open a browser first, where the person signs in.
+    for (int tries = 0; !gone && !*ready && !*left && tries < 4800; tries++) {
+        struct pollfd p = { .fd = talks ? run.errors : -1, .events = POLLIN };
+        if (poll(&p, 1, 25) > 0) {
+            ssize_t got = read(run.errors, said + len, sizeof said - 1 - len);
+            if (got <= 0) talks = false;
+            else { len += (size_t)got; said[len] = 0; if (len > sizeof said - 200) { memmove(said, said + 700, len - 699); len -= 700; } }
+        }
+        *left = leaving(s);
+        *ready = answers(local);
+        siginfo_t over = { 0 };
+        // Looks without collecting it, so its number stays its own until it is ended.
+        gone = !*ready && waitid(P_PID, (id_t)run.pid, &over, WEXITED | WNOHANG | WNOWAIT) == 0 && over.si_pid == run.pid;
+    }
+    if (!*ready) {
+        const char *last = last_said(said);
+        snprintf(why, room, "The proxy command %s. %s", gone ? "ended before the tunnel was there" : "made no tunnel within two minutes", *last ? last : gone ? "It says nothing about why." : "It has to listen on the port that {port} stands for.");
+    }
+    return run;
 }
 
 // What ssh said, as something a person can use.
@@ -85,22 +146,27 @@ static void explain(char *out, size_t cap, const char *said, const Asking *a) {
 
 // The server is `user@host`, `user@host:port` or a name from ~/.ssh/config, and its key an optional file.
 Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
-    const char *ssh = s->ssh, *key = s->ssh_key;
-    char name[1024];
-    snprintf(name, sizeof name, "%s|%s|%s|%s", ssh, key, host, port);
+    const char *ssh = s->ssh, *key = s->ssh_key, *command = *ssh ? NULL : s->proxy_command, *proxy = *ssh || command ? NULL : s->proxy;
+    char name[6400];
+    // Another password is another way, or a wrong one would seem right while somebody is connected with the right one.
+    char *password = proxy ? secret_of(s, s->proxy_password, "#proxy") : copy_text("");
+    snprintf(name, sizeof name, "%s|%s|%s|%s|%s|%s|%.300s", ssh, key, host, port, proxy ? proxy : "", command ? command : "", password);
     pthread_mutex_lock(&lock);
     for (Tunnel *t = tunnels; t; ) {
         // Once collected its number is free for another program, so it is forgotten at once.
-        if (t->state == OPEN && !strcmp(t->key, name) && t->ssh.pid > 0 && waitpid(t->ssh.pid, NULL, WNOHANG) != 0) t->ssh.pid = -1;
-        if (strcmp(t->key, name) || t->state > OPEN || (t->state == OPEN && t->ssh.pid < 0)) { t = t->next; continue; }
+        if (t->state == OPEN && !strcmp(t->key, name) && t->ssh.pid > 0 && waitpid(t->ssh.pid, NULL, WNOHANG) != 0) {
+            if (t->ssh.group) kill(-t->ssh.pid, SIGTERM);
+            t->ssh.pid = -1;
+        }
+        if (strcmp(t->key, name) || t->state > OPEN || (t->state == OPEN && !t->relay && t->ssh.pid < 0)) { t = t->next; continue; }
         t->users++;
         // Two sessions that start together make one tunnel, and the person is asked once.
         while (t->state == OPENING) pthread_cond_wait(&changed, &lock);
-        if (t->state == OPEN) { pthread_mutex_unlock(&lock); return t; }
+        if (t->state == OPEN) { pthread_mutex_unlock(&lock); secret_wipe(password); return t; }
         bool again = t->state == GIVEN_UP;
-        if (!again) fail(r, t->why);
+        if (!again) fail(s, r, t->why);
         leave(t);
-        if (!again) { pthread_mutex_unlock(&lock); return NULL; }
+        if (!again) { pthread_mutex_unlock(&lock); secret_wipe(password); return NULL; }
         t = tunnels;
     }
     char where[600], forward[700], ssh_port[8] = "";
@@ -111,20 +177,49 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
         *colon = 0;
     }
     // Something starting with a dash would be read by ssh as an option.
-    if (where[0] == '-' || host[0] == '-' || !where[0]) {
+    if (!proxy && !command && (where[0] == '-' || host[0] == '-' || !where[0])) {
         pthread_mutex_unlock(&lock);
+        secret_wipe(password);
         result_fail(r, BQL_LOST, "The SSH server is not written as user@host.");
         return NULL;
     }
     Tunnel *t = calloc(1, sizeof *t);
     if (!t) abort();
     t->key = copy_text(name);
-    t->ssh = (Program){ -1, -1, -1, -1 };
+    t->ssh = (Program){ -1, -1, -1, -1, false };
     t->users = 1;
     t->next = tunnels;
     tunnels = t;
     pthread_mutex_unlock(&lock);
 
+    if (!proxy) { secret_wipe(password); password = NULL; }
+    if (proxy || command) {
+        char why[1700] = "";
+        bool ready = false, left = false;
+        int at = 0;
+        Relay *relay = NULL;
+        Program run = { -1, -1, -1, -1, false };
+        if (proxy) {
+            relay = relay_open(proxy, password, host, port, &at, why, sizeof why);
+            ready = relay != NULL;
+            left = leaving(s);
+            secret_wipe(password);
+        } else {
+            at = free_port();
+            run = run_command(s, command, host, port, at, &ready, &left, why, sizeof why);
+            if (ready) hush_program(&run);
+        }
+        pthread_mutex_lock(&lock);
+        t->ssh = run;
+        t->relay = relay;
+        t->port = at;
+        t->state = ready ? OPEN : left ? GIVEN_UP : FAILED;
+        if (!ready) t->why = copy_text(why);
+        pthread_cond_broadcast(&changed);
+        if (!ready) { leave(t); fail(s, r, why); t = NULL; }
+        pthread_mutex_unlock(&lock);
+        return t;
+    }
     char way[900], secret[300] = "";
     snprintf(way, sizeof way, "%s|%s", ssh, key);
     if (*s->secret) snprintf(secret, sizeof secret, "%.280s#ssh", s->secret);
@@ -166,15 +261,15 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     explain(why, sizeof why, said, ask);
     if (ready) asking_worked(ask);
     asking_close(ask);
-    // Nothing reads what ssh says from here on, and a full pipe must not stop it.
-    if (ready) fcntl(run.errors, F_SETFL, O_NONBLOCK);
+    // What ssh says from here on must not fill its pipe, since it would stop then.
+    if (ready) hush_program(&run);
     pthread_mutex_lock(&lock);
     t->ssh = run;
     t->port = local;
     t->state = ready ? OPEN : left ? GIVEN_UP : FAILED;
     if (!ready) t->why = copy_text(why);
     pthread_cond_broadcast(&changed);
-    if (!ready) { leave(t); fail(r, why); t = NULL; }
+    if (!ready) { leave(t); fail(s, r, why); t = NULL; }
     pthread_mutex_unlock(&lock);
     return t;
 }

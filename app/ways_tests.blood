@@ -1,0 +1,179 @@
+/// Runs through `tools/private.py`, which gives it a keyring, proxies, a client key that is locked and a program that makes
+/// a tunnel.
+namespace bloodql.db
+
+priv const PG: str = "host='db.internal' port='56419' dbname='shop' user='postgres'"
+priv const MY: str = "host='db.internal' port='56490' dbname='shop' user='root'"
+priv const CH: str = "host='db.internal' port='56426' dbname='shop' user='default'"
+
+/// The first value of the answer, or what went wrong.
+priv fn answer(s: u64, sql: str) -> str needs { Engines } {
+    assert run(s, 1, .Read, 1, [Statement.of(sql)])
+    let r = wait()
+    let out = if r.status == .Ok { cell(r.handle, 0, 0) ?? "null" } else { "${r.failure.code}: ${r.failure.message}" }
+    Engines.free(r.handle)
+    out
+}
+
+priv fn once(kind: u32, target: str, secret: str, ways: [(u32, str)]) -> str needs { Engines } {
+    let s = Engines.open(kind, target, "lab-only", secret, "", "")
+    for (what, text) in ways { Engines.way(s, what, text) }
+    let out = answer(s, "select 40 + 2")
+    Engines.close(s)
+    out
+}
+
+test "NET-01 every server is reached through each kind of proxy, by a name only the proxy knows" {
+    provide { Engines } {
+        for (kind, target) in [(0u32, PG), (3u32, MY), (4u32, CH)] {
+            let plain = "$target sslmode='disable'"
+            for proxy in ["socks5://127.0.0.1:56511", "http://127.0.0.1:56513", "socks5h://localhost:56511"] { assert once(kind, plain, "", [(0u32, proxy.clone())]) == "42" }
+            for proxy in ["socks5://ana@127.0.0.1:56512", "http://ana@127.0.0.1:56514"] {
+                assert once(kind, plain, "", [(0u32, proxy.clone()), (3u32, "p:w/1")]) == "42"
+                assert once(kind, plain, "", [(0u32, proxy.clone()), (3u32, "wrong")]) == "proxy: The proxy does not know this user and password."
+            }
+        }
+        // Somebody who is connected does not make a wrong password right.
+        let open = Engines.open(0, "$PG sslmode='disable'", "lab-only", "", "", "")
+        Engines.way(open, 0, "socks5://ana@127.0.0.1:56512")
+        Engines.way(open, 3, "p:w/1")
+        assert answer(open, "select 1") == "1"
+        assert once(0, "$PG sslmode='disable'", "", [(0u32, "socks5://ana@127.0.0.1:56512"), (3u32, "wrong")]) == "proxy: The proxy does not know this user and password."
+        assert once(0, "$PG sslmode='disable'", "", [(0u32, "socks5://ana@127.0.0.1:56512"), (3u32, "p:w/1")]) == "42"
+        Engines.close(open)
+        // Two at once share the way, and a big answer comes through whole.
+        let a = Engines.open(0, "$PG sslmode='disable'", "lab-only", "", "", "")
+        let b = Engines.open(0, "$PG sslmode='disable'", "lab-only", "", "", "")
+        for s in [a, b] { Engines.way(s, 0, "socks5://127.0.0.1:56511") }
+        assert answer(a, "select length(repeat('blood', 3000000))") == "15000000"
+        assert answer(b, "select md5(repeat('blood', 3000000))") == answer(a, "select md5(repeat('blood', 3000000))")
+        assert answer(a, "select repeat('blood', 400000)").len() == 2_000_000
+        Engines.close(a)
+        assert answer(b, "select 7") == "7"
+        Engines.close(b)
+    }
+}
+
+test "NET-02 a proxy that does not work says why" {
+    provide { Engines } {
+        let plain = "$PG sslmode='disable'"
+        for (proxy, says) in [
+            ("socks5://127.0.0.1:56512", "The proxy wants a user and a password."),
+            ("http://127.0.0.1:56514", "The proxy wants a user and a password."),
+            ("socks5://127.0.0.1:1", "Could not connect to the proxy 127.0.0.1 on port 1. Connection refused."),
+            ("socks5://proxy.invalid:1080", "Could not find the proxy proxy.invalid."),
+            ("socks5://127.0.0.1:x", "The proxy is not written as"),
+            ("http://127.0.0.1:56511", "The proxy hung up. It may not be an HTTP proxy."),
+        ] {
+            let said = once(0, plain, "", [(0u32, proxy.clone())])
+            assert std.text.starts_with(said, "proxy: $says")
+        }
+        let nobody = "host='nobody.internal' port='5432' dbname='shop' user='postgres'"
+        assert once(0, nobody, "", [(0u32, "socks5://127.0.0.1:56511")]) == "proxy: The proxy could not connect to nobody.internal on port 5432. It cannot reach that server."
+        assert std.text.starts_with(once(0, nobody, "", [(0u32, "http://127.0.0.1:56513")]), "proxy: The proxy could not connect to nobody.internal on port 5432. It answered 502")
+    }
+}
+
+test "NET-03 a command makes the tunnel, however much it talks" {
+    provide { Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let line = "python3 \"$$BLOODQL_LAB_TOOLS/proxies.py\" forward {port} {host} {server_port}"
+        for (kind, target) in [(0u32, PG), (3u32, MY), (4u32, CH)] {
+            let s = Engines.open(kind, "$target sslmode='disable'", "lab-only", "", "", "")
+            Engines.way(s, 1, line)
+            assert answer(s, "select 40 + 2") == "42"
+            // It has written more than a pipe holds by now.
+            std.sys.Clock.sleep(std.time.millis(400))
+            assert answer(s, "select 40 + 3") == "43"
+            Engines.close(s)
+        }
+        let plain = "$PG sslmode='disable'"
+        assert once(0, plain, "", [(1u32, "echo it broke >&2; exit 3 # {port}")]) == "proxy: The proxy command ended before the tunnel was there. it broke"
+        assert std.text.contains(once(0, plain, "", [(1u32, "no-such-program-here {port}")]), "not found")
+        let sly = "host='x; touch /tmp/x' port='5432' dbname='shop' user='postgres'"
+        assert std.text.contains(once(0, sly, "", [(1u32, line.clone())]), "cannot go into a command")
+    }
+}
+
+test "NET-04 the password of a proxy and the phrase of a key come from the keyring, or from what was just saved" {
+    provide { Engines } {
+        let plain = "$PG sslmode='disable'"
+        let proxy = "socks5://ana@127.0.0.1:56512"
+        let ring = Engines.open(Kind.Keyring.number(), "ways-a#proxy", "", "", "", "")
+        assert run(ring, 1, .Plain, 0, [Statement { sql: "save", values: [.Some("p:w/1")] }])
+        Engines.free(wait().handle)
+        Engines.close(ring)
+        assert once(0, plain, "ways-a", [(0u32, proxy.clone())]) == "42"
+        Engines.keep_secret("ways-b#proxy", "p:w/1")
+        assert once(0, plain, "ways-b", [(0u32, proxy.clone())]) == "42"
+        Engines.keep_secret("ways-b#proxy", "")
+        assert once(0, plain, "ways-b", [(0u32, proxy.clone())]) == "proxy: The proxy does not know this user and password."
+    }
+}
+
+test "NET-05 a locked client key opens with its passphrase" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv } {
+        let home = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+        for (kind, place) in [(0u32, "port='56419' dbname='shop' user='postgres'"), (3u32, "port='56490' dbname='shop' user='root'")] {
+            let target = "host='127.0.0.1' $place sslmode='require' sslcert='$home/client.crt' sslkey='$home/client.key'"
+            assert once(kind, target, "", [(4u32, "lab phrase")]) == "42"
+            assert once(kind, target, "", [(4u32, "wrong")]) == "key: This is not the passphrase of the client key."
+            assert once(kind, target, "", []) == "key: The client key is locked with a passphrase. Type it on the Encryption page of this connection."
+        }
+        let gone = "host='127.0.0.1' port='56419' dbname='shop' user='postgres' sslmode='require' sslcert='$home/client.crt' sslkey='$home/none.key'"
+        assert once(0, gone, "", []) == "key: The client key $home/none.key could not be read."
+    }
+}
+
+test "NET-06 the certificate may have another name than the host, and shows whom it is from" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv } {
+        let ca = "sslmode='verify-full' sslrootcert='${std.sys.Env.var_non_empty("BLOODQL_LAB_CERTIFICATES") ?? ""}/ca.crt'"
+        for (kind, place) in [(0u32, "port='56419' dbname='shop' user='postgres'"), (3u32, "port='56490' dbname='shop' user='root'")] {
+            // Reached directly, and by a name that is not on the certificate.
+            let near = "host='127.0.0.1' $place $ca"
+            assert once(kind, near, "", []) == "42"
+            assert once(kind, near, "", [(2u32, "localhost")]) == "42"
+            assert once(kind, near, "", [(2u32, "db.example.com")]) != "42"
+            let far = "host='db.internal' $place $ca"
+            assert once(kind, far, "", [(0u32, "socks5://127.0.0.1:56511")]) != "42"
+            assert once(kind, far, "", [(0u32, "socks5://127.0.0.1:56511"), (2u32, "localhost")]) == "42"
+            let s = Engines.open(kind, near, "lab-only", "", "", "")
+            assert answer(s, "select 42") == "42"
+            let .Some(p) = papers(s) else { assert false; return }
+            assert std.text.starts_with(p.secured, "TLSv1.") && p.who == "good" && p.by == "BloodQL lab ca" && p.ends > 1_900_000_000
+            Engines.close(s)
+        }
+        let plain = Engines.open(0, "host='127.0.0.1' port='56419' dbname='shop' user='postgres' sslmode='disable'", "lab-only", "", "", "")
+        assert answer(plain, "select 42") == "42"
+        assert papers(plain) is .None
+        Engines.close(plain)
+        let home = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+        assert Engines.certificate_ends("$home/client.crt") > 0
+        assert Engines.certificate_ends("$home/client.key") == 0
+    }
+}
+
+test "NET-09 a backup goes through the proxy and opens the locked key" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs } {
+        let home = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""
+        let s = Engines.open(0, "host='db.internal' port='56414' dbname='shop' user='postgres' sslmode='require' sslcert='$home/client.crt' sslkey='$home/client.key'", "lab-only", "", "", "")
+        Engines.way(s, 0, "http://ana@127.0.0.1:56514")
+        Engines.way(s, 3, "p:w/1")
+        Engines.way(s, 4, "lab phrase")
+        let path = "$home/shop.sql"
+        assert backup(s, 5, bloodql.backup.save(bloodql.backup.Plan { kind: .Postgres, database: "shop", path: path.clone(), plain: true, what: .Structure }))
+        let r = wait()
+        assert r.failure.message == ""
+        assert r.status == .Ok
+        Engines.free(r.handle)
+        Engines.close(s)
+        assert std.text.contains(std.sys.Fs.read_text(path) catch { _ => "" }, "CREATE TABLE public.orders")
+        // The programs of MySQL cannot be told a passphrase, so this says so at once.
+        let m = Engines.open(3, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='require' sslcert='$home/client.crt' sslkey='$home/client.key'", "lab-only", "", "", "")
+        Engines.way(m, 4, "lab phrase")
+        assert backup(m, 6, bloodql.backup.save(bloodql.backup.Plan { kind: .MySql, database: "shop", path }))
+        let n = wait()
+        assert std.text.starts_with(n.failure.message, "The programs of MySQL cannot open a client key with a passphrase.")
+        Engines.free(n.handle)
+        Engines.close(m)
+    }
+}

@@ -1,7 +1,9 @@
 // Passwords live in the system's own keyring. On a Mac that is the login Keychain, reached through security, and on Linux
 // it is the Secret Service, reached through secret-tool. The password is never in an argument.
+#include "begin.h"
 #include "engine.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -179,8 +181,17 @@ static void ring_run(Session *s, Request *q, Result *r) {
         // Another connection to the same server gets the same password. Without one there is nothing to do.
         char *kept = st->params ? keyring_read(st->values[0]) : NULL;
         if (kept && *kept && !keyring_save(s->target, kept)) result_fail(r, BQL_ERROR, "The system keyring did not take the password.");
-        for (volatile char *p = kept; p && *p; p++) *p = 0;
-        free(kept);
+        secret_wipe(kept);
+        // So do the SSH server, the proxy and the client key on the way there.
+        static const char *const marks[] = { "#ssh", "#proxy", "#key" };
+        for (int i = 0; i < 3 && st->params; i++) {
+            char from[400], to[400];
+            snprintf(from, sizeof from, "%.300s%s", st->values[0], marks[i]);
+            snprintf(to, sizeof to, "%.300s%s", s->target, marks[i]);
+            char *more = keyring_read(from);
+            if (more && *more) keyring_save(to, more);
+            secret_wipe(more);
+        }
         return;
     }
     bool ok = strcmp(st->sql, "save") == 0 ? st->params && keyring_save(s->target, st->values[0]) : keyring_delete(s->target);

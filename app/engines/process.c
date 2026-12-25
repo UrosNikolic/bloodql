@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,8 +78,8 @@ int run_program(const char *const *args, const char *input, char **output) {
 static void start_guard(Program *p) {
     int life[2];
     char number[24];
-    snprintf(number, sizeof number, "%ld", (long)p->pid);
-    const char *args[] = { "/bin/sh", "-c", "read -r done || kill \"$1\"", "bloodql-guard", number, NULL };
+    snprintf(number, sizeof number, "%s%ld", p->group ? "-" : "", (long)p->pid);
+    const char *args[] = { "/bin/sh", "-c", "read -r done || kill -- \"$1\"", "bloodql-guard", number, NULL };
     private_pipe(life);
     posix_spawn_file_actions_t act;
     posix_spawn_file_actions_init(&act);
@@ -98,8 +99,8 @@ static void start_guard(Program *p) {
 
 Program start_program(const char *const *args) { return start_tool(args, environ, NULL, -1); }
 
-Program start_tool(const char *const *args, char *const *env, const char *told, int out) {
-    Program p = { -1, -1, -1, -1 };
+static Program start_any(const char *const *args, char *const *env, const char *told, int out, bool group) {
+    Program p = { -1, -1, -1, -1, group };
     int err[2], tell[2] = { -1, -1 };
     pthread_mutex_lock(&starting);
     private_pipe(err);
@@ -112,7 +113,11 @@ Program start_tool(const char *const *args, char *const *env, const char *told, 
     // The copy has another number than the pipe has here, or it would be closed with it.
     if (told && tell[0] != 3) posix_spawn_file_actions_adddup2(&act, tell[0], 3);
     if (told && tell[0] == 3) fcntl(3, F_SETFD, 0);
-    if (posix_spawnp(&p.pid, args[0], &act, NULL, (char *const *)args, env) != 0) p.pid = -1;
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    if (group) posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    if (posix_spawnp(&p.pid, args[0], &act, &attr, (char *const *)args, env) != 0) p.pid = -1;
+    posix_spawnattr_destroy(&attr);
     if (p.pid > 0) start_guard(&p);
     pthread_mutex_unlock(&starting);
     posix_spawn_file_actions_destroy(&act);
@@ -125,6 +130,34 @@ Program start_tool(const char *const *args, char *const *env, const char *told, 
         close(tell[1]);
     }
     return p;
+}
+
+Program start_tool(const char *const *args, char *const *env, const char *told, int out) { return start_any(args, env, told, out, false); }
+
+Program start_line(const char *line) {
+    const char *shell = getenv("SHELL");
+    if (!shell || *shell != '/' || access(shell, X_OK) != 0) shell = "/bin/sh";
+    const char *args[] = { shell, "-lc", line, NULL };
+    return start_any(args, environ, NULL, -1, true);
+}
+
+static void *listen_to(void *arg) {
+    char more[4096];
+    int fd = (int)(intptr_t)arg;
+    for (ssize_t n = 1; n > 0 || (n < 0 && errno == EINTR); ) n = read(fd, more, sizeof more);
+    close(fd);
+    return NULL;
+}
+
+void hush_program(Program *p) {
+    pthread_t thread;
+    pthread_attr_t attr;
+    if (p->errors < 0) return;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 64u << 10);
+    if (pthread_create(&thread, &attr, listen_to, (void *)(intptr_t)p->errors) == 0) p->errors = -1;
+    pthread_attr_destroy(&attr);
 }
 
 int program_code(Program *p) {
@@ -141,8 +174,13 @@ static void collect(pid_t pid) {
 
 void end_program(Program *p) {
     if (p->pid > 0) {
-        kill(p->pid, SIGTERM);
-        collect(p->pid);
+        kill(p->group ? -p->pid : p->pid, SIGTERM);
+        // A program of somebody else may not listen.
+        for (int i = 0; p->group && i < 100 && waitpid(p->pid, NULL, WNOHANG) == 0; i++) {
+            if (i == 99) kill(-p->pid, SIGKILL);
+            usleep(20000);
+        }
+        if (!p->group || waitpid(p->pid, NULL, WNOHANG) == 0) collect(p->pid);
     }
     if (p->guard > 0) {
         // Only now, when the program is gone. Its number cannot have gone to another one before this.

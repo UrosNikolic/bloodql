@@ -1279,6 +1279,148 @@ def connection_form(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using the form", run.alive())
 
 
+def share_page(display, mouse, system, env):
+    """Every connection goes to a file from the list, and comes back from it after they were removed."""
+    import tomllib
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "connections.toml")
+
+    def look(name):
+        mouse.move(700, 20)
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+
+    def click(x, y, wait=0.5):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def saved():
+        with open(file, "rb") as f:
+            return {one["name"]: one for one in tomllib.load(f).get("connection", [])}
+
+    with open(file, "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "Shop"\nengine = "postgres"\nlabel = "production"\nchanges = "never"\nagents = "read"\nhost = "db.example.com"\nport = "5432"\ndatabase = "shop"\nuser = "ana"\nencryption = "full"\npassword_from = "op read hidden"\nfolder = "Work"\n')
+        f.write('\n[[connection]]\nid = "b"\nname = "Events"\nengine = "clickhouse"\nlabel = "local"\nchanges = "allow"\nhost = "localhost"\nport = "8123"\nuser = "default"\nencryption = "off"\nbegins_with = "set max_threads = 2"\n')
+    before = saved()
+    os.makedirs(f"{home}/person")
+    display.env["HOME"] = f"{home}/person"
+    with Run(display, "--empty") as run:
+        time.sleep(0.9)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", "Add a data"], env=display.env, check=True)
+        display.keys("Return")
+        time.sleep(0.6)
+        look("share-list")
+        click(980, 314, 0.8)
+        look("share-saved")
+        out = os.path.join(home, "exports", "Connections.toml")
+        text = open(out).read() if os.path.exists(out) else ""
+        confirm("CONN-30", "The file has every connection and no command", "db.example.com" in text and "localhost" in text and "op read" not in text and "agents = \"read\"" not in text, text)
+        # Somebody else has none of them.
+        with open(file, "w") as f:
+            f.write("")
+        time.sleep(1.2)
+        look("share-none")
+        click(616, 517, 1.0)
+        subprocess.run(["wtype", "-s", "150", "--", out], env=display.env, check=True)
+        time.sleep(0.4)
+        display.keys("Return")
+        time.sleep(0.7)
+        look("share-found")
+        click(411, 429)
+        look("share-ticked")
+        display.keys("Return")
+        time.sleep(0.9)
+        look("share-back")
+        now = saved()
+        same = all(now.get(n, {}).get(k) == before[n].get(k) for n in before for k in ("engine", "label", "changes", "host", "port", "user", "encryption", "folder", "begins_with", "stop_after"))
+        confirm("CONN-30", "Both come back as they were, and agents may do nothing", set(now) == set(before) and same and all(one["agents"] == "off" for one in now.values()), now)
+        confirm("CONN-30", "The app is still running", run.alive())
+
+
+def network_page(display, mouse, system, env):
+    """A proxy with a password and a certificate with another name, typed in the form, tested, saved and used."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab
+    import proxies
+
+    def look(name):
+        mouse.move(700, 20)
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def click(x, y, wait=0.4):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    def test(name):
+        click(505, 642, 1.5)
+        return look(name)
+
+    # The colours of a cross and of a check are in the row with the steps, below the buttons.
+    def steps(picture):
+        return picture.area(440, 688, 800, 706)
+
+    proxies.start()
+    home = display.env["BLOODQL_HOME"]
+    file = os.path.join(home, "connections.toml")
+    os.makedirs(home, exist_ok=True)
+    with open(file, "w") as f:
+        f.write(f'[[connection]]\nid = "p"\nname = "shop"\nengine = "postgres"\nlabel = "local"\nchanges = "allow"\nhost = "db.internal"\nport = "56419"\ndatabase = "shop"\nuser = "postgres"\nencryption = "full"\nca = "{lab.CERTIFICATES}/ca.crt"\nbegins_with = "set application_name = \'through\'"\n')
+    with Run(display, "--empty") as run:
+        time.sleep(0.9)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.4)
+        write("Add a data")
+        display.keys("Return")
+        time.sleep(0.5)
+        click(964, 399)
+        click(534, 313)
+        still = look("network-directly")
+        nowhere = test("network-nowhere")
+        # The buttons stay where they were, so a second press lands on the same one.
+        confirm("NET-08", "The buttons stay in their place while a test says how it went", nowhere.area(440, 620, 1000, 665) == still.area(440, 620, 1000, 665))
+        click(873, 377)
+        click(720, 459)
+        write("socks5://ana@127.0.0.1:56512")
+        closed = test("network-no-password")
+        click(720, 532)
+        write(proxies.PASSWORD)
+        named = test("network-name")
+        click(620, 313)
+        click(880, 451)
+        write("localhost")
+        asks = test("network-sign-in")
+        click(485, 313)
+        click(860, 546)
+        write(lab.PASSWORD)
+        good = test("network-good")
+        seen = [steps(one) for one in (nowhere, closed, named, asks, good)]
+        confirm("NET-08", "Every test stops one step later until all of them pass", all(a != b for a, b in zip(seen, seen[1:])))
+        display.keys("Return")
+        time.sleep(0.6)
+        look("network-saved")
+        mouse.click(860, 523)
+        time.sleep(1.6)
+        look("network-open")
+        here = int(lab.psql("pg19", "-tAc", "select count(*) from pg_stat_activity where application_name = 'through'").stdout.strip())
+        confirm("NET-08", "It opens through the proxy with what was typed", here >= 1, here)
+        with open(file) as f:
+            text = f.read()
+        confirm("NET-08", "No password is in the file", proxies.PASSWORD not in text and lab.PASSWORD not in text and 'proxy = "socks5://ana@127.0.0.1:56512"' in text and 'server_name = "localhost"' in text, text)
+        confirm("NET-08", "The app is still running", run.alive())
+
+
 def session_page(display, mouse, system, env):
     """A password from a command, SQL after connecting and limits, typed on the Session page and used."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -1310,7 +1452,7 @@ def session_page(display, mouse, system, env):
         display.keys("Return")
         time.sleep(0.5)
         click(964, 399)
-        click(661, 313)
+        click(693, 313)
 
     def here(more=""):
         return int(lab.psql("pg19", "-tAc", f"select count(*) from pg_stat_activity where application_name = 'begun' {more}").stdout.strip())
@@ -1331,7 +1473,7 @@ def session_page(display, mouse, system, env):
         click(829, 549)
         click(977, 593)
         look("session-page")
-        click(462, 294)
+        click(462, 288)
         look("session-server")
         click(662, 288)
         display.keys("Return")
@@ -6567,6 +6709,8 @@ def main():
         (None, row_editing),
         (None, connection_form),
         (None, session_page),
+        (None, network_page),
+        (None, share_page),
         (None, ask_for_a_password),
         (None, reading_through_rules),
         (None, mysql_in_the_window),

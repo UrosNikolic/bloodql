@@ -518,6 +518,12 @@ static void *session_main(void *arg) {
     free(s->hides);
     free(s->ssh);
     free(s->ssh_key);
+    free(s->proxy);
+    free(s->proxy_command);
+    free(s->server_name);
+    secret_wipe(s->proxy_password);
+    secret_wipe(s->key_password);
+    free(s->papers);
     free(s->asks);
     if (s->start) free_request(s->start);
     free(s->said.data);
@@ -527,7 +533,7 @@ static void *session_main(void *arg) {
     return NULL;
 }
 
-static char *copy_bytes(const uint8_t *data, size_t len) {
+char *copy_bytes(const uint8_t *data, size_t len) {
     char *out = must(malloc(len + 1));
     if (len) memcpy(out, data, len);
     out[len] = 0;
@@ -724,6 +730,38 @@ void bql_password_from(uint64_t id, const uint8_t *command, size_t len) {
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&all);
+}
+
+// More about the way there, which has to be said before the first request. `what` is 0 for a proxy, 1 for a program that
+// makes a tunnel, 2 for the name on the certificate, 3 for the password of the proxy and 4 for the one of the client key.
+void bql_way(uint64_t id, uint32_t what, const uint8_t *text, size_t len) {
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s && len) {
+        pthread_mutex_lock(&s->lock);
+        char **to = what == 0 ? &s->proxy : what == 1 ? &s->proxy_command : what == 2 ? &s->server_name : what == 3 ? &s->proxy_password : &s->key_password;
+        if (!*to) *to = copy_bytes(text, len);
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+}
+
+// How the server of a session showed itself, as the kind of encryption, whom the certificate is for, who signed it and
+// when it ends in seconds since 1970, each on a line. Nothing without encryption.
+int64_t bql_papers(uint64_t id, uint8_t *out, size_t cap) {
+    int64_t n = 0;
+    pthread_mutex_lock(&all);
+    Session *s = find(id);
+    if (s) {
+        pthread_mutex_lock(&s->lock);
+        if (s->papers) {
+            n = (int64_t)strlen(s->papers);
+            if ((size_t)n <= cap) memcpy(out, s->papers, (size_t)n);
+        }
+        pthread_mutex_unlock(&s->lock);
+    }
+    pthread_mutex_unlock(&all);
+    return n;
 }
 
 // Hides personal data in everything that is asked for from now on, or shows it when `on` is 0. With 2 it stays hidden

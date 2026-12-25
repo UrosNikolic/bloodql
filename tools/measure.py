@@ -1348,6 +1348,83 @@ def share_page(display, mouse, system, env):
         confirm("CONN-30", "The app is still running", run.alive())
 
 
+def far_page(display, mouse, system, env):
+    """A SQLite file on another computer is set up in the form, tested, opened and changed."""
+    import sqlite3
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import private
+
+    def look(name):
+        mouse.move(700, 20)
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.25)
+
+    def click(x, y, wait=0.4):
+        mouse.click(x, y)
+        time.sleep(wait)
+
+    home = display.env["BLOODQL_HOME"]
+    file = os.path.join(home, "connections.toml")
+    os.makedirs(home, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as there:
+        os.chmod(there, 0o700)
+        path = f"{there}/shop.db"
+        db = sqlite3.connect(path)
+        db.executescript("create table customers (id integer primary key, name text, city text); insert into customers values (1, 'Mara', 'Lisbon'), (2, 'Ivo', 'Zagreb');")
+        db.commit()
+        with open(file, "w") as f:
+            f.write(f'[[connection]]\nid = "f"\nname = "Shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nfile = "{path}"\n')
+        with private.ssh_server(there):
+            display.env.update(HOME=home, PATH=f"{there}/bin:{display.env['PATH']}")
+            with Run(display, "--empty") as run:
+                time.sleep(0.9)
+                subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+                time.sleep(0.4)
+                write("Add a data")
+                display.keys("Return")
+                time.sleep(0.5)
+                click(964, 399)
+                near = look("far-near")
+                click(930, 451)
+                click(540, 511)
+                write("lab")
+                look("far-form")
+                click(505, 658, 1.8)
+                look("far-tested")
+                click(971, 658, 0.8)
+                with open(file) as f:
+                    kept = f.read()
+                confirm("FAR-08", "The computer is kept with the file", 'ssh = "lab"' in kept and f'file = "{path}"' in kept, kept)
+                display.keys("Escape")
+                time.sleep(0.4)
+                click(870, 523, 2.0)
+                look("far-open")
+                confirm("FAR-08", "The app reaches the file through ssh", private.running(f"ssh -F {there}/config"))
+                # Enter edits the cell under the cursor.
+                click(712, 143)
+                display.keys("Return")
+                time.sleep(0.3)
+                subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+                write("Bruna")
+                display.keys("Return")
+                time.sleep(0.4)
+                subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "s", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+                time.sleep(0.8)
+                look("far-edit")
+                click(1028, 526, 1.2)
+                look("far-saved")
+                names = db.execute("select name, city from customers order by id").fetchall()
+                confirm("FAR-08", "What is changed in the window is changed over there", names == [("Mara", "Bruna"), ("Ivo", "Zagreb")], names)
+                confirm("FAR-08", "The app still runs", run.alive())
+        db.close()
+
+
 def network_page(display, mouse, system, env):
     """A proxy with a password and a certificate with another name, typed in the form, tested, saved and used."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -6765,6 +6842,7 @@ def main():
         (None, connection_form),
         (None, session_page),
         (None, network_page),
+        (None, far_page),
         (None, share_page),
         (None, ask_for_a_password),
         (None, reading_through_rules),

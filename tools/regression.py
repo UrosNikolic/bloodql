@@ -159,16 +159,17 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py", "trust")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
-    # This one drops and makes again what others look at in the same databases, so it runs on its own.
-    alone = "app/objects_tests.blood"
+    # The first counts everything in a database where others make their own tables for a moment. The second drops and makes
+    # again what others look at. Both run by themselves, after the rest.
+    alone = ["app/catalog_tests.blood", "app/objects_tests.blood"]
     # The compiler also runs NAME_tests.blood with NAME.blood. Both at once would make the same databases twice.
     pairs = {}
     for path in files:
-        if path != alone:
+        if path not in alone:
             pairs.setdefault(path.replace("_tests.blood", ".blood"), []).append(path)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         done = [one for both in pool.map(lambda both: [test(path) for path in both], pairs.values()) for one in both]
-        done.append(test(alone))
+        done += [test(path) for path in alone]
         for path, ran in done:
             log = lab.stderr + ran.stdout + ran.stderr
             with open(os.path.join(ROOT, path)) as f:

@@ -172,3 +172,87 @@ test "FAR-06 what stands in the way is said in words" {
         }
     }
 }
+
+/// How long something took, in milliseconds.
+priv fn since(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1_000_000 }
+
+test "FAR-09 a line of 80 ms there and back is hardly felt" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live, std.sys.Stdio = std.sys.SystemStdio } {
+        let file = "${home_here()}/slow.db"
+        let took: Vec<str> = []
+        let from = std.sys.Clock.now()
+        let far = Engines.open(1, file, "", "", "slow", "")
+        assert std.text.contains(all_of(far, "select 1"), "1|")
+        took.push("sign in ${since(from)}")
+        // A second session goes over the same line, so nobody signs in again.
+        from = std.sys.Clock.now()
+        let second = Engines.open(1, file, "", "", "slow", "")
+        assert std.text.contains(all_of(second, "select 1"), "1|")
+        let again = since(from)
+        took.push("second session $again")
+        Engines.close(second)
+        from = std.sys.Clock.now()
+        assert std.text.contains(all_of(far, "select * from orders limit 1000"), "order 1000|")
+        let page = since(from)
+        took.push("a page $page")
+        from = std.sys.Clock.now()
+        assert change(far, .Whole, [Statement.of("update orders set name = 'x' where id = 5")]) == "ok 1"
+        let small = since(from)
+        took.push("a change $small")
+        from = std.sys.Clock.now()
+        let how = bloodql.intake.How { path: "${home_here()}/many.csv" }
+        assert bloodql.intake.look(5, how, .Sqlite)
+        let seen = wait()
+        let l = bloodql.intake.looked(how, seen)
+        Engines.free(seen.handle)
+        assert bloodql.intake.start(far, 6, .Sqlite, l, bloodql.intake.Table { name: "many" }, bloodql.intake.new_goes(.Sqlite, l), .Some(0), true, false, bloodql.intake.Same {})
+        let done = wait()
+        assert done.failure.message == ""
+        Engines.free(done.handle)
+        let rows = since(from)
+        took.push("50,000 rows $rows")
+        assert std.text.contains(all_of(far, "select count(*), sum(id) from many"), "50000|1250025000|")
+        from = std.sys.Clock.now()
+        assert bloodql.intake.run_script(far, 7, bloodql.intake.How { path: "${home_here()}/many.sql", form: 5 }, false)
+        let ran = wait()
+        assert ran.failure.message == ""
+        Engines.free(ran.handle)
+        let script = since(from)
+        took.push("1,000 statements $script")
+        assert std.text.contains(all_of(far, "select count(*) from said"), "999|")
+        std.sys.Stdio.eprintln("FAR-09 took ${std.text.join(took, ", ")}")
+        Engines.close(far)
+        assert again < 600
+        assert page < 600
+        assert small < 900
+        assert rows < 6000
+        assert script < 6000
+    }
+}
+
+test "FAR-10 a script ends the same way there as here, also when parts of it fail" {
+    provide { Engines, std.sys.Env = std.sys.SystemEnv } {
+        for name in ["good", "bad"] {
+            for skip in [false, true] {
+                let ends: Vec<str> = []
+                for (where, over) in [("here", ""), ("there", "lab")] {
+                    let s = Engines.open(1, "${home_here()}/$name-${if skip { "go" } else { "stop" }}-$where.db", "", "", over, "")
+                    // Whatever was read before must not keep the script from writing.
+                    assert std.text.contains(all_of(s, "select 1"), "1|")
+                    assert bloodql.intake.run_script(s, 3, bloodql.intake.How { path: "${home_here()}/$name.sql", form: 5 }, skip)
+                    let r = wait()
+                    let end = "${r.status} ${r.failure.message} ${r.failure.code} ${r.affected} ${r.rows}\n"
+                    for y in 0..r.rows { for x in 0..r.columns.len() { end.push("${cell(r.handle, y, x) ?? "null"}|") }; end.push("\n") }
+                    Engines.free(r.handle)
+                    end.push(all_of(s, "select name, sql from sqlite_master order by name"))
+                    if name == "good" || skip { end.push(all_of(s, "select * from a")) }
+                    ends.push(move end)
+                    Engines.close(s)
+                }
+                assert ends[0] == ends[1]
+                assert ends[0].len() > 60
+                if name == "bad" && skip { assert std.text.contains(ends[0], "4|insert into a values (1)|UNIQUE") && std.text.contains(ends[0], "8|selec 1|") }
+            }
+        }
+    }
+}

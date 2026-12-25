@@ -78,6 +78,7 @@ def ssh_server(home):
                   f"Host bloodql-locked\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/locked\n"
                   f"Host bloodql-new\n HostName 127.0.0.1\n Port {port}\n HostKeyAlias new.example.com\n"
                   f"Host lab breaks\n HostName 127.0.0.1\n Port {port}\n"
+                  f"Host slow\n HostName 127.0.0.1\n Port {port}\n ProxyCommand python3 {ROOT}/tools/slow_line.py %h %p 40\n"
                   f"Host bare\n HostName 127.0.0.1\n Port {port}\n IdentityFile {home}/bare\n"
                   f"Host * !bloodql-locked !bare\n IdentityFile {home}/person\n"
                   f"Host *\n IdentitiesOnly yes\n IdentityAgent none\n StrictHostKeyChecking ask\n UserKnownHostsFile {home}/known\n GlobalKnownHostsFile none\n",
@@ -141,6 +142,25 @@ def far(home):
     for name, sql in make.items():
         with contextlib.closing(sqlite3.connect(f"{home}/{name}")) as db:
             db.executescript(sql)
+    with contextlib.closing(sqlite3.connect(f"{home}/slow.db")) as db:
+        db.executescript(make["shop.db"])
+    with open(f"{home}/many.csv", "w") as f:
+        f.write("id,name,price\n" + "".join(f"{i},order {i},{i * 1.25}\n" for i in range(1, 50_001)))
+    with open(f"{home}/many.sql", "w") as f:
+        f.write("create table said (id integer primary key, v text);\n" + "".join(f"insert into said values ({i}, 'line {i}');\n" for i in range(1, 1000)))
+    scripts = {
+        # A PRAGMA only works before the transaction, and the trigger has a `;` of its own.
+        "good": "pragma foreign_keys = off;\nbegin;\ncreate table a (id integer primary key, b int references a);\ninsert into a values (1, 99);\n"
+                "create trigger t after insert on a begin update a set b = 1 where id = new.id; end;\ninsert into a values (2, 5);\nselect * from a;\ncommit;\n",
+        "bad": "create table a (id integer primary key);\ninsert into a values (1);\n\ninsert into a values (1);\ninsert into nowhere values (2);\n\\connect x\ninsert into a values (3);\nselec 1;\n"
+               + "".join(f"insert into a values ({i % 700});\n" for i in range(10, 1300)),
+    }
+    for name, words in scripts.items():
+        with open(f"{home}/{name}.sql", "w") as f:
+            f.write(words)
+        for where in ("here", "there"):
+            for skip in ("stop", "go"):
+                sqlite3.connect(f"{home}/{name}-{skip}-{where}.db").executescript("create table first (x);").close()
     with open(f"{home}/client.txt", "w") as f:
         f.write("These are words and no database. " * 40)
     over = threading.Event()

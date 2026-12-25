@@ -202,6 +202,8 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
 
 // ---- running it
 
+enum { TOGETHER = 500 };
+
 typedef struct {
     Session *s;
     Request *q;
@@ -212,6 +214,11 @@ typedef struct {
     uint64_t done, bads, failed, tables;
     Buf list;
     bool dead;
+    // Statements that wait to travel together, and the lines they are on.
+    bool far;
+    Buf group;
+    uint64_t lines[TOGETHER];
+    uint32_t waits;
 } Run;
 
 static bool raw_run(Run *u, const char *sql) {
@@ -274,6 +281,32 @@ static bool turns_off_unknown(Run *u, const char *sql) {
     return unknown;
 }
 
+static void went_well(Run *u, const char *sql) {
+    u->done++;
+    if (u->engine != 'p' && is_word(sql, "create")) { const char *p = sql + 6; while (isspace((unsigned char)*p)) p++; u->tables += is_word(p, "table"); }
+}
+
+// Sends what waits. After one that failed and may be left out, the others go on.
+static bool send_group(Run *u) {
+    const char *p = u->group.data;
+    uint32_t at = 0;
+    bool ok = true;
+    while (ok && at < u->waits) {
+        uint32_t done = 0;
+        bool all = u->s->engine->loader->together(u->s, p, u->waits - at, &done, u->r);
+        for (uint32_t i = 0; i < done; i++) { went_well(u, p); p += strlen(p) + 1; }
+        at += done;
+        if (all) break;
+        if (at == u->waits) { ok = false; break; }
+        size_t n = strlen(p);
+        ok = failed(u, p, n, u->lines[at++]);
+        p += n + 1;
+    }
+    u->waits = 0;
+    u->group.len = 0;
+    return ok;
+}
+
 static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
     Run *u = c->arg;
     Session *s = u->s;
@@ -282,6 +315,7 @@ static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
     if (*sql == '\\') {
         static const char *const fine[] = { "\\restrict", "\\unrestrict", "\\encoding", "\\echo", "\\pset", "\\timing", "\\set", "\\unset", "\\qecho" };
         for (size_t i = 0; i < sizeof fine / sizeof *fine; i++) if (!strncmp(sql, fine[i], strlen(fine[i]))) return true;
+        if (u->waits && !send_group(u)) return false;
         result_fail(u->r, BQL_ERROR, "This line is a command for psql, and not SQL.");
         return failed(u, sql, n, line);
     }
@@ -292,6 +326,8 @@ static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
         // It all stays one transaction, also where the file has its own. SQLite only listens to a PRAGMA outside of one.
         if (is_word(sql, "begin") || is_word(sql, "commit") || is_word(sql, "start transaction") || (is_word(sql, "end") && n < 20)) return true;
         if (!u->open && !(u->engine == 's' && is_word(sql, "pragma"))) {
+            // A PRAGMA that waits has to be there before this begins.
+            if (u->waits && !send_group(u)) return false;
             if (!raw_run(u, u->engine == 's' ? "BEGIN IMMEDIATE" : "BEGIN")) return false;
             u->open = true;
         }
@@ -311,9 +347,13 @@ static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
         c->first = line;
         return true;
     }
+    if (u->far) {
+        buf_add(&u->group, sql, strlen(sql) + 1);
+        u->lines[u->waits++] = line;
+        return u->waits < TOGETHER && u->group.len < 1 << 20 ? true : send_group(u);
+    }
     if (!raw_run(u, sql)) return failed(u, sql, n, line);
-    u->done++;
-    if (u->engine != 'p' && is_word(sql, "create")) { const char *p = sql + 6; while (isspace((unsigned char)*p)) p++; u->tables += is_word(p, "table"); }
+    went_well(u, sql);
     return true;
 }
 
@@ -331,13 +371,18 @@ void script_run(Session *s, Request *q, Result *r) {
     if (s->open) { result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first."); return; }
     Run u = { .s = s, .q = q, .r = r, .engine = s->engine == &pg_engine ? 'p' : s->engine == &sqlite_engine ? 's' : s->engine == &mysql_engine ? 'm' : 'c' };
     u.skip = q->list[0].values[6] && *q->list[0].values[6] == '1';
+    // Reading may have left it on.
+    if (u.engine == 's' && !raw_run(&u, "PRAGMA query_only = OFF")) return;
+    u.far = s->engine->loader->far && s->engine->loader->far(s);
     Source *src = source_from(&q->list[0]);
     Script c = { .engine = u.engine, .statement = one_statement, .data = some_rows, .arg = &u, .src = src };
     src->form = FORM_SQL;
     src->script = &c;
     src->seen = &s->seen_bytes;
     s->seen_rows = s->seen_bytes = 0;
-    bool read = source_read(src), ok = read && r->status == BQL_OK && !s->cancelled;
+    bool read = source_read(src);
+    if (u.waits && r->status == BQL_OK && !s->cancelled) read = send_group(&u) && read;
+    bool ok = read && r->status == BQL_OK && !s->cancelled;
     if (u.open) {
         char *why = r->error ? copy_text(r->error) : NULL;
         uint32_t status = r->status;
@@ -375,6 +420,7 @@ void script_run(Session *s, Request *q, Result *r) {
         for (const char *p = u.list.data, *end = p + u.list.len; p < end; p += strlen(p) + 1) result_value(r, p, strlen(p), false);
     }
     free(u.list.data);
+    free(u.group.data);
     free(r->command);
     r->command = copy_text("SCRIPT");
     source_free(src);

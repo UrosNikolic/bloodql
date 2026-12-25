@@ -92,6 +92,8 @@ static inline const char *lite_text(LiteStmt *st, int i, size_t *n) {
 // Many rows at once. The cells go along each row, `wide` of them, and `keys` says which ones find a row that is there.
 // Gives how many went in before one was refused, which is all of them when that is `rows`.
 uint32_t lite_many(Lite *db, LiteStmt *put, LiteStmt *known, LiteStmt *change, const LiteCell *cells, const bool *keys, uint32_t wide, uint32_t rows, uint64_t *fresh);
+// Many statements at once, each ending with a zero byte. Gives how many went well before one did not.
+uint32_t lite_together(Lite *db, const char *all, uint32_t count);
 // A copy of the whole database comes into the file `fd`, or that file goes into the database.
 bool lite_fetch(Session *s, Lite *db, int fd, Result *r);
 bool lite_send(Session *s, Lite *db, int fd, Result *r);

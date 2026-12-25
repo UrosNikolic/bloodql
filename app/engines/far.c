@@ -662,6 +662,22 @@ LiteCell lite_far_cell(LiteStmt *st, int i) {
 
 // ---- many rows, and whole files
 
+uint32_t lite_together(Lite *db, const char *all, uint32_t count) {
+    Seat *s = db->there;
+    Buf b = ask(s, 'Q');
+    put_number(&b, count);
+    for (uint32_t i = 0; i < count; i++) { size_t n = strlen(all); put_text(&b, all, n); all += n + 1; }
+    Answer a;
+    // Outside of a transaction each of them is saved by itself.
+    s->saving = s->free;
+    bool ok = call(s, &b, &a);
+    s->saving = false;
+    if (!ok) return 0;
+    uint32_t done = take_number(&a);
+    over(&a);
+    return done;
+}
+
 uint32_t lite_many(Lite *db, LiteStmt *stmt, LiteStmt *known, LiteStmt *change, const LiteCell *cells, const bool *keys, uint32_t wide, uint32_t rows, uint64_t *fresh) {
     Seat *s = db->there;
     Buf b = ask(s, 'M');

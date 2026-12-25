@@ -484,6 +484,15 @@ static bool sqlite_load_end(Session *s, Load *l, Result *r, bool keep) {
 
 static bool sqlite_statement(Session *s, Request *q, const Statement *st, Result *r) { return one(s->conn, q, st, r); }
 
-const Loader sqlite_loader = { 4 << 20, 50000, sqlite_load_begin, sqlite_load_send, sqlite_load_end, sqlite_statement, NULL };
+static bool sqlite_is_far(const Session *s) { return s->conn && ((Lite *)s->conn)->there; }
+
+static bool sqlite_together(Session *s, const char *all, uint32_t count, uint32_t *done, Result *r) {
+    *done = lite_together(s->conn, all, count);
+    if (*done == count && lite_errcode(s->conn) == SQLITE_OK) return true;
+    failure(s->conn, r);
+    return false;
+}
+
+const Loader sqlite_loader = { 4 << 20, 50000, sqlite_load_begin, sqlite_load_send, sqlite_load_end, sqlite_statement, NULL, sqlite_is_far, sqlite_together };
 
 const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel, .loader = &sqlite_loader };

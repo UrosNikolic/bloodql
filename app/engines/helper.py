@@ -297,6 +297,18 @@ class Seat(threading.Thread):
                 fresh += 1
         return self.state(OK) + struct.pack("<IQ", rows, fresh)
 
+    # Many statements of a script, one after another, until one of them fails.
+    def do_Q(self, r):
+        self.halt = False
+        count = r.take("I")
+        for i in range(count):
+            rc = lite.exec(self.db, r.bytes(), None, None, None)
+            if rc == OK and self.halt:
+                return self.state(9, "Stopped.") + struct.pack("<I", i + 1)
+            if rc != OK:
+                return self.state(rc) + struct.pack("<I", i)
+        return self.state(OK) + struct.pack("<I", count)
+
     # A copy of the whole database for a backup, in a file only this person can read. A few pages at a time, so others can
     # go on writing and the window can say how far it is.
     def do_B(self, r):

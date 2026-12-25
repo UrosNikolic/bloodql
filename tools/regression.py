@@ -69,7 +69,7 @@ def schedule_checks():
     built = run("bin/build")
     out = []
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33")]):
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/monkey.py", "MONKEY-01")]):
             told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
             log = built.stdout[-2000:] + ran.stdout + ran.stderr
             out += [(name, title, state == "pass", log) for name, state, title in told]
@@ -159,16 +159,17 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py", "trust")
         return path, run("sh", "-c", f". bin/env && blood test {path} --timeout=120")
 
-    # This one drops and makes again what others look at in the same databases, so it runs on its own.
-    alone = "app/objects_tests.blood"
+    # The first counts everything in a database where others make their own tables for a moment. The second drops and makes
+    # again what others look at. Both run by themselves, after the rest.
+    alone = ["app/catalog_tests.blood", "app/objects_tests.blood"]
     # The compiler also runs NAME_tests.blood with NAME.blood. Both at once would make the same databases twice.
     pairs = {}
     for path in files:
-        if path != alone:
+        if path not in alone:
             pairs.setdefault(path.replace("_tests.blood", ".blood"), []).append(path)
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         done = [one for both in pool.map(lambda both: [test(path) for path in both], pairs.values()) for one in both]
-        done.append(test(alone))
+        done += [test(path) for path in alone]
         for path, ran in done:
             log = lab.stderr + ran.stdout + ran.stderr
             with open(os.path.join(ROOT, path)) as f:

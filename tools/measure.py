@@ -3253,6 +3253,11 @@ def query_tabs(display, mouse, system, env):
         picture("tabs-low")
         display.resize(1440, 900)
         time.sleep(0.8)
+        # The suggestions are open while somebody goes to a shorter query, and back.
+        write(" from pg_class where relname > 'a' and relname > 'b' order by reln")
+        control("Tab", shift=True)
+        control("Tab")
+        confirm("TAB-07", "Going to a shorter query closes the suggestions", run.alive())
         kept = open(f"{home}/open.txt").read().splitlines()
         confirm("TAB-06", "Which queries are open is written down", len(kept) == 11 == len(queries()))
         confirm("RUN-01", "The app is still running after using tabs", run.alive())
@@ -3264,7 +3269,7 @@ def query_tabs(display, mouse, system, env):
         picture("tabs-again")
         first = copied()
         control("Tab")
-        confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first == "select 8" and copied().startswith("select"))
+        confirm("TAB-06", "The same tabs are open after a restart, and their text comes when they show", first.startswith("select 8 from pg_class") and copied().startswith("select"))
 
 
 def answers_and_fields(display, mouse, system, env):
@@ -7766,6 +7771,28 @@ def several_windows(display, mouse, system, env):
         time.sleep(0.8)
         confirm("WINDOW-04", "Somebody who wants the connections first gets them", names() == ["BloodQL"], names())
         look("windows-first")
+        # A long query leaves while a short one stays behind.
+        mouse.click(WIDTH, 525)
+        until(lambda: names() != ["BloodQL"])
+        time.sleep(0.5)
+        ctrl("2")
+        ctrl("t")
+        keys("select 1")
+        ctrl("t")
+        keys("select id\nfrom orders\nwhere id > 1\nand total > 2\norder by total")
+        look("windows-two")
+        mouse.move(300, 22)
+        time.sleep(0.2)
+        mouse.button(1)
+        for y in range(24, 330, 18):
+            mouse.move(300 + y // 2, y)
+            time.sleep(0.015)
+        time.sleep(0.2)
+        mouse.button(0)
+        until(lambda: len(windows()) == 2)
+        time.sleep(0.6)
+        look("windows-long")
+        confirm("WINDOW-10", "A long query leaves and the short one stays", app.poll() is None and len(windows()) == 2, (app.poll(), windows()))
     finally:
         if app.poll() is None:
             app.terminate()

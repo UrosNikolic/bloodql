@@ -15,6 +15,8 @@ typedef struct {
 typedef struct {
     Wire wire;
     int code;
+    // Reuse the connection only when the caller asked and the response ended cleanly.
+    bool keep, broken;
     // What is left of this piece of the answer, and of the whole answer when its length is known.
     bool pieces, sized, over;
     uint64_t left;

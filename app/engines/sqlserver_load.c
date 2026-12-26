@@ -15,6 +15,8 @@ enum { WHOLE, REAL, SHORT, LONG, BYTES, MANY_BYTES, EXACT, TRUTH, MOMENT };
 typedef struct {
     // One of the columns counts by itself, and these ones may be empty.
     bool numbered, *empty;
+    // The rows go through a table of their own first.
+    bool waits;
     Buf head, bulk, match;
 } Own;
 
@@ -29,6 +31,9 @@ static bool is_type(const char *type, const char *name) {
     return !strncasecmp(type, name, n) && (!type[n] || type[n] == '(' || type[n] == ' ');
 }
 
+// These come as text, and only a function of the server makes one that also knows its coordinate system.
+static bool is_shape(const Target *t) { return is_type(t->type, "geometry") || is_type(t->type, "geography"); }
+
 int sqlserver_form(const Target *t) {
     bool max = strcasestr(t->type, "(max)") != NULL;
     switch (t->kind) {
@@ -40,7 +45,7 @@ int sqlserver_form(const Target *t) {
         case KIND_DATE: case KIND_STAMP: return is_type(t->type, "time") ? SHORT : MOMENT;
         case KIND_BYTES: return max || is_type(t->type, "image") ? MANY_BYTES : BYTES;
         default: return max || is_type(t->type, "text") || is_type(t->type, "ntext") || is_type(t->type, "xml") || is_type(t->type, "json") ||
-            is_type(t->type, "geography") || is_type(t->type, "geometry") || t->length > 4000 ? LONG : SHORT;
+            is_shape(t) || t->length > 4000 ? LONG : SHORT;
     }
 }
 
@@ -153,7 +158,8 @@ void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n) {
     int form = l->targets[at].form;
     if (!at) {
         tds_put(out, 0xd1, 1);
-        if (l->there != THERE_STOP) { tds_put(out, 8, 1); tds_put(out, l->held, 8); }
+        // While values are only tried nothing is set up yet, and nothing is sent.
+        if (l->own && ((Own *)l->own)->waits) { tds_put(out, 8, 1); tds_put(out, l->held, 8); }
     }
     if (null) {
         if (form == SHORT || form == BYTES) tds_put(out, 0xffff, 2);
@@ -277,8 +283,33 @@ static bool look(Session *s, Load *l, Result *r) {
     return ok;
 }
 
+// The waiting values the way the table takes them, or what an UPDATE sets with them.
+static uint32_t waiting_values(const Load *l, Buf *out, int which, bool set) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < l->count; i++) {
+        const Target *t = &l->targets[i];
+        if (which != EVERY && t->key != (which == KEYS)) continue;
+        if (n++) buf_say(out, ", ");
+        if (set) { buf_say(out, "a."); buf_say(out, t->name); buf_say(out, " = "); }
+        const char *pattern = is_shape(t) ? "CASE WHEN b.@ LIKE N'SRID=%;%' THEN ~::STGeomFromText(SUBSTRING(b.@, CHARINDEX(N';', b.@) + 1, 2147483647), "
+            "CONVERT(int, SUBSTRING(b.@, 6, CHARINDEX(N';', b.@) - 6))) ELSE ~::Parse(b.@) END" : "b.@";
+        for (const char *p = pattern; *p; p++) if (*p == '@') buf_say(out, t->name); else if (*p == '~') buf_say(out, t->type); else buf_add(out, p, 1);
+    }
+    return n;
+}
+
 // What puts the waiting rows into the table, and gives how many of them were new.
 static void match_rows(Load *l, Buf *out) {
+    if (l->there == THERE_STOP) {
+        load_names(l, out, "SET NOCOUNT ON; INSERT INTO ");
+        buf_say(out, " SELECT ");
+        waiting_values(l, out, EVERY, false);
+        buf_say(out, " FROM ");
+        load_waiting(l, out);
+        buf_say(out, " AS b ORDER BY b." NUMBER "; SELECT 0");
+        buf_add(out, "", 1);
+        return;
+    }
     bool change = l->there == THERE_PUT;
     // Of rows with the same key the last one counts when it changes the table, and otherwise the first one. An empty key is like no other.
     buf_say(out, "SET NOCOUNT ON; DELETE b FROM (SELECT ROW_NUMBER() OVER (PARTITION BY ");
@@ -291,7 +322,7 @@ static void match_rows(Load *l, Buf *out) {
     if (change) {
         size_t before = out->len;
         buf_say(out, "UPDATE a SET ");
-        if (load_each(l, out, OTHERS, ", ", "a.@ = b.@")) {
+        if (waiting_values(l, out, OTHERS, true)) {
             buf_say(out, " FROM ");
             buf_say(out, l->table);
             buf_say(out, " AS a WITH (UPDLOCK, SERIALIZABLE) JOIN ");
@@ -303,7 +334,7 @@ static void match_rows(Load *l, Buf *out) {
     }
     load_names(l, out, "INSERT INTO ");
     buf_say(out, " SELECT ");
-    load_each(l, out, EVERY, ", ", "b.@");
+    waiting_values(l, out, EVERY, false);
     buf_say(out, " FROM ");
     load_waiting(l, out);
     buf_say(out, " AS b WHERE NOT EXISTS (SELECT 1 FROM ");
@@ -319,22 +350,30 @@ static bool begin(Session *s, Load *l, Result *r) {
         result_fail(r, BQL_ERROR, "Commit or roll back before importing.");
         return false;
     }
-    bool waits = l->there != THERE_STOP;
     Own *own = l->own = calloc(1, sizeof *own);
     if (!own) abort();
+    bool waits = l->there != THERE_STOP;
+    for (uint32_t i = 0; i < l->count; i++) waits |= is_shape(&l->targets[i]);
+    own->waits = waits;
     if (!run(s, "BEGIN TRANSACTION", r)) { forget(l); return false; }
     if (*l->before && !run(s, l->before, r)) { undo(s, l, r); return false; }
     if (waits) {
         Buf *out = &l->space;
         out->len = 0;
-        // The join keeps SELECT INTO from giving the waiting table an identity column.
+        // Read twice, a column keeps its type but is no identity any more. A join with a constant is not enough for that.
         buf_say(out, "SELECT TOP (0) ISNULL(CAST(0 AS bigint), 0) AS " NUMBER ", ");
-        load_each(l, out, EVERY, ", ", "a.@");
+        for (uint32_t i = 0; i < l->count; i++) {
+            if (i) buf_say(out, ", ");
+            buf_say(out, is_shape(&l->targets[i]) ? "CAST(NULL AS nvarchar(max)) AS " : "a.");
+            buf_say(out, l->targets[i].name);
+        }
         buf_say(out, " INTO ");
         load_waiting(l, out);
-        buf_say(out, " FROM ");
+        buf_say(out, " FROM (SELECT * FROM ");
         buf_say(out, l->table);
-        buf_say(out, " a CROSS JOIN (VALUES (1)) b(n)");
+        buf_say(out, " UNION ALL SELECT * FROM ");
+        buf_say(out, l->table);
+        buf_say(out, ") a");
         buf_add(out, "", 1);
         if (!run(s, out->data, r)) { undo(s, l, r); return false; }
     }
@@ -361,7 +400,7 @@ static bool begin(Session *s, Load *l, Result *r) {
             snprintf(size, sizeof size, "(%d, %d)", t->digits, t->scale);
             buf_say(&own->bulk, size);
         }
-        describe(&own->head, t, own->empty[i]);
+        describe(&own->head, t, own->empty[i] || is_shape(t));
     }
     // Nothing of what the table asks of its rows is left out. A new table is nobody else's yet, so it may be locked whole.
     buf_say(&own->bulk, waits || *l->before ? ") WITH (TABLOCK, CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS)" : ") WITH (CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS)");
@@ -373,7 +412,7 @@ static bool begin(Session *s, Load *l, Result *r) {
 static bool send_rows(Session *s, Load *l, Result *r) {
     Own *own = l->own;
     size_t from = l->starts[l->from], end = l->starts[l->from + l->many];
-    bool match = l->there == THERE_PUT || l->there == THERE_STAY;
+    bool match = own->waits && l->there != THERE_COUNT;
     Result *said = result_new();
     bool ok = true;
     if (match) {
@@ -417,6 +456,14 @@ static bool send_rows(Session *s, Load *l, Result *r) {
 static bool finish(Session *s, Load *l, Result *r, bool keep) {
     if (!keep) return undo(s, l, r);
     identity(s, l, false, r);
+    // The session may stay open for the next file.
+    if (r->status == BQL_OK && ((Own *)l->own)->waits) {
+        l->space.len = 0;
+        buf_say(&l->space, "DROP TABLE ");
+        load_waiting(l, &l->space);
+        buf_add(&l->space, "", 1);
+        run(s, l->space.data, r);
+    }
     if (r->status == BQL_OK && run(s, "COMMIT TRANSACTION", r)) { forget(l); return true; }
     undo(s, l, r);
     return false;

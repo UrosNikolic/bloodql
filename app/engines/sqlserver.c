@@ -287,12 +287,24 @@ static uint32_t line_position(const char *sql, uint64_t line) {
     return line == 1 ? position : 0;
 }
 
+// What went wrong inside .NET comes with a stack. One sentence of it is for people.
+static char *for_people(uint32_t n, char *message) {
+    char *at = n == 6522 && message ? strstr(message, "Exception: ") : NULL;
+    if (!at) return message;
+    at += 11;
+    char *text = at + strspn(at, "0123456789");
+    if (text > at && !strncmp(text, ": ", 2)) at = text + 2;
+    memmove(message, at, strlen(at) + 1);
+    message[strcspn(message, "\r\n")] = 0;
+    return message;
+}
+
 static bool server_message(Session *s, Result *r, const char *sql, TdsRead *in, bool error, bool login, bool *fatal) {
     uint32_t n = (uint32_t)tds_read(in, 4);
     tds_read(in, 1); // State
     unsigned severity = (unsigned)tds_read(in, 1);
     size_t units = (size_t)tds_read(in, 2);
-    char *message = tds_string(in, units);
+    char *message = for_people(n, tds_string(in, units));
     size_t server = (size_t)tds_read(in, 1);
     tds_take(in, NULL, server * 2);
     size_t procedure = (size_t)tds_read(in, 1);

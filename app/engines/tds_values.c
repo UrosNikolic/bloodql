@@ -18,6 +18,18 @@ static bool skip_name(TdsRead *r, unsigned prefix) {
     return tds_take(r, NULL, units * 2);
 }
 
+static TdsShape shape_name(TdsRead *r) {
+    static const char *const names[] = { [TDS_PATH] = "hierarchyid", [TDS_FLAT] = "geometry", [TDS_ROUND] = "geography" };
+    char name[16] = "";
+    size_t units = (size_t)tds_read(r, 1);
+    for (size_t i = 0; i < units; i++) {
+        uint64_t c = tds_read(r, 2);
+        if (i < sizeof name - 1) name[i] = c < 128 ? (char)c : '?';
+    }
+    for (int i = TDS_PATH; i <= TDS_ROUND; i++) if (!strcmp(name, names[i])) return (TdsShape)i;
+    return TDS_NO_SHAPE;
+}
+
 bool tds_table_name(TdsRead *r) {
     unsigned parts = (unsigned)tds_read(r, 1);
     if (parts > 4) return false;
@@ -67,7 +79,9 @@ bool tds_type(TdsRead *r, TdsColumn *c) {
         case UDT:
             c->length = TDS_PLP;
             c->width = (uint32_t)tds_read(r, 2);
-            if (!(skip_name(r, 1) && skip_name(r, 1) && skip_name(r, 1) && skip_name(r, 2))) return false;
+            if (!(skip_name(r, 1) && skip_name(r, 1))) return false;
+            c->shape = shape_name(r);
+            if (!skip_name(r, 2)) return false;
             break;
         default: return false;
     }
@@ -100,7 +114,7 @@ const char *tds_type_name(const TdsColumn *c) {
         case BINARY: return "binary";
         case VARBINARY: return c->length == TDS_PLP ? "varbinary(max)" : "varbinary";
         case IMAGE: return "varbinary";
-        case UDT: return "varbinary";
+        case UDT: return c->shape == TDS_PATH ? "hierarchyid" : c->shape == TDS_FLAT ? "geometry" : c->shape == TDS_ROUND ? "geography" : "varbinary";
         case VARIANT: return "sql_variant";
         case GUID: return "uniqueidentifier";
         case DATE: return "date";
@@ -350,7 +364,11 @@ static bool display(const TdsColumn *c, const uint8_t *p, size_t n, Buf *text, b
             else codepage_text(text, codepage_of(c->collation), p, n);
             return true;
         case NCHAR: case NVARCHAR: case NTEXT: case XML: return tds_utf8(text, p, n);
-        case BINARY: case VARBINARY: case IMAGE: case UDT:
+        case UDT:
+            if (c->shape && tds_shape(c->shape, p, n, text)) return true;
+            text->len = 0;
+            // fall through
+        case BINARY: case VARBINARY: case IMAGE:
             tds_add(text, "0x", 2);
             tds_reserve(text, 2 + n * 2);
             if (n) hex_of(text->data + 2, p, n);

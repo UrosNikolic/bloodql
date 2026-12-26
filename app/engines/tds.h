@@ -52,10 +52,13 @@ bool tds_login(Buf *out, const char *host, const char *user, const char *passwor
 bool tds_query(Buf *out, const Statement *st, uint64_t transaction, const uint8_t collation[5]);
 
 typedef enum { TDS_FIXED, TDS_BYTE, TDS_SHORT, TDS_LONG, TDS_LOB, TDS_PLP } TdsLength;
+typedef enum { TDS_NO_SHAPE, TDS_PATH, TDS_FLAT, TDS_ROUND } TdsShape;
 typedef struct {
     uint8_t type, precision, scale, collation[5];
     uint32_t width;
     TdsLength length;
+    // Set for the types that SQL Server itself makes out of others.
+    TdsShape shape;
 } TdsColumn;
 
 bool tds_type(TdsRead *r, TdsColumn *col);
@@ -63,6 +66,9 @@ bool tds_table_name(TdsRead *r);
 const char *tds_type_name(const TdsColumn *col);
 bool tds_value(TdsRead *r, const TdsColumn *col, Buf *bytes, bool *null, bool keep, bool *large);
 bool tds_display(const TdsColumn *col, const Buf *bytes, Buf *text, bool *raw);
+
+// A `hierarchyid`, `geometry` or `geography` the way the server writes it. False when these bytes are none.
+bool tds_shape(TdsShape shape, const uint8_t *p, size_t n, Buf *text);
 
 // The alphabet that a collation keeps its narrow text in.
 struct CodePage;

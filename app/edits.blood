@@ -214,6 +214,9 @@ priv fn as_column(kind: bloodql.db.Kind, mark: str, column: str) -> str {
     if kind == .SqlServer {
         let base = plain_name(std.text.lower(column))
         if base == "datetime" || base == "smalldatetime" { return "convert($base, convert(datetime2(7), $mark))" }
+        if base == "hierarchyid" { return "convert(hierarchyid, $mark)" }
+        // A shape that is not in the usual system says so in front.
+        if is_shape(base) { return "case when $mark like N'SRID=%;%' then $base::STGeomFromText(substring($mark, charindex(N';', $mark) + 1, 2147483647), convert(int, substring($mark, 6, charindex(N';', $mark) - 6))) else $base::Parse($mark) end" }
     }
     mark.clone()
 }
@@ -245,17 +248,23 @@ pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
         let name = bloodql.catalog.name_in(kind, p.column)
         if kind == .SqlServer && p.old is .None { sql.push(" and $name is null"); continue }
         let mark = place(mut values, kind, p.old)
-        sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else if kind == .SqlServer { " and ${sql_server_same(name, as_column(kind, mark, p.kind), p.kind)}" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
+        sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else if kind == .SqlServer { " and ${sql_server_same(name, if is_shape(plain_name(std.text.lower(p.kind))) { mark.clone() } else { as_column(kind, mark, p.kind) }, p.kind)}" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
     }
 }
+
+priv fn is_shape(base: str) -> bool { base == "geometry" || base == "geography" }
 
 /// Compare text byte for byte. SQL Server's usual string equality can ignore case and trailing spaces.
 priv fn sql_server_same(name: str, mark: str, kind: str) -> str {
     let base = plain_name(std.text.lower(kind))
-    if base != "" && !among(base, ["char", "nchar", "varchar", "nvarchar", "text", "ntext", "json"]) { return "$name = $mark" }
-    let stored = "convert(nvarchar(max), $name)"
+    if base != "" && !among(base, ["char", "nchar", "varchar", "nvarchar", "text", "ntext", "json", "xml", "vector", "geometry", "geography"]) { return "$name = $mark" }
+    // The way a shape is read.
+    let stored = if is_shape(base) { "(case when $name.STSrid = ${if base == "geometry" { "0" } else { "4326" }} then N'' else concat(N'SRID=', $name.STSrid, N';') end + $name.ToString())" } else { "convert(nvarchar(max), $name)" }
     let sent = "convert(nvarchar(max), $mark)"
-    "(datalength($stored) = datalength($sent) and convert(varbinary(max), $stored) = convert(varbinary(max), $sent))"
+    let same = "(datalength($stored) = datalength($sent) and convert(varbinary(max), $stored) = convert(varbinary(max), $sent))"
+    if !is_shape(base) { return same }
+    // The last digit of a coordinate depends on the .NET of the server, so another text can still be the same shape.
+    "(case when $same then 1 when convert(varbinary(max), $name) = convert(varbinary(max), ${as_column(.SqlServer, sent, base)}) then 1 else 0 end = 1)"
 }
 
 /// Asks what a row holds now, in the columns that an edit changes.
@@ -318,7 +327,7 @@ priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
         .MySql => "(cast(cast($name as char) as binary) <=> cast($mark as binary) or $name <=> $mark)"
         .Sqlite => "(cast($name as text) is $mark or $name is $mark)"
         .ClickHouse => "toString($name) = $mark"
-        .SqlServer => "$name = ${as_column(kind, mark, p.kind)}"
+        .SqlServer => if among(plain_name(std.text.lower(p.kind)), ["text", "ntext", "json", "xml", "vector", "geometry", "geography"]) { sql_server_same(name, mark, p.kind) } else { "$name = ${as_column(kind, mark, p.kind)}" }
         _ => "case when $name is not null then format('%s', $name) end = $mark"
     })
 }
@@ -403,6 +412,13 @@ pub fn literal_for(kind: bloodql.db.Kind, column: str, value: Option<str>) -> st
     let plain = literal(kind, value)
     let .Some(text) = value else { return plain }
     if narrow(kind, column, text) is .Some(_) { return plain[1..plain.len()].clone() }
+    let shape = plain_name(std.text.lower(column))
+    if kind == .SqlServer && (is_shape(shape) || shape == "hierarchyid") {
+        // A text becomes one of these on its own.
+        if !std.text.starts_with(text, "SRID=") { return plain }
+        let at = std.text.find(text, ";") catch { _ => return plain }
+        return "$shape::STGeomFromText(${literal(kind, .Some(text[at + 1..text.len()].clone()))}, ${text[5..at]})"
+    }
     let far = as_column(kind, plain, column)
     // With a T between the day and the time they are read alike everywhere, and that is easier to read.
     if far != plain && (text.len() == 19 || (text.len() == 23 && text.byte(19) == '.')) && text.byte(10) == ' ' && text.byte(4) == '-' && text.byte(13) == ':' && text.byte(16) == ':' { return literal(kind, .Some("${text[0..10]}T${text[11..text.len()]}")) }
@@ -430,7 +446,7 @@ pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
     if kind == .SqlServer {
         let base = plain_name(name)
         if among(base, ["binary", "varbinary", "image", "timestamp", "rowversion"]) { return .Some("Binary values cannot be edited yet.") }
-        if among(base, ["geography", "geometry", "hierarchyid", "sql_variant", "xml", "text", "ntext", "vector"]) { return .Some("Values of this type cannot be edited yet.") }
+        if base == "sql_variant" { return .Some("Values of this type cannot be edited yet.") }
     }
     if kind == .MySql {
         let base = plain_name(name)

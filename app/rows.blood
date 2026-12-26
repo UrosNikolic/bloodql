@@ -347,14 +347,14 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
         }
         s.review = false
         s.quitting = false
-        tell(mut s, if all.len() == 1 { "Saved 1 change" } else if all.len() > 1 { "Saved ${all.len()} changes" } else { "Saved" })
+        tell(mut s, if all.len() == 1 { "Saved 1 change" } else if all.len() > 1 { "Saved ${bloodql.data.grouped(all.len())} changes" } else { "Saved" })
         if s.selected > 0 && s.selected >= s.grid.rows { s.selected = 0 }
         if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
         return
     }
     // Postgres knows the whole of it by its number, tables included.
     if done.status == .Lost && kind_of(s) == .Postgres && !unhurried(s) {
-        if bloodql.db.Engines.seen(s.session, 4) == 2 { fate_begin(mut s, [], 0) } else { s.saving_shape = false; s.save_problem = lost_whole(0) }
+        if bloodql.db.Engines.seen(s.session, 4) == 2 { fate_begin(mut s, [], 0) } else { s.saving_shape = false; s.save_problem = lost_whole(0, false) }
         return
     }
     if done.failure.statement >= edit_steps(s) && shaped(s).len() > 0 || s.saving_shape { shape_failed(mut s, done); return }
@@ -383,7 +383,7 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
             if (alone && k == at && begun && stage > 0) || (!alone && stage == 2) { doubt.push(all[k] - (if k >= at { saved } else { before(kept, all[k]) })) }
         }
     }
-    s.save_problem = if done.status == .Lost && doubt.len() == 0 { lost_whole(saved) } else if done.failure.code == FILE_MOVED {
+    s.save_problem = if done.status == .Lost && doubt.len() == 0 { lost_whole(saved, false) } else if done.failure.code == FILE_MOVED {
         "${done.failure.message} Reload the table to see what is there now."
     } else if done.status == .Lost {
         "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
@@ -404,6 +404,7 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
         if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
     }
     if doubt.len() > 0 { fate_begin(mut s, doubt, saved) }
+    if done.failure.code == "conflict" && kind != .ClickHouse && saved == 0 && at < all.len() { ask_theirs(mut s, all[at]) }
 }
 
 /// How many statements the edits of rows take.
@@ -484,12 +485,6 @@ priv fn unhurried(s: State) -> bool { for i in staged(s) { if s.changes[i].gentl
 /// How many of `list` stand before `i`.
 priv fn before(list: [u64], i: u64) -> u64 { let n = 0u64; for one in list { if one < i { n += 1 } }; n }
 
-/// What is said once it is certain how much of a save arrived.
-fn lost_whole(saved: u64) -> str {
-    let what = if saved == 0 { "Nothing was saved." } else if saved == 1 { "One edit was saved, and the rest still waits." } else { "$saved edits were saved, and the rest still waits." }
-    "The connection was lost while saving. $what Save again to try once more."
-}
-
 fn so_far(saved: u64) -> str {
     if saved == 0 { "Nothing was saved." } else if saved == 1 { "One edit before it was saved." } else { "$saved edits before it were saved." }
 }
@@ -524,6 +519,9 @@ priv fn cost(s: State, all: [u64]) -> str {
     }
     out
 }
+
+/// How many statements the review writes out. Nobody reads more, and each of them has to be laid out.
+priv const REVIEW_SQL: u64 = 100
 
 fn count_text(n: u64) -> str { if n == 1 { "1 edit" } else { "${bloodql.data.grouped(n)} edits" } }
 
@@ -562,7 +560,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     // Every change to a table is fast there, and that is worth knowing before a large one.
     if about == "" && kind_of(s) == .MySql && shapes.len() > 0 && s.changes[shapes[0]].what != .Right { about = "This is done at once." }
     let room = v.vp().h - (if about == "" { 290.0 } else if heavy { 420.0 } else { 380.0 }) - (if must == "" { 0.0 } else { 90.0 }) - (if s.uses.found.len() > 0 { uses_high(s.uses.found.len(), 170.0) + 16.0 } else { 0.0 })
-    let need = lines.to_f32() * 36.0 + (if s.review_sql { (all.len() + shapes.len()).to_f32() * 52.0 + 28.0 } else { 0.0 })
+    let need = lines.to_f32() * 36.0 + (if s.review_sql { (std.num.min<u64>(all.len(), REVIEW_SQL) + shapes.len()).to_f32() * 52.0 + 28.0 } else { 0.0 })
     let list_h = if need < room { need } else { room }
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close); v.pointer_only() }
     v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
@@ -589,9 +587,20 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             }
             rule(mut v, "head-line", t.line)
             v.scroll("changes", ui.Box { h: fixed(list_h) }) { mut v =>
+                // Thousands of edits can wait. Only what shows is made, and one gap stands for all above it and all below.
+                let long = lines > 100
+                let (least, most) = if long { let id = v.scope_id(); v.scrolled(id) } else { (0.0f32, 0.0f32) }
+                let y = 0.0f32
+                let skipped = 0.0f32
                 for k in 0..all.len() {
+                    let count = if s.edits[all[k]].act == .Change { s.edits[all[k]].parts.len() } else { 1u64 }
+                    if long {
+                        let h = count.to_f32() * 36.0
+                        y += h
+                        if y < least - 300.0 || y - h > most + list_h + 300.0 { skipped += h; continue }
+                        if skipped > 0.0 { v.spacer("skipped-$k", fixed(1.0), fixed(skipped)); skipped = 0.0 }
+                    }
                     let e = s.edits[all[k]].clone()
-                    let count = if e.act == .Change { e.parts.len() } else { 1u64 }
                     for p in 0..count {
                         v.col_at("change", k * 10_000 + p, ui.Box { h: fixed(36.0) }) { mut v =>
                             v.row("line", ui.Box { h: fixed(35.0), align: .Center, pad: ui.Insets { left: 24.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
@@ -623,6 +632,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                         }
                     }
                 }
+                if skipped > 0.0 { v.spacer("skipped-last", fixed(1.0), fixed(skipped)) }
                 for k in 0..shapes.len() {
                     let c = s.changes[shapes[k]].clone()
                     let (part, before, after) = told(c)
@@ -654,7 +664,8 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 if s.review_sql {
                     v.col("sql", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
                         v.col("block", ui.Box { gap: 10.0, style: block }) { mut v =>
-                            for k in 0..all.len() { v.col_at("one", k, ui.Box {}) { mut v => v.text_box("text", bloodql.grid.start(s.edits[all[k]].sql(kind_of(s)), 2000), .Fill, .Hug, old) } }
+                            for k in 0..std.num.min<u64>(all.len(), REVIEW_SQL) { v.col_at("one", k, ui.Box {}) { mut v => v.text_box("text", bloodql.grid.start(s.edits[all[k]].sql(kind_of(s)), 2000), .Fill, .Hug, old) } }
+                            if all.len() > REVIEW_SQL { v.text("more", "And ${bloodql.data.grouped(all.len() - REVIEW_SQL)} more like these", dim) }
                             let list: Vec<bloodql.changes.Change> = []
                             for i in shapes { list.push(s.changes[i].clone()) }
                             let p = bloodql.changes.plan(list, kind_of(s))
@@ -691,8 +702,8 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             if s.save_problem != "" {
                 v.col("problem", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", s.save_problem, .Fill, .Hug, red); if asker_ready(s) { word_button(mut v, t, "why", "Explain", .Talk(.Why { error: s.save_problem.clone(), sql: "" })) } }
             }
-            if s.fate is .Some(_) {
-                v.col("fate", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", FATE_TEXT, .Fill, .Hug, mid); v.announced() }
+            if s.fate is .Some(f) {
+                v.col("fate", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", fate_text(f), .Fill, .Hug, mid); v.announced() }
             }
             if s.wants_save != 0 && s.save_wait.text != "" {
                 v.col("waits", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", s.save_wait.text, .Fill, .Hug, mid); v.announced() }

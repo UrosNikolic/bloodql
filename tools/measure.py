@@ -8522,6 +8522,201 @@ def save_lost(display, mouse, system, env):
         h.close()
 
 
+def save_conflict(display, mouse, system, env):
+    """Somebody changes a row while it is being edited here. Both values are shown, and only a second yes writes over theirs."""
+    h = Hands(display, mouse, "window_conflict_test")
+    try:
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40), n int)")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one', 1), (2, 'two', 2), (3, 'three', 3)")
+            row = lambda n: h.sql(f"select v from {h.at('notes')} where id = {n}")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                h.type_at(500, 143, "mine")
+                h.sql(f"update {h.at('notes')} set v = 'theirs' where id = 1")
+                h.press("Review")
+                h.press("Save", True)
+                said = h.sees("Their value is under Now, and nothing was saved. Save again to write over it.", 6)
+                both = "| theirs | mine |" in h.words()
+                time.sleep(0.4)
+                h.look("conflict")
+                confirm("ALL-08", f"Both values are shown and theirs stays on {engine}", said and both and row(1) == "theirs", (row(1), h.words()[-400:]))
+                h.press("Save", True)
+                confirm("ALL-08", f"Saving again writes over it on {engine}", h.until(lambda: row(1) == "mine", 6), row(1))
+                time.sleep(0.8)
+                h.type_at(500, 177, "late")
+                h.sql(f"delete from {h.at('notes')} where id = 2")
+                h.press("Review")
+                h.press("Save", True)
+                gone = h.sees("Someone else deleted this row, so nothing was saved. Undo this edit to save the others.", 6)
+                h.look("conflict-gone")
+                confirm("ALL-08", f"A row that is gone is named as gone on {engine}", gone and run.alive(), h.words()[-400:])
+                h.press("Undo all")
+                time.sleep(0.4)
+            h.end()
+    finally:
+        h.close()
+
+
+def save_many(display, mouse, system, env):
+    """5,000 edits of which one breaks a rule, and the app killed while all of them are on their way."""
+    h = Hands(display, mouse, "window_many_test")
+    waits = os.path.join(h.home, "waiting.json")
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40) check (v <> 'bad'))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 6000) g")
+        changed = lambda: int(h.sql("select count(*) from notes where v like 'new%'"))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| v1 |")
+            h.type_at(500, 143, "new1")
+            h.until(lambda: os.path.exists(waits) and "new1" in open(waits).read(), 3)
+            run.process.kill()
+            run.process.wait()
+        # The same edit for 5,000 rows, in the file the app itself wrote.
+        kept = json.load(open(waits))
+        name = next(k for k, v in kept.items() if isinstance(v, list) and v and "new1" in json.dumps(v))
+        one = json.dumps(kept[name][0])
+
+        def edits(bad):
+            kept[name] = [json.loads(one.replace('"new1"', f'"{"bad" if n == bad else f"new{n}"}"').replace('"v1"', f'"v{n}"').replace('"1"', f'"{n}"')) for n in range(1, 5001)]
+            with open(waits, "w") as f:
+                json.dump(kept, f)
+
+        edits(4000)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            there = h.sees("Review 5,000 edits", 5)
+            h.press("Review")
+            h.sees("Save 5,000 edits?")
+            began = time.time()
+            h.press("Save", True)
+            said = h.sees("Nothing was saved.", 15)
+            took = time.time() - began
+            h.look("many")
+            confirm("ALL-09", "One bad edit of 5,000 is named, and nothing is saved", there and said and "notes, id 4000. " in h.words() and changed() == 0, (there, changed(), h.words()[-300:]))
+            confirm("ALL-09", "It takes less than three seconds", took < 3, took)
+            run.process.kill()
+            run.process.wait()
+        edits(0)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("Review 5,000 edits", 5)
+            says, leaves = h.somebody()
+            says("begin")
+            says("update notes set v = v where id = 4500")
+            h.press("Review")
+            h.press("Save", True)
+            held = h.sees("Waiting for postgres in psql", 9)
+            # Now 4,499 of them are done and not kept.
+            run.process.kill()
+            run.process.wait()
+        says("rollback")
+        leaves()
+        idle = h.until(lambda: h.sql("select count(*) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'") == "0", 5)
+        confirm("ALL-17", "Killed in the middle of a save, the database has none of it", held and idle and changed() == 0, (held, idle, changed()))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            # The review opens by itself, and the rows have told what became of the save.
+            back = h.sees("Save 5,000 edits?", 5) and h.sees("BloodQL stopped while saving. Nothing was saved. Save again to try once more.", 5)
+            h.look("many-crash")
+            h.press("Save", True)
+            done = h.until(lambda: changed() == 5000, 9)
+            confirm("ALL-17", "All edits are back, and are saved then", back and done and run.alive(), (back, changed(), h.words()[-300:]))
+        # As if it had ended right after the server kept them.
+        kept["sent"] = "pg19"
+        with open(waits, "w") as f:
+            json.dump(kept, f)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            told = h.sees("BloodQL stopped while saving, but everything was saved", 6)
+            time.sleep(0.5)
+            h.look("many-crash-saved")
+            confirm("ALL-17", "Edits that did arrive before it ended are known as saved", told and not os.path.exists(waits) and "Review" not in h.words() and run.alive(), h.words()[-300:])
+        h.end()
+    finally:
+        h.close()
+
+
+def server_away(display, mouse, system, env):
+    """The server goes away while rows are read, with an edit waiting, and comes back three seconds later."""
+    h = Hands(display, mouse, "window_away_test")
+    try:
+        for engine in ("postgres", "mysql"):
+            line = Line(h.SERVERS[engine][1])
+            h.start(engine, line.own)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two')")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                h.type_at(500, 143, "mine")
+                h.sql(f"update {h.at('notes')} set v = 'fresh' where id = 2")
+                line.word = b"notes"
+                subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "r", "-m", "ctrl"], env=display.env, check=True)
+                time.sleep(1.2)
+                h.look("away")
+                away = h.words()
+                back = h.sees("| fresh |", 12)
+                time.sleep(0.3)
+                h.look("away-back")
+                confirm("ALL-04", f"Rows come by themselves once the server is back on {engine}", line.broke == 1 and back, (line.broke, away[-500:], h.words()[-500:]))
+                h.press("Review")
+                h.sees("Save 1 edit?")
+                h.press("Save", True)
+                confirm("ALL-04", f"The edit is still there and can be saved on {engine}", h.until(lambda: h.sql(f"select v from {h.at('notes')} where id = 1") == "mine", 6) and run.alive(), h.words()[-300:])
+            line.close()
+            h.end()
+    finally:
+        h.close()
+
+
+def long_script(display, mouse, system, env):
+    """500 statements with a mistake in the middle, once stopping there and once going on."""
+    h = Hands(display, mouse, "window_script_test")
+    sql = "\n".join(f"insert into notes values ({n});" if n != 250 else "insert into nots values (250);" for n in range(1, 501))
+    try:
+        for on in (False, True):
+            h.start("postgres")
+            h.sql("create table notes (id int primary key)")
+            with open(os.path.join(h.home, "settings.toml"), "w") as f:
+                f.write(f'updates = "off"\ngo_on = {"true" if on else "false"}\n')
+            with open(os.path.join(h.home, "connections.toml")) as f:
+                text = f.read().replace('changes = "ask"', 'changes = "allow"')
+            with open(os.path.join(h.home, "connections.toml"), "w") as f:
+                f.write(text)
+            count = lambda: h.sql("select count(*) || ' ' || max(id) from notes")
+            subprocess.run(["wl-copy"], input=sql, env=display.env, text=True, check=True)
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("notes")
+                for keys in (["-k", "2"], ["-k", "a"], ["-k", "v"], ["-M", "shift", "-k", "Return", "-m", "shift"]):
+                    subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *keys, "-m", "ctrl"], env=display.env, check=True)
+                    time.sleep(0.5)
+                # Without going on it is all or nothing, as a review of several changes is.
+                want = "499 500" if on else ""
+                h.sees("Just now", 10)
+                right = h.until(lambda: count() == want, 10)
+                time.sleep(1)
+                h.look(f"script-{on}")
+                named = 'relation "nots" does not exist. Nothing was kept.' in h.words() and "250  nots" in h.words()
+                confirm("ALL-13", "It goes on after the mistake" if on else "It stops at the mistake, and says what it was", right and count() == want and (on or named) and run.alive(), (count(), h.words()[-500:]))
+            h.end()
+    finally:
+        h.close()
+
+
 def file_swapped(display, mouse, system, env):
     """A cell is edited, the file is replaced, and Save touches neither file. Then the new one shows, and saving works again."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -10655,6 +10850,10 @@ def main():
         (None, save_deadlock),
         (None, save_without_undo),
         (None, save_lost),
+        (None, save_conflict),
+        (None, save_many),
+        (None, server_away),
+        (None, long_script),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

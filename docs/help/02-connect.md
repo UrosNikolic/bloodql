@@ -12,7 +12,7 @@ The Network page of a connection goes through SSH, with one or more servers on t
 
 ## Passwords
 
-They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects. A password can also come from a command, which fits 1Password, Bitwarden, Vault and AWS.
+They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects. On Linux it reaches the keyring through `secret-tool`, which Ubuntu and Debian leave out, and `sudo apt install libsecret-tools` brings it. A password can also come from a command, which fits 1Password, Bitwarden, Vault and AWS.
 
 ## Certificates
 

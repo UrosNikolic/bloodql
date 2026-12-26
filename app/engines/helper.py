@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 
-OK, BUSY, LOCKED, CANTOPEN, ROW, DONE = 0, 5, 6, 14, 100, 101
+OK, BUSY, LOCKED, CANTOPEN, ROW, DONE, MOVED = 0, 5, 6, 14, 100, 101, 1032
 KEEP = C.c_void_p(-1)
 # Nothing was heard for this long, although a word comes every ten seconds.
 SILENCE = 60
@@ -169,10 +169,15 @@ class Seat(threading.Thread):
             path = os.path.expanduser(path)
             if not make and not os.path.exists(path):
                 return self.state(CANTOPEN, b"There is no file at " + path + b" on that computer.")
+            if os.path.isdir(path):
+                return self.state(CANTOPEN, b"This is a folder and not a file.")
+            if os.path.exists(path) and not os.access(path, os.R_OK):
+                return self.state(CANTOPEN, b"You may not read this file on that computer.")
         db = P()
         rc = lite.open_v2(path, C.byref(db), 2 | 0x8000 | 0x40 | (4 if make else 0), None)
         with self.lock:
             self.db = db
+        self.place = None if path.startswith(b"file:") else (path, self.which(path))
         if rc == OK:
             lite.busy_timeout(db, 5000)
             rc = lite.exec(db, b"SELECT count(*) FROM sqlite_master", None, None, None)
@@ -181,8 +186,21 @@ class Seat(threading.Thread):
             self.close()
         return said
 
+    def which(self, path):
+        try:
+            there = os.stat(path)
+            return there.st_dev, there.st_ino
+        except OSError:
+            return None
+
+    # Another file is at the path now, or none. SQLite would go on with the old one.
+    def moved(self):
+        if self.place and self.which(self.place[0]) != self.place[1]:
+            return self.state(MOVED, b"The file was moved, deleted or replaced since it was opened, so nothing was saved.")
+
     def do_E(self, r):
-        return self.state(lite.exec(self.db, r.bytes(), None, None, None))
+        sql = r.bytes()
+        return sql != b"ROLLBACK" and self.moved() or self.state(lite.exec(self.db, sql, None, None, None))
 
     # The same without an answer.
     def do_e(self, r):
@@ -193,6 +211,9 @@ class Seat(threading.Thread):
 
     def do_P(self, r):
         number, sql = r.take("I"), r.bytes()
+        gone = self.moved()
+        if gone:
+            return gone + struct.pack("<IBBII", 0, 0, 1, 0, 0)
         whole = C.create_string_buffer(sql)
         start = C.addressof(whole)
         stmt, rest = P(), P()

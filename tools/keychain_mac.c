@@ -22,6 +22,9 @@ static CFMutableDictionaryRef as_before(const char *id) {
     return d;
 }
 
+// Nobody waits for news here.
+void session_wake(void) {}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     // Fails instead of asking, since nobody is here to answer.

@@ -1,0 +1,76 @@
+namespace bloodql
+
+// A save that waits because somebody else has the rows or the table. It says who, and can be stopped.
+
+pub struct SaveWait {
+    /// The save that takes long, and the question who is in its way.
+    pub save: u64 = 0
+    pub asked: u64 = 0
+    pub text: str = ""
+}
+
+/// A save that has not come back after a second. Looks who is in the way, again and again until it does.
+fn wait_look(mut s: State, save: u64, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    if save == 0 || s.wants_save != save { s.save_wait = SaveWait {}; return }
+    if s.save_wait.save != save { s.save_wait = SaveWait { save } }
+    let kind = kind_of(s)
+    // The session that saves is busy, so the one of the queries asks.
+    let own = if (kind == .Postgres || kind == .MySql) && s.wants_query == 0 { own_session(mut s) } else { 0u64 }
+    if own != 0 && own != s.session {
+        s.tickets += 1
+        s.save_wait.asked = s.tickets
+        let _ = bloodql.db.run(own, s.tickets, if s.uncommitted { .Hand } else { .Read }, 500, [bloodql.db.Statement.ours(bloodql.server.running(kind))])
+    }
+    c.after(std.time.millis(2_500), .SaveSlow(save))
+}
+
+fn wait_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    s.save_wait.asked = 0
+    if done.status != .Ok || s.wants_save != s.save_wait.save { return }
+    let rows: Vec<Vec<Option<str>>> = []
+    for y in 0..done.rows { let row: Vec<Option<str>> = []; for x in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, y, x)) }; rows.push(move row) }
+    s.save_wait.text = in_the_way(bloodql.server.busy(rows), "${bloodql.db.Engines.seen(s.session, 3)}", "${bloodql.db.Engines.seen(s.own, 3)}")
+}
+
+/// Who `me` waits for. `own` is the session of this person's own queries.
+fn in_the_way(all: [bloodql.server.Busy], me: str, own: str) -> str {
+    for one in all {
+        if one.id != me || one.behind.len() == 0 { continue }
+        for id in one.behind { if id == own { return "Waiting for your own open transaction. Commit it or roll it back under Queries" } }
+        let more = if one.behind.len() > 1 { " and ${how_many(one.behind.len() - 1, "other", "others")}" } else { "" }
+        for who in all {
+            if who.id != one.behind[0] { continue }
+            let from = if who.program == "" { "" } else { " in ${who.program}" }
+            let since = match who.open { .Some(ms) => if ms >= 1000.0 { ", whose transaction is open for ${bloodql.space.lasting((ms / 1000.0).to_u64())}" } else { "" }, .None => "" }
+            return "Waiting for ${who.user}$from$more$since"
+        }
+        return "Waiting for another session$more that has this locked"
+    }
+    ""
+}
+
+/// What a save that did not work has to say, when the words of the database are about its insides.
+fn save_failed(done: bloodql.db.Outcome) -> str {
+    if done.status == .Stopped { return "This was stopped." }
+    match done.failure.code {
+        "40P01" | "40001" | "1213" => "Someone else changed the same rows at the same moment. Save again to try once more."
+        "55P03" | "1205" => "Someone else holds these rows, and waiting for them took too long. Save again to try once more."
+        _ => done.failure.message.clone()
+    }
+}
+
+test "PG-03 a save that waits says for whom" {
+    let ana = bloodql.server.Busy { id: "9", sql: "", user: "ana", program: "psql", open: .Some(300_000.0) }
+    let bob = bloodql.server.Busy { id: "10", sql: "", user: "bob" }
+    let me = bloodql.server.Busy { id: "7", sql: "alter table t", behind: ["9"] }
+    let two = bloodql.server.Busy { id: "8", sql: "", behind: ["10", "9"] }
+    let nobody = bloodql.server.Busy { id: "6", sql: "", behind: ["5"] }
+    let all = [ana, bob, me, two, nobody]
+    for (id, own, want) in [
+        ("7", "3", "Waiting for ana in psql, whose transaction is open for 5 minutes")
+        ("7", "9", "Waiting for your own open transaction. Commit it or roll it back under Queries")
+        ("8", "3", "Waiting for bob and 1 other")
+        ("6", "3", "Waiting for another session that has this locked")
+        ("9", "3", "")
+    ] { assert in_the_way(all, id, own) == want }
+}

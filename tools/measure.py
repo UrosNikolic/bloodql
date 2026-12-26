@@ -13,6 +13,7 @@ import zlib
 import json
 import os
 import re
+import select
 import shutil
 import threading
 import sqlite3
@@ -7998,6 +7999,507 @@ def own_panels(display, mouse, system, env):
         confirm("PANEL-03", "Without the sidebar the name in the top bar switches the database", hidden == "false" and lines()["two"][3] == "false" and run.alive(), lines())
 
 
+def stuck_change(display, mouse, system, env):
+    """A change of rows in ClickHouse that cannot finish is seen on the Server page and stopped, by hand and by an agent."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    base = "window_stuck_test"
+
+    def sql(text):
+        return lab.clickhouse("ch26", "--multiquery", "--query", text, database="default").stdout.strip()
+
+    going = f"select count() from system.mutations where database = '{base}' and not is_done"
+    sql(f"""drop database if exists {base} sync; create database {base};
+        create table {base}.events (id UInt32, note String) engine = MergeTree order by id;
+        insert into {base}.events select number, 'n' || toString(number) from numbers(1000);""")
+    breaks = f"alter table {base}.events update note = toString(toUInt32(note)) where id > 10"
+    sql(breaks)
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    tools = os.path.join(display.folder, "tools")
+    os.makedirs(tools)
+    with open(f"{tools}/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+    os.chmod(f"{tools}/secret-tool", 0o755)
+    display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Events"\nengine = "clickhouse"\nlabel = "local"\nchanges = "allow"\nagents = "ask"\nhost = "127.0.0.1"\nport = "56426"\ndatabase = "{base}"\nuser = "default"\nencryption = "off"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.15)
+        return False
+
+    def press(name):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith(name):
+                    ear.ask("press", n["key"])
+                    return True
+        done = until(once)
+        time.sleep(0.5)
+        return done
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"stuck-{name}.png")], env=display.env)
+
+    try:
+        until(lambda: sql(f"select count() from system.mutations where database = '{base}' and latest_fail_reason <> ''") == "1", 15)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Events")
+            press("Server")
+            press("Space")
+            said = until(lambda: "is stuck. Cannot parse string" in words())
+            look("seen")
+            confirm("CH-03", "A stuck change says how much is left and why", said and "1 part to go" in words(), words()[-500:])
+            press("Stop")
+            confirm("CH-03", "It asks once more before it stops", sql(going) == "1" and "Really stop" in words(), words()[-500:])
+            press("Really stop")
+            confirm("CH-03", "Then the change is gone, on the server and on the page", until(lambda: sql(going) == "0") and until(lambda: "is stuck" not in words()), words()[-500:])
+            look("stopped")
+            rows = sql(f"select count() from {base}.events where note like 'n%'")
+            confirm("CH-03", "Every row is still there as it was", rows == "1000" and run.alive(), rows)
+            # An agent does the same, and the person allows it in the window.
+            sql(breaks)
+            until(lambda: sql(f"select count() from system.mutations where database = '{base}' and not is_done and latest_fail_reason <> ''") == "1", 15)
+
+            def agent(tool, **more):
+                lines = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"connection": "Events", "reason": "It cannot finish.", **more}}}]
+                p = subprocess.Popen([APP, "mcp"], env=display.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                p.stdin.write(json.dumps(lines[0]) + "\n")
+                p.stdin.flush()
+                return p
+
+            p = agent("get_sizes")
+            told = json.loads(p.stdout.readline())["result"]["content"][0]["text"]
+            p.stdin.close()
+            p.wait()
+            found = re.search(rf"stop_query with the id ({base}.+?) stops it", told)
+            confirm("CH-03", "An agent hears of it and how it is stopped", bool(found) and "Cannot parse string" in told, told[:400])
+            p = agent("stop_query", id=found.group(1) if found else "none none")
+            asked = until(lambda: "stop the change" in words(), 6)
+            look("agent")
+            before = sql(going)
+            # A yes right after it appears does not count.
+            time.sleep(0.8)
+            press("Allow once")
+            answered = asked and select.select([p.stdout], [], [], 10)[0]
+            answer = json.loads(p.stdout.readline())["result"]["content"][0]["text"] if answered else "no answer came"
+            p.stdin.close()
+            p.wait()
+            confirm("CH-03", "It stops once the person has allowed it", asked and before == "1" and "was stopped" in answer and until(lambda: sql(going) == "0"), answer)
+    finally:
+        ear.close()
+        sql(f"drop database if exists {base} sync")
+
+
+def slow_filter(display, mouse, system, env):
+    """A filter beside the sorting key of a table with a billion rows says what it does, can be stopped, and then finds the right rows."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    def sql(text):
+        return lab.clickhouse("ch26", "--multiquery", "--query", text, database="default").stdout.strip()
+
+    # It takes a minute to fill and four gigabytes, so it stays for the next time.
+    if sql("select sum(rows) from system.parts where active and database = 'huge' and table = 'readings'") != "1000000000":
+        sql("""create database if not exists huge; drop table if exists huge.readings sync;
+            create table huge.readings (id UInt64 codec(Delta, ZSTD), day Date codec(Delta, ZSTD), shop UInt16, amount UInt32 codec(ZSTD), note LowCardinality(String)) engine = MergeTree order by id;
+            insert into huge.readings select number, toDate('2020-01-01') + intDiv(number, 1000000), cityHash64(number) % 500, cityHash64(number, 7) % 100000, ['paid', 'open', 'late', 'back'][1 + cityHash64(number, 9) % 4] from numbers_mt(1000000000) settings max_threads = 6, max_insert_threads = 3""")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    tools = os.path.join(display.folder, "tools")
+    os.makedirs(tools)
+    with open(f"{tools}/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+    os.chmod(f"{tools}/secret-tool", 0o755)
+    display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "Readings"\nengine = "clickhouse"\nlabel = "local"\nhost = "127.0.0.1"\nport = "56426"\ndatabase = "huge"\nuser = "default"\nencryption = "off"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def press(name):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith(name):
+                    ear.ask("press", n["key"])
+                    return True
+        return until(once)
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"slow-{name}.png")], env=display.env)
+
+    def filtered(text):
+        mouse.click(900, 68)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "80", "--", text], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "200", "-k", "Return"], env=display.env, check=True)
+
+    running = "select count() from system.processes where query like '%readings%' and query not like '%system.processes%'"
+    rare = "amount = 13464 and shop = 378 and note = 'late'"
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Readings")
+            opened = until(lambda: "2020-01-01" in words())
+            confirm("CH-04", "A table with a billion rows opens at once", opened, words()[-300:])
+            filtered("amount = 7")
+            quick = until(lambda: "No rows" not in words() and "Loading" not in words(), 4)
+            time.sleep(1.5)
+            confirm("CH-04", "A filter that finds its rows quickly says nothing", quick and "looks through" not in words(), words()[-300:])
+            filtered(rare)
+            said = until(lambda: "This filter looks through all 1 billion rows, because the table is sorted by id" in words(), 5)
+            look("said")
+            confirm("CH-04", "One that has to look through everything says so while it runs", said and sql(running) != "0", words()[-400:])
+            press("Stop")
+            gone = until(lambda: sql(running) == "0", 5)
+            time.sleep(0.4)
+            look("stopped")
+            confirm("CH-04", "Stop ends it on the server, and the rows from before stay", gone and "Stopped. These are the rows from before" in words() and "Loading" not in words(), words()[-400:])
+            filtered(rare)
+            right = sql(f"select count() from huge.readings where {rare}")
+            came = until(lambda: "looks through" in words(), 5) and until(lambda: "Loading" not in words() and "looks through" not in words(), 45)
+            look("came")
+            shown = f"{right} row" in words() or (right == "0" and "No rows match this filter" in words())
+            confirm("CH-04", "Left alone, the right rows come and the message goes away", came and shown and run.alive(), (right, words()[-400:]))
+    finally:
+        ear.close()
+
+
+def save_waits(display, mouse, system, env):
+    """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved. On Postgres and MySQL, and with a deadlock."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    base = "window_waits_test"
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    tools = os.path.join(display.folder, "tools")
+    os.makedirs(tools)
+    with open(f"{tools}/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+    os.chmod(f"{tools}/secret-tool", 0o755)
+    display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def press(name, whole=False):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and (n["name"] == name if whole else n["name"].startswith(name)):
+                    ear.ask("press", n["key"])
+                    return True
+        return until(once)
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"waits-{name}.png")], env=display.env)
+
+    class Other:
+        """A session of somebody else, who types."""
+        def __init__(self, server):
+            full = lab.ours(server)
+            self.mine = server.startswith("my")
+            shell = ["mysql", "--unbuffered", "-uroot", base] if self.mine else ["psql", "-X", "-q", "-U", "postgres", "-d", base]
+            self.p = subprocess.Popen(["docker", "exec", "-i", *(["-e", f"MYSQL_PWD={lab.PASSWORD}"] if self.mine else ["-e", "PGAPPNAME=psql"]), full, *shell], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+
+        def says(self, text):
+            self.p.stdin.write(text + ";\n")
+            self.p.stdin.flush()
+            time.sleep(0.5)
+
+        def leaves(self):
+            self.p.stdin.close()
+            self.p.wait(10)
+
+    try:
+        for server, port, engine, user in (("pg19", 56419, "postgres", "postgres"), ("my84", 56484, "mysql", "root")):
+            mine = engine == "mysql"
+            sql = (lambda t: lab.mysql(server, "-N", "-e", t, database=None).stdout.strip()) if mine else (lambda t: lab.psql(server, "-tAqc", t, database=base).stdout.strip())
+            if mine:
+                sql(f"drop database if exists {base}; create database {base}")
+            else:
+                lab.psql(server, "-qc", f"drop database if exists {base} with (force)", database="postgres")
+                lab.psql(server, "-qc", f"create database {base}", database="postgres")
+            at = f"{base}.notes" if mine else "notes"
+            sql(f"create table {at} (id int primary key, v varchar(40))")
+            sql(f"insert into {at} values (1, 'one'), (2, 'two')")
+            with open(os.path.join(home, "connections.toml"), "w") as f:
+                f.write(f'[[connection]]\nid = "{server}"\nname = "Waits"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "off"\n')
+            value = lambda: sql(f"select v from {at} where id = 1")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                press("Waits")
+                until(lambda: "| one |" in words() + " |")
+                other = Other(server)
+                other.says("start transaction")
+                other.says("update notes set v = 'theirs' where id = 1")
+                mouse.click(500, 143)
+                time.sleep(0.4)
+                subprocess.run(["wtype", "-s", "150", "--", "mine"], env=display.env, check=True)
+                subprocess.run(["wtype", "-s", "150", "-k", "Return"], env=display.env, check=True)
+                press("Review")
+                press("Save", True)
+                said = until(lambda: f"Waiting for {user}" in words() and "whose transaction is open for" in words(), 9)
+                look(f"{engine}-said")
+                confirm("PG-03", f"The save says for whom it waits on {engine}", said, words()[-500:])
+                press("Stop", True)
+                stopped = until(lambda: "This was stopped. Nothing was saved" in words(), 6)
+                look(f"{engine}-stopped")
+                other.says("rollback")
+                confirm("PG-03", f"Stop ends it, and nothing was saved on {engine}", stopped and value() == "one", (value(), words()[-400:]))
+                press("Save", True)
+                confirm("PG-03", f"Saving again works once the lock is gone on {engine}", until(lambda: value() == "mine", 6) and run.alive(), (value(), words()[-300:]))
+                other.leaves()
+            if mine:
+                sql(f"drop database {base}")
+            else:
+                lab.psql(server, "-qc", f"drop database if exists {base} with (force)", database="postgres")
+    finally:
+        ear.close()
+
+
+def file_swapped(display, mouse, system, env):
+    """A cell is edited, the file is replaced, and Save touches neither file. Then the new one shows, and saving works again."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import reader
+
+    path = os.path.join(display.folder, "notes.db")
+
+    def make(word):
+        c = sqlite3.connect(path)
+        c.execute("create table notes (id integer primary key, v text)")
+        c.executemany("insert into notes (v) values (?)", [(f"{word} {n}",) for n in range(1, 6)])
+        c.commit()
+        c.close()
+
+    def first(of):
+        c = sqlite3.connect(of)
+        got = c.execute("select v from notes where id = 1").fetchone()[0]
+        c.close()
+        return got
+
+    make("old")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Notes"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def press(name):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith(name):
+                    ear.ask("press", n["key"])
+                    return True
+        return until(once)
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"swap-{name}.png")], env=display.env)
+
+    def edit(text):
+        mouse.click(480, 143)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "-k", "Return"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Notes")
+            until(lambda: "old 1" in words())
+            edit("mine")
+            look("edited")
+            os.rename(path, path + ".old")
+            make("new")
+            press("Review")
+            press("Save")
+            said = until(lambda: "The file was moved, deleted or replaced since it was opened, so nothing was saved" in words(), 5)
+            look("refused")
+            confirm("SL-02", "Saving says that another file is there, and touches neither", said and first(path) == "new 1" and first(path + ".old") == "old 1", (words()[-500:], first(path), first(path + ".old")))
+            confirm("SL-02", "The window goes on", run.alive())
+    finally:
+        ear.close()
+
+
+def copy_down(display, mouse, system, env):
+    """Two ClickHouse servers with the same tables. One goes away, the rest stays usable, and the page says which one it is."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    net, pair, port = "bloodql-lab-pair", ["bloodql-lab-pair-east-1", "bloodql-lab-pair-east-2"], 56428
+    image = lab.SERVERS["ch26"][1]
+
+    def clear():
+        for one in pair:
+            lab.docker("rm", "-f", "-v", one, check=False)
+        lab.docker("network", "rm", net, check=False)
+
+    def sql(at, text):
+        return lab.docker("exec", pair[at], "clickhouse-client", "--password", lab.PASSWORD, "--multiquery", "--query", text, check=False).stdout.strip()
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.15)
+        return False
+
+    clear()
+    ear = None
+    try:
+        lab.docker("network", "create", net)
+        for n, one in enumerate(pair):
+            keeper = """<keeper_server><tcp_port>9181</tcp_port><server_id>1</server_id><log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+                <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path><coordination_settings><session_timeout_ms>4000</session_timeout_ms></coordination_settings>
+                <raft_configuration><server><id>1</id><hostname>localhost</hostname><port>9234</port></server></raft_configuration></keeper_server>""" if n == 0 else ""
+            both = "".join(f"<replica><host>{x}</host><port>9000</port><user>default</user><password>{lab.PASSWORD}</password></replica>" for x in pair)
+            path = os.path.join(display.folder, f"{one}.xml")
+            with open(path, "w") as f:
+                f.write(f"""<clickhouse><listen_host>0.0.0.0</listen_host><max_server_memory_usage>1200000000</max_server_memory_usage>{keeper}
+                    <zookeeper><node><host>{pair[0]}</host><port>9181</port></node><session_timeout_ms>4000</session_timeout_ms></zookeeper>
+                    <macros><replica>east-{n + 1}</replica></macros><remote_servers><pair><shard>{both}</shard></pair></remote_servers></clickhouse>""")
+            os.chmod(path, 0o644)
+            lab.docker("run", "-d", "--name", one, "--network", net, "--memory", "1500m", *(["-p", f"127.0.0.1:{port}:8123"] if n == 0 else []),
+                       "-e", f"CLICKHOUSE_PASSWORD={lab.PASSWORD}", "-v", f"{path}:/etc/clickhouse-server/config.d/pair.xml:ro", image)
+        up = until(lambda: all(sql(n, "select 1") == "1" for n in range(2)), 40)
+        for n in range(2):
+            sql(n, "create database pair; create table pair.orders (id UInt32, total UInt32) engine = ReplicatedMergeTree('/pair/orders', '{replica}') order by id; create table pair.everywhere as pair.orders engine = Distributed(pair, pair, orders)")
+        sql(0, "insert into pair.orders select number, number * 7 from numbers(500)")
+        same = until(lambda: sql(1, "select count() from pair.orders") == "500", 15)
+        confirm("CH-06", "Two servers keep the same rows", up and same, (up, sql(1, "select count() from pair.orders")))
+        home = display.env["BLOODQL_HOME"]
+        os.makedirs(home, exist_ok=True)
+        tools = os.path.join(display.folder, "tools")
+        os.makedirs(tools)
+        with open(f"{tools}/secret-tool", "w") as f:
+            f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+        os.chmod(f"{tools}/secret-tool", 0o755)
+        display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+        with open(os.path.join(home, "connections.toml"), "w") as f:
+            f.write(f'[[connection]]\nid = "a"\nname = "Pair"\nengine = "clickhouse"\nlabel = "local"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "pair"\nuser = "default"\nencryption = "off"\n')
+        with open(os.path.join(home, "settings.toml"), "w") as f:
+            f.write('updates = "off"\n')
+        ear = reader.Reader(display)
+
+        def tree():
+            got = ear.ask("tree")
+            return got if isinstance(got, list) else []
+
+        def words():
+            return " | ".join(n["name"] for n in tree() if n["name"])
+
+        def press(name):
+            def once():
+                for n in tree():
+                    if n["role"] == "button" and n["name"].startswith(name):
+                        ear.ask("press", n["key"])
+                        return True
+            return until(once)
+
+        def look(name):
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"pair-{name}.png")], env=display.env)
+
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Pair")
+            press("Server")
+            press("Space")
+            well = until(lambda: "pair.orders" in words())
+            time.sleep(0.4)
+            confirm("CH-06", "While both are there, nothing is wrong", well and "is down" not in words(), words()[-400:])
+            lab.docker("stop", "-t", "1", pair[1])
+            until(lambda: sql(0, "select active_replicas from system.replicas") == "1", 20)
+            ear.ask("press", next((n["key"] for n in tree() if n["name"].startswith(("Look again", "Read again", "Refresh"))), "")) if any(n["name"].startswith(("Look again", "Read again", "Refresh")) for n in tree()) else mouse.click(1407, 68)
+            named = until(lambda: "The copy east-2 of pair.orders is down" in words(), 6)
+            look("down")
+            confirm("CH-06", "The one that went away is named", named, words()[-400:])
+            press("Data")
+            press("everywhere")
+            came = until(lambda: "500 rows" in words() or "of 200 loaded" in words() or "3493" in words(), 12)
+            look("rows")
+            confirm("CH-06", "Rows still come, also through a table over both servers", came and run.alive(), words()[-400:])
+            lab.docker("start", pair[1])
+            until(lambda: sql(0, "select active_replicas from system.replicas") == "2", 30)
+            press("Server")
+            confirm("CH-06", "Back again, the line is gone", until(lambda: "pair.orders" in words() and "is down" not in words(), 6), words()[-400:])
+    finally:
+        if ear:
+            ear.close()
+        clear()
+
+
 def server_care(display, mouse, system, env):
     """The Server page and the watching of a table, with controls found by their names."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -8569,6 +9071,41 @@ def comparing_in_the_diagram(display, mouse, system, env):
         agent.run.wait(20)
         confirm("AGENT-23", "An agent asks what changed since a day", good and "4 tables changed since" in said and "New refunds" in said and "Gone carts" in said and "total becomes numeric" in said, said)
         confirm("AGENT-23", "A day before the first version is refused with the day to start from", not odd[0] and "on." in odd[1], str(odd))
+
+
+def no_keyring(display, mouse, system, env):
+    """A database is added by its link on a computer that has nothing for the keyring, and on one whose keyring says no."""
+    home = display.env["BLOODQL_HOME"]
+    for name, has in (("without", False), ("refused", True)):
+        tools = os.path.join(display.folder, f"tools-{name}")
+        os.makedirs(tools)
+        # Everything there is, except for the one program.
+        for folder in ("/usr/bin", "/usr/local/bin"):
+            for one in os.listdir(folder) if os.path.isdir(folder) else ():
+                if one != "secret-tool" and not os.path.exists(f"{tools}/{one}"):
+                    os.symlink(f"{folder}/{one}", f"{tools}/{one}")
+        if has:
+            with open(f"{tools}/secret-tool", "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(f"{tools}/secret-tool", 0o755)
+        shutil.rmtree(home, ignore_errors=True)
+        os.makedirs(home)
+        app = subprocess.Popen([APP], env=dict(display.env, PATH=tools), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(1.0)
+            mouse.click(872, 537)
+            time.sleep(0.5)
+            subprocess.run(["wtype", "-s", "150", "--", "postgres://postgres:lab-only@127.0.0.1:56419/roastery?sslmode=disable"], env=display.env, check=True)
+            time.sleep(0.3)
+            subprocess.run(["wtype", "-s", "100", "-k", "Return"], env=display.env, check=True)
+            time.sleep(1.6)
+            shot = display.picture()
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"keyring-{name}.png")], env=display.env)
+            confirm("RING-06", f"It says so when the password is not kept, {name}", len(set(shot.area(440, 806, 1000, 846))) > 12)
+        finally:
+            app.kill()
+            app.wait()
 
 
 def bar_over_tables(display, mouse, system, env):
@@ -9896,6 +10433,12 @@ def main():
         (None, drawing_changes),
         (None, marking_diagrams),
         (None, bar_over_tables),
+        (None, no_keyring),
+        (None, stuck_change),
+        (None, slow_filter),
+        (None, copy_down),
+        (None, file_swapped),
+        (None, save_waits),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

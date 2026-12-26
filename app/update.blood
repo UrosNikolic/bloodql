@@ -176,6 +176,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
         if done.session != 0 && done.session == s.asker.mind { mind_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if done.session != 0 && done.session == s.asker.data { errand_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if done.session != 0 && done.session == s.asker.trying { asker_listed(mut s, done); bloodql.db.Engines.free(done.handle); continue }
+        if ticket != 0 && ticket == s.save_wait.asked { wait_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         // The test in the form reads the server's own words to find the step that failed.
         if done.status == .Lost && ticket != TEST { done.failure.message = plain_failure(done.failure.message) }
         if desk_waiting(s, done.session, ticket) is .Some(i) {
@@ -266,6 +267,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 if away { swap(mut s) }
                 if s.selected >= s.grid.rows { s.selected = 0 }
                 if !away { hunt_column(mut s) }
+                s.asked_with = AskedWith { filter: s.filtered.clone(), sorts: s.sorts.clone() }
                 rows_settled(mut s)
             } else {
                 s.turning = .None
@@ -302,6 +304,8 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             if weights_came(mut s, done) || wire_came(mut s, done) || make_came(mut s, done) || fire_came(mut s, done) || uses_came(mut s, done) || rename_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
             if ticket == s.wants_save && ticket != 0 {
                 s.wants_save = 0
+                s.save_wait = SaveWait {}
+                if done.status != .Ok && done.status != .Lost { done.failure.message = save_failed(done) }
                 saved(mut s, done)
                 bloodql.db.Engines.free(done.handle)
                 continue
@@ -455,7 +459,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     let wrote = s.editing
     let before = s.undone_count
     // A tip belongs to where the pointer rests, and goes with the first thing somebody does.
-    if s.tip is .Some(_) { match msg { .Tip(_) | .Woke | .Tick | .Beat | .WaitStep | .UndoneOver(_) => (), _ => s.tip = .None } }
+    if s.tip is .Some(_) { match msg { .Tip(_) | .Woke | .Tick | .Beat | .WaitStep | .RowsSlow(_) | .SaveSlow(_) | .UndoneOver(_) => (), _ => s.tip = .None } }
     if wants_whole(msg) && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .Some(msg)) } else { react(mut s, move msg, mut c) }
     // What waited for the whole row goes on, unless somebody has moved to another one since.
     if s.full != 0 && s.after_full is .Some(m) {
@@ -481,7 +485,11 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
         if s.undone is .Some(u) { if u.refused { s.undone = .None } }
     }
     // Long enough to read, and longer when it can be taken back.
-    if s.undone_count != before { if s.undone is .Some(u) { c.after(std.time.millis(if u.back() { 10_000 } else if u.refused { 4_000 + u.text.len().to_i64() * 40 } else { 2_400 }), .UndoneOver(u.number)) } }
+    // What says that rows take long goes away when they come.
+    if s.undone is .Some(u) { if u.halts != 0 && (u.halts != s.wants_rows || s.screen != .Data) { s.undone = .None } }
+    if s.wants_rows != 0 && s.wants_rows != s.slow_for { s.slow_for = s.wants_rows; c.after(std.time.millis(SLOW_AFTER), .RowsSlow(s.wants_rows)) }
+    if s.wants_save != 0 && s.wants_save != s.save_for { s.save_for = s.wants_save; c.after(std.time.millis(SLOW_AFTER), .SaveSlow(s.wants_save)) }
+    if s.undone_count != before { if s.undone is .Some(u) { if u.halts == 0 { c.after(std.time.millis(if u.back() || u.command != "" { 10_000 } else if u.refused { 4_000 + u.text.len().to_i64() * 40 } else { 2_400 }), .UndoneOver(u.number)) } } }
     // The slowest step may be further down than what fits.
     if s.shows.how_new && s.screen == .Queries { s.shows.how_new = false; if s.shows.how_at is .Some(i) { show_step(mut s, i) } }
     text_fresh(mut s)
@@ -1047,6 +1055,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Woke => {
             listen_in(mut s)
             hear_news(mut s)
+            if s.front { say_ring(mut s) }
             if s.front { let link = bloodql.db.link_next(); if link != "" { came(mut s, link, mut c) } }
             collect(mut s)
             if s.handed != "" && s.current is .Some(_) && s.session != 0 { given_open(mut s) }
@@ -1321,6 +1330,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .ServerAgain => server_again(mut s)
         .ServerWheel(at) => s.server.at = at
         .ServerStop { id, all } => end_session(mut s, id, all)
+        .ChangeStop(id) => end_change(mut s, id)
         .ServerSpan(span) => { s.server.span = span; s.server.from = .None; s.server.at = 0; ask_loads(mut s) }
         .ServerFrom(on) => count_from_now(mut s, on)
         .ServerTime => busy_again(mut s)
@@ -1419,8 +1429,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.fields.len() == 0 { if s.table is .Some(open) { open_table(mut s, open) } } else { load_rows(mut s) }
         }
         .Stop => {
-            if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
-            if s.screen == .Data { s.every = false }
+            if s.screen == .Data { halt_rows(mut s); s.every = false } else if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
             if s.wants_query != 0 { bloodql.db.Engines.cancel(s.own, s.wants_query) }
             // The button goes away, and the next thing somebody does is type.
             if s.screen == .Queries { c.after(std.time.Duration { ns: 0 }, .FocusCode) }
@@ -1466,6 +1475,9 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .KeepBoard => { keep_board(mut s); ask_board(mut s, false) }
         .Sidebar => { s.sidebar = !s.sidebar; panels_keep(s) }
         .WaitStep => s.waited += 1
+        .RowsSlow(ticket) => rows_slow(mut s, ticket)
+        .SaveSlow(ticket) => wait_look(mut s, ticket, mut c)
+        .SaveStop => if s.wants_save != 0 { bloodql.db.Engines.cancel(s.session, s.wants_save) }
         .NvimTheme => { s.theme_text = ""; ask_nvim(mut s, "") }
         .AddTheme => add_theme(mut s)
         .ThemeText(text) => { s.theme_text = move text; s.theme_problem = "" }

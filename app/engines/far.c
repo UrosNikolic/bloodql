@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -427,6 +428,18 @@ static void over(Answer *a) { free(a->frame); a->frame = NULL; }
 
 // ---- what the engine calls
 
+#define LITE_MOVED "The file was moved, deleted or replaced since it was opened, so nothing was saved."
+
+const char *lite_plain(const Lite *db) {
+    switch (lite_errcode(db) & 255) {
+        case SQLITE_NOTADB: return "This is not a SQLite file, or it is encrypted.";
+        case SQLITE_CORRUPT: return "The file is damaged, so SQLite cannot read all of it.";
+        // A connection that was told to only read says the same, though the file could be written.
+        case SQLITE_READONLY: if (db->here && !db->moved && sqlite3_db_readonly(db->here, "main") == 1) return "You may only read this file, so nothing was saved.";
+    }
+    return lite_errmsg(db);
+}
+
 Lite *lite_open(Session *s, Result *r) {
     Lite *db = room(sizeof *db);
     if (*s->ssh) {
@@ -440,7 +453,7 @@ Lite *lite_open(Session *s, Result *r) {
         bool ok = call(db->there, &b, &a);
         if (ok) over(&a);
         if (ok && db->there->rc == SQLITE_OK) return db;
-        result_fail(r, BQL_LOST, db->there->error);
+        result_fail(r, BQL_LOST, lite_plain(db));
         lite_close(db);
         return NULL;
     }
@@ -453,7 +466,11 @@ Lite *lite_open(Session *s, Result *r) {
         char said[1100];
         snprintf(said, sizeof said, "There is no file at %.1000s.", s->target);
         result_fail(r, BQL_LOST, said);
-    } else result_fail(r, BQL_LOST, db->here ? sqlite3_errmsg(db->here) : "Out of memory.");
+    } else {
+        struct stat about;
+        bool there = strncmp(s->target, "file:", 5) && stat(s->target, &about) == 0;
+        result_fail(r, BQL_LOST, !db->here ? "Out of memory." : there && S_ISDIR(about.st_mode) ? "This is a folder and not a file." : there && access(s->target, R_OK) != 0 ? "You may not read this file." : lite_plain(db));
+    }
     lite_close(db);
     return NULL;
 }
@@ -478,8 +495,15 @@ bool lite_lost(const Lite *db) {
     return yes;
 }
 
+// SQLite goes on with the file it opened, also when that has no name any more. Whatever is saved then is gone.
+static bool moved(Lite *db) {
+    int yes = 0;
+    db->moved = sqlite3_file_control(db->here, "main", SQLITE_FCNTL_HAS_MOVED, &yes) == SQLITE_OK && yes;
+    return db->moved;
+}
+
 int lite_exec(Lite *db, const char *sql) {
-    if (!db->there) return sqlite3_exec(db->here, sql, NULL, NULL, NULL);
+    if (!db->there) return strcmp(sql, "ROLLBACK") && moved(db) ? SQLITE_READONLY_DBMOVED : sqlite3_exec(db->here, sql, NULL, NULL, NULL);
     Seat *s = db->there;
     Buf b = ask(s, 'E');
     put_text(&b, sql, strlen(sql));
@@ -506,14 +530,15 @@ void lite_attach_limit(Lite *db, int most) {
 
 bool lite_autocommit(const Lite *db) { return db->there ? db->there->free : sqlite3_get_autocommit(db->here) != 0; }
 int64_t lite_changes(const Lite *db) { return db->there ? db->there->changes : sqlite3_total_changes64(db->here); }
-const char *lite_errmsg(const Lite *db) { return db->there ? db->there->error ? db->there->error : "" : sqlite3_errmsg(db->here); }
-int lite_errcode(const Lite *db) { return db->there ? db->there->rc : sqlite3_errcode(db->here); }
-int lite_extended(const Lite *db) { return db->there ? db->there->extended : sqlite3_extended_errcode(db->here); }
+const char *lite_errmsg(const Lite *db) { return db->there ? db->there->error ? db->there->error : "" : db->moved ? LITE_MOVED : sqlite3_errmsg(db->here); }
+int lite_errcode(const Lite *db) { return db->there ? db->there->rc : db->moved ? SQLITE_READONLY_DBMOVED : sqlite3_errcode(db->here); }
+int lite_extended(const Lite *db) { return db->there ? db->there->extended : db->moved ? SQLITE_READONLY_DBMOVED : sqlite3_extended_errcode(db->here); }
 int lite_offset(const Lite *db) { return db->there ? db->there->offset : sqlite3_error_offset(db->here); }
 
 int lite_prepare(Lite *db, const char *sql, LiteStmt **out, const char **rest) {
     *out = NULL;
     if (!db->there) {
+        if (moved(db)) return SQLITE_READONLY_DBMOVED;
         sqlite3_stmt *stmt = NULL;
         int rc = sqlite3_prepare_v2(db->here, sql, -1, &stmt, rest);
         if (stmt) { *out = room(sizeof **out); (*out)->db = db; (*out)->here = stmt; }

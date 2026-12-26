@@ -41,7 +41,8 @@ def main():
         again = [{**r, "alone": True} for r in again if r["scenario"] in alone]
         names = {(r["scenario"], r["name"]) for r in again}
         results = [r for r in results if r["state"] != "FAIL" and (r["scenario"], r["name"]) not in names] + again
-        also = f" {len(alone)} scenarios failed in the complete run and passed outside of it on the same commit, since {sys.argv[5]}. They are listed below."
+        one = len(alone) == 1
+        also = f" {len(alone)} scenario{'' if one else 's'} did not pass in the complete run and passed outside of it on the same commit, since {sys.argv[5]}. {'It is' if one else 'They are'} listed below."
     elif len(sys.argv) > 4:
         with open(sys.argv[3]) as f:
             again = json.load(f)

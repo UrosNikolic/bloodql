@@ -157,6 +157,8 @@ struct Session {
     uint64_t began;
     // How far writing a file has come, for the window to look at.
     _Atomic uint64_t seen_rows, seen_bytes;
+    // Its number on the server, by which others there know it.
+    _Atomic uint32_t number;
     // How many rows the running statement has to go through, as far as the server knows.
     _Atomic uint64_t seen_all;
     // Somebody reads what the server says beside its answers, and what it said since they last looked. Each one is a letter

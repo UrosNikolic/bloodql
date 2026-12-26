@@ -394,6 +394,7 @@ static bool mysql_open(Session *s, Result *r) {
     }
     wire_be_patient(&c->wire);
     pthread_mutex_lock(&s->lock);
+    s->number = c->thread;
     s->conn = c;
     pthread_mutex_unlock(&s->lock);
     return true;

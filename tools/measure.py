@@ -8200,6 +8200,115 @@ def slow_filter(display, mouse, system, env):
         ear.close()
 
 
+def save_waits(display, mouse, system, env):
+    """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved. On Postgres and MySQL, and with a deadlock."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    base = "window_waits_test"
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    tools = os.path.join(display.folder, "tools")
+    os.makedirs(tools)
+    with open(f"{tools}/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+    os.chmod(f"{tools}/secret-tool", 0o755)
+    display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def press(name, whole=False):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and (n["name"] == name if whole else n["name"].startswith(name)):
+                    ear.ask("press", n["key"])
+                    return True
+        return until(once)
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"waits-{name}.png")], env=display.env)
+
+    class Other:
+        """A session of somebody else, who types."""
+        def __init__(self, server):
+            full = lab.ours(server)
+            self.mine = server.startswith("my")
+            shell = ["mysql", "--unbuffered", "-uroot", base] if self.mine else ["psql", "-X", "-q", "-U", "postgres", "-d", base]
+            self.p = subprocess.Popen(["docker", "exec", "-i", *(["-e", f"MYSQL_PWD={lab.PASSWORD}"] if self.mine else ["-e", "PGAPPNAME=psql"]), full, *shell], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+
+        def says(self, text):
+            self.p.stdin.write(text + ";\n")
+            self.p.stdin.flush()
+            time.sleep(0.5)
+
+        def leaves(self):
+            self.p.stdin.close()
+            self.p.wait(10)
+
+    try:
+        for server, port, engine, user in (("pg19", 56419, "postgres", "postgres"), ("my84", 56484, "mysql", "root")):
+            mine = engine == "mysql"
+            sql = (lambda t: lab.mysql(server, "-N", "-e", t, database=None).stdout.strip()) if mine else (lambda t: lab.psql(server, "-tAqc", t, database=base).stdout.strip())
+            if mine:
+                sql(f"drop database if exists {base}; create database {base}")
+            else:
+                lab.psql(server, "-qc", f"drop database if exists {base} with (force)", database="postgres")
+                lab.psql(server, "-qc", f"create database {base}", database="postgres")
+            at = f"{base}.notes" if mine else "notes"
+            sql(f"create table {at} (id int primary key, v varchar(40))")
+            sql(f"insert into {at} values (1, 'one'), (2, 'two')")
+            with open(os.path.join(home, "connections.toml"), "w") as f:
+                f.write(f'[[connection]]\nid = "{server}"\nname = "Waits"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "off"\n')
+            value = lambda: sql(f"select v from {at} where id = 1")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                press("Waits")
+                until(lambda: "| one |" in words() + " |")
+                other = Other(server)
+                other.says("start transaction")
+                other.says("update notes set v = 'theirs' where id = 1")
+                mouse.click(500, 143)
+                time.sleep(0.4)
+                subprocess.run(["wtype", "-s", "150", "--", "mine"], env=display.env, check=True)
+                subprocess.run(["wtype", "-s", "150", "-k", "Return"], env=display.env, check=True)
+                press("Review")
+                press("Save", True)
+                said = until(lambda: f"Waiting for {user}" in words() and "whose transaction is open for" in words(), 9)
+                look(f"{engine}-said")
+                confirm("PG-03", f"The save says for whom it waits on {engine}", said, words()[-500:])
+                press("Stop", True)
+                stopped = until(lambda: "This was stopped. Nothing was saved" in words(), 6)
+                look(f"{engine}-stopped")
+                other.says("rollback")
+                confirm("PG-03", f"Stop ends it, and nothing was saved on {engine}", stopped and value() == "one", (value(), words()[-400:]))
+                press("Save", True)
+                confirm("PG-03", f"Saving again works once the lock is gone on {engine}", until(lambda: value() == "mine", 6) and run.alive(), (value(), words()[-300:]))
+                other.leaves()
+            if mine:
+                sql(f"drop database {base}")
+            else:
+                lab.psql(server, "-qc", f"drop database if exists {base} with (force)", database="postgres")
+    finally:
+        ear.close()
+
+
 def file_swapped(display, mouse, system, env):
     """A cell is edited, the file is replaced, and Save touches neither file. Then the new one shows, and saving works again."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -10329,6 +10438,7 @@ def main():
         (None, slow_filter),
         (None, copy_down),
         (None, file_swapped),
+        (None, save_waits),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

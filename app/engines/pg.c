@@ -155,6 +155,7 @@ static bool pg_open(Session *s, Result *r) {
     e->cancel = PQcancelCreate(c);
     e->tunnel = tunnel;
     pthread_mutex_lock(&s->lock);
+    s->number = (uint32_t)PQbackendPID(c);
     s->conn = c;
     s->extra = e;
     pthread_mutex_unlock(&s->lock);

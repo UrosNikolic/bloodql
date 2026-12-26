@@ -1919,12 +1919,12 @@ def far_page(display, mouse, system, env):
                 click(964, 399)
                 near = look("far-near")
                 click(930, 451)
-                click(540, 511)
+                click(540, 476)
                 write("lab")
                 look("far-form")
-                click(505, 658, 1.8)
+                click(505, 690, 1.8)
                 look("far-tested")
-                click(971, 658, 0.8)
+                click(971, 690, 0.8)
                 with open(file) as f:
                     kept = f.read()
                 confirm("FAR-08", "The computer is kept with the file", 'ssh = "lab"' in kept and f'file = "{path}"' in kept, kept)
@@ -9055,6 +9055,140 @@ def from_cell_and_mistakes(display, mouse, system, env):
         confirm("VIM-33", "The app is still there", run.alive())
 
 
+def reading_the_help(display, mouse, system, env):
+    """F1 on every screen, the search in it, and Escape back to where somebody was."""
+    import sqlite3
+
+    def look(name):
+        time.sleep(0.35)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def write(text, wait=0.4):
+        subprocess.run(["wtype", "-s", "150", "-d", "15", "--", text], env=display.env, check=True)
+        time.sleep(wait)
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    path = os.path.join(home, "shop.db")
+    with sqlite3.connect(path) as db:
+        db.executescript("create table orders (id integer primary key, total numeric); insert into orders values (1, 10), (2, 20);")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "h"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    page = (560, 130, 1160, 780)
+    with Run(display, "--empty") as run:
+        time.sleep(0.8)
+        mouse.click(860, 525)
+        time.sleep(1.2)
+        seen, back = {}, {}
+        for name, key in (("data", "1"), ("queries", "2"), ("schema", "3"), ("boards", "4"), ("server", "5")):
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", key, "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+            time.sleep(0.6)
+            mouse.move(1435, 895)
+            before = look("help-before-" + name)
+            display.keys("F1")
+            time.sleep(0.4)
+            seen[name] = str(look("help-" + name).area(*page))
+            display.keys("Escape")
+            time.sleep(0.5)
+            back[name] = before.area(400, 100, 900, 700) == look("help-after-" + name).area(400, 100, 900, 700)
+        confirm("HELP-04", "Every screen has its own topic", len(set(seen.values())) == 5, len(set(seen.values())))
+        confirm("HELP-04", "Escape leads back to what was there", all(back[n] for n in ("data", "schema", "server")), back)
+        display.keys("F1")
+        time.sleep(0.4)
+        write("keyring")
+        found = str(look("help-found").area(*page))
+        display.keys("Down")
+        other = str(look("help-next").area(*page))
+        display.keys("Escape")
+        cleared = look("help-cleared")
+        confirm("HELP-04", "The search shows the part that has it, and the arrows go on", found != other and found != seen["server"])
+        confirm("HELP-04", "Escape clears the search first", cleared.area(*page) != look("help-still").area(400, 0, 1040, 60))
+        display.keys("F1")
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", ",", "-m", "ctrl", "-s", "150"], env=display.env, check=True)
+        time.sleep(0.5)
+        display.keys("F1")
+        time.sleep(0.4)
+        look("help-settings")
+        display.keys("Escape")
+        time.sleep(0.4)
+        look("help-settings-after")
+        confirm("HELP-04", "The app is still there", run.alive())
+
+
+def opening_from_a_terminal(display, mouse, system, env):
+    """What `bloodql` opens when a file or an address stands behind it, and what it prints without a window."""
+    import sqlite3
+
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    folder = os.path.join(display.folder, "files")
+    os.makedirs(folder, exist_ok=True)
+    with sqlite3.connect(f"{folder}/my shop.db") as db:
+        db.executescript("create table orders (id integer primary key, total int); insert into orders values (1, 10), (2, 25);")
+    db.close()
+    with open(f"{folder}/late.sql", "w") as f:
+        f.write("select id, total from orders where total > :least")
+    with open(f"{folder}/plan.dbml", "w") as f:
+        f.write("Table people {\n  id int [pk]\n}\nTable visits {\n  id int [pk]\n  person_id int [ref: > people.id]\n}\n")
+    env = {**display.env, "WAYLAND_DEBUG": "client", "PWD": folder}
+    saved = lambda: open(f"{home}/connections.toml").read() if os.path.exists(f"{home}/connections.toml") else ""
+
+    def look(name):
+        time.sleep(0.3)
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], name + ".png")], env=display.env)
+        return display.picture()
+
+    def said(*words):
+        done = subprocess.run([APP, *words], env={**display.env, "PWD": folder}, cwd=folder, capture_output=True, text=True, timeout=20)
+        return done.returncode, done.stdout, done.stderr
+
+    for turn in ("first", "second"):
+        with Run(display, "my shop.db", env=env) as run:
+            time.sleep(1.6)
+            look("terminal-shop-" + turn)
+            reads = [os.readlink(f"/proc/{run.process.pid}/fd/{n}") for n in os.listdir(f"/proc/{run.process.pid}/fd") if os.path.exists(f"/proc/{run.process.pid}/fd/{n}")]
+            confirm("CALL-05", f"A SQLite file opens the {turn} time", f"{folder}/my shop.db" in reads and run.alive())
+    confirm("CALL-05", "And it is in the list once", saved().count("[[connection]]") == 1 and "my shop" in saved(), saved())
+    with Run(display, "late.sql", env=env) as run:
+        time.sleep(1.2)
+        look("terminal-sql-waits")
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.6)
+        look("terminal-sql")
+        names = [f for _, _, files in os.walk(f"{home}/queries") for f in files]
+        confirm("CALL-05", "A file of SQL is a query with its name", any(f.startswith("late") for f in names), names)
+    with Run(display, "plan.dbml", env=env) as run:
+        time.sleep(1.2)
+        look("terminal-plan-waits")
+        mouse.click(*FIRST_SAVED)
+        time.sleep(1.6)
+        look("terminal-plan")
+        confirm("CALL-05", "A schema from a file is drawn", run.alive())
+    with Run(display, "postgres://ana@db.example.com/shop", env=env) as run:
+        time.sleep(1.4)
+        form = look("terminal-address")
+        display.keys("Escape")
+        time.sleep(0.4)
+        confirm("CALL-05", "An address is in the form of a new connection", form.area(400, 200, 1040, 700) != look("terminal-address-after").area(400, 200, 1040, 700) and saved().count("[[connection]]") == 1)
+    code, _, why = said("nothing.db")
+    confirm("CALL-04", "A file that is not there opens no window", code == 2 and "There is no file called nothing.db" in why, why)
+    code, out, _ = said("--help")
+    confirm("CALL-04", "It says what it understands", code == 0 and "bloodql query" in out)
+    code, _, why = said("query", "late", "--set", "least=20")
+    confirm("CALL-03", "A terminal gets nothing before that is allowed", code == 1 and "does not let a terminal in" in why, why)
+    with open(f"{home}/connections.toml", "a") as f:
+        f.write("terminal = true\n")
+    code, out, why = said("query", "late", "--set", "least=20", "--as", "csv")
+    confirm("CALL-03", "And its rows afterwards", code == 0 and out == "id,total\n2,25\n", out + why)
+    history = "".join(open(os.path.join(home, f)).read() for f in os.listdir(home) if f.startswith("history"))
+    confirm("CALL-03", "The history says that it was a terminal", "terminal" in history, history[-300:])
+
+
 def boards_of_a_connection(display, mouse, system, env):
     """A board belongs to a connection, and switching the connection switches the boards."""
     import sqlite3
@@ -9773,6 +9907,8 @@ def main():
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
         (None, from_cell_and_mistakes),
+        (None, reading_the_help),
+        (None, opening_from_a_terminal),
         (None, signing_in),
         (None, server_talk), (None, connection_folders), (None, planned_backups),
         (None, hunting),

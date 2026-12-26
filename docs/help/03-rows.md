@@ -1,0 +1,32 @@
+# Look at rows
+
+Click a table and its rows are there. Scroll as far as you like, even through millions of them.
+
+- `{go_row}` goes to a row by its number
+- `{first_rows}` and `{last_rows}` go to both ends
+- `{row}` shows the whole row beside the table
+- `{follow}` opens the row a foreign key points to, and `{back}` goes back
+
+## Filter and sort
+
+Click the name of a column to sort. Write a filter above the rows, such as `total > 100 and status = 'paid'`, or right-click a value and choose Only rows with this value. Filters you use often can be kept for the table. Then sort by this in the menu of a column sorts by several.
+
+## Find a value anywhere
+
+Right-click a value and choose Find in every table. It reads one table at a time, changes nothing, and opens the rows it finds.
+
+## Watch a table
+
+Choose Watch for new rows in the menu of a table and new rows come in on top while you look.
+
+## Columns
+
+Drag the edge of a column to make it wider. Drag its name to move it, keep the first ones in place while the others scroll, or choose which ones you see with Columns below the rows. BloodQL remembers it for every table.
+
+## Take some along
+
+Select cells and copy them, or choose Copy row as for CSV, JSON, Markdown, an insert or a list for `in`. With several numbers selected you see their count, sum and average.
+
+## The rest of a table
+
+Structure beside Rows shows its columns, indexes, keys, triggers and the script that makes it.

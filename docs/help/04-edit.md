@@ -1,0 +1,29 @@
+# Change rows
+
+Double-click a value or press Enter on it, and type. Nothing reaches the database yet. What you changed is marked, and waits.
+
+- `{add_row}` adds a row
+- `{copy_row}` duplicates the row
+- `{fill}` fills the value down through the rows you selected
+- `{null}` sets it to null
+- Paste cells from a spreadsheet right into the rows
+
+## Save
+
+`{review}` shows every change, with the old and the new value and the SQL. Save sends them together. On PostgreSQL and SQLite, and for rows on MySQL, none of them stays if one fails. ClickHouse runs them one after another, and those before a mistake stay.
+
+## Values of every kind
+
+Lists such as enums and foreign keys can be searched. JSON opens as a tree or as text, dates have a calendar, and binary values can be saved as a file. Empty and null are two different things and look different.
+
+## Somebody else was faster
+
+If a row was changed in the meantime, the save stops and shows both versions. You decide which one stays.
+
+## Undo
+
+Until you save, undo takes back one change after the other.
+
+## When a table cannot be edited
+
+BloodQL says why. The table may have no primary key, the connection may only read, or the database may not allow you to. When a right is missing you get the grant to send to somebody who can give it.

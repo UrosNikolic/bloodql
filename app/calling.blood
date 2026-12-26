@@ -1,0 +1,308 @@
+/// What `bloodql` does with words behind it, in a terminal or from a file that somebody opens with the app.
+namespace bloodql
+
+const HELP_WORDS: str = r##"bloodql                          opens the app
+bloodql shop.db                  opens a SQLite file
+bloodql report.sql               opens a file as a query
+bloodql shop.dbml                draws a schema from a file
+bloodql postgres://ana@host/shop fills in a new connection, also with mysql:// and clickhouse://
+
+bloodql query                    lists the saved queries
+bloodql query "Late orders" --on Shop
+    --set country=DE             gives :country in the query a value
+    --as table                   table, csv, json, xlsx or parquet
+    --to late.csv                writes a file
+
+bloodql mcp                      talks to an agent
+bloodql mcp --http               does so at an address on this computer
+bloodql schedules                hands every schedule to the system again
+bloodql --version
+
+A saved query only reads, and only from connections that allow it under All protection settings.
+"##
+
+/// A query somebody asked for in a terminal.
+struct Called { name: str = "", on: str = "", form: str = "", to: str = "", given: Vec<(str, Option<str>)> = [] }
+
+pub struct Unread { pub why: str }
+
+priv fn asked_for(args: [str]) -> Called fails { Unread } {
+    let out = Called {}
+    let i = 1u64
+    while i < args.len {
+        let word = args[i].clone()
+        if !std.text.starts_with(word, "--") {
+            if out.name != "" { fail Unread { why: "Put the name of the query in quotes, as in \"Late orders\"." } }
+            out.name = move word
+            i += 1
+            continue
+        }
+        if word != "--on" && word != "--set" && word != "--as" && word != "--to" { fail Unread { why: "$word means nothing here. bloodql --help shows what does." } }
+        if i + 1 >= args.len { fail Unread { why: "$word needs something behind it." } }
+        let next = args[i + 1].clone()
+        if word == "--on" { out.on = move next } else if word == "--to" { out.to = move next } else if word == "--as" {
+            if next != "table" && next != "csv" && next != "json" && next != "xlsx" && next != "parquet" { fail Unread { why: "--as is table, csv, json, xlsx or parquet." } }
+            out.form = move next
+        } else {
+            let at = std.text.find(next, "=") catch { _ => fail Unread { why: "--set takes a name and a value, as in --set country=DE." } }
+            if at == 0 { fail Unread { why: "--set takes a name and a value, as in --set country=DE." } }
+            out.given.push((next[0..at].clone(), Option<str>.Some(next[at + 1..next.len()].clone())))
+        }
+        i += 2
+    }
+    if out.form == "" { for end in ["csv", "json", "xlsx", "parquet"] { if std.text.ends_with(std.text.lower(out.to), ".$end") { out.form = end.clone() } } }
+    out
+}
+
+/// The connection a saved query runs on, which is the named one, the one it belongs to, or the only one there is.
+priv fn place_for(all: [bloodql.connection.Connection], a: Called, sql: str) -> bloodql.connection.Connection fails { Unread } {
+    let want = if a.on != "" { a.on.clone() } else { bloodql.library.head(sql).connection.clone() }
+    let same: Vec<u64> = []
+    for i in 0..all.len { if all[i].id == want || std.text.lower(all[i].name) == std.text.lower(want) { same.push(i) } }
+    if same.len() == 1 { return all[same[0]].clone() }
+    if same.len() > 1 { fail Unread { why: "There are ${same.len()} connections called $want. Give one of them another name first." } }
+    if want != "" { fail Unread { why: "There is no connection called $want." } }
+    if all.len == 1 { return all[0].clone() }
+    fail Unread { why: "Say which connection, as in --on ${if all.len > 0 { all[0].name.clone() } else { "Shop" }}." }
+}
+
+/// `bloodql query`, which prints what a saved query gives.
+fn print_query(folder: str, args: [str]) -> u8 needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let bytes = try { called(folder, args)? } catch { Unread { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    // Somebody who only wants the first lines closes the pipe, which is no mistake.
+    let _ = (try std.sys.Stdio.write_out(bytes.view_of())).ok()
+    0
+}
+
+priv fn called(folder: str, args: [str]) -> std.bytes.Bytes needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Unread } {
+    let a = asked_for(args)?
+    if a.name == "" {
+        let out = ""
+        for name in bloodql.library.names(folder) { out.push("$name\n") }
+        return bytes_of(out)
+    }
+    if (a.form == "xlsx" || a.form == "parquet") && a.to == "" { fail Unread { why: "${a.form} needs a file, as in --to result.${a.form}." } }
+    if a.form == "" { a.form = if a.to == "" && std.sys.Stdio.is_tty(1) { "table" } else { "csv" } }
+    if a.to != "" && (std.sys.Fs.exists(a.to) catch { _ => false }) { fail Unread { why: "${a.to} is there already, and it was left alone." } }
+    let .Some(sql) = bloodql.library.read(folder, a.name) else { fail Unread { why: "There is no saved query called ${a.name}. bloodql query lists them." } }
+    let all = bloodql.store.load(folder) catch { _ => fail Unread { why: "The saved connections could not be read." } }
+    let c = place_for(all, a, sql)?
+    if !c.terminal { fail Unread { why: "${c.name} does not let a terminal in. Turn it on under All protection settings, at the lock beside its name." } }
+    if c.hides { fail Unread { why: "${c.name} hides personal data, so its rows do not go to a terminal." } }
+    for (name, _) in a.given { if !has_hole(sql, c.kind, name) { fail Unread { why: "The query has no value called $name." } } }
+    let s = bloodql.schedules.Schedule { id: "terminal", query: a.name.clone(), connection: c.id.clone(), form: a.form.clone() }
+    let r = result_of_query(folder, all, s, a.given, "terminal") catch { RunFailed { why, .. } => fail Unread { why: why.clone() } }
+    bloodql.taken.note(folder, c.name, "A terminal took out ${rows_text(r.rows)}", sql)
+    if a.to == "" { let Result { file, .. } = move r; return file }
+    std.sys.Fs.write_atomic(a.to, r.file.view_of()) catch { _ => fail Unread { why: "${a.to} could not be written." } }
+    std.sys.Stdio.eprintln("${rows_text(r.rows)} in ${a.to}")
+    std.bytes.Bytes.new()
+}
+
+priv fn has_hole(sql: str, kind: bloodql.db.Kind, name: str) -> bool { for h in bloodql.params.holes(sql, kind) { if h.name == name { return true } }; false }
+
+/// Rows as text for a person, with the columns below each other. Long values are cut, and csv has them whole.
+fn plain_table(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
+    let wide: Vec<u64> = []
+    let cells: Vec<Vec<str>> = []
+    let head: Vec<str> = []
+    let right: Vec<bool> = []
+    for c in done.columns { right.push(bloodql.grid.is_number(c.kind) || std.text.contains(std.text.lower(c.kind), "int")) }
+    for i in 0..done.columns.len() { head.push(bloodql.grid.start(done.columns[i].name, 60)) }
+    for h in head { wide.push(places_of(h)) }
+    for r in 0..done.rows {
+        let row: Vec<str> = []
+        for i in 0..done.columns.len() {
+            let text = bloodql.grid.start(std.text.replace(std.text.replace(bloodql.db.cell(done.handle, r, i) ?? "null", "\n", " "), "\r", ""), 60)
+            let n = places_of(text)
+            if n > wide[i] { wide[i] = n }
+            row.push(move text)
+        }
+        cells.push(move row)
+    }
+    let out = line_of(head, wide, right)
+    for i in 0..wide.len() { out.push("${if i > 0 { "  " } else { "" }}${std.text.repeat("─", wide[i])}") }
+    out.push("\n")
+    for row in cells { out.push(line_of(row, wide, right)) }
+    out
+}
+
+/// How many places a terminal gives a text. Chinese, Japanese and Korean letters and emoji take two.
+priv fn places_of(text: str) -> u64 {
+    let n = 0u64
+    for c in text.chars() {
+        if c == 0x200d || (c >= 0x300 && c < 0x370) || (c >= 0xfe00 && c < 0xfe10) { continue }
+        n += if (c >= 0x1100 && c < 0x1160) || (c >= 0x2e80 && c < 0xa4d0) || (c >= 0xac00 && c < 0xd7a4) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xfe30 && c < 0xfe70) || (c >= 0xff00 && c < 0xff61) || (c >= 0x1f300 && c < 0x1fb00) || c >= 0x20000 { 2 } else { 1 }
+    }
+    n
+}
+
+/// Numbers stand on the right, so their digits can be compared.
+priv fn line_of(row: [str], wide: [u64], right: [bool]) -> str {
+    let out = ""
+    for i in 0..row.len {
+        if i > 0 { out.push("  ") }
+        let space = std.text.repeat(" ", wide[i] - places_of(row[i]))
+        if right[i] { out.push(space) }
+        out.push(row[i])
+        if !right[i] && i + 1 < row.len { out.push(space) }
+    }
+    out.push("\n")
+    out
+}
+
+/// A word from the command line as the app wants it, or why it means nothing. A file gets its whole path.
+fn word_for(text: str, here: str) -> str needs { std.sys.Fs } fails { Unread } {
+    if bloodql.links.is_link(text) { return text.clone() }
+    let bare = pasted_path(text)
+    if std.text.contains(bare, "://") {
+        if bloodql.connection.from_link(bare) is .None { fail Unread { why: "This is no address of a database. It looks like postgres://ana@db.example.com/shop." } }
+        return bare
+    }
+    let path = if std.text.starts_with(bare, "/") || here == "" { bare.clone() } else { "$here/$bare" }
+    if !(std.sys.Fs.exists(path) catch { _ => false }) { fail Unread { why: "There is no file called $bare. bloodql --help shows what else works." } }
+    path
+}
+
+/// Files that are longer are for importing, not for reading.
+const MOST_SQL: u64 = 2_000_000
+
+/// Opens what the app was given, whether it is a link, an address or a file.
+fn came(mut s: State, text: str, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if bloodql.links.is_link(text) { link_came(mut s, text); return }
+    let path = pasted_path(text)
+    let low = std.text.lower(path)
+    s.pop = .None
+    s.settings = false
+    if std.text.contains(path, "://") {
+        s.link = path.clone()
+        open_form(mut s, .None)
+        s.link = ""
+        return
+    }
+    if std.text.ends_with(low, ".dbml") || std.text.ends_with(low, ".sql") { s.handed = path.clone(); given_open(mut s); return }
+    if !is_sqlite(path) { tell(mut s, "${cut_path(path).1} is neither a SQLite file nor SQL"); return }
+    for i in 0..s.connections.len() { if s.connections[i].kind == .Sqlite && s.connections[i].ssh == "" && s.connections[i].file == path { if connection_id(s) != s.connections[i].id { react(mut s, .Use(i), mut c) }; return } }
+    if s.unreadable { tell(mut s, "Your saved connections could not be read, so none is added"); return }
+    let .Some((one, _)) = bloodql.connection.from_link(path) else { return }
+    let goal = one.clone()
+    goal.id = "${std.Uuid.v4() catch { _ => return }}"
+    goal.name = free_place(s, stem(path), cut_path(cut_path(path).0).1)
+    let list = s.connections.clone()
+    list.push(goal.clone())
+    if !bloodql.store.save(s.folder, list) { tell(mut s, "The connection could not be saved in ${s.folder}"); return }
+    s.connections = move list
+    react(mut s, .Show(.Data), mut c)
+    tell(mut s, "Added ${goal.name} to your databases")
+    enter(mut s, goal, "")
+}
+
+/// Whether a file is a SQLite database. An empty one with such a name is a new database.
+fn is_sqlite(path: str) -> bool needs { std.sys.Fs } {
+    let low = std.text.lower(path)
+    if (std.sys.Fs.stat(path) catch { _ => return false }).len == 0 { return std.text.ends_with(low, ".db") || std.text.ends_with(low, ".sqlite") || std.text.ends_with(low, ".sqlite3") }
+    let start = std.bytes.Bytes.new()
+    let file = std.sys.Fs.open(path, .Read) catch { _ => return false }
+    let n = std.sys.Fs.read_at(file, 0, 15, mut start) catch { _ => 0u64 }
+    std.sys.Fs.close(move file) catch { _ => () }
+    n == 15 && std.text.from_utf8_lossy(start.view_of()) == "SQLite format 3"
+}
+
+/// Opens a waiting file with SQL or a schema once there is a database it can belong to.
+fn given_open(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if s.handed == "" { return }
+    let name = cut_path(s.handed).1.clone()
+    if s.current is .None { tell(mut s, "Open a database, and $name opens with it"); return }
+    if s.wants_tables != 0 || s.arriving { return }
+    let path = s.handed.clone()
+    s.handed = ""
+    if std.text.ends_with(std.text.lower(path), ".dbml") {
+        show(mut s, .Schema)
+        // The page draws nothing before the database has told its own.
+        load_map(mut s)
+        let why = open_draft(mut s, path)
+        if why != "" { tell(mut s, why) }
+        return
+    }
+    let sql = std.sys.Fs.read_text(path) catch { _ => { tell(mut s, "$name could not be read"); return } }
+    if sql.len() > MOST_SQL { tell(mut s, "$name is too long for the editor. Import a file runs it whole"); return }
+    show(mut s, .Queries)
+    new_query_of(mut s, sql, name)
+}
+
+test "CALL-01 the words behind a query are read, and a wrong one is named" {
+    let a = asked_for(["query", "Late orders", "--on", "Shop", "--set", "country=DE", "--set", "note=a=b", "--to", "late.JSON"])?
+    assert a.name == "Late orders" && a.on == "Shop" && a.form == "json" && a.to == "late.JSON" && a.given.len() == 2
+    assert a.given[1].0 == "note" && a.given[1].1 == .Some("a=b")
+    assert asked_for(["query"])?.name == ""
+    for (line, why) in [("query|Late|orders", "in quotes"), ("query|x|--on", "something behind it"), ("query|x|--fast|1", "means nothing"), ("query|x|--as|xml", "--as is"), ("query|x|--set|=1", "as in --set")] {
+        let words = std.text.split(line, "|")
+        let said = try { let _ = asked_for(words)?; "" } catch { Unread { why } => why.clone() }
+        assert "$why ${std.text.contains(said, why)}" == "$why true"
+    }
+}
+
+priv fn place_said(all: [bloodql.connection.Connection], name: str, sql: str) -> str { try { place_for(all, Called { on: name.clone() }, sql)?.id } catch { Unread { why } => why.clone() } }
+
+test "CALL-06 a printed table keeps its columns in line for every alphabet" {
+    for (text, places) in [("Wien", 4u64), ("São Paulo", 9u64), ("東京", 4u64), ("서울", 4u64), ("🍓", 2u64), ("e\u{301}", 1u64), ("", 0u64)] { assert "$text ${places_of(text)}" == "$text $places" }
+    assert line_of(["東京", "7", "x"], [6, 3, 4], [false, true, false]) == "東京      7  x\n"
+}
+
+test "CALL-02 a query finds its connection, and never guesses between two" {
+    let all = [bloodql.connection.Connection { id: "1", name: "Shop" }, bloodql.connection.Connection { id: "2", name: "Clinic" }, bloodql.connection.Connection { id: "3", name: "Clinic" }]
+    assert place_said(all, "shop", "select 1") == "1" && place_said(all, "2", "select 1") == "2"
+    assert place_said(all, "", bloodql.library.with_head("select 1", "connection", "Shop")) == "1"
+    assert std.text.contains(place_said(all, "Clinic", ""), "2 connections") && std.text.contains(place_said(all, "Bank", ""), "no connection") && std.text.contains(place_said(all, "", ""), "Say which")
+}
+
+priv fn said_to(dir: str, words: [str]) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } { try { std.text.from_utf8_lossy(called(dir, words)?.view_of()) } catch { Unread { why } => "no $why" } }
+
+test "CALL-03 a terminal gets rows only where that was allowed" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_calling")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = bloodql.connection.Connection { id: "1", name: "Shop", kind: .Sqlite, file: "$dir/shop.db", access: .Ask }
+        std.sys.Fs.write("$dir/shop.db", Vec.new<u8>())?
+        assert bloodql.library.write("$dir", "Two", "select 1 as id, 'a, \"b\"' as name union all select :more, null")
+        assert bloodql.library.write("$dir", "Gone", "drop table orders")
+        assert bloodql.store.save("$dir", [c.clone()])
+        assert std.text.contains(said_to("$dir", ["query", "Two", "--set", "more=2"]), "does not let a terminal in")
+        c.terminal = true
+        assert bloodql.store.save("$dir", [c.clone()])
+        assert said_to("$dir", ["query"]) == "Gone\nTwo\n"
+        assert said_to("$dir", ["query", "Two", "--as", "csv", "--set", "more=2"]) == "id,name\n1,\"a, \"\"b\"\"\"\n2,\n"
+        assert said_to("$dir", ["query", "Two", "--as", "table", "--set", "more=20"]) == "id  name\n──  ──────\n 1  a, \"b\"\n20  null\n"
+        assert std.text.contains(said_to("$dir", ["query", "Two", "--as", "csv"]), "--set more=")
+        assert std.text.contains(said_to("$dir", ["query", "Two", "--set", "les=2"]), "no value called les")
+        assert std.text.contains(said_to("$dir", ["query", "Three"]), "no saved query")
+        assert std.text.starts_with(said_to("$dir", ["query", "Gone", "--as", "csv"]), "no ")
+        // A file is made once and never written over.
+        assert said_to("$dir", ["query", "Two", "--set", "more=2", "--to", "$dir/two.json"]) == ""
+        assert std.sys.Fs.read_text("$dir/two.json")? == "[\n{\"id\":1,\"name\":\"a, \\\"b\\\"\"},\n{\"id\":2,\"name\":null}\n]\n"
+        assert std.text.contains(said_to("$dir", ["query", "Two", "--set", "more=2", "--to", "$dir/two.json"]), "left alone")
+        c.hides = true
+        assert bloodql.store.save("$dir", [c.clone()])
+        assert std.text.contains(said_to("$dir", ["query", "Two", "--set", "more=2"]), "hides personal data")
+        c.hides = false
+        c.copies = .Never
+        assert bloodql.store.save("$dir", [c.clone()])
+        assert std.text.contains(said_to("$dir", ["query", "Two", "--as", "csv", "--set", "more=2"]), "never lets rows")
+    }
+}
+
+priv fn word_said(dir: str, text: str) -> str needs { std.sys.Fs } { try { word_for(text, dir)? } catch { Unread { why } => "no $why" } }
+
+test "CALL-04 what somebody opens with the app gets its whole path, or a reason" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_opening")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        std.sys.Fs.write_atomic("$dir/a b.db", "SQLite format 3 and more")?
+        std.sys.Fs.write_atomic("$dir/notes.db", "a few notes")?
+        std.sys.Fs.write("$dir/new.sqlite", Vec.new<u8>())?
+        assert word_said("$dir", "a b.db") == "$dir/a b.db" && word_said("$dir", "file://$dir/a%20b.db") == "$dir/a b.db" && word_said("$dir", "$dir/a b.db") == "$dir/a b.db"
+        assert word_said("$dir", "postgres://ana@db.example.com/shop") == "postgres://ana@db.example.com/shop" && word_said("$dir", "bloodql://open?connection=Shop") == "bloodql://open?connection=Shop"
+        assert std.text.starts_with(word_said("$dir", "shop.db"), "no There is no file") && std.text.starts_with(word_said("$dir", "https://example.com"), "no This is no address")
+        assert is_sqlite("$dir/a b.db") && is_sqlite("$dir/new.sqlite") && !is_sqlite("$dir/notes.db") && !is_sqlite("$dir/none.db")
+    }
+}

@@ -71,11 +71,11 @@ fn connection_of(all: [bloodql.connection.Connection], id: str) -> bloodql.conne
 }
 
 /// Writes into the history what a schedule ran.
-priv fn ran_by_itself(folder: str, c: bloodql.connection.Connection, sql: str, micros: u64, rows: u64, ok: bool, counted: bool) needs { std.sys.Clock, std.sys.Fs } {
-    bloodql.library.remember(folder, bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: c.name.clone(), micros, rows, ok, sql: sql.clone(), counted, who: "schedule" })
+priv fn ran_by_itself(folder: str, c: bloodql.connection.Connection, sql: str, micros: u64, rows: u64, ok: bool, counted: bool, who: str) needs { std.sys.Clock, std.sys.Fs } {
+    bloodql.library.remember(folder, bloodql.library.Run { at: std.sys.Clock.wall().ns, connection: c.name.clone(), micros, rows, ok, sql: sql.clone(), counted, who: who.clone() })
 }
 
-fn result_of_query(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule) -> Result needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
+fn result_of_query(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule, given: [(str, Option<str>)], who: str) -> Result needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
     let .Some(sql) = bloodql.library.read(folder, s.query) else { fail RunFailed { why: "There is no saved query called ${s.query}." } }
     let c = connection_of(all, s.connection)?
     lets_out(c, s)?
@@ -83,12 +83,12 @@ fn result_of_query(folder: str, all: [bloodql.connection.Connection], s: bloodql
     if s.writes && c.access == .ReadOnly { fail RunFailed { why: "${c.name} never allows changes, so this schedule may not make any." } }
     let session = open_for(c)
     defer bloodql.db.Engines.close(session)
-    let done = ask_once(c, session, 1, if s.writes { .Whole } else { .Read }, RUN_ROWS, (bloodql.params.bound(sql, c.kind, bloodql.params.alone(sql, c.kind, [])) catch { bloodql.params.Unfit { name, .. } => fail RunFailed { why: "$name needs a usual value, since nobody is there to fill it in. Open the query and keep one." } }).statement.clone()) catch { RunFailed { why, again } => { ran_by_itself(folder, c, sql, 0, 0, false, true); fail RunFailed { why: why.clone(), again } } }
+    let done = ask_once(c, session, 1, if s.writes { .Whole } else { .Read }, RUN_ROWS, (bloodql.params.bound(sql, c.kind, bloodql.params.alone(sql, c.kind, given)) catch { bloodql.params.Unfit { name, .. } => fail RunFailed { why: if who == "terminal" { "$name needs a value, as in --set $name=5." } else { "$name needs a usual value, since nobody is there to fill it in. Open the query and keep one." } } }).statement.clone()) catch { RunFailed { why, again } => { ran_by_itself(folder, c, sql, 0, 0, false, true, who); fail RunFailed { why: why.clone(), again } } }
     defer bloodql.db.Engines.free(done.handle)
-    ran_by_itself(folder, c, sql, done.micros, if done.columns.len() == 0 { done.affected } else { done.rows }, true, done.columns.len() > 0 || done.affected > 0)
+    ran_by_itself(folder, c, sql, done.micros, if done.columns.len() == 0 { done.affected } else { done.rows }, true, done.columns.len() > 0 || done.affected > 0, who)
     if done.truncated { fail RunFailed { why: "This gives more than a million rows. Group them in the SQL, or add a limit." } }
     let plain = csv_of(done)
-    let file = if s.form == "xlsx" || s.form == "parquet" { packed(folder, s, c.kind, done)? } else { bytes_of(if s.form == "json" { json_of(done) } else { plain.clone() }) }
+    let file = if s.form == "xlsx" || s.form == "parquet" { packed(folder, s, c.kind, done)? } else { bytes_of(if s.form == "json" { json_of(done) } else if s.form == "table" { plain_table(done) } else if who == "terminal" { csv_of(done, "\n") } else { plain.clone() }) }
     let number: Option<f64> = if done.rows > 0 && done.columns.len() > 0 { bloodql.schedules.number(bloodql.db.cell(done.handle, 0, done.columns.len() - 1) ?? "") } else { .None }
     Result { rows: done.rows, file: move file, plain, form: s.form.clone(), number }
 }
@@ -114,17 +114,17 @@ priv fn lets_out(c: bloodql.connection.Connection, s: bloodql.schedules.Schedule
 }
 
 /// Rows as the database wrote them. A board would turn numbers into decimals, which breaks long ids.
-fn csv_of(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
+fn csv_of(done: bloodql.db.Outcome, end: str = "\r\n") -> str needs { bloodql.db.Engines } {
     let out = ""
     for i in 0..done.columns.len() { out.push("${if i > 0 { "," } else { "" }}${csv_cell(done.columns[i].name)}") }
-    out.push("\r\n")
+    out.push(end)
     for r in 0..done.rows {
         for i in 0..done.columns.len() {
             if i > 0 { out.push(",") }
             // Nothing at all is null, and two quotes are an empty text.
             if bloodql.db.cell(done.handle, r, i) is .Some(text) { out.push(if text == "" { "\"\"" } else { csv_cell(text) }) }
         }
-        out.push("\r\n")
+        out.push(end)
     }
     out
 }
@@ -285,7 +285,7 @@ fn one_schedule(list: [bloodql.schedules.Schedule], id: str) -> bloodql.schedule
 fn tried(folder: str, all: [bloodql.connection.Connection], s: bloodql.schedules.Schedule, at: i64) -> Result needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs } fails { RunFailed } {
     let n = 0u64
     loop {
-        let r = try { if s.board != "" { result_of_board(folder, all, s, at.to_f64())? } else { result_of_query(folder, all, s)? } } catch { RunFailed { why, again } => {
+        let r = try { if s.board != "" { result_of_board(folder, all, s, at.to_f64())? } else { result_of_query(folder, all, s, [], "schedule")? } } catch { RunFailed { why, again } => {
             if !again || s.writes || n >= s.again { fail RunFailed { why: why.clone() } }
             n += 1
             std.time.sleep(std.time.seconds((n * n * 5).to_i64()))

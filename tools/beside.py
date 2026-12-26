@@ -32,6 +32,7 @@ def read(path):
 
 
 def main():
+    updates.package()
     now = updates.version_of(os.path.join(ROOT, "build", "pack", "BloodQL"))
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         home, www = f"{folder}/home", f"{folder}/www/releases"

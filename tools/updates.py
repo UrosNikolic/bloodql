@@ -32,6 +32,12 @@ def check(name, title, good, about=""):
     print(f"{name} {'pass' if good else 'FAIL'} {title}{'' if good else f': {about}'}", flush=True)
 
 
+def package():
+    """Makes the package, unless the regression has just made it for everybody who uses it at the same time."""
+    if os.environ.get("BLOODQL_PACKED") != "yes":
+        subprocess.run([os.path.join(ROOT, "bin", "pack")], check=True, capture_output=True)
+
+
 def version_of(home):
     said = subprocess.run([f"{home}/bloodql", "--version"], capture_output=True, text=True, timeout=10).stdout
     return said.removeprefix("BloodQL ").strip()
@@ -400,7 +406,7 @@ def early_one(c, check):
 def main():
     names = sys.argv[1:]
     cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, only_told, own_files, locked_folder, from_source, package_file, managed, server_away, two_windows, early_one]
-    subprocess.run([os.path.join(ROOT, "bin", "pack")], check=True, capture_output=True)
+    package()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         base = types.SimpleNamespace(folder=folder)
         with tarfile.open(PACKAGE) as t:

@@ -67,9 +67,11 @@ def setup_checks():
 def schedule_checks():
     """Schedules run by the program itself. It is built again first, since the tests may have used an older one."""
     built = run("bin/build")
+    if run("bin/pack").returncode == 0:
+        os.environ["BLOODQL_PACKED"] = "yes"
     out = []
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/monkey.py", "MONKEY-01")]):
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/older.py", "APP-08"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/monkey.py", "MONKEY-01")]):
             told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
             log = built.stdout[-2000:] + ran.stdout + ran.stderr
             out += [(name, title, state == "pass", log) for name, state, title in told]

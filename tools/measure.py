@@ -9031,6 +9031,31 @@ def killed_at_work(display, mouse, system, env):
         h.close()
 
 
+def reader_opens_saved(display, mouse, system, env):
+    """A screen reader opens a folder and a saved query, and the menu of that query."""
+    h = Hands(display, mouse, "")
+    h.start_file(os.path.join(h.home, "small.db"))
+    with contextlib.closing(sqlite3.connect(os.path.join(h.home, "small.db"))) as db:
+        db.executescript("create table notes (id integer)")
+    os.makedirs(os.path.join(h.home, "queries", "Reports"))
+    for name, sql in (("Alone", "select 41"), ("Reports/Inside", "select 42")):
+        with open(os.path.join(h.home, "queries", name + ".sql"), "w") as f:
+            f.write(sql)
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.press("Queries")
+            h.sees("Alone", 5)
+            opened = h.press("Alone") and h.until(lambda: h.words().count("Alone") >= 2, 4)
+            unfolded = h.sees("Inside", 1) or (h.press("Reports") and h.sees("Inside", 4))
+            inside = h.press("Inside") and h.until(lambda: h.words().count("Inside") >= 2, 4)
+            menu = h.press("More", True) and h.sees("Earlier versions", 4)
+            confirm("READER-07", "It opens a query, a folder and a menu", opened and unfolded and inside and menu and run.alive(), (opened, unfolded, inside, menu, h.words()[-400:]))
+    finally:
+        h.close()
+
+
 def server_away(display, mouse, system, env):
     """The server goes away while rows are read, with an edit waiting, and comes back three seconds later."""
     h = Hands(display, mouse, "window_away_test")
@@ -11239,6 +11264,7 @@ def main():
         (None, server_away),
         (None, index_left),
         (None, disk_full),
+        (None, reader_opens_saved),
         (None, killed_at_work),
         (None, rested_postgres),
         (None, rested_mysql),

@@ -381,15 +381,6 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
 
 // ---- sending
 
-static void forget(Result *r) {
-    free(r->error);
-    free(r->code);
-    free(r->hint);
-    r->error = r->code = r->hint = NULL;
-    r->status = BQL_OK;
-    r->position = 0;
-}
-
 // Where rows cannot be taken back, the first one that the server refuses ends it.
 static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo; }
 static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
@@ -424,7 +415,7 @@ static bool flush(Load *l) {
         if (l->fault < 0 && l->many > 1) {
             // Somewhere in here is a row that does not fit. The first half comes next.
             l->window = l->many / 2;
-            forget(r);
+            result_forget(r);
             continue;
         }
         uint32_t which = at + (l->fault < 0 ? 0 : (uint32_t)l->fault);
@@ -432,7 +423,7 @@ static bool flush(Load *l) {
         const char *column = NULL;
         if (r->hint && !strncmp(r->hint, "column ", 7)) for (uint32_t i = 0; i < l->count; i++) if (!strcmp(l->targets[i].plain, r->hint + 7)) column = l->targets[i].plain;
         bad_row(l, l->lines[which], column, NULL, 0, r->error ? r->error : "The server did not take this row.");
-        forget(r);
+        result_forget(r);
         l->gone[which] = 1;
         l->refused = true;
         l->bad_rows++;

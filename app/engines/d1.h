@@ -8,11 +8,17 @@ enum { D1_PARAMS = 100, D1_SQL = 100000 };
 // The largest whole number that Cloudflare does not round, since its answers go through JavaScript.
 #define D1_SAFE 9007199254740991LL
 
+// How many waiting questions go along with one.
+enum { D1_ALONG = 4 };
+
 typedef struct {
     Web web;
     Address address;
     // What runs now has to happen, also when the person stopped everything else.
     bool forcing;
+    // Answers to what still waits, which came along with an earlier one. `kept_for` has the ticket of each.
+    Buf kept;
+    uint64_t kept_for[D1_ALONG + 1];
 } D1;
 
 // Each fills the answer and returns false.

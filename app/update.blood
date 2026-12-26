@@ -70,6 +70,8 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.inside_problem = ""
     s.wants_tables = 0
     s.wants_fields = 0
+    s.wants_columns = 0
+    s.columns_known = std.Map.new()
     s.wants_rows = 0
     s.problem = ""
     s.search = ""
@@ -115,6 +117,8 @@ fn kind_of(s: State) -> bloodql.db.Kind { match s.current { .Some(c) => c.kind, 
 
 fn list_tables(mut s: State) needs { bloodql.db.Engines } {
     s.problem = ""
+    // Every journey to the cloud takes long, so the columns of all tables come along, and before the list that opens one.
+    if on_d1(s) { s.wants_columns = ask(mut s, bloodql.catalog.every_field_statement(), 20_000) }
     // These answers come first, because everything is asked in order.
     s.guarded = []
     s.guarded_from = s.tickets + 1
@@ -124,7 +128,7 @@ fn list_tables(mut s: State) needs { bloodql.db.Engines } {
 }
 
 /// The table that was open before a reload, or the first one.
-fn open_first(mut s: State) needs { bloodql.db.Engines } {
+fn open_first(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     if link_follow(mut s) { return }
     let first: Option<u64> = .None
     for i in 0..s.has.objects.len() {
@@ -138,7 +142,7 @@ fn open_first(mut s: State) needs { bloodql.db.Engines } {
     }
 }
 
-fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
+fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
     if !commit(mut s) { return }
     s.note = ""
     show(mut s, .Data)
@@ -169,6 +173,12 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines } {
     // The rows follow once the primary key is known.
     let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i])
     s.wants_fields = ask(mut s, move work, 5000)
+    // When it was known before, both go at once. If the columns are different by now, the rows are asked for again.
+    if s.columns_known.lookup(s.has.objects[i].name) is .Some(known) {
+        s.fields = known.clone()
+        early_head(mut s)
+        load_rows(mut s)
+    }
 }
 
 /// Puts the newest results on screen, and throws away the ones nobody waits for any more.
@@ -240,7 +250,11 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
         }
         if ticket == s.server.ticket { server_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if known_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
-        if ticket >= s.guarded_from && ticket < s.wants_tables {
+        if ticket == s.wants_columns && ticket != 0 {
+            s.wants_columns = 0
+            if done.status == .Ok { s.columns_known = bloodql.catalog.every_field(done.handle, done.rows) }
+            bloodql.db.Engines.free(done.handle)
+        } else if ticket >= s.guarded_from && ticket < s.wants_tables {
             if done.status == .Ok { for o in bloodql.catalog.contents(done.handle, done.rows).objects { s.guarded.push(o.clone()) } }
             bloodql.db.Engines.free(done.handle)
         } else if ticket == s.counts.ticket {
@@ -254,9 +268,14 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
         } else if ticket == s.wants_fields {
             s.wants_fields = 0
             if done.status == .Ok {
-                s.fields = bloodql.catalog.fields(done.handle, done.rows)
-                early_head(mut s)
-                load_rows(mut s)
+                let now = bloodql.catalog.fields(done.handle, done.rows)
+                if s.fields.len() == 0 || s.fields != now {
+                    if s.fields.len() > 0 { drop_rows(mut s) }
+                    s.fields = move now
+                    if on_d1(s) { if s.table is .Some(i) { s.columns_known.insert(s.has.objects[i].name.clone(), s.fields.clone()) } }
+                    early_head(mut s)
+                    load_rows(mut s)
+                }
             } else {
                 s.problem = done.failure.message.clone()
                 went_away(mut s, done.status)

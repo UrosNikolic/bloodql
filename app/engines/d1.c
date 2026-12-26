@@ -510,6 +510,7 @@ static void d1_close(Session *s) {
     if (!c) return;
     wire_close(&c->web.wire);
     sqlite3_free((void *)c->address.path);
+    free(c->kept.data);
     free(c);
 }
 
@@ -569,6 +570,70 @@ static bool d1_open(Session *s, Result *r) {
     return ok;
 }
 
+static bool d1_reads(const Request *q) {
+    return q->ticket && q->statements == 1 && (q->flags & BQL_READ_ONLY) && !(q->flags & (BQL_HAND | BQL_TRIAL | BQL_HEAR)) && !q->flow && !q->load && !q->backup;
+}
+
+static void d1_forget(D1 *c) {
+    free(c->kept.data);
+    c->kept = (Buf){ 0 };
+    memset(c->kept_for, 0, sizeof c->kept_for);
+}
+
+static bool d1_kept(Session *s, uint32_t at, Request *q, Result *r) {
+    D1 *c = s->conn;
+    D1Json root[ROOT_FIELDS], item[ITEM_FIELDS];
+    if (!d1_root(&c->kept, root) || !d1_into(&root[ROOT_RESULT], '[')) return d1_invalid(r);
+    for (uint32_t i = 0; i < at; i++) if (!d1_more(&root[ROOT_RESULT], ']') || !d1_next(&root[ROOT_RESULT]).p) return d1_invalid(r);
+    if (!d1_more(&root[ROOT_RESULT], ']') || !d1_fields(&root[ROOT_RESULT], item_names, item, ITEM_FIELDS)) return d1_invalid(r);
+    if (!d1_table(s, &q->list[0], item[ITEM_RESULTS], r, q->max_rows)) return false;
+    r->affected = r->rows;
+    return true;
+}
+
+// The journey takes far longer than the answer. So when the app looks something up, what waits behind it goes along if it
+// only reads too, and its answer is kept until its turn comes. False when nothing went along, or when one of them was
+// refused, which refuses all. Then each goes alone.
+static bool d1_along(Session *s, Request *q, Result *r, bool *ok) {
+    D1 *c = s->conn;
+    D1Batch b = { 0 };
+    uint64_t tickets[D1_ALONG + 1] = { q->ticket };
+    if (!d1_add(&b, &q->list[0], 0, true, r)) { d1_drop(&b); return !(*ok = false); }
+    // Whoever asks two things at once needs a moment for the second one.
+    pthread_mutex_lock(&s->lock);
+    bool alone = !s->first;
+    pthread_mutex_unlock(&s->lock);
+    if (alone) nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+    pthread_mutex_lock(&s->lock);
+    for (Request *next = s->first; next && b.count <= D1_ALONG && d1_reads(next); next = next->next) {
+        D1Batch one = { 0 };
+        Result *why = result_new();
+        bool fits = d1_add(&one, &next->list[0], 0, true, why);
+        if (fits) { tickets[b.count] = next->ticket; d1_join(&b, &one); }
+        d1_drop(&one);
+        result_drop(why);
+        if (!fits) break;
+    }
+    pthread_mutex_unlock(&s->lock);
+    Buf reply = { 0 };
+    D1Json root[ROOT_FIELDS];
+    bool went = b.count > 1;
+    if (went) {
+        *ok = d1_post(s, &b, true, false, &reply, r);
+        // Without a connection there is no use in trying again. Everything else may be the fault of what went along.
+        if (!*ok) went = r->status != BQL_ERROR || d1_stopped(s);
+        else if ((went = d1_root(&reply, root) && d1_kind(root[ROOT_SUCCESS]) == 't')) {
+            c->kept = reply;
+            reply = (Buf){ 0 };
+            memcpy(c->kept_for, tickets, sizeof tickets);
+            *ok = d1_kept(s, 0, q, r);
+        }
+    }
+    free(reply.data);
+    d1_drop(&b);
+    return went;
+}
+
 static bool d1_each(Session *s, Request *q, Result *r) {
     bool read = q->flags & BQL_READ_ONLY, ok = true;
     for (uint32_t i = 0; ok && i < q->statements; i++) {
@@ -578,6 +643,16 @@ static bool d1_each(Session *s, Request *q, Result *r) {
         d1_drop(&b);
     }
     return ok;
+}
+
+static bool d1_look(Session *s, Request *q, Result *r) {
+    D1 *c = s->conn;
+    for (uint32_t i = 1; c->kept.data && i <= D1_ALONG; i++) if (c->kept_for[i] == q->ticket) return d1_kept(s, i, q, r);
+    d1_forget(c);
+    bool ok = false;
+    if (q->flags & BQL_OURS && d1_along(s, q, r, &ok)) return ok;
+    result_forget(r);
+    return d1_each(s, q, r);
 }
 
 static bool d1_whole(Session *s, Request *q, Result *r) {
@@ -597,9 +672,15 @@ static bool d1_whole(Session *s, Request *q, Result *r) {
 
 static void d1_run(Session *s, Request *q, Result *r) {
     if (q->flags & BQL_HAND) {
-        d1_fail(r, BQL_ERROR, "", "Cloudflare D1 runs each batch on its own, so open transactions are not supported here. Turn off Commit by hand, or run the statements together in one batch.");
+        d1_fail(r, BQL_ERROR, "", "Cloudflare D1 cannot keep a transaction open. Turn off Commit by hand, or run the statements from begin to commit together.");
         return;
     }
+    if (d1_reads(q)) {
+        d1_look(s, q, r);
+        if (r->status == BQL_LOST || d1_stopped(s)) d1_close(s);
+        return;
+    }
+    d1_forget(s->conn);
     bool read = q->flags & BQL_READ_ONLY;
     bool ok = !read && (q->flags & BQL_REBUILD) ? d1_rebuild(s, q, r)
         : !read && (q->flags & BQL_ALL_OR_NOTHING) ? d1_whole(s, q, r) : d1_each(s, q, r);

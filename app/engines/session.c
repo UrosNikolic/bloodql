@@ -364,6 +364,16 @@ static uint64_t now_micros(void) {
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
 }
 
+// As if nothing had gone wrong yet.
+void result_forget(Result *r) {
+    free(r->error);
+    free(r->code);
+    free(r->hint);
+    r->error = r->code = r->hint = NULL;
+    r->status = BQL_OK;
+    r->position = 0;
+}
+
 void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags & BQL_EACH && i + 1 < q->statements) result_piece(s, q, r, i); }
 
 void result_piece(Session *s, Request *q, Result *r, uint32_t i) {

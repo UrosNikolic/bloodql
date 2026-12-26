@@ -206,6 +206,7 @@ const char *result_cell(const Result *r, uint64_t row, uint32_t column, size_t *
 char *copy_text(const char *s);
 char *copy_bytes(const uint8_t *p, size_t len);
 // Hands over the answer of statement `i` when each one was asked for and more follow. `r` is empty after that.
+void result_forget(Result *r);
 void result_step(Session *s, Request *q, Result *r, uint32_t i);
 // Hands over what there is so far, always, and `r` is empty after that.
 void result_piece(Session *s, Request *q, Result *r, uint32_t i);

@@ -26,6 +26,7 @@ priv fn changed(old: bloodql.connection.Connection, args: std.json.Value) -> blo
     mark_of(mut c, args)?
     c.tls = match text_of(args, "encryption") { "" => c.tls, "off" => .Off, "required" => .Required, "check-certificate" => .CheckCertificate, "full" => .Full, _ => fail No { why: "encryption is one of off, required, check-certificate and full." } }
     session_of_mind(mut c, args)?
+    rule_of_mind(mut c, old, args)?
     if c.port != "" { let n = std.num.parse_u64(c.port) catch { _ => 0u64 }; if n == 0 || n > 65535 { fail No { why: "port is a number up to 65535." } } }
     if c.kind == .Sqlite && (c.host != old.host || c.port != old.port || c.user != old.user || c.database != old.database || c.tls != old.tls || c.proxy != old.proxy) { fail No { why: "${old.name} is a SQLite file. It has a file, a name and a label, and ssh when it is on another computer." } }
     if c.kind != .Sqlite && c.file != old.file { fail No { why: "${old.name} is a server. It has no file." } }
@@ -57,6 +58,30 @@ fn session_of_mind(mut c: bloodql.connection.Connection, args: std.json.Value) f
     if rest != "" { c.rest_after = if rest == "never" { 0 } else { std.num.parse_u64(rest) catch { _ => fail No { why: "rest_after is a number of minutes, or never." } } } }
     if c.stop_after > 86_400 || c.rest_after > 1_440 { fail No { why: "Both limits can be a day at most." } }
     match text_of(args, "sessions") { "" => (), "one" => c.single = true, "as-needed" => c.single = false, _ => fail No { why: "sessions is one or as-needed." } }
+}
+
+/// A rule for columns, which the person sees before it is saved. An agent never gives the value of a word in braces, and never
+/// uses one that is there already, or it could write a rule that hands an old key to a place it can read.
+fn rule_of_mind(mut c: bloodql.connection.Connection, old: bloodql.connection.Connection, args: std.json.Value) fails { No } {
+    let columns = std.text.trim(text_of(args, "read_columns")).clone()
+    let with = std.text.trim(text_of(args, "read_with")).clone()
+    if columns == "" && with == "" { return }
+    if columns == "" || with == "" { fail No { why: "read_columns and read_with belong together. Use none for read_with to take a rule away." } }
+    if c.begins != old.begins { fail No { why: "Send begins_with and the rule one after the other, so the person sees both." } }
+    let at = Option<u64>.None
+    for i in 0..c.rules.len() { if std.text.lower(std.text.trim(c.rules[i].columns)) == std.text.lower(columns) { at = .Some(i) } }
+    if with == "none" {
+        let .Some(i) = at else { fail No { why: "There is no rule for $columns." } }
+        let _ = c.rules.remove(i) catch { _ => return }
+        return
+    }
+    if std.text.contains(with, "…") { fail No { why: "The dots stand for a text that only the person sees. Write a word in braces there, and BloodQL asks them for it." } }
+    for name in bloodql.rules.needed([bloodql.rules.Rule { columns: columns.clone(), with: with.clone() }]) {
+        for one in old.values { if one.name == name { fail No { why: "The person already gave a value for {$name}. Use another name, and BloodQL asks them for its value." } } }
+    }
+    let rule = bloodql.rules.Rule { columns: move columns, with: move with }
+    if bloodql.rules.problem([rule.clone()]) is .Some(why) { fail No { why: why.clone() } }
+    if at is .Some(i) { c.rules[i] = move rule } else { c.rules.push(move rule) }
 }
 
 /// The colour and the folder an agent asks for.
@@ -445,6 +470,26 @@ test "AGENT-12 an agent changes a connection only in what it names" {
     let other = changed(old, std.json.Value.parse("{\"ssh_jump\":\"c@d,e\",\"ssh_agent\":\"none\"}")?)?
     assert other.ssh == "x@y" && other.ssh_jump == "c@d,e" && other.ssh_agent == ""
     for (bad, why) in [("{\"password\":\"x\"}", "password"), ("{\"port\":\"70000\"}", "65535"), ("{\"encryption\":\"some\"}", "encryption"), ("{\"file\":\"/x.db\"}", "no file"), ("{\"label\":\"live\"}", "label")] {
+        let got = match (try changed(old, std.json.Value.parse(bad)?)) { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert std.text.contains(got, why)
+    }
+}
+
+test "AGENT-26 an agent can propose a rule and never touches a value" {
+    let old = bloodql.connection.Connection { id: "a", name: "shop", host: "db", rules: [bloodql.rules.Rule { columns: "notes", with: "open_text({value}, {key})" }], values: [bloodql.rules.Value { name: "key" }] }
+    let more = changed(old, std.json.Value.parse("{\"read_columns\":\"*_secret\",\"read_with\":\"open_text({value}, {other}, 2)\"}")?)?
+    assert more.rules.len() == 2 && more.rules[1].columns == "*_secret" && more.rules[1].with == "open_text({value}, {other}, 2)" && more.values == old.values
+    // The same columns are the same rule.
+    let other = changed(old, std.json.Value.parse("{\"read_columns\":\"Notes\",\"read_with\":\"hex({value})\"}")?)?
+    assert other.rules.len() == 1 && other.rules[0].with == "hex({value})"
+    assert changed(old, std.json.Value.parse("{\"read_columns\":\"notes\",\"read_with\":\"none\"}")?)?.rules.len() == 0
+    for (bad, why) in [
+        ("{\"read_columns\":\"card\",\"read_with\":\"steal({value}, {key})\"}", "already gave a value for {key}"),
+        ("{\"read_columns\":\"card\",\"read_with\":\"open_text({value}, '…')\"}", "only the person sees"),
+        ("{\"read_columns\":\"card\",\"read_with\":\"now()\"}", "needs {value}"),
+        ("{\"read_columns\":\"card\"}", "belong together"),
+        ("{\"read_columns\":\"card\",\"read_with\":\"none\"}", "no rule for card"),
+        ("{\"read_columns\":\"card\",\"read_with\":\"hex({value})\",\"begins_with\":\"select 1\"}", "one after the other")] {
         let got = match (try changed(old, std.json.Value.parse(bad)?)) { .Ok(_) => "", .Err(e) => e.why.clone() }
         assert std.text.contains(got, why)
     }

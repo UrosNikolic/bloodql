@@ -10,7 +10,7 @@ A new command goes into the first table when it does something. The second table
 | --- | --- |
 | `list_connections` `get_connection` `test_connection` | Connections Connect Use Close Test |
 | `add_connection` `find_connections` | Gather Linked Link Twin |
-| `update_connection` | SetUp SaveForm Fill Choose Paint PaintForm IntoFolder |
+| `update_connection` | SetUp SaveForm Fill Choose Paint PaintForm IntoFolder WriteRule AddRule DropRule |
 | `export_connection` | Share |
 | `make_link` | CopyLink |
 | `remove_connection` | Forget |
@@ -100,8 +100,8 @@ A new command goes into the first table when it does something. The second table
 | --- | --- |
 | Passwords and codes are typed by a person, and a test message goes out with them | Answer AnswerUser Unlock Sign DoorTyped DoorGo ProofTyped ProofGo ProofStop PlanTry |
 | It says yes or no to an agent | Decide |
-| It shows or hides on screen what agents never see | Reveal LogCopy LogShow Conceal LockNow |
-| A rule or a value of a connection can hold a secret, so a person writes it | Stored WriteRule AddRule DropRule HideValue |
+| It shows or hides on screen what agents never see | Stored Reveal LogCopy LogShow Conceal LockNow |
+| A value of a connection can be a key, so a person gives it | HideValue |
 | An open transaction belongs to who began it, and agents send all statements of a change together | HandOn EndOpen LeaveWith LeaveStay |
 | History is the person's own record, so agents cannot remove from it | ForgetRun ClearHistory |
 | A named view is how somebody likes to look at the diagram | MapView MapForget MapName MapTyping MapKeep |

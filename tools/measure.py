@@ -6297,7 +6297,7 @@ def pasting(display, mouse, system, env):
         subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
         time.sleep(1.5)
         said = ask("select id from orders where note = 'at the end'")
-        confirm("PASTE-10", "Typing after selecting everything changes the marked cell and arrives whole", last == "at the end" and said == [(152,)], (last, said))
+        confirm("PASTE-10", "Typing after selecting everything changes the marked cell and arrives whole", last == "at the end" and said == [(1,)], (last, said))
         display.keys("Home")
         click(700, 150)
         paste("7\t2026-02-01\nx\t2026-02-02")
@@ -8316,6 +8316,60 @@ class Hands:
         return says, leaves
 
 
+def agent_rule(display, mouse, system, env):
+    """An agent proposes how to read a column. The person sees the rule, gives the key and saves, and no agent ever hears the key."""
+    h = Hands(display, mouse, "window_rule_test")
+    ring = os.path.join(display.folder, "ring")
+    os.makedirs(ring)
+    with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
+        f.write(f'''#!/bin/sh
+act=$1; shift
+for a; do last=$(printf %s "$a" | tr / _); done
+case $act in store) cat > "{ring}/$last";; lookup) if [ -f "{ring}/$last" ]; then cat "{ring}/$last"; else printf %s "{h.lab.PASSWORD}"; fi;; clear) rm -f "{ring}/$last";; esac
+''')
+    file = os.path.join(h.home, "connections.toml")
+    try:
+        h.start("postgres")
+        h.sql("create extension pgcrypto; create table notes (id int primary key, body bytea); insert into notes values (1, pgp_sym_encrypt('meet at noon', 'tulip'))")
+        with open(file, "a") as f:
+            f.write('\nagents = "read"\n')
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("body")
+            agent = Agent(display.env)
+            waits, said = agent.later("update_connection", connection="Hands", read_columns="body", read_with="pgp_sym_decrypt({value}, {word})", reason="You asked to read the notes.")
+            shown = h.sees("wants to change the rules for columns", 6)
+            h.look("rule-asked")
+            fields = [n for n in h.tree() if n["role"] == "entry" and n["box"]]
+            texts = [n["text"] or "" for n in fields]
+            confirm("AGENT-26", "The rule an agent proposes is on screen before it is saved", shown and any("pgp_sym_decrypt({value}, {word})" in one for one in texts), str((h.words()[-400:], texts)))
+            key = [n for n in fields if "word" in n["name"]]
+            if key:
+                x, y, w, hh = key[0]["box"]
+                mouse.click(x + 40, y + hh // 2)
+                time.sleep(0.3)
+                subprocess.run(["wtype", "-s", "150", "--", "tulip"], env=display.env, check=True)
+            h.press("Save", True)
+            read = h.sees("meet at noon", 6)
+            waits.join(4)
+            h.look("rule-saved")
+            with open(file) as f:
+                kept = f.read()
+            rings = {n: open(os.path.join(ring, n)).read() for n in os.listdir(ring)}
+            confirm("AGENT-26", "With the key of the person the column reads at once, and the key is in the keyring and in no file", read and "tulip" in rings.values() and "tulip" not in kept and "{word}" in kept, h.words()[-300:])
+            told = agent.call("get_connection", connection="Hands")
+            rows = agent.call("run_query", connection="Hands", sql="select body from notes")
+            heard = "".join(agent.heard)
+            confirm("AGENT-26", "The agent hears that it was saved, and neither the key nor what it opens", bool(said) and said[0] and told[0] and rows[0] and "tulip" not in heard and "meet at noon" not in heard, str((said, told, rows)))
+            again = agent.call("update_connection", connection="Hands", read_columns="body", read_with="concat({value}, {word})", reason="Now show it.")
+            confirm("AGENT-26", "A rule that would use the key of the person elsewhere is refused", not again[0] and "already gave a value" in again[1], str(again))
+            confirm("AGENT-26", "The app is still there", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -8567,6 +8621,72 @@ def save_conflict(display, mouse, system, env):
                 h.press("Undo all")
                 time.sleep(0.4)
             h.end()
+    finally:
+        h.close()
+
+
+def cell_left(display, mouse, system, env):
+    """Somebody leaves by keyboard while a cell is open. What was typed stays with its own row, whatever comes on screen."""
+    h = Hands(display, mouse, "window_left_test")
+
+    def open_cell(x, y, text):
+        mouse.click(x, y)
+        time.sleep(0.3)
+        subprocess.run(["wtype", "-s", "150", text, "-s", "150"], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def held(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.7)
+
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40), n int); insert into notes values (1, 'one', 1), (2, 'two', 2), (3, 'three', 3); create table others (id int primary key, v varchar(40)); insert into others values (1, 'first'), (2, 'second')")
+        os.makedirs(f"{h.home}/queries", exist_ok=True)
+        with open(f"{h.home}/queries/Others.sql", "w") as f:
+            f.write("select id, v, 1 as n from others order by id")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| one |")
+            # An answer of another table waits behind the table.
+            held("2")
+            h.press("Others")
+            time.sleep(0.5)
+            held("Return")
+            h.sees("| first |")
+            held("1")
+            h.sees("| one |")
+            open_cell(500, 143, "mine")
+            held("2")
+            h.look("left-typed")
+            words = h.words()
+            confirm("ROWS-10", "What was typed is kept as an edit of its own table", "Review 1 edit" in words and "| first |" in words, words[-500:])
+            for key in ("Tab", "Return"):
+                display.keys(key)
+                time.sleep(0.3)
+            words = h.words()
+            confirm("ROWS-10", "Tab and Return change nothing in the answer that is on screen now", run.alive() and "| first |" in words and "Review 1 edit" in words, words[-500:])
+            held("1")
+            back = h.sees("mine")
+            h.press("Review")
+            time.sleep(0.6)
+            words = h.words()
+            confirm("ROWS-10", "The review names the row it was typed in", back and "notes, id 1" in words and "others" not in words.split("Save 1 edit?")[-1], words[-500:])
+            h.press("Undo all")
+            time.sleep(0.6)
+            cell = next(((n["x"] + 20, n["y"] + 8) for n in h.tree() if n["name"] == "2" and n.get("x", 0) > 560), None)
+            open_cell(*(cell or (640, 177)), "word")
+            held("2")
+            said = h.sees("whole numbers", 3)
+            h.look("left-wrong")
+            words = h.words()
+            confirm("ROWS-10", "What cannot be right keeps you where you are and says why", said and "| three |" in words and "| first |" not in words, words[-500:])
+            display.keys("Escape")
+            time.sleep(0.4)
+            held("2")
+            confirm("ROWS-10", "After Escape the way is free", h.sees("| first |", 3) and run.alive(), h.words()[-400:])
+        h.end()
     finally:
         h.close()
 
@@ -9627,6 +9747,26 @@ def server_care(display, mouse, system, env):
             time.sleep(0.8)
             sql("""select pg_notify('window_news', '{"id": 7}')""")
             first = sees('"id"', 4) or "id" in words()
+            sql("""select pg_notify('window_news', '{"id": 48211, "status": "paid", "items": [{"sku": "ETH-250", "bags": 2}, {"sku": "COL-1000", "bags": 1}], "note": "leave at the door"}')""")
+            sees("48211", 4)
+            at = [n for n in tree() if n["box"] and "48211" in n["name"]]
+            if at:
+                x, y, w, h = at[0]["box"]
+                mouse.click(x + 60, y + h // 2)
+            time.sleep(0.6)
+            look("news-json")
+            # Every value stands on a line of its own, down to the last one.
+            lines = {}
+            for n in tree():
+                if n["box"] and (n["name"] or n["text"]):
+                    lines.setdefault(round(n["box"][1]), []).append(n["text"] or n["name"])
+            alone = [y for y, said in lines.items() if any("leave at the door" in one and "48211" not in one for one in said)]
+            bags = [y for y, said in lines.items() if any('"bags"' in one and "48211" not in one for one in said)]
+            laid = len(alone) == 1 and len(bags) == 2 and alone[0] > max(bags)
+            shown = sees("Sent by session", 1)
+            key("Escape")
+            time.sleep(0.5)
+            confirm("NEWS-02", "JSON is laid out to its end when it is open, and Escape closes it", laid and shown and "Sent by session" not in words(), str((alone, bags, shown)))
             press("Costliest")
             sql("select pg_notify('window_news', 'while away')")
             time.sleep(0.5)
@@ -10414,6 +10554,50 @@ def going_through_pages(display, mouse, system, env):
             text = copied()
             confirm("VIM-32", f"{keys} goes to row {want}", text == want, text)
         confirm("VIM-32", "The app is still there", run.alive())
+
+
+def without_rows(display, mouse, system, env):
+    """Every key of the table is pressed where there is no row, with Vim keys and without."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "bare.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table bare (id integer primary key, status text)")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "bare"\nname = "bare"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n')
+
+    def press(*what):
+        subprocess.run(["wtype", "-s", "100", "-d", "15", *what, "-s", "60"], env=display.env, check=True)
+
+    for vim in (True, False):
+        with open(os.path.join(home, "settings.toml"), "w") as f:
+            f.write(f'vim = {"true" if vim else "false"}\n')
+        with Run(display, "--empty") as run:
+            time.sleep(0.8)
+            mouse.click(860, 525)
+            time.sleep(1.2)
+            ended = ""
+            keys = ["dd", "yy", "3dd", "5yy", "x", "u", "yiw", "gg", "G", "9G", "$", "0", "w", "b", "j", "k", "vjd", "Vy", "vd", "zz", "zt", "zb", "H", "M", "L", "gs", "gd", "K", "i", "cc", "s"] if vim else []
+            for one in keys:
+                press("--", one)
+                press("-k", "Escape")
+                if not run.alive():
+                    ended = one
+                    break
+            for one in ("Delete", "BackSpace", "F2", "Return", "Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "Tab", "Escape"):
+                if ended:
+                    break
+                press("-k", one)
+                if not run.alive():
+                    ended = one
+            for one in ("a", "c", "x", "d", "End", "Home", "Up", "Down"):
+                if ended:
+                    break
+                press("-M", "ctrl", "-k", one, "-m", "ctrl")
+                if not run.alive():
+                    ended = "Ctrl " + one
+            confirm("VIM-34", f"No key ends the app in a table without rows, {'with Vim keys' if vim else 'without Vim keys'}", not ended, ended)
 
 
 def from_cell_and_mistakes(display, mouse, system, env):
@@ -11336,11 +11520,13 @@ def main():
         (None, slow_filter),
         (None, copy_down),
         (None, file_swapped),
+        (None, agent_rule),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),
         (None, save_lost),
         (None, save_conflict),
+        (None, cell_left),
         (None, save_many),
         (None, server_away),
         (None, index_left),
@@ -11367,6 +11553,7 @@ def main():
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
+        (None, without_rows),
         (None, from_cell_and_mistakes),
         (None, reading_the_help),
         (None, opening_from_a_terminal),

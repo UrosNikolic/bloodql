@@ -37,7 +37,7 @@ MySQL returns null for a wrong key instead of an error, so a wrong key there sho
 
 ## What stays the same
 
-Sorting and filters work on what is stored. A column that is read by a rule cannot be edited. Choose Show as stored in the menu of the column to change it. Agents always get what is stored.
+Sorting and filters work on what is stored. A column that is read by a rule cannot be edited. Choose Show as stored in the menu of the column to change it. Agents always get what is stored. An agent can propose a rule, which opens for you to read and save, and you type its key yourself. When they ask how the connection is set up, they see your rules with dots where you wrote a text, so a key inside an expression stays with you.
 
 A database server that logs every statement with its values also logs the key. That is a setting of the server.
 

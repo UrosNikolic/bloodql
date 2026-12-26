@@ -14,6 +14,7 @@ When an agent wants to change something, you see the SQL and how many rows it to
 - Why is this query slow
 - What links customers to refunds
 - Make a theme that looks like the sea
+- Show me the encrypted notes, and I will type the key
 
 Agents can do what you can do in the window. Everything they did is listed under Agents.
 

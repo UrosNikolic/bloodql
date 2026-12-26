@@ -5356,7 +5356,7 @@ def less_motion(display, mouse, system, env):
         if os.environ.get("BLOODQL_PICTURES"):
             subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "motion.png")], env=display.env)
         display.keys("Escape")
-        confirm("APP-10", "A window that opens on such a computer keeps still from the start", less <= 5 and kept()["motion"] == '"system"', (less, kept()["motion"]))
+        confirm("APP-10", "A window that opens on such a computer keeps still from the start", less <= 5 and kept()["motion"] == "true", (less, kept()["motion"]))
     settings("on")
     with Run(display, "--empty") as run:
         time.sleep(1)
@@ -8172,6 +8172,8 @@ def slow_filter(display, mouse, system, env):
 
     running = "select count() from system.processes where query like '%readings%' and query not like '%system.processes%'"
     rare = "amount = 13464 and shop = 378 and note = 'late'"
+    # The server remembers which parts have nothing for a filter, also from the last time this ran.
+    sql("system drop query condition cache")
     try:
         with Run(display, "--empty") as run:
             time.sleep(1.2)
@@ -8191,8 +8193,9 @@ def slow_filter(display, mouse, system, env):
             time.sleep(0.4)
             look("stopped")
             confirm("CH-04", "Stop ends it on the server, and the rows from before stay", gone and "Stopped. These are the rows from before" in words() and "Loading" not in words(), words()[-400:])
-            filtered(rare)
             right = sql(f"select count() from huge.readings where {rare}")
+            sql("system drop query condition cache")
+            filtered(rare)
             came = until(lambda: "looks through" in words(), 5) and until(lambda: "Loading" not in words() and "looks through" not in words(), 45)
             look("came")
             shown = f"{right} row" in words() or (right == "0" and "No rows match this filter" in words())

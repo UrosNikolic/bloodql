@@ -281,6 +281,8 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
     attempt(s, q, r);
     // Another file at the path is opened the next time.
     bool elsewhere = r->code && atoi(r->code) == SQLITE_READONLY_DBMOVED;
+    // That is seen before anything is written, so nothing is in doubt.
+    if (elsewhere) s->stage = 0;
     if (r->status != BQL_LOST || !(lite_lost(s->conn) || elsewhere)) return;
     sqlite_close(s);
     if (was) { result_undone(s, r); return; }

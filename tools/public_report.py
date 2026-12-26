@@ -1,6 +1,7 @@
 """Writes the regression report of a version for everybody to read.
 
     tools/public_report.py VERSION [REPORT [AGAIN COMMIT]]    from build/regression/report.json into docs/reports/VERSION.md
+    tools/public_report.py VERSION REPORT AGAIN --alone "WHY"    when only the scenarios in AGAIN ran again, on the same commit
 
 AGAIN is what tools/measure.py wrote on COMMIT, when something was fixed after the complete run. It takes the place of the
 checks in the window and the measurements of that run, and the page says so.
@@ -28,7 +29,15 @@ def main():
         report = json.load(f)
     results = report["results"]
     also = ""
-    if len(sys.argv) > 4:
+    if len(sys.argv) > 5 and sys.argv[4] == "--alone":
+        with open(sys.argv[3]) as f:
+            again = json.load(f)
+        alone = sorted({r["scenario"] for r in again})
+        # A check that could not start stands under RUN-01 as well. Two of them would be something else.
+        assert sum(1 for r in results if r["scenario"] == "RUN-01" and r["state"] == "FAIL") <= 1, "More than one check could not start."
+        results = [r for r in results if r["scenario"] not in alone and not (r["scenario"] == "RUN-01" and r["state"] == "FAIL")] + again
+        also = f" {', '.join(alone)} ran by itself on the same commit, since {sys.argv[5]}."
+    elif len(sys.argv) > 4:
         with open(sys.argv[3]) as f:
             again = json.load(f)
         measured = {(r["scenario"], r["name"]) for r in again}
@@ -47,6 +56,9 @@ def main():
         those = [r for r in results if r["state"] == state]
         if those:
             lines += ["", f"## {words[state].capitalize()}", ""] + [f"- {r['scenario']}. {plain(r['name'])}" for r in those]
+    twice = [r for r in results if r["state"] == "pass" and r.get("second")]
+    if twice:
+        lines += ["", "## Passed on a second try", "", "These failed while everything ran at once, and passed by themselves right after.", ""] + [f"- {r['scenario']}. {plain(r['name'])}" for r in twice]
     lines += ["", "## Every check", "", "| Scenario | Check | Result |", "| --- | --- | --- |"]
     lines += [f"| [{r['scenario']}](../../tests/scenarios/{r['scenario']}.md) | {plain(r['name'])} | {words[r['state']]} |" for r in sorted(results, key=lambda r: r["scenario"])]
     text = "\n".join(lines) + "\n"

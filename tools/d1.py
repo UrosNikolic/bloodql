@@ -19,7 +19,10 @@ import time
 import urllib.error
 import urllib.request
 
+import real_d1
+
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
 FAKE = "d1-test-token"
 
 BIG = 'select id, name from bql_check_near order by id'
@@ -49,6 +52,11 @@ QUESTIONS = [
     ("version", ["select sqlite_version()"]),
     ("begin", ["begin"]),
     ("attach", ["attach ':memory:' as other"]),
+    ("columns of nothing", ["select * from pragma_table_info(null)"]),
+    ("links of nothing", ["select * from pragma_foreign_key_list(null)"]),
+    ("columns of no name", ["select * from pragma_table_info('')"]),
+    ("a table of Cloudflare", ["select * from pragma_table_info('_cf_KV')"]),
+    ("links hold", ["select * from pragma_foreign_key_check"]),
     ("links off", ["pragma foreign_keys = off"]),
     ("tidy", ["drop table if exists bql_check_near", "drop table if exists bql_check_log"]),
 ]
@@ -66,6 +74,33 @@ def ask(base, token, statements):
         # Where in the statement it went wrong is not worth pretending.
         return code, re.sub(r" at offset \d+", " at offset N", body["errors"][0]["message"])
     return code, [(one["results"].get("rows"), one["meta"]["changes"]) for one in body["result"]]
+
+
+def own_tests(address, api=None):
+    """What the app has as tests for D1, all of it on the real one. They share one database, so they go one after another."""
+    with open(os.path.join(ROOT, "app", "d1_tests.blood")) as f:
+        names = re.findall(r'^test "((CF-\d+).*)" \{$', f.read(), re.M)
+    bad = 0
+    with tempfile.TemporaryDirectory(prefix="bloodql-d1") as folder:
+        count = os.path.join(folder, "count")
+        env = {**os.environ, "BLOODQL_D1_REAL": address, "BLOODQL_D1_COUNT": count, **({"BLOODQL_D1_API": api} if api else {})}
+        for name, scenario in names:
+            begun = time.time()
+            run = subprocess.run(["blood", "test", f"bloodql.{name}", "--engine", "native", "--timeout=240"], cwd=ROOT, env=env, capture_output=True, text=True)
+            told = run.stdout + run.stderr
+            good = "passed=1 failed=0" in told
+            bad += not good
+            print(f"{'pass' if good else 'FAIL'}  {scenario}  {name[len(scenario) + 1:]}, {time.time() - begun:.0f} s", flush=True)
+            if not good:
+                print("\n".join("      " + line for line in told.splitlines() if not line.startswith("refused ui"))[:3000])
+        # What the last one left behind is not in the way of the window.
+        os.environ.update({key: env[key] for key in env if key.startswith("BLOODQL_D1_")})
+        real_d1.Real(address, os.path.join(folder, "last"))
+        if os.path.exists(count):
+            with open(count) as f:
+                lines = [line.split() for line in f]
+            print(f"{len(lines)} journeys, {sum(int(a) for a, _ in lines)} rows written and {sum(int(b) for _, b in lines)} read")
+    return bad
 
 
 def main():
@@ -99,6 +134,7 @@ def main():
         finally:
             server.terminate()
     print(f"{len(QUESTIONS) - bad} of {len(QUESTIONS)} are alike")
+    bad += own_tests(address)
     import measure
 
     # The app reads the token from the keyring by itself, so it is never written to a file.

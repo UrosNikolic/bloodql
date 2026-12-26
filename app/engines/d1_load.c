@@ -30,8 +30,13 @@ static bool d1_one(Session *s, Request *q, const Statement *st, Result *r) {
 static bool d1_far(const Session *s) { (void)s; return true; }
 
 static bool d1_load_begin(Session *s, Load *l, Result *r) {
-    if (*l->before && !together(s, l->before, 1, false, r)) return false;
-    l->made = *l->before != 0;
+    if (!*l->before) return true;
+    // A table that is made while the person stops is there all the same, and then it has to go again.
+    d1_hold(s, true);
+    bool made = together(s, l->before, 1, false, r);
+    d1_hold(s, false);
+    if (!made) return false;
+    l->made = true;
     return true;
 }
 
@@ -201,7 +206,9 @@ static bool d1_load_send(Session *s, Load *l, Result *r) {
     D1Batch b = { 0 };
     bool ok = (changing ? add_changing : add_putting)(l, &b, &st, rows.data, r);
     // Only the rows that are new count, which are those of the last statement.
+    d1_hold(s, true);
     ok = ok && d1_send(s, &b, NULL, 0, false, r);
+    d1_hold(s, false);
     if (ok) l->fresh += r->affected; else l->fatal = !about_a_row(r->error);
     d1_drop(&b);
     free(json.data); free(rows.data); free(bytes);

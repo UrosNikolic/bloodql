@@ -2,18 +2,26 @@
 `tools/d1.py` runs the same questions against both and tells where they differ.
 
     python3 tools/pretend_d1.py PORT FILE
+
+With BLOODQL_D1_REAL=account/database it hands every question on to that database instead, so the tests of the app run
+against the real one without a change. See `real_d1.py`.
 """
 import http.server
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import real_d1
+
 port = int(sys.argv[1])
 db_path = sys.argv[2]
+real = real_d1.Real(os.environ["BLOODQL_D1_REAL"], db_path) if os.environ.get("BLOODQL_D1_REAL") else None
 lock = threading.Lock()
 in_internal_tx = False
 
@@ -24,6 +32,7 @@ ALLOWED_PRAGMAS = {
     "ignore_check_constraints", "recursive_triggers", "reverse_unordered_selects",
     "quick_check", "optimize",
 }
+ABOUT_ONE = {"table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list"}
 BLOCKED_FUNCS = {
     "sqlite_version", "sqlite_source_id", "sqlite_compileoption_used",
     "sqlite_compileoption_get", "sqlite_offset",
@@ -42,6 +51,9 @@ def open_db():
             return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_PRAGMA:
             if not arg1 or arg1.lower() not in ALLOWED_PRAGMAS:
+                return sqlite3.SQLITE_DENY
+            # Asking about nothing is refused, and so is asking about what belongs to Cloudflare.
+            if arg1.lower() in ABOUT_ONE and (arg2 is None or arg2.lower().startswith("_cf_")):
                 return sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_TRANSACTION and not in_internal_tx:
             return sqlite3.SQLITE_DENY
@@ -115,6 +127,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+    def do_GET(self):
+        # What a database is called.
+        self.send_json(200, {"success": True, "errors": [], "messages": [], "result": {"name": "pretend-test"}})
     def do_POST(self):
         global in_internal_tx
         n = int(self.headers.get("Content-Length", "0"))
@@ -165,10 +180,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(3.0)
         if db_id == "slow_drop" and any("drop table" in it.get("sql", "").lower() for it in items):
             time.sleep(0.15)
+        if db_id == "slow_make" and any("create table" in it.get("sql", "").lower() for it in items):
+            time.sleep(0.4)
         if db_id == "slow_drop" and any("insert into" in it.get("sql", "").lower() for it in items):
             time.sleep(0.35)
         chunked = db_id == "chunked"
         err_status = 500 if db_id == "err500" else 400
+        if real and b"900000000" in raw:
+            # Counting this far is only there to take long, and would use up what an account may read in a day.
+            time.sleep(3.0)
+            self.send_json(400, {"success": False, "errors": [{"code": 7500, "message": "interrupted: SQLITE_INTERRUPT"}], "messages": [], "result": []})
+            return
+        if real:
+            code, answer = real.ask(raw)
+            self.send_json(err_status if code == 400 else code, answer, chunked=chunked)
+            return
         with lock:
             results = []
             try:
@@ -188,7 +214,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     cols = [d[0] for d in cur.description] if cur.description else []
                     rows = [[encode_cell(c) for c in row] for row in cur.fetchall()]
                     changes = db.total_changes - before
-                    results.append({"success": True, "meta": {"changes": changes, "duration": 0.1}, "results": {"columns": cols, "rows": rows}})
+                    results.append({"success": True, "meta": {"changes": changes, "duration": 0.1, "rows_written": changes, "rows_read": len(rows)}, "results": {"columns": cols, "rows": rows}})
                 if is_batch:
                     in_internal_tx = True
                     db.execute("COMMIT")

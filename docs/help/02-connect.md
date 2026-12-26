@@ -12,7 +12,7 @@ The Network page of a connection goes through SSH, with one or more servers on t
 
 ## Cloudflare D1
 
-Choose SQLite, then Cloudflare D1, and fill in the account ID, the database ID and an API token that may edit D1. Cloudflare shows both IDs on the page of the database. An address such as `d1://account/database` works too, and so does the one that the API of Cloudflare has for the database. The token goes into the keyring like any password.
+Choose SQLite, then Cloudflare D1, and fill in the account ID, the database ID and an API token that may edit D1. Cloudflare shows both IDs on the page of the database. An address such as `d1://account/database` works too, and so does the one that the API of Cloudflare has for the database. The token is kept like any password.
 
 Tables, edits, queries, boards, the diagram, imports, copies and agents work as they do with a file. Changes that you save together all happen or none of them does. A transaction cannot stay open, so run everything from begin to commit at once. Backups, sizes and settings are in the dashboard of Cloudflare.
 

@@ -445,30 +445,33 @@ test "CF-06 Files and copies into Cloudflare D1" {
         assert copied.status == .Ok && (bloodql.db.cell(copied.handle, 0, 0) ?? "") == "kai@example.com" && (bloodql.db.cell(copied.handle, 0, 1) ?? "") == "copied"
         bloodql.db.Engines.free(copied.handle)
 
-        // 6. Cancelling a new-table import still executes the forced DROP TABLE cleanup even with latency on DROP.
-        let sd = open_d1(dir, "slow_drop")
-        defer { bloodql.db.Engines.close(sd) }
-        let cancel_csv = "$dir/cancel.csv"
-        let rows_csv = "id,email\n"
-        for i in 1..220 { rows_csv.push("$i,u$i@example.com\n") }
-        std.sys.Fs.write_atomic(cancel_csv, rows_csv)?
-        let c_look = bloodql.intake.Look {
-            how: bloodql.intake.How { path: cancel_csv, form: 0, apart: 44 }
-            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }]
+        // 6. An import into a new table that is stopped takes the table away again, whether the stop comes while the rows
+        // are on their way or while the table is being made.
+        for at in ["slow_drop", "slow_make"] {
+            let sd = open_d1(dir, at)
+            let cancel_csv = "$dir/cancel.csv"
+            let rows_csv = "id,email\n"
+            for i in 1..220 { rows_csv.push("$i,u$i@example.com\n") }
+            std.sys.Fs.write_atomic(cancel_csv, rows_csv)?
+            let c_look = bloodql.intake.Look {
+                how: bloodql.intake.How { path: cancel_csv, form: 0, apart: 44 }
+                columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }]
+            }
+            let c_goes = [
+                bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+                bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+            ]
+            assert bloodql.intake.start(sd, 28, .Sqlite, c_look, bloodql.intake.Table { name: "cancelled_import" }, c_goes, .None, true, false, bloodql.intake.Same {})
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+            bloodql.db.Engines.cancel(sd, 28)
+            let c_done = bloodql.db.wait_for(sd, 28, 10_000)
+            assert c_done.status == .Stopped
+            bloodql.db.Engines.free(c_done.handle)
+            let gone_tbl = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'cancelled_import'")])
+            assert gone_tbl.status == .Ok && (bloodql.db.cell(gone_tbl.handle, 0, 0) ?? "") == "0"
+            bloodql.db.Engines.free(gone_tbl.handle)
+            bloodql.db.Engines.close(sd)
         }
-        let c_goes = [
-            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
-            bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
-        ]
-        assert bloodql.intake.start(sd, 28, .Sqlite, c_look, bloodql.intake.Table { name: "cancelled_import" }, c_goes, .None, true, false, bloodql.intake.Same {})
-        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
-        bloodql.db.Engines.cancel(sd, 28)
-        let c_done = bloodql.db.wait_for(sd, 28, 10_000)
-        assert c_done.status == .Stopped
-        bloodql.db.Engines.free(c_done.handle)
-        let gone_tbl = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'cancelled_import'")])
-        assert gone_tbl.status == .Ok && (bloodql.db.cell(gone_tbl.handle, 0, 0) ?? "") == "0"
-        bloodql.db.Engines.free(gone_tbl.handle)
     }
 }
 
@@ -527,6 +530,14 @@ test "CF-07 When Cloudflare says no" {
         let stopped = bloodql.db.wait_for(slow, 77, 5000)
         assert stopped.status == .Stopped && std.sys.Clock.now() - from < 1_500_000_000
         bloodql.db.Engines.free(stopped.handle)
+
+        // What was changing goes on over there when nobody listens any more, and the person hears of it.
+        assert bloodql.db.run(slow, 78, .Plain, 10, [bloodql.db.Statement.of("create table if not exists slow_wait (id integer)")])
+        std.sys.Clock.sleep(std.time.millis(1800))
+        bloodql.db.Engines.cancel(slow, 78)
+        let maybe = bloodql.db.wait_for(slow, 78, 5000)
+        assert maybe.status == .Stopped && std.text.contains(maybe.failure.message, "may still have done it")
+        bloodql.db.Engines.free(maybe.handle)
 
         // The words of Cloudflare are for people who write a worker.
         let free = open_d1(dir, "main")
@@ -715,9 +726,11 @@ test "CF-11 Few journeys to Cloudflare" {
         assert made.status == .Ok && trips(dir) == 2
         bloodql.db.Engines.free(made.handle)
 
+        // On the real one every row counts against what an account may write in a day. `tools/real_d1.py` leaves this file.
+        let many = if (try std.sys.Fs.read_text("$dir/d1.db.begun")).ok() is .Some(_) { 2_000u64 } else { 10_000 }
         // Ten thousand rows, with a quote, a letter from elsewhere, a missing value and a very large id among them.
         let text = "id,name,price,seen\n9007199254740993,\"O\"\"Brien\nž\",0.1,0x00ff\n"
-        for i in 1..10_000 { text.push("$i,name $i,,\n") }
+        for i in 1..many { text.push("$i,name $i,,\n") }
         std.sys.Fs.write_atomic("$dir/many.csv", text)?
         let look = bloodql.intake.Look {
             how: bloodql.intake.How { path: "$dir/many.csv", form: 0, apart: 44 }
@@ -732,11 +745,11 @@ test "CF-11 Few journeys to Cloudflare" {
         let before = trips(dir)
         assert bloodql.intake.start(s, 31, .Sqlite, look, bloodql.intake.Table { name: "many" }, goes, .None, false, false, bloodql.intake.Same {})
         let done = bloodql.db.wait_for(s, 31, 30_000)
-        assert "${done.status} ${done.failure.message} ${done.affected}" == "Status.Ok  10000"
+        assert "${done.status} ${done.failure.message} ${done.affected}" == "Status.Ok  $many"
         bloodql.db.Engines.free(done.handle)
         let took = trips(dir) - before
-        assert "10,000 rows in few trips, $took <= 4 is ${took <= 4}" == "10,000 rows in few trips, $took <= 4 is true"
-        assert first_cell(s, "select count(*) || ' ' || max(id) || ' ' || (select name || typeof(price) || hex(seen) from many order by id desc limit 1) from many") == "10000 9007199254740993 O\"Brien\nžreal00FF"
+        assert "$many rows in few trips, $took <= 4 is ${took <= 4}" == "$many rows in few trips, $took <= 4 is true"
+        assert first_cell(s, "select count(*) || ' ' || max(id) || ' ' || (select name || typeof(price) || hex(seen) from many order by id desc limit 1) from many") == "$many 9007199254740993 O\"Brien\nžreal00FF"
 
         // Rows that are there change, the last of two with the same key counts, and only new ones are counted as new.
         std.sys.Fs.write_atomic("$dir/again.csv", "id,name\n1,first\n1,second\n20001,new\n20001,newer\n9007199254740993,large\n")?

@@ -271,6 +271,20 @@ static bool d1_halted(Session *s, D1 *c, Result *r) {
     return d1_fail(r, BQL_CANCELLED, "", "Stopped.");
 }
 
+// The same after something was sent. Cloudflare goes on with a change when nobody listens any more.
+static bool d1_left(Session *s, D1 *c, bool read, Result *r) {
+    d1_halted(s, c, r);
+    return read ? false : d1_fail(r, BQL_CANCELLED, "", "Stopped. Cloudflare may still have done it, so look before you run it again.");
+}
+
+void d1_hold(Session *s, bool on) {
+    D1 *c = s->conn;
+    if (!c) return;
+    pthread_mutex_lock(&s->lock);
+    c->held = on;
+    pthread_mutex_unlock(&s->lock);
+}
+
 // Connects when nothing is connected.
 static bool d1_reach(Session *s, D1 *c, bool force, Result *r) {
     Wire *w = &c->web.wire;
@@ -291,7 +305,8 @@ static bool d1_reach(Session *s, D1 *c, bool force, Result *r) {
         if (!force && d1_stopped(s)) return d1_halted(s, c, r);
         if (c->address.tls && !wire_encrypt(w, s, r)) { d1_disconnect(s, c); return false; }
     }
-    if (force) wire_patience(w, 10); else wire_be_patient(w);
+    // Cloudflare itself gives up on a statement after 30 seconds.
+    if (force) wire_patience(w, 10); else if (c->held) wire_patience(w, 40); else wire_be_patient(w);
     return (force || !d1_stopped(s)) || d1_halted(s, c, r);
 }
 
@@ -309,7 +324,7 @@ static bool d1_talk(Session *s, D1 *c, const char *body, bool read, bool force, 
         if (!read) s->stage = 2;
         if ((sent = web_ask(web, &c->address, auth, body))) break;
         d1_disconnect(s, c);
-        if (!force && d1_stopped(s)) { d1_fail(r, BQL_CANCELLED, "", "Stopped."); break; }
+        if (!force && d1_stopped(s)) { d1_left(s, c, read, r); break; }
         if (!again) { d1_fail(r, BQL_LOST, "", "Cloudflare D1 closed the connection. Check the database before trying again."); break; }
     }
     OPENSSL_cleanse(auth, room);
@@ -356,7 +371,7 @@ bool d1_post(Session *s, D1Batch *b, bool read, bool force, Buf *reply, Result *
     }
     if (ok) {
         if (!web->keep || web->broken) d1_disconnect(s, c);
-        ok = !force && d1_stopped(s) ? d1_halted(s, c, r) : d1_answered(s, c, reply, r);
+        ok = !force && !c->held && d1_stopped(s) ? d1_left(s, c, read, r) : d1_answered(s, c, reply, r);
     }
     pthread_mutex_lock(&s->lock);
     c->forcing = false;
@@ -516,7 +531,7 @@ static void d1_close(Session *s) {
 
 static void d1_cancel(Session *s) {
     D1 *c = s->conn;
-    if (c && !c->forcing) wire_stop(&c->web.wire);
+    if (c && !c->forcing && !c->held) wire_stop(&c->web.wire);
 }
 
 static void d1_cut(Session *s) {
@@ -599,11 +614,16 @@ static bool d1_along(Session *s, Request *q, Result *r, bool *ok) {
     D1Batch b = { 0 };
     uint64_t tickets[D1_ALONG + 1] = { q->ticket };
     if (!d1_add(&b, &q->list[0], 0, true, r)) { d1_drop(&b); return !(*ok = false); }
-    // Whoever asks two things at once needs a moment for the second one.
-    pthread_mutex_lock(&s->lock);
-    bool alone = !s->first;
-    pthread_mutex_unlock(&s->lock);
-    if (alone) nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+    // Whoever asks several things at once needs a moment for the next one. It is over when nothing came in a thousandth
+    // of a second.
+    for (uint32_t many = 0, was = 0; many < D1_ALONG; was = many) {
+        nanosleep(&(struct timespec){ .tv_nsec = 1000000 }, NULL);
+        many = 0;
+        pthread_mutex_lock(&s->lock);
+        for (Request *next = s->first; next && many < D1_ALONG && d1_reads(next); next = next->next) many++;
+        pthread_mutex_unlock(&s->lock);
+        if (many == was) break;
+    }
     pthread_mutex_lock(&s->lock);
     for (Request *next = s->first; next && b.count <= D1_ALONG && d1_reads(next); next = next->next) {
         D1Batch one = { 0 };

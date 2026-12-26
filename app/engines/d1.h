@@ -16,10 +16,15 @@ typedef struct {
     Address address;
     // What runs now has to happen, also when the person stopped everything else.
     bool forcing;
+    // What is on its way is waited for, also when the person stops, since what comes after has to know whether it happened.
+    bool held;
     // Answers to what still waits, which came along with an earlier one. `kept_for` has the ticket of each.
     Buf kept;
     uint64_t kept_for[D1_ALONG + 1];
 } D1;
+
+// From here on, or no longer, what is sent is waited for. A stop then counts before the next one.
+void d1_hold(Session *s, bool on);
 
 // Each fills the answer and returns false.
 bool d1_fail(Result *r, uint32_t status, const char *code, const char *why);

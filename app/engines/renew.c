@@ -252,6 +252,15 @@ static void fetch(Session *s, const Statement *st, Result *r) {
         good = run_program(unpack, NULL, NULL) == 0;
     }
     remove(file);
+#ifdef __APPLE__
+    // The copy for early versions has a name of its own in its bundle, which the archive does not.
+    const char *name = strrchr(home, '/');
+    if (good && name && strcmp(name + 1, "BloodQL Preview.app") == 0) {
+        snprintf(path, sizeof path, "%s/%s/Contents/Resources/preview", fresh, INSIDE);
+        const char *dress[] = { path, NULL };
+        good = run_program(dress, NULL, NULL) == 0;
+    }
+#endif
     // It has to start here and say which version it is. A computer that is too old for it keeps the version it has.
     snprintf(path, sizeof path, "%s/%s%s", fresh, INSIDE, PROGRAM);
     const char *start[] = { path, "--version", NULL };

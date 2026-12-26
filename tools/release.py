@@ -120,6 +120,8 @@ def announce(bucket, what, channel, key):
             write("latest.txt", plain(what).encode())
             # Whoever takes early versions gets the finished one as well.
             write("preview.signed", signed(what, key))
+        # What the installer for early versions reads.
+        write("preview.txt", plain(what).encode())
         write(f"{channel}.signed", signed(what, key))
 
 

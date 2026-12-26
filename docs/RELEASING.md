@@ -5,7 +5,7 @@
 3. Merge, then tag it with `git tag v1.2.0 && git push origin v1.2.0`. GitHub builds the packages for Linux and for a Mac.
 4. Run `bin/release publish`. It fetches those packages, puts them into the bucket, and signs the list last. From then on every app offers the update.
 
-A version with a dash, such as `1.2.0-preview.1`, only goes to people who chose Preview.
+A version with a dash, such as `1.2.0-preview.1`, only goes to people who chose Preview, and to the BloodQL Preview that `curl -fsSL https://bloodql.com/install.sh | sh -s preview` installs beside the finished one. A finished version reaches them as well. `packaging/install.sh` is what the website serves, so a change to it goes there too.
 
 If a version turns out to be bad, run `bin/release back 1.1.0`. Whoever has the bad one goes back by itself.
 

@@ -252,6 +252,7 @@ priv fn undone(kind: bloodql.db.Kind, schema: str, table: str, sql: str) -> str 
     if one == "alter" && std.text.contains(sql, " enable row level") { return "alter table $table disable row level security" }
     if one == "alter" && std.text.contains(sql, " force row level") { return "alter table $table no force row level security" }
     if one == "comment" { if (try std.text.find(sql, " is '")).ok() is .Some(i) { return "${sql[0..i]} is null" } }
+    if one == "exec" { if (try std.text.find(sql, "N'SCHEMA'")).ok() is .Some(i) { return "exec sys.sp_dropextendedproperty N'MS_Description', ${sql[i..sql.len()]}" } }
     ""
 }
 
@@ -263,6 +264,10 @@ priv fn about(sql: str) -> str {
     let t = bloodql.ddl.token(sql, at)
     if one == "create" { return "$what ${bloodql.ddl.plain(sql[t.from..t.to].clone())}" }
     if one == "comment" { return "note" }
+    if one == "exec" {
+        let i = std.text.find(sql, "N'COLUMN', N'") catch { _ => return "note" }
+        return "note for ${bloodql.ddl.plain(std.text.trim(sql[i + 12..sql.len()]).clone())}"
+    }
     "row security"
 }
 
@@ -382,29 +387,8 @@ priv fn whole_columns(kind: bloodql.db.Kind, old: [Part], new: [Part], mine: Thi
     }
 }
 
-/// The first top-level clause in a generated column definition, following the name.
-priv fn sqlserver_column_clause(sql: str, words: [str]) -> Option<bloodql.ddl.Span> {
-    let at = bloodql.ddl.token(sql, 0).to
-    let depth = 0u64
-    loop {
-        let t = bloodql.ddl.token(sql, at)
-        if t.from == t.to { return .None }
-        let token = std.text.lower(sql[t.from..t.to])
-        if depth == 0 && std.Vec.contains(words.to_vec(), token) { return .Some(t) }
-        if token == "(" { depth += 1 } else if token == ")" && depth > 0 { depth -= 1 }
-        at = t.to
-    }
-}
-
-priv fn sqlserver_default(sql: str) -> str {
-    let .Some(clause) = sqlserver_column_clause(sql, ["constraint"]) else { return "" }
-    let name = bloodql.ddl.token(sql, clause.to)
-    if word(sql, name.to).0 != "default" { return "" }
-    sql[name.from..name.to].clone()
-}
-
 priv fn sqlserver_column_type(sql: str) -> str {
-    let .Some(clause) = sqlserver_column_clause(sql, ["constraint", "null", "not"]) else { return sql.clone() }
+    let .Some(clause) = bloodql.ddl.clause(sql, ["constraint", "null", "not"]) else { return sql.clone() }
     std.text.trim(sql[0..clause.from]).clone()
 }
 
@@ -421,7 +405,7 @@ priv fn sqlserver_columns(old: [Part], new: [Part], mine: Thing, model: Thing, t
         let o: view Part = old[i]
         if tight(o.text) == tight(n.text) { continue }
         let special = ["as", "identity", "rowversion", "sparse", "filestream", "column_set", "rowguidcol"]
-        if sqlserver_column_clause(o.text, special) is .Some(_) || sqlserver_column_clause(n.text, special) is .Some(_) {
+        if bloodql.ddl.clause(o.text, special) is .Some(_) || bloodql.ddl.clause(n.text, special) is .Some(_) {
             d.by_hand.push("Another definition for ${n.name}, which needs a manual change")
             continue
         }
@@ -433,8 +417,8 @@ priv fn sqlserver_columns(old: [Part], new: [Part], mine: Thing, model: Thing, t
         for f in after { if f.name == n.name { new_fact = f.clone() } }
         let must = std.text.starts_with(new_fact.detail, "required")
         let alters_type = tight(old_type) != tight(new_type) || must != std.text.starts_with(old_fact.detail, "required")
-        let old_rule = sqlserver_default(o.text)
-        let new_rule = sqlserver_default(n.text)
+        let old_rule = bloodql.ddl.default_rule(o.text)
+        let new_rule = bloodql.ddl.default_rule(n.text)
         if alters_type || old_rule != new_rule || tight(old_fact.value) != tight(new_fact.value) {
             if old_rule != "" { steps.columns.push("alter table $table drop constraint $old_rule") }
             if alters_type { steps.columns.push("alter table $table alter column $new_type ${if must { "not null" } else { "null" }}") }
@@ -444,7 +428,7 @@ priv fn sqlserver_columns(old: [Part], new: [Part], mine: Thing, model: Thing, t
     }
     for o in old {
         if o.group != "column" || part_of(new, "column", o.name) is .Some(_) { continue }
-        let rule = sqlserver_default(o.text)
+        let rule = bloodql.ddl.default_rule(o.text)
         if rule != "" { steps.columns.push("alter table $table drop constraint $rule") }
         steps.columns.push("alter table $table drop column ${bloodql.catalog.name_in(.SqlServer, o.name)}")
         d.lines.push("Without column ${o.name}")
@@ -772,7 +756,9 @@ priv fn made(kind: bloodql.db.Kind, t: Thing, from: str, to: str) -> str {
         own.schema = bloodql.catalog.sqlserver_schema(to)
         let text = if from == to { t.script.clone() } else { moved(t.script, bloodql.catalog.sqlserver_schema(from), "${bloodql.catalog.name_in(kind, own.schema)}.") }
         if bloodql.objects.sqlserver_text(own.kind) { return bloodql.objects.sqlserver_module(own, text, false) }
-        return text
+        // Notes name the schema as a text.
+        let place = bloodql.edits.literal(kind, .Some(bloodql.catalog.sqlserver_schema(from)))
+        return std.text.replace(text, "N'SCHEMA', $place,", "N'SCHEMA', ${bloodql.edits.literal(kind, .Some(own.schema.clone()))},")
     }
     let text = if from == to { t.script.clone() } else if kind == .ClickHouse { moved(t.script, from, "${bloodql.catalog.name_in(kind, to)}.") } else { bare(t.script, from) }
     if like_table(t.object) && kind != .Postgres { return bloodql.ddl.renamed(text, path(kind, to, t.object.name)) }

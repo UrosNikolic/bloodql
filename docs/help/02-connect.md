@@ -4,7 +4,7 @@ Choose Add a database from the list at the top of the sidebar. Paste an address 
 
 ## Bring your connections along
 
-Search for Import from another app. BloodQL reads the connections of DBeaver, DataGrip, DBX, pgAdmin and TablePlus, with their folders and tunnels.
+Search for Import from another app. BloodQL reads the connections of DBeaver, DataGrip, DBX, pgAdmin and TablePlus, with their tunnels, and the folders of DBX.
 
 ## Servers that are out of reach
 

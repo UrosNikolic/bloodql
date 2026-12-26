@@ -781,6 +781,8 @@ static void attempt(Session *s, Request *q, Result *r) {
     }
 }
 
+static bool deadlocked(const Result *r) { return r->status == BQL_ERROR && r->code && !strcmp(r->code, "1205") && !r->rows && !r->failed_at; }
+
 static void sqlserver_run(Session *s, Request *q, Result *r) {
     SqlServer *c = s->conn;
     bool fresh = false;
@@ -792,6 +794,12 @@ static void sqlserver_run(Session *s, Request *q, Result *r) {
     }
     bool was_open = s->open;
     attempt(s, q, r);
+    // Two sessions can wait for each other, also when one only reads the list of tables while the other makes one. SQL Server
+    // ends one of them then, and that one may ask again as long as nobody has seen a row.
+    for (int again = 0; again < 3 && !was_open && q->flags & BQL_READ_ONLY && !r->flow && deadlocked(r) && !s->cancelled; again++) {
+        result_forget(r);
+        attempt(s, q, r);
+    }
     c = s->conn;
     if (!c->dead) { s->open = c->transaction != 0; return; }
     sqlserver_close(s);

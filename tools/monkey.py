@@ -2,6 +2,7 @@
 
     python3 tools/monkey.py [--on pg19,my84,ch26] [SECONDS] [SEED…]
 
+Without anything it does eight seeds on files and two on every kind of server.
 Every seed does the same things again. The app runs without a network, without a home folder and without the desktop, so nothing
 it is made to click can reach anything of the person who runs this. With --on it works in a database of a lab server instead of
 files. Then one tunnel leads to that server, and the user it signs in as may only touch that database."""
@@ -251,12 +252,16 @@ def main():
         servers, given = given[1].split(","), given[2:]
     seconds = int(given[0]) if given else 45
     seeds = [int(x) for x in given[1:]] or list(range(1, 9))
+    turns = [(v, s) for s in seeds for v in servers]
+    if len(sys.argv) == 1:
+        # Seed 12 once left a table with a cell open, which only a server shows.
+        turns += [(v, s) for s in (12, 13) for v in ("pg19", "my84", "ch26")]
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for (server, _), (seed, code, starts, did, said) in zip(turns := [(v, s) for s in seeds for v in servers], pool.map(lambda turn: one(turn[1], seconds, turn[0]), turns)):
+        for (server, _), (seed, code, starts, did, said) in zip(turns, pool.map(lambda turn: one(turn[1], seconds, turn[0]), turns)):
             fine = code in (None, 0) and "trap" not in said
             bad += not fine
-            print(f"MONKEY-01 {'pass' if fine else 'FAIL'} The app goes on after everything seed {seed} does{f' on {server}' if server else ''}: {len(did)} things done, started again {starts} times")
+            print(f"MONKEY-0{2 if server else 1} {'pass' if fine else 'FAIL'} The app goes on after everything seed {seed} does{f' on {server}' if server else ''}: {len(did)} things done, started again {starts} times")
             if not fine:
                 print(f"  it ended with {code}\n  " + "\n  ".join(said.strip().split("\n")[:3]))
                 for one_thing in did[-14:]:

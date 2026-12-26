@@ -8316,6 +8316,60 @@ class Hands:
         return says, leaves
 
 
+def agent_rule(display, mouse, system, env):
+    """An agent proposes how to read a column. The person sees the rule, gives the key and saves, and no agent ever hears the key."""
+    h = Hands(display, mouse, "window_rule_test")
+    ring = os.path.join(display.folder, "ring")
+    os.makedirs(ring)
+    with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
+        f.write(f'''#!/bin/sh
+act=$1; shift
+for a; do last=$(printf %s "$a" | tr / _); done
+case $act in store) cat > "{ring}/$last";; lookup) if [ -f "{ring}/$last" ]; then cat "{ring}/$last"; else printf %s "{h.lab.PASSWORD}"; fi;; clear) rm -f "{ring}/$last";; esac
+''')
+    file = os.path.join(h.home, "connections.toml")
+    try:
+        h.start("postgres")
+        h.sql("create extension pgcrypto; create table notes (id int primary key, body bytea); insert into notes values (1, pgp_sym_encrypt('meet at noon', 'tulip'))")
+        with open(file, "a") as f:
+            f.write('\nagents = "read"\n')
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("body")
+            agent = Agent(display.env)
+            waits, said = agent.later("update_connection", connection="Hands", read_columns="body", read_with="pgp_sym_decrypt({value}, {word})", reason="You asked to read the notes.")
+            shown = h.sees("wants to change the rules for columns", 6)
+            h.look("rule-asked")
+            fields = [n for n in h.tree() if n["role"] == "entry" and n["box"]]
+            texts = [n["text"] or "" for n in fields]
+            confirm("AGENT-26", "The rule an agent proposes is on screen before it is saved", shown and any("pgp_sym_decrypt({value}, {word})" in one for one in texts), str((h.words()[-400:], texts)))
+            key = [n for n in fields if "word" in n["name"]]
+            if key:
+                x, y, w, hh = key[0]["box"]
+                mouse.click(x + 40, y + hh // 2)
+                time.sleep(0.3)
+                subprocess.run(["wtype", "-s", "150", "--", "tulip"], env=display.env, check=True)
+            h.press("Save", True)
+            read = h.sees("meet at noon", 6)
+            waits.join(4)
+            h.look("rule-saved")
+            with open(file) as f:
+                kept = f.read()
+            rings = {n: open(os.path.join(ring, n)).read() for n in os.listdir(ring)}
+            confirm("AGENT-26", "With the key of the person the column reads at once, and the key is in the keyring and in no file", read and "tulip" in rings.values() and "tulip" not in kept and "{word}" in kept, h.words()[-300:])
+            told = agent.call("get_connection", connection="Hands")
+            rows = agent.call("run_query", connection="Hands", sql="select body from notes")
+            heard = "".join(agent.heard)
+            confirm("AGENT-26", "The agent hears that it was saved, and neither the key nor what it opens", bool(said) and said[0] and told[0] and rows[0] and "tulip" not in heard and "meet at noon" not in heard, str((said, told, rows)))
+            again = agent.call("update_connection", connection="Hands", read_columns="body", read_with="concat({value}, {word})", reason="Now show it.")
+            confirm("AGENT-26", "A rule that would use the key of the person elsewhere is refused", not again[0] and "already gave a value" in again[1], str(again))
+            confirm("AGENT-26", "The app is still there", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -11466,6 +11520,7 @@ def main():
         (None, slow_filter),
         (None, copy_down),
         (None, file_swapped),
+        (None, agent_rule),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),

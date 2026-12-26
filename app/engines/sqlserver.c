@@ -29,6 +29,9 @@ typedef struct {
     // `attended` is a stop that was asked for, and `enough` one because all the rows that anybody wants are here.
     bool dead, ready, interruptible, attended, enough, counted, routed;
     int64_t attention_until;
+    // What came out of the encryption and nobody took yet, so that a number of four bytes does not go through it alone.
+    size_t at, had;
+    uint8_t inbox[16384];
 } SqlServer;
 
 typedef struct {
@@ -216,13 +219,29 @@ static bool take_bytes(void *arg, void *out, size_t len) {
     int64_t login_until = c->ready ? 0 : millis() + IO_TIMEOUT;
     short wants = POLLIN;
     while (len) {
-        // Every number in a row comes through here, so it is only asked when the next bytes have to come from the network.
+        size_t here = c->had - c->at;
+        if (here) {
+            if (here > len) here = len;
+            memcpy(p, c->inbox + c->at, here);
+            c->at += here;
+            p += here;
+            len -= here;
+            continue;
+        }
+        // It is only asked when the next bytes have to come from the network.
         bool interrupt = c->interruptible && !c->attended && wants == POLLIN && !SSL_pending(c->wire.ssl);
         if (interrupt && signalled(c) && !attention(c)) return false;
         size_t got = 0;
         ERR_clear_error();
-        int ok = SSL_read_ex(c->wire.ssl, p, len, &got);
-        if (ok == 1 && got) { p += got; len -= got; wants = POLLIN; continue; }
+        // Whatever is longer than the inbox goes straight to where it belongs.
+        bool straight = len >= sizeof c->inbox;
+        int ok = SSL_read_ex(c->wire.ssl, straight ? p : (char *)c->inbox, straight ? len : sizeof c->inbox, &got);
+        if (ok == 1 && got) {
+            wants = POLLIN;
+            if (straight) { p += got; len -= got; }
+            else { c->at = 0; c->had = got; }
+            continue;
+        }
         int why = SSL_get_error(c->wire.ssl, ok);
         if (why != SSL_ERROR_WANT_READ && why != SSL_ERROR_WANT_WRITE) return false;
         wants = why == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN;

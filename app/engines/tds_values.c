@@ -1,9 +1,9 @@
 #include "tds.h"
 
-#include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 enum {
     IMAGE = 0x22, TEXT = 0x23, GUID = 0x24, INTN = 0x26, DATE = 0x28, TIME = 0x29, DATETIME2 = 0x2a, DATETIMEOFFSET = 0x2b,
@@ -160,7 +160,61 @@ static int64_t signed_number(uint64_t n, unsigned width) {
     return n & sign ? -1 - (int64_t)(n ^ (sign | (sign - 1))) : (int64_t)n;
 }
 
+// Millions of numbers go through these, and printf would take most of the time.
+static char *digits_to(char *out, uint64_t n, unsigned least) {
+    char back[20];
+    unsigned many = 0;
+    do back[many++] = (char)('0' + n % 10); while (n /= 10);
+    while (many < least) back[many++] = '0';
+    while (many) *out++ = back[--many];
+    return out;
+}
+
+static char *whole_to(char *out, int64_t n) {
+    if (n < 0) *out++ = '-';
+    return digits_to(out, n < 0 ? (uint64_t)-(n + 1) + 1 : (uint64_t)n, 1);
+}
+
+static bool same_number(const char *text, double n, bool narrow) { return narrow ? strtof(text, NULL) == (float)n : strtod(text, NULL) == n; }
+
+// The shortest text that is read back as the same number, so 0.1 stays 0.1.
+static int real_to(char *out, size_t room, double n, bool narrow) {
+    static const double tens[] = { 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6 };
+    double size = fabs(n), most = narrow ? 1e6 : 1e15;
+    // A quotient of two exact numbers is the nearest one there is, which is what reading the text gives as well.
+    if (size < most && (size >= 1e-4 || (n == 0 && !signbit(n)))) for (unsigned places = 0; places < sizeof tens / sizeof *tens; places++) {
+        double whole = nearbyint(size * tens[places]);
+        if (whole >= most) break;
+        if (narrow ? (float)((float)whole / (float)tens[places]) != (float)size : whole / tens[places] != size) continue;
+        char *to = out;
+        uint64_t all = (uint64_t)whole, part = (uint64_t)tens[places];
+        if (n < 0) *to++ = '-';
+        to = digits_to(to, all / part, 1);
+        if (places) { *to++ = '.'; to = digits_to(to, all % part, places); }
+        return (int)(to - out);
+    }
+    int len = 0;
+    for (int digits = narrow ? 6 : 15, last = narrow ? 9 : 17; digits <= last; digits++) {
+        len = snprintf(out, room, "%.*g", digits, n);
+        if (same_number(out, n, narrow)) break;
+    }
+    return len;
+}
+
 static void decimal(Buf *text, const uint8_t *p, unsigned n, unsigned scale, bool negative) {
+    while (n && !p[n - 1]) n--;
+    if (n <= 8) {
+        char out[48], *to = out;
+        uint64_t all = tds_le(p, n), part = 1;
+        if (negative && all) *to++ = '-';
+        if (scale < 20) {
+            for (unsigned i = 0; i < scale; i++) part *= 10;
+            to = digits_to(to, all / part, 1);
+            if (scale) { *to++ = '.'; to = digits_to(to, all % part, scale); }
+            tds_add(text, out, (size_t)(to - out));
+            return;
+        }
+    }
     // Multiply a decimal digit array by 256 and add each successive little-endian byte.
     uint8_t digits[40] = { 0 };
     unsigned many = 1;
@@ -189,13 +243,20 @@ static void western(Buf *out, const uint8_t *p, size_t n) {
     for (size_t i = 0; i < n; i++) tds_codepoint(out, p[i] >= 0x80 && p[i] <= 0x9f ? cp1252[p[i] - 0x80] : p[i]);
 }
 
-static bool date_text(char *out, size_t room, int64_t days) {
-    if (days < 0 || days > 3652058) return false;
-    time_t seconds = (time_t)((days - 719162) * 86400); // Days from 0001-01-01 to the Unix epoch
-    struct tm date;
-    if (!gmtime_r(&seconds, &date)) return false;
-    snprintf(out, room, "%04d-%02d-%02d", date.tm_year + 1900, date.tm_mon + 1, date.tm_mday);
-    return true;
+// `days` counts from 0001-01-01. A year begins in March here, so that the day a leap year has more is its last one.
+static char *date_to(char *out, int64_t days) {
+    if (days < 0 || days > 3652058) return NULL;
+    unsigned since = (unsigned)days + 306, era = since / 146097, day = since % 146097;
+    unsigned year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    day -= 365 * year + year / 4 - year / 100;
+    unsigned month = (5 * day + 2) / 153;
+    day -= (153 * month + 2) / 5;
+    month = month < 10 ? month + 3 : month - 9;
+    out = digits_to(out, year + era * 400 + (month <= 2), 4);
+    *out++ = '-';
+    out = digits_to(out, month, 2);
+    *out++ = '-';
+    return digits_to(out, day + 1, 2);
 }
 
 static bool temporal(const TdsColumn *c, const uint8_t *p, size_t n, Buf *text) {
@@ -229,24 +290,28 @@ static bool temporal(const TdsColumn *c, const uint8_t *p, size_t n, Buf *text) 
     int64_t seconds = (int64_t)(ticks / units) + offset * 60; // The wire uses UTC for datetimeoffset.
     if (seconds < 0) { days--; seconds += 86400; }
     if (seconds >= 86400) { days++; seconds -= 86400; }
+    char *to = out;
     if (has_date) {
-        if (!date_text(out, sizeof out, days)) return false;
-        tds_add(text, out, 10);
+        to = date_to(to, days);
+        if (!to) return false;
     }
     if (has_time) {
-        if (has_date) tds_put(text, ' ', 1);
-        int len = snprintf(out, sizeof out, "%02d:%02d:%02d", (int)(seconds / 3600), (int)(seconds / 60 % 60), (int)(seconds % 60));
-        tds_add(text, out, (size_t)len);
-        if (scale) {
-            len = snprintf(out, sizeof out, ".%0*u", (int)scale, (unsigned)(ticks % units));
-            tds_add(text, out, (size_t)len);
-        }
+        if (has_date) *to++ = ' ';
+        to = digits_to(to, (uint64_t)seconds / 3600, 2);
+        *to++ = ':';
+        to = digits_to(to, (uint64_t)seconds / 60 % 60, 2);
+        *to++ = ':';
+        to = digits_to(to, (uint64_t)seconds % 60, 2);
+        if (scale) { *to++ = '.'; to = digits_to(to, ticks % units, scale); }
         if (c->type == DATETIMEOFFSET) {
-            unsigned minutes = (unsigned)(offset < 0 ? -offset : offset);
-            len = snprintf(out, sizeof out, "%c%02u:%02u", offset < 0 ? '-' : '+', minutes / 60, minutes % 60);
-            tds_add(text, out, (size_t)len);
+            uint64_t minutes = (uint64_t)(offset < 0 ? -offset : offset);
+            *to++ = offset < 0 ? '-' : '+';
+            to = digits_to(to, minutes / 60, 2);
+            *to++ = ':';
+            to = digits_to(to, minutes % 60, 2);
         }
     }
+    tds_add(text, out, (size_t)(to - out));
     return true;
 }
 
@@ -256,19 +321,19 @@ static bool display(const TdsColumn *c, const uint8_t *p, size_t n, Buf *text, b
     switch (c->type) {
         case BIT: case BITN: case TINYINT: case SMALLINT: case INT: case BIGINT: case INTN:
             if (n != 1 && n != 2 && n != 4 && n != 8) return false;
-            len = snprintf(out, sizeof out, "%" PRId64, n == 1 ? *p : signed_number(tds_le(p, (unsigned)n), (unsigned)n));
+            len = (int)(whole_to(out, n == 1 ? *p : signed_number(tds_le(p, (unsigned)n), (unsigned)n)) - out);
             break;
         case REAL: case FLOAT: case FLOATN:
             if (n == 4) {
                 uint32_t bits = (uint32_t)tds_le(p, 4);
                 float f;
                 memcpy(&f, &bits, sizeof f);
-                len = snprintf(out, sizeof out, "%.9g", (double)f);
+                len = real_to(out, sizeof out, f, true);
             } else if (n == 8) {
                 uint64_t bits = tds_le(p, 8);
                 double f;
                 memcpy(&f, &bits, sizeof f);
-                len = snprintf(out, sizeof out, "%.17g", f);
+                len = real_to(out, sizeof out, f, false);
             } else return false;
             break;
         case MONEY: case SMALLMONEY: case MONEYN: {
@@ -277,7 +342,11 @@ static bool display(const TdsColumn *c, const uint8_t *p, size_t n, Buf *text, b
             if (n == 8) bits = (bits << 32) | tds_le(p + 4, 4); // High word travels first.
             int64_t amount = signed_number(bits, (unsigned)n);
             uint64_t magnitude = amount < 0 ? (uint64_t)(-(amount + 1)) + 1 : (uint64_t)amount;
-            len = snprintf(out, sizeof out, "%s%" PRIu64 ".%04" PRIu64, amount < 0 ? "-" : "", magnitude / 10000, magnitude % 10000);
+            char *to = out;
+            if (amount < 0) *to++ = '-';
+            to = digits_to(to, magnitude / 10000, 1);
+            *to++ = '.';
+            len = (int)(digits_to(to, magnitude % 10000, 4) - out);
             break;
         }
         case DECIMAL: case NUMERIC:

@@ -221,7 +221,7 @@ static bool login_field(Buf *out, size_t field, const char *text) {
 bool tds_login(Buf *out, const char *host, const char *user, const char *password, const char *database, uint32_t pid) {
     uint8_t fixed[94] = { 0 };
     le(fixed + 4, 0x74000004, 4);
-    le(fixed + 8, TDS_INITIAL_PACKET, 4);
+    le(fixed + 8, TDS_MAX_PACKET, 4); // The server answers with the size it agrees to.
     le(fixed + 16, pid, 4);
     fixed[24] = 0xe0; // Request database and language changes, fail when the initial database cannot be opened.
     fixed[25] = 0x02; // ANSI defaults and no implicit transactions.

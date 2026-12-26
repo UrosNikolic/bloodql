@@ -5,6 +5,7 @@ sends, and memory from the kernel, so the app cannot flatter itself.
 """
 
 import datetime
+import contextlib
 import glob
 import concurrent.futures
 import fcntl
@@ -5355,7 +5356,7 @@ def less_motion(display, mouse, system, env):
         if os.environ.get("BLOODQL_PICTURES"):
             subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], "motion.png")], env=display.env)
         display.keys("Escape")
-        confirm("APP-10", "A window that opens on such a computer keeps still from the start", less <= 5 and kept()["motion"] == '"system"', (less, kept()["motion"]))
+        confirm("APP-10", "A window that opens on such a computer keeps still from the start", less <= 5 and kept()["motion"] == "true", (less, kept()["motion"]))
     settings("on")
     with Run(display, "--empty") as run:
         time.sleep(1)
@@ -8171,6 +8172,8 @@ def slow_filter(display, mouse, system, env):
 
     running = "select count() from system.processes where query like '%readings%' and query not like '%system.processes%'"
     rare = "amount = 13464 and shop = 378 and note = 'late'"
+    # The server remembers which parts have nothing for a filter, also from the last time this ran.
+    sql("system drop query condition cache")
     try:
         with Run(display, "--empty") as run:
             time.sleep(1.2)
@@ -8190,8 +8193,9 @@ def slow_filter(display, mouse, system, env):
             time.sleep(0.4)
             look("stopped")
             confirm("CH-04", "Stop ends it on the server, and the rows from before stay", gone and "Stopped. These are the rows from before" in words() and "Loading" not in words(), words()[-400:])
-            filtered(rare)
             right = sql(f"select count() from huge.readings where {rare}")
+            sql("system drop query condition cache")
+            filtered(rare)
             came = until(lambda: "looks through" in words(), 5) and until(lambda: "Loading" not in words() and "looks through" not in words(), 45)
             look("came")
             shown = f"{right} row" in words() or (right == "0" and "No rows match this filter" in words())
@@ -8235,6 +8239,12 @@ class Hands:
             self.lab.psql(self.server, "-qc", f"create database {self.base}", database="postgres")
         with open(os.path.join(self.home, "connections.toml"), "w") as f:
             f.write(f'[[connection]]\nid = "{self.server}"\nname = "Hands"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port or home}"\ndatabase = "{self.base}"\nuser = "{self.user}"\nencryption = "off"\n')
+
+    def start_file(self, path, more=""):
+        """A connection to an SQLite file."""
+        self.engine, self.server = "sqlite", "lite"
+        with open(os.path.join(self.home, "connections.toml"), "w") as f:
+            f.write(f'[[connection]]\nid = "lite"\nname = "Hands"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n{more}')
 
     def end(self):
         if self.engine == "mysql":
@@ -8457,7 +8467,7 @@ class Line:
                 data = pair[a].recv(65536)
                 if not data:
                     break
-                if a == "far" and pair["mute"]:
+                if a == "far" and pair["mute"] or pair.get("hole"):
                     continue
                 if a == "near" and self.word and self.word in data:
                     self.word, pair["mute"] = None, True
@@ -8518,6 +8528,681 @@ def save_lost(display, mouse, system, env):
                         confirm("ALL-05", f"Saving again works on {engine}", h.until(lambda: values() == ["mine1", "mine2"], 6) and run.alive(), (values(), h.words()[-300:]))
                 line.close()
                 h.end()
+    finally:
+        h.close()
+
+
+def save_conflict(display, mouse, system, env):
+    """Somebody changes a row while it is being edited here. Both values are shown, and only a second yes writes over theirs."""
+    h = Hands(display, mouse, "window_conflict_test")
+    try:
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40), n int)")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one', 1), (2, 'two', 2), (3, 'three', 3)")
+            row = lambda n: h.sql(f"select v from {h.at('notes')} where id = {n}")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                h.type_at(500, 143, "mine")
+                h.sql(f"update {h.at('notes')} set v = 'theirs' where id = 1")
+                h.press("Review")
+                h.press("Save", True)
+                said = h.sees("Their value is under Now, and nothing was saved. Save again to write over it.", 6)
+                both = "| theirs | mine |" in h.words()
+                time.sleep(0.4)
+                h.look("conflict")
+                confirm("ALL-08", f"Both values are shown and theirs stays on {engine}", said and both and row(1) == "theirs", (row(1), h.words()[-400:]))
+                h.press("Save", True)
+                confirm("ALL-08", f"Saving again writes over it on {engine}", h.until(lambda: row(1) == "mine", 6), row(1))
+                time.sleep(0.8)
+                h.type_at(500, 177, "late")
+                h.sql(f"delete from {h.at('notes')} where id = 2")
+                h.press("Review")
+                h.press("Save", True)
+                gone = h.sees("Someone else deleted this row, so nothing was saved. Undo this edit to save the others.", 6)
+                h.look("conflict-gone")
+                confirm("ALL-08", f"A row that is gone is named as gone on {engine}", gone and run.alive(), h.words()[-400:])
+                h.press("Undo all")
+                time.sleep(0.4)
+            h.end()
+    finally:
+        h.close()
+
+
+def save_many(display, mouse, system, env):
+    """5,000 edits of which one breaks a rule, and the app killed while all of them are on their way."""
+    h = Hands(display, mouse, "window_many_test")
+    waits = os.path.join(h.home, "waiting.json")
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40) check (v <> 'bad'))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 6000) g")
+        changed = lambda: int(h.sql("select count(*) from notes where v like 'new%'"))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| v1 |")
+            h.type_at(500, 143, "new1")
+            h.until(lambda: os.path.exists(waits) and "new1" in open(waits).read(), 3)
+            run.process.kill()
+            run.process.wait()
+        # The same edit for 5,000 rows, in the file the app itself wrote.
+        kept = json.load(open(waits))
+        name = next(k for k, v in kept.items() if isinstance(v, list) and v and "new1" in json.dumps(v))
+        one = json.dumps(kept[name][0])
+
+        def edits(bad):
+            kept[name] = [json.loads(one.replace('"new1"', f'"{"bad" if n == bad else f"new{n}"}"').replace('"v1"', f'"v{n}"').replace('"1"', f'"{n}"')) for n in range(1, 5001)]
+            with open(waits, "w") as f:
+                json.dump(kept, f)
+
+        edits(4000)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            there = h.sees("Review 5,000 edits", 5)
+            h.press("Review")
+            h.sees("Save 5,000 edits?")
+            began = time.time()
+            h.press("Save", True)
+            said = h.sees("Nothing was saved.", 15)
+            took = time.time() - began
+            h.look("many")
+            confirm("ALL-09", "One bad edit of 5,000 is named, and nothing is saved", there and said and "notes, id 4000. " in h.words() and changed() == 0, (there, changed(), h.words()[-300:]))
+            confirm("ALL-09", "It takes less than three seconds", took < 3, took)
+            run.process.kill()
+            run.process.wait()
+        edits(0)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("Review 5,000 edits", 5)
+            says, leaves = h.somebody()
+            says("begin")
+            says("update notes set v = v where id = 4500")
+            h.press("Review")
+            h.press("Save", True)
+            held = h.sees("Waiting for postgres in psql", 9)
+            # Now 4,499 of them are done and not kept.
+            run.process.kill()
+            run.process.wait()
+        says("rollback")
+        leaves()
+        idle = h.until(lambda: h.sql("select count(*) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'") == "0", 5)
+        confirm("ALL-17", "Killed in the middle of a save, the database has none of it", held and idle and changed() == 0, (held, idle, changed()))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            # The review opens by itself, and the rows have told what became of the save.
+            back = h.sees("Save 5,000 edits?", 5) and h.sees("BloodQL stopped while saving. Nothing was saved. Save again to try once more.", 5)
+            h.look("many-crash")
+            h.press("Save", True)
+            done = h.until(lambda: changed() == 5000, 9)
+            confirm("ALL-17", "All edits are back, and are saved then", back and done and run.alive(), (back, changed(), h.words()[-300:]))
+        # As if it had ended right after the server kept them.
+        kept["sent"] = "pg19"
+        with open(waits, "w") as f:
+            json.dump(kept, f)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            told = h.sees("BloodQL stopped while saving, but everything was saved", 6)
+            time.sleep(0.5)
+            h.look("many-crash-saved")
+            confirm("ALL-17", "Edits that did arrive before it ended are known as saved", told and not os.path.exists(waits) and "Review" not in h.words() and run.alive(), h.words()[-300:])
+        h.end()
+    finally:
+        h.close()
+
+
+def index_left(display, mouse, system, env):
+    """An index that is built while others work is stopped. What is left of it is found, and can be deleted or built anew."""
+    h = Hands(display, mouse, "window_left_test")
+    waits = os.path.join(h.home, "waiting.json")
+    index = {"connection": "pg19", "schema": "public", "table": "notes", "what": "AddIndex", "name": "by_v", "to": "", "before": "", "on": False, "kind": "", "default": "", "columns": ["v"], "gently": True, "script": ""}
+    try:
+        for again in (True, False):
+            h.start("postgres")
+            h.sql("create table notes (id int primary key, v varchar(40))")
+            h.sql("insert into notes values (1, 'one'), (2, 'two')")
+            state = lambda: h.sql("select indisvalid from pg_index where indexrelid = to_regclass('by_v')")
+            with open(waits, "w") as f:
+                json.dump({"sent": "", "edits": [], "changes": [index]}, f)
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                says, leaves = h.somebody()
+                says("begin")
+                says("update notes set v = 'theirs' where id = 1")
+                h.press("Review")
+                h.press("Save", True)
+                waiting = h.sees("Waiting for postgres in psql", 9)
+                h.press("Stop", True)
+                found = h.sees("by_v was left unfinished, and is of no use to anybody. Save again to build it anew.", 6)
+                time.sleep(0.4)
+                h.look(f"left-{again}")
+                confirm("INDEX-01", "A stopped index is found unfinished", waiting and found and state() == "f", (waiting, state(), h.words()[-400:]))
+                says("rollback")
+                leaves()
+                h.press("Save" if again else "Delete it", True)
+                done = h.until(lambda: state() == ("t" if again else ""), 8)
+                h.sees("Saved", 4)
+                confirm("INDEX-01", "It is built anew" if again else "It is deleted", done and "Review" not in h.words() and run.alive(), (state(), h.words()[-300:]))
+            h.end()
+    finally:
+        h.close()
+
+
+def file_shared(display, mouse, system, env):
+    """Another program writes to the SQLite file that is open here, for a moment and then for longer than anybody waits."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "shared.db")
+    other = sqlite3.connect(path, isolation_level=None)
+    other.executescript("create table notes (id integer primary key, v text); insert into notes values (1, 'one'), (2, 'two');")
+    row = lambda n: sqlite3.connect(f"file:{path}?mode=ro", uri=True).execute("select v from notes where id = ?", (n,)).fetchone()[0]
+    h.start_file(path)
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| one |")
+            other.execute("insert into notes values (3, 'new here')")
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "r", "-m", "ctrl"], env=display.env, check=True)
+            confirm("SL-01", "A row from the other program appears", h.sees("| new here |", 4), h.words()[-300:])
+            h.type_at(500, 143, "mine")
+            h.press("Review")
+            other.execute("begin immediate")
+            other.execute("update notes set v = 'theirs' where id = 2")
+            h.press("Save", True)
+            time.sleep(1.5)
+            still = "Saving" in h.words()
+            other.execute("commit")
+            confirm("SL-01", "A save waits while the other program writes, and then goes in", still and h.until(lambda: row(1) == "mine", 5) and row(2) == "theirs", (still, row(1), row(2)))
+            h.sees("| theirs |", 4)
+            time.sleep(0.5)
+            h.type_at(500, 143, "later")
+            h.press("Review")
+            other.execute("begin immediate")
+            h.press("Save", True)
+            said = h.sees("Another program is writing to this file and did not finish in time. Nothing was saved. Save again to try once more.", 9)
+            time.sleep(0.4)
+            h.look("shared")
+            other.execute("commit")
+            confirm("SL-01", "One that never ends is told, and nothing is saved", said and row(1) == "mine", (row(1), h.words()[-400:]))
+            h.press("Save", True)
+            confirm("SL-01", "Saving again works then", h.until(lambda: row(1) == "later", 5) and run.alive(), row(1))
+    finally:
+        h.close()
+
+
+def file_cut(display, mouse, system, env):
+    """The app is killed at eight moments of a save of 5,000 rows. The file always opens, with all of the save or none of it."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "cut.db")
+    base = sqlite3.connect(path)
+    base.executescript("create table notes (id integer primary key, v text, more text); create index by_v on notes (v);")
+    base.executemany("insert into notes values (?, ?, ?)", ((n, f"v{n}", "x" * 200) for n in range(1, 5001)))
+    base.commit()
+    base.close()
+    before = open(path, "rb").read()
+    edits = [{"connection": "lite", "path": '"notes"', "table": "notes", "act": "Change", "named": "", "store": "", "keys": [["id", str(n), None, ""]], "parts": [["v", f"v{n}", f"new{n}", ""]]} for n in range(1, 5001)]
+    h.start_file(path)
+    seen = []
+    try:
+        for wait in (0.0, 0.01, 0.02, 0.03, 0.045, 0.06, 0.09, 0.3):
+            for name in os.listdir(h.home):
+                if name.startswith("cut.db"):
+                    os.remove(os.path.join(h.home, name))
+            with open(path, "wb") as f:
+                f.write(before)
+            with open(os.path.join(h.home, "waiting.json"), "w") as f:
+                json.dump({"sent": "", "edits": edits, "changes": []}, f)
+            with Run(display, "--empty") as run:
+                time.sleep(0.8)
+                h.press("Hands")
+                h.sees("Review 5,000 edits", 5)
+                h.press("Review")
+                h.press("Save", True)
+                time.sleep(wait)
+                run.process.kill()
+                run.process.wait()
+            journal = any(name != "cut.db" and name.startswith("cut.db") for name in os.listdir(h.home))
+            base = sqlite3.connect(path)
+            whole = base.execute("pragma integrity_check").fetchone()[0]
+            changed = base.execute("select count(*) from notes where v like 'new%'").fetchone()[0]
+            base.close()
+            seen.append((wait, journal, whole, changed))
+        good = all(whole == "ok" and changed in (0, 5000) for _, _, whole, changed in seen)
+        # One moment at least has to be in the middle, or this has shown nothing.
+        confirm("SL-05", "A save that is cut off leaves all of it or nothing, in a file that is whole", good and any(j and c == 0 for _, j, _, c in seen), seen)
+    finally:
+        h.close()
+
+
+def file_huge(display, mouse, system, env):
+    """An SQLite file of 50 GB opens as fast as a small one."""
+    import shutil
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    folder = os.path.join(ROOT, "build", "huge")
+    if shutil.disk_usage(ROOT).free < 150e9:
+        print("      there is no room for a file of 50 GB here, so SL-06 did not run")
+        return
+    os.makedirs(folder, exist_ok=True)
+    took = {}
+    try:
+        for name, pieces in (("small", 0), ("huge", 56)):
+            path = os.path.join(folder, f"{name}.db")
+            base = sqlite3.connect(path, isolation_level=None)
+            base.executescript("pragma page_size = 65536; pragma journal_mode = off; pragma synchronous = off; create table notes (id integer primary key, v text); create table pieces (id integer primary key, b blob); create table photos (id integer primary key, b blob);")
+            base.executescript("begin;" + "".join(f"insert into notes values ({n}, 'v{n}');" for n in range(1, 1001)) + "commit;")
+            for _ in range(pieces):
+                base.execute("insert into pieces (b) values (zeroblob(900000000))")
+            for n in range(100):
+                base.execute("insert into photos (b) values (?)", (bytes((n + k) % 251 for k in range(1000)) * 2000,))
+            base.close()
+            h.start_file(path)
+            with Run(display, "--empty") as run:
+                time.sleep(1.0)
+                h.press("Hands")
+                began = time.time()
+                there = h.sees("| v1 |", 20)
+                took[name] = time.time() - began
+                size = os.path.getsize(path)
+                h.press("photos")
+                began = time.time()
+                photos = h.sees("| 20 |", 15)
+                slow = time.time() - began
+                time.sleep(0.5)
+                h.look(f"huge-{name}")
+                confirm("SL-06", f"The {name} file opens, and its tables show", there and photos and slow < 2 and run.alive(), (size, slow, run.memory(), h.words()[-300:]))
+                print(f"      100 pictures of 2 MB took {slow:.1f} s and {run.memory()} MB")
+        confirm("SL-06", "50 GB open as fast as a small file", took["huge"] < took["small"] + 0.3, took)
+    finally:
+        h.close()
+        shutil.rmtree(folder)
+
+
+def disk_full(display, mouse, system, env):
+    """Results of 27 MB go to a disk with 3 MB, one of its own that nothing else sees. Each says so, and leaves nothing half written."""
+    import shutil
+    import sqlite3
+
+    folder = os.path.join(display.folder, "full")
+    small = os.path.join(folder, "small")
+    os.makedirs(small)
+    big = sqlite3.connect(f"{folder}/big.db")
+    big.executescript("create table big (value integer); insert into big with recursive n(v) as (select 1 union all select v + 1 from n where v < 400000) select v from n;")
+    big.close()
+    with open(f"{folder}/try.sh", "w") as f:
+        f.write(f"""mount -t tmpfs -o size=3m tmpfs "{small}" || exit 3
+cd "{small}"
+mkdir -p home/queries
+printf '%s\\n' '[[connection]]' 'id = "lite"' 'name = "Lite"' 'engine = "sqlite"' 'label = "local"' 'terminal = true' 'file = "{folder}/big.db"' > home/connections.toml
+echo "select value, 'some words to fill the disk with '||value as words from big" > home/queries/Big.sql
+export BLOODQL_HOME="{small}/home"
+for as in csv json xlsx parquet; do "{APP}" query Big --on Lite --as $as --to late.$as 2>&1; echo "$as $? $(ls -A | tr '\\n' ' ')"; done
+""")
+    out = subprocess.run(["unshare", "-rm", "sh", f"{folder}/try.sh"], capture_output=True, text=True, timeout=60)
+    if out.returncode == 3 or "unshare" in out.stderr:
+        print("      this computer gives no small disk without root, so ALL-19 did not run")
+        return
+    lines = out.stdout.split("\n")
+    for i, kind in enumerate(("csv", "json", "xlsx", "parquet")):
+        confirm("ALL-19", f"A full disk is named for {kind}, and nothing half written stays", lines[i * 2 : i * 2 + 2] == ["The disk is full.", f"{kind} 1 home "], out.stdout + out.stderr)
+    shutil.rmtree(folder)
+
+
+def changes_partly(display, mouse, system, env):
+    """Five changes to a MySQL table of which the third fails. The first two stay, and the window says exactly that."""
+    h = Hands(display, mouse, "window_partly_test")
+    waits = os.path.join(h.home, "waiting.json")
+    def add(name, table="notes"):
+        return {"connection": "my84", "schema": "window_partly_test", "table": table, "what": "AddColumn", "name": name, "to": "", "before": "", "on": False, "kind": "int", "default": "", "columns": [], "gently": False, "script": ""}
+    try:
+        h.start("mysql")
+        h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40), taken int)")
+        h.sql(f"insert into {h.at('notes')} values (1, 'one', 1)")
+        have = lambda: h.sql("select group_concat(column_name order by ordinal_position) from information_schema.columns where table_schema = 'window_partly_test'")
+        with open(waits, "w") as f:
+            json.dump({"sent": "", "edits": [], "changes": [add("a"), add("b"), add("taken"), add("d"), add("e")]}, f)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| one |")
+            h.press("Review")
+            h.press("Save", True)
+            said = h.sees("2 changes before it were made.", 8) and "Duplicate column name 'taken'" in h.words()
+            time.sleep(0.5)
+            h.look("partly")
+            confirm("MY-02", "The first two stay, and the window says so", said and have() == "id,v,taken,a,b", (have(), h.words()[-500:]))
+            with open(waits) as f:
+                left = [c["name"] for c in json.load(f)["changes"]]
+            confirm("MY-02", "The other three still wait", left == ["taken", "d", "e"] and run.alive(), left)
+            h.press("Undo all")
+        h.end()
+    finally:
+        h.close()
+
+
+def rested(display, mouse, kind):
+    """Rests for a minute with an edit that waits, while the network forgets the connection without a word to either side."""
+    import private
+
+    h = Hands(display, mouse, f"window_rested_{kind}_test")
+    home = os.path.join(display.folder, "ssh")
+    os.makedirs(home)
+    line = None
+    try:
+        with private.ssh_server(home) if kind != "mysql" else contextlib.nullcontext():
+            if kind == "mysql":
+                line = Line(h.SERVERS["mysql"][1])
+                h.start("mysql", line.own)
+            else:
+                with open(f"{home}/config") as f:
+                    config = f.read()
+                port = int(re.search(r"Port (\d+)", config)[1])
+                line = Line(port)
+                with open(f"{home}/config", "w") as f:
+                    f.write(f"Host rested\n HostName 127.0.0.1\n Port {line.own}\n HostKeyAlias [127.0.0.1]:{port}\n" + config)
+                display.env["PATH"] = f"{home}/bin:{display.env['PATH']}"
+                if kind == "sqlite":
+                    import sqlite3
+
+                    with contextlib.closing(sqlite3.connect(f"{home}/far.db")) as db:
+                        db.executescript("create table notes (id integer primary key, v text); insert into notes values (1, 'one'), (2, 'two');")
+                    h.start_file(f"{home}/far.db", 'ssh = "rested"\n')
+                else:
+                    h.start("postgres")
+                    with open(os.path.join(h.home, "connections.toml"), "a") as f:
+                        f.write('ssh = "rested"\n')
+            if kind != "sqlite":
+                h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+                h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two')")
+            def value():
+                if kind != "sqlite":
+                    return h.sql(f"select v from {h.at('notes')} where id = 1")
+                with contextlib.closing(sqlite3.connect(f"{home}/far.db")) as db:
+                    return db.execute("select v from notes where id = 1").fetchone()[0]
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |", 10)
+                h.type_at(500, 143, "mine")
+                there = h.sees("Review 1 edit", 4)
+                time.sleep(61)
+                before = len(line.sockets)
+                for pair in line.sockets:
+                    pair["hole"] = True
+                h.press("Review")
+                h.press("Save", True)
+                began = time.time()
+                back = h.until(lambda: value() == "mine", 9)
+                took = time.time() - began
+                h.sees("Saved", 3)
+                h.look(f"rested-{kind}")
+                confirm("ALL-06", f"A save goes in within five seconds after the connection was forgotten on {kind}", there and back and took < 5 and len(line.sockets) > before and run.alive(), (there, took, before, len(line.sockets), h.words()[-400:]))
+            if kind != "sqlite":
+                h.end()
+    finally:
+        if line:
+            line.close()
+        h.close()
+
+
+def rested_postgres(display, mouse, system, env):
+    """Through SSH."""
+    rested(display, mouse, "postgres")
+
+
+def rested_mysql(display, mouse, system, env):
+    """Without anything in between."""
+    rested(display, mouse, "mysql")
+
+
+def rested_sqlite(display, mouse, system, env):
+    """A file on another computer."""
+    rested(display, mouse, "sqlite")
+
+
+def killed_at_work(display, mouse, system, env):
+    """A schedule and an import are killed halfway. The schedule says so afterwards, and the table has none of the rows."""
+    h = Hands(display, mouse, "window_killed_test")
+    file = os.path.join(display.folder, "shop.db")
+    with contextlib.closing(sqlite3.connect(file)) as db:
+        db.executescript("create table orders (id integer)")
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.start_file(file)
+        os.makedirs(os.path.join(h.home, "queries"))
+        with open(os.path.join(h.home, "queries", "Long.sql"), "w") as f:
+            f.write("with recursive n(v) as (select 1 union all select v + 1 from n where v < 900000000) select max(v) from n")
+        with open(os.path.join(h.home, "schedules.toml"), "w") as f:
+            f.write('[[schedule]]\nid = "long"\nquery = "Long"\nconnection = "lite"\ncron = "0 7 * * *"\nthen = "keep"\nform = "csv"\n')
+        runs = os.path.join(h.home, "runs")
+        working = subprocess.Popen([APP, "run", "long"], env=display.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        began = h.until(lambda: os.path.exists(f"{runs}/long.began"), 5)
+        time.sleep(0.8)
+        still = working.poll() is None and not os.path.exists(f"{runs}/long.tsv")
+        agent = Agent(display.env)
+        quiet = agent.call("get_run", id="long")
+        working.kill()
+        working.wait()
+        told = agent.call("get_run", id="long")
+        agent.process.terminate()
+        confirm("ALL-17", "A schedule that was killed says so afterwards, and not while it works", began and still and "ended before" not in quiet[1] and told[0] and "It was ended before it was done." in told[1] and not os.path.exists(f"{runs}/long.began"), (began, still, quiet, told))
+        # Now a large file on its way into a new table.
+        files = f"{h.home}/files"
+        os.makedirs(files)
+        with open(f"{files}/huge.csv", "w") as f:
+            f.write("id,name\n" + "".join(f"{i},name of number {i}\n" for i in range(4000000)))
+        with open(os.path.join(h.home, "settings.toml"), "w") as f:
+            f.write(f'updates = "off"\nimport_folder = "{files}"\n')
+        h.start("postgres")
+        copies = lambda: h.sql("select count(*) from pg_stat_activity where datname = current_database() and query ilike 'copy%' and state = 'active'")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("Import", 6)
+            time.sleep(0.6)
+            mouse.click(281, 118)
+            time.sleep(0.4)
+            mouse.click(320, 178)
+            time.sleep(0.6)
+            subprocess.run(["wtype", "-s", "150", "huge", "-k", "Return"], env=display.env, check=True)
+            time.sleep(1.2)
+            h.look("killed-import")
+            mouse.click(1075, 747)
+            going = h.until(lambda: copies() == "1", 5)
+            time.sleep(0.3)
+            run.process.kill()
+            run.process.wait()
+        over = h.until(lambda: copies() == "0", 10)
+        left = h.sql("select count(*) from pg_tables where tablename = 'huge'")
+        confirm("ALL-17", "An import that was killed leaves no half table", going and over and left == "0", (going, over, left))
+        h.end()
+    finally:
+        h.close()
+
+
+def reader_opens_saved(display, mouse, system, env):
+    """A screen reader opens a folder and a saved query, and the menu of that query."""
+    h = Hands(display, mouse, "")
+    h.start_file(os.path.join(h.home, "small.db"))
+    with contextlib.closing(sqlite3.connect(os.path.join(h.home, "small.db"))) as db:
+        db.executescript("create table notes (id integer)")
+    os.makedirs(os.path.join(h.home, "queries", "Reports"))
+    for name, sql in (("Alone", "select 41"), ("Reports/Inside", "select 42")):
+        with open(os.path.join(h.home, "queries", name + ".sql"), "w") as f:
+            f.write(sql)
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.press("Queries")
+            h.sees("Alone", 5)
+            opened = h.press("Alone") and h.until(lambda: h.words().count("Alone") >= 2, 4)
+            unfolded = h.sees("Inside", 1) or (h.press("Reports") and h.sees("Inside", 4))
+            inside = h.press("Inside") and h.until(lambda: h.words().count("Inside") >= 2, 4)
+            menu = h.press("More", True) and h.sees("Earlier versions", 4)
+            confirm("READER-07", "It opens a query, a folder and a menu", opened and unfolded and inside and menu and run.alive(), (opened, unfolded, inside, menu, h.words()[-400:]))
+    finally:
+        h.close()
+
+
+def plan_settings(display, mouse, system, env):
+    """A plan that was made with indexes turned off says so, and one press turns them on for this tab."""
+    h = Hands(display, mouse, "window_dials_test")
+    h.start("postgres")
+    h.sql("create table notes as select n as id, 'note ' || n as text from generate_series(1, 200000) n")
+    h.sql("alter table notes add primary key (id)")
+    h.sql("vacuum analyze notes")
+    for one in ("enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"):
+        h.sql(f"alter database {h.base} set {one} = off")
+    subprocess.run(["wl-copy"], input="select text from notes where id = 77", env=display.env, text=True, check=True)
+
+    def control(*keys):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *keys, "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("notes")
+            for keys in (["-k", "2"], ["-k", "a"], ["-k", "v"], ["-M", "shift", "-k", "e", "-m", "shift"]):
+                control(*keys)
+            told = "Postgres is told to avoid indexes"
+            h.sees(told, 8)
+            words = h.words()
+            h.look("plan-settings")
+            confirm("EXPLAIN-17", "The advice names what is turned off, and offers no index", told in words and "create index" not in words, words[-900:])
+            h.press("Try it")
+            tried = h.sees("times faster with it", 10)
+            confirm("EXPLAIN-17", "Try it measures the statement with all of them on", tried, h.words()[-600:])
+            h.press("Use here")
+            used = h.sees("This tab uses it until you close it", 6)
+            control("-M", "shift", "-k", "e", "-m", "shift")
+            gone = h.until(lambda: "Index Scan" in h.words() and told not in h.words(), 8)
+            h.look("plan-settings-after")
+            confirm("EXPLAIN-17", "Use here turns them on for this tab, and the next plan uses the index", used and gone and run.alive(), h.words()[-900:])
+    finally:
+        h.end()
+        h.close()
+
+
+def narrow_window(display, mouse, system, env):
+    """What is too long for a narrow window is left out as a whole, and a time is never below zero."""
+    h = Hands(display, mouse, "window_narrow_test")
+    h.start("postgres")
+    h.sql("create table notes as select n as id, 'note ' || n as text from generate_series(1, 5000) n; analyze notes")
+    seen = {}
+    try:
+        for wide, tall in ((900, 560), (1440, 900)):
+            display.resize(wide, tall)
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("notes", 6)
+                h.press("notes")
+                h.until(lambda: re.search(r"1 to \d+", h.words()), 6)
+                rows = h.words()
+                h.press("Agents")
+                h.sees("Another agent", 5)
+                names = [n for n in h.tree() if n.get("name") in ("Claude Code", "Codex", "Cursor", "VS Code", "OpenCode", "Another agent")]
+                h.press("Server")
+                h.press("Space")
+                h.until(lambda: " MB" in h.words() or " KB" in h.words(), 6)
+                space = h.words()
+                h.press("Boards")
+                h.sees("Database health", 5)
+                h.press("Database health")
+                h.sees("Longest running", 6)
+                time.sleep(1.0)
+                board = h.words()
+                seen[wide] = (" loaded" in rows, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
+        confirm("LOOK-04", "A narrow window leaves out what does not fit, and a wide one shows it", seen[900][0] is False and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
+    finally:
+        display.resize(1440, 900)
+        h.end()
+        h.close()
+
+
+def server_away(display, mouse, system, env):
+    """The server goes away while rows are read, with an edit waiting, and comes back three seconds later."""
+    h = Hands(display, mouse, "window_away_test")
+    try:
+        for engine in ("postgres", "mysql"):
+            line = Line(h.SERVERS[engine][1])
+            h.start(engine, line.own)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two')")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                h.type_at(500, 143, "mine")
+                h.sql(f"update {h.at('notes')} set v = 'fresh' where id = 2")
+                line.word = b"notes"
+                subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "r", "-m", "ctrl"], env=display.env, check=True)
+                time.sleep(1.2)
+                h.look("away")
+                away = h.words()
+                back = h.sees("| fresh |", 12)
+                time.sleep(0.3)
+                h.look("away-back")
+                confirm("ALL-04", f"Rows come by themselves once the server is back on {engine}", line.broke == 1 and back, (line.broke, away[-500:], h.words()[-500:]))
+                h.press("Review")
+                h.sees("Save 1 edit?")
+                h.press("Save", True)
+                confirm("ALL-04", f"The edit is still there and can be saved on {engine}", h.until(lambda: h.sql(f"select v from {h.at('notes')} where id = 1") == "mine", 6) and run.alive(), h.words()[-300:])
+            line.close()
+            h.end()
+    finally:
+        h.close()
+
+
+def long_script(display, mouse, system, env):
+    """500 statements with a mistake in the middle, once stopping there and once going on."""
+    h = Hands(display, mouse, "window_script_test")
+    sql = "\n".join(f"insert into notes values ({n});" if n != 250 else "insert into nots values (250);" for n in range(1, 501))
+    try:
+        for on in (False, True):
+            h.start("postgres")
+            h.sql("create table notes (id int primary key)")
+            with open(os.path.join(h.home, "settings.toml"), "w") as f:
+                f.write(f'updates = "off"\ngo_on = {"true" if on else "false"}\n')
+            with open(os.path.join(h.home, "connections.toml")) as f:
+                text = f.read().replace('changes = "ask"', 'changes = "allow"')
+            with open(os.path.join(h.home, "connections.toml"), "w") as f:
+                f.write(text)
+            count = lambda: h.sql("select count(*) || ' ' || max(id) from notes")
+            subprocess.run(["wl-copy"], input=sql, env=display.env, text=True, check=True)
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("notes")
+                for keys in (["-k", "2"], ["-k", "a"], ["-k", "v"], ["-M", "shift", "-k", "Return", "-m", "shift"]):
+                    subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *keys, "-m", "ctrl"], env=display.env, check=True)
+                    time.sleep(0.5)
+                # Without going on it is all or nothing, as a review of several changes is.
+                want = "499 500" if on else ""
+                h.sees("Just now", 10)
+                right = h.until(lambda: count() == want, 10)
+                time.sleep(1)
+                h.look(f"script-{on}")
+                named = 'relation "nots" does not exist. Nothing was kept.' in h.words() and "250  nots" in h.words()
+                confirm("ALL-13", "It goes on after the mistake" if on else "It stops at the mistake, and says what it was", right and count() == want and (on or named) and run.alive(), (count(), h.words()[-500:]))
+            h.end()
     finally:
         h.close()
 
@@ -10655,6 +11340,23 @@ def main():
         (None, save_deadlock),
         (None, save_without_undo),
         (None, save_lost),
+        (None, save_conflict),
+        (None, save_many),
+        (None, server_away),
+        (None, index_left),
+        (None, disk_full),
+        (None, reader_opens_saved),
+        (None, narrow_window),
+        (None, plan_settings),
+        (None, killed_at_work),
+        (None, rested_postgres),
+        (None, rested_mysql),
+        (None, rested_sqlite),
+        (None, changes_partly),
+        (None, file_shared),
+        (None, file_cut),
+        (None, file_huge),
+        (None, long_script),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

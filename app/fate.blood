@@ -14,9 +14,19 @@ pub struct Fate {
     /// The edits in doubt, and how many were saved for sure.
     pub doubt: Vec<u64> = []
     pub saved: u64 = 0
+    /// The app itself ended in the middle, and this is the next start.
+    pub crash: bool = false
 }
 
-const FATE_TEXT: str = "The connection was lost while saving. Whether the changes arrived is looked up as soon as the database answers."
+fn fate_text(f: Fate) -> str { "${what_broke(f.crash)}. Whether the changes arrived is looked up as soon as the database answers." }
+
+fn what_broke(crash: bool) -> str { if crash { "BloodQL stopped while saving" } else { "The connection was lost while saving" } }
+
+/// What is said once it is certain how much of a save arrived.
+fn lost_whole(saved: u64, crash: bool) -> str {
+    let what = if saved == 0 { "Nothing was saved." } else if saved == 1 { "One edit was saved, and the rest still waits." } else { "${bloodql.data.grouped(saved)} edits were saved, and the rest still waits." }
+    "${what_broke(crash)}. $what Save again to try once more."
+}
 
 /// So many rows tell enough, since the others share their fate.
 priv const FATE_ROWS: u64 = 40
@@ -27,6 +37,20 @@ fn fate_begin(mut s: State, doubt: [u64], saved: u64) needs { bloodql.db.Engines
     s.fate = .Some(Fate { xid: bloodql.db.Engines.seen(s.session, 5), old: bloodql.db.Engines.seen(s.session, 3), doubt: list, saved })
     s.save_problem = ""
     fate_ask(mut s)
+}
+
+fn fate_after_crash(mut s: State) needs { bloodql.db.Engines } {
+    s.fate = .Some(Fate { doubt: mine(s), crash: true })
+    s.save_problem = ""
+    fate_ask(mut s)
+}
+
+/// Whether each edit is kept on its own, so that some can be there and others not.
+priv fn each_alone(s: State, f: Fate) -> bool {
+    if f.xid != 0 { return false }
+    if kind_of(s) == .ClickHouse { return true }
+    for i in f.doubt { if i < s.edits.len() && s.edits[i].store != "" { return true } }
+    false
 }
 
 fn fate_ask(mut s: State) needs { bloodql.db.Engines } {
@@ -52,7 +76,7 @@ fn fate_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
         if f.xid != 0 && f.doubt.len() > 0 { f.xid = 0; s.fate = .Some(f); fate_ask(mut s); return true }
         s.fate = .None
         s.saving_shape = false
-        s.save_problem = "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
+        s.save_problem = "${what_broke(f.crash)}. Reload the table to see whether the changes arrived. ${done.failure.message}"
         return true
     }
     let marks: Vec<bloodql.edits.Trace> = []
@@ -76,24 +100,37 @@ fn fate_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
     // Whoever closed the review in the meantime has to hear about this.
     s.review = true
     let what = bloodql.edits.verdict(marks)
+    let alone = each_alone(s, f)
+    if alone && f.doubt.len() > marks.len() { what = .Unclear }
+    if alone && what != .Missing && marks.len() == f.doubt.len() {
+        let gone: Vec<u64> = []
+        let unclear = false
+        for k in 0..marks.len() { if marks[k] == .There { gone.push(f.doubt[k]) }; if marks[k] == .Unclear { unclear = true } }
+        if gone.len() > 0 && gone.len() < mine(s).len() && !unclear {
+            fate_partly(mut s, f, gone)
+            return true
+        }
+    }
     match what {
         .There => {
-            if f.doubt.len() < mine(s).len() {
-                // Those after it were never sent.
-                for k in 0..f.doubt.len() { let _ = s.edits.remove(f.doubt[f.doubt.len() - 1 - k]) catch { _ => continue } }
-                s.save_problem = lost_whole(f.saved + f.doubt.len())
-                if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
-                return true
-            }
+            if f.doubt.len() < mine(s).len() { fate_partly(mut s, f, f.doubt); return true }
             // Exactly what happens when the answer comes in time.
             saved(mut s, done)
-            tell(mut s, "The connection was lost for a moment, but everything was saved")
+            tell(mut s, if f.crash { "BloodQL stopped while saving, but everything was saved" } else { "The connection was lost for a moment, but everything was saved" })
         }
-        .Missing => { s.saving_shape = false; s.save_problem = lost_whole(f.saved) }
+        .Missing => { s.saving_shape = false; s.save_problem = lost_whole(f.saved, f.crash) }
         .Unclear => {
             s.saving_shape = false
-            s.save_problem = "The connection was lost while saving, and the rows do not tell whether the changes arrived. Reload the table before you save again."
+            s.save_problem = "${what_broke(f.crash)}, and the rows do not tell whether the changes arrived. Reload the table before you save again."
         }
     }
     true
+}
+
+/// Some edits arrived. They leave the list, and the table shows them.
+priv fn fate_partly(mut s: State, f: Fate, gone: [u64]) needs { bloodql.db.Engines } {
+    for k in 0..gone.len { let _ = s.edits.remove(gone[gone.len - 1 - k]) catch { _ => continue } }
+    s.saving_shape = false
+    s.save_problem = lost_whole(f.saved + gone.len, f.crash)
+    if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
 }

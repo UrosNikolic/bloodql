@@ -1,0 +1,50 @@
+namespace bloodql
+
+// An index that Postgres builds while others work is not part of a transaction. When that is stopped or fails, the unfinished
+// index stays, takes room and time, and helps nobody. The review looks for it and offers to delete it or to build it anew.
+
+/// `change` made the index and failed.
+fn ask_left(mut s: State, change: bloodql.changes.Change) needs { bloodql.db.Engines } {
+    if kind_of(s) != .Postgres || change.what != .AddIndex || s.session == 0 { return }
+    let one = bloodql.db.Statement.ours("select 1 from pg_catalog.pg_index i join pg_catalog.pg_class c on c.oid = i.indexrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace where n.nspname = $$1 and c.relname = $$2 and not i.indisvalid")
+    one.values = [.Some(change.schema.clone()), .Some(change.name.clone())]
+    s.tickets += 1
+    if !bloodql.db.run(s.session, s.tickets, .Read, 1, [one]) { return }
+    s.left = s.tickets
+    s.left_of = .Some(change.clone())
+}
+
+fn left_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    s.left = 0
+    let .Some(c) = std.mem.replace(mut s.left_of, .None) else { return }
+    if done.status != .Ok || s.save_problem == "" || saving(s) { return }
+    let there = done.rows > 0
+    for i in 0..s.changes.len() {
+        if s.changes[i] != c { continue }
+        s.changes[i].anew = there
+        s.save_problem = std.text.trim(std.text.replace(s.save_problem, UNFINISHED, if there { "${c.name} was left unfinished, and is of no use to anybody. Save again to build it anew." } else { "Nothing was left behind." })).clone()
+        return
+    }
+}
+
+/// Said until it is known.
+const UNFINISHED: str = "An unfinished index may be left behind."
+
+/// Whether what failed left something that can be deleted from the review.
+fn is_left(s: State) -> bool {
+    if saving(s) || s.save_problem == "" { return false }
+    for i in staged(s) { if s.changes[i].anew { return true } }
+    false
+}
+
+/// Gives the index up. Its rest is deleted the way it was built, without making anybody wait.
+fn drop_left(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    if !is_left(s) { return }
+    for i in staged(s) {
+        if !s.changes[i].anew { continue }
+        s.changes[i].what = .DropIndex
+        s.changes[i].anew = false
+    }
+    s.save_problem = ""
+    save(mut s)
+}

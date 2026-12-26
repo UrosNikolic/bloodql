@@ -9,6 +9,8 @@ bool tunnel_wanted(const Session *s);
 Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r);
 int tunnel_port(const Tunnel *t);
 void tunnel_close(Tunnel *t);
+// Nothing comes through it any more. Whoever wants the same way next makes a new one.
+void tunnel_dead(Tunnel *t);
 
 // Whether the session is stopped or closed while it waits.
 bool ssh_leaving(Session *s);

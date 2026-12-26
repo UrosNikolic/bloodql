@@ -168,6 +168,12 @@ static char *blurred(const char *p, size_t n, bool both, size_t *len) {
 }
 
 // Adds the next value, going along each row and then down. `rows` counts finished rows.
+void hex_of(char *to, const void *from, size_t n) {
+    static const char signs[] = "0123456789abcdef";
+    const uint8_t *p = from;
+    for (size_t i = 0; i < n; i++) { to[i * 2] = signs[p[i] >> 4]; to[i * 2 + 1] = signs[p[i] & 15]; }
+}
+
 void result_value(Result *r, const char *data, size_t len, bool null) {
     if (r->blurs && !null && (memchr(data, '\'', len) || memchr(data, '$', len) || memchr(data, '"', len))) {
         uint8_t how = r->blurs;
@@ -479,7 +485,22 @@ static void no_failure(Result *r) {
     r->status = BQL_OK;
 }
 
+// ssh takes the connection before it knows whether anybody is there, and then hangs up. What the engines say about that
+// sounds like trouble in the server.
+static void explain_far_side(const Session *s, Result *r) {
+    if (!s->ssh || !*s->ssh || !r->error || s->cancelled) return;
+    const char *hung_up[] = { "server closed the connection unexpectedly", "The server hung up", "The connection to the server was lost", "The server did not answer the way" };
+    for (size_t i = 0; i < sizeof hung_up / sizeof *hung_up; i++) {
+        if (!strstr(r->error, hung_up[i])) continue;
+        result_fail(r, BQL_LOST, "SSH works, but no database answers behind it. Check host and port, as the SSH server sees them.");
+        return;
+    }
+}
+
 bool session_open(Session *s, Result *r) {
+    pthread_mutex_lock(&s->lock);
+    s->turn++;
+    pthread_mutex_unlock(&s->lock);
     for (bool again = false; ; again = true) {
         bool kept = false;
         if (s->asks) {
@@ -490,6 +511,7 @@ bool session_open(Session *s, Result *r) {
             s->password = password;
         }
         if (s->engine->open(s, r)) break;
+        explain_far_side(s, r);
         // A password for a short time may have run out since the last session got it.
         if (again || !kept || !r->code || (strcmp(r->code, "28P01") && strcmp(r->code, "password"))) return false;
         no_failure(r);
@@ -514,6 +536,57 @@ bool session_open(Session *s, Result *r) {
 }
 
 static uint32_t engine_number(const Engine *e) { return e == &sqlite_engine ? 1 : e == &mysql_engine ? 3 : e == &clickhouse_engine ? 4 : 0; }
+
+// Seconds that go on while the computer sleeps.
+static int64_t seconds_awake_or_not(void) {
+    struct timespec t;
+#ifdef CLOCK_BOOTTIME
+    clock_gettime(CLOCK_BOOTTIME, &t);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    return t.tv_sec;
+}
+
+typedef struct { Session *s; uint32_t turn; bool over; pthread_cond_t done; } Doubt;
+
+static void *doubt_main(void *arg) {
+    Doubt *d = arg;
+    Session *s = d->s;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 3;
+    pthread_mutex_lock(&s->lock);
+    for (int why = 0; !d->over && why != ETIMEDOUT; ) why = pthread_cond_timedwait(&d->done, &s->lock, &until);
+    if (!d->over && s->conn && s->turn == d->turn) s->engine->cut(s);
+    pthread_mutex_unlock(&s->lock);
+    return NULL;
+}
+
+// After a sleep, or in another network, a connection can be gone without a word, and whatever is sent then waits for half
+// a minute. So one that rested for long is asked something small first. Without an answer in three seconds it is made
+// again, which `run` does by itself for what only reads. False, with the reason in `r`, when that fails as well.
+static bool still_there(Session *s, Result *r) {
+    Statement one = { .sql = "SELECT 1", .expected = -1 };
+    Request q = { .flags = BQL_READ_ONLY | BQL_OURS, .statements = 1, .list = &one };
+    Doubt d = { .s = s, .turn = s->turn, .done = PTHREAD_COND_INITIALIZER };
+    pthread_t thread;
+    bool minded = pthread_create(&thread, NULL, doubt_main, &d) == 0;
+    Result *own = must(calloc(1, sizeof *own));
+    s->engine->run(s, &q, own);
+    pthread_mutex_lock(&s->lock);
+    d.over = true;
+    pthread_cond_signal(&d.done);
+    pthread_mutex_unlock(&s->lock);
+    if (minded) pthread_join(thread, NULL);
+    bool there = s->conn != NULL;
+    if (!there) {
+        result_fail(r, BQL_LOST, own->error ? own->error : "The connection to the server was lost.");
+        if (own->code) { free(r->code); r->code = copy_text(own->code); }
+    }
+    free_result(own);
+    return there;
+}
 
 static void *session_main(void *arg) {
     Session *s = arg;
@@ -544,7 +617,8 @@ static void *session_main(void *arg) {
             char *kept = keyring_read(s->secret);
             if (kept) { free(s->password); s->password = kept; }
         }
-        if (s->conn || session_open(s, r)) {
+        bool rested = s->conn && !s->open && seconds_awake_or_not() - s->used >= 60 && (s->engine != &sqlite_engine || (s->ssh && *s->ssh));
+        if ((!rested || still_there(s, r)) && (s->conn || session_open(s, r))) {
             // An empty request only connects, which is how a connection is tested.
             const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first."
                 : q->flow && is_cross(q->flow->path) ? "Personal data is hidden here, so the copy would lack it. Show it first." : NULL;
@@ -568,6 +642,7 @@ static void *session_main(void *arg) {
         if (r->hides) quiet_failure(r);
         r->micros = now_micros() - s->began;
         r->open = s->open;
+        s->used = seconds_awake_or_not();
         pthread_mutex_lock(&s->lock);
         s->until = 0;
         if (s->overdue && r->status != BQL_OK) say_limit(s, r);

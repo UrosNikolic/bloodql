@@ -596,6 +596,12 @@ static bool clickhouse_open(Session *s, Result *r) {
 }
 
 // Asks for the statement to be stopped over a second connection, since the first one is busy with it.
+static void clickhouse_cut(Session *s) {
+    Conn *c = s->conn;
+    wire_stop(&c->wire);
+    tunnel_dead(c->wire.tunnel);
+}
+
 static void clickhouse_cancel(Session *s) {
     Conn *c = s->conn, *second = calloc(1, sizeof *second);
     Result *none = calloc(1, sizeof *none);
@@ -712,4 +718,4 @@ static bool clickhouse_load_end(Session *s, Load *l, Result *r, bool keep) {
 
 const Loader clickhouse_loader = { 16 << 20, 250000, clickhouse_load_begin, clickhouse_load_send, clickhouse_load_end, one, NULL };
 
-const Engine clickhouse_engine = { clickhouse_open, clickhouse_run, clickhouse_close, clickhouse_cancel, .loader = &clickhouse_loader };
+const Engine clickhouse_engine = { clickhouse_open, clickhouse_run, clickhouse_close, clickhouse_cancel, clickhouse_cut, .loader = &clickhouse_loader };

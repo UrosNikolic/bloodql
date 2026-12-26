@@ -203,6 +203,36 @@ priv fn memory_for(kb: f64) -> Option<str> {
     .Some(if mb >= 1024 { "${mb / 1024}GB" } else { "${mb}MB" })
 }
 
+/// Ways of working that a setting turns off, and what is left to do without them.
+priv const AVOIDED: [(str, str, str); 11] = [("enable_indexscan", "indexes", "Seq Scan"), ("enable_indexonlyscan", "answers from an index alone", "Seq Scan"), ("enable_bitmapscan", "bitmaps of an index", "Seq Scan"), ("enable_seqscan", "whole tables", ""), ("enable_hashjoin", "hash joins", "Nested Loop"), ("enable_mergejoin", "merge joins", ""), ("enable_nestloop", "nested loops", ""), ("enable_hashagg", "hash aggregates", ""), ("enable_sort", "sorts", ""), ("enable_memoize", "remembered rows", ""), ("enable_material", "kept rows", "")]
+
+/// What the session is told not to do. An index that nobody may use is no advice, so none is offered then.
+priv fn told_not_to(mut w: Work, p: Plan) {
+    let ways: Vec<str> = []
+    let names: Vec<str> = []
+    let fix: Vec<str> = []
+    let instead = false
+    let blind = false
+    for k in 0..AVOIDED.len {
+        let (setting, way, left) = AVOIDED[k]
+        for (name, value) in p.settings {
+            if name != setting || value != "off" { continue }
+            ways.push(way.clone())
+            names.push(setting.clone())
+            fix.push("set $setting = on")
+            for s in p.steps { if left != "" && std.text.contains(s.name, left) && s.share >= 0.1 { instead = true; if left == "Seq Scan" { blind = true } } }
+        }
+    }
+    if ways.len() == 0 { return }
+    if blind {
+        let rest: Vec<Finding> = []
+        for f in w.out { if !std.text.starts_with(f.sql, "create index") { rest.push(f.clone()) } }
+        w.out = move rest
+    }
+    let one = ways.len() == 1
+    w.out.push(Finding { whole: true, step: 0, title: "Postgres is told to avoid ${listed(ways)}", why: "${listed(names)} ${if one { "is" } else { "are" }} off, so another way is taken even where this is faster.", help: "Turn ${if one { "it" } else { "them" }} on for this session and measure again.", sql: std.text.join(fix, ";\n"), part: if instead { 1.0 } else { 0.2 } })
+}
+
 priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [] }
 
 /// The step with the name of its table where the statement gave it another one.
@@ -227,6 +257,7 @@ pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str) -> Vec<Finding> {
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
     if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p), _ => () } } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
+    told_not_to(mut w, p)
     // The most first, and what weighs the same stays in order.
     let out: Vec<Finding> = []
     while w.out.len() > 0 && out.len() < 6 {

@@ -89,6 +89,15 @@ static bool pg_open(Session *s, Result *r) {
     char local[8] = "";
     if (tunnel_wanted(s)) {
         char *host = setting(s->target, "host", "localhost"), *port = setting(s->target, "port", "5432");
+        if (*host == '/' && !strstr(host, "/.s.PGSQL.")) {
+            // The folder is what people know. The name of the socket in it comes from the port.
+            size_t n = strlen(host) + strlen(port) + 12;
+            char *path = malloc(n);
+            if (!path) abort();
+            snprintf(path, n, "%s%s.s.PGSQL.%s", host, host[strlen(host) - 1] == '/' ? "" : "/", port);
+            free(host);
+            host = path;
+        }
         tunnel = tunnel_open(s, host, port, r);
         free(host);
         free(port);
@@ -210,6 +219,12 @@ static void pg_cancel(Session *s) {
     if (!e || !e->cancel || e->hears) return;
     PQcancelBlocking(e->cancel);
     PQcancelReset(e->cancel);
+}
+
+static void pg_cut(Session *s) {
+    Extra *e = s->extra;
+    if (s->conn && PQsocket(s->conn) >= 0) shutdown(PQsocket(s->conn), SHUT_RDWR);
+    if (e) tunnel_dead(e->tunnel);
 }
 
 static void failure(Session *s, Result *r, const PGresult *res) {
@@ -686,4 +701,4 @@ static bool pg_script_rows(Session *s, const char *data, size_t n, bool done, bo
 
 const Loader pg_loader = { 8 << 20, 100000, pg_load_begin, pg_load_send, pg_load_end, one, pg_script_rows };
 
-const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel, .loader = &pg_loader };
+const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel, pg_cut, .loader = &pg_loader };

@@ -40,6 +40,8 @@ Lite *lite_open(Session *s, Result *r);
 void lite_close(Lite *db);
 // Called from another thread. Never waits.
 void lite_stop(Lite *db);
+// Ends the line of a file on another computer, for everybody who uses it.
+void lite_cut(Lite *db);
 // Whether the line to the other computer broke, so nothing more comes from there.
 bool lite_lost(const Lite *db);
 

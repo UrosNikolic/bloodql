@@ -457,6 +457,12 @@ void mysql_reach(Session *s, Reach *to) {
 }
 
 // The protocol has no way to stop a statement, so a second connection asks for it.
+static void mysql_cut(Session *s) {
+    Conn *c = s->conn;
+    wire_stop(&c->wire);
+    tunnel_dead(c->wire.tunnel);
+}
+
 static void mysql_cancel(Session *s) {
     Conn *c = s->conn;
     Result *none = calloc(1, sizeof *none);
@@ -589,10 +595,13 @@ static Buf fill_in(const Statement *st) {
             else if (!*v) append(&out, "_utf8mb4 ''", 11);
             else {
                 append(&out, "_utf8mb4 0x", 11);
-                for (; *v; v++) {
-                    char two[3];
-                    snprintf(two, sizeof two, "%02x", (unsigned char)*v);
-                    append(&out, two, 2);
+                for (size_t left = strlen(v); left;) {
+                    char some[1024];
+                    size_t n = left < sizeof some / 2 ? left : sizeof some / 2;
+                    hex_of(some, v, n);
+                    append(&out, some, n * 2);
+                    v += n;
+                    left -= n;
                 }
             }
             p++;
@@ -1094,4 +1103,4 @@ static bool mysql_load_end(Session *s, Load *l, Result *r, bool keep) {
 
 const Loader mysql_loader = { 4 << 20, 100000, mysql_load_begin, mysql_load_send, mysql_load_end, one, NULL };
 
-const Engine mysql_engine = { mysql_open, mysql_run, mysql_close, mysql_cancel, .loader = &mysql_loader };
+const Engine mysql_engine = { mysql_open, mysql_run, mysql_close, mysql_cancel, mysql_cut, .loader = &mysql_loader };

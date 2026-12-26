@@ -28,6 +28,7 @@ static void sqlite_close(Session *s) {
 }
 
 static void sqlite_cancel(Session *s) { if (s->conn) lite_stop(s->conn); }
+static void sqlite_cut(Session *s) { lite_cut(s->conn); }
 
 static void failure(Lite *db, Result *r) {
     int offset = lite_offset(db);
@@ -113,7 +114,7 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
                 char *hex = malloc(n * 2 + 4);
                 if (!hex) abort();
                 hex[0] = 'x'; hex[1] = '\'';
-                for (size_t k = 0; k < n; k++) snprintf(hex + 2 + k * 2, 3, "%02x", data[k]);
+                hex_of(hex + 2, data, n);
                 hex[2 + n * 2] = '\'';
                 r->raw = true;
                 result_value(r, hex, (size_t)n * 2 + 3, false);
@@ -280,6 +281,8 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
     attempt(s, q, r);
     // Another file at the path is opened the next time.
     bool elsewhere = r->code && atoi(r->code) == SQLITE_READONLY_DBMOVED;
+    // That is seen before anything is written, so nothing is in doubt.
+    if (elsewhere) s->stage = 0;
     if (r->status != BQL_LOST || !(lite_lost(s->conn) || elsewhere)) return;
     sqlite_close(s);
     if (was) { result_undone(s, r); return; }
@@ -504,4 +507,4 @@ static bool sqlite_together(Session *s, const char *all, uint32_t count, uint32_
 
 const Loader sqlite_loader = { 4 << 20, 50000, sqlite_load_begin, sqlite_load_send, sqlite_load_end, sqlite_statement, NULL, sqlite_is_far, sqlite_together };
 
-const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel, .loader = &sqlite_loader };
+const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel, sqlite_cut, .loader = &sqlite_loader };

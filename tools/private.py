@@ -118,6 +118,36 @@ exec /usr/bin/ssh -F {home}/config "$@"
             one.wait()
 
 
+def far_doors(home):
+    """The lab's servers behind sockets, and one behind an IPv6 address, whose port it gives back."""
+    def carry(a, b):
+        with contextlib.suppress(OSError):
+            while data := a.recv(65536):
+                b.sendall(data)
+        for one in (a, b):
+            with contextlib.suppress(OSError):
+                one.shutdown(socket.SHUT_RDWR)
+
+    def serve(ear, port):
+        while True:
+            near, _ = ear.accept()
+            far = socket.create_connection(("127.0.0.1", port))
+            threading.Thread(target=carry, args=(near, far), daemon=True).start()
+            threading.Thread(target=carry, args=(far, near), daemon=True).start()
+
+    six = socket.socket(socket.AF_INET6)
+    six.bind(("::1", 0))
+    ears = [(six, 56419)]
+    for name, port in ((".s.PGSQL.5439", 56419), ("mysql.sock", 56484)):
+        ear = socket.socket(socket.AF_UNIX)
+        ear.bind(f"{home}/{name}")
+        ears.append((ear, port))
+    for ear, port in ears:
+        ear.listen()
+        threading.Thread(target=serve, args=(ear, port), daemon=True).start()
+    return str(six.getsockname()[1])
+
+
 def client_key(home):
     """A client certificate that the servers of the lab accept, whose key is locked with a passphrase."""
     ca = os.path.join(ROOT, "build", "lab", "certificates", "ca")
@@ -274,6 +304,7 @@ def main():
             trust(home)
         if sys.argv[1:] == ["far"]:
             far(home)
+        os.environ["BLOODQL_LAB_SIX"] = far_doors(home)
         with ssh_server(home):
             ran = with_keyring(home, "app/secret_tests.blood")
             print("SSH-03 pass" if nothing_left(home) and killed_with_the_app(home) else "SSH-03 FAIL", flush=True)

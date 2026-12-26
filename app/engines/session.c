@@ -485,6 +485,18 @@ static void no_failure(Result *r) {
     r->status = BQL_OK;
 }
 
+// ssh takes the connection before it knows whether anybody is there, and then hangs up. What the engines say about that
+// sounds like trouble in the server.
+static void explain_far_side(const Session *s, Result *r) {
+    if (!s->ssh || !*s->ssh || !r->error || s->cancelled) return;
+    const char *hung_up[] = { "server closed the connection unexpectedly", "The server hung up", "The connection to the server was lost", "The server did not answer the way" };
+    for (size_t i = 0; i < sizeof hung_up / sizeof *hung_up; i++) {
+        if (!strstr(r->error, hung_up[i])) continue;
+        result_fail(r, BQL_LOST, "SSH works, but no database answers behind it. Check host and port, as the SSH server sees them.");
+        return;
+    }
+}
+
 bool session_open(Session *s, Result *r) {
     pthread_mutex_lock(&s->lock);
     s->turn++;
@@ -499,6 +511,7 @@ bool session_open(Session *s, Result *r) {
             s->password = password;
         }
         if (s->engine->open(s, r)) break;
+        explain_far_side(s, r);
         // A password for a short time may have run out since the last session got it.
         if (again || !kept || !r->code || (strcmp(r->code, "28P01") && strcmp(r->code, "password"))) return false;
         no_failure(r);

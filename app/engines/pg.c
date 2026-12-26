@@ -89,6 +89,15 @@ static bool pg_open(Session *s, Result *r) {
     char local[8] = "";
     if (tunnel_wanted(s)) {
         char *host = setting(s->target, "host", "localhost"), *port = setting(s->target, "port", "5432");
+        if (*host == '/' && !strstr(host, "/.s.PGSQL.")) {
+            // The folder is what people know. The name of the socket in it comes from the port.
+            size_t n = strlen(host) + strlen(port) + 12;
+            char *path = malloc(n);
+            if (!path) abort();
+            snprintf(path, n, "%s%s.s.PGSQL.%s", host, host[strlen(host) - 1] == '/' ? "" : "/", port);
+            free(host);
+            host = path;
+        }
         tunnel = tunnel_open(s, host, port, r);
         free(host);
         free(port);

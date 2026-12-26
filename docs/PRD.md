@@ -116,7 +116,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | C20 | Four levels, which are Off, Required, Check certificate and Full check. New remote connections start on Full check. |
 | C21 | TLS 1.2 and 1.3, a custom certificate authority, client certificate and key, encrypted keys, and a server name override. |
 | C22 | Certificate details and expiry are shown in the test. The app warns 14 days before a client certificate expires. |
-| C23 | Passwords, passphrases and tokens go to macOS Keychain or the Secret Service on Linux. Without a keyring the app asks each time or uses an encrypted file with a master password. |
+| C23 | Passwords, passphrases and tokens go to macOS Keychain or the Secret Service on Linux. Without a keyring the app asks each time. |
 | C24 | A password can come from a command, which covers 1Password, Bitwarden, Vault, AWS IAM and similar short-lived credentials. It runs again when the password expires. |
 | C25 | PostgreSQL sign in with SCRAM, MD5, client certificate, GSSAPI and `.pgpass`. MySQL with `caching_sha2_password`, `mysql_native_password` and client certificate. ClickHouse with password, client certificate, SSH key and access token. |
 

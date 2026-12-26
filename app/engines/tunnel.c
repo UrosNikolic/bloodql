@@ -198,6 +198,11 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     char name[7600];
     // Another password is another way, or a wrong one would seem right while somebody is connected with the right one.
     char *password = proxy ? secret_of(s, s->proxy_password, "#proxy") : copy_text("");
+    if (proxy && *host == '/') {
+        result_fail(r, BQL_LOST, "A socket on another computer can only be reached through SSH, not through a proxy.");
+        secret_wipe(password);
+        return NULL;
+    }
     snprintf(name, sizeof name, "%s|%s|%.600s|%.300s|%s|%s|%s|%s|%.300s", ssh, key, s->ssh_jump ? s->ssh_jump : "", s->ssh_agent ? s->ssh_agent : "", host, port, proxy ? proxy : "", command ? command : "", password);
     pthread_mutex_lock(&lock);
     for (Tunnel *t = tunnels; t; ) {
@@ -274,7 +279,10 @@ Tunnel *tunnel_open(Session *s, const char *host, const char *port, Result *r) {
     if (*s->secret) snprintf(secret, sizeof secret, "%.280s#ssh", s->secret);
     Asking *ask = asking_open(s->window, ssh, way, secret, s->ssh_agent, *more.jump);
     int local = free_port();
-    snprintf(forward, sizeof forward, "127.0.0.1:%d:%s:%s", local, host, port);
+    // A socket on the far side has a path and no port. The parts of an IPv6 address would be taken for the port.
+    if (*host == '/') snprintf(forward, sizeof forward, "127.0.0.1:%d:%s", local, host);
+    else if (strchr(host, ':') && *host != '[') snprintf(forward, sizeof forward, "127.0.0.1:%d:[%s]:%s", local, host, port);
+    else snprintf(forward, sizeof forward, "127.0.0.1:%d:%s:%s", local, host, port);
     const char *args[24];
     int n = 0;
     args[n++] = "ssh";

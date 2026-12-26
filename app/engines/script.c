@@ -119,12 +119,20 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
                 size_t start = i, end = i + 2;
                 while (start && isblank((unsigned char)from[start - 1])) start--;
                 while (end < left && isblank((unsigned char)from[end])) end++;
+                // `GO 5` runs what stands before it five times.
+                uint64_t times = 1;
+                size_t digits = end;
+                if (end > i + 2 && end < left && isdigit((unsigned char)from[end])) {
+                    for (times = 0; end < left && isdigit((unsigned char)from[end]); end++) if (end - digits < 10) times = times * 10 + (uint64_t)(from[end] - '0');
+                    digits = end;
+                    while (end < left && isblank((unsigned char)from[end])) end++;
+                } else digits = i + 2;
                 if (end >= left - 1 && !last) break;
                 if ((!start || from[start - 1] == '\n' || from[start - 1] == '\r') &&
                     (end == left || from[end] == '\r' || from[end] == '\n' ||
                      (end + 1 < left && from[end] == '-' && from[end + 1] == '-'))) {
-                    if (c->solid && !hand(c, from, c->begin, start)) return used;
-                    used += i + 2;
+                    if (c->solid) for (uint64_t k = 0; k < times; k++) if (!hand(c, from, c->begin, start)) return used;
+                    used += digits;
                     afresh(c);
                     found = true;
                     break;

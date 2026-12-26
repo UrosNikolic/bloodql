@@ -1,5 +1,5 @@
 # The finished program that everybody downloads, made to run where Nix keeps the libraries.
-# .github/workflows/nix-release.yml brings a new version into release.json after it is out.
+# tools/nix.py brings a new version into release.json after it is out.
 {
   lib,
   stdenv,

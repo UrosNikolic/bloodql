@@ -1,5 +1,5 @@
 """Brings the version that is out right now into nix/release.json, which the flake installs from.
-.github/workflows/nix-release.yml runs it and merges what it wrote.
+It is a step of every release, and .github/workflows/nix.yml opens that version on NixOS before it is merged.
 
     python3 tools/nix.py
 """

@@ -8970,6 +8970,67 @@ def rested_sqlite(display, mouse, system, env):
     rested(display, mouse, "sqlite")
 
 
+def killed_at_work(display, mouse, system, env):
+    """A schedule and an import are killed halfway. The schedule says so afterwards, and the table has none of the rows."""
+    h = Hands(display, mouse, "window_killed_test")
+    file = os.path.join(display.folder, "shop.db")
+    with contextlib.closing(sqlite3.connect(file)) as db:
+        db.executescript("create table orders (id integer)")
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.start_file(file)
+        os.makedirs(os.path.join(h.home, "queries"))
+        with open(os.path.join(h.home, "queries", "Long.sql"), "w") as f:
+            f.write("with recursive n(v) as (select 1 union all select v + 1 from n where v < 900000000) select max(v) from n")
+        with open(os.path.join(h.home, "schedules.toml"), "w") as f:
+            f.write('[[schedule]]\nid = "long"\nquery = "Long"\nconnection = "lite"\ncron = "0 7 * * *"\nthen = "keep"\nform = "csv"\n')
+        runs = os.path.join(h.home, "runs")
+        working = subprocess.Popen([APP, "run", "long"], env=display.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        began = h.until(lambda: os.path.exists(f"{runs}/long.began"), 5)
+        time.sleep(0.8)
+        still = working.poll() is None and not os.path.exists(f"{runs}/long.tsv")
+        agent = Agent(display.env)
+        quiet = agent.call("get_run", id="long")
+        working.kill()
+        working.wait()
+        told = agent.call("get_run", id="long")
+        agent.process.terminate()
+        confirm("ALL-17", "A schedule that was killed says so afterwards, and not while it works", began and still and "ended before" not in quiet[1] and told[0] and "It was ended before it was done." in told[1] and not os.path.exists(f"{runs}/long.began"), (began, still, quiet, told))
+        # Now a large file on its way into a new table.
+        files = f"{h.home}/files"
+        os.makedirs(files)
+        with open(f"{files}/huge.csv", "w") as f:
+            f.write("id,name\n" + "".join(f"{i},name of number {i}\n" for i in range(4000000)))
+        with open(os.path.join(h.home, "settings.toml"), "w") as f:
+            f.write(f'updates = "off"\nimport_folder = "{files}"\n')
+        h.start("postgres")
+        copies = lambda: h.sql("select count(*) from pg_stat_activity where datname = current_database() and query ilike 'copy%' and state = 'active'")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("Import", 6)
+            time.sleep(0.6)
+            mouse.click(281, 118)
+            time.sleep(0.4)
+            mouse.click(320, 178)
+            time.sleep(0.6)
+            subprocess.run(["wtype", "-s", "150", "huge", "-k", "Return"], env=display.env, check=True)
+            time.sleep(1.2)
+            h.look("killed-import")
+            mouse.click(1075, 747)
+            going = h.until(lambda: copies() == "1", 5)
+            time.sleep(0.3)
+            run.process.kill()
+            run.process.wait()
+        over = h.until(lambda: copies() == "0", 10)
+        left = h.sql("select count(*) from pg_tables where tablename = 'huge'")
+        confirm("ALL-17", "An import that was killed leaves no half table", going and over and left == "0", (going, over, left))
+        h.end()
+    finally:
+        h.close()
+
+
 def server_away(display, mouse, system, env):
     """The server goes away while rows are read, with an edit waiting, and comes back three seconds later."""
     h = Hands(display, mouse, "window_away_test")
@@ -11178,6 +11239,7 @@ def main():
         (None, server_away),
         (None, index_left),
         (None, disk_full),
+        (None, killed_at_work),
         (None, rested_postgres),
         (None, rested_mysql),
         (None, rested_sqlite),

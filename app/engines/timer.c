@@ -3,10 +3,14 @@
 #include "letters.h"
 #include "process.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+uint32_t bql_alive(uint32_t pid) { return pid ? kill((pid_t)pid, 0) == 0 || errno == EPERM : (uint32_t)getpid(); }
 
 // The words are arguments of their own, so nothing in them is ever read as a command.
 uint32_t bql_notify(const uint8_t *title, uint64_t title_len, const uint8_t *body, uint64_t body_len) {

@@ -7752,7 +7752,8 @@ def several_windows(display, mouse, system, env):
         subprocess.run(["swaymsg", "kill"], env=display.env, capture_output=True)
         confirm("WINDOW-05", "Closing a window leaves the others open", until(lambda: len(windows()) == 2) and app.poll() is None, windows())
         keys("-M", "ctrl", "-M", "shift", "-k", "n", "-m", "shift", "-m", "ctrl")
-        until(lambda: len(windows()) == 3)
+        # The key goes to the new window, so that has to be there with its connection.
+        until(lambda: len(names()) == 3 and "BloodQL" not in names())
         time.sleep(0.5)
         there = names()
         ctrl("q")
@@ -8370,6 +8371,281 @@ case $act in store) cat > "{ring}/$last";; lookup) if [ -f "{ring}/$last" ]; the
         h.close()
 
 
+def place_kept(display, mouse, system, env):
+    """Rows far down a long table are changed, deleted and saved, and the person stays where they were."""
+    h = Hands(display, mouse, "window_place_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.4))
+    try:
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+            numbers = "select g from generate_series(1, 5000) g" if engine == "postgres" else "with recursive n as (select 1 g union all select g + 1 from n where g < 5000) select g from n"
+            h.sql(("set session cte_max_recursion_depth = 9000; " if engine == "mysql" else "") + f"insert into {h.at('notes')} select g, concat('note ', g) from ({numbers}) x")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("note 1 |")
+                mouse.move(700, 500)
+                for _ in range(12):
+                    mouse.wheel(900)
+                    time.sleep(0.05)
+                time.sleep(0.8)
+                mouse.click(500, 400)
+                time.sleep(0.3)
+                seen = lambda: re.search(r"([\d,]+ to [\d,]+) of", h.words()).group(1)
+                count = lambda: next((int(n["name"].split()[1].replace(",", "")) for n in h.tree() if re.fullmatch(r"Review [\d,]+ edits?", n["name"] or "")), 0)
+                mark = lambda key, *more: keys(*(x for m in more for x in ("-M", m)), "-k", key, *(x for m in reversed(more) for x in ("-m", m)))
+                three = lambda: (mark("Down", "shift"), mark("Down", "shift"), keys("-k", "Delete"))
+                here = seen()
+                three()
+                gone = count()
+                mark("z", "ctrl")
+                back = count()
+                mark("z", "ctrl", "shift")
+                again = count()
+                mark("z", "ctrl")
+                confirm("EDIT-14", f"Ctrl Z takes three deleted rows back at once on {engine}, and Ctrl Shift Z deletes them again", (gone, back, again, count()) == (3, 0, 3, 0), (gone, back, again, count()))
+                mark("z", "ctrl")
+                confirm("EDIT-14", f"With nothing left it says so on {engine}", h.sees("There is nothing to take back", 3), h.words()[-200:])
+                # Two edits, the second far below the first.
+                h.type_at(500, 400, "first")
+                mouse.move(700, 500)
+                for _ in range(4):
+                    mouse.wheel(900)
+                    time.sleep(0.05)
+                time.sleep(0.6)
+                h.type_at(500, 400, "second")
+                two, there = count(), seen()
+                mark("z", "ctrl")
+                one = count()
+                words = h.words()
+                mark("z", "ctrl")
+                time.sleep(0.4)
+                h.look("place-back")
+                confirm("EDIT-14", f"Edits go back one at a time, and the table goes to the row on {engine}", (two, one, count()) == (2, 1, 0) and "| second |" not in words and there != seen(), (two, one, count(), there, seen()))
+                mouse.move(700, 500)
+                mouse.click(500, 400)
+                here = seen()
+                three()
+                h.press("Review")
+                time.sleep(0.5)
+                h.look("place-review")
+                order = [int(n) for n in re.findall(r"notes, id (\d+)", h.words())]
+                confirm("EDIT-15", f"The review has the rows in their order on {engine}", len(order) >= 3 and order == sorted(order), order)
+                h.press("Save", True)
+                h.sees("Saved 3 changes")
+                time.sleep(0.6)
+                h.look("place-saved")
+                left = h.sql(f"select count(*) from {h.at('notes')}")
+                confirm("EDIT-15", f"After saving, the table stays where it was on {engine}", seen() == here and left == "4997", (here, seen(), left))
+                mark("z", "ctrl")
+                confirm("EDIT-14", f"What is saved is not taken back on {engine}", h.sees("There is nothing to take back", 3) and count() == 0, h.words()[-200:])
+            h.end()
+    finally:
+        h.close()
+
+
+def shape_back(display, mouse, system, env):
+    """Ctrl Z takes back what waits for a table too, in the order in which rows and tables were changed."""
+    h = Hands(display, mouse, "window_shape_back_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.5))
+    back, again = (lambda: keys("-M", "ctrl", "-k", "z", "-m", "ctrl")), (lambda: keys("-M", "ctrl", "-M", "shift", "-k", "z", "-m", "shift", "-m", "ctrl"))
+    try:
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40), w int, constraint one_v unique (v))")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one', 1), (2, 'two', 2)")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                count = lambda: next((int(n["name"].split()[1]) for n in h.tree() if re.match(r"Review \d+ ", n["name"] or "")), 0)
+                h.type_at(500, 143, "mine")
+                row = count()
+                h.press("Structure")
+                h.sees("one_v")
+                drops = [n for n in h.tree() if n["role"] == "button" and n["name"] == "Delete" and n["box"] and n["box"][1] > 200]
+                h.ear.ask("press", drops[-1]["key"])
+                time.sleep(0.4)
+                both = count()
+                h.look("shape-gone")
+                back()
+                h.look("shape-back")
+                told = h.sees("Took back 1 change to notes", 3)
+                one = count()
+                again()
+                two = count()
+                back()
+                back()
+                none = count()
+                confirm("EDIT-16", f"A change to a table goes back and forth, and then the row before it on {engine}", (row, both, one, two, none) == (1, 2, 1, 2, 0) and told, (row, both, one, two, none, told))
+                again()
+                again()
+                h.press("Schema")
+                time.sleep(1)
+                back()
+                h.look("shape-diagram")
+                confirm("EDIT-16", f"It works from the diagram as well on {engine}", count() == 1, count())
+                confirm("EDIT-16", f"The app is still there on {engine}", run.alive())
+            h.end()
+    finally:
+        h.close()
+
+
+def back_where(display, mouse, system, env):
+    """The import that was opened from the search closes to where somebody was, and a plan in a small window shows its steps first."""
+    h = Hands(display, mouse, "window_where_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.5))
+    display.env["HOME"] = os.path.join(display.folder, "nobody")
+    os.makedirs(display.env["HOME"])
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text, w int); insert into notes select g, 'note ' || g, g % 7 from generate_series(1, 30000) g; analyze notes")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("note 1 |")
+            keys("-M", "ctrl", "-k", "k", "-m", "ctrl")
+            keys("--", "import from another")
+            keys("-k", "Return")
+            opened = h.sees("File or project folder", 4)
+            keys("-k", "Escape")
+            confirm("IMPORT-16", "Escape in the import goes back to where the search was opened", opened and not h.sees("Add a database", 0.8) and "note 1 |" in h.words(), h.words()[-300:])
+            keys("-M", "ctrl", "-k", "comma", "-m", "ctrl")
+            keys("-k", "Escape")
+            display.resize(1000, 640)
+            h.press("Queries")
+            time.sleep(0.6)
+            keys("-M", "ctrl", "-k", "a", "-m", "ctrl")
+            keys("--", "select w, count(*) from notes where v like '%9%' group by 1 order by 2 desc")
+            keys("-M", "ctrl", "-M", "shift", "-k", "e", "-m", "shift", "-m", "ctrl")
+            came = h.sees("Took ", 15)
+            time.sleep(0.5)
+            h.look("where-plan")
+            shown = [w for w in ("Sort", "Read") if w in h.words()]
+            closed = "What it does" not in h.words()
+            confirm("EXPLAIN-18", "In a small window every step of the plan is there before one is opened", came and closed and "Sort" in shown, h.words()[-500:])
+            display.resize(1440, 900)
+        h.end()
+    finally:
+        h.close()
+
+
+def back_elsewhere(display, mouse, system, env):
+    """Steps back in the result of a query, where the text has steps of its own, and with Vim keys."""
+    h = Hands(display, mouse, "window_elsewhere_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.5))
+    back = lambda: keys("-M", "ctrl", "-k", "z", "-m", "ctrl")
+    count = lambda: next((int(n["name"].split()[1]) for n in h.tree() if re.match(r"Review \d+ ", n["name"] or "")), 0)
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 40) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| note 1 |")
+            h.press("Queries")
+            time.sleep(0.5)
+            keys("-M", "ctrl", "-k", "a", "-m", "ctrl")
+            keys("--", "select * from notes order by id")
+            keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+            h.sees("| note 1 |")
+            time.sleep(0.4)
+            h.look("elsewhere-answer")
+            cell = next((n for n in h.tree() if re.match(r"note 2\b", n["name"] or "") and n["box"]), None)
+            if not cell:
+                raise AssertionError(str([(n["role"], n["name"], n["box"]) for n in h.tree()][-40:]))
+            x, y, w, hh = cell["box"]
+            h.type_at(x + 20, y + hh // 2, "mine")
+            one = count()
+            back()
+            h.look("elsewhere-query")
+            none = count()
+            keys("-M", "ctrl", "-M", "shift", "-k", "z", "-m", "shift", "-m", "ctrl")
+            again = count()
+            mouse.click(700, 143)
+            keys("--", " x")
+            back()
+            still = count()
+            confirm("EDIT-17", "In the result of a query a step goes back, and in its text only the text does", (one, none, again, still) == (1, 0, 1, 1) and "select * from notes order by id" in h.words() + str([n["text"] for n in h.tree()]), (one, none, again, still))
+            confirm("EDIT-17", "The app is still there", run.alive())
+        with open(os.path.join(h.home, "settings.toml"), "w") as f:
+            f.write('updates = "off"\nvim = true\n')
+        for name in ("waiting.json", "desks.toml", "windows.tsv"):
+            if os.path.exists(os.path.join(h.home, name)):
+                os.remove(os.path.join(h.home, name))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| note 1 |")
+            mouse.click(500, 143)
+            time.sleep(0.3)
+            keys("--", "3dd")
+            three = count()
+            keys("--", "u")
+            none = count()
+            keys("-M", "ctrl", "-k", "r", "-m", "ctrl")
+            again = count()
+            h.look("elsewhere-vim")
+            confirm("VIM-35", "3dd is one step for u, and Ctrl r does it again", (three, none, again) == (3, 0, 3), (three, none, again))
+            confirm("VIM-35", "The app is still there", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
+def printed_examples(display, mouse, system, env):
+    """Every board that is printed in the help draws as it stands there."""
+    h = Hands(display, mouse, "window_printed_test")
+    try:
+        h.start("postgres")
+        h.sql("""create table orders as select g as id, now() - g * interval '7 hours' as created_at, (now() - g * interval '7 hours')::date as day,
+            (array['Germany','France','Serbia','Japan'])[1 + g % 4] as country, 20 + g % 90 as total, g % 3 as refunded from generate_series(1, 400) g;
+            create table sales as select day from orders; create table pages as select day from orders, generate_series(1, 3);
+            create table sums as select 61000 as this_month, 52000 as last_month;
+            create table seats as select r as seat_row, n as seat_number, (r * 13 + n * 7) % 100 as sold from generate_series(0, 5) r, generate_series(0, 11) n""")
+        with open(os.path.join(h.home, "connections.toml")) as f:
+            one = f.read()
+        with open(os.path.join(h.home, "connections.toml"), "w") as f:
+            f.write(one + "".join(one.replace(f'id = "{h.server}"', f'id = "{n.lower()}"').replace('name = "Hands"', f'name = "{n}"') for n in ("Shop", "Events")))
+        folder = os.path.join(h.home, "boards")
+        os.makedirs(folder, exist_ok=True)
+        boards = []
+        for page in ("09-boards.md", "10-tiles.md"):
+            with open(os.path.join(ROOT, "docs", "help", page)) as f:
+                boards += f.read().split("```")[1::2]
+        for i, text in enumerate(boards):
+            if text.strip().startswith("component seat"):
+                boards[i] = text + "row h 24 gap 6 { layer w 24 { seat taken yes }; layer w 24 { seat } }\n"
+        boards.append('metric revenue sum(total - refunded)\nnumber "Revenue" { sql select {revenue} from orders\n}\n')
+        for i, text in enumerate(boards):
+            with open(os.path.join(folder, f"Example {i + 1}.board"), "w") as f:
+                f.write(f'board connection "Hands"\n{text.strip()}\n')
+        wrong = []
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("orders")
+            h.press("Boards")
+            time.sleep(0.6)
+            for i in range(len(boards)):
+                h.press(f"Example {i + 1}")
+                time.sleep(0.9)
+                mouse.move(1400, 890)
+                h.look(f"printed-{i + 1}")
+                page = display.picture().area(325, 95, 1425, 860)
+                coloured = sum(max(p[k:k + 3]) - min(p[k:k + 3]) > 60 for p in page for k in range(0, len(p) - 2, 3))
+                words = h.words()
+                said = re.search(r"Line \d+\.|mistake|does not exist|syntax error|Other connections", words)
+                if said or (coloured < 60 and "24,440" not in words) or words.count(f"Example {i + 1}") < 2:
+                    wrong.append((i + 1, coloured, said and said[0], words[-200:]))
+            confirm("HELP-06", f"All {len(boards)} boards printed in the help draw", len(boards) >= 7 and not wrong, wrong)
+            confirm("HELP-06", "The app is still there", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -8779,7 +9055,7 @@ def save_many(display, mouse, system, env):
 
 def index_left(display, mouse, system, env):
     """An index that is built while others work is stopped. What is left of it is found, and can be deleted or built anew."""
-    h = Hands(display, mouse, "window_left_test")
+    h = Hands(display, mouse, "window_aside_test")
     waits = os.path.join(h.home, "waiting.json")
     index = {"connection": "pg19", "schema": "public", "table": "notes", "what": "AddIndex", "name": "by_v", "to": "", "before": "", "on": False, "kind": "", "default": "", "columns": ["v"], "gently": True, "script": ""}
     try:
@@ -11388,6 +11664,10 @@ COMPARE_OTHER = (460, 122)
 
 
 def main():
+    # Two checks run side by side, and one with the name of another would delete its database.
+    with open(__file__) as f:
+        bases = re.findall(r'Hands\(display, mouse, "(\w+)"', f.read())
+    assert len(bases) == len(set(bases)), f"two checks use the database {next(b for b in bases if bases.count(b) > 1)}"
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         display = Display(folder)
         try:
@@ -11521,6 +11801,11 @@ def main():
         (None, copy_down),
         (None, file_swapped),
         (None, agent_rule),
+        (None, place_kept),
+        (None, shape_back),
+        (None, back_where),
+        (None, back_elsewhere),
+        (None, printed_examples),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),

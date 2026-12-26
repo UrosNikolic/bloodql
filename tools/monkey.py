@@ -3,13 +3,15 @@
     python3 tools/monkey.py [--on pg19,my84,ch26] [SECONDS] [SEED…]
 
 Without anything it does eight seeds on files and two on every kind of server.
-Every seed does the same things again. The app runs without a network, without a home folder and without the desktop, so nothing
+Every seed does the same things again. With an even seed two agents work beside the person and call every tool there is. The app runs without a network, without a home folder and without the desktop, so nothing
 it is made to click can reach anything of the person who runs this. With --on it works in a database of a lab server instead of
 files. Then one tunnel leads to that server, and the user it signs in as may only touch that database."""
 
 import concurrent.futures
+import json
 import os
 import random
+import select
 import socket
 import sqlite3
 import subprocess
@@ -126,9 +128,60 @@ def inside(path, *command):
     sys.exit(code if code >= 0 else 128 - code)
 
 
+BOARD = 'board "Desk" refresh 5s\n\nnumber "People" { sql select count(*) from people }\n\ntable "Orders" { width 12 sql select * from orders limit 40 }\n'
+# What an agent could say for a parameter of this name. Anything else gets something silly.
+SAYS = {"connection": ["one"] * 8 + ["two"] * 4 + ["nowhere"], "table": ["people", "orders", "rich", 'odd " žuto', "gone"], "tables": ["people, orders", "gone"], "from": ["people", "orders"],
+        "name": ["Desk", "Late", "Reports/ž", "people", ""], "names": ["people, orders"], "to": ["orders", "Moved", "two"], "rows": ["5", "0", "-1", "99999999999"], "reason": ["You asked for it."] * 9 + [""],
+        "sql": TEXTS + ["select * from orders", "select count(*) as n from people", "delete from orders where id = 5"], "begins_with": ["select 1", "none"], "kind": ["query", "board", "theme"],
+        "code": [BOARD, "board", BOARD[:40]], "search": ["person", "ž"], "value": ["Person 5", "light", "dark", "13", "true"], "setting": ["theme", "text_size", "motion", "vim"], "columns": ["id, name", "total"],
+        "column": ["name", "person_id"], "read_columns": ["name", "about"], "read_with": ["upper({value})", "f({value}, {key})", "none"], "filter": ["id > 5", "("], "every": ["hour", "1 minute"], "format": ["csv", "json", "svg", "sql", "png", "pdf", "html", "mermaid"], "about": ["health", "slow", "sales"], "keep": ["true", "false"], "group": ["Shop"], "note": ["ž"], "tile": ["People"], "changes": [[{"sql": "update people set name = 'y' where id = 3", "rows": 1}], [{"sql": "drop table orders", "rows": 0}], []]}
+
+
+def agent(dice, start, over, heard):
+    """An agent beside the person, which calls every tool there is with something. One that hears nothing for a while goes away, and another comes."""
+    while not over.is_set():
+        talk = start()
+
+        def ask(number, method, params):
+            talk.stdin.write((json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n").encode())
+            talk.stdin.flush()
+            line, end = b"", time.time() + dice.choice([2, 8])
+            while not line.endswith(b"\n"):
+                if over.is_set() or time.time() > end:
+                    return None
+                if select.select([talk.stdout], [], [], 0.2)[0]:
+                    more = os.read(talk.stdout.fileno(), 65536)
+                    if not more:
+                        return None
+                    line += more
+            return json.loads(line).get("result")
+
+        try:
+            ask(1, "initialize", {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code"}, "capabilities": {}})
+            tools = (ask(2, "tools/list", {}) or {}).get("tools", [])
+            number = 2
+            while tools and not over.is_set():
+                number += 1
+                tool = dice.choice(tools)
+                shape = tool["inputSchema"]
+                given = {}
+                for name in shape.get("properties", {}):
+                    if name in shape.get("required", []) or dice.random() < 0.3:
+                        given[name] = dice.choice(SAYS.get(name) or TEXTS) if dice.random() < 0.96 else dice.choice(["", "ž☕" * 300, "%s{value}'\"", "\u0000"])
+                heard.append((tool["name"], given))
+                if ask(number, "tools/call", {"name": tool["name"], "arguments": given}) is None:
+                    break
+                time.sleep(dice.choice([0, 0.1, 0.5]))
+        except (OSError, ValueError):
+            pass
+        talk.kill()
+        talk.wait()
+        time.sleep(0.2)
+
+
 def one(seed, seconds, server=None):
     dice = random.Random(seed)
-    did = []
+    did, heard, over = [], [], threading.Event()
     with tempfile.TemporaryDirectory(prefix="bloodql-monkey") as folder:
         display = measure.Display(folder)
         mouse = measure.Mouse(display)
@@ -158,9 +211,9 @@ def one(seed, seconds, server=None):
                 database(f"{folder}/{name}.db")
         with open(f"{home}/connections.toml", "w") as f:
             for name, label in (("one", "local"), ("two", "staging")):
-                f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nlabel = "{label}"\nchanges = "{"allow" if name == "one" else "ask"}"\n{where[name]}\n\n')
+                f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nlabel = "{label}"\nchanges = "{"allow" if name == "one" else "ask"}"\nagents = "{"ask" if name == "one" else "read"}"\n{where[name]}\n\n')
         with open(f"{home}/settings.toml", "w") as f:
-            f.write('updates = "off"\n' + ("vim = true\n" if seed % 3 == 0 else "") + ('theme = "light"\n' if seed % 2 else ""))
+            f.write('updates = "off"\n' + ('agents = "yes"\n' if seed % 4 else 'agents = "ask"\n') + ("vim = true\n" if seed % 3 == 0 else "") + ('theme = "light"\n' if seed % 2 else ""))
         closed = ["bwrap", "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--tmpfs", "/home", "--tmpfs", "/root", "--tmpfs", "/run", "--tmpfs", "/tmp", "--bind", folder, folder, "--ro-bind", ROOT, ROOT,
                   "--unshare-net", "--unshare-pid", "--die-with-parent", "--setenv", "HOME", f"{folder}/person", "--unsetenv", "SSH_AUTH_SOCK"]
         words = open(f"{folder}/words", "w")
@@ -175,6 +228,11 @@ def one(seed, seconds, server=None):
 
         size = list(display.size)
         app = start()
+        talks = lambda: subprocess.Popen([*closed, os.path.join(ROOT, "build", "bloodql"), "mcp"], env=display.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=words)
+        # Every other seed has two agents at work beside the person.
+        agents = [threading.Thread(target=agent, args=(random.Random(f"{seed} {n}"), talks, over, heard)) for n in range(2 if seed % 2 == 0 else 0)]
+        for each in agents:
+            each.start()
         mouse.click(size[0] // 2, 490)
         time.sleep(0.5)
         until = time.time() + seconds
@@ -230,6 +288,9 @@ def one(seed, seconds, server=None):
             if os.environ.get("BLOODQL_PICTURES"):
                 subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"monkey-{server or 'files'}-{seed}.png")], env=display.env)
         finally:
+            over.set()
+            for each in agents:
+                each.join()
             if app.poll() is None:
                 app.terminate()
             app.wait()
@@ -240,7 +301,7 @@ def one(seed, seconds, server=None):
         words.close()
         with open(f"{folder}/words") as f:
             said = f.read()
-        return seed, code, starts, did, said
+        return seed, code, starts, did, heard, said
 
 
 def main():
@@ -258,14 +319,16 @@ def main():
         turns += [(v, s) for s in (12, 13) for v in ("pg19", "my84", "ch26")]
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        for (server, _), (seed, code, starts, did, said) in zip(turns, pool.map(lambda turn: one(turn[1], seconds, turn[0]), turns)):
+        for (server, _), (seed, code, starts, did, heard, said) in zip(turns, pool.map(lambda turn: one(turn[1], seconds, turn[0]), turns)):
             fine = code in (None, 0) and "trap" not in said
             bad += not fine
-            print(f"MONKEY-0{2 if server else 1} {'pass' if fine else 'FAIL'} The app goes on after everything seed {seed} does{f' on {server}' if server else ''}: {len(did)} things done, started again {starts} times")
+            print(f"MONKEY-0{3 if heard else 2 if server else 1} {'pass' if fine else 'FAIL'} The app goes on after everything seed {seed} does{f' on {server}' if server else ''}: {len(did)} things done, {len(heard)} by agents, started again {starts} times")
             if not fine:
                 print(f"  it ended with {code}\n  " + "\n  ".join(said.strip().split("\n")[:3]))
                 for one_thing in did[-14:]:
                     print("   ", *one_thing)
+                for name, given in heard[-6:]:
+                    print("    agent", name, json.dumps(given, ensure_ascii=False)[:300])
     sys.exit(bad > 0)
 
 

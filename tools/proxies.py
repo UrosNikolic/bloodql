@@ -96,8 +96,8 @@ def http(s, signed):
 
 
 def serve(port, what, host="127.0.0.1"):
-    # Another check may still have it.
-    until = time.time() + 90
+    # Another check may still have it, and on a busy computer that takes a while.
+    until = time.time() + 300
     while True:
         try:
             door = socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
@@ -127,10 +127,15 @@ def serve(port, what, host="127.0.0.1"):
     return door
 
 
+OPEN = []
+
+
 def start():
-    """One that takes anybody and one that wants a user, for each kind."""
-    return [serve(56511, lambda s: socks(s, False)), serve(56512, lambda s: socks(s, True)),
-            serve(56513, lambda s: http(s, False)), serve(56514, lambda s: http(s, True))]
+    """One that takes anybody and one that wants a user, for each kind. A second try finds those of the first."""
+    if not OPEN:
+        OPEN.extend([serve(56511, lambda s: socks(s, False)), serve(56512, lambda s: socks(s, True)),
+                     serve(56513, lambda s: http(s, False)), serve(56514, lambda s: http(s, True))])
+    return OPEN
 
 
 def main():

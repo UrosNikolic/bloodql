@@ -1,8 +1,10 @@
 """Updates a real package through its own window, from a server on this computer, and tries everything that can go wrong."""
 import concurrent.futures
+import datetime
 import functools
 import http.server
 import os
+import pathlib
 import re
 import shutil
 import sqlite3
@@ -21,7 +23,7 @@ ROOT = measure.ROOT
 PACKAGE = os.path.join(ROOT, "build", "release", "BloodQL-linux-x86_64.tar.gz")
 BUTTON = (1306, 28)
 BUTTON_AREA = (1246, 14, 1366, 42)
-GO_BACK = (1036, 339)
+GO_BACK = (1036, 355)
 LOOKS = os.environ.get("BLOODQL_PICTURES")
 failed = 0
 
@@ -190,7 +192,7 @@ def goes_well(c, check):
     c.picture("renew-ready")
     check("RENEW-05", "A button says so", c.button())
     sent = {k: v for path, h in c.asked if path.endswith("stable.signed") for k, v in h.items() if k not in ("Host", "Connection")}
-    check("RENEW-06", "Only the version and the system are sent", sent == {"User-Agent": "BloodQL", "BloodQL-Version": f"{c.base.now} linux-x86_64"}, sent)
+    check("RENEW-06", "The version, the system and the word for the first look are all that is sent", sent == {"User-Agent": "BloodQL", "BloodQL-Version": f"{c.base.now} linux-x86_64", "BloodQL-First": "month"}, sent)
     check("RENEW-05", "The version that runs stays until somebody wants the other", c.version() == c.base.now)
     before = c.display.picture().area(320, 140, 1300, 700)
     began = time.monotonic()
@@ -321,6 +323,41 @@ def off(c, check):
     refused(c, check, "RENEW-15", "Switched off it never asks", asks=False)
 
 
+def counted(c, check):
+    """What is said about the first look, one start after the other. Nothing is new, so nothing is fetched."""
+    c.publish(version=c.base.now)
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    kept = f"{c.config}/looked.txt"
+    connections = open(f"{c.config}/connections.toml").read()
+
+    def said(day):
+        if day is None:
+            pathlib.Path(kept).unlink(missing_ok=True)
+        else:
+            pathlib.Path(kept).write_text(day)
+        c.asked.clear()
+        run = c.open()
+        until(c.looked, 8)
+        time.sleep(0.6)
+        c.quit(run)
+        sent = [h for path, h in c.asked if path.endswith(".signed")]
+        return [h.get("BloodQL-First") for h in sent], pathlib.Path(kept).read_text().strip() if os.path.exists(kept) else None
+
+    now = str(today)
+    check("RENEW-25", "Somebody who was here before is not new", said(None) == (["month"], now))
+    check("RENEW-25", "The same day says nothing", said(now) == ([None], now))
+    earlier = today - datetime.timedelta(days=1)
+    check("RENEW-25", "Another day says so", said(str(earlier)) == (["day" if earlier.month == today.month else "month"], now))
+    check("RENEW-25", "Another month says so", said(str(today - datetime.timedelta(days=40))) == (["month"], now))
+    os.remove(f"{c.config}/connections.toml")
+    pathlib.Path(f"{c.config}/news.txt").unlink(missing_ok=True)
+    check("RENEW-25", "A new copy says so once", said(None) == (["ever"], now) and said(now) == ([None], now))
+    os.remove(f"{c.www}/stable.signed")
+    check("RENEW-25", "A server without an answer does not use up the word", said(None) == (["ever"], None))
+    with open(f"{c.config}/connections.toml", "w") as f:
+        f.write(connections)
+
+
 def only_told(c, check):
     c.publish()
     c.settings('updates = "tell"\n')
@@ -405,7 +442,7 @@ def early_one(c, check):
 
 def main():
     names = sys.argv[1:]
-    cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, only_told, own_files, locked_folder, from_source, package_file, managed, server_away, two_windows, early_one]
+    cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, counted, only_told, own_files, locked_folder, from_source, package_file, managed, server_away, two_windows, early_one]
     package()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         base = types.SimpleNamespace(folder=folder)

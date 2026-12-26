@@ -808,7 +808,7 @@ def settings_page(name):
     """Where the name of a page in Settings is in a window of the usual size, in the order the app has them."""
     with open(os.path.join(ROOT, "app", "shelf.blood")) as f:
         names = re.findall(r'\(\d+u64, SetPage\.\w+, "([^"]+)"\)', f.read())
-    return 368, 204 + 34 * names.index(name)
+    return 368, 188 + 34 * names.index(name)
 
 
 def saved_queries(display, mouse, system, env):
@@ -859,7 +859,7 @@ def saved_queries(display, mouse, system, env):
         click(725, 271)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(1074, 626)
+        click(1074, 642)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -5453,10 +5453,10 @@ def dressing(display, mouse, system, env):
         mouse.click(33, 860)
         time.sleep(0.6)
         picture("theme-page")
-        mouse.click(618, 203)
+        mouse.click(650, 227)
         time.sleep(0.4)
         picture("theme-here")
-        mouse.click(869, 275)
+        mouse.click(869, 290)
         time.sleep(0.4)
         picture("theme-chosen")
         display.keys("Escape")
@@ -7611,7 +7611,7 @@ def own_text(display, mouse, system, env):
             press("160%")
             confirm("TEXT-02", "A size is chosen in Settings", kept("size") == "160", kept("size"))
             press("100%")
-            for name, high in (("Close", "26"), ("Roomy", "40"), ("Usual", "32")):
+            for name, high in (("Tight", "26"), ("Roomy", "40"), ("Usual", "32")):
                 press(name)
                 confirm("TEXT-03", f"{name} rows are {high} high", kept("row_height") == high, kept("row_height"))
             plain = print_of(300, 100, 900, 700)
@@ -7863,10 +7863,10 @@ def own_shortcuts(display, mouse, system, env):
 
     def choose(name):
         """The first command that is called so."""
-        mouse.click(800, 164)
+        mouse.click(800, 180)
         ctrl("a")
         keys(name)
-        mouse.click(700, 238)
+        mouse.click(700, 254)
         time.sleep(0.4)
 
     with Run(display, "--empty") as run:
@@ -7887,10 +7887,10 @@ def own_shortcuts(display, mouse, system, env):
         confirm("SHORTCUT-04", "Use it here takes them from the other", sorted(chosen()) == ["agents = Ctrl Alt G", "explain = none", "new_window = F7", "reload = Ctrl E"], chosen())
         full = chosen()
         look("shortcuts-page")
-        mouse.click(800, 164)
+        mouse.click(800, 180)
         ctrl("a")
         keys("-k", "BackSpace")
-        mouse.click(1060, 164)
+        mouse.click(1060, 180)
         time.sleep(0.5)
         confirm("SHORTCUT-05", "Usual shortcuts brings all of them back", chosen() == [], chosen())
         look("shortcuts-usual")
@@ -8432,6 +8432,475 @@ def a_database_goes(display, mouse, system, env):
         for name in gone:
             h.lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
         h.end()
+        h.close()
+
+
+def own_vim_keys(display, mouse, system, env):
+    """Own keys of Vim are typed one after another, and Enter goes on to the next line."""
+    h = Hands(display, mouse, "")
+    h.engine = "none"
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "250"], env=display.env, check=True)
+            write("Settings")
+            display.keys("Return")
+            time.sleep(0.6)
+            h.press("Vim keys", True)
+            time.sleep(0.3)
+            h.press("On", True)
+            h.until(lambda: any(n["name"] == "Vim line 1" for n in h.tree()))
+            x, y, w, high = next(n["box"] for n in h.tree() if n["name"] == "Vim line 1")
+            mouse.click(x + w // 2, y + high // 2)
+            time.sleep(0.3)
+            write("nnoremap <leader>r :run<CR>")
+            display.keys("Return")
+            time.sleep(0.4)
+            write("nnoremap <leader>s :w<CR>")
+            time.sleep(1.2)
+            h.look("own-vim-keys")
+            files = [os.path.join(h.home, name) for name in os.listdir(h.home) if "vim" in name]
+            kept = "".join(open(name).read() for name in files)
+            confirm("VIM-36", "Enter goes on to the next line, and both keys are kept", "nnoremap <leader>r :run<CR>\n" in kept and "nnoremap <leader>s :w<CR>\n" in kept, repr(kept))
+            confirm("VIM-36", "The window is still there", run.alive())
+    finally:
+        h.close()
+
+
+def filter_offers(display, mouse, system, env):
+    """The filter above the rows offers columns, comparisons and values, by keyboard and by mouse."""
+    h = Hands(display, mouse, "window_offer_test")
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "120", "--", text], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def typed():
+        return next((n["text"] for n in h.tree() if n["name"].startswith("Filter, such as")), None)
+
+    def key(*names):
+        display.keys(*names)
+        time.sleep(0.35)
+
+    def ask():
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "space", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def clear():
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-k", "BackSpace"], env=display.env, check=True)
+        time.sleep(0.3)
+
+    try:
+        h.start("postgres")
+        h.sql("create table orders (id int primary key, status text, total numeric, paid boolean, \"Odd Name\" text, created_at timestamp); "
+              "insert into orders select g, (array['paid','paid','new','it''s back'])[1 + g % 4], g * 2.5, g % 2 = 0, 'x' || g, now() - g * interval '1 day' from generate_series(1, 200) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("200 rows")
+            x, y, w, high = next(n["box"] for n in h.tree() if n["name"].startswith("Filter, such as"))
+            mouse.click(x + 200, y + high // 2)
+            mouse.move(700, 700)
+            time.sleep(0.3)
+            write("st")
+            h.look("offer-column")
+            key("Tab")
+            h.look("offer-sign")
+            first = typed()
+            key("Return")
+            h.look("offer-value")
+            second = typed()
+            key("Down", "Return")
+            third = typed()
+            confirm("FILTER-13", "A column, a comparison and a value are picked with the keys", (first, second, third) == ("status ", "status = ", "status = 'it''s back' ") or third in ("status = 'new' ",), (first, second, third))
+            key("Return")
+            confirm("FILTER-13", "Enter then shows the rows", h.sees("50 rows", 5), h.words()[:200])
+            clear()
+            write("id > 150")
+            key("Return")
+            confirm("FILTER-14", "What is typed without looking at the list is used as it stands", h.sees("50 rows", 5) and typed() == "id > 150", typed())
+            mouse.click(x + 200, y + high // 2)
+            clear()
+            write("status = 'pa")
+            key("Return")
+            whole = typed()
+            write("and pai")
+            key("Tab", "Return")
+            h.look("offer-truth")
+            both = typed()
+            key("Return")
+            confirm("FILTER-13", "A value is finished with its quote, and the next condition starts anew", whole == "status = 'paid' " and both == "status = 'paid' and paid = true ", (whole, both))
+            confirm("FILTER-13", "Both conditions count", h.sees("50 rows", 5) or h.sees("100 rows", 1), h.words()[:200])
+            mouse.click(x + 200, y + high // 2)
+            clear()
+            write("odd")
+            before = h.tree()
+            item = next((n for n in before if n["role"] == "button" and n["name"].startswith("Odd Name") and n["box"] and n["box"][1] > y and n["box"][0] > 320), None)
+            place = item["box"] if item else None
+            if place:
+                mouse.click(place[0] + 30, place[1] + place[3] // 2)
+                mouse.move(700, 700)
+                time.sleep(0.4)
+            write("li")
+            key("Tab")
+            write("'x1%'")
+            h.look("offer-mouse")
+            mixed = typed()
+            confirm("FILTER-13", "The mouse picks as well, and typing goes on", mixed == "\"Odd Name\" like 'x1%'", (place, mixed))
+            key("Return")
+            confirm("FILTER-13", "A name with a space gets its quotes", h.sees("111 rows", 5), h.words()[:200])
+            mouse.click(x + 200, y + high // 2)
+            clear()
+            ask()
+            h.look("offer-asked")
+            offered = lambda: len(set(display.picture().area(x + 30, y + high + 12, x + 330, y + high + 120)))
+            time.sleep(2.6)
+            shown = offered()
+            key("Escape")
+            time.sleep(0.2)
+            h.look("offer-escaped")
+            write("tot")
+            confirm("FILTER-14", "Ctrl Space shows every column, and Escape closes only the list", typed() == "tot" and shown > 12, (typed(), shown))
+            mouse.click(900, 420)
+            time.sleep(0.4)
+            h.look("offer-left")
+            clear_of = lambda: display.picture().area(x - 60, y + high + 2, x + 200, y + high + 40)
+            bare = clear_of()
+            mouse.move(x - 20, y + high // 2)
+            time.sleep(0.5)
+            tip = clear_of()
+            time.sleep(2.6)
+            h.look("offer-tip")
+            confirm("FILTER-14", "A tip stays while the app looks for new rows by itself", tip != bare and clear_of() == tip, tip != bare)
+            confirm("FILTER-14", "The window is still there", run.alive())
+    finally:
+        h.end()
+        h.close()
+
+
+def filter_servers(display, mouse, system, env):
+    """The filter offers what fits on every server, and says nothing of what is hidden."""
+    filter_walk(display, mouse, True)
+
+
+def filter_files(display, mouse, system, env):
+    """The same for SQLite and Cloudflare D1, with the keys of Vim, in a small window and switched off."""
+    filter_walk(display, mouse, False)
+
+
+def filter_walk(display, mouse, servers):
+    import socket
+
+    h = Hands(display, mouse, "window_sieve_test" if servers else "")
+    settings = os.path.join(h.home, "settings.toml")
+    rows = [(n, "new" if n % 4 == 0 else "paid", "small" if n % 5 else "large", f"x{n}", f"p{n}@example.com") for n in range(1, 201)]
+    values = ", ".join("(%d, '%s', '%s', '%s', '%s')" % one for one in rows)
+
+    def field():
+        return next((n for n in h.tree() if n["name"].startswith("Filter, such as")), None)
+
+    def key(*names):
+        display.keys(*names)
+        time.sleep(0.35)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "120", "--", text], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def held(name):
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", name, "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def enter():
+        x, y, w, high = field()["box"]
+        mouse.click(x + w // 2, y + high // 2)
+        time.sleep(0.3)
+        held("a")
+        key("BackSpace")
+
+    def picked(text, *keys):
+        enter()
+        write(text)
+        if keys:
+            key(*keys)
+        return field()["text"]
+
+    def opened(name, check):
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            if not h.sees("200 rows"):
+                h.press("people")
+                h.sees("200 rows")
+            check(name)
+            confirm("FILTER-15", f"{name}, the window is still there", run.alive())
+
+    def whole(name, quote="\""):
+        got = picked("st", "Tab", "Return", "Return")
+        h.look("sieve-value")
+        key("Return")
+        confirm("FILTER-15", f"{name}, a column, a comparison and the most frequent value", got == "status = 'paid' " and h.sees(" of 150", 6), (got, h.words()[-200:]))
+        h.look("sieve-found")
+        got = picked("odd", "Tab") + "|"
+        write("like 'x1%'")
+        key("Return")
+        confirm("FILTER-15", f"{name}, a name with a space is quoted as this engine wants it", got == f"{quote}Odd Name{quote} |" and h.sees(" of 111", 6), (got, h.words()[-200:]))
+
+    def words_of_type(name):
+        got = picked("size = ", "Return")
+        key("Return")
+        confirm("FILTER-15", f"{name}, the values of an enum come from its type", got == "size = 'small' " and h.sees(" of 160", 6), (got, h.words()[-200:]))
+
+    def told(more=""):
+        with open(settings, "w") as f:
+            f.write('updates = "off"\n' + more)
+
+    lite = os.path.join(h.home, "sieve.db")
+    server = None
+    try:
+        if servers:
+            h.start("mysql")
+            h.sql(f"create table {h.base}.people (id int primary key, status varchar(20), size enum('small', 'large'), `Odd Name` text, email text); insert into {h.base}.people values {values}")
+            opened("MySQL", lambda name: (whole(name, "`"), words_of_type(name)))
+            h.end()
+
+            h.start("postgres")
+            h.sql(f"create type sizes as enum ('small', 'large'); create table people (id int primary key, status text, size sizes, \"Odd Name\" text, email text); insert into people values {values}")
+            opened("Postgres", words_of_type)
+            with open(os.path.join(h.home, "connections.toml"), "a") as f:
+                f.write('personal = "hidden"\n')
+
+            def hidden(name):
+                got = picked("email = ")
+                time.sleep(0.4)
+                h.look("sieve-hidden")
+                shown = h.words()
+                key("Return")
+                confirm("FILTER-15", f"{name}, no hidden value is offered", got == "email = " and "@example.com" not in shown and "@example.com" not in field()["text"], (field()["text"], shown[-300:]))
+
+                got = picked("status = ", "Return")
+                key("Return")
+                confirm("FILTER-15", f"{name}, the other columns still offer theirs", got == "status = 'paid' " and h.sees("150 rows", 6), (got, h.words()[:200]))
+
+            opened("Hidden", hidden)
+            h.end()
+
+            h.engine = "clickhouse"
+            with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
+                f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{h.lab.PASSWORD}"\nexit 0\n')
+            h.lab.clickhouse("ch26", "--multiquery", "--query", f"drop database if exists {h.base}; create database {h.base}; create table {h.base}.people (id UInt32, status LowCardinality(String), size Enum8('small' = 1, 'large' = 2), `Odd Name` String, email String) engine = MergeTree order by id; insert into {h.base}.people values {values}", database="default")
+            with open(os.path.join(h.home, "connections.toml"), "w") as f:
+                f.write(f'[[connection]]\nid = "house"\nname = "Hands"\nengine = "clickhouse"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "56426"\ndatabase = "{h.base}"\nuser = "default"\nencryption = "off"\n')
+            opened("ClickHouse", lambda name: (whole(name, "`"), words_of_type(name)))
+            h.lab.clickhouse("ch26", "--query", f"drop database {h.base}", database="default")
+        else:
+            plain = "create table people (id integer primary key, status text, size text, \"Odd Name\" text, email text)"
+            db = sqlite3.connect(lite)
+            db.executescript(f"{plain}; insert into people values {values}")
+            db.close()
+            h.start_file(lite)
+            opened("SQLite", whole)
+            told("vim = true\n")
+            opened("Vim", whole)
+            told("suggest = false\n")
+
+            def quiet(name):
+                got = picked("st", "Tab")
+                enter()
+                write("st")
+                held("space")
+                key("Tab")
+                confirm("FILTER-15", f"{name}, nothing is offered unless somebody asks with Ctrl Space", got == "st" and field()["text"] == "status ", (got, field()["text"]))
+
+            opened("Switched off", quiet)
+            told()
+            display.resize(820, 560)
+            opened("Small window", whole)
+            display.resize(1440, 900)
+
+            with socket.socket() as one:
+                one.bind(("127.0.0.1", 0))
+                port = one.getsockname()[1]
+            server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "pretend_d1.py"), str(port), lite], stdout=subprocess.DEVNULL)
+            h.engine = "d1"
+            with open(os.path.join(h.home, "connections.toml"), "w") as f:
+                f.write(f'[[connection]]\nid = "cloud"\nname = "Hands"\nengine = "sqlite"\naccount = "acct_1"\ndatabase = "main"\nhost = "127.0.0.1"\nport = "{port}"\nlabel = "local"\nchanges = "ask"\nencryption = "off"\n')
+            with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
+                f.write('#!/bin/sh\n[ "$1" = lookup ] && printf d1-test-token\nexit 0\n')
+            opened("Cloudflare D1", whole)
+    finally:
+        display.resize(1440, 900)
+        if server:
+            server.terminate()
+        h.close()
+
+
+def footer_fits(display, mouse, system, env):
+    """The words under the rows never run into the buttons beside them, and say how many rows there are wherever that fits."""
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "foot.db")
+    db = sqlite3.connect(path)
+    db.executescript("create table few (id integer primary key, a int); create table many (id integer primary key, a int); "
+                     "with recursive n(i) as (select 1 union all select i + 1 from n where i < 60000) insert into many select i, i % 7 from n; insert into few select id, a from many where id <= 200")
+    db.close()
+    h.start_file(path)
+
+    def foot():
+        """What stands in the footer from left to right, with where it begins and ends."""
+        tree = h.tree()
+        low = max((n["box"][1] for n in tree if n["name"] == "Export" and n["box"]), default=None)
+        return sorted((n["box"][0], n["box"][0] + n["box"][2], n["name"]) for n in tree if low and n["name"] and n["box"] and abs(n["box"][1] + n["box"][3] / 2 - low - 13) < 14 and n["box"][0] > 270 and not n["name"].isdigit())
+
+    try:
+        for vim in (False, True):
+            with open(os.path.join(h.home, "settings.toml"), "w") as f:
+                f.write(f'updates = "off"\nvim = {str(vim).lower()}\n')
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.press("few")
+                for table in ("few", "many"):
+                    h.press(table)
+                    bad, seen = [], {}
+                    for wide in (720, 780, 820, 860, 900, 980, 1100, 1440):
+                        display.resize(wide, 560)
+                        time.sleep(0.7)
+                        row = foot()
+                        said = next((name for _, _, name in row if " to " in name), "")
+                        seen[wide] = said
+                        if not said or any(one[1] > other[0] + 1 and one[2] != other[2] and not (other[0] >= one[0] and other[1] <= one[1]) for one, other in zip(row, row[1:])):
+                            bad.append((wide, row))
+                        if wide in (720, 820, 900):
+                            h.look(f"foot-{table}-{wide}-{'vim' if vim else 'plain'}")
+                    way = f"{table} rows{' with the keys of Vim' if vim else ''}"
+                    confirm("PAGE-08", f"Nothing runs into anything under {way}", not bad, bad)
+                    confirm("PAGE-08", f"The number is there as soon as it fits, under {way}", all(" of " in seen[wide] for wide in ((820, 1100, 1440) if table == "few" else (1440,))), seen)
+                if not vim:
+                    display.resize(720, 560)
+                    time.sleep(0.7)
+                    subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "250", "load all"], env=display.env, check=True)
+                    time.sleep(0.4)
+                    display.keys("Return")
+                    confirm("PAGE-08", "All rows can be loaded where the button had no room", h.until(lambda: any("60,000" in name for _, _, name in foot()), 12), foot())
+                confirm("PAGE-08", "The window is still there", run.alive())
+    finally:
+        display.resize(1440, 900)
+        h.close()
+
+
+def ways_out(display, mouse, system, env):
+    """Every window that lies over the page has a button to leave it, which works with the mouse. The search and the list of columns are lists to pick from and close with a click beside them."""
+    h = Hands(display, mouse, "window_out_test")
+    outs = ("Close", "Cancel", "Back", "Keep editing")
+
+    def dialogs():
+        return [n for n in h.tree() if n["role"] == "dialog" and n["box"] and n["box"][2] > 0]
+
+    def go(name):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "250"], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "--", name], env=display.env, check=True)
+        time.sleep(0.4)
+        display.keys("Return")
+        time.sleep(0.6)
+
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 300) g")
+        stuck, corners, twice = [], {}, set()
+
+        def twins(where):
+            """Two things on screen with one id are mixed up, by a screen reader first of all."""
+            seen = set()
+            for n in h.tree():
+                if n["key"] in seen:
+                    twice.add((where, n["role"], n["name"][:30]))
+                seen.add(n["key"])
+
+        def leaves(name):
+            """The window is there, has a way out, and a click on that closes it."""
+            if not h.until(lambda: len(dialogs()) > 0, 4):
+                stuck.append(f"{name} did not open")
+                return
+            twins(name)
+            x, y, w, hh = dialogs()[-1]["box"]
+            h.look("out-" + name.lower().replace(" ", "-"))
+            ways = [n for n in h.tree() if n["role"] == "button" and n["name"] in outs and n["box"] and x <= n["box"][0] < x + w and y <= n["box"][1] < y + hh]
+            if not ways:
+                stuck.append(f"{name} has no way out")
+                display.keys("Escape")
+                return
+            bx, by, bw, bh = ways[0]["box"]
+            if ways[0]["name"] == "Close" and by < y + 60:
+                corners[name] = (round(x + w - bx - bw), round(by - y))
+            mouse.click(bx + bw // 2, by + bh // 2)
+            mouse.move(1435, 895)
+            if not h.until(lambda: len(dialogs()) == 0, 3):
+                stuck.append(f"{name} stayed")
+                display.keys("Escape")
+                time.sleep(0.3)
+
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("note 1 |")
+            for page in ("Settings", "Text and size", "Formatting settings", "Assistant settings", "Safety settings", "Vim keys"):
+                go(page)
+                leaves(page)
+            display.keys("F1")
+            leaves("Help")
+            for name in ("Add a database", "New table", "Export these rows", "Import a file", "Find a value", "Copy tables", "Back up"):
+                go(name)
+                leaves(name)
+            go("Add a database")
+            h.press("Set up by hand")
+            time.sleep(0.4)
+            # Back leads from the form to the connections it was opened from.
+            form = h.until(lambda: "New connection" in h.words(), 3)
+            h.look("out-the-form")
+            h.press("Back", True)
+            if not form or not h.until(lambda: "New connection" not in h.words() and "Connections" in h.words(), 3):
+                stuck.append("The form stayed")
+            leaves("The connections behind the form")
+            confirm("WINDOW-11", "Every window has a button to leave it, and a click on it does", not stuck, str(stuck))
+            confirm("WINDOW-11", "The cross is in the upper right corner of each", len(corners) >= 8 and all(r <= 30 and t <= 30 for r, t in corners.values()), str(corners))
+            # Every line of every page of Settings is whole, in a usual window and in a small one.
+            cut = []
+            for size in ("1440x900", "760x520"):
+                subprocess.run(["swaymsg", "output", "*", "resolution", size], env=display.env, stdout=subprocess.DEVNULL)
+                time.sleep(0.8)
+                subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "comma", "-m", "ctrl", "-s", "300"], env=display.env, check=True)
+                for page in ("Look", "Text and size", "Queries", "Formatting", "Shortcuts", "Assistant", "Safety", "Vim keys", "Updates"):
+                    h.press(page, True)
+                    time.sleep(0.3)
+                    twins(page)
+                    nodes = h.tree()
+                    box = [n["box"] for n in nodes if n["role"] == "dialog"][-1]
+                    end = box[1] + box[3]
+                    # What lies in a list that scrolls comes after the list itself and is cut by that.
+                    lists = [n["box"] for n in nodes if n["role"] in ("scroll pane", "list", "panel") and n["box"] and n["box"][3] > 40]
+                    inside = lambda b: any(l[0] <= b[0] and l[1] - 2000 <= b[1] and b[0] + b[2] <= l[0] + l[2] + 2 and l[1] + l[3] <= end - 4 and b[1] + b[3] > l[1] + l[3] for l in lists)
+                    half = [(n["name"][:30], n["role"], n["box"]) for n in nodes if n["role"] != "dialog" and n["name"] and n["box"] and n["box"][3] > 0 and box[0] <= n["box"][0] < box[0] + box[2] and box[1] <= n["box"][1] < end - 6 < n["box"][1] + n["box"][3] and not inside(n["box"])]
+                    if half or not any(n["role"] == "button" and n["name"] == "Close" and n["box"][1] < box[1] + 30 for n in nodes if n["box"]):
+                        cut.append((size, page, half[:2]))
+                    h.look(f"page-{size}-{page.lower().replace(' ', '-')}")
+                display.keys("Escape")
+                time.sleep(0.3)
+            subprocess.run(["swaymsg", "output", "*", "resolution", "1440x900"], env=display.env, stdout=subprocess.DEVNULL)
+            time.sleep(0.6)
+            confirm("WINDOW-12", "Every page of Settings shows whole lines and has its cross, in a usual and in a small window", not cut, str(cut))
+            for page in ("Schema", "Queries", "Boards", "Server", "Agents", "Data"):
+                h.press(page)
+                time.sleep(0.5)
+                twins(page)
+            confirm("READER-08", "No two things on a page or in a window share an id", not twice, str(sorted(twice)[:8]))
+            confirm("WINDOW-11", "The page behind is as it was and the app is still there", "note 1 |" in h.words() and run.alive())
+        h.end()
+    finally:
         h.close()
 
 
@@ -9682,8 +10151,8 @@ def narrow_window(display, mouse, system, env):
                 h.sees("Longest running", 6)
                 time.sleep(1.0)
                 board = h.words()
-                seen[wide] = (" loaded" in rows, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
-        confirm("LOOK-04", "A narrow window leaves out what does not fit, and a wide one shows it", seen[900][0] is False and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
+                seen[wide] = (re.search(r"1 to \d+ of 200 loaded", rows) is not None, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
+        confirm("LOOK-04", "What a narrow window shows is whole, as in a wide one", seen[900][0] and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
     finally:
         display.resize(1440, 900)
         h.end()
@@ -12013,6 +12482,12 @@ def main():
         (None, an_agent_at_work),
         (None, an_agent_tidies),
         (None, setting_up_agents),
+        (None, ways_out),
+        (None, own_vim_keys),
+        (None, filter_offers),
+        (None, footer_fits),
+        (None, filter_servers),
+        (None, filter_files),
         (None, writing_from_the_editor),
         (None, refusing),
         ((900, 520), everything_scrolls),

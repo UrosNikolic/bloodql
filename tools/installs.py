@@ -15,7 +15,10 @@ DEB_OUT = "apt-get purge -yq bloodql >/dev/null 2>&1"
 # The package carries no signature of its own. The checksum of the download is the check.
 RPM = "dnf install -yq --nogpgcheck --setopt=install_weak_deps=False /files/BloodQL-linux-x86_64.rpm >/tmp/said 2>&1 || { tail -5 /tmp/said; exit 1; }"
 RPM_OUT = "dnf remove -yq bloodql >/dev/null 2>&1"
-ZYPP = "zypper -nq install --no-recommends --allow-unsigned-rpm /files/BloodQL-linux-x86_64.rpm >/tmp/said 2>&1 || { tail -5 /tmp/said; exit 1; }"
+# openSUSE's servers now and then hand out a list without a library every desktop has. Then it asks again, and only then.
+ZYPP = """into() { zypper -nq install --no-recommends --allow-unsigned-rpm /files/BloodQL-linux-x86_64.rpm >/tmp/said 2>&1; }
+for try in 1 2 3; do into && break; grep -q 'nothing provides' /tmp/said || break; sleep 20; zypper -nq refresh --force >/dev/null 2>&1; done
+rpm -q bloodql >/dev/null || into || { grep -iE 'problem|provide|require' /tmp/said; tail -5 /tmp/said; grep VERSION_ID /etc/os-release; zypper -nq repos -u; zypper -n refresh --force 2>&1 | tail -8; zypper -n search --details fontconfig 2>&1 | tail -12; zypper -n search --provides --match-exact 'libfontconfig.so.1()(64bit)' 2>&1 | tail -5; exit 1; }"""
 ZYPP_OUT = "zypper -nq remove bloodql >/dev/null 2>&1"
 PACMAN = """pacman -Syu --noconfirm --needed base-devel namcap >/tmp/said 2>&1 || { tail -5 /tmp/said; exit 1; }
 useradd -m maker && install -d -o maker /tmp/make && cp /files/arch/PKGBUILD /tmp/make/ && cp /files/BloodQL-linux-x86_64.tar.gz /tmp/make/bloodql-bin-$(sed -n 's/^pkgver=//p' /files/arch/PKGBUILD).tar.gz
@@ -63,7 +66,7 @@ def tried(name):
     lines = done.stdout.strip().splitlines()
     # Everything it said is kept, so that somebody can look at it later.
     systems.write(f"{systems.ROOT}/build/installs/{name.replace('/', '-').replace(':', '-')}.txt", done.stdout + done.stderr)
-    return name, "" if done.returncode == 0 and lines and lines[-1] == "fine" else (done.stdout + done.stderr)[-1500:]
+    return name, "" if done.returncode == 0 and lines and lines[-1] == "fine" else (done.stdout + done.stderr)[-4000:]
 
 
 def main():

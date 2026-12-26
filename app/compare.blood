@@ -492,6 +492,44 @@ priv fn whole(all: [Part], t: Thing) -> bool {
     n > 0 && n == columns(t).len()
 }
 
+/// Whether SQLite can add this column in place. It refuses keys, rules and values that have to be worked out for the rows that are there.
+priv fn adds_in_place(text: str) -> bool {
+    if std.text.contains(text, "--") || std.text.contains(text, "/*") { return false }
+    let at = bloodql.ddl.token(text, 0).to
+    let (required, valued) = (false, false)
+    loop {
+        let (one, after) = word(text, at)
+        if one == "" { return !required || valued }
+        match one {
+            "primary" | "unique" | "check" | "references" | "constraint" | "generated" | "as" => return false
+            "not" => required = true
+            "default" => {
+                let (value, _) = word(text, after)
+                if value == "null" { valued = false } else if value == "" { return false } else {
+                    let b = value.byte(0)
+                    if b != '\'' && b != '-' && b != '+' && !(b >= '0' && b <= '9') { return false }
+                    valued = true
+                }
+            }
+            _ => {}
+        }
+        at = after
+    }
+}
+
+/// The columns that come after all the others when that is the only difference between two SQLite tables, so no row has to be written again.
+priv fn at_the_end(old: [Part], new: [Part]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    for n in new {
+        if i < old.len && old[i].group == n.group && tight(old[i].text) == tight(n.text) { i += 1; continue }
+        // Columns stand before the rules, so a new one is only last when no column of the old table is left.
+        if n.group != "column" || (i < old.len && old[i].group == "column") || !adds_in_place(n.text) { return [] }
+        out.push(n.text.clone())
+    }
+    if i == old.len { out } else { [] }
+}
+
 priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: str, to: str, mut steps: Steps) -> Difference {
     let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: mine.object.name.clone() }
     let table = path(kind, to, mine.object.name)
@@ -508,8 +546,12 @@ priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: st
         let was = bloodql.ddl.first(a)
         let will = bloodql.ddl.first(b)
         if tight(bloodql.ddl.renamed(was, "x")) != tight(bloodql.ddl.renamed(will, "x")) {
-            let made = "bloodql new ${mine.object.name}"
-            steps.rebuilds.push(bloodql.db.Statement { sql: bloodql.ddl.renamed(will, bloodql.catalog.name_in(kind, made)), values: [.Some(mine.object.name.clone()), .Some(made)] })
+            let more = if options(a) == options(b) { at_the_end(old, new) } else { [] }
+            for one in more { steps.columns.push("alter table $table add column $one") }
+            if more.len() == 0 {
+                let made = "bloodql new ${mine.object.name}"
+                steps.rebuilds.push(bloodql.db.Statement { sql: bloodql.ddl.renamed(will, bloodql.catalog.name_in(kind, made)), values: [.Some(mine.object.name.clone()), .Some(made)] })
+            }
             for n in new { match part_of(old, n.group, n.name) {
                 .None => d.lines.push(if n.group == "column" { "New column ${n.name}" } else { "New rule ${n.text}" })
                 .Some(i) => if tight(old[i].text) != tight(n.text) { d.lines.push(if n.group == "column" { "${n.name} becomes ${std.text.trim(n.text[bloodql.ddl.token(n.text, 0).to..n.text.len()])}" } else { "A key becomes ${n.text}" }) }
@@ -885,6 +927,8 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
     for one in in_order(steps.tables) { new_tables.push(one.text.clone()) }
     let new_views: Vec<str> = []
     for one in in_order(steps.views) { new_views.push(one.text.clone()) }
+    // Deleting a table would take linked rows along, so that needs the same care as making one again.
+    if kind == .Sqlite && steps.rebuilds.len() == 0 && steps.gone.len() == 0 { out.mode = .Whole }
     let any = false
     for list in [steps.undo.clone(), steps.links_off.clone(), steps.indexes_off.clone(), steps.kinds.clone(), new_tables.clone(), steps.columns.clone(), steps.rules.clone(), steps.indexes.clone(), steps.links.clone(), steps.last.clone(), new_views.clone(), steps.access.clone(), steps.gone.clone()] {
         for text in list {

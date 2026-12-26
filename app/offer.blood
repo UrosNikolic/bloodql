@@ -12,6 +12,8 @@ pub struct Hint {
     top: u64 = 0
     /// Somebody asked for it or moved in it, so Enter takes one even when nothing was typed yet.
     sure: bool = false
+    /// It belongs to the filter above the rows, not to the editor.
+    sieve: bool = false
 }
 
 /// The word that ends right before the caret and a space, when a name has to follow it.
@@ -32,6 +34,89 @@ fn offer_now(mut s: State, asked: bool) {
     if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked }) }
 }
 
+/// At most this many values of a column are offered, and rows looked at for them.
+priv const VALUES_FIT: u64 = 40
+priv const VALUES_FROM: u64 = 1000
+
+/// Values of a column that can be asked for. They come from its type and from the rows that are here, so no server is asked.
+priv fn known_values(s: State, f: bloodql.catalog.Field) -> Vec<(str, str)> needs { bloodql.db.Engines } {
+    let kind = kind_of(s)
+    let out: Vec<(str, str)> = []
+    // What is hidden on screen, or shown in another form than the database has it, is not told here either.
+    let secret = match s.current { .Some(c) => c.is_hidden(f.name) && !s.revealed, .None => false }
+    if secret || rule_for(s, f) is .Some(_) { return move out }
+    for one in words_of(f.kind) { if out.len() < VALUES_FIT { out.push((bloodql.edits.literal(kind, .Some(one.clone())), one.clone())) } }
+    if out.len() > 0 { return move out }
+    let which = bloodql.where.sense(kind, bloodql.where.Column { name: f.name.clone(), kind: f.kind.clone() })
+    if which != .Text && which != .Other { return move out }
+    let column: Option<u64> = .None
+    for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == f.name { column = .Some(i) } }
+    let .Some(k) = column else { return move out }
+    let times: Vec<u64> = []
+    for row in 0..std.num.min<u64>(s.grid.rows, VALUES_FROM) {
+        let .Some(value) = bloodql.db.cell_start(s.grid.handle, row, k) else { continue }
+        // A long text is searched for and not picked from a list.
+        if value == "" || value.len() > 60 || std.text.contains(value, "\n") { continue }
+        let seen = false
+        for i in 0..out.len() { if !seen && out[i].1 == value { times[i] += 1; seen = true } }
+        if !seen && out.len() < 200 { out.push((bloodql.edits.literal(kind, .Some(value.clone())), move value)); times.push(1) }
+    }
+    // The most frequent ones first.
+    let best: Vec<(str, str)> = []
+    while best.len() < VALUES_FIT && best.len() < out.len() {
+        let top = 0u64
+        for i in 1..times.len() { if times[i] > times[top] { top = i } }
+        if times[top] == 0 { break }
+        times[top] = 0
+        best.push(out[top].clone())
+    }
+    best
+}
+
+/// Looks again at what fits in the filter above the rows.
+fn sieve_now(mut s: State, asked: bool) needs { bloodql.db.Engines } {
+    s.hint = .None
+    let (from, caret) = (s.filter_box.selection.start(), s.filter_box.selection.end())
+    if s.screen != .Data || s.table is .None || from != caret || (!asked && !s.prefs.suggest) { return }
+    let columns = sift_columns(s)
+    let place = bloodql.complete.spot(kind_of(s), s.filter, caret, columns)
+    let values: Vec<(str, str)> = []
+    if place.need == .Value { if place.column is .Some(k) { for f in s.fields { if f.name == columns[k].name { values = known_values(s, f) } } } }
+    let offer = bloodql.complete.sieve(kind_of(s), s.filter, place, columns, values, asked)
+    // Enter shows the rows of a filter that is complete, and goes on with one that is not.
+    if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked || (place.typed == "" && bloodql.complete.lacks(place.need)), sieve: true }) }
+}
+
+/// Writes the chosen one into the filter and offers what comes after it.
+priv fn sieve_take(mut s: State, h: Hint, i: u64) needs { bloodql.db.Engines } {
+    let caret = s.filter_box.selection.end()
+    let item = h.offer.items[i].clone()
+    // The next word needs a space before it, unless there is one or a bracket is open.
+    let open = std.text.ends_with(item.text, "(")
+    let words = if open || (caret < s.filter.len() && s.filter.byte(caret) <= ' ') { item.text.clone() } else { "${item.text} " }
+    s.filter_box.select(h.offer.from, caret)
+    let _ = s.filter_box.paste(words)
+    s.filter = s.filter_box.value.clone()
+    s.filter_was = s.filter.clone()
+    sieve_now(mut s, false)
+}
+
+/// A key while the list of the filter is open, or the one that asks for it.
+fn sieve_key(mut s: State, key: ui.KeyIn) needs { bloodql.db.Engines } {
+    match key {
+        .Space => sieve_now(mut s, true)
+        .Down => offer_step(mut s, 1)
+        .Up => offer_step(mut s, -1)
+        .PageDown => offer_step(mut s, OFFER_FIT.to_i64())
+        .PageUp => offer_step(mut s, -OFFER_FIT.to_i64())
+        .Tab | .Enter => { if s.hint.take() is .Some(h) { let one = h.clone(); let at = one.at; sieve_take(mut s, one, at) } }
+        _ => s.hint = .None
+    }
+}
+
+/// Whether the list of the filter is open.
+fn sieve_open(s: State) -> bool { match s.hint { .Some(h) => h.sieve && s.screen == .Data, .None => false } }
+
 fn offer_step(mut s: State, by: i64) {
     if s.hint.take() is .Some(was) {
         let h = was.clone()
@@ -45,9 +130,10 @@ fn offer_step(mut s: State, by: i64) {
 }
 
 /// Writes the chosen one in place of what was typed. Says whether there was one.
-fn offer_take(mut s: State, which: Option<u64>) -> bool {
+fn offer_take(mut s: State, which: Option<u64>) -> bool needs { bloodql.db.Engines } {
     let .Some(h) = s.hint.take() else { return false }
     let i = which ?? h.at
+    if h.sieve { if i < h.offer.items.len() { let one = h.clone(); sieve_take(mut s, one, i) }; return false }
     if i >= h.offer.items.len() || h.offer.from > s.code.caret { return false }
     let item = h.offer.items[i].clone()
     if item.sort == .Snippet { put_snippet(mut s, item.text, h.offer.from); return true }
@@ -66,7 +152,7 @@ fn offer_take(mut s: State, which: Option<u64>) -> bool {
 /// Enter ends the line when the word is already there, or when nobody looked at the list yet.
 fn offer_fits_enter(s: State) -> bool {
     if s.hint is .Some(h) {
-        let typed = s.code.text[h.offer.from..s.code.caret].clone()
+        let typed = if h.sieve { s.filter[h.offer.from..s.filter_box.selection.end()].clone() } else { s.code.text[h.offer.from..s.code.caret].clone() }
         if typed == "" { return h.sure }
         return h.sure && h.at > 0 || std.text.lower(h.offer.items[h.at].text) != std.text.lower(typed)
     }
@@ -74,7 +160,7 @@ fn offer_fits_enter(s: State) -> bool {
 }
 
 /// A key for the list. Says whether it was one.
-fn offer_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool {
+fn offer_key(mut s: State, key: ui.KeyIn, mods: ui.Mods) -> bool needs { bloodql.db.Engines } {
     if key == .Space && (mods.ctrl || mods.cmd) { offer_now(mut s, true); return true }
     if s.hint is .None { return false }
     if mods.cmd || mods.ctrl || mods.opt || mods.shift { return false }
@@ -109,6 +195,11 @@ fn offer_box(s: State, h: Hint, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     // Its words stand right under the ones being typed.
     let x = side + gutter_w(s) + v.measure_text(body[shown..from], code_font()) - 15.0
     let above = top_h() + BAR_H + 9.0 + (row_at - first).to_f32() * LINE_H
+    offer_list(h, t, x, above, tall, mut v)
+}
+
+/// The list itself, under the line whose top is at `above`, or over it where there is no room.
+fn offer_list(h: Hint, t: bloodql.theme.Theme, x: f32, above: f32, tall: f32, mut v: ui.View<Msg>) {
     let left = std.num.max<f32>(std.num.min<f32>(x, v.vp().w - OFFER_W - 12.0), 8.0)
     let top = if above + LINE_H + 4.0 + tall > v.vp().h - 8.0 && above - tall - 4.0 > 0.0 { above - tall - 4.0 } else { above + LINE_H + 4.0 }
     let box = v.style(ui.Style { overlay: true, bg: .Some(t.raised), border: .Some(t.edge), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(5.0, 5.0), cursor: .Some(.Default) })

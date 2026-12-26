@@ -46,7 +46,7 @@ pub enum Msg {
     CellMenu { row: u64, column: u64, x: f32, y: f32 }
     /// Drags a column's edge. `from` is its width when the drag began.
     Resize { column: u64, by: f32, start: bool, end: bool }
-    Filter(str), Apply, ClearFilter, Sift(SiftDo)
+    Filter(ui.FieldChange), FilterKey(ui.KeyIn), Apply, ClearFilter, Sift(SiftDo)
     /// Copies the selected cell, or one column of the selected row.
     Copy, CopyField(u64), CopyRow
     /// Shows or hides the selected row beside the table.
@@ -397,6 +397,9 @@ pub struct State {
     /// A new trigger that is being described.
     firing: Option<Firing> = .None
     uses: Uses = Uses {}
+    /// The filter as it is typed, and what `filter` was when the two were last the same.
+    filter_box: ui.TextField = ui.TextField {}
+    filter_was: str = ""
     new_name: ui.TextField = ui.TextField {}
     backing: Option<Backing> = .None
     /// Connections of other apps, while somebody chooses among them.
@@ -1154,11 +1157,7 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
             let long = view_w < 680.0 && s.has.objects[open].name.len().to_f32() * 8.2 > name_room
             v.row("name", ui.Box { w: if long { fixed(name_room) } else { .Hug } }) { mut v => line(mut v, "text", s.has.objects[open].name, name14) }
             v.spacer("gap", fixed(4.0), fixed(1.0))
-            let about = s.has.objects[open].rows ?? 0
-            let place = spot_now(s)
-            let known = place.from + s.grid.rows
-            let unsure = place.back && (s.filtered != "" || about <= known)
-            let count = if vigil_on(s) && (s.wants_rows == 0 || vigil_reads(s)) { vigil_words(s) } else if s.wants_rows != 0 || s.wants_fields != 0 { "Loading" } else if s.problem != "" || unsure { "" } else if !s.grid.more && !place.back { if known == 1 { "1 row" } else { "${bloodql.data.grouped(known)} rows" } } else if s.filtered == "" && about > known { "About ${bloodql.data.grouped(about)} rows" } else { "More than ${bloodql.data.grouped(known)} rows" }
+            let count = rows_words(s, open)
             // In a small window the filter needs the room more.
             // It has the same room whatever it says, so the filter stays under the pointer while rows arrive.
             if view_w >= 680.0 { v.row("rows", ui.Box { w: if view_w >= 780.0 && count.len() <= 26 { fixed(156.0) } else { .Hug } }) { mut v => v.text("text", count, dim13) } }
@@ -1172,14 +1171,19 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
                     bloodql.icons.draw(mut v, "icon", .Filter, 14.0, if s.sift.open || s.filtered != "" { t.ink } else { t.mid })
                 }
                 v.on_input { move e => match e.kind { .Move => .Send(.Tip(.Some(Tip { text: "Choose conditions", x: e.rect.x, y: e.rect.y + 30.0 }))), .Leave => .Send(.Tip(.None)), _ => .Pass } }
-                v.field("text", "Filter, such as id > 100", s.filter, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Filter(move text) }
-                v.on_key(.Enter, ui.Mods {}, if s.prefs.vim { .ApplyBack } else { .Apply })
-                v.on_key(.Escape, ui.Mods {}, .FocusTable)
-                v.on_key(.Down, ui.Mods {}, .FocusTable)
+                v.text_field("text", "Filter, such as id > 100", s.filter_box, ui.FieldSpec { h: fixed(28.0), style: typed }) { move change => .Filter(move change) }
+                let picks = sieve_open(s)
+                v.on_key(.Enter, ui.Mods {}, if picks && offer_fits_enter(s) { .FilterKey(.Enter) } else if s.prefs.vim { .ApplyBack } else { .Apply })
+                v.on_key(.Escape, ui.Mods {}, if picks { .FilterKey(.Escape) } else { .FocusTable })
+                v.on_key(.Down, ui.Mods {}, if picks { .FilterKey(.Down) } else { .FocusTable })
+                v.on_key(.Space, ui.Mods { ctrl: true }, .FilterKey(.Space))
+                v.on_key(.Space, ui.Mods { cmd: true }, .FilterKey(.Space))
+                if picks { for key in [ui.KeyIn.Up, ui.KeyIn.Tab, ui.KeyIn.PageUp, ui.KeyIn.PageDown] { v.on_key(key, ui.Mods {}, .FilterKey(key)) } }
                 if s.filter != "" || s.filtered != "" {
                     let round = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0 })
                     v.row("clear", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: round }) { mut v =>
                         v.on_click(.ClearFilter)
+                        v.named("Clear the filter")
                         bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
                     }
                 }
@@ -1394,25 +1398,23 @@ fn table(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.
         let cut = see.top + (see.end - see.first).to_f32() * row_h(s) > view_h
         let last_whole = if cut { see.end - 1 } else { see.end }
         v.row("foot", ui.Box { h: fixed(FOOT_H - 1.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
-            // In a narrow window the rows on screen say enough, and Import is in the menu of the table as well.
-            let tight = view_w < 500.0
-            if rows > 0 && s.problem == "" { foot_range(s, t, mut v, first_whole, last_whole, rows, tight, view_w - 490.0, dim13) }
-            if !tight && rows > 0 && s.problem == "" && s.screen == .Data && s.grid.more && !by_pages(s) { v.spacer("before-all", fixed(4.0), fixed(1.0)); word_button(mut v, t, "all", if s.every { "Stop" } else if s.stuck { "Try again" } else { "Load all" }, .LoadAll) }
+            let fits = foot_plan(s, view_w, columns, "${bloodql.data.grouped(first_whole)} to ${bloodql.data.grouped(last_whole)}")
+            if rows > 0 && s.problem == "" { foot_range(s, t, mut v, first_whole, last_whole, rows, fits.room, dim13) }
+            if fits.loads { v.spacer("before-all", fixed(4.0), fixed(1.0)); word_button(mut v, t, "all", if s.every { "Stop" } else if s.stuck { "Try again" } else { "Load all" }, .LoadAll) }
             if s.prefs.vim && rows > 0 { v.spacer("before-mode", fixed(14.0), fixed(1.0)); v.text("mode", cell_mode(s), dim13); if s.cell_typed != "" || s.window_key { v.spacer("before-keys", fixed(10.0), fixed(1.0)); v.text("keys", if s.window_key { "Ctrl W" } else { s.cell_typed }, mono_mid) } }
             let said = if s.editing && is_block(s) { "Return sets every selected value" } else { s.span_said.clone() }
             if span is .Some(_) && said != "" { v.spacer("before-span", fixed(18.0), fixed(1.0)); v.row("span", ui.Box { w: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => line(mut v, "text", said, ink(mut v, 13.0, bloodql.theme.SANS, t.mid)) } }
             if span is .None || said == "" {
                 v.spacer("push", .Fill, fixed(1.0))
             }
-            if !tight && s.screen == .Data && s.problem == "" && can_bring(s) { if s.table is .Some(i) { if rows_fit(s.has.objects[i]) {
+            if fits.brings { if s.table is .Some(i) {
                 let quiet = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(10.0, 0.0) })
                 v.row("bring", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: quiet }) { mut v =>
                     v.on_click(.Bring(.Into(i)))
                     v.text("text", "Import", dim13)
                 }
-            } } }
-            // The menu of the table and the search have this one too.
-            if view_w >= 400.0 && columns > 0 && s.problem == "" && can_arrange(s) {
+            } }
+            if fits.arranges {
                 let quiet = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 5.0, pad: ui.Insets.xy(10.0, 0.0) })
                 v.row("cols", ui.Box { w: .Hug, h: fixed(26.0), align: .Center, style: quiet }) { mut v =>
                     v.on_click(.Columns(.Open))
@@ -1643,7 +1645,7 @@ fn draw(s: State, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
         }
         if s.round && !s.boards.wall { round_corner(t, mut v) }
         if s.reading is .Some(r) { reading_sheet(s, r, t, mut v) }
-        if s.hint is .Some(h) { if s.screen == .Queries && !covered(s) { offer_box(s, h, t, mut v) } }
+        if s.hint is .Some(h) { if !covered(s) { if h.sieve { if s.screen == .Data { sieve_box(s, h, t, mut v) } } else if s.screen == .Queries { offer_box(s, h, t, mut v) } } }
         if s.pop is .Some(p) { if s.pasting is .None && s.bring is .None && s.trip is .None && s.making is .None && s.renaming is .None && s.firing is .None && s.backing is .None && !s.sheet { menu(s, p, t, mut v) } }
         if picks_now(s) && !covered(s) { if s.pick is .Some(p) { pick_box(s, p, t, mut v) } }
         if s.tip is .Some(tip) { if s.pop is .None { tip_box(tip, t, mut v) } }
@@ -1981,6 +1983,15 @@ fn dialog(mut v: ui.View<Msg>) {
     v.announced()
 }
 
+/// The cross in the upper right corner of a window that has no button to leave it at the bottom.
+fn cross(mut v: ui.View<Msg>, t: bloodql.theme.Theme, move msg: Msg) {
+    let look = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0 })
+    v.row("close", ui.Box { w: fixed(28.0), h: fixed(28.0), align: .Center, justify: .Center, style: look }) { mut v =>
+        v.on_click(move msg)
+        bloodql.icons.draw(mut v, "icon", .Close, 13.0, t.mid)
+    }
+}
+
 priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
     let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
@@ -2001,10 +2012,11 @@ priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         v.col("sheet", ui.Box { w: fixed(620.0), h: .Hug, style: panel }) { mut v =>
             dialog(mut v)
             v.col("list", ui.Box { gap: 2.0, pad: ui.Insets { left: 12.0, top: 18.0, right: 12.0, bottom: 12.0 } }) { mut v =>
-                v.row("title", ui.Box { h: fixed(32.0), align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
+                v.row("title", ui.Box { h: fixed(32.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 2.0, bottom: 0.0 } }) { mut v =>
                     v.text("text", "Connections", title)
                     v.spacer("push", .Fill, fixed(1.0))
                     if s.connections.len() > 1 { word_button(mut v, t, "all", "Export all", .Share(.None)) }
+                    cross(mut v, t, .Close)
                 }
               let fit = sheet_rows(v.vp().h)
               let first = sheet_top(s, fit)
@@ -2039,11 +2051,13 @@ priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                             v.text("place", bloodql.board.fit(short_path(c.place(), s.home), 330.0, 12.0, 1), place)
                             v.row("edit", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
                                 v.on_click(.SetUp(.Some(i)))
+                                v.named("Edit ${c.name}")
                                 bloodql.icons.draw(mut v, "icon", .Pencil, 13.0, t.dim)
                             }
                             v.row("forget", ui.Box { w: fixed(24.0), h: fixed(24.0), align: .Center, justify: .Center, style: small }) { mut v =>
                                 v.on_click(.AskForget(i))
-                                bloodql.icons.draw(mut v, "icon", .Close, 12.0, t.dim)
+                                v.named("Remove ${c.name}")
+                                bloodql.icons.draw(mut v, "icon", .Bin, 13.0, t.dim)
                             }
                         }
                     }
@@ -2078,3 +2092,33 @@ priv fn sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     v.key(.Enter, ui.Mods {}, .Connect)
 }
 
+
+/// How many rows there are, as it stands beside the name of the table.
+fn rows_words(s: State, open: u64) -> str needs { bloodql.db.Engines } {
+    let about = s.has.objects[open].rows ?? 0
+    let place = spot_now(s)
+    let known = place.from + s.grid.rows
+    let unsure = place.back && (s.filtered != "" || about <= known)
+    if vigil_on(s) && (s.wants_rows == 0 || vigil_reads(s)) { vigil_words(s) } else if s.wants_rows != 0 || s.wants_fields != 0 { "Loading" } else if s.problem != "" || unsure { "" } else if !s.grid.more && !place.back { if known == 1 { "1 row" } else { "${bloodql.data.grouped(known)} rows" } } else if s.filtered == "" && about > known { "About ${bloodql.data.grouped(about)} rows" } else { "More than ${bloodql.data.grouped(known)} rows" }
+}
+
+/// The list under the filter, whose words stand under the ones being typed.
+fn sieve_box(s: State, h: Hint, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
+    let .Some(open) = s.table else { return }
+    if h.offer.from > s.filter.len() { return }
+    let one: view bloodql.catalog.Object = s.has.objects[open]
+    let view_w = table_w(s)
+    // Everything that stands before the filter in the title, with a gap of 5 after each.
+    let x = RAIL_W + 1.0 + (if s.sidebar { side_w(s) + EDGE } else { 0.0 }) + 18.0
+    if s.trail.len() > 0 { x += 31.0 }
+    if one.schema != "" && view_w >= 480.0 { x += v.measure_text("${one.schema} /", ui.Font.sized(14.0, bloodql.theme.SANS)) + 5.0 }
+    let name_room = view_w - 286.0
+    x += (if view_w < 680.0 && one.name.len().to_f32() * 8.2 > name_room { name_room } else { v.measure_text(one.name, ui.Font.sized(14.0, bloodql.theme.SANS_SEMIBOLD)) }) + 5.0 + 9.0
+    if view_w >= 680.0 {
+        let count = rows_words(s, open)
+        x += (if view_w >= 780.0 && count.len() <= 26 { 156.0 } else { v.measure_text(count, ui.Font.sized(13.0, bloodql.theme.SANS)) }) + 5.0
+    }
+    x += 19.0 + 4.0 + 26.0 + v.measure_text(s.filter[0..h.offer.from], ui.Font.sized(12.5, bloodql.theme.MONO))
+    let n = std.num.min<u64>(h.offer.items.len(), OFFER_FIT)
+    offer_list(h, t, std.num.min<f32>(x, v.vp().w - OFFER_W - 24.0), top_h() + 9.0, n.to_f32() * OFFER_ROW + 12.0, mut v)
+}

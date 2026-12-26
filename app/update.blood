@@ -496,12 +496,24 @@ fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
     s.trying = .Some((move c, move password))
 }
 
+/// Whether the app sent this on its own, by a clock or because something in the background is done. Nobody pressed anything.
+fn by_itself(msg: Msg) -> bool {
+    match msg {
+        .Woke | .Tick | .Beat | .WaitStep | .RowsSlow(_) | .SaveSlow(_) | .FateAsk(_) | .ComeBack | .UndoneOver(_) | .JobOver(_) | .JobStep => true
+        .LockTick | .BoardTime | .ServerTime | .MapStep | .Changed | .PayOwed | .Sized { .. } | .VimSave(_) | .VimLate(_) => true
+        .Vigil(.Look) | .Renew(.Look(false)) | .Talk(.Step) => true
+        _ => false
+    }
+}
+
 /// Takes a message, and then brings up to date what depends on the size and the text.
 fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let wrote = s.editing
     let before = s.undone_count
     // A tip belongs to where the pointer rests, and goes with the first thing somebody does.
-    if s.tip is .Some(_) { match msg { .Tip(_) | .Woke | .Tick | .Beat | .WaitStep | .RowsSlow(_) | .SaveSlow(_) | .FateAsk(_) | .ComeBack | .UndoneOver(_) => (), _ => s.tip = .None } }
+    if s.tip is .Some(_) && !by_itself(msg) { match msg { .Tip(_) => (), _ => s.tip = .None } }
+    // The list of the filter goes with whatever is done somewhere else.
+    if sieve_open(s) && !by_itself(msg) { match msg { .Filter(_) | .FilterKey(_) | .OfferTake(_) | .OfferWheel(_) | .FocusFilter | .Tip(_) => (), _ => s.hint = .None } }
     let place = if wrote { cell_place(s) } else { "" }
     if wrote && leaves_cell(s, msg) && !commit(mut s) {
         // Typing goes on until the value can be right, like when another cell is pressed.
@@ -546,6 +558,8 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     // The slowest step may be further down than what fits.
     if s.shows.how_new && s.screen == .Queries { s.shows.how_new = false; if s.shows.how_at is .Some(i) { show_step(mut s, i) } }
     text_fresh(mut s)
+    // A filter that came from somewhere else than its field, such as a rule or a link.
+    if s.filter_was != s.filter { s.filter_box.set(s.filter); s.filter_was = s.filter.clone(); if sieve_open(s) { s.hint = .None } }
     asker_step(mut s)
     if s.waited != 0 && !wait_shows(s) { s.waited = 0 }
 }
@@ -829,9 +843,18 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if by != 0.0 || s.grid.widths[column] != s.width_before { s.grid.wide(column, std.f32.clamp(s.width_before + by, 48.0, 1200.0)) }
             if end { keep_layout(mut s) }
         }
-        .Filter(text) => s.filter = move text
-        .Apply => if std.text.trim(s.filter) != s.filtered {
+        .Filter(change) => {
+            let was = s.filter_box.value.clone()
+            let _ = s.filter_box.apply_change(change)
+            s.filter = s.filter_box.value.clone()
+            s.filter_was = s.filter.clone()
+            // Moving the caret looks at nothing, so an arrow key never opens a list.
+            if s.filter != was { sieve_now(mut s, false) } else { s.hint = .None }
+        }
+        .FilterKey(key) => sieve_key(mut s, key)
+        .Apply => if std.text.trim(s.filter) == s.filtered { s.hint = .None } else {
             s.filtered = std.text.trim(s.filter).clone()
+            s.hint = .None
             s.at = 0
             s.selected = 0
             load_rows(mut s)
@@ -1425,7 +1448,13 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .VimWait(n) => { vim_set(mut s, ["timeoutlen", "tm"], if n == 1000 { "" } else { "set timeoutlen=$n" }); keep_settings(mut s) }
         .VimLine(i, text) => { vim_line(mut s, i, text); s.vim_wait += 1; c.after(std.time.millis(KEEP_MS), .VimSave(s.vim_wait)) }
         .VimSave(n) => if n == s.vim_wait { keep_settings(mut s) }
-        .VimNext(i) => c.focus(ui.key("root").child("place").child("settings").child("vim").child("inside").child("own-line").index(i).child("box").child("text"))
+        .VimNext(i) => {
+            // What is scrolled away takes no focus, so the line comes into view first.
+            let more = ui.key("root").child("place").child("settings").child("page").child("vim-more")
+            let line = more.child("inside").child("own-line").index(i)
+            c.reveal(more, line)
+            c.focus(line.child("box").child("text"))
+        }
         .VimDrop(i) => { vim_drop(mut s, i); keep_settings(mut s) }
         .VimTake => { vim_take(mut s); keep_settings(mut s) }
         .VimOn(on) => { s.prefs.vim = on; vim_start(mut s); keep_settings(mut s) }
@@ -1437,7 +1466,13 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             for _n in 0..(if by < 0 { 0 - by } else { by }) { spot_step(mut s, by) }
         }
         .SpotFix => { if s.confirm { return }; s.hint = .None; if spot_fix(mut s) { keep_soon(mut s, mut c) } }
-        .OfferTake(i) => { let _ = offer_take(mut s, .Some(i)); keep_soon(mut s, mut c); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
+        .OfferTake(i) => {
+            let sieve = sieve_open(s)
+            let _ = offer_take(mut s, .Some(i))
+            if sieve { c.after(std.time.Duration { ns: 0 }, .FocusFilter); return }
+            keep_soon(mut s, mut c)
+            c.after(std.time.Duration { ns: 0 }, .FocusCode)
+        }
         .OfferWheel(by) => offer_wheel(mut s, by)
         .GoOn(on) => { s.prefs.go_on = on; keep_settings(mut s) }
         .ShowDesk(i) => { show_desk(mut s, i); c.after(std.time.Duration { ns: 0 }, .FocusCode) }

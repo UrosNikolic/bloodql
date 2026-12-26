@@ -159,7 +159,7 @@ A locked window opens with the password of your account on this computer. Where 
 | D7 | Add, duplicate and delete rows. Paste rows from a spreadsheet. Fill down. Set one value for all selected rows. | A paste shows how columns map before anything is staged. |
 | D8 | Pagination with first, previous, next, last, page number and page size, plus continuous scrolling as a setting. | Going to the next page is as fast on page 10,000 as on page 1 when the sort has an index. |
 | D9 | Row counts say estimate when they are one. An exact count is one click and can be cancelled. | Opening a table with 1 billion rows never counts them. |
-| D10 | Filter by typing, by column rules with and/or groups, or with a raw where clause. Filters can be saved. | The SQL behind a filter can be copied or opened as a query. |
+| D10 | Filter by typing, with columns, comparisons and values suggested, by column rules with and/or groups, or with a raw where clause. Filters can be saved. | The SQL behind a filter can be copied or opened as a query. |
 | D11 | Sort by several columns. Resize, reorder, hide and freeze columns. The layout is remembered per table. | Works with 500 columns. |
 | D12 | Follow a foreign key in one click, and see the rows that point back at this one. | A back button returns to the exact row. |
 | D13 | A side panel shows the selected row as a form. | Every field that is editable in the grid is editable there. |
@@ -490,7 +490,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 
 ## Safety and privacy
 
-- No account, no usage tracking and no data sent to us. The update check sends the app version and system only, and can be turned off.
+- No account, no usage tracking, no ID, and nothing about a person or their databases is sent to us. The update check sends the version of the app, the system, and whether it is the first check on this day, in this month or ever, which counts people without knowing them. The count holds no addresses, and the help says what Cloudflare keeps as the host. Turned off, nothing is sent by itself.
 - Crash reports are saved on this computer. You read one and choose whether to send it. They never contain SQL, rows or connection details.
 - Secrets never appear in logs, exported files, history, crash reports or agent answers. A test searches for planted secrets in every output.
 - Temporary results are written with access for your user only, and are deleted on close.

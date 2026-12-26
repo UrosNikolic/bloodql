@@ -129,6 +129,8 @@ static bool d1_refused(Session *s, D1Json errors, D1Json error, Result *r) {
         d1_fail(r, BQL_ERROR, "conflict", "The number of rows changed was different, so nothing was changed. Refresh the table and try again.");
     } else if (strstr(why, "bql_rebuild_rows")) d1_fail(r, BQL_ERROR, "", "Not every row could be moved, so nothing was changed.");
     else if (strstr(why, "bql_rebuild_links")) d1_fail(r, BQL_ERROR, "", "Rows in other tables would no longer point at anything, so nothing was changed.");
+    // The original speaks to people who write a worker.
+    else if (strstr(why, "state.storage.transaction")) d1_fail(r, BQL_ERROR, "", "Cloudflare D1 cannot keep a transaction open. Run the statements from begin to commit together.");
     else { result_fail(r, BQL_ERROR, why); r->position = position; }
     free(why);
     return false;

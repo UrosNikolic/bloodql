@@ -22,7 +22,7 @@ If a row was changed in the meantime, the save stops and shows both versions. Yo
 
 ## Undo
 
-Until you save, Ctrl Z takes back one change after the other, and Ctrl Shift Z does it again. Deleting ten rows at once is one change.
+Until you save, `{undo}` takes back one change after the other, and `{redo}` does it again. Deleting ten rows at once is one change.
 
 ## When a table cannot be edited
 

@@ -13,6 +13,7 @@ relations as (
            quotename(s.name) collate database_default + N'.' + quotename(o.name) as path
     from sys.objects o join sys.schemas s on s.schema_id = o.schema_id
     where o.type in ('U', 'V') and o.is_ms_shipped = 0 and s.name not in ('sys', 'INFORMATION_SCHEMA')
+      and not exists (select 1 from sys.extended_properties ep where ep.class = 1 and ep.major_id = o.object_id and ep.minor_id = 0 and ep.name = 'microsoft_database_tools_support')
 )
 "#
 
@@ -33,7 +34,7 @@ priv const SQLSERVER_OBJECT_TREE: str = r#"
     where s.name not in ('sys', 'INFORMATION_SCHEMA')
       and (s.name not in ('guest', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator',
                          'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter')
-           or exists (select 1 from relations r where r.schema_name = s.name))
+           or exists (select 1 from sys.objects o where o.schema_id = s.schema_id and o.is_ms_shipped = 0))
     union all
     select r.schema_name, case r.object_type when 'U' then 1 else 2 end,
            case r.object_type when 'U' then N'Tables' else N'Views' end,
@@ -41,9 +42,28 @@ priv const SQLSERVER_OBJECT_TREE: str = r#"
            case r.object_type when 'U' then N'table' else N'view' end,
            r.name, N'', case when r.object_type = 'U' then p.row_count end, convert(nvarchar(32), r.object_id)
     from relations r outer apply (select sum(p.rows) as row_count from sys.partitions p where p.object_id = r.object_id and p.index_id in (0, 1)) p
+    union all
+    select s.name, k.rank, k.section, N'', k.kind, o.name,
+           case when k.kind in (N'function', N'procedure') then N'(' + coalesce(stuff((
+                    select N', ' + type_name(a.user_type_id) from sys.parameters a where a.object_id = o.object_id and a.parameter_id > 0 order by a.parameter_id for xml path('')), 1, 2, N''), N'') + N')'
+                when k.kind = N'trigger' then object_name(o.parent_object_id)
+                when k.kind = N'synonym' then (select y.base_object_name from sys.synonyms y where y.object_id = o.object_id) else N'' end collate database_default,
+           null, convert(nvarchar(32), o.object_id)
+    from sys.objects o join sys.schemas s on s.schema_id = o.schema_id
+    join (values ('FN', 3, N'Functions', N'function'), ('IF', 3, N'Functions', N'function'), ('TF', 3, N'Functions', N'function'), ('FS', 3, N'Functions', N'function'), ('FT', 3, N'Functions', N'function'),
+                 ('P', 4, N'Procedures', N'procedure'), ('PC', 4, N'Procedures', N'procedure'), ('AF', 5, N'Aggregates', N'aggregate'), ('TR', 6, N'Triggers', N'trigger'), ('TA', 6, N'Triggers', N'trigger'),
+                 ('SO', 7, N'Sequences', N'sequence'), ('SN', 9, N'Synonyms', N'synonym')) k(type, rank, section, kind) on k.type = o.type collate database_default
+    where o.is_ms_shipped = 0
+      and not exists (select 1 from sys.extended_properties ep where ep.class = 1 and ep.major_id = o.object_id and ep.minor_id = 0 and ep.name = 'microsoft_database_tools_support')
+    union all
+    select schema_name(t.schema_id), 8, N'Types', N'', case when t.is_table_type = 1 then N'table type' when t.is_assembly_type = 1 then N'assembly type' else N'alias type' end, t.name,
+           case when t.is_table_type = 1 then N'table' when t.is_assembly_type = 1 then N'assembly' else type_name(t.system_type_id) end collate database_default, null, convert(nvarchar(32), t.user_type_id)
+    from sys.types t where t.is_user_defined = 1
+    union all
+    select N'', 20, N'Database triggers', N'', N'database trigger', g.name, N'', null, convert(nvarchar(32), g.object_id) from sys.triggers g where g.parent_class = 0 and g.is_ms_shipped = 0
 )
 select schema_name, section, form, kind, name, detail, row_count, id
-from tree order by case when schema_name = 'dbo' then 0 else 1 end, schema_name, rank, name, id
+from tree order by case when schema_name = '' then 1 else 0 end, case when schema_name = 'dbo' then 0 else 1 end, schema_name, rank, name, id
 "#
 
 fn sqlserver_contents() -> str { "with $SQLSERVER_RELATIONS$SQLSERVER_OBJECT_TREE" }
@@ -270,6 +290,24 @@ priv const SQLSERVER_FACTS: str = r#"
 select f.section, f.name, f.kind, f.detail, f.value, f.note from (
     select p.rank, p.ordinal, p.section, p.name, p.kind, p.detail, p.value, p.note from pieces p
     union all
+    select 4, 0, N'Triggers', g.name, N'', case when g.is_disabled = 1 then N'off, ' else N'' end + case when g.is_instead_of_trigger = 1 then N'instead of ' else N'after ' end
+        + stuff((select N', ' + lower(e.type_desc) from sys.trigger_events e where e.object_id = g.object_id order by e.type for xml path('')), 1, 2, N'') collate database_default, coalesce(object_definition(g.object_id), N'') collate database_default, null
+    from relations r join sys.triggers g on g.parent_id = r.object_id
+    union all
+    select 8, 0, N'Access', user_name(a.grantee_principal_id) collate database_default, N'', (case a.state when 'D' then N'denied' when 'W' then N'may pass it on' else N'' end
+        + case when a.minor_id > 0 then case when a.state in ('D', 'W') then N', ' else N'' end + N'only ' + col_name(a.major_id, a.minor_id) else N'' end) collate database_default, lower(a.permission_name) collate database_default, null
+    from relations r join sys.database_permissions a on a.class = 1 and a.major_id = r.object_id
+    union all
+    select 9, w.ordinal, N'Storage', w.name, N'', N'', w.value, null from relations r
+    outer apply (select sum(case when p.index_id in (0, 1) then u.used_pages end) * 8192.0 as own, sum(case when p.index_id > 1 then u.used_pages end) * 8192.0 as beside, max(case when p.index_id in (0, 1) then p.data_compression_desc end) as packed,
+                        count(distinct case when p.index_id in (0, 1) then p.partition_number end) as parts
+                 from sys.partitions p join sys.allocation_units u on u.container_id = case when u.type = 2 then p.partition_id else p.hobt_id end where p.object_id = r.object_id) z
+    join sys.objects o on o.object_id = r.object_id
+    cross apply (values (1, N'Table size', $OWN), (2, N'Index size', $BESIDE), (3, N'Compression', case when z.packed <> 'NONE' then lower(z.packed) end collate database_default),
+        (4, N'Partitions', case when z.parts > 1 then convert(nvarchar(10), z.parts) end), (5, N'Changed', convert(nvarchar(19), o.modify_date, 120)), (6, N'Created', convert(nvarchar(19), o.create_date, 120)),
+        (7, N'Note', (select convert(nvarchar(max), ep.value) from sys.extended_properties ep where ep.class = 1 and ep.major_id = r.object_id and ep.minor_id = 0 and ep.name = 'MS_Description') collate database_default)) w(ordinal, name, value)
+    where w.value is not null
+    union all
     select 99, 0, N'Definition', N'', N'', N'',
            case when r.object_type = 'U' then case when s.ddl <> N'' then s.ddl collate database_default end else m.ddl collate database_default end,
            case when r.object_type = 'U' and coalesce(s.ddl, N'') = N'' then N'BloodQL cannot script this table in full. Check VIEW DEFINITION permission and the table options.'
@@ -286,9 +324,134 @@ select f.section, f.name, f.kind, f.detail, f.value, f.note from (
 ) f order by f.rank, f.ordinal, f.name
 "#
 
+/// A number of bytes as people say it.
+priv fn sqlserver_size(of: str) -> str {
+    "case when $of >= 1073741824 then convert(nvarchar(30), convert(decimal(18, 1), $of / 1073741824)) + N' GB' when $of >= 1048576 then convert(nvarchar(30), convert(decimal(18, 1), $of / 1048576)) + N' MB' when $of > 0 then convert(nvarchar(30), convert(bigint, $of / 1024)) + N' kB' end"
+}
+
+/// Everything without columns of its own. They all give rows of a name and a value, and one with the definition. `x` is the
+/// number the server knows it by, and `d` what makes it.
+priv fn sqlserver_other(kind: str) -> str {
+    match kind {
+        "function" | "procedure" | "aggregate" | "trigger" | "database trigger" => SQLSERVER_MODULE
+        "sequence" => SQLSERVER_SEQUENCE
+        "synonym" => SQLSERVER_SYNONYM
+        "alias type" | "table type" | "assembly type" => SQLSERVER_TYPE
+        _ => ""
+    }
+}
+
+priv const SQLSERVER_ANY_TYPE: str = r#"case when t.is_user_defined = 1 then quotename(schema_name(t.schema_id)) + N'.' + quotename(t.name)
+        when t.name in ('varchar', 'char', 'varbinary', 'binary', 'nvarchar', 'nchar') then t.name + N'(' + case when a.max_length = -1 then N'max' else convert(nvarchar(6), a.max_length / case when t.name in ('nvarchar', 'nchar') then 2 else 1 end) end + N')'
+        when t.name in ('numeric', 'decimal') then t.name + N'(' + convert(nvarchar(3), a.precision) + N',' + convert(nvarchar(3), a.scale) + N')'
+        when t.name in ('datetime2', 'datetimeoffset', 'time') then t.name + N'(' + convert(nvarchar(3), a.scale) + N')'
+        else t.name end collate database_default"#
+
+priv const SQLSERVER_MODULE: str = r#"
+with x as (select convert(int, @p1) as id), m as (
+    select x.id, o.type, o.create_date, o.modify_date, o.principal_id, o.schema_id, s.definition, s.execute_as_principal_id, s.is_schema_bound, s.uses_quoted_identifier, s.uses_ansi_nulls,
+           g.parent_id, g.is_disabled, g.is_instead_of_trigger, g.parent_class
+    from x left join sys.objects o on o.object_id = x.id left join sys.sql_modules s on s.object_id = x.id left join sys.triggers g on g.object_id = x.id
+)
+select section, name, kind, detail, value, note from (
+    select 1 as rank, a.parameter_id as ordinal, N'Parameters' as section, a.name, $TYPE as kind,
+           stuff(case when a.is_output = 1 then N', gives a value back' else N'' end + case when a.is_readonly = 1 then N', read only' else N'' end, 1, 2, N'') as detail, N'' as value, null as note
+    from m join sys.parameters a on a.object_id = m.id join sys.types t on t.user_type_id = a.user_type_id where a.parameter_id > 0
+    union all
+    select 2, f.ordinal, N'About', f.name, N'', N'', f.value, null from m cross apply (values
+        (1, N'Owner', coalesce(user_name(m.principal_id), user_name((select z.principal_id from sys.schemas z where z.schema_id = m.schema_id))) collate database_default),
+        (2, N'On', case when m.parent_class = 0 then N'the whole database' when m.parent_id > 0 then object_schema_name(m.parent_id) + N'.' + object_name(m.parent_id) end collate database_default),
+        (3, N'When', case when m.parent_class is not null then case when m.is_instead_of_trigger = 1 then N'instead of ' else N'after ' end
+            + stuff((select N', ' + lower(replace(e.type_desc, '_', ' ')) from sys.trigger_events e where e.object_id = m.id order by e.type for xml path('')), 1, 2, N'') end collate database_default),
+        (4, N'State', case when m.is_disabled = 1 then N'off' end),
+        (5, N'Returns', (select case when m.type in ('IF', 'TF', 'FT') then N'a table' else (select $TYPE from sys.parameters a join sys.types t on t.user_type_id = a.user_type_id where a.object_id = m.id and a.parameter_id = 0) end)),
+        (6, N'Runs as', case when m.execute_as_principal_id = -2 then N'its owner' when m.execute_as_principal_id is null then case when m.type in ('P', 'FN', 'TF') then N'whoever calls it' end else user_name(m.execute_as_principal_id) end collate database_default),
+        (7, N'Tied to its tables', case when m.is_schema_bound = 1 then N'yes' end),
+        (8, N'Old settings', stuff(case when m.uses_quoted_identifier = 0 then N', quoted_identifier off' else N'' end + case when m.uses_ansi_nulls = 0 then N', ansi_nulls off' else N'' end, 1, 2, N'')),
+        (9, N'Changed', convert(nvarchar(19), m.modify_date, 120)),
+        (10, N'Created', convert(nvarchar(19), m.create_date, 120)),
+        (11, N'Note', (select convert(nvarchar(max), ep.value) from sys.extended_properties ep where ep.class = 1 and ep.major_id = m.id and ep.minor_id = 0 and ep.name = 'MS_Description') collate database_default)
+    ) f(ordinal, name, value) where f.value is not null
+    union all
+    select 3, 0, N'Access', user_name(p.grantee_principal_id) collate database_default, N'', case p.state when 'D' then N'denied' when 'W' then N'may pass it on' else N'' end, lower(p.permission_name) collate database_default, null
+    from m join sys.database_permissions p on p.class = 1 and p.major_id = m.id and p.minor_id = 0
+    union all
+    select 99, 0, N'Definition', N'', N'', N'', m.definition collate database_default, case when m.definition is null then N'The definition is encrypted, or this login may not see it.' end from m
+) f order by f.rank, f.ordinal, f.name, f.value
+"#
+
+priv const SQLSERVER_SEQUENCE: str = r#"
+with q as (
+    select s.*, quotename(schema_name(s.schema_id)) + N'.' + quotename(s.name) as path, type_name(s.user_type_id) + case when type_name(s.user_type_id) in ('decimal', 'numeric') then N'(' + convert(nvarchar(3), s.precision) + N',0)' else N'' end as kind
+    from sys.sequences s where s.object_id = convert(int, @p1)
+)
+select section, name, kind, detail, value, note from (
+    select 1 as rank, f.ordinal, N'About' as section, f.name, N'' as kind, N'' as detail, f.value, null as note from q cross apply (values
+        (1, N'Owner', coalesce(user_name(q.principal_id), user_name((select z.principal_id from sys.schemas z where z.schema_id = q.schema_id))) collate database_default),
+        (2, N'Last value', convert(nvarchar(60), q.current_value)),
+        (3, N'Used up', case when q.is_exhausted = 1 then N'yes' end),
+        (4, N'Changed', convert(nvarchar(19), q.modify_date, 120)),
+        (5, N'Note', (select convert(nvarchar(max), ep.value) from sys.extended_properties ep where ep.class = 1 and ep.major_id = q.object_id and ep.minor_id = 0 and ep.name = 'MS_Description') collate database_default)
+    ) f(ordinal, name, value) where f.value is not null
+    union all
+    select 99, 0, N'Definition', N'', N'', N'', N'create sequence ' collate database_default + q.path + N' as ' + q.kind + N' start with ' + convert(nvarchar(60), q.start_value) + nchar(10)
+        + N'    increment by ' + convert(nvarchar(60), q.increment) + N' minvalue ' + convert(nvarchar(60), q.minimum_value) + N' maxvalue ' + convert(nvarchar(60), q.maximum_value)
+        + case when q.is_cycling = 1 then N' cycle' else N' no cycle' end + case when q.is_cached = 0 then N' no cache' when q.cache_size is null then N' cache' else N' cache ' + convert(nvarchar(20), q.cache_size) end + N';', null from q
+) f order by f.rank, f.ordinal
+"#
+
+priv const SQLSERVER_SYNONYM: str = r#"
+select N'About', f.name, N'', N'', f.value, null from sys.synonyms y cross apply (values
+    (N'Stands for', y.base_object_name collate database_default), (N'Found', case when object_id(y.base_object_name) is null and parsename(y.base_object_name, 4) is null then N'There is nothing of this name now' end)) f(name, value)
+where y.object_id = convert(int, @p1) and f.value is not null
+union all
+select N'Definition', N'', N'', N'', N'create synonym ' collate database_default + quotename(schema_name(y.schema_id)) + N'.' + quotename(y.name) + N' for ' + y.base_object_name + N';', null
+from sys.synonyms y where y.object_id = convert(int, @p1)
+"#
+
+/// The parts of a table type that a script can say. Its keys are written behind the columns.
+priv const SQLSERVER_TYPE: str = r#"
+with y as (
+    select t.*, quotename(schema_name(t.schema_id)) + N'.' + quotename(t.name) as path, tt.type_table_object_id as shape
+    from sys.types t left join sys.table_types tt on tt.user_type_id = t.user_type_id where t.user_type_id = convert(int, @p1)
+), cols as (
+    select a.column_id, a.name, a.is_nullable, $TYPE as kind, d.definition as value, c.definition as computed, a.is_identity, i.seed_value, i.increment_value
+    from y join sys.columns a on a.object_id = y.shape join sys.types t on t.user_type_id = a.user_type_id
+    left join sys.default_constraints d on d.parent_object_id = a.object_id and d.parent_column_id = a.column_id
+    left join sys.computed_columns c on c.object_id = a.object_id and c.column_id = a.column_id
+    left join sys.identity_columns i on i.object_id = a.object_id and i.column_id = a.column_id
+), marks as (
+    select i.index_id, i.is_primary_key, i.is_unique_constraint, i.is_unique, i.name, case i.type when 1 then N' clustered' else N' nonclustered' end as how,
+           stuff((select N', ' + quotename(col_name(k.object_id, k.column_id)) + case when k.is_descending_key = 1 then N' desc' else N'' end from sys.index_columns k
+                  where k.object_id = i.object_id and k.index_id = i.index_id and k.key_ordinal > 0 order by k.key_ordinal for xml path(''), type).value('.', 'nvarchar(max)'), 1, 2, N'') as names
+    from y join sys.indexes i on i.object_id = y.shape and i.type in (1, 2)
+), body as (
+    select 1 as rank, c.column_id as ordinal, quotename(c.name) collate database_default + case when c.computed is not null then N' as ' + c.computed else N' ' + c.kind
+        + case when c.is_identity = 1 then N' identity(' + convert(nvarchar(60), c.seed_value) + N',' + convert(nvarchar(60), c.increment_value) + N')' else N'' end
+        + case when c.is_nullable = 1 then N' null' else N' not null' end + coalesce(N' default ' + c.value, N'') end as line from cols c
+    union all select 2, k.index_id, case when k.is_primary_key = 1 then N'primary key' + k.how when k.is_unique_constraint = 1 then N'unique' + k.how else N'index ' + quotename(k.name) + case when k.is_unique = 1 then N' unique' else N'' end + k.how end + N' (' + k.names + N')' from marks k
+    union all select 3, h.object_id, N'check ' + h.definition from y join sys.check_constraints h on h.parent_object_id = y.shape
+)
+select section, name, kind, detail, value, note from (
+    select 1 as rank, c.column_id as ordinal, N'Values' as section, c.name, c.kind, case when c.is_nullable = 0 then N'required' else N'nullable' end as detail, coalesce(c.computed, c.value, N'') collate database_default as value, null as note from cols c
+    union all
+    select 2, 1, N'About', N'Owner', N'', N'', coalesce(user_name(y.principal_id), user_name((select z.principal_id from sys.schemas z where z.schema_id = y.schema_id))) collate database_default, null from y
+    union all
+    select 99, 0, N'Definition', N'', N'', N'', case
+        when y.is_table_type = 1 then N'create type ' collate database_default + y.path + N' as table (' + nchar(10) + N'    '
+            + stuff((select N',' + nchar(10) + N'    ' + b.line from body b order by b.rank, b.ordinal for xml path(''), type).value('.', 'nvarchar(max)'), 1, 6, N'') + nchar(10) + N');'
+        when y.is_assembly_type = 1 then null
+        else N'create type ' + y.path + N' from ' + (select $TYPE from sys.types t where t.user_type_id = y.system_type_id) + case when y.is_nullable = 1 then N' null' else N' not null' end + N';' end,
+        case when y.is_assembly_type = 1 then N'This type is written in an assembly.' end
+    from y cross apply (select y.max_length, y.precision, y.scale) a
+) f order by f.rank, f.ordinal
+"#
+
 fn sqlserver_inside(o: Object) -> bloodql.db.Statement {
+    let other = sqlserver_other(o.kind)
+    if other != "" { return bloodql.db.Statement { sql: std.text.replace(other, "$$TYPE", SQLSERVER_ANY_TYPE), values: [.Some(o.id.clone())] } }
     bloodql.db.Statement {
-        sql: "with $SQLSERVER_ONE$SQLSERVER_INDEX_KEYS$SQLSERVER_COLUMNS$SQLSERVER_INDEXES$SQLSERVER_PIECES$SQLSERVER_FACTS"
+        sql: "with $SQLSERVER_ONE$SQLSERVER_INDEX_KEYS$SQLSERVER_COLUMNS$SQLSERVER_INDEXES$SQLSERVER_PIECES${std.text.replace(std.text.replace(SQLSERVER_FACTS, "$$OWN", sqlserver_size("z.own")), "$$BESIDE", sqlserver_size("z.beside"))}"
         values: sqlserver_values(o)
     }
 }

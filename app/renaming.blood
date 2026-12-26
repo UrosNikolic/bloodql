@@ -45,7 +45,7 @@ priv fn name_noun(kind: bloodql.db.Kind, what: str) -> str {
         }
         .MySql => match what { "view" | "event" => what.clone(), _ => "" }
         .ClickHouse => match what { "view" | "materialized view" => "table", "dictionary" => "dictionary", _ => "" }
-        .SqlServer => if what == "view" { "view" } else { "" }
+        .SqlServer => match what { "view" | "function" | "procedure" | "trigger" | "sequence" | "synonym" => what.clone(), "alias type" | "table type" => "type", _ => "" }
         _ => ""
     }
 }
@@ -58,7 +58,7 @@ fn can_rename_part(kind: bloodql.db.Kind, what: NameWhat, o: bloodql.catalog.Obj
         .Object => can_rename(kind, o)
         .Schema => kind == .Postgres || kind == .ClickHouse
         .Index => kind == .Postgres || (kind == .MySql || kind == .SqlServer) && o.kind == "table"
-        .Rule | .Trigger => kind == .Postgres
+        .Rule | .Trigger => kind == .Postgres || kind == .SqlServer && o.kind == "table"
         .Value => kind == .Postgres && o.kind == "enum"
     }
 }
@@ -74,7 +74,13 @@ fn rename_sql(kind: bloodql.db.Kind, r: Renaming) -> str {
     if kind == .SqlServer {
         let path = r.of.path(kind)
         let name = if to == "" { "…" } else { to.clone() }
-        return if r.what == .Index { bloodql.changes.sql_server_rename("$path.$old", name, "INDEX") } else { bloodql.changes.sql_server_rename(path, name, "OBJECT") }
+        // Rules and triggers have a name in the schema, and not in their table.
+        let beside = "${bloodql.catalog.name_in(kind, bloodql.catalog.sqlserver_schema(r.of.schema))}.$old"
+        return match r.what {
+            .Index => bloodql.changes.sql_server_rename("$path.$old", name, "INDEX")
+            .Rule | .Trigger => bloodql.changes.sql_server_rename(beside, name, "OBJECT")
+            _ => bloodql.changes.sql_server_rename(path, name, if name_noun(kind, r.of.kind) == "type" { "USERDATATYPE" } else { "OBJECT" })
+        }
     }
     match r.what {
         .Schema => if kind == .ClickHouse { "rename database $old to $new" } else { "alter schema $old rename to $new" }
@@ -143,6 +149,17 @@ priv fn uses_name(text: str, one: Sought) -> bool {
 
 priv fn uses_any(text: str, all: [Sought]) -> bool { for one in all { if uses_name(text, one) { return true } }; false }
 
+/// Whether a found text uses one of them. The parts of a SQL Server table begin with a line that says which table it is, for
+/// finding a column. A table with another name keeps its own parts, so that line does not count for the table itself.
+fn row_uses(kind: bloodql.db.Kind, what: str, text: str, all: [Sought]) -> bool {
+    let part = kind == .SqlServer && (what == "default" || what == "rule" || what == "computed column")
+    for one in all {
+        let from = if part && one.column == "" { std.text.find(text, "\n") catch { _ => 0u64 } } else { 0u64 }
+        if uses_name(text[from..text.len()].clone(), one) { return true }
+    }
+    false
+}
+
 /// Asks for the text of everything that mentions one of these names. Each row is a kind, a name and the text.
 fn uses_sql(kind: bloodql.db.Kind, all: [Sought]) -> str {
     let where_text = ""
@@ -161,7 +178,12 @@ fn uses_sql(kind: bloodql.db.Kind, all: [Sought]) -> str {
         .Postgres => "select case c.relkind when 'm' then 'materialized view' else 'view' end as kind, n.nspname || '.' || c.relname as name, pg_catalog.pg_get_viewdef(c.oid) as body from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relkind in ('v', 'm') and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' union all select case p.prokind when 'p' then 'procedure' else 'function' end, n.nspname || '.' || p.proname, p.prosrc from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on n.oid = p.pronamespace where n.nspname <> 'information_schema' and n.nspname !~ '^pg_' and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')"
         .MySql => "select 'view' as kind, concat(table_schema, '.', table_name) as name, view_definition as body from information_schema.views where table_schema not in ('sys', 'mysql', 'information_schema', 'performance_schema') union all select lower(routine_type), concat(routine_schema, '.', routine_name), routine_definition from information_schema.routines where routine_schema not in ('sys', 'mysql') union all select 'trigger', concat(trigger_schema, '.', trigger_name), action_statement from information_schema.triggers where trigger_schema not in ('sys', 'mysql') union all select 'event', concat(event_schema, '.', event_name), event_definition from information_schema.events"
         .ClickHouse => "select if(engine = 'Dictionary', 'dictionary', if(engine = 'MaterializedView', 'materialized view', 'view')) as kind, concat(database, '.', name) as name, create_table_query as body from system.tables where (engine like '%View' or engine = 'Dictionary') and database not in ('system', 'information_schema', 'INFORMATION_SCHEMA')"
-        .SqlServer => "select lower(o.type_desc) as kind, concat(s.name, '.', o.name) as name, m.definition as body from sys.sql_modules m join sys.objects o on o.object_id = m.object_id join sys.schemas s on s.schema_id = o.schema_id where o.is_ms_shipped = 0"
+        .SqlServer => "select case when o.type = 'V' then N'view' when o.type = 'P' then N'procedure' when o.type = 'TR' then N'trigger' when o.type in ('FN', 'IF', 'TF') then N'function' else N'definition' end as kind, concat(s.name, N'.', o.name) as name, m.definition collate database_default as body from sys.sql_modules m join sys.objects o on o.object_id = m.object_id join sys.schemas s on s.schema_id = o.schema_id where o.is_ms_shipped = 0
+            union all select N'trigger', g.name, m.definition collate database_default from sys.triggers g join sys.sql_modules m on m.object_id = g.object_id where g.parent_class = 0
+            union all select N'default', concat(object_schema_name(d.parent_object_id), N'.', object_name(d.parent_object_id), N'.', col_name(d.parent_object_id, d.parent_column_id)), concat(object_name(d.parent_object_id), nchar(10), d.definition) collate database_default from sys.default_constraints d
+            union all select N'rule', concat(object_schema_name(k.parent_object_id), N'.', object_name(k.parent_object_id), N'.', k.name), concat(object_name(k.parent_object_id), nchar(10), k.definition) collate database_default from sys.check_constraints k
+            union all select N'computed column', concat(object_schema_name(c.object_id), N'.', object_name(c.object_id), N'.', c.name), concat(object_name(c.object_id), nchar(10), c.definition) collate database_default from sys.computed_columns c
+            union all select N'synonym', concat(schema_name(y.schema_id), N'.', y.name), y.base_object_name collate database_default from sys.synonyms y"
         _ => "select type as kind, name, sql as body from sqlite_master where type in ('view', 'trigger') and name not like '^_cf^_%' escape '^' and tbl_name not like '^_cf^_%' escape '^'"
     }
     if kind == .SqlServer { "select top (500) kind, name, body from ($from) as used where $where_text order by 1, 2" } else { "select kind, name, body from ($from) as used where $where_text order by 1, 2 limit 500" }
@@ -205,7 +227,7 @@ fn uses_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
     for i in 0..done.rows {
         let kind = bloodql.db.cell(done.handle, i, 0) ?? ""
         let name = bloodql.db.cell(done.handle, i, 1) ?? ""
-        if name == own || !uses_any(std.text.lower(bloodql.db.cell(done.handle, i, 2) ?? ""), s.uses.wants) { continue }
+        if name == own || !row_uses(kind_of(s), kind, std.text.lower(bloodql.db.cell(done.handle, i, 2) ?? ""), s.uses.wants) { continue }
         all.push(UseOf { follows: follows(kind_of(s), kind), kind: move kind, name: move name })
     }
     // What somebody has to look at comes first.

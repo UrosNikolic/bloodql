@@ -600,3 +600,127 @@ test "MSSQL-25 SQL Server says how it runs a statement, measures it and names th
         bloodql.db.Engines.free(all.handle)
     } }
 }
+
+/// One of everything SQL Server can hold, in a schema of its own.
+priv const SQLSERVER_ODD: [str; 18] = [
+    "create schema odd;",
+    "create type odd.money_kind from decimal(12,2) not null;",
+    "create type odd.[id list] as table (id int not null primary key, note nvarchar(40) null default N'<none>', twice as (id*2), check (id > 0), index by_note nonclustered (note desc));",
+    "create sequence odd.numbers as bigint start with 100 increment by 5 minvalue 0 maxvalue 1000000 cycle cache 20;",
+    "create sequence odd.plain_numbers as decimal(10,0);",
+    "create table odd.sales (id int identity primary key, shop int not null default (next value for odd.plain_numbers), total odd.money_kind);",
+    "-- a remark first\ncreate   function [odd].twice (@a int, @b nvarchar(max) = N'x') returns decimal(9,3) with schemabinding as begin return @a * 2 end",
+    "create function odd.shops(@from int) returns table as return (select shop, sum(total) as total from odd.sales where shop >= @from group by shop);",
+    "create proc odd.[add sale] @shop int, @total odd.money_kind = 5, @new int output, @list odd.[id list] readonly as\nbegin\n  set nocount on;\n  insert into odd.sales (shop, total) values (@shop, @total); set @new = scope_identity();\nend",
+    "create procedure odd.secret with encryption as select 1;",
+    "create trigger odd.on_sale on odd.sales after insert, update as begin set nocount on; if 1 = 0 print 'no' end",
+    "disable trigger odd.on_sale on odd.sales;",
+    "create synonym odd.s for odd.sales;",
+    "create synonym odd.nowhere for nothing.here;",
+    "create trigger no_drops on database for drop_table as print 'dropping';",
+    "exec sp_addextendedproperty 'MS_Description', N'Adds one', 'schema', 'odd', 'procedure', 'add sale';",
+    "grant execute on odd.[add sale] to public;",
+    "exec sp_rename 'odd.shops', 'shops_by_id';",
+]
+
+priv const SQLSERVER_ODD_GONE: str = "declare @sql nvarchar(max) = N''; select @sql += N'drop trigger ' + quotename(name) + N' on database;' from sys.triggers where parent_class = 0 and name = 'no_drops'; exec(@sql); set @sql = N'';
+select @sql += N'drop ' + case o.type when 'P' then N'procedure' when 'FN' then N'function' when 'IF' then N'function' when 'SN' then N'synonym' when 'V' then N'view' end + N' ' + quotename(s.name) + N'.' + quotename(o.name) + N';' from sys.objects o join sys.schemas s on s.schema_id = o.schema_id where s.name in ('odd', 'even') and o.type in ('P', 'FN', 'IF', 'SN', 'V'); exec(@sql); set @sql = N'';
+select @sql += N'drop table ' + quotename(s.name) + N'.' + quotename(o.name) + N';' from sys.objects o join sys.schemas s on s.schema_id = o.schema_id where s.name in ('odd', 'even') and o.type = 'U'; exec(@sql); set @sql = N'';
+select @sql += N'drop sequence ' + quotename(s.name) + N'.' + quotename(o.name) + N';' from sys.sequences o join sys.schemas s on s.schema_id = o.schema_id where s.name in ('odd', 'even'); exec(@sql); set @sql = N'';
+select @sql += N'drop type ' + quotename(schema_name(t.schema_id)) + N'.' + quotename(t.name) + N';' from sys.types t where schema_name(t.schema_id) in ('odd', 'even'); exec(@sql);
+if schema_id('odd') is not null exec('drop schema odd'); if schema_id('even') is not null exec('drop schema even')"
+
+/// Everything in a schema, as the sidebar lists it.
+priv fn sqlserver_whole(session: u64, schema: str) -> bloodql.compare.Side needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let side = bloodql.compare.Side { schema: schema.clone() }
+    let list = sqlserver_ok(session, bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.SqlServer)))
+    let has = bloodql.catalog.contents(list.handle, list.rows)
+    bloodql.db.Engines.free(list.handle)
+    for o in has.objects {
+        if o.schema != schema { continue }
+        let got = sqlserver_ok(session, bloodql.catalog.inside_statement(.SqlServer, o, false))
+        side.things.push(bloodql.compare.Thing.of(.SqlServer, o, bloodql.catalog.facts(got.handle, got.rows)))
+        bloodql.db.Engines.free(got.handle)
+    }
+    side
+}
+
+@tag("lab")
+test "MSSQL-26 everything a SQL Server database holds is listed, explained and can be made again" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        // Types and triggers on the database lock a lot, so this has a database to itself.
+        let first = c.open("")
+        let own = sqlserver_run(first, .Plain, [bloodql.db.Statement.of("if db_id('bloodql_odd_test') is null create database bloodql_odd_test")])
+        assert "${own.failure.message}" == ""
+        bloodql.db.Engines.free(own.handle)
+        bloodql.db.Engines.close(first)
+        c.database = "bloodql_odd_test"
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let work: Vec<bloodql.db.Statement> = [bloodql.db.Statement.of(SQLSERVER_ODD_GONE)]
+        for one in SQLSERVER_ODD { work.push(bloodql.db.Statement.of(one)) }
+        work.push(bloodql.db.Statement.of("create schema even"))
+        let made = sqlserver_run(s, .Plain, work)
+        assert "${made.failure.message}" == ""
+        bloodql.db.Engines.free(made.handle)
+        let odd = sqlserver_whole(s, "odd")
+        let seen = ""
+        for t in odd.things { seen.push("${t.object.section}/${t.object.kind} ${t.object.name} ${t.object.detail}\n"); if t.script == "" && t.object.name != "secret" { assert "${t.object.name}" == "has a script" } }
+        assert "$seen" == "Tables/table sales \nFunctions/function shops_by_id (int)\nFunctions/function twice (int, nvarchar)\nProcedures/procedure add sale (int, money_kind, int, id list)\nProcedures/procedure secret ()\nTriggers/trigger on_sale sales\nSequences/sequence numbers \nSequences/sequence plain_numbers \nTypes/table type id list table\nTypes/alias type money_kind decimal\nSynonyms/synonym nowhere [nothing].[here]\nSynonyms/synonym s [odd].[sales]\n"
+        // Before a rename everything that still says the old name is told, in words people use.
+        for (table, column, expected) in [("plain_numbers", "", "default odd.sales.shop\n"), ("sales", "", "function odd.shops_by_id\nprocedure odd.add sale\nsynonym odd.s\ntrigger odd.on_sale\n"), ("id list", "", "procedure odd.add sale\n"), ("sales", "total", "function odd.shops_by_id\nprocedure odd.add sale\n")] {
+            let wants = [Sought { table: table.clone(), column: column.clone() }]
+            let used = sqlserver_ok(s, bloodql.db.Statement.of(uses_sql(.SqlServer, wants)))
+            let said = ""
+            for i in 0..used.rows {
+                let kind = bloodql.db.cell(used.handle, i, 0) ?? ""
+                if row_uses(.SqlServer, kind, std.text.lower(bloodql.db.cell(used.handle, i, 2) ?? ""), wants) { said.push("$kind ${bloodql.db.cell(used.handle, i, 1) ?? ""}\n") }
+            }
+            bloodql.db.Engines.free(used.handle)
+            assert "$table.$column $said" == "$table.$column $expected"
+        }
+        // The same in another schema, made from the scripts alone, has nothing that differs.
+        let found = bloodql.compare.between(.SqlServer, sqlserver_whole(s, "even"), odd)
+        let there = sqlserver_run(s, .Whole, found.work)
+        assert "${there.failure.message}" == ""
+        bloodql.db.Engines.free(there.handle)
+        let left = bloodql.compare.between(.SqlServer, sqlserver_whole(s, "even"), odd)
+        let still = ""
+        for d in left.list { still.push("${d.kind} ${d.name} ${std.text.join(d.lines, "; ")}${std.text.join(d.by_hand, "; ")}\n") }
+        assert "$still" == "procedure secret() Its script could not be read\n"
+        // Everything can be written again as an edit, renamed and deleted.
+        for t in odd.things {
+            if t.object.form == .Table || t.object.name == "secret" || bloodql.objects.dropped(.SqlServer, t.object) == "" { continue }
+            let again = bloodql.objects.edited(.SqlServer, t.object, t.script)
+            if again == "" { assert "${t.object.name}" == "can be edited" }
+            // A type or a function that others are built on cannot be made again while they are there.
+            if std.text.contains(t.object.kind, "type") || t.object.name == "s" { continue }
+            let steps: Vec<bloodql.db.Statement> = []
+            for one in bloodql.editor.statements(again, .SqlServer) { steps.push(bloodql.db.Statement.of(again[one.from..one.to].clone())) }
+            let edit = sqlserver_run(s, .Whole, steps)
+            if edit.failure.message != "" { assert "${t.object.name} ${edit.failure.message} $again" == "" }
+            bloodql.db.Engines.free(edit.handle)
+        }
+        for t in sqlserver_whole(s, "even").things {
+            if t.object.form == .Table { continue }
+            let r = Renaming { connection: "", what: .Object, of: t.object.clone(), old: t.object.name.clone(), name: "new ]name of ${t.object.name}" }
+            assert can_rename(.SqlServer, t.object)
+            let to = sqlserver_run(s, .Whole, [bloodql.db.Statement.of(rename_sql(.SqlServer, r))])
+            // A sequence that a column takes its numbers from keeps its name, and the server says why.
+            if to.failure.message != "" && !(t.object.name == "plain_numbers" && std.text.contains(to.failure.message, "enforced dependencies")) { assert "${t.object.name} ${to.failure.message}" == "" }
+            bloodql.db.Engines.free(to.handle)
+        }
+        let even = sqlserver_whole(s, "even")
+        for t in even.things { if t.object.form != .Table && t.object.name != "plain_numbers" { assert std.text.starts_with(t.object.name, "new ]name of ") } }
+        // What is not in the model goes, in an order the server takes.
+        let none = bloodql.compare.Side { schema: "none" }
+        let gone = sqlserver_run(s, .Whole, bloodql.compare.between(.SqlServer, even, none).work)
+        assert "${gone.failure.message}" == ""
+        bloodql.db.Engines.free(gone.handle)
+        assert sqlserver_whole(s, "even").things.len() == 0
+        let end = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(SQLSERVER_ODD_GONE)])
+        assert "${end.failure.message}" == ""
+        bloodql.db.Engines.free(end.handle)
+    } }
+}

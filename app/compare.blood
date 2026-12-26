@@ -24,7 +24,7 @@ priv fn settled(script: str) -> str {
 pub fn Thing.of(kind: bloodql.db.Kind, o: bloodql.catalog.Object, facts: [bloodql.catalog.Fact]) -> Thing {
     let script = ""
     for f in facts { if f.section == "Definition" { script = f.value.clone() } }
-    if kind == .SqlServer && o.kind == "view" { script = bloodql.objects.sqlserver_view(o, script, false) }
+    if kind == .SqlServer && bloodql.objects.sqlserver_text(o.kind) { script = bloodql.objects.sqlserver_module(o, script, false) }
     Thing { object: o.clone(), facts: facts.to_vec(), script: if kind == .ClickHouse { settled(script) } else { script } }
 }
 
@@ -37,7 +37,7 @@ pub enum State { Added, Gone, Changed }
 /// `lines` say what differs in words, and `by_hand` what no statement here can change.
 pub struct Difference { pub state: State, pub kind: str, pub name: str, pub lines: Vec<str> = [], pub by_hand: Vec<str> = [] }
 
-pub struct Found { pub list: Vec<Difference> = [], pub work: Vec<bloodql.db.Statement> = [], pub mode: bloodql.db.Mode = .Whole }
+pub struct Found { pub list: Vec<Difference> = [], pub work: Vec<bloodql.db.Statement> = [], pub mode: bloodql.db.Mode = .Whole, pub batches: bool = false }
 
 /// One part of a `create table`: a column, a key, an index or a rule.
 priv struct Part { group: str, name: str, text: str }
@@ -609,7 +609,7 @@ priv fn spot(all: [str], one: str) -> Option<u64> {
 }
 
 /// Views, functions, types and the like. The model's script takes the place of what is there.
-priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, longer: bool, to: str, mut steps: Steps) -> Difference {
+priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, longer: bool, to: str, late: bool, mut steps: Steps) -> Difference {
     let what: view str = mine.object.kind
     if mine.script == "" || will == "" { return Difference { state: .Changed, kind: mine.object.kind.clone(), name: called(mine.object), by_hand: ["Its script could not be read, so it was left alone"] } }
     let d = Difference { state: .Changed, kind: mine.object.kind.clone(), name: called(mine.object), lines: ["Another definition"] }
@@ -633,9 +633,29 @@ priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, longer: boo
         if what == "view" || what == "materialized view" { steps.no_views.push(Made { name: mine.object.name.clone(), uses: mine.script.clone(), text: drop }); steps.views.push(as_is(mine.object.name, will)); steps.moved.push(mine.object.name.clone()) } else { steps.kinds.push(drop); steps.kinds.push(will.clone()) }
     } else {
         let next = bloodql.objects.edited(kind, own, will)
-        if next == "" || what == "materialized view" { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" { steps.views.push(as_is(mine.object.name, next)) } else { steps.kinds.push(next) }
+        // SQL Server never changes the type or the start of a sequence, and a type not at all.
+        let stays = kind == .SqlServer && (what == "sequence" && tight(sequence_head(mine.script)) != tight(sequence_head(bare(will, to))) || std.text.ends_with(what, "type"))
+        if next == "" || stays || what == "materialized view" { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" || late && kind == .SqlServer { steps.views.push(as_is(mine.object.name, next)) } else { steps.kinds.push(next) }
     }
     d
+}
+
+/// Whether two scripts say the same, apart from the schema they are in.
+priv fn alike(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: str, to: str) -> bool {
+    if kind != .SqlServer { return tight(bare(mine.script, to)) == tight(bare(model.script, from)) }
+    let own = "${bloodql.catalog.name_in(kind, bloodql.catalog.sqlserver_schema(to))}."
+    let was = moved(mine.script, bloodql.catalog.sqlserver_schema(to), own)
+    let will = moved(model.script, bloodql.catalog.sqlserver_schema(from), own)
+    ended(tight(was)) == ended(tight(will))
+}
+
+priv fn ended(text: str) -> str { let out = text.clone(); while std.text.ends_with(out, ";") { out = std.text.trim(out[0..out.len() - 1]).clone() }; out }
+
+/// What a sequence of SQL Server counts in and where it begins.
+priv fn sequence_head(script: str) -> str {
+    let from = std.text.find(script, " as ") catch { _ => return "" }
+    let to = std.text.find(script, "increment by") catch { _ => return "" }
+    if to > from { script[from..to].clone() } else { "" }
 }
 
 /// Whether a sequence only counts for a numbered column, and comes and goes with it.
@@ -729,6 +749,15 @@ pub fn counts(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool {
 
 priv fn like_table(o: bloodql.catalog.Object) -> bool { o.kind == "table" || o.kind == "partitioned table" || o.kind == "partition" }
 
+/// Whether it comes after the tables, because it reads them. SQL Server looks for a table while it makes a function, while
+/// other databases only look once it runs. A function that a table needs itself has to come before it.
+priv fn after_tables(kind: bloodql.db.Kind, o: bloodql.catalog.Object, side: Side) -> bool {
+    if o.kind == "view" || o.kind == "materialized view" || o.kind == "trigger" { return true }
+    if kind != .SqlServer || !(o.kind == "function" || o.kind == "procedure" || o.kind == "synonym") { return false }
+    if o.kind == "function" { for t in side.things { if like_table(t.object) && mentions(t.script, o.name) { return false } } }
+    true
+}
+
 /// Several functions can have one name, so what they take belongs to it.
 priv fn called(o: bloodql.catalog.Object) -> str { if std.text.starts_with(o.detail, "(") { "${o.name}${o.detail}" } else { o.name.clone() } }
 
@@ -742,7 +771,7 @@ priv fn made(kind: bloodql.db.Kind, t: Thing, from: str, to: str) -> str {
         let own = t.object.clone()
         own.schema = bloodql.catalog.sqlserver_schema(to)
         let text = if from == to { t.script.clone() } else { moved(t.script, bloodql.catalog.sqlserver_schema(from), "${bloodql.catalog.name_in(kind, own.schema)}.") }
-        if own.kind == "view" { return bloodql.objects.sqlserver_view(own, text, false) }
+        if bloodql.objects.sqlserver_text(own.kind) { return bloodql.objects.sqlserver_module(own, text, false) }
         return text
     }
     let text = if from == to { t.script.clone() } else if kind == .ClickHouse { moved(t.script, from, "${bloodql.catalog.name_in(kind, to)}.") } else { bare(t.script, from) }
@@ -826,7 +855,7 @@ pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: b
             base.push(Made { name: name.clone(), uses: script.clone(), text: unlinked(kind, script) })
             for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { out.links.push((name.clone(), "alter table $table add ${p.text}")) } }
             for one in tail(kind, script) { out.last.push((name.clone(), one.clone())) }
-        } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { if all { views.push(as_is(name, script)) } } else { kinds.push(as_is(name, script)) }
+        } else if after_tables(kind, t.object, model) { if all { views.push(as_is(name, script)) } } else { kinds.push(as_is(name, script)) }
     }
     // A type may need another one, so this goes on until nothing new is needed.
     let needed: Vec<bool> = []
@@ -868,7 +897,7 @@ pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: b
 
 /// What has to change in `mine` to match `model`. Nothing runs here.
 pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
-    let out = Found { mode: if kind == .Postgres || kind == .SqlServer { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain } }
+    let out = Found { mode: if kind == .Postgres || kind == .SqlServer { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain }, batches: kind == .SqlServer }
     let steps = Steps {}
     let from = model.schema.clone()
     let to = mine.schema.clone()
@@ -889,14 +918,15 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
                 for one in tail(kind, script) {
                     if kind == .SqlServer { steps.indexes.push(one.clone()) } else { steps.last.push(one.clone()) }
                 }
-            } else if t.object.kind == "view" || t.object.kind == "materialized view" || t.object.kind == "trigger" { steps.views.push(as_is(t.object.name, script)) } else { steps.kinds.push(script) }
+            } else if after_tables(kind, t.object, model) { steps.views.push(as_is(t.object.name, script)) } else { steps.kinds.push(script) }
             out.list.push(Difference { state: .Added, kind: t.object.kind.clone(), name: called(t.object) })
             continue
         }
         let old: view Thing = mine.things[i]
-        let d = if like_table(t.object) { tables_differ(kind, old, t, from, to, mut steps) } else if tight(bare(old.script, to)) != tight(bare(t.script, from)) { others_differ(kind, old, made(kind, t, from, to), extends(old, t, from, to), to, mut steps) } else { continue }
+        let d = if like_table(t.object) { tables_differ(kind, old, t, from, to, mut steps) } else if !alike(kind, old, t, from, to) { others_differ(kind, old, made(kind, t, from, to), extends(old, t, from, to), to, after_tables(kind, t.object, model), mut steps) } else { continue }
         if d.lines.len() > 0 || d.by_hand.len() > 0 { out.list.push(move d) }
     }
+    let last_gone: Vec<str> = []
     for k in 0..mine.things.len() {
         // What was made last goes first, because it may use what was there before.
         let t: view Thing = mine.things[mine.things.len() - 1 - k]
@@ -913,10 +943,14 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
             let own = t.object.clone()
             own.schema = to.clone()
             let drop = bloodql.objects.dropped(kind, own)
-            if drop == "" { d.by_hand.push("This cannot be deleted here") } else if t.object.kind == "view" || t.object.kind == "materialized view" { steps.no_views.push(Made { name: own.name.clone(), uses: t.script.clone(), text: drop }) } else if t.object.kind == "trigger" { steps.undo.push(drop) } else { steps.gone.push(drop) }
+            if drop == "" { d.by_hand.push("This cannot be deleted here") } else if kind == .SqlServer && t.object.kind != "view" && t.object.kind != "trigger" {
+                // What reads tables goes before them, and what tables are built on goes after.
+                if after_tables(kind, t.object, mine) { steps.no_views.push(Made { name: own.name.clone(), uses: t.script.clone(), text: drop }) } else { last_gone.push(drop) }
+            } else if t.object.kind == "view" || t.object.kind == "materialized view" { steps.no_views.push(Made { name: own.name.clone(), uses: t.script.clone(), text: drop }) } else if t.object.kind == "trigger" { steps.undo.push(drop) } else { steps.gone.push(drop) }
         }
         out.list.push(move d)
     }
+    for one in last_gone { steps.gone.push(one.clone()) }
     if kind == .Postgres { set_aside(mine, model, mut steps, mut out.list) }
     // Views go in the opposite order of how they are made, and before everything else.
     let first: Vec<str> = []
@@ -950,7 +984,9 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
 /// A MySQL routine or SQL Server view stays in its own batch.
 priv fn split(kind: bloodql.db.Kind, text: str) -> Vec<str> {
     let out: Vec<str> = []
-    if kind == .MySql || kind == .SqlServer {
+    // A procedure of SQL Server keeps its last semicolon, because a merge does not run without one.
+    if kind == .SqlServer { out.push(std.text.trim(text).clone()); return out }
+    if kind == .MySql {
         let end = std.text.trim(text).clone()
         out.push(if end.ends_with(";") { end[0..end.len() - 1].clone() } else { end })
         return out
@@ -962,6 +998,10 @@ priv fn split(kind: bloodql.db.Kind, text: str) -> Vec<str> {
 /// The statements as one text to read or keep.
 pub fn Found.script(f: Found) -> str {
     let out = ""
-    for one in f.work { out.push("${one.sql};\n\n") }
+    for one in f.work {
+        let end = if std.text.ends_with(one.sql, ";") { "" } else { ";" }
+        // SQL Server takes a procedure or a view only as the first of its batch, and all that follows would belong to it.
+        out.push(if f.batches { "${one.sql}$end\nGO\n\n" } else { "${one.sql}$end\n\n" })
+    }
     std.text.trim(out).clone()
 }

@@ -22,7 +22,7 @@ If a row was changed in the meantime, the save stops and shows both versions. Yo
 
 ## Undo
 
-Until you save, `{undo}` takes back one change after the other, and `{redo}` does it again. Deleting ten rows at once is one change.
+Until you save, `{undo}` takes back one change after the other, and `{redo}` does it again. Deleting ten rows at once is one change. Changes to tables go back the same way.
 
 ## When a table cannot be edited
 

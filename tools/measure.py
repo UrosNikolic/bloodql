@@ -8445,6 +8445,53 @@ def place_kept(display, mouse, system, env):
         h.close()
 
 
+def shape_back(display, mouse, system, env):
+    """Ctrl Z takes back what waits for a table too, in the order in which rows and tables were changed."""
+    h = Hands(display, mouse, "window_shape_back_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.5))
+    back, again = (lambda: keys("-M", "ctrl", "-k", "z", "-m", "ctrl")), (lambda: keys("-M", "ctrl", "-M", "shift", "-k", "z", "-m", "shift", "-m", "ctrl"))
+    try:
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40), w int, constraint one_v unique (v))")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one', 1), (2, 'two', 2)")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                count = lambda: next((int(n["name"].split()[1]) for n in h.tree() if re.match(r"Review \d+ ", n["name"] or "")), 0)
+                h.type_at(500, 143, "mine")
+                row = count()
+                h.press("Structure")
+                h.sees("one_v")
+                drops = [n for n in h.tree() if n["role"] == "button" and n["name"] == "Delete" and n["box"] and n["box"][1] > 200]
+                h.ear.ask("press", drops[-1]["key"])
+                time.sleep(0.4)
+                both = count()
+                h.look("shape-gone")
+                back()
+                h.look("shape-back")
+                told = h.sees("Took back 1 change to notes", 3)
+                one = count()
+                again()
+                two = count()
+                back()
+                back()
+                none = count()
+                confirm("EDIT-16", f"A change to a table goes back and forth, and then the row before it on {engine}", (row, both, one, two, none) == (1, 2, 1, 2, 0) and told, (row, both, one, two, none, told))
+                again()
+                again()
+                h.press("Schema")
+                time.sleep(1)
+                back()
+                h.look("shape-diagram")
+                confirm("EDIT-16", f"It works from the diagram as well on {engine}", count() == 1, count())
+                confirm("EDIT-16", f"The app is still there on {engine}", run.alive())
+            h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -11601,6 +11648,7 @@ def main():
         (None, file_swapped),
         (None, agent_rule),
         (None, place_kept),
+        (None, shape_back),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),

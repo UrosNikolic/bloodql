@@ -1,52 +1,58 @@
 /// Going back through the edits that wait, one step after the other, and forth again.
 namespace bloodql
 
-/// What one thing that somebody did changed about the waiting edits. From `at` on, `gone` stood there before and `came` after it.
-pub struct Trace { pub connection: str, pub at: u64, pub gone: Vec<bloodql.edits.Edit> = [], pub came: Vec<bloodql.edits.Edit> = [] }
+/// How a list differs from what it was. From `at` on, `gone` stood there before and `came` after it.
+pub struct Swap<T> { pub at: u64 = 0, pub gone: Vec<T> = [], pub came: Vec<T> = [] }
+
+/// What one thing that somebody did changed about the waiting edits of rows, and of tables.
+pub struct Trace { pub connection: str, pub rows: Swap<bloodql.edits.Edit>, pub shapes: Swap<bloodql.changes.Change> }
 
 /// How many steps are kept, and how many edits in all of them together.
 priv const STEPS: u64 = 200
 priv const HELD_EDITS: u64 = 40_000
 
 /// The difference between two lists that have the same beginning and the same end.
-fn trace_of(connection: str, was: [bloodql.edits.Edit], now: [bloodql.edits.Edit]) -> Option<Trace> {
+fn swap_of<T: Eq + Clone>(was: [T], now: [T]) -> Swap<T> {
     let least = std.num.min<u64>(was.len, now.len)
     let at = 0u64
     while at < least && was[at] == now[at] { at += 1 }
     let end = 0u64
     while end < least - at && was[was.len - 1 - end] == now[now.len - 1 - end] { end += 1 }
-    let one = Trace { connection: connection.clone(), at }
+    let one: Swap<T> = Swap { at }
     for i in at..was.len - end { one.gone.push(was[i].clone()) }
     for i in at..now.len - end { one.came.push(now[i].clone()) }
-    if one.gone.len() == 0 && one.came.len() == 0 { .None } else { .Some(move one) }
+    one
 }
 
-/// The list with that step undone, or done again. Nothing when it is not what the step left behind.
-fn traced(all: [bloodql.edits.Edit], one: Trace, forth: bool) -> Option<Vec<bloodql.edits.Edit>> {
+/// The list with that undone, or done again. Nothing when it is not what was left behind.
+fn swapped<T: Eq + Clone>(all: [T], one: Swap<T>, forth: bool) -> Option<Vec<T>> {
     let (from, to) = if forth { (one.gone.clone(), one.came.clone()) } else { (one.came.clone(), one.gone.clone()) }
     if one.at + from.len() > all.len { return .None }
     for i in 0..from.len() { if all[one.at + i] != from[i] { return .None } }
-    let out: Vec<bloodql.edits.Edit> = []
+    let out: Vec<T> = []
     for i in 0..one.at { out.push(all[i].clone()) }
     for e in to { out.push(e.clone()) }
     for i in one.at + from.len()..all.len { out.push(all[i].clone()) }
     .Some(move out)
 }
 
+priv fn weight(one: Trace) -> u64 { one.rows.gone.len() + one.rows.came.len() + one.shapes.gone.len() + one.shapes.came.len() }
+
 /// Remembers the edits as they are, before the first thing a message changes about them.
-fn trace_from(mut s: State) { if s.trace_was is .None { s.trace_was = .Some(s.edits.clone()) } }
+fn trace_from(mut s: State) { if s.trace_was is .None { s.trace_was = .Some((s.edits.clone(), s.changes.clone())) } }
 
 /// Keeps what the message that just ended changed as one step.
 fn trace_end(mut s: State) {
-    let .Some(was) = s.trace_was.take() else { return }
-    let .Some(one) = trace_of(connection_id(s), was, s.edits) else { return }
+    let .Some((rows, shapes)) = s.trace_was.take() else { return }
+    let one = Trace { connection: connection_id(s), rows: swap_of(rows, s.edits), shapes: swap_of(shapes, s.changes) }
+    if weight(one) == 0 { return }
     s.traces.push(move one)
     s.untraced = []
     s.trace_mark = s.undone_count
     let held = 0u64
     let from = s.traces.len()
     while from > 0 {
-        held += s.traces[from - 1].gone.len() + s.traces[from - 1].came.len()
+        held += weight(s.traces[from - 1])
         // The newest one stays, however large it is.
         if s.traces.len() - from >= STEPS || held > HELD_EDITS && from < s.traces.len() { break }
         from -= 1
@@ -78,18 +84,22 @@ fn retrace(mut s: State, forth: bool) needs { bloodql.db.Engines, std.sys.Fs } {
     if saving(s) { tell(mut s, "These changes are being saved"); return }
     let n = if forth { s.untraced.len() } else { s.traces.len() }
     if n == 0 || (if forth { s.untraced[n - 1].connection != connection_id(s) } else { s.traces[n - 1].connection != connection_id(s) }) {
-        tell(mut s, if forth { "There is nothing to do again" } else if mine(s).len() > 0 { "These edits are from before. Take them back in the review" } else { "There is nothing to take back" })
+        tell(mut s, if forth { "There is nothing to do again" } else if waiting(s) > 0 { "These edits are from before. Take them back in the review" } else { "There is nothing to take back" })
         return
     }
     let one = if forth { s.untraced[n - 1].clone() } else { s.traces[n - 1].clone() }
-    let .Some(next) = traced(s.edits, one, forth) else {
+    let rows = swapped(s.edits, one.rows, forth)
+    let shapes = swapped(s.changes, one.shapes, forth)
+    let both: Option<(Vec<bloodql.edits.Edit>, Vec<bloodql.changes.Change>)> = if rows is .Some(a) && shapes is .Some(b) { .Some((a.clone(), b.clone())) } else { .None }
+    let .Some((next, tables)) = both else {
         trace_forget(mut s)
         tell(mut s, "The edits have changed since. Take them back in the review")
         return
     }
     if s.undone is .Some(u) { if u.edits is .Some(_) { s.undone = .None } }
     let same = adds(s)
-    s.edits = move next
+    s.edits = next.clone()
+    s.changes = tables.clone()
     s.save_problem = ""
     s.note = ""
     if forth { let _ = s.untraced.pop() catch { _ => return }; s.traces.push(one.clone()) } else { let _ = s.traces.pop() catch { _ => return }; s.untraced.push(one.clone()) }
@@ -97,16 +107,23 @@ fn retrace(mut s: State, forth: bool) needs { bloodql.db.Engines, std.sys.Fs } {
     // The cells stay selected, unless rows came or went with it.
     if adds(s) != same { s.span = .None; s.span_said = "" }
     if s.selected >= total(s) { s.selected = if total(s) > 0 { total(s) - 1 } else { 0 } }
+    if waiting(s) == 0 { s.review = false }
     show_trace(mut s, one, forth)
 }
 
 /// Goes to the row that changed. When it is not among those on screen, a message says what happened.
 priv fn show_trace(mut s: State, one: Trace, forth: bool) needs { bloodql.db.Engines } {
+    if one.shapes.gone.len() + one.shapes.came.len() > 0 {
+        let of = if one.shapes.gone.len() > 0 { one.shapes.gone[0].clone() } else { one.shapes.came[0].clone() }
+        let count = how_many(std.num.max<u64>(one.shapes.gone.len(), one.shapes.came.len()), "change", "changes")
+        tell(mut s, if forth { "Did $count to ${of.table} again" } else { "Took back $count to ${of.table}" })
+        return
+    }
     let path = open_path(s)
     let table = ""
     let n = 0u64
     let first: Option<Vec<bloodql.edits.Part>> = .None
-    for list in [one.gone.clone(), one.came.clone()] {
+    for list in [one.rows.gone.clone(), one.rows.came.clone()] {
         n = std.num.max<u64>(n, list.len())
         for e in list {
             if table == "" { table = e.table.clone() }
@@ -138,13 +155,14 @@ priv fn one_edit(id: str, to: str) -> bloodql.edits.Edit {
 test "EDIT-14 a step is only what changed, and goes back and forth" {
     let was = [one_edit("1", "a"), one_edit("2", "b"), one_edit("3", "c")]
     let now = [one_edit("1", "a"), one_edit("2", "z"), one_edit("9", "n"), one_edit("3", "c")]
-    let one = trace_of("a", was, now) ?? Trace { connection: "", at: 9 }
+    let one = swap_of(was, now)
     assert one.at == 1 && one.gone.len() == 1 && one.came.len() == 2
-    assert (traced(now, one, false) ?? []) == was && (traced(was, one, true) ?? []) == now
+    assert (swapped(now, one, false) ?? []) == was && (swapped(was, one, true) ?? []) == now
     // On anything else it changes nothing.
-    assert traced(was, one, false) is .None && traced([], one, true) is .None
-    assert trace_of("a", was, was) is .None
+    assert swapped(was, one, false) is .None && swapped([], one, true) is .None
+    let same = swap_of(was, was)
+    assert same.gone.len() == 0 && same.came.len() == 0
     let none: Vec<bloodql.edits.Edit> = []
-    let all = trace_of("a", none, was) ?? Trace { connection: "", at: 9 }
-    assert all.at == 0 && all.came.len() == 3 && (traced(was, all, false) ?? [one_edit("1", "a")]).len() == 0
+    let all = swap_of(none, was)
+    assert all.at == 0 && all.came.len() == 3 && (swapped(was, all, false) ?? [one_edit("1", "a")]).len() == 0
 }

@@ -5453,10 +5453,10 @@ def dressing(display, mouse, system, env):
         mouse.click(33, 860)
         time.sleep(0.6)
         picture("theme-page")
-        mouse.click(618, 203)
+        mouse.click(650, 227)
         time.sleep(0.4)
         picture("theme-here")
-        mouse.click(869, 275)
+        mouse.click(869, 290)
         time.sleep(0.4)
         picture("theme-chosen")
         display.keys("Escape")
@@ -7863,10 +7863,10 @@ def own_shortcuts(display, mouse, system, env):
 
     def choose(name):
         """The first command that is called so."""
-        mouse.click(800, 164)
+        mouse.click(800, 180)
         ctrl("a")
         keys(name)
-        mouse.click(700, 238)
+        mouse.click(700, 254)
         time.sleep(0.4)
 
     with Run(display, "--empty") as run:
@@ -7887,10 +7887,10 @@ def own_shortcuts(display, mouse, system, env):
         confirm("SHORTCUT-04", "Use it here takes them from the other", sorted(chosen()) == ["agents = Ctrl Alt G", "explain = none", "new_window = F7", "reload = Ctrl E"], chosen())
         full = chosen()
         look("shortcuts-page")
-        mouse.click(800, 164)
+        mouse.click(800, 180)
         ctrl("a")
         keys("-k", "BackSpace")
-        mouse.click(1060, 164)
+        mouse.click(1060, 180)
         time.sleep(0.5)
         confirm("SHORTCUT-05", "Usual shortcuts brings all of them back", chosen() == [], chosen())
         look("shortcuts-usual")

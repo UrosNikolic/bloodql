@@ -8571,6 +8571,41 @@ def comparing_in_the_diagram(display, mouse, system, env):
         confirm("AGENT-23", "A day before the first version is refused with the day to start from", not odd[0] and "on." in odd[1], str(odd))
 
 
+def no_keyring(display, mouse, system, env):
+    """A database is added by its link on a computer that has nothing for the keyring, and on one whose keyring says no."""
+    home = display.env["BLOODQL_HOME"]
+    for name, has in (("without", False), ("refused", True)):
+        tools = os.path.join(display.folder, f"tools-{name}")
+        os.makedirs(tools)
+        # Everything there is, except for the one program.
+        for folder in ("/usr/bin", "/usr/local/bin"):
+            for one in os.listdir(folder) if os.path.isdir(folder) else ():
+                if one != "secret-tool" and not os.path.exists(f"{tools}/{one}"):
+                    os.symlink(f"{folder}/{one}", f"{tools}/{one}")
+        if has:
+            with open(f"{tools}/secret-tool", "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(f"{tools}/secret-tool", 0o755)
+        shutil.rmtree(home, ignore_errors=True)
+        os.makedirs(home)
+        app = subprocess.Popen([APP], env=dict(display.env, PATH=tools), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(1.0)
+            mouse.click(872, 537)
+            time.sleep(0.5)
+            subprocess.run(["wtype", "-s", "150", "--", "postgres://postgres:lab-only@127.0.0.1:56419/roastery?sslmode=disable"], env=display.env, check=True)
+            time.sleep(0.3)
+            subprocess.run(["wtype", "-s", "100", "-k", "Return"], env=display.env, check=True)
+            time.sleep(1.6)
+            shot = display.picture()
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"keyring-{name}.png")], env=display.env)
+            confirm("RING-06", f"It says so when the password is not kept, {name}", len(set(shot.area(440, 806, 1000, 846))) > 12)
+        finally:
+            app.kill()
+            app.wait()
+
+
 def bar_over_tables(display, mouse, system, env):
     """The bar over selected tables stands on one line with all of its words, however narrow the diagram is."""
     import reader
@@ -9896,6 +9931,7 @@ def main():
         (None, drawing_changes),
         (None, marking_diagrams),
         (None, bar_over_tables),
+        (None, no_keyring),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

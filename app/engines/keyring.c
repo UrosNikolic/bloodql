@@ -3,6 +3,7 @@
 #include "begin.h"
 #include "engine.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -157,6 +158,27 @@ bool keyring_save(const char *id, const char *password) {
 }
 #endif
 
+// Nobody waits for a password to be saved, so what went wrong is kept here until the window asks.
+static _Atomic uint32_t lost;
+
+// 1 when there is no program that reaches the keyring, and 2 when the keyring said no. It is told once.
+uint32_t bql_ring_lost(void) { return atomic_exchange(&lost, 0); }
+
+static void not_kept(Result *r) {
+    result_fail(r, BQL_ERROR, "The system keyring did not take the password.");
+#ifdef __APPLE__
+    atomic_store(&lost, 2);
+#else
+    const char *args[] = { "secret-tool", "--version", NULL };
+    char *said = NULL;
+    int code = run_program(args, NULL, &said);
+    free(said);
+    // Older ones do not know that word, but they are there and say so.
+    atomic_store(&lost, code < 0 || code == 127 ? 1 : 2);
+#endif
+    session_wake();
+}
+
 // The keyring may ask the person to unlock it, so it is used through a session like a database.
 static bool ring_open(Session *s, Result *r) {
     (void)r;
@@ -180,7 +202,7 @@ static void ring_run(Session *s, Request *q, Result *r) {
     if (!strcmp(st->sql, "copy")) {
         // Another connection to the same server gets the same password. Without one there is nothing to do.
         char *kept = st->params ? keyring_read(st->values[0]) : NULL;
-        if (kept && *kept && !keyring_save(s->target, kept)) result_fail(r, BQL_ERROR, "The system keyring did not take the password.");
+        if (kept && *kept && !keyring_save(s->target, kept)) not_kept(r);
         secret_wipe(kept);
         // So do the SSH server, the proxy and the client key on the way there.
         static const char *const marks[] = { "#ssh", "#proxy", "#key" };
@@ -194,8 +216,8 @@ static void ring_run(Session *s, Request *q, Result *r) {
         }
         return;
     }
-    bool ok = strcmp(st->sql, "save") == 0 ? st->params && keyring_save(s->target, st->values[0]) : keyring_delete(s->target);
-    if (!ok) result_fail(r, BQL_ERROR, "The system keyring did not take the password.");
+    if (strcmp(st->sql, "save") == 0) { if (!st->params || !keyring_save(s->target, st->values[0])) not_kept(r); }
+    else if (!keyring_delete(s->target)) result_fail(r, BQL_ERROR, "The system keyring did not take the password away.");
 }
 
 static void ring_close(Session *s) { s->conn = NULL; }

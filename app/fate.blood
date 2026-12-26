@@ -1,0 +1,99 @@
+namespace bloodql
+
+// What became of a save whose answer never came. The connection broke after the server was asked to keep the changes, so
+// they may be there or not. Postgres knows by the number of the transaction. Everywhere else the rows themselves are looked at.
+
+pub struct Fate {
+    pub ticket: u64 = 0
+    /// Asks again in a moment, because the server is not back yet or not done yet.
+    pub again: bool = false
+    /// The number of the transaction, or 0 when only the rows can tell.
+    pub xid: u64 = 0
+    /// What the server called the session that broke.
+    pub old: u64 = 0
+    /// The edits in doubt, and how many were saved for sure.
+    pub doubt: Vec<u64> = []
+    pub saved: u64 = 0
+}
+
+const FATE_TEXT: str = "The connection was lost while saving. Whether the changes arrived is looked up as soon as the database answers."
+
+/// So many rows tell enough, since the others share their fate.
+priv const FATE_ROWS: u64 = 40
+
+fn fate_begin(mut s: State, doubt: [u64], saved: u64) needs { bloodql.db.Engines } {
+    let list: Vec<u64> = []
+    if doubt.len > 0 { for i in doubt { list.push(i) } } else { for i in mine(s) { list.push(i) } }
+    s.fate = .Some(Fate { xid: bloodql.db.Engines.seen(s.session, 5), old: bloodql.db.Engines.seen(s.session, 3), doubt: list, saved })
+    s.save_problem = ""
+    fate_ask(mut s)
+}
+
+fn fate_ask(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(known) = s.fate else { return }
+    let f = known.clone()
+    let kind = kind_of(s)
+    let edits: Vec<bloodql.edits.Edit> = []
+    for i in f.doubt { if i < s.edits.len() && edits.len() < FATE_ROWS { edits.push(s.edits[i].clone()) } }
+    let work = if f.xid != 0 { bloodql.db.Statement.ours("select txid_status(${f.xid})") } else { bloodql.edits.traces(edits, kind, f.old) }
+    s.tickets += 1
+    f.ticket = s.tickets
+    f.again = !bloodql.db.run(s.session, f.ticket, .Read, 100, [work])
+    s.fate = .Some(f)
+}
+
+fn fate_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(known) = s.fate else { return false }
+    if done.ticket != known.ticket || done.session != s.session { return false }
+    let f = known.clone()
+    if done.status == .Lost { f.again = true; s.fate = .Some(f); return true }
+    if done.status != .Ok {
+        // A server that took over from another one does not know the number. The rows still tell.
+        if f.xid != 0 && f.doubt.len() > 0 { f.xid = 0; s.fate = .Some(f); fate_ask(mut s); return true }
+        s.fate = .None
+        s.saving_shape = false
+        s.save_problem = "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
+        return true
+    }
+    let marks: Vec<bloodql.edits.Trace> = []
+    if f.xid != 0 {
+        match bloodql.db.cell(done.handle, 0, 0) ?? "" {
+            "committed" => marks.push(.There)
+            "aborted" => marks.push(.Missing)
+            "in progress" => { f.again = true; s.fate = .Some(f); return true }
+            _ => marks.push(.Unclear)
+        }
+    } else {
+        for y in 0..done.rows {
+            let (a, b) = (bloodql.db.cell(done.handle, y, 1) ?? "0", bloodql.db.cell(done.handle, y, 2) ?? "0")
+            // The first line is about the old session, which may still be at work.
+            if y == 0 { if a != "0" { f.again = true; s.fate = .Some(f); return true }; continue }
+            if y - 1 >= f.doubt.len() || f.doubt[y - 1] >= s.edits.len() { continue }
+            marks.push(bloodql.edits.trace(s.edits[f.doubt[y - 1]].act, a != "0", b != "0"))
+        }
+    }
+    s.fate = .None
+    // Whoever closed the review in the meantime has to hear about this.
+    s.review = true
+    let what = bloodql.edits.verdict(marks)
+    match what {
+        .There => {
+            if f.doubt.len() < mine(s).len() {
+                // Those after it were never sent.
+                for k in 0..f.doubt.len() { let _ = s.edits.remove(f.doubt[f.doubt.len() - 1 - k]) catch { _ => continue } }
+                s.save_problem = lost_whole(f.saved + f.doubt.len())
+                if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
+                return true
+            }
+            // Exactly what happens when the answer comes in time.
+            saved(mut s, done)
+            tell(mut s, "The connection was lost for a moment, but everything was saved")
+        }
+        .Missing => { s.saving_shape = false; s.save_problem = lost_whole(f.saved) }
+        .Unclear => {
+            s.saving_shape = false
+            s.save_problem = "The connection was lost while saving, and the rows do not tell whether the changes arrived. Reload the table before you save again."
+        }
+    }
+    true
+}

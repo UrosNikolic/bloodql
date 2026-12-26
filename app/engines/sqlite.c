@@ -276,6 +276,7 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
         fresh = true;
     }
     bool was = s->open;
+    if (!(q->flags & BQL_READ_ONLY)) s->stage = 2;
     attempt(s, q, r);
     // Another file at the path is opened the next time.
     bool elsewhere = r->code && atoi(r->code) == SQLITE_READONLY_DBMOVED;

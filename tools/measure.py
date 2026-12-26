@@ -8200,32 +8200,64 @@ def slow_filter(display, mouse, system, env):
         ear.close()
 
 
-def save_waits(display, mouse, system, env):
-    """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved. On Postgres and MySQL, and with a deadlock."""
-    sys.path.insert(0, os.path.join(ROOT, "tools"))
-    import lab, reader
+class Hands:
+    """Works in the window by the names of what is on screen, with a lab server behind it."""
 
-    base = "window_waits_test"
-    home = display.env["BLOODQL_HOME"]
-    os.makedirs(home, exist_ok=True)
-    tools = os.path.join(display.folder, "tools")
-    os.makedirs(tools)
-    with open(f"{tools}/secret-tool", "w") as f:
-        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
-    os.chmod(f"{tools}/secret-tool", 0o755)
-    display.env["PATH"] = f"{tools}:{display.env['PATH']}"
-    with open(os.path.join(home, "settings.toml"), "w") as f:
-        f.write('updates = "off"\n')
-    ear = reader.Reader(display)
+    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root")}
 
-    def tree():
-        got = ear.ask("tree")
+    def __init__(self, display, mouse, base):
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+        import lab, reader
+
+        self.lab, self.display, self.mouse, self.base = lab, display, mouse, base
+        self.home = display.env["BLOODQL_HOME"]
+        os.makedirs(self.home, exist_ok=True)
+        tools = os.path.join(display.folder, "tools")
+        os.makedirs(tools)
+        with open(f"{tools}/secret-tool", "w") as f:
+            f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+        os.chmod(f"{tools}/secret-tool", 0o755)
+        display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+        with open(os.path.join(self.home, "settings.toml"), "w") as f:
+            f.write('updates = "off"\n')
+        self.ear = reader.Reader(display)
+
+    def close(self):
+        self.ear.close()
+
+    def start(self, engine, port=None):
+        """An empty database of our own, and a connection to it."""
+        self.engine, (self.server, home, self.user) = engine, self.SERVERS[engine]
+        if engine == "mysql":
+            self.sql(f"drop database if exists {self.base}; create database {self.base}")
+        else:
+            self.lab.psql(self.server, "-qc", f"drop database if exists {self.base} with (force)", database="postgres")
+            self.lab.psql(self.server, "-qc", f"create database {self.base}", database="postgres")
+        with open(os.path.join(self.home, "connections.toml"), "w") as f:
+            f.write(f'[[connection]]\nid = "{self.server}"\nname = "Hands"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port or home}"\ndatabase = "{self.base}"\nuser = "{self.user}"\nencryption = "off"\n')
+
+    def end(self):
+        if self.engine == "mysql":
+            self.sql(f"drop database {self.base}")
+        else:
+            self.lab.psql(self.server, "-qc", f"drop database if exists {self.base} with (force)", database="postgres")
+
+    def sql(self, text):
+        if self.engine == "mysql":
+            return self.lab.mysql(self.server, "-N", "-e", text, database=None).stdout.strip()
+        return self.lab.psql(self.server, "-tAqc", text, database=self.base).stdout.strip()
+
+    def at(self, table):
+        return f"{self.base}.{table}" if self.engine == "mysql" else table
+
+    def tree(self):
+        got = self.ear.ask("tree")
         return got if isinstance(got, list) else []
 
-    def words():
-        return " | ".join(n["name"] for n in tree() if n["name"])
+    def words(self):
+        return " | ".join(n["name"] for n in self.tree() if n["name"])
 
-    def until(found, most=8.0):
+    def until(self, found, most=8.0):
         end = time.time() + most
         while time.time() < end:
             if found():
@@ -8233,80 +8265,261 @@ def save_waits(display, mouse, system, env):
             time.sleep(0.1)
         return False
 
-    def press(name, whole=False):
+    def sees(self, text, most=8.0):
+        return self.until(lambda: text in self.words(), most)
+
+    def press(self, name, whole=False):
         def once():
-            for n in tree():
+            for n in self.tree():
                 if n["role"] == "button" and (n["name"] == name if whole else n["name"].startswith(name)):
-                    ear.ask("press", n["key"])
+                    self.ear.ask("press", n["key"])
                     return True
-        return until(once)
+        return self.until(once)
 
-    def look(name):
+    def type_at(self, x, y, text):
+        self.mouse.click(x, y)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", text], env=self.display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "-k", "Return"], env=self.display.env, check=True)
+        time.sleep(0.3)
+
+    def look(self, name):
         if os.environ.get("BLOODQL_PICTURES"):
-            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"waits-{name}.png")], env=display.env)
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"{name}-{self.engine}.png")], env=self.display.env)
 
-    class Other:
+    def somebody(self):
         """A session of somebody else, who types."""
-        def __init__(self, server):
-            full = lab.ours(server)
-            self.mine = server.startswith("my")
-            shell = ["mysql", "--unbuffered", "-uroot", base] if self.mine else ["psql", "-X", "-q", "-U", "postgres", "-d", base]
-            self.p = subprocess.Popen(["docker", "exec", "-i", *(["-e", f"MYSQL_PWD={lab.PASSWORD}"] if self.mine else ["-e", "PGAPPNAME=psql"]), full, *shell], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+        mine = self.engine == "mysql"
+        shell = ["mysql", "--force", "--unbuffered", "-uroot", self.base] if mine else ["psql", "-X", "-q", "-U", "postgres", "-d", self.base]
+        name = f"MYSQL_PWD={self.lab.PASSWORD}" if mine else "PGAPPNAME=psql"
+        p = subprocess.Popen(["docker", "exec", "-i", "-e", name, self.lab.ours(self.server), *shell], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
 
-        def says(self, text):
-            self.p.stdin.write(text + ";\n")
-            self.p.stdin.flush()
-            time.sleep(0.5)
+        def says(text, wait=0.5):
+            p.stdin.write(text + ";\n")
+            p.stdin.flush()
+            time.sleep(wait)
 
-        def leaves(self):
-            self.p.stdin.close()
-            self.p.wait(10)
+        def leaves():
+            p.stdin.close()
+            p.wait(10)
 
+        return says, leaves
+
+
+def save_waits(display, mouse, system, env):
+    """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
+    h = Hands(display, mouse, "window_waits_test")
     try:
-        for server, port, engine, user in (("pg19", 56419, "postgres", "postgres"), ("my84", 56484, "mysql", "root")):
-            mine = engine == "mysql"
-            sql = (lambda t: lab.mysql(server, "-N", "-e", t, database=None).stdout.strip()) if mine else (lambda t: lab.psql(server, "-tAqc", t, database=base).stdout.strip())
-            if mine:
-                sql(f"drop database if exists {base}; create database {base}")
-            else:
-                lab.psql(server, "-qc", f"drop database if exists {base} with (force)", database="postgres")
-                lab.psql(server, "-qc", f"create database {base}", database="postgres")
-            at = f"{base}.notes" if mine else "notes"
-            sql(f"create table {at} (id int primary key, v varchar(40))")
-            sql(f"insert into {at} values (1, 'one'), (2, 'two')")
-            with open(os.path.join(home, "connections.toml"), "w") as f:
-                f.write(f'[[connection]]\nid = "{server}"\nname = "Waits"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "off"\n')
-            value = lambda: sql(f"select v from {at} where id = 1")
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two')")
+            value = lambda: h.sql(f"select v from {h.at('notes')} where id = 1")
             with Run(display, "--empty") as run:
                 time.sleep(1.2)
-                press("Waits")
-                until(lambda: "| one |" in words() + " |")
-                other = Other(server)
-                other.says("start transaction")
-                other.says("update notes set v = 'theirs' where id = 1")
-                mouse.click(500, 143)
+                h.press("Hands")
+                h.sees("| one |")
+                says, leaves = h.somebody()
+                says("start transaction")
+                says("update notes set v = 'theirs' where id = 1")
+                h.type_at(500, 143, "mine")
+                h.press("Review")
+                h.press("Save", True)
+                said = h.until(lambda: f"Waiting for {h.user}" in h.words() and "whose transaction is open for" in h.words(), 9)
+                h.look("waits-said")
+                confirm("PG-03", f"The save says for whom it waits on {engine}", said, h.words()[-500:])
+                h.press("Stop", True)
+                stopped = h.sees("This was stopped. Nothing was saved", 6)
                 time.sleep(0.4)
-                subprocess.run(["wtype", "-s", "150", "--", "mine"], env=display.env, check=True)
-                subprocess.run(["wtype", "-s", "150", "-k", "Return"], env=display.env, check=True)
-                press("Review")
-                press("Save", True)
-                said = until(lambda: f"Waiting for {user}" in words() and "whose transaction is open for" in words(), 9)
-                look(f"{engine}-said")
-                confirm("PG-03", f"The save says for whom it waits on {engine}", said, words()[-500:])
-                press("Stop", True)
-                stopped = until(lambda: "This was stopped. Nothing was saved" in words(), 6)
-                look(f"{engine}-stopped")
-                other.says("rollback")
-                confirm("PG-03", f"Stop ends it, and nothing was saved on {engine}", stopped and value() == "one", (value(), words()[-400:]))
-                press("Save", True)
-                confirm("PG-03", f"Saving again works once the lock is gone on {engine}", until(lambda: value() == "mine", 6) and run.alive(), (value(), words()[-300:]))
-                other.leaves()
-            if mine:
-                sql(f"drop database {base}")
-            else:
-                lab.psql(server, "-qc", f"drop database if exists {base} with (force)", database="postgres")
+                h.look("waits-stopped")
+                says("rollback")
+                confirm("PG-03", f"Stop ends it, and nothing was saved on {engine}", stopped and value() == "one", (value(), h.words()[-400:]))
+                h.press("Save", True)
+                confirm("PG-03", f"Saving again works once the lock is gone on {engine}", h.until(lambda: value() == "mine", 6) and run.alive(), (value(), h.words()[-300:]))
+                leaves()
+            h.end()
     finally:
-        ear.close()
+        h.close()
+
+
+def save_deadlock(display, mouse, system, env):
+    """Two sessions wait for each other. The one that loses here is ours, says so, and works the second time."""
+    h = Hands(display, mouse, "window_deadlock_test")
+    try:
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five')")
+            values = lambda: h.sql(f"select v from {h.at('notes')} where id < 3 order by id").split()
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                says, leaves = h.somebody()
+                if engine == "postgres":
+                    # Whoever waits first looks for a deadlock first. This way it is ours.
+                    says("set deadlock_timeout = '30s'")
+                says("start transaction")
+                # The server ends whoever changed less, so they change more.
+                says("update notes set v = 'theirs' where id > 1")
+                h.type_at(500, 143, "mine1")
+                h.type_at(500, 177, "mine2")
+                h.press("Review")
+                h.press("Save", True)
+                h.sees("Saving", 3)
+                time.sleep(0.3)
+                says("update notes set v = 'theirs' where id = 1", 0.1)
+                said = h.sees("Someone else changed the same rows at the same moment. Nothing was saved. Save again to try once more.", 9)
+                time.sleep(0.4)
+                h.look("deadlock")
+                says("rollback")
+                confirm("PG-06", f"A deadlock is told in plain words, and nothing is half saved on {engine}", said and values() == ["one", "two"], (values(), h.words()[-400:]))
+                h.press("Save", True)
+                confirm("PG-06", f"Saving again works on {engine}", h.until(lambda: values() == ["mine1", "mine2"], 6) and run.alive(), (values(), h.words()[-300:]))
+                leaves()
+            h.end()
+    finally:
+        h.close()
+
+
+def save_without_undo(display, mouse, system, env):
+    """A MyISAM table keeps the first edit when the second fails. The window says so before and after, and a normal table keeps neither."""
+    h = Hands(display, mouse, "window_undo_test")
+    try:
+        for storage in ("innodb", "myisam"):
+            old = storage == "myisam"
+            h.start("mysql")
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40), unique key (v)) engine={storage}")
+            h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two'), (3, 'three')")
+            values = lambda: h.sql(f"select v from {h.at('notes')} order by id").split()
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("| one |")
+                h.type_at(500, 143, "mine")
+                h.type_at(500, 177, "three")
+                h.press("Review")
+                before = h.sees("Save 2 edits?", 4)
+                warned = "notes uses MyISAM, which cannot take changes back. If one edit fails, those before it stay." in h.words()
+                h.look(f"undo-{storage}")
+                confirm("MY-06", f"The review {'says' if old else 'has no need to say'} that nothing can be taken back on {storage}", before and warned == old, h.words()[-400:])
+                h.press("Save", True)
+                said = h.sees("One edit before it was saved." if old else "Nothing was saved.", 6)
+                time.sleep(0.5)
+                h.look(f"undo-{storage}-after")
+                left = h.sees("Save 1 edit?" if old else "Save 2 edits?", 3)
+                confirm("MY-06", f"What is said to be saved is what was saved on {storage}", said and left and values() == ["mine" if old else "one", "two", "three"] and run.alive(), (values(), h.words()[-400:]))
+                # Edits that wait are still there the next time, and these are not wanted then.
+                h.press("Undo all")
+                time.sleep(0.5)
+            h.end()
+    finally:
+        h.close()
+
+
+class Line:
+    """Stands between the app and a server, and breaks when told to at the moment that `word` is sent."""
+
+    def __init__(self, port):
+        import socket, threading
+
+        self.port, self.word, self.lets_through, self.down, self.broke = port, None, False, 0.0, 0
+        self.ear = socket.socket()
+        self.ear.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ear.bind(("127.0.0.1", 0))
+        self.ear.listen(16)
+        self.own = self.ear.getsockname()[1]
+        self.sockets = []
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        import socket, threading
+
+        while True:
+            try:
+                near, _ = self.ear.accept()
+            except OSError:
+                return
+            if time.time() < self.down:
+                near.close()
+                continue
+            far = socket.create_connection(("127.0.0.1", self.port))
+            pair = {"near": near, "far": far, "mute": False}
+            self.sockets.append(pair)
+            threading.Thread(target=self.carry, args=(pair, "near", "far"), daemon=True).start()
+            threading.Thread(target=self.carry, args=(pair, "far", "near"), daemon=True).start()
+
+    def carry(self, pair, a, b):
+        import socket
+
+        try:
+            while True:
+                data = pair[a].recv(65536)
+                if not data:
+                    break
+                if a == "far" and pair["mute"]:
+                    continue
+                if a == "near" and self.word and self.word in data:
+                    self.word, pair["mute"] = None, True
+                    self.down = time.time() + 3.0
+                    if self.lets_through:
+                        pair[b].sendall(data)
+                        time.sleep(0.6)
+                    self.broke += 1
+                    break
+                pair[b].sendall(data)
+        except OSError:
+            pass
+        for side in ("near", "far"):
+            try:
+                pair[side].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self):
+        self.ear.close()
+
+
+def save_lost(display, mouse, system, env):
+    """The connection breaks while a save is being confirmed. The window finds out whether it arrived, and says that and nothing else."""
+    h = Hands(display, mouse, "window_lost_test")
+    try:
+        for engine in ("postgres", "mysql"):
+            for through in (True, False):
+                line = Line(h.SERVERS[engine][1])
+                h.start(engine, line.own)
+                h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+                h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two')")
+                values = lambda: h.sql(f"select v from {h.at('notes')} order by id").split()
+                with Run(display, "--empty") as run:
+                    time.sleep(1.2)
+                    h.press("Hands")
+                    h.sees("| one |")
+                    h.type_at(500, 143, "mine1")
+                    h.type_at(500, 177, "mine2")
+                    h.press("Review")
+                    h.sees("Save 2 edits?")
+                    line.lets_through, line.word = through, b"COMMIT"
+                    h.press("Save", True)
+                    looks = h.sees("Whether the changes arrived is looked up as soon as the database answers", 3)
+                    h.look(f"lost-looks-{through}")
+                    if through:
+                        said = h.sees("The connection was lost for a moment, but everything was saved", 9)
+                        time.sleep(0.6)
+                        h.look("lost-saved")
+                        rest = "Review" not in h.words() and "Save 2" not in h.words()
+                        confirm("ALL-05", f"What did arrive is told as saved on {engine}", line.broke == 1 and looks and said and rest and values() == ["mine1", "mine2"], (line.broke, looks, values(), h.words()[-400:]))
+                    else:
+                        said = h.sees("The connection was lost while saving. Nothing was saved. Save again to try once more.", 9)
+                        time.sleep(0.4)
+                        h.look("lost-nothing")
+                        confirm("ALL-05", f"What did not arrive still waits on {engine}", line.broke == 1 and looks and said and values() == ["one", "two"], (line.broke, looks, values(), h.words()[-400:]))
+                        h.press("Save", True)
+                        confirm("ALL-05", f"Saving again works on {engine}", h.until(lambda: values() == ["mine1", "mine2"], 6) and run.alive(), (values(), h.words()[-300:]))
+                line.close()
+                h.end()
+    finally:
+        h.close()
 
 
 def file_swapped(display, mouse, system, env):
@@ -10439,6 +10652,9 @@ def main():
         (None, copy_down),
         (None, file_swapped),
         (None, save_waits),
+        (None, save_deadlock),
+        (None, save_without_undo),
+        (None, save_lost),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

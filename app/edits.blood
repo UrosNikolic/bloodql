@@ -221,6 +221,89 @@ pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
     }
 }
 
+/// What the database shows of a save whose answer never came.
+@derive(Copy, Eq, Show)
+pub enum Trace { There, Missing, Unclear }
+
+/// Asks for traces of edits. The first line is how much the session with the number `old` still works. Every other one says
+/// how many rows are as they were before an edit, and how many are as they should be after it.
+pub fn traces(all: [Edit], kind: bloodql.db.Kind, old: u64) -> bloodql.db.Statement {
+    let values: Vec<Option<str>> = []
+    let sql = match kind {
+        .MySql => "select 0, (select count(*) from information_schema.processlist where id = $old and command <> 'Sleep'), 0"
+        .Postgres => "select 0, (select count(*) from pg_stat_activity where pid = $old and state = 'active'), 0"
+        .ClickHouse => "select * from (select toUInt64(0) n, toUInt64(0) was, toUInt64(0) now"
+        _ => "select 0, 0, 0"
+    }
+    for n in 0..all.len {
+        // ClickHouse calls the answer of a question inside another one maybe empty, and wants every line alike.
+        let (open, close) = if kind == .ClickHouse { ("ifNull((", "), 0)") } else { ("(", ")") }
+        sql.push(" union all select ${if kind == .ClickHouse { "toUInt64(${n + 1})" } else { "${n + 1}" }}, ${open}select count(*) from ${all[n].path}")
+        let before = Edit { parts: if all[n].act == .Change { all[n].parts.clone() } else { [] }, ..all[n].clone() }
+        if all[n].act == .Add { sql.push(" where 1 = 0") } else if kind == .ClickHouse { push_row(mut sql, mut values, before) } else { push_where(mut sql, mut values, kind, before) }
+        sql.push("$close, ${open}select count(*) from ${all[n].path} where ")
+        if all[n].act == .Remove || (all[n].act == .Add && all[n].parts.len() == 0) { sql.push("1 = 0$close"); continue }
+        let first = true
+        for k in all[n].keys {
+            // A key that changed is looked for by its new value.
+            if all[n].part(k.column) is .Some(_) { continue }
+            sql.push(if first { "" } else { " and " })
+            push_same(mut sql, mut values, kind, k.column, k.old)
+            first = false
+        }
+        for p in all[n].parts { sql.push(if first { "" } else { " and " }); push_same(mut sql, mut values, kind, p.column, p.new); first = false }
+        sql.push(close)
+    }
+    // The order of a union is up to the server.
+    let one = bloodql.db.Statement.ours("$sql${if kind == .ClickHouse { ")" } else { "" }} order by 1")
+    one.values = values
+    one
+}
+
+/// Compares the way a value was typed as well as the way it is shown.
+priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, column: str, value: Option<str>) {
+    let name = bloodql.catalog.name_in(kind, column)
+    if value is .None { sql.push("$name is null"); return }
+    let mark = place(mut values, kind, value)
+    sql.push(match kind {
+        .MySql => "(cast(cast($name as char) as binary) <=> cast($mark as binary) or $name <=> $mark)"
+        .Sqlite => "(cast($name as text) is $mark or $name is $mark)"
+        .ClickHouse => "toString($name) = $mark"
+        _ => "case when $name is not null then format('%s', $name) end = $mark"
+    })
+}
+
+/// What two counts mean for one edit.
+pub fn trace(act: Act, before: bool, after: bool) -> Trace {
+    match act {
+        .Change => if before { .Missing } else if after { .There } else { .Unclear }
+        .Remove => if before { .Missing } else { .There }
+        // A row like it may have been there before.
+        .Add => if after { .Unclear } else { .Missing }
+    }
+}
+
+/// What became of edits that were saved together. One that is sure speaks for those that are not.
+pub fn verdict(all: [Trace]) -> Trace {
+    let sure: Trace = .Unclear
+    for one in all {
+        if one == .Unclear { continue }
+        if sure != .Unclear && sure != one { return .Unclear }
+        sure = one
+    }
+    sure
+}
+
+test "ALL-05 one sure edit speaks for the others, and two that disagree say nothing" {
+    assert verdict([.Unclear, .There]) == .There
+    assert verdict([.Missing, .Unclear, .Missing]) == .Missing
+    assert verdict([.Missing, .There]) == .Unclear
+    let none: Vec<Trace> = []
+    assert verdict(none) == .Unclear
+    assert trace(.Add, false, true) == .Unclear && trace(.Add, false, false) == .Missing
+    assert trace(.Remove, false, false) == .There && trace(.Change, false, false) == .Unclear
+}
+
 /// The statement as a person would write it, for the review.
 pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
     let out = ""

@@ -384,6 +384,17 @@ static bool by_hand(Session *s, Request *q, const Statement *st, Result *r) {
     return ok;
 }
 
+// Begins, and notes the number of the transaction in the same round. By it the server can say later what became of it.
+static bool begin_known(Session *s, Result *r) {
+    PGresult *res = PQexec(s->conn, "BEGIN; SELECT txid_current()");
+    bool ok = PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1;
+    if (ok) s->xid = strtoull(PQgetvalue(res, 0, 0), NULL, 10);
+    PQclear(res);
+    if (ok) return true;
+    if (PQtransactionStatus(s->conn) != PQTRANS_IDLE) simple(s, NULL, "ROLLBACK");
+    return simple(s, r, "BEGIN");
+}
+
 static void attempt(Session *s, Request *q, Result *r) {
     PGconn *c = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0;
@@ -392,7 +403,8 @@ static void attempt(Session *s, Request *q, Result *r) {
         result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first.");
         return;
     }
-    if (read ? !begin_read_only(s, r) : wrapped && !simple(s, r, "BEGIN")) return;
+    if (read ? !begin_read_only(s, r) : q->flags & BQL_ALL_OR_NOTHING ? !begin_known(s, r) : wrapped && !simple(s, r, "BEGIN")) return;
+    if (!read) s->stage = 1;
     bool ok = true;
     uint32_t i = 0;
     for (; i < q->statements && ok; i++) {
@@ -429,6 +441,7 @@ static void attempt(Session *s, Request *q, Result *r) {
     PGTransactionStatusType state = PQtransactionStatus(c);
     if (wrapped && state != PQTRANS_IDLE) {
         bool keep = ok && state == PQTRANS_INTRANS && !(q->flags & BQL_TRIAL);
+        if (keep && !read) s->stage = 2;
         if (!simple(s, ok ? r : NULL, keep ? "COMMIT" : "ROLLBACK")) r->failed_at = i;
     }
 }

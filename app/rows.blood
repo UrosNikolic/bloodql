@@ -62,6 +62,7 @@ fn comes_first(f: bloodql.catalog.Field) -> bool {
 /// An edit of the open table, not filled in yet.
 fn blank(s: State, act: bloodql.edits.Act) -> bloodql.edits.Edit {
     let e = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act }
+    if kind_of(s) == .MySql && s.fields.len() > 0 { e.store = s.fields[0].store.clone() }
     if kind_of(s) == .ClickHouse {
         let n = 0u64
         for f in s.fields {
@@ -351,6 +352,11 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
         if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
         return
     }
+    // Postgres knows the whole of it by its number, tables included.
+    if done.status == .Lost && kind_of(s) == .Postgres && !unhurried(s) {
+        if bloodql.db.Engines.seen(s.session, 4) == 2 { fate_begin(mut s, [], 0) } else { s.saving_shape = false; s.save_problem = lost_whole(0) }
+        return
+    }
     if done.failure.statement >= edit_steps(s) && shaped(s).len() > 0 || s.saving_shape { shape_failed(mut s, done); return }
     // Which edit the failed statement belongs to, and whether changes had already begun.
     let kind = kind_of(s)
@@ -363,15 +369,29 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
         begun = at == all.len()
     }
     if begun { for k in 0..all.len() { n += s.edits[all[k]].statements(kind).len(); if step < n && at == all.len() { at = k } } }
-    let saved = if kind == .ClickHouse && begun && at < all.len() { at } else { 0u64 }
+    let kept: Vec<u64> = []
+    if begun && at < all.len() { for k in 0..at { if kind == .ClickHouse || kind == .MySql && s.edits[all[k]].store != "" { kept.push(all[k]) } } }
+    let saved = kept.len()
     let place = if at < all.len() { "${s.edits[all[at]].table}, ${s.edits[all[at]].place()}. " } else { "" }
-    s.save_problem = if done.failure.code == FILE_MOVED {
+    // Only what the server was asked to keep is in doubt.
+    let stage = bloodql.db.Engines.seen(s.session, 4)
+    let doubt: Vec<u64> = []
+    if done.status == .Lost {
+        for k in 0..all.len() {
+            let alone = kind == .ClickHouse || s.edits[all[k]].store != ""
+            // What was kept leaves the list, so those after it move up.
+            if (alone && k == at && begun && stage > 0) || (!alone && stage == 2) { doubt.push(all[k] - (if k >= at { saved } else { before(kept, all[k]) })) }
+        }
+    }
+    s.save_problem = if done.status == .Lost && doubt.len() == 0 { lost_whole(saved) } else if done.failure.code == FILE_MOVED {
         "${done.failure.message} Reload the table to see what is there now."
     } else if done.status == .Lost {
         "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
     } else if done.failure.code == "conflict" {
         if kind == .ClickHouse {
             "$place${sentence(done.failure.message)} ${so_far(saved)}"
+        } else if saved > 0 {
+            "${place}Someone else changed or deleted this row. ${so_far(saved)}"
         } else {
             "${place}Someone else changed or deleted this row, so nothing was saved."
         }
@@ -380,9 +400,10 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
     }
     if saved > 0 {
         // What did arrive is no longer waiting, and the table should show it.
-        for k in 0..saved { let _ = s.edits.remove(all[saved - 1 - k]) catch { _ => continue } }
+        for k in 0..saved { let _ = s.edits.remove(kept[saved - 1 - k]) catch { _ => continue } }
         if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
     }
+    if doubt.len() > 0 { fate_begin(mut s, doubt, saved) }
 }
 
 /// How many statements the edits of rows take.
@@ -457,8 +478,29 @@ fn sentence(text: str) -> str {
     if t == "" || std.text.ends_with(t, ".") || std.text.ends_with(t, "?") || std.text.ends_with(t, "!") { t } else { "$t." }
 }
 
-priv fn so_far(saved: u64) -> str {
-    if saved == 0 { "Nothing was saved." } else if saved == 1 { "The edit before it was saved." } else { "The $saved edits before it were saved." }
+/// Whether an index waits that is built without a transaction.
+priv fn unhurried(s: State) -> bool { for i in staged(s) { if s.changes[i].gently { return mine(s).len() == 0 } }; false }
+
+/// How many of `list` stand before `i`.
+priv fn before(list: [u64], i: u64) -> u64 { let n = 0u64; for one in list { if one < i { n += 1 } }; n }
+
+/// What is said once it is certain how much of a save arrived.
+fn lost_whole(saved: u64) -> str {
+    let what = if saved == 0 { "Nothing was saved." } else if saved == 1 { "One edit was saved, and the rest still waits." } else { "$saved edits were saved, and the rest still waits." }
+    "The connection was lost while saving. $what Save again to try once more."
+}
+
+fn so_far(saved: u64) -> str {
+    if saved == 0 { "Nothing was saved." } else if saved == 1 { "One edit before it was saved." } else { "$saved edits before it were saved." }
+}
+
+/// MySQL tables of the old kinds keep every change the moment it is made.
+priv fn no_way_back(s: State, all: [u64]) -> str {
+    for i in all {
+        let e: view bloodql.edits.Edit = s.edits[i]
+        if e.store != "" { return "${e.table} uses ${e.store}, which cannot take changes back.${if all.len > 1 { " If one edit fails, those before it stay." } else { "" }}" }
+    }
+    ""
 }
 
 /// What saving does on ClickHouse, which changes rows unlike any other database.
@@ -507,7 +549,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let lines = 0u64
     for i in all { lines += if s.edits[i].act == .Change { s.edits[i].parts.len() } else { 1u64 } }
     lines += shapes.len()
-    let about = if kind_of(s) == .ClickHouse { cost(s, all) } else { "" }
+    let about = if kind_of(s) == .ClickHouse { cost(s, all) } else if kind_of(s) == .MySql { no_way_back(s, all) } else { "" }
     let heavy = false
     for i in shapes {
         let c: view bloodql.changes.Change = s.changes[i]
@@ -517,6 +559,8 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         about.push("${if about == "" { "" } else { " " }}$one")
         if kind_of(s) == .Postgres && c.what == .AddIndex { heavy = true }
     }
+    // Every change to a table is fast there, and that is worth knowing before a large one.
+    if about == "" && kind_of(s) == .MySql && shapes.len() > 0 && s.changes[shapes[0]].what != .Right { about = "This is done at once." }
     let room = v.vp().h - (if about == "" { 290.0 } else if heavy { 420.0 } else { 380.0 }) - (if must == "" { 0.0 } else { 90.0 }) - (if s.uses.found.len() > 0 { uses_high(s.uses.found.len(), 170.0) + 16.0 } else { 0.0 })
     let need = lines.to_f32() * 36.0 + (if s.review_sql { (all.len() + shapes.len()).to_f32() * 52.0 + 28.0 } else { 0.0 })
     let list_h = if need < room { need } else { room }
@@ -647,6 +691,9 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             if s.save_problem != "" {
                 v.col("problem", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", s.save_problem, .Fill, .Hug, red); if asker_ready(s) { word_button(mut v, t, "why", "Explain", .Talk(.Why { error: s.save_problem.clone(), sql: "" })) } }
             }
+            if s.fate is .Some(_) {
+                v.col("fate", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", FATE_TEXT, .Fill, .Hug, mid); v.announced() }
+            }
             if s.wants_save != 0 && s.save_wait.text != "" {
                 v.col("waits", ui.Box { pad: ui.Insets.xy(24.0, 12.0) }) { mut v => v.text_box("text", s.save_wait.text, .Fill, .Hug, mid); v.announced() }
             }
@@ -655,7 +702,9 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 button(mut v, t, "sql", if s.review_sql { "Hide SQL" } else { "Show SQL" }, false, .ReviewSql)
                 button(mut v, t, "all", "Undo all", false, .UndoAll)
                 v.spacer("push", .Fill, fixed(1.0))
-                if s.wants_save != 0 {
+                if s.fate is .Some(_) {
+                    button(mut v, t, "leave", "Stop looking", false, .FateLeave)
+                } else if s.wants_save != 0 {
                     v.text("busy", "Saving", dim)
                     if s.save_wait.save == s.wants_save { button(mut v, t, "stop", "Stop", false, .SaveStop) }
                 } else {

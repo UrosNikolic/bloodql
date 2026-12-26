@@ -43,6 +43,37 @@ FOR_A_MAC = {
 }
 
 
+def clashing_names():
+    """A function of one file may not have the name of a shared one. Where only a Mac compiles it, nothing else here would tell."""
+    folder = os.path.join(ROOT, "app", "engines")
+    named, clashes, total = {}, [], 0
+
+    def names(header):
+        """What a header declares, with the headers it takes in."""
+        if header not in named:
+            named[header] = {}
+            path = os.path.join(folder, header)
+            if os.path.exists(path):
+                with open(path) as f:
+                    text = f.read()
+                for one in re.findall(r'^#include "(\w+\.h)"', text, re.M):
+                    named[header].update(names(one))
+                named[header].update({n: header for n in re.findall(r"^(?!static|typedef|#|//)[A-Za-z_][\w *]*?\b(\w+)\([^;{]*\);", text, re.M)})
+        return named[header]
+
+    for path in sorted(glob.glob(os.path.join(folder, "*.c"))):
+        with open(path) as f:
+            text = f.read()
+        shared = {}
+        for one in re.findall(r'^#include "(\w+\.h)"', text, re.M):
+            shared.update(names(one))
+        total += len(shared)
+        for found in re.finditer(r"^static [\w *]*?\b(\w+)\(", text, re.M):
+            if found[1] in shared:
+                clashes.append(f"{os.path.basename(path)}:{text.count(chr(10), 0, found.start()) + 1} {found[1]} is also in {shared[found[1]]}")
+    return [("MAC-03", "No function has the name of a shared one", total > 50 and not clashes, "\n".join(clashes))]
+
+
 def library_checks():
     """The interface library has our patches in it, so its own tests have to pass as well."""
     ran = run("blood", "test", "pkg/ui")
@@ -230,6 +261,7 @@ def main():
         setup = checking.result() + asking.result()
     setup += library_checks()
     setup += misplaced_handlers()
+    setup += clashing_names()
     setup += agents_can_too()
     setup += ending_with_threads()
     setup += speed_checks()

@@ -58,7 +58,7 @@ static char *old_read(const char *id) {
     return out;
 }
 
-static char *hex_of(const char *text) {
+static char *hex_text(const char *text) {
     size_t n = strlen(text);
     char *out = calloc(1, n * 2 + 1);
     for (size_t i = 0; out && i < n; i++) snprintf(out + i * 2, 3, "%02x", (unsigned char)text[i]);
@@ -94,11 +94,11 @@ static char *tool_read(const char *id, int *code) {
 bool keyring_save(const char *id, const char *password) {
     if (strpbrk(id, "\"\\\n")) return false;
     char *kept = NULL, *digits = NULL;
-    if (is_plain(password)) kept = hex_of(password);
-    else if ((digits = hex_of(password))) {
+    if (is_plain(password)) kept = hex_text(password);
+    else if ((digits = hex_text(password))) {
         size_t n = strlen(digits) + 5;
         char *marked = calloc(1, n);
-        if (marked) { snprintf(marked, n, "hex:%s", digits); kept = hex_of(marked); }
+        if (marked) { snprintf(marked, n, "hex:%s", digits); kept = hex_text(marked); }
         wipe_text(marked);
     }
     wipe_text(digits);

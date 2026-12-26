@@ -7752,7 +7752,8 @@ def several_windows(display, mouse, system, env):
         subprocess.run(["swaymsg", "kill"], env=display.env, capture_output=True)
         confirm("WINDOW-05", "Closing a window leaves the others open", until(lambda: len(windows()) == 2) and app.poll() is None, windows())
         keys("-M", "ctrl", "-M", "shift", "-k", "n", "-m", "shift", "-m", "ctrl")
-        until(lambda: len(windows()) == 3)
+        # The key goes to the new window, so that has to be there with its connection.
+        until(lambda: len(names()) == 3 and "BloodQL" not in names())
         time.sleep(0.5)
         there = names()
         ctrl("q")
@@ -8779,7 +8780,7 @@ def save_many(display, mouse, system, env):
 
 def index_left(display, mouse, system, env):
     """An index that is built while others work is stopped. What is left of it is found, and can be deleted or built anew."""
-    h = Hands(display, mouse, "window_left_test")
+    h = Hands(display, mouse, "window_aside_test")
     waits = os.path.join(h.home, "waiting.json")
     index = {"connection": "pg19", "schema": "public", "table": "notes", "what": "AddIndex", "name": "by_v", "to": "", "before": "", "on": False, "kind": "", "default": "", "columns": ["v"], "gently": True, "script": ""}
     try:
@@ -11388,6 +11389,10 @@ COMPARE_OTHER = (460, 122)
 
 
 def main():
+    # Two checks run side by side, and one with the name of another would delete its database.
+    with open(__file__) as f:
+        bases = re.findall(r'Hands\(display, mouse, "(\w+)"', f.read())
+    assert len(bases) == len(set(bases)), f"two checks use the database {next(b for b in bases if bases.count(b) > 1)}"
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         display = Display(folder)
         try:

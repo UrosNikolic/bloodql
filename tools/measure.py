@@ -8617,10 +8617,10 @@ def printed_examples(display, mouse, system, env):
         for i, text in enumerate(boards):
             if text.strip().startswith("component seat"):
                 boards[i] = text + "row h 24 gap 6 { layer w 24 { seat taken yes }; layer w 24 { seat } }\n"
-        boards.append('metric revenue sum(total - refunded)\nnumber "Revenue" { sql select {revenue} from orders }\n')
+        boards.append('metric revenue sum(total - refunded)\nnumber "Revenue" { sql select {revenue} from orders\n}\n')
         for i, text in enumerate(boards):
             with open(os.path.join(folder, f"Example {i + 1}.board"), "w") as f:
-                f.write(f'board connection "{h.server}"\n{text.strip()}\n')
+                f.write(f'board connection "Hands"\n{text.strip()}\n')
         wrong = []
         with Run(display, "--empty") as run:
             time.sleep(1.2)
@@ -8634,10 +8634,11 @@ def printed_examples(display, mouse, system, env):
                 mouse.move(1400, 890)
                 h.look(f"printed-{i + 1}")
                 page = display.picture().area(325, 95, 1425, 860)
-                red = sum(p[k] > 200 and p[k + 1] < 120 and p[k + 2] < 130 for p in page for k in range(0, len(p) - 2, 3))
-                drawn = sum(p[k] > 90 for p in page for k in range(0, len(p) - 2, 3))
-                if red > 20 or drawn < 100:
-                    wrong.append((i + 1, red, drawn))
+                coloured = sum(max(p[k:k + 3]) - min(p[k:k + 3]) > 60 for p in page for k in range(0, len(p) - 2, 3))
+                words = h.words()
+                said = re.search(r"Line \d+\.|mistake|does not exist|syntax error|Other connections", words)
+                if said or (coloured < 60 and "24,440" not in words) or words.count(f"Example {i + 1}") < 2:
+                    wrong.append((i + 1, coloured, said and said[0], words[-200:]))
             confirm("HELP-06", f"All {len(boards)} boards printed in the help draw", len(boards) >= 7 and not wrong, wrong)
             confirm("HELP-06", "The app is still there", run.alive())
         h.end()

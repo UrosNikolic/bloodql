@@ -8371,6 +8371,80 @@ case $act in store) cat > "{ring}/$last";; lookup) if [ -f "{ring}/$last" ]; the
         h.close()
 
 
+def place_kept(display, mouse, system, env):
+    """Rows far down a long table are changed, deleted and saved, and the person stays where they were."""
+    h = Hands(display, mouse, "window_place_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.4))
+    try:
+        for engine in ("postgres", "mysql"):
+            h.start(engine)
+            h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
+            numbers = "select g from generate_series(1, 5000) g" if engine == "postgres" else "with recursive n as (select 1 g union all select g + 1 from n where g < 5000) select g from n"
+            h.sql(("set session cte_max_recursion_depth = 9000; " if engine == "mysql" else "") + f"insert into {h.at('notes')} select g, concat('note ', g) from ({numbers}) x")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("note 1 |")
+                mouse.move(700, 500)
+                for _ in range(12):
+                    mouse.wheel(900)
+                    time.sleep(0.05)
+                time.sleep(0.8)
+                mouse.click(500, 400)
+                time.sleep(0.3)
+                seen = lambda: re.search(r"([\d,]+ to [\d,]+) of", h.words()).group(1)
+                count = lambda: next((int(n["name"].split()[1].replace(",", "")) for n in h.tree() if re.fullmatch(r"Review [\d,]+ edits?", n["name"] or "")), 0)
+                mark = lambda key, *more: keys(*(x for m in more for x in ("-M", m)), "-k", key, *(x for m in reversed(more) for x in ("-m", m)))
+                three = lambda: (mark("Down", "shift"), mark("Down", "shift"), keys("-k", "Delete"))
+                here = seen()
+                three()
+                gone = count()
+                mark("z", "ctrl")
+                back = count()
+                mark("z", "ctrl", "shift")
+                again = count()
+                mark("z", "ctrl")
+                confirm("EDIT-14", f"Ctrl Z takes three deleted rows back at once on {engine}, and Ctrl Shift Z deletes them again", (gone, back, again, count()) == (3, 0, 3, 0), (gone, back, again, count()))
+                mark("z", "ctrl")
+                confirm("EDIT-14", f"With nothing left it says so on {engine}", h.sees("There is nothing to take back", 3), h.words()[-200:])
+                # Two edits, the second far below the first.
+                h.type_at(500, 400, "first")
+                mouse.move(700, 500)
+                for _ in range(4):
+                    mouse.wheel(900)
+                    time.sleep(0.05)
+                time.sleep(0.6)
+                h.type_at(500, 400, "second")
+                two, there = count(), seen()
+                mark("z", "ctrl")
+                one = count()
+                words = h.words()
+                mark("z", "ctrl")
+                time.sleep(0.4)
+                h.look("place-back")
+                confirm("EDIT-14", f"Edits go back one at a time, and the table goes to the row on {engine}", (two, one, count()) == (2, 1, 0) and "| second |" not in words and there != seen(), (two, one, count(), there, seen()))
+                mouse.move(700, 500)
+                mouse.click(500, 400)
+                here = seen()
+                three()
+                h.press("Review")
+                time.sleep(0.5)
+                h.look("place-review")
+                order = [int(n) for n in re.findall(r"notes, id (\d+)", h.words())]
+                confirm("EDIT-15", f"The review has the rows in their order on {engine}", len(order) >= 3 and order == sorted(order), order)
+                h.press("Save", True)
+                h.sees("Saved 3 changes")
+                time.sleep(0.6)
+                h.look("place-saved")
+                left = h.sql(f"select count(*) from {h.at('notes')}")
+                confirm("EDIT-15", f"After saving, the table stays where it was on {engine}", seen() == here and left == "4997", (here, seen(), left))
+                mark("z", "ctrl")
+                confirm("EDIT-14", f"What is saved is not taken back on {engine}", h.sees("There is nothing to take back", 3) and count() == 0, h.words()[-200:])
+            h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -11526,6 +11600,7 @@ def main():
         (None, copy_down),
         (None, file_swapped),
         (None, agent_rule),
+        (None, place_kept),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),

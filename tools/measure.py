@@ -9056,6 +9056,47 @@ def reader_opens_saved(display, mouse, system, env):
         h.close()
 
 
+def plan_settings(display, mouse, system, env):
+    """A plan that was made with indexes turned off says so, and one press turns them on for this tab."""
+    h = Hands(display, mouse, "window_dials_test")
+    h.start("postgres")
+    h.sql("create table notes as select n as id, 'note ' || n as text from generate_series(1, 200000) n")
+    h.sql("alter table notes add primary key (id)")
+    h.sql("vacuum analyze notes")
+    for one in ("enable_indexscan", "enable_indexonlyscan", "enable_bitmapscan"):
+        h.sql(f"alter database {h.base} set {one} = off")
+    subprocess.run(["wl-copy"], input="select text from notes where id = 77", env=display.env, text=True, check=True)
+
+    def control(*keys):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", *keys, "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("notes")
+            for keys in (["-k", "2"], ["-k", "a"], ["-k", "v"], ["-M", "shift", "-k", "e", "-m", "shift"]):
+                control(*keys)
+            told = "Postgres is told to avoid indexes"
+            h.sees(told, 8)
+            words = h.words()
+            h.look("plan-settings")
+            confirm("EXPLAIN-17", "The advice names what is turned off, and offers no index", told in words and "create index" not in words, words[-900:])
+            h.press("Try it")
+            tried = h.sees("times faster with it", 10)
+            confirm("EXPLAIN-17", "Try it measures the statement with all of them on", tried, h.words()[-600:])
+            h.press("Use here")
+            used = h.sees("This tab uses it until you close it", 6)
+            control("-M", "shift", "-k", "e", "-m", "shift")
+            gone = h.until(lambda: "Index Scan" in h.words() and told not in h.words(), 8)
+            h.look("plan-settings-after")
+            confirm("EXPLAIN-17", "Use here turns them on for this tab, and the next plan uses the index", used and gone and run.alive(), h.words()[-900:])
+    finally:
+        h.end()
+        h.close()
+
+
 def narrow_window(display, mouse, system, env):
     """What is too long for a narrow window is left out as a whole, and a time is never below zero."""
     h = Hands(display, mouse, "window_narrow_test")
@@ -9090,6 +9131,7 @@ def narrow_window(display, mouse, system, env):
     finally:
         display.resize(1440, 900)
         h.end()
+        h.close()
 
 
 def server_away(display, mouse, system, env):
@@ -11302,6 +11344,7 @@ def main():
         (None, disk_full),
         (None, reader_opens_saved),
         (None, narrow_window),
+        (None, plan_settings),
         (None, killed_at_work),
         (None, rested_postgres),
         (None, rested_mysql),

@@ -23,7 +23,7 @@ ROOT = measure.ROOT
 PACKAGE = os.path.join(ROOT, "build", "release", "BloodQL-linux-x86_64.tar.gz")
 BUTTON = (1306, 28)
 BUTTON_AREA = (1246, 14, 1366, 42)
-GO_BACK = (1036, 339)
+GO_BACK = (1036, 355)
 LOOKS = os.environ.get("BLOODQL_PICTURES")
 failed = 0
 

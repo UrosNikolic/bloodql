@@ -808,7 +808,7 @@ def settings_page(name):
     """Where the name of a page in Settings is in a window of the usual size, in the order the app has them."""
     with open(os.path.join(ROOT, "app", "shelf.blood")) as f:
         names = re.findall(r'\(\d+u64, SetPage\.\w+, "([^"]+)"\)', f.read())
-    return 368, 204 + 34 * names.index(name)
+    return 368, 188 + 34 * names.index(name)
 
 
 def saved_queries(display, mouse, system, env):
@@ -859,7 +859,7 @@ def saved_queries(display, mouse, system, env):
         click(725, 271)
         light = display.picture()
         confirm("SET-02", "A theme changes at once", sum(light.at(420, 640)) > 700)
-        click(1074, 626)
+        click(1074, 642)
         display.keys("Escape")
         time.sleep(0.4)
         drawn = len(run.frames())
@@ -7611,7 +7611,7 @@ def own_text(display, mouse, system, env):
             press("160%")
             confirm("TEXT-02", "A size is chosen in Settings", kept("size") == "160", kept("size"))
             press("100%")
-            for name, high in (("Close", "26"), ("Roomy", "40"), ("Usual", "32")):
+            for name, high in (("Tight", "26"), ("Roomy", "40"), ("Usual", "32")):
                 press(name)
                 confirm("TEXT-03", f"{name} rows are {high} high", kept("row_height") == high, kept("row_height"))
             plain = print_of(300, 100, 900, 700)
@@ -8432,6 +8432,117 @@ def a_database_goes(display, mouse, system, env):
         for name in gone:
             h.lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
         h.end()
+        h.close()
+
+
+def ways_out(display, mouse, system, env):
+    """Every window that lies over the page has a button to leave it, which works with the mouse. The search and the list of columns are lists to pick from and close with a click beside them."""
+    h = Hands(display, mouse, "window_out_test")
+    outs = ("Close", "Cancel", "Back", "Keep editing")
+
+    def dialogs():
+        return [n for n in h.tree() if n["role"] == "dialog" and n["box"] and n["box"][2] > 0]
+
+    def go(name):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "250"], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "--", name], env=display.env, check=True)
+        time.sleep(0.4)
+        display.keys("Return")
+        time.sleep(0.6)
+
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 300) g")
+        stuck, corners, twice = [], {}, set()
+
+        def twins(where):
+            """Two things on screen with one id are mixed up, by a screen reader first of all."""
+            seen = set()
+            for n in h.tree():
+                if n["key"] in seen:
+                    twice.add((where, n["role"], n["name"][:30]))
+                seen.add(n["key"])
+
+        def leaves(name):
+            """The window is there, has a way out, and a click on that closes it."""
+            if not h.until(lambda: len(dialogs()) > 0, 4):
+                stuck.append(f"{name} did not open")
+                return
+            twins(name)
+            x, y, w, hh = dialogs()[-1]["box"]
+            h.look("out-" + name.lower().replace(" ", "-"))
+            ways = [n for n in h.tree() if n["role"] == "button" and n["name"] in outs and n["box"] and x <= n["box"][0] < x + w and y <= n["box"][1] < y + hh]
+            if not ways:
+                stuck.append(f"{name} has no way out")
+                display.keys("Escape")
+                return
+            bx, by, bw, bh = ways[0]["box"]
+            if ways[0]["name"] == "Close" and by < y + 60:
+                corners[name] = (round(x + w - bx - bw), round(by - y))
+            mouse.click(bx + bw // 2, by + bh // 2)
+            mouse.move(1435, 895)
+            if not h.until(lambda: len(dialogs()) == 0, 3):
+                stuck.append(f"{name} stayed")
+                display.keys("Escape")
+                time.sleep(0.3)
+
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("note 1 |")
+            for page in ("Settings", "Text and size", "Formatting settings", "Assistant settings", "Safety settings", "Vim keys"):
+                go(page)
+                leaves(page)
+            display.keys("F1")
+            leaves("Help")
+            for name in ("Add a database", "New table", "Export these rows", "Import a file", "Find a value", "Copy tables", "Back up"):
+                go(name)
+                leaves(name)
+            go("Add a database")
+            h.press("Set up by hand")
+            time.sleep(0.4)
+            # Back leads from the form to the connections it was opened from.
+            form = h.until(lambda: "New connection" in h.words(), 3)
+            h.look("out-the-form")
+            h.press("Back", True)
+            if not form or not h.until(lambda: "New connection" not in h.words() and "Connections" in h.words(), 3):
+                stuck.append("The form stayed")
+            leaves("The connections behind the form")
+            confirm("WINDOW-11", "Every window has a button to leave it, and a click on it does", not stuck, str(stuck))
+            confirm("WINDOW-11", "The cross is in the upper right corner of each", len(corners) >= 8 and all(r <= 30 and t <= 30 for r, t in corners.values()), str(corners))
+            # Every line of every page of Settings is whole, in a usual window and in a small one.
+            cut = []
+            for size in ("1440x900", "760x520"):
+                subprocess.run(["swaymsg", "output", "*", "resolution", size], env=display.env, stdout=subprocess.DEVNULL)
+                time.sleep(0.8)
+                subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "comma", "-m", "ctrl", "-s", "300"], env=display.env, check=True)
+                for page in ("Look", "Text and size", "Queries", "Formatting", "Shortcuts", "Assistant", "Safety", "Vim keys", "Updates"):
+                    h.press(page, True)
+                    time.sleep(0.3)
+                    twins(page)
+                    nodes = h.tree()
+                    box = [n["box"] for n in nodes if n["role"] == "dialog"][-1]
+                    end = box[1] + box[3]
+                    # What lies in a list that scrolls comes after the list itself and is cut by that.
+                    lists = [n["box"] for n in nodes if n["role"] in ("scroll pane", "list", "panel") and n["box"] and n["box"][3] > 40]
+                    inside = lambda b: any(l[0] <= b[0] and l[1] - 2000 <= b[1] and b[0] + b[2] <= l[0] + l[2] + 2 and l[1] + l[3] <= end - 4 and b[1] + b[3] > l[1] + l[3] for l in lists)
+                    half = [(n["name"][:30], n["role"], n["box"]) for n in nodes if n["role"] != "dialog" and n["name"] and n["box"] and n["box"][3] > 0 and box[0] <= n["box"][0] < box[0] + box[2] and box[1] <= n["box"][1] < end - 6 < n["box"][1] + n["box"][3] and not inside(n["box"])]
+                    if half or not any(n["role"] == "button" and n["name"] == "Close" and n["box"][1] < box[1] + 30 for n in nodes if n["box"]):
+                        cut.append((size, page, half[:2]))
+                    h.look(f"page-{size}-{page.lower().replace(' ', '-')}")
+                display.keys("Escape")
+                time.sleep(0.3)
+            subprocess.run(["swaymsg", "output", "*", "resolution", "1440x900"], env=display.env, stdout=subprocess.DEVNULL)
+            time.sleep(0.6)
+            confirm("WINDOW-12", "Every page of Settings shows whole lines and has its cross, in a usual and in a small window", not cut, str(cut))
+            for page in ("Schema", "Queries", "Boards", "Server", "Agents", "Data"):
+                h.press(page)
+                time.sleep(0.5)
+                twins(page)
+            confirm("READER-08", "No two things on a page or in a window share an id", not twice, str(sorted(twice)[:8]))
+            confirm("WINDOW-11", "The page behind is as it was and the app is still there", "note 1 |" in h.words() and run.alive())
+        h.end()
+    finally:
         h.close()
 
 
@@ -12013,6 +12124,7 @@ def main():
         (None, an_agent_at_work),
         (None, an_agent_tidies),
         (None, setting_up_agents),
+        (None, ways_out),
         (None, writing_from_the_editor),
         (None, refusing),
         ((900, 520), everything_scrolls),

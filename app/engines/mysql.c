@@ -1103,4 +1103,4 @@ static bool mysql_load_end(Session *s, Load *l, Result *r, bool keep) {
 
 const Loader mysql_loader = { 4 << 20, 100000, mysql_load_begin, mysql_load_send, mysql_load_end, one, NULL };
 
-const Engine mysql_engine = { mysql_open, mysql_run, mysql_close, mysql_cancel, mysql_cut, .loader = &mysql_loader };
+const Engine mysql_engine = { mysql_open, mysql_run, mysql_close, mysql_cancel, mysql_cut, .loader = &mysql_loader, .speaks = 'm', .title = "MySQL" };

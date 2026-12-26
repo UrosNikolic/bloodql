@@ -2,179 +2,7 @@
 /// These tests run against a local Python HTTP/1.1 mock enforcing workerd's SQLite policy.
 namespace bloodql
 
-priv const MOCK_D1_BODY: str = r##"import http.server, json, math, sqlite3, sys, threading, time
-
-port = int(sys.argv[1])
-db_path = sys.argv[2]
-lock = threading.Lock()
-in_internal_tx = False
-
-ALLOWED_PRAGMAS = {
-    "table_list", "table_info", "table_xinfo", "foreign_key_list", "foreign_key_check",
-    "index_list", "index_info", "index_xinfo", "data_version", "page_size", "encoding",
-    "foreign_keys", "defer_foreign_keys", "legacy_alter_table", "case_sensitive_like",
-    "ignore_check_constraints", "recursive_triggers", "reverse_unordered_selects",
-    "quick_check", "optimize",
-}
-BLOCKED_FUNCS = {
-    "sqlite_version", "sqlite_source_id", "sqlite_compileoption_used",
-    "sqlite_compileoption_get", "sqlite_offset",
-}
-
-def open_db():
-    conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("CREATE TABLE IF NOT EXISTS _cf_KV (key TEXT PRIMARY KEY, value BLOB)")
-    conn.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 5)
-    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 100)
-    conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 100000)
-    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
-    def auth(action, arg1, arg2, dbname, source):
-        if action == sqlite3.SQLITE_FUNCTION and arg2 and arg2.lower() in BLOCKED_FUNCS:
-            return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_PRAGMA:
-            if not arg1 or arg1.lower() not in ALLOWED_PRAGMAS:
-                return sqlite3.SQLITE_DENY
-        if action == sqlite3.SQLITE_TRANSACTION and not in_internal_tx:
-            return sqlite3.SQLITE_DENY
-        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
-            return sqlite3.SQLITE_DENY
-        if arg1 and arg1.lower() == "dbstat":
-            return sqlite3.SQLITE_DENY
-        if arg1 and arg1.lower().startswith("_cf_"):
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-    conn.set_authorizer(auth)
-    return conn
-
-db = open_db()
-
-def js_value(v):
-    if isinstance(v, (list, dict)):
-        raise ValueError("D1_TYPE_ERROR: unsupported array or object parameter")
-    if isinstance(v, bool):
-        return int(v)
-    if isinstance(v, int) and (v > 9007199254740991 or v < -9007199254740991):
-        return int(float(v))
-    if isinstance(v, float) and not math.isfinite(v):
-        raise ValueError("D1_TYPE_ERROR: non-finite number")
-    return v
-
-def encode_cell(v):
-    return list(v) if isinstance(v, bytes) else v
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    def log_message(self, fmt, *args):
-        pass
-    def send_json(self, code, payload, chunked=False):
-        # Trailing newline mirrors real proxies/gateways and exercises JSON root trimming.
-        data = (json.dumps(payload) + "\n").encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        if chunked:
-            self.send_header("Transfer-Encoding", "chunked")
-            self.end_headers()
-            mid = max(1, len(data) // 2)
-            for part in (data[:mid], data[mid:]):
-                if part:
-                    self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
-            trailer = b"X-Long-Trailer: " + (b"t" * 320) + b"\r\n"
-            self.wfile.write(b"0\r\n" + trailer + b"\r\n")
-        else:
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
-    def do_POST(self):
-        global in_internal_tx
-        n = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(n)
-        if self.headers.get("Authorization") != "Bearer d1-test-token":
-            self.send_json(401, {"success": False, "errors": [{"code": 10000, "message": "Authentication error"}], "messages": [], "result": []})
-            return
-        # /client/v4/accounts/<acc>/d1/database/<db>/raw -> 8 segments
-        parts = self.path.strip("/").split("/")
-        if len(parts) != 8 or parts[:3] != ["client", "v4", "accounts"] or parts[4:6] != ["d1", "database"] or parts[7] != "raw":
-            self.send_json(404, {"success": False, "errors": [{"code": 7404, "message": "not found"}], "messages": [], "result": []})
-            return
-        db_id = parts[6]
-        if db_id == "missing":
-            self.send_json(404, {"success": False, "errors": [{"code": 7404, "message": "Database not found"}], "messages": [], "result": []})
-            return
-        if db_id == "redirect":
-            self.send_response(302)
-            self.send_header("Location", "https://evil.example/raw")
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        if db_id == "too-large":
-            self.send_response(413)
-            self.send_header("Content-Length", "9")
-            self.end_headers()
-            self.wfile.write(b"too large")
-            return
-        if db_id == "busy":
-            self.send_response(429)
-            self.send_header("Content-Length", "4")
-            self.end_headers()
-            self.wfile.write(b"busy")
-            return
-        if db_id == "down":
-            self.send_response(500)
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", "11")
-            self.end_headers()
-            self.wfile.write(b"server down")
-            return
-        body = json.loads(raw)
-        is_batch = "batch" in body
-        items = body["batch"] if is_batch else [body]
-        if db_id == "slow" and any("slow_wait" in it.get("sql", "") for it in items):
-            time.sleep(3.0)
-        if db_id == "slow_drop" and any("drop table" in it.get("sql", "").lower() for it in items):
-            time.sleep(0.15)
-        if db_id == "slow_drop" and any("insert into" in it.get("sql", "").lower() for it in items):
-            time.sleep(0.35)
-        chunked = db_id == "chunked"
-        err_status = 500 if db_id == "err500" else 400
-        with lock:
-            results = []
-            try:
-                if is_batch:
-                    in_internal_tx = True
-                    db.execute("BEGIN")
-                    in_internal_tx = False
-                for item in items:
-                    sql = item["sql"]
-                    params = [js_value(v) for v in item.get("params", [])]
-                    if len(params) > 100 or len(sql.encode()) > 100000:
-                        raise ValueError("D1 limit exceeded")
-                    before = db.total_changes
-                    cur = db.execute(sql, params)
-                    cols = [d[0] for d in cur.description] if cur.description else []
-                    rows = [[encode_cell(c) for c in row] for row in cur.fetchall()]
-                    changes = db.total_changes - before
-                    results.append({"success": True, "meta": {"changes": changes, "duration": 0.1}, "results": {"columns": cols, "rows": rows}})
-                if is_batch:
-                    in_internal_tx = True
-                    db.execute("COMMIT")
-                    in_internal_tx = False
-                self.send_json(200, {"success": True, "errors": [], "messages": [], "result": results}, chunked=chunked)
-            except Exception as e:
-                if db.in_transaction:
-                    in_internal_tx = True
-                    db.execute("ROLLBACK")
-                    in_internal_tx = False
-                self.send_json(err_status, {"success": False, "errors": [{"code": 7500, "message": str(e)}], "messages": [], "result": []})
-
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
-"##
-
 priv fn mock_connection(dir: str, db_id: str) -> bloodql.connection.Connection needs { std.sys.Fs } {
-    let script = "$dir/mock_d1.py"
-    if !(std.sys.Fs.exists(script) catch { _ => false }) {
-        let _ = (try std.sys.Fs.write_atomic(script, MOCK_D1_BODY)).ok()
-    }
     bloodql.connection.Connection {
         id: "d1-$db_id"
         name: "Mock D1"
@@ -184,7 +12,7 @@ priv fn mock_connection(dir: str, db_id: str) -> bloodql.connection.Connection n
         host: "127.0.0.1"
         port: "8787"
         tls: .Off
-        proxy_command: "python3 '$script' {port} '$dir/d1.db'"
+        proxy_command: "python3 tools/pretend_d1.py {port} '$dir/d1.db'"
         password_from: "printf d1-test-token"
         access: .Ask
         agents: .Ask
@@ -258,7 +86,7 @@ test "CF-01 D1 links, REST URLs, .env safety and form state" {
     fresh.c.account = "acct_1"
     fresh.c.database = "db_1"
     assert ready(mut fresh)
-    assert !has_transactions_for(fresh.c)
+    assert !has_transactions(fresh.c)
 }
 
 test "CF-02 Read-only D1 queries, keep-alive, chunked trailers and write refusal" {
@@ -347,7 +175,7 @@ test "CF-03 Multi-statement runs, numeric binding, 64-bit integers, BLOBs and li
         let many: Vec<Option<str>> = []
         for _i in 0..101 { many.push(.Some("1")) }
         let over = exec_one(s, .Read, [bloodql.db.Statement { sql: "SELECT 1", values: move many }])
-        assert over.status == .Error && std.text.contains(over.failure.message, "100 parameters")
+        assert over.status == .Error && std.text.contains(over.failure.message, "100 values")
         bloodql.db.Engines.free(over.handle)
         let huge = "SELECT '"
         for _i in 0..1001 { huge.push("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789") }
@@ -645,7 +473,7 @@ test "CF-07 D1 HTTP errors, token checks and query cancellation" {
         bloodql.db.Engines.close(unauth)
 
         // 404, 302 redirect, 413, 429, 500 non-JSON.
-        for (db_id, want) in [("missing", "cannot find"), ("redirect", "redirect"), ("too-large", "too large"), ("busy", "busy"), ("down", "busy")] {
+        for (db_id, want) in [("missing", "cannot find"), ("redirect", "redirect"), ("too-large", "too much"), ("busy", "busy"), ("down", "busy")] {
             let s = open_d1(dir, db_id)
             let r = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT 1")])
             assert r.status != .Ok && std.text.contains(r.failure.message, want)
@@ -705,7 +533,7 @@ test "CF-08 D1 catalog introspection and MCP tool parity" {
         }
         assert saw_people
 
-        let ins = exec_one(s, .Read, [bloodql.catalog.inside_statement_for(.Sqlite, bloodql.catalog.Object { kind: "table", name: "orders" }, true)])
+        let ins = exec_one(s, .Read, [bloodql.catalog.inside_statement(.Sqlite, bloodql.catalog.Object { kind: "table", name: "orders" }, true)])
         assert ins.status == .Ok && ins.rows >= 3
         bloodql.db.Engines.free(ins.handle)
 
@@ -736,16 +564,6 @@ test "CF-08 D1 catalog introspection and MCP tool parity" {
             ("describe_table", "\"table\":\"orders\"", "person_id"),
             ("run_query", "\"sql\":\"select name from people\"", "Ana"),
             ("run_query", "\"sql\":\"delete from people\"", "Only reading"),
-            ("get_sizes", "", bloodql.space.D1.clone()),
-            ("get_server_settings", "", bloodql.dials.D1.clone()),
-            ("back_up", "", D1_BACKUPS.clone()),
-            ("list_backups", "", D1_BACKUPS.clone()),
-            ("restore_backup", "\"backup\":\"/tmp/x.sql\",\"reason\":\"r\"", D1_BACKUPS.clone()),
-            ("maintain", "\"table\":\"people\",\"action\":\"vacuum\",\"reason\":\"r\"", "Cloudflare takes care"),
-            ("costly_queries", "", "See Cloudflare"),
-            ("get_activity", "", "does not list running queries"),
-            ("get_users", "", "Manage D1 access in Cloudflare"),
-            ("stop_query", "\"id\":\"1\",\"reason\":\"r\"", "Cloudflare D1 runs each request"),
             ("starter_board", "\"about\":\"health\"", "tbl_name not like '^_cf^_%'"),
             ("add_connection", "\"link\":\"d1://acct_2/db_2\",\"reason\":\"r\"", "not open"),
             ("add_connection", "\"link\":\"d1://secret@acct_2/db_2\",\"reason\":\"r\"", "Leave the API token out"),
@@ -756,9 +574,147 @@ test "CF-08 D1 catalog introspection and MCP tool parity" {
             let said = bloodql.agents.answer(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"connection\":\"Edge\"${if args == "" { "" } else { ",$args" }}}}}")
             if !std.text.contains(said, want) { wrong.push("$tool $args\n  wanted: $want\n  got: $said\n") }
         }
+        // Every tool that Cloudflare has no answer for says why, whatever it was asked.
+        let refusals = 0u64
+        for t in bloodql.agents.tool_names() {
+            let .Some(what) = bloodql.powers.of_tool(t) else { continue }
+            let why = bloodql.powers.lacks(c, what) ?? "nothing"
+            let given = "\"connection\":\"Edge\",\"reason\":\"r\",\"backup\":\"/tmp/x.sql\",\"table\":\"people\",\"action\":\"vacuum\",\"id\":\"1\""
+            let said = bloodql.agents.answer(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":{$given}}}")
+            if !std.text.contains(said, why) { wrong.push("$t\n  wanted: $why\n  got: $said\n") }
+            refusals += 1
+        }
         for (_, sess) in srv.sessions { bloodql.db.Engines.close(sess) }
-        assert wrong == ""
+        assert wrong == "" && refusals == 10
         let log = std.sys.Fs.read_text("$dir/agents.log") catch { _ => "" }
         assert !std.text.contains(log, "cf_secret_leak_check") && !std.text.contains(log, "secret@")
     } }
+}
+
+/// How many requests the pretend server got so far.
+priv fn trips(dir: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$dir/d1.db.trips") catch { _ => "" }).len() }
+
+priv fn first_cell(s: u64, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let done = exec_one(s, .Read, [bloodql.db.Statement.of(sql)])
+    let said = if done.status == .Ok { bloodql.db.cell(done.handle, 0, 0) ?? "null" } else { done.failure.message.clone() }
+    bloodql.db.Engines.free(done.handle)
+    said
+}
+
+test "CF-09 An edit of a table with a trigger counts only its own rows" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf09")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        let made = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table orders (id integer primary key, total integer)"),
+            bloodql.db.Statement.of("create table log (what text)"),
+            bloodql.db.Statement.of("create trigger noted after update on orders begin insert into log values ('a'), ('b'); end"),
+            bloodql.db.Statement.of("insert into orders values (1, 10), (2, 20)"),
+        ])
+        assert made.status == .Ok && made.affected == 2
+        bloodql.db.Engines.free(made.handle)
+
+        // Three rows changed as Cloudflare counts, and one as the person does.
+        let edit = exec_one(s, .Whole, [bloodql.db.Statement { sql: "update orders set total = 11 where id = 1", expected: .Some(1) }])
+        assert "${edit.status} ${edit.failure.message} ${edit.affected}" == "Status.Ok  1"
+        bloodql.db.Engines.free(edit.handle)
+        assert first_cell(s, "select total from orders where id = 1") == "11"
+        assert first_cell(s, "select count(*) from log") == "2"
+
+        let plain = exec_one(s, .Plain, [bloodql.db.Statement.of("update orders set total = 12")])
+        assert plain.status == .Ok && plain.affected == 2
+        bloodql.db.Engines.free(plain.handle)
+    }
+}
+
+test "CF-10 Whole numbers of any size are read and changed exactly" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf10")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        let made = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table near (id integer primary key, who text, more integer)"),
+            bloodql.db.Statement.of("insert into near values (9007199254740991, 'safe', 1), (9007199254740992, 'left', -9223372036854775807), (9007199254740993, 'right', 9223372036854775807), (4, '1234567890123456789', null), (5, char(1) || '7', 0)"),
+        ])
+        assert made.status == .Ok
+        bloodql.db.Engines.free(made.handle)
+
+        // Cloudflare rounds these, so two rows would show the same id. The order and a comment at the end stay out of the way.
+        let all = exec_one(s, .Read, [bloodql.db.Statement.of("select id, who, more from near order by id desc -- all of them")])
+        assert "${all.status} ${all.failure.message} ${all.rows}" == "Status.Ok  5"
+        let seen = ""
+        for row in 0..5 { seen.push("${bloodql.db.cell(all.handle, row, 0) ?? "null"} ${bloodql.db.cell(all.handle, row, 1) ?? "null"} ${bloodql.db.cell(all.handle, row, 2) ?? "null"}\n") }
+        assert seen == "9007199254740993 right 9223372036854775807\n9007199254740992 left -9223372036854775807\n9007199254740991 safe 1\n5 \u{1}7 0\n4 1234567890123456789 null\n"
+        assert all.columns[0].name == "id" && all.columns[0].kind == "integer" && all.columns[1].kind == ""
+        bloodql.db.Engines.free(all.handle)
+        assert first_cell(s, "with a as (select max(id) as top from near) select top from a;") == "9007199254740993"
+
+        // An edit finds the one row that it is about.
+        let edit = exec_one(s, .Whole, [bloodql.db.Statement { sql: "update near set who = 'mine' where id = @num1", values: [.Some("9007199254740993")], expected: .Some(1) }])
+        assert "${edit.status} ${edit.failure.message}" == "Status.Ok "
+        bloodql.db.Engines.free(edit.handle)
+        assert first_cell(s, "select group_concat(who) from (select who from near where id > 9007199254740990 order by id)") == "safe,left,mine"
+
+        // What changed something cannot be asked again, so the number says that it is not exact.
+        let back = exec_one(s, .Plain, [bloodql.db.Statement.of("insert into near values (9007199254740995, 'new', 0) returning id")])
+        assert back.status == .Ok && std.text.starts_with(bloodql.db.cell(back.handle, 0, 0) ?? "", "≈ ")
+        bloodql.db.Engines.free(back.handle)
+    }
+}
+
+test "CF-11 Few trips to Cloudflare, whatever the work" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf11")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        // The first question is the first trip. Nothing goes ahead of it to see whether anybody is there.
+        assert first_cell(s, "select 1") == "1" && trips(dir) == 1
+        let made = exec_one(s, .Plain, [bloodql.db.Statement.of("create table many (id integer primary key, name text, price real, seen blob)")])
+        assert made.status == .Ok && trips(dir) == 2
+        bloodql.db.Engines.free(made.handle)
+
+        // Ten thousand rows, with a quote, a letter from elsewhere, a missing value and a very large id among them.
+        let text = "id,name,price,seen\n9007199254740993,\"O\"\"Brien\nž\",0.1,0x00ff\n"
+        for i in 1..10_000 { text.push("$i,name $i,,\n") }
+        std.sys.Fs.write_atomic("$dir/many.csv", text)?
+        let look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: "$dir/many.csv", form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "name", word: "text" }, bloodql.intake.Found { name: "price", word: "real" }, bloodql.intake.Found { name: "seen", word: "bytes" }]
+        }
+        let goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "name", kind: "text", needs: false },
+            bloodql.intake.Goes { from: 2, name: "price", kind: "real", needs: false },
+            bloodql.intake.Goes { from: 3, name: "seen", kind: "blob", needs: false },
+        ]
+        let before = trips(dir)
+        assert bloodql.intake.start(s, 31, .Sqlite, look, bloodql.intake.Table { name: "many" }, goes, .None, false, false, bloodql.intake.Same {})
+        let done = bloodql.db.wait_for(s, 31, 30_000)
+        assert "${done.status} ${done.failure.message} ${done.affected}" == "Status.Ok  10000"
+        bloodql.db.Engines.free(done.handle)
+        let took = trips(dir) - before
+        assert "10,000 rows in few trips, $took <= 4 is ${took <= 4}" == "10,000 rows in few trips, $took <= 4 is true"
+        assert first_cell(s, "select count(*) || ' ' || max(id) || ' ' || (select name || typeof(price) || hex(seen) from many order by id desc limit 1) from many") == "10000 9007199254740993 O\"Brien\nžreal00FF"
+
+        // Rows that are there change, the last of two with the same key counts, and only new ones are counted as new.
+        std.sys.Fs.write_atomic("$dir/again.csv", "id,name\n1,first\n1,second\n20001,new\n20001,newer\n9007199254740993,large\n")?
+        let same = bloodql.intake.Look {
+            how: bloodql.intake.How { path: "$dir/again.csv", form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "name", word: "text" }]
+        }
+        let two = [bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true }, bloodql.intake.Goes { from: 1, name: "name", kind: "text", needs: false }]
+        assert bloodql.intake.count(s, 33, .Sqlite, same, bloodql.intake.Table { name: "many" }, two, ["id"])
+        let told = bloodql.db.wait_for(s, 33, 30_000)
+        assert "${told.status} ${told.failure.message} ${bloodql.db.cell(told.handle, 0, 0) ?? ""} rows, ${bloodql.db.cell(told.handle, 0, 1) ?? ""} new, ${bloodql.db.cell(told.handle, 0, 2) ?? ""} there" == "Status.Ok  5 rows, 1 new, 2 there"
+        bloodql.db.Engines.free(told.handle)
+        assert bloodql.intake.start(s, 32, .Sqlite, same, bloodql.intake.Table { name: "many" }, two, .None, false, false, bloodql.intake.Same { there: .Change, keys: ["id"] })
+        let put = bloodql.db.wait_for(s, 32, 30_000)
+        assert "${put.status} ${put.failure.message}" == "Status.Ok " && bloodql.intake.fresh(put) == .Some(1)
+        bloodql.db.Engines.free(put.handle)
+        assert first_cell(s, "select group_concat(name) from (select name from many where id in (1, 20001, 9007199254740993) order by id)") == "second,newer,large"
+    }
 }

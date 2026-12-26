@@ -112,16 +112,11 @@ pub fn contents(result: u64, rows: u64) -> Contents needs { bloodql.db.Engines }
 pub struct Fact { pub section: str, pub name: str, pub kind: str, pub detail: str, pub value: str, pub note: str }
 
 /// The question that says all there is to know about one thing. The last row holds its script.
-pub fn inside_statement(kind: bloodql.db.Kind, o: Object) -> bloodql.db.Statement { let one = inside_sql(kind, o); one.ours = true; one }
+pub fn inside_statement(kind: bloodql.db.Kind, o: Object, cloud: bool) -> bloodql.db.Statement { let one = inside_sql(kind, o, cloud); one.ours = true; one }
 
-pub fn inside_statement_for(kind: bloodql.db.Kind, o: Object, d1: bool) -> bloodql.db.Statement {
-    if d1 { return bloodql.db.Statement { sql: D1_INSIDE.clone(), values: [.Some(o.name.clone()), .Some(o.kind.clone())], ours: true } }
-    inside_statement(kind, o)
-}
-
-priv fn inside_sql(kind: bloodql.db.Kind, o: Object) -> bloodql.db.Statement {
+priv fn inside_sql(kind: bloodql.db.Kind, o: Object, cloud: bool) -> bloodql.db.Statement {
     match kind {
-        .Sqlite => bloodql.db.Statement { sql: SQLITE_INSIDE.clone(), values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
+        .Sqlite => bloodql.db.Statement { sql: "$SQLITE_INSIDE${if cloud { "" } else { SQLITE_FILE.clone() }}$SQLITE_SCRIPT", values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
         .MySql => mysql_inside(o)
         .ClickHouse => clickhouse_inside(o)
         _ => bloodql.db.Statement { sql: pg_inside(o.kind), values: [.Some(o.id.clone())] }
@@ -387,34 +382,7 @@ select '', section, form, kind, name, detail, null, id from everything order by 
 "#
 
 // D1 accepts five terms and has no file statistics.
-const D1_INSIDE: str = r#"
-with me as (select * from sqlite_schema where name = ?1 and type = case when ?2 like '%table' then 'table' else ?2 end),
-script(text) as (
-    select group_concat(sql || ';', char(10) || char(10)) from (select sql from sqlite_schema where sql is not null and (name = ?1 and type = (select type from me) or tbl_name = ?1 and (select type from me) in ('table', 'view') and type in ('index', 'trigger'))
-        order by case type when 'table' then 1 when 'view' then 1 when 'index' then 2 else 3 end, name)
-), facts(rank, at, section, name, kind, value) as (
-    values
-        (2, 0, 'Keys and rules', '', 'primary key', (select '(' || group_concat(name, ', ') || ')' from (select name from pragma_table_info(?1) where pk > 0 and ?2 = 'table' order by pk))),
-        (5, 1, 'Storage', 'On table', '', (select tbl_name from me where ?2 in ('index', 'trigger'))),
-        (5, 2, 'Storage', 'Row ids', '', (select case when wr then 'none' else 'yes' end from pragma_table_list where schema = 'main' and name = ?1 and ?2 = 'table')),
-        (5, 3, 'Storage', 'Strict types', '', (select 'yes' from pragma_table_list where schema = 'main' and name = ?1 and strict)),
-        (7, 0, 'Definition', '', '', (select text from script))
-), everything(rank, at, section, name, kind, detail, value, note) as (
-    select rank, at, section, name, kind, '', value, null from facts where value is not null
-    union all
-    select 1, cid, 'Columns', name, lower(type), rtrim(case when "notnull" then 'required, ' else '' end || case hidden when 2 then 'computed, ' when 3 then 'computed and stored, ' when 1 then 'hidden, ' else '' end, ', '), dflt_value, null from pragma_table_xinfo(?1) where ?2 not in ('index', 'trigger')
-    union all
-    select 2, 1 + id, 'Keys and rules', '', 'foreign key', rtrim(case when on_update <> 'NO ACTION' then 'on update ' || lower(on_update) || ', ' else '' end || case when on_delete <> 'NO ACTION' then 'on delete ' || lower(on_delete) || ', ' else '' end, ', '),
-        '(' || group_concat("from", ', ') || ') references ' || "table" || coalesce('(' || group_concat("to", ', ') || ')', ''), null from pragma_foreign_key_list(?1) where ?2 = 'table' group by id
-    union all
-    select 3, l.seq, 'Indexes', l.name, '', rtrim(case when l."unique" then 'unique, ' else '' end || case when l.partial then 'partial, ' else '' end || case l.origin when 'pk' then 'from the primary key, ' when 'u' then 'from a unique rule, ' else '' end, ', '),
-        coalesce((select sql from sqlite_schema where type = 'index' and name = l.name), (select '(' || group_concat(name, ', ') || ')' from pragma_index_info(l.name))), null from pragma_index_list(?1) l where ?2 like '%table'
-    union all
-    select 4, rowid, 'Triggers', name, '', '', sql, null from sqlite_schema where type = 'trigger' and tbl_name = ?1 and ?2 in ('table', 'view')
-)
-select section, name, kind, detail, value, note from everything order by rank, at
-"#
-
+// Cloudflare takes at most five parts in a union, so they stand in groups. It has no file that anybody could look at.
 const SQLITE_INSIDE: str = r#"
 with me as (select * from sqlite_schema where name = ?1 and type = case when ?2 like '%table' then 'table' else ?2 end),
 script(text) as (
@@ -425,6 +393,7 @@ script(text) as (
         (select group_concat(c, '') from (select coalesce(name, '?' || l.name || seqno) || ' ' || "desc" || ' ' || coll || ';' as c from pragma_index_xinfo(l.name) where key order by seqno)) as cols
     from pragma_index_list(?1) l
 ), everything(rank, at, section, name, kind, detail, value, note) as (
+    select * from (
     select 1, cid, 'Columns', name, lower(type), rtrim(case when "notnull" then 'required, ' else '' end || case hidden when 2 then 'computed, ' when 3 then 'computed and stored, ' when 1 then 'hidden, ' else '' end, ', '), dflt_value, null from pragma_table_xinfo(?1) where ?2 not in ('index', 'trigger')
     union all
     select 2, 0, 'Keys and rules', '', 'primary key', '', (select '(' || group_concat(name, ', ') || ')' from (select name from pragma_table_info(?1) where pk > 0 order by pk)), null where ?2 = 'table' and exists (select 1 from pragma_table_info(?1) where pk > 0)
@@ -437,7 +406,7 @@ script(text) as (
     union all
     select 3, 1000, 'Suggestions', a.name, 'not needed', '', case when a.cols = b.cols then 'Does the same as ' else 'Starts the same as ' end || min(b.name) || ', which can do its work.', null
         from ix a join ix b on a.name <> b.name and a.origin = 'c' and not a.one and not a.partial and not b.partial and substr(b.cols, 1, length(a.cols)) = a.cols and (a.cols <> b.cols or b.one or a.name > b.name) where ?2 = 'table' group by a.name
-    union all
+    ) union all select * from (
     select 3, 1001 + f.id, 'Suggestions', f."from", 'no index', f."from", 'No index starts with ' || f."from" || ', so a delete from ' || f."table" || ' has to read all of ' || ?1 || '.', null from pragma_foreign_key_list(?1) f
         where ?2 = 'table' and f.seq = 0 and not exists (select 1 from ix where not partial and first = f."from" collate nocase) and not exists (select 1 from pragma_table_info(?1) where name = f."from" collate nocase and pk = 1)
     union all
@@ -448,7 +417,10 @@ script(text) as (
     select 5, 2, 'Storage', 'Row ids', '', '', case when wr then 'none' else 'yes' end, null from pragma_table_list where schema = 'main' and name = ?1 and ?2 = 'table'
     union all
     select 5, 3, 'Storage', 'Strict types', '', '', 'yes', null from pragma_table_list where schema = 'main' and name = ?1 and strict
-    union all
+    ) union all
+"#
+
+const SQLITE_FILE: str = r#"select * from (
     select 6, 1, 'Database', 'Page size', '', '', page_size || ' bytes', null from pragma_page_size where ?2 like '%table'
     union all
     select 6, 2, 'Database', 'Pages', '', '', page_count, null from pragma_page_count where ?2 like '%table'
@@ -456,8 +428,10 @@ script(text) as (
     select 6, 3, 'Database', 'Free pages', '', '', freelist_count, null from pragma_freelist_count where ?2 like '%table'
     union all
     select 6, 4, 'Database', 'Journal', '', '', journal_mode, null from pragma_journal_mode where ?2 like '%table'
-    union all
-    select 7, 0, 'Definition', '', '', '', text, null from script
+    ) union all
+"#
+
+const SQLITE_SCRIPT: str = r#"    select 7, 0, 'Definition', '', '', '', text, null from script
 )
 select section, name, kind, detail, value, note from everything order by rank, at
 "#

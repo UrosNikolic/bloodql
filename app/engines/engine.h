@@ -110,6 +110,11 @@ typedef struct {
     bool finishes;
     // How rows of a file get in, or null.
     const struct Loader *loader;
+    // Which SQL it takes: 'p' for PostgreSQL, 's' for SQLite, 'm' for MySQL and 'c' for ClickHouse. What it is called.
+    char speaks;
+    const char *title;
+    // What it was sent stays, because no transaction can be kept open for more than one journey.
+    bool lasting;
 } Engine;
 
 struct Session {
@@ -196,6 +201,8 @@ void result_value(Result *r, const char *data, size_t len, bool null);
 void hex_of(char *to, const void *from, size_t n);
 // The first value of an answer as a whole number. Values have no end mark, only a length.
 bool result_number(const Result *r, uint64_t *out);
+// One value of an answer that is still in memory, or null. It does not end with a zero byte.
+const char *result_cell(const Result *r, uint64_t row, uint32_t column, size_t *len);
 char *copy_text(const char *s);
 char *copy_bytes(const uint8_t *p, size_t len);
 // Hands over the answer of statement `i` when each one was asked for and more follow. `r` is empty after that.

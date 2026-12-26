@@ -535,7 +535,7 @@ bool session_open(Session *s, Result *r) {
     return ok;
 }
 
-static uint32_t engine_number(const Engine *e) { return e == &sqlite_engine || e == &d1_engine ? 1 : e == &mysql_engine ? 3 : e == &clickhouse_engine ? 4 : 0; }
+static uint32_t engine_number(const Engine *e) { return e->speaks == 's' ? 1 : e->speaks == 'm' ? 3 : e->speaks == 'c' ? 4 : 0; }
 
 // Seconds that go on while the computer sleeps.
 static int64_t seconds_awake_or_not(void) {
@@ -1466,19 +1466,25 @@ int64_t bql_column_text(uint64_t handle, uint32_t column, uint32_t what, uint8_t
     return t ? give(t, strlen(t), out, room) : 0;
 }
 
+const char *result_cell(const Result *r, uint64_t row, uint32_t column, size_t *len) {
+    size_t at = (size_t)row * r->columns + column;
+    const uint8_t *p = (const uint8_t *)r->text.data + r->marks[at / STEP];
+    for (size_t skip = at % STEP;; skip--) {
+        uint64_t size = 0;
+        for (int shift = 0;; shift += 7) {
+            size |= (uint64_t)(*p & 127) << shift;
+            if (*p++ < 128) break;
+        }
+        if (skip == 0) { *len = size ? (size_t)size - 1 : 0; return size ? (const char *)p : NULL; }
+        if (size) p += size - 1;
+    }
+}
+
 // Returns -1 for null.
 int64_t bql_cell(uint64_t handle, uint64_t row, uint32_t column, uint8_t *out, size_t room) {
     const Result *r = held(handle);
     if (row >= r->rows || column >= r->columns) return -1;
-    size_t at = (size_t)row * r->columns + column;
-    const uint8_t *p = (const uint8_t *)r->text.data + r->marks[at / STEP];
-    for (size_t skip = at % STEP;; skip--) {
-        uint64_t len = 0;
-        for (int shift = 0;; shift += 7) {
-            len |= (uint64_t)(*p & 127) << shift;
-            if (*p++ < 128) break;
-        }
-        if (skip == 0) return len == 0 ? -1 : give((const char *)p, (size_t)len - 1, out, room);
-        if (len) p += len - 1;
-    }
+    size_t len;
+    const char *text = result_cell(r, row, column, &len);
+    return text ? give(text, len, out, room) : -1;
 }

@@ -718,4 +718,4 @@ static bool clickhouse_load_end(Session *s, Load *l, Result *r, bool keep) {
 
 const Loader clickhouse_loader = { 16 << 20, 250000, clickhouse_load_begin, clickhouse_load_send, clickhouse_load_end, one, NULL };
 
-const Engine clickhouse_engine = { clickhouse_open, clickhouse_run, clickhouse_close, clickhouse_cancel, clickhouse_cut, .loader = &clickhouse_loader };
+const Engine clickhouse_engine = { clickhouse_open, clickhouse_run, clickhouse_close, clickhouse_cancel, clickhouse_cut, .loader = &clickhouse_loader, .speaks = 'c', .title = "ClickHouse", .lasting = true };

@@ -507,4 +507,4 @@ static bool sqlite_together(Session *s, const char *all, uint32_t count, uint32_
 
 const Loader sqlite_loader = { 4 << 20, 50000, sqlite_load_begin, sqlite_load_send, sqlite_load_end, sqlite_statement, NULL, sqlite_is_far, sqlite_together };
 
-const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel, sqlite_cut, .loader = &sqlite_loader };
+const Engine sqlite_engine = { sqlite_open, sqlite_run, sqlite_close, sqlite_cancel, sqlite_cut, .loader = &sqlite_loader, .speaks = 's', .title = "SQLite" };

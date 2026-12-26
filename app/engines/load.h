@@ -26,6 +26,8 @@ typedef struct Loader {
     // `done` is how many went well before one did not.
     bool (*far)(const Session *s);
     bool (*together)(Session *s, const char *all, uint32_t count, uint32_t *done, Result *r);
+    // `send` counts by itself for THERE_COUNT and adds to `l->count_of`.
+    bool counts;
 } Loader;
 
 typedef struct {
@@ -49,6 +51,8 @@ typedef struct { uint64_t line; uint32_t order; const char *column; char *value,
 
 struct Load {
     const Loader *way;
+    // For THERE_COUNT, how many rows and different keys the file has, and how many of the keys are in the table.
+    struct { uint64_t rows, keys, there; } count_of;
     char engine;
     Session *s;
     Request *q;

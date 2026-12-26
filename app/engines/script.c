@@ -287,10 +287,13 @@ static void went_well(Run *u, const char *sql) {
 }
 
 // Sends what waits. After one that failed and may be left out, the others go on.
+// Where no transaction can stay open, a group is kept or taken back as a whole.
+static bool whole_groups(const Run *u) { return u->engine == 's' && u->s->engine->lasting && !u->skip; }
+
 static bool send_group(Run *u) {
     const char *p = u->group.data;
     uint32_t at = 0;
-    bool ok = true;
+    bool ok = true, one = whole_groups(u);
     while (ok && at < u->waits) {
         uint32_t done = 0;
         bool all = u->s->engine->loader->together(u->s, p, u->waits - at, &done, u->r);
@@ -298,8 +301,8 @@ static bool send_group(Run *u) {
         at += done;
         if (all) break;
         if (at == u->waits) { ok = false; break; }
-        // A D1 batch runs as one unit, so a server-side failure does not belong to statement 1.
-        if (u->s->engine == &d1_engine && !u->skip && done == 0 && u->waits - at > 1) { ok = false; break; }
+        // It all went as one, and nobody said which of them it was.
+        if (one && done == 0 && u->waits - at > 1) { ok = false; break; }
         size_t n = strlen(p);
         ok = failed(u, p, n, u->lines[at++]);
         p += n + 1;
@@ -323,11 +326,11 @@ static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
     }
     if (u->q->bare && about_people(sql, n)) return true;
     if (u->engine == 'p' && is_word(sql, "set") && turns_off_unknown(u, sql)) return true;
-    if (s->engine == &d1_engine && (is_word(sql, "begin") || is_word(sql, "commit") || is_word(sql, "end"))) return true;
-    bool ours = s->engine != &d1_engine && !u->skip && (u->engine == 'p' || u->engine == 's');
-    if (ours) {
+    bool turns = is_word(sql, "begin") || is_word(sql, "commit") || is_word(sql, "start transaction") || (is_word(sql, "end") && n < 20);
+    if (u->engine == 's' && s->engine->lasting) { if (turns) return true; }
+    else if (!u->skip && (u->engine == 'p' || u->engine == 's')) {
         // It all stays one transaction, also where the file has its own. SQLite only listens to a PRAGMA outside of one.
-        if (is_word(sql, "begin") || is_word(sql, "commit") || is_word(sql, "start transaction") || (is_word(sql, "end") && n < 20)) return true;
+        if (turns) return true;
         if (!u->open && !(u->engine == 's' && is_word(sql, "pragma"))) {
             // A PRAGMA that waits has to be there before this begins.
             if (u->waits && !send_group(u)) return false;
@@ -372,11 +375,11 @@ static bool some_rows(Script *c, const char *data, size_t n, bool done) {
 void script_run(Session *s, Request *q, Result *r) {
     if (q->list[0].params < 6 || !s->engine->loader) { result_fail(r, BQL_ERROR, "This cannot be imported here."); return; }
     if (s->open) { result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first."); return; }
-    Run u = { .s = s, .q = q, .r = r, .engine = s->engine == &pg_engine ? 'p' : (s->engine == &sqlite_engine || s->engine == &d1_engine) ? 's' : s->engine == &mysql_engine ? 'm' : 'c' };
+    Run u = { .s = s, .q = q, .r = r, .engine = s->engine->speaks };
     u.skip = q->list[0].values[6] && *q->list[0].values[6] == '1';
     // Reading may have left it on.
     if (s->engine == &sqlite_engine && !raw_run(&u, "PRAGMA query_only = OFF")) return;
-    u.far = s->engine->loader->far && s->engine->loader->far(s) && !(s->engine == &d1_engine && u.skip);
+    u.far = s->engine->loader->far && s->engine->loader->far(s) && !(s->engine->lasting && u.skip);
     Source *src = source_from(&q->list[0]);
     Script c = { .engine = u.engine, .statement = one_statement, .data = some_rows, .arg = &u, .src = src };
     src->form = FORM_SQL;
@@ -403,7 +406,7 @@ void script_run(Session *s, Request *q, Result *r) {
         ok = false;
     }
     if (s->cancelled && !ok) result_fail(r, BQL_CANCELLED, "Stopped.");
-    bool kept = s->engine == &d1_engine || u.skip || u.engine == 'm' || u.engine == 'c';
+    bool kept = s->engine->lasting || u.skip || u.engine == 'm';
     r->affected = ok || kept ? u.done : 0;
     r->written = u.failed;
     // What the script set for the session, such as a search path, must not stay.

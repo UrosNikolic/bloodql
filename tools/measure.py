@@ -8435,6 +8435,43 @@ def a_database_goes(display, mouse, system, env):
         h.close()
 
 
+def own_vim_keys(display, mouse, system, env):
+    """Own keys of Vim are typed one after another, and Enter goes on to the next line."""
+    h = Hands(display, mouse, "")
+    h.engine = "none"
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "250"], env=display.env, check=True)
+            write("Settings")
+            display.keys("Return")
+            time.sleep(0.6)
+            h.press("Vim keys", True)
+            time.sleep(0.3)
+            h.press("On", True)
+            h.until(lambda: any(n["name"] == "Vim line 1" for n in h.tree()))
+            x, y, w, high = next(n["box"] for n in h.tree() if n["name"] == "Vim line 1")
+            mouse.click(x + w // 2, y + high // 2)
+            time.sleep(0.3)
+            write("nnoremap <leader>r :run<CR>")
+            display.keys("Return")
+            time.sleep(0.4)
+            write("nnoremap <leader>s :w<CR>")
+            time.sleep(1.2)
+            h.look("own-vim-keys")
+            files = [os.path.join(h.home, name) for name in os.listdir(h.home) if "vim" in name]
+            kept = "".join(open(name).read() for name in files)
+            confirm("VIM-36", "Enter goes on to the next line, and both keys are kept", "nnoremap <leader>r :run<CR>\n" in kept and "nnoremap <leader>s :w<CR>\n" in kept, repr(kept))
+            confirm("VIM-36", "The window is still there", run.alive())
+    finally:
+        h.close()
+
+
 def ways_out(display, mouse, system, env):
     """Every window that lies over the page has a button to leave it, which works with the mouse. The search and the list of columns are lists to pick from and close with a click beside them."""
     h = Hands(display, mouse, "window_out_test")
@@ -12125,6 +12162,7 @@ def main():
         (None, an_agent_tidies),
         (None, setting_up_agents),
         (None, ways_out),
+        (None, own_vim_keys),
         (None, writing_from_the_editor),
         (None, refusing),
         ((900, 520), everything_scrolls),

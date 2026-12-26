@@ -6,7 +6,7 @@ The message says what happened and what to try. Test in the settings of the conn
 
 ## Updates
 
-BloodQL looks for one by itself. Update ready appears at the top, and one click restarts into it with everything where you left it. Settings under Updates goes back to the version before. Installed from a .deb, an .rpm or an AppImage, it says when a new version is out and takes you to it. Homebrew and the AUR bring it themselves.
+BloodQL looks for one by itself. Update ready appears at the top, and one click restarts into it with everything where you left it. Settings under Updates goes back to the version before. Installed from a .deb, an .rpm or an AppImage, it says when a new version is out and takes you to it. Homebrew, the AUR and Nix bring it themselves.
 
 ## Early versions
 

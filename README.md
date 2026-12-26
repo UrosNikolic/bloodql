@@ -179,7 +179,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **The whole server on one screen**. What eats your disk, who may do what, which settings somebody touched and what is running right now
 - **Vacuum, analyze and rebuild** with one click, and it tells you who has to wait before it starts
 - **Watch a table** and new rows come in on top while you look
-- **Plan a schema before it exists**. Open DBML or a dump as a diagram, get the SQL for any of the four databases, or save yours as PDF, PNG or SVG
+- **Plan a schema before it exists**. Open DBML or a dump as a diagram, get the SQL for any supported database, or save yours as PDF, PNG or SVG
 - **Links your database never told you about**. No foreign keys, as in ClickHouse? BloodQL finds the links from names and types, draws them dashed and joins with the ones you keep
 - **As many windows as you like**. Pull a tab out and it gets its own, and all of them are back after a restart
 - **Your shortcuts, your fonts, your sizes**. Change the keys of any command, make text as large as you want and drag the panels where you need them
@@ -187,12 +187,13 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **Hands on the keyboard** the whole way, diagram included, and a screen reader on Linux can read all of it
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have, or typed into the connection
+- **[SQL Server](docs/SETUP.md#sql-server)** over TLS with a SQL login. Browse schemas, edit rows and query from the app or an agent without installing a driver
 - **Cloudflare D1** like any other database. Ids of any size are exact, and edits you save together all go in or none does
 - **SQLite files on another computer** over SSH. All it needs there is Python 3, and 50,000 rows went in in 0.8 seconds over a line of 80 ms
 - **Your old connections** pulled over from DBeaver, DataGrip, DBX, pgAdmin and TablePlus
 - **Any database into any other**, so PostgreSQL to ClickHouse is one table and one press on Copy
 - **Reports while you sleep** by email or webhook, from a query or a dashboard
-- **Backups** made with each database’s own tools, restored where nothing gets hurt
+- **Backups** made with the database’s own tools where available. For SQL Server, run `BACKUP DATABASE` on the server
 - **Parquet, Excel, CSV and JSON** in and out, without a converter in between
 - **Your own AI model** in [a side panel](docs/ASSISTANT.md), and it sees nothing until you pick one
 

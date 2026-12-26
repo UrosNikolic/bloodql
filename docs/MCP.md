@@ -17,6 +17,12 @@ Then ask it to add a connection. BloodQL opens the filled in form, and you type 
 
 Every new connection is closed to agents until you open it under Agents. You choose for each connection whether they stay out, only read, or may also change things after asking you. When one wants a change, you see the SQL and how many rows it touches, and it waits for your yes.
 
+## SQL Server
+
+Give `add_connection` a link such as `sqlserver://reader@db.example.com/shop`. The person enters the password in BloodQL. Both `add_connection` and `update_connection` accept `server_certificate` for an exact match. Use `sqlserver` for the engine in `plan_schema`.
+
+Use schema names such as `sales.orders` and T-SQL for queries. For a read-only login, grant only the permissions it needs on the server. Changes need the same approval as in the app. Some server views need extra permissions. Stopping someone else's work ends their whole session. BloodQL does not offer local backups or graphical plans for SQL Server.
+
 ## Agents that need an address
 
 ```sh

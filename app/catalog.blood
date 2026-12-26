@@ -29,7 +29,7 @@ pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = [] 
 
 @derive(Eq)
 pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub link: str
-    /// Why ClickHouse cannot change this column, or nothing when it can.
+    /// Why the database cannot change this column, or nothing when it can.
     pub fixed: str = ""
     /// How ClickHouse changes and deletes rows of this table, and how large the table is.
     pub store: str = ""
@@ -49,6 +49,7 @@ pub fn quoted(name: str) -> str {
 
 /// The same, in the way each database wants it.
 pub fn name_in(kind: bloodql.db.Kind, name: str) -> str {
+    if kind == .SqlServer { return "[${std.text.replace(name, "]", "]]")}]" }
     if kind == .MySql { "`${std.text.replace(name, "`", "``")}`" } else if kind == .ClickHouse { "`${std.text.replace(std.text.replace(name, "\\", "\\\\"), "`", "\\`")}`" } else { quoted(name) }
 }
 
@@ -57,12 +58,14 @@ priv const RESERVED: str = " abort accessible add all alter analyse analyze and 
 
 /// A name in text that people read, quoted only when it has to be.
 pub fn easy_name(kind: bloodql.db.Kind, name: str) -> str {
+    if kind == .SqlServer { return name_in(kind, name) }
     let plain = name.len() > 0 && !std.text.contains(RESERVED, " $name ")
     for i in 0..name.len() { let b = name.byte(i); if !(b >= 'a' && b <= 'z' || b == '_' || i > 0 && b >= '0' && b <= '9') { plain = false } }
     if plain { name.clone() } else { name_in(kind, name) }
 }
 
 pub fn Object.path(t: Object, kind: bloodql.db.Kind) -> str {
+    if kind == .SqlServer { return "${name_in(kind, sqlserver_schema(t.schema))}.${name_in(kind, t.name)}" }
     if t.schema == "" { name_in(kind, t.name) } else { "${name_in(kind, t.schema)}.${name_in(kind, t.name)}" }
 }
 
@@ -73,6 +76,7 @@ pub fn contents_sql(kind: bloodql.db.Kind) -> str {
         .Sqlite => SQLITE_OBJECTS.clone()
         .MySql => MYSQL_OBJECTS.clone()
         .ClickHouse => CLICKHOUSE_OBJECTS.clone()
+        .SqlServer => sqlserver_contents()
         _ => PG_OBJECTS.clone()
     }
 }
@@ -120,6 +124,7 @@ priv fn inside_sql(kind: bloodql.db.Kind, o: Object, cloud: bool) -> bloodql.db.
         .Sqlite => bloodql.db.Statement { sql: "$SQLITE_INSIDE${if cloud { "" } else { SQLITE_FILE.clone() }}$SQLITE_SCRIPT", values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
         .MySql => mysql_inside(o)
         .ClickHouse => clickhouse_inside(o)
+        .SqlServer => sqlserver_inside(o)
         _ => bloodql.db.Statement { sql: pg_inside(o.kind), values: [.Some(o.id.clone())] }
     }
 }
@@ -303,6 +308,7 @@ priv fn fields_sql(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement {
         .Sqlite => bloodql.db.Statement { sql: "select ${sqlite_field("?1")} from pragma_table_info(?1) c order by c.cid", values: [.Some(t.name.clone())] }
         .MySql => bloodql.db.Statement { sql: MYSQL_FIELDS.clone(), values: [.Some(t.schema.clone()), .Some(t.name.clone())] }
         .ClickHouse => bloodql.db.Statement { sql: CLICKHOUSE_FIELDS.clone(), values: [.Some(t.schema.clone()), .Some(t.name.clone())] }
+        .SqlServer => sqlserver_fields(t)
         _ => bloodql.db.Statement {
             sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case when a.attgenerated <> '' then 'g' when a.atthasdef or a.attidentity <> '' then 'd' else '' end from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
             values: [.Some(t.schema.clone()), .Some(t.name.clone())]
@@ -350,6 +356,7 @@ pub fn keys_statement(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement 
             values: move both
         }
         .ClickHouse => bloodql.db.Statement.of("select '', '' where 1 = 0")
+        .SqlServer => sqlserver_keys(t)
         _ => bloodql.db.Statement {
             sql: "select i.relname, a.attname from pg_catalog.pg_index x join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_class c on c.oid = x.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(x.indkey::int2[]) with ordinality k(number, at) join pg_catalog.pg_attribute a on a.attrelid = x.indrelid and a.attnum = k.number where n.nspname = $$1 and c.relname = $$2 and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and k.at <= x.indnkeyatts order by not x.indisprimary, i.relname, k.at"
             values: move both

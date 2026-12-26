@@ -145,12 +145,19 @@ priv fn truth(text: str) -> Option<bool> {
     match std.text.lower(text) { "yes" | "true" | "1" | "y" | "t" | "on" => .Some(true), "no" | "false" | "0" | "n" | "f" | "off" => .Some(false), _ => .None }
 }
 
+/// A native slot that belongs to the bound statement's parameter list.
+pub fn sql_server_slot(word: str) -> bool {
+    if word.len() < 3 || word.byte(0) != '@' || (word.byte(1) != 'p' && word.byte(1) != 'P') || word.byte(2) == '0' { return false }
+    for i in 2..word.len() { if word.byte(i) < '0' || word.byte(i) > '9' { return false } }
+    true
+}
+
 /// Puts one value in the list, and says how the text refers to it.
 priv fn put(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, want: Want, name: str, text: Option<str>, before_is: bool, counts: bool) -> str fails { Unfit } {
     let n = values.len() + 1
     let .Some(given) = text else {
         values.push(.None)
-        return match kind { .MySql | .Sqlite => "?$n", .ClickHouse => "{p$n:Nullable(String)}", _ => if before_is { "$$$n::text" } else { "$$$n" } }
+        return match kind { .MySql | .Sqlite => "?$n", .ClickHouse => "{p$n:Nullable(String)}", .SqlServer => "@p$n", _ => if before_is { "$$$n::text" } else { "$$$n" } }
     }
     let v = if want == .Text || want == .Any { given.clone() } else { std.text.trim(given).clone() }
     let number = number_kind(v)
@@ -159,9 +166,9 @@ priv fn put(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, want: Want, nam
     if want == .Time && v.len() < 10 { fail Unfit { name: name.clone(), why: "$name needs a date and a time, such as 2026-01-31 08:00" } }
     if want == .YesNo {
         let .Some(yes) = truth(v) else { fail Unfit { name: name.clone(), why: "$name needs yes or no" } }
-        let as_number = kind == .MySql || kind == .Sqlite
+        let as_number = kind == .MySql || kind == .Sqlite || kind == .SqlServer
         values.push(.Some(if yes { if as_number { "1" } else { "true" } } else if as_number { "0" } else { "false" }))
-        return match kind { .MySql => "?$n#", .Sqlite => "@num$n", .ClickHouse => "{p$n:Bool}", _ => "$$$n::boolean" }
+        return match kind { .MySql => "?$n#", .Sqlite => "@num$n", .ClickHouse => "{p$n:Bool}", .SqlServer => "cast(@p$n as bit)", _ => "$$$n::boolean" }
     }
     values.push(.Some(v.clone()))
     let numeric = want == .Number || (want == .Any && number > 0)
@@ -171,6 +178,20 @@ priv fn put(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, want: Want, nam
         .MySql => if numeric && (want == .Number || counts) { "?$n#" } else if want == .Date { "cast(?$n as date)" } else if want == .Time { "cast(?$n as datetime(6))" } else { "?$n" }
         .Sqlite => if numeric { "@num$n" } else { "?$n" }
         .ClickHouse => if numeric { if number == 1 { "{p$n:Int64}" } else { "{p$n:Float64}" } } else if want == .Date { "{p$n:Date}" } else if want == .Time { "{p$n:DateTime64(3)}" } else { "{p$n:String}" }
+        // A number of rows is no text there, and behind `top` it has to stand in brackets.
+        .SqlServer => if counts && number == 1 { "(cast(@p$n as bigint))" } else { match want {
+            .Number => {
+                if number == 1 { "cast(@p$n as bigint)" } else {
+                    let scale = if (try std.text.find(v, ".")).ok() is .Some(at) { v.len() - at - 1 } else { 0u64 }
+                    let precision = v.len() - (if scale > 0 { 1u64 } else { 0u64 }) - (if std.text.starts_with(v, "-") { 1u64 } else { 0u64 })
+                    if precision > 38 { fail Unfit { name: name.clone(), why: "$name takes at most 38 digits in SQL Server" } }
+                    "cast(@p$n as decimal(38, $scale))"
+                }
+            }
+            .Date => "cast(@p$n as date)"
+            .Time => "cast(@p$n as datetimeoffset(7))"
+            _ => "@p$n"
+        } }
         // Postgres works out what it needs from what stands beside it, unless a type was chosen.
         _ => match want {
             .Text => "$$$n::text"
@@ -189,13 +210,25 @@ priv fn counts_rows(before: str) -> bool {
     while from < all.len() && all.byte(from) & 0xc0 == 0x80 { from += 1 }
     let last = std.text.lower(all[from..all.len()])
     if std.text.ends_with(last, ",") { let at = std.text.find(last, "limit") catch { _ => return false }; return !std.text.contains(last[at..last.len()], "(") }
-    std.text.ends_with(last, "limit") || std.text.ends_with(last, "offset")
+    if std.text.ends_with(last, "limit") || std.text.ends_with(last, "offset") { return true }
+    // SQL Server writes `top (5)` and `fetch next 5 rows only`.
+    let open = if std.text.ends_with(last, "(") { std.text.trim_end(last[0..last.len() - 1]).clone() } else { last.clone() }
+    if std.text.ends_with(open, "fetch next") || std.text.ends_with(open, "fetch first") { return true }
+    if !std.text.ends_with(open, "top") { return false }
+    if open.len() == 3 { return true }
+    let b = open.byte(open.len() - 4)
+    b == ' ' || b == '\n' || b == '\t' || b == '\r'
 }
 
 /// The statement as it is sent, with every name replaced by the place of its value.
 pub fn bound(sql: str, kind: bloodql.db.Kind, given: [Value]) -> Bound fails { Unfit } {
     let all = holes(sql, kind)
     if all.len() == 0 { return Bound { statement: bloodql.db.Statement.of(sql) } }
+    if kind == .SqlServer {
+        for word in bloodql.complete.words(sql, kind) {
+            if word.part == .Plain && sql_server_slot(word.text) { fail Unfit { name: word.text.clone(), why: "Use :name for all parameters in this SQL Server query. ${word.text} is reserved for binding." } }
+        }
+    }
     let out = ""
     let values: Vec<Option<str>> = []
     let moves: Vec<Move> = []

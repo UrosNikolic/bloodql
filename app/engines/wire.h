@@ -17,6 +17,8 @@ typedef struct {
 
 // The value of one setting in a connection text, or `otherwise`. The caller frees it.
 char *wire_setting(const char *target, const char *name, const char *otherwise);
+// Validates a connection text and returns its optional SQL Server certificate pin.
+bool wire_server_pin(const char *target, char **pin);
 bool wire_wants_tls(const char *target);
 
 // Connects, through SSH when the session says so. On failure `r` says why and nothing is left open.
@@ -24,6 +26,8 @@ bool wire_open(Wire *w, Session *s, const char *port, Result *r);
 // Like the one above, but through the tunnel another connection already has.
 bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunnel, Result *r);
 bool wire_encrypt(Wire *w, Session *s, Result *r);
+// The BIO belongs to this call. TDS 7.x wraps the handshake in its own packets.
+bool wire_encrypt_tds(Wire *w, Session *s, Result *r, BIO *transport, const char *pin);
 // Until this is called, a silent server is given up on after ten seconds.
 void wire_be_patient(Wire *w);
 // Gives up on a silent server after so many seconds.

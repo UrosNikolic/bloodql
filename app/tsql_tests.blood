@@ -1,0 +1,180 @@
+namespace bloodql
+
+test "MSSQL-08 SQL Server pages order a composite key before applying an offset" {
+    provide { bloodql.db.Engines } {
+        let s = State { folder: "", screen: .Data, table: .Some(0), current: .Some(bloodql.connection.Connection { kind: .SqlServer }) }
+        s.has.objects.push(bloodql.catalog.Object { name: "Sales]Order" })
+        s.fields = [
+            bloodql.catalog.Field { name: "store", kind: "int", nullable: false, primary: true, link: "" },
+            bloodql.catalog.Field { name: "id", kind: "bigint", nullable: false, primary: true, link: "" },
+            bloodql.catalog.Field { name: "placed", kind: "datetime2(7)", nullable: false, primary: false, link: "" }
+        ]
+        s.sorts = [("placed", true)]
+        let first = page_statement(s, 0, [], 10)
+        let later = page_statement(s, 10, [], 10)
+        let back = page_statement(s, 10, [], 10, true)
+        let order = "[dbo].[Sales]]Order].[placed]"
+        let store = "[dbo].[Sales]]Order].[store]"
+        let id = "[dbo].[Sales]]Order].[id]"
+        assert first.sql == "select top (11) * from [dbo].[Sales]]Order] order by $order desc, $store desc, $id desc"
+        assert later.sql == "select * from [dbo].[Sales]]Order] order by $order desc, $store desc, $id desc offset 10 rows fetch next 11 rows only"
+        assert back.sql == "select * from [dbo].[Sales]]Order] order by $order, $store, $id offset 10 rows fetch next 11 rows only"
+    }
+}
+
+test "MSSQL-09 SQL Server quotes names and keeps dynamic editor and board values in parameter slots" {
+    let sql = "/* outer /* inner */ :comment */ select [odd]];:name], N'one; :text', :label, :total, :paid, :missing\nGO -- next batch\nselect @@rowcount"
+    let .Some(first) = bloodql.editor.statement_at(sql, 0, .SqlServer) else { assert false; return }
+    assert bloodql.editor.statements(sql, .SqlServer).len() == 2
+    let holes = bloodql.params.holes(sql, .SqlServer)
+    assert holes.len() == 4 && holes[0].name == "label" && holes[3].name == "missing"
+    let got = bloodql.params.bound(sql[first.from..first.to].clone(), .SqlServer, [
+        bloodql.params.Value { name: "label", text: .Some("été'; --") },
+        bloodql.params.Value { name: "total", want: .Number, text: .Some("-12.50") },
+        bloodql.params.Value { name: "paid", want: .YesNo, text: .Some("yes") },
+        bloodql.params.Value { name: "missing", text: .None }
+    ]) catch { _ => { assert false; return } }
+    assert got.statement.sql == "select [odd]];:name], N'one; :text', @p1, cast(@p2 as decimal(38, 2)), cast(@p3 as bit), @p4"
+    assert got.statement.values == [.Some("été'; --"), .Some("-12.50"), .Some("1"), .None]
+    let board = bloodql.board.ready("select [bracket :label], N':label' where name = :label [[ and day >= :day ]]", .SqlServer, [
+        bloodql.board.Pick { name: "label", label: "Label", value: .Some("été'; --") },
+        bloodql.board.Pick { name: "day", label: "All", value: .None }
+    ])
+    assert board.sql == "select [bracket :label], N':label' where name = @p1 "
+    assert board.values == [.Some("été'; --")]
+    assert bloodql.complete.written(.SqlServer, "odd] name") == "[odd]] name]"
+    assert bloodql.complete.bare("[odd]] name]", .SqlServer) == "odd] name"
+    assert bloodql.complete.bare("[odd]] name]", .Sqlite) == "[odd]] name]"
+}
+
+test "MSSQL-09 SQL Server keeps a batch together when a statement needs the ones before it" {
+    let several: Vec<(str, u64)> = [
+        ("declare @x int = 1; select @x;", 1),
+        ("select 1; select 2;", 2),
+        ("begin tran; update t set a = 1; commit", 3),
+        ("begin try select 1; end try begin catch throw; end catch; select 2", 1),
+        ("if 1 = 1 select 1; else select 2; select 3", 1),
+        ("insert into t values (1); select scope_identity()", 1),
+        ("update t set a = 1; if @@rowcount = 0 select 2", 1),
+        ("declare @x int = 1; select @x\nGO\nselect 1; select 2", 3),
+        ("select 1; select 2\ngo\ndeclare @x int; set @x = 2; select @x", 3),
+        ("set nocount on; create procedure p as select 1; select 2\nGO\nexec p", 3),
+        ("create or alter trigger r on t after insert as delete from u; select 1", 1),
+        ("alter function f() returns int as begin declare @x int; return 1; end", 1),
+        ("create table t (a int); create view v as select 1 as a", 2),
+        ("create partition function f (int) as range for values (1); select 1", 2),
+        ("select 'declare'; select [declare] -- declare\n; select 3", 3)
+    ]
+    for (sql, many) in several { assert "$sql ${bloodql.editor.statements(sql, .SqlServer).len()}" == "$sql $many" }
+    let sql = "declare @x int = 1; select @x;  "
+    let all = bloodql.editor.statements(sql, .SqlServer)
+    assert sql[all[0].from..all[0].to] == "declare @x int = 1; select @x"
+    // The other databases cut where they did.
+    assert bloodql.editor.statements("declare c cursor for select 1; fetch c", .Postgres).len() == 2
+}
+
+test "MSSQL-02 SQL Server work around a transaction is read before it runs" {
+    let k = bloodql.db.Kind.SqlServer
+    for (sql, want) in [
+        ("begin tran", "Begin"), ("begin transaction t", "Begin"), ("begin distributed tran", "Begin"), ("commit work", "Commit"), ("commit transaction t", "Commit"),
+        ("rollback", "Back"), ("rollback work", "Back"), ("rollback tran a", "Mark"), ("save tran a", "Mark"),
+        ("begin tran delete from t commit", "None"), ("begin tran\nupdate t set a = 1", "None"), ("commit select 1", "None"), ("rollback tran a delete from t", "None"), ("begin update t set a = 1 end", "None")
+    ] { assert "$sql ${step_of(sql, k)}" == "$sql Turn.$want" }
+    assert way_of(["begin tran delete from t commit"], k, false) == .Ask
+    assert way_of(["begin tran", "delete from t", "commit"], k, false) == .Together
+    assert changes_something("declare @x int = 1; update t set a = @x", k) && !changes_something("declare @x int = 1; select @x", k)
+}
+
+test "MSSQL-10 SQL Server filter choices round trip bit tests, brackets and date ranges" {
+    let cols = [
+        bloodql.where.Column { name: "a]b", kind: "nvarchar(max)" },
+        bloodql.where.Column { name: "at", kind: "datetime2(7)" },
+        bloodql.where.Column { name: "paid", kind: "bit" }
+    ]
+    let group: Vec<Vec<bloodql.where.Cond>> = [[
+        bloodql.where.Cond { column: "a]b", op: .Contains, value: "50%_[été's" },
+        bloodql.where.Cond { column: "at", op: .Is, value: "2026-12-26" },
+        bloodql.where.Cond { column: "paid", op: .True }
+    ]]
+    let sql = bloodql.where.sql(.SqlServer, cols, group) catch { _ => { assert false; return } }
+    assert std.text.contains(sql, "cast([a]]b] as nvarchar(max)) like N'%50\\%\\_\\[été''s%' escape '\\'")
+    assert std.text.contains(sql, "[at] >= convert(date, N'2026-12-26', 23) and [at] < convert(date, N'2026-12-27', 23)")
+    assert std.text.contains(sql, "[paid] = 1")
+    assert bloodql.where.read(.SqlServer, cols, sql) == .Some(group.clone())
+}
+
+test "MSSQL-11 SQL Server edits bind values, compare exact old text and refuse keyless writes" {
+    let e = bloodql.edits.Edit { connection: "c", path: "[dbo].[Orders]", table: "Orders", act: .Change }
+    e.keys.push(bloodql.edits.Part { column: "id", old: .Some("42") })
+    e.parts.push(bloodql.edits.Part { column: "a]b", kind: "nvarchar(20)", old: .Some("old "), new: .Some("new'; --") })
+    e.parts.push(bloodql.edits.Part { column: "label", kind: "nvarchar(20)", old: .None, new: .Some("été") })
+    let stmt = e.statement(.SqlServer)
+    assert stmt.expected == .Some(1)
+    assert stmt.values == [.Some("new'; --"), .Some("été"), .Some("42"), .Some("old ")]
+    assert std.text.starts_with(stmt.sql, "update [dbo].[Orders] set [a]]b] = @p1, [label] = @p2 where [id] = @p3")
+    assert std.text.contains(stmt.sql, "datalength(convert(nvarchar(max), [a]]b])) = datalength(convert(nvarchar(max), @p4))")
+    assert std.text.ends_with(stmt.sql, " and [label] is null")
+    assert std.text.contains(e.sql(.SqlServer), "N'été'")
+    e.keys = []
+    assert std.text.contains(e.statement(.SqlServer).sql, "where 1 = 0")
+}
+
+test "MSSQL-11 SQL Server dates mean the same day whatever the language of the login is" {
+    let e = bloodql.edits.Edit { connection: "c", path: "[t]", table: "t", act: .Change }
+    e.keys.push(bloodql.edits.Part { column: "code", kind: "varchar(20)", old: .Some("A-1") })
+    e.parts.push(bloodql.edits.Part { column: "at", kind: "datetime", old: .Some("2026-01-02 03:04:05.007"), new: .Some("2026-02-01 10:00") })
+    let day = "convert(datetime, convert(datetime2(7), "
+    assert e.statement(.SqlServer).sql == "update [t] set [at] = $day@p1)) where [code] = convert(varchar(20), @p2) and [at] = $day@p3))"
+    assert e.sql(.SqlServer) == "update [t] set [at] = ${day}N'2026-02-01 10:00'))\nwhere [code] = 'A-1';"
+    e.act = .Add
+    assert e.statement(.SqlServer).sql == "insert into [t] ([at]) values ($day@p1)))"
+    // A key that needs more than plain letters keeps its wide mark, and one without a size too.
+    e.act = .Remove
+    e.keys[0].old = .Some("é")
+    assert std.text.contains(e.statement(.SqlServer).sql, "where [code] = @p1 and [at] = ${day}@p2))")
+    e.keys[0] = bloodql.edits.Part { column: "code", kind: "varchar(max)", old: .Some("a") }
+    assert std.text.contains(e.statement(.SqlServer).sql, "where [code] = @p1 and")
+    let trace = bloodql.edits.traces([bloodql.edits.Edit { act: .Change, ..e.clone() }], .SqlServer, 1)
+    assert std.text.contains(trace.sql, "[at] = ${day}@p4))")
+    // The other databases get what they always got.
+    assert e.statement(.MySql).sql == "delete from [t] where `code` = ?1 and cast(cast(`at` as char) as binary) <=> cast(?2 as binary)"
+    let k = bloodql.db.Kind.SqlServer
+    assert bloodql.edits.literal_for(k, "datetime", .Some("2026-01-02 03:04:05.007")) == "N'2026-01-02T03:04:05.007'"
+    assert bloodql.edits.literal_for(k, "smalldatetime", .Some("2026-01-02 03:04:00")) == "N'2026-01-02T03:04:00'"
+    assert bloodql.edits.literal_for(k, "datetime2(7)", .Some("2026-01-02 03:04:05")) == "N'2026-01-02 03:04:05'"
+    assert bloodql.edits.literal_for(k, "varchar(9)", .Some("it's")) == "'it''s'" && bloodql.edits.literal_for(k, "varchar(9)", .Some("é")) == "N'é'"
+    assert bloodql.edits.literal_for(k, "datetime", .None) == "null" && bloodql.edits.literal_for(.Postgres, "datetime", .Some("2026-01-02 03:04:05")) == "'2026-01-02 03:04:05'"
+}
+
+test "MSSQL-11 SQL Server does not store 0 or the year 1900 for an empty value" {
+    let k = bloodql.db.Kind.SqlServer
+    for kind in ["bit", "float(53)", "money", "date", "datetime", "datetime2(7)", "time(0)"] { assert bloodql.edits.wrong(k, kind, " ") is .Some(_) }
+    assert bloodql.edits.wrong(k, "nvarchar(20)", "") is .None && bloodql.edits.wrong(k, "money", "12.50") is .None && bloodql.edits.wrong(.Postgres, "date", "") is .None
+}
+
+test "MSSQL-09 SQL Server gets a number where it counts rows" {
+    let one: [bloodql.params.Value] = [bloodql.params.Value { name: "n", text: .Some("5") }]
+    for (sql, want) in [
+        ("select top :n a from t", "select top (cast(@p1 as bigint)) a from t"), ("select top (:n) a from t", "select top ((cast(@p1 as bigint))) a from t"),
+        ("select a from t order by a offset :n rows", "select a from t order by a offset (cast(@p1 as bigint)) rows"), ("select a from t order by a offset 0 rows fetch next :n rows only", "select a from t order by a offset 0 rows fetch next (cast(@p1 as bigint)) rows only"),
+        ("select a from t where dbo.stop(:n) = 1", "select a from t where dbo.stop(@p1) = 1"), ("select a from t where a = :n", "select a from t where a = @p1")
+    ] {
+        let got = bloodql.params.bound(sql, .SqlServer, one) catch { _ => { assert false; return } }
+        assert got.statement.sql == want
+    }
+}
+
+test "MSSQL-10 SQL Server looks for a day in the way the rows show it" {
+    let t = bloodql.comb.Table { name: "Orders", columns: [bloodql.comb.Column { name: "at", kind: "datetime" }, bloodql.comb.Column { name: "price", kind: "money" }] }
+    let .Some(day) = bloodql.comb.question(.SqlServer, t, "2026-01", false) else { assert false; return }
+    assert day.columns == ["at", "price"] && std.text.contains(day.sql, "convert(nvarchar(max), [at], 121) like N'%2026-01%'")
+    let .Some(word) = bloodql.comb.question(.SqlServer, bloodql.comb.Table { name: "Orders", columns: [bloodql.comb.Column { name: "price", kind: "smallmoney" }, bloodql.comb.Column { name: "note", kind: "nvarchar(9)" }] }, "ana", false) else { assert false; return }
+    assert word.columns == ["note"] && std.text.starts_with(word.sql, "select top (")
+}
+
+test "MSSQL-12 SQL Server change previews use TOP and refuse to guess with OUTPUT" {
+    assert bloodql.check.counted("update [dbo].[Orders] set amount = 7 where id = :id", .SqlServer, 10) == "select count(*) from (select top (11) 1 as one from [dbo].[Orders] where id = :id) as counted"
+    assert bloodql.check.counted("delete from [dbo].[Orders] output deleted.id where id = :id", .SqlServer, 10) == ""
+    assert whole_table("update [dbo].[Orders] set amount = (select 2 where 1 = 1)", .SqlServer)
+    assert !whole_table("delete top (1) from [dbo].[Orders]", .SqlServer)
+}

@@ -71,11 +71,20 @@ static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
         buf_add(o, p, n);
         return;
     }
-    if (l->engine == 'm') {
+    if (l->engine == 'm' || l->engine == 't') {
         buf_add(o, at ? "," : "(", 1);
         if (as == AS_NULL) buf_add(o, "NULL", 4);
         else if (as == AS_NUMBER) buf_add(o, p, n);
+        else if (as == AS_BYTES && l->engine == 't') { buf_add(o, "0x", 2); hex(o, p, n); }
         else if (as == AS_BYTES) { buf_add(o, "x'", 2); hex(o, p, n); buf_add(o, "'", 1); }
+        else if (l->engine == 't') {
+            buf_say(o, "N'");
+            for (size_t i = 0; i < n; i++) {
+                if (p[i] == '\'') buf_add(o, "'", 1);
+                buf_add(o, p + i, 1);
+            }
+            buf_add(o, "'", 1);
+        }
         else {
             buf_add(o, "'", 1);
             buf_room(o, n * 2 + 1);
@@ -228,7 +237,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             if (!k && t->kind == KIND_REAL) {
                 static const char *const words[] = { "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity" };
                 for (int i = 0; i < 7; i++) if (strlen(words[i]) == n && !strncasecmp(words[i], p, n)) {
-                    if (l->engine == 'm' || (l->engine == 's' && (i == 0 || l->s->engine->lasting))) return "This database cannot keep a number like this.";
+                    if (l->engine == 'm' || l->engine == 't' || (l->engine == 's' && (i == 0 || l->s->engine->lasting))) return "This database cannot keep a number like this.";
                     if (l->engine == 's') { put(l, at, AS_NUMBER, words[i][0] == '-' ? "-9e999" : "9e999", words[i][0] == '-' ? 6 : 5); return NULL; }
                     const char *as = i == 0 ? l->engine == 'c' ? "nan" : "NaN" : words[i][0] == '-' ? l->engine == 'c' ? "-inf" : "-Infinity" : l->engine == 'c' ? "inf" : "Infinity";
                     put(l, at, AS_NUMBER, as, strlen(as));
@@ -310,6 +319,11 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
                 memcpy(day, utc, k + 1);
                 if (l->engine == 's' && t->kind == KIND_MOMENT) { memcpy(day + k, "+00:00", 7); k += 6; }
             }
+            // A space makes datetime and smalldatetime depend on the login's DATEFORMAT.
+            if (l->engine == 't' && t->kind != KIND_DATE) {
+                if (k == 10) { memcpy(day + k, "T00:00:00", 9); k += 9; }
+                else if (day[10] == ' ') day[10] = 'T';
+            }
             put(l, at, AS_TEXT, day, k);
             return NULL;
         }
@@ -369,6 +383,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
     if (!good_letters((const uint8_t *)p, n)) {
         if (l->engine != 'c') return "These bytes are not text in UTF-8.";
     }
+    if (l->engine == 't' && memchr(p, 0, n)) return "Use a binary column for a zero byte.";
     if (l->engine == 'p' && memchr(p, 0, n)) return "PostgreSQL keeps no zero byte in a text.";
     if (t->length) {
         uint64_t k = t->in_bytes ? n : letters_in(p, n);
@@ -498,6 +513,7 @@ uint32_t load_each(const Load *l, Buf *out, int which, const char *between, cons
 void load_waiting(const Load *l, Buf *out) {
     if (l->engine == 'p') buf_say(out, "pg_temp.");
     if (l->engine == 's') buf_say(out, "temp.");
+    if (l->engine == 't') buf_say(out, "#");
     if (l->engine == 'm') {
         // Beside the table, since a connection may have no database of its own.
         const char *dot = NULL;
@@ -576,7 +592,7 @@ static void understand(Load *l, Target *t) {
     const char *type = t->type;
     t->kind = kind_of(type);
     if (!strncasecmp(type, "timestamp", 9) && strcasestr(type, "with time zone")) t->kind = KIND_MOMENT;
-    if (!strncasecmp(type, "bit", 3) && l->engine != 's' && !strstr(type, "[]")) t->kind = KIND_BITS;
+    if (!strncasecmp(type, "bit", 3) && l->engine != 's' && !strstr(type, "[]")) t->kind = l->engine == 't' ? KIND_BOOL : KIND_BITS;
     // A day in ClickHouse is a moment, and it says so by its zone.
     const char *open = strchr(type, '(');
     while (open && (!strncasecmp(open + 1, "Nullable(", 9) || !strncasecmp(type, "Nullable(", 9) || !strncasecmp(type, "LowCardinality(", 15))) { type = open + 1; open = strchr(type, '('); }
@@ -604,7 +620,7 @@ static void understand(Load *l, Target *t) {
     if (t->kind != KIND_WHOLE || l->engine == 's') return;
     if (l->engine == 'c') { t->below = strncasecmp(type, "U", 1) != 0; t->bits = atoi(type + (t->below ? 3 : 4)); if (t->bits < 8 || t->bits > 64) t->bits = 64; return; }
     t->bits = !strncasecmp(type, "tinyint", 7) ? 8 : !strncasecmp(type, "small", 5) || !strcasecmp(type, "int2") ? 16 : !strncasecmp(type, "mediumint", 9) ? 24 : !strncasecmp(type, "big", 3) || !strcasecmp(type, "int8") ? 64 : 32;
-    if (strcasestr(type, "unsigned")) t->below = false;
+    if (strcasestr(type, "unsigned") || (l->engine == 't' && t->bits == 8)) t->below = false;
 }
 
 // The first statement makes the table and the second one takes it away again. The third is the table with four

@@ -152,12 +152,12 @@ pub fn from_env(text: str, project: str) -> Vec<Found> {
         out.push(Found { c: move c, app: .Env, password: move password })
     }
     let laravel = value_of(all, ["DB_CONNECTION", "DB_DRIVER", "DB_TYPE", "DB_ENGINE"])
-    let sets: [(str, bloodql.db.Kind)] = [("DB", .Postgres), ("PG", .Postgres), ("POSTGRES", .Postgres), ("MYSQL", .MySql), ("CLICKHOUSE", .ClickHouse)]
+    let sets: [(str, bloodql.db.Kind)] = [("DB", .Postgres), ("PG", .Postgres), ("POSTGRES", .Postgres), ("MYSQL", .MySql), ("CLICKHOUSE", .ClickHouse), ("MSSQL", .SqlServer), ("SQLSERVER", .SqlServer)]
     for (head, usual) in sets {
         let kind: bloodql.db.Kind = if head != "DB" { usual } else {
             let port = value_of(all, ["DB_PORT"])
             let word = std.text.lower(laravel)
-            if std.text.contains(word, "sqlite") { .Sqlite } else if std.text.contains(word, "mysql") || std.text.contains(word, "maria") { .MySql } else if std.text.contains(word, "click") { .ClickHouse } else if std.text.contains(word, "pg") || std.text.contains(word, "postgres") { .Postgres } else if port == "3306" { .MySql } else if port == "5432" { .Postgres } else { continue }
+            if word == "sqlsrv" || word == "sqlserver" || word == "mssql" { .SqlServer } else if std.text.contains(word, "sqlite") { .Sqlite } else if std.text.contains(word, "mysql") || std.text.contains(word, "maria") { .MySql } else if std.text.contains(word, "click") { .ClickHouse } else if std.text.contains(word, "pg") || std.text.contains(word, "postgres") { .Postgres } else if port == "1433" { .SqlServer } else if port == "3306" { .MySql } else if port == "5432" { .Postgres } else { continue }
         }
         let database = filled(all, value_of(all, ["${head}_DATABASE", "${head}DATABASE", "${head}_NAME", "${head}_DB"]))
         if kind == .Sqlite {
@@ -172,6 +172,7 @@ pub fn from_env(text: str, project: str) -> Vec<Found> {
         if host == "" && (database == "" || user == "") { continue }
         let c = bloodql.connection.Connection { kind, host: host.clone(), port: value_of(all, ["${head}_PORT", "${head}PORT"]), database, user, tls: tls_of(value_of(all, ["${head}_SSLMODE", "${head}SSLMODE"]), usual_tls(host)) }
         if c.port == "" && kind == .ClickHouse { c.tls = usual_tls(host) }
+        if kind == .SqlServer { c.tls = .Full }
         let known = false
         let place = c.place()
         for f in out { if f.c.kind == kind && f.c.place() == place && f.c.user == c.user { known = true } }
@@ -207,6 +208,7 @@ priv fn way_in(user: str, host: str, port: str) -> str { "${if user == "" { "" }
 priv fn engine_of(word: str) -> Option<bloodql.db.Kind> {
     let low = std.text.lower(word)
     if std.text.contains(low, "postgres") || std.text.contains(low, "pgsql") || std.text.contains(low, "timescale") { return .Some(.Postgres) }
+    if std.text.contains(low, "sqlserver") || std.text.contains(low, "sql server") || std.text.contains(low, "mssql") { return .Some(.SqlServer) }
     if std.text.contains(low, "mysql") || std.text.contains(low, "mariadb") { return .Some(.MySql) }
     if std.text.contains(low, "sqlite") { return .Some(.Sqlite) }
     if std.text.contains(low, "clickhouse") { return .Some(.ClickHouse) }
@@ -221,6 +223,45 @@ fn from_jdbc(link: str) -> Option<(bloodql.connection.Connection, str)> {
     if std.text.starts_with(text, "mariadb:") { text = "mysql${text[7..text.len()]}" }
     if std.text.starts_with(text, "clickhouse:http") { text = text[11..text.len()].clone() }
     if std.text.starts_with(text, "sqlite:") && !std.text.starts_with(text, "sqlite://") { return .Some((bloodql.connection.from_file(text[7..text.len()].clone()), "")) }
+    // SQL Server JDBC uses semicolons instead of a query string. A braced value
+    // may itself contain semicolons, so never split it into connection settings.
+    if std.text.starts_with(std.text.lower(text), "sqlserver://") && std.text.contains(text, ";") {
+        let at = std.text.find(text, ";") catch { _ => return .None }
+        let .Some((c, _)) = bloodql.connection.from_link(text[0..at].clone()) else { return .None }
+        let i = at + 1
+        while i < text.len() {
+            if text.byte(i) == ';' { i += 1; continue }
+            let equals = std.text.find_from(text, "=", i) catch { _ => return .None }
+            let name = std.text.lower(std.text.trim(text[i..equals].clone()))
+            i = equals + 1
+            while i < text.len() && text.byte(i) == ' ' { i += 1 }
+            let value = ""
+            if i < text.len() && text.byte(i) == '{' {
+                i += 1
+                let start = i
+                loop {
+                    let end = std.text.find_from(text, "}", i) catch { _ => return .None }
+                    i = end + 1
+                    if i == text.len() || text.byte(i) != '}' { break }
+                    i += 1
+                }
+                value = std.text.replace(text[start..i - 1].clone(), "}}", "}")
+                while i < text.len() && text.byte(i) == ' ' { i += 1 }
+                if i < text.len() && text.byte(i) != ';' { return .None }
+            } else {
+                let end = std.text.find_from(text, ";", i) catch { _ => text.len() }
+                value = std.text.trim(text[i..end].clone())
+                i = end
+            }
+            if name == "databasename" || name == "database" { c.database = move value }
+            else if name == "user" || name == "username" { c.user = move value }
+            else if name == "portnumber" { c.port = move value }
+            else if name == "servername" { c.host = move value }
+            if i < text.len() { i += 1 }
+        }
+        if c.host == "" { return .None }
+        return .Some((move c, ""))
+    }
     // A link without a server means this computer.
     let kind = std.text.find(text, ":") catch { _ => return .None }
     if !std.text.contains(text, "://") { text = "${text[0..kind]}://localhost/${text[kind + 1..text.len()]}" }
@@ -244,6 +285,7 @@ pub fn from_dbeaver(text: str) -> Vec<Found> {
             let name = c.name.clone()
             if field(set, "configurationType") == "URL" || field(set, "host") == "" {
                 if from_jdbc(field(set, "url")) is .Some((read, _)) { c = read.clone() }
+                else if kind == .SqlServer { out.push(Found { c: move c, app: .DBeaver, cannot: "This link" }); continue }
             }
             c.kind = kind
             c.name = name
@@ -255,6 +297,7 @@ pub fn from_dbeaver(text: str) -> Vec<Found> {
                 if field(set, "database") != "" { c.database = field(set, "database") }
             }
             if field(set, "user") != "" { c.user = field(set, "user") }
+            if kind == .SqlServer { c.tls = .Full }
             let hands = inner(set, "handlers")
             for name in ["postgre_ssl", "mysql_ssl", "clickhouse_ssl", "clickhouse-ssl"] {
                 let ssl = inner(hands, name)
@@ -408,7 +451,7 @@ pub fn from_dbx(text: str) -> Vec<Found> {
         let word = field(one, "db_type")
         if word == "" { continue }
         let c = bloodql.connection.Connection { name: field(one, "name"), folder: dbx_folder(layout, order, field(one, "id"), 0) }
-        let known: Option<bloodql.db.Kind> = match word { "postgres" => .Some(.Postgres), "mysql" => .Some(.MySql), "clickhouse" => .Some(.ClickHouse), "sqlite" => .Some(.Sqlite), _ => .None }
+        let known: Option<bloodql.db.Kind> = match word { "postgres" => .Some(.Postgres), "mysql" => .Some(.MySql), "clickhouse" => .Some(.ClickHouse), "mssql" | "sqlserver" => .Some(.SqlServer), "sqlite" => .Some(.Sqlite), _ => .None }
         let .Some(kind) = known else {
             out.push(Found { c: move c, app: .Dbx, cannot: written(word) })
             continue

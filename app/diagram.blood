@@ -12,6 +12,7 @@ priv const GAP_Y: f32 = 32.0
 pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub unique: bool, pub linked: bool
     /// What a new row gets when nobody says anything, as SQL, and whether the database counts on by itself.
     pub usual: str = "", pub counts: bool = false
+    pub primary_at: u64 = 0, pub computed_sql: str = "", pub persisted: bool = false, pub identity_sql: str = ""
     /// The name it gets with the next save, and whether it goes away or comes then.
     pub soon: str = "", pub gone: bool = false, pub fresh: bool = false
     /// The type it had in an earlier version that this one is compared with.
@@ -19,6 +20,7 @@ pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary
 
 /// `more` is how many columns are left out, and `of` its place in the whole schema when this is a part of it.
 pub struct Node { pub schema: str, pub name: str, pub fields: Vec<Field> = [], pub x: f32 = 0.0, pub y: f32 = 0.0, pub more: u64 = 0, pub of: u64 = 0
+    pub is_view: bool = false
     /// It stays where it is while the others are arranged.
     pub pinned: bool = false
     /// The name it gets with the next save, and whether it goes away then.
@@ -72,6 +74,7 @@ priv fn meets(n: Node, field: u64) -> f32 {
 /// A column of a foreign key, from the one that holds it to the one it points at. Those of one key have the same number.
 @derive(Copy, Eq)
 pub struct Link { pub from: u64, pub field: u64, pub to: u64, pub target: u64, pub key: u64 = NO_FIELD, pub sure: Sure = .Key, pub deleted: Then = .Nothing, pub changed: Then = .Nothing
+    pub ordinal: u64 = 0
     /// Its place in the whole schema when this is a part of it.
     pub of: u64 = 0
     /// Only one of the two versions that are compared has it.
@@ -89,6 +92,7 @@ pub fn statement(kind: bloodql.db.Kind) -> bloodql.db.Statement {
         .Sqlite => "select '', m.name, c.name, lower(c.type), c.\"notnull\" = 0 and c.pk = 0, c.pk > 0, exists (select 1 from pragma_index_list(m.name) i where i.\"unique\" and (select count(*) from pragma_index_info(i.name)) = 1 and (select x.name from pragma_index_info(i.name) x) = c.name), '', f.\"table\", coalesce(f.\"to\", (select p.name from pragma_table_info(coalesce(f.\"table\", '')) p where p.pk = f.seq + 1)), f.id, null, null, c.dflt_value, 0, f.on_delete, f.on_update from sqlite_schema m join pragma_table_info(m.name) c left join pragma_foreign_key_list(m.name) f on f.\"from\" = c.name where m.type in ('table', 'view') and m.name not like 'sqlite^_%' escape '^' and m.name not like '^_cf^_%' escape '^' order by m.name, c.cid"
         .MySql => bloodql.catalog.MYSQL_DIAGRAM
         .ClickHouse => bloodql.catalog.CLICKHOUSE_DIAGRAM
+        .SqlServer => bloodql.catalog.sqlserver_diagram()
         _ => "select n.nspname, c.relname, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)), exists (select 1 from pg_catalog.pg_index i where i.indrelid = c.oid and i.indisunique and i.indnatts = 1 and i.indkey[0] = a.attnum), fn.nspname, fc.relname, fa.attname, k.conname, case when et.typtype = 'e' then pg_catalog.format_type(et.oid, null) end, case when et.typtype = 'e' then (select pg_catalog.string_agg(pg_catalog.quote_literal(e.enumlabel), ', ' order by e.enumsortorder) from pg_catalog.pg_enum e where e.enumtypid = et.oid) end, case when a.attgenerated = '' then pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) end, a.attidentity <> '', k.confdeltype, k.confupdtype from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped left join pg_catalog.pg_type ct on ct.oid = a.atttypid left join pg_catalog.pg_type et on et.oid = case when ct.typcategory = 'A' and ct.typelem <> 0 then ct.typelem else ct.oid end left join pg_catalog.pg_attrdef ad on ad.adrelid = c.oid and ad.adnum = a.attnum left join pg_catalog.pg_constraint k on k.conrelid = c.oid and k.contype = 'f' and k.conparentid = 0 and a.attnum = any(k.conkey) left join pg_catalog.pg_class fc on fc.oid = k.confrelid left join pg_catalog.pg_namespace fn on fn.oid = fc.relnamespace left join pg_catalog.pg_attribute fa on fa.attrelid = k.confrelid and fa.attnum = k.confkey[array_position(k.conkey, a.attnum)] where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition and n.nspname <> 'information_schema' and n.nspname !~ '^pg_' and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass and d.objid = c.oid and d.deptype = 'e') order by n.nspname <> 'public', n.nspname, c.relname, a.attnum"
     })
 }
@@ -96,7 +100,7 @@ pub fn statement(kind: bloodql.db.Kind) -> bloodql.db.Statement {
 pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
     let out = Diagram {}
     // What each link points at, looked up once every table is known.
-    let targets: Vec<(u64, u64, str, str, str, u64, Then, Then)> = []
+    let targets: Vec<(u64, u64, str, str, str, u64, Then, Then, u64)> = []
     let keys: std.Map<str, u64> = std.Map.new()
     let places: std.Map<str, u64> = std.Map.new()
     for r in 0..rows {
@@ -105,7 +109,7 @@ pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
         let last = out.nodes.len()
         if last == 0 || out.nodes[last - 1].name != name || out.nodes[last - 1].schema != get {
             places.insert("$get\n$name", last)
-            out.nodes.push(Node { schema: move get, name: move name })
+            out.nodes.push(Node { schema: move get, name: move name, is_view: bloodql.catalog.yes(bloodql.db.cell(result, r, 22)) })
         }
         let n = out.nodes.len() - 1
         let column = bloodql.db.cell(result, r, 2) ?? ""
@@ -120,6 +124,10 @@ pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
             let counts = bloodql.catalog.yes(bloodql.db.cell(result, r, 14)) || std.text.starts_with(usual, "nextval(")
             out.nodes[n].fields[k].usual = if counts { "" } else { bloodql.ddl.given(usual) }
             out.nodes[n].fields[k].counts = counts
+            out.nodes[n].fields[k].primary_at = std.num.parse_u64(bloodql.db.cell(result, r, 17) ?? "0") catch { _ => 0 }
+            out.nodes[n].fields[k].computed_sql = bloodql.db.cell(result, r, 19) ?? ""
+            out.nodes[n].fields[k].persisted = bloodql.catalog.yes(bloodql.db.cell(result, r, 20))
+            out.nodes[n].fields[k].identity_sql = bloodql.db.cell(result, r, 21) ?? ""
             if bloodql.db.cell(result, r, 11) is .Some(called) {
                 let own = bloodql.ddl.bare_name(called)
                 let known = false
@@ -134,15 +142,16 @@ pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
                 key = keys.lookup(whole) ?? keys.len()
                 keys.insert(move whole, key)
             }
-            targets.push((n, k, bloodql.db.cell(result, r, 7) ?? "", table.clone(), bloodql.db.cell(result, r, 9) ?? "", key, then_of(bloodql.db.cell(result, r, 15) ?? ""), then_of(bloodql.db.cell(result, r, 16) ?? "")))
+            let ordinal = std.num.parse_u64(bloodql.db.cell(result, r, 18) ?? "0") catch { _ => 0 }
+            targets.push((n, k, bloodql.db.cell(result, r, 7) ?? "", table.clone(), bloodql.db.cell(result, r, 9) ?? "", key, then_of(bloodql.db.cell(result, r, 15) ?? ""), then_of(bloodql.db.cell(result, r, 16) ?? ""), ordinal))
         }
     }
     for i in 0..targets.len() {
-        let (from, field, schema, table, column, key, deleted, changed) = targets[i].clone()
+        let (from, field, schema, table, column, key, deleted, changed, ordinal) = targets[i].clone()
         let to = places.get("$schema\n$table") catch { _ => continue }
         let target = 0u64
         for k in 0..out.nodes[to].fields.len() { if out.nodes[to].fields[k].name == column { target = k } }
-        out.links.push(Link { from, field, to, target, key, deleted, changed })
+        out.links.push(Link { from, field, to, target, key, deleted, changed, ordinal })
     }
     out
 }
@@ -153,6 +162,7 @@ pub fn together(d: Diagram, i: u64) -> Vec<u64> {
     if l.key == NO_FIELD { return [i] }
     let out: Vec<u64> = []
     for k in 0..d.links.len() { let o = d.links[k]; if o.key == l.key && o.from == l.from && o.to == l.to { out.push(k) } }
+    if l.ordinal > 0 { std.sort.sort_by_key(mut out) { k => d.links[k].ordinal } }
     out
 }
 
@@ -295,7 +305,7 @@ pub fn part(d: Diagram, wanted: [bool], how: Columns, said: std.Map<str, bool>) 
         let went: Vec<u64> = []
         if !wanted[i] { places.push(NO_FIELD); fields.push(move went); continue }
         let n: view Node = d.nodes[i]
-        let one = Node { schema: n.schema.clone(), name: n.name.clone(), of: i, gone: n.gone, fresh: n.fresh, changed: n.changed }
+        let one = Node { schema: n.schema.clone(), name: n.name.clone(), of: i, gone: n.gone, fresh: n.fresh, changed: n.changed, is_view: n.is_view }
         for f in n.fields {
             let yes = match how { .All => true, .Keys => f.primary || f.linked || (used.lookup("$i ${went.len()}") ?? false), .Names => false }
             if said.len() > 0 { if said.lookup("${n.schema}\n${n.name}\n${f.name}") is .Some(b) { yes = b } }
@@ -308,7 +318,9 @@ pub fn part(d: Diagram, wanted: [bool], how: Columns, said: std.Map<str, bool>) 
     for i in 0..d.links.len() {
         let l = d.links[i]
         if !wanted[l.from] || !wanted[l.to] { continue }
-        out.links.push(Link { from: places[l.from], field: fields[l.from][l.field], to: places[l.to], target: if l.target < fields[l.to].len() { fields[l.to][l.target] } else { NO_FIELD }, key: l.key, sure: l.sure, deleted: l.deleted, changed: l.changed, of: i, fresh: l.fresh, gone: l.gone })
+        let field = if l.field < fields[l.from].len() { fields[l.from][l.field] } else { NO_FIELD }
+        let target = if l.target < fields[l.to].len() { fields[l.to][l.target] } else { NO_FIELD }
+        out.links.push(Link { from: places[l.from], field, to: places[l.to], target, key: l.key, sure: l.sure, deleted: l.deleted, changed: l.changed, of: i, fresh: l.fresh, gone: l.gone, ordinal: l.ordinal })
     }
     // Only the types that are still used.
     for one in d.named {
@@ -341,6 +353,12 @@ pub fn reach(d: Diagram, mut wanted: Vec<bool>) {
 pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kind> = .None) -> str {
     let was = from ?? kind
     let d = whole.clone()
+    if was == .SqlServer && kind == .SqlServer {
+        let tables: Vec<bool> = []
+        let have_view = false
+        for n in d.nodes { tables.push(!n.is_view); if n.is_view { have_view = true } }
+        if have_view { d = part(whole, tables, .All, std.Map.new()) }
+    }
     // What the names suggest is not in the database, so it is not in its SQL either.
     let real: Vec<Link> = []
     for l in d.links { if l.sure == .Key { real.push(l) } }
@@ -365,7 +383,14 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
     // Only Postgres keeps such types apart from the tables. Elsewhere the values stand with the column.
     homes = []
     for n in d.nodes { if n.schema != "" && (n.schema != "public" || kind != .Postgres) && !std.Vec.contains(homes, n.schema) { homes.push(n.schema.clone()) } }
-    if kind == .Postgres || from is .Some(_) { for one in homes { out.push("create ${if kind == .Postgres { "schema" } else { "database" }} if not exists ${bloodql.catalog.easy_name(kind, one)};\n") } }
+    if kind == .SqlServer {
+        for one in homes {
+            if one == "dbo" { continue }
+            let name = std.text.replace(one, "'", "''")
+            let create = std.text.replace("create schema ${bloodql.catalog.name_in(kind, one)}", "'", "''")
+            out.push("if schema_id(N'$name') is null exec(N'$create');\n")
+        }
+    } else if kind == .Postgres || from is .Some(_) { for one in homes { out.push("create ${if kind == .Postgres { "schema" } else { "database" }} if not exists ${bloodql.catalog.easy_name(kind, one)};\n") } }
     if kind == .Postgres { for one in d.named { out.push("create type ${bloodql.ddl.easy_path(kind, one.name)} as enum (${listed(one.values)});\n") } }
     let left = d.nodes.len()
     while left > 0 {
@@ -385,12 +410,24 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
         let n: view Node = d.nodes[i]
         let lines: Vec<str> = []
         let keys: Vec<str> = []
+        let ordered: Vec<(u64, str)> = []
         let alone = 0u64
         for f in n.fields { if f.primary { alone += 1 } }
         for f in n.fields {
             let type_ = type_in(d, f, was, kind, alone == 1)
             // Two tables can point at one of two columns, and each needs to be unique for that.
             let usual = bloodql.ddl.usual_in(was, kind, f.usual)
+            if kind == .SqlServer {
+                let name = bloodql.catalog.name_in(kind, f.name)
+                if f.primary { ordered.push((f.primary_at, name.clone())) }
+                if was == kind && f.computed_sql != "" {
+                    lines.push("  $name as ${f.computed_sql}${if f.persisted { if f.nullable { " persisted" } else { " persisted not null" } } else { "" }}")
+                    continue
+                }
+                let extra = if f.counts { if f.identity_sql == "" { " identity(1,1)" } else { " ${f.identity_sql}" } } else if usual != "" { " default $usual" } else { "" }
+                lines.push("  $name $type_$extra${if f.nullable && !f.primary { " null" } else { " not null" }}${if f.unique && !f.primary { " unique" } else { "" }}")
+                continue
+            }
             // MySQL takes a default for long columns only between brackets.
             if kind == .MySql && usual != "" && usual.byte(0) != '(' { for one in ["text", "blob", "json", "geometry", "point"] { if std.text.ends_with(std.text.lower(type_), one) { usual = "($usual)"; break } } }
             // SQLite counts on its own, but only this way it never gives a number twice.
@@ -398,6 +435,11 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
             let next = if kind == .Postgres && !std.text.contains(std.text.lower(type_), "serial") { " generated by default as identity" } else if kind == .MySql { " auto_increment" } else { "" }
             lines.push("  ${bloodql.catalog.easy_name(kind, f.name)} $type_${if f.counts { next } else if usual != "" { " default $usual" } else { "" }}${if f.nullable || kind == .ClickHouse { "" } else { " not null" }}${if f.unique && !f.primary && kind != .ClickHouse { " unique" } else { "" }}")
             if f.primary { keys.push(bloodql.catalog.easy_name(kind, f.name)) }
+        }
+        if kind == .SqlServer {
+            std.sort.sort_by_key(mut ordered) { k => k.0 }
+            for k in ordered { keys.push(k.1.clone()) }
+            for target in sqlserver_unique_targets(d, i, keys) { lines.push("  unique ($target)") }
         }
         if keys.len() > 0 && kind != .ClickHouse { lines.push("  primary key (${std.text.join(keys, ", ")})") }
         for k in 0..d.links.len() {
@@ -417,6 +459,27 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
         left -= 1
     }
     for k in later { out.push("\nalter table ${called(d.nodes[d.links[k].from], kind)} add ${key_words(d, k, kind)};\n") }
+    out
+}
+
+/// A foreign key can point at a unique index that the diagram does not otherwise script.
+priv fn sqlserver_unique_targets(d: Diagram, to: u64, primary: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.links.len() {
+        let link = d.links[i]
+        if link.to != to { continue }
+        let all = together(d, i)
+        if all[0] != i || all.len() < 2 { continue }
+        let names: Vec<str> = []
+        for k in all {
+            let l = d.links[k]
+            if l.field == NO_FIELD || l.target == NO_FIELD { break }
+            names.push(bloodql.catalog.name_in(.SqlServer, d.nodes[to].fields[l.target].name))
+        }
+        if names.len() != all.len() || names == primary.to_vec() { continue }
+        let key = std.text.join(names, ", ")
+        if !std.Vec.contains(out, key) { out.push(key) }
+    }
     out
 }
 
@@ -459,9 +522,12 @@ priv fn key_words(d: Diagram, i: u64, kind: bloodql.db.Kind) -> str {
 }
 
 /// MySQL takes no default for this, and its tables refuse to be made with one.
-priv fn then_words(when: str, t: Then, kind: bloodql.db.Kind) -> str { if t == .Nothing || t == .Usual && kind == .MySql { "" } else { " on $when ${t.words()}" } }
+priv fn then_words(when: str, t: Then, kind: bloodql.db.Kind) -> str { if t == .Nothing || t == .Refuse && kind == .SqlServer || t == .Usual && kind == .MySql { "" } else { " on $when ${t.words()}" } }
 
-priv fn called(n: Node, kind: bloodql.db.Kind) -> str { if n.schema == "" { bloodql.catalog.easy_name(kind, n.name) } else { "${bloodql.catalog.easy_name(kind, n.schema)}.${bloodql.catalog.easy_name(kind, n.name)}" } }
+priv fn called(n: Node, kind: bloodql.db.Kind) -> str {
+    let schema = if kind == .SqlServer { bloodql.catalog.sqlserver_schema(n.schema) } else { n.schema.clone() }
+    if schema == "" { bloodql.catalog.easy_name(kind, n.name) } else { "${bloodql.catalog.easy_name(kind, schema)}.${bloodql.catalog.easy_name(kind, n.name)}" }
+}
 
 /// Where a schema is, with the tables that are in it now.
 pub struct Region { pub name: str, pub left: f32, pub top: f32, pub right: f32, pub bottom: f32, pub count: u64 }

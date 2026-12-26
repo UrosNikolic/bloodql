@@ -21,7 +21,7 @@ typedef struct {
 struct Flow {
     const Form *form;
     uint32_t which;
-    // Which SQL is written, as 'p', 's', 'm' or 'c', and the table as it is written there.
+    // Which SQL is written, as 'p', 's', 'm', 't' or 'c', and the table as it is written there.
     char engine;
     char *path, *part, *name;
     int fd;

@@ -1,0 +1,294 @@
+/// Schemas and relations in the current SQL Server database.
+namespace bloodql.catalog
+
+pub fn sqlserver_schema(schema: str) -> str { if schema == "" { "dbo" } else { schema.clone() } }
+
+priv fn sqlserver_values(o: Object) -> Vec<Option<str>> { [.Some(sqlserver_schema(o.schema)), .Some(o.name.clone())] }
+
+/// Columns such as `type_desc` have a collation of their own. Joined with a name the text has none at all, and then even
+/// `is null` fails on it. So whatever puts texts together here says which one it takes.
+priv const SQLSERVER_RELATIONS: str = r#"
+relations as (
+    select o.object_id, s.name as schema_name, o.name, o.type as object_type,
+           quotename(s.name) collate database_default + N'.' + quotename(o.name) as path
+    from sys.objects o join sys.schemas s on s.schema_id = o.schema_id
+    where o.type in ('U', 'V') and o.is_ms_shipped = 0 and s.name not in ('sys', 'INFORMATION_SCHEMA')
+)
+"#
+
+/// The same for a single object, which the server finds by its number.
+priv const SQLSERVER_ONE: str = r#"
+relations as (
+    select o.object_id, o.type as object_type, quotename(schema_name(o.schema_id)) collate database_default + N'.' + quotename(o.name) as path
+    from sys.objects o
+    where o.object_id = object_id(quotename(@p1) + N'.' + quotename(@p2)) and o.type in ('U', 'V') and o.is_ms_shipped = 0
+)
+"#
+
+priv const SQLSERVER_OBJECT_TREE: str = r#"
+, tree as (
+    select s.name as schema_name, 0 as rank, N'' as section, N'' as form, N'schema' as kind,
+           s.name, N'' as detail, cast(null as bigint) as row_count, convert(nvarchar(32), s.schema_id) as id
+    from sys.schemas s
+    where s.name not in ('sys', 'INFORMATION_SCHEMA')
+      and (s.name not in ('guest', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator',
+                         'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter')
+           or exists (select 1 from relations r where r.schema_name = s.name))
+    union all
+    select r.schema_name, case r.object_type when 'U' then 1 else 2 end,
+           case r.object_type when 'U' then N'Tables' else N'Views' end,
+           case r.object_type when 'U' then N't' else N'v' end,
+           case r.object_type when 'U' then N'table' else N'view' end,
+           r.name, N'', case when r.object_type = 'U' then p.row_count end, convert(nvarchar(32), r.object_id)
+    from relations r outer apply (select sum(p.rows) as row_count from sys.partitions p where p.object_id = r.object_id and p.index_id in (0, 1)) p
+)
+select schema_name, section, form, kind, name, detail, row_count, id
+from tree order by case when schema_name = 'dbo' then 0 else 1 end, schema_name, rank, name, id
+"#
+
+fn sqlserver_contents() -> str { "with $SQLSERVER_RELATIONS$SQLSERVER_OBJECT_TREE" }
+
+/// Index keys are ordered by their key ordinal. Included and implicit columns have ordinal zero.
+priv const SQLSERVER_INDEX_KEYS: str = r#"
+, index_keys as (
+    select i.object_id, i.index_id, i.name, i.is_primary_key, i.is_unique, i.has_filter, i.is_disabled,
+           i.type, ic.column_id, col_name(ic.object_id, ic.column_id) as column_name, ic.key_ordinal
+    from sys.indexes i
+    join sys.index_columns ic on ic.object_id = i.object_id and ic.index_id = i.index_id and ic.key_ordinal > 0
+    where i.is_hypothetical = 0
+)
+"#
+
+priv const SQLSERVER_COLUMNS: str = r#"
+, fields as (
+    select c.object_id, c.column_id, c.name, quotename(c.name) collate database_default as quoted_name,
+           case
+               when t.is_user_defined = 1 or t.is_assembly_type = 1 and schema_name(t.schema_id) <> 'sys'
+                   then quotename(schema_name(t.schema_id)) + N'.' + quotename(t.name)
+               when t.name in ('varchar', 'char', 'varbinary', 'binary', 'nvarchar', 'nchar')
+                   then t.name + N'(' + case when c.max_length = -1 then N'max'
+                       else convert(nvarchar(6), c.max_length / case when t.name in ('nvarchar', 'nchar') then 2 else 1 end) end + N')'
+               when t.name in ('numeric', 'decimal') then t.name + N'(' + convert(nvarchar(3), c.precision) + N',' + convert(nvarchar(3), c.scale) + N')'
+               when t.name in ('datetime2', 'datetimeoffset', 'time') then t.name + N'(' + convert(nvarchar(3), c.scale) + N')'
+               when t.name = 'float' then t.name + N'(' + convert(nvarchar(3), c.precision) + N')'
+               when t.name = 'xml' and x.xml_collection_id is not null
+                   then N'xml(' + case when c.is_xml_document = 1 then N'document ' else N'content ' end
+                        + quotename(schema_name(x.schema_id)) + N'.' + quotename(x.name) + N')'
+               when t.name = 'timestamp' then N'rowversion'
+               else t.name
+           end collate database_default as type_name,
+           c.is_nullable, c.collation_name, c.is_identity, c.is_computed,
+           case when c.system_type_id = 189 then 1 else 0 end as is_rowversion,
+           coalesce(columnproperty(c.object_id, c.name, 'GeneratedAlwaysType'), 0) as generated_type,
+           coalesce(columnproperty(c.object_id, c.name, 'IsHidden'), 0) as is_hidden,
+           c.is_sparse, c.is_filestream, c.is_column_set, c.is_rowguidcol,
+           d.name as default_name, d.definition as default_sql, c.default_object_id, c.rule_object_id,
+           cm.definition as computed_sql, cm.is_persisted,
+           case when ci.column_id is not null then N'identity(' + convert(nvarchar(80), ci.seed_value) + N','
+               + convert(nvarchar(80), ci.increment_value) + N')' + case when ci.is_not_for_replication = 1 then N' not for replication' else N'' end end as identity_sql,
+           (select max(k.key_ordinal) from index_keys k where k.object_id = c.object_id and k.column_id = c.column_id and k.is_primary_key = 1) as primary_at
+    from relations r join sys.columns c on c.object_id = r.object_id
+    join sys.types t on t.user_type_id = c.user_type_id
+    left join sys.xml_schema_collections x on x.xml_collection_id = c.xml_collection_id and c.xml_collection_id <> 0
+    left join sys.default_constraints d on d.parent_object_id = c.object_id and d.parent_column_id = c.column_id
+    left join sys.computed_columns cm on cm.object_id = c.object_id and cm.column_id = c.column_id
+    left join sys.identity_columns ci on ci.object_id = c.object_id and ci.column_id = c.column_id
+)
+"#
+
+priv const SQLSERVER_LINKS: str = r#"
+, links as (
+    select k.parent_object_id as object_id, k.object_id as key_id, k.name as key_name,
+           f.parent_column_id as column_id, f.constraint_column_id as ordinal,
+           object_schema_name(f.referenced_object_id) as target_schema, object_name(f.referenced_object_id) as target_table,
+           col_name(f.referenced_object_id, f.referenced_column_id) as target_column,
+           lower(replace(k.delete_referential_action_desc, '_', ' ')) collate database_default as delete_action,
+           lower(replace(k.update_referential_action_desc, '_', ' ')) collate database_default as update_action,
+           k.is_disabled
+    from sys.foreign_keys k
+    join sys.foreign_key_columns f on f.constraint_object_id = k.object_id
+    where object_name(f.referenced_object_id) is not null
+)
+"#
+
+priv const SQLSERVER_ONE_FIELDS: str = r#"
+select c.name, c.type_name, c.is_nullable, case when c.primary_at is null then 0 else 1 end,
+       edge.target_table,
+       case when c.is_computed = 1 then N'This column is computed' when c.is_rowversion = 1 then N'The database writes the row version'
+            when c.is_identity = 1 then N'This column is an identity' when c.generated_type <> 0 then N'The database generates this column' else N'' end,
+       N'', edge.target_schema, edge.target_column, c.column_id,
+       case when c.is_computed = 1 or c.is_rowversion = 1 or c.is_identity = 1 or c.generated_type <> 0 then 'g' when c.default_object_id <> 0 then 'd' else '' end
+from relations r join fields c on c.object_id = r.object_id
+outer apply (
+    select top (1) l.target_schema, l.target_table, l.target_column
+    from links l where l.object_id = c.object_id and l.column_id = c.column_id
+    order by case when l.is_disabled = 0 then 0 else 1 end,
+           (select count(*) from links x where x.key_id = l.key_id), l.key_id
+) edge
+where c.is_hidden = 0 order by c.column_id
+"#
+
+fn sqlserver_fields(o: Object) -> bloodql.db.Statement {
+    bloodql.db.Statement { sql: "with $SQLSERVER_ONE$SQLSERVER_INDEX_KEYS$SQLSERVER_COLUMNS$SQLSERVER_LINKS$SQLSERVER_ONE_FIELDS", values: sqlserver_values(o) }
+}
+
+priv const SQLSERVER_ONE_KEYS: str = r#"
+select k.name, k.column_name
+from relations r join index_keys k on k.object_id = r.object_id
+where k.is_unique = 1 and k.has_filter = 0 and k.is_disabled = 0 and k.type in (1, 2, 7)
+order by k.is_primary_key desc, k.name, k.index_id, k.key_ordinal
+"#
+
+fn sqlserver_keys(o: Object) -> bloodql.db.Statement {
+    bloodql.db.Statement { sql: "with $SQLSERVER_ONE$SQLSERVER_INDEX_KEYS$SQLSERVER_ONE_KEYS", values: sqlserver_values(o) }
+}
+
+priv const SQLSERVER_MAP: str = r#"
+select r.schema_name, r.name, c.name, c.type_name, c.is_nullable, case when c.primary_at is null then 0 else 1 end,
+       case when exists (
+           select 1 from index_keys k where k.object_id = c.object_id and k.column_id = c.column_id
+               and k.is_unique = 1 and k.has_filter = 0 and k.is_disabled = 0 and k.type in (1, 2, 7)
+               and (select count(*) from index_keys x where x.object_id = k.object_id and x.index_id = k.index_id) = 1
+       ) then 1 else 0 end,
+       l.target_schema, l.target_table, l.target_column, l.key_name, null, null, c.default_sql, c.is_identity,
+       l.delete_action, l.update_action, c.primary_at, l.ordinal, c.computed_sql, c.is_persisted, c.identity_sql,
+       case when r.object_type = 'V' then 1 else 0 end
+from relations r join fields c on c.object_id = r.object_id
+left join links l on l.object_id = c.object_id and l.column_id = c.column_id and l.is_disabled = 0
+where c.is_hidden = 0
+order by case when r.schema_name = 'dbo' then 0 else 1 end, r.schema_name, r.name, c.column_id, l.key_id
+"#
+
+pub fn sqlserver_diagram() -> str { "with $SQLSERVER_RELATIONS$SQLSERVER_INDEX_KEYS$SQLSERVER_COLUMNS$SQLSERVER_LINKS$SQLSERVER_MAP" }
+
+/// Every index with the SQL that makes it, as a rule inside its table or as a statement of its own.
+priv const SQLSERVER_INDEXES: str = r#"
+, named_indexes as (
+    select i.object_id, i.name, i.type, i.type_desc, i.is_primary_key, i.is_unique_constraint, i.is_unique, i.is_disabled, i.has_filter, i.filter_definition, r.path,
+           stuff((select N', ' + quotename(col_name(k.object_id, k.column_id)) + case when k.is_descending_key = 1 then N' desc' else N'' end
+                  from sys.index_columns k where k.object_id = i.object_id and k.index_id = i.index_id and k.key_ordinal > 0
+                  order by k.key_ordinal for xml path(''), type).value('.', 'nvarchar(max)'), 1, 2, N'') as key_columns,
+           stuff((select N', ' + quotename(col_name(k.object_id, k.column_id))
+                  from sys.index_columns k where k.object_id = i.object_id and k.index_id = i.index_id and k.is_included_column = 1 and k.key_ordinal = 0
+                  order by k.index_column_id for xml path(''), type).value('.', 'nvarchar(max)'), 1, 2, N'') as included_columns
+    from relations r join sys.indexes i on i.object_id = r.object_id
+    where i.index_id > 0 and i.is_hypothetical = 0 and i.name is not null
+), index_scripts as (
+    select i.*,
+        case when i.is_primary_key = 1 or i.is_unique_constraint = 1 then
+            N'constraint ' collate database_default + quotename(i.name) + case when i.is_primary_key = 1 then N' primary key ' else N' unique ' end
+            + case i.type when 1 then N'clustered' when 2 then N'nonclustered' end + N' (' + i.key_columns + N')' end as rule_ddl,
+        case when i.type in (1, 2) and i.is_primary_key = 0 and i.is_unique_constraint = 0 then
+            N'create ' collate database_default + case when i.is_unique = 1 then N'unique ' else N'' end
+            + case i.type when 1 then N'clustered ' else N'nonclustered ' end
+            + N'index ' + quotename(i.name) + N' on ' + i.path + N' (' + i.key_columns + N')'
+            + case when i.included_columns is not null then N' include (' + i.included_columns + N')' else N'' end
+            + case when i.has_filter = 1 then N' where ' + i.filter_definition else N'' end end as ddl
+    from named_indexes i
+)
+"#
+
+/// All there is to know about one object, and what each of it adds to the script. Part 1 stands inside the table, 2 are
+/// indexes, 3 are foreign keys and 0 is only listed. The server opens a `with` again wherever it is used, so each
+/// of these is read twice and no more, once for the list and once for the script. An old server needs half a minute otherwise.
+priv const SQLSERVER_PIECES: str = r#"
+, pieces as (
+    select 1 as part, 1 as rank, c.column_id as ordinal, N'Columns' as section, c.name, c.type_name as kind,
+           case when c.is_nullable = 0 then N'required' else N'nullable' end
+             + case when c.primary_at is not null then N', primary key' else N'' end
+             + case when c.is_computed = 1 then N', computed' when c.is_rowversion = 1 then N', rowversion'
+                    when c.is_identity = 1 then N', ' + c.identity_sql when c.generated_type <> 0 then N', generated always' else N'' end
+             + case when c.is_hidden <> 0 then N', hidden' else N'' end as detail,
+           coalesce(c.computed_sql collate database_default, c.default_sql collate database_default, N'') as value,
+           convert(nvarchar(max), ep.value) collate database_default as note,
+           c.quoted_name collate database_default + case
+               when c.is_computed = 1 then N' as ' + c.computed_sql + case when c.is_persisted = 1
+                   then N' persisted' + case when c.is_nullable = 0 then N' not null' else N'' end else N'' end
+               when c.is_column_set = 1 then N' xml column_set for all_sparse_columns'
+               else N' ' + c.type_name
+                   + case when c.is_filestream = 1 then N' filestream' else N'' end
+                   + coalesce(N' collate ' + c.collation_name, N'')
+                   + case when c.is_sparse = 1 then N' sparse' else N'' end
+                   + case when c.default_sql is not null then N' constraint ' + quotename(c.default_name) + N' default ' + c.default_sql else N'' end
+                   + coalesce(N' ' + c.identity_sql, N'')
+                   + case when c.is_nullable = 1 then N' null' else N' not null' end
+                   + case when c.is_rowguidcol = 1 then N' rowguidcol' else N'' end
+               end as ddl,
+           case when c.generated_type <> 0 or c.is_hidden <> 0 or c.rule_object_id <> 0
+                     or c.default_object_id <> 0 and (c.default_name is null or c.default_sql is null)
+                     or c.is_identity = 1 and c.identity_sql is null then 1 else 0 end as odd
+    from relations r join fields c on c.object_id = r.object_id
+    left join sys.extended_properties ep on ep.class = 1 and ep.major_id = c.object_id and ep.minor_id = c.column_id and ep.name = 'MS_Description'
+    union all
+    select case when p.rank = 2 then 1 when i.is_primary_key = 1 or i.is_unique_constraint = 1 then 0 else 2 end,
+           p.rank, case p.rank when 2 then 1 else i.type end, case p.rank when 2 then N'Keys and rules' else N'Indexes' end, i.name,
+           case when p.rank = 3 then lower(i.type_desc) collate database_default when i.is_primary_key = 1 then N'primary key' else N'unique' end,
+           case when p.rank = 2 then case when i.is_disabled = 1 then N'disabled' else N'' end
+                when i.is_primary_key = 1 then N'primary key' when i.is_unique_constraint = 1 then N'from a unique constraint'
+                when i.is_disabled = 1 then N'disabled' when i.is_unique = 1 then N'unique' else N'' end,
+           case p.rank when 2 then i.rule_ddl else i.ddl end,
+           case p.rank when 3 then coalesce(i.key_columns, i.included_columns) end,
+           case p.rank when 2 then i.rule_ddl else i.ddl end,
+           case when i.is_disabled = 1 then 1 else 0 end
+    from index_scripts i cross join (select 2 as rank union all select 3) p
+    where p.rank = 3 or i.is_primary_key = 1 or i.is_unique_constraint = 1
+    union all
+    select 1, 2, 2, N'Keys and rules', k.name, N'check',
+           case when k.is_disabled = 1 then N'disabled' when k.is_not_trusted = 1 then N'untrusted' else N'' end, d.ddl, null, d.ddl,
+           case when k.is_disabled = 1 or k.is_not_trusted = 1 then 1 else 0 end
+    from relations r join sys.check_constraints k on k.parent_object_id = r.object_id
+    cross apply (select N'constraint ' collate database_default + quotename(k.name) + N' check '
+        + case when k.is_not_for_replication = 1 then N'not for replication ' else N'' end + k.definition as ddl) d
+    union all
+    select 3, 2, 3, N'Keys and rules', k.name, N'foreign key',
+           case when k.is_disabled = 1 then N'disabled' when k.is_not_trusted = 1 then N'untrusted' else N'' end, d.ddl, null, d.ddl,
+           case when k.is_disabled = 1 or k.is_not_trusted = 1 then 1 else 0 end
+    from relations r join sys.foreign_keys k on k.parent_object_id = r.object_id
+    cross apply (select N'constraint ' collate database_default + quotename(k.name) + N' foreign key ('
+        + stuff((select N', ' + quotename(col_name(f.parent_object_id, f.parent_column_id)) from sys.foreign_key_columns f
+                 where f.constraint_object_id = k.object_id order by f.constraint_column_id for xml path(''), type).value('.', 'nvarchar(max)'), 1, 2, N'')
+        + N') references ' + quotename(object_schema_name(k.referenced_object_id)) + N'.' + quotename(object_name(k.referenced_object_id)) + N' ('
+        + stuff((select N', ' + quotename(col_name(f.referenced_object_id, f.referenced_column_id)) from sys.foreign_key_columns f
+                 where f.constraint_object_id = k.object_id order by f.constraint_column_id for xml path(''), type).value('.', 'nvarchar(max)'), 1, 2, N'')
+        + N')' + case when k.delete_referential_action <> 0 then N' on delete ' + lower(replace(k.delete_referential_action_desc, '_', ' ')) else N'' end
+        + case when k.update_referential_action <> 0 then N' on update ' + lower(replace(k.update_referential_action_desc, '_', ' ')) else N'' end
+        + case when k.is_not_for_replication = 1 then N' not for replication' else N'' end as ddl) d
+), lines as (
+    select p.part, p.rank, p.ordinal, p.name,
+           case p.part
+               when 1 then case when row_number() over (order by p.part, p.rank, p.ordinal, p.name) = 1
+                       then N'create table ' collate database_default + r.path + N' (' else N',' end + nchar(10) + N'    ' + p.ddl
+                   + case when row_number() over (partition by p.part order by p.rank desc, p.ordinal desc, p.name desc) = 1 then nchar(10) + N');' else N'' end
+               when 2 then nchar(10) + nchar(10) + p.ddl + N';'
+               else nchar(10) + nchar(10) + N'alter table ' + r.path + N' add ' + p.ddl + N';' end as line,
+           max(case when p.odd = 1 or p.ddl is null then 1 else 0 end) over () as odd
+    from pieces p cross join relations r where p.part > 0
+)
+"#
+
+priv const SQLSERVER_FACTS: str = r#"
+select f.section, f.name, f.kind, f.detail, f.value, f.note from (
+    select p.rank, p.ordinal, p.section, p.name, p.kind, p.detail, p.value, p.note from pieces p
+    union all
+    select 99, 0, N'Definition', N'', N'', N'',
+           case when r.object_type = 'U' then case when s.ddl <> N'' then s.ddl collate database_default end else m.ddl collate database_default end,
+           case when r.object_type = 'U' and coalesce(s.ddl, N'') = N'' then N'BloodQL cannot script this table in full. Check VIEW DEFINITION permission and the table options.'
+                when r.object_type = 'V' and m.ddl is null then N'The view definition is unavailable.' end
+    from relations r
+    cross apply (select object_definition(r.object_id) as ddl) m
+    outer apply (
+        select (select l.line as [text()] from lines l where l.odd = 0 order by l.part, l.rank, l.ordinal, l.name
+                for xml path(''), type).value('.', 'nvarchar(max)') as ddl
+        where r.object_type = 'U'
+          and coalesce(convert(int, objectpropertyex(r.object_id, 'TableIsMemoryOptimized')), 0) = 0
+          and coalesce(convert(int, objectpropertyex(r.object_id, 'TableTemporalType')), 0) = 0
+    ) s
+) f order by f.rank, f.ordinal, f.name
+"#
+
+fn sqlserver_inside(o: Object) -> bloodql.db.Statement {
+    bloodql.db.Statement {
+        sql: "with $SQLSERVER_ONE$SQLSERVER_INDEX_KEYS$SQLSERVER_COLUMNS$SQLSERVER_INDEXES$SQLSERVER_PIECES$SQLSERVER_FACTS"
+        values: sqlserver_values(o)
+    }
+}

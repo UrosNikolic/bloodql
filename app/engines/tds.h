@@ -1,0 +1,65 @@
+#pragma once
+#include "engine.h"
+
+enum { TDS_BATCH = 1, TDS_RPC = 3, TDS_REPLY = 4, TDS_ATTENTION = 6, TDS_LOGIN = 16, TDS_PRELOGIN = 18 };
+enum { TDS_HEADER = 8, TDS_INITIAL_PACKET = 4096, TDS_MAX_PACKET = 32767 };
+enum { TDS_ENCRYPT_OFF, TDS_ENCRYPT_ON, TDS_ENCRYPT_NONE, TDS_ENCRYPT_REQUIRED };
+
+typedef bool (*TdsTake)(void *arg, void *to, size_t len);
+typedef bool (*TdsWrite)(void *arg, const void *data, size_t len);
+
+typedef struct {
+    TdsTake take;
+    void *arg;
+    bool bad;
+} TdsRead;
+
+typedef struct {
+    const uint8_t *data;
+    size_t left;
+} TdsMemory;
+
+typedef struct {
+    TdsTake take;
+    void *arg;
+    size_t left;
+    uint16_t spid;
+    uint8_t type, alternative;
+    bool end, bad;
+} TdsPackets;
+
+// `to` may be null to discard the requested bytes.
+bool tds_memory(void *arg, void *to, size_t len);
+bool tds_take(TdsRead *r, void *to, size_t len);
+uint64_t tds_read(TdsRead *r, unsigned width);
+uint64_t tds_le(const void *data, unsigned width);
+void tds_put(Buf *b, uint64_t number, unsigned width);
+void tds_add(Buf *b, const void *data, size_t len);
+void tds_reserve(Buf *b, size_t len);
+
+bool tds_packet(TdsPackets *p);
+bool tds_available(TdsPackets *p);
+bool tds_payload(void *arg, void *to, size_t len);
+bool tds_send(TdsWrite write, void *arg, size_t packet_size, uint8_t type, const void *data, size_t len);
+
+bool tds_utf16(Buf *out, const char *text);
+bool tds_utf8(Buf *out, const void *data, size_t bytes);
+void tds_codepoint(Buf *out, uint32_t code);
+char *tds_string(TdsRead *r, size_t units);
+void tds_prelogin(Buf *out, bool encrypted);
+int tds_encryption(const void *data, size_t len);
+bool tds_login(Buf *out, const char *host, const char *user, const char *password, const char *database, uint32_t pid);
+bool tds_query(Buf *out, const Statement *st, uint64_t transaction, const uint8_t collation[5]);
+
+typedef enum { TDS_FIXED, TDS_BYTE, TDS_SHORT, TDS_LONG, TDS_LOB, TDS_PLP } TdsLength;
+typedef struct {
+    uint8_t type, precision, scale, collation[5];
+    uint32_t width;
+    TdsLength length;
+} TdsColumn;
+
+bool tds_type(TdsRead *r, TdsColumn *col);
+bool tds_table_name(TdsRead *r);
+const char *tds_type_name(const TdsColumn *col);
+bool tds_value(TdsRead *r, const TdsColumn *col, Buf *bytes, bool *null, bool keep, bool *large);
+bool tds_display(const TdsColumn *col, const Buf *bytes, Buf *text, bool *raw);

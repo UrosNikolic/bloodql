@@ -34,6 +34,7 @@ fn make_defaults(kind: bloodql.db.Kind) -> Vec<str> {
         .MySql => ["", NEXT, "current_timestamp", "0", "true", "false", "''", "(uuid())"]
         .Sqlite => ["", NEXT, "current_timestamp", "current_date", "0", "''"]
         .ClickHouse => ["", "now()", "today()", "0", "true", "false", "''", "generateUUIDv4()"]
+        .SqlServer => ["", NEXT, "current_timestamp", "sysutcdatetime()", "0", "1", "N''", "newid()"]
         _ => ["", NEXT, "now()", "current_date", "0", "true", "false", "''", "gen_random_uuid()", "'{}'"]
     }
 }
@@ -46,9 +47,9 @@ fn likely_kind(kind: bloodql.db.Kind, name: str) -> str {
     let all = bloodql.intake.types(kind)
     if n == "" { return "" }
     if n == "id" || std.text.ends_with(n, "_id") || std.text.ends_with(n, "count") { return first_of(all, ["bigint", "UInt64", "integer"]) }
-    if std.text.ends_with(n, "_at") { return first_of(all, ["timestamptz", "datetime(6)", "DateTime64(6)", "datetime"]) }
+    if std.text.ends_with(n, "_at") { return first_of(all, ["timestamptz", "datetime(6)", "DateTime64(6)", "datetime2", "datetime2(7)", "datetime"]) }
     if std.text.ends_with(n, "date") || std.text.ends_with(n, "_on") || n == "birthday" { return first_of(all, ["date", "Date32"]) }
-    if std.text.starts_with(n, "is_") || std.text.starts_with(n, "has_") { return first_of(all, ["boolean", "Bool"]) }
+    if std.text.starts_with(n, "is_") || std.text.starts_with(n, "has_") { return first_of(all, ["boolean", "Bool", "bit"]) }
     for one in ["price", "total", "amount", "cost"] { if std.text.ends_with(n, one) { return first_of(all, ["numeric", "decimal(18, 2)", "Decimal(18, 2)"]) } }
     all[0].clone()
 }
@@ -69,6 +70,7 @@ priv fn real_columns(m: Making) -> Vec<NewColumn> {
 
 fn make_path(kind: bloodql.db.Kind, m: Making) -> str {
     let name = bloodql.catalog.name_in(kind, std.text.trim(m.name))
+    if kind == .SqlServer { return "${bloodql.catalog.name_in(kind, bloodql.catalog.sqlserver_schema(m.schema))}.$name" }
     if m.schema == "" { name } else { "${bloodql.catalog.name_in(kind, m.schema)}.$name" }
 }
 
@@ -92,6 +94,12 @@ fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
         }
         // Only this very type counts by itself in SQLite.
         if type_of != "" { out.push(" ${if kind == .Sqlite && counts && alone { "integer" } else { type_of }}") }
+        if kind == .SqlServer {
+            if counts { out.push(" identity(1,1)") } else if start != "" { out.push(" default $start") }
+            out.push(if c.must || c.key { " not null" } else { " null" })
+            if alone { out.push(" primary key") }
+            continue
+        }
         if counts && kind == .Postgres { out.push(" generated always as identity") }
         if (c.must || c.key && kind == .Sqlite) && !alone { out.push(" not null") }
         if counts && kind == .MySql { out.push(" auto_increment") }
@@ -113,12 +121,13 @@ fn make_wrong(kind: bloodql.db.Kind, m: Making, has: bloodql.catalog.Contents) -
     if all.len() == 0 { return "The table needs a column." }
     let names: Vec<str> = []
     let keys = 0u64
+    let identity = false
     for c in all { if c.key { keys += 1 } }
     for i in 0..all.len() {
         let c: view NewColumn = all[i]
         let n = std.text.trim(c.name).clone()
         if n == "" { return "Column ${i + 1} needs a name." }
-        let low = if kind == .Postgres || kind == .ClickHouse { n.clone() } else { std.text.lower(n).clone() }
+        let low = if kind == .Postgres || kind == .ClickHouse || kind == .SqlServer { n.clone() } else { std.text.lower(n).clone() }
         if std.Vec.contains(names, low) { return "Two columns are called $n." }
         names.push(low)
         if kind != .Sqlite && std.text.trim(c.kind) == "" { return "$n needs a type." }
@@ -127,6 +136,10 @@ fn make_wrong(kind: bloodql.db.Kind, m: Making, has: bloodql.catalog.Contents) -
         if start == NEXT {
             if kind == .ClickHouse { return "ClickHouse does not count rows by itself, so $n needs another default." }
             if kind == .Sqlite && !(c.key && keys == 1) { return "SQLite only counts the key of a table, and only when it is one column." }
+            if kind == .SqlServer {
+                if identity { return "SQL Server allows one identity column per table." }
+                identity = true
+            }
         } else if start != "" && !bloodql.changes.whole(start) { return "The default of $n is not finished. Text needs quotes around it." }
     }
     ""
@@ -141,6 +154,7 @@ fn make_open(mut s: State, schema: str) {
     m.ticket = 0
     m.problem = ""
     if schema != "" || !kept { m.schema = schema.clone() }
+    if kind_of(s) == .SqlServer { m.schema = bloodql.catalog.sqlserver_schema(m.schema) }
     s.making = .Some(move m)
 }
 

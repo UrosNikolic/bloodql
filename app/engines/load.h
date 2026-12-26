@@ -1,4 +1,4 @@
-// Rows from a file into a table, on any of the four databases.
+// Rows from a file into a table, on any database.
 #pragma once
 #include "read.h"
 
@@ -85,7 +85,9 @@ struct Load {
     void *own;
 };
 
-extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader;
+extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader, sqlserver_loader;
+bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r);
+bool sqlserver_managed_sql(const char *sql);
 
 // The file that a request tells about, with how it is written.
 Source *source_from(const Statement *st);

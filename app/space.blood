@@ -85,6 +85,13 @@ union all select 'work', '', coalesce(p.relid::pg_catalog.regclass::text, ''), p
         .MySql => ["set session information_schema_stats_expiry = 0"
             "select 'table', table_schema, table_name, data_length, index_length, table_rows, data_free, null, null, null from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('mysql', 'sys', 'performance_schema', 'information_schema') and table_schema = coalesce(database(), table_schema)
 union all select 'database', '', s.schema_name, coalesce(sum(t.data_length + t.index_length), 0), null, null, null, null, null, case when s.schema_name = database() then 'here' end from information_schema.schemata s left join information_schema.tables t on t.table_schema = s.schema_name where s.schema_name not in ('mysql', 'sys', 'performance_schema', 'information_schema') group by s.schema_name"]
+        .SqlServer => ["select 'table', s.name, t.name,
+    sum(case when p.index_id < 2 then p.used_page_count else 0 end) * 8192,
+    sum(case when p.index_id >= 2 then p.used_page_count else 0 end) * 8192,
+    sum(case when p.index_id < 2 then p.row_count else 0 end), null, null, null, null
+from sys.tables t join sys.schemas s on t.schema_id = s.schema_id join sys.dm_db_partition_stats p on t.object_id = p.object_id
+where t.is_ms_shipped = 0 group by s.name, t.name
+union all select 'database', '', db_name(), sum(convert(bigint, size)) * 8192, null, null, null, null, null, 'here' from sys.database_files"]
         .ClickHouse => ["select 'table' as what, database, table, toString(sum(bytes_on_disk)), toString(sum(secondary_indices_compressed_bytes)), toString(sum(rows)), toString(count()), null, null, null from system.parts where active and database = currentDatabase() group by database, table
 union all select 'database', '', d.name, toString(sum(p.bytes_on_disk)), null, null, null, null, null, if(d.name = currentDatabase(), 'here', null) from system.databases d left join (select database, bytes_on_disk from system.parts where active) p on p.database = d.name where d.name not in ('system', 'INFORMATION_SCHEMA', 'information_schema') group by d.name
 union all select 'work', database, table, toString(total_size_bytes_compressed), null, null, toString(num_parts), toString(progress), toString(elapsed), if(is_mutation, 'Changing', 'Merging') from system.merges where database <> 'system'
@@ -108,6 +115,12 @@ from performance_schema.replication_connection_status c join performance_schema.
 pub fn pieces(kind: bloodql.db.Kind) -> str {
     match kind {
         .Postgres => "select x.relname::text, pg_catalog.pg_relation_size(i.indexrelid)::text, coalesce(s.idx_scan, 0)::text, concat_ws(', ', case when i.indisprimary then 'primary key' when i.indisunique then 'unique' end, case when not i.indisvalid then 'broken' end) from pg_catalog.pg_index i join pg_catalog.pg_class x on x.oid = i.indexrelid join pg_catalog.pg_class c on c.oid = i.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join pg_catalog.pg_stat_all_indexes s on s.indexrelid = i.indexrelid where n.nspname = $$1 and c.relname = $$2 order by pg_catalog.pg_relation_size(i.indexrelid) desc"
+        .SqlServer => "select i.name, sum(p.used_page_count) * 8192, null,
+    case when i.is_primary_key = 1 then 'primary key' when i.is_unique = 1 then 'unique' else '' end
+from sys.indexes i join sys.dm_db_partition_stats p on i.object_id = p.object_id and i.index_id = p.index_id
+join sys.tables t on t.object_id = i.object_id
+where schema_name(t.schema_id) = @p1 and t.name = @p2 and i.index_id > 0
+group by i.name, i.is_primary_key, i.is_unique order by 2 desc"
         .MySql => "select s.index_name, max(s.stat_value) * @@innodb_page_size, max(u.count_star), if(s.index_name = 'PRIMARY', 'primary key, with the rows in it', '') from mysql.innodb_index_stats s left join performance_schema.table_io_waits_summary_by_index_usage u on u.object_schema = s.database_name and u.object_name = s.table_name and u.index_name = s.index_name where s.database_name = ? and s.table_name = ? and s.stat_name = 'size' group by s.index_name order by 2 desc"
         .ClickHouse => "select name, toString(data_compressed_bytes + marks_bytes), null, if(data_compressed_bytes = 0, '', concat('packed ', toString(round(data_uncompressed_bytes / data_compressed_bytes, 1)), ' to 1')) from system.columns where database = {p1:String} and table = {p2:String} order by data_compressed_bytes desc"
         .Sqlite => "select m.name, sum(d.pgsize), null, '' from sqlite_schema m join dbstat d on d.name = m.name and d.aggregate = 1 where m.type = 'index' and ?1 = '' and m.tbl_name = ?2 and (select page_count * page_size from pragma_page_count, pragma_page_size) < $LARGE_FILE group by m.name order by 2 desc"

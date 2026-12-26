@@ -33,12 +33,21 @@ fn total(s: State) -> u64 { s.grid.rows + adds(s).len() }
 fn keys_at(s: State, row: u64) -> Vec<bloodql.edits.Part> needs { bloodql.db.Engines } {
     let out: Vec<bloodql.edits.Part> = []
     let fields: [bloodql.catalog.Field] = if s.screen == .Queries { if known_at(s, s.grid.origin.path) is .Some(k) { s.sources[k].fields } else { [] } } else { s.fields }
+    let kind = kind_of(s)
     for f in fields {
         if !f.primary { continue }
-        if kind_of(s) == .ClickHouse && !comes_first(f) { continue }
+        if kind == .ClickHouse && !comes_first(f) { continue }
+        if kind == .SqlServer && bloodql.edits.refused(kind, f.kind) is .Some(_) { return [] }
+        let before = out.len()
         for i in 0..s.grid.columns.len() {
-            if is_column(s, i, f.name) { out.push(bloodql.edits.Part { column: f.name.clone(), old: bloodql.db.cell(s.grid.handle, row, i) }) }
+            if is_column(s, i, f.name) {
+                let old = bloodql.db.cell(s.grid.handle, row, i)
+                if kind == .SqlServer && old is .None { return [] }
+                out.push(bloodql.edits.Part { column: f.name.clone(), old, kind: if kind == .SqlServer { f.kind.clone() } else { "" } })
+                if kind == .SqlServer { break }
+            }
         }
+        if kind == .SqlServer && out.len() == before { return [] }
     }
     if kind_of(s) == .ClickHouse {
         // Nothing is unique there, so the rest of the row belongs to it as well.
@@ -80,6 +89,7 @@ fn stays(s: State, f: bloodql.catalog.Field) -> Option<str> needs { bloodql.db.E
 fn kept_as(s: State, f: bloodql.catalog.Field, saved: bool) -> Option<str> needs { bloodql.db.Engines } {
     if saved && hides_name(s, f.name) { return .Some("${f.name} is hidden. Show personal data to edit it.") }
     if s.screen == .Data && rule_for(s, f) is .Some(_) { return .Some("${f.name} is read by a rule, so it cannot be edited here${if bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { "" } else { ". Show it as stored first" }}.") }
+    if kind_of(s) == .SqlServer && f.filled == "g" { return .Some("SQL Server writes ${f.name} itself.") }
     if f.fixed == "" { return .None }
     if f.fixed == "nested" { return .Some("Nested values cannot be edited yet.") }
     if !saved { return .None }
@@ -129,7 +139,11 @@ fn locked(s: State) -> Option<str> needs { bloodql.db.Engines } {
         return .None
     }
     let keyed = false
-    for f in s.fields { if f.primary { keyed = true; if hides_name(s, f.name) { return .Some("The key of this table is hidden, so its rows cannot be told apart. Show personal data to edit them.") } } }
+    for f in s.fields { if f.primary {
+        keyed = true
+        if hides_name(s, f.name) { return .Some("The key of this table is hidden, so its rows cannot be told apart. Show personal data to edit them.") }
+        if kind_of(s) == .SqlServer && bloodql.edits.refused(.SqlServer, f.kind) is .Some(_) { return .Some("BloodQL cannot bind the type of the primary key column ${f.name} for edits.") }
+    } }
     if !keyed { return .Some("This table has no primary key, so a row cannot be told apart from its copies.") }
     .None
 }
@@ -205,7 +219,7 @@ fn put(mut s: State, value: Option<str>) needs { bloodql.db.Engines } {
     let .Some(e) = edit else { return }
     let old: Option<str> = if row < s.grid.rows { value_at(s, row, s.column) } else { .None }
     s.edits[e].set(name, old, value)
-    if kind_of(s) == .ClickHouse { if field_of(s, s.column) is .Some(f) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
+    if kind_of(s) == .ClickHouse || kind_of(s) == .SqlServer { if field_of(s, s.column) is .Some(f) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
     if s.edits[e].act == .Change && s.edits[e].parts.len() == 0 { let _ = s.edits.remove(e) catch { _ => return } }
 }
 
@@ -279,10 +293,10 @@ fn add_row(mut s: State, copy: bool) needs { bloodql.db.Engines } {
         for i in 0..s.grid.columns.len() {
             let .Some(f) = field_of(s, i) else { continue }
             if rule_for(s, f) is .Some(_) { s.note = "${f.name} is read by a rule and was left out of the copy."; continue }
-            if (f.primary && !ch) || f.fixed == "nested" || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
+            if (f.primary && !ch) || f.fixed == "nested" || (kind_of(s) == .SqlServer && f.filled == "g") || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
             let value = shown(s, from, s.selected, i, true)
             if !value.unset { new.set(f.name, .None, value.text) }
-            if ch { if new.part(f.name) is .Some(p) { new.parts[p].kind = f.kind.clone() } }
+            if ch || kind_of(s) == .SqlServer { if new.part(f.name) is .Some(p) { new.parts[p].kind = f.kind.clone() } }
         }
     }
     s.edits.push(move new)
@@ -313,7 +327,8 @@ fn remove_row(mut s: State) needs { bloodql.db.Engines } {
         if kind_of(s) == .ClickHouse { break }
         let .Some(f) = field_of(s, i) else { continue }
         if f.primary || bloodql.edits.refused(kind_of(s), f.kind) is .Some(_) { continue }
-        gone.parts.push(bloodql.edits.Part { column: f.name.clone(), old: value_at(s, s.selected, i) })
+        // SQL Server writes a date or a part of a number in another way when it turns it into text.
+        gone.parts.push(bloodql.edits.Part { column: f.name.clone(), old: value_at(s, s.selected, i), kind: if kind_of(s) == .SqlServer { f.kind.clone() } else { "" } })
     }
     s.edits.push(move gone)
 }
@@ -346,9 +361,9 @@ fn save(mut s: State) needs { bloodql.db.Engines } {
     let mode = bloodql.db.Mode.Whole
     let shapes: Vec<bloodql.changes.Change> = []
     for i in staged(s) { shapes.push(s.changes[i].clone()) }
-    // Postgres and SQLite save rows and tables together. The other two cannot, so rows go first there.
+    // Engines with transactional DDL can save rows and tables together.
     s.saving_shape = all.len() == 0
-    if shapes.len() > 0 && (all.len() == 0 || kind == .Postgres || kind == .Sqlite) {
+    if shapes.len() > 0 && (all.len() == 0 || kind == .Postgres || kind == .Sqlite || kind == .SqlServer) {
         let p = bloodql.changes.plan(shapes, kind)
         if p.problem != "" { s.save_problem = p.problem.clone(); return }
         // An index built without blocking cannot be part of a transaction.

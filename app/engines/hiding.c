@@ -181,7 +181,8 @@ static Token *split(const char *sql, char engine, size_t *count, bool *odd) {
         if (*p == '\'') { p = over_quote(p, engine == 'm' || engine == 'c'); kind = TEXT; cut = 1; }
         else if (*p == '"' || (*p == '`' && engine != 'p')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"')); kind = QUOTED; cut = 1; }
         else if (*p == '[' && engine == 's') { while (*p && *p != ']') p++; if (*p) p++; kind = QUOTED; cut = 1; }
-        else if (*p == '$' && engine != 'm') {
+        else if (*p == '[' && engine == 't') { p = over_brackets(p); kind = QUOTED; cut = 1; }
+        else if (*p == '$' && engine != 'm' && engine != 't') {
             const char *mark = p + 1;
             while (letter(*mark) || isdigit((unsigned char)*mark)) mark++;
             if (*mark == '$' && !isdigit((unsigned char)p[1])) {

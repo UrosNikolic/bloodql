@@ -33,6 +33,10 @@ fn start_of(kind: bloodql.db.Kind, f: bloodql.catalog.Field, name: str) -> str {
         if std.text.contains(k, "text") || std.text.contains(k, "blob") { return "left($name, $START)" }
         if (std.text.starts_with(k, "varchar(") || std.text.starts_with(k, "varbinary(")) && (room_of(k) ?? 0) > START { return "left($name, $START)" }
     }
+    if kind == .SqlServer {
+        let base = bloodql.edits.plain_name(k)
+        if base == "text" || base == "ntext" || base == "xml" || (base == "varchar" || base == "nvarchar") && (room_of(k) ?? START + 1) > START { return "left(convert(nvarchar(max), $name), $START)" }
+    }
     // A file is read as fast as it is, and ClickHouse needs whole rows to find them again.
     ""
 }
@@ -57,7 +61,7 @@ fn column_list(s: State, short: bool, mut values: Vec<Option<str>>) -> str needs
 fn order_of(s: State, up: bool = false) -> str needs { bloodql.db.Engines } {
     let kind = kind_of(s)
     // The column itself and not its start, so an index is used.
-    let from = if kind == .Postgres || kind == .MySql { "${open_path(s)}." } else { "" }
+    let from = if kind == .Postgres || kind == .MySql || kind == .SqlServer { "${open_path(s)}." } else { "" }
     let out = ""
     for (name, down) in ways(s, up) {
         if out != "" { out.push(", ") }
@@ -72,6 +76,12 @@ priv fn ends_empty(s: State, name: str) -> bool {
     true
 }
 
+/// A row limit after an order, when a query reads from an offset.
+fn window_of(kind: bloodql.db.Kind, order: str, skip: u64, most: u64) -> str {
+    if kind == .SqlServer { return "${if order == "" { " order by (select null)" } else { order.clone() }} offset $skip rows fetch next $most rows only" }
+    "$order limit $most offset $skip"
+}
+
 /// The statement for `most` rows, after so many others or behind the row with these values. `up` reads towards the start.
 fn page_statement(s: State, skip: u64, after: [Edge], most: u64, up: bool = false) -> bloodql.db.Statement needs { bloodql.db.Engines } {
     // On a line of its own, so a comment in the filter cannot hide the rest.
@@ -79,6 +89,12 @@ fn page_statement(s: State, skip: u64, after: [Edge], most: u64, up: bool = fals
     let values: Vec<Option<str>> = []
     let count = ""
     let list = column_list(s, true, mut values)
+    if kind_of(s) == .SqlServer {
+        let order = order_of(s, up)
+        // SQL Server has no tuple comparisons for the composite key pagination used below.
+        if skip == 0 { return bloodql.db.Statement { sql: "select top (${most + 1}) $list from ${open_path(s)}$only$order", values } }
+        return bloodql.db.Statement { sql: "select $list from ${open_path(s)}$only${window_of(.SqlServer, order, skip, most + 1)}", values }
+    }
     if after.len() > 0 { only.push("${if only == "" { " where" } else { " and" }} ${behind(s, after, up, mut values)}") }
     if skip > 0 && after.len() == 0 { if from_count(s, skip, up) is .Some(from) { only.push("${if only == "" { " where" } else { " and" }} $from") } else { count = " offset $skip" } }
     // One row more than is kept, which tells whether there are any more.
@@ -214,7 +230,7 @@ fn tell_starts(s: State, mut done: bloodql.db.Outcome) -> Vec<bool> {
         for f in s.fields {
             if f.name != done.columns[i].name { continue }
             if rule_for(s, f) is .Some(_) {
-                cut = kind == .Postgres || kind == .MySql
+                cut = kind == .Postgres || kind == .MySql || kind == .SqlServer
                 done.columns[i].kind = "${short_kind(f.kind, kind)} → text"
                 continue
             }
@@ -272,7 +288,7 @@ fn ask_full(mut s: State, then: Option<Msg>) needs { bloodql.db.Engines } {
         // Without a key it is found by its place, and compared with the row on screen when it comes.
         let at = spot_now(s)
         let place = at.from + (if at.back { std.num.max<u64>(s.grid.rows, s.selected + 1) - 1 - s.selected } else { s.selected })
-        sql.push("${if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }}${order_of(s, at.back)} limit 1 offset $place")
+        sql.push("${if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }}${window_of(kind, order_of(s, at.back), place, 1)}")
     }
     s.wants_full = ask(mut s, bloodql.db.Statement { sql: move sql, values: move values }, 1)
 }

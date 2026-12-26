@@ -57,11 +57,11 @@ int kind_of(const char *type) {
     if (strcmp(type, "bit") == 0) return KIND_BITS;
     if (begins(type, "json")) return KIND_JSON;
     if (begins(type, "bytea") || begins(type, "blob") || begins(type, "tinyblob") || begins(type, "mediumblob") || begins(type, "longblob") || begins(type, "varbinary") || begins(type, "binary")) return KIND_BYTES;
-    if (begins(type, "timestamptz") || begins(type, "timestamp with time zone")) return KIND_MOMENT;
-    if (begins(type, "timestamp") || begins(type, "datetime")) return KIND_STAMP;
+    if (begins(type, "datetimeoffset") || begins(type, "timestamptz") || begins(type, "timestamp with time zone")) return KIND_MOMENT;
+    if (begins(type, "smalldatetime") || begins(type, "timestamp") || begins(type, "datetime")) return KIND_STAMP;
     if (begins(type, "date")) return KIND_DATE;
     if (begins(type, "float") || begins(type, "double") || begins(type, "real") || begins(type, "bfloat")) return KIND_REAL;
-    if (begins(type, "numeric") || begins(type, "decimal") || begins(type, "int128") || begins(type, "int256") || begins(type, "uint128") || begins(type, "uint256")) return KIND_EXACT;
+    if (begins(type, "money") || begins(type, "smallmoney") || begins(type, "numeric") || begins(type, "decimal") || begins(type, "int128") || begins(type, "int256") || begins(type, "uint128") || begins(type, "uint256")) return KIND_EXACT;
     static const char *const whole[] = { "int", "uint", "smallint", "bigint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "year" };
     for (size_t i = 0; i < sizeof whole / sizeof *whole; i++) if (begins(type, whole[i])) return KIND_WHOLE;
     return KIND_TEXT;
@@ -463,9 +463,11 @@ static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
         return;
     }
     bool slashes = engine == 'm' || engine == 'c';
-    buf_say(o, kind == KIND_BITS && engine == 'm' ? "b'" : "'");
+    // A space makes datetime and smalldatetime depend on the login's DATEFORMAT.
+    bool stamp = engine == 't' && kind == KIND_STAMP && c->len > 10 && c->data[10] == ' ';
+    buf_say(o, kind == KIND_BITS && engine == 'm' ? "b'" : engine == 't' ? "N'" : "'");
     for (size_t i = 0; i < c->len; i++) {
-        char b = c->data[i];
+        char b = stamp && i == 10 ? 'T' : c->data[i];
         if (b == '\'') buf_add(o, "'", 1);
         if (b == '\\' && slashes) buf_add(o, "\\", 1);
         buf_add(o, &b, 1);

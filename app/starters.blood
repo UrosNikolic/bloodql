@@ -14,6 +14,8 @@ pub fn columns_sql(kind: bloodql.db.Kind) -> str {
         .Sqlite => "select '', m.name, p.name, p.type from sqlite_master m, pragma_table_info(m.name) p where m.type = 'table' and m.name not like 'sqlite_%' and m.name not like '^_cf^_%' escape '^'"
         .MySql => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema = database() order by table_name, ordinal_position"
         .ClickHouse => "select database, table, name, type from system.columns where database = currentDatabase() order by table, position"
+        // Some databases tell capitals apart, also in these names.
+        .SqlServer => "select TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE from INFORMATION_SCHEMA.COLUMNS where TABLE_SCHEMA not in ('sys', 'INFORMATION_SCHEMA') and DATA_TYPE not in ('timestamp', 'rowversion') order by TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
         _ => "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema not in ('pg_catalog', 'information_schema') order by table_schema, table_name, ordinal_position"
     }
 }
@@ -78,22 +80,31 @@ pub fn sales_in(columns: [Column]) -> Option<Sales> {
 }
 
 pub fn sales(kind: bloodql.db.Kind, s: Sales) -> str {
-    let table = if s.schema == "" { bloodql.catalog.name_in(kind, s.table) } else { "${bloodql.catalog.name_in(kind, s.schema)}.${bloodql.catalog.name_in(kind, s.table)}" }
+    let schema = if kind == .SqlServer { bloodql.catalog.sqlserver_schema(s.schema) } else { s.schema.clone() }
+    let table = if schema == "" { bloodql.catalog.name_in(kind, s.table) } else { "${bloodql.catalog.name_in(kind, schema)}.${bloodql.catalog.name_in(kind, s.table)}" }
     let at = bloodql.catalog.name_in(kind, s.day)
     let cents = std.text.contains(std.text.lower(s.amount), "cents")
     let amount = "${bloodql.catalog.name_in(kind, s.amount)}${if cents { " / 100.0" } else { "" }}"
-    let day = match kind { .Sqlite | .MySql => "date($at)", .ClickHouse => "toDate($at)", _ => "date_trunc('day', $at)::date" }
-    let month = match kind { .Sqlite => "date($at, 'start of month')", .MySql => "date_format($at, '%Y-%m-01')", .ClickHouse => "toStartOfMonth($at)", _ => "date_trunc('month', $at)::date" }
+    let day = match kind { .Sqlite | .MySql => "date($at)", .ClickHouse => "toDate($at)", .SqlServer => "cast($at as date)", _ => "date_trunc('day', $at)::date" }
+    let month = match kind { .Sqlite => "date($at, 'start of month')", .MySql => "date_format($at, '%Y-%m-01')", .ClickHouse => "toStartOfMonth($at)", .SqlServer => "datefromparts(year($at), month($at), 1)", _ => "date_trunc('month', $at)::date" }
+    let day_group = if kind == .SqlServer { day.clone() } else { "1" }
+    let month_group = if kind == .SqlServer { month.clone() } else { "1" }
+    let select = if kind == .SqlServer { "select top (8)" } else { "select" }
+    let limit = if kind == .SqlServer { "" } else { " limit 8" }
     let out = "// The table and its columns were picked by their names. Change them here if others fit better.\nmetric sales sum($amount)\nmetric orders count(*)\n\n"
     let newest = "(select max($at) from $table)"
     out.push("number \"Last 30 days\" note \"up to the newest row\" {\n  sql {\n    select sum(case when $at > ${ago(kind, newest, 30)} then $amount end) as sales,\n      sum(case when $at <= ${ago(kind, newest, 30)} then $amount end) as earlier\n    from $table where $at > ${ago(kind, newest, 60)}\n  }\n}\n")
     out.push("number \"Orders\" note \"last 30 days\" {\n  sql select {orders} as orders from $table where $at > ${ago(kind, newest, 30)}\n}\n")
     out.push("number \"Average\" note \"last 30 days\" {\n  sql select avg($amount) as average from $table where $at > ${ago(kind, newest, 30)}\n}\n")
     out.push("number \"All time\" {\n  sql select {sales} as sales from $table\n}\n\n")
-    out.push("line \"Each day\" width 12 {\n  sql select $day as day, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by 1 order by 1\n}\n\n")
-    out.push("bar \"Each month\" width ${if s.label == "" { "12" } else { "6" }} {\n  sql select $month as month, {sales} as sales from $table where $at > ${ago(kind, newest, 365)} group by 1 order by 1\n}\n")
-    if s.label != "" { out.push("bar \"By ${std.text.replace(std.text.replace(s.label, "_", " "), "\"", "")}\" width 6 {\n  sql select ${bloodql.catalog.name_in(kind, s.label)} as name, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by 1 order by 2 desc limit 8\n}\n") }
-    out.push("table \"The largest\" width 12 {\n  sql select * from $table where $at > ${ago(kind, newest, 30)} order by ${bloodql.catalog.name_in(kind, s.amount)} desc limit 8\n}\n")
+    out.push("line \"Each day\" width 12 {\n  sql select $day as day, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by $day_group order by 1\n}\n\n")
+    out.push("bar \"Each month\" width ${if s.label == "" { "12" } else { "6" }} {\n  sql select $month as month, {sales} as sales from $table where $at > ${ago(kind, newest, 365)} group by $month_group order by 1\n}\n")
+    if s.label != "" {
+        let label = bloodql.catalog.name_in(kind, s.label)
+        let label_group = if kind == .SqlServer { label.clone() } else { "1" }
+        out.push("bar \"By ${std.text.replace(std.text.replace(s.label, "_", " "), "\"", "")}\" width 6 {\n  sql $select $label as name, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by $label_group order by 2 desc$limit\n}\n")
+    }
+    out.push("table \"The largest\" width 12 {\n  sql $select * from $table where $at > ${ago(kind, newest, 30)} order by ${bloodql.catalog.name_in(kind, s.amount)} desc$limit\n}\n")
     out
 }
 
@@ -101,24 +112,41 @@ priv fn ago(kind: bloodql.db.Kind, from: str, days: u64) -> str {
     match kind {
         .Sqlite => "date($from, '-$days days')"
         .MySql | .ClickHouse => "$from - interval $days day"
+        .SqlServer => "dateadd(day, -$days, $from)"
         _ => "$from - interval '$days days'"
     }
 }
 
 pub fn health(kind: bloodql.db.Kind, cloud: bool = false) -> str {
     if cloud { return HEALTH_D1.clone() }
-    match kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => HEALTH_MYSQL.clone(), .ClickHouse => HEALTH_CLICKHOUSE.clone(), _ => HEALTH_POSTGRES.clone() }
+    match kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => HEALTH_MYSQL.clone(), .ClickHouse => HEALTH_CLICKHOUSE.clone(), .SqlServer => HEALTH_SQL_SERVER.clone(), _ => HEALTH_POSTGRES.clone() }
 }
 
 /// Nothing for SQLite, which keeps no list of what it ran. Postgres only has one with an extension.
 pub fn slow(kind: bloodql.db.Kind, counted: bool) -> Option<str> {
     match kind {
-        .Sqlite => .None
+        .Sqlite | .SqlServer => .None
         .MySql => .Some(SLOW_MYSQL.clone())
         .ClickHouse => .Some(SLOW_CLICKHOUSE.clone())
         _ => .Some(if counted { "$SLOW_POSTGRES$NOW_POSTGRES" } else { "words \"Run create extension pg_stat_statements to see which queries take the most time.\" size 14 height 48\n\n$NOW_POSTGRES" })
     }
 }
+
+const HEALTH_SQL_SERVER: str = r##"board "Database health" refresh 30
+
+number "Data files" format bytes {
+  sql select sum(cast(size as bigint)) * 8192 from sys.database_files where type = 0
+}
+number "Log files" format bytes {
+  sql select sum(cast(size as bigint)) * 8192 from sys.database_files where type = 1
+}
+number "Tables" {
+  sql select count(*) from sys.tables where is_ms_shipped = 0
+}
+bar "Largest tables by row count" width 12 sideways yes {
+  sql select top (8) concat(s.name, '.', t.name) as name, sum(cast(p.[rows] as bigint)) as row_count from sys.tables t join sys.schemas s on s.schema_id = t.schema_id join sys.partitions p on p.object_id = t.object_id and p.index_id in (0, 1) where t.is_ms_shipped = 0 group by s.name, t.name order by 2 desc, 1
+}
+"##
 
 const HEALTH_POSTGRES: str = r##"board "Database health" refresh 30
 

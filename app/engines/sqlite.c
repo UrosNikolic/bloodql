@@ -31,7 +31,7 @@ static void sqlite_cancel(Session *s) { if (s->conn) lite_stop(s->conn); }
 
 static void failure(Lite *db, Result *r) {
     int offset = lite_offset(db);
-    result_fail(r, lite_lost(db) ? BQL_LOST : BQL_ERROR, lite_errmsg(db));
+    result_fail(r, lite_lost(db) || lite_extended(db) == SQLITE_READONLY_DBMOVED ? BQL_LOST : BQL_ERROR, lite_plain(db));
     char code[16];
     snprintf(code, sizeof code, "%d", lite_extended(db));
     free(r->code);
@@ -277,7 +277,9 @@ static void sqlite_run(Session *s, Request *q, Result *r) {
     }
     bool was = s->open;
     attempt(s, q, r);
-    if (r->status != BQL_LOST || !lite_lost(s->conn)) return;
+    // Another file at the path is opened the next time.
+    bool elsewhere = r->code && atoi(r->code) == SQLITE_READONLY_DBMOVED;
+    if (r->status != BQL_LOST || !(lite_lost(s->conn) || elsewhere)) return;
     sqlite_close(s);
     if (was) { result_undone(s, r); return; }
     s->open = false;

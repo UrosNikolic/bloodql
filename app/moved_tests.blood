@@ -1,0 +1,98 @@
+namespace bloodql.db
+
+priv fn came_back(s: u64, mode: Mode, list: [Statement]) -> str needs { Engines, std.sys.Clock } {
+    assert run(s, 1, mode, 0, list)
+    let r = wait_for(s, 1, 20_000)
+    let out = if r.status != .Ok { "${r.status} ${r.failure.code} ${r.failure.message}" } else if r.rows > 0 { cell(r.handle, 0, 0) ?? "null" } else { "ok ${r.affected}" }
+    Engines.free(r.handle)
+    out
+}
+
+priv fn fresh_file(file: str, word: str, wal: bool) needs { Engines, std.sys.Fs, std.sys.Clock } {
+    std.sys.Fs.write_atomic(file, "") catch { _ => () }
+    let s = Engines.open(1, file, "", "", "", "")
+    if wal { let _ = came_back(s, .Plain, [Statement.of("pragma journal_mode = wal")]) }
+    assert came_back(s, .Plain, [Statement.of("create table t (id integer primary key, v text)")]) == "ok 0"
+    assert came_back(s, .Plain, [Statement.of("insert into t values (1, '$word')")]) == "ok 1"
+    Engines.close(s)
+}
+
+/// With the files SQLite keeps beside it, or the next one there would take them for its own.
+priv fn moved_away(file: str, to: str) needs { std.sys.Fs } { for more in ["", "-wal", "-shm"] { let _ = (try std.sys.Fs.rename("$file$more", "$to$more")).ok() } }
+
+/// Swaps an open file for another one, and then takes it away. `there` is the computer it is opened on.
+fn file_swapped(dir: str, there: str, wal: bool) needs { Engines, std.sys.Fs, std.sys.Clock } {
+    let file = "$dir/swap-$wal.db"
+    let change = [Statement { sql: "update t set v = 'mine' where id = 1", expected: .Some(1) }]
+    let gone = "The file was moved, deleted or replaced since it was opened, so nothing was saved."
+    fresh_file(file, "first", wal)
+    let s = Engines.open(1, file, "", "", there, "")
+    assert came_back(s, .Read, [Statement.of("select v from t")]) == "first"
+    moved_away(file, "$file.old")
+    fresh_file(file, "second", wal)
+    // Saving goes into neither of them, and what comes next is about the file that is there.
+    let what = came_back(s, .Whole, change)
+    assert std.text.ends_with(what, "1032 $gone")
+    for (one, want) in [(file.clone(), "second"), ("$file.old", "first")] {
+        let look = Engines.open(1, one, "", "", "", "")
+        assert came_back(look, .Read, [Statement.of("select v from t")]) == want
+        Engines.close(look)
+    }
+    assert came_back(s, .Read, [Statement.of("select v from t")]) == "second"
+    assert came_back(s, .Whole, change) == "ok 1"
+    // Reading follows the path by itself.
+    moved_away(file, "$file.older")
+    fresh_file(file, "third", wal)
+    assert came_back(s, .Read, [Statement.of("select v from t")]) == "third"
+    // Open work is lost with the file, and says so.
+    assert came_back(s, .Hand, [Statement.of("update t set v = 'open'")]) == "ok 1"
+    moved_away(file, "$file.oldest")
+    assert std.text.contains(came_back(s, .Hand, [Statement.of("commit")]), "nothing was kept that was not committed")
+    // A file that is gone is never made again.
+    let missing = came_back(s, .Read, [Statement.of("select v from t")])
+    assert std.text.contains(missing, "There is no file at") && !(std.sys.Fs.exists(file) catch { _ => true })
+    assert std.text.contains(came_back(s, .Whole, change), "There is no file at")
+    Engines.close(s)
+    for one in ["$file.old", "$file.older", "$file.oldest"] { for more in ["", "-wal", "-shm", "-journal"] { let _ = (try std.sys.Fs.remove("$one$more")).ok() } }
+}
+
+test "SL-02 a file that was moved, deleted or replaced is noticed, and nothing goes into the wrong one" {
+    provide { Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_moved")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        for wal in [false, true] { file_swapped(dir, "", wal) }
+    }
+}
+
+/// Leaves the file open, which hurts nobody in a test.
+priv fn rights(file: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } { let fd = std.os.Libc.open(file, 0, 0)?; std.os.fchmod(fd, mode)?; }
+
+test "SL-03 a file that cannot be read or written says why in plain words" {
+    provide { Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_odd")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let look = [Statement.of("select v from t")]
+        let change = [Statement { sql: "update t set v = 'mine' where id = 1", expected: .Some(1) }]
+        fresh_file("$dir/fixed.db", "kept", false)
+        let _ = (try rights("$dir/fixed.db", 0o444)).ok()
+        let s = Engines.open(1, "$dir/fixed.db", "", "", "", "")
+        assert came_back(s, .Read, look) == "kept"
+        assert std.text.ends_with(came_back(s, .Whole, change), "You may only read this file, so nothing was saved.")
+        assert came_back(s, .Read, look) == "kept"
+        Engines.close(s)
+        // Reading only by choice is something else.
+        fresh_file("$dir/open.db", "kept", false)
+        let free = Engines.open(1, "$dir/open.db", "", "", "", "")
+        assert !std.text.contains(came_back(free, .Read, [Statement.of("delete from t")]), "You may only read this file")
+        assert came_back(free, .Read, look) == "kept"
+        Engines.close(free)
+        std.sys.Fs.write_atomic("$dir/words.db", "These are only words, and they go on for longer than the head of a file, which has a hundred bytes in it.")?
+        fresh_file("$dir/closed.db", "kept", false)
+        let _ = (try rights("$dir/closed.db", 0)).ok()
+        for (file, why) in [("$dir/words.db", "This is not a SQLite file, or it is encrypted."), (dir.clone(), "This is a folder and not a file."), ("$dir/closed.db", "You may not read this file."), ("$dir/none.db", "There is no file at $dir/none.db.")] {
+            let one = Engines.open(1, file, "", "", "", "")
+            assert std.text.ends_with(came_back(one, .Read, look), why)
+            Engines.close(one)
+        }
+    }
+}

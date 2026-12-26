@@ -8200,6 +8200,88 @@ def slow_filter(display, mouse, system, env):
         ear.close()
 
 
+def file_swapped(display, mouse, system, env):
+    """A cell is edited, the file is replaced, and Save touches neither file. Then the new one shows, and saving works again."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import reader
+
+    path = os.path.join(display.folder, "notes.db")
+
+    def make(word):
+        c = sqlite3.connect(path)
+        c.execute("create table notes (id integer primary key, v text)")
+        c.executemany("insert into notes (v) values (?)", [(f"{word} {n}",) for n in range(1, 6)])
+        c.commit()
+        c.close()
+
+    def first(of):
+        c = sqlite3.connect(of)
+        got = c.execute("select v from notes where id = 1").fetchone()[0]
+        c.close()
+        return got
+
+    make("old")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Notes"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nfile = "{path}"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def press(name):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith(name):
+                    ear.ask("press", n["key"])
+                    return True
+        return until(once)
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"swap-{name}.png")], env=display.env)
+
+    def edit(text):
+        mouse.click(480, 143)
+        time.sleep(0.4)
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "150", "-k", "Return"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Notes")
+            until(lambda: "old 1" in words())
+            edit("mine")
+            look("edited")
+            os.rename(path, path + ".old")
+            make("new")
+            press("Review")
+            press("Save")
+            said = until(lambda: "The file was moved, deleted or replaced since it was opened, so nothing was saved" in words(), 5)
+            look("refused")
+            confirm("SL-02", "Saving says that another file is there, and touches neither", said and first(path) == "new 1" and first(path + ".old") == "old 1", (words()[-500:], first(path), first(path + ".old")))
+            confirm("SL-02", "The window goes on", run.alive())
+    finally:
+        ear.close()
+
+
 def copy_down(display, mouse, system, env):
     """Two ClickHouse servers with the same tables. One goes away, the rest stays usable, and the page says which one it is."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -10246,6 +10328,7 @@ def main():
         (None, stuck_change),
         (None, slow_filter),
         (None, copy_down),
+        (None, file_swapped),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

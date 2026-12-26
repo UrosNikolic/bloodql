@@ -12,6 +12,8 @@ typedef struct {
     // One of the two.
     sqlite3 *here;
     Seat *there;
+    // Another file is at the path now, or none.
+    bool moved;
 } Lite;
 
 typedef struct { int kind; int64_t whole; double real; const char *text; uint32_t len; } LiteCell;
@@ -48,6 +50,8 @@ void lite_attach_limit(Lite *db, int most);
 bool lite_autocommit(const Lite *db);
 int64_t lite_changes(const Lite *db);
 const char *lite_errmsg(const Lite *db);
+// What SQLite calls by its own names, in words that say what is wrong with the file. Everything else stays as it is.
+const char *lite_plain(const Lite *db);
 int lite_errcode(const Lite *db);
 int lite_extended(const Lite *db);
 int lite_offset(const Lite *db);

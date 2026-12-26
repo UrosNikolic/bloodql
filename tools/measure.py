@@ -8531,6 +8531,69 @@ def back_where(display, mouse, system, env):
         h.close()
 
 
+def back_elsewhere(display, mouse, system, env):
+    """Steps back in the result of a query, where the text has steps of its own, and with Vim keys."""
+    h = Hands(display, mouse, "window_elsewhere_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.5))
+    back = lambda: keys("-M", "ctrl", "-k", "z", "-m", "ctrl")
+    count = lambda: next((int(n["name"].split()[1]) for n in h.tree() if re.match(r"Review \d+ ", n["name"] or "")), 0)
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 40) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| note 1 |")
+            h.press("Queries")
+            time.sleep(0.5)
+            keys("-M", "ctrl", "-k", "a", "-m", "ctrl")
+            keys("--", "select * from notes order by id")
+            keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+            h.sees("| note 1 |")
+            time.sleep(0.4)
+            h.look("elsewhere-answer")
+            cell = next((n for n in h.tree() if re.match(r"note 2\b", n["name"] or "") and n["box"]), None)
+            if not cell:
+                raise AssertionError(str([(n["role"], n["name"], n["box"]) for n in h.tree()][-40:]))
+            x, y, w, hh = cell["box"]
+            h.type_at(x + 20, y + hh // 2, "mine")
+            one = count()
+            back()
+            h.look("elsewhere-query")
+            none = count()
+            keys("-M", "ctrl", "-M", "shift", "-k", "z", "-m", "shift", "-m", "ctrl")
+            again = count()
+            mouse.click(700, 143)
+            keys("--", " x")
+            back()
+            still = count()
+            confirm("EDIT-17", "In the result of a query a step goes back, and in its text only the text does", (one, none, again, still) == (1, 0, 1, 1) and "select * from notes order by id" in h.words() + str([n["text"] for n in h.tree()]), (one, none, again, still))
+            confirm("EDIT-17", "The app is still there", run.alive())
+        with open(os.path.join(h.home, "settings.toml"), "w") as f:
+            f.write('updates = "off"\nvim = true\n')
+        for name in ("waiting.json", "desks.toml", "windows.tsv"):
+            if os.path.exists(os.path.join(h.home, name)):
+                os.remove(os.path.join(h.home, name))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| note 1 |")
+            mouse.click(500, 143)
+            time.sleep(0.3)
+            keys("--", "3dd")
+            three = count()
+            keys("--", "u")
+            none = count()
+            keys("-M", "ctrl", "-k", "r", "-m", "ctrl")
+            again = count()
+            h.look("elsewhere-vim")
+            confirm("VIM-35", "3dd is one step for u, and Ctrl r does it again", (three, none, again) == (3, 0, 3), (three, none, again))
+            confirm("VIM-35", "The app is still there", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -11689,6 +11752,7 @@ def main():
         (None, place_kept),
         (None, shape_back),
         (None, back_where),
+        (None, back_elsewhere),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),

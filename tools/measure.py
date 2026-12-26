@@ -8571,6 +8571,72 @@ def save_conflict(display, mouse, system, env):
         h.close()
 
 
+def cell_left(display, mouse, system, env):
+    """Somebody leaves by keyboard while a cell is open. What was typed stays with its own row, whatever comes on screen."""
+    h = Hands(display, mouse, "window_left_test")
+
+    def open_cell(x, y, text):
+        mouse.click(x, y)
+        time.sleep(0.3)
+        subprocess.run(["wtype", "-s", "150", text, "-s", "150"], env=display.env, check=True)
+        time.sleep(0.3)
+
+    def held(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "100"], env=display.env, check=True)
+        time.sleep(0.7)
+
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40), n int); insert into notes values (1, 'one', 1), (2, 'two', 2), (3, 'three', 3); create table others (id int primary key, v varchar(40)); insert into others values (1, 'first'), (2, 'second')")
+        os.makedirs(f"{h.home}/queries", exist_ok=True)
+        with open(f"{h.home}/queries/Others.sql", "w") as f:
+            f.write("select id, v, 1 as n from others order by id")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| one |")
+            # An answer of another table waits behind the table.
+            held("2")
+            h.press("Others")
+            time.sleep(0.5)
+            held("Return")
+            h.sees("| first |")
+            held("1")
+            h.sees("| one |")
+            open_cell(500, 143, "mine")
+            held("2")
+            h.look("left-typed")
+            words = h.words()
+            confirm("ROWS-10", "What was typed is kept as an edit of its own table", "Review 1 edit" in words and "| first |" in words, words[-500:])
+            for key in ("Tab", "Return"):
+                display.keys(key)
+                time.sleep(0.3)
+            words = h.words()
+            confirm("ROWS-10", "Tab and Return change nothing in the answer that is on screen now", run.alive() and "| first |" in words and "Review 1 edit" in words, words[-500:])
+            held("1")
+            back = h.sees("mine")
+            h.press("Review")
+            time.sleep(0.6)
+            words = h.words()
+            confirm("ROWS-10", "The review names the row it was typed in", back and "notes, id 1" in words and "others" not in words.split("Save 1 edit?")[-1], words[-500:])
+            h.press("Undo all")
+            time.sleep(0.6)
+            cell = next(((n["x"] + 20, n["y"] + 8) for n in h.tree() if n["name"] == "2" and n.get("x", 0) > 560), None)
+            open_cell(*(cell or (640, 177)), "word")
+            held("2")
+            said = h.sees("whole numbers", 3)
+            h.look("left-wrong")
+            words = h.words()
+            confirm("ROWS-10", "What cannot be right keeps you where you are and says why", said and "| three |" in words and "| first |" not in words, words[-500:])
+            display.keys("Escape")
+            time.sleep(0.4)
+            held("2")
+            confirm("ROWS-10", "After Escape the way is free", h.sees("| first |", 3) and run.alive(), h.words()[-400:])
+        h.end()
+    finally:
+        h.close()
+
+
 def save_many(display, mouse, system, env):
     """5,000 edits of which one breaks a rule, and the app killed while all of them are on their way."""
     h = Hands(display, mouse, "window_many_test")
@@ -11341,6 +11407,7 @@ def main():
         (None, save_without_undo),
         (None, save_lost),
         (None, save_conflict),
+        (None, cell_left),
         (None, save_many),
         (None, server_away),
         (None, index_left),

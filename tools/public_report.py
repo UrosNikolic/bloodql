@@ -32,11 +32,16 @@ def main():
     if len(sys.argv) > 5 and sys.argv[4] == "--alone":
         with open(sys.argv[3]) as f:
             again = json.load(f)
-        alone = sorted({r["scenario"] for r in again})
-        # A check that could not start stands under RUN-01 as well. Two of them would be something else.
-        assert sum(1 for r in results if r["scenario"] == "RUN-01" and r["state"] == "FAIL") <= 1, "More than one check could not start."
-        results = [r for r in results if r["scenario"] not in alone and not (r["scenario"] == "RUN-01" and r["state"] == "FAIL")] + again
-        also = f" {', '.join(alone)} ran by itself on the same commit, since {sys.argv[5]}."
+        ran = {r["scenario"] for r in again if r["state"] == "pass"} - {r["scenario"] for r in again if r["state"] == "FAIL"}
+        # A check that stopped early stands under RUN-01 as well, beside each of its own scenarios.
+        lost = [r for r in results if r["state"] == "FAIL" and not (r["scenario"] == "RUN-01" and "stopped early" in r["name"])]
+        missing = sorted({r["scenario"] for r in lost} - ran)
+        assert not missing, f"{', '.join(missing)} failed and did not pass by itself."
+        alone = {r["scenario"] for r in lost}
+        again = [{**r, "alone": True} for r in again if r["scenario"] in alone]
+        names = {(r["scenario"], r["name"]) for r in again}
+        results = [r for r in results if r["state"] != "FAIL" and (r["scenario"], r["name"]) not in names] + again
+        also = f" {len(alone)} scenarios failed in the complete run and passed outside of it on the same commit, since {sys.argv[5]}. They are listed below."
     elif len(sys.argv) > 4:
         with open(sys.argv[3]) as f:
             again = json.load(f)
@@ -59,6 +64,9 @@ def main():
     twice = [r for r in results if r["state"] == "pass" and r.get("second")]
     if twice:
         lines += ["", "## Passed on a second try", "", "These failed while everything ran at once, and passed by themselves right after.", ""] + [f"- {r['scenario']}. {plain(r['name'])}" for r in twice]
+    single = [r for r in results if r.get("alone")]
+    if single:
+        lines += ["", "## Passed by themselves", "", "These scenarios failed in the complete run, so their checks ran again outside of it, at most three at a time.", ""] + [f"- {r['scenario']}. {plain(r['name'])}" for r in single]
     lines += ["", "## Every check", "", "| Scenario | Check | Result |", "| --- | --- | --- |"]
     lines += [f"| [{r['scenario']}](../../tests/scenarios/{r['scenario']}.md) | {plain(r['name'])} | {words[r['state']]} |" for r in sorted(results, key=lambda r: r["scenario"])]
     text = "\n".join(lines) + "\n"

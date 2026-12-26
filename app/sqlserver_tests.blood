@@ -293,6 +293,8 @@ test "MSSQL-13 Import, count and update across the VALUES limit" {
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let s = c.open("")
         defer { bloodql.db.Engines.close(s) }
+        let old = sqlserver_ok(s, bloodql.db.Statement.of("drop table if exists dbo.bloodql_import_test"), .Whole)
+        bloodql.db.Engines.free(old.handle)
         let made = sqlserver_ok(s, bloodql.db.Statement.of("create table dbo.bloodql_import_test (id bigint primary key, label nvarchar(50))"), .Whole)
         bloodql.db.Engines.free(made.handle)
         defer {
@@ -342,6 +344,20 @@ test "MSSQL-13 Import, count and update across the VALUES limit" {
         let added = bloodql.db.wait_for(s, 35, 30_000)
         assert "${added.status} ${added.failure.message}" == "Status.Ok "
         bloodql.db.Engines.free(added.handle)
+        // A number behind it runs the batch as often. This file has the letters of Windows, two bytes for each.
+        let wide: Vec<u8> = [0xff, 0xfe]
+        let batch = "insert into dbo.bloodql_import_test select max(id) + 1, N'again' from dbo.bloodql_import_test;\r\nGO 1500\r\nselect 1\r\nGO 0"
+        for k in 0..batch.len() { wide.push(batch.byte(k)); wide.push(0) }
+        std.sys.Fs.write_atomic(how.path, wide)?
+        assert bloodql.intake.look(37, how, .SqlServer)
+        let l = bloodql.intake.looked(how, bloodql.db.wait_for(0, 37, 30_000))
+        assert bloodql.intake.run_script(s, 36, l.how, false)
+        let often = bloodql.db.wait_for(s, 36, 30_000)
+        assert "${often.status} ${often.failure.message}" == "Status.Ok "
+        bloodql.db.Engines.free(often.handle)
+        let times = sqlserver_ok(s, bloodql.db.Statement.of("select count(*) from dbo.bloodql_import_test where label = N'again'"))
+        assert bloodql.db.cell(times.handle, 0, 0) == .Some("1500")
+        bloodql.db.Engines.free(times.handle)
         let check = sqlserver_ok(s, bloodql.db.Statement.of("select label from dbo.bloodql_import_test where id in (2001,2002) order by id"))
         assert check.rows == 2 && bloodql.db.cell(check.handle, 0, 0) == .Some("first\nGO\nlast")
         bloodql.db.Engines.free(check.handle)
@@ -667,7 +683,7 @@ test "MSSQL-26 everything a SQL Server database holds is listed, explained and c
         let odd = sqlserver_whole(s, "odd")
         let seen = ""
         for t in odd.things { seen.push("${t.object.section}/${t.object.kind} ${t.object.name} ${t.object.detail}\n"); if t.script == "" && t.object.name != "secret" { assert "${t.object.name}" == "has a script" } }
-        assert "$seen" == "Tables/table sales \nFunctions/function shops_by_id (int)\nFunctions/function twice (int, nvarchar)\nProcedures/procedure add sale (int, money_kind, int, id list)\nProcedures/procedure secret ()\nTriggers/trigger on_sale sales\nSequences/sequence numbers \nSequences/sequence plain_numbers \nTypes/table type id list table\nTypes/alias type money_kind decimal\nSynonyms/synonym nowhere [nothing].[here]\nSynonyms/synonym s [odd].[sales]\n"
+        assert "$seen" == "Tables/table sales masks\nFunctions/function shops_by_id (int)\nFunctions/function twice (int, nvarchar)\nProcedures/procedure add sale (int, money_kind, int, id list)\nProcedures/procedure secret ()\nTriggers/trigger on_sale sales\nSequences/sequence numbers \nSequences/sequence plain_numbers \nTypes/table type id list table\nTypes/alias type money_kind decimal\nSynonyms/synonym nowhere [nothing].[here]\nSynonyms/synonym s [odd].[sales]\n"
         // Before a rename everything that still says the old name is told, in words people use.
         for (table, column, expected) in [("plain_numbers", "", "default odd.sales.shop\n"), ("sales", "", "function odd.shops_by_id\nprocedure odd.add sale\nsynonym odd.s\ntrigger odd.on_sale\n"), ("id list", "", "procedure odd.add sale\n"), ("sales", "total", "function odd.shops_by_id\nprocedure odd.add sale\n")] {
             let wants = [Sought { table: table.clone(), column: column.clone() }]
@@ -865,6 +881,541 @@ test "MSSQL-28 every set of rows a statement gives is kept" {
             sqlserver_origins(mut s)
             drop_answers(mut s)
             drop_rows(mut s)
+        }
+    } }
+}
+
+/// A change to a column of the table that MSSQL-29 makes.
+priv fn sqlserver_wish(script: str, what: bloodql.changes.What, name: str, was: str, to: str, on: bool, kind: str) -> bloodql.changes.Change {
+    bloodql.changes.Change { connection: "", schema: "bql col's", table: "it's", what, name: name.clone(), before: was.clone(), to: to.clone(), on, kind: kind.clone(), script: script.clone() }
+}
+
+@tag("lab")
+test "MSSQL-29 a column on SQL Server changes its type, default and note, and keeps the rest" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let clean = sqlserver_run(s, .Plain, [bloodql.db.Statement.of("drop table if exists [bql col's].[it's]; drop table if exists [bql col two].[it's]; drop schema if exists [bql col's]; drop schema if exists [bql col two]"), bloodql.db.Statement.of("create schema [bql col's]"), bloodql.db.Statement.of("create schema [bql col two]")])
+        assert "${clean.failure.message}" == ""
+        bloodql.db.Engines.free(clean.handle)
+        for schema in ["bql col's", "bql col two"] {
+            let made = sqlserver_run(s, .Whole, [bloodql.db.Statement.of("create table ${bloodql.catalog.name_in(.SqlServer, schema)}.[it's] (id int not null primary key, code varchar(10) collate Latin1_General_BIN masked with (function = 'partial(1, \"x\", 1)') null constraint [own rule] default ('a'), n int not null default 5, thin int sparse null, gone int default 1, [a]]b] nvarchar(20) null)")])
+            assert "${made.failure.message}" == ""
+            bloodql.db.Engines.free(made.handle)
+        }
+        let path = "[bql col's].[it's]"
+        let row = sqlserver_ok(s, bloodql.db.Statement.of("insert into $path (id, thin) values (1, 7)"), .Whole)
+        bloodql.db.Engines.free(row.handle)
+        let before = sqlserver_whole(s, "bql col's")
+        assert before.things.len() == 1
+        let script = before.things[0].script.clone()
+        assert std.text.contains(script, "masked with (function = 'partial(1, \"x\", 1)')")
+        let plan = bloodql.changes.plan([
+            sqlserver_wish(script, .Kind, "code", "varchar(10)", "varchar(30)", false, "varchar(10)"),
+            sqlserver_wish(script, .Required, "code", "may be empty", "required", true, "varchar(30)"),
+            sqlserver_wish(script, .Kind, "n", "int", "bigint", true, "int"),
+            sqlserver_wish(script, .Default, "n", "((5))", "(6 + 1)", false, "bigint"),
+            sqlserver_wish(script, .Kind, "thin", "int", "bigint", false, "int"),
+            sqlserver_wish(script, .DropColumn, "gone", "", "", false, ""),
+            sqlserver_wish(script, .Note, "a]b", "", "It's Łódź, N'SCHEMA', N'x'", false, ""),
+            sqlserver_wish(script, .Default, "a]b", "", "N'ü'", false, ""),
+            bloodql.changes.Change { connection: "", schema: "bql col's", table: "it's", what: .AddColumn, name: "new", kind: "int", default: "3", to: "a new one", script: script.clone() },
+        ], .SqlServer)
+        assert "${plan.problem}" == ""
+        let done = sqlserver_run(s, plan.mode, plan.work)
+        assert "${done.failure.message}" == ""
+        bloodql.db.Engines.free(done.handle)
+        let more = sqlserver_ok(s, bloodql.db.Statement.of("insert into $path (id, code) values (2, 'b')"), .Whole)
+        bloodql.db.Engines.free(more.handle)
+        let got = sqlserver_ok(s, bloodql.db.Statement.of("select code, n, thin, [a]]b], new from $path order by id"))
+        let said = ""
+        for r in 0..got.rows { for i in 0..5 { said.push("${bloodql.db.cell(got.handle, r, i) ?? "null"} ") } }
+        bloodql.db.Engines.free(got.handle)
+        assert said == "a 5 7 null null b 7 null ü 3 "
+        let shape = sqlserver_ok(s, bloodql.db.Statement.of("select c.name, type_name(c.user_type_id), c.max_length, c.collation_name, c.is_nullable, c.is_sparse, m.masking_function, d.name from sys.columns c left join sys.masked_columns m on m.object_id = c.object_id and m.column_id = c.column_id left join sys.default_constraints d on d.object_id = c.default_object_id where c.object_id = object_id(N'[bql col''s].[it''s]') and c.name in ('code', 'thin') order by c.name"))
+        let facts = ""
+        for r in 0..shape.rows { for i in 0..8 { facts.push("${bloodql.db.cell(shape.handle, r, i) ?? "null"}|") } }
+        bloodql.db.Engines.free(shape.handle)
+        assert facts == "code|varchar|30|Latin1_General_BIN|0|0|partial(1, \"x\", 1)|own rule|thin|bigint|8|null|1|1|null|null|"
+        // The notes are in the script, so another place gets them as well.
+        let model = sqlserver_whole(s, "bql col's")
+        assert std.text.contains(model.things[0].script, "N'It''s Łódź, N''SCHEMA'', N''x''', N'SCHEMA', N'bql col''s', N'TABLE', N'it''s', N'COLUMN', N'a]b';")
+        let diff = bloodql.compare.between(.SqlServer, sqlserver_whole(s, "bql col two"), model)
+        let lines = ""
+        for one in diff.list { for l in one.lines { lines.push("$l. ") }; for l in one.by_hand { lines.push("BY HAND $l. ") } }
+        assert std.text.contains(lines, "New note for a]b") && std.text.contains(lines, "New note for new")
+        // Changed, and then taken away.
+        script = model.things[0].script.clone()
+        for (was, to) in [("It's Łódź, N'SCHEMA', N'x'", "short"), ("short", "")] {
+            let p = bloodql.changes.plan([sqlserver_wish(script, .Note, "a]b", was, to, false, "")], .SqlServer)
+            let r = sqlserver_run(s, p.mode, p.work)
+            assert "${r.failure.message}" == ""
+            bloodql.db.Engines.free(r.handle)
+            assert std.text.contains(sqlserver_whole(s, "bql col's").things[0].script, "N'short'") == (to != "")
+        }
+        // The drawing knows no script, so the server is asked what the rule is called.
+        for one in [bloodql.changes.Change { connection: "", schema: "bql col's", table: "it's", what: .DropColumn, name: "n" }, bloodql.changes.Change { connection: "", schema: "bql col's", table: "it's", what: .Default, name: "new", before: "((3))" }] {
+            let p = bloodql.changes.plan([one.clone()], .SqlServer)
+            let r = sqlserver_run(s, p.mode, p.work)
+            assert "${p.problem}${r.failure.message}" == ""
+            bloodql.db.Engines.free(r.handle)
+        }
+        assert !std.text.contains(sqlserver_whole(s, "bql col's").things[0].script, "default ((3))")
+        assert bloodql.changes.plan([bloodql.changes.Change { connection: "", table: "x", what: .Kind, name: "n", to: "int" }], .SqlServer).problem == "The script of x could not be read in full, so n was left alone."
+        let end = sqlserver_run(s, .Plain, [bloodql.db.Statement.of("drop table [bql col's].[it's]; drop table [bql col two].[it's]; drop schema [bql col's]; drop schema [bql col two]")])
+        assert "${end.failure.message}" == ""
+        bloodql.db.Engines.free(end.handle)
+    } }
+}
+
+@tag("lab")
+test "MSSQL-31 places in a tree and shapes read as SQL Server itself writes them" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let same = 0u64
+        for (sql, want) in [
+            // Every length a step can have, both ends of each, and what the server puts between two of them.
+            ("select h, h.ToString() from (select convert(hierarchyid, '/' + v + '/') as h from (values ('0'),('3'),('4'),('7'),('8'),('15'),('16'),('79'),('80'),('1103'),('1104'),('5199'),('5200'),('4294972495'),('4294972496'),('281479271683151'),('-1'),('-8'),('-9'),('-72'),('-73'),('-4168'),('-4169'),('-4294971464'),('-4294971465'),('-281479271682120'),('1.1'),('1.2.3/4'),('0.-5.900/70000/3'),('1/2/3/4/5/6/7/8/9.9')) t(v) union all select convert(hierarchyid, '/')) t", 31u64),
+            ("select h, h.ToString() from (select top 4000 hierarchyid::Parse('/' + convert(varchar(20), checksum(newid()) % 9000) + '.' + convert(varchar(20), checksum(newid()) % 90) + '/' + convert(varchar(20), convert(bigint, checksum(newid())) * 40000) + '/') as h from sys.all_columns a cross join sys.all_columns b) t", 4000u64),
+            ("select g, g.ToString() from (select geometry::STGeomFromText(v, 0) as g from (values ('POINT EMPTY'),('POINT (1 2)'),('POINT (1 2 3)'),('POINT (1 2 3 4)'),('POINT (1 2 NULL 4)'),('LINESTRING (0 0, 1 1)'),('LINESTRING (0 0 5, 1 1 6, 2 0.1 NULL)'),('LINESTRING EMPTY'),('POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 3 2, 3 3, 2 2))'),('POLYGON EMPTY'),('MULTIPOINT ((1 1), (2 2 3))'),('MULTIPOINT EMPTY'),('MULTILINESTRING ((0 0, 1 1), (2 2, 3 3, 4 5))'),('MULTIPOLYGON (((0 0, 1 0, 1 1, 0 0)), ((5 5, 9 5, 9 9, 5 5), (7 6, 8 6, 8 7, 7 6)))'),('GEOMETRYCOLLECTION EMPTY'),('GEOMETRYCOLLECTION (POINT (1 1), LINESTRING (0 0, 5 5), GEOMETRYCOLLECTION (POINT EMPTY, POLYGON ((0 0, 1 0, 1 1, 0 0))), MULTIPOINT ((3 3)))'),('CIRCULARSTRING (0 0, 1 1, 2 0)'),('CIRCULARSTRING (0 0, 1 1, 2 0, 3 -1, 4 0)'),('COMPOUNDCURVE ((0 0, 1 0, 2 5), CIRCULARSTRING (2 5, 3 6, 4 5), CIRCULARSTRING (4 5, 5 4, 6 5, 7 6, 8 5), (8 5, 9 9))'),('CURVEPOLYGON (CIRCULARSTRING (0 0, 5 5, 10 0, 5 -5, 0 0))'),('CURVEPOLYGON (COMPOUNDCURVE ((0 0, 0 10, 10 10), CIRCULARSTRING (10 10, 12 5, 10 0), (10 0, 0 0)), (2 2, 3 2, 3 3, 2 2), COMPOUNDCURVE ((5 5, 6 5), CIRCULARSTRING (6 5, 6.5 6, 6 7), (6 7, 5 5)))'),('GEOMETRYCOLLECTION (COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0)), COMPOUNDCURVE (CIRCULARSTRING (0 0, 1 1, 2 0), (2 0, 3 3)))'),('POINT (0.1 1E+20)'),('POINT (1E-07 123456789.123456789)'),('POINT (-0.00012 1234567890123456789)')) t(v)) t", 25u64),
+            ("select g, g.ToString() from (select geography::STGeomFromText(v, 4326) as g from (values ('POINT (-122.349 47.651)'),('LINESTRING (-122.36 47.656, -122.343 47.656)'),('POLYGON ((-122.358 47.653, -122.348 47.649, -122.348 47.658, -122.358 47.658, -122.358 47.653))'),('FULLGLOBE'),('CURVEPOLYGON (CIRCULARSTRING (-122.358 47.653, -122.348 47.649, -122.348 47.658, -122.358 47.658, -122.358 47.653))')) t(v)) t", 5u64),
+            ("select g, g.ToString() from (select top 4000 geography::Point((checksum(newid()) % 90000000) / 1000000.0e0, checksum(newid()) / 12000000.0e0, 4326) as g from sys.all_columns a cross join sys.all_columns b) t", 4000u64),
+            ("select g, g.ToString() from (select top 3000 geometry::Point(rand(checksum(newid())) * power(10e0, abs(checksum(newid())) % 30 - 12), rand(checksum(newid())), 0).STBuffer(rand(checksum(newid())) * 5) as g from sys.all_columns) t where g is not null", 3000u64),
+            ("select g, g.ToString() from (select top 4900 geometry::Point(checksum(newid()) * power(10e0, abs(checksum(newid())) % 40 - 30), checksum(newid()) * power(2e0, -(abs(checksum(newid())) % 60)), 0) as g from sys.all_columns a cross join sys.all_columns b) t", 4900u64),
+            ("select geometry::STGeomFromText('POINT (1 2)', 27700), 'SRID=27700;POINT (1 2)' union all select null, null", 2u64),
+        ] {
+            let r = sqlserver_ok(s, bloodql.db.Statement.of(sql))
+            assert "${sql[0..90]} ${r.rows}" == "${sql[0..90]} $want"
+            for i in 0..r.rows {
+                let (a, b) = (bloodql.db.cell(r.handle, i, 0) ?? "null", bloodql.db.cell(r.handle, i, 1) ?? "null")
+                if !same_shape(a, b) { assert a == b }
+                same += 1
+            }
+            bloodql.db.Engines.free(r.handle)
+        }
+        assert same == 15_963
+        let kinds = sqlserver_ok(s, bloodql.db.Statement.of("select convert(hierarchyid, '/1/'), geometry::Point(1, 2, 0), geography::Point(1, 2, 4326)"))
+        assert "${kinds.columns[0].kind} ${kinds.columns[1].kind} ${kinds.columns[2].kind}" == "hierarchyid geometry geography"
+        bloodql.db.Engines.free(kinds.handle)
+    } }
+}
+
+@tag("lab")
+test "MSSQL-32 tree positions, shapes, XML, old text and vectors are edited, and only as long as nobody else did" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let version = sqlserver_ok(s, bloodql.db.Statement.of("select convert(int, serverproperty('ProductMajorVersion'))"))
+        let vectors = bloodql.db.cell(version.handle, 0, 0) == .Some("17")
+        bloodql.db.Engines.free(version.handle)
+        for sql in ["drop table if exists dbo.bloodql_shapes_test", "create table dbo.bloodql_shapes_test (place hierarchyid primary key, flat geometry, globe geography, note xml, old text, wide ntext${if vectors { ", near vector(3)" } else { "" }})"] {
+            let made = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Whole)
+            bloodql.db.Engines.free(made.handle)
+        }
+        defer {
+            let drop = sqlserver_run(s, .Whole, [bloodql.db.Statement.of("drop table if exists dbo.bloodql_shapes_test")])
+            bloodql.db.Engines.free(drop.handle)
+        }
+        let columns: Vec<(str, str, str, str)> = [
+            ("flat", "geometry", "SRID=27700;POLYGON ((0 0, 10.25 0, 10 10, 0 0))", "POINT (0.1 -2 3)"),
+            ("globe", "geography", "POINT (-122.349 47.651)", "SRID=4269;LINESTRING (-122.36 47.656, -122.343 47.656)"),
+            ("note", "xml", "<a b=\"1 &amp; 2\">größe<c/> x</a>", "<z>it's</z>"),
+            ("old", "text", "It's\nold", "Old  "),
+            ("wide", "ntext", "größe 🩸", "Größe 🩸"),
+        ]
+        if vectors { columns.push(("near", "vector(3)", "[1.0000000e+000,2.5000000e+000,-3.0000000e+000]", "[1.0000000e+000,2.5000000e+000,4.0000000e+000]")) }
+        let e = bloodql.edits.Edit { connection: "lab", table: "bloodql_shapes_test", path: "[dbo].[bloodql_shapes_test]", act: .Add }
+        e.parts.push(bloodql.edits.Part { column: "place", kind: "hierarchyid", new: .Some("/1/2.5/") })
+        for i in 0..columns.len() { e.parts.push(bloodql.edits.Part { column: columns[i].0.clone(), kind: columns[i].1.clone(), new: .Some(columns[i].2.clone()) }) }
+        for p in e.parts { assert bloodql.edits.refused(.SqlServer, p.kind) is .None }
+        let added = sqlserver_ok(s, e.statement(.SqlServer), .Whole)
+        bloodql.db.Engines.free(added.handle)
+        let read = sqlserver_ok(s, bloodql.db.Statement.of("select * from dbo.bloodql_shapes_test"))
+        for i in 0..e.parts.len() { assert bloodql.db.cell(read.handle, 0, i) == e.parts[i].new }
+        bloodql.db.Engines.free(read.handle)
+        // One column after the other, then each of them back to nothing.
+        let key: Vec<bloodql.edits.Part> = [bloodql.edits.Part { column: "place", kind: "hierarchyid", old: .Some("/1/2.5/") }]
+        for i in 0..columns.len() {
+            let was: Option<str> = .Some(columns[i].2.clone())
+            let to: Option<str> = .Some(columns[i].3.clone())
+            let one = bloodql.edits.Edit { act: .Change, ..e.clone() }
+            one.keys = key.clone()
+            one.parts = [bloodql.edits.Part { column: columns[i].0.clone(), kind: columns[i].1.clone(), old: was.clone(), new: to.clone() }]
+            let saw = sqlserver_ok(s, bloodql.edits.traces([one.clone()], .SqlServer, 1))
+            assert "${columns[i].0} ${bloodql.db.cell(saw.handle, 1, 1) ?? ""} ${bloodql.db.cell(saw.handle, 1, 2) ?? ""}" == "${columns[i].0} 1 0"
+            bloodql.db.Engines.free(saw.handle)
+            let changed = sqlserver_ok(s, one.statement(.SqlServer), .Whole)
+            assert changed.affected == 1
+            bloodql.db.Engines.free(changed.handle)
+            let after = sqlserver_ok(s, bloodql.edits.traces([one.clone()], .SqlServer, 1))
+            assert "${columns[i].0} ${bloodql.db.cell(after.handle, 1, 1) ?? ""} ${bloodql.db.cell(after.handle, 1, 2) ?? ""}" == "${columns[i].0} 0 1"
+            bloodql.db.Engines.free(after.handle)
+            // Somebody else was faster, so the same change touches nothing now.
+            let late = sqlserver_run(s, .Whole, [one.statement(.SqlServer)])
+            assert late.status == .Error
+            bloodql.db.Engines.free(late.handle)
+            let now = sqlserver_ok(s, bloodql.db.Statement.of("select ${columns[i].0} from dbo.bloodql_shapes_test where ${columns[i].0} is not null"))
+            assert bloodql.db.cell(now.handle, 0, 0) == to
+            bloodql.db.Engines.free(now.handle)
+            one.parts = [bloodql.edits.Part { column: columns[i].0.clone(), kind: columns[i].1.clone(), old: to, new: .None }]
+            let gone = sqlserver_ok(s, one.statement(.SqlServer), .Whole)
+            assert gone.affected == 1
+            bloodql.db.Engines.free(gone.handle)
+            // The text that is copied or shown for review does the same.
+            let shown = sqlserver_ok(s, bloodql.db.Statement.of("update dbo.bloodql_shapes_test set ${columns[i].0} = ${bloodql.edits.literal_for(.SqlServer, columns[i].1, was)} where place = ${bloodql.edits.literal_for(.SqlServer, "hierarchyid", .Some("/1/2.5/"))}"), .Whole)
+            assert shown.affected == 1
+            bloodql.db.Engines.free(shown.handle)
+        }
+        // The last digit of a coordinate can differ from the text of the server, which is no change by somebody else.
+        let round = sqlserver_ok(s, bloodql.db.Statement.of("insert into dbo.bloodql_shapes_test (place, flat) select top 60 hierarchyid::Parse('/9/' + convert(varchar(9), row_number() over (order by object_id, column_id)) + '/'), geometry::Point(rand(checksum(newid())) * 1000000000, 1, 0).STBuffer(2) from sys.all_columns"), .Whole)
+        bloodql.db.Engines.free(round.handle)
+        let circles = sqlserver_ok(s, bloodql.db.Statement.of("select place, flat from dbo.bloodql_shapes_test where place.GetAncestor(1) = '/9/'"))
+        let all: Vec<bloodql.edits.Edit> = []
+        for i in 0..circles.rows {
+            let one = bloodql.edits.Edit { act: .Change, ..e.clone() }
+            one.keys = [bloodql.edits.Part { column: "place", kind: "hierarchyid", old: bloodql.db.cell(circles.handle, i, 0) }]
+            one.parts = [bloodql.edits.Part { column: "flat", kind: "geometry", old: bloodql.db.cell(circles.handle, i, 1), new: .Some("POINT (1 2)") }]
+            all.push(one.clone())
+        }
+        bloodql.db.Engines.free(circles.handle)
+        assert all.len() == 60
+        let traces = sqlserver_ok(s, bloodql.edits.traces(all, .SqlServer, 1))
+        for i in 0..60 { assert bloodql.db.cell(traces.handle, i + 1, 1) == .Some("1") }
+        bloodql.db.Engines.free(traces.handle)
+        // What cannot be one says why, and changes nothing.
+        let wrong = bloodql.edits.Edit { act: .Change, ..e.clone() }
+        wrong.keys = key.clone()
+        wrong.parts = [bloodql.edits.Part { column: "flat", kind: "geometry", old: .Some(columns[0].2.clone()), new: .Some("POINT (1") }]
+        let no = sqlserver_run(s, .Whole, [wrong.statement(.SqlServer)])
+        assert no.status == .Error && no.failure.message != ""
+        bloodql.db.Engines.free(no.handle)
+        let last = bloodql.edits.Edit { act: .Remove, ..e.clone() }
+        last.keys = key.clone()
+        last.parts = []
+        for i in 0..columns.len() { last.parts.push(bloodql.edits.Part { column: columns[i].0.clone(), kind: columns[i].1.clone(), old: .Some(columns[i].2.clone()) }) }
+        let removed = sqlserver_ok(s, last.statement(.SqlServer), .Whole)
+        assert removed.affected == 1
+        bloodql.db.Engines.free(removed.handle)
+    } }
+}
+
+@tag("lab")
+test "MSSQL-33 shapes from a file keep their coordinate system" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let dir = std.os.temp_dir("/tmp", "bloodql_shapes")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        for sql in ["drop table if exists dbo.bloodql_places_test", "create table dbo.bloodql_places_test (id int identity primary key, place hierarchyid, flat geometry, globe geography, note xml)"] {
+            let made = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Whole)
+            bloodql.db.Engines.free(made.handle)
+        }
+        defer {
+            let drop = sqlserver_run(s, .Whole, [bloodql.db.Statement.of("drop table if exists dbo.bloodql_places_test")])
+            bloodql.db.Engines.free(drop.handle)
+        }
+        let file = "$dir/places.csv"
+        let look = bloodql.intake.Look { how: bloodql.intake.How { path: file.clone(), form: 0, apart: 44 } }
+        let goes: Vec<bloodql.intake.Goes> = []
+        for (name, kind, word) in [("id", "int", "whole"), ("place", "hierarchyid", "text"), ("flat", "geometry", "text"), ("globe", "geography", "text"), ("note", "xml", "text")] {
+            look.columns.push(bloodql.intake.Found { name: name.clone(), word: word.clone() })
+            goes.push(bloodql.intake.Goes { from: goes.len(), name: name.clone(), kind: kind.clone() })
+        }
+        let into = bloodql.intake.Table { schema: "dbo", name: "bloodql_places_test" }
+        std.sys.Fs.write_atomic(file, "id,place,flat,globe,note\n7,/1/,\"SRID=27700;LINESTRING (1 2, 3 4.5)\",POINT (3 4),<a>1</a>\n9,/1.5/,POINT (1 2 3),\"SRID=4269;POINT (5 6)\",\n12,,,,\n")?
+        assert bloodql.intake.start(s, 41, .SqlServer, look, into, goes, .None, false, false, bloodql.intake.Same {})
+        let first = bloodql.db.wait_for(s, 41, 30_000)
+        assert "${first.status} ${first.failure.message} ${first.affected}" == "Status.Ok  3"
+        bloodql.db.Engines.free(first.handle)
+        let rows_say = "select concat_ws('|', id, isnull(place.ToString(), '-'), isnull(flat.STSrid, -1), isnull(flat.ToString(), '-'), isnull(globe.STSrid, -1), isnull(globe.ToString(), '-'), isnull(convert(nvarchar(max), note), '-')) from dbo.bloodql_places_test order by id"
+        let kept = sqlserver_ok(s, bloodql.db.Statement.of(rows_say))
+        assert bloodql.db.cell(kept.handle, 0, 0) == .Some("7|/1/|27700|LINESTRING (1 2, 3 4.5)|4326|POINT (3 4)|<a>1</a>")
+        assert bloodql.db.cell(kept.handle, 1, 0) == .Some("9|/1.5/|0|POINT (1 2 3)|4269|POINT (5 6)|-")
+        assert kept.rows == 3 && bloodql.db.cell(kept.handle, 2, 0) == .Some("12|-|-1|-|-1|-|-")
+        bloodql.db.Engines.free(kept.handle)
+        // Again, where one row is known and one is new.
+        std.sys.Fs.write_atomic(file, "id,place,flat,globe,note\n9,/2/,\"SRID=3857;POINT (8 9)\",,\n10,/3/,POINT (1 1),POINT (2 2),<b/>\n")?
+        assert bloodql.intake.start(s, 42, .SqlServer, look, into, goes, .None, false, false, bloodql.intake.Same { there: .Change, keys: ["id"] })
+        let second = bloodql.db.wait_for(s, 42, 30_000)
+        assert "${second.status} ${second.failure.message}" == "Status.Ok " && bloodql.intake.fresh(second) == .Some(1)
+        bloodql.db.Engines.free(second.handle)
+        let now = sqlserver_ok(s, bloodql.db.Statement.of(rows_say))
+        assert now.rows == 4 && bloodql.db.cell(now.handle, 1, 0) == .Some("9|/2/|3857|POINT (8 9)|-1|-|-") && bloodql.db.cell(now.handle, 2, 0) == .Some("10|/3/|0|POINT (1 1)|4326|POINT (2 2)|<b/>")
+        bloodql.db.Engines.free(now.handle)
+        // What is no shape ends it, says which line it was, and leaves the table as it is.
+        std.sys.Fs.write_atomic(file, "id,place,flat,globe,note\n20,/2/,POINT (1 1),,\n21,/3/,POINT (1,,\n22,/4/,POINT (1 1),,\n")?
+        assert bloodql.intake.start(s, 43, .SqlServer, look, into, goes, .None, false, false, bloodql.intake.Same {})
+        let bad = bloodql.db.wait_for(s, 43, 30_000)
+        assert bad.status == .Error && bad.rows == 1
+        let row = ""
+        for k in 0..bad.columns.len() { row.push("${bloodql.db.cell(bad.handle, 0, k) ?? "-"} | ") }
+        assert std.text.starts_with(row, "3 |") && std.text.contains(row, "A number is expected at position 8") && !std.text.contains(row, "Microsoft.SqlServer")
+        bloodql.db.Engines.free(bad.handle)
+        let still = sqlserver_ok(s, bloodql.db.Statement.of("select count(*) from dbo.bloodql_places_test"))
+        assert bloodql.db.cell(still.handle, 0, 0) == .Some("4")
+        bloodql.db.Engines.free(still.handle)
+    } }
+}
+
+@tag("lab")
+test "MSSQL-34 users, roles, rights and denials are told as they are and changed" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let clean: Vec<str> = ["drop table if exists bql_shop.orders", "drop table if exists bql_shop.notes", "drop schema if exists bql_shop", "drop user if exists [bql an]]na]", "drop role if exists [bql staff]",
+            "if suser_id(N'bql an]na') is not null drop login [bql an]]na]"]
+        let begin = clean.clone()
+        for sql in ["create schema bql_shop", "create table bql_shop.orders (id int primary key)", "create table bql_shop.notes (id int primary key)", "insert into bql_shop.orders values (1)"] { begin.push(sql.clone()) }
+        for sql in begin { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+        defer { for sql in clean { let r = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(sql)]); bloodql.db.Engines.free(r.handle) } }
+        let (anna, staff) = ("bql an]na", "bql staff")
+        let word = "It's-\\a-long-1"
+        let work: Vec<str> = []
+        for sql in bloodql.people.create(.SqlServer, staff, "") { work.push(sql.clone()) }
+        for sql in bloodql.people.create(.SqlServer, anna, word) { work.push(sql.clone()) }
+        work.push(bloodql.people.join(.SqlServer, anna, staff, true))
+        work.push(bloodql.people.give(.SqlServer, staff, "bql_shop", "", .Read, true))
+        work.push(bloodql.people.give(.SqlServer, anna, "bql_shop", "orders", .Add, true))
+        work.push(bloodql.people.give(.SqlServer, anna, "bql_shop", "orders", .Delete, true))
+        work.push(bloodql.people.give(.SqlServer, anna, "bql_shop", "orders", .Delete, false))
+        for sql in work { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+        // A second time it says that the login is there, and nothing stays half made.
+        let twice = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(bloodql.people.create(.SqlServer, anna, word)[0])])
+        assert twice.status == .Error && std.text.contains(twice.failure.message, "Leave the password empty")
+        bloodql.db.Engines.free(twice.handle)
+        let weak = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(bloodql.people.create(.SqlServer, "bql weak", "x")[0])])
+        assert weak.status == .Error && std.text.contains(weak.failure.message, "assword")
+        bloodql.db.Engines.free(weak.handle)
+
+        let all = bloodql.people.read_people(sqlserver_rows(s, bloodql.people.everybody(.SqlServer)))
+        let her = person_in(all, anna)
+        assert her.signs_in && her.user && !her.admin && !her.fixed && her.groups == [staff.clone()] && her.login == .Some(anna.clone()) && her.sort() == "User"
+        assert person_in(all, staff).sort() == "Role" && !person_in(all, staff).fixed && person_in(all, "db_datareader").fixed && person_in(all, "dbo").admin && person_in(all, "dbo").fixed && person_in(all, "public").name == "" && person_in(all, "guest").sort() == "Kept out"
+        let circle = bloodql.people.circle(all, anna)
+        assert circle.len() == 2
+        let ask = bloodql.people.rights(.SqlServer, circle)
+        let has = bloodql.people.read_rights(sqlserver_rows(s, ask))
+        assert bloodql.people.holds(.SqlServer, has, her, "bql_shop", "orders", .Read) == .Through(staff.clone()) && bloodql.people.holds(.SqlServer, has, her, "bql_shop", "orders", .Add) == .Here
+        assert bloodql.people.holds(.SqlServer, has, her, "bql_shop", "orders", .Delete) == .No && bloodql.people.holds(.SqlServer, has, her, "bql_shop", "notes", .Add) == .No
+        // The server's own views are readable for everybody, which is no right on every table.
+        assert bloodql.people.holds(.SqlServer, has, her, "dbo", "", .Read) == .No
+
+        // And it is so when she signs in.
+        let hers = c.clone()
+        hers.user = anna.clone()
+        hers.password_from = ""
+        let t = hers.open(word)
+        rights_in_use(t, "yyynn")
+        let busy = bloodql.people.read_people(sqlserver_rows(s, bloodql.people.everybody(.SqlServer)))
+        for p in busy { if p.name == anna { assert p.sessions == .Some(1) } }
+        // A denial for the role wins over her own right, and giving the right at the same place takes the denial away.
+        let deny = sqlserver_ok(s, bloodql.db.Statement.of("deny select, insert on bql_shop.orders to [bql staff]; deny select on bql_shop.notes to [bql an]]na]"), .Plain)
+        bloodql.db.Engines.free(deny.handle)
+        rights_in_use(t, "nnnnn")
+        let no = bloodql.people.read_rights(sqlserver_rows(s, ask))
+        assert bloodql.people.holds(.SqlServer, no, her, "bql_shop", "orders", .Add) == .Denied(staff.clone()) && bloodql.people.holds(.SqlServer, no, her, "bql_shop", "notes", .Read) == .Denied(anna.clone())
+        for sql in [bloodql.people.give(.SqlServer, anna, "bql_shop", "notes", .Read, true), bloodql.people.give(.SqlServer, staff, "bql_shop", "orders", .Read, true), bloodql.people.give(.SqlServer, staff, "bql_shop", "orders", .Add, true)] {
+            let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain)
+            bloodql.db.Engines.free(r.handle)
+        }
+        // Roles that come with the server count with what they may do.
+        for sql in [bloodql.people.give(.SqlServer, anna, "bql_shop", "notes", .Read, false), bloodql.people.join(.SqlServer, anna, "db_datawriter", true), bloodql.people.join(.SqlServer, anna, "db_denydatareader", true)] {
+            let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain)
+            bloodql.db.Engines.free(r.handle)
+        }
+        let later = bloodql.people.read_people(sqlserver_rows(s, bloodql.people.everybody(.SqlServer)))
+        let more = bloodql.people.read_rights(sqlserver_rows(s, bloodql.people.rights(.SqlServer, bloodql.people.circle(later, anna))))
+        assert bloodql.people.holds(.SqlServer, more, her, "bql_shop", "notes", .Add) == .Through("db_datawriter") && bloodql.people.holds(.SqlServer, more, her, "bql_shop", "notes", .Read) == .Denied("db_denydatareader")
+        rights_in_use(t, "nnyyy")
+        bloodql.db.Engines.close(t)
+
+        // Another password, then she is kept out and let in again.
+        for sql in [bloodql.people.new_password(.SqlServer, her, "Another-1-word"), bloodql.people.let_in(.SqlServer, anna, false)] { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+        for p in bloodql.people.read_people(sqlserver_rows(s, bloodql.people.everybody(.SqlServer))) { if p.name == anna { assert p.sort() == "Kept out" && bloodql.people.drop(.SqlServer, p) == "drop user [bql an]]na]" } }
+        let out = hers.open("Another-1-word")
+        let refused = sqlserver_run(out, .Plain, [bloodql.db.Statement.of("select 1")])
+        assert refused.status != .Ok
+        bloodql.db.Engines.free(refused.handle)
+        bloodql.db.Engines.close(out)
+        let back = sqlserver_ok(s, bloodql.db.Statement.of(bloodql.people.let_in(.SqlServer, anna, true)), .Plain)
+        bloodql.db.Engines.free(back.handle)
+        let again = hers.open("Another-1-word")
+        let fine = sqlserver_ok(again, bloodql.db.Statement.of("select 1"), .Plain)
+        bloodql.db.Engines.free(fine.handle)
+        bloodql.db.Engines.close(again)
+        // Without her user the login stays, and comes back in without a password.
+        for sql in [bloodql.people.drop(.SqlServer, her), bloodql.people.admit(anna)] { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+    } }
+}
+
+priv fn sqlserver_rows(s: u64, sql: str) -> Vec<Vec<Option<str>>> needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let r = sqlserver_ok(s, bloodql.db.Statement.ours(sql))
+    let out: Vec<Vec<Option<str>>> = []
+    for i in 0..r.rows { let row: Vec<Option<str>> = []; for k in 0..r.columns.len() { row.push(bloodql.db.cell(r.handle, i, k)) }; out.push(row) }
+    bloodql.db.Engines.free(r.handle)
+    out
+}
+
+priv fn person_in(all: [bloodql.people.Person], name: str) -> bloodql.people.Person {
+    for p in all { if p.name == name { return p.clone() } }
+    bloodql.people.Person { name: "" }
+}
+
+/// Whether two texts are the same shape. A number that ends exactly between two texts goes either way, depending on the server.
+priv fn same_shape(a: str, b: str) -> bool {
+    if a == b { return true }
+    let (one, two) = (std.text.split(std.text.replace(std.text.replace(a, ",", " "), ")", " "), " "), std.text.split(std.text.replace(std.text.replace(b, ",", " "), ")", " "), " "))
+    if one.len() != two.len() { return false }
+    for i in 0..one.len() {
+        if one[i] == two[i] { continue }
+        let (x, y) = (std.text.replace(one[i], "(", ""), std.text.replace(two[i], "(", ""))
+        let (n, m) = ((try std.num.parse_f64(x)).ok(), (try std.num.parse_f64(y)).ok())
+        if x.len() < 17 || n is .None || n != m { return false }
+    }
+    true
+}
+
+/// Whether reading two tables, adding to both and deleting from the first goes through.
+priv fn rights_in_use(session: u64, want: str) needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let (out, said) = ("", "")
+    for sql in ["select count(*) from bql_shop.orders", "select count(*) from bql_shop.notes", "insert into bql_shop.orders values (convert(int, rand() * 1000000))", "insert into bql_shop.notes values (convert(int, rand() * 1000000))", "delete from bql_shop.orders"] {
+        let r = sqlserver_run(session, .Plain, [bloodql.db.Statement.of(sql)])
+        out.push(if r.status == .Ok { "y" } else { "n" })
+        said.push("${r.status} ${r.failure.message}\n")
+        bloodql.db.Engines.free(r.handle)
+    }
+    if out != want { std.sys.Stdio.eprintln("$out and not $want\n$said") }
+    assert out == want
+}
+
+priv fn listed_object(s: u64, schema: str, name: str) -> bloodql.catalog.Object needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let r = sqlserver_ok(s, bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.SqlServer)))
+    let has = bloodql.catalog.contents(r.handle, r.rows)
+    bloodql.db.Engines.free(r.handle)
+    let out = has.objects[0].clone()
+    for o in has.objects { if o.schema == schema && o.name == name { out = o.clone() } }
+    out
+}
+
+priv fn space_seen(s: u64, all: bool) -> bloodql.space.Space needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let out = bloodql.space.read(.SqlServer, sqlserver_rows(s, bloodql.space.ask(.SqlServer)[0]))
+    for sql in bloodql.space.more(.SqlServer) {
+        let r = sqlserver_run(s, .Read, [bloodql.db.Statement.ours(sql)])
+        assert r.status == .Ok || !all
+        if r.status == .Ok { out.and(bloodql.space.read(.SqlServer, sqlserver_rows(s, sql))) }
+        bloodql.db.Engines.free(r.handle)
+    }
+    out
+}
+
+@tag("lab")
+test "MSSQL-35 how much room everything takes is told to every user, and the rest to those who may know it" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let clean: Vec<str> = ["drop table if exists [bql ro]]om].[bi'g]", "drop table if exists [bql ro]]om].empty", "drop schema if exists [bql ro]]om]", "drop user if exists bql_weak", "if suser_id(N'bql_weak') is not null drop login bql_weak"]
+        let begin = clean.clone()
+        for sql in ["create schema [bql ro]]om]", "create table [bql ro]]om].[bi'g] (id int identity primary key, a int, t varchar(300), long varchar(max), index by_a (a), index by_t unique (t, id), index gone (a, id))", "create table [bql ro]]om].empty (id int)",
+            "insert into [bql ro]]om].[bi'g] (a, t, long) select top 20000 1, replicate('x', 200), replicate(convert(varchar(max), 'y'), 9000) from sys.all_columns x cross join sys.all_columns y", "update statistics [bql ro]]om].[bi'g]", "alter index gone on [bql ro]]om].[bi'g] disable",
+            "create login bql_weak with password = 'Lab-only-2'", "create user bql_weak", "grant select on schema::[bql ro]]om] to bql_weak"] { begin.push(sql.clone()) }
+        for sql in begin { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+        defer { for sql in clean { let r = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(sql)]); bloodql.db.Engines.free(r.handle) } }
+        for _k in 0..3 { let r = sqlserver_ok(s, bloodql.db.Statement.of("select count(t) from [bql ro]]om].[bi'g] with (index (by_t))")); bloodql.db.Engines.free(r.handle) }
+        let weak = c.clone()
+        weak.user = "bql_weak"
+        weak.password_from = ""
+        let w = weak.open("Lab-only-2")
+        defer { bloodql.db.Engines.close(w) }
+        for (one, strong) in [(s, true), (w, false)] {
+            let all = space_seen(one, strong)
+            let (big, empty) = (0u64, 0u64)
+            for t in all.tables {
+                if t.key() == "bql ro]om.bi'g" {
+                    big += 1
+                    // The long texts are part of the table.
+                    assert t.data > 180_000_000 && t.indexes > 4_000_000 && t.indexes < 20_000_000 && t.rows == .Some(20_000)
+                    assert t.parts == 0 && (t.counted ?? 9999) < 600
+                }
+                if t.key() == "bql ro]om.empty" { empty += 1; assert t.all() == 0 && t.rows == .Some(0) && t.counted is .None }
+            }
+            assert big == 1 && empty == 1
+            let (here, others) = (0u64, 0u64)
+            for p in all.places { if p.here { here += 1; assert p.name == "bloodql_test" && (p.bytes ?? 0) > 100_000_000 } else if p.bytes is .Some(b) { others += 1; assert b > 1_000_000 } }
+            assert here == 1 && (others > 0) == strong
+            let disk = false
+            for word in all.words { if std.text.contains(word.text, "is free on the disk") { disk = true } }
+            assert disk == strong
+        }
+        let values: Vec<Option<str>> = [.Some("bql ro]om"), .Some("bi'g")]
+        let r = sqlserver_ok(s, bloodql.db.Statement { sql: bloodql.space.pieces(.SqlServer), values: values.clone(), ours: true })
+        let rows: Vec<Vec<Option<str>>> = []
+        for i in 0..r.rows { let row: Vec<Option<str>> = []; for k in 0..4 { row.push(bloodql.db.cell(r.handle, i, k)) }; rows.push(row) }
+        bloodql.db.Engines.free(r.handle)
+        let said = ""
+        for p in bloodql.space.read_pieces(rows) { said.push("${if std.text.starts_with(p.name, "PK_") { "PK" } else { p.name.clone() }} ${p.uses ?? 99} ${p.about}\n"); assert p.bytes > 100_000 || p.name == "gone" }
+        assert said == "PK 0 primary key, with the rows in it\nby_t 3 unique\nby_a 0 \n"
+        let refused = sqlserver_run(w, .Read, [bloodql.db.Statement { sql: bloodql.space.pieces(.SqlServer), values: values.clone(), ours: true }])
+        assert refused.status == .Error
+        bloodql.db.Engines.free(refused.handle)
+        for path in ["[bql ro]]om].[bi'g]", ""] { for one in bloodql.care.list(.SqlServer, path) {
+            let r = sqlserver_ok(s, bloodql.db.Statement.of(one.sql), .Plain)
+            let rows: Vec<Vec<Option<str>>> = []
+            for i in 0..r.rows { let row: Vec<Option<str>> = []; for k in 0..r.columns.len() { row.push(bloodql.db.cell(r.handle, i, k)) }; rows.push(row) }
+            bloodql.db.Engines.free(r.handle)
+            assert "${one.key} ${bloodql.care.outcome(.SqlServer, one.key, rows).0}" == "${one.key} ${if one.key == "check" { "Nothing is damaged" } else { "" }}"
+        } }
+        let plain = sqlserver_ok(w, bloodql.db.Statement { sql: bloodql.space.pieces(.SqlServer, false), values, ours: true })
+        // Building them anew turned the one that was off on.
+        assert plain.rows == 4 && bloodql.db.cell(plain.handle, 0, 2) is .None
+        bloodql.db.Engines.free(plain.handle)
+    } }
+}
+
+@tag("lab")
+test "MSSQL-36 points out indexes that do nothing, links without one, and the ones queries looked for" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let clean: Vec<str> = ["drop table if exists bql_advice.visits", "drop table if exists bql_advice.people", "drop schema if exists bql_advice"]
+        let begin = clean.clone()
+        for sql in ["create schema bql_advice", "create table bql_advice.people (id int primary key)",
+            "create table bql_advice.visits (id int primary key, person int references bql_advice.people (id), other int constraint other_link references bql_advice.people (id), a int, b int, kind varchar(50), [od]]d, x] int)",
+            "create index v_person on bql_advice.visits (person); create index v_a on bql_advice.visits (a); create index v_a_b on bql_advice.visits (a, b); create index v_desc on bql_advice.visits (a desc); create index v_part on bql_advice.visits (kind) where a > 3; create unique index v_only on bql_advice.visits (b, id); create index v_same1 on bql_advice.visits (kind); create index v_same2 on bql_advice.visits (kind); create index v_more on bql_advice.visits (kind) include (b); create index v_wide on bql_advice.visits (b) include (kind)",
+            "insert into bql_advice.people select top 100 row_number() over (order by object_id, column_id) from sys.all_columns",
+            "with n as (select top 20000 convert(int, row_number() over (order by a.object_id, a.column_id)) as i from sys.all_columns a cross join sys.all_columns b) insert into bql_advice.visits select i, i % 100 + 1, null, i, i, concat('k', i), i from n"] { begin.push(sql.clone()) }
+        for sql in begin { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+        defer { for sql in clean { let r = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(sql)]); bloodql.db.Engines.free(r.handle) } }
+        for i in 0..100 { let r = sqlserver_ok(s, bloodql.db.Statement.of("select count(*) from bql_advice.visits where person = $i")); bloodql.db.Engines.free(r.handle) }
+        for _k in 0..6 { let r = sqlserver_ok(s, bloodql.db.Statement.of("select kind from bql_advice.visits where [od]]d, x] = 5")); bloodql.db.Engines.free(r.handle) }
+        let got = ""
+        for name in ["visits", "people"] {
+            let o = listed_object(s, "bql_advice", name)
+            let first = sqlserver_ok(s, bloodql.catalog.inside_statement(.SqlServer, o, false))
+            let list = bloodql.catalog.facts(first.handle, first.rows)
+            bloodql.db.Engines.free(first.handle)
+            for one in [bloodql.catalog.script_statement(.SqlServer, o), bloodql.catalog.use_statement(.SqlServer, o)] { if one is .Some(more) {
+                let r = sqlserver_ok(s, more)
+                bloodql.catalog.add_script(mut list, r)
+                bloodql.db.Engines.free(r.handle)
+            } }
+            for f in list { if f.section == "Suggestions" { assert std.text.ends_with(f.value, "."); got.push("${f.name}, ${f.kind}${if f.detail == "" { "" } else { " on ${f.detail}" }}\n") } }
+            // It is no part of the script, which stays the last.
+            assert list[list.len() - 1].section == "Definition" && std.text.contains(list[list.len() - 1].value, "create table")
+        }
+        assert got == "v_a, not needed\nv_same1, not needed\nv_same2, not needed\nother_link, no index on other\nv_a_b, never used\nv_desc, never used\nv_more, never used\nv_part, never used\nv_wide, never used\nod]d, x, no index on od]d, x\n"
+        for unused in [true, false] {
+            let .Some(sql) = measure_sql(.SqlServer, unused) else { assert false; return }
+            let r = sqlserver_ok(s, bloodql.db.Statement.of(sql))
+            assert r.rows > 0
+            bloodql.db.Engines.free(r.handle)
         }
     } }
 }

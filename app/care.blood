@@ -57,12 +57,29 @@ pub fn list(kind: bloodql.db.Kind, path: str) -> Vec<Care> {
         }]
         (.SqlServer, true) => [Care {
             key: "analyze", name: "Update statistics", sql: "update statistics$on"
-            about: "Samples the table so SQL Server can choose a plan."
-            locks: "Queries can keep reading while the sample is taken."
+            about: "Reads a sample of the rows, so the database knows what is in them and picks better plans. The server does this by itself now and then."
+            locks: "Everybody can read and write meanwhile. Only changes to the structure wait."
+        }, Care {
+            key: "tidy", name: "Tidy the indexes", sql: "alter index all on$on reorganize"
+            about: "Puts the pages of every index back in order and gives empty ones back, a little at a time. It helps when large parts of the table are read in order."
+            locks: "Everybody can read and write meanwhile. It can be stopped at any time and keeps what it has done."
         }, Care {
             key: "reindex", name: "Rebuild the indexes", sql: "alter index all on$on rebuild", heavy: true
-            about: "Rebuilds all indexes on the table."
-            locks: "Reads and writes can wait until the rebuild finishes."
+            about: "Builds every index anew, and the table with it. An index that is off comes back on. Tidying is enough nearly always."
+            locks: "Nobody can write to the table until it is done, and mostly nobody can read it either. It takes room for a second copy."
+        }, Care {
+            key: "check", name: "Check", sql: "dbcc checktable ('${std.text.replace(path, "'", "''")}') with no_infomsgs, tableresults"
+            about: "Reads the whole table and its indexes and looks for damage. Nothing is changed."
+            locks: "Everybody can read and write meanwhile. A large table takes a while."
+        }]
+        (.SqlServer, false) => [Care {
+            key: "analyze", name: "Update statistics", sql: "exec sys.sp_updatestats"
+            about: "Reads a sample of every table that changed, so the database knows what is in them and picks better plans."
+            locks: "Everybody can read and write meanwhile. A large database takes a while."
+        }, Care {
+            key: "check", name: "Check", sql: "dbcc checkdb with no_infomsgs, tableresults"
+            about: "Reads the whole database and looks for damage. Nothing is changed."
+            locks: "Everybody can read and write meanwhile. The disk is busy, and a large database takes a while."
         }]
         (.ClickHouse, true) => [Care {
             key: "optimize", name: "Merge the parts", sql: "optimize table$on final"
@@ -115,7 +132,8 @@ pub fn outcome(kind: bloodql.db.Kind, key: str, rows: [Vec<Option<str>>]) -> (st
             if sort == "error" || sort == "warning" || key == "check" { bad = true }
             said.push(text)
         } else if key == "check" {
-            let text = r[0].clone() ?? ""
+            // SQL Server puts the number, how bad it is and the state in front of what it says.
+            let text = if kind == .SqlServer { if r.len() < 4 { continue }; r[3].clone() ?? "" } else { r[0].clone() ?? "" }
             if text == "ok" || kind == .ClickHouse && text == "1" { continue }
             bad = true
             said.push(if kind == .ClickHouse { "Some parts of the table are damaged" } else { text })
@@ -130,7 +148,7 @@ pub fn outcome(kind: bloodql.db.Kind, key: str, rows: [Vec<Option<str>>]) -> (st
 priv fn told(a: str, b: str) -> Vec<Option<str>> { [.Some("shop.orders"), .Some("optimize"), .Some(a.clone()), .Some(b.clone())] }
 
 test "CARE-01 every action says what it does, what it locks, and what came of it" {
-    for kind in [bloodql.db.Kind.Postgres, .MySql, .ClickHouse, .Sqlite] {
+    for kind in [bloodql.db.Kind.Postgres, .MySql, .ClickHouse, .Sqlite, .SqlServer] {
         for path in ["", "\"public\".\"or\"\"ders\""] {
             let keys: Vec<str> = []
             for one in list(kind, path) {
@@ -151,4 +169,7 @@ test "CARE-01 every action says what it does, what it locks, and what came of it
     let (said, bad) = outcome(.Sqlite, "check", torn)
     assert bad && std.text.ends_with(said, "and 2 more")
     assert outcome(.ClickHouse, "check", [[.Some("1")]]) == ("Nothing is damaged", false) && outcome(.ClickHouse, "check", [[.Some("0")]]).1
+    assert outcome(.SqlServer, "check", []) == ("Nothing is damaged", false) && outcome(.SqlServer, "check", [told("16", "Table error in a page.")]) == ("Table error in a page.", true)
+    let .Some(quoted) = find(.SqlServer, "[a].[it's]", "check") else { assert false; return }
+    assert std.text.contains(quoted.sql, "('[a].[it''s]')")
 }

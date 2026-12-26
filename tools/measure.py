@@ -8816,6 +8816,57 @@ def index_left(display, mouse, system, env):
         h.close()
 
 
+def cloud_window(display, mouse, system, env):
+    """Cloudflare D1 as a person uses it, from the form to a saved edit, with a pretend server that behaves like the real one."""
+    import socket
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
+        f.write('#!/bin/sh\n[ "$1" = lookup ] && printf d1-test-token\nexit 0\n')
+    file = os.path.join(h.home, "cloud.db")
+    base = sqlite3.connect(file)
+    base.executescript("""create table shelves (id integer primary key, name text not null);
+        create table jars (id integer primary key, shelf integer references shelves (id), label text, price real);
+        create table log (what text);
+        create trigger noted after update on jars begin insert into log values (old.label), (new.label); end;
+        insert into shelves values (1, 'top');""")
+    base.executemany("insert into jars values (?, ?, ?, ?)", [(9007199254740992 + n, 1, f"jar {n}", n / 4) for n in range(300)])
+    base.commit()
+    ask = lambda sql: sqlite3.connect(f"file:{file}?mode=ro", uri=True).execute(sql).fetchone()[0]
+    with socket.socket() as one:
+        one.bind(("127.0.0.1", 0))
+        port = one.getsockname()[1]
+    server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "pretend_d1.py"), str(port), file], stdout=subprocess.DEVNULL)
+    h.engine = "d1"
+    with open(os.path.join(h.home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "cloud"\nname = "Hands"\nengine = "sqlite"\naccount = "acct_1"\ndatabase = "main"\nhost = "127.0.0.1"\nport = "{port}"\nencryption = "off"\nlabel = "local"\nchanges = "ask"\n')
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            came = h.sees("| jar 1 |")
+            h.look("rows")
+            words = h.words()
+            confirm("CF-12", "Tables and rows are there, with every key exact", came and "9007199254740993" in words and "9007199254740992" in words, words[:500])
+            confirm("CF-12", "Nothing of Cloudflare itself is listed, and no page about a server", "_cf_" not in words and not any(n["role"] == "button" and n["name"] == "Server" for n in h.tree()), words[:500])
+            cell = next((n for n in h.tree() if n["name"] == "jar 1"), None)
+            confirm("CF-12", "The cell can be found", cell is not None, words[:300])
+            h.type_at(cell["box"][0] + 20, cell["box"][1] + 8, "plum")
+            h.press("Review")
+            time.sleep(0.4)
+            h.look("review")
+            h.press("Save", True)
+            saved = h.until(lambda: ask("select label from jars where id = 9007199254740993") == "plum", 6)
+            time.sleep(0.5)
+            h.look("saved")
+            confirm("CF-12", "An edit of a row with a very large key and a trigger is saved", saved and ask("select count(*) from jars where label = 'plum'") == 1 and "Review" not in h.words(), h.words()[-400:])
+            confirm("CF-12", "The window is still there", run.alive(), None)
+    finally:
+        server.terminate()
+        h.close()
+
+
 def file_shared(display, mouse, system, env):
     """Another program writes to the SQLite file that is open here, for a moment and then for longer than anybody waits."""
     import sqlite3
@@ -11539,6 +11590,7 @@ def main():
         (None, rested_mysql),
         (None, rested_sqlite),
         (None, changes_partly),
+        (None, cloud_window),
         (None, file_shared),
         (None, file_cut),
         (None, file_huge),

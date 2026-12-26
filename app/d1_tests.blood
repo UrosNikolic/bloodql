@@ -756,3 +756,64 @@ test "CF-11 Few journeys to Cloudflare" {
         assert first_cell(s, "select group_concat(name) from (select name from many where id in (1, 20001, 9007199254740993) order by id)") == "second,newer,large"
     }
 }
+
+priv fn send_look(s: u64, ticket: u64, move one: bloodql.db.Statement) needs { bloodql.db.Engines } { let _ = bloodql.db.run(s, ticket, .Read, 100, [one]) }
+
+test "CF-14 What waits goes along" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf14")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        let made = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table jars (id integer primary key, label text)"),
+            bloodql.db.Statement.of("insert into jars values (9007199254740993, 'large'), (1, 'small')"),
+        ])
+        assert made.status == .Ok
+        bloodql.db.Engines.free(made.handle)
+
+        // Three questions, one journey, and every answer goes to the one that asked. A rounded key costs one more.
+        let before = trips(dir)
+        send_look(s, 1, bloodql.db.Statement.ours("select 'first'"))
+        send_look(s, 2, bloodql.db.Statement.of("select label from jars order by id"))
+        send_look(s, 3, bloodql.db.Statement.of("select id from jars order by id desc"))
+        let said = ""
+        for ticket in [1u64, 2, 3] {
+            let one = bloodql.db.wait_for(s, ticket, 5000)
+            said.push("${one.status} ${one.rows} ${bloodql.db.cell(one.handle, 0, 0) ?? ""}, ")
+            bloodql.db.Engines.free(one.handle)
+        }
+        assert said == "Status.Ok 1 first, Status.Ok 2 small, Status.Ok 2 9007199254740993, "
+        assert trips(dir) - before == 2
+
+        // One that is refused takes nothing away from the others.
+        send_look(s, 4, bloodql.db.Statement.ours("select 'first'"))
+        send_look(s, 5, bloodql.db.Statement.of("select lid from jars"))
+        send_look(s, 6, bloodql.db.Statement.of("select count(*) from jars"))
+        let four = bloodql.db.wait_for(s, 4, 5000)
+        let five = bloodql.db.wait_for(s, 5, 5000)
+        let six = bloodql.db.wait_for(s, 6, 5000)
+        assert "${four.status} ${four.failure.message} ${bloodql.db.cell(four.handle, 0, 0) ?? ""} | ${five.status} ${five.failure.message} | ${six.status} ${bloodql.db.cell(six.handle, 0, 0) ?? ""}" == "Status.Ok  first | Status.Error no such column: lid | Status.Ok 2"
+        for one in [four.handle, five.handle, six.handle] { bloodql.db.Engines.free(one) }
+
+        // A change is never taken along, and what is read after it sees it.
+        send_look(s, 7, bloodql.db.Statement.ours("select count(*) from jars"))
+        let _ = bloodql.db.run(s, 8, .Plain, 100, [bloodql.db.Statement.of("insert into jars values (2, 'new')")])
+        send_look(s, 9, bloodql.db.Statement.of("select count(*) from jars"))
+        let seven = bloodql.db.wait_for(s, 7, 5000)
+        let eight = bloodql.db.wait_for(s, 8, 5000)
+        let nine = bloodql.db.wait_for(s, 9, 5000)
+        assert bloodql.db.cell(seven.handle, 0, 0) == .Some("2") && eight.status == .Ok && bloodql.db.cell(nine.handle, 0, 0) == .Some("3")
+        for one in [seven.handle, eight.handle, nine.handle] { bloodql.db.Engines.free(one) }
+
+        // Stopping the first one leaves the one behind it alone.
+        send_look(s, 10, bloodql.db.Statement.ours("with recursive n(i) as (select 1 union all select i + 1 from n where i < 900000000) select count(*) from n"))
+        send_look(s, 11, bloodql.db.Statement.of("select 'still here'"))
+        std.sys.Clock.sleep(std.time.millis(200))
+        bloodql.db.Engines.cancel(s, 10)
+        let ten = bloodql.db.wait_for(s, 10, 5000)
+        let eleven = bloodql.db.wait_for(s, 11, 20_000)
+        assert ten.status == .Stopped && bloodql.db.cell(eleven.handle, 0, 0) == .Some("still here")
+        for one in [ten.handle, eleven.handle] { bloodql.db.Engines.free(one) }
+    }
+}

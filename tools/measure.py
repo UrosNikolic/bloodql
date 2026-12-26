@@ -9161,6 +9161,12 @@ def cloud_walk(display, mouse, scenario, account, database, server, token):
             h.press("Structure")
             confirm(scenario, "The structure says that no index helps the link", h.sees("No index starts with shelf", 12), h.words()[-500:])
             h.look("structure")
+            # Somebody else changes a table that this window knows from before.
+            ask("alter table bql_shelves rename column name to title", "alter table bql_shelves add column height real", "update bql_shelves set height = 41.5")
+            h.press("bql_shelves")
+            h.press("Rows")
+            confirm("CF-14" if scenario == "CF-12" else scenario, "A table that somebody else changed opens with its new columns", h.sees("41.5", 12) and "height" in h.words() and "title" in h.words(), h.words()[-500:])
+            h.look("changed")
             confirm(scenario, "The window is still there", run.alive(), None)
     finally:
         ask(*tidy)

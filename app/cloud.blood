@@ -1,0 +1,100 @@
+/// Cloudflare D1, which is SQLite behind the API of Cloudflare. An account and a database say where it is, and an API
+/// token takes the place of a password.
+namespace bloodql.connection
+
+pub const D1_HOST: str = "api.cloudflare.com"
+
+pub fn Connection.is_d1(c: Connection) -> bool { c.kind == .Sqlite && c.account != "" }
+
+/// Whether it opens a file, here or on another computer.
+pub fn Connection.is_file(c: Connection) -> bool { c.kind == .Sqlite && !c.is_d1() }
+
+/// What somebody shows to get in.
+pub fn Connection.secret(c: Connection) -> str { if c.is_d1() { "API token" } else { "password" } }
+
+/// Whether rows stay once they were sent, because no transaction can be open for longer than one journey.
+pub fn Connection.lasting(c: Connection) -> bool { c.kind == .ClickHouse || c.is_d1() }
+
+/// Whether it is written with nothing but letters, digits, dashes and one more sign.
+priv fn is_plain(text: str, more: u8) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == more { continue }
+        return false
+    }
+    text != ""
+}
+
+/// The account and the database become part of an address, so nothing else may stand in them.
+fn cloud_problem(c: Connection) -> Option<str> {
+    if !is_plain(c.account, '_') || !is_plain(c.database, '_') { return .Some("The account ID and the database ID have only letters, digits, dashes and underscores.") }
+    if c.host != "" && (!is_plain(c.host, '.') || c.host.len() > 253) { return .Some("The host is only a name, without a path or a port.") }
+    .None
+}
+
+/// Whether a link leads to the API of Cloudflare, as its dashboard and its documentation write it.
+fn is_cloud_link(kind: str, link: str) -> bool { kind == "d1" || ((kind == "https" || kind == "http") && std.text.contains(link, "/client/v4/accounts/")) }
+
+/// Reads `d1://account/database` or the address that the API has for a database. A token may stand in front of an @.
+fn from_cloud_link(kind: str, rest: str) -> Option<(Connection, str)> {
+    let question = std.text.find(rest, "?") catch { _ => rest.len() }
+    let path = rest[0..question].clone()
+    let parts = std.text.split(path, "/")
+    let last = parts.len()
+    if last > 1 && parts[last - 1] == "" { last -= 1 }
+    let at = std.text.rfind(parts[0], "@") catch { _ => 0u64 }
+    let who = parts[0][0..at].clone()
+    let server = parts[0][(if at > 0 { at + 1 } else { 0u64 })..parts[0].len()].clone()
+    let c = Connection { kind: .Sqlite, tls: .Full }
+    if kind == "d1" {
+        if last != 2 { return .None }
+        c.account = decode(server)
+        c.database = decode(parts[1])
+    } else {
+        if last == 9 && (parts[8] == "raw" || parts[8] == "query") { last = 8 }
+        if last != 8 { return .None }
+        for (i, word) in [(1u64, "client"), (2, "v4"), (3, "accounts"), (5, "d1"), (6, "database")] { if parts[i] != word { return .None } }
+        let colon = std.text.find(server, ":") catch { _ => server.len() }
+        c.host = server[0..colon].clone()
+        if colon < server.len() { c.port = server[colon + 1..server.len()].clone() }
+        c.account = decode(parts[4])
+        c.database = decode(parts[7])
+        if kind == "http" && is_local(c.host) { c.tls = .Off }
+    }
+    if question < rest.len() {
+        let more = rest[question + 1..rest.len()].clone()
+        for pair in std.text.split(more, "&") {
+            let equals = std.text.find(pair, "=") catch { _ => pair.len() }
+            let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
+            match pair[0..equals] {
+                "host" => c.host = move value
+                "port" => c.port = move value
+                "ssh" => c.ssh = move value
+                "ssh_jump" => c.ssh_jump = move value
+                "sslmode" => c.tls = match value { "disable" => .Off, "require" => .Required, "verify-ca" => .CheckCertificate, _ => .Full }
+                // Anything else may be a token in the wrong place, which must not end up in a list of connections.
+                _ => return .None
+            }
+        }
+    }
+    if c.host == D1_HOST { c.host = "" }
+    // The file with certificates is never part of a link, so its absence is no mistake yet.
+    if (bloodql.connection.Connection { tls: .Full, ..c.clone() }).problem() is .Some(_) { return .None }
+    // Some write a name before the token, as a link of another database would have it.
+    let colon = std.text.find(who, ":") catch { _ => who.len() }
+    let token = if colon < who.len() { decode(who[colon + 1..who.len()]) } else { decode(who) }
+    .Some((move c, move token))
+}
+
+fn cloud_link(c: Connection) -> str {
+    let out = "d1://${c.account}/${c.database}"
+    let mode = match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "" }
+    let sign = "?"
+    for (key, value) in [("host", c.host.clone()), ("port", if c.port == c.first_port() { "" } else { c.port.clone() }), ("sslmode", mode), ("ssh", c.ssh.clone()), ("ssh_jump", c.ssh_jump.clone())] {
+        if value == "" || (key == "host" && value == D1_HOST) { continue }
+        out.push("$sign$key=")
+        std.enc.push_percent(mut out, value, .Component)
+        sign = "&"
+    }
+    out
+}

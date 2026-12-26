@@ -234,22 +234,6 @@ pub fn Connection.target(c: Connection) -> str {
     out
 }
 
-pub const D1_HOST: str = "api.cloudflare.com"
-
-pub fn Connection.is_d1(c: Connection) -> bool { c.kind == .Sqlite && c.account != "" }
-
-/// Whether this connection opens a SQLite file directly (here or over SSH) rather than a network API.
-pub fn Connection.is_file(c: Connection) -> bool { c.kind == .Sqlite && !c.is_d1() }
-
-priv fn d1_part(id: str, host: bool) -> bool {
-    for i in 0..id.len() {
-        let b = id.byte(i)
-        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || (if host { b == '.' } else { b == '_' }) { continue }
-        return false
-    }
-    id != ""
-}
-
 /// Whether it is a file on another computer, which ssh leads to.
 pub fn Connection.is_far(c: Connection) -> bool { c.is_file() && c.ssh != "" }
 
@@ -270,8 +254,7 @@ pub fn Connection.place(c: Connection) -> str {
 pub fn Connection.problem(c: Connection) -> Option<str> {
     if bloodql.rules.problem(c.rules) is .Some(why) { return .Some(why.clone()) }
     if c.is_d1() {
-        if !d1_part(c.account, false) || !d1_part(c.database, false) { return .Some("Enter the account ID and database ID with only letters, numbers, dashes and underscores.") }
-        if c.host != "" && (!d1_part(c.host, true) || c.host.len() > 253) { return .Some("Enter just the host name, without a path or port.") }
+        if cloud_problem(c) is .Some(why) { return .Some(why.clone()) }
     } else if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
     if c.port != "" {
         let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
@@ -319,8 +302,12 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         c.copies = .Ask
         return .Some((move c, ""))
     }
-    let api = (kind == "https" || kind == "http") && std.text.contains(text, "/client/v4/accounts/")
-    let engine: bloodql.db.Kind = if api || kind == "d1" { .Sqlite } else if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
+    if is_cloud_link(kind, text) {
+        let .Some((c, token)) = from_cloud_link(kind, text[scheme + 3..text.len()]) else { return .None }
+        let one = settled_link(c)
+        return .Some((move one, token.clone()))
+    }
+    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
     let question = std.text.find(rest, "?") catch { _ => rest.len() }
@@ -336,10 +323,8 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     if at < authority.len() {
         let who: view str = authority[0..at]
         let colon = std.text.find(who, ":") catch { _ => who.len() }
-        if engine == .Sqlite { password = if colon < who.len() { decode(who[colon + 1..who.len()]) } else { decode(who) } } else {
-            c.user = decode(who[0..colon])
-            if colon < who.len() { password = decode(who[colon + 1..who.len()]) }
-        }
+        c.user = decode(who[0..colon])
+        if colon < who.len() { password = decode(who[colon + 1..who.len()]) }
         place = at + 1
     }
     let server: view str = authority[place..authority.len()]
@@ -349,26 +334,8 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     let host: view str = server[0..colon]
     c.host = if std.text.starts_with(host, "[") && host.len() > 2 { host[1..host.len() - 1].clone() } else { decode(host) }
     if colon < server.len() { c.port = server[colon + 1..server.len()].clone() }
-    let raw_path = if slash + 1 < main.len() { main[slash + 1..main.len()].clone() } else { "" }
-    if raw_path.len() > 0 { c.database = decode(raw_path) }
+    if slash + 1 < main.len() { c.database = decode(main[slash + 1..main.len()]) }
     c.tls = if kind == "http" || (is_local(c.host) && kind != "https" && kind != "clickhouses") { .Off } else { .Required }
-    if engine == .Sqlite {
-        if api {
-            // Split before percent-decoding so an encoded slash cannot hide inside an ID.
-            let parts = std.text.split(raw_path, "/")
-            let tail_ok = parts.len() == 7 || (parts.len() == 8 && (parts[7] == "" || parts[7] == "raw" || parts[7] == "query"))
-            if !tail_ok || parts[0] != "client" || parts[1] != "v4" || parts[2] != "accounts" || parts[4] != "d1" || parts[5] != "database" { return .None }
-            c.account = decode(parts[3])
-            c.database = decode(parts[6])
-        } else {
-            c.account = decode(server)
-            let db_part = if raw_path.len() > 0 && raw_path.byte(raw_path.len() - 1) == '/' { raw_path[0..raw_path.len() - 1].clone() } else { raw_path.clone() }
-            c.database = decode(db_part)
-            c.host = ""
-            c.port = ""
-        }
-        c.tls = if kind == "http" && c.host != "" && is_local(c.host) { .Off } else { .Full }
-    }
     if engine == .ClickHouse {
         if c.port == "8443" || c.port == "9440" { c.tls = .Required } else if c.port == "8123" || c.port == "9000" { c.tls = .Off }
     }
@@ -380,7 +347,6 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let equals = std.text.find(pair, "=") catch { _ => pair.len() }
         let name: view str = pair[0..equals]
         let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
-        if engine == .Sqlite && name != "host" && name != "port" && name != "sslmode" && name != "ssh" && name != "ssh_jump" { return .None }
         if name == "secure" || name == "ssl" {
             if engine == .ClickHouse { c.tls = if value == "true" || value == "1" { .Required } else { .Off } }
         } else if name == "ssh" {
@@ -399,36 +365,24 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         } else if name == "sslcert" { c.certificate = move value } else if name == "sslkey" { c.key = move value } else if name == "host" { c.host = move value } else if name == "port" { c.port = move value } else if name == "user" { c.user = move value } else if name == "password" { password = move value }
         i = end + 1
     }
-    if engine == .Sqlite {
-        if c.host == D1_HOST { c.host = "" }
-        if !c.is_d1() || !d1_part(c.account, false) || !d1_part(c.database, false) { return .None }
-        if c.host != "" && (!d1_part(c.host, true) || c.host.len() > 253) { return .None }
-        if c.port != "" {
-            let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
-            if port == 0 || port > 65535 { return .None }
-        }
-    }
+    let one = settled_link(c)
+    .Some((move one, move password))
+}
+
+/// Whatever is on another computer begins as something to be careful with.
+priv fn settled_link(from: Connection) -> Connection {
+    let c = from.clone()
     c.name = suggested_name(c)
-    c.label = if (!c.is_d1() || c.host != "") && is_local(c.host) && c.ssh == "" { .Local } else { .Production }
-    c.access = if c.label == .Local { .Ask } else { .ReadOnly }
-    c.copies = if c.label == .Local { .Open } else { .Ask }
-    .Some((move c, move password))
+    let here = c.ssh == "" && is_local(c.host) && (!c.is_d1() || c.host != "")
+    c.label = if here { .Local } else { .Production }
+    c.access = if here { .Ask } else { .ReadOnly }
+    c.copies = if here { .Open } else { .Ask }
+    c
 }
 
 /// A link that somebody else can paste. The password and the paths of keys stay here, since they are of no use elsewhere.
 pub fn Connection.link(c: Connection) -> str {
-    if c.is_d1() {
-        let out = "d1://${c.account}/${c.database}"
-        let mode = match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "" }
-        let sep = "?"
-        for (key, value) in [("host", if c.host == D1_HOST { "" } else { c.host.clone() }), ("port", if c.port == c.first_port() { "" } else { c.port.clone() }), ("sslmode", mode), ("ssh", c.ssh.clone()), ("ssh_jump", c.ssh_jump.clone())] {
-            if value == "" { continue }
-            out.push("$sep$key=")
-            std.enc.push_percent(mut out, value, .Component)
-            sep = "&"
-        }
-        return out
-    }
+    if c.is_d1() { return cloud_link(c) }
     if c.kind == .Sqlite {
         if c.ssh == "" { return c.file.clone() }
         // Without a slash in front it starts at home there.

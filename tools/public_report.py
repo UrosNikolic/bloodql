@@ -1,6 +1,9 @@
 """Writes the regression report of a version for everybody to read.
 
-    tools/public_report.py VERSION [REPORT]    from build/regression/report.json into docs/reports/VERSION.md
+    tools/public_report.py VERSION [REPORT [AGAIN COMMIT]]    from build/regression/report.json into docs/reports/VERSION.md
+
+AGAIN is what tools/measure.py wrote on COMMIT, when something was fixed after the complete run. It takes the place of the
+checks in the window and the measurements of that run, and the page says so.
 
 It has every check with its result and every measurement with its limit. What programs printed stays here, since that
 has the folders of this computer in it.
@@ -24,13 +27,22 @@ def main():
     with open(source) as f:
         report = json.load(f)
     results = report["results"]
+    also = ""
+    if len(sys.argv) > 4:
+        with open(sys.argv[3]) as f:
+            again = json.load(f)
+        measured = {(r["scenario"], r["name"]) for r in again}
+        first = {r["scenario"] for r in results if r["state"] == "FAIL"}
+        fixed = sorted(first - {r["scenario"] for r in again if r["state"] == "FAIL"} - {r["scenario"] for r in results if r["state"] == "FAIL" and (r["scenario"], r["name"]) not in measured})
+        results = [r for r in results if (r["scenario"], r["name"]) not in measured] + again
+        also = f" Everything in the window and every measurement ran once more against {sys.argv[4]}, the version that went out" + (f", since {', '.join(fixed)} had failed." if fixed else ".")
     count = {state: sum(1 for r in results if r["state"] == state) for state in ("pass", "gap", "FAIL")}
     words = {"pass": "passed", "gap": "known gap", "FAIL": "failed"}
-    lines = [f"# BloodQL {version}, every check", "", f"{len({r['scenario'] for r in results})} scenarios with {len(results)} checks ran against commit {report['commit']}. {count['pass']} passed, {count['FAIL']} failed and {count['gap']} are known gaps.", ""]
+    lines = [f"# BloodQL {version}, every check", "", f"{len({r['scenario'] for r in results})} scenarios with {len(results)} checks ran against commit {report['commit']}. {count['pass']} passed, {count['FAIL']} failed and {count['gap']} {'is a known gap' if count['gap'] == 1 else 'are known gaps'}.{also}", ""]
     lines += ["The scenarios are in [tests/scenarios](../../tests/scenarios), with their steps. The databases are PostgreSQL 14 to 19, MySQL 8.0, 8.4 and 9, ClickHouse 24 and 26, and SQLite. What needs a clean Linux or a Mac runs [on GitHub](https://github.com/UrosNikolic/bloodql/actions) for every version."]
     measured = [r for r in results if "value" in r]
     lines += ["", "## Measured", "", "| What | Measured | Limit |", "| --- | --- | --- |"]
-    lines += [f"| {plain(r['name'])} | {r['value']} {r['unit']} | {r['limit']} {r['unit']} |" for r in measured]
+    lines += [f"| {plain(r['name'])} | {round(r['value'], 1):g} {r['unit']} | {r['limit']} {r['unit']} |" for r in measured]
     for state in ("FAIL", "gap"):
         those = [r for r in results if r["state"] == state]
         if those:

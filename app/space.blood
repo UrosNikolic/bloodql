@@ -83,6 +83,7 @@ union all select 'database', '', d.name, toString(sum(p.bytes_on_disk)), null, n
 union all select 'work', database, table, toString(total_size_bytes_compressed), null, null, toString(num_parts), toString(progress), toString(elapsed), if(is_mutation, 'Changing', 'Merging') from system.merges where database <> 'system'
 union all select 'change', database, table, mutation_id, null, null, toString(parts_to_do), null, null, latest_fail_reason from system.mutations where not is_done
 union all select 'behind', database, table, null, null, null, toString(queue_size), toString(absolute_delay), null, if(is_readonly, 'read only', null) from system.replicas
+union all select 'down', any(database), any(table), toString(count()), null, null, null, null, null, r from (select database, table, arrayJoin(mapKeys(mapFilter((k, v) -> v = 0, replica_is_active))) as r from system.replicas) group by r
 union all select 'disk', '', name, toString(total_space), null, null, toString(free_space), null, null, null from system.disks"]
         .Sqlite => ["select 'table', '', m.tbl_name, sum(case when m.type = 'table' then d.pgsize else 0 end), sum(case when m.type = 'index' then d.pgsize else 0 end), null, null, null, null, null from sqlite_schema m join dbstat d on d.name = m.name and d.aggregate = 1 where (select page_count * page_size from pragma_page_count, pragma_page_size) < $LARGE_FILE group by m.tbl_name
 union all select 'file', '', '', (select page_count * page_size from pragma_page_count, pragma_page_size), null, null, (select freelist_count * page_size from pragma_freelist_count, pragma_page_size), null, null, null"]
@@ -133,6 +134,13 @@ pub fn stop_change(id: str) -> str {
     "kill mutation where concat(database, '.', table, ' ', mutation_id) = '$safe'"
 }
 
+test "CH-06 a copy that is down is named once, however many tables it has" {
+    for (many, want) in [("1", "The copy east-2 of shop.orders is down"), ("40", "The copy east-2 is down, for 40 tables")] {
+        let all = read(.ClickHouse, [[.Some("down"), .Some("shop"), .Some("orders"), .Some(many.clone()), .None, .None, .None, .None, .None, .Some("east-2")]])
+        assert all.words.len() == 1 && all.words[0].bad && all.words[0].text == want
+    }
+}
+
 /// The changes that are still going, for whoever wants to stop one.
 pub const CHANGES: str = "select concat(database, '.', table, ' ', mutation_id), command, toString(parts_to_do), latest_fail_reason from system.mutations where not is_done"
 
@@ -169,6 +177,7 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
                 if note != "" { out.words.push(Word { text: "$what is $note, so nothing new is written", bad: true }) }
                 if kind != .ClickHouse || late > 0 { out.words.push(if late < 5 { Word { text: "$what is up to date" } } else { Word { text: "$what is ${lasting(late)} behind", bad: late > 30 } }) }
             }
+            "down" => out.words.push(Word { text: if (a ?? 1) == 1 { "The copy $note of $full is down" } else { "The copy $note is down, for ${a ?? 0} tables" }, bad: true })
             "slot" => out.words.push(Word { text: "The slot $name keeps ${bloodql.server.size((a ?? 0).to_f64())} of log for a copy that is not connected", bad: true })
             "work" => if kind == .Postgres {
                 let part = if (a ?? 0) > 0 { ", ${std.num.min<u64>((b ?? 0) * 100 / (a ?? 1), 100)}% read" } else { "" }

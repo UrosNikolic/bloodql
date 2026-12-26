@@ -1,0 +1,74 @@
+namespace bloodql
+
+// Rows that take a while to come. After a second it says what the database is busy with, and offers to stop it.
+
+/// How long rows may take before anything is said.
+const SLOW_AFTER: i64 = 1200
+const STOPPED_EARLY: str = "Stopped before the first rows came"
+
+/// What the rows on screen were asked with, so stopping the next question leads back to it.
+pub struct AskedWith { pub filter: str = "", pub sorts: Vec<(str, bool)> = [] }
+
+/// How many rows, the way somebody says it.
+fn about_rows(n: u64) -> str {
+    let (by, name) = if n >= 999_500_000 { (1.0e9f64, "billion") } else if n >= 999_500 { (1.0e6f64, "million") } else { return if n == 1 { "1 row" } else { "${bloodql.data.grouped(n)} rows" } }
+    let tenths = (n.to_f64() / by * 10.0 + 0.5).to_u64()
+    if tenths % 10 == 0 || tenths >= 1000 { "${tenths / 10} $name rows" } else { "${tenths / 10}.${tenths % 10} $name rows" }
+}
+
+/// What the database is busy with. ClickHouse has no index to look a value up in, so a filter beside its sorting key goes through everything.
+fn why_slow(kind: bloodql.db.Kind, fields: [bloodql.catalog.Field], rows: u64, filter: str, sorted: bool) -> str {
+    let size = if rows == 0 { "" } else { about_rows(rows) }
+    let keys: Vec<str> = []
+    let near = false
+    for f in fields {
+        if f.primary { keys.push(f.name.clone()) }
+        if (f.primary || f.fixed != "") && bloodql.compare.mentions(filter, f.name) { near = true }
+    }
+    if filter != "" && kind == .ClickHouse && keys.len() > 0 && !near {
+        return "This filter looks through ${if size == "" { "the whole table" } else { "all $size" }}, because the table is sorted by ${std.text.join(keys, ", ")}"
+    }
+    if filter != "" { return if size == "" { "This filter takes a while" } else { "This filter takes a while on $size" } }
+    if sorted { return if size == "" { "Sorting takes a while" } else { "Sorting $size takes a while" } }
+    "The first rows take a while to come"
+}
+
+/// Says it, when the rows that were asked for with this ticket still have not come.
+fn rows_slow(mut s: State, ticket: u64) {
+    if s.wants_rows != ticket || ticket == 0 { return }
+    // Something else is being said, or somebody looks at another page. It is tried again a little later.
+    if s.screen != .Data || vigil_reads(s) || s.undone is .Some(_) { s.slow_for = 0; return }
+    let .Some(open) = s.table else { return }
+    if open >= s.has.objects.len() { return }
+    let text = why_slow(kind_of(s), s.fields, s.has.objects[open].rows ?? 0, s.filtered, s.sorts.len() > 0)
+    tell(mut s, text)
+    if s.undone.take() is .Some(was) { let u = was; u.halts = ticket; s.undone = .Some(move u) }
+}
+
+/// Lets go of a question that takes too long. The rows from before stay, together with the filter they belong to.
+fn halt_rows(mut s: State) needs { bloodql.db.Engines } {
+    if s.wants_rows == 0 { return }
+    bloodql.db.Engines.cancel(s.session, s.wants_rows)
+    s.wants_rows = 0
+    s.turning = .None
+    s.undone = .None
+    if s.grid.handle == 0 { s.problem = STOPPED_EARLY.clone(); return }
+    s.filtered = s.asked_with.filter.clone()
+    s.sorts = s.asked_with.sorts.clone()
+    sift_again(mut s)
+    tell(mut s, "Stopped. These are the rows from before")
+}
+
+test "CH-04 a filter beside the sorting key says that it looks through everything" {
+    let id = bloodql.catalog.Field { name: "id", kind: "UInt64", nullable: false, primary: true, link: "", fixed: "sorting key" }
+    let day = bloodql.catalog.Field { name: "day", kind: "Date", nullable: false, primary: false, link: "", fixed: "partition key" }
+    let amount = bloodql.catalog.Field { name: "amount", kind: "UInt32", nullable: false, primary: false, link: "" }
+    let all = [id, day, amount]
+    assert why_slow(.ClickHouse, all, 1_000_000_000, "amount = 7", false) == "This filter looks through all 1 billion rows, because the table is sorted by id"
+    assert why_slow(.ClickHouse, all, 0, "amount = 7", false) == "This filter looks through the whole table, because the table is sorted by id"
+    for near in ["id > 5 and amount = 7", "day = today()"] { assert why_slow(.ClickHouse, all, 1_250_000, near, false) == "This filter takes a while on 1.3 million rows" }
+    assert why_slow(.Postgres, all, 98_000_000, "amount = 7", true) == "This filter takes a while on 98 million rows"
+    assert why_slow(.Postgres, all, 98_000_000, "", true) == "Sorting 98 million rows takes a while"
+    assert why_slow(.Postgres, all, 98_000_000, "", false) == "The first rows take a while to come"
+    assert about_rows(1) == "1 row" && about_rows(999_400) == "999,400 rows" && about_rows(999_600) == "1 million rows" && about_rows(999_999_999) == "1 billion rows" && about_rows(2_340_000_000) == "2.3 billion rows"
+}

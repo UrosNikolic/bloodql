@@ -8105,8 +8105,208 @@ def stuck_change(display, mouse, system, env):
             p.wait()
             confirm("CH-03", "It stops once the person has allowed it", asked and before == "1" and "was stopped" in answer and until(lambda: sql(going) == "0"), answer)
     finally:
-        ear.close() if hasattr(ear, "close") else None
+        ear.close()
         sql(f"drop database if exists {base} sync")
+
+
+def slow_filter(display, mouse, system, env):
+    """A filter beside the sorting key of a table with a billion rows says what it does, can be stopped, and then finds the right rows."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    def sql(text):
+        return lab.clickhouse("ch26", "--multiquery", "--query", text, database="default").stdout.strip()
+
+    # It takes a minute to fill and four gigabytes, so it stays for the next time.
+    if sql("select sum(rows) from system.parts where active and database = 'huge' and table = 'readings'") != "1000000000":
+        sql("""create database if not exists huge; drop table if exists huge.readings sync;
+            create table huge.readings (id UInt64 codec(Delta, ZSTD), day Date codec(Delta, ZSTD), shop UInt16, amount UInt32 codec(ZSTD), note LowCardinality(String)) engine = MergeTree order by id;
+            insert into huge.readings select number, toDate('2020-01-01') + intDiv(number, 1000000), cityHash64(number) % 500, cityHash64(number, 7) % 100000, ['paid', 'open', 'late', 'back'][1 + cityHash64(number, 9) % 4] from numbers_mt(1000000000) settings max_threads = 6, max_insert_threads = 3""")
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    tools = os.path.join(display.folder, "tools")
+    os.makedirs(tools)
+    with open(f"{tools}/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+    os.chmod(f"{tools}/secret-tool", 0o755)
+    display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write('[[connection]]\nid = "a"\nname = "Readings"\nengine = "clickhouse"\nlabel = "local"\nhost = "127.0.0.1"\nport = "56426"\ndatabase = "huge"\nuser = "default"\nencryption = "off"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def press(name):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith(name):
+                    ear.ask("press", n["key"])
+                    return True
+        return until(once)
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"slow-{name}.png")], env=display.env)
+
+    def filtered(text):
+        mouse.click(900, 68)
+        time.sleep(0.2)
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-s", "80", "--", text], env=display.env, check=True)
+        subprocess.run(["wtype", "-s", "200", "-k", "Return"], env=display.env, check=True)
+
+    running = "select count() from system.processes where query like '%readings%' and query not like '%system.processes%'"
+    rare = "amount = 13464 and shop = 378 and note = 'late'"
+    try:
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Readings")
+            opened = until(lambda: "2020-01-01" in words())
+            confirm("CH-04", "A table with a billion rows opens at once", opened, words()[-300:])
+            filtered("amount = 7")
+            quick = until(lambda: "No rows" not in words() and "Loading" not in words(), 4)
+            time.sleep(1.5)
+            confirm("CH-04", "A filter that finds its rows quickly says nothing", quick and "looks through" not in words(), words()[-300:])
+            filtered(rare)
+            said = until(lambda: "This filter looks through all 1 billion rows, because the table is sorted by id" in words(), 5)
+            look("said")
+            confirm("CH-04", "One that has to look through everything says so while it runs", said and sql(running) != "0", words()[-400:])
+            press("Stop")
+            gone = until(lambda: sql(running) == "0", 5)
+            time.sleep(0.4)
+            look("stopped")
+            confirm("CH-04", "Stop ends it on the server, and the rows from before stay", gone and "Stopped. These are the rows from before" in words() and "Loading" not in words(), words()[-400:])
+            filtered(rare)
+            right = sql(f"select count() from huge.readings where {rare}")
+            came = until(lambda: "looks through" in words(), 5) and until(lambda: "Loading" not in words() and "looks through" not in words(), 45)
+            look("came")
+            shown = f"{right} row" in words() or (right == "0" and "No rows match this filter" in words())
+            confirm("CH-04", "Left alone, the right rows come and the message goes away", came and shown and run.alive(), (right, words()[-400:]))
+    finally:
+        ear.close()
+
+
+def copy_down(display, mouse, system, env):
+    """Two ClickHouse servers with the same tables. One goes away, the rest stays usable, and the page says which one it is."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    net, pair, port = "bloodql-lab-pair", ["bloodql-lab-pair-east-1", "bloodql-lab-pair-east-2"], 56428
+    image = lab.SERVERS["ch26"][1]
+
+    def clear():
+        for one in pair:
+            lab.docker("rm", "-f", "-v", one, check=False)
+        lab.docker("network", "rm", net, check=False)
+
+    def sql(at, text):
+        return lab.docker("exec", pair[at], "clickhouse-client", "--password", lab.PASSWORD, "--multiquery", "--query", text, check=False).stdout.strip()
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.15)
+        return False
+
+    clear()
+    ear = None
+    try:
+        lab.docker("network", "create", net)
+        for n, one in enumerate(pair):
+            keeper = """<keeper_server><tcp_port>9181</tcp_port><server_id>1</server_id><log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+                <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path><coordination_settings><session_timeout_ms>4000</session_timeout_ms></coordination_settings>
+                <raft_configuration><server><id>1</id><hostname>localhost</hostname><port>9234</port></server></raft_configuration></keeper_server>""" if n == 0 else ""
+            both = "".join(f"<replica><host>{x}</host><port>9000</port><user>default</user><password>{lab.PASSWORD}</password></replica>" for x in pair)
+            path = os.path.join(display.folder, f"{one}.xml")
+            with open(path, "w") as f:
+                f.write(f"""<clickhouse><listen_host>0.0.0.0</listen_host><max_server_memory_usage>1200000000</max_server_memory_usage>{keeper}
+                    <zookeeper><node><host>{pair[0]}</host><port>9181</port></node><session_timeout_ms>4000</session_timeout_ms></zookeeper>
+                    <macros><replica>east-{n + 1}</replica></macros><remote_servers><pair><shard>{both}</shard></pair></remote_servers></clickhouse>""")
+            os.chmod(path, 0o644)
+            lab.docker("run", "-d", "--name", one, "--network", net, "--memory", "1500m", *(["-p", f"127.0.0.1:{port}:8123"] if n == 0 else []),
+                       "-e", f"CLICKHOUSE_PASSWORD={lab.PASSWORD}", "-v", f"{path}:/etc/clickhouse-server/config.d/pair.xml:ro", image)
+        up = until(lambda: all(sql(n, "select 1") == "1" for n in range(2)), 40)
+        for n in range(2):
+            sql(n, "create database pair; create table pair.orders (id UInt32, total UInt32) engine = ReplicatedMergeTree('/pair/orders', '{replica}') order by id; create table pair.everywhere as pair.orders engine = Distributed(pair, pair, orders)")
+        sql(0, "insert into pair.orders select number, number * 7 from numbers(500)")
+        same = until(lambda: sql(1, "select count() from pair.orders") == "500", 15)
+        confirm("CH-06", "Two servers keep the same rows", up and same, (up, sql(1, "select count() from pair.orders")))
+        home = display.env["BLOODQL_HOME"]
+        os.makedirs(home, exist_ok=True)
+        tools = os.path.join(display.folder, "tools")
+        os.makedirs(tools)
+        with open(f"{tools}/secret-tool", "w") as f:
+            f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+        os.chmod(f"{tools}/secret-tool", 0o755)
+        display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+        with open(os.path.join(home, "connections.toml"), "w") as f:
+            f.write(f'[[connection]]\nid = "a"\nname = "Pair"\nengine = "clickhouse"\nlabel = "local"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "pair"\nuser = "default"\nencryption = "off"\n')
+        with open(os.path.join(home, "settings.toml"), "w") as f:
+            f.write('updates = "off"\n')
+        ear = reader.Reader(display)
+
+        def tree():
+            got = ear.ask("tree")
+            return got if isinstance(got, list) else []
+
+        def words():
+            return " | ".join(n["name"] for n in tree() if n["name"])
+
+        def press(name):
+            def once():
+                for n in tree():
+                    if n["role"] == "button" and n["name"].startswith(name):
+                        ear.ask("press", n["key"])
+                        return True
+            return until(once)
+
+        def look(name):
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"pair-{name}.png")], env=display.env)
+
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Pair")
+            press("Server")
+            press("Space")
+            well = until(lambda: "pair.orders" in words())
+            time.sleep(0.4)
+            confirm("CH-06", "While both are there, nothing is wrong", well and "is down" not in words(), words()[-400:])
+            lab.docker("stop", "-t", "1", pair[1])
+            until(lambda: sql(0, "select active_replicas from system.replicas") == "1", 20)
+            ear.ask("press", next((n["key"] for n in tree() if n["name"].startswith(("Look again", "Read again", "Refresh"))), "")) if any(n["name"].startswith(("Look again", "Read again", "Refresh")) for n in tree()) else mouse.click(1407, 68)
+            named = until(lambda: "The copy east-2 of pair.orders is down" in words(), 6)
+            look("down")
+            confirm("CH-06", "The one that went away is named", named, words()[-400:])
+            press("Data")
+            press("everywhere")
+            came = until(lambda: "500 rows" in words() or "of 200 loaded" in words() or "3493" in words(), 12)
+            look("rows")
+            confirm("CH-06", "Rows still come, also through a table over both servers", came and run.alive(), words()[-400:])
+            lab.docker("start", pair[1])
+            until(lambda: sql(0, "select active_replicas from system.replicas") == "2", 30)
+            press("Server")
+            confirm("CH-06", "Back again, the line is gone", until(lambda: "pair.orders" in words() and "is down" not in words(), 6), words()[-400:])
+    finally:
+        if ear:
+            ear.close()
+        clear()
 
 
 def server_care(display, mouse, system, env):
@@ -10044,6 +10244,8 @@ def main():
         (None, bar_over_tables),
         (None, no_keyring),
         (None, stuck_change),
+        (None, slow_filter),
+        (None, copy_down),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

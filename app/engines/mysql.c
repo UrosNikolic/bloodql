@@ -869,6 +869,7 @@ static void attempt(Session *s, Request *q, Result *r) {
     }
     // Our own changes are always checked strictly, so a value that does not fit is refused instead of cut.
     if (whole && !(simple(c, r, "SET @bql_mode = @@SESSION.sql_mode, SESSION sql_mode = 'STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION'") && simple(c, r, "START TRANSACTION"))) return;
+    if (!read) s->stage = 1;
     bool ok = true;
     uint32_t i = 0;
     for (; i < q->statements; i++) {
@@ -892,6 +893,7 @@ static void attempt(Session *s, Request *q, Result *r) {
     }
     r->failed_at = ok ? 0 : i;
     if (whole && !c->dead) {
+        if (ok) s->stage = 2;
         if (!simple(c, ok ? r : NULL, ok ? "COMMIT" : "ROLLBACK")) r->failed_at = i;
         if (!c->dead) simple(c, NULL, "SET SESSION sql_mode = @bql_mode");
     }

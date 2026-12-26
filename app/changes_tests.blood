@@ -113,6 +113,91 @@ test "ALTER-03 changes everything about a MySQL table, and keeps what was not as
 }
 
 @tag("lab")
+test "MY-05 says rightly how MySQL makes every change to a table" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            runs(s, ["drop database if exists pace_test", "create database pace_test", "create table pace_test.other (id int primary key)", "insert into pace_test.other values (1)"])
+            let wrong = ""
+            for (tail, pick) in [("", 0u64), (" row_format=compressed", 1u64), (" engine=myisam", 0u64)] {
+                // The kind and name of each change, what the column is and what it becomes.
+                for (what, name, kind, to, fewer) in [
+                    (What.Kind, "a", "int", "bigint", 0u64)
+                    (What.Kind, "v", "varchar(20)", "varchar(40)", 0)
+                    (What.Kind, "v", "varchar(20)", "varchar(300)", 0)
+                    (What.Kind, "v", "varchar(20)", "varchar(10)", 0)
+                    (What.Kind, "v", "varchar(20)", "varchar(100)", 0)
+                    (What.Kind, "w", "varchar(300)", "varchar(400)", 0)
+                    (What.Kind, "v", "varchar(20)", "text", 0)
+                    (What.Kind, "e", "enum('a','b')", "enum('a','b','c')", 0)
+                    (What.Kind, "e", "enum('a','b')", "enum('a','c','b')", 0)
+                    (What.Required, "a", "int", "", 1)
+                    (What.Default, "a", "int", "5", 1)
+                    (What.Note, "a", "int", "hello", 1)
+                    (What.AddColumn, "z", "int", "", 1)
+                    (What.AddColumn, "z", "varchar(40)", "(uuid())", 0)
+                    (What.DropColumn, "a", "int", "", 1)
+                    (What.NameColumn, "a", "int", "b", 0)
+                    (What.AddIndex, "ix", "", "", 1)
+                    (What.DropIndex, "old", "", "", 0)
+                    (What.AddRule, "one", "unique", "", 1)
+                    (What.AddRule, "more", "check", "a > 0", 0)
+                    (What.AddRule, "link", "foreign key", "pace_test.other (id)", 0)
+                    (What.DropRule, "PRIMARY", "", "", 0)
+                ] {
+                    if fewer < pick || tail == " engine=myisam" && what == .AddRule && kind == "foreign key" { continue }
+                    let first = "create table pace_test.t (id int primary key, a int, v varchar(20), w varchar(300), e enum('a','b'), d int, key old (d))$tail"
+                    runs(s, ["drop table if exists pace_test.t", first, "insert into pace_test.t values (1, 1, 'x', 'y', 'a', 1), (2, 2, 'y', 'z', 'b', 2)"])
+                    let r = did(s, .Read, [bloodql.db.Statement.of("show create table pace_test.t")])
+                    let c = make("pace_test", bloodql.db.cell(r.handle, 0, 1) ?? "", what, name, to, what == .Required)
+                    bloodql.db.Engines.free(r.handle)
+                    c.kind = kind.clone()
+                    if what == .AddColumn { c.default = to.clone(); c.to = "" }
+                    if what == .AddIndex || what == .AddRule { c.columns = ["a"] }
+                    let p = plan([c.clone()], .MySql)
+                    assert p.problem == ""
+                    // The fastest way the server agrees to is the one it takes.
+                    let found = Pace.Copy
+                    for (how, lock, pace) in [("instant", "default", Pace.Now), ("inplace", "none", Pace.Aside)] {
+                        if found != .Copy || what == .AddIndex && how == "instant" || what == .DropIndex && how == "instant" { continue }
+                        let more = if what == .AddIndex || what == .DropIndex { " algorithm=$how lock=$lock" } else { ", algorithm=$how, lock=$lock" }
+                        let tried = did(s, .Plain, [bloodql.db.Statement.of("${p.work[0].sql}$more")])
+                        if tried.failure.message == "" { found = pace }
+                        bloodql.db.Engines.free(tried.handle)
+                    }
+                    // Dropping an index only forgets it, though the server calls that in place.
+                    if what == .DropIndex && found == .Aside { found = .Now }
+                    let said = c.pace()
+                    if said == .Unsure && found != .Now || said == .Unsure && what == .AddColumn { continue }
+                    if said != found { wrong.push("$port$tail $name $kind $to said $said is $found\n") }
+                }
+            }
+            runs(s, ["drop database pace_test"])
+            assert wrong == ""
+        }
+    }
+}
+
+@tag("lab")
+test "MY-06 a MySQL table that cannot take changes back is known by its storage" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            runs(s, ["drop database if exists undo_test", "create database undo_test", "create table undo_test.old (id int primary key, v varchar(9)) engine=myisam", "create table undo_test.new (id int primary key, v varchar(9))"])
+            for (name, want) in [("old", "MyISAM"), ("new", "")] {
+                let r = did(s, .Read, [bloodql.catalog.fields_statement(.MySql, bloodql.catalog.Object { schema: "undo_test", name: name.clone() })])
+                let list = bloodql.catalog.fields(r.handle, r.rows)
+                bloodql.db.Engines.free(r.handle)
+                assert list.len() == 2 && list[0].store == want && list[1].name == "v"
+            }
+            runs(s, ["drop database undo_test"])
+        }
+    }
+}
+
+@tag("lab")
 test "ALTER-04 changes everything about a ClickHouse table" {
     provide { bloodql.db.Engines } {
         for port in ["56424", "56426"] {

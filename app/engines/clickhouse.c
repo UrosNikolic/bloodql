@@ -620,6 +620,7 @@ static void clickhouse_run(Session *s, Request *q, Result *r) {
     // There are no transactions here, so statements run one after another and the first failure ends it.
     for (uint32_t i = 0; i < q->statements; i++) {
         const Statement *st = &q->list[i];
+        if (!(q->flags & BQL_READ_ONLY)) s->stage = 2;
         bool ok = one(s, q, st, r);
         if (ok && st->expected >= 0 && r->columns && r->rows != (uint64_t)st->expected) {
             // A check before a change, which asks for the row and must find exactly that many.

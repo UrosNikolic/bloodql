@@ -159,6 +159,10 @@ struct Session {
     _Atomic uint64_t seen_rows, seen_bytes;
     // Its number on the server, by which others there know it.
     _Atomic uint32_t number;
+    // How far the last change came, which is all that is known when the connection breaks. 0 is that nothing was sent, 1 that
+    // it began, and 2 that the server was asked to keep it. Then the number of its transaction, when there is one.
+    _Atomic uint32_t stage;
+    _Atomic uint64_t xid;
     // How many rows the running statement has to go through, as far as the server knows.
     _Atomic uint64_t seen_all;
     // Somebody reads what the server says beside its answers, and what it said since they last looked. Each one is a letter

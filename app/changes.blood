@@ -112,6 +112,55 @@ priv fn names(c: Change, all: [Change], kind: bloodql.db.Kind) -> str {
     list
 }
 
+@derive(Copy, Eq, Show)
+pub enum Pace { Now, Aside, Copy, Unsure }
+
+/// How MySQL makes a change to a table. `MY-05` asks real servers whether this is right.
+pub fn Change.pace(c: Change) -> Pace {
+    let script = std.text.lower(c.script)
+    let pace = c.pace_of_innodb(script)
+    if !std.text.contains(script, "engine=myisam") && !std.text.contains(script, "engine=memory") { return pace }
+    // Only InnoDB changes a table that is in use. The others can still write down a new name or default.
+    match c.what {
+        .AddColumn | .DropColumn | .DropIndex | .DropRule => .Copy
+        _ => if pace == .Now { .Now } else { .Copy }
+    }
+}
+
+priv fn Change.pace_of_innodb(c: Change, script: str) -> Pace {
+    match c.what {
+        .Kind => longer(std.text.lower(c.kind), std.text.lower(c.to))
+        .Required | .AddIndex => .Aside
+        .AddRule => if c.kind == "check" || c.kind == "foreign key" { .Copy } else { .Aside }
+        .DropRule => if std.text.lower(c.name) == "primary" { .Copy } else { .Now }
+        // A default that is worked out for every row, and tables that are packed or have a text index, are written anew.
+        .AddColumn => if std.text.contains(c.default, "(") { .Unsure } else if packed(script) { .Aside } else { .Now }
+        .DropColumn => if packed(script) { .Aside } else { .Now }
+        _ => .Now
+    }
+}
+
+priv fn packed(script: str) -> bool { std.text.contains(script, "row_format=compressed") || std.text.contains(script, "fulltext key") }
+
+/// Whether a type only gets more room, which leaves the rows as they are.
+priv fn longer(from: str, to: str) -> Pace {
+    if from == to { return .Now }
+    // More choices at the end of a list are only written down. With 255 of them every row gets a second byte.
+    for list in ["enum(", "set("] {
+        if std.text.starts_with(from, list) && std.text.starts_with(to, list) && std.text.ends_with(from, ")") && std.text.starts_with(to, "${from[0..from.len() - 1]},") { return if list == "enum(" && to.len() < 700 { .Now } else { .Unsure } }
+    }
+    let (a, b) = (room_of(from), room_of(to))
+    if a == 0 || b == 0 || b < a { return .Copy }
+    // Up to 255 bytes the length takes one byte, and how many bytes a letter takes depends on the column.
+    if b < 64 || a > 255 { .Aside } else if b > 255 && a < 64 { .Copy } else { .Unsure }
+}
+
+/// The length of a `varchar`, or 0 for anything else.
+priv fn room_of(kind: str) -> u64 {
+    if !std.text.starts_with(kind, "varchar(") || !std.text.ends_with(kind, ")") { return 0 }
+    std.num.parse_u64(kind[8..kind.len() - 1]) catch { _ => 0 }
+}
+
 /// What a change makes others wait for, or nothing when it is done at once.
 pub fn Change.cost(c: Change, kind: bloodql.db.Kind) -> str {
     let t = c.table.clone()
@@ -123,11 +172,27 @@ pub fn Change.cost(c: Change, kind: bloodql.db.Kind) -> str {
             .AddRule => if c.kind == "check" { "Nobody can read or write $t while its rows are checked." } else if c.kind == "foreign key" { "Nobody can write to either table while the links are checked." } else { "Nobody can read or write $t while the index for ${c.name} is built." }
             _ => ""
         }
-        .MySql => match c.what {
-            .Kind => "Changing the type of ${c.name} copies $t. Nobody can write to it until that is done."
-            .Required => "Changing whether ${c.name} may be empty rebuilds $t."
-            .AddRule => if c.kind == "check" { "Nobody can write to $t while its rows are checked." } else { "" }
-            _ => ""
+        .MySql => {
+            let how = c.pace()
+            let doing = match c.what {
+                .Kind => "Changing the type of ${c.name}"
+                .Required => "Changing whether ${c.name} may be empty"
+                .Default => "Changing the default of ${c.name}"
+                .Note => "Changing the note of ${c.name}"
+                .AddColumn => "Adding ${c.name}"
+                .DropColumn => "Deleting ${c.name}"
+                .NameColumn => "Renaming ${c.name}"
+                .AddIndex | .AddRule => "Adding ${c.name}"
+                .DropIndex | .DropRule => "Deleting ${c.name}"
+                _ => ""
+            }
+            if doing == "" { return "" }
+            match how {
+                .Copy => "$doing copies $t. Nobody can write to it until that is done."
+                .Aside => "$doing takes a while on a large table, but others keep reading and writing."
+                .Unsure => "$doing may copy $t, and then nobody can write to it until that is done."
+                .Now => ""
+            }
         }
         .Sqlite => if c.what == .Kind || c.what == .Required || c.what == .Default || c.what == .AddRule { "$t is written again with its new shape, in one go." } else { "" }
         _ => match c.what {

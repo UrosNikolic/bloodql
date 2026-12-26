@@ -1,0 +1,55 @@
+namespace bloodql.edits
+
+priv fn told_by(s: u64, move one: bloodql.db.Statement) -> str needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, .Read, 100, [one])
+    let r = bloodql.db.wait()
+    defer bloodql.db.Engines.free(r.handle)
+    if r.failure.message != "" { return r.failure.message.clone() }
+    let out = ""
+    for y in 0..r.rows { out.push("${bloodql.db.cell(r.handle, y, 1) ?? "null"}${bloodql.db.cell(r.handle, y, 2) ?? "null"} ") }
+    out
+}
+
+@tag("lab")
+test "ALL-05 every database tells of each edit whether it arrived" {
+    provide { bloodql.db.Engines } {
+        for (kind, target, base) in [
+            (bloodql.db.Kind.Postgres, "host='127.0.0.1' port='56419' dbname='postgres' user='postgres' sslmode='disable'", "public.fate_test")
+            (bloodql.db.Kind.MySql, "host='127.0.0.1' port='56484' dbname='' user='root' sslmode='disable'", "fate_test.t")
+            (bloodql.db.Kind.ClickHouse, "host='127.0.0.1' port='56426' dbname='default' user='default' sslmode='disable'", "default.fate_test")
+            (bloodql.db.Kind.Sqlite, ":memory:", "t")
+        ] {
+            let s = bloodql.db.Engines.open(kind.number(), target, "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            let ch = kind == .ClickHouse
+            let first: Vec<str> = []
+            if kind == .MySql { first.push("drop database if exists fate_test"); first.push("create database fate_test") } else { first.push("drop table if exists $base") }
+            first.push(if ch { "create table $base (id Int32, v Nullable(String), n Decimal(10, 2)) engine = MergeTree order by id" } else { "create table $base (id int primary key, v varchar(20), n decimal(10, 2))" })
+            first.push("insert into $base values (1, 'one', 1.50), (2, 'it''s', 2), (3, null, 3), (9, 'nine', 9)")
+            for sql in first {
+                assert bloodql.db.run(s, 1, .Plain, 0, [bloodql.db.Statement.of(sql)])
+                let r = bloodql.db.wait()
+                assert "${r.failure.message} $sql" == " $sql"
+                bloodql.db.Engines.free(r.handle)
+            }
+            // Each is an edit that arrived, seen from the row as it is now, except where it says otherwise.
+            let e = Edit { connection: "c", path: base.clone(), table: "t", act: .Change }
+            let all: Vec<Edit> = []
+            for (id, column, old, new) in [("1", "v", "before", "one"), ("2", "v", "it's", "not yet"), ("3", "v", "three", ""), ("1", "v", "a", "b"), ("8", "id", "8", "9")] {
+                let after: Option<str> = if new == "" { .None } else { .Some(new.clone()) }
+                let keys: Vec<Part> = [Part { column: "id", old: .Some(id.clone()) }]
+                let was = if column == "v" { old.clone() } else { "nine" }
+                if ch { keys.push(Part { column: "v", old: .Some(was) }) }
+                all.push(Edit { keys, named: .Some(1), parts: [Part { column: column.clone(), old: .Some(old.clone()), new: after }], ..e.clone() })
+            }
+            all.push(Edit { act: .Remove, named: .Some(1), keys: [Part { column: "id", old: .Some("7") }], ..e.clone() })
+            all.push(Edit { act: .Remove, named: .Some(1), keys: [Part { column: "id", old: .Some("9") }], ..e.clone() })
+            all.push(Edit { act: .Add, parts: [Part { column: "id", new: .Some("5") }, Part { column: "v", new: .Some("five") }], ..e.clone() })
+            all.push(Edit { act: .Add, parts: [Part { column: "id", new: .Some("9") }, Part { column: "v", new: .Some("nine") }], ..e.clone() })
+            assert told_by(s, traces(all, kind, 0)) == "00 01 10 01 00 01 00 10 00 01 "
+            let last = bloodql.db.Statement.of(if kind == .MySql { "drop database fate_test" } else { "drop table $base" })
+            assert bloodql.db.run(s, 1, .Plain, 0, [last])
+            bloodql.db.Engines.free(bloodql.db.wait().handle)
+        }
+    }
+}

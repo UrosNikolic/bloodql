@@ -560,7 +560,10 @@ static void *session_main(void *arg) {
             else if (q->backup) backup_run(s, q, r);
             else if (q->load && q->statements == 1) script_run(s, q, r);
             else if (q->load) load_run(s, q, r);
-            else if (q->statements) s->engine->run(s, q, r);
+            else if (q->statements) {
+                if (!(q->flags & BQL_READ_ONLY)) { s->stage = 0; s->xid = 0; }
+                s->engine->run(s, q, r);
+            }
         }
         if (r->hides) quiet_failure(r);
         r->micros = now_micros() - s->began;
@@ -1042,7 +1045,7 @@ int64_t bql_said(uint64_t id, uint8_t *out, size_t cap) {
 uint64_t bql_seen(uint64_t id, uint32_t what) {
     pthread_mutex_lock(&all);
     Session *s = find(id);
-    uint64_t n = !s ? 0 : what == 3 ? s->number : what == 2 ? s->seen_all : what ? s->seen_bytes : s->seen_rows;
+    uint64_t n = !s ? 0 : what == 5 ? s->xid : what == 4 ? s->stage : what == 3 ? s->number : what == 2 ? s->seen_all : what ? s->seen_bytes : s->seen_rows;
     pthread_mutex_unlock(&all);
     return n;
 }

@@ -490,7 +490,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 
 ## Safety and privacy
 
-- No account, no usage tracking and no data sent to us. The update check sends the app version and system only, and can be turned off.
+- No account, no usage tracking, no ID, and nothing about a person or their databases is sent to us. The update check sends the version of the app, the system, and whether it is the first check on this day, in this month or ever, which counts people without knowing them. The count holds no addresses, and the help says what Cloudflare keeps as the host. Turned off, nothing is sent by itself.
 - Crash reports are saved on this computer. You read one and choose whether to send it. They never contain SQL, rows or connection details.
 - Secrets never appear in logs, exported files, history, crash reports or agent answers. A test searches for planted secrets in every output.
 - Temporary results are written with access for your user only, and are deleted on close.

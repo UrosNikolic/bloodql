@@ -32,6 +32,12 @@ def check(name, title, good, about=""):
     print(f"{name} {'pass' if good else 'FAIL'} {title}{'' if good else f': {about}'}", flush=True)
 
 
+def package():
+    """Makes the package, unless the regression has just made it for everybody who uses it at the same time."""
+    if os.environ.get("BLOODQL_PACKED") != "yes":
+        subprocess.run([os.path.join(ROOT, "bin", "pack")], check=True, capture_output=True)
+
+
 def version_of(home):
     said = subprocess.run([f"{home}/bloodql", "--version"], capture_output=True, text=True, timeout=10).stdout
     return said.removeprefix("BloodQL ").strip()
@@ -379,10 +385,28 @@ def two_windows(c, check):
     check("RENEW-18", "Closing the second changes nothing", c.version() == c.base.new and c.left() == [".BloodQL.old"], (c.version(), c.left()))
 
 
+def early_one(c, check):
+    os.rename(c.home, f"{c.folder}/apps/BloodQL Preview")
+    c.home = f"{c.folder}/apps/BloodQL Preview"
+    # Only early versions have it, so whoever finds it asked for those.
+    c.publish(channel="preview")
+    run = c.open()
+    beside = f"{c.folder}/apps/.BloodQL Preview"
+    check("RENEW-23", "The early copy gets the early version by itself", until(lambda: os.path.exists(f"{beside}.new/version")))
+    time.sleep(0.8)
+    c.picture("early-ready")
+    # Without an open database nothing stands to the right of it.
+    c.mouse.click(1370, 22)
+    check("RENEW-23", "One click puts it in place, and the folder keeps its name", until(lambda: c.version() == c.base.new, 5) and os.path.exists(f"{beside}.old/version"))
+    time.sleep(1.5)
+    check("RENEW-23", "It stays the early one", c.setting("channel") == "preview" and c.setting("version") == c.base.new, c.setting("channel"))
+    check("RENEW-23", "It closes like always", c.quit(run))
+
+
 def main():
     names = sys.argv[1:]
-    cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, only_told, own_files, locked_folder, from_source, package_file, managed, server_away, two_windows]
-    subprocess.run([os.path.join(ROOT, "bin", "pack")], check=True, capture_output=True)
+    cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, only_told, own_files, locked_folder, from_source, package_file, managed, server_away, two_windows, early_one]
+    package()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         base = types.SimpleNamespace(folder=folder)
         with tarfile.open(PACKAGE) as t:

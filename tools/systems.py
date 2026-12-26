@@ -39,9 +39,12 @@ def sortable(version):
 def entry(runs):
     """The line in the menu, the same one that the installer of the folder writes."""
     with open(os.path.join(ROOT, "packaging", "linux", "install")) as f:
-        text = re.search(r"<<ENTRY\n(.*?)^ENTRY$", f.read(), re.S | re.M).group(1)
+        whole = f.read()
+    text = re.search(r"<<ENTRY\n(.*?)^ENTRY$", whole, re.S | re.M).group(1)
+    opens = re.search(r'^opens="(.*)"$', whole, re.M).group(1)
+    text = text.replace("$name", "BloodQL").replace("$word", "bloodql").replace("$opens", opens)
     text, changed = re.subn(r"^Exec=.*$", f"Exec={runs} %u", text, flags=re.M)
-    assert changed == 1
+    assert changed == 1 and "$" not in text
     return text
 
 

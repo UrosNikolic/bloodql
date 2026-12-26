@@ -16,10 +16,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 failed = 0
 
 
-def check(title, good, about=""):
+def check(title, good, about="", name="RENEW-19"):
     global failed
     failed += 0 if good else 1
-    print(f"RENEW-19 {'pass' if good else 'FAIL'} {title}{'' if good else f': {about}'}", flush=True)
+    print(f"{name} {'pass' if good else 'FAIL'} {title}{'' if good else f': {about}'}", flush=True)
 
 
 def run(*args, **more):
@@ -39,9 +39,52 @@ def until(what, seconds=30):
     return False
 
 
-def running(folder):
-    out = subprocess.run(["pgrep", "-f", f"{folder}/BloodQL.app/Contents/MacOS/BloodQL"], capture_output=True, text=True).stdout.split()
+def running(folder, name="BloodQL.app"):
+    out = subprocess.run(["pgrep", "-f", f"{folder}/{name}/Contents/MacOS/BloodQL"], capture_output=True, text=True).stdout.split()
     return [int(p) for p in out]
+
+
+def early(folder, kept, now, new, key, place):
+    """The copy for early versions, installed beside the finished one and updated in its own place."""
+    def said(title, good, about=""):
+        check(title, good, about, "RENEW-24")
+
+    os.makedirs(f"{folder}/www/releases/{now}")
+    shutil.copy2(kept, f"{folder}/www/releases/{now}/BloodQL-macos-arm64.zip")
+    with open(f"{folder}/www/releases/preview.txt", "w") as f:
+        f.write(release.plain(release.described(now, "2026-12-24", ["Early"], f"{folder}/www/releases/{now}")))
+    os.makedirs(f"{folder}/early")
+    app = f"{folder}/early/BloodQL Preview.app"
+    with open(os.path.join(ROOT, "packaging", "install.sh")) as script:
+        done = subprocess.run(["sh", "-s", "preview"], stdin=script, capture_output=True, text=True, env=dict(os.environ, BLOODQL_PLACE=place, BLOODQL_FOLDER=f"{folder}/early", HOME=f"{folder}/early"))
+    said("One line installs it", done.returncode == 0 and os.path.exists(app), done.stdout + done.stderr)
+
+    def named():
+        about = lambda what: subprocess.run(["plutil", "-extract", what, "raw", f"{app}/Contents/Info.plist"], capture_output=True, text=True).stdout.strip()
+        return about("CFBundleName") == "BloodQL Preview" and about("CFBundleIdentifier").endswith(".preview") and subprocess.run(["codesign", "--verify", "--deep", "--strict", app]).returncode == 0
+
+    said("It has a name of its own and is signed", named())
+    # The installer has opened it with the usual folders, and this one gets its own.
+    until(lambda: running(f"{folder}/early", "BloodQL Preview.app"), 10)
+    for pid in running(f"{folder}/early", "BloodQL Preview.app"):
+        os.kill(pid, 9)
+    with open(f"{folder}/www/releases/preview.signed", "wb") as f:
+        f.write(release.signed(release.described(new, "2026-12-24", ["Early"], f"{folder}/www/releases/{new}"), key))
+    os.makedirs(f"{folder}/early-home")
+    settings = {"BLOODQL_HOME": f"{folder}/early-home", "BLOODQL_UPDATES": place, "BLOODQL_UPDATES_KEY": release.public_of(key)}
+    opening = [w for k, v in settings.items() for w in ("--env", f"{k}={v}")]
+    run("open", "-n", *opening, app)
+    said("The early version gets ready by itself", until(lambda: os.path.exists(f"{folder}/early/.BloodQL Preview.app.new/version"), 60), os.listdir(f"{folder}/early"))
+    for pid in running(f"{folder}/early", "BloodQL Preview.app"):
+        os.kill(pid, 9)
+    time.sleep(1)
+    run("open", "-n", *opening, app)
+    said("The next start brings it", until(lambda: version_of(app) == new), version_of(app))
+    said("It is still the early one, and signed", named())
+    time.sleep(3)
+    said("And it opens", len(running(f"{folder}/early", "BloodQL Preview.app")) == 1)
+    for pid in running(f"{folder}/early", "BloodQL Preview.app"):
+        os.kill(pid, 9)
 
 
 def main():
@@ -99,6 +142,7 @@ def main():
         check("The version from before is kept", version_of(f"{folder}/apps/.BloodQL.app.old/app/BloodQL.app") == now)
         for pid in running(f"{folder}/apps"):
             os.kill(pid, 9)
+        early(folder, kept, now, new, key, settings["BLOODQL_UPDATES"])
         server.shutdown()
     return 1 if failed else 0
 

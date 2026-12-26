@@ -10502,6 +10502,50 @@ def going_through_pages(display, mouse, system, env):
         confirm("VIM-32", "The app is still there", run.alive())
 
 
+def without_rows(display, mouse, system, env):
+    """Every key of the table is pressed where there is no row, with Vim keys and without."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    file = os.path.join(home, "bare.db")
+    with sqlite3.connect(file) as db:
+        db.execute("create table bare (id integer primary key, status text)")
+    db.close()
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "bare"\nname = "bare"\nengine = "sqlite"\nlabel = "local"\nfile = "{file}"\n')
+
+    def press(*what):
+        subprocess.run(["wtype", "-s", "100", "-d", "15", *what, "-s", "60"], env=display.env, check=True)
+
+    for vim in (True, False):
+        with open(os.path.join(home, "settings.toml"), "w") as f:
+            f.write(f'vim = {"true" if vim else "false"}\n')
+        with Run(display, "--empty") as run:
+            time.sleep(0.8)
+            mouse.click(860, 525)
+            time.sleep(1.2)
+            ended = ""
+            keys = ["dd", "yy", "3dd", "5yy", "x", "u", "yiw", "gg", "G", "9G", "$", "0", "w", "b", "j", "k", "vjd", "Vy", "vd", "zz", "zt", "zb", "H", "M", "L", "gs", "gd", "K", "i", "cc", "s"] if vim else []
+            for one in keys:
+                press("--", one)
+                press("-k", "Escape")
+                if not run.alive():
+                    ended = one
+                    break
+            for one in ("Delete", "BackSpace", "F2", "Return", "Up", "Down", "Left", "Right", "Home", "End", "Prior", "Next", "Tab", "Escape"):
+                if ended:
+                    break
+                press("-k", one)
+                if not run.alive():
+                    ended = one
+            for one in ("a", "c", "x", "d", "End", "Home", "Up", "Down"):
+                if ended:
+                    break
+                press("-M", "ctrl", "-k", one, "-m", "ctrl")
+                if not run.alive():
+                    ended = "Ctrl " + one
+            confirm("VIM-34", f"No key ends the app in a table without rows, {'with Vim keys' if vim else 'without Vim keys'}", not ended, ended)
+
+
 def from_cell_and_mistakes(display, mouse, system, env):
     """The right-click menu of a cell looks for its value everywhere, and Vim keys walk through mistakes."""
     import sqlite3
@@ -11454,6 +11498,7 @@ def main():
         (None, server_care),
         (None, marks_in_a_large_diagram),
         (None, going_through_pages),
+        (None, without_rows),
         (None, from_cell_and_mistakes),
         (None, reading_the_help),
         (None, opening_from_a_terminal),

@@ -452,3 +452,33 @@ test "MSSQL-16 Row limits and an idle disconnect" {
         bloodql.db.Engines.free(again.handle)
     } }
 }
+
+test "MSSQL-18 text in every old alphabet reads as SQL Server itself reads it" {
+    provide { std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        for name in ["Latin1_General_CI_AS", "SQL_Latin1_General_CP1_CI_AS", "SQL_Latin1_General_CP437_CI_AS", "SQL_Latin1_General_CP850_CI_AS", "Thai_CI_AS", "Polish_CI_AS", "Czech_100_CI_AS", "Cyrillic_General_CI_AS", "SQL_Latin1_General_CP1251_CI_AS", "Ukrainian_100_CI_AS", "Greek_CI_AS", "Turkish_CI_AS", "Hebrew_CI_AS", "Arabic_CI_AS", "Lithuanian_CI_AS", "Vietnamese_CI_AS", "Japanese_CI_AS", "Japanese_XJIS_100_CI_AS", "Chinese_PRC_CI_AS", "Korean_Wansung_CI_AS", "Chinese_Taiwan_Stroke_CI_AS"] {
+            // Every byte alone, and every pair that is a letter there, between two plain ones.
+            let work = bloodql.db.Statement.of("declare @t table (b varbinary(4), c varchar(4) collate $name);
+                with n as (select top 256 row_number() over (order by object_id) - 1 v from sys.all_objects)
+                insert @t select cast(0x61 as binary(1)) + cast(v as binary(1)) + cast(0x7A as binary(1)), cast(0x61 as binary(1)) + cast(v as binary(1)) + cast(0x7A as binary(1)) from n where v between 1 and 127
+                union all select cast(0x61 as binary(1)) + cast(v as binary(1)), cast(0x61 as binary(1)) + cast(v as binary(1)) from n where v > 127
+                union all select cast(0x61 as binary(1)) + cast(a.v as binary(1)) + cast(b.v as binary(1)), cast(0x61 as binary(1)) + cast(a.v as binary(1)) + cast(b.v as binary(1)) from n a cross join n b where a.v > 128 and b.v between 64 and 254;
+                select c, convert(nvarchar(4), c), convert(varchar(10), b, 2) from @t where charindex(nchar(65533), convert(nvarchar(4), c) collate Latin1_General_BIN) = 0")
+            assert bloodql.db.run(s, 1, .Hand, 40_000, [work])
+            let reply = bloodql.db.wait_for(s, 1, 30_000)
+            assert "${reply.failure.message}" == "" && reply.rows > 200 && !reply.truncated
+            let wrong = 0u64
+            let first = ""
+            for i in 0..reply.rows {
+                let ours = bloodql.db.cell(reply.handle, i, 0) ?? ""
+                let theirs = bloodql.db.cell(reply.handle, i, 1) ?? ""
+                // Half a letter is a dot or a question mark there and says that something is missing here.
+                if ours != theirs && !(std.text.contains(ours, "\u{FFFD}") && (std.text.contains(theirs, "・") || std.text.contains(theirs, "?"))) { if wrong == 0 { first = "$ours $theirs ${bloodql.db.cell(reply.handle, i, 2) ?? ""}" }; wrong += 1 }
+            }
+            assert "$name $wrong of ${reply.rows} $first" == "$name 0 of ${reply.rows} "
+            bloodql.db.Engines.free(reply.handle)
+        }
+    } }
+}

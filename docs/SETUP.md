@@ -32,7 +32,7 @@ Use a login with only SELECT permission for read access. Some table and view scr
 
 Put `GO` on a line of its own to separate batches. A query can bind up to 2,098 values. BloodQL splits large imports into groups of up to 1,000 rows.
 
-BloodQL reads Unicode columns and treats `char`, `varchar` and `text` as UTF-8 or Windows-1252. For another code page, convert the column to `nvarchar(max)` in your query.
+BloodQL reads text in every collation SQL Server has, also the old ones such as Cyrillic, Greek or Japanese in `char` and `varchar`.
 
 ## Your old connections
 

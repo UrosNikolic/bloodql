@@ -235,14 +235,6 @@ static void decimal(Buf *text, const uint8_t *p, unsigned n, unsigned scale, boo
     }
 }
 
-static void western(Buf *out, const uint8_t *p, size_t n) {
-    static const uint16_t cp1252[] = {
-        0x20ac, 0x81, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8d, 0x017d, 0x8f,
-        0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x9d, 0x017e, 0x0178
-    };
-    for (size_t i = 0; i < n; i++) tds_codepoint(out, p[i] >= 0x80 && p[i] <= 0x9f ? cp1252[p[i] - 0x80] : p[i]);
-}
-
 // `days` counts from 0001-01-01. A year begins in March here, so that the day a leap year has more is its last one.
 static char *date_to(char *out, int64_t days) {
     if (days < 0 || days > 3652058) return NULL;
@@ -355,7 +347,7 @@ static bool display(const TdsColumn *c, const uint8_t *p, size_t n, Buf *text, b
             return true;
         case CHAR: case VARCHAR: case TEXT:
             if (c->collation[3] & 0x04) tds_add(text, p, n); // A UTF-8 collation on a narrow string
-            else western(text, p, n);
+            else codepage_text(text, codepage_of(c->collation), p, n);
             return true;
         case NCHAR: case NVARCHAR: case NTEXT: case XML: return tds_utf8(text, p, n);
         case BINARY: case VARBINARY: case IMAGE: case UDT:

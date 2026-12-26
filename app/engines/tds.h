@@ -63,3 +63,8 @@ bool tds_table_name(TdsRead *r);
 const char *tds_type_name(const TdsColumn *col);
 bool tds_value(TdsRead *r, const TdsColumn *col, Buf *bytes, bool *null, bool keep, bool *large);
 bool tds_display(const TdsColumn *col, const Buf *bytes, Buf *text, bool *raw);
+
+// The alphabet that a collation keeps its narrow text in.
+struct CodePage;
+const struct CodePage *codepage_of(const uint8_t collation[5]);
+void codepage_text(Buf *out, const struct CodePage *page, const uint8_t *p, size_t n);

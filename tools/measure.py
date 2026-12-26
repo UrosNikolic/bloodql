@@ -10151,8 +10151,8 @@ def narrow_window(display, mouse, system, env):
                 h.sees("Longest running", 6)
                 time.sleep(1.0)
                 board = h.words()
-                seen[wide] = (" loaded" in rows, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
-        confirm("LOOK-04", "A narrow window leaves out what does not fit, and a wide one shows it", seen[900][0] is False and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
+                seen[wide] = (re.search(r"1 to \d+ of 200 loaded", rows) is not None, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
+        confirm("LOOK-04", "What a narrow window shows is whole, as in a wide one", seen[900][0] and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
     finally:
         display.resize(1440, 900)
         h.end()

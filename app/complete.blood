@@ -321,6 +321,149 @@ priv fn sorted(move found: Vec<Found>, from: u64) -> Offer {
     out
 }
 
+/// What belongs at the caret of a filter.
+@derive(Eq)
+pub enum Need { Column, Sign, Null, List, Value, And, Join, Nothing }
+
+/// Where the caret of a filter stands. `column` is the one that the condition there asks about.
+pub struct Spot { pub from: u64, pub typed: str = "", pub need: Need = .Nothing, pub column: Option<u64> = .None, pub quoted: bool = false }
+
+/// Reads a filter up to the caret, from one condition to the next.
+pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.where.Column]) -> Spot {
+    let out = Spot { from: caret }
+    if caret > text.len() || in_comment(text, caret, kind) { return move out }
+    let before = words(text, kind)
+    // Only what comes before the caret says what belongs there.
+    while before.len() > 0 && before[before.len() - 1].from >= caret { let _ = before.pop() catch { _ => break } }
+    if before.len() > 0 {
+        let last = before[before.len() - 1].clone()
+        if last.to >= caret {
+            if last.part == .Number { return move out }
+            if last.part == .Text {
+                // A text that has its second quote is complete.
+                let shut = last.text.len() > 1 && last.text.byte(last.text.len() - 1) == '\''
+                if last.to > caret || shut { return move out }
+                out.quoted = true
+                out.from = last.from
+                out.typed = std.text.lower(last.text[1..last.text.len()])
+                let _ = before.pop() catch { _ => return move out }
+            } else if is_name(last) || last.part == .Keyword {
+                out.from = last.from
+                out.typed = std.text.lower(text[last.from..caret])
+                if last.part == .Name { out.typed = out.typed[1..out.typed.len()].clone() }
+                let _ = before.pop() catch { _ => return move out }
+            }
+        }
+    }
+    let need = Need.Column
+    let (pair, list) = (false, false)
+    let i = 0u64
+    while i < before.len() {
+        let w: view Word = before[i]
+        let word = std.text.lower(w.text)
+        i += 1
+        match need {
+            .Column => {
+                if w.text == "(" || word == "not" { continue }
+                // A query of its own is more than a filter knows about.
+                if word == "exists" || word == "select" || word == "case" { return Spot { from: caret } }
+                out.column = .None
+                if is_name(w) || w.part == .Keyword {
+                    let called = bare(w.text)
+                    for k in 0..columns.len { if out.column is .None && same(columns[k].name, called) { out.column = .Some(k) } }
+                    // Something is done with the column first, as in lower(name).
+                    if out.column is .None && i < before.len() && before[i].text == "(" { i += 1; continue }
+                }
+                need = .Sign
+            }
+            .Sign => {
+                if word == "is" { need = .Null } else if word == "in" { need = .List } else if word == "between" { need = .Value; pair = true } else if word == "like" || word == "ilike" || (w.part == .Plain && (w.text.byte(0) == '=' || w.text.byte(0) == '<' || w.text.byte(0) == '>' || w.text.byte(0) == '!' || w.text.byte(0) == '~')) { need = .Value } else if word == "and" || word == "or" { need = .Column }
+            }
+            .Null => if word != "not" { need = .Join }
+            .List => if w.text == "(" { need = .Value; list = true }
+            .Value => {
+                if w.part == .Plain && !is_name(w) && w.text != "(" { continue }
+                if w.text == "(" { return Spot { from: caret } }
+                need = if pair { .And } else { .Join }
+            }
+            .And => if word == "and" { need = .Value; pair = false }
+            _ => {
+                if w.text == "(" {
+                    let deep = 1u64
+                    while i < before.len() && deep > 0 { if before[i].text == "(" { deep += 1 }; if before[i].text == ")" { deep -= 1 }; i += 1 }
+                    if deep > 0 { return Spot { from: caret } }
+                } else if w.text == "," && list { need = .Value } else if w.text == ")" { list = false } else if word == "and" || word == "or" { need = .Column }
+            }
+        }
+    }
+    // Between two values of a list there is nothing to join.
+    if need == .Join && list { need = .Nothing }
+    if out.quoted && need != .Value { return Spot { from: caret } }
+    out.need = need
+    out
+}
+
+/// What fits at that place of a filter. `values` are the ones that are known of its column, as they are written in SQL and as they are shown.
+pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where.Column], values: [(str, str)], asked: bool) -> Offer {
+    let empty = Offer { from: at.from }
+    let found: Vec<Found> = []
+    // Nobody is interrupted before they have started, or after a condition that is complete.
+    if at.typed == "" && !asked {
+        if at.need == .Join || at.need == .And || (at.need == .Column && std.text.trim(text) == "") { return move empty }
+        if at.from > 0 && text.byte(at.from - 1) > ' ' && at.need != .Value && at.need != .Column { return move empty }
+    }
+    let which = match at.column { .Some(k) => bloodql.where.sense(kind, columns[k]), .None => bloodql.where.Sense.Other }
+    match at.need {
+        .Column => {
+            for c in columns { add(mut found, at.typed, 0, Item { name: c.name.clone(), text: written(kind, c.name), about: c.kind.clone() }) }
+            if at.typed != "" { add(mut found, at.typed, 3, Item { name: "not", text: "not", sort: .Keyword }) }
+        }
+        .Sign => {
+            let signs: Vec<(str, str)> = match which {
+                .Text => [("=", "is"), ("<>", "is not"), ("like", "looks like, with %")]
+                .Number => [("=", "is"), ("<>", "is not"), (">", "more than"), (">=", "at least"), ("<", "less than"), ("<=", "at most"), ("between", "from one to another")]
+                .Day | .Moment => [(">=", "from"), ("<", "before"), ("=", "is"), ("<>", "is not"), ("between", "from one to another")]
+                .Truth => [("= true", "yes"), ("= false", "no")]
+                .Sealed => []
+                .Other => [("=", "is"), ("<>", "is not")]
+            }
+            if which == .Text && (kind == .Postgres || kind == .ClickHouse) { signs.push(("ilike", "the same, in any case")) }
+            if which == .Text || which == .Number || which == .Other { signs.push(("in (", "one of several")) }
+            signs.push(("is null", "has no value"))
+            signs.push(("is not null", "has a value"))
+            for (sign, about) in signs { if at.typed == "" || std.text.starts_with(sign, at.typed) { add(mut found, "", 0, Item { name: sign.clone(), text: sign.clone(), about: about.clone(), sort: .Keyword }) } }
+        }
+        .Null => for word in ["null", "not null"] { if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) } }
+        .List => if at.typed == "" { add(mut found, "", 0, Item { name: "(", text: "(", sort: .Keyword }) }
+        .Value => {
+            for (sql, shown) in values { if std.text.starts_with(std.text.lower(shown), at.typed) { add(mut found, "", 0, Item { name: shown.clone(), text: sql.clone(), about: "in this table" }) } }
+            if !at.quoted {
+                let words: Vec<(str, str)> = match which {
+                    .Truth => [("true", "yes"), ("false", "no")]
+                    .Day | .Moment => match kind {
+                        .Sqlite => [("date('now')", "today"), ("date('now', '-7 days')", "a week ago"), ("date('now', '-1 month')", "a month ago")]
+                        .ClickHouse => [("today()", "today"), ("today() - 7", "a week ago"), ("now() - interval 1 month", "a month ago")]
+                        .MySql => [("curdate()", "today"), ("curdate() - interval 7 day", "a week ago"), ("curdate() - interval 1 month", "a month ago")]
+                        _ => [("current_date", "today"), ("current_date - 7", "a week ago"), ("now() - interval '1 month'", "a month ago")]
+                    }
+                    _ => []
+                }
+                for (sql, about) in words { if at.typed == "" || std.text.starts_with(sql, at.typed) || std.text.starts_with(about, at.typed) { add(mut found, "", 1, Item { name: sql.clone(), text: sql.clone(), about: about.clone(), sort: .Function }) } }
+            }
+        }
+        .And => add(mut found, at.typed, 0, Item { name: "and", text: "and", sort: .Keyword })
+        .Join => for word in ["and", "or"] { if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) } }
+        .Nothing => {}
+    }
+    let out = sorted(move found, at.from)
+    // Nothing to offer when the word is already complete.
+    if out.items.len() == 1 && at.typed != "" && std.text.lower(out.items[0].text) == at.typed { return move empty }
+    out
+}
+
+/// Whether something is still missing before the filter can be used.
+pub fn lacks(need: Need) -> bool { need == .Sign || need == .Null || need == .List || need == .Value || need == .And }
+
 priv fn field(name: str, kind: str, primary: bool) -> bloodql.diagram.Field { bloodql.diagram.Field { name: name.clone(), kind: kind.clone(), nullable: false, primary, unique: false, linked: false } }
 
 priv fn shop() -> (bloodql.diagram.Diagram, bloodql.catalog.Contents) {
@@ -410,4 +553,54 @@ test "SNIP-03 a snippet is offered by its short word, and never where only a col
 test "COMPLETE-06 a quoted name that is still being typed keeps all its letters" {
     assert bare("\"naïve\"") == "naïve" && bare("\"naï") == "naï" && bare("`ž") == "ž"
     assert bare("\"\"") == "" && bare("\"") == "\"" && bare("naï") == "naï"
+}
+
+/// The first things offered in a filter where the bar is.
+priv fn sieved(kind: bloodql.db.Kind, marked: str, asked: bool, most: u64) -> str {
+    let columns: Vec<bloodql.where.Column> = []
+    for (name, sort) in [("id", "bigint"), ("status", "text"), ("total", "numeric"), ("created_at", "timestamp"), ("paid", "boolean"), ("customer_id", "bigint"), ("Odd Name", "text")] { columns.push(bloodql.where.Column { name: name.clone(), kind: sort.clone() }) }
+    columns.push(bloodql.where.Column { name: "card", kind: "bytea", sealed: true })
+    let caret = std.text.find(marked, "|") catch { _ => marked.len() }
+    let text = "${marked[0..caret]}${if caret < marked.len() { marked[caret + 1..marked.len()] } else { "" }}"
+    let place = spot(kind, text, caret, columns)
+    let values: Vec<(str, str)> = if place.column == .Some(1) { [("'new'", "new"), ("'it''s paid'", "it's paid"), ("'paid'", "paid")] } else { [] }
+    let o = sieve(kind, text, place, columns, values, asked)
+    let names: Vec<str> = []
+    for i in 0..o.items.len() { if i < most { names.push(o.items[i].text.clone()) } }
+    std.text.join(names, ", ")
+}
+
+test "COMPLETE-07 a filter offers columns, then what can be asked about them, then values" {
+    assert sieved(.Postgres, "st|", false, 9) == "status, customer_id"
+    assert sieved(.Postgres, "cr|", false, 9) == "created_at"
+    assert sieved(.Postgres, "ci|", false, 9) == "customer_id"
+    assert sieved(.Postgres, "odd|", false, 9) == "\"Odd Name\""
+    assert sieved(.Postgres, "status |", false, 3) == "=, <>, like"
+    assert sieved(.MySql, "status |", false, 9) == "=, <>, like, in (, is null, is not null"
+    assert sieved(.Postgres, "total |", false, 4) == "=, <>, >, >="
+    assert sieved(.Postgres, "paid |", false, 9) == "= true, = false, is null, is not null"
+    assert sieved(.Postgres, "card |", false, 9) == "is null, is not null"
+    assert sieved(.Postgres, "status i|", false, 9) == "ilike, in (, is null, is not null"
+    assert sieved(.Postgres, "status is |", false, 9) == "null, not null"
+    assert sieved(.Postgres, "status = |", false, 9) == "'new', 'it''s paid', 'paid'"
+    assert sieved(.Postgres, "status = 'pa|", false, 9) == "'paid'"
+    assert sieved(.Postgres, "status = pa|", false, 9) == "'paid'"
+    assert sieved(.Postgres, "status in ('new', |", false, 9) == "'new', 'it''s paid', 'paid'"
+    assert sieved(.Sqlite, "created_at >= |", false, 1) == "date('now')"
+    assert sieved(.Postgres, "created_at >= to|", false, 9) == "current_date"
+}
+
+test "COMPLETE-08 a filter that is complete is left alone, and the next condition starts anew" {
+    for whole in ["|", "id > 100|", "id > 100 |", "status = 'paid'|", "status = 'paid' |", "status is null|", "status in ('new', 'paid')|", "total between 1 and 5|", "created_at > now()|", "created_at > now() |", "paid|", "exists (select 1 |", "id = 5 -- st|"] {
+        assert sieved(.Postgres, whole, false, 9) == ""
+    }
+    assert sieved(.Postgres, "|", true, 2) == "id, status"
+    assert sieved(.Postgres, "id > 100 |", true, 9) == "and, or"
+    assert sieved(.Postgres, "id > 100 a|", false, 9) == "and"
+    assert sieved(.Postgres, "id > 100 and st|", false, 9) == "status, customer_id"
+    assert sieved(.Postgres, "id > 100 and |", false, 2) == "id, status"
+    assert sieved(.Postgres, "(id > 100 or total < 5) and status = |", false, 1) == "'new'"
+    assert sieved(.Postgres, "total between 1 and 5 and st|", false, 9) == "status, customer_id"
+    assert sieved(.Postgres, "lower(status) = |", false, 1) == "'new'"
+    assert sieved(.Postgres, "st| and id > 5", false, 9) == "status, customer_id"
 }

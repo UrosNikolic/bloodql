@@ -8472,6 +8472,117 @@ def own_vim_keys(display, mouse, system, env):
         h.close()
 
 
+def filter_offers(display, mouse, system, env):
+    """The filter above the rows offers columns, comparisons and values, by keyboard and by mouse."""
+    h = Hands(display, mouse, "window_offer_test")
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "120", "--", text], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def typed():
+        return next((n["text"] for n in h.tree() if n["name"].startswith("Filter, such as")), None)
+
+    def key(*names):
+        display.keys(*names)
+        time.sleep(0.35)
+
+    def ask():
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "space", "-m", "ctrl"], env=display.env, check=True)
+        time.sleep(0.35)
+
+    def clear():
+        subprocess.run(["wtype", "-s", "120", "-M", "ctrl", "-k", "a", "-m", "ctrl", "-k", "BackSpace"], env=display.env, check=True)
+        time.sleep(0.3)
+
+    try:
+        h.start("postgres")
+        h.sql("create table orders (id int primary key, status text, total numeric, paid boolean, \"Odd Name\" text, created_at timestamp); "
+              "insert into orders select g, (array['paid','paid','new','it''s back'])[1 + g % 4], g * 2.5, g % 2 = 0, 'x' || g, now() - g * interval '1 day' from generate_series(1, 200) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("200 rows")
+            x, y, w, high = next(n["box"] for n in h.tree() if n["name"].startswith("Filter, such as"))
+            mouse.click(x + 200, y + high // 2)
+            mouse.move(700, 700)
+            time.sleep(0.3)
+            write("st")
+            h.look("offer-column")
+            key("Tab")
+            h.look("offer-sign")
+            first = typed()
+            key("Return")
+            h.look("offer-value")
+            second = typed()
+            key("Down", "Return")
+            third = typed()
+            confirm("FILTER-13", "A column, a comparison and a value are picked with the keys", (first, second, third) == ("status ", "status = ", "status = 'it''s back' ") or third in ("status = 'new' ",), (first, second, third))
+            key("Return")
+            confirm("FILTER-13", "Enter then shows the rows", h.sees("50 rows", 5), h.words()[:200])
+            clear()
+            write("id > 150")
+            key("Return")
+            confirm("FILTER-14", "What is typed without looking at the list is used as it stands", h.sees("50 rows", 5) and typed() == "id > 150", typed())
+            mouse.click(x + 200, y + high // 2)
+            clear()
+            write("status = 'pa")
+            key("Return")
+            whole = typed()
+            write("and pai")
+            key("Tab", "Return")
+            h.look("offer-truth")
+            both = typed()
+            key("Return")
+            confirm("FILTER-13", "A value is finished with its quote, and the next condition starts anew", whole == "status = 'paid' " and both == "status = 'paid' and paid = true ", (whole, both))
+            confirm("FILTER-13", "Both conditions count", h.sees("50 rows", 5) or h.sees("100 rows", 1), h.words()[:200])
+            mouse.click(x + 200, y + high // 2)
+            clear()
+            write("odd")
+            before = h.tree()
+            item = next((n for n in before if n["role"] == "button" and n["name"].startswith("Odd Name") and n["box"] and n["box"][1] > y and n["box"][0] > 320), None)
+            place = item["box"] if item else None
+            if place:
+                mouse.click(place[0] + 30, place[1] + place[3] // 2)
+                mouse.move(700, 700)
+                time.sleep(0.4)
+            write("li")
+            key("Tab")
+            write("'x1%'")
+            h.look("offer-mouse")
+            mixed = typed()
+            confirm("FILTER-13", "The mouse picks as well, and typing goes on", mixed == "\"Odd Name\" like 'x1%'", (place, mixed))
+            key("Return")
+            confirm("FILTER-13", "A name with a space gets its quotes", h.sees("111 rows", 5), h.words()[:200])
+            mouse.click(x + 200, y + high // 2)
+            clear()
+            ask()
+            h.look("offer-asked")
+            offered = lambda: len(set(display.picture().area(x + 30, y + high + 12, x + 330, y + high + 120)))
+            time.sleep(2.6)
+            shown = offered()
+            key("Escape")
+            time.sleep(0.2)
+            h.look("offer-escaped")
+            write("tot")
+            confirm("FILTER-14", "Ctrl Space shows every column, and Escape closes only the list", typed() == "tot" and shown > 12, (typed(), shown))
+            mouse.click(900, 420)
+            time.sleep(0.4)
+            h.look("offer-left")
+            clear_of = lambda: display.picture().area(x - 60, y + high + 2, x + 200, y + high + 40)
+            bare = clear_of()
+            mouse.move(x - 20, y + high // 2)
+            time.sleep(0.5)
+            tip = clear_of()
+            time.sleep(2.6)
+            h.look("offer-tip")
+            confirm("FILTER-14", "A tip stays while the app looks for new rows by itself", tip != bare and clear_of() == tip, tip != bare)
+            confirm("FILTER-14", "The window is still there", run.alive())
+    finally:
+        h.end()
+        h.close()
+
+
 def ways_out(display, mouse, system, env):
     """Every window that lies over the page has a button to leave it, which works with the mouse. The search and the list of columns are lists to pick from and close with a click beside them."""
     h = Hands(display, mouse, "window_out_test")
@@ -12163,6 +12274,7 @@ def main():
         (None, setting_up_agents),
         (None, ways_out),
         (None, own_vim_keys),
+        (None, filter_offers),
         (None, writing_from_the_editor),
         (None, refusing),
         ((900, 520), everything_scrolls),

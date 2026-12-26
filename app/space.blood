@@ -31,7 +31,8 @@ pub struct Place { pub name: str, pub bytes: Option<u64> = .None, pub here: bool
 
 /// Something about the whole server that is worth a line. `bad` when somebody should look at it.
 @derive(Eq)
-pub struct Word { pub text: str, pub bad: bool = false }
+/// Something to know. A change that is still going has the id that stops it.
+pub struct Word { pub text: str, pub bad: bool = false, pub stop: str = "" }
 
 pub struct Space {
     pub tables: Vec<Room> = []
@@ -80,7 +81,7 @@ union all select 'database', '', s.schema_name, coalesce(sum(t.data_length + t.i
         .ClickHouse => ["select 'table' as what, database, table, toString(sum(bytes_on_disk)), toString(sum(secondary_indices_compressed_bytes)), toString(sum(rows)), toString(count()), null, null, null from system.parts where active and database = currentDatabase() group by database, table
 union all select 'database', '', d.name, toString(sum(p.bytes_on_disk)), null, null, null, null, null, if(d.name = currentDatabase(), 'here', null) from system.databases d left join (select database, bytes_on_disk from system.parts where active) p on p.database = d.name where d.name not in ('system', 'INFORMATION_SCHEMA', 'information_schema') group by d.name
 union all select 'work', database, table, toString(total_size_bytes_compressed), null, null, toString(num_parts), toString(progress), toString(elapsed), if(is_mutation, 'Changing', 'Merging') from system.merges where database <> 'system'
-union all select 'change', database, table, null, null, null, toString(parts_to_do), null, null, latest_fail_reason from system.mutations where not is_done
+union all select 'change', database, table, mutation_id, null, null, toString(parts_to_do), null, null, latest_fail_reason from system.mutations where not is_done
 union all select 'behind', database, table, null, null, null, toString(queue_size), toString(absolute_delay), null, if(is_readonly, 'read only', null) from system.replicas
 union all select 'disk', '', name, toString(total_space), null, null, toString(free_space), null, null, null from system.disks"]
         .Sqlite => ["select 'table', '', m.tbl_name, sum(case when m.type = 'table' then d.pgsize else 0 end), sum(case when m.type = 'index' then d.pgsize else 0 end), null, null, null, null, null from sqlite_schema m join dbstat d on d.name = m.name and d.aggregate = 1 where (select page_count * page_size from pragma_page_count, pragma_page_size) < $LARGE_FILE group by m.tbl_name
@@ -116,6 +117,35 @@ priv fn lasting(seconds: u64) -> str {
 
 pub fn ago(seconds: u64) -> str { if seconds < 60 { "just now" } else { "${lasting(seconds)} ago" } }
 
+/// What a ClickHouse server says about a failure, without the parts that only help whoever works on the server itself.
+fn reason(text: str) -> str {
+    let out = text.clone()
+    if (try std.text.find(out, "DB::Exception: ")).ok() is .Some(at) { out = out[at + 15..out.len()].clone() }
+    for end in [": while executing", ": While executing", ": While processing", ": In scope ", ". In scope ", ". Note: ", " (version ", "\n"] {
+        if (try std.text.find(out, end)).ok() is .Some(at) { out = out[0..at].clone() }
+    }
+    std.text.trim(out).clone()
+}
+
+/// The statement that stops a change of ClickHouse by the id that `read` gave it. The parts it has done stay changed.
+pub fn stop_change(id: str) -> str {
+    let safe = std.text.replace(std.text.replace(id, "\\", "\\\\"), "'", "\\'")
+    "kill mutation where concat(database, '.', table, ' ', mutation_id) = '$safe'"
+}
+
+/// The changes that are still going, for whoever wants to stop one.
+pub const CHANGES: str = "select concat(database, '.', table, ' ', mutation_id), command, toString(parts_to_do), latest_fail_reason from system.mutations where not is_done"
+
+test "CH-03 a stuck change says why in one sentence, and its id cannot leave its quotes" {
+    let long = "Code: 6. DB::Exception: Cannot parse string 'n11' as UInt32: syntax error at begin of string. Note: there are toUInt32OrZero and more: while executing 'FUNCTION if(greater(id, 10))'. (CANNOT_PARSE_TEXT) (version 26.12.5.12 (official build))"
+    assert reason(long) == "Cannot parse string 'n11' as UInt32: syntax error at begin of string"
+    let all = read(.ClickHouse, [[.Some("change"), .Some("shop"), .Some("it's"), .Some("mutation_2.txt"), .None, .None, .Some("1"), .None, .None, .Some(long.clone())]])
+    assert all.words.len() == 1 && all.words[0].bad && all.words[0].stop == "shop.it's mutation_2.txt"
+    assert all.words[0].text == "A change of shop.it's still has 1 part to go and is stuck. Cannot parse string 'n11' as UInt32: syntax error at begin of string"
+    assert stop_change(all.words[0].stop) == "kill mutation where concat(database, '.', table, ' ', mutation_id) = 'shop.it\\'s mutation_2.txt'"
+    assert std.text.ends_with(stop_change("x\\' or 1 --"), "= 'x\\\\\\' or 1 --'")
+}
+
 pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
     let out = Space {}
     for r in rows {
@@ -147,7 +177,7 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
                 let part = (try std.num.parse_f64(r[7].clone() ?? "")).ok() ?? 0.0
                 out.words.push(Word { text: "$note ${e ?? 0} ${if (e ?? 0) == 1 { "part" } else { "parts" }} of $full, ${(part * 100.0).to_u64()}% done" })
             }
-            "change" => out.words.push(Word { text: "A change of $full still has ${e ?? 0} ${if (e ?? 0) == 1 { "part" } else { "parts" }} to go${if note == "" { "" } else { ". It failed with $note" }}", bad: note != "" })
+            "change" => out.words.push(Word { text: "A change of $full still has ${e ?? 0} ${if (e ?? 0) == 1 { "part" } else { "parts" }} to go${if note == "" { "" } else { " and is stuck. ${reason(note)}" }}", bad: note != "", stop: "$full ${r[3].clone() ?? ""}" })
             "disk" => {
                 let (all, free) = (a ?? 0, e ?? 0)
                 if all > 0 { out.words.push(Word { text: "${bloodql.server.size(free.to_f64())} of ${bloodql.server.size(all.to_f64())} is free on the disk${if name == "default" { "" } else { " $name" }}", bad: free < all / 10 }) }

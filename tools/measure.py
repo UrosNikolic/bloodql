@@ -13,6 +13,7 @@ import zlib
 import json
 import os
 import re
+import select
 import shutil
 import threading
 import sqlite3
@@ -7998,6 +7999,116 @@ def own_panels(display, mouse, system, env):
         confirm("PANEL-03", "Without the sidebar the name in the top bar switches the database", hidden == "false" and lines()["two"][3] == "false" and run.alive(), lines())
 
 
+def stuck_change(display, mouse, system, env):
+    """A change of rows in ClickHouse that cannot finish is seen on the Server page and stopped, by hand and by an agent."""
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import lab, reader
+
+    base = "window_stuck_test"
+
+    def sql(text):
+        return lab.clickhouse("ch26", "--multiquery", "--query", text, database="default").stdout.strip()
+
+    going = f"select count() from system.mutations where database = '{base}' and not is_done"
+    sql(f"""drop database if exists {base} sync; create database {base};
+        create table {base}.events (id UInt32, note String) engine = MergeTree order by id;
+        insert into {base}.events select number, 'n' || toString(number) from numbers(1000);""")
+    breaks = f"alter table {base}.events update note = toString(toUInt32(note)) where id > 10"
+    sql(breaks)
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(home, exist_ok=True)
+    tools = os.path.join(display.folder, "tools")
+    os.makedirs(tools)
+    with open(f"{tools}/secret-tool", "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+    os.chmod(f"{tools}/secret-tool", 0o755)
+    display.env["PATH"] = f"{tools}:{display.env['PATH']}"
+    with open(os.path.join(home, "connections.toml"), "w") as f:
+        f.write(f'[[connection]]\nid = "a"\nname = "Events"\nengine = "clickhouse"\nlabel = "local"\nchanges = "allow"\nagents = "ask"\nhost = "127.0.0.1"\nport = "56426"\ndatabase = "{base}"\nuser = "default"\nencryption = "off"\n')
+    with open(os.path.join(home, "settings.toml"), "w") as f:
+        f.write('updates = "off"\n')
+    ear = reader.Reader(display)
+
+    def tree():
+        got = ear.ask("tree")
+        return got if isinstance(got, list) else []
+
+    def words():
+        return " | ".join(n["name"] for n in tree() if n["name"])
+
+    def until(found, most=8.0):
+        end = time.time() + most
+        while time.time() < end:
+            if found():
+                return True
+            time.sleep(0.15)
+        return False
+
+    def press(name):
+        def once():
+            for n in tree():
+                if n["role"] == "button" and n["name"].startswith(name):
+                    ear.ask("press", n["key"])
+                    return True
+        done = until(once)
+        time.sleep(0.5)
+        return done
+
+    def look(name):
+        if os.environ.get("BLOODQL_PICTURES"):
+            subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"stuck-{name}.png")], env=display.env)
+
+    try:
+        until(lambda: sql(f"select count() from system.mutations where database = '{base}' and latest_fail_reason <> ''") == "1", 15)
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            press("Events")
+            press("Server")
+            press("Space")
+            said = until(lambda: "is stuck. Cannot parse string" in words())
+            look("seen")
+            confirm("CH-03", "A stuck change says how much is left and why", said and "1 part to go" in words(), words()[-500:])
+            press("Stop")
+            confirm("CH-03", "It asks once more before it stops", sql(going) == "1" and "Really stop" in words(), words()[-500:])
+            press("Really stop")
+            confirm("CH-03", "Then the change is gone, on the server and on the page", until(lambda: sql(going) == "0") and until(lambda: "is stuck" not in words()), words()[-500:])
+            look("stopped")
+            rows = sql(f"select count() from {base}.events where note like 'n%'")
+            confirm("CH-03", "Every row is still there as it was", rows == "1000" and run.alive(), rows)
+            # An agent does the same, and the person allows it in the window.
+            sql(breaks)
+            until(lambda: sql(f"select count() from system.mutations where database = '{base}' and not is_done and latest_fail_reason <> ''") == "1", 15)
+
+            def agent(tool, **more):
+                lines = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {"connection": "Events", "reason": "It cannot finish.", **more}}}]
+                p = subprocess.Popen([APP, "mcp"], env=display.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                p.stdin.write(json.dumps(lines[0]) + "\n")
+                p.stdin.flush()
+                return p
+
+            p = agent("get_sizes")
+            told = json.loads(p.stdout.readline())["result"]["content"][0]["text"]
+            p.stdin.close()
+            p.wait()
+            found = re.search(rf"stop_query with the id ({base}.+?) stops it", told)
+            confirm("CH-03", "An agent hears of it and how it is stopped", bool(found) and "Cannot parse string" in told, told[:400])
+            p = agent("stop_query", id=found.group(1) if found else "none none")
+            asked = until(lambda: "stop the change" in words(), 6)
+            look("agent")
+            before = sql(going)
+            # A yes right after it appears does not count.
+            time.sleep(0.8)
+            press("Allow once")
+            answered = asked and select.select([p.stdout], [], [], 10)[0]
+            answer = json.loads(p.stdout.readline())["result"]["content"][0]["text"] if answered else "no answer came"
+            p.stdin.close()
+            p.wait()
+            confirm("CH-03", "It stops once the person has allowed it", asked and before == "1" and "was stopped" in answer and until(lambda: sql(going) == "0"), answer)
+    finally:
+        ear.close() if hasattr(ear, "close") else None
+        sql(f"drop database if exists {base} sync")
+
+
 def server_care(display, mouse, system, env):
     """The Server page and the watching of a table, with controls found by their names."""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -9932,6 +10043,7 @@ def main():
         (None, marking_diagrams),
         (None, bar_over_tables),
         (None, no_keyring),
+        (None, stuck_change),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

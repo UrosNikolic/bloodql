@@ -53,7 +53,7 @@ A new command goes into the first table when it does something. The second table
 | `get_server_settings` | ServerWords ServerEvery |
 | `get_notifications` | Hear |
 
-| `get_activity` `stop_query` | ServerStop |
+| `get_activity` `stop_query` | ServerStop ChangeStop |
 | `list_themes` `save_theme` | AddTheme ThemeText Dye |
 | `get_help` | Help |
 | `get_settings` `change_setting` | Settings |

@@ -39,6 +39,11 @@ fn person_open(s: State) -> Option<bloodql.people.Person> {
     .None
 }
 
+priv fn person_called(s: State, key: str) -> bloodql.people.Person {
+    if s.server.people is .Some(all) { for p in all { if p.key() == key { return p.clone() } } }
+    bloodql.people.Person { name: key.clone() }
+}
+
 fn open_person(mut s: State, key: str) needs { bloodql.db.Engines } {
     s.server.rights = .None
     s.server.welcome = .None
@@ -59,7 +64,7 @@ priv fn ask_rights(mut s: State) needs { bloodql.db.Engines } {
 fn people_words(s: State) -> str {
     let .Some(all) = s.server.people else { return "" }
     let (users, groups) = (0u64, 0u64)
-    for p in all { if p.signs_in { users += 1 } else { groups += 1 } }
+    for p in all { if p.signs_in || p.user { users += 1 } else { groups += 1 } }
     "${how_many(users, "user", "users")}${if groups > 0 { " and ${how_many(groups, "role", "roles")}" } else { "" }}"
 }
 
@@ -79,7 +84,7 @@ priv fn people_list(s: State, all: [bloodql.people.Person], w: f32, h: f32, t: b
         let note: Vec<str> = []
         if p.admin { note.push("Administrator") }
         for one in p.groups { note.push("in $one") }
-        Entry { name: p.key(), note: std.text.join(note, ", "), cells: [if p.signs_in { "User" } else { "Role" }, match p.sessions { .Some(k) => if k == 0 { "" } else { "$k" }, .None => "" }, if p.until == "over" { "Over" } else { p.until.clone() }], red: if p.until == "over" { .Some(2) } else { .None }, on: p.key() == s.server.open, msg: .ServerPerson(p.key()) }
+        Entry { name: p.key(), note: std.text.join(note, ", "), cells: [p.sort(), match p.sessions { .Some(k) => if k == 0 { "" } else { "$k" }, .None => "" }, if p.until == "over" { "Over" } else { p.until.clone() }], red: if p.until == "over" { .Some(2) } else { .None }, on: p.key() == s.server.open, msg: .ServerPerson(p.key()) }
     }
 }
 
@@ -105,7 +110,7 @@ priv fn is_me(s: State, p: bloodql.people.Person) -> bool { match s.current { .S
 priv fn people_locked(s: State, p: bloodql.people.Person) -> Option<str> {
     let .Some(c) = s.current else { return .Some("Open a database first") }
     if c.access == .ReadOnly { return .Some("${read_only(c)}, so nobody's rights can change from here") }
-    if c.kind == .SqlServer { return .Some("Manage SQL Server logins and database roles in Queries") }
+    if p.fixed && c.kind == .SqlServer { return .Some("${p.name} comes with SQL Server and stays as it is") }
     if p.fixed { return .Some("${p.name} is written in a settings file of the server, and can only change there") }
     .None
 }
@@ -132,6 +137,13 @@ priv fn give(mut s: State, table: str, way: bloodql.people.Way) {
             .Wide => { tell(mut s, "This comes from a right on more than this ${if table == "" { "schema" } else { "table" }}, so it can only be taken away there"); return }
             .Through(role) => if role == "everybody" { tell(mut s, "Everybody has this right"); return } else { tell(mut s, "This comes from the role $role. Take ${p.name} out of it, or change the role"); return }
             .Here => right_change(mut s, who, name, bloodql.people.give(kind, who, schema, table, way, false), false)
+            .Denied(by) => {
+                // What is given at the same place takes the place of the denial.
+                let same = false
+                for r in rights { if r.denied && r.way == way && r.who == who && r.schema == schema && r.table == table { same = true } }
+                if !same || by != who { tell(mut s, "${if by == who { "This is denied to ${p.name} on more than this" } else if by == "everybody" { "This is denied to everybody" } else { "The role $by denies this" }}, and a denial wins over every right"); return }
+                right_change(mut s, who, name, bloodql.people.give(kind, who, schema, table, way, true), true)
+            }
             .No => {
                 // A right on a table does nothing in PostgreSQL for somebody who may not enter its schema.
                 if kind == .Postgres && !bloodql.people.enters(rights, p, schema) {
@@ -193,10 +205,10 @@ fn people_do(mut s: State, move what: PeopleDo, mut c: ui.Cmds<Msg>) needs { blo
         .Go => {
             let .Some(w) = s.server.welcome.clone() else { return }
             let name = std.text.trim(w.name).clone()
-            let problem = if w.of == "" && name == "" { "It needs a name" } else if w.password == "" && !w.group { "It needs a password" } else { "" }
+            let problem = if w.of == "" && name == "" { "It needs a name" } else if w.password == "" && !w.group && (kind != .SqlServer || w.of != "") { "It needs a password" } else { "" }
             if problem != "" { w.problem = move problem; s.server.welcome = .Some(move w); return }
             let secret = if w.group { "" } else { bloodql.people.sealed(kind, w.password) }
-            let work: Vec<str> = if w.of != "" { [bloodql.people.new_password(kind, w.of, secret)] } else { bloodql.people.create(kind, name, secret) }
+            let work: Vec<str> = if w.of != "" { [bloodql.people.new_password(kind, person_called(s, w.of), secret)] } else if kind == .SqlServer && !w.group && w.password == "" { [bloodql.people.admit(name)] } else { bloodql.people.create(kind, name, secret) }
             people_run(mut s, work, if w.of != "" { "${w.name} has a new password" } else { "$name is there now" }, if w.of != "" { w.of.clone() } else if kind == .MySql { "$name@%" } else { name })
         }
         .LetIn(on) => {
@@ -214,10 +226,17 @@ fn people_do(mut s: State, move what: PeopleDo, mut c: ui.Cmds<Msg>) needs { blo
 /// Letters that nobody mixes up, enough of them that nobody can guess.
 priv fn made_password() -> str needs { std.sys.Random } {
     let letters = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    let raw = std.sys.Random.bytes(64) catch { _ => return "" }
     let out = ""
-    // A letter from beyond the last whole round would come up more often than the others.
-    for b in raw { if b.to_u64() < 224 && out.len() < 24 { let i = b.to_u64() % letters.len(); out.push(letters[i..i + 1]) } }
+    // SQL Server asks for small and large letters and numbers, and about one in forty has no number.
+    for _i in 0..20 {
+        let raw = std.sys.Random.bytes(64) catch { _ => return "" }
+        out = ""
+        // A letter from beyond the last whole round would come up more often than the others.
+        for b in raw { if b.to_u64() < 224 && out.len() < 24 { let i = b.to_u64() % letters.len(); out.push(letters[i..i + 1]) } }
+        let (small, large, number) = (false, false, false)
+        for k in 0..out.len() { let b = out.byte(k); if b >= 'a' { small = true } else if b >= 'A' { large = true } else { number = true } }
+        if small && large && number { break }
+    }
     out
 }
 
@@ -259,7 +278,7 @@ fn people_gate(s: State, what: PeopleDo, msg: Msg) -> Gate {
         .Remove => {
             if people_locked(s, p) is .Some(why) { return .Refuse { why } }
             if is_me(s, p) { return .Refuse { why: "You are signed in as ${p.name} here, so somebody else has to delete it" } }
-            .Ask { proof: Proof { title: "Delete ${p.name}?", about: "Whatever signs in with this name stops working. It cannot be undone.", button: "Delete", name: if strict || c.label == .Production { p.name.clone() } else { "" }, then: msg.clone() } }
+            .Ask { proof: Proof { title: "Delete ${p.name}?", about: if kind_of(s) == .SqlServer && (p.signs_in || p.user) { "It can no longer open this database. Its login stays on the server." } else { "Whatever signs in with this name stops working. It cannot be undone." }, button: "Delete", name: if strict || c.label == .Production { p.name.clone() } else { "" }, then: msg.clone() } }
         }
         .LetIn(on) => if !on && is_me(s, p) { .Refuse { why: "You are signed in as ${p.name} here, and would keep yourself out" } } else if on || !(strict || c.label == .Production) || people_locked(s, p) is .Some(_) { .Pass } else { .Ask { proof: Proof { title: "Keep ${p.name} out?", about: "Whatever signs in with this name cannot do so any more. Sessions that are open go on.", button: "Keep out", name: if strict { c.name.clone() } else { "" }, then: msg.clone() } } }
         .Go => if strict { .Ask { proof: Proof { title: "Change ${c.name}?", about: "${p.name} gets a new password.", button: "Change it", name: c.name.clone(), then: msg.clone() } } } else { .Pass }
@@ -280,31 +299,31 @@ priv fn person_pane(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg
     v.scroll("person", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
         pane_top(mut v, t, who, narrow, .ServerPerson(who.clone()))
         let about: Vec<str> = []
-        if kind == .SqlServer { about.push("Shows explicit database grants. Denials and built-in role permissions can change effective access.") }
-        if p.fixed { about.push("Written in a settings file of the server, so it can only change there.") }
+        if p.fixed && kind == .SqlServer { about.push("It comes with SQL Server and stays as it is.") } else if p.fixed { about.push("Written in a settings file of the server, so it can only change there.") }
         if p.admin { about.push("An administrator, who may do everything.") }
         for one in p.powers { if !p.admin { about.push("$one.") } }
-        if !p.signs_in { about.push(if kind == .Postgres || kind == .ClickHouse || kind == .SqlServer { "A role. It cannot sign in, and users can have its rights." } else { "It cannot sign in." }) }
+        if !p.signs_in { about.push(if kind == .Postgres || kind == .ClickHouse || kind == .SqlServer && !p.user { "A role. It cannot sign in, and users can have its rights." } else { "It cannot sign in." }) }
         if p.until == "over" { about.push("The password is over.") } else if p.until != "" { about.push("The password ends on ${p.until}.") }
+        if s.server.rights is .Some(rights) { for r in rights { if r.denied && !p.admin { about.push("Some rights are denied to it, and a denial wins over every right."); break } } }
         if about.len() > 0 { prose(mut v, "about", std.text.join(about, " "), room, mid); v.spacer("about-gap", fixed(1.0), fixed(12.0)) }
-        if !p.fixed && kind != .SqlServer {
+        if !p.fixed {
             v.row("do", ui.Box { h: fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
-                if p.signs_in || kind == .Postgres { button(mut v, t, "password", "New password", false, .People(.Password)) }
-                if kind != .ClickHouse { button(mut v, t, "let", if p.signs_in { "Keep out" } else { "Let in" }, false, .People(.LetIn(!p.signs_in))) }
+                if (if kind == .SqlServer { p.login is .Some(_) } else { p.signs_in || kind == .Postgres }) { button(mut v, t, "password", "New password", false, .People(.Password)) }
+                if kind != .ClickHouse && (kind != .SqlServer || p.signs_in || p.user) { button(mut v, t, "let", if p.signs_in { "Keep out" } else { "Let in" }, false, .People(.LetIn(!p.signs_in))) }
                 button(mut v, t, "remove", "Delete", false, .People(.Remove))
             }
             v.spacer("do-gap", fixed(1.0), fixed(14.0))
         }
         v.row("groups-head", ui.Box { h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
             v.text("t", "Roles", strong)
-            if kind != .SqlServer && !p.fixed && roles_left(s, p).len() > 0 { v.row("add", ui.Box { w: .Hug, h: fixed(30.0), align: .Center }) { mut v => chooser(mut v, t, "role", "", "Add a role", .PersonRole) } }
+            if !p.fixed && roles_left(s, p).len() > 0 { v.row("add", ui.Box { w: .Hug, h: fixed(30.0), align: .Center }) { mut v => chooser(mut v, t, "role", "", "Add a role", .PersonRole) } }
         }
         let n = 0u64
         for one in p.groups {
             let gone = right_waits(s, who, "have the rights of $one") is .Some(_)
             v.row_at("group", n, ui.Box { h: fixed(30.0), align: .Center, justify: .SpaceBetween }) { mut v =>
                 v.text("t", if gone { "$one, taken away with the next save" } else { one.clone() }, if gone { dim } else { mid })
-                if !p.fixed && kind != .SqlServer { word_button(mut v, t, "leave", if gone { "Keep" } else { "Remove" }, .People(.Leave(one.clone()))) }
+                if !p.fixed { word_button(mut v, t, "leave", if gone { "Keep" } else { "Remove" }, .People(.Leave(one.clone()))) }
             }
             n += 1
         }
@@ -332,7 +351,7 @@ fn roles_left(s: State, p: bloodql.people.Person) -> Vec<str> {
     let .Some(all) = s.server.people else { return out }
     for one in all {
         // MySQL has no mark for a role, and a user can stand in for one there and in PostgreSQL.
-        if one.signs_in || one.key() == p.key() || std.Vec.contains(p.groups, one.key()) { continue }
+        if one.signs_in || one.user || one.key() == p.key() || std.Vec.contains(p.groups, one.key()) { continue }
         if right_waits(s, p.key(), "have the rights of ${one.key()}") is .None { out.push(one.key()) }
     }
     out
@@ -375,7 +394,7 @@ priv fn person_rights(s: State, p: bloodql.people.Person, room: f32, t: bloodql.
             for i in 0..4 {
                 let way = bloodql.people.WAYS[i]
                 let has = bloodql.people.holds(kind, rights, p, schema, table, way)
-                let state: u64 = match right_waits(s, p.key(), right_name(way, schema, table)) { .Some(on) => if on { 2 } else { 0 }, .None => match has { .No => 0, .Here | .Owner | .Admin => 2, _ => 1 } }
+                let state: u64 = match right_waits(s, p.key(), right_name(way, schema, table)) { .Some(on) => if on { 2 } else { 0 }, .None => match has { .No => 0, .Denied(_) => 3, .Here | .Owner | .Admin => 2, _ => 1 } }
                 v.row_at("tick", i, ui.Box { w: fixed(52.0), h: .Fill, align: .Center, justify: .Center }) { mut v => tick_box(mut v, t, "${way.name()} ${if table == "" { "every table" } else { table.clone() }}", state, .People(.Give(table.clone(), way))) }
             }
         }
@@ -403,7 +422,7 @@ priv fn welcome_form(s: State, f: Welcome, w: f32, narrow: bool, t: bloodql.them
         }
         if !f.group {
             v.row("password", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
-                v.field("text", "Password", dots(f.password), ui.FieldSpec { h: fixed(32.0), style: typed_word }) { move text => .People(.Typed(move text)) }
+                v.field("text", if kind_of(s) == .SqlServer && f.of == "" { "Password, empty for a login that exists" } else { "Password" }, dots(f.password), ui.FieldSpec { h: fixed(32.0), style: typed_word }) { move text => .People(.Typed(move text)) }
                 v.named("Password")
                 v.on_key(.Enter, ui.Mods {}, .People(.Go))
                 v.on_key(.Escape, ui.Mods {}, .People(.Stop))

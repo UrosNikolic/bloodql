@@ -9693,6 +9693,26 @@ def server_care(display, mouse, system, env):
             time.sleep(0.8)
             sql("""select pg_notify('window_news', '{"id": 7}')""")
             first = sees('"id"', 4) or "id" in words()
+            sql("""select pg_notify('window_news', '{"id": 48211, "status": "paid", "items": [{"sku": "ETH-250", "bags": 2}, {"sku": "COL-1000", "bags": 1}], "note": "leave at the door"}')""")
+            sees("48211", 4)
+            at = [n for n in tree() if n["box"] and "48211" in n["name"]]
+            if at:
+                x, y, w, h = at[0]["box"]
+                mouse.click(x + 60, y + h // 2)
+            time.sleep(0.6)
+            look("news-json")
+            # Every value stands on a line of its own, down to the last one.
+            lines = {}
+            for n in tree():
+                if n["box"] and (n["name"] or n["text"]):
+                    lines.setdefault(round(n["box"][1]), []).append(n["text"] or n["name"])
+            alone = [y for y, said in lines.items() if any("leave at the door" in one and "48211" not in one for one in said)]
+            bags = [y for y, said in lines.items() if any('"bags"' in one and "48211" not in one for one in said)]
+            laid = len(alone) == 1 and len(bags) == 2 and alone[0] > max(bags)
+            shown = sees("Sent by session", 1)
+            key("Escape")
+            time.sleep(0.5)
+            confirm("NEWS-02", "JSON is laid out to its end when it is open, and Escape closes it", laid and shown and "Sent by session" not in words(), str((alone, bags, shown)))
             press("Costliest")
             sql("select pg_notify('window_news', 'while away')")
             time.sleep(0.5)

@@ -1,0 +1,320 @@
+/// The plans of SQL Server. They come as XML, where every step holds the steps it takes its rows from.
+namespace bloodql.explain
+
+/// An index the server itself would have liked to have for the statement.
+pub struct Wanted { pub path: str = "", pub columns: Vec<str> = [], pub beside: Vec<str> = [], pub impact: f64 = 0.0 }
+
+/// One element of the XML that is open, with the step it belongs to.
+priv struct Tag { name: str, step: Option<u64> }
+
+/// A place in the text where an element begins or ends.
+priv struct Mark { name: str, inside: str, shuts: bool, alone: bool, to: u64 }
+
+/// The next element from here on. The server writes no comments and no text between them.
+priv fn next_mark(text: str, at: u64) -> Option<Mark> {
+    let i = at
+    while i < text.len() && text.byte(i) != '<' { i += 1 }
+    if i + 1 >= text.len() { return .None }
+    let shuts = text.byte(i + 1) == '/'
+    let from = if shuts { i + 2 } else { i + 1 }
+    let name = from
+    while name < text.len() && text.byte(name) != ' ' && text.byte(name) != '>' && text.byte(name) != '/' { name += 1 }
+    let end = name
+    let quote = 0u8
+    while end < text.len() && (quote != 0 || text.byte(end) != '>') {
+        let b = text.byte(end)
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '"' || b == '\'' { quote = b }
+        end += 1
+    }
+    if end >= text.len() { return .None }
+    let alone = text.byte(end - 1) == '/'
+    .Some(Mark { name: text[from..name].clone(), inside: text[name..end].clone(), shuts, alone, to: end + 1 })
+}
+
+/// The value of an attribute, or an empty text.
+priv fn said_by(m: Mark, name: str) -> str {
+    let word = " $name=\""
+    let from = (std.text.find(m.inside, word) catch { _ => return "" }) + word.len()
+    let to = std.text.find_from(m.inside, "\"", from) catch { _ => return "" }
+    let out = m.inside[from..to].clone()
+    if !std.text.contains(out, "&") { return out }
+    for (code, letter) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#10;", "\n"), ("&#xa;", "\n"), ("&#xd;", ""), ("&#x9;", " "), ("&amp;", "&")] { out = std.text.replace(out, code, letter) }
+    out
+}
+
+priv fn count_by(m: Mark, name: str) -> Option<f64> { (try std.num.parse_f64(said_by(m, name))).ok() }
+
+/// `[shop].[dbo].[orders].[id] as [o].[id]=(5)` as a person would write it, which is `o.id=(5)`.
+priv fn plainly(text: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\'' {
+            let p = bloodql.editor.rough(text, i, .SqlServer)
+            out.push(text[i..p.to])
+            i = p.to
+            continue
+        }
+        if b == '=' || b == '<' || b == '>' {
+            let to = i + 1
+            while to < text.len() && (text.byte(to) == '=' || text.byte(to) == '>') { to += 1 }
+            out.push(" ${text[i..to]} ")
+            i = to
+            continue
+        }
+        if b != '[' { let to = i + 1; while to < text.len() && !is_turn(text.byte(to)) { to += 1 }; out.push(text[i..to]); i = to; continue }
+        let (parts, to) = path_in(text, i)
+        i = to
+        // The name the statement gave the table follows the long one.
+        if parts.len() > 1 && i + 5 < text.len() && text[i..i + 5] == " as [" {
+            let (own, end) = path_in(text, i + 4)
+            parts = own.clone()
+            i = end
+        }
+        let from = if parts.len() > 2 { parts.len() - 2 } else { 0u64 }
+        for k in from..parts.len() { if k > from { out.push(".") }; out.push(if std.text.starts_with(parts[k], "@") { parts[k].clone() } else { bloodql.complete.written(.SqlServer, parts[k]) }) }
+    }
+    unturned(out)
+}
+
+priv fn is_turn(b: u8) -> bool { b == '[' || b == '\'' || b == '=' || b == '<' || b == '>' }
+
+/// What the server turns into another type on its own is said without that, since nobody wrote it.
+priv fn unturned(text: str) -> str {
+    let word = "CONVERT_IMPLICIT("
+    let out = text.clone()
+    while (try std.text.find(out, word)).ok() is .Some(at) {
+        let open = at + word.len() - 1
+        let end = closes(out, open)
+        if end >= out.len() { break }
+        let inner = out[open + 1..end].clone()
+        let cuts = outside(inner, ",")
+        if cuts.len() < 2 { break }
+        out = "${out[0..at]}${inner[cuts[0] + 1..cuts[cuts.len() - 1]]}${out[end + 1..out.len()]}"
+    }
+    out
+}
+
+/// Names in brackets with dots between them, from here on.
+priv fn path_in(text: str, at: u64) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let i = at
+    loop {
+        let p = bloodql.editor.rough(text, i, .SqlServer)
+        out.push(bloodql.ddl.plain(text[p.from..p.to].clone()))
+        i = p.to
+        if i + 1 < text.len() && text.byte(i) == '.' && text.byte(i + 1) == '[' { i += 1 } else { break }
+    }
+    (move out, i)
+}
+
+priv fn unbracketed(text: str) -> str { if text == "" { "" } else { bloodql.ddl.plain(text) } }
+
+/// A column as a step names it.
+priv fn column_by(m: Mark) -> str {
+    let (alias, table, column) = (unbracketed(said_by(m, "Alias")), unbracketed(said_by(m, "Table")), unbracketed(said_by(m, "Column")))
+    let from = if alias != "" { alias } else { table }
+    // What the server works out on its own has a name that means nothing to anybody.
+    if from == "" { "" } else { "${bloodql.complete.written(.SqlServer, from)}.${bloodql.complete.written(.SqlServer, column)}" }
+}
+
+priv fn add_note(mut s: Step, name: str, said: str) {
+    if said == "" { return }
+    for i in 0..s.notes.len() { if s.notes[i].0 == name { if s.notes[i].1 != said { s.notes[i].1 = "${s.notes[i].1}, $said" }; return } }
+    s.notes.push((name.clone(), said.clone()))
+}
+
+/// What the workers of one step counted, put together when the step ends.
+priv struct Counted { rows: f64 = 0.0, runs: f64 = 0.0, ms: f64 = 0.0, read: f64 = 0.0, pages: f64 = 0.0, from_disk: f64 = 0.0, batch: bool = false, any: bool = false }
+
+priv fn sqlserver(mut p: Plan, text: str) {
+    let open: Vec<Tag> = []
+    let counts: Vec<Counted> = []
+    let depth = 0u64
+    let i = 0u64
+    let elapsed: Option<f64> = .None
+    let keys = ""
+    let usage = ""
+    let trail = ""
+    while next_mark(text, i) is .Some(m) {
+        i = m.to
+        if m.shuts {
+            if open.len() > 0 { let _ = (try open.pop()).ok() }
+            if m.name == "RelOp" && depth > 0 { depth -= 1 }
+            continue
+        }
+        let inside = if open.len() > 0 { open[open.len() - 1].name.clone() } else { "" }
+        let at: Option<u64> = if open.len() > 0 { open[open.len() - 1].step } else { .None }
+        let mine = at
+        if m.name == "StmtSimple" || m.name == "StmtCond" || m.name == "StmtCursor" {
+            if said_by(m, "StatementOptmEarlyAbortReason") == "TimeOut" { trail = "The server stopped looking for a better way" }
+        } else if m.name == "QueryPlan" {
+            if count_by(m, "CompileTime") is .Some(ms) { p.planning = .Some((p.planning ?? 0.0) + ms) }
+        } else if m.name == "QueryTimeStats" {
+            if count_by(m, "ElapsedTime") is .Some(ms) { elapsed = .Some((elapsed ?? 0.0) + ms) }
+        } else if m.name == "Wait" {
+            if count_by(m, "WaitTimeMs") is .Some(ms) { if ms >= 1.0 { p.waits.push((said_by(m, "WaitType"), ms)) } }
+        } else if m.name == "MissingIndexGroup" {
+            p.wanted.push(Wanted { impact: count_by(m, "Impact") ?? 0.0 })
+        } else if m.name == "MissingIndex" && p.wanted.len() > 0 {
+            let k = p.wanted.len() - 1
+            p.wanted[k].path = "${bloodql.complete.written(.SqlServer, unbracketed(said_by(m, "Schema")))}.${bloodql.complete.written(.SqlServer, unbracketed(said_by(m, "Table")))}"
+        } else if m.name == "ColumnGroup" {
+            usage = said_by(m, "Usage")
+        } else if m.name == "Column" && inside == "ColumnGroup" && p.wanted.len() > 0 {
+            let k = p.wanted.len() - 1
+            let name = unbracketed(said_by(m, "Name"))
+            if usage == "INCLUDE" { p.wanted[k].beside.push(move name) } else { p.wanted[k].columns.push(move name) }
+        } else if m.name == "RelOp" {
+            let (physical, logical) = (said_by(m, "PhysicalOp"), said_by(m, "LogicalOp"))
+            // The two only differ when the second one says more, such as what kind of join it is.
+            let name = if logical == "TopN Sort" { "Top N Sort" } else if logical == physical || physical == "Parallelism" { logical.clone() } else if std.text.contains(logical, "Join") || std.text.contains(logical, "Semi") || std.text.contains(logical, "Aggregate") { "$physical, ${std.text.lower(logical)}" } else { physical.clone() }
+            if said_by(m, "Parallel") == "1" && physical != "Parallelism" { name = "Parallel $name" }
+            let again = 1.0 + (count_by(m, "EstimateRebinds") ?? 0.0) + (count_by(m, "EstimateRewinds") ?? 0.0)
+            let s = Step { depth, name, cost: count_by(m, "EstimatedTotalSubtreeCost"), guess: .Some((count_by(m, "EstimateRows") ?? 0.0) * again), loops: again }
+            p.steps.push(move s)
+            counts.push(Counted {})
+            mine = .Some(p.steps.len() - 1)
+            depth += 1
+        } else if at is .Some(k) {
+            if m.name == "RunTimeCountersPerThread" {
+                counts[k].any = true
+                counts[k].rows += count_by(m, "ActualRows") ?? 0.0
+                counts[k].runs += count_by(m, "ActualExecutions") ?? 0.0
+                counts[k].ms = std.f64.max(counts[k].ms, count_by(m, "ActualElapsedms") ?? 0.0)
+                counts[k].read += count_by(m, "ActualRowsRead") ?? 0.0
+                counts[k].pages += count_by(m, "ActualLogicalReads") ?? 0.0
+                counts[k].from_disk += (count_by(m, "ActualPhysicalReads") ?? 0.0) + (count_by(m, "ActualReadAheads") ?? 0.0)
+                if said_by(m, "ActualExecutionMode") == "Batch" { counts[k].batch = true }
+            } else if m.name == "Object" && p.steps[k].about == "" {
+                let (table, alias, index) = (unbracketed(said_by(m, "Table")), unbracketed(said_by(m, "Alias")), unbracketed(said_by(m, "Index")))
+                p.steps[k].about = "$table${if alias != "" && alias != table { " $alias" } else { "" }}${if index != "" { " using $index" } else { "" }}"
+            } else if m.name == "IndexScan" {
+                if said_by(m, "Lookup") == "1" { p.steps[k].name = std.text.replace(p.steps[k].name, "Clustered Index Seek", "Key Lookup") }
+                if said_by(m, "ForcedIndex") == "1" { add_note(mut p.steps[k], "Index", "chosen by the statement") }
+            } else if m.name == "ScalarOperator" && inside == "Predicate" {
+                add_note(mut p.steps[k], "Filter", plainly(said_by(m, "ScalarString")))
+            } else if m.name == "ScalarOperator" && inside == "RangeExpressions" {
+                add_note(mut p.steps[k], "Seeks", "${if keys == "" { "" } else { "$keys${sign_of(usage)}" }}${plainly(said_by(m, "ScalarString"))}")
+                keys = ""
+            } else if m.name == "ScalarOperator" && (inside == "ProbeResidual" || inside == "Residual") {
+                add_note(mut p.steps[k], "Joined where", plainly(said_by(m, "ScalarString")))
+            } else if m.name == "ScalarOperator" && inside == "TopExpression" {
+                add_note(mut p.steps[k], "Rows", plainly(said_by(m, "ScalarString")))
+            } else if m.name == "Prefix" || m.name == "StartRange" || m.name == "EndRange" {
+                usage = said_by(m, "ScanType")
+                keys = ""
+            } else if m.name == "ColumnReference" {
+                let column = column_by(m)
+                if inside == "RangeColumns" { if column != "" { keys = if keys == "" { column } else { "$keys, $column" } } }
+                else if inside == "OrderByColumn" { add_note(mut p.steps[k], "Sorted by", column) }
+                else if inside == "GroupBy" || inside == "HashKeysBuild" && std.text.contains(p.steps[k].name, "ggregate") { add_note(mut p.steps[k], "Grouped by", column) }
+                else if inside == "HashKeysProbe" || inside == "OuterSideJoinColumns" { add_note(mut p.steps[k], "Joined on", column) }
+                else if inside == "ColumnsWithNoStatistics" { add_note(mut p.steps[k], "No statistics on", column) }
+            } else if m.name == "OrderByColumn" {
+                usage = ""
+                if said_by(m, "Ascending") == "0" { usage = "desc" }
+            } else if m.name == "SpillToTempDb" || m.name == "SortSpillDetails" || m.name == "HashSpillDetails" || m.name == "ExchangeSpillDetails" {
+                let pages = count_by(m, "WritesToTempDb") ?? 0.0
+                add_note(mut p.steps[k], "Did not fit in memory", if pages > 0.0 { "${many(pages * 8.0)} kB written to disk" } else { "written to disk" })
+            } else if m.name == "Warnings" {
+                if said_by(m, "NoJoinPredicate") == "1" || said_by(m, "NoJoinPredicate") == "true" { add_note(mut p.steps[k], "Warning", "joins every row with every other one") }
+            } else if m.name == "MemoryFractions" { usage = "" }
+        } else if m.name == "PlanAffectingConvert" {
+            let how = said_by(m, "Expression")
+            if said_by(m, "ConvertIssue") == "Seek Plan" { p.converts.push(plainly(how)) }
+        }
+        if m.name == "ColumnReference" && inside == "OrderByColumn" && usage == "desc" {
+            if at is .Some(k) { let n = p.steps[k].notes.len(); if n > 0 { if p.steps[k].notes[n - 1].0 == "Sorted by" { p.steps[k].notes[n - 1].1 = "${p.steps[k].notes[n - 1].1} desc" } } }
+        }
+        if !m.alone { open.push(Tag { name: m.name.clone(), step: mine }) } else if m.name == "RelOp" { depth -= 1 }
+    }
+    for k in 0..p.steps.len() { if counts[k].any { p.measured = true } }
+    if !p.measured { finish_notes(mut p, trail); return }
+    p.total = elapsed
+    for k in 0..p.steps.len() { counted_in(mut p.steps[k], counts[k]) }
+    // A step in batches only knows its own time, while the others know that of everything below them.
+    let k = p.steps.len()
+    while k > 0 {
+        k -= 1
+        let below = 0.0f64
+        let n = k + 1
+        while n < p.steps.len() && p.steps[n].depth > p.steps[k].depth { if p.steps[n].depth == p.steps[k].depth + 1 { below = std.f64.max(below, p.steps[n].ms ?? 0.0) }; n += 1 }
+        if counts[k].batch { p.steps[k].ms = .Some((p.steps[k].ms ?? 0.0) + below) }
+    }
+    if p.total is .None && p.steps.len() > 0 { p.total = p.steps[0].ms }
+    finish_notes(mut p, trail)
+}
+
+priv fn finish_notes(mut p: Plan, trail: str) {
+    if p.steps.len() == 0 { return }
+    if p.waits.len() > 0 {
+        let all: Vec<str> = []
+        for (what, ms) in p.waits { if all.len() < 3 { all.push("$what ${bloodql.ms_text(ms)}") } }
+        p.steps[0].notes.push(("Waited for", std.text.join(all, ", ")))
+    }
+    if trail != "" { p.steps[0].notes.push((trail.clone(), "")) }
+}
+
+priv fn counted_in(mut s: Step, c: Counted) {
+    if !c.any { return }
+    // Next to a nested loop every run counts. Otherwise it is one run that several workers share.
+    s.loops = if c.runs == 0.0 { 0.0 } else if s.loops > 1.0 { c.runs } else { 1.0 }
+    s.rows = .Some(c.rows)
+    s.ms = .Some(c.ms)
+    if c.runs == 0.0 { s.notes.push(("Never ran", "")) }
+    if c.read > c.rows { s.notes.push(("Rows read", bloodql.data.grouped(c.read.to_u64()))) }
+    if c.pages > 0.0 { s.notes.push(("Read from memory", "${many(c.pages * 8.0)} kB")) }
+    if c.from_disk > 0.0 { s.notes.push(("Read from disk", "${many(c.from_disk * 8.0)} kB")) }
+}
+
+priv fn sign_of(how: str) -> str { match how { "EQ" => " = ", "GT" => " > ", "GE" => " >= ", "LT" => " < ", "LE" => " <= ", "NE" => " <> ", _ => " " } }
+
+/// The index the server asks for, as a statement.
+priv fn wanted_sql(one: Wanted) -> str {
+    let sql = make_index(.SqlServer, one.path, one.columns)
+    if one.beside.len() == 0 { return sql }
+    let inside: Vec<str> = []
+    for c in one.beside { inside.push(bloodql.complete.written(.SqlServer, c)) }
+    "$sql include (${std.text.join(inside, ", ")})"
+}
+
+priv fn rows_read(s: Step) -> f64 { (try std.num.parse_f64(std.text.replace(note(s, "rows read"), ",", ""))).ok() ?? 0.0 }
+
+priv fn sqlserver_findings(mut w: Work, p: Plan) {
+    for one in p.wanted {
+        if one.columns.len() == 0 || one.impact < 10.0 { continue }
+        let table = std.text.split(one.path, ".")
+        let last = bloodql.complete.bare(table[table.len() - 1], .SqlServer)
+        // It belongs to the step that reads the most of this table.
+        let step = 0u64
+        let most = -1.0f64
+        for i in 0..p.steps.len() { if std.text.split(p.steps[i].about, " ")[0] == last && p.steps[i].share > most { most = p.steps[i].share; step = i } }
+        let s: view Step = p.steps[step]
+        let read = rows_read(s)
+        let title = if p.measured && read > (s.rows ?? 0.0) { "Reads ${rows_text(read)} of $last to keep ${many(s.rows ?? 0.0)}" } else { "No index leads to the rows of $last" }
+        w.out.push(Finding { step, title, why: "SQL Server expects ${many(one.impact)} percent less work with an index it does not have.", help: "An index on ${listed(one.columns)}${if one.beside.len() > 0 { " that also holds ${listed(one.beside)}" } else { "" }} leads straight to them.", sql: wanted_sql(one), part: std.f64.max(most, one.impact / 200.0) })
+    }
+    for one in p.converts {
+        w.out.push(Finding { whole: true, step: 0, title: "A value has another type than its column", why: "The server turns every value of the column into that type before it compares, so it cannot use an index. $one", help: "Give the value the type of the column, such as varchar instead of nvarchar.", part: 0.5 })
+    }
+    for i in 0..p.steps.len() {
+        let s: view Step = p.steps[i]
+        if p.measured && s.loops > 0.0 {
+            // For a simple statement the server does not look for a missing index, so this is worked out here.
+            let known = false
+            for one in p.wanted { let path = std.text.split(one.path, "."); if bloodql.complete.bare(path[path.len() - 1], .SqlServer) == std.text.split(s.about, " ")[0] { known = true } }
+            let filter = note(s, "filter")
+            if !known && p.converts.len() == 0 && filter != "" && rows_read(s) > 0.0 { if named_as(w.tables, alias_of(s)) is .Some(t) { wasted(mut w, p, i, t, filter, note(s, "seeks"), rows_read(s), s.rows ?? 0.0) } }
+            if s.name == "Top N Sort" { sorted_for_few(mut w, p, i, note(s, "sorted by"), below(p, i), s.rows ?? 0.0) }
+        }
+        if note(s, "did not fit in memory") != "" { w.out.push(Finding { step: i, title: "${s.name} did not fit in memory", why: "The server expected ${rows_text(s.guess ?? 0.0)}, reserved memory for those, and wrote the rest to disk.", help: "Fresh statistics help it reserve enough. Fewer or smaller columns help as well.", part: part_of(p, i) }) }
+        if note(s, "warning") != "" { w.out.push(Finding { step: i, title: "Joins every row with every other one", why: "Nothing says which rows belong together.", help: "Add the condition that connects the two tables.", part: 0.9 }) }
+        if std.text.contains(s.name, "Key Lookup") && (s.rows ?? s.guess ?? 0.0) >= 1000.0 && s.share >= 0.2 {
+            let table = std.text.split(s.about, " ")[0]
+            w.out.push(Finding { step: i, title: "Goes back to $table ${many(s.rows ?? s.guess ?? 0.0)} times", why: "The index leads to the rows, but some of the columns are only in the table.", help: "An index that also includes those columns answers this alone.", part: s.share })
+        }
+    }
+    if p.measured { misjudged(mut w, p) }
+}

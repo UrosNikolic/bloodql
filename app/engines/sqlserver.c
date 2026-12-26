@@ -27,7 +27,7 @@ typedef struct {
     uint8_t collation[5];
     uint16_t spid;
     // `attended` is a stop that was asked for, and `enough` one because all the rows that anybody wants are here.
-    bool dead, ready, interruptible, attended, enough, counted, routed;
+    bool dead, ready, interruptible, attended, enough, counted, routed, measuring;
     int64_t attention_until;
     // What came out of the encryption and nobody took yet, so that a number of four bytes does not go through it alone.
     size_t at, had;
@@ -421,13 +421,15 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
                     else if (q->flags & BQL_EACH) result_piece(s, q, r, index);
                 }
                 ok = metadata(&in, &rows, show ? r : NULL);
+                // Measured statements send their rows first. Only the plan behind them is wanted.
+                if (show && c->measuring) show = r->columns == 1 && r->names[0] && strstr(r->names[0], "XML Showplan");
                 described = true;
                 break;
             case 0xd1: case 0xd2: // ROW and NBCROW
                 ok = row(&in, &rows, show && !c->attended ? r : NULL, q ? q->max_rows : 0, kind == 0xd2);
                 if (show && s->listens && !r->flow) s->seen_rows = r->rows;
-                // Only reading may be cut short. In a transaction a stop could take back what is open.
-                if (ok && show && r->truncated && !r->flow && q->flags & BQL_READ_ONLY && c->interruptible && !c->attended && !c->transaction) {
+                // Only reading may be cut short. In a transaction a stop could take back what is open, unless all of it goes back anyway.
+                if (ok && show && r->truncated && !r->flow && q->flags & BQL_READ_ONLY && c->interruptible && !c->attended && (!c->transaction || q->flags & BQL_TRIAL)) {
                     c->enough = true;
                     ok = attention(c);
                 }
@@ -606,6 +608,21 @@ static bool execute(Session *s, Request *q, const Statement *st, Result *r, uint
     return ok;
 }
 
+// Whether the statement only wants the plan of what stands behind it, which `rest` then points at.
+typedef enum { RUNS, PLANS, MEASURES } Wish;
+static Wish wish(const char *sql, const char **rest) {
+    const char *at = sql;
+    Piece one;
+    Wish found = RUNS;
+    *rest = sql;
+    if (!tsql_next(&at, &one) || !piece_is(&one, "set") || !tsql_next(&at, &one)) return RUNS;
+    if (piece_is(&one, "showplan_xml")) found = PLANS;
+    else if (piece_is(&one, "statistics") && tsql_next(&at, &one) && piece_is(&one, "xml")) found = MEASURES;
+    if (!found || !tsql_next(&at, &one) || !piece_is(&one, "on") || !tsql_next(&at, &one) || one.kind != ';' || !*over_space(at, 't')) return RUNS;
+    *rest = at;
+    return found;
+}
+
 static bool simple(Session *s, Result *out, const char *sql) {
     Result *r = result_new();
     Statement st = { .sql = sql, .expected = -1 };
@@ -629,8 +646,29 @@ static bool lock_timeout(const char *sql) {
 
 static bool permitted(const Session *s, const Request *q, const Statement *st, Result *r) {
     if (!(q->flags & BQL_READ_ONLY) || (s->starting && lock_timeout(st->sql))) return true;
-    const char *why = reaches_out(st->sql, 't', false, false);
+    const char *rest;
+    // Nothing runs when only the plan is asked for.
+    if (wish(st->sql, &rest) == PLANS) return true;
+    const char *why = reaches_out(rest, 't', false, false);
     return !why || failure(r, BQL_ERROR, "reading", why);
+}
+
+// The server only tells the plan of a batch that comes after the setting.
+static bool explained(Session *s, Request *q, const Statement *st, Result *r, uint32_t i) {
+    SqlServer *c = s->conn;
+    const char *rest;
+    Wish what = wish(st->sql, &rest);
+    if (what == RUNS) return execute(s, q, st, r, i, true);
+    if (!simple(s, r, what == PLANS ? "SET SHOWPLAN_XML ON" : "SET STATISTICS XML ON")) return false;
+    Statement behind = *st;
+    behind.sql = rest;
+    c->measuring = true;
+    bool ok = execute(s, q, &behind, r, i, true);
+    c->measuring = false;
+    if (r->position) r->position += (uint32_t)(rest - st->sql);
+    // Everything after this would only be planned as well, so without it the connection is of no use.
+    if (!c->dead && !simple(s, ok ? r : NULL, what == PLANS ? "SET SHOWPLAN_XML OFF" : "SET STATISTICS XML OFF")) { c->dead = true; wire_stop(&c->wire); return false; }
+    return ok;
 }
 
 bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r) {
@@ -748,7 +786,8 @@ static void attempt(Session *s, Request *q, Result *r) {
             r->failed_at = i;
             return;
         }
-        if (wrap && !sqlserver_managed_sql(st->sql)) {
+        const char *rest;
+        if (wrap && wish(st->sql, &rest) != PLANS && !sqlserver_managed_sql(rest)) {
             failure(r, BQL_ERROR, NULL, "These statements run in one transaction, so none of them can run a procedure, commit or roll back. Run this one alone.");
             r->failed_at = i;
             return;
@@ -769,7 +808,7 @@ static void attempt(Session *s, Request *q, Result *r) {
         bool begin = protect && !c->transaction;
         if (protect && !simple(s, r, begin ? "BEGIN TRANSACTION" : "SAVE TRANSACTION bloodql_statement")) { ok = false; break; }
         uint64_t before = c->transaction;
-        ok = execute(s, q, st, r, i, true) && expected(c, st, r);
+        ok = explained(s, q, st, r, i) && expected(c, st, r);
         if (wrap && ok && c->transaction != before) ok = failure(r, BQL_ERROR, "transaction", "SQL Server ended the managed transaction while the statement was running.");
         if (protect && !ok) {
             rollback(s, r, begin ? "ROLLBACK TRANSACTION" : "ROLLBACK TRANSACTION bloodql_statement");

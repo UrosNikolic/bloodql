@@ -648,7 +648,7 @@ static void *session_main(void *arg) {
             if (s->listens && !q->flow && !q->load && !q->backup) s->seen_rows = 0;
             r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : s->engine->speaks == 'm' ? 2 : 1;
             if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
-            else if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            else if (q->flags & BQL_TRIAL && s->engine != &pg_engine && s->engine->speaks != 't') result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
             else if (q->backup) backup_run(s, q, r);
             else if (q->load && q->statements == 1) script_run(s, q, r);
             else if (q->load) load_run(s, q, r);

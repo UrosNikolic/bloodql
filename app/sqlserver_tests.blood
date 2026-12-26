@@ -40,7 +40,8 @@ test "MSSQL-02 Transaction boundaries and server actions" {
     assert bloodql.server.stop(k, "other", true) == ""
     assert bloodql.ddl.plain("[a]]b]") == "a]b"
     assert bloodql.powers.lacks(bloodql.connection.Connection { kind: k }, .Backups) is .Some(_)
-    assert bloodql.server.plan_steps(k, "select 1").len() == 0
+    assert bloodql.server.plan_steps(k, "select 1").len() == 0 && bloodql.server.plan_steps(k, "select 1", "0200'--0--1").len() == 0
+    assert bloodql.server.plan_steps(k, "select 1", "0200AB-0--1").len() == 1
     provide { bloodql.db.Engines } {
         let c = bloodql.connection.Connection { id: "sales", kind: k, single: true, access: .ReadOnly }
         let s = State { folder: "", session: 7, current: .Some(c.clone()) }
@@ -56,10 +57,10 @@ priv fn sqlserver_run(session: u64, mode: bloodql.db.Mode, list: [bloodql.db.Sta
     bloodql.db.wait_for(session, 1, 30_000)
 }
 
-priv fn sqlserver_ok(session: u64, work: bloodql.db.Statement, mode: bloodql.db.Mode = .Read) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } {
+priv fn sqlserver_ok(session: u64, work: bloodql.db.Statement, mode: bloodql.db.Mode = .Read) -> bloodql.db.Outcome needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
     let reply = sqlserver_run(session, mode, [work.clone()])
-    assert "${reply.failure.message}" == ""
-    assert reply.status == .Ok
+    if reply.status != .Ok || reply.failure.message != "" { std.sys.Stdio.eprintln("${work.sql} ${reply.status} ${reply.failure.message}") }
+    assert reply.status == .Ok && reply.failure.message == ""
     reply
 }
 
@@ -75,7 +76,7 @@ priv fn sqlserver_lab() -> Option<bloodql.connection.Connection> needs { std.sys
 /// The other engines' lab never needs SQL Server.
 @tag("lab")
 test "MSSQL-03 SQL Server rows, transactions, catalogue and MCP" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
         let .Some(c) = sqlserver_lab() else { return }
         let dir = std.os.temp_dir("/tmp", "bloodql_sqlserver")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
@@ -98,6 +99,7 @@ test "MSSQL-03 SQL Server rows, transactions, catalogue and MCP" {
         assert bloodql.db.cell(limits.handle, 0, 2) == .Some("2026-12-31 23:59:59.1234567-05:30")
         bloodql.db.Engines.free(limits.handle)
         let mk = sqlserver_run(s, .Whole, [
+            bloodql.db.Statement.of("drop table if exists dbo.bloodql_child_test, dbo.bloodql_parent_test"),
             bloodql.db.Statement.of("create table dbo.bloodql_parent_test (id int identity primary key, label nvarchar(50) not null)"),
             bloodql.db.Statement.of("create table dbo.bloodql_child_test (parent_id int references dbo.bloodql_parent_test(id), part int, primary key(parent_id, part))"),
             bloodql.db.Statement.of("insert into dbo.bloodql_parent_test(label) values (N'First')"),
@@ -135,7 +137,7 @@ test "MSSQL-03 SQL Server rows, transactions, catalogue and MCP" {
             ("get_sizes", "", "bloodql_parent_test"),
             ("get_users", "", "dbo"),
             ("get_server_settings", "\"find\":\"max degree\"", "max degree"),
-            ("explain_query", "\"sql\":\"select 1\"", "SQL Server plans"),
+            ("explain_query", "\"sql\":\"select label from dbo.bloodql_parent_test\"", "Clustered Index Scan"),
             ("back_up", "", "SQL Server writes backups"),
         ] {
             let said = bloodql.agents.answer(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"connection\":\"Test\"${if args == "" { "" } else { ",$args" }}}}}")
@@ -146,13 +148,15 @@ test "MSSQL-03 SQL Server rows, transactions, catalogue and MCP" {
 
 @tag("lab")
 test "MSSQL-04 A reader who cannot see a default gets no incomplete script" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
         let .Some(c) = sqlserver_lab() else { return }
         let s = c.open("")
         defer { bloodql.db.Engines.close(s) }
         let o = bloodql.catalog.Object { schema: "dbo", name: "bloodql_default_test", kind: "table", form: .Table }
         let inside = bloodql.catalog.inside_statement(.SqlServer, o, false)
         for sql in [
+            // Other tests change tables at the same time, and of two that wait for each other this one goes on.
+            "set deadlock_priority high",
             "create table dbo.bloodql_default_test (v int constraint df_value_test default 7)",
             "create user bloodql_reader_test without login",
             "grant select on dbo.bloodql_default_test to bloodql_reader_test",
@@ -177,7 +181,7 @@ test "MSSQL-04 A reader who cannot see a default gets no incomplete script" {
     } }
 }
 
-priv fn sqlserver_side(session: u64, schema: str) -> bloodql.compare.Side needs { bloodql.db.Engines, std.sys.Clock } {
+priv fn sqlserver_side(session: u64, schema: str) -> bloodql.compare.Side needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
     let side = bloodql.compare.Side { schema: schema.clone() }
     for name in ["parent", "child"] {
         let o = bloodql.catalog.Object { schema: schema.clone(), name: name.clone(), kind: "table", form: .Table }
@@ -193,7 +197,7 @@ priv fn sqlserver_side(session: u64, schema: str) -> bloodql.compare.Side needs 
 
 @tag("lab")
 test "MSSQL-06 Apply a schema comparison and read the result from SQL Server" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
         let .Some(c) = sqlserver_lab() else { return }
         let s = c.open("")
         defer { bloodql.db.Engines.close(s) }
@@ -238,7 +242,7 @@ test "MSSQL-06 Apply a schema comparison and read the result from SQL Server" {
 
 @tag("lab")
 test "MSSQL-11 Edit and delete money and dates with a day first login" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
         let .Some(c) = sqlserver_lab() else { return }
         let s = c.open("")
         defer { bloodql.db.Engines.close(s) }
@@ -283,7 +287,7 @@ test "MSSQL-11 Edit and delete money and dates with a day first login" {
 
 @tag("lab")
 test "MSSQL-13 Import, count and update across the VALUES limit" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
         let .Some(c) = sqlserver_lab() else { return }
         let dir = std.os.temp_dir("/tmp", "bloodql_sqlserver")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
@@ -346,7 +350,7 @@ test "MSSQL-13 Import, count and update across the VALUES limit" {
 
 @tag("lab")
 test "MSSQL-14 Read-only batches" {
-    provide { std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
         let .Some(c) = sqlserver_lab() else { return }
         c.access = .ReadOnly
         c.begins = "SET LOCK_TIMEOUT 5000"
@@ -366,7 +370,7 @@ test "MSSQL-14 Read-only batches" {
 
 @tag("lab")
 test "MSSQL-15 Manual transactions, schema changes and cancellation" {
-    provide { std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
         let .Some(c) = sqlserver_lab() else { return }
         let s = c.open("")
         defer { bloodql.db.Engines.close(s) }
@@ -422,11 +426,11 @@ test "MSSQL-15 Manual transactions, schema changes and cancellation" {
 
 @tag("lab")
 test "MSSQL-16 Row limits and an idle disconnect" {
-    provide { std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
         let .Some(c) = sqlserver_lab() else { return }
         let s = c.open("")
         defer { bloodql.db.Engines.close(s) }
-        assert bloodql.db.run(s, 1, .Read, 3, [bloodql.db.Statement.of("select a.object_id from sys.all_objects a cross join sys.all_objects b")])
+        assert bloodql.db.run(s, 1, .Read, 3, [bloodql.db.Statement.of("select a.v from (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) a(v) cross join (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(v)")])
         let few = bloodql.db.wait_for(s, 1, 10_000)
         assert few.status == .Ok && few.rows == 3 && few.truncated
         bloodql.db.Engines.free(few.handle)
@@ -480,5 +484,119 @@ test "MSSQL-18 text in every old alphabet reads as SQL Server itself reads it" {
             assert "$name $wrong of ${reply.rows} $first" == "$name 0 of ${reply.rows} "
             bloodql.db.Engines.free(reply.handle)
         }
+    } }
+}
+
+@tag("lab")
+test "MSSQL-23 what an agent reads is taken back" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        for (mode, want) in [(bloodql.db.Mode.Look, "1"), (bloodql.db.Mode.Read, "0"), (bloodql.db.Mode.Look, "1")] {
+            let r = sqlserver_ok(s, bloodql.db.Statement.of("select @@trancount"), mode)
+            assert bloodql.db.cell(r.handle, 0, 0) == .Some(want.clone())
+            bloodql.db.Engines.free(r.handle)
+        }
+        // A read that stops early, because there are enough rows, leaves nothing open either.
+        assert bloodql.db.run(s, 1, .Look, 10, [bloodql.db.Statement.of("select a.v from (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) a(v) cross join (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(v)")])
+        let some = bloodql.db.wait_for(s, 1, 30_000)
+        assert some.rows == 10 && some.failure.message == ""
+        bloodql.db.Engines.free(some.handle)
+        let after = sqlserver_ok(s, bloodql.db.Statement.of("select @@trancount"))
+        assert bloodql.db.cell(after.handle, 0, 0) == .Some("0")
+        bloodql.db.Engines.free(after.handle)
+        for sql in ["create table dbo.never (a int)", "select 1 as a into dbo.never"] {
+            let no = sqlserver_run(s, .Look, [bloodql.db.Statement.of(sql)])
+            assert no.status == .Error
+            bloodql.db.Engines.free(no.handle)
+        }
+    } }
+}
+
+priv fn sqlserver_plan(session: u64, sql: str, measure: bool) -> bloodql.explain.Plan needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let r = sqlserver_ok(session, bloodql.db.Statement.of("${bloodql.explain.before(sql, .SqlServer, measure)}$sql"))
+    let p = plan_of(r, .SqlServer)
+    bloodql.db.Engines.free(r.handle)
+    assert "${r.columns.len()} ${r.rows} ${p is .Some(_)}" == "1 1 true"
+    p ?? bloodql.explain.Plan {}
+}
+
+@tag("lab")
+test "MSSQL-25 SQL Server says how it runs a statement, measures it and names the index it misses" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let made = sqlserver_run(s, .Whole, [
+            bloodql.db.Statement.of("drop table if exists dbo.plan_visits"),
+            bloodql.db.Statement.of("create table dbo.plan_visits (id int identity primary key, shop int not null, code varchar(20) not null, note nvarchar(200) not null)"),
+            bloodql.db.Statement.of("insert into dbo.plan_visits (shop, code, note) select x.n % 5000, concat('c', x.n), replicate(N'x', 100) from (select a.v + 10 * b.v + 100 * c.v + 1000 * d.v + 10000 * e.v as n from (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) a(v) cross join (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(v) cross join (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) c(v) cross join (values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) d(v) cross join (values (0),(1),(2),(3),(4),(5)) e(v)) x"),
+        ])
+        assert "${made.failure.message}" == ""
+        bloodql.db.Engines.free(made.handle)
+        defer {
+            let drop = sqlserver_run(s, .Whole, [bloodql.db.Statement.of("drop table dbo.plan_visits")])
+            bloodql.db.Engines.free(drop.handle)
+        }
+        let sql = "select note from dbo.plan_visits where shop = 17"
+        let p = sqlserver_plan(s, sql, false)
+        assert !p.measured && p.total is .None && p.steps.len() >= 1 && p.steps[0].depth == 0
+        // Nothing stays planned only.
+        let one = sqlserver_ok(s, bloodql.db.Statement.of("select 1 as a"))
+        assert one.rows == 1 && one.columns[0].name == "a"
+        bloodql.db.Engines.free(one.handle)
+        let m = sqlserver_plan(s, sql, true)
+        assert m.measured && m.total is .Some(_)
+        let read = 0u64
+        for k in 0..m.steps.len() { if std.text.contains(m.steps[k].name, "Clustered Index Scan") { read = k } }
+        assert "${m.steps[read].about}" == "plan_visits using ${std.text.split(m.steps[read].about, " using ")[1]}"
+        assert (m.steps[read].rows ?? 0.0) < 100.0
+        let tips = bloodql.explain.findings(.SqlServer, m, sql)
+        assert tips.len() > 0
+        assert "${tips[0].sql}" == "create index plan_visits_shop on dbo.plan_visits (shop)"
+        assert "${tips[0].title[0..45]}" == "Reads all 60,000 rows of plan_visits to keep "
+        // The fix is tried and taken back, and the setting that came with it is gone as well.
+        for fix in [tips[0].sql.clone(), "update statistics dbo.plan_visits"] {
+            let work: Vec<bloodql.db.Statement> = []
+            for part in trial_of(.SqlServer, fix, sql) { work.push(bloodql.db.Statement.of(part)) }
+            let tried = sqlserver_run(s, .Trial, work)
+            assert "${tried.failure.message}" == "" && tried.status == .Ok
+            let with = plan_of(tried, .SqlServer)
+            bloodql.db.Engines.free(tried.handle)
+            let .Some(w) = with else { assert false; return }
+            let uses = false
+            for one in w.steps { if std.text.contains(one.about, "plan_visits_shop") { uses = true } }
+            assert w.measured && uses == std.text.starts_with(fix, "create")
+            let left = sqlserver_ok(s, bloodql.db.Statement.of("select count(*), @@lock_timeout, @@trancount from sys.indexes where name = 'plan_visits_shop'"))
+            assert "${bloodql.db.cell(left.handle, 0, 0) ?? ""} ${bloodql.db.cell(left.handle, 0, 1) ?? ""} ${bloodql.db.cell(left.handle, 0, 2) ?? ""}" == "0 -1 0"
+            bloodql.db.Engines.free(left.handle)
+        }
+        // A statement with a choice to make is where the server itself names one, with the columns it should hold.
+        let two = "select top (3) a.note, b.code from dbo.plan_visits a join dbo.plan_visits b on b.id = a.shop where a.code = 'c77' order by b.code desc"
+        let q = sqlserver_plan(s, two, true)
+        let named = bloodql.explain.findings(.SqlServer, q, two)
+        let best = ""
+        for t in named { if std.text.starts_with(t.sql, "create index") && best == "" { best = t.sql.clone() } }
+        assert "$best" == "create index plan_visits_code on dbo.plan_visits (code)"
+        let shares = 0.0f64
+        for k in 0..m.steps.len() { shares += m.steps[k].share }
+        assert shares > 0.99 && shares < 1.01
+        // A mistake in the statement is told, and the next one runs as always.
+        let bad = sqlserver_run(s, .Read, [bloodql.db.Statement.of("${bloodql.explain.before("", .SqlServer, false)}select nothing from dbo.plan_visits")])
+        assert bad.status == .Error && std.text.contains(bad.failure.message, "nothing")
+        bloodql.db.Engines.free(bad.handle)
+        let again = sqlserver_ok(s, bloodql.db.Statement.of("select 2 as b"))
+        assert bloodql.db.cell(again.handle, 0, 0) == .Some("2")
+        bloodql.db.Engines.free(again.handle)
+        // To plan a change is no change, and to measure one would be.
+        let change = "delete from dbo.plan_visits"
+        assert sqlserver_plan(s, change, false).steps.len() > 0
+        let no = sqlserver_run(s, .Read, [bloodql.db.Statement.of("${bloodql.explain.before(change, .SqlServer, true)}$change")])
+        assert no.status == .Error
+        bloodql.db.Engines.free(no.handle)
+        let all = sqlserver_ok(s, bloodql.db.Statement.of("select count(*) from dbo.plan_visits"))
+        assert bloodql.db.cell(all.handle, 0, 0) == .Some("60000")
+        bloodql.db.Engines.free(all.handle)
     } }
 }

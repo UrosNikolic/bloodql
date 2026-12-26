@@ -28,14 +28,16 @@ pub struct Plan { steps: Vec<Step> = [], measured: bool = false, total: Option<f
     /// What ran beside the steps, such as triggers, with its milliseconds and how often.
     extras: Vec<(str, f64, f64)> = []
     /// The settings of the planner that differ from how Postgres comes.
-    settings: Vec<(str, str)> = [] }
+    settings: Vec<(str, str)> = []
+    /// Of SQL Server the indexes it misses, what it waited for and the values it had to turn into another type.
+    wanted: Vec<Wanted> = []
+    waits: Vec<(str, f64)> = []
+    converts: Vec<str> = [] }
 
 pub struct Unread { why: str }
 
-pub fn can_explain(kind: bloodql.db.Kind) -> bool { kind != .SqlServer }
-
 /// Whether this engine can run a statement and time every step of it.
-pub fn can_measure(kind: bloodql.db.Kind) -> bool { kind != .Sqlite && can_explain(kind) }
+pub fn can_measure(kind: bloodql.db.Kind) -> bool { kind != .Sqlite }
 
 priv fn first_word(sql: str, kind: bloodql.db.Kind) -> str {
     let i = 0u64
@@ -49,10 +51,11 @@ priv fn first_word(sql: str, kind: bloodql.db.Kind) -> str {
 
 /// The words to put before a statement, or nothing when the statement asks for a plan itself.
 pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool) -> str {
-    if !can_explain(kind) { return "" }
     let first = first_word(sql, kind)
     if first == "explain" || first == "describe" || first == "desc" { return "" }
     let text = match kind {
+        // The engine sends these alone, as the server wants it, and turns them off again.
+        .SqlServer => if measure { "set statistics xml on;\n" } else { "set showplan_xml on;\n" }
         .Postgres => if measure { "explain (analyze, buffers, settings, format json) " } else { "explain (settings, format json) " }
         .MySql => if first != "select" && first != "with" && first != "table" && first != "values" { "explain " } else if measure { "explain analyze " } else { "explain format=tree " }
         .ClickHouse => if measure { "explain analyze " } else { "explain json = 1, indexes = 1 " }
@@ -63,7 +66,6 @@ pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool) -> str {
 
 /// The steps out of the rows that came back.
 pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Plan fails { Unread } {
-    if !can_explain(kind) { fail Unread { why: "BloodQL does not read SQL Server execution plans yet." } }
     if rows.len() == 0 { fail Unread { why: "The database gave no plan." } }
     let all = ""
     for r in rows { if r.len() > 0 { if r[0] is .Some(x) { all.push(x); all.push("\n") } } }
@@ -72,6 +74,7 @@ pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Pl
         .Postgres => postgres(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } }
         .MySql => if names.len() > 1 { mysql_rows(mut p, names, rows) } else { mysql_tree(mut p, all) }
         .ClickHouse => if std.text.starts_with(std.text.trim(all), "[") || std.text.starts_with(std.text.trim(all), "{") { clickhouse(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { clickhouse_text(mut p, all) }
+        .SqlServer => sqlserver(mut p, all)
         _ => sqlite(mut p, rows)
     }
     if p.steps.len() == 0 { fail Unread { why: "The database gave no plan." } }
@@ -85,15 +88,19 @@ priv fn weigh(mut p: Plan) {
     let most = 0.0f64
     let all = 0.0f64
     let work: Vec<f64> = []
+    // Times in whole milliseconds are all 0 for a quick statement, and then the cost says more.
+    let timed = false
+    if p.measured { for i in 0..n { if (p.steps[i].ms ?? 0.0) > 0.0 { timed = true } } }
+    let costed = p.measured && !timed && n > 0 && p.steps[0].cost is .Some(_)
     for i in 0..n {
         let below = 0.0f64
         let k = i + 1
         while k < n && p.steps[k].depth > p.steps[i].depth {
-            if p.steps[k].depth == p.steps[i].depth + 1 { below += if p.measured { taken(p, k) } else { p.steps[k].cost ?? 0.0 } }
+            if p.steps[k].depth == p.steps[i].depth + 1 { below += if p.measured && !costed { taken(p, k) } else { p.steps[k].cost ?? 0.0 } }
             k += 1
         }
         if p.measured && p.steps[i].own is .None { if p.steps[i].ms is .Some(ms) { p.steps[i].own = .Some(std.f64.max(ms - below, 0.0)) } }
-        let own = if p.measured { p.steps[i].own ?? 0.0 } else { std.f64.max((p.steps[i].cost ?? 0.0) - below, 0.0) }
+        let own = if p.measured && !costed { p.steps[i].own ?? 0.0 } else { std.f64.max((p.steps[i].cost ?? 0.0) - below, 0.0) }
         work.push(own)
         p.steps[i].work = own
         all += own

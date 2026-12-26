@@ -8371,6 +8371,67 @@ case $act in store) cat > "{ring}/$last";; lookup) if [ -f "{ring}/$last" ]; the
         h.close()
 
 
+def a_database_goes(display, mouse, system, env):
+    """The sizes are read over and over while databases come and go, by an agent and in the window."""
+    h = Hands(display, mouse, "window_going_test")
+    gone, busy = ("window_going_one_test", "window_going_two_test"), []
+    over = threading.Event()
+
+    def churn(name):
+        while not over.is_set():
+            h.lab.psql("pg19", "-q", input=f"create database {name};\ndrop database {name};\n" * 10, database="postgres")
+
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 500) g")
+        with open(os.path.join(h.home, "connections.toml"), "a") as f:
+            f.write('agents = "read"\n')
+        busy = [threading.Thread(target=churn, args=(name,)) for name in gone]
+        for one in busy:
+            one.start()
+        ask = subprocess.Popen([APP, "mcp"], env=display.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        refused, answers = [], 0
+        for n in range(150):
+            ask.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": "get_sizes", "arguments": {"connection": "Hands"}}}) + "\n")
+            ask.stdin.flush()
+            told = json.loads(ask.stdout.readline())["result"]["content"][0]["text"]
+            answers += "notes" in told
+            if "notes" not in told:
+                refused.append(told)
+        ask.stdin.close()
+        ask.wait()
+        confirm("SPACE-06", "An agent gets the sizes 150 times while databases come and go", answers == 150, f"{len(refused)} refused, {refused[:1]}")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("note 1 |")
+            h.press("Server")
+            h.press("Space")
+            h.sees("notes")
+            bad, looked = [], 0
+            for n in range(60):
+                if n == 50:
+                    over.set()
+                    for one in busy:
+                        one.join()
+                    h.lab.psql("pg19", "-qc", f"create database {gone[0]}", "-c", f"update pg_database set datconnlimit = -2 where datname = '{gone[0]}'", database="postgres")
+                looked += bool(h.press("Refresh"))
+                time.sleep(0.1)
+                words = h.words()
+                if "does not exist" in words:
+                    bad.append(words[-200:])
+                    break
+            confirm("SPACE-06", "The page shows the sizes 60 times while databases come and go, and with one that is half deleted", not bad and looked == 60 and h.sees("notes") and run.alive(), f"{len(bad)} refused, {bad[:1]}")
+    finally:
+        over.set()
+        for one in busy:
+            one.join()
+        for name in gone:
+            h.lab.psql("pg19", "-qc", f"drop database if exists {name} with (force)", database="postgres")
+        h.end()
+        h.close()
+
+
 def place_kept(display, mouse, system, env):
     """Rows far down a long table are changed, deleted and saved, and the person stays where they were."""
     h = Hands(display, mouse, "window_place_test")
@@ -11809,6 +11870,7 @@ def main():
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),
+        (None, a_database_goes),
         (None, save_lost),
         (None, save_conflict),
         (None, cell_left),

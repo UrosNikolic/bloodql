@@ -99,6 +99,17 @@ def main():
         finally:
             server.terminate()
     print(f"{len(QUESTIONS) - bad} of {len(QUESTIONS)} are alike")
+    import measure
+
+    # The app reads the token from the keyring by itself, so it is never written to a file.
+    bus = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+    with tempfile.TemporaryDirectory(prefix="bloodql-d1") as folder:
+        display = measure.Display(folder)
+        try:
+            measure.cloud_walk(display, measure.Mouse(display), "CF-13", account, database, "https://api.cloudflare.com", f"DBUS_SESSION_BUS_ADDRESS='{bus}' /usr/bin/secret-tool lookup app bloodql-d1-test")
+        finally:
+            display.close()
+    bad += sum(one["state"] == "FAIL" for one in measure.results)
     return 1 if bad else 0
 
 

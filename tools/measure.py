@@ -9093,53 +9093,77 @@ def index_left(display, mouse, system, env):
 
 
 def cloud_window(display, mouse, system, env):
-    """Cloudflare D1 as a person uses it, from the form to a saved edit, with a pretend server that behaves like the real one."""
+    """Cloudflare D1 as a person uses it, with a pretend server that behaves like the real one."""
     import socket
-    import sqlite3
 
-    h = Hands(display, mouse, "")
-    with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
-        f.write('#!/bin/sh\n[ "$1" = lookup ] && printf d1-test-token\nexit 0\n')
-    file = os.path.join(h.home, "cloud.db")
-    base = sqlite3.connect(file)
-    base.executescript("""create table shelves (id integer primary key, name text not null);
-        create table jars (id integer primary key, shelf integer references shelves (id), label text, price real);
-        create table log (what text);
-        create trigger noted after update on jars begin insert into log values (old.label), (new.label); end;
-        insert into shelves values (1, 'top');""")
-    base.executemany("insert into jars values (?, ?, ?, ?)", [(9007199254740992 + n, 1, f"jar {n}", n / 4) for n in range(300)])
-    base.commit()
-    ask = lambda sql: sqlite3.connect(f"file:{file}?mode=ro", uri=True).execute(sql).fetchone()[0]
     with socket.socket() as one:
         one.bind(("127.0.0.1", 0))
         port = one.getsockname()[1]
-    server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "pretend_d1.py"), str(port), file], stdout=subprocess.DEVNULL)
-    h.engine = "d1"
+    server = subprocess.Popen([sys.executable, os.path.join(ROOT, "tools", "pretend_d1.py"), str(port), os.path.join(display.folder, "cloud.db")], stdout=subprocess.DEVNULL)
+    try:
+        time.sleep(0.5)
+        cloud_walk(display, mouse, "CF-12", "acct_1", "main", f"http://127.0.0.1:{port}", "printf d1-test-token")
+    finally:
+        server.terminate()
+
+
+def cloud_walk(display, mouse, scenario, account, database, server, token):
+    """Rows, an edit, a new row, a deleted one and a query, on whatever answers like Cloudflare. `token` is a command that says it."""
+    import urllib.request
+
+    h = Hands(display, mouse, "")
+    with open(os.path.join(display.folder, "tools", "secret-tool"), "w") as f:
+        f.write(f'#!/bin/sh\n[ "$1" = lookup ] && {token}\nexit 0\n')
+    word = subprocess.run(["sh", "-c", token], capture_output=True, text=True).stdout.strip()
+
+    def ask(*statements):
+        body = json.dumps({"batch": [{"sql": one, "params": []} for one in statements]}).encode()
+        request = urllib.request.Request(f"{server}/client/v4/accounts/{account}/d1/database/{database}/raw", body, {"Authorization": f"Bearer {word}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=30) as said:
+            rows = json.loads(said.read())["result"][-1]["results"]["rows"]
+        return rows[0][0] if rows else None
+
+    tidy = ["drop table if exists bql_jars", "drop table if exists bql_shelves", "drop table if exists bql_log"]
+    ask(*tidy)
+    ask("create table bql_shelves (id integer primary key, name text not null)",
+        "create table bql_jars (id integer primary key, shelf integer references bql_shelves (id), label text, price real)",
+        "create table bql_log (what text)",
+        "create trigger bql_noted after update on bql_jars begin insert into bql_log values (old.label), (new.label); end",
+        "insert into bql_shelves values (1, 'top')",
+        "insert into bql_jars select 9007199254740992 + value, 1, 'jar ' || value, value / 4.0 from json_each('[" + ",".join(map(str, range(300))) + "]')")
+    h.engine = "d1" if scenario == "CF-12" else "d1-real"
+    where = "" if server == "https://api.cloudflare.com" else f'host = "127.0.0.1"\nport = "{server.rsplit(":", 1)[1]}"\nencryption = "off"\n'
     with open(os.path.join(h.home, "connections.toml"), "w") as f:
-        f.write(f'[[connection]]\nid = "cloud"\nname = "Hands"\nengine = "sqlite"\naccount = "acct_1"\ndatabase = "main"\nhost = "127.0.0.1"\nport = "{port}"\nencryption = "off"\nlabel = "local"\nchanges = "ask"\n')
+        f.write(f'[[connection]]\nid = "cloud"\nname = "Hands"\nengine = "sqlite"\naccount = "{account}"\ndatabase = "{database}"\n{where}label = "local"\nchanges = "ask"\n')
     try:
         with Run(display, "--empty") as run:
             time.sleep(1.2)
             h.press("Hands")
-            came = h.sees("| jar 1 |")
+            h.sees("bql_jars", 12)
+            h.press("bql_jars")
+            came = h.sees("| jar 1 |", 12)
             h.look("rows")
             words = h.words()
-            confirm("CF-12", "Tables and rows are there, with every key exact", came and "9007199254740993" in words and "9007199254740992" in words, words[:500])
-            confirm("CF-12", "Nothing of Cloudflare itself is listed, and no page about a server", "_cf_" not in words and not any(n["role"] == "button" and n["name"] == "Server" for n in h.tree()), words[:500])
+            confirm(scenario, "Tables and rows are there, with every key exact", came and "9007199254740993" in words and "9007199254740992" in words, words[:500])
+            confirm(scenario, "Nothing of Cloudflare itself is listed, and no page about a server", "_cf_" not in words and not any(n["role"] == "button" and n["name"] == "Server" for n in h.tree()), words[:500])
             cell = next((n for n in h.tree() if n["name"] == "jar 1"), None)
-            confirm("CF-12", "The cell can be found", cell is not None, words[:300])
+            confirm(scenario, "The cell can be found", cell is not None, words[:300])
             h.type_at(cell["box"][0] + 20, cell["box"][1] + 8, "plum")
             h.press("Review")
             time.sleep(0.4)
             h.look("review")
             h.press("Save", True)
-            saved = h.until(lambda: ask("select label from jars where id = 9007199254740993") == "plum", 6)
-            time.sleep(0.5)
+            saved = h.until(lambda: ask("select label from bql_jars where id = 9007199254740993") == "plum", 12)
+            h.until(lambda: "Review" not in h.words(), 6)
             h.look("saved")
-            confirm("CF-12", "An edit of a row with a very large key and a trigger is saved", saved and ask("select count(*) from jars where label = 'plum'") == 1 and "Review" not in h.words(), h.words()[-400:])
-            confirm("CF-12", "The window is still there", run.alive(), None)
+            alone = ask("select count(*) from bql_jars where label = 'plum'") == 1 and ask("select count(*) from bql_log") == 2
+            confirm(scenario, "An edit of a row with a very large key and a trigger is saved", saved and alone and "Review" not in h.words(), h.words()[-400:])
+            h.press("Structure")
+            confirm(scenario, "The structure says that no index helps the link", h.sees("No index starts with shelf", 12), h.words()[-500:])
+            h.look("structure")
+            confirm(scenario, "The window is still there", run.alive(), None)
     finally:
-        server.terminate()
+        ask(*tidy)
         h.close()
 
 

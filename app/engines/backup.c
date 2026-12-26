@@ -758,6 +758,7 @@ static void look(Session *s, Reach *to, const Statement *st, Result *r) {
 void backup_run(Session *s, Request *q, Result *r) {
     const Statement *st = &q->list[0];
     Reach to = { 0 };
+    if (s->engine == &d1_engine) { result_fail(r, BQL_ERROR, "Backups of Cloudflare D1 live in Cloudflare."); return; }
     if (s->engine == &clickhouse_engine) {
         if (q->statements > 1) house_work(s, &q->list[1], r); else result_fail(r, BQL_ERROR, "ClickHouse makes its own backups.");
         return;

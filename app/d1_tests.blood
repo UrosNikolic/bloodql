@@ -1,0 +1,764 @@
+/// Cloudflare D1 uses SQLite syntax over the Cloudflare HTTP API.
+/// These tests run against a local Python HTTP/1.1 mock enforcing workerd's SQLite policy.
+namespace bloodql
+
+priv const MOCK_D1_BODY: str = r##"import http.server, json, math, sqlite3, sys, threading, time
+
+port = int(sys.argv[1])
+db_path = sys.argv[2]
+lock = threading.Lock()
+in_internal_tx = False
+
+ALLOWED_PRAGMAS = {
+    "table_list", "table_info", "table_xinfo", "foreign_key_list", "foreign_key_check",
+    "index_list", "index_info", "index_xinfo", "data_version", "page_size", "encoding",
+    "foreign_keys", "defer_foreign_keys", "legacy_alter_table", "case_sensitive_like",
+    "ignore_check_constraints", "recursive_triggers", "reverse_unordered_selects",
+    "quick_check", "optimize",
+}
+BLOCKED_FUNCS = {
+    "sqlite_version", "sqlite_source_id", "sqlite_compileoption_used",
+    "sqlite_compileoption_get", "sqlite_offset",
+}
+
+def open_db():
+    conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("CREATE TABLE IF NOT EXISTS _cf_KV (key TEXT PRIMARY KEY, value BLOB)")
+    conn.setlimit(sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 5)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 100)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 100000)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+    def auth(action, arg1, arg2, dbname, source):
+        if action == sqlite3.SQLITE_FUNCTION and arg2 and arg2.lower() in BLOCKED_FUNCS:
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_PRAGMA:
+            if not arg1 or arg1.lower() not in ALLOWED_PRAGMAS:
+                return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_TRANSACTION and not in_internal_tx:
+            return sqlite3.SQLITE_DENY
+        if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+            return sqlite3.SQLITE_DENY
+        if arg1 and arg1.lower() == "dbstat":
+            return sqlite3.SQLITE_DENY
+        if arg1 and arg1.lower().startswith("_cf_"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+    conn.set_authorizer(auth)
+    return conn
+
+db = open_db()
+
+def js_value(v):
+    if isinstance(v, (list, dict)):
+        raise ValueError("D1_TYPE_ERROR: unsupported array or object parameter")
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, int) and (v > 9007199254740991 or v < -9007199254740991):
+        return int(float(v))
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError("D1_TYPE_ERROR: non-finite number")
+    return v
+
+def encode_cell(v):
+    return list(v) if isinstance(v, bytes) else v
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        pass
+    def send_json(self, code, payload, chunked=False):
+        # Trailing newline mirrors real proxies/gateways and exercises JSON root trimming.
+        data = (json.dumps(payload) + "\n").encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            mid = max(1, len(data) // 2)
+            for part in (data[:mid], data[mid:]):
+                if part:
+                    self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+            trailer = b"X-Long-Trailer: " + (b"t" * 320) + b"\r\n"
+            self.wfile.write(b"0\r\n" + trailer + b"\r\n")
+        else:
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+    def do_POST(self):
+        global in_internal_tx
+        n = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(n)
+        if self.headers.get("Authorization") != "Bearer d1-test-token":
+            self.send_json(401, {"success": False, "errors": [{"code": 10000, "message": "Authentication error"}], "messages": [], "result": []})
+            return
+        # /client/v4/accounts/<acc>/d1/database/<db>/raw -> 8 segments
+        parts = self.path.strip("/").split("/")
+        if len(parts) != 8 or parts[:3] != ["client", "v4", "accounts"] or parts[4:6] != ["d1", "database"] or parts[7] != "raw":
+            self.send_json(404, {"success": False, "errors": [{"code": 7404, "message": "not found"}], "messages": [], "result": []})
+            return
+        db_id = parts[6]
+        if db_id == "missing":
+            self.send_json(404, {"success": False, "errors": [{"code": 7404, "message": "Database not found"}], "messages": [], "result": []})
+            return
+        if db_id == "redirect":
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example/raw")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if db_id == "too-large":
+            self.send_response(413)
+            self.send_header("Content-Length", "9")
+            self.end_headers()
+            self.wfile.write(b"too large")
+            return
+        if db_id == "busy":
+            self.send_response(429)
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            self.wfile.write(b"busy")
+            return
+        if db_id == "down":
+            self.send_response(500)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", "11")
+            self.end_headers()
+            self.wfile.write(b"server down")
+            return
+        body = json.loads(raw)
+        is_batch = "batch" in body
+        items = body["batch"] if is_batch else [body]
+        if db_id == "slow" and any("slow_wait" in it.get("sql", "") for it in items):
+            time.sleep(3.0)
+        if db_id == "slow_drop" and any("drop table" in it.get("sql", "").lower() for it in items):
+            time.sleep(0.15)
+        if db_id == "slow_drop" and any("insert into" in it.get("sql", "").lower() for it in items):
+            time.sleep(0.35)
+        chunked = db_id == "chunked"
+        err_status = 500 if db_id == "err500" else 400
+        with lock:
+            results = []
+            try:
+                if is_batch:
+                    in_internal_tx = True
+                    db.execute("BEGIN")
+                    in_internal_tx = False
+                for item in items:
+                    sql = item["sql"]
+                    params = [js_value(v) for v in item.get("params", [])]
+                    if len(params) > 100 or len(sql.encode()) > 100000:
+                        raise ValueError("D1 limit exceeded")
+                    before = db.total_changes
+                    cur = db.execute(sql, params)
+                    cols = [d[0] for d in cur.description] if cur.description else []
+                    rows = [[encode_cell(c) for c in row] for row in cur.fetchall()]
+                    changes = db.total_changes - before
+                    results.append({"success": True, "meta": {"changes": changes, "duration": 0.1}, "results": {"columns": cols, "rows": rows}})
+                if is_batch:
+                    in_internal_tx = True
+                    db.execute("COMMIT")
+                    in_internal_tx = False
+                self.send_json(200, {"success": True, "errors": [], "messages": [], "result": results}, chunked=chunked)
+            except Exception as e:
+                if db.in_transaction:
+                    in_internal_tx = True
+                    db.execute("ROLLBACK")
+                    in_internal_tx = False
+                self.send_json(err_status, {"success": False, "errors": [{"code": 7500, "message": str(e)}], "messages": [], "result": []})
+
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"##
+
+priv fn mock_connection(dir: str, db_id: str) -> bloodql.connection.Connection needs { std.sys.Fs } {
+    let script = "$dir/mock_d1.py"
+    if !(std.sys.Fs.exists(script) catch { _ => false }) {
+        let _ = (try std.sys.Fs.write_atomic(script, MOCK_D1_BODY)).ok()
+    }
+    bloodql.connection.Connection {
+        id: "d1-$db_id"
+        name: "Mock D1"
+        kind: .Sqlite
+        account: "acct_1"
+        database: db_id.clone()
+        host: "127.0.0.1"
+        port: "8787"
+        tls: .Off
+        proxy_command: "python3 '$script' {port} '$dir/d1.db'"
+        password_from: "printf d1-test-token"
+        access: .Ask
+        agents: .Ask
+    }
+}
+
+priv fn open_d1(dir: str, db_id: str, token: str = "d1-test-token") -> u64 needs { bloodql.db.Engines, std.sys.Fs } {
+    let c = mock_connection(dir, db_id)
+    c.password_from = ""
+    c.open(token)
+}
+
+priv fn exec_one(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(s, 1, mode, 1000, list)
+    bloodql.db.wait_for(s, 1, 15_000)
+}
+
+test "CF-01 D1 links, REST URLs, .env safety and form state" {
+    let .Some((c, token)) = bloodql.connection.from_link("d1://account_123/database-456") else { assert false; return }
+    assert c.is_d1() && !c.is_file() && c.account == "account_123" && c.database == "database-456" && token == ""
+    assert c.link() == "d1://account_123/database-456"
+    assert c.label == .Production && c.access == .ReadOnly && c.copies == .Ask
+
+    // Trailing slash and custom host normalization.
+    let .Some((slash, _)) = bloodql.connection.from_link("d1://acct_1/db_2/?host=api.cloudflare.com") else { assert false; return }
+    assert slash.account == "acct_1" && slash.database == "db_2" && slash.host == ""
+
+    // Cloudflare REST URL shapes (base and /raw) plus strict rejection of encoded slashes or extra segments.
+    let .Some((rest, _)) = bloodql.connection.from_link("https://api.cloudflare.com/client/v4/accounts/a1/d1/database/db2/raw") else { assert false; return }
+    assert rest.is_d1() && rest.account == "a1" && rest.database == "db2" && rest.host == "" && rest.link() == "d1://a1/db2"
+    assert bloodql.connection.from_link("https://api.cloudflare.com/client/v4/accounts/a1/d1/database/db%2Fextra") is .None
+    assert bloodql.connection.from_link("https://api.cloudflare.com/client/v4/accounts/a1/d1/database/db2/extra/path") is .None
+    assert bloodql.connection.from_link("d1://account/a%2Fb") is .None
+    assert bloodql.connection.from_link("d1:///database") is .None
+    assert bloodql.connection.from_link("d1://account/") is .None
+    assert bloodql.connection.from_link("d1://account/db?token=secret") is .None
+
+    // Token extracted from user:token@ is never serialized back into copied links.
+    let .Some((with_tok, tok)) = bloodql.connection.from_link("d1://ignored:my-secret-tok@acct/db") else { assert false; return }
+    assert tok == "my-secret-tok" && !std.text.contains(with_tok.link(), "my-secret-tok")
+
+    // All TLS modes (including verify-ca without CA path) round-trip through link() -> from_link().
+    for mode in [bloodql.connection.Tls.Off, .Required, .CheckCertificate, .Full] {
+        let d = c.clone()
+        d.tls = mode
+        let link = d.link()
+        let .Some((back, _)) = bloodql.connection.from_link(link) else { assert false; return }
+        assert back.tls == mode && back.account == d.account && back.database == d.database
+    }
+
+    // Separate from local SQLite files and safe when imported from .env.
+    let local = bloodql.connection.from_file("/tmp/shop.db")
+    assert local.is_file() && !local.is_d1() && !local.same_file(c) && !local.is_far()
+    let env = bloodql.others.from_env("D1_URL=d1://acct_prod/db_prod\n", "app")
+    assert env.len() == 1 && env[0].c.is_d1() && env[0].c.label == .Production && env[0].c.access == .ReadOnly
+
+    // Form leads_away: human editing saved D1 does NOT lose token; agent editing account/database DOES.
+    let st = State { folder: "", connections: [c.clone()] }
+    let human = Form { c: c.clone(), saved: .Some(0), d1: true, theirs: false }
+    human.c.database = "other-db"
+    assert !leads_away(st, human)
+    let agent = Form { c: human.c.clone(), saved: .Some(0), d1: true, theirs: true }
+    assert leads_away(st, agent)
+
+    // Switching SQLite -> Another computer (SSH) -> Cloudflare D1 clears stale SSH route.
+    let fresh = Form { c: bloodql.connection.Connection { kind: .Sqlite, tls: .Off } }
+    choose(mut fresh, .SqlitePlace, 1)
+    assert fresh.goes() == .Ssh
+    choose(mut fresh, .SqlitePlace, 2)
+    assert fresh.cloud() && fresh.goes() == .Straight && fresh.c.ssh == ""
+    fresh.c.account = "acct_1"
+    fresh.c.database = "db_1"
+    assert ready(mut fresh)
+    assert !has_transactions_for(fresh.c)
+}
+
+test "CF-02 Read-only D1 queries, keep-alive, chunked trailers and write refusal" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf02")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // Chunked transfer with a >300-byte trailer and keep-alive reuse across queries.
+        let s = open_d1(dir, "chunked")
+        defer { bloodql.db.Engines.close(s) }
+        for (sql, want) in [
+            ("SELECT 40 + 2", "42"),
+            ("VALUES (99)", "99"),
+            ("WITH t AS (SELECT 'abc' AS s) SELECT replace(s, 'a', 'z') FROM t", "zbc"),
+            ("PRAGMA foreign_keys", "1"),
+            ("PRAGMA table_list", "ANY"),
+            ("EXPLAIN QUERY PLAN SELECT 1", "ANY"),
+        ] {
+            let r = exec_one(s, .Read, [bloodql.db.Statement.of(sql)])
+            assert "$sql -> ${r.status} ${r.failure.message}" == "$sql -> Status.Ok " && r.rows >= 1
+            let got = bloodql.db.cell(r.handle, 0, 0) ?? ""
+            bloodql.db.Engines.free(r.handle)
+            if want != "ANY" { assert got == want }
+        }
+
+        // Write in read-only mode (DML, DDL, or setting pragma) returns code "reading" so writing.blood triggers confirmation.
+        for bad_sql in ["CREATE TABLE nope (id INTEGER)", "PRAGMA foreign_keys = 0", "PRAGMA foreign_keys(0)"] {
+            let denied = exec_one(s, .Read, [bloodql.db.Statement.of(bad_sql)])
+            assert denied.status == .Error && denied.failure.code == "reading"
+            bloodql.db.Engines.free(denied.handle)
+        }
+
+        // Multi-statement text in a single Statement and named params are rejected with code "" (never falsely triggering write prompts).
+        let multi_r = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT 1; SELECT 2")])
+        assert multi_r.status == .Error && multi_r.failure.code == ""
+        bloodql.db.Engines.free(multi_r.handle)
+        let cast_like = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT id::text FROM users")])
+        assert cast_like.status == .Error && cast_like.failure.code == ""
+        bloodql.db.Engines.free(cast_like.handle)
+        let multi_w = exec_one(s, .Plain, [bloodql.db.Statement.of("CREATE TABLE a (id INT); CREATE TABLE b (id INT)")])
+        assert multi_w.status == .Error && multi_w.failure.code == ""
+        bloodql.db.Engines.free(multi_w.handle)
+    }
+}
+
+test "CF-03 Multi-statement runs, numeric binding, 64-bit integers, BLOBs and limits" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf03")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+
+        // Multi-statement .Plain setup + multi-statement .Read (Run All with BQL_EACH).
+        let setup = exec_one(s, .Plain, [
+            bloodql.db.Statement.of("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, raw BLOB)"),
+            bloodql.db.Statement.of("INSERT INTO items VALUES (1, 'first', unhex('deadbeef'))"),
+        ])
+        assert setup.status == .Ok
+        bloodql.db.Engines.free(setup.handle)
+
+        assert bloodql.db.run_each(s, 10, .Read, 100, [bloodql.db.Statement.of("SELECT 11"), bloodql.db.Statement.of("SELECT 22")])
+        let first = bloodql.db.wait_for(s, 10, 15_000)
+        assert first.status == .Ok && first.more && (bloodql.db.cell(first.handle, 0, 0) ?? "") == "11"
+        bloodql.db.Engines.free(first.handle)
+        let second = bloodql.db.wait_for(s, 10, 15_000)
+        assert second.status == .Ok && !second.more && (bloodql.db.cell(second.handle, 0, 0) ?? "") == "22"
+        bloodql.db.Engines.free(second.handle)
+
+        // @numN binding + 64-bit integer precision (> 2^53 - 1) must survive V8 JSON.parse without rounding.
+        let big = "9007199254740993"
+        let ins = exec_one(s, .Whole, [bloodql.db.Statement { sql: "INSERT INTO items VALUES (@num1, 'snowflake', NULL)", values: [.Some(big.clone())], expected: .Some(1) }])
+        assert ins.status == .Ok
+        bloodql.db.Engines.free(ins.handle)
+        let check = exec_one(s, .Read, [bloodql.db.Statement { sql: "SELECT cast(id as text), typeof(id) FROM items WHERE id = @num1", values: [.Some(big.clone())] }])
+        assert check.status == .Ok && check.rows == 1
+        assert (bloodql.db.cell(check.handle, 0, 0) ?? "") == big && (bloodql.db.cell(check.handle, 0, 1) ?? "") == "integer"
+        bloodql.db.Engines.free(check.handle)
+
+        // BLOB column decodes as x'...' and sets type "blob".
+        let blob = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT raw FROM items WHERE id = 1")])
+        assert blob.status == .Ok && blob.rows == 1 && blob.columns.len() == 1
+        assert blob.columns[0].kind == "blob" && (bloodql.db.cell(blob.handle, 0, 0) ?? "") == "x'deadbeef'"
+        bloodql.db.Engines.free(blob.handle)
+
+        // > 100 parameters and > 100 KB SQL rejected client-side with D1 limit message.
+        let many: Vec<Option<str>> = []
+        for _i in 0..101 { many.push(.Some("1")) }
+        let over = exec_one(s, .Read, [bloodql.db.Statement { sql: "SELECT 1", values: move many }])
+        assert over.status == .Error && std.text.contains(over.failure.message, "100 parameters")
+        bloodql.db.Engines.free(over.handle)
+        let huge = "SELECT '"
+        for _i in 0..1001 { huge.push("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789") }
+        huge.push("'")
+        let big_sql = exec_one(s, .Read, [bloodql.db.Statement.of(huge)])
+        assert big_sql.status == .Error && std.text.contains(big_sql.failure.message, "100,000 bytes")
+        bloodql.db.Engines.free(big_sql.handle)
+    }
+}
+
+test "CF-04 Atomic batch writes, optimistic conflicts and open transaction refusal" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf04")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        for db_id in ["main", "err500"] {
+            let s = open_d1(dir, db_id)
+            defer { bloodql.db.Engines.close(s) }
+            let mk = exec_one(s, .Whole, [
+                bloodql.db.Statement.of("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)"),
+                bloodql.db.Statement.of("DELETE FROM notes"),
+                bloodql.db.Statement.of("INSERT INTO notes VALUES (1, 'orig')"),
+            ])
+            assert mk.status == .Ok
+            bloodql.db.Engines.free(mk.handle)
+
+            // Edit 0 succeeds, edit 1 expects 1 row but touches 0 -> rolls back BOTH and reports failed_at == 1.
+            let bad = exec_one(s, .Whole, [
+                bloodql.db.Statement { sql: "UPDATE notes SET body = 'changed' WHERE id = 1", expected: .Some(1) },
+                bloodql.db.Statement { sql: "UPDATE notes SET body = 'ghost' WHERE id = 999", expected: .Some(1) },
+            ])
+            assert bad.status == .Error && bad.failure.code == "conflict" && bad.failure.statement == 1
+            bloodql.db.Engines.free(bad.handle)
+
+            // Verify edit 0 was rolled back atomically.
+            let after = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT body FROM notes WHERE id = 1")])
+            assert after.status == .Ok && (bloodql.db.cell(after.handle, 0, 0) ?? "") == "orig"
+            bloodql.db.Engines.free(after.handle)
+
+            // Open transactions (.Hand) are refused with actionable guidance.
+            let hand = exec_one(s, .Hand, [bloodql.db.Statement.of("BEGIN")])
+            assert hand.status == .Error && std.text.contains(hand.failure.message, "Commit by hand")
+            bloodql.db.Engines.free(hand.handle)
+        }
+    }
+}
+
+test "CF-05 Table rebuild over Cloudflare D1" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf05")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+
+        let setup = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE authors (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)"),
+            bloodql.db.Statement.of("CREATE INDEX idx_authors_name ON authors (name)"),
+            bloodql.db.Statement.of("CREATE TABLE audit (author_id INTEGER)"),
+            bloodql.db.Statement.of("CREATE TRIGGER trg_authors_ins AFTER INSERT ON authors BEGIN INSERT INTO audit VALUES (CASE WHEN NEW.id > 0 THEN NEW.id ELSE 0 END); END"),
+            bloodql.db.Statement.of("CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id))"),
+            bloodql.db.Statement.of("INSERT INTO authors (name) VALUES ('Ada'), ('Grace')"),
+            bloodql.db.Statement.of("DELETE FROM authors WHERE id = 2"),
+            bloodql.db.Statement.of("INSERT INTO books VALUES (10, 1)"),
+        ])
+        assert setup.status == .Ok
+        bloodql.db.Engines.free(setup.handle)
+
+        // Valid rebuild adding a generated column on a parent table referenced by FK + AUTOINCREMENT + index + trigger.
+        let reb = exec_one(s, .Rebuild, [bloodql.db.Statement {
+            sql: "CREATE TABLE authors_new (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, upper_name TEXT GENERATED ALWAYS AS (upper(name)) STORED)"
+            values: [.Some("authors"), .Some("authors_new")]
+        }])
+        assert reb.status == .Ok
+        bloodql.db.Engines.free(reb.handle)
+
+        // Verify generated column populated, index + trigger kept, and sqlite_sequence preserved (>= 2).
+        let row = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT upper_name, (SELECT seq FROM sqlite_sequence WHERE name = 'authors'), (SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_authors_name'), (SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name = 'trg_authors_ins') FROM authors WHERE id = 1")])
+        assert row.status == .Ok && (bloodql.db.cell(row.handle, 0, 0) ?? "") == "ADA"
+        assert (bloodql.db.cell(row.handle, 0, 1) ?? "") == "2"
+        assert (bloodql.db.cell(row.handle, 0, 2) ?? "") == "1"
+        assert (bloodql.db.cell(row.handle, 0, 3) ?? "") == "1"
+        bloodql.db.Engines.free(row.handle)
+
+        // Schema Compare Apply style batch: DROP INDEX before rebuild must NOT resurrect the dropped index.
+        let drop_reb = exec_one(s, .Rebuild, [
+            bloodql.db.Statement.of("DROP INDEX IF EXISTS \"idx_authors_name\""),
+            bloodql.db.Statement {
+                sql: "CREATE TABLE authors_v2 (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)"
+                values: [.Some("authors"), .Some("authors_v2")]
+            },
+        ])
+        assert drop_reb.status == .Ok
+        bloodql.db.Engines.free(drop_reb.handle)
+        let idx_gone = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_authors_name'")])
+        assert idx_gone.status == .Ok && (bloodql.db.cell(idx_gone.handle, 0, 0) ?? "") == "0"
+        bloodql.db.Engines.free(idx_gone.handle)
+
+        // Invalid rebuild that leaves a broken foreign key rolls back cleanly and explains why.
+        let bad = exec_one(s, .Rebuild, [
+            bloodql.db.Statement.of("DELETE FROM authors WHERE id = 1"),
+        ])
+        assert bad.status == .Error && std.text.contains(bad.failure.message, "no longer point at anything")
+        bloodql.db.Engines.free(bad.handle)
+        let kept = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM authors")])
+        assert kept.status == .Ok && (bloodql.db.cell(kept.handle, 0, 0) ?? "") == "1"
+        bloodql.db.Engines.free(kept.handle)
+    }
+}
+
+test "CF-06 CSV and SQL import into Cloudflare D1" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf06")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+
+        let setup = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, note TEXT, raw BLOB, score REAL)"),
+            bloodql.db.Statement.of("INSERT INTO users VALUES (1, 'ada@example.com', 'old', unhex('aa'), 1.5)"),
+        ])
+        assert setup.status == .Ok
+        bloodql.db.Engines.free(setup.handle)
+
+        // 1. THERE_PUT updating row 1 with omitted NOT NULL column `email`, then inserting a new row 2 (fresh == 1).
+        let upd_csv = "$dir/update.csv"
+        std.sys.Fs.write_atomic(upd_csv, "id,note,raw\n1,updated,0xdeadbeef\n")?
+        let look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: upd_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "note", word: "text" }, bloodql.intake.Found { name: "raw", word: "bytes" }]
+        }
+        let goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "note", kind: "text", needs: false },
+            bloodql.intake.Goes { from: 2, name: "raw", kind: "blob", needs: false },
+        ]
+        assert bloodql.intake.start(s, 21, .Sqlite, look.clone(), bloodql.intake.Table { name: "users" }, goes.clone(), .None, false, false, bloodql.intake.Same { there: .Change, keys: ["id"] })
+        let put_done = bloodql.db.wait_for(s, 21, 15_000)
+        assert put_done.status == .Ok && bloodql.intake.fresh(put_done) == .Some(0)
+        bloodql.db.Engines.free(put_done.handle)
+
+        let mix_csv = "$dir/mix.csv"
+        std.sys.Fs.write_atomic(mix_csv, "id,email,note\n1,ada@example.com,updated2\n5,eve@example.com,inserted\n")?
+        let mix_look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: mix_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }, bloodql.intake.Found { name: "note", word: "text" }]
+        }
+        let mix_goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+            bloodql.intake.Goes { from: 2, name: "note", kind: "text", needs: false },
+        ]
+        assert bloodql.intake.start(s, 25, .Sqlite, mix_look, bloodql.intake.Table { name: "users" }, mix_goes, .None, false, false, bloodql.intake.Same { there: .Change, keys: ["id"] })
+        let mix_done = bloodql.db.wait_for(s, 25, 15_000)
+        assert mix_done.status == .Ok && bloodql.intake.fresh(mix_done) == .Some(1)
+        bloodql.db.Engines.free(mix_done.handle)
+
+        let check = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT email, note, raw FROM users WHERE id = 1")])
+        assert check.status == .Ok
+        assert (bloodql.db.cell(check.handle, 0, 0) ?? "") == "ada@example.com"
+        assert (bloodql.db.cell(check.handle, 0, 1) ?? "") == "updated2"
+        assert (bloodql.db.cell(check.handle, 0, 2) ?? "") == "x'deadbeef'"
+        bloodql.db.Engines.free(check.handle)
+
+        // 2. THERE_STAY leaves existing key alone AND still reports NOT NULL violations on new rows (no INSERT OR IGNORE masking).
+        let stay_csv = "$dir/stay.csv"
+        std.sys.Fs.write_atomic(stay_csv, "id,note\n1,ignored\n2,missing-email\n")?
+        let stay_look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: stay_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "note", word: "text" }]
+        }
+        let stay_goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "note", kind: "text", needs: false },
+        ]
+        assert bloodql.intake.start(s, 22, .Sqlite, stay_look, bloodql.intake.Table { name: "users" }, stay_goes, .None, false, false, bloodql.intake.Same { there: .Stay, keys: ["id"] })
+        let stay_done = bloodql.db.wait_for(s, 22, 15_000)
+        assert stay_done.status == .Error && stay_done.written >= 1
+        bloodql.db.Engines.free(stay_done.handle)
+
+        // 3. Infinity in REAL column is rejected cleanly instead of crashing D1 JSON parsing.
+        let inf_csv = "$dir/inf.csv"
+        std.sys.Fs.write_atomic(inf_csv, "id,email,score\n3,bo@example.com,Infinity\n")?
+        let inf_look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: inf_csv.clone(), form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }, bloodql.intake.Found { name: "score", word: "real" }]
+        }
+        let inf_goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+            bloodql.intake.Goes { from: 2, name: "score", kind: "real", needs: false },
+        ]
+        assert bloodql.intake.start(s, 23, .Sqlite, inf_look, bloodql.intake.Table { name: "users" }, inf_goes, .None, false, false, bloodql.intake.Same {})
+        let inf_done = bloodql.db.wait_for(s, 23, 15_000)
+        assert inf_done.status == .Error && inf_done.written == 1
+        bloodql.db.Engines.free(inf_done.handle)
+
+        // 4. SQL script with BEGIN / COMMIT strips explicit transaction control and runs cleanly.
+        let sql_file = "$dir/load.sql"
+        std.sys.Fs.write_atomic(sql_file, "BEGIN;\nINSERT INTO users (id, email, note) VALUES (4, 'lin@example.com', 'scripted');\nCOMMIT;\n")?
+        assert bloodql.intake.run_script(s, 24, bloodql.intake.How { path: sql_file, form: 2 }, false)
+        let scr_done = bloodql.db.wait_for(s, 24, 15_000)
+        assert scr_done.status == .Ok && scr_done.affected == 1
+        bloodql.db.Engines.free(scr_done.handle)
+
+        // 5. Cross-DB copy into an EXISTING D1 table with skip=false uses rewindable staging (to_d1=true).
+        let src_file = "$dir/src.db"
+        std.sys.Fs.write_atomic(src_file, "")?
+        let src = bloodql.db.Engines.open(1, src_file, "", "", "", "")
+        defer { bloodql.db.Engines.close(src) }
+        let mk_src = exec_one(src, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE src_users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, note TEXT)"),
+            bloodql.db.Statement.of("INSERT INTO src_users VALUES (6, 'kai@example.com', 'copied')"),
+        ])
+        assert mk_src.status == .Ok
+        bloodql.db.Engines.free(mk_src.handle)
+        let copy = bloodql.crossing.Copy {
+            from: .Sqlite
+            source: bloodql.intake.Table { name: "src_users" }
+            fields: [
+                bloodql.catalog.Field { name: "id", kind: "integer", nullable: false, primary: true, link: "" },
+                bloodql.catalog.Field { name: "email", kind: "text", nullable: false, primary: false, link: "" },
+                bloodql.catalog.Field { name: "note", kind: "text", nullable: true, primary: false, link: "" },
+            ]
+            to: .Sqlite
+            table: bloodql.intake.Table { name: "users" }
+            goes: [
+                bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+                bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+                bloodql.intake.Goes { from: 2, name: "note", kind: "text", needs: false },
+            ]
+            new: false
+            skip: false
+            to_d1: true
+        }
+        assert bloodql.crossing.start(src, 26, s, 27, copy, dir)
+        let copy_done = bloodql.db.wait_for(s, 27, 15_000)
+        assert copy_done.status == .Ok && copy_done.affected == 1
+        bloodql.db.Engines.free(copy_done.handle)
+        bloodql.db.Engines.cancel(src, 26)
+        let copied = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT email, note FROM users WHERE id = 6")])
+        assert copied.status == .Ok && (bloodql.db.cell(copied.handle, 0, 0) ?? "") == "kai@example.com" && (bloodql.db.cell(copied.handle, 0, 1) ?? "") == "copied"
+        bloodql.db.Engines.free(copied.handle)
+
+        // 6. Cancelling a new-table import still executes the forced DROP TABLE cleanup even with latency on DROP.
+        let sd = open_d1(dir, "slow_drop")
+        defer { bloodql.db.Engines.close(sd) }
+        let cancel_csv = "$dir/cancel.csv"
+        let rows_csv = "id,email\n"
+        for i in 1..220 { rows_csv.push("$i,u$i@example.com\n") }
+        std.sys.Fs.write_atomic(cancel_csv, rows_csv)?
+        let c_look = bloodql.intake.Look {
+            how: bloodql.intake.How { path: cancel_csv, form: 0, apart: 44 }
+            columns: [bloodql.intake.Found { name: "id", word: "whole" }, bloodql.intake.Found { name: "email", word: "text" }]
+        }
+        let c_goes = [
+            bloodql.intake.Goes { from: 0, name: "id", kind: "integer", needs: true },
+            bloodql.intake.Goes { from: 1, name: "email", kind: "text", needs: true },
+        ]
+        assert bloodql.intake.start(sd, 28, .Sqlite, c_look, bloodql.intake.Table { name: "cancelled_import" }, c_goes, .None, true, false, bloodql.intake.Same {})
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+        bloodql.db.Engines.cancel(sd, 28)
+        let c_done = bloodql.db.wait_for(sd, 28, 10_000)
+        assert c_done.status == .Stopped
+        bloodql.db.Engines.free(c_done.handle)
+        let gone_tbl = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'cancelled_import'")])
+        assert gone_tbl.status == .Ok && (bloodql.db.cell(gone_tbl.handle, 0, 0) ?? "") == "0"
+        bloodql.db.Engines.free(gone_tbl.handle)
+    }
+}
+
+test "CF-07 D1 HTTP errors, token checks and query cancellation" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf07")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // Empty and whitespace tokens fail before dialing.
+        let empty = open_d1(dir, "main", "")
+        let r0 = exec_one(empty, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert r0.status == .Lost && r0.failure.code == "password" && refused_password(r0.failure.message)
+        bloodql.db.Engines.free(r0.handle)
+        bloodql.db.Engines.close(empty)
+
+        let bad_tok = open_d1(dir, "main", "bad token")
+        let r1 = exec_one(bad_tok, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert r1.status == .Lost && r1.failure.code == "28P01"
+        bloodql.db.Engines.free(r1.handle)
+        bloodql.db.Engines.close(bad_tok)
+
+        // 401 unauthorized -> 28P01 + refused_password.
+        let unauth = open_d1(dir, "main", "wrong-secret")
+        let r401 = exec_one(unauth, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert r401.status == .Lost && r401.failure.code == "28P01" && refused_password(r401.failure.message)
+        assert !std.text.contains(r401.failure.message, "wrong-secret")
+        bloodql.db.Engines.free(r401.handle)
+        bloodql.db.Engines.close(unauth)
+
+        // 404, 302 redirect, 413, 429, 500 non-JSON.
+        for (db_id, want) in [("missing", "cannot find"), ("redirect", "redirect"), ("too-large", "too large"), ("busy", "busy"), ("down", "busy")] {
+            let s = open_d1(dir, db_id)
+            let r = exec_one(s, .Read, [bloodql.db.Statement.of("SELECT 1")])
+            assert r.status != .Ok && std.text.contains(r.failure.message, want)
+            bloodql.db.Engines.free(r.handle)
+            bloodql.db.Engines.close(s)
+        }
+
+        // 500 JSON SQL error surfaces the SQL error instead of "busy".
+        let s500 = open_d1(dir, "err500")
+        let r500 = exec_one(s500, .Read, [bloodql.db.Statement.of("SELECT * FROM no_such_table_xyz")])
+        assert r500.status == .Error && std.text.contains(r500.failure.message, "no_such_table_xyz")
+        bloodql.db.Engines.free(r500.handle)
+        bloodql.db.Engines.close(s500)
+
+        // Cancelling an in-flight slow query stops promptly.
+        let slow = open_d1(dir, "slow")
+        defer { bloodql.db.Engines.close(slow) }
+        let warm = exec_one(slow, .Read, [bloodql.db.Statement.of("SELECT 1")])
+        assert warm.status == .Ok
+        bloodql.db.Engines.free(warm.handle)
+        assert bloodql.db.run(slow, 77, .Read, 10, [bloodql.db.Statement.of("SELECT 'slow_wait'")])
+        std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+        let from = std.sys.Clock.now()
+        bloodql.db.Engines.cancel(slow, 77)
+        let stopped = bloodql.db.wait_for(slow, 77, 5000)
+        assert stopped.status == .Stopped && std.sys.Clock.now() - from < 1_500_000_000
+        bloodql.db.Engines.free(stopped.handle)
+    }
+}
+
+test "CF-08 D1 catalog introspection and MCP tool parity" {
+    provide { std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf08")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        let c = mock_connection(dir, "main")
+        c.name = "Edge"
+        let s = c.open("d1-test-token")
+        let mk = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"),
+            bloodql.db.Statement.of("CREATE INDEX idx_people_name ON people (name)"),
+            bloodql.db.Statement.of("CREATE TABLE orders (id INTEGER PRIMARY KEY, person_id INTEGER REFERENCES people(id))"),
+            bloodql.db.Statement.of("INSERT INTO people VALUES (1, 'Ana')"),
+        ])
+        assert mk.status == .Ok
+        bloodql.db.Engines.free(mk.handle)
+
+        // Catalog, D1_INSIDE, diagram, moving, and HEALTH_D1 all hide _cf_KV (and its autoindex) and stay within 5 compound SELECT terms.
+        let cat = exec_one(s, .Read, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.Sqlite))])
+        assert cat.status == .Ok
+        let has = bloodql.catalog.contents(cat.handle, cat.rows)
+        bloodql.db.Engines.free(cat.handle)
+        let saw_people = false
+        for o in has.objects {
+            assert !std.text.starts_with(o.name, "_cf_")
+            if o.name == "people" { saw_people = true }
+        }
+        assert saw_people
+
+        let ins = exec_one(s, .Read, [bloodql.catalog.inside_statement_for(.Sqlite, bloodql.catalog.Object { kind: "table", name: "orders" }, true)])
+        assert ins.status == .Ok && ins.rows >= 3
+        bloodql.db.Engines.free(ins.handle)
+
+        let diag = exec_one(s, .Read, [bloodql.diagram.statement(.Sqlite)])
+        assert diag.status == .Ok && diag.rows >= 4
+        bloodql.db.Engines.free(diag.handle)
+
+        let ix = exec_one(s, .Read, [bloodql.moving.indexes_statement(.Sqlite, "")])
+        assert ix.status == .Ok
+        bloodql.db.Engines.free(ix.handle)
+
+        // HEALTH_D1 index count must NOT count _cf_KV's sqlite_autoindex__cf_KV_1 (only idx_people_name -> 1).
+        let idx_count = exec_one(s, .Read, [bloodql.db.Statement.of("select count(*) from sqlite_schema where type = 'index' and name not like '^_cf^_%' escape '^' and tbl_name not like '^_cf^_%' escape '^'")])
+        assert idx_count.status == .Ok && (bloodql.db.cell(idx_count.handle, 0, 0) ?? "") == "1"
+        bloodql.db.Engines.free(idx_count.handle)
+        bloodql.db.Engines.close(s)
+
+        // MCP parity against the live mock D1 server via password_from + proxy_command.
+        assert bloodql.store.save(dir, [c.clone()])
+        std.sys.Fs.write_atomic("$dir/more.csv", "id,name\n1,Ana Updated\n2,Bo\n")?
+        let srv = bloodql.agents.Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }
+        let wrong = ""
+        for (tool, args, want) in [
+            ("list_connections", "", "Cloudflare D1"),
+            ("get_connection", "", "account = \\\"acct_1\\\""),
+            ("test_connection", "", "Edge works."),
+            ("list_tables", "", "people"),
+            ("describe_table", "\"table\":\"orders\"", "person_id"),
+            ("run_query", "\"sql\":\"select name from people\"", "Ana"),
+            ("run_query", "\"sql\":\"delete from people\"", "Only reading"),
+            ("get_sizes", "", bloodql.space.D1.clone()),
+            ("get_server_settings", "", bloodql.dials.D1.clone()),
+            ("back_up", "", D1_BACKUPS.clone()),
+            ("list_backups", "", D1_BACKUPS.clone()),
+            ("restore_backup", "\"backup\":\"/tmp/x.sql\",\"reason\":\"r\"", D1_BACKUPS.clone()),
+            ("maintain", "\"table\":\"people\",\"action\":\"vacuum\",\"reason\":\"r\"", "Cloudflare takes care"),
+            ("costly_queries", "", "See Cloudflare"),
+            ("get_activity", "", "does not list running queries"),
+            ("get_users", "", "Manage D1 access in Cloudflare"),
+            ("stop_query", "\"id\":\"1\",\"reason\":\"r\"", "Cloudflare D1 runs each request"),
+            ("starter_board", "\"about\":\"health\"", "tbl_name not like '^_cf^_%'"),
+            ("add_connection", "\"link\":\"d1://acct_2/db_2\",\"reason\":\"r\"", "not open"),
+            ("add_connection", "\"link\":\"d1://secret@acct_2/db_2\",\"reason\":\"r\"", "Leave the API token out"),
+            ("add_connection", "\"link\":\"d1://acct_2/db_2?token=cf_secret_leak_check\",\"reason\":\"r\"", "not a link"),
+            ("update_connection", "\"account\":\"acct_2\",\"reason\":\"r\"", "not open"),
+            ("import_file", "\"file\":\"$dir/more.csv\",\"table\":\"people\",\"rows_already_there\":\"update\",\"reason\":\"r\"", "not open"),
+        ] {
+            let said = bloodql.agents.answer(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"connection\":\"Edge\"${if args == "" { "" } else { ",$args" }}}}}")
+            if !std.text.contains(said, want) { wrong.push("$tool $args\n  wanted: $want\n  got: $said\n") }
+        }
+        for (_, sess) in srv.sessions { bloodql.db.Engines.close(sess) }
+        assert wrong == ""
+        let log = std.sys.Fs.read_text("$dir/agents.log") catch { _ => "" }
+        assert !std.text.contains(log, "cf_secret_leak_check") && !std.text.contains(log, "secret@")
+    } }
+}

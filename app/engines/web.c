@@ -2,6 +2,8 @@
 #include "web.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <openssl/crypto.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -105,62 +107,104 @@ bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
     web_say(&b, " HTTP/1.1\r\nHost: ");
     web_say(&b, a->host);
     if (a->own_port) { web_say(&b, ":"); web_say(&b, a->port); }
-    web_say(&b, "\r\nUser-Agent: BloodQL\r\nConnection: close\r\n");
+    web_say(&b, "\r\nUser-Agent: BloodQL\r\nConnection: ");
+    web_say(&b, web->keep ? "keep-alive\r\n" : "close\r\n");
+    // Reserve space before copying credentials so realloc never leaves a copy behind.
+    size_t room = b.len + strlen(more) + sizeof head + 4;
+    if (room > b.cap) {
+        b.data = realloc(b.data, b.cap = room);
+        if (!b.data) abort();
+    }
     web_say(&b, more);
     if (body) {
         snprintf(head, sizeof head, "Content-Type: application/json\r\nContent-Length: %zu\r\n", strlen(body));
         web_say(&b, head);
     }
     web_say(&b, "\r\n");
-    if (body) web_say(&b, body);
     web->code = 0;
     bool sent = wire_send(&web->wire, b.data, b.len);
     // The headers may hold a key.
-    memset(b.data, 0, b.len);
+    OPENSSL_cleanse(b.data, b.len);
     free(b.data);
+    if (sent && body) sent = wire_send(&web->wire, body, strlen(body));
     while (sent && web_line(&web->wire, line, sizeof line)) {
-        int code = 0;
-        if (sscanf(line, "HTTP/%*d.%*d %d", &code) != 1) return false;
+        int major = 1, minor = 1, code = 0;
+        if (sscanf(line, "HTTP/%d.%d %d", &major, &minor, &code) != 3) return false;
         web->pieces = web->sized = web->over = web->events = false;
         web->left = 0;
         web->wait = 0;
-        bool whole = false;
+        bool whole = false, saw_keep = false, saw_close = false;
         while (web_line(&web->wire, line, sizeof line)) {
             if (!*line) { whole = true; break; }
             const char *is;
-            if ((is = header(line, "Content-Length"))) { web->sized = true; web->left = strtoull(is, NULL, 10); }
-            else if ((is = header(line, "Transfer-Encoding"))) web->pieces = strcasestr(is, "chunked") != NULL;
+            if ((is = header(line, "Content-Length"))) {
+                if (!isdigit((unsigned char)*is)) return false;
+                char *end = NULL;
+                errno = 0;
+                unsigned long long len = strtoull(is, &end, 10);
+                while (end && (*end == ' ' || *end == '\t')) end++;
+                if (errno == ERANGE || !end || *end) return false;
+                web->sized = true;
+                web->left = (uint64_t)len;
+            }
+            else if ((is = header(line, "Transfer-Encoding"))) { if (strcasestr(is, "chunked")) web->pieces = true; }
             else if ((is = header(line, "Content-Type"))) web->events = strncasecmp(is, "text/event-stream", 17) == 0;
+            else if ((is = header(line, "Connection"))) {
+                if (strcasestr(is, "close")) saw_close = true;
+                if (strcasestr(is, "keep-alive")) saw_keep = true;
+            }
             else if ((is = header(line, "Retry-After"))) web->wait = (uint32_t)strtoul(is, NULL, 10);
         }
         if (!whole) return false;
         // An answer such as "100 Continue" is not the last one.
         if (code < 200) continue;
         web->code = code;
-        if (web->pieces) { web->sized = false; web->left = 0; }
-        if (web->sized && web->left == 0) web->over = true;
+        if (saw_close || ((major < 1 || (major == 1 && minor == 0)) && !saw_keep)) web->keep = false;
+        if (code == 204 || code == 304) { web->over = true; web->pieces = web->sized = false; web->left = 0; }
+        else if (web->pieces) { web->sized = false; web->left = 0; }
+        else if (!web->sized) web->keep = false;
+        else if (web->left == 0) web->over = true;
         return true;
     }
     return false;
+}
+
+static bool web_drain_trailers(Wire *w) {
+    char c;
+    for (;;) {
+        size_t n = 0;
+        for (;;) {
+            if (wire_some(w, &c, 1) != 1) return false;
+            if (c == '\n') break;
+            if (c != '\r') n++;
+        }
+        if (n == 0) return true;
+    }
 }
 
 size_t web_some(Web *web, char *out, size_t room) {
     if (web->over || room == 0) return 0;
     if (web->pieces && web->left == 0) {
         char line[256], *end;
-        if (!web_line(&web->wire, line, sizeof line)) { web->over = true; return 0; }
+        if (!web_line(&web->wire, line, sizeof line) || !isxdigit((unsigned char)*line)) { web->broken = web->over = true; return 0; }
+        errno = 0;
         web->left = strtoull(line, &end, 16);
-        if (end == line || web->left == 0) { web->over = true; return 0; }
+        if (errno == ERANGE || end == line || (*end && *end != ';' && *end != ' ' && *end != '\t')) { web->broken = web->over = true; return 0; }
+        if (web->left == 0) {
+            if (web->keep && !web_drain_trailers(&web->wire)) web->broken = true;
+            web->over = true;
+            return 0;
+        }
     }
     if ((web->pieces || web->sized) && room > web->left) room = (size_t)web->left;
     size_t n = wire_some(&web->wire, out, room);
-    if (n == 0) { web->over = true; return 0; }
+    if (n == 0) { web->broken = web->sized || web->pieces; web->over = true; return 0; }
     if (web->pieces || web->sized) {
         web->left -= n;
         if (web->left == 0 && web->sized) web->over = true;
         // Every piece ends with an empty line.
         char line[8];
-        if (web->left == 0 && web->pieces && !web_line(&web->wire, line, sizeof line)) web->over = true;
+        if (web->left == 0 && web->pieces && (!web_line(&web->wire, line, sizeof line) || *line)) web->broken = web->over = true;
     }
     return n;
 }

@@ -228,7 +228,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             if (!k && t->kind == KIND_REAL) {
                 static const char *const words[] = { "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity" };
                 for (int i = 0; i < 7; i++) if (strlen(words[i]) == n && !strncasecmp(words[i], p, n)) {
-                    if (l->engine == 'm' || (l->engine == 's' && i == 0)) return "This database cannot keep a number like this.";
+                    if (l->engine == 'm' || (l->engine == 's' && (i == 0 || l->s->engine == &d1_engine))) return "This database cannot keep a number like this.";
                     if (l->engine == 's') { put(l, at, AS_NUMBER, words[i][0] == '-' ? "-9e999" : "9e999", words[i][0] == '-' ? 6 : 5); return NULL; }
                     const char *as = i == 0 ? l->engine == 'c' ? "nan" : "NaN" : words[i][0] == '-' ? l->engine == 'c' ? "-inf" : "-Infinity" : l->engine == 'c' ? "inf" : "Infinity";
                     put(l, at, AS_NUMBER, as, strlen(as));
@@ -391,7 +391,7 @@ static void forget(Result *r) {
 }
 
 // Where rows cannot be taken back, the first one that the server refuses ends it.
-static bool lasting(const Load *l) { return l->engine == 'c' && !*l->undo; }
+static bool lasting(const Load *l) { return (l->engine == 'c' || l->s->engine == &d1_engine) && !*l->undo; }
 static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
 
 // Sends what is held. False when nothing more should follow, with the reason in the answer.
@@ -671,7 +671,7 @@ void load_run(Session *s, Request *q, Result *r) {
     Load *l = calloc(1, sizeof *l);
     if (!l) abort();
     l->way = s->engine->loader;
-    l->engine = s->engine == &pg_engine ? 'p' : s->engine == &sqlite_engine ? 's' : s->engine == &mysql_engine ? 'm' : 'c';
+    l->engine = s->engine == &pg_engine ? 'p' : (s->engine == &sqlite_engine || s->engine == &d1_engine) ? 's' : s->engine == &mysql_engine ? 'm' : 'c';
     l->s = s; l->q = q; l->r = r;
     l->before = q->list[0].sql;
     l->undo = q->list[1].sql;
@@ -689,6 +689,10 @@ void load_run(Session *s, Request *q, Result *r) {
     l->there = same->params ? (int)number(same->values[0]) : THERE_STOP;
     uint32_t keys = 0;
     for (uint32_t i = 1; i < same->params; i++) { uint32_t at = number(same->values[i]); if (at < l->count) { l->targets[at].key = true; keys++; } }
+    if (s->engine == &d1_engine && l->there == THERE_COUNT) {
+        result_fail(r, BQL_ERROR, "Cloudflare D1 cannot count matching keys before an import. Choose how to handle them.");
+        free(l->targets); free(l); return;
+    }
     if (l->there != THERE_STOP && (!keys || l->there > THERE_COUNT || l->engine == 'c')) { result_fail(r, BQL_ERROR, "Rows that are there already cannot be told apart here."); free(l->targets); free(l); return; }
     l->src = source_from(&q->list[3]);
     // What does not fit is not counted, and the import says it later.
@@ -703,7 +707,7 @@ void load_run(Session *s, Request *q, Result *r) {
         source_columns(l->src, names);
         for (uint32_t i = 0; i < names; i++) l->src->names[i] = copy_text(q->list[3].values[PLACE_VALUES + i]);
     }
-    // Nothing can be taken back in ClickHouse, so every value is tried before the first one goes in.
+    // Earlier batches cannot be taken back, so every value is tried before the first one goes in.
     bool fine = true;
     if (!l->skip && lasting(l)) {
         l->trying = true;
@@ -725,10 +729,10 @@ void load_run(Session *s, Request *q, Result *r) {
         result_fail(r, BQL_ERROR, why);
         fine = false;
     }
-    if (s->cancelled && !fine) result_fail(r, BQL_CANCELLED, "Stopped.");
+    if (s->cancelled && !fine && (!r->code || strcmp(r->code, "undo"))) result_fail(r, BQL_CANCELLED, "Stopped.");
     if (!fine && r->status == BQL_OK && l->bad_rows) {
         char why[200];
-        if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. ClickHouse cannot take them back.", (unsigned long long)l->in);
+        if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. %s cannot take them back.", (unsigned long long)l->in, s->engine == &d1_engine ? "Cloudflare D1" : "ClickHouse");
         else if (l->bad_rows >= MOST_BAD_STOPPING) snprintf(why, sizeof why, "At least 1,000 rows do not fit, so nothing was %s.", is_cross(l->src->path) ? "copied" : "imported");
         else snprintf(why, sizeof why, "%llu %s not fit, so nothing was %s.", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do", is_cross(l->src->path) ? "copied" : "imported");
         result_fail(r, BQL_ERROR, why);

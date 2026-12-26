@@ -348,11 +348,13 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
             if last.part == .Number { return move out }
             if last.part == .Text {
                 // A text that has its second quote is complete.
-                let shut = last.text.len() > 1 && last.text.byte(last.text.len() - 1) == '\''
+                // The N of SQL Server belongs to it.
+                let start = if kind == .SqlServer && last.text.byte(0) != '\'' { 2u64 } else { 1u64 }
+                let shut = last.text.len() > start && last.text.byte(last.text.len() - 1) == '\''
                 if last.to > caret || shut { return move out }
                 out.quoted = true
                 out.from = last.from
-                out.typed = std.text.lower(last.text[1..last.text.len()])
+                out.typed = std.text.lower(last.text[start..last.text.len()])
                 let _ = before.pop() catch { _ => return move out }
             } else if is_name(last) || last.part == .Keyword {
                 out.from = last.from
@@ -376,7 +378,7 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
                 if word == "exists" || word == "select" || word == "case" { return Spot { from: caret } }
                 out.column = .None
                 if is_name(w) || w.part == .Keyword {
-                    let called = bare(w.text)
+                    let called = bare(w.text, kind)
                     for k in 0..columns.len { if out.column is .None && same(columns[k].name, called) { out.column = .Some(k) } }
                     // Something is done with the column first, as in lower(name).
                     if out.column is .None && i < before.len() && before[i].text == "(" { i += 1; continue }
@@ -420,6 +422,10 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
         if at.from > 0 && text.byte(at.from - 1) > ' ' && at.need != .Value && at.need != .Column { return move empty }
     }
     let which = match at.column { .Some(k) => bloodql.where.sense(kind, columns[k]), .None => bloodql.where.Sense.Other }
+    // SQL Server has no words for yes and no, and cannot compare its old long texts or XML.
+    let bits = kind == .SqlServer
+    let base = match at.column { .Some(k) => std.text.lower(columns[k].kind), .None => "" }
+    let vague = bits && (base == "text" || base == "ntext" || std.text.starts_with(base, "xml"))
     match at.need {
         .Column => {
             for c in columns { add(mut found, at.typed, 0, Item { name: c.name.clone(), text: written(kind, c.name), about: c.kind.clone() }) }
@@ -427,15 +433,16 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
         }
         .Sign => {
             let signs: Vec<(str, str)> = match which {
+                _ if vague => if which == .Text { [("like", "looks like, with %")] } else { [] }
                 .Text => [("=", "is"), ("<>", "is not"), ("like", "looks like, with %")]
                 .Number => [("=", "is"), ("<>", "is not"), (">", "more than"), (">=", "at least"), ("<", "less than"), ("<=", "at most"), ("between", "from one to another")]
                 .Day | .Moment => [(">=", "from"), ("<", "before"), ("=", "is"), ("<>", "is not"), ("between", "from one to another")]
-                .Truth => [("= true", "yes"), ("= false", "no")]
+                .Truth => if bits { [("= 1", "yes"), ("= 0", "no")] } else { [("= true", "yes"), ("= false", "no")] }
                 .Sealed => []
                 .Other => [("=", "is"), ("<>", "is not")]
             }
             if which == .Text && (kind == .Postgres || kind == .ClickHouse) { signs.push(("ilike", "the same, in any case")) }
-            if which == .Text || which == .Number || which == .Other { signs.push(("in (", "one of several")) }
+            if !vague && (which == .Text || which == .Number || which == .Other) { signs.push(("in (", "one of several")) }
             signs.push(("is null", "has no value"))
             signs.push(("is not null", "has a value"))
             for (sign, about) in signs { if at.typed == "" || std.text.starts_with(sign, at.typed) { add(mut found, "", 0, Item { name: sign.clone(), text: sign.clone(), about: about.clone(), sort: .Keyword }) } }
@@ -446,10 +453,11 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
             for (sql, shown) in values { if std.text.starts_with(std.text.lower(shown), at.typed) { add(mut found, "", 0, Item { name: shown.clone(), text: sql.clone(), about: "in this table" }) } }
             if !at.quoted {
                 let words: Vec<(str, str)> = match which {
-                    .Truth => [("true", "yes"), ("false", "no")]
+                    .Truth => if bits { [("1", "yes"), ("0", "no")] } else { [("true", "yes"), ("false", "no")] }
                     .Day | .Moment => match kind {
                         .Sqlite => [("date('now')", "today"), ("date('now', '-7 days')", "a week ago"), ("date('now', '-1 month')", "a month ago")]
                         .ClickHouse => [("today()", "today"), ("today() - 7", "a week ago"), ("now() - interval 1 month", "a month ago")]
+                        .SqlServer => [("cast(getdate() as date)", "today"), ("dateadd(day, -7, cast(getdate() as date))", "a week ago"), ("dateadd(month, -1, getdate())", "a month ago")]
                         .MySql => [("curdate()", "today"), ("curdate() - interval 7 day", "a week ago"), ("curdate() - interval 1 month", "a month ago")]
                         _ => [("current_date", "today"), ("current_date - 7", "a week ago"), ("now() - interval '1 month'", "a month ago")]
                     }
@@ -565,7 +573,8 @@ test "COMPLETE-06 a quoted name that is still being typed keeps all its letters"
 /// The first things offered in a filter where the bar is.
 priv fn sieved(kind: bloodql.db.Kind, marked: str, asked: bool, most: u64) -> str {
     let columns: Vec<bloodql.where.Column> = []
-    for (name, sort) in [("id", "bigint"), ("status", "text"), ("total", "numeric"), ("created_at", "timestamp"), ("paid", "boolean"), ("customer_id", "bigint"), ("Odd Name", "text")] { columns.push(bloodql.where.Column { name: name.clone(), kind: sort.clone() }) }
+    for (name, sort) in [("id", "bigint"), ("status", "text"), ("total", "numeric"), ("created_at", "timestamp"), ("paid", "boolean"), ("customer_id", "bigint"), ("Odd Name", "text")] { columns.push(bloodql.where.Column { name: name.clone(), kind: if kind != .SqlServer { sort.clone() } else { match sort { "text" => "varchar(40)", "timestamp" => "datetime2(7)", "boolean" => "bit", _ => sort.clone() } } }) }
+    if kind == .SqlServer { for (name, sort) in [("memo", "ntext"), ("doc", "xml")] { columns.push(bloodql.where.Column { name: name.clone(), kind: sort.clone() }) } }
     columns.push(bloodql.where.Column { name: "card", kind: "bytea", sealed: true })
     let caret = std.text.find(marked, "|") catch { _ => marked.len() }
     let text = "${marked[0..caret]}${if caret < marked.len() { marked[caret + 1..marked.len()] } else { "" }}"
@@ -595,6 +604,21 @@ test "COMPLETE-07 a filter offers columns, then what can be asked about them, th
     assert sieved(.Postgres, "status in ('new', |", false, 9) == "'new', 'it''s paid', 'paid'"
     assert sieved(.Sqlite, "created_at >= |", false, 1) == "date('now')"
     assert sieved(.Postgres, "created_at >= to|", false, 9) == "current_date"
+}
+
+test "MSSQL-22 a filter on SQL Server is offered in its own words" {
+    assert sieved(.SqlServer, "odd|", false, 9) == "[Odd Name]"
+    assert sieved(.SqlServer, "[odd|", false, 9) == "[Odd Name]"
+    assert sieved(.SqlServer, "[Odd Name] |", false, 9) == "=, <>, like, in (, is null, is not null"
+    assert sieved(.SqlServer, "[Odd Name] = 'x' and st|", false, 9) == "status, customer_id"
+    assert sieved(.SqlServer, "paid |", false, 9) == "= 1, = 0, is null, is not null"
+    assert sieved(.SqlServer, "paid = |", false, 9) == "1, 0"
+    assert sieved(.SqlServer, "created_at >= |", false, 1) == "cast(getdate() as date)"
+    assert sieved(.SqlServer, "created_at >= today|", false, 9) == "cast(getdate() as date)"
+    assert sieved(.SqlServer, "memo |", false, 9) == "like, is null, is not null"
+    assert sieved(.SqlServer, "doc |", false, 9) == "is null, is not null"
+    assert sieved(.SqlServer, "status = 'pa|", false, 9) == "'paid'"
+    assert sieved(.SqlServer, "status = N'pa|", false, 9) == "'paid'"
 }
 
 test "COMPLETE-08 a filter that is complete is left alone, and the next condition starts anew" {

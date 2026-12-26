@@ -6,6 +6,7 @@
 import http.server
 import json
 import math
+import re
 import sqlite3
 import sys
 import threading
@@ -78,6 +79,9 @@ def encode_cell(v):
     return v
 
 
+NO_TRANSACTION = "To execute a transaction, please use the state.storage.transaction() or state.storage.transactionSync() APIs instead of the SQL BEGIN TRANSACTION or SAVEPOINT statements. The JavaScript API is safer because it will automatically roll back on exceptions, and because it interacts correctly with Durable Objects' automatic atomic write coalescing."
+
+
 def said(error):
     """The words of an error, with the names from inside of SQLite that the real one puts behind them."""
     text, name = str(error), getattr(error, "sqlite_errorname", None)
@@ -85,7 +89,7 @@ def said(error):
         return text
     if name.startswith("SQLITE_CONSTRAINT"):
         return f"{text}: SQLITE_CONSTRAINT (extended: {name})"
-    if "syntax error" in text:
+    if "syntax error" in text or "to use function" in text:
         text += " at offset 0"
     return f"{text}: {name}"
 
@@ -177,6 +181,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     params = [js_value(v) for v in item.get("params", [])]
                     if len(params) > 100 or len(sql.encode()) > 100000:
                         raise ValueError("D1 limit exceeded")
+                    if re.match(r"\s*(begin|commit|end|rollback|savepoint|release)\b", sql, re.I):
+                        raise ValueError(NO_TRANSACTION)
                     before = db.total_changes
                     cur = db.execute(sql, params)
                     cols = [d[0] for d in cur.description] if cur.description else []

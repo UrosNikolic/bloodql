@@ -83,6 +83,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | ID | Requirement | Done when |
 | --- | --- | --- |
 | C1 | Connect to PostgreSQL 14 and later, MySQL 8.0 and later, SQLite 3 files, and ClickHouse 24.8 and later. | The regression run passes against every supported major version. |
+| C1a | Connect to Cloudflare D1 with an account, a database and an API token. | The CF scenarios pass, and `tools/d1.py` finds no difference between the pretend server and the real one. |
 | C2 | Paste a link or a file path. The app reads engine, host, port, database, user and options from it. | `postgres://`, `mysql://`, `clickhouse://`, `sqlite:` and plain paths all work, and a bad link says which part is wrong. |
 | C3 | A full form with Server, SSH, Certificates and Network. | Every field in a link can also be set by hand. |
 | C4 | Test shows each step, which are network, SSH, encryption, sign in and server version. | A failure names the step, the cause and one thing to try. |

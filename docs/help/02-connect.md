@@ -10,6 +10,12 @@ Search for Import from another app. BloodQL reads the connections of DBeaver, Da
 
 The Network page of a connection goes through SSH, with one or more servers on the way, a SOCKS or HTTP proxy, or a command of your own that makes the tunnel. Write several jump servers with commas between them, first the one you reach first. Your OpenSSH settings and keys work as they are, and an SSH agent that listens somewhere else, such as the one of 1Password, only needs the path of its socket. With a jump server on the way, BloodQL asks for the SSH password every time and keeps none. A SQLite file on another computer opens over SSH too, and all it needs there is Python 3.
 
+## Cloudflare D1
+
+Choose SQLite, then Cloudflare D1, and fill in the account ID, the database ID and an API token that may edit D1. Cloudflare shows both IDs on the page of the database. An address such as `d1://account/database` works too, and so does the one that the API of Cloudflare has for the database. The token goes into the keyring like any password.
+
+Tables, edits, queries, boards, the diagram, imports, copies and agents work as they do with a file. Changes that you save together all happen or none of them does. A transaction cannot stay open, so run everything from begin to commit at once. Backups, sizes and settings are in the dashboard of Cloudflare.
+
 ## Passwords
 
 They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects. On Linux it reaches the keyring through `secret-tool`, which Ubuntu and Debian leave out, and `sudo apt install libsecret-tools` brings it. A password can also come from a command, which fits 1Password, Bitwarden, Vault and AWS.

@@ -187,6 +187,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **Hands on the keyboard** the whole way, diagram included, and a screen reader on Linux can read all of it
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have, or typed into the connection
+- **Cloudflare D1** like any other database. Ids of any size are exact, and edits you save together all go in or none does
 - **SQLite files on another computer** over SSH. All it needs there is Python 3, and 50,000 rows went in in 0.8 seconds over a line of 80 ms
 - **Your old connections** pulled over from DBeaver, DataGrip, DBX, pgAdmin and TablePlus
 - **Any database into any other**, so PostgreSQL to ClickHouse is one table and one press on Copy

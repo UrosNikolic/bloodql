@@ -15,7 +15,10 @@ DEB_OUT = "apt-get purge -yq bloodql >/dev/null 2>&1"
 # The package carries no signature of its own. The checksum of the download is the check.
 RPM = "dnf install -yq --nogpgcheck --setopt=install_weak_deps=False /files/BloodQL-linux-x86_64.rpm >/tmp/said 2>&1 || { tail -5 /tmp/said; exit 1; }"
 RPM_OUT = "dnf remove -yq bloodql >/dev/null 2>&1"
-ZYPP = "zypper -nq install --no-recommends --allow-unsigned-rpm /files/BloodQL-linux-x86_64.rpm >/tmp/said 2>&1 || { grep -iE 'problem|provide|require' /tmp/said; tail -5 /tmp/said; exit 1; }"
+# openSUSE's servers now and then hand out a list without a library every desktop has. Then it asks again, and only then.
+ZYPP = """into() { zypper -nq install --no-recommends --allow-unsigned-rpm /files/BloodQL-linux-x86_64.rpm >/tmp/said 2>&1; }
+for try in 1 2 3; do into && break; grep -q 'nothing provides' /tmp/said || break; sleep 20; zypper -nq refresh --force >/dev/null 2>&1; done
+rpm -q bloodql >/dev/null || into || { grep -iE 'problem|provide|require' /tmp/said; tail -5 /tmp/said; exit 1; }"""
 ZYPP_OUT = "zypper -nq remove bloodql >/dev/null 2>&1"
 PACMAN = """pacman -Syu --noconfirm --needed base-devel namcap >/tmp/said 2>&1 || { tail -5 /tmp/said; exit 1; }
 useradd -m maker && install -d -o maker /tmp/make && cp /files/arch/PKGBUILD /tmp/make/ && cp /files/BloodQL-linux-x86_64.tar.gz /tmp/make/bloodql-bin-$(sed -n 's/^pkgver=//p' /files/arch/PKGBUILD).tar.gz

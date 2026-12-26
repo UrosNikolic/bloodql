@@ -103,6 +103,9 @@ typedef struct {
     void (*close)(Session *s);
     // Called from another thread while `run` is busy.
     void (*cancel)(Session *s);
+    // Ends a connection that says nothing any more, so that `run` stops waiting for it. Called from another thread, with
+    // the lock of the session held.
+    void (*cut)(Session *s);
     // Work that was asked for is done even when the session is closed right after, such as saving a password.
     bool finishes;
     // How rows of a file get in, or null.
@@ -155,6 +158,9 @@ struct Session {
     uint64_t running;
     // When the statement that runs now began.
     uint64_t began;
+    // When it last had something to do, in seconds that go on while the computer sleeps, and how often it was opened.
+    int64_t used;
+    uint32_t turn;
     // How far writing a file has come, for the window to look at.
     _Atomic uint64_t seen_rows, seen_bytes;
     // Its number on the server, by which others there know it.
@@ -186,6 +192,8 @@ void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
+/// Two signs for every byte, without an end. Pictures have millions of them.
+void hex_of(char *to, const void *from, size_t n);
 // The first value of an answer as a whole number. Values have no end mark, only a length.
 bool result_number(const Result *r, uint64_t *out);
 char *copy_text(const char *s);

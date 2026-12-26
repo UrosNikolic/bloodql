@@ -487,6 +487,14 @@ void lite_close(Lite *db) {
 
 void lite_stop(Lite *db) { if (db->there) whisper(db->there->far, db->there->number, '!'); else sqlite3_interrupt(db->here); }
 
+void lite_cut(Lite *db) {
+    if (!db->there) return;
+    pthread_mutex_lock(&lock);
+    Far *f = db->there->far;
+    if (f->state == OPEN && !f->broken && f->ssh.pid > 0) kill(f->ssh.pid, SIGKILL);
+    pthread_mutex_unlock(&lock);
+}
+
 bool lite_lost(const Lite *db) {
     if (!db->there) return false;
     pthread_mutex_lock(&lock);

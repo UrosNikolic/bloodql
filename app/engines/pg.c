@@ -212,6 +212,12 @@ static void pg_cancel(Session *s) {
     PQcancelReset(e->cancel);
 }
 
+static void pg_cut(Session *s) {
+    Extra *e = s->extra;
+    if (s->conn && PQsocket(s->conn) >= 0) shutdown(PQsocket(s->conn), SHUT_RDWR);
+    if (e) tunnel_dead(e->tunnel);
+}
+
 static void failure(Session *s, Result *r, const PGresult *res) {
     PGconn *c = s->conn;
     const char *message = res ? PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY) : NULL;
@@ -686,4 +692,4 @@ static bool pg_script_rows(Session *s, const char *data, size_t n, bool done, bo
 
 const Loader pg_loader = { 8 << 20, 100000, pg_load_begin, pg_load_send, pg_load_end, one, pg_script_rows };
 
-const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel, .loader = &pg_loader };
+const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel, pg_cut, .loader = &pg_loader };

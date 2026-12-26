@@ -1,0 +1,66 @@
+/// Saves that a MySQL server could take the wrong way, sent the way the window sends them.
+namespace bloodql.edits
+
+priv fn sends(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> (str, u64) needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, mode, 100, list)
+    let r = bloodql.db.wait()
+    defer bloodql.db.Engines.free(r.handle)
+    (r.failure.message.clone(), r.failure.statement)
+}
+
+priv fn holds(s: u64, sql: str) -> str needs { bloodql.db.Engines } {
+    assert bloodql.db.run(s, 1, .Read, 100, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait()
+    defer bloodql.db.Engines.free(r.handle)
+    if r.failure.message != "" { return r.failure.message.clone() }
+    let out = ""
+    for y in 0..r.rows { out.push("${bloodql.db.cell(r.handle, y, 0) ?? "null"} ") }
+    std.text.trim(out).clone()
+}
+
+priv fn typed(table: str, id: str, column: str, old: str, new: str) -> Edit {
+    Edit { connection: "c", path: table.clone(), table: table.clone(), act: .Change, keys: [Part { column: "id", old: .Some(id.clone()) }], parts: [Part { column: column.clone(), old: .Some(old.clone()), new: .Some(new.clone()) }] }
+}
+
+@tag("lab")
+test "MY-03 text that a column cannot hold is refused, and what it can hold arrives as it is" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in ["drop database if exists hard_test", "create database hard_test", "create table hard_test.old (id int primary key, v varchar(20) character set latin1)", "insert into hard_test.old values (1, 'one'), (2, 'two')"] { assert sends(s, .Plain, [bloodql.db.Statement.of(sql)]).0 == "" }
+            assert sends(s, .Whole, typed("hard_test.old", "1", "v", "one", "Müller ñ").statements(.MySql)).0 == ""
+            assert holds(s, "select v from hard_test.old where id = 1") == "Müller ñ"
+            for odd in ["日本", "🩸", "a🩸b"] {
+                let (why, _) = sends(s, .Whole, typed("hard_test.old", "2", "v", "two", odd).statements(.MySql))
+                assert std.text.contains(why, "Incorrect string value") || std.text.contains(why, "Conversion")
+                assert holds(s, "select v from hard_test.old where id = 2") == "two"
+            }
+            assert sends(s, .Plain, [bloodql.db.Statement.of("drop database hard_test")]).0 == ""
+        }
+    }
+}
+
+@tag("lab")
+test "MY-07 a loose server cuts nothing off, because our own saves are strict everywhere" {
+    provide { bloodql.db.Engines } {
+        for port in ["56480", "56484", "56490"] {
+            let s = bloodql.db.Engines.open(3, "host='127.0.0.1' port='$port' dbname='' user='root' sslmode='disable'", "lab-only", "", "", "")
+            defer bloodql.db.Engines.close(s)
+            for sql in ["drop database if exists loose_test", "create database loose_test", "create table loose_test.t (id int primary key, v varchar(3), n tinyint, d date)", "insert into loose_test.t values (1, 'one', 1, '2020-01-01')"] { assert sends(s, .Plain, [bloodql.db.Statement.of(sql)]).0 == "" }
+            for mode in ["", "STRICT_TRANS_TABLES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES", "TRADITIONAL"] {
+                assert sends(s, .Plain, [bloodql.db.Statement.of("set session sql_mode = '$mode'")]).0 == ""
+                for (column, old, new) in [("v", "one", "much too long"), ("n", "1", "300"), ("n", "1", "word"), ("d", "2020-01-01", "2020-02-31")] {
+                    assert sends(s, .Whole, typed("loose_test.t", "1", column, old, new).statements(.MySql)).0 != ""
+                }
+                assert holds(s, "select concat_ws(' ', v, n, d) from loose_test.t") == "one 1 2020-01-01"
+                assert sends(s, .Whole, typed("loose_test.t", "1", "v", "one", "a'\\").statements(.MySql)).0 == ""
+                assert holds(s, "select v from loose_test.t") == "a'\\"
+                assert sends(s, .Whole, typed("loose_test.t", "1", "v", "a'\\", "one").statements(.MySql)).0 == ""
+                // The session is the way the person left it.
+                assert mode == "TRADITIONAL" || holds(s, "select @@session.sql_mode") == mode
+            }
+            assert sends(s, .Plain, [bloodql.db.Statement.of("drop database loose_test")]).0 == ""
+        }
+    }
+}

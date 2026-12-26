@@ -333,3 +333,14 @@ void tunnel_close(Tunnel *t) {
     leave(t);
     pthread_mutex_unlock(&lock);
 }
+
+void tunnel_dead(Tunnel *t) {
+    if (!t) return;
+    pthread_mutex_lock(&lock);
+    if (t->state == OPEN) {
+        t->state = FAILED;
+        // Others who use it wait for nothing as well. Its own user collects it.
+        if (!t->relay && t->ssh.pid > 0) kill(t->ssh.group ? -t->ssh.pid : t->ssh.pid, SIGKILL);
+    }
+    pthread_mutex_unlock(&lock);
+}

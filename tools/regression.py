@@ -33,6 +33,29 @@ def ours_passed(ran):
     return bool(counts) and all(int(a) > 0 and a == b and c == "0" for a, b, c in counts) and bool(refused) and all(one.startswith("ui.") for one in refused)
 
 
+# These fail in the library as it comes, on Linux. They need a Mac, or the fonts of one.
+FOR_A_MAC = {
+    "ui.engine_layout_tests.a host change invalidates cached measurements and mutable font slots always see their current binding",
+    "ui.mac_shell_tests.macOS shell syncs NSWindow appearance and keeps standard windows opaque with lazy glass/frost views",
+    "ui.round21_field_tests.Round 21: end-to-end View.field IME activates UTF-16 ImeCursor, paints spliced preedit + underline, and commits multi-scalar runs",
+    "ui.rounded_clip_tests.rounded_clip_abi_nested_hit_and_metal",
+    "ui.s_tier_layout_tests.P0-2 theme-bold ink layout measures and emits FACE_BOLD with zero horizontal overflow",
+}
+
+
+def library_checks():
+    """The interface library has our patches in it, so its own tests have to pass as well."""
+    ran = run("blood", "test", "pkg/ui")
+    said = ran.stdout + ran.stderr
+    counts = re.findall(r"^(?:ok )?listed=\d+ picked=(\d+)", said, re.M)
+    failed = set(re.findall(r"^(ui\..+) \(depth \d+, \w+\) native\n  fail cases", said, re.M))
+    refused = re.findall(r"^refused (.+)", said, re.M)
+    many = sum(int(n) for n in re.findall(r"^(?:ok )?listed=.* failed=(\d+)", said, re.M))
+    ours = sorted(failed - FOR_A_MAC)
+    passed = bool(counts) and int(counts[0]) > 1200 and many == len(failed) and not ours and not refused
+    return [("KIT-01", "The interface library passes its own tests with our patches", passed, "\n".join(ours + refused) or said[-2000:])]
+
+
 def scenarios():
     found = {}
     for path in sorted(glob.glob(os.path.join(ROOT, "tests", "scenarios", "*.md"))):
@@ -205,6 +228,7 @@ def main():
         checking = pool.submit(setup_checks)
         asking = pool.submit(database_checks)
         setup = checking.result() + asking.result()
+    setup += library_checks()
     setup += misplaced_handlers()
     setup += agents_can_too()
     setup += ending_with_threads()

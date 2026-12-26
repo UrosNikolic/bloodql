@@ -9056,6 +9056,42 @@ def reader_opens_saved(display, mouse, system, env):
         h.close()
 
 
+def narrow_window(display, mouse, system, env):
+    """What is too long for a narrow window is left out as a whole, and a time is never below zero."""
+    h = Hands(display, mouse, "window_narrow_test")
+    h.start("postgres")
+    h.sql("create table notes as select n as id, 'note ' || n as text from generate_series(1, 5000) n; analyze notes")
+    seen = {}
+    try:
+        for wide, tall in ((900, 560), (1440, 900)):
+            display.resize(wide, tall)
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("notes", 6)
+                h.press("notes")
+                h.until(lambda: re.search(r"1 to \d+", h.words()), 6)
+                rows = h.words()
+                h.press("Agents")
+                h.sees("Another agent", 5)
+                names = [n for n in h.tree() if n.get("name") in ("Claude Code", "Codex", "Cursor", "VS Code", "OpenCode", "Another agent")]
+                h.press("Server")
+                h.press("Space")
+                h.until(lambda: " MB" in h.words() or " KB" in h.words(), 6)
+                space = h.words()
+                h.press("Boards")
+                h.sees("Database health", 5)
+                h.press("Database health")
+                h.sees("Longest running", 6)
+                time.sleep(1.0)
+                board = h.words()
+                seen[wide] = (" loaded" in rows, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
+        confirm("LOOK-04", "A narrow window leaves out what does not fit, and a wide one shows it", seen[900][0] is False and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
+    finally:
+        display.resize(1440, 900)
+        h.end()
+
+
 def server_away(display, mouse, system, env):
     """The server goes away while rows are read, with an edit waiting, and comes back three seconds later."""
     h = Hands(display, mouse, "window_away_test")
@@ -11265,6 +11301,7 @@ def main():
         (None, index_left),
         (None, disk_full),
         (None, reader_opens_saved),
+        (None, narrow_window),
         (None, killed_at_work),
         (None, rested_postgres),
         (None, rested_mysql),

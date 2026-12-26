@@ -205,6 +205,12 @@ curl -fsSL https://bloodql.com/install.sh | sh
 
 On a Mac, paste it into Terminal, then open BloodQL from Applications.
 
+Got Homebrew?
+
+```sh
+brew install urosnikolic/tap/bloodql
+```
+
 Rather have a file? Pick yours.
 
 | | |

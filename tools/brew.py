@@ -1,4 +1,5 @@
 """Writes the recipe for Homebrew, and with --test installs it on this Mac from a list of its own and takes it away again.
+With --tap FOLDER it brings the version that is out right now into a checkout of homebrew-tap and pushes it.
 
 A formula and not a cask, because Homebrew keeps the files of a formula free of the mark that makes a Mac block apps without
 Apple's signature. Nothing has to be switched off for that.
@@ -7,6 +8,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import urllib.request
 
 import systems
 
@@ -77,7 +79,31 @@ def brew(*words):
     return done.returncode, (done.stdout + done.stderr).strip()
 
 
+def bring(folder):
+    """What the website serves decides, so a version that was called back leaves Homebrew the same way."""
+    asked = urllib.request.Request(f"{systems.SITE}/releases/latest.txt", headers={"User-Agent": "bloodql-release"})
+    with urllib.request.urlopen(asked, timeout=20) as answer:
+        lines = [line.split() for line in answer.read().decode().splitlines()]
+    _, _, version, path, _, good = next(line for line in lines if line[:2] == ["macos", "arm64"])
+
+    def git(*words):
+        return subprocess.run(["git", "-C", folder, *words], check=True, capture_output=True, text=True).stdout.strip()
+
+    git("pull", "--ff-only", "-q")
+    systems.write(f"{folder}/Formula/bloodql.rb", recipe(systems.SITE + path, good, version))
+    if not git("status", "--porcelain", "Formula/bloodql.rb"):
+        print(f"Homebrew has {version} already")
+        return 0
+    git("add", "Formula/bloodql.rb")
+    git("commit", "-qm", f"BloodQL {version}")
+    git("push", "-q")
+    print(f"Homebrew has {version} now")
+    return 0
+
+
 def main():
+    if "--tap" in sys.argv:
+        return bring(os.path.expanduser(sys.argv[sys.argv.index("--tap") + 1]))
     version = systems.version()
     with open(FILE, "rb") as f:
         good = hashlib.sha256(f.read()).hexdigest()

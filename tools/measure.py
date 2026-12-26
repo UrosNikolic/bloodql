@@ -8594,6 +8594,57 @@ def back_elsewhere(display, mouse, system, env):
         h.close()
 
 
+def printed_examples(display, mouse, system, env):
+    """Every board that is printed in the help draws as it stands there."""
+    h = Hands(display, mouse, "window_printed_test")
+    try:
+        h.start("postgres")
+        h.sql("""create table orders as select g as id, now() - g * interval '7 hours' as created_at, (now() - g * interval '7 hours')::date as day,
+            (array['Germany','France','Serbia','Japan'])[1 + g % 4] as country, 20 + g % 90 as total, g % 3 as refunded from generate_series(1, 400) g;
+            create table sales as select day from orders; create table pages as select day from orders, generate_series(1, 3);
+            create table sums as select 61000 as this_month, 52000 as last_month;
+            create table seats as select r as seat_row, n as seat_number, (r * 13 + n * 7) % 100 as sold from generate_series(0, 5) r, generate_series(0, 11) n""")
+        with open(os.path.join(h.home, "connections.toml")) as f:
+            one = f.read()
+        with open(os.path.join(h.home, "connections.toml"), "w") as f:
+            f.write(one + "".join(one.replace(f'id = "{h.server}"', f'id = "{n.lower()}"').replace('name = "Hands"', f'name = "{n}"') for n in ("Shop", "Events")))
+        folder = os.path.join(h.home, "boards")
+        os.makedirs(folder, exist_ok=True)
+        boards = []
+        for page in ("09-boards.md", "10-tiles.md"):
+            with open(os.path.join(ROOT, "docs", "help", page)) as f:
+                boards += f.read().split("```")[1::2]
+        for i, text in enumerate(boards):
+            if text.strip().startswith("component seat"):
+                boards[i] = text + "row h 24 gap 6 { layer w 24 { seat taken yes }; layer w 24 { seat } }\n"
+        boards.append('metric revenue sum(total - refunded)\nnumber "Revenue" { sql select {revenue} from orders }\n')
+        for i, text in enumerate(boards):
+            with open(os.path.join(folder, f"Example {i + 1}.board"), "w") as f:
+                f.write(f'board connection "{h.server}"\n{text.strip()}\n')
+        wrong = []
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("orders")
+            h.press("Boards")
+            time.sleep(0.6)
+            for i in range(len(boards)):
+                h.press(f"Example {i + 1}")
+                time.sleep(0.9)
+                mouse.move(1400, 890)
+                h.look(f"printed-{i + 1}")
+                page = display.picture().area(325, 95, 1425, 860)
+                red = sum(p[k] > 200 and p[k + 1] < 120 and p[k + 2] < 130 for p in page for k in range(0, len(p) - 2, 3))
+                drawn = sum(p[k] > 90 for p in page for k in range(0, len(p) - 2, 3))
+                if red > 20 or drawn < 100:
+                    wrong.append((i + 1, red, drawn))
+            confirm("HELP-06", f"All {len(boards)} boards printed in the help draw", len(boards) >= 7 and not wrong, wrong)
+            confirm("HELP-06", "The app is still there", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -11753,6 +11804,7 @@ def main():
         (None, shape_back),
         (None, back_where),
         (None, back_elsewhere),
+        (None, printed_examples),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),

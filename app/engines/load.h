@@ -43,6 +43,8 @@ typedef struct {
     // For whole numbers, how many bits, and whether there are ones below zero. For others, the digits.
     int bits, digits, scale;
     bool below;
+    // How SQL Server gets it.
+    int form;
     // It is one of the columns that say which row is meant.
     bool key;
 } Target;
@@ -87,6 +89,10 @@ struct Load {
 
 extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader, sqlserver_loader;
 bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r);
+// Rows for the INSERT BULK before them, one value of such a row, and the form it takes.
+bool sqlserver_rows(Session *s, const void *data, size_t len, Result *r);
+void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n);
+int sqlserver_form(const Target *t);
 bool sqlserver_managed_sql(const char *sql);
 
 // The file that a request tells about, with how it is written.

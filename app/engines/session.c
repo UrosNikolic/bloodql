@@ -98,7 +98,8 @@ static void veil(Result *r) {
     r->veiled = must(calloc(r->columns ? r->columns : 1, 1));
     for (uint32_t i = 0; i < r->columns; i++) {
         const char *name = r->names[i] ? r->names[i] : "", *place = r->places[i] ? strrchr(r->places[i], '\n') : NULL;
-        bool numbers = r->types[i] && kind_of(r->types[i]) != KIND_TEXT && kind_of(r->types[i]) != KIND_JSON && kind_of(r->types[i]) != KIND_NESTED;
+        int kind = r->types[i] ? kind_in(r->types[i], r->flow ? r->flow->engine : 0) : KIND_TEXT;
+        bool numbers = kind != KIND_TEXT && kind != KIND_JSON && kind != KIND_NESTED;
         r->veiled[i] = (hidden_name(r->hides, name, strlen(name)) || (place && hidden_name(r->hides, place + 1, strlen(place + 1)))) ? 1 : numbers ? 2 : 0;
         // A column of numbers in a file cannot hold dots.
         if (r->veiled[i] == 1 && r->flow && numbers) r->veiled[i] = 3;
@@ -1169,7 +1170,7 @@ static void pour(const Result *a, Result *r, const uint64_t *rows, uint64_t many
         for (uint32_t i = 0; i < a->columns; i++) {
             Spot *s = &spots[i];
             // Keep binary literals in the dialect that wrote them.
-            r->raw = s->n > 1 && kind_of(r->types[i]) == KIND_BYTES && (((f->engine == 'm' || f->engine == 't') && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
+            r->raw = s->n > 1 && kind_in(r->types[i], f->engine) == KIND_BYTES && (((f->engine == 'm' || f->engine == 't') && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
             result_value(r, s->p, s->n < 0 ? 0 : (size_t)s->n, s->n < 0);
         }
     }

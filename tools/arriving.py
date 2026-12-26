@@ -56,7 +56,7 @@ class Person(threading.Thread):
                 if os.path.exists(f"{path}.answer"):
                     continue
                 self.seen.append(r)
-                whole = r["prepared"] + r["wants"] + r["settings"]
+                whole = "".join(f"{c['sql']}\n;;\n{c.get('rows', 'any')}\n" for c in r.get("change", [])) + "".join(r[part] for part in ("prepared", "wants", "settings", "guards", "does"))
                 with open(f"{path}.new", "w", newline="") as f:
                     f.write("yes\n" + whole if self.says else "no")
                 os.replace(f"{path}.new", f"{path}.answer")
@@ -184,6 +184,16 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(4) as pool:
                 wrong = {k: v for one in pool.map(misfits, only) for k, v in one.items()}
             check("IMPORT-05", "Rows that do not fit are named with their line, and stay out only when somebody says so", not wrong, wrong)
+
+            if "postgres" in only:
+                with open(f"{home}/money.csv", "w") as f:
+                    f.write('id,price\n1,1234.50\n2,"$1,234.56"\n3,-3.45\n4,"$1,000,000.10"\n')
+                clean("postgres")
+                tell("postgres", f"create table {T}_new (id int primary key, price money)")
+                good, said = agents["postgres"].tool("import_file", connection="postgres", file=f"{home}/money.csv", table=f"{T}_new", reason="A test")
+                got = agents["postgres"].tool("run_query", connection="postgres", sql=f"select price::numeric::text as price from {T}_new order by id")[1]
+                check("IMPORT-17", "Money goes into Postgres with and without its sign", good and json.loads(got).get("rows") == [["1234.50"], ["1234.56"], ["-3.45"], ["1000000.10"]], (said, got))
+                clean("postgres")
 
             wrong = {}
             script = f"-- a; comment\ncreate table {T}_new (id int, note {{text}});\ninsert into {T}_new values (1, 'a;b'), (2, 'it''s');\ninsert into {T}_new values (3, 'last')"

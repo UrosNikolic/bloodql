@@ -70,6 +70,8 @@ bool flow_fail(Flow *f, const char *why);
 // Hands bytes to the file, which happens in big pieces.
 bool flow_push(Flow *f);
 int kind_of(const char *type);
+// The same for a database, given as `engine` above.
+int kind_in(const char *type, char engine);
 bool is_truth(const Cell *c);
 bool plain_number(const char *p, size_t n);
 // Days since 1970 of a date such as 2026-12-24, and what follows it.

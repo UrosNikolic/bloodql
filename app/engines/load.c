@@ -71,20 +71,12 @@ static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
         buf_add(o, p, n);
         return;
     }
-    if (l->engine == 'm' || l->engine == 't') {
+    if (l->engine == 't') { sqlserver_put(l, at, as == AS_NULL, p, n); return; }
+    if (l->engine == 'm') {
         buf_add(o, at ? "," : "(", 1);
         if (as == AS_NULL) buf_add(o, "NULL", 4);
         else if (as == AS_NUMBER) buf_add(o, p, n);
-        else if (as == AS_BYTES && l->engine == 't') { buf_add(o, "0x", 2); hex(o, p, n); }
         else if (as == AS_BYTES) { buf_add(o, "x'", 2); hex(o, p, n); buf_add(o, "'", 1); }
-        else if (l->engine == 't') {
-            buf_say(o, "N'");
-            for (size_t i = 0; i < n; i++) {
-                if (p[i] == '\'') buf_add(o, "'", 1);
-                buf_add(o, p + i, 1);
-            }
-            buf_add(o, "'", 1);
-        }
         else {
             buf_add(o, "'", 1);
             buf_room(o, n * 2 + 1);
@@ -319,7 +311,8 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
                 memcpy(day, utc, k + 1);
                 if (l->engine == 's' && t->kind == KIND_MOMENT) { memcpy(day + k, "+00:00", 7); k += 6; }
             }
-            // A space makes datetime and smalldatetime depend on the login's DATEFORMAT.
+            if (l->engine == 't' && !memcmp(day, "0000", 4)) return "This day does not exist.";
+            // Every login of SQL Server understands this form, whatever its language.
             if (l->engine == 't' && t->kind != KIND_DATE) {
                 if (k == 10) { memcpy(day + k, "T00:00:00", 9); k += 9; }
                 else if (day[10] == ' ') day[10] = 'T';
@@ -588,11 +581,11 @@ static bool count_waiting(Load *l) {
     return true;
 }
 
-static void understand(Load *l, Target *t) {
+static void understand_type(Load *l, Target *t) {
     const char *type = t->type;
-    t->kind = kind_of(type);
+    t->kind = kind_in(type, l->engine);
     if (!strncasecmp(type, "timestamp", 9) && strcasestr(type, "with time zone")) t->kind = KIND_MOMENT;
-    if (!strncasecmp(type, "bit", 3) && l->engine != 's' && !strstr(type, "[]")) t->kind = l->engine == 't' ? KIND_BOOL : KIND_BITS;
+    if (!strncasecmp(type, "bit", 3) && l->engine != 's' && l->engine != 't' && !strstr(type, "[]")) t->kind = KIND_BITS;
     // A day in ClickHouse is a moment, and it says so by its zone.
     const char *open = strchr(type, '(');
     while (open && (!strncasecmp(open + 1, "Nullable(", 9) || !strncasecmp(type, "Nullable(", 9) || !strncasecmp(type, "LowCardinality(", 15))) { type = open + 1; open = strchr(type, '('); }
@@ -612,7 +605,8 @@ static void understand(Load *l, Target *t) {
                 int bits = l->engine == 'c' && isdigit((unsigned char)type[7]) ? atoi(type + 7) : 0;
                 if (bits) { t->digits = bits == 32 ? 9 : bits == 64 ? 18 : bits == 128 ? 38 : 76; t->scale = (int)a; }
                 if (!t->digits && l->engine == 'm') t->digits = 10;
-            } else { t->digits = 80; t->scale = 0; }
+            } else if (l->engine == 't') { t->digits = !strncasecmp(type, "small", 5) ? 10 : 19; t->scale = 4; }
+            else { t->digits = 80; t->scale = 0; }
         }
     }
     t->bits = 64;
@@ -621,6 +615,11 @@ static void understand(Load *l, Target *t) {
     if (l->engine == 'c') { t->below = strncasecmp(type, "U", 1) != 0; t->bits = atoi(type + (t->below ? 3 : 4)); if (t->bits < 8 || t->bits > 64) t->bits = 64; return; }
     t->bits = !strncasecmp(type, "tinyint", 7) ? 8 : !strncasecmp(type, "small", 5) || !strcasecmp(type, "int2") ? 16 : !strncasecmp(type, "mediumint", 9) ? 24 : !strncasecmp(type, "big", 3) || !strcasecmp(type, "int8") ? 64 : 32;
     if (strcasestr(type, "unsigned") || (l->engine == 't' && t->bits == 8)) t->below = false;
+}
+
+static void understand(Load *l, Target *t) {
+    understand_type(l, t);
+    if (l->engine == 't') t->form = sqlserver_form(t);
 }
 
 // The first statement makes the table and the second one takes it away again. The third is the table with four

@@ -641,6 +641,18 @@ bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r)
     return ok;
 }
 
+// Rows follow the INSERT BULK that announced them, already in the form of the protocol.
+bool sqlserver_rows(Session *s, const void *data, size_t len, Result *r) {
+    SqlServer *c = s->conn;
+    if (!c || c->dead) return failure(r, BQL_LOST, NULL, "The SQL Server connection is closed.");
+    c->attended = c->enough = false;
+    c->interruptible = true;
+    r->affected = 0;
+    bool ok = tds_send(send_bytes, c, c->packet_size, TDS_BULK, data, len) ? response(s, c, NULL, r, NULL, 0, false) : bad_reply(c, r);
+    s->open = !c->dead && c->transaction != 0;
+    return ok;
+}
+
 // A view, a trigger or a procedure takes the rest of its batch for its body, and none of that runs when it is made.
 static bool makes_module(const char *sql) {
     static const char *const modules[] = { "procedure", "proc", "function", "trigger", "view", NULL };

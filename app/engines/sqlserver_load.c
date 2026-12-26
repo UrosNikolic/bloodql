@@ -1,9 +1,22 @@
-// SQL Server accepts at most 1,000 rows in an INSERT with VALUES.
+// Rows go to SQL Server the way its own tools send them, as INSERT BULK and a stream of rows. Most values travel as text, and the
+// server turns them into the type of their column. Rows that may be there already wait in a table of the session first.
 // A whole import, including a new table, belongs to one transaction.
 #include "load.h"
+#include "tds.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+enum { WHOLE, REAL, SHORT, LONG, BYTES, MANY_BYTES, EXACT, TRUTH, MOMENT };
+// The number that a waiting row has in the file, so that of two rows with one key the right one counts.
+#define NUMBER "[bloodql row]"
+
+typedef struct {
+    // One of the columns counts by itself, and these ones may be empty.
+    bool numbered, *empty;
+    Buf head, bulk, match;
+} Own;
 
 static bool run(Session *s, const char *sql, Result *r) {
     Statement one = { .sql = sql, .expected = -1 };
@@ -11,13 +24,294 @@ static bool run(Session *s, const char *sql, Result *r) {
     return sqlserver_statement(s, &q, &one, r) && r->status == BQL_OK;
 }
 
+static bool is_type(const char *type, const char *name) {
+    size_t n = strlen(name);
+    return !strncasecmp(type, name, n) && (!type[n] || type[n] == '(' || type[n] == ' ');
+}
+
+int sqlserver_form(const Target *t) {
+    bool max = strcasestr(t->type, "(max)") != NULL;
+    switch (t->kind) {
+        case KIND_WHOLE: return WHOLE;
+        case KIND_REAL: return REAL;
+        case KIND_BOOL: return TRUTH;
+        case KIND_EXACT: return t->digits > 0 && t->digits <= 38 && !is_type(t->type, "money") && !is_type(t->type, "smallmoney") ? EXACT : SHORT;
+        // With a zone it goes as text.
+        case KIND_DATE: case KIND_STAMP: return is_type(t->type, "time") ? SHORT : MOMENT;
+        case KIND_BYTES: return max || is_type(t->type, "image") ? MANY_BYTES : BYTES;
+        default: return max || is_type(t->type, "text") || is_type(t->type, "ntext") || is_type(t->type, "xml") || is_type(t->type, "json") ||
+            is_type(t->type, "geography") || is_type(t->type, "geometry") || t->length > 4000 ? LONG : SHORT;
+    }
+}
+
+static const char *const announced[] = { "bigint", "float", "nvarchar(4000)", "nvarchar(max)", "varbinary(8000)", "varbinary(max)", "decimal", "bit", "datetime2(7)" };
+
+static void describe(Buf *out, const Target *t, bool empty) {
+    static const uint8_t collation[5] = { 0x09, 0x04, 0xd0, 0x00, 0x34 };
+    tds_put(out, 0, 4); // User type
+    // The server wants to hear what it knows already, whether the column may be empty.
+    tds_put(out, empty ? 9 : 8, 2);
+    switch (t->form) {
+        case WHOLE: tds_put(out, 0x0826, 2); break;
+        case REAL: tds_put(out, 0x086d, 2); break;
+        case TRUTH: tds_put(out, 0x0168, 2); break;
+        case MOMENT: tds_put(out, 0x072a, 2); break;
+        case EXACT:
+            tds_put(out, 0x116a, 2);
+            tds_put(out, (uint64_t)t->digits, 1);
+            tds_put(out, (uint64_t)t->scale, 1);
+            break;
+        case SHORT: case LONG:
+            tds_put(out, 0xe7, 1);
+            tds_put(out, t->form == LONG ? 0xffff : 8000, 2);
+            tds_add(out, collation, sizeof collation);
+            break;
+        default:
+            tds_put(out, 0xa5, 1);
+            tds_put(out, t->form == MANY_BYTES ? 0xffff : 8000, 2);
+    }
+    // Only its place counts, and a name has at most 128 letters.
+    Buf wide = { 0 };
+    tds_utf16(&wide, t->plain);
+    tds_put(out, wide.len / 2, 1);
+    tds_add(out, wide.data, wide.len);
+    free(wide.data);
+}
+
+// Where the next `n` bytes go.
+static uint8_t *room(Buf *out, size_t n) {
+    tds_reserve(out, out->len + n);
+    out->len += n;
+    return (uint8_t *)out->data + out->len - n;
+}
+
+// UTF-8 that was looked at before, as UTF-16.
+static size_t widen(uint8_t *to, const uint8_t *p, size_t n) {
+    uint8_t *start = to;
+    for (const uint8_t *end = p + n; p < end; ) {
+        uint32_t c = *p++;
+        if (c >= 0xf0) { c = (c & 7) << 18 | (p[0] & 0x3fu) << 12 | (p[1] & 0x3fu) << 6 | (p[2] & 0x3fu); p += 3; }
+        else if (c >= 0xe0) { c = (c & 15) << 12 | (p[0] & 0x3fu) << 6 | (p[1] & 0x3fu); p += 2; }
+        else if (c >= 0x80) { c = (c & 31) << 6 | (p[0] & 0x3fu); p++; }
+        if (c > 0xffff) {
+            c -= 0x10000;
+            uint32_t high = 0xd800 | c >> 10;
+            *to++ = (uint8_t)high; *to++ = (uint8_t)(high >> 8);
+            c = 0xdc00 | (c & 0x3ff);
+        }
+        *to++ = (uint8_t)c; *to++ = (uint8_t)(c >> 8);
+    }
+    return (size_t)(to - start);
+}
+
+// A number that was looked at before and has no more digits after its point than the column.
+static void exact(Buf *out, const char *p, size_t n, int scale) {
+    unsigned __int128 v = 0;
+    const char *end = p + n;
+    bool minus = p < end && *p == '-', behind = false;
+    for (p += minus; p < end; p++) {
+        if (*p == '.') { behind = true; continue; }
+        v = v * 10 + (unsigned)(*p - '0');
+        scale -= behind;
+    }
+    while (scale-- > 0) v *= 10;
+    uint8_t *to = room(out, 18);
+    to[0] = 17;
+    to[1] = !minus;
+    for (int i = 0; i < 16; i++) to[2 + i] = (uint8_t)(v >> (8 * i));
+}
+
+static unsigned part(const char *p, int n) {
+    unsigned v = 0;
+    while (n--) v = v * 10 + (unsigned)(*p++ - '0');
+    return v;
+}
+
+// `2026-01-02` or `2026-01-02T03:04:05.123`, as tenths of microseconds since midnight and days since the year 1.
+static void moment(Buf *out, const char *p, size_t n) {
+    unsigned y = part(p, 4), m = part(p + 5, 2), d = part(p + 8, 2);
+    // The year begins in March here, so that the day that comes and goes is its last one.
+    unsigned from = m > 2 ? y : y - 1, month = m > 2 ? m - 3 : m + 9;
+    unsigned days = 365 * from + from / 4 - from / 100 + from / 400 + (153 * month + 2) / 5 + d - 307;
+    uint64_t t = 0;
+    if (n >= 16) t = part(p + 11, 2) * 3600u + part(p + 14, 2) * 60u;
+    if (n >= 19) t += part(p + 17, 2);
+    t *= 10000000;
+    uint64_t one = 1000000;
+    for (size_t i = 20; i < n && one; i++, one /= 10) t += (uint64_t)(p[i] - '0') * one;
+    // The eighth digit rounds, and midnight at the end of a day or a leap second belongs to the next one.
+    if (n > 27 && p[27] >= '5') t++;
+    if (t >= 864000000000) { t -= 864000000000; days++; }
+    uint8_t *to = room(out, 9);
+    to[0] = 8;
+    for (int i = 0; i < 5; i++) to[1 + i] = (uint8_t)(t >> (8 * i));
+    for (int i = 0; i < 3; i++) to[6 + i] = (uint8_t)(days >> (8 * i));
+}
+
+void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n) {
+    Buf *out = &l->rows;
+    int form = l->targets[at].form;
+    if (!at) {
+        tds_put(out, 0xd1, 1);
+        if (l->there != THERE_STOP) { tds_put(out, 8, 1); tds_put(out, l->held, 8); }
+    }
+    if (null) {
+        if (form == SHORT || form == BYTES) tds_put(out, 0xffff, 2);
+        else if (form == LONG || form == MANY_BYTES) tds_put(out, UINT64_MAX, 8);
+        else tds_put(out, 0, 1);
+        return;
+    }
+    if (form == WHOLE) {
+        bool minus = n && *p == '-';
+        uint64_t v = 0;
+        for (size_t i = minus; i < n; i++) v = v * 10 + (uint64_t)(p[i] - '0');
+        tds_put(out, 8, 1);
+        tds_put(out, minus ? 0 - v : v, 8);
+    } else if (form == REAL) {
+        char text[128];
+        size_t k = n < sizeof text - 1 ? n : sizeof text - 1;
+        memcpy(text, p, k);
+        text[k] = 0;
+        double v = strtod(text, NULL);
+        uint64_t bits;
+        memcpy(&bits, &v, 8);
+        tds_put(out, 8, 1);
+        tds_put(out, bits, 8);
+    } else if (form == TRUTH) {
+        tds_put(out, *p == '1' ? 0x0101 : 1, 2);
+    } else if (form == EXACT) {
+        exact(out, p, n, l->targets[at].scale);
+    } else if (form == MOMENT) {
+        moment(out, p, n);
+    } else {
+        bool letters = form == SHORT || form == LONG, many = form == LONG || form == MANY_BYTES;
+        // Two bytes or twelve in front, no more than two for every byte of UTF-8, and four for the end.
+        tds_reserve(out, out->len + n * 2 + 16);
+        uint8_t *to = (uint8_t *)out->data + out->len, *body = to + (many ? 12 : 2);
+        size_t size = n;
+        if (letters) size = widen(body, (const uint8_t *)p, n);
+        else if (n) memcpy(body, p, n);
+        if (!many) {
+            to[0] = (uint8_t)size;
+            to[1] = (uint8_t)(size >> 8);
+            out->len += 2 + size;
+            return;
+        }
+        // A bulk load only takes long values in parts, of which there is one, or none when the value is empty.
+        memset(to, 0xff, 8);
+        to[0] = 0xfe;
+        if (size) for (int i = 0; i < 4; i++) to[8 + i] = (uint8_t)(size >> (8 * i));
+        else body = to + 8;
+        memset(body + size, 0, 4);
+        out->len = (size_t)(body + size + 4 - (uint8_t *)out->data);
+    }
+}
+
+static void identity(Session *s, Load *l, bool on, Result *r) {
+    Own *own = l->own;
+    if (!own->numbered) return;
+    Buf out = { 0 };
+    buf_say(&out, "SET IDENTITY_INSERT ");
+    buf_say(&out, l->table);
+    buf_add(&out, on ? " ON" : " OFF", on ? 4 : 5);
+    run(s, out.data, r);
+    free(out.data);
+}
+
+static void forget(Load *l) {
+    Own *own = l->own;
+    if (!own) return;
+    free(own->empty);
+    free(own->head.data);
+    free(own->bulk.data);
+    free(own->match.data);
+    free(own);
+    l->own = NULL;
+}
+
 // Keep the error of the row, unless losing the connection makes the outcome uncertain.
-static bool undo(Session *s, Result *r) {
+static bool undo(Session *s, Load *l, Result *r) {
     Result *back = result_new();
     bool ok = !s->open || run(s, "ROLLBACK TRANSACTION", back);
+    if (ok) { Result *off = result_new(); identity(s, l, false, off); result_drop(off); }
     if (!ok) result_fail(r, back->status, back->error ? back->error : "The import could not be rolled back. Reconnect and check the table.");
     result_drop(back);
+    forget(l);
     return ok;
+}
+
+static void quoted(Buf *out, const char *text) {
+    buf_say(out, "N'");
+    for (const char *p = text; *p; p++) { if (*p == '\'') buf_say(out, "'"); buf_add(out, p, 1); }
+    buf_say(out, "'");
+}
+
+// Which columns may be empty, and whether one of them counts by itself.
+static bool look(Session *s, Load *l, Result *r) {
+    Own *own = l->own;
+    Buf *out = &l->space;
+    out->len = 0;
+    for (uint32_t i = 0; i < l->count; i++) {
+        char number[16];
+        snprintf(number, sizeof number, "%u, ", i);
+        buf_say(out, i ? "), (" : "SELECT ISNULL(c.is_nullable, 1), ISNULL(c.is_identity, 0) FROM (VALUES (");
+        buf_say(out, number);
+        quoted(out, l->targets[i].name);
+    }
+    buf_say(out, ")) AS v(i, n) LEFT JOIN sys.columns AS c ON QUOTENAME(c.name) = v.n AND c.object_id = OBJECT_ID(");
+    quoted(out, l->table);
+    buf_say(out, ") ORDER BY v.i");
+    buf_add(out, "", 1);
+    Result *said = result_new();
+    bool ok = run(s, out->data, said) && said->rows == l->count;
+    own->empty = calloc(l->count, sizeof *own->empty);
+    if (!own->empty) abort();
+    for (uint32_t i = 0; ok && i < l->count; i++) {
+        size_t n;
+        const char *empty = result_cell(said, i, 0, &n), *counts = result_cell(said, i, 1, &n);
+        own->empty[i] = !empty || *empty != '0';
+        if (counts && *counts == '1') own->numbered = true;
+    }
+    if (!ok) result_fail(r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "SQL Server did not describe this table.");
+    result_drop(said);
+    return ok;
+}
+
+// What puts the waiting rows into the table, and gives how many of them were new.
+static void match_rows(Load *l, Buf *out) {
+    bool change = l->there == THERE_PUT;
+    // Of rows with the same key the last one counts when it changes the table, and otherwise the first one. An empty key is like no other.
+    buf_say(out, "SET NOCOUNT ON; DELETE b FROM (SELECT ROW_NUMBER() OVER (PARTITION BY ");
+    load_each(l, out, KEYS, ", ", "@");
+    buf_say(out, change ? " ORDER BY " NUMBER " DESC) AS n FROM " : " ORDER BY " NUMBER ") AS n FROM ");
+    load_waiting(l, out);
+    buf_say(out, " WHERE ");
+    load_each(l, out, KEYS, " AND ", "@ IS NOT NULL");
+    buf_say(out, ") AS b WHERE b.n > 1; ");
+    if (change) {
+        size_t before = out->len;
+        buf_say(out, "UPDATE a SET ");
+        if (load_each(l, out, OTHERS, ", ", "a.@ = b.@")) {
+            buf_say(out, " FROM ");
+            buf_say(out, l->table);
+            buf_say(out, " AS a WITH (UPDLOCK, SERIALIZABLE) JOIN ");
+            load_waiting(l, out);
+            buf_say(out, " AS b ON ");
+            load_each(l, out, KEYS, " AND ", "a.@ = b.@");
+            buf_say(out, "; ");
+        } else out->len = before;
+    }
+    load_names(l, out, "INSERT INTO ");
+    buf_say(out, " SELECT ");
+    load_each(l, out, EVERY, ", ", "b.@");
+    buf_say(out, " FROM ");
+    load_waiting(l, out);
+    buf_say(out, " AS b WHERE NOT EXISTS (SELECT 1 FROM ");
+    buf_say(out, l->table);
+    buf_say(out, " AS a WITH (UPDLOCK, SERIALIZABLE) WHERE ");
+    load_each(l, out, KEYS, " AND ", "a.@ = b.@");
+    buf_say(out, ") ORDER BY b." NUMBER "; SELECT @@ROWCOUNT");
+    buf_add(out, "", 1);
 }
 
 static bool begin(Session *s, Load *l, Result *r) {
@@ -25,12 +319,16 @@ static bool begin(Session *s, Load *l, Result *r) {
         result_fail(r, BQL_ERROR, "Commit or roll back before importing.");
         return false;
     }
-    if (!run(s, "BEGIN TRANSACTION", r)) return false;
-    if (*l->before && !run(s, l->before, r)) { undo(s, r); return false; }
-    Buf *out = &l->other;
-    if (l->there == THERE_COUNT) {
+    bool waits = l->there != THERE_STOP;
+    Own *own = l->own = calloc(1, sizeof *own);
+    if (!own) abort();
+    if (!run(s, "BEGIN TRANSACTION", r)) { forget(l); return false; }
+    if (*l->before && !run(s, l->before, r)) { undo(s, l, r); return false; }
+    if (waits) {
+        Buf *out = &l->space;
+        out->len = 0;
         // The join keeps SELECT INTO from giving the waiting table an identity column.
-        buf_say(out, "SELECT TOP (0) ");
+        buf_say(out, "SELECT TOP (0) ISNULL(CAST(0 AS bigint), 0) AS " NUMBER ", ");
         load_each(l, out, EVERY, ", ", "a.@");
         buf_say(out, " INTO ");
         load_waiting(l, out);
@@ -38,77 +336,91 @@ static bool begin(Session *s, Load *l, Result *r) {
         buf_say(out, l->table);
         buf_say(out, " a CROSS JOIN (VALUES (1)) b(n)");
         buf_add(out, "", 1);
-        if (!run(s, out->data, r)) { undo(s, r); return false; }
-        out->len = 0;
-        buf_say(out, "INSERT INTO ");
-        load_waiting(l, out);
-        buf_say(out, " VALUES ");
-    } else if (l->there == THERE_STOP) {
-        load_names(l, out, "INSERT INTO ");
-        buf_say(out, " VALUES ");
-    } else {
-        buf_say(out, "MERGE INTO ");
-        buf_say(out, l->table);
-        buf_say(out, " WITH (HOLDLOCK) AS a USING (VALUES ");
+        if (!run(s, out->data, r)) { undo(s, l, r); return false; }
     }
+    bool ok = look(s, l, r);
+    // A bulk load keeps the numbers of the file by itself.
+    if (l->there == THERE_COUNT || !waits) own->numbered = false;
+    if (ok) { identity(s, l, true, r); ok = r->status == BQL_OK; }
+    if (!ok) { undo(s, l, r); return false; }
+
+    buf_say(&own->bulk, "INSERT BULK ");
+    if (waits) load_waiting(l, &own->bulk); else buf_say(&own->bulk, l->table);
+    buf_say(&own->bulk, waits ? " (" NUMBER " bigint, " : " (");
+    tds_put(&own->head, 0x81, 1);
+    tds_put(&own->head, l->count + waits, 2);
+    if (waits) describe(&own->head, &(Target){ .form = WHOLE, .plain = "bloodql row" }, false);
+    for (uint32_t i = 0; i < l->count; i++) {
+        const Target *t = &l->targets[i];
+        if (i) buf_say(&own->bulk, ", ");
+        buf_say(&own->bulk, t->name);
+        buf_say(&own->bulk, " ");
+        buf_say(&own->bulk, announced[t->form]);
+        if (t->form == EXACT) {
+            char size[32];
+            snprintf(size, sizeof size, "(%d, %d)", t->digits, t->scale);
+            buf_say(&own->bulk, size);
+        }
+        describe(&own->head, t, own->empty[i]);
+    }
+    // Nothing of what the table asks of its rows is left out. A new table is nobody else's yet, so it may be locked whole.
+    buf_say(&own->bulk, waits || *l->before ? ") WITH (TABLOCK, CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS)" : ") WITH (CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS)");
+    buf_add(&own->bulk, "", 1);
+    if (waits && l->there != THERE_COUNT) match_rows(l, &own->match);
     return true;
 }
 
-static void match_rows(Load *l, Buf *out) {
-    buf_say(out, ") AS b (");
-    load_each(l, out, EVERY, ", ", "@");
-    buf_say(out, ") ON ");
-    load_each(l, out, KEYS, " AND ", "a.@ = b.@");
-    if (l->there == THERE_PUT) {
-        size_t before = out->len;
-        buf_say(out, " WHEN MATCHED THEN UPDATE SET ");
-        if (!load_each(l, out, OTHERS, ", ", "a.@ = b.@")) out->len = before;
-    }
-    buf_say(out, " WHEN NOT MATCHED THEN INSERT (");
-    load_each(l, out, EVERY, ", ", "@");
-    buf_say(out, ") VALUES (");
-    load_each(l, out, EVERY, ", ", "b.@");
-    buf_say(out, ") OUTPUT $action;");
-}
-
 static bool send_rows(Session *s, Load *l, Result *r) {
-    bool match = l->there == THERE_PUT || l->there == THERE_STAY;
+    Own *own = l->own;
     size_t from = l->starts[l->from], end = l->starts[l->from + l->many];
-    Buf *out = &l->space;
-    out->len = 0;
-    buf_add(out, l->other.data, l->other.len);
-    // Leave off the comma after the last row.
-    buf_add(out, l->rows.data + from, end - from - 1);
-    if (match) match_rows(l, out);
-    buf_add(out, "", 1);
+    bool match = l->there == THERE_PUT || l->there == THERE_STAY;
     Result *said = result_new();
-    bool ok = run(s, out->data, said);
+    bool ok = true;
+    if (match) {
+        l->space.len = 0;
+        buf_say(&l->space, "TRUNCATE TABLE ");
+        load_waiting(l, &l->space);
+        buf_add(&l->space, "", 1);
+        ok = run(s, l->space.data, said);
+    }
+    if (ok && run(s, own->bulk.data, said)) {
+        Buf *out = &l->space;
+        out->len = 0;
+        tds_reserve(out, own->head.len + end - from + 13);
+        tds_add(out, own->head.data, own->head.len);
+        tds_add(out, l->rows.data + from, end - from);
+        tds_put(out, 0xfd, 1); // DONE, with nothing to say
+        tds_put(out, 0, 4);
+        tds_put(out, 0, 8);
+        ok = sqlserver_rows(s, out->data, out->len, said);
+    } else ok = false;
+    if (ok && match) {
+        uint64_t fresh = 0;
+        result_drop(said);
+        said = result_new();
+        ok = run(s, own->match.data, said) && result_number(said, &fresh);
+        if (ok) l->fresh += fresh;
+    }
     if (!ok) {
-        result_fail(r, said->status, said->error ? said->error : "SQL Server refused these rows.");
+        result_fail(r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "SQL Server refused these rows.");
         // A deadlock or a trigger may already have ended the transaction. Never retry outside it.
         Result *state = result_new();
         uint64_t usable = 0;
         l->fatal = said->status != BQL_ERROR || !run(s, "SELECT XACT_STATE()", state) ||
             !result_number(state, &usable) || usable != 1;
         result_drop(state);
-    } else if (match) {
-        for (uint64_t i = 0; i < said->rows; i++) {
-            size_t n;
-            const char *action = result_cell(said, i, 0, &n);
-            if (action && n == 6 && !memcmp(action, "INSERT", 6)) l->fresh++;
-        }
     }
     result_drop(said);
     return ok;
 }
 
 static bool finish(Session *s, Load *l, Result *r, bool keep) {
-    (void)l;
-    if (!keep) return undo(s, r);
-    if (run(s, "COMMIT TRANSACTION", r)) return true;
-    undo(s, r);
+    if (!keep) return undo(s, l, r);
+    identity(s, l, false, r);
+    if (r->status == BQL_OK && run(s, "COMMIT TRANSACTION", r)) { forget(l); return true; }
+    undo(s, l, r);
     return false;
 }
 
-const Loader sqlserver_loader = { .bytes = 2 << 20, .rows = 1000, .begin = begin, .send = send_rows, .end = finish,
+const Loader sqlserver_loader = { .bytes = 12 << 20, .rows = 100000, .begin = begin, .send = send_rows, .end = finish,
                                   .statement = sqlserver_statement };

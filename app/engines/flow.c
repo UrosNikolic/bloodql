@@ -57,14 +57,25 @@ int kind_of(const char *type) {
     if (strcmp(type, "bit") == 0) return KIND_BITS;
     if (begins(type, "json")) return KIND_JSON;
     if (begins(type, "bytea") || begins(type, "blob") || begins(type, "tinyblob") || begins(type, "mediumblob") || begins(type, "longblob") || begins(type, "varbinary") || begins(type, "binary")) return KIND_BYTES;
-    if (begins(type, "datetimeoffset") || begins(type, "timestamptz") || begins(type, "timestamp with time zone")) return KIND_MOMENT;
-    if (begins(type, "smalldatetime") || begins(type, "timestamp") || begins(type, "datetime")) return KIND_STAMP;
+    if (begins(type, "timestamptz") || begins(type, "timestamp with time zone")) return KIND_MOMENT;
+    if (begins(type, "timestamp") || begins(type, "datetime")) return KIND_STAMP;
     if (begins(type, "date")) return KIND_DATE;
     if (begins(type, "float") || begins(type, "double") || begins(type, "real") || begins(type, "bfloat")) return KIND_REAL;
-    if (begins(type, "money") || begins(type, "smallmoney") || begins(type, "numeric") || begins(type, "decimal") || begins(type, "int128") || begins(type, "int256") || begins(type, "uint128") || begins(type, "uint256")) return KIND_EXACT;
+    if (begins(type, "numeric") || begins(type, "decimal") || begins(type, "int128") || begins(type, "int256") || begins(type, "uint128") || begins(type, "uint256")) return KIND_EXACT;
     static const char *const whole[] = { "int", "uint", "smallint", "bigint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "year" };
     for (size_t i = 0; i < sizeof whole / sizeof *whole; i++) if (begins(type, whole[i])) return KIND_WHOLE;
     return KIND_TEXT;
+}
+
+// Some names mean something else in SQL Server. PostgreSQL writes money with a sign and commas, and its bit is a row of bits.
+int kind_in(const char *type, char engine) {
+    if (engine != 't') return kind_of(type);
+    if (begins(type, "money") || begins(type, "smallmoney")) return KIND_EXACT;
+    if (strcasecmp(type, "bit") == 0) return KIND_BOOL;
+    if (strcasecmp(type, "image") == 0 || strcasecmp(type, "timestamp") == 0 || strcasecmp(type, "rowversion") == 0) return KIND_BYTES;
+    if (begins(type, "datetimeoffset")) return KIND_MOMENT;
+    if (begins(type, "smalldatetime")) return KIND_STAMP;
+    return kind_of(type);
 }
 
 bool plain_number(const char *p, size_t n) {
@@ -458,7 +469,7 @@ static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
     // The ways to write no bytes and no end, which have no literal of their own.
     if (c->raw && engine == 'm' && c->len == 2) { buf_say(o, "''"); return; }
     if (c->raw && engine == 's' && c->len >= 3 && !strncasecmp(c->data + c->len - 3, "inf", 3)) { buf_say(o, c->data[0] == '-' ? "-9e999" : "9e999"); return; }
-    if (c->raw || (kind == KIND_NESTED && engine == 'c') || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len))) {
+    if (c->raw || (kind == KIND_NESTED && engine == 'c') || (kind == KIND_BOOL && engine == 't' && is_truth(c)) || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len))) {
         buf_add(o, c->data, c->len);
         return;
     }
@@ -588,7 +599,7 @@ static bool begin(Flow *f, const Result *r) {
         if (at >= r->columns) return flow_fail(f, "The columns are not the ones they were.");
         f->names[i] = copy_text(r->names[at]);
         f->types[i] = copy_text(r->types[at]);
-        f->kinds[i] = (uint8_t)kind_of(f->types[i]);
+        f->kinds[i] = (uint8_t)kind_in(f->types[i], f->engine);
     }
     if (f->shown) { f->fd = 0; return !f->form->begin || f->form->begin(f, r); }
     f->fd = is_cross(f->path) ? cross_write(f->path) : open(f->part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);

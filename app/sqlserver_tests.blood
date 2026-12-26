@@ -724,3 +724,147 @@ test "MSSQL-26 everything a SQL Server database holds is listed, explained and c
         bloodql.db.Engines.free(end.handle)
     } }
 }
+
+/// Waits until it is known where the rows on screen come from.
+priv fn sqlserver_origins(mut s: State) needs { bloodql.db.Engines } {
+    while s.wants_origins.len() + s.wants_sources.len() > 0 {
+        let more = bloodql.db.wait()
+        assert origin_came(mut s, more) || known_came(mut s, more)
+        bloodql.db.Engines.free(more.handle)
+    }
+}
+
+/// Puts the rows of a query on screen, with where they come from still to be told.
+priv fn sqlserver_answer(mut s: State, sql: str) needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let bound = bloodql.params.bound(sql, .SqlServer, s.given) catch { _ => { assert "$sql" == "fits"; return } }
+    let done = sqlserver_run(s.own, .Read, [bound.statement.clone()])
+    assert "$sql ${done.failure.message}" == "$sql "
+    let origin = origin_of(mut s, done, sql)
+    assert origin.asked != 0
+    drop_rows(mut s)
+    s.grid = bloodql.grid.Grid.of(move done, [])
+    s.grid.origin = move origin
+}
+
+@tag("lab")
+test "MSSQL-27 rows of a query on SQL Server lead back to their table and are saved there" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = State { folder: "/tmp/bloodql-origin", screen: .Queries, desks: [Desk {}] }
+        s.session = c.open("")
+        s.own = c.open("")
+        defer { bloodql.db.Engines.close(s.own); bloodql.db.Engines.close(s.session) }
+        let made = sqlserver_run(s.session, .Plain, [
+            bloodql.db.Statement.of("drop view if exists dbo.origin_seen"), bloodql.db.Statement.of("drop synonym if exists dbo.origin_also"),
+            bloodql.db.Statement.of("drop table if exists dbo.origin_b; drop table if exists dbo.origin_a"),
+            bloodql.db.Statement.of("create table dbo.origin_a (id int primary key, name nvarchar(20), city nvarchar(20)); create table dbo.origin_b (id int primary key, a_id int)"),
+            bloodql.db.Statement.of("insert into dbo.origin_a values (1, N'x', N'Oslo'), (2, N'y', N'Rome'); insert into dbo.origin_b values (7, 1)"),
+            bloodql.db.Statement.of("create view dbo.origin_seen as select id, name from dbo.origin_a"), bloodql.db.Statement.of("create synonym dbo.origin_also for dbo.origin_a"),
+            // The same table in another database, which a query can go to with `use`.
+            bloodql.db.Statement.of("drop table if exists tempdb.dbo.origin_a; create table tempdb.dbo.origin_a (id int primary key, name nvarchar(20), city nvarchar(20)); insert into tempdb.dbo.origin_a select * from dbo.origin_a"),
+        ])
+        assert "${made.failure.message}" == ""
+        bloodql.db.Engines.free(made.handle)
+        c.access = .Open
+        s.current = .Some(c.clone())
+        s.given = [bloodql.params.Value { name: "id", text: .Some("1") }]
+        let list = sqlserver_ok(s.session, bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.SqlServer)))
+        s.has = bloodql.catalog.contents(list.handle, list.rows)
+        bloodql.db.Engines.free(list.handle)
+        for (sql, want, second) in [
+            ("select id, name as nick, upper(name) as loud, city from origin_a order by id", "", "name"),
+            ("select a.city, a.name, a.id from dbo.origin_a a join origin_b b on b.a_id = a.id", "", "name"),
+            ("with few as (select top 1 * from [origin_a] order by id) select id, city from few", "", "city"),
+            ("select id, name from origin_a where id = :id", "", "name"),
+            ("select name, city from origin_a", "Add id to the query to edit its rows. It tells them apart.", ""),
+            ("select a.id, b.id from origin_a a join origin_b b on b.a_id = a.id", "These rows come from more than one table, so they cannot be edited here.", ""),
+            ("select a.id, b.name from origin_a a join origin_a b on 1 = 1", "This query reads origin_a more than once, so a row cannot be told apart.", ""),
+            ("select id, name from origin_seen", "This query reads through origin_seen, so its rows cannot be edited here.", ""),
+            ("select id, name from origin_also", "This query reads through origin_also, so its rows cannot be edited here.", ""),
+            ("select id, name from tempdb.dbo.origin_a", "These rows come from a table that is not in the list, so they cannot be edited here.", ""),
+            ("select count(*) as n, 1 as one from origin_a", "These values are worked out by the query, so there is no row to edit.", ""),
+        ] {
+            sqlserver_answer(mut s, sql)
+            assert std.text.contains(answer_locked(s) ?? "", "One moment")
+            // Moving a column before the server has answered changes nothing about where it comes from.
+            if want == "" && s.grid.columns.len() == 3 { s.grid.arrange([2, 1, 0], 0) }
+            sqlserver_origins(mut s)
+            assert "$sql ${answer_locked(s) ?? ""}" == "$sql $want"
+            if second != "" {
+                assert "$sql ${column_name(s, 1)}" == "$sql $second"
+                let keys = keys_at(s, 0)
+                assert keys.len() == 1 && keys[0].column == "id" && keys[0].old == .Some("1")
+            }
+        }
+        // After `use` the same names mean another table, so nothing may be saved to the one in the list.
+        for (place, want) in [("tempdb", "These rows come from a table that is not in the list, so they cannot be edited here."), (c.database.clone(), "")] {
+            let there = sqlserver_run(s.own, .Plain, [bloodql.db.Statement.of("use ${bloodql.catalog.name_in(.SqlServer, place)}")])
+            assert "${there.failure.message}" == ""
+            bloodql.db.Engines.free(there.handle)
+            sqlserver_answer(mut s, "select id, name as nick from origin_a order by id")
+            sqlserver_origins(mut s)
+            assert "$place ${answer_locked(s) ?? ""}" == "$place $want"
+        }
+        s.selected = 1
+        s.column = 1
+        put(mut s, .Some("Łódź"))
+        save(mut s)
+        let r = bloodql.db.wait()
+        assert "${r.failure.message}" == ""
+        bloodql.db.Engines.free(r.handle)
+        let now = sqlserver_ok(s.session, bloodql.db.Statement.of("select a.name, b.name from dbo.origin_a a join tempdb.dbo.origin_a b on b.id = a.id where a.id = 2"))
+        assert bloodql.db.cell(now.handle, 0, 0) == .Some("Łódź") && bloodql.db.cell(now.handle, 0, 1) == .Some("y")
+        bloodql.db.Engines.free(now.handle)
+        drop_rows(mut s)
+        let end = sqlserver_run(s.session, .Plain, [bloodql.db.Statement.of("drop view dbo.origin_seen"), bloodql.db.Statement.of("drop synonym dbo.origin_also; drop table dbo.origin_b; drop table dbo.origin_a; drop table tempdb.dbo.origin_a")])
+        assert "${end.failure.message}" == ""
+        bloodql.db.Engines.free(end.handle)
+    } }
+}
+
+@tag("lab")
+test "MSSQL-28 every set of rows a statement gives is kept" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = State { folder: "/tmp/bloodql-sets", screen: .Queries, desks: [Desk {}], most: 5 }
+        s.session = c.open("")
+        s.own = s.session
+        defer { bloodql.db.Engines.close(s.session) }
+        s.current = .Some(c.clone())
+        for (sql, mode, want) in [
+            ("select 1 as a select 2 as b, 3 as c", bloodql.db.Mode.Read, "0 a 1 row|0 b 1 row"),
+            // More rows than fit in the first set do not cut off the second.
+            ("select top 5000 object_id as many from sys.all_columns select 2 as later", bloodql.db.Mode.Read, "0 many First 5 rows|0 later 1 row"),
+            ("select top 5000 object_id as x from sys.all_columns union all select 1", bloodql.db.Mode.Read, "single"),
+            ("select 1 as a; select 2 as b select 3 as c; select 4 as d", bloodql.db.Mode.Read, "0 a 1 row|1 b 1 row|1 c 1 row|2 d 1 row"),
+            ("exec('select 1 as a; print 1; select 2 as b where 1 = 0')", bloodql.db.Mode.Plain, "0 a 1 row|0 b 0 rows"),
+            ("select 1 as a select 1 / 0 as b", bloodql.db.Mode.Read, "0 a 1 row|0 failed"),
+            ("exec('declare @i int = 0; while @i < 1200 begin set @i += 1; select @i as n end')", bloodql.db.Mode.Plain, "1000"),
+        ] {
+            s.running = []
+            for one in bloodql.editor.statements(sql, .SqlServer) { s.running.push(sql[one.from..one.to].clone()) }
+            s.base = 0
+            send_query(mut s, mode)
+            loop {
+                let done = bloodql.db.wait()
+                if done.ticket != s.wants_query { assert origin_came(mut s, done) || known_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
+                if done.more { answer_came(mut s, move done); continue }
+                s.wants_query = 0
+                if s.begun { answer_came(mut s, move done) } else { bloodql.db.Engines.free(done.handle) }
+                break
+            }
+            let said = ""
+            if !s.begun { said = "single" } else if s.answers.len() == 1000 { said = "1000" } else {
+                for i in 0..s.answers.len() {
+                    pick_answer(mut s, i)
+                    if i > 0 { said.push("|") }
+                    said.push("${s.answers[i].of} ${if s.failed { "failed" } else { "${s.grid.columns[0].name} ${std.text.split(s.said, " in ")[0]}" }}")
+                }
+            }
+            assert "$sql $said" == "$sql $want"
+            sqlserver_origins(mut s)
+            drop_answers(mut s)
+            drop_rows(mut s)
+        }
+    } }
+}

@@ -793,7 +793,7 @@ static void tell_warnings(Session *s, uint32_t many) {
     }
 }
 
-static bool one(Session *s, Request *q, const Statement *st, Result *r) {
+static bool one_at(Session *s, Request *q, const Statement *st, Result *r, uint32_t index) {
     Conn *c = s->conn;
     const char *no = NULL;
     if (q->flags & BQL_READ_ONLY) {
@@ -819,6 +819,7 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
         return false;
     }
     r->affected = 0;
+    bool given = false;
     do {
         c->status = c->warnings = 0;
         if (!receive(c)) {
@@ -842,7 +843,12 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
             counted(&p, NULL);
             c->status = (uint16_t)number(&p, 2);
             c->warnings = (uint16_t)number(&p, 2);
-        } else if (!rows(s, q, r, st->sql)) return false;
+        } else {
+            // A procedure can give several sets of rows, and each is an answer of its own.
+            if (given && q->flags & BQL_EACH) result_more(s, q, r, index);
+            given = true;
+            if (!rows(s, q, r, st->sql)) return false;
+        }
     } while (c->status & MORE_RESULTS);
     const char *p = skip(st->sql);
     size_t n = 0;
@@ -855,12 +861,14 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     return true;
 }
 
+static bool one(Session *s, Request *q, const Statement *st, Result *r) { return one_at(s, q, st, r, 0); }
+
 // Runs a statement in the transaction that is open, or opens one. When it fails only it is undone.
-static bool by_hand(Session *s, Request *q, const Statement *st, Result *r) {
+static bool by_hand(Session *s, Request *q, const Statement *st, Result *r, uint32_t index) {
     Conn *c = s->conn;
     bool ours = !controls(st->sql, 'm') && !s->open;
     if (ours && !simple(c, r, "START TRANSACTION")) return false;
-    bool ok = one(s, q, st, r);
+    bool ok = one_at(s, q, st, r, index);
     if (c->dead) return ok;
     if (ours && !ok && !simple(c, NULL, "ROLLBACK") && !c->dead) simple(c, NULL, "ROLLBACK");
     // An error does not say whether the transaction is still open, and some errors end it. A stop that
@@ -884,7 +892,7 @@ static void attempt(Session *s, Request *q, Result *r) {
     for (; i < q->statements; i++) {
         const Statement *st = &q->list[i];
         if (read && !simple(c, r, "START TRANSACTION READ ONLY")) { ok = false; break; }
-        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r) : one(s, q, st, r);
+        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r, i) : one_at(s, q, st, r, i);
         s->open = !c->dead && !read && !whole && (c->status & IN_TRANSACTION) != 0;
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[160];

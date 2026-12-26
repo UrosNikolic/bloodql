@@ -377,6 +377,7 @@ void result_forget(Result *r) {
     r->error = r->code = r->hint = NULL;
     r->status = BQL_OK;
     r->position = 0;
+    r->part = 0;
 }
 
 void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags & BQL_EACH && i + 1 < q->statements) result_piece(s, q, r, i); }
@@ -384,7 +385,7 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags &
 void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     Result *out = must(malloc(sizeof *out));
     *out = *r;
-    *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides };
+    *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides, .part = r->part + 1 };
     if (out->hides) quiet_failure(out);
     out->hides = NULL;
     out->more = true;
@@ -398,6 +399,13 @@ void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     pthread_mutex_unlock(&s->lock);
     out->window = s->window;
     if (closing) free_result(out); else deliver(out);
+}
+
+void result_more(Session *s, Request *q, Result *r, uint32_t i) {
+    enum { MOST = 1000 };
+    if (r->part < MOST - 1) { result_piece(s, q, r, i); return; }
+    if (r->part < MOST) session_note(s, 'w', "This gave more than 1,000 answers. The first 999 and the last one are kept.");
+    r->part = MOST;
 }
 
 void result_undone(Session *s, Result *r) {
@@ -1453,6 +1461,7 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 11: return r->more;
     case 12: return r->open;
     case 13: return r->written;
+    case 14: return r->part;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }

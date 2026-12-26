@@ -36,6 +36,8 @@ typedef struct Result {
     bool open;
     // The answers of later statements follow, with the same ticket.
     bool more;
+    // How many answers of the same request came before this one. A statement can have several.
+    uint32_t part;
     // Which statement of a batch failed, counted from zero.
     uint32_t failed_at;
     // How far into the statement the error is, counted in characters from one. Zero when unknown.
@@ -210,6 +212,8 @@ void result_forget(Result *r);
 void result_step(Session *s, Request *q, Result *r, uint32_t i);
 // Hands over what there is so far, always, and `r` is empty after that.
 void result_piece(Session *s, Request *q, Result *r, uint32_t i);
+// The same for a statement that goes on with another set of rows. A loop can give endlessly many, so that stops at some point.
+void result_more(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
 const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double);

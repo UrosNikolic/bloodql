@@ -27,7 +27,7 @@ typedef struct {
     uint8_t collation[5];
     uint16_t spid;
     // `attended` is a stop that was asked for, and `enough` one because all the rows that anybody wants are here.
-    bool dead, ready, interruptible, attended, enough, counted, routed, measuring;
+    bool dead, ready, interruptible, attended, enough, counted, routed, measuring, several;
     int64_t attention_until;
     // What came out of the encryption and nobody took yet, so that a number of four bytes does not go through it alone.
     size_t at, had;
@@ -418,7 +418,7 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
                 show = q && !c->attended && r->status == BQL_OK;
                 if (show && described) {
                     if (r->flow) { failure(r, BQL_ERROR, NULL, "Export needs one SQL Server result set."); show = false; }
-                    else if (q->flags & BQL_EACH) result_piece(s, q, r, index);
+                    else if (q->flags & BQL_EACH) result_more(s, q, r, index);
                 }
                 ok = metadata(&in, &rows, show ? r : NULL);
                 // Measured statements send their rows first. Only the plan behind them is wanted.
@@ -429,7 +429,7 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
                 ok = row(&in, &rows, show && !c->attended ? r : NULL, q ? q->max_rows : 0, kind == 0xd2);
                 if (show && s->listens && !r->flow) s->seen_rows = r->rows;
                 // Only reading may be cut short. In a transaction a stop could take back what is open, unless all of it goes back anyway.
-                if (ok && show && r->truncated && !r->flow && q->flags & BQL_READ_ONLY && c->interruptible && !c->attended && (!c->transaction || q->flags & BQL_TRIAL)) {
+                if (ok && show && r->truncated && !r->flow && q->flags & BQL_READ_ONLY && c->interruptible && !c->several && !c->attended && (!c->transaction || q->flags & BQL_TRIAL)) {
                     c->enough = true;
                     ok = attention(c);
                 }
@@ -581,6 +581,22 @@ static bool cancelled(Session *s) {
     return stop;
 }
 
+// Whether a batch can give more than one set of rows. Then all of the first one has to pass by before the next begins.
+static bool gives_several(const char *sql) {
+    static const char *const joins[] = { "union", "all", "except", "intersect", NULL };
+    static const char *const runs[] = { "exec", "execute", "while", NULL };
+    Piece one, before = { .from = "", .kind = ';' };
+    int deep = 0, found = 0;
+    while (tsql_next(&sql, &one)) {
+        if (one.kind == '(') deep++;
+        else if (one.kind == ')') deep--;
+        else if (!deep && piece_in(&one, runs)) return true;
+        else if (!deep && piece_is(&one, "select") && !piece_in(&before, joins) && ++found > 1) return true;
+        before = one;
+    }
+    return false;
+}
+
 static bool execute(Session *s, Request *q, const Statement *st, Result *r, uint32_t i, bool interruptible) {
     SqlServer *c = s->conn;
     if (c->dead) return bad_reply(c, r);
@@ -589,6 +605,7 @@ static bool execute(Session *s, Request *q, const Statement *st, Result *r, uint
     bool built = tds_query(&message, st, c->transaction, c->collation);
     c->attended = c->enough = false;
     c->interruptible = interruptible;
+    c->several = q && q->flags & BQL_EACH && gives_several(st->sql);
     r->affected = 0;
     bool sent = built && tds_send(send_bytes, c, c->packet_size, st->params ? TDS_RPC : TDS_BATCH, message.data, message.len);
     free(message.data);

@@ -217,6 +217,18 @@ bin/run
 
 [Setup and requirements](docs/SETUP.md) &nbsp; [Connect an agent](docs/MCP.md) &nbsp; [Protect a database](docs/PROTECTION.md) &nbsp; [Make a theme](docs/THEMES.md)
 
+### Windows
+
+There is a native Windows version too, written only in Blood: `windows/` holds a SQLite studio drawn with Blood's own window toolkit and backed by Blood's own SQLite engine. It opens and creates databases, browses tables, runs SQL, shows a result grid, exports CSV and makes new tables. Build it with Blood 0.0.23 for Windows, Clang and the Windows SDK:
+
+```powershell
+cd windows
+binuild.ps1
+binun.ps1
+```
+
+More in [windows/README.md](windows/README.md).
+
 ## Free means free
 
 MIT. Every feature, your whole team, and nobody sees an invoice. Written in [Blood](https://github.com/anomalyco/blood), which is why it’s this quick and this small.

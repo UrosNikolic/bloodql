@@ -1,0 +1,231 @@
+/// SQLite work for BloodQL for Windows, all through Blood's own SQLite engine.
+namespace bloodqlwin
+
+/// What one statement produced.
+pub struct Outcome {
+    pub columns: Vec<str> = []
+    pub rows: Vec<Row> = []
+    pub message: str = ""
+    pub error: str = ""
+}
+
+@inline
+pub fn upper_byte(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+}
+
+/// The first word of `sql`, upper-cased, for choosing query or script.
+pub fn first_word(sql: str) -> str {
+    let t = sql.trim()
+    let out: str = ""
+    let i: u64 = 0
+    while i < t.len && out.len < 16u64 {
+        let c = t.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { break }
+        out.push_char(std.text.Char(upper_byte(c).to_u32()))
+        i += 1
+    }
+    out
+}
+
+pub fn is_query_word(word: str) -> bool {
+    word == "SELECT" || word == "WITH" || word == "PRAGMA" || word == "VALUES" || word == "EXPLAIN"
+}
+
+/// Whitespace collapse and a cap, so a cell cannot stretch the grid forever.
+pub fn tidy(s: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let limit: u64 = 90u64
+    while at < s.len && out.len < limit {
+        let c = s.byte(at)
+        at += 1
+        if c == 10u8 || c == 13u8 || c == 9u8 {
+            if out.len > 0u64 && out.byte(out.len - 1u64) != 32u8 { out.push_char(std.text.Char(32u32)) }
+        } else if c < 32u8 {
+            out.push_char(std.text.Char(46u32))
+        } else {
+            out.push_char(std.text.Char(c.to_u32()))
+        }
+    }
+    if at < s.len { out.push("...") }
+    out
+}
+
+pub fn blob_label(b: Vec<u8>) -> str {
+    let n = b.len()
+    if n <= 24u64 {
+        let out: str = "x'"
+        let digits = "0123456789abcdef"
+        for i in 0..n {
+            let v = b[i]
+            out.push_char(std.text.Char(digits.byte((v >> 4u8).to_u64()).to_u32()))
+            out.push_char(std.text.Char(digits.byte((v & 15u8).to_u64()).to_u32()))
+        }
+        out.push_char(std.text.Char(39u32))
+        out
+    } else {
+        "<blob ${n} bytes>"
+    }
+}
+
+/// One value as the grid shows it.
+pub fn cell_of(move v: bsqlite.OwnedVal) -> Cell {
+    match move v {
+        .Null => Cell { text: "NULL", kind: .Null }
+        .Int(x) => Cell { text: std.text.show(x), kind: .Int }
+        .Real(x) => Cell { text: std.text.show(x), kind: .Real }
+        .Text(b) => {
+            let s = std.text.from_utf8(b) catch { _ => "<invalid utf-8>" }
+            Cell { text: tidy(s), kind: .Text }
+        }
+        .Blob(b) => Cell { text: blob_label(b), kind: .Blob }
+    }
+}
+
+pub fn quote_ident(name: str) -> str {
+    let out: str = "\""
+    let at: u64 = 0
+    while at < name.len {
+        let c = name.byte(at)
+        if c == 34u8 { out.push("\"\"") } else { out.push_char(std.text.Char(c.to_u32())) }
+        at += 1
+    }
+    out.push_char(std.text.Char(34u32))
+    out
+}
+
+pub fn table_select(name: str) -> str {
+    "SELECT * FROM ${quote_ident(name)} LIMIT 200"
+}
+
+/// Reads the tables and views of the open database.
+pub fn read_tables(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let q = "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    let got = try db.query(q)
+    let rs = match got { .Ok(rs) => rs, .Err(_) => return names }
+    let bsqlite.RowSet { rows: raw, .. } = rs
+    for row in move raw {
+        let first = true
+        for v in move row.vals {
+            if first {
+                first = false
+                match move v {
+                    .Text(b) => {
+                        let s = std.text.from_utf8(b) catch { _ => "" }
+                        if s.len > 0u64 { names.push(move s) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Runs one statement: a query fills the grid, anything else is executed.
+pub fn run(mut db: bsqlite.Database, sql: str) -> Outcome needs { std.sys.Fs } {
+    let text = sql.trim()
+    if text.len == 0u64 { return Outcome { error: "Type a SQL statement first." } }
+    let word = first_word(text)
+    if is_query_word(word) {
+        let got = try db.query(text)
+        match got {
+            .Ok(rs) => {
+                let columns: Vec<str> = []
+                let rows: Vec<Row> = []
+                let bsqlite.RowSet { columns: specs, rows: raw, .. } = rs
+                for c in specs { columns.push(c.name.clone()) }
+                for row in move raw {
+                    let cells: Vec<Cell> = []
+                    for v in move row.vals { cells.push(cell_of(move v)) }
+                    rows.push(Row { cells: move cells })
+                }
+                let n = rows.len()
+                Outcome { columns: move columns, rows: move rows, message: "${n} ${if n == 1u64 { "row" } else { "rows" }}" }
+            }
+            .Err(e) => Outcome { error: "SQL error: ${std.text.show(e)}" }
+        }
+    } else {
+        let got = try db.exec(text)
+        match got {
+            .Ok(done) => Outcome { message: "OK  ·  ${done.changes} changed  ·  ${done.rows} affected" }
+            .Err(e) => Outcome { error: "SQL error: ${std.text.show(e)}" }
+        }
+    }
+}
+
+/// Writes the shown result as CSV into `path`. Returns the row count written.
+pub fn write_csv(columns: Vec<str>, rows: Vec<Row>, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let out: str = ""
+    for i in 0..columns.len() {
+        if i > 0u64 { out.push_char(std.text.Char(44u32)) }
+        let q = csv_field(columns[i])
+        out.push(q)
+    }
+    out.push_char(std.text.Char(10u32))
+    for r in rows {
+        for i in 0..r.cells.len() {
+            if i > 0u64 { out.push_char(std.text.Char(44u32)) }
+            let q = csv_field(r.cells[i].text)
+            out.push(q)
+        }
+        out.push_char(std.text.Char(10u32))
+    }
+    let wrote = try std.sys.write_text(path, out)
+    match wrote {
+        .Ok(_) => .Some(rows.len()),
+        .Err(_) => .None
+    }
+}
+
+pub fn csv_field(s: str) -> str {
+    let needs_quote = false
+    let at: u64 = 0
+    while at < s.len {
+        let c = s.byte(at)
+        if c == 44u8 || c == 34u8 || c == 10u8 || c == 13u8 { needs_quote = true; break }
+        at += 1
+    }
+    if !needs_quote { return s.clone() }
+    let out: str = "\""
+    let j: u64 = 0
+    while j < s.len {
+        let c = s.byte(j)
+        if c == 34u8 { out.push("\"\"") } else { out.push_char(std.text.Char(c.to_u32())) }
+        j += 1
+    }
+    out.push_char(std.text.Char(34u32))
+    out
+}
+
+/// Splits "name TYPE, name2 TYPE2" into column definitions.
+pub fn column_parts(spec: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for piece in spec.split(",") {
+        let p = piece.trim()
+        if p.len > 0u64 { parts.push(p.clone()) }
+    }
+    parts
+}
+
+pub fn create_table_sql(name: str, spec: str) -> str {
+    let parts = column_parts(spec)
+    let cols: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { cols.push(", ") }
+        cols.push(parts[i])
+    }
+    "CREATE TABLE ${quote_ident(name.trim())} (${cols})"
+}
+
+/// A small starter database, so the first launch has something to look at.
+pub fn seed_sql() -> str {
+    "CREATE TABLE IF NOT EXISTS artists (id INTEGER PRIMARY KEY, name TEXT NOT NULL, country TEXT, monthly_listeners INTEGER);
+CREATE TABLE IF NOT EXISTS tracks (id INTEGER PRIMARY KEY, artist_id INTEGER NOT NULL REFERENCES artists(id), title TEXT NOT NULL, album TEXT, seconds INTEGER, plays INTEGER);
+CREATE TABLE IF NOT EXISTS invoices (id INTEGER PRIMARY KEY, customer TEXT NOT NULL, country TEXT, total REAL NOT NULL, created_at TEXT);
+INSERT INTO artists (name, country, monthly_listeners) VALUES ('Night Harbour', 'Norway', 1820000), ('Saltwater Club', 'New Zealand', 940000), ('The Copper Kites', 'United States', 2310000), ('Mina Okafor', 'Nigeria', 1475000);
+INSERT INTO tracks (artist_id, title, album, seconds, plays) VALUES (1, 'Harbour Lights', 'Tidewater', 214, 41200000), (1, 'Winter Ferry', 'Tidewater', 248, 22100000), (2, 'Salt and Static', 'Dry Season', 197, 15300000), (3, 'Copper Wire', 'Kites Over Water', 226, 58100000), (4, 'Blue Ledger', 'Okafor', 203, 32900000);
+INSERT INTO invoices (customer, country, total, created_at) VALUES ('Acme Ltd', 'United Kingdom', 1290.50, '2026-11-02'), ('Beacon Studio', 'Germany', 480.00, '2026-11-03'), ('Cedar Works', 'Canada', 2750.75, '2026-11-05'), ('Delta Labs', 'Japan', 96.20, '2026-11-08'), ('Evergreen Co', 'Brazil', 613.00, '2026-11-11'), ('Fjord Supply', 'Norway', 1904.10, '2026-11-14')"
+}

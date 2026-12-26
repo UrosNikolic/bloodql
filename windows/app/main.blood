@@ -1,0 +1,528 @@
+/// BloodQL for Windows: a SQLite studio drawn with Blood's native window toolkit.
+namespace bloodqlwin
+
+const SIDE_W: f32 = 286.0
+
+fn lower_str(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { out.push_char(std.text.Char((c + 32u8).to_u32())) } else { out.push_char(std.text.Char(c.to_u32())) }
+        i += 1
+    }
+    out
+}
+
+fn browse_into(mut s: State) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let dbs: Vec<str> = []
+    let listed = try std.sys.Fs.list(s.dir)
+    match listed {
+        .Ok(entries) => {
+            for e in entries {
+                let is_dir = e.kind is std.sys.FileKind.Dir
+                let name: str = e.name.clone()
+                if is_dir {
+                    if name.len > 0u64 && !name.starts_with(".") {
+                        let label: str = name.clone()
+                        label.push("/")
+                        dirs.push(move label)
+                    }
+                } else {
+                    let low = lower_str(name.clone())
+                    if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") {
+                        dbs.push(move name)
+                    }
+                }
+            }
+        }
+        .Err(_) => ()
+    }
+    dirs.sort()
+    dbs.sort()
+    for i in 0..dbs.len() { dirs.push(dbs[i].clone()) }
+    s.files = move dirs
+}
+
+fn refresh_tables(mut s: State) needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if s.connected {
+        let opened = try bsqlite.Database.open(s.path.clone())
+        match opened {
+            .Ok(db) => {
+                names = read_tables(mut db)
+                bsqlite.Database.close(move db)
+            }
+            .Err(_) => ()
+        }
+    }
+    s.tables = move names
+    s.schema_rev += 1
+}
+
+fn open_at(mut s: State, path: str) needs { std.sys.Fs } {
+    let p = path.trim().clone()
+    if p.len == 0u64 { s.error = "Type the path of a SQLite database first."; return }
+    let present = try { std.sys.Fs.exists(p)? } catch { _ => false }
+    let fresh = !present
+    let opened = try bsqlite.Database.open_rw(p)
+    match opened {
+        .Err(e) => { s.error = "Could not open ${p}: ${std.text.show(e)}" }
+        .Ok(db) => {
+            s.error = ""
+            if fresh {
+                let seeded = try db.exec(seed_sql())
+                match seeded {
+                    .Ok(_) => ()
+                    .Err(e) => s.error = "Could not create the starter tables: ${std.text.show(e)}"
+                }
+            }
+            bsqlite.Database.close(move db)
+            s.path = p.clone()
+            s.path_input = p.clone()
+            s.connected = true
+            let parent = std.path.parent(p) catch { _ => ".".clone() }
+            s.dir = parent
+            s.picked_table = .None
+            s.columns = []
+            s.rows = []
+            s.notice = ""
+            s.status = if fresh { "Created a new database at ${p}" } else { "Opened ${p}" }
+            s.elapsed_ms = 0
+            browse_into(mut s)
+            refresh_tables(mut s)
+        }
+    }
+}
+
+fn remember(mut s: State, sql: str) {
+    let text = sql.trim()
+    if text.len == 0u64 { return }
+    let out: Vec<str> = []
+    out.push(text.clone())
+    for i in 0..s.history.len() {
+        if out.len() >= 12u64 { break }
+        if s.history[i] != text { out.push(s.history[i].clone()) }
+    }
+    s.history = move out
+}
+
+fn run_sql(mut s: State) needs { std.sys.Fs } {
+    if !s.connected {
+        s.error = "No database is open. Pick a file and press Open."
+        return
+    }
+    let text = s.sql.trim().clone()
+    let opened = try bsqlite.Database.open_rw(s.path.clone())
+    match opened {
+        .Err(e) => {
+            s.error = "Could not open the database: ${std.text.show(e)}"
+        }
+        .Ok(db) => {
+            let t0 = std.perf.now_ns()
+            let out = run(mut db, text)
+            bsqlite.Database.close(move db)
+            let t1 = std.perf.now_ns()
+            let changes_schema = !is_query_word(first_word(text))
+            s.elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+            let Outcome { columns, rows, message, error } = out
+            if error.len > 0u64 {
+                s.error = move error
+                s.notice = ""
+                s.columns = []
+                s.rows = []
+                s.status = "Statement failed  ·  ${s.elapsed_ms} ms"
+            } else {
+                s.error = ""
+                s.columns = move columns
+                s.rows = move rows
+                s.notice = move message
+                s.status = "${s.notice}  ·  ${s.elapsed_ms} ms"
+                remember(mut s, text.clone())
+                if changes_schema { refresh_tables(mut s) }
+            }
+        }
+    }
+}
+
+fn step(mut s: State, move msg: Msg) needs { std.sys.Fs } {
+    match move msg {
+        .PathInput(t) => {
+            s.path_input = move t
+        }
+        .Browse => browse_into(mut s)
+        .UpDir => {
+            let up = std.path.parent(s.dir) catch { _ => s.dir.clone() }
+            if up.len > 0u64 && up != s.dir {
+                s.dir = move up
+                browse_into(mut s)
+            }
+        }
+        .PickFile(i) => {
+            if i >= s.files.len() { return }
+            let name = s.files[i].clone()
+            if name.ends_with("/") {
+                let sub = name[0..name.len - 1u64].clone()
+                s.dir = std.path.join(s.dir.clone(), sub)
+                browse_into(mut s)
+            } else {
+                let full = std.path.join(s.dir.clone(), name)
+                s.path_input = full.clone()
+                open_at(mut s, full)
+            }
+        }
+        .Open => {
+            let p = s.path_input.clone()
+            open_at(mut s, p)
+        }
+        .NewDb => {
+            let p = s.path_input.clone()
+            open_at(mut s, p)
+        }
+        .CloseDb => {
+            s.connected = false
+            s.path = ""
+            s.tables = []
+            s.picked_table = .None
+            s.columns = []
+            s.rows = []
+            s.error = ""
+            s.notice = ""
+            s.elapsed_ms = 0
+            s.status = "Closed the database."
+        }
+        .Refresh => {
+            refresh_tables(mut s)
+            s.notice = "${s.tables.len()} tables"
+        }
+        .PickTable(i) => {
+            if i >= s.tables.len() { return }
+            let name = s.tables[i].clone()
+            s.picked_table = .Some(i)
+            s.sql = table_select(name)
+            run_sql(mut s)
+        }
+        .Run => run_sql(mut s)
+        .Clear => {
+            s.sql = ""
+            s.columns = []
+            s.rows = []
+            s.error = ""
+            s.notice = ""
+            s.elapsed_ms = 0
+            s.picked_table = .None
+            s.status = "Cleared."
+        }
+        .Sql(t) => {
+            s.sql = move t
+        }
+        .HistoryPick(i) => {
+            if i >= s.history.len() { return }
+            s.sql = s.history[i].clone()
+            s.picked_table = .None
+            run_sql(mut s)
+        }
+        .ExportCsv => {
+            if s.columns.len() == 0u64 { s.error = "There is no result to export yet."; return }
+            let base = if s.dir.len > 0u64 { s.dir.clone() } else { ".".clone() }
+            let file = std.path.join(base, "bloodql-export.csv")
+            let cols: Vec<str> = []
+            for c in s.columns { cols.push(c.clone()) }
+            let rows: Vec<Row> = []
+            for r in s.rows {
+                let cells: Vec<Cell> = []
+                for c in r.cells { cells.push(Cell { text: c.text.clone(), kind: c.kind }) }
+                rows.push(Row { cells: move cells })
+            }
+            match write_csv(cols, rows, file.clone()) {
+                .Some(n) => { s.error = ""; s.notice = "Exported ${n} rows to ${file}" }
+                .None => s.error = "Could not write ${file}"
+            }
+        }
+        .NewTable => {
+            s.new_open = !s.new_open
+        }
+        .NewName(t) => {
+            s.new_name = move t
+        }
+        .NewCols(t) => {
+            s.new_cols = move t
+        }
+        .CreateTable => {
+            let name = s.new_name.trim().clone()
+            if name.len == 0u64 { s.error = "Give the new table a name."; return }
+            let sql = create_table_sql(name, s.new_cols.clone())
+            s.sql = sql.clone()
+            s.picked_table = .None
+            run_sql(mut s)
+            if s.error.len == 0u64 { s.new_open = false }
+        }
+        .Dismiss => {
+            s.error = ""
+            s.notice = ""
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    step(mut s, move msg)
+    move cmds
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let th: ui.tokens.Theme = .Dark
+    let f_title = ui.Font.sized(20.0, ui.FACE_BOLD)
+    let f_sub = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let f_section = ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+    let f_heading = ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    let f_body = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    let f_small = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    let f_mono = ui.Font.sized(12.5, ui.FACE_MONO)
+    let f_mono_b = ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    let ok_green = ui.Color.from_rgb(0x4ade80u32, 1.0)
+    let warn_red = ui.Color.from_rgb(0xf87171u32, 1.0)
+    let number_blue = ui.Color.from_rgb(0x7dd3fcu32, 1.0)
+    let real_amber = ui.Color.from_rgb(0xfbbf24u32, 1.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(t.bg) })
+
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        // ---- top bar
+        let top_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(18.0, 11.0) })
+        v.row("top", ui.Box { align: .Center, gap: 10.0, style: top_st }) { mut v =>
+            let logo_st = v.style(ui.Style { color: .Some(t.accent), font: f_title })
+            v.text("logo", "BloodQL", logo_st)
+            let tag_st = v.style(ui.Style { color: .Some(t.muted), font: f_sub })
+            v.text("tag", "SQLite studio  ·  native windows, written in Blood", tag_st)
+            v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+            let hint_st = v.style(ui.Style { color: .Some(t.subtle), font: f_small })
+            v.text("hint", if s.connected { "Connected" } else { "No connection" }, hint_st)
+        }
+        v.rect("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
+
+        // ---- body
+        v.row("body", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+            // ======== sidebar
+            let side_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
+            v.col("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 8.0, style: side_st }) { mut v =>
+                let sec_st = v.style(ui.Style { color: .Some(t.subtle), font: f_section })
+                v.text("sec_db", "DATABASE", sec_st)
+                let fspec = ui.FieldSpec { h: .Fixed { pt: 32.0 }, font: .Some(f_small) }
+                v.field("path", "Database file", s.path_input, fspec) { move value => Msg.PathInput(value) }
+                v.row("dbrow", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "open", "Open", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, th, .Open)
+                    ui.kit.button(mut v, "newdb", "Create", ui.kit.ButtonStyle { size: .Sm }, th, .NewDb)
+                    ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, th, .CloseDb)
+                }
+                // folder bar
+                let dir_st = v.style(ui.Style { color: .Some(t.muted), font: f_small })
+                v.row("dirbar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("dir", s.dir, dir_st)
+                    v.spacer("g", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.button(mut v, "up", "Up", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, th, .UpDir)
+                }
+                // files
+                let row_a = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.07)), radius: 5.0 })
+                let row_b = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.03)), hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.09)), radius: 5.0 })
+                let file_st = v.style(ui.Style { color: .Some(t.text), font: f_mono })
+                let dir_row_st = v.style(ui.Style { color: .Some(number_blue), font: f_mono })
+                v.scroll("files", ui.Box { h: .Fixed { pt: 132.0 }, gap: 2.0 }) { mut v =>
+                    if s.files.len() == 0u64 {
+                        let none_st = v.style(ui.Style { color: .Some(t.subtle), font: f_small })
+                        v.text("nofiles", "No databases in this folder", none_st)
+                    }
+                    for i in 0..s.files.len() {
+                        let is_dir = s.files[i].ends_with("/")
+                        let rst = if i % 2u64 == 0u64 { row_a } else { row_b }
+                        v.row_ix(i, ui.Box { style: rst, pad: ui.Insets.xy(8.0, 4.0), align: .Center }) { mut v =>
+                            v.on_click(.PickFile(i))
+                            v.text("f", s.files[i], if is_dir { dir_row_st } else { file_st })
+                        }
+                    }
+                }
+                v.rect("rule2", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
+                // tables
+                v.row("thead", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("tlabel", "TABLES  ${s.tables.len()}", sec_st)
+                    v.spacer("g2", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.button(mut v, "refresh", "Refresh", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, th, .Refresh)
+                }
+                let table_sel = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.accent, t.surface, 0.28)), hover_bg: .Some(ui.Color.over_srgb(t.accent, t.surface, 0.34)), radius: 5.0 })
+                let table_txt = v.style(ui.Style { color: .Some(t.text), font: f_body })
+                let picked = match s.picked_table { .Some(j) => j, .None => 999_999u64 }
+                v.scroll("tables", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+                    if s.tables.len() == 0u64 {
+                        let none_st = v.style(ui.Style { color: .Some(t.subtle), font: f_small })
+                        v.text("notables", if s.connected { "No tables yet" } else { "Open a database" }, none_st)
+                    }
+                    for i in 0..s.tables.len() {
+                        let tst = if picked == i { table_sel } else if i % 2u64 == 0u64 { row_a } else { row_b }
+                        v.row_ix(i, ui.Box { style: tst, pad: ui.Insets.xy(8.0, 5.0), align: .Center }) { mut v =>
+                            v.on_click(.PickTable(i))
+                            v.text("t", s.tables[i], table_txt)
+                        }
+                    }
+                }
+            }
+
+            // ======== main pane
+            let main_st = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+            v.col("main", ui.Box { h: .Fill, gap: 9.0, style: main_st }) { mut v =>
+                // toolbar
+                v.row("bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.key(ui.KeyIn.F { n: 5u8 }, ui.Mods {}, .Run)
+                    v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, .Run)
+                    let h_st = v.style(ui.Style { color: .Some(t.text), font: f_heading })
+                    v.text("q", "SQL editor", h_st)
+                    v.spacer("grow", .Fill, .Fixed { pt: 1.0 })
+                    ui.kit.button(mut v, "run", "Run", ui.kit.ButtonStyle { kind: .Primary }, th, .Run)
+                    ui.kit.button(mut v, "clear", "Clear", ui.kit.ButtonStyle {}, th, .Clear)
+                    ui.kit.button(mut v, "export", "Export CSV", ui.kit.ButtonStyle {}, th, .ExportCsv)
+                    ui.kit.button(mut v, "newt", "New table", ui.kit.ButtonStyle {}, th, .NewTable)
+                }
+                // editor
+                v.field("sql", "SQL statement", s.sql, ui.FieldSpec { h: .Fixed { pt: 42.0 }, font: .Some(f_mono) }) { move value => Msg.Sql(value) }
+                // error banner
+                if s.error.len > 0u64 {
+                    let err_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, warn_red, 0.22)), radius: 6.0, pad: ui.Insets.xy(10.0, 7.0) })
+                    v.row("err", ui.Box { style: err_st, align: .Center, gap: 8.0 }) { mut v =>
+                        v.on_click(.Dismiss)
+                        let et = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xfecacau32, 1.0)), font: f_small })
+                        v.text("et", s.error, et)
+                        v.spacer("ge", .Fill, .Fixed { pt: 1.0 })
+                        let ex = v.style(ui.Style { color: .Some(t.subtle), font: f_small })
+                        v.text("ex", "click to dismiss", ex)
+                    }
+                }
+                // new table panel
+                if s.new_open {
+                    let panel_st = v.style(ui.Style { bg: .Some(t.surface), radius: 6.0, pad: ui.Insets.all(10.0) })
+                    v.col("newt_panel", ui.Box { style: panel_st, gap: 6.0 }) { mut v =>
+                        let nh = v.style(ui.Style { color: .Some(t.muted), font: f_small })
+                        v.text("nh", "New table: name and comma-separated columns", nh)
+                        v.row("newrow", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.field("newname", "Table name", s.new_name, ui.FieldSpec { w: .Fixed { pt: 170.0 }, h: .Fixed { pt: 32.0 }, font: .Some(f_small) }) { move value => Msg.NewName(value) }
+                            v.field("newcols", "Columns", s.new_cols, ui.FieldSpec { h: .Fixed { pt: 32.0 }, font: .Some(f_mono) }) { move value => Msg.NewCols(value) }
+                            ui.kit.button(mut v, "mk", "Create table", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, th, .CreateTable)
+                        }
+                    }
+                }
+                // results
+                if s.columns.len() == 0u64 {
+                    let hint_st = v.style(ui.Style { color: .Some(t.muted), font: f_body })
+                    v.col("blank", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                        if s.notice.len > 0u64 {
+                            let n_st = v.style(ui.Style { color: .Some(ok_green), font: f_body })
+                            v.text("ok", s.notice, n_st)
+                        }
+                        v.text("hint", if s.connected { "Pick a table on the left, or type a statement above and press Run." } else { "Open or create a SQLite database to get started." }, hint_st)
+                    }
+                } else {
+                    let head_st = v.style(ui.Style { color: .Some(t.muted), font: f_mono_b })
+                    let hrow_st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.05)), radius: 6.0 })
+                    v.col("gridwrap", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                        let num_w: f32 = 46.0
+                        let idx_st = v.style(ui.Style { color: .Some(t.subtle), font: f_mono })
+                        v.row("ghead", ui.Box { style: hrow_st, gap: 0.0 }) { mut v =>
+                            v.col("hicon", ui.Box { w: .Fixed { pt: num_w }, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                                v.text("ih", "#", head_st)
+                            }
+                            for c in 0..s.columns.len() {
+                                v.col_ix(c, ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                                    v.text("hc${c}", s.columns[c], head_st)
+                                }
+                            }
+                        }
+                        let za = v.style(ui.Style { bg: .Some(t.bg) })
+                        let zb = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.surface, 0.55)) })
+                        let txt_st = v.style(ui.Style { color: .Some(t.text), font: f_mono })
+                        let num_st = v.style(ui.Style { color: .Some(number_blue), font: f_mono })
+                        let real_st = v.style(ui.Style { color: .Some(real_amber), font: f_mono })
+                        let null_st = v.style(ui.Style { color: .Some(t.subtle), font: f_mono })
+                        let blob_st = v.style(ui.Style { color: .Some(ok_green), font: f_mono })
+                        v.scroll("grid", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+                            for r in 0..s.rows.len() {
+                                let rst = if r % 2u64 == 0u64 { za } else { zb }
+                                v.row_ix(r, ui.Box { style: rst, gap: 0.0, align: .Center }) { mut v =>
+                                    v.col_ix(0u64, ui.Box { w: .Fixed { pt: num_w }, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                                        v.text("n", "${r + 1u64}", idx_st)
+                                    }
+                                    for c in 0..s.rows[r].cells.len() {
+                                        let cst = match s.rows[r].cells[c].kind {
+                                            .Int => num_st
+                                            .Real => real_st
+                                            .Null => null_st
+                                            .Blob => blob_st
+                                            .Text => txt_st
+                                        }
+                                        v.col_ix(c + 1u64, ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                                            v.text("v${c}", s.rows[r].cells[c].text, cst)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // history strip
+                if s.history.len() > 0u64 {
+                    let hh_st = v.style(ui.Style { color: .Some(t.subtle), font: f_section })
+                    v.row("histbar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("hh", "RECENT", hh_st)
+                        v.hstack(6.0) { mut v =>
+                            for i in 0..s.history.len() {
+                                if i >= 5u64 { break }
+                                let qs = tidy(s.history[i])
+                                ui.kit.button(mut v, "h${i}", qs, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, th, .HistoryPick(i))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- footer
+        v.rect("rule3", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(t.border) }) })
+        let foot_st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(18.0, 7.0) })
+        v.row("foot", ui.Box { style: foot_st, align: .Center, gap: 10.0 }) { mut v =>
+            let fs_st = v.style(ui.Style { color: .Some(t.muted), font: f_small })
+            let fn_st = v.style(ui.Style { color: .Some(t.subtle), font: f_small })
+            v.text("status", s.status, fs_st)
+            v.spacer("grow2", .Fill, .Fixed { pt: 1.0 })
+            let counts = if s.columns.len() > 0u64 { "${s.rows.len()} rows  ·  ${s.columns.len()} columns" } else { "" }
+            v.text("counts", counts, fn_st)
+        }
+    }
+}
+
+fn start() -> State needs { std.sys.Env, std.sys.Fs } {
+    let s = State {}
+    let args = std.os.args()
+    let path = ""
+    if args.len() > 0u64 && args[0].len > 0u64 {
+        path = args[0].clone()
+    } else {
+        let home = std.sys.Env.var("USERPROFILE") ?? ".".clone()
+        path = std.path.join(std.path.join(home, "BloodQL"), "sample.db")
+    }
+    let parent = std.path.parent(path) catch { _ => ".".clone() }
+    s.dir = parent
+    browse_into(mut s)
+    open_at(mut s, path)
+    if s.connected && s.tables.len() > 0u64 {
+        let first = s.tables[0].clone()
+        s.sql = table_select(first)
+        s.picked_table = .Some(0)
+        run_sql(mut s)
+    }
+    move s
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    let s = start()
+    provide { ui.WindowHost } {
+        ui.run("BloodQL — SQLite Studio", 1100.0, 620.0, move s, draw, on)
+    }
+}

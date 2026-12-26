@@ -8492,6 +8492,45 @@ def shape_back(display, mouse, system, env):
         h.close()
 
 
+def back_where(display, mouse, system, env):
+    """The import that was opened from the search closes to where somebody was, and a plan in a small window shows its steps first."""
+    h = Hands(display, mouse, "window_where_test")
+    keys = lambda *a: (subprocess.run(["wtype", "-s", "150", *a], env=display.env, check=True), time.sleep(0.5))
+    display.env["HOME"] = os.path.join(display.folder, "nobody")
+    os.makedirs(display.env["HOME"])
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v text, w int); insert into notes select g, 'note ' || g, g % 7 from generate_series(1, 30000) g; analyze notes")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("note 1 |")
+            keys("-M", "ctrl", "-k", "k", "-m", "ctrl")
+            keys("--", "import from another")
+            keys("-k", "Return")
+            opened = h.sees("File or project folder", 4)
+            keys("-k", "Escape")
+            confirm("IMPORT-16", "Escape in the import goes back to where the search was opened", opened and not h.sees("Add a database", 0.8) and "note 1 |" in h.words(), h.words()[-300:])
+            keys("-M", "ctrl", "-k", "comma", "-m", "ctrl")
+            keys("-k", "Escape")
+            display.resize(1000, 640)
+            h.press("Queries")
+            time.sleep(0.6)
+            keys("-M", "ctrl", "-k", "a", "-m", "ctrl")
+            keys("--", "select w, count(*) from notes where v like '%9%' group by 1 order by 2 desc")
+            keys("-M", "ctrl", "-M", "shift", "-k", "e", "-m", "shift", "-m", "ctrl")
+            came = h.sees("Took ", 15)
+            time.sleep(0.5)
+            h.look("where-plan")
+            shown = [w for w in ("Sort", "Read") if w in h.words()]
+            closed = "What it does" not in h.words()
+            confirm("EXPLAIN-18", "In a small window every step of the plan is there before one is opened", came and closed and "Sort" in shown, h.words()[-500:])
+            display.resize(1440, 900)
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
@@ -11649,6 +11688,7 @@ def main():
         (None, agent_rule),
         (None, place_kept),
         (None, shape_back),
+        (None, back_where),
         (None, save_waits),
         (None, save_deadlock),
         (None, save_without_undo),

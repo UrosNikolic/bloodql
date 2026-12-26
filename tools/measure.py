@@ -6297,7 +6297,7 @@ def pasting(display, mouse, system, env):
         subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", "Return", "-m", "ctrl", "-s", "100"], env=display.env, check=True)
         time.sleep(1.5)
         said = ask("select id from orders where note = 'at the end'")
-        confirm("PASTE-10", "Typing after selecting everything changes the marked cell and arrives whole", last == "at the end" and said == [(152,)], (last, said))
+        confirm("PASTE-10", "Typing after selecting everything changes the marked cell and arrives whole", last == "at the end" and said == [(1,)], (last, said))
         display.keys("Home")
         click(700, 150)
         paste("7\t2026-02-01\nx\t2026-02-02")

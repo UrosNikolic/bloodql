@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 USER, PASSWORD = "ana", "p:w/1"
 # Only the proxy knows this name, as in a private network.
@@ -95,7 +96,16 @@ def http(s, signed):
 
 
 def serve(port, what, host="127.0.0.1"):
-    door = socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
+    # Another check may still have it.
+    until = time.time() + 90
+    while True:
+        try:
+            door = socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
+            break
+        except OSError:
+            if time.time() > until:
+                raise
+            time.sleep(0.5)
 
     def guest(s):
         try:

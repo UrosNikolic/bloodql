@@ -5729,10 +5729,13 @@ def backing(display, mouse, system, env):
         key("Return")
         there = "select count(*) from pg_stat_user_tables"
         until(lambda: psql("select count(*) from pg_database where datname = 'window_back'") == "1")
-        until(lambda: psql(there, "window_back") == "2" and psql("select count(*) from pg_stat_activity where datname = 'window_back' and state <> 'idle'") == "0")
-        time.sleep(1)
+        until(lambda: psql(there, "window_back") == "2")
         same = "select (select count(*) from wide), (select sum(nr) from visits), (select count(*) from pg_indexes where schemaname = 'public')"
-        got, want = psql(same, "window_back"), psql(same, "window_backing")
+        want = psql(same, "window_backing")
+        # Between two steps of a restore nothing runs for a moment, so only the rows and indexes tell that it is over.
+        until(lambda: psql(same, "window_back") == want)
+        time.sleep(1)
+        got = psql(same, "window_back")
         picture("backing-restored")
         # Its card opens it, as a connection of its own.
         mouse.click(1127, 824)

@@ -246,7 +246,15 @@ def trust(home):
             lowest, highest = ("TLSv1.2", "") if what == "any" else (what, what)
             asks(f"alter system set ssl_min_protocol_version = '{lowest}';\nalter system set ssl_max_protocol_version = '{highest}';\nselect pg_reload_conf();")
             # A busy server takes longer. Whoever connects after this one sees the same.
-            soon(lambda: lab.psql("pg14", "-XtAc", "show ssl_max_protocol_version").stdout.strip() == highest)
+            def speaks():
+                got = subprocess.run(["psql", "host=127.0.0.1 port=56414 dbname=shop user=postgres sslmode=require", "-XtAc", "select version from pg_stat_ssl where pid = pg_backend_pid()"],
+                                     capture_output=True, text=True, env={**os.environ, "PGPASSWORD": lab.PASSWORD}).stdout.strip()
+                return got == (highest or "TLSv1.3")
+            for _ in range(6):
+                if soon(speaks):
+                    break
+            else:
+                raise RuntimeError(f"pg14 did not change to {what}")
         else:
             if lab.is_mysql(server) and what == "expired":
                 # MySQL refuses to take one that is over already, so it gets one that ends right after.

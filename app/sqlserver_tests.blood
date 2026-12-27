@@ -7,7 +7,6 @@ test "MSSQL-01 Links, settings and the connection form" {
     assert c.first_port() == "1433" && c.port == "1440" && c.tls == .Full && c.user == "A B"
     assert c.database == "Store 1" && c.host == "::1" && secret == "sample!"
     assert c.link() == "sqlserver://A%20B@[::1]:1440/Store%201"
-    assert bloodql.connection.from_link("sqlserver://example;password=sample") is .None
     let jdbc = bloodql.others.from_datagrip("<data-source name=\"Store\"><driver-ref>sqlserver</driver-ref><jdbc-url>jdbc:sqlserver://db:1441;databaseName={shop;west};password={test;user=wrong};user=reader</jdbc-url></data-source>", "", "")
     assert jdbc.len() == 1 && jdbc[0].c.kind == .SqlServer && jdbc[0].c.user == "reader"
     assert jdbc[0].c.database == "shop;west" && jdbc[0].c.port == "1441" && jdbc[0].c.tls == .Full
@@ -22,13 +21,50 @@ test "MSSQL-01 Links, settings and the connection form" {
     assert away.access == .ReadOnly && away.agents == .Off && away.label == .Production && away.tls == .Full
     let f = Form { c: bloodql.connection.Connection { kind: .Sqlite, tls: .Off } }
     choose(mut f, .Kind, 4)
-    assert f.c.kind == .SqlServer && f.c.tls == .Full && f.c.problem() is .Some(_)
-    f.c.user = "reader"
+    assert f.c.kind == .SqlServer && f.c.tls == .Full
+    // Without a user it is the ticket of this computer.
     assert f.c.problem() is .None
     f.c.server_certificate = "server.crt"
     choose(mut f, .Kind, 3)
     assert f.c.kind == .Sqlite && f.c.server_certificate == "" && !f.cloud()
     assert bloodql.others.from_env("DB_CONNECTION=sqlsrv\nDB_HOST=shop\nDB_USERNAME=reader\nDB_DATABASE=orders\n", "")[0].c.kind == .SqlServer
+}
+
+test "MSSQL-46 a connection string is pasted as it is" {
+    // What is pasted, then kind, host, port, database, user, password and encryption.
+    for (text, says) in [
+        ("Server=db.example.com,1444;Database=shop;User Id=ana;Password=a;b", "")
+        ("Server=db.example.com,1444;Database=shop;User Id=ana;Password='a;b''c';", "SqlServer db.example.com 1444 shop ana a;b'c Full")
+        ("Data Source=tcp:db.example.com, 1433; Initial Catalog = my shop; User ID=ana; Pwd=p=q;Encrypt=True;TrustServerCertificate=True;Connection Timeout=30", "SqlServer db.example.com 1433 my shop ana p=q Required")
+        ("server=.\\SQLEXPRESS;database=shop;uid=ana;pwd=x;Encrypt=false", "SqlServer localhost\\SQLEXPRESS  shop ana x Required")
+        ("Server=(local);Database=shop;Uid=ana;Pwd={x}}y;z};", "SqlServer localhost  shop ana x}y;z Full")
+        ("Driver={ODBC Driver 18 for SQL Server};Server=10.0.0.5;Port=1450;Database=shop;UID=ana;PWD=x;Encrypt=strict", "SqlServer 10.0.0.5 1450 shop ana x Full")
+        ("Server=db;Database=shop;User Id=ana;Domain=CORP;Password=x", "SqlServer db  shop CORP\\ana x Full")
+        ("jdbc:sqlserver://db.example.com:1441;databaseName=shop;user=ana;password={x;y};encrypt=true;trustServerCertificate=true", "SqlServer db.example.com 1441 shop ana x;y Required")
+        ("jdbc:sqlserver://db.example.com\\SALES;databaseName=shop;user=ana;password=x", "SqlServer db.example.com\\SALES  shop ana x Full")
+        ("jdbc:sqlserver://;serverName=db;instanceName=SALES;databaseName=shop;user=ana", "SqlServer db\\SALES  shop ana  Full")
+        ("sqlserver://db.example.com:1441;databaseName=shop;user=ana", "SqlServer db.example.com 1441 shop ana  Full")
+        ("sqlserver://ana:x@db.example.com%5CSALES/shop", "SqlServer db.example.com\\SALES  shop ana x Full")
+        ("jdbc:postgresql://db.example.com/shop?user=ana&password=x", "Postgres db.example.com  shop ana x Required")
+        ("Host=db.example.com;Port=5433;Database=shop;Username=ana;Password=x", "Postgres db.example.com 5433 shop ana x Required")
+        ("Server=db.example.com;Port=3306;Database=shop;Uid=ana;Pwd=x", "MySql db.example.com 3306 shop ana x Required")
+        ("Server=np:\\\\db\\pipe\\sql\\query;Database=shop", ""), ("Server=(localdb)\\MSSQLLocalDB;Database=shop", "")
+        ("Database=shop;User Id=ana", ""), ("a=b", ""), ("select 1;", ""), (";;", ""), ("Server=;Database=x", ""), ("Server={db;Database=x", ""), ("Server=\"db\"x;Database=x", "")
+    ] {
+        let got = if bloodql.connection.from_link(text) is .Some((c, password)) { "${c.kind} ${c.host} ${c.port} ${c.database} ${c.user} $password ${c.tls}" } else { "" }
+        got = std.text.replace(std.text.replace(got, "Kind.", ""), "Tls.", "")
+        if got != says { assert "$text → $got" == "$text → $says" }
+    }
+    let .Some((c, _)) = bloodql.connection.from_link("Server=db\\SALES;Database=shop;User Id=ana;HostNameInCertificate=db.example.com;ServerCertificate=/a/b.cer") else { assert false; return }
+    assert c.server_name == "db.example.com" && c.server_certificate == "/a/b.cer" && c.label == .Production && c.access == .ReadOnly
+    assert c.link() == "sqlserver://ana@db%5CSALES/shop" && c.place() == "db\\SALES/shop"
+    let .Some((again, _)) = bloodql.connection.from_link(c.link()) else { assert false; return }
+    assert again.host == c.host && again.port == ""
+    // Its port is only known once it connects.
+    assert !std.text.contains(c.target(), "port=") && std.text.contains(c.target(), "host='db\\\\SALES'")
+    c.port = "1450"
+    assert std.text.contains(c.target(), "port='1450'")
+    assert bloodql.connection.is_local("localhost\\SQLEXPRESS") && !bloodql.connection.is_local("db\\SQLEXPRESS")
 }
 
 test "MSSQL-02 Transaction boundaries and server actions" {
@@ -54,11 +90,17 @@ test "MSSQL-02 Transaction boundaries and server actions" {
 
 priv fn sqlserver_run(session: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement]) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } {
     assert bloodql.db.run(session, 1, mode, 5000, list)
-    bloodql.db.wait_for(session, 1, 30_000)
+    bloodql.db.wait_for(session, 1, 60_000)
 }
 
 priv fn sqlserver_ok(session: u64, work: bloodql.db.Statement, mode: bloodql.db.Mode = .Read) -> bloodql.db.Outcome needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
     let reply = sqlserver_run(session, mode, [work.clone()])
+    // The tests share one database, and of two that wait for each other the server takes one back.
+    for again in 0..3 {
+        if mode != .Plain || !std.text.contains(reply.failure.message, "deadlock victim") { break }
+        bloodql.db.Engines.free(reply.handle)
+        reply = sqlserver_run(session, mode, [work.clone()])
+    }
     if reply.status != .Ok || reply.failure.message != "" { std.sys.Stdio.eprintln("${work.sql} ${reply.status} ${reply.failure.message}") }
     assert reply.status == .Ok && reply.failure.message == ""
     reply

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -110,13 +111,41 @@ class Pretend:
             line.close()
 
 
+class Browser:
+    """What tells the port of each SQL Server on a computer, on the one address it always has."""
+
+    def __init__(self, answers, lost=0):
+        self.answers, self.lost, self.asked = answers, lost, []
+        self.ear = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.ear.bind(("127.0.0.1", 1434))
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                words, who = self.ear.recvfrom(1024)
+            except OSError:
+                return
+            if self.ear.fileno() < 0:
+                return
+            name = words[1:].rstrip(b"\0").decode()
+            self.asked.append((words[0], name))
+            if self.lost:
+                self.lost -= 1
+                continue
+            told = self.answers.get(name.upper())
+            if told is not None:
+                self.ear.sendto(told if isinstance(told, bytes) else b"\x05" + struct.pack("<H", len(told)) + told.encode(), who)
+
+
 def said(port, more="", sql="select @@servername as server", again=None):
     """What the program says to one question on a connection of its own, twice when `again` does something in between."""
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         env = {**os.environ, "BLOODQL_HOME": home, "HOME": home}
         level = "" if "encryption" in more else 'encryption = "required"\n'
+        place = f'host = "127.0.0.1"\nport = "{port}"\n' if isinstance(port, int) else f"host = '{port}'\n"
         with open(f"{home}/connections.toml", "w") as f:
-            f.write(f'[[connection]]\nid = "p"\nname = "p"\nengine = "sqlserver"\nagents = "read"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "master"\n'
+            f.write(f'[[connection]]\nid = "p"\nname = "p"\nengine = "sqlserver"\nagents = "read"\n{place}database = "master"\n'
                     f'user = "sa"\n{level}password_from = "printf {lab.STRONG}"\n{more}\n')
         arriving.Person(home)
         agent = files.Agent(env)
@@ -129,6 +158,34 @@ def said(port, more="", sql="select @@servername as server", again=None):
 
 def name_of(server):
     return subprocess.run(["docker", "inspect", "-f", "{{.Config.Hostname}}", lab.container(server)], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def instances(real, there):
+    """`computer\\instance` instead of a port."""
+    known = lambda name, port: f"ServerName;DB;InstanceName;{name};IsClustered;No;Version;16.0.1000.6;{port};;"
+    one = Browser({"SHOP": known("SHOP", f"tcp;{real}"), "PIPE": known("PIPE", "np;\\\\DB\\pipe\\sql\\query"), "FAR": known("FAR", "tcp;70000"), "ODD": b"\x05\xff\xff;;;;tcp", "SHORT": b"\x05", "OTHER": b"\x04\x00\x00tcp;1;"}, lost=1)
+    good, words = said("localhost\\shop")
+    check("MSSQL-45", "an instance is found by its name, also when the first question is lost", good and there in words and one.asked == [(4, "shop"), (4, "shop")], f"{one.asked} {words}")
+    good, words = said("127.0.0.1\\SHOP", f'encryption = "full"\nca = "{CERTIFICATES}/ca.crt"')
+    check("MSSQL-45", "the certificate is for the computer and not for the instance", good and there in words, words)
+    good, words = said("localhost\\SHOP", f'port = "{lab.SERVERS["ms19"][0]}"')
+    check("MSSQL-45", "a port that is given counts more than the name", good and name_of("ms19") in words, words)
+    wrong = []
+    for name, wants in (("PIPE", "takes no connections over the network"), ("FAR", "takes no connections over the network"), ("ODD", "takes no connections over the network"), ("SHORT", "did not say which port"), ("OTHER", "did not say which port")):
+        good, words = said(f"localhost\\{name}")
+        if good or wants not in words or name not in words:
+            wrong.append(f"{name}: {words}")
+    began = time.time()
+    good, words = said("localhost\\NOBODY")
+    if good or "Start SQL Server Browser there, or enter the port." not in words or time.time() - began > 5:
+        wrong.append(f"{time.time() - began:.1f} s {words}")
+    check("MSSQL-45", "an instance that cannot be reached is refused with what to do about it", not wrong, wrong)
+    one.ear.close()
+    began = time.time()
+    good, words = said("localhost\\SHOP")
+    check("MSSQL-45", "nobody who listens is told at once", not good and "did not say which port the instance SHOP has" in words and time.time() - began < 2, f"{time.time() - began:.1f} s {words}")
+    good, words = said("localhost\\SHOP", 'proxy = "socks5://127.0.0.1:9"')
+    check("MSSQL-45", "through a tunnel the port has to be entered", not good and "Enter it beside the host." in words, words)
 
 
 def main():
@@ -149,6 +206,8 @@ def main():
     check("MSSQL-43", "the other server has to show a certificate of its own name", not good and "is for another name than 127.0.0.2." in words, words)
     good, words = said(Pretend(("127.0.0.1", strict)).port)
     check("MSSQL-43", "the other server may be one that only takes strict encryption", good and name_of("ms25s") in words, words)
+
+    instances(real, there)
 
     circle = Pretend(("127.0.0.1", 0))
     good, words = said(circle.port)

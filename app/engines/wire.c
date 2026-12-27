@@ -103,7 +103,11 @@ char *wire_setting(const char *target, const char *name, const char *otherwise) 
     return out ? out : copy_text(otherwise);
 }
 
-char *wire_host(const Session *s) { return s->moved_host ? copy_text(s->moved_host) : wire_setting(s->target, "host", "localhost"); }
+char *wire_host(const Session *s) {
+    char *host = s->moved_host ? copy_text(s->moved_host) : wire_setting(s->target, "host", "localhost");
+    host[strcspn(host, "\\")] = 0;
+    return host;
+}
 char *wire_port(const Session *s, const char *otherwise) { return s->moved_port ? copy_text(s->moved_port) : wire_setting(s->target, "port", otherwise); }
 
 bool wire_wants_tls(const char *target) {

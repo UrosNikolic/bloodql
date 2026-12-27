@@ -1,6 +1,7 @@
 #include "begin.h"
 #include "load.h"
 #include "reading.h"
+#include "signin.h"
 #include "tds.h"
 #include "wire.h"
 
@@ -8,12 +9,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <netdb.h>
 #include <openssl/err.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,6 +34,9 @@ typedef struct {
     // Where the server wants this session to go instead, which it says while somebody signs in.
     char *next_host;
     unsigned next_port;
+    // What it asks somebody with a Windows account, and whether it takes an access token.
+    Buf asks;
+    bool takes_token, asks_more;
     int64_t attention_until;
     // What came out of the encryption and nobody took yet, so that a number of four bytes does not go through it alone.
     size_t at, had;
@@ -139,9 +145,9 @@ static bool bad_reply(SqlServer *c, Result *r) {
 static bool wire_take(void *arg, void *to, size_t len) { return wire_exactly(arg, to, len); }
 static bool wire_write(void *arg, const void *data, size_t len) { return wire_send(arg, data, len); }
 
-static bool prelogin(SqlServer *c, Session *s, Result *r, const char *pin) {
+static bool prelogin(SqlServer *c, Session *s, Result *r, const char *pin, bool token) {
     Buf message = { 0 };
-    tds_prelogin(&message, true);
+    tds_prelogin(&message, true, token);
     bool sent = tds_send(wire_write, &c->wire, c->packet_size, TDS_PRELOGIN, message.data, message.len);
     message.len = 0;
     TdsPackets p = { .take = wire_take, .arg = &c->wire, .type = TDS_REPLY };
@@ -154,6 +160,7 @@ static bool prelogin(SqlServer *c, Session *s, Result *r, const char *pin) {
     }
     int encryption = sent && !p.bad ? tds_encryption(message.data, message.len) : -1;
     c->silent = !message.len;
+    c->takes_token = tds_takes_token(message.data, message.len);
     free(message.data);
     if (encryption < 0) return bad_reply(c, r);
     // It is encrypted already, and what the server says about it here has no meaning.
@@ -498,6 +505,20 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
                 ok = tds_take(&in, NULL, n);
                 break;
             }
+            case 0xed: { // SSPI
+                size_t n = (size_t)tds_read(&in, 2);
+                if (!login || !n) { ok = false; break; }
+                c->asks.len = 0;
+                tds_reserve(&c->asks, n);
+                ok = tds_take(&in, c->asks.data, n);
+                c->asks.len = n;
+                c->asks_more = true;
+                break;
+            }
+            case 0xae: // FEATUREEXTACK
+                for (unsigned feature; login && !in.bad && (feature = (unsigned)tds_read(&in, 1)) != 0xff;) tds_take(&in, NULL, (size_t)tds_read(&in, 4));
+                ok = login;
+                break;
             case 0x79: ok = tds_take(&in, NULL, 4); break; // RETURNSTATUS
             case 0xac: ok = return_value(&in); break;
             case 0xe4: { // SESSIONSTATE
@@ -516,6 +537,9 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
     free(rows.text.data);
     free(rows.row.data);
     free(token.data);
+    // It wants to know more before it says anything about the sign-in.
+    if (ok && !packets.bad && !got_done && c->asks_more && r->status == BQL_OK) return true;
+    c->asks_more = false;
     if (!ok || packets.bad || !got_done) return bad_reply(c, r);
     if (fatal) c->dead = true;
     if (login && c->next_host && r->status == BQL_OK) return true;
@@ -531,6 +555,7 @@ static void hang_up(SqlServer *c) {
     if (c->wake[0] >= 0) close(c->wake[0]);
     if (c->wake[1] >= 0) close(c->wake[1]);
     free(c->next_host);
+    free(c->asks.data);
     free(c);
 }
 
@@ -552,21 +577,46 @@ static bool setup(Session *s, SqlServer *c, Result *r) {
 static bool sign_in(Session *s, SqlServer *c, Result *r, const char *pin) {
     if (!wire_open(&c->wire, s, "1433", r)) return false;
     if (c->strict && !wire_encrypt_strict(&c->wire, s, r, pin)) return false;
-    if (!prelogin(c, s, r, pin)) return false;
+    char *user = wire_setting(s->target, "user", "");
+    const char *password = s->password ? s->password : "";
+    SignIn kind = sign_in_kind(user, password);
+    if (!prelogin(c, s, r, pin, kind == SIGN_TOKEN)) { free(user); return false; }
     if (pipe(c->wake) != 0 || !nonblocking(c->wake[0]) || !nonblocking(c->wake[1]) || !nonblocking(c->wire.fd) ||
-        fcntl(c->wake[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(c->wake[1], F_SETFD, FD_CLOEXEC) < 0)
+        fcntl(c->wake[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(c->wake[1], F_SETFD, FD_CLOEXEC) < 0) {
+        free(user);
         return failure(r, BQL_LOST, NULL, "Could not prepare the SQL Server connection for requests.");
-    char *host = wire_host(s), *user = wire_setting(s->target, "user", ""), *db = wire_setting(s->target, "dbname", "");
-    Buf login = { 0 };
-    bool ok = tds_login(&login, c->strict, host, user, s->password ? s->password : "", db, (uint32_t)getpid());
+    }
+    char *host = wire_host(s), *port = wire_port(s, "1433"), *db = wire_setting(s->target, "dbname", ""), why[900];
+    Buf login = { 0 }, proof = { 0 };
+    bool windows = kind == SIGN_WINDOWS || kind == SIGN_TICKET, ok = true;
+    Proof *person = windows ? proof_new(kind, host, port, user, password) : NULL;
+    if (kind == SIGN_LOGIN && !*user) ok = failure(r, BQL_ERROR, "password", "Enter the SQL Server login. Without a user and a password it signs in with the Kerberos ticket of this computer.");
+    else if (person && !proof_next(person, NULL, &proof, why, sizeof why)) ok = failure(r, BQL_ERROR, "password", why);
+    else {
+        TdsLogin who = { .strict = c->strict, .host = host, .user = user, .password = password, .database = db, .pid = (uint32_t)getpid(),
+                         .proof = person ? &proof : NULL, .token = kind == SIGN_TOKEN ? password : NULL, .agreed = c->takes_token };
+        ok = tds_login(&login, &who);
+        if (!ok) failure(r, BQL_ERROR, NULL, "A SQL Server login value is too long or is not valid UTF-8.");
+        else if (!tds_send(send_bytes, c, c->packet_size, TDS_LOGIN, login.data, login.len)) ok = bad_reply(c, r);
+    }
     free(host);
+    free(port);
     free(user);
     free(db);
-    if (!ok) failure(r, BQL_ERROR, NULL, "A SQL Server login value is too long or is not valid UTF-8.");
-    else if (!tds_send(send_bytes, c, c->packet_size, TDS_LOGIN, login.data, login.len)) ok = bad_reply(c, r);
-    OPENSSL_cleanse(login.data, login.cap);
+    if (login.data) OPENSSL_cleanse(login.data, login.cap);
     free(login.data);
-    return ok && response(s, c, NULL, r, NULL, 0, true) && (c->next_host || setup(s, c, r));
+    ok = ok && response(s, c, NULL, r, NULL, 0, true);
+    while (ok && c->asks_more) {
+        c->asks_more = false;
+        proof.len = 0;
+        if (!person) ok = bad_reply(c, r);
+        else if (!proof_next(person, &c->asks, &proof, why, sizeof why)) ok = failure(r, BQL_ERROR, "password", why);
+        else if (!tds_send(send_bytes, c, c->packet_size, TDS_PROOF, proof.data, proof.len)) ok = bad_reply(c, r);
+        else ok = response(s, c, NULL, r, NULL, 0, true);
+    }
+    proof_free(person);
+    free(proof.data);
+    return ok && (c->next_host || setup(s, c, r));
 }
 
 static SqlServer *newcomer(bool strict) {
@@ -585,6 +635,81 @@ static void move_to(Session *s, char *host, char *port) {
     s->moved_port = port;
 }
 
+// A computer can have several SQL Servers, each with a name and a port of its own. The one that listens on UDP port 1434
+// there knows which port belongs to which name.
+static bool find_instance(Session *s, Result *r) {
+    char *whole = wire_setting(s->target, "host", ""), *port = wire_setting(s->target, "port", ""), *name = strchr(whole, '\\'), text[900];
+    bool ok = true;
+    if (!name || *port || !*++name || !strcasecmp(name, "MSSQLSERVER")) goto done;
+    char *host = whole;
+    name[-1] = 0;
+    if (tunnel_wanted(s)) {
+        snprintf(text, sizeof text, "The port of the instance %s cannot be asked for through a tunnel. Enter it beside the host.", name);
+        ok = failure(r, BQL_ERROR, "instance", text);
+        goto done;
+    }
+    struct addrinfo want = { .ai_socktype = SOCK_DGRAM }, *all = NULL;
+    int bad = getaddrinfo(*host ? host : "localhost", "1434", &want, &all);
+    if (bad) {
+        snprintf(text, sizeof text, "Could not find the server %s. %s.", host, gai_strerror(bad));
+        ok = failure(r, BQL_LOST, NULL, text);
+        goto done;
+    }
+    struct pollfd lines[8];
+    nfds_t open = 0;
+    for (struct addrinfo *a = all; a && open < 8; a = a->ai_next) {
+        int fd = socket(a->ai_family, SOCK_DGRAM, 0);
+        if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && connect(fd, a->ai_addr, a->ai_addrlen) == 0) lines[open++] = (struct pollfd){ .fd = fd, .events = POLLIN };
+        else if (fd >= 0) close(fd);
+    }
+    freeaddrinfo(all);
+    char found[8] = "";
+    bool answered = false;
+    size_t len = strlen(name);
+    // What is lost on the way is not sent again by itself, so it is asked four times in all.
+    for (int again = 0; again < 4 && !*found && !answered && !s->cancelled; again++) {
+        char ask[260] = { 4 };
+        memcpy(ask + 1, name, len < sizeof ask - 2 ? len : sizeof ask - 2);
+        for (nfds_t i = 0; i < open; i++) if (send(lines[i].fd, ask, (len < sizeof ask - 2 ? len : sizeof ask - 2) + 2, MSG_NOSIGNAL) < 0) {}
+        int64_t until = millis() + 700;
+        for (int64_t left; !*found && !answered && (left = until - millis()) > 0;) {
+            if (poll(lines, open, (int)left) <= 0) break;
+            for (nfds_t i = 0; i < open; i++) {
+                if (!lines[i].revents) continue;
+                char said[4096];
+                ssize_t got = recv(lines[i].fd, said, sizeof said - 1, MSG_DONTWAIT);
+                // Nobody listens there, which an address may say of itself while the other one still answers.
+                if (got < 0) { if (errno == ECONNREFUSED) { close(lines[i].fd); lines[i--] = lines[--open]; } continue; }
+                if (got < 4 || said[0] != 5) continue;
+                said[got] = 0;
+                answered = true;
+                // Such as `ServerName;DB;InstanceName;SHOP;IsClustered;No;Version;16.0;tcp;50123;;`
+                for (char *at = said + 3, *next; *at; at = next) {
+                    char *value = at + strcspn(at, ";");
+                    if (!*value) break;
+                    *value++ = 0;
+                    next = value + strcspn(value, ";");
+                    if (*next) *next++ = 0;
+                    unsigned long number = strcmp(at, "tcp") ? 0 : strtoul(value, NULL, 10);
+                    if (number && number < 65536) snprintf(found, sizeof found, "%lu", number);
+                }
+            }
+        }
+        if (!open) break;
+    }
+    for (nfds_t i = 0; i < open; i++) close(lines[i].fd);
+    if (*found) move_to(s, NULL, copy_text(found));
+    else {
+        snprintf(text, sizeof text, answered ? "The instance %2$s on %1$s takes no connections over the network. TCP/IP is turned on in SQL Server Configuration Manager."
+                                            : "%s did not say which port the instance %s has. Start SQL Server Browser there, or enter the port.", *host ? host : "localhost", name);
+        ok = failure(r, s->cancelled ? BQL_CANCELLED : BQL_LOST, "instance", text);
+    }
+done:
+    free(whole);
+    free(port);
+    return ok;
+}
+
 static bool sqlserver_open(Session *s, Result *r) {
     char *pin;
     if (!wire_server_pin(s->target, &pin)) return failure(r, BQL_ERROR, NULL, "The SQL Server connection settings are invalid.");
@@ -594,6 +719,7 @@ static bool sqlserver_open(Session *s, Result *r) {
     if (!valid) { free(pin); return failure(r, BQL_ERROR, "tls", "SQL Server connections require TLS. Choose Require, Verify CA or Verify Full."); }
     // Every connection begins at the address a person wrote.
     move_to(s, NULL, NULL);
+    if (!find_instance(s, r)) { free(pin); return false; }
     bool strict = false, ok;
     SqlServer *c;
     for (int moves = 0;;) {

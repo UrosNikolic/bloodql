@@ -12,7 +12,11 @@ The Network page of a connection goes through SSH, with one or more servers on t
 
 ## SQL Server
 
-Choose SQL Server or paste an address such as `sqlserver://ana@db.example.com/shop`. Sign in with a SQL Server login, and with the port of the instance. The strictest choice under Certificates wants a certificate that is made out to the name of the server. For one with a certificate of its own, choose that file there.
+Choose SQL Server or paste an address such as `sqlserver://ana@db.example.com/shop`. A connection string of .NET, ODBC or Java works as it is, such as `Server=db.example.com;Database=shop;User Id=ana;Password=…`. One of several servers on a computer is written with its name, as in `db.example.com\SALES`, and BloodQL asks for its port.
+
+A user such as `ana` is a login of SQL Server, and `CORP\ana` is a Windows account. Without a user and a password it signs in with the Kerberos ticket of your computer, which `kinit` gets. For Microsoft Entra, leave the user empty and let a command give the token, such as `az account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv`.
+
+The strictest choice under Certificates wants a certificate that is made out to the name of the server. For one with a certificate of its own, choose that file there.
 
 `GO` on a line of its own ends a batch, and `GO 5` runs it five times. A batch with several answers shows all of them. The lists come at once, also while somebody else has a change to a table open.
 

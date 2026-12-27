@@ -1,0 +1,102 @@
+/// Connections written as words, such as `Server=db,1433;Database=shop;User Id=ana;Password=…`, the way .NET, ODBC and the
+/// Java driver of SQL Server have them.
+namespace bloodql.connection
+
+/// The names and values between semicolons. A value in quotes or braces may hold semicolons itself, and is never split into
+/// settings of its own. Nothing when it does not read as such a list.
+fn worded(text: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let i = 0u64
+    loop {
+        while i < text.len() && (text.byte(i) == ';' || text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r') { i += 1 }
+        if i >= text.len() { break }
+        let equals = std.text.find_from(text, "=", i) catch { _ => return .None }
+        let name = std.text.replace(std.text.lower(std.text.trim(text[i..equals].clone())), " ", "")
+        if std.text.contains(name, ";") { return .None }
+        i = equals + 1
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        let ends = if i >= text.len() { "" } else { match text.byte(i) { '{' => "}", '"' => "\"", '\'' => "'", _ => "" } }
+        let value = ""
+        if ends != "" {
+            i += 1
+            let start = i
+            loop {
+                let end = std.text.find_from(text, ends, i) catch { _ => return .None }
+                i = end + 1
+                // The sign that ends it stands twice where it belongs to the value.
+                if i == text.len() || !std.text.starts_with(text[i..text.len()], ends) { break }
+                i += 1
+            }
+            value = std.text.replace(text[start..i - 1].clone(), "$ends$ends", ends)
+            while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r') { i += 1 }
+            if i < text.len() && text.byte(i) != ';' { return .None }
+        } else {
+            let end = std.text.find_from(text, ";", i) catch { _ => text.len() }
+            value = std.text.trim(text[i..end].clone())
+            i = end
+        }
+        out.push((move name, move value))
+    }
+    .Some(out)
+}
+
+priv fn agrees(value: str) -> bool { let word = std.text.lower(value); word == "true" || word == "yes" || word == "sspi" || word == "1" }
+
+/// Reads the host of SQL Server, which may have the way there in front and the port behind a comma.
+priv fn place_words(mut c: Connection, value: str) -> bool {
+    let place = value.clone()
+    let low = std.text.lower(place)
+    if std.text.starts_with(low, "tcp:") { place = place[4..place.len()].clone() } else if std.text.starts_with(low, "np:") || std.text.starts_with(low, "lpc:") || std.text.starts_with(low, "(localdb)") || std.text.starts_with(place, "\\\\") { return false }
+    let comma = std.text.find(place, ",") catch { _ => place.len() }
+    if comma < place.len() { c.port = std.text.trim(place[comma + 1..place.len()].clone()) }
+    let host = std.text.trim(place[0..comma].clone())
+    let slash = std.text.find(host, "\\") catch { _ => host.len() }
+    let name = std.text.lower(host[0..slash].clone())
+    c.host = if name == "." || name == "(local)" { "localhost${host[slash..host.len()]}" } else { move host }
+    c.host != ""
+}
+
+/// Puts what these settings say into a connection, and returns the password.
+fn take_words(mut c: Connection, words: [(str, str)]) -> Option<str> {
+    let (password, domain) = ("", "")
+    for (name, value) in words {
+        match name.clone() {
+            "server" | "datasource" | "addr" | "address" | "networkaddress" | "servername" | "host" => if c.kind == .SqlServer { if !place_words(mut c, value) { return .None } } else { c.host = value.clone() }
+            "database" | "databasename" | "initialcatalog" | "db" => c.database = value.clone()
+            "userid" | "uid" | "user" | "username" => c.user = value.clone()
+            "password" | "pwd" => password = value.clone()
+            "port" | "portnumber" => c.port = value.clone()
+            "domain" => domain = value.clone()
+            "instancename" => if value != "" && !std.text.contains(c.host, "\\") { c.host = "${if c.host == "" { "localhost" } else { c.host }}\\$value" }
+            "integratedsecurity" | "trusted_connection" => if agrees(value) { c.user = "" }
+            "trustservercertificate" => if agrees(value) { c.tls = .Required }
+            // Whoever turns encryption off does not have a certificate that holds, and this never sends anything in the open.
+            "encrypt" => { let low = std.text.lower(value); if low == "false" || low == "no" || low == "optional" { c.tls = .Required } }
+            "hostnameincertificate" => c.server_name = value.clone()
+            "servercertificate" => c.server_certificate = value.clone()
+            _ => {}
+        }
+    }
+    if domain != "" && c.user != "" && !std.text.contains(c.user, "\\") { c.user = "$domain\\${c.user}" }
+    .Some(password)
+}
+
+/// Reads a whole connection that is written as words. Several kinds of database have them, and they differ in little.
+fn from_words(text: str) -> Option<(Connection, str)> {
+    let .Some(words) = worded(text) else { return .None }
+    let (kind, driver, place) = (bloodql.db.Kind.SqlServer, "", false)
+    for (name, value) in words {
+        if name == "driver" { driver = std.text.lower(value) }
+        if name == "host" { kind = .Postgres }
+        // The driver of SQL Server has the port behind the host, so whoever names it apart has another one.
+        if name == "port" && kind == .SqlServer { kind = .MySql }
+        if (name == "server" || name == "datasource" || name == "addr" || name == "address" || name == "networkaddress" || name == "host") && value != "" { place = true }
+    }
+    if !place { return .None }
+    for (name, value) in words { if name == "port" && value == "5432" { kind = .Postgres } }
+    if std.text.contains(driver, "sql server") || std.text.contains(driver, "freetds") { kind = .SqlServer } else if std.text.contains(driver, "mysql") || std.text.contains(driver, "maria") { kind = .MySql } else if std.text.contains(driver, "postgres") { kind = .Postgres }
+    let c = Connection { kind, tls: if kind == .SqlServer { .Full } else { .Required } }
+    let .Some(password) = take_words(mut c, words) else { return .None }
+    if kind != .SqlServer { c.tls = if is_local(c.host) { .Off } else { .Required } }
+    .Some((move c, move password))
+}

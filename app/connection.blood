@@ -190,7 +190,10 @@ pub fn ssh_words(ssh: str) -> str {
     "-p $port ${ssh[0..colon]}"
 }
 
-pub fn is_local(host: str) -> bool { host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
+pub fn is_local(of: str) -> bool { let host: view str = of[0..std.text.find(of, "\\") catch { _ => of.len() }]; host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
+
+/// Whether the host is written as `computer\instance`, the way SQL Server names several on one computer.
+pub fn Connection.has_instance(c: Connection) -> bool { c.kind == .SqlServer && std.text.contains(c.host, "\\") }
 
 /// What is used when nothing is filled in.
 pub fn Connection.first_port(c: Connection) -> str {
@@ -210,11 +213,7 @@ priv fn push_pair(mut out: str, name: str, value: str) {
     if value == "" { return }
     out.push(name)
     out.push("='")
-    for i in 0..value.len() {
-        let b = value.byte(i)
-        if b == '\'' || b == '\\' { out.push("\\") }
-        out.push(value[i..i + 1])
-    }
+    out.push(std.text.replace(std.text.replace(value, "\\", "\\\\"), "'", "\\'"))
     out.push("' ")
 }
 
@@ -224,7 +223,8 @@ pub fn Connection.target(c: Connection) -> str {
     let out = ""
     push_pair(mut out, "host", if c.host != "" { c.host } else if c.is_d1() { D1_HOST } else { "localhost" })
     // Links for ClickHouse often name the port of its own client. The same server answers here as well.
-    let port = if c.port == "" { c.first_port() } else if c.kind == .ClickHouse && c.port == "9000" { "8123" } else if c.kind == .ClickHouse && c.port == "9440" { "8443" } else { c.port.clone() }
+    // Which port an instance of SQL Server has is asked for when it connects.
+    let port = if c.port == "" { if c.has_instance() { "" } else { c.first_port() } } else if c.kind == .ClickHouse && c.port == "9000" { "8123" } else if c.kind == .ClickHouse && c.port == "9440" { "8443" } else { c.port.clone() }
     push_pair(mut out, "port", port)
     push_pair(mut out, "dbname", if c.database == "" { first_database(c.kind) } else { c.database })
     push_pair(mut out, "user", if c.is_d1() { c.account } else { c.user })
@@ -266,7 +266,6 @@ pub fn Connection.problem(c: Connection) -> Option<str> {
         if port == 0 || port > 65535 { return .Some("The port is a number from 1 to 65535.") }
     }
     if c.kind == .SqlServer {
-        if c.user == "" { return .Some("Enter the SQL Server login.") }
         if c.tls == .Off { return .Some("SQL Server needs encryption. Choose Full check or supply the server certificate.") }
     }
     if c.tls == .CheckCertificate && c.ca == "" { return .Some("Checking the certificate needs a CA file. Full check can use the ones this computer trusts.") }
@@ -287,8 +286,10 @@ pub fn decode(s: [u8]) -> str {
 pub fn from_link(link: str) -> Option<(Connection, str)> {
     let text = std.text.trim(link)
     if text == "" { return .None }
+    if std.text.starts_with(std.text.lower(text), "jdbc:") { return bloodql.others.from_jdbc(text) }
     let scheme = std.text.find(text, "://") catch { _ => text.len() }
-    if scheme == text.len() {
+    if scheme == text.len() || std.text.contains(text[0..scheme], ";") {
+        if from_words(text) is .Some((c, password)) { let one = settled_link(c); return .Some((move one, password.clone())) }
         let looks = std.text.ends_with(text, ".db") || std.text.ends_with(text, ".sqlite") || std.text.ends_with(text, ".sqlite3") || std.text.starts_with(text, "/") || std.text.starts_with(text, "~/")
         return if looks { .Some((from_file(text), "")) } else { .None }
     }
@@ -319,8 +320,8 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "sqlserver" || kind == "mssql" { .SqlServer } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
-    // JDBC and ADO.NET put options after a semicolon. Never save them as part of a host or database.
-    if engine == .SqlServer && std.text.contains(rest, ";") { return .None }
+    // The Java driver puts its options behind semicolons, which are never part of a host or a database.
+    if engine == .SqlServer && std.text.contains(rest, ";") { return bloodql.others.from_jdbc(text) }
     let question = std.text.find(rest, "?") catch { _ => rest.len() }
     let main: view str = rest[0..question]
     // A password may hold an unescaped @, so the last one before the path counts.
@@ -381,7 +382,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
 }
 
 /// Whatever is on another computer begins as something to be careful with.
-priv fn settled_link(from: Connection) -> Connection {
+fn settled_link(from: Connection) -> Connection {
     let c = from.clone()
     c.name = suggested_name(c)
     let here = c.ssh == "" && is_local(c.host) && (!c.is_d1() || c.host != "")
@@ -404,7 +405,7 @@ pub fn Connection.link(c: Connection) -> str {
     let out = match c.kind { .MySql => "mysql://", .SqlServer => "sqlserver://", .ClickHouse => "clickhouse://", _ => "postgres://" }
     if c.user != "" { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
     let host = if c.host == "" { "localhost" } else { c.host.clone() }
-    if std.text.starts_with(host, "/") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
+    if std.text.starts_with(host, "/") || std.text.contains(host, "\\") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
     if c.port != "" { out.push(":${c.port}") }
     if c.database != "" { out.push("/"); std.enc.push_percent(mut out, c.database, .Component) }
     let more: Vec<str> = []

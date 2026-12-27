@@ -178,7 +178,18 @@ char *tds_string(TdsRead *r, size_t units) {
     return out.data;
 }
 
-void tds_prelogin(Buf *out, bool encrypted) {
+void tds_prelogin(Buf *out, bool encrypted, bool token) {
+    if (token) {
+        static const uint8_t more[] = {
+            0, 0, 21, 0, 6,
+            1, 0, 27, 0, 1,
+            4, 0, 28, 0, 1,
+            6, 0, 29, 0, 1, // FEDAUTHREQUIRED
+            0xff, 16, 0, 0, 0, 0, 0, TDS_ENCRYPT_ON, 0, 1
+        };
+        tds_add(out, more, sizeof more);
+        return;
+    }
     static const uint8_t options[] = {
         0, 0, 16, 0, 6, // VERSION
         1, 0, 22, 0, 1, // ENCRYPTION
@@ -210,6 +221,15 @@ int tds_encryption(const void *data, size_t len) {
     return encryption;
 }
 
+bool tds_takes_token(const void *data, size_t len) {
+    const uint8_t *p = data;
+    for (size_t i = 0; i + 5 <= len && p[i] != 0xff; i += 5) if (p[i] == 6) {
+        unsigned at = be16(p + i + 1);
+        return be16(p + i + 3) == 1 && at < len && p[at] == 1;
+    }
+    return false;
+}
+
 static bool login_field(Buf *out, size_t field, const char *text) {
     size_t at = out->len;
     if (!tds_utf16(out, text) || out->len - at > 256) return false;
@@ -218,24 +238,48 @@ static bool login_field(Buf *out, size_t field, const char *text) {
     return true;
 }
 
-bool tds_login(Buf *out, bool strict, const char *host, const char *user, const char *password, const char *database, uint32_t pid) {
+bool tds_login(Buf *out, const TdsLogin *who) {
+    bool own = !who->proof && !who->token;
     uint8_t fixed[94] = { 0 };
-    le(fixed + 4, strict ? 0x08000000 : 0x74000004, 4);
+    le(fixed + 4, who->strict ? 0x08000000 : 0x74000004, 4);
     le(fixed + 8, TDS_MAX_PACKET, 4); // The server answers with the size it agrees to.
-    le(fixed + 16, pid, 4);
+    le(fixed + 16, who->pid, 4);
     fixed[24] = 0xe0; // Request database and language changes, fail when the initial database cannot be opened.
-    fixed[25] = 0x02; // ANSI defaults and no implicit transactions.
+    fixed[25] = who->proof ? 0x82 : 0x02; // ANSI defaults and no implicit transactions, and whether Windows says who this is.
+    if (who->token) fixed[27] = 0x10; // More follows behind the names.
     le(fixed + 32, 0x0409, 4);
     tds_add(out, fixed, sizeof fixed);
-    if (!login_field(out, 36, "BloodQL") || !login_field(out, 40, user)) return false;
+    if (!login_field(out, 36, "BloodQL") || !login_field(out, 40, own ? who->user : "")) return false;
     size_t from = out->len;
-    if (!login_field(out, 44, password)) return false;
+    if (!login_field(out, 44, own ? who->password : "")) return false;
     for (size_t i = from; i < out->len; i++) {
         uint8_t c = (uint8_t)out->data[i];
         out->data[i] = (char)(((c << 4) | (c >> 4)) ^ 0xa5);
     }
-    if (!login_field(out, 48, "BloodQL") || !login_field(out, 52, host) || !login_field(out, 60, "BloodQL") ||
-        !login_field(out, 68, database)) return false;
+    if (!login_field(out, 48, "BloodQL") || !login_field(out, 52, who->host) || !login_field(out, 60, "BloodQL") ||
+        !login_field(out, 68, who->database)) return false;
+    if (who->proof) {
+        size_t n = who->proof->len;
+        le(out->data + 78, out->len, 2);
+        le(out->data + 80, n < 0xffff ? n : 0xffff, 2);
+        if (n >= 0xffff) le(out->data + 90, n, 4);
+        tds_add(out, who->proof->data, n);
+    }
+    if (who->token) {
+        le(out->data + 56, out->len, 2);
+        le(out->data + 58, 4, 2);
+        tds_put(out, out->len + 4, 4);
+        size_t at = out->len;
+        tds_put(out, 2, 1); // Someone else vouches for this person, with a token that is here already.
+        tds_put(out, 0, 4);
+        tds_put(out, 1 << 1 | (who->agreed ? 1 : 0), 1);
+        tds_put(out, 0, 4);
+        size_t from = out->len;
+        if (!tds_utf16(out, who->token)) return false;
+        le(out->data + from - 4, out->len - from, 4);
+        le(out->data + at + 1, out->len - at - 5, 4);
+        tds_put(out, 0xff, 1);
+    }
     le(out->data, out->len, 4);
     return true;
 }

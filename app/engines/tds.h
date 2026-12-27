@@ -1,7 +1,7 @@
 #pragma once
 #include "engine.h"
 
-enum { TDS_BATCH = 1, TDS_RPC = 3, TDS_REPLY = 4, TDS_ATTENTION = 6, TDS_BULK = 7, TDS_LOGIN = 16, TDS_PRELOGIN = 18 };
+enum { TDS_BATCH = 1, TDS_RPC = 3, TDS_REPLY = 4, TDS_ATTENTION = 6, TDS_BULK = 7, TDS_LOGIN = 16, TDS_PROOF = 17, TDS_PRELOGIN = 18 };
 enum { TDS_HEADER = 8, TDS_INITIAL_PACKET = 4096, TDS_MAX_PACKET = 32767 };
 enum { TDS_ENCRYPT_OFF, TDS_ENCRYPT_ON, TDS_ENCRYPT_NONE, TDS_ENCRYPT_REQUIRED };
 
@@ -46,9 +46,20 @@ bool tds_utf16(Buf *out, const char *text);
 bool tds_utf8(Buf *out, const void *data, size_t bytes);
 void tds_codepoint(Buf *out, uint32_t code);
 char *tds_string(TdsRead *r, size_t units);
-void tds_prelogin(Buf *out, bool encrypted);
+// `token` asks whether the server takes an access token instead of a password.
+void tds_prelogin(Buf *out, bool encrypted, bool token);
+bool tds_takes_token(const void *data, size_t len);
 int tds_encryption(const void *data, size_t len);
-bool tds_login(Buf *out, bool strict, const char *host, const char *user, const char *password, const char *database, uint32_t pid);
+typedef struct {
+    bool strict;
+    const char *host, *user, *password, *database;
+    uint32_t pid;
+    // Proof of a Windows account, or an access token and whether the server said that it takes one. Null for everybody else.
+    const Buf *proof;
+    const char *token;
+    bool agreed;
+} TdsLogin;
+bool tds_login(Buf *out, const TdsLogin *who);
 bool tds_query(Buf *out, const Statement *st, uint64_t transaction, const uint8_t collation[5], bool apart);
 
 typedef enum { TDS_FIXED, TDS_BYTE, TDS_SHORT, TDS_LONG, TDS_LOB, TDS_PLP } TdsLength;

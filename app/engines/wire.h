@@ -17,7 +17,7 @@ typedef struct {
 
 // The value of one setting in a connection text, or `otherwise`. The caller frees it.
 char *wire_setting(const char *target, const char *name, const char *otherwise);
-// The host and port to go to, which is where the server sent this session on to if it did. The caller frees them.
+// The host and port to go to, without the name of an instance behind the host, which is where the server sent this session on to if it did. The caller frees them.
 char *wire_host(const Session *s);
 char *wire_port(const Session *s, const char *otherwise);
 // Validates a connection text and returns its optional SQL Server certificate pin.

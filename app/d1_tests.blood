@@ -830,3 +830,34 @@ test "CF-14 What waits goes along" {
         for one in [ten.handle, eleven.handle] { bloodql.db.Engines.free(one) }
     }
 }
+
+test "CF-17 A row whose key is a UUID in bytes is changed in Cloudflare D1" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_d1_cf17")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = open_d1(dir, "main")
+        defer { bloodql.db.Engines.close(s) }
+        let uuid = bloodql.formats.Format { shape: .Uuid }
+        let (one, two) = (uuid.read(.Sqlite, "0194fdc2-fa2f-7cc0-81d3-ff12045b73c8", "", true)?, uuid.read(.Sqlite, "a7000000-0000-4000-8000-0000000000ff", "", true)?)
+        let made = exec_one(s, .Whole, [
+            bloodql.db.Statement.of("create table held (row_uuid blob primary key, owner blob, note text)")
+            bloodql.db.Statement.of("insert into held values (x'0194fdc2fa2f7cc081d3ff12045b73c8', null, 'a'), (x'a70000000000400080000000000000ff', null, 'b')")
+        ])
+        assert "${made.status} ${made.failure.message}" == "Status.Ok "
+        bloodql.db.Engines.free(made.handle)
+        let e = bloodql.edits.Edit { connection: "c", path: "held", table: "held", act: .Change, keys: [bloodql.edits.Part { column: "row_uuid", old: .Some(one.clone()), kind: "blob" }] }
+        e.set("owner", .None, .Some(two.clone()))
+        e.parts[0].kind = "blob"
+        let saved = exec_one(s, .Whole, e.statements(.Sqlite))
+        assert "${saved.status} ${saved.failure.message}" == "Status.Ok "
+        bloodql.db.Engines.free(saved.handle)
+        assert first_cell(s, "select lower(hex(owner)) || typeof(owner) || note from held where owner is not null") == "a70000000000400080000000000000ffbloba"
+        // The value is another one by now, so the same change again is refused.
+        let late = exec_one(s, .Whole, e.statements(.Sqlite))
+        assert late.status != .Ok
+        bloodql.db.Engines.free(late.handle)
+        let read = exec_one(s, .Read, [bloodql.db.Statement.of("select owner from held where note = 'a'")])
+        assert uuid.shown(bloodql.db.cell(read.handle, 0, 0) ?? "", "") == .Some("a7000000-0000-4000-8000-0000000000ff")
+        bloodql.db.Engines.free(read.handle)
+    }
+}

@@ -204,8 +204,8 @@ priv fn sqlserver_columns(soon: bool) -> str {
 
 pub fn sqlserver_diagram(soon: bool) -> str { "with $SQLSERVER_RELATIONS$SQLSERVER_INDEX_KEYS${sqlserver_columns(soon)}$SQLSERVER_LINKS$SQLSERVER_MAP" }
 
-/// Every index with the SQL that makes it, as a rule inside its table or as a statement of its own.
-priv const SQLSERVER_INDEXES: str = r#"
+/// Where an index is kept and how, or the table itself when it has no clustered one, which is index 0.
+priv const SQLSERVER_STORES: str = r#"
 , stores as (
     select i.object_id, i.index_id,
            stuff(case when i.fill_factor > 0 then N', fillfactor = ' + convert(nvarchar(3), i.fill_factor) else N'' end + case when i.is_padded = 1 then N', pad_index = on' else N'' end
@@ -222,7 +222,12 @@ priv const SQLSERVER_INDEXES: str = r#"
                 when d.type = 'FG' and d.is_default = 0 then N' on ' + quotename(d.name) else N'' end collate database_default as place
     from relations r join sys.indexes i on i.object_id = r.object_id left join sys.data_spaces d on d.data_space_id = i.data_space_id
     where i.is_hypothetical = 0
-), named_indexes as (
+)
+"#
+
+/// Every index with the SQL that makes it, as a rule inside its table or as a statement of its own.
+priv const SQLSERVER_INDEXES: str = r#"
+, named_indexes as (
     select i.object_id, i.index_id, i.name, i.type, i.type_desc, i.is_primary_key, i.is_unique_constraint, i.is_unique, i.is_disabled, i.has_filter, i.filter_definition, r.path,
            stuff((select N', ' + quotename(col_name(k.object_id, k.column_id)) + case when k.is_descending_key = 1 then N' desc' else N'' end
                   from sys.index_columns k where k.object_id = i.object_id and k.index_id = i.index_id and (k.key_ordinal > 0 or i.type in (3, 4))
@@ -277,10 +282,12 @@ priv const SQLSERVER_INDEXES: str = r#"
 
 /// All there is to know about one object, and what each of it adds to the script. Part 1 stands inside the table, 2 are
 /// indexes, 3 are keys and checks that are added later, 4 turns an index off and 0 is only listed. `idle` is 1 for what was
-/// never verified and 2 for what is off, and `odd` for what a script cannot say. The server opens a `with` again wherever
-/// it is used, and plans it again, so this is read once and `bloodql.catalog.facts` puts the script together.
-priv const SQLSERVER_PIECES: str = r#"
-, pieces as (
+/// never verified and 2 for what is off, and `odd` for what a script cannot say. The rows are put together by
+/// `bloodql.catalog.facts`.
+///
+/// One question for all of it took the server 150 MB and most of a second to plan, and it lets only one that big through at a
+/// time. So these go out together as questions of their own, and the engine gives their rows as one answer.
+priv const SQLSERVER_COLUMN_FACTS: str = r#"
     select 1 as part, 1 as rank, c.column_id as ordinal, N'Columns' as section, c.name, c.type_name as kind,
            case when c.is_nullable = 0 then N'required' else N'nullable' end
              + case when c.primary_at is not null then N', primary key' else N'' end
@@ -311,7 +318,9 @@ priv const SQLSERVER_PIECES: str = r#"
                      or k.said is null and columnproperty(c.object_id, c.name, 'IsMasked') = 1 then 1 else 0 end as odd
     from relations r join fields c on c.object_id = r.object_id left join $MASKS k on k.object_id = c.object_id and k.column_id = c.column_id
     left join sys.extended_properties ep on ep.class = 1 and ep.major_id = c.object_id and ep.minor_id = c.column_id and ep.name = 'MS_Description'
-    union all
+"#
+
+priv const SQLSERVER_INDEX_FACTS: str = r#"
     select case when p.rank = 2 then 1 when p.rank = 4 then 4 when i.rule_ddl is not null then 0 else 2 end,
            p.rank, case p.rank when 2 then 1 else i.place end, case p.rank when 2 then N'Keys and rules' when 4 then N'Off' else N'Indexes' end, i.name,
            case when p.rank = 3 then lower(i.type_desc) collate database_default when i.is_primary_key = 1 then N'primary key' when i.is_unique_constraint = 1 then N'unique' else N'index' end,
@@ -325,7 +334,9 @@ priv const SQLSERVER_PIECES: str = r#"
            0, 0
     from index_scripts i cross join (select 2 as rank union all select 3 union all select 4) p
     where p.rank = 3 or p.rank = 2 and i.rule_ddl is not null or p.rank = 4 and i.is_disabled = 1
-    union all
+"#
+
+priv const SQLSERVER_RULE_FACTS: str = r#"
     select 1, 2, 0, N'Keys and rules', N'SYSTEM_TIME', N'period', N'', w.period, null, w.period, 0, 0 from relations r join $TRAITS w on w.object_id = r.object_id where w.period is not null
     union all
     select case when k.is_disabled = 1 or k.is_not_trusted = 1 then 3 else 1 end, 2, 2, N'Keys and rules', k.name, N'check',
@@ -348,13 +359,10 @@ priv const SQLSERVER_PIECES: str = r#"
         + N')' + case when k.delete_referential_action <> 0 then N' on delete ' + lower(replace(k.delete_referential_action_desc, '_', ' ')) else N'' end
         + case when k.update_referential_action <> 0 then N' on update ' + lower(replace(k.update_referential_action_desc, '_', ' ')) else N'' end
         + case when k.is_not_for_replication = 1 then N' not for replication' else N'' end as ddl) d
-)
 "#
 
-priv const SQLSERVER_FACTS: str = r#"
-select f.section, f.name, f.kind, f.detail, f.value, f.note, f.part, f.ddl, f.idle, f.odd from (
-    select p.rank, p.ordinal, p.section, p.name, p.kind, p.detail, p.value, p.note, p.part, p.ddl, p.idle, p.odd from pieces p
-    union all
+/// These name the part after the note.
+priv const SQLSERVER_OTHER_FACTS: str = r#"
     select 4, 0, N'Triggers', g.name, N'', case when g.is_disabled = 1 then N'off, ' else N'' end + case when g.is_instead_of_trigger = 1 then N'instead of ' else N'after ' end
         + stuff((select N', ' + lower(e.type_desc) from sys.trigger_events e where e.object_id = g.object_id order by e.type for xml path('')), 1, 2, N'') collate database_default, coalesce(object_definition(g.object_id), N'') collate database_default, null, null, null, null, null
     from relations r join sys.triggers g on g.parent_id = r.object_id
@@ -362,7 +370,9 @@ select f.section, f.name, f.kind, f.detail, f.value, f.note, f.part, f.ddl, f.id
     select 8, 0, N'Access', user_name(a.grantee_principal_id) collate database_default, N'', (case a.state when 'D' then N'denied' when 'W' then N'may pass it on' else N'' end
         + case when a.minor_id > 0 then case when a.state in ('D', 'W') then N', ' else N'' end + N'only ' + col_name(a.major_id, a.minor_id) else N'' end) collate database_default, lower(a.permission_name) collate database_default, null, null, null, null, null
     from relations r join sys.database_permissions a on a.class = 1 and a.major_id = r.object_id
-    union all
+"#
+
+priv const SQLSERVER_STORAGE_FACTS: str = r#"
     select 9, w.ordinal, N'Storage', w.name, N'', N'', w.value, null, null, null, null, null from relations r
     outer apply (select sum(case when p.index_id in (0, 1) then u.used_pages end) * 8192.0 as own, sum(case when p.index_id > 1 then u.used_pages end) * 8192.0 as beside, max(case when p.index_id in (0, 1) then p.data_compression_desc end) as packed,
                         count(distinct case when p.index_id in (0, 1) then p.partition_number end) as parts
@@ -375,7 +385,9 @@ select f.section, f.name, f.kind, f.detail, f.value, f.note, f.part, f.ddl, f.id
         (8, N'Kept in memory', case when t.in_memory = 1 then case when t.durability = N'schema_only' then N'and gone after a restart' else N'and on disk' end end),
         (9, N'Old rows go to', t.history + case when t.keeps is null then N'' else N' for ' + t.keeps end), (10, N'Old rows of', t.history_of)) w(ordinal, name, value)
     where w.value is not null
-    union all
+"#
+
+priv const SQLSERVER_DEFINITION_FACTS: str = r#"
     select 99, 0, N'Definition', N'', N'',
            case when r.object_type = 'U' then N'N''SCHEMA'', N''' + replace(object_schema_name(r.object_id), N'''', N'''''') + N''', N''TABLE'', N''' + replace(object_name(r.object_id), N'''', N'''''') + N'''' else N'' end collate database_default,
            case when r.object_type = 'U' then r.path else m.ddl end collate database_default,
@@ -383,8 +395,13 @@ select f.section, f.name, f.kind, f.detail, f.value, f.note, f.part, f.ddl, f.id
            null, case when t.in_memory = 1 then N'' else coalesce(s.place, N'') end + coalesce(N' with (' + stuff(coalesce(N', ' + s.options, N'') + coalesce(N', ' + t.options, N''), 1, 2, N'') + N')', N''), null, null
     from relations r left join stores s on s.object_id = r.object_id and s.index_id = 0 left join $TRAITS t on t.object_id = r.object_id
     cross apply (select object_definition(r.object_id) as ddl) m
-) f order by f.rank, f.ordinal, f.name
 "#
+
+/// One of these questions. `before` is what it looks things up in.
+priv fn sqlserver_ask(before: str, rows: str, part_last: bool = false) -> str {
+    let names = if part_last { "rank, ordinal, section, name, kind, detail, value, note, part, ddl, idle, odd" } else { "part, rank, ordinal, section, name, kind, detail, value, note, ddl, idle, odd" }
+    "with $SQLSERVER_ONE$before, found($names) as ($rows)\nselect section, name, kind, detail, value, note, part, ddl, idle, odd from found order by rank, ordinal, name option (keepfixed plan);\n"
+}
 
 /// A number of bytes as people say it.
 priv fn sqlserver_size(of: str) -> str {
@@ -591,7 +608,14 @@ fn sqlserver_inside(o: Object) -> bloodql.db.Statement {
     let other = sqlserver_other(o.kind)
     if other != "" { return bloodql.db.Statement { sql: std.text.replace(other, "$$TYPE", SQLSERVER_ANY_TYPE), values: [.Some(o.id.clone())] } }
     let new = o.detail == "masks"
-    let sql = "with $SQLSERVER_ONE$SQLSERVER_INDEX_KEYS$SQLSERVER_COLUMNS$SQLSERVER_INDEXES$SQLSERVER_PIECES$SQLSERVER_FACTS"
+    let sql = std.text.join([
+        sqlserver_ask("$SQLSERVER_INDEX_KEYS$SQLSERVER_COLUMNS", SQLSERVER_COLUMN_FACTS)
+        sqlserver_ask("$SQLSERVER_STORES$SQLSERVER_INDEXES", SQLSERVER_INDEX_FACTS)
+        sqlserver_ask("", SQLSERVER_RULE_FACTS)
+        sqlserver_ask("", SQLSERVER_OTHER_FACTS, true)
+        sqlserver_ask("", SQLSERVER_STORAGE_FACTS, true)
+        sqlserver_ask(SQLSERVER_STORES, SQLSERVER_DEFINITION_FACTS, true)
+    ], "")
     for (what, by) in [
         ("$$MASKS", if new { SQLSERVER_MASKS } else { SQLSERVER_NO_MASKS })
         ("$$TRAITS", if new { SQLSERVER_TRAITS } else { SQLSERVER_NO_TRAITS })

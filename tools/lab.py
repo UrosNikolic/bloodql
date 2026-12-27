@@ -8,7 +8,7 @@
     bin/lab break NAME HOW       cut, slow, stop, or expire-cert
     bin/lab fix NAME             undo every break
 
-SQL Server is ms19, ms22 and ms25. Starting one accepts Microsoft's terms for the Developer edition, so it has to be named.
+SQL Server is ms19, ms22, ms25 and ms25s, which takes nothing but strict encryption. Starting one accepts Microsoft's terms for the Developer edition, so it has to be named.
 """
 
 import concurrent.futures
@@ -44,6 +44,8 @@ SERVERS = {
     "ms19": (56619, "mcr.microsoft.com/mssql/server@sha256:e3c2c8911e8f28802fc739927755be889bb28576442a639275f2cf6c4a3dce5e"),
     "ms22": (56622, "mcr.microsoft.com/mssql/server@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff"),
     "ms25": (56625, "mcr.microsoft.com/mssql/server@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901"),
+    # The same once more, which hangs up on whoever does not speak TDS 8, the strict encryption.
+    "ms25s": (56635, "mcr.microsoft.com/mssql/server@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901"),
 }
 
 
@@ -134,7 +136,8 @@ def sqlserver(name, *arguments, database="shop", **options):
     if not full:
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     # -b ends with an error when a statement fails, -I takes "names in quotes" as the app does, and -f is the encoding.
-    return docker("exec", "-i", "-e", f"SQLCMDPASSWORD={STRONG}", full, "/opt/mssql-tools18/bin/sqlcmd", "-b", "-I", "-C", "-S", "127.0.0.1", "-U", "sa", "-d", database,
+    trust = ["-Ns", "-J", "/var/opt/mssql/lab.crt"] if name == "ms25s" else ["-C"]
+    return docker("exec", "-i", "-e", f"SQLCMDPASSWORD={STRONG}", full, "/opt/mssql-tools18/bin/sqlcmd", "-b", "-I", *trust, "-S", "127.0.0.1", "-U", "sa", "-d", database,
                   "-h", "-1", "-W", "-f", "65001", *arguments, **options)
 
 
@@ -207,10 +210,11 @@ def use_certificate(name, which):
         if running(name):
             # Docker's signal to stop never reaches the server, which ends at once when it is told in SQL.
             try:
-                sqlserver(name, "-Q", "shutdown with nowait", database="master")
+                if name != "ms25s":
+                    sqlserver(name, "-Q", "shutdown with nowait", database="master")
             except (Refused, subprocess.CalledProcessError):
                 pass  # The line breaks off together with the server.
-            docker("stop", "-t", "10", full)
+            docker("stop", "-t", "0" if name == "ms25s" else "10", full)
             docker("start", full)
             wait_until_ready(name)
         return
@@ -242,6 +246,15 @@ def wait_until_ready(name):
             if docker("exec", full, "clickhouse-client", "--host", "127.0.0.1", "--password", PASSWORD, "--query", "select 1", check=False).returncode == 0:
                 return
             time.sleep(0.1)
+        raise Refused(f"{name} did not start. See docker logs {full}")
+    if name == "ms25s":
+        # Microsoft's own program does not get past an expired certificate here, so the server's log has to do.
+        began = docker("inspect", "-f", "{{.State.StartedAt}}", full).stdout.strip()
+        for _ in range(900):
+            told = docker("logs", "--since", began, full, check=False)
+            if "Recovery is complete" in told.stdout + told.stderr:
+                return
+            time.sleep(0.2)
         raise Refused(f"{name} did not start. See docker logs {full}")
     if is_sqlserver(name):
         for _ in range(900):
@@ -320,7 +333,7 @@ def up(name):
     if is_sqlserver(name):
         docker("create", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:1433", "--memory", "5g",
                "-e", "ACCEPT_EULA=Y", "-e", "MSSQL_PID=Developer", "-e", f"MSSQL_SA_PASSWORD={STRONG}", "-e", "MSSQL_MEMORY_LIMIT_MB=3072", "-e", "MSSQL_TELEMETRY_ENABLED=false", image)
-        docker("cp", os.path.join(ROOT, "lab", "sqlserver.conf"), f"{container(name)}:/var/opt/mssql/mssql.conf")
+        docker("cp", os.path.join(ROOT, "lab", "sqlserver-strict.conf" if name == "ms25s" else "sqlserver.conf"), f"{container(name)}:/var/opt/mssql/mssql.conf")
         use_certificate(name, "good")
         docker("start", container(name))
         wait_until_ready(name)

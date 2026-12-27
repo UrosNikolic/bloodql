@@ -138,6 +138,8 @@ struct Session {
     char *proxy, *proxy_command;
     // The name that the certificate of the server has to show when it is not the host, or null.
     char *server_name;
+    // Where the server sent this session on to while it signed in, or null.
+    char *moved_host, *moved_port;
     // What a person typed for the proxy and for the client key. Null means the keyring is asked.
     char *proxy_password, *key_password;
     // How the server showed itself. See `papers.c`.

@@ -48,7 +48,7 @@ void tds_codepoint(Buf *out, uint32_t code);
 char *tds_string(TdsRead *r, size_t units);
 void tds_prelogin(Buf *out, bool encrypted);
 int tds_encryption(const void *data, size_t len);
-bool tds_login(Buf *out, const char *host, const char *user, const char *password, const char *database, uint32_t pid);
+bool tds_login(Buf *out, bool strict, const char *host, const char *user, const char *password, const char *database, uint32_t pid);
 bool tds_query(Buf *out, const Statement *st, uint64_t transaction, const uint8_t collation[5], bool apart);
 
 typedef enum { TDS_FIXED, TDS_BYTE, TDS_SHORT, TDS_LONG, TDS_LOB, TDS_PLP } TdsLength;

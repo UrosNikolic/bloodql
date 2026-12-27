@@ -27,7 +27,10 @@ typedef struct {
     uint8_t collation[5];
     uint16_t spid;
     // `attended` is a stop that was asked for, and `enough` one because all the rows that anybody wants are here.
-    bool dead, ready, interruptible, attended, enough, counted, routed, measuring, several, quiet, waited;
+    bool dead, ready, interruptible, attended, enough, counted, measuring, several, quiet, waited, strict, silent;
+    // Where the server wants this session to go instead, which it says while somebody signs in.
+    char *next_host;
+    unsigned next_port;
     int64_t attention_until;
     // What came out of the encryption and nobody took yet, so that a number of four bytes does not go through it alone.
     size_t at, had;
@@ -150,8 +153,11 @@ static bool prelogin(SqlServer *c, Session *s, Result *r, const char *pin) {
         message.len += len;
     }
     int encryption = sent && !p.bad ? tds_encryption(message.data, message.len) : -1;
+    c->silent = !message.len;
     free(message.data);
     if (encryption < 0) return bad_reply(c, r);
+    // It is encrypted already, and what the server says about it here has no meaning.
+    if (c->strict) return true;
     if (encryption != TDS_ENCRYPT_ON && encryption != TDS_ENCRYPT_REQUIRED)
         return failure(r, BQL_LOST, "tls", "SQL Server did not agree to encrypt this connection.");
     TlsTransport *transport;
@@ -267,7 +273,16 @@ static bool envchange(SqlServer *c, TdsRead *r) {
         uint64_t n = tds_read(r, 1);
         if (n != 0 && (n != 5 || !tds_take(r, c->collation, 5))) return false;
     } else if (type == 20) {
-        c->routed = true;
+        tds_read(r, 2);
+        unsigned protocol = (unsigned)tds_read(r, 1), port = (unsigned)tds_read(r, 2);
+        size_t n = (size_t)tds_read(r, 2);
+        if (r->bad || protocol != 0 || !port || !n || n > 253) return false;
+        free(c->next_host);
+        c->next_host = tds_string(r, n);
+        c->next_port = port;
+        // A name of a computer, and nothing that could mean a file or a setting here.
+        for (const char *p = c->next_host; *p; p++) if (!isalnum((unsigned char)*p) && !strchr(".-_:", *p)) return false;
+        return !r->bad && *c->next_host;
     } else if (type == 8 || type == 11) {
         if (tds_read(r, 1) != 8) return false;
         c->transaction = tds_read(r, 8);
@@ -428,6 +443,11 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
         switch (kind) {
             case 0x81: // COLMETADATA
                 show = q && !c->attended && r->status == BQL_OK;
+                // What BloodQL asks for itself in several parts that look alike is one answer.
+                if (show && described && q->flags & BQL_OURS && !r->flow) {
+                    ok = metadata(&in, &rows, NULL) && rows.count == r->columns;
+                    break;
+                }
                 if (show && described) {
                     if (r->flow) { failure(r, BQL_ERROR, NULL, "Export needs one SQL Server result set."); show = false; }
                     else if (q->flags & BQL_EACH) result_more(s, q, r, index);
@@ -466,7 +486,8 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
                 if (kind == 0xe3) ok = envchange(c, &field);
                 else if (kind == 0xad) {
                     tds_read(&field, 1);
-                    got_login = tds_read(&field, 4) == 0x04000074;
+                    uint32_t version = (uint32_t)tds_read(&field, 4);
+                    got_login = version == 0x04000074 || (c->strict && version == 0x00000008);
                     if (!field.bad && !got_login) failure(r, BQL_ERROR, "tds", "This connection requires a SQL Server that supports TDS 7.4.");
                 } else ok = server_message(s, r, sql, &field, kind == 0xaa && !c->enough, login, &fatal);
                 ok = ok && !field.bad;
@@ -497,7 +518,7 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
     free(token.data);
     if (!ok || packets.bad || !got_done) return bad_reply(c, r);
     if (fatal) c->dead = true;
-    if (login && c->routed) return failure(r, BQL_ERROR, "tds", "This server sends connections on to another address, which BloodQL does not follow. Connect to that server itself, or set the connection policy in Azure to Proxy.");
+    if (login && c->next_host && r->status == BQL_OK) return true;
     if (c->enough) return r->status == BQL_OK;
     if (c->attended || got_attention) return failure(r, BQL_CANCELLED, NULL, "The SQL Server query was stopped.");
     if (login && !got_login && r->status == BQL_OK) return bad_reply(c, r);
@@ -509,6 +530,7 @@ static void hang_up(SqlServer *c) {
     wire_close(&c->wire);
     if (c->wake[0] >= 0) close(c->wake[0]);
     if (c->wake[1] >= 0) close(c->wake[1]);
+    free(c->next_host);
     free(c);
 }
 
@@ -526,6 +548,43 @@ static bool setup(Session *s, SqlServer *c, Result *r) {
     return sent ? response(s, c, NULL, r, st.sql, 0, false) : bad_reply(c, r);
 }
 
+// One try to sign in. It says whether that worked, and `c` stays either way so that whoever asked can see why not.
+static bool sign_in(Session *s, SqlServer *c, Result *r, const char *pin) {
+    if (!wire_open(&c->wire, s, "1433", r)) return false;
+    if (c->strict && !wire_encrypt_strict(&c->wire, s, r, pin)) return false;
+    if (!prelogin(c, s, r, pin)) return false;
+    if (pipe(c->wake) != 0 || !nonblocking(c->wake[0]) || !nonblocking(c->wake[1]) || !nonblocking(c->wire.fd) ||
+        fcntl(c->wake[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(c->wake[1], F_SETFD, FD_CLOEXEC) < 0)
+        return failure(r, BQL_LOST, NULL, "Could not prepare the SQL Server connection for requests.");
+    char *host = wire_host(s), *user = wire_setting(s->target, "user", ""), *db = wire_setting(s->target, "dbname", "");
+    Buf login = { 0 };
+    bool ok = tds_login(&login, c->strict, host, user, s->password ? s->password : "", db, (uint32_t)getpid());
+    free(host);
+    free(user);
+    free(db);
+    if (!ok) failure(r, BQL_ERROR, NULL, "A SQL Server login value is too long or is not valid UTF-8.");
+    else if (!tds_send(send_bytes, c, c->packet_size, TDS_LOGIN, login.data, login.len)) ok = bad_reply(c, r);
+    OPENSSL_cleanse(login.data, login.cap);
+    free(login.data);
+    return ok && response(s, c, NULL, r, NULL, 0, true) && (c->next_host || setup(s, c, r));
+}
+
+static SqlServer *newcomer(bool strict) {
+    SqlServer *c = calloc(1, sizeof *c);
+    if (!c) abort();
+    c->wire.fd = c->wake[0] = c->wake[1] = -1;
+    c->packet_size = TDS_INITIAL_PACKET;
+    c->strict = strict;
+    return c;
+}
+
+static void move_to(Session *s, char *host, char *port) {
+    free(s->moved_host);
+    free(s->moved_port);
+    s->moved_host = host;
+    s->moved_port = port;
+}
+
 static bool sqlserver_open(Session *s, Result *r) {
     char *pin;
     if (!wire_server_pin(s->target, &pin)) return failure(r, BQL_ERROR, NULL, "The SQL Server connection settings are invalid.");
@@ -533,29 +592,42 @@ static bool sqlserver_open(Session *s, Result *r) {
     bool valid = !strcmp(mode, "require") || !strcmp(mode, "verify-ca") || !strcmp(mode, "verify-full");
     free(mode);
     if (!valid) { free(pin); return failure(r, BQL_ERROR, "tls", "SQL Server connections require TLS. Choose Require, Verify CA or Verify Full."); }
-    SqlServer *c = calloc(1, sizeof *c);
-    if (!c) abort();
-    c->wire.fd = c->wake[0] = c->wake[1] = -1;
-    c->packet_size = TDS_INITIAL_PACKET;
-    bool ok = wire_open(&c->wire, s, "1433", r) && prelogin(c, s, r, pin);
-    free(pin);
-    if (ok && (pipe(c->wake) != 0 || !nonblocking(c->wake[0]) || !nonblocking(c->wake[1]) || !nonblocking(c->wire.fd) ||
-               fcntl(c->wake[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(c->wake[1], F_SETFD, FD_CLOEXEC) < 0))
-        ok = failure(r, BQL_LOST, NULL, "Could not prepare the SQL Server connection for requests.");
-    if (ok) {
-        char *host = wire_setting(s->target, "host", "localhost"), *user = wire_setting(s->target, "user", ""), *db = wire_setting(s->target, "dbname", "");
-        Buf login = { 0 };
-        ok = tds_login(&login, host, user, s->password ? s->password : "", db, (uint32_t)getpid());
-        free(host);
-        free(user);
-        free(db);
-        if (!ok) failure(r, BQL_ERROR, NULL, "A SQL Server login value is too long or is not valid UTF-8.");
-        else if (!tds_send(send_bytes, c, c->packet_size, TDS_LOGIN, login.data, login.len)) ok = bad_reply(c, r);
-        OPENSSL_cleanse(login.data, login.cap);
-        free(login.data);
-        if (ok) ok = response(s, c, NULL, r, NULL, 0, true);
+    // Every connection begins at the address a person wrote.
+    move_to(s, NULL, NULL);
+    bool strict = false, ok;
+    SqlServer *c;
+    for (int moves = 0;;) {
+        c = newcomer(strict);
+        ok = sign_in(s, c, r, pin);
+        // A server that wants everything encrypted hangs up on a greeting that is not.
+        if (!ok && c->silent && !strict && !s->cancelled) {
+            Result again = { 0 };
+            hang_up(c);
+            c = newcomer(true);
+            ok = sign_in(s, c, &again, pin);
+            // Whether it is such a server at all shows in the handshake. If not, the first answer is the one to tell.
+            bool its = ok || (again.code && strcmp(again.code, "tls") != 0) || (c->wire.ssl && SSL_is_init_finished(c->wire.ssl));
+            if (its) {
+                result_forget(r);
+                r->status = again.status;
+                r->error = again.error;
+                r->code = again.code;
+                r->hint = again.hint;
+                again.error = again.code = again.hint = NULL;
+                strict = true;
+            }
+            result_forget(&again);
+        }
+        if (!ok || !c->next_host) break;
+        // Azure and availability groups send on to the server that has the database. That one does not send on again.
+        if (++moves > 2) { ok = failure(r, BQL_ERROR, "tds", "SQL Server sends this connection from one address to the next and never arrives."); break; }
+        char port[8];
+        snprintf(port, sizeof port, "%u", c->next_port);
+        move_to(s, copy_text(c->next_host), copy_text(port));
+        hang_up(c);
+        strict = false;
     }
-    if (ok) ok = setup(s, c, r);
+    free(pin);
     if (!ok) { hang_up(c); return false; }
     c->ready = true;
     pthread_mutex_lock(&s->lock);
@@ -663,6 +735,8 @@ static bool execute(Session *s, Request *q, const Statement *st, Result *r, uint
     if (!built) return failure(r, BQL_ERROR, NULL, "The SQL or its parameters exceed SQL Server's limits or contain invalid UTF-8.");
     if (!sent) return bad_reply(c, r);
     bool ok = response(s, c, q, r, st->sql, i, false);
+    // Half a list is none, and without rows it can be asked for again.
+    if (!ok && q && q->flags & BQL_OURS && !r->flow && r->rows) result_columns(r, 0);
     if (ok && q) {
         const char *p = over_space(st->sql, 't');
         size_t n = 0;
@@ -717,7 +791,21 @@ static bool permitted(const Session *s, const Request *q, const Statement *st, R
     const char *rest;
     // Nothing runs when only the plan is asked for.
     if (wish(st->sql, &rest) == PLANS) return true;
-    const char *why = reaches_out(rest, 't', false, false);
+    const char *why = NULL;
+    if (q->flags & BQL_OURS) {
+        // What BloodQL asks for itself may be several questions, and each of them has to be one that only reads.
+        Piece one;
+        for (const char *from = rest, *at = rest; !why && tsql_next(&at, &one);) {
+            if (one.kind != ';') continue;
+            char *part = strndup(from, (size_t)(one.from - from));
+            if (!part) abort();
+            why = reaches_out(part, 't', false, false);
+            free(part);
+            from = rest = at;
+        }
+        if (why || !*over_space(rest, 't')) return !why || failure(r, BQL_ERROR, "reading", why);
+    }
+    why = reaches_out(rest, 't', false, false);
     return !why || failure(r, BQL_ERROR, "reading", why);
 }
 

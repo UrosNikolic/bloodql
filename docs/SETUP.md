@@ -55,7 +55,7 @@ bin/measure     # only speed, memory and mouse checks, on Linux
 `bin/test` works without SQL Server. The lab has 2019, 2022 and 2025 in containers. Starting one accepts Microsoft's terms for the Developer edition, so `bin/lab up` alone leaves them out and you name them.
 
 ```sh
-bin/lab up ms19 ms22 ms25
+bin/lab up ms19 ms22 ms25 ms25s
 bin/regression
 ```
 

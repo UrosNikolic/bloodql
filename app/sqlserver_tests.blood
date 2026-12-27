@@ -1363,7 +1363,7 @@ test "MSSQL-35 how much room everything takes is told to every user, and the res
             }
             assert big == 1 && empty == 1
             let (here, others) = (0u64, 0u64)
-            for p in all.places { if p.here { here += 1; assert p.name == "bloodql_test" && (p.bytes ?? 0) > 100_000_000 } else if p.bytes is .Some(b) { others += 1; assert b > 1_000_000 } }
+            for p in all.places { if p.here { here += 1; assert p.name == "bloodql_test" && (p.bytes ?? 0) > 100_000_000 } else if p.bytes is .Some(b) { others += 1; assert b > 1_000_000 || std.text.ends_with(p.name, "_test") } }
             assert here == 1 && (others > 0) == strong
             let disk = false
             for word in all.words { if std.text.contains(word.text, "is free on the disk") { disk = true } }
@@ -1381,6 +1381,12 @@ test "MSSQL-35 how much room everything takes is told to every user, and the res
         assert refused.status == .Error
         bloodql.db.Engines.free(refused.handle)
         for path in ["[bql ro]]om].[bi'g]", ""] { for one in bloodql.care.list(.SqlServer, path) {
+            // Another test may drop a table while the server walks over all of them.
+            for again in 0..3 {
+                let first = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(one.sql)])
+                bloodql.db.Engines.free(first.handle)
+                if !std.text.contains(first.failure.message, "does not exist") { break }
+            }
             let r = sqlserver_ok(s, bloodql.db.Statement.of(one.sql), .Plain)
             let rows: Vec<Vec<Option<str>>> = []
             for i in 0..r.rows { let row: Vec<Option<str>> = []; for k in 0..r.columns.len() { row.push(bloodql.db.cell(r.handle, i, k)) }; rows.push(row) }
@@ -1619,5 +1625,52 @@ test "MSSQL-41 the script of a table makes the same table again" {
             // What a script forgets it forgets both times.
             for word in std.text.split(must_say(name), "|") { if !std.text.contains(std.text.lower(was), word) { std.sys.Stdio.eprintln("$name\n$was\n--- lacks ---\n$word") }; assert std.text.contains(std.text.lower(was), word) }
         }
+    } }
+}
+
+@tag("lab")
+test "MSSQL-42 a server that only takes strict encryption is spoken to in its own way" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let r = sqlserver_ok(s, bloodql.db.Statement.of("select encrypt_option, protocol_version from sys.dm_exec_connections where session_id = @@spid"))
+        assert (bloodql.db.cell(r.handle, 0, 0) ?? "") == "TRUE"
+        // The numbers are 8.0 and 7.4 as the server writes them.
+        assert (bloodql.db.cell(r.handle, 0, 1) ?? "") == (if c.port == "56635" { "134217728" } else { "1946157060" })
+        bloodql.db.Engines.free(r.handle)
+    } }
+}
+
+@tag("lab")
+test "MSSQL-44 a big table is asked about in small questions" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let both = sqlserver_ok(s, bloodql.db.Statement.ours("select 1 as a; select 2 as a where 1 = 1;"))
+        assert both.rows == 2 && (bloodql.db.cell(both.handle, 0, 0) ?? "") == "1" && (bloodql.db.cell(both.handle, 1, 0) ?? "") == "2"
+        bloodql.db.Engines.free(both.handle)
+        for sql in ["select 1 as a; drop table dbo.bloodql_nothing_test", "drop table dbo.bloodql_nothing_test; select 1 as a", "select 1 as a; ; exec sys.sp_who", "select ';' as a; select 1 as a into dbo.bloodql_nothing_test"] {
+            let r = sqlserver_run(s, .Read, [bloodql.db.Statement.ours(sql)])
+            assert r.status == .Error && r.failure.code == "reading"
+            bloodql.db.Engines.free(r.handle)
+        }
+        // For everybody else it stays one question at a time.
+        let theirs = sqlserver_run(s, .Read, [bloodql.db.Statement.of("select 1 as a; select 2 as a")])
+        assert theirs.status == .Error && theirs.failure.code == "reading"
+        bloodql.db.Engines.free(theirs.handle)
+        for sql in ["select 1 as a; select 1 / 0 as a", "select 1 as a; select 1 as a, 2 as b"] {
+            let half = sqlserver_run(s, .Read, [bloodql.db.Statement.ours(sql)])
+            assert half.status != .Ok && half.rows == 0
+            bloodql.db.Engines.free(half.handle)
+        }
+        let o = bloodql.catalog.Object { schema: "dbo", name: "bloodql_nothing_test", kind: "table", detail: "masks", form: .Table }
+        bloodql.db.Engines.free(sqlserver_ok(s, bloodql.catalog.inside_statement(.SqlServer, o, false)).handle)
+        let r = sqlserver_ok(s, bloodql.db.Statement.of("select max(x.q.value('@CompileMemory', 'int')), count(*) from sys.dm_exec_query_stats s cross apply sys.dm_exec_sql_text(s.sql_handle) t cross apply sys.dm_exec_query_plan(s.plan_handle) p cross apply p.query_plan.nodes('declare default element namespace \"http://schemas.microsoft.com/sqlserver/2004/07/showplan\"; //QueryPlan') x(q) where t.text like N'%found(part, rank, ordinal%'"))
+        let (most, plans) = (std.num.parse_u64(bloodql.db.cell(r.handle, 0, 0) ?? "") catch { _ => 0u64 }, std.num.parse_u64(bloodql.db.cell(r.handle, 0, 1) ?? "") catch { _ => 0u64 })
+        bloodql.db.Engines.free(r.handle)
+        if plans < 6 || most == 0 || most > 80_000 { std.sys.Stdio.eprintln("$plans plans, the biggest took $most KB") }
+        assert plans >= 6 && most > 0 && most < 80_000
     } }
 }

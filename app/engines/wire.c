@@ -103,6 +103,9 @@ char *wire_setting(const char *target, const char *name, const char *otherwise) 
     return out ? out : copy_text(otherwise);
 }
 
+char *wire_host(const Session *s) { return s->moved_host ? copy_text(s->moved_host) : wire_setting(s->target, "host", "localhost"); }
+char *wire_port(const Session *s, const char *otherwise) { return s->moved_port ? copy_text(s->moved_port) : wire_setting(s->target, "port", otherwise); }
+
 bool wire_wants_tls(const char *target) {
     char *mode = wire_setting(target, "sslmode", "require");
     bool wants = strcmp(mode, "disable") != 0;
@@ -201,7 +204,7 @@ static bool dial(Wire *w, const char *host, const char *port, int patience, Resu
 bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunnel, Result *r) {
     memset(w, 0, sizeof *w);
     char local[8];
-    char *host = wire_setting(s->target, "host", "localhost"), *asked = wire_setting(s->target, "port", port);
+    char *host = wire_host(s), *asked = wire_port(s, port);
     if (tunnel) snprintf(local, sizeof local, "%d", tunnel_port(tunnel));
     char *seconds = wire_setting(s->target, "connect_timeout", "");
     long wait = strtol(seconds, NULL, 10);
@@ -219,7 +222,7 @@ bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunne
 bool wire_open(Wire *w, Session *s, const char *port, Result *r) {
     Tunnel *tunnel = NULL;
     if (tunnel_wanted(s)) {
-        char *host = wire_setting(s->target, "host", "localhost"), *asked = wire_setting(s->target, "port", port);
+        char *host = wire_host(s), *asked = wire_port(s, port);
         tunnel = tunnel_open(s, host, asked, r);
         free(host);
         free(asked);
@@ -280,16 +283,17 @@ static bool pin_failed(Result *r, const char *why) {
     return false;
 }
 
-static bool encrypt(Wire *w, Session *s, Result *r, BIO *transport, const char *path) {
+static bool encrypt(Wire *w, Session *s, Result *r, BIO *transport, const char *path, bool strict) {
     if (!path && !papers_there(s, r)) { BIO_free_all(transport); return false; }
     X509 *pin = path ? read_pin(path) : NULL;
     if (path && !pin) {
         BIO_free_all(transport);
         return pin_failed(r, "The file chosen for the SQL Server certificate does not contain a readable PEM or DER certificate.");
     }
-    char *mode = wire_setting(s->target, "sslmode", transport ? "verify-full" : "require"), *ca = wire_setting(s->target, "sslrootcert", "");
+    char *mode = wire_setting(s->target, "sslmode", transport || strict ? "verify-full" : "require"), *ca = wire_setting(s->target, "sslrootcert", "");
     char *certificate = wire_setting(s->target, "sslcert", ""), *key = wire_setting(s->target, "sslkey", "");
-    char *host = s->server_name ? copy_text(s->server_name) : wire_setting(s->target, "host", "localhost");
+    // The name a person gave is for the server at the address they gave, and not for one it sends on to.
+    char *host = s->server_name && !s->moved_host ? copy_text(s->server_name) : wire_host(s);
     bool full = !pin && strcmp(mode, "verify-full") == 0;
     bool check = !pin && (full || strcmp(mode, "verify-ca") == 0), ok = true;
     char *unlocked = NULL;
@@ -302,6 +306,8 @@ static bool encrypt(Wire *w, Session *s, Result *r, BIO *transport, const char *
         SSL_CTX_set_max_proto_version(w->ctx, TLS1_2_VERSION);
         SSL_CTX_set_options(w->ctx, SSL_OP_NO_RENEGOTIATION);
     }
+    static const unsigned char tds8[] = "\x07tds/8.0";
+    if (strict && SSL_CTX_set_alpn_protos(w->ctx, tds8, sizeof tds8 - 1) != 0) abort();
     if (check) {
         SSL_CTX_set_verify(w->ctx, SSL_VERIFY_PEER, NULL);
         bool own = *ca && strcmp(ca, "system") != 0;
@@ -348,11 +354,13 @@ static bool encrypt(Wire *w, Session *s, Result *r, BIO *transport, const char *
     return ok;
 }
 
-bool wire_encrypt(Wire *w, Session *s, Result *r) { return encrypt(w, s, r, NULL, NULL); }
+bool wire_encrypt(Wire *w, Session *s, Result *r) { return encrypt(w, s, r, NULL, NULL, false); }
 
 bool wire_encrypt_tds(Wire *w, Session *s, Result *r, BIO *transport, const char *pin) {
-    return encrypt(w, s, r, transport, pin);
+    return encrypt(w, s, r, transport, pin, false);
 }
+
+bool wire_encrypt_strict(Wire *w, Session *s, Result *r, const char *pin) { return encrypt(w, s, r, NULL, pin, true); }
 
 void wire_be_patient(Wire *w) { timeouts(w->fd, 0); }
 void wire_patience(Wire *w, int seconds) { timeouts(w->fd, seconds); }

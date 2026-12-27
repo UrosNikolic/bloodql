@@ -712,6 +712,8 @@ static void *session_main(void *arg) {
     free(s->proxy);
     free(s->proxy_command);
     free(s->server_name);
+    free(s->moved_host);
+    free(s->moved_port);
     secret_wipe(s->proxy_password);
     secret_wipe(s->key_password);
     free(s->papers);

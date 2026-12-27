@@ -258,10 +258,12 @@ uint64_t bql_append(uint64_t to, uint64_t from) {
     const uint8_t *p = (const uint8_t *)b->text.data;
     for (uint64_t i = 0; i < b->rows * b->columns; i++) {
         uint64_t len = 0;
-        for (int shift = 0;; shift += 7) {
+        int shift = 0;
+        for (;; shift += 7) {
             len |= (uint64_t)(*p & 127) << shift;
             if (*p++ < 128) break;
         }
+        if (!len && shift) { result_absent(a); continue; }
         result_value(a, (const char *)p, len ? (size_t)len - 1 : 0, len == 0);
         if (len) p += len - 1;
     }
@@ -340,7 +342,7 @@ static void free_request(Request *q) {
     if (!q) return;
     // Whatever became of it, nobody waits for rows that were to go through here.
     if (q->load) for (uint32_t i = 0; i < q->statements; i++) cross_done(q->list[i].sql);
-    for (uint32_t i = 0; i < q->statements; i++) free(q->list[i].values);
+    for (uint32_t i = 0; i < q->statements; i++) { free(q->list[i].values); free(q->list[i].sizes); }
     free(q->list);
     free(q->block);
     free(q->hides);
@@ -838,6 +840,7 @@ static Request *unpacked(uint64_t ticket, uint32_t statements, const uint8_t *bl
         p += 8;
         if (st->params > (size_t)(end - p) / 4) goto bad;
         st->values = must(calloc(st->params ? st->params : 1, sizeof *st->values));
+        st->sizes = must(calloc(st->params ? st->params : 1, sizeof *st->sizes));
         for (uint32_t k = 0; k < st->params; k++) {
             if (end - p < 4) goto bad;
             int32_t size = (int32_t)read_u32(p);
@@ -845,6 +848,7 @@ static Request *unpacked(uint64_t ticket, uint32_t statements, const uint8_t *bl
             if (size < 0) continue;
             if ((size_t)(end - p) < (size_t)size + 1) goto bad;
             st->values[k] = p;
+            st->sizes[k] = (uint32_t)size;
             p += (size_t)size + 1;
         }
     }
@@ -1508,20 +1512,22 @@ const char *result_cell(const Result *r, uint64_t row, uint32_t column, size_t *
     const uint8_t *p = (const uint8_t *)r->text.data + r->marks[at / STEP];
     for (size_t skip = at % STEP;; skip--) {
         uint64_t size = 0;
-        for (int shift = 0;; shift += 7) {
+        int shift = 0;
+        for (;; shift += 7) {
             size |= (uint64_t)(*p & 127) << shift;
             if (*p++ < 128) break;
         }
-        if (skip == 0) { *len = size ? (size_t)size - 1 : 0; return size ? (const char *)p : NULL; }
+        // Without a value the length says whether there is a null, or nothing at all.
+        if (skip == 0) { *len = size ? (size_t)size - 1 : shift ? 1 : 0; return size ? (const char *)p : NULL; }
         if (size) p += size - 1;
     }
 }
 
-// Returns -1 for null.
+// Returns -1 for null, and -2 where a document of Convex has no such field.
 int64_t bql_cell(uint64_t handle, uint64_t row, uint32_t column, uint8_t *out, size_t room) {
     const Result *r = held(handle);
     if (row >= r->rows || column >= r->columns) return -1;
     size_t len;
     const char *text = result_cell(r, row, column, &len);
-    return text ? give(text, len, out, room) : -1;
+    return text ? give(text, len, out, room) : len ? -2 : -1;
 }

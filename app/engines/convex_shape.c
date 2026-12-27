@@ -393,8 +393,8 @@ static void describe(Convex *c, Table *t, Buf *out) {
         if (f->type.p) convex_type_text(&type, f->type, 0);
         buf_add(&type, "", 1);
         Table *to = f->to ? named(c, t->path, f->to) : NULL;
-        convex_sql(out, "INSERT INTO _convex_fields VALUES (%Q, %Q, %Q, %d, %Q, %Q, %Q, %d);\n", t->as, f->as, f->name, f->optional, f->type.p ? type.data : NULL, to ? to->as : NULL, f->word,
-            *f->name != '_' && (f->optional || (f->holds & IS_NULL) || !t->checked));
+        convex_sql(out, "INSERT INTO _convex_fields VALUES (%Q, %Q, %Q, %d, %Q, %Q, %Q, %d, %d);\n", t->as, f->as, f->name, f->optional, f->type.p ? type.data : NULL, to ? to->as : NULL, f->word,
+            *f->name != '_' && (f->optional || (f->holds & IS_NULL) || !t->checked), *f->name != '_' && ((f->holds & IS_NULL) || !t->checked));
         free(type.data);
     }
     Buf script = { 0 };
@@ -407,7 +407,7 @@ static void describe(Convex *c, Table *t, Buf *out) {
 
 static bool build(Convex *c, Result *r) {
     Buf all = { 0 };
-    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty);\nBEGIN;\n");
+    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
     for (uint32_t i = 0; i < c->count; i++) describe(c, c->tables[i], &all);
     buf_say(&all, "COMMIT;");
     buf_add(&all, "", 1);

@@ -72,6 +72,8 @@ typedef struct {
     const char *sql;
     uint32_t params;
     const char **values;
+    // How long each of them is, since a text can have a zero byte inside.
+    uint32_t *sizes;
     // How many rows this statement must change, or -1 when it does not matter.
     int64_t expected;
 } Statement;

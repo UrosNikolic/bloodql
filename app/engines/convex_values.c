@@ -249,7 +249,7 @@ void convex_show(sqlite3_context *to, Json v, const Field *f) {
             return;
         }
         case IS_YES:
-            if (!(f->holds & ~(uint32_t)(IS_YES | IS_NULL))) sqlite3_result_int(to, *v.p == 't');
+            if (!(f->holds & ~(uint32_t)(IS_YES | IS_NULL))) { sqlite3_result_int(to, *v.p == 't'); sqlite3_result_subtype(to, LITE_YES); }
             else sqlite3_result_text(to, *v.p == 't' ? "true" : "false", -1, SQLITE_STATIC);
             return;
         case IS_BYTES: {
@@ -275,6 +275,51 @@ void convex_show(sqlite3_context *to, Json v, const Field *f) {
     Buf out = { 0 };
     convex_plain(&out, v, f->type);
     sqlite3_result_text64(to, out.data, out.len, free, SQLITE_UTF8);
+}
+
+// The text that a value has on screen, so that a row is found again by what somebody saw.
+void convex_shown(sqlite3_context *to, int count, sqlite3_value **args) {
+    sqlite3_value *v = args[0];
+    unsigned mark = sqlite3_value_subtype(v);
+    char text[40];
+    switch (sqlite3_value_type(v)) {
+        case SQLITE_NULL:
+            if (mark == LITE_ABSENT) sqlite3_result_text(to, convex_missing, -1, SQLITE_STATIC); else sqlite3_result_null(to);
+            return;
+        case SQLITE_INTEGER: {
+            long long n = sqlite3_value_int64(v);
+            if (mark == LITE_YES) snprintf(text, sizeof text, n ? "true" : "false"); else snprintf(text, sizeof text, mark == LITE_BIG ? "%lldn" : "%lld", n);
+            break;
+        }
+        case SQLITE_FLOAT: {
+            double d = sqlite3_value_double(v);
+            if (!isfinite(d)) snprintf(text, sizeof text, d < 0 ? "-Infinity" : "Infinity");
+            else if (d == 0 && signbit(d)) snprintf(text, sizeof text, "-0.0");
+            else digits(text, sizeof text, d);
+            break;
+        }
+        case SQLITE_BLOB: {
+            const void *data = sqlite3_value_blob(v);
+            size_t n = (size_t)sqlite3_value_bytes(v);
+            char *hex = sqlite3_malloc64(n * 2 + 4);
+            if (!hex) { sqlite3_result_error_nomem(to); return; }
+            memcpy(hex, "x'", 2);
+            hex_of(hex + 2, data, n);
+            hex[2 + n * 2] = '\'';
+            sqlite3_result_text64(to, hex, n * 2 + 3, sqlite3_free, SQLITE_UTF8);
+            return;
+        }
+        default: {
+            const char *p = (const char *)sqlite3_value_text(v);
+            size_t n = (size_t)sqlite3_value_bytes(v);
+            if (mark != LITE_QUOTED) { sqlite3_result_text64(to, p, n, SQLITE_TRANSIENT, SQLITE_UTF8); return; }
+            Buf out = { 0 };
+            json_text(&out, p, n);
+            sqlite3_result_text64(to, out.data, out.len, free, SQLITE_UTF8);
+            return;
+        }
+    }
+    sqlite3_result_text(to, text, -1, SQLITE_TRANSIENT);
 }
 
 void convex_scalar(Json v, uint32_t kind, const Field *f, uint8_t *rank, bool *exact, int64_t *whole, double *real, char **text, size_t *len) {

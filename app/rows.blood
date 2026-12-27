@@ -71,6 +71,7 @@ fn comes_first(f: bloodql.catalog.Field) -> bool {
 /// An edit of the open table, not filled in yet.
 fn blank(s: State, act: bloodql.edits.Act) -> bloodql.edits.Edit {
     let e = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act }
+    if on_convex(s) { e.store = bloodql.edits.DOCUMENT.clone() }
     if kind_of(s) == .MySql && s.fields.len() > 0 { e.store = s.fields[0].store.clone() }
     if kind_of(s) == .ClickHouse {
         let n = 0u64
@@ -112,12 +113,27 @@ struct Shown { text: Option<str>, changed: bool = false, unset: bool = false }
 fn shown(s: State, edit: Option<u64>, row: u64, column: u64, whole: bool) -> Shown needs { bloodql.db.Engines } {
     if edit is .Some(e) {
         if s.edits[e].part(column_name(s, column)) is .Some(p) && s.edits[e].act != .Remove {
+            if s.edits[e].parts[p].new == .Some(bloodql.edits.UNSET.clone()) { return Shown { text: .None, changed: true, unset: true } }
             return Shown { text: s.edits[e].parts[p].new.clone(), changed: true }
         }
         if s.edits[e].act == .Add { return Shown { text: .None, unset: true } }
     }
-    Shown { text: if whole { value_at(s, row, column) } else { bloodql.db.cell_start(s.grid.handle, row, column) } }
+    let text: Option<str> = if whole { value_at(s, row, column) } else { bloodql.db.cell_start(s.grid.handle, row, column) }
+    let unset = text is .None && lacks_field(s, row, column)
+    Shown { text, unset }
 }
+
+/// Whether a document of Convex has no such field, which is another thing than null.
+fn lacks_field(s: State, row: u64, column: u64) -> bool needs { bloodql.db.Engines } { on_convex(s) && bloodql.db.is_absent(s.grid.handle, row, column) }
+
+/// What a row that is saved already holds, as an edit keeps it.
+fn saved_value(s: State, row: u64, column: u64) -> Option<str> needs { bloodql.db.Engines } {
+    let value = value_at(s, row, column)
+    if value is .None && lacks_field(s, row, column) { .Some(bloodql.edits.UNSET.clone()) } else { value }
+}
+
+/// What stands where there is no value.
+fn no_value(s: State, unset: bool) -> str { if !unset { "null" } else if on_convex(s) { "unset" } else { "default" } }
 
 /// Why the open table cannot be changed, or nothing when it can.
 fn locked(s: State) -> Option<str> needs { bloodql.db.Engines } {
@@ -217,11 +233,14 @@ fn put(mut s: State, value: Option<str>) needs { bloodql.db.Engines } {
         edit = .Some(s.edits.len() - 1)
     }
     let .Some(e) = edit else { return }
-    let old: Option<str> = if row < s.grid.rows { value_at(s, row, s.column) } else { .None }
+    let old: Option<str> = if row < s.grid.rows { saved_value(s, row, s.column) } else { .None }
     s.edits[e].set(name, old, value)
-    if field_of(s, s.column) is .Some(f) { if kind_of(s) == .ClickHouse || kind_of(s) == .SqlServer || bloodql.edits.is_bytes(kind_of(s), f.kind) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
+    if field_of(s, s.column) is .Some(f) { if needs_type(s, f) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
     if s.edits[e].act == .Change && s.edits[e].parts.len() == 0 { let _ = s.edits.remove(e) catch { _ => return } }
 }
+
+/// Whether a statement has to know the type of this column to write a value of it.
+fn needs_type(s: State, f: bloodql.catalog.Field) -> bool { let kind = kind_of(s); kind == .ClickHouse || kind == .SqlServer || on_convex(s) || bloodql.edits.is_bytes(kind, f.kind) }
 
 fn table_name(s: State) -> str { if s.screen == .Queries { return s.grid.origin.table.clone() }; match s.table { .Some(i) => s.has.objects[i].name.clone(), .None => "" } }
 
@@ -266,17 +285,33 @@ fn cell_place(s: State) -> str {
     match s.table { .Some(i) => if i < s.has.objects.len() { "${s.has.objects[i].schema}.${s.has.objects[i].name}" } else { "" }, .None => "" }
 }
 
+/// Takes a field out of its document, which only Convex knows.
+fn unset_field(mut s: State) needs { bloodql.db.Engines } { set_nothing(mut s, .Some(bloodql.edits.UNSET.clone())) }
+
 fn set_null(mut s: State) needs { bloodql.db.Engines } {
+    // A field that may be missing and never null is left out instead.
+    if on_convex(s) && !is_block(s) { if field_of(s, s.column) is .Some(f) { if bloodql.edits.may_lack(f.store) && !bloodql.edits.may_null(f.store) { unset_field(mut s); return } } }
+    set_nothing(mut s, .None)
+}
+
+priv fn set_nothing(mut s: State, value: Option<str>) needs { bloodql.db.Engines } {
     s.note = ""
     if s.selected >= total(s) { return }
-    if is_block(s) { let _ = set_cells(mut s, .None); return }
+    if is_block(s) { let _ = set_cells(mut s, value); return }
     if locked(s) is .Some(why) { s.note = why.clone(); return }
     let .Some(f) = field_of(s, s.column) else { s.note = worked_out(s); return }
     if stays(s, f) is .Some(why) { s.note = why.clone(); return }
-    if !f.nullable { s.note = "${f.name} cannot be null."; return }
+    if no_room(s, f, value) is .Some(why) { s.note = why.clone(); return }
     if refused_here(s, s.column, f) is .Some(why) { s.note = why.clone(); return }
     if edit_at(s, s.selected) is .Some(e) { if s.edits[e].act == .Remove { return } }
-    put(mut s, .None)
+    put(mut s, value)
+}
+
+/// Why a column takes neither null nor being left out, or nothing.
+fn no_room(s: State, f: bloodql.catalog.Field, value: Option<str>) -> Option<str> {
+    if !on_convex(s) { return if f.nullable { .None } else { .Some("${f.name} cannot be null.") } }
+    if value is .None { return if bloodql.edits.may_null(f.store) { .None } else { .Some("The schema does not let ${f.name} be null.") } }
+    if bloodql.edits.may_lack(f.store) { .None } else { .Some("The schema says that every document has ${f.name}.") }
 }
 
 /// Adds a row, empty or as a copy of the selected one. A copy gets a key of its own.
@@ -303,7 +338,7 @@ fn add_row(mut s: State, copy: bool) needs { bloodql.db.Engines } {
             if (f.primary && !ch) || f.fixed == "nested" || (kind_of(s) == .SqlServer && (f.filled == "g" || f.filled == "n")) || refused_here(s, i, f) is .Some(_) { continue }
             let value = shown(s, from, s.selected, i, true)
             if !value.unset { new.set(f.name, .None, value.text) }
-            if ch || kind_of(s) == .SqlServer || bloodql.edits.is_bytes(kind_of(s), f.kind) { if new.part(f.name) is .Some(p) { new.parts[p].kind = f.kind.clone() } }
+            if needs_type(s, f) { if new.part(f.name) is .Some(p) { new.parts[p].kind = f.kind.clone() } }
         }
     }
     s.edits.push(move new)
@@ -671,9 +706,9 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                                     let (was, will) = both_show(part.old, part.new)
                                     v.text_box("column", one_row(part.column, 112.0, 13.0), fixed(112.0), .Hug, mid)
                                     v.spacer("gap2", fixed(10.0), fixed(1.0))
-                                    v.text_box("now", one_row(was, 174.0, 13.2), fixed(174.0), .Hug, if part.old is .None { none } else { old })
+                                    v.text_box("now", one_row(was, 174.0, 13.2), fixed(174.0), .Hug, if bloodql.edits.is_nothing(part.old) { none } else { old })
                                     v.spacer("gap3", fixed(10.0), fixed(1.0))
-                                    v.text_box("after", one_row(will, 176.0, 13.2), .Fill, .Hug, if part.new is .None { none } else { new })
+                                    v.text_box("after", one_row(will, 176.0, 13.2), .Fill, .Hug, if bloodql.edits.is_nothing(part.new) { none } else { new })
                                 } else if e.act == .Add {
                                     let values = ""
                                     for one in e.parts {
@@ -796,6 +831,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
 /// A value on one line, with null spelled out.
 fn flat(value: Option<str>) -> str {
     let .Some(text) = value else { return "null" }
+    if text == bloodql.edits.UNSET { return "unset" }
     if text == "" { return "''" }
     bloodql.grid.one_line(bloodql.grid.start(text, 200))
 }

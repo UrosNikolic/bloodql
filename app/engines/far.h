@@ -41,7 +41,8 @@ typedef struct {
 // How SQLite says that a null stands for a value that is not there at all. Only engines of ours do that.
 // And that a text would be read as something else without quotes around it, such as "5" beside the number 5.
 // `LITE_BIG` is an int64 beside other numbers, which JavaScript writes as 5n. `LITE_JSON` is what SQLite itself puts on the answer of its json().
-enum { LITE_ABSENT = 77, LITE_QUOTED = 78, LITE_BIG = 79, LITE_JSON = 74 };
+// `LITE_YES` is a 1 or a 0 that stands for true or false.
+enum { LITE_ABSENT = 77, LITE_QUOTED = 78, LITE_BIG = 79, LITE_YES = 80, LITE_JSON = 74 };
 // Runs one statement and puts its rows into `r`.
 bool lite_one(Lite *db, Request *q, const Statement *st, Result *r);
 

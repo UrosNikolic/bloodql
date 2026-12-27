@@ -1154,7 +1154,8 @@ static const sqlite3_module live = { .xConnect = live_connect, .xCreate = live_c
 
 bool convex_live(Convex *c, Result *r) {
     bool ok = sqlite3_open(":memory:", &c->rows.here) == SQLITE_OK && sqlite3_create_module(c->rows.here, "convex", &live, c) == SQLITE_OK
-        && sqlite3_create_function(c->rows.here, "unset", 0, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, unset, NULL, NULL) == SQLITE_OK;
+        && sqlite3_create_function(c->rows.here, "unset", 0, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, unset, NULL, NULL) == SQLITE_OK
+        && sqlite3_create_function(c->rows.here, "shown", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_SUBTYPE, NULL, convex_shown, NULL, NULL) == SQLITE_OK;
     for (uint32_t i = 0; ok && i < c->count; i++) {
         char *made = sqlite3_mprintf("CREATE VIRTUAL TABLE \"%w\" USING convex()", c->tables[i]->as);
         ok = made && sqlite3_exec(c->rows.here, made, NULL, NULL, NULL) == SQLITE_OK;

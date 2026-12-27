@@ -71,7 +71,7 @@ bool lite_one(Lite *db, Request *q, const Statement *st, Result *r) {
             long long whole = strtoll(st->values[i], &end, 10);
             if (!*end && !errno) lite_bind_whole(stmt, (int)i + 1, whole);
             else lite_bind_real(stmt, (int)i + 1, strtod(st->values[i], NULL));
-        } else if (st->values[i]) lite_bind_text(stmt, (int)i + 1, st->values[i], strlen(st->values[i]));
+        } else if (st->values[i]) lite_bind_text(stmt, (int)i + 1, st->values[i], st->sizes ? st->sizes[i] : strlen(st->values[i]));
         else lite_bind_null(stmt, (int)i + 1);
     }
     int columns = lite_columns(stmt);

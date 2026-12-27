@@ -158,12 +158,57 @@ static void go_on(Session *s) {
     pthread_mutex_unlock(&s->lock);
 }
 
+// Half a database that nobody can open is no use to anybody. A server that drops one leaves its files where they are, at their
+// full size. So those go as well, exactly the ones it lists for a database that was made since we began, and never another.
+// What may not be deleted is told.
+static void sweep(Session *s, const char *to, const char *since, Result *r) {
+    go_on(s);
+    Buf sql = { 0 };
+    say(&sql, "declare @db sysname = ");
+    quoted(&sql, to);
+    say(&sql, ", @drop nvarchar(600), @p nvarchar(260), @is int, @left nvarchar(max) = N''; declare @files table (p nvarchar(260)); "
+              "if exists (select * from sys.databases where name = @db and state = 1 and create_date >= convert(datetime, ");
+    quoted(&sql, since);
+    say(&sql, ", 126)) begin "
+              "insert @files select physical_name from sys.master_files where database_id = db_id(@db); "
+              "set @drop = N'drop database ' + quotename(@db); exec(@drop); "
+              "declare each_file cursor local fast_forward for select p from @files; open each_file; fetch next from each_file into @p; "
+              "while @@fetch_status = 0 begin "
+              "set @is = 1; "
+              "begin try exec sys.sp_executesql N'select @is = count(*) from sys.dm_os_file_exists(@p) where file_exists = 1', N'@p nvarchar(260), @is int output', @p, @is output end try begin catch set @is = 1 end catch; "
+              "if @is <> 0 begin try exec @is = master.sys.xp_delete_files @p end try begin catch set @is = 1 end catch; "
+              "if isnull(@is, 1) <> 0 set @left += N', ' + @p; "
+              "fetch next from each_file into @p end end; select stuff(@left, 1, 2, N'')");
+    Result *why = result_new();
+    char *left = one(s, &sql, why);
+    // SQL Server ends the connection of somebody who does not run it and drops a database that was only half restored.
+    if (!left || *left) {
+        Buf text = { 0 };
+        say(&text, r->error ? r->error : "");
+        if (left) {
+            say(&text, " Files of the half restored database are still on the server and can be deleted there. ");
+            say(&text, left);
+        } else {
+            say(&text, " The half restored database ");
+            say(&text, to);
+            say(&text, " is still on the server. Somebody who runs the server can drop it.");
+        }
+        buf_add(&text, "", 1);
+        result_fail(r, r->status, text.data);
+        r->written = 1;
+        free(text.data);
+    }
+    free(left);
+    free(sql.data);
+    result_drop(why);
+}
+
 static void restore(Session *s, const Statement *st, Result *r) {
     const char *path = value(st, 0), *to = value(st, 1);
     Result *sets = result_new(), *files = result_new();
     Buf sql = { 0 }, plain = { 0 };
     uint64_t which = 0;
-    char *place = NULL, *data = NULL, *logs = NULL;
+    char *place = NULL, *data = NULL, *logs = NULL, *since = NULL;
     // The files are called like the database, without what a folder cannot have in a name.
     for (const char *p = to; *p; p++) buf_add(&plain, strchr("/\\:*?\"<>|'", *p) || (unsigned char)*p < 32 ? "_" : p, 1);
     buf_add(&plain, "", 1);
@@ -184,6 +229,8 @@ static void restore(Session *s, const Statement *st, Result *r) {
     if (!(data = one(s, &sql, r))) goto done;
     say(&sql, "select convert(nvarchar(4000), serverproperty('InstanceDefaultLogPath'))");
     if (!(logs = one(s, &sql, r))) goto done;
+    say(&sql, "select convert(varchar(30), getdate(), 126)");
+    if (!(since = one(s, &sql, r))) goto done;
     // A database that was renamed keeps its files, so the name may be free while the files are not.
     for (int again = 1; again < 10; again++) {
         say(&sql, "restore database ");
@@ -218,23 +265,13 @@ static void restore(Session *s, const Statement *st, Result *r) {
         s->seen_rows = 0;
         Result *is = result_new();
         bool ok = go(s, &sql, is);
-        bool busy = !ok && is->error && (strstr(is->error, plain.data) != NULL) && is->code && (!strcmp(is->code, "1834") || !strcmp(is->code, "3156") || !strcmp(is->code, "5170") || !strcmp(is->code, "3634"));
+        bool busy = !ok && is->error && (strstr(is->error, plain.data) != NULL) && is->code && (!strcmp(is->code, "1834") || !strcmp(is->code, "3156") || !strcmp(is->code, "5170") || !strcmp(is->code, "3634") || !strcmp(is->code, "3142"));
         if (!ok && !busy) result_fail(r, is->status, is->error);
         result_drop(is);
         if (ok) break;
         if (busy && again < 9) continue;
         if (busy) result_fail(r, BQL_ERROR, "The files of this database are there already. Give it another name.");
-        // Half a database that nobody can open is no use to anybody.
-        go_on(s);
-        Buf drop = { 0 };
-        say(&drop, "if exists (select * from sys.databases where state = 1 and name = ");
-        quoted(&drop, to);
-        say(&drop, ") drop database ");
-        named(&drop, to);
-        Result *gone = result_new();
-        go(s, &drop, gone);
-        result_drop(gone);
-        free(drop.data);
+        sweep(s, to, since, r);
         break;
     }
     if (r->status == BQL_OK) { result_columns(r, 0); r->affected = 0; r->written = 0; }
@@ -243,6 +280,7 @@ done:
     free(place);
     free(data);
     free(logs);
+    free(since);
     free(sql.data);
     free(plain.data);
     result_drop(sets);

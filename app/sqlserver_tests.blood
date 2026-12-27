@@ -613,7 +613,7 @@ test "MSSQL-25 SQL Server says how it runs a statement, measures it and names th
         // The window takes every answer of a statement, and here there is only one.
         assert bloodql.db.run_each(s, 7, .Read, 1000, [bloodql.db.Statement.of("${bloodql.explain.before(sql, .SqlServer, true)}$sql")])
         let seen = bloodql.db.wait_for(s, 7, 60_000)
-        assert "${seen.status} ${seen.more} ${seen.part} ${seen.rows}" == "Ok false 0 1"
+        assert "${seen.status} ${seen.more} ${seen.part} ${seen.rows}" == "Status.Ok false 0 1"
         let same = plan_of(seen, .SqlServer) ?? bloodql.explain.Plan {}
         bloodql.db.Engines.free(seen.handle)
         assert same.measured && same.steps.len() == m.steps.len()
@@ -1721,5 +1721,81 @@ test "MSSQL-44 a big table is asked about in small questions" {
         bloodql.db.Engines.free(r.handle)
         if plans < 6 || most == 0 || most > 80_000 { std.sys.Stdio.eprintln("$plans plans, the biggest took $most KB") }
         assert plans >= 6 && most > 0 && most < 80_000
+    } }
+}
+
+@tag("lab")
+test "BACKUP-24 a backup or a restore of SQL Server that somebody stops leaves nothing behind" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let name = "bloodql_stop_${std.sys.Clock.wall().ns}_test"
+        let path = "$name.bak"
+        let whole = "declare @is int, @path nvarchar(4000) = convert(nvarchar(4000), serverproperty('InstanceDefaultDataPath')) + N'$path';"
+        let clean = ["drop database if exists [$name]", "drop database if exists [${name}_back]", "$whole exec master.dbo.xp_delete_file 0, @path"]
+        defer { for sql in clean { let r = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(sql)]); bloodql.db.Engines.free(r.handle) } }
+        for sql in ["create database [$name]", "alter database [$name] set recovery simple", "create table [$name].dbo.t (id int identity primary key, a binary(8000))",
+            "insert into [$name].dbo.t (a) select top 40000 crypt_gen_random(8000) from sys.all_columns x cross join sys.all_columns y"] { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+        let far = c.clone()
+        far.database = name.clone()
+        let at = far.open("")
+        defer { bloodql.db.Engines.close(at) }
+        let save = bloodql.backup.save(bloodql.backup.Plan { kind: .SqlServer, database: name.clone(), path: path.clone() })
+        let back = bloodql.backup.restore(bloodql.backup.Back { kind: .SqlServer, path: path.clone(), inside: bloodql.backup.Inside { kind: "server" }, database: "${name}_back", new: true })
+        let there = "$whole exec master.dbo.xp_fileexist @path, @is output; select @is, (select count(*) from sys.databases where name = '${name}_back'), (select count(*) from sys.dm_os_file_exists(replace(@path, N'.bak', N'_back.mdf')) where file_exists = 1) + (select count(*) from sys.dm_os_file_exists(replace(@path, N'.bak', N'_back_log.ldf')) where file_exists = 1)"
+        for first in [true, false] {
+            // Early, in the middle and late.
+            for part in [1u64, 20, 60] {
+                assert bloodql.db.backup(at, 5, if first { save.clone() } else { back.clone() })
+                let percent = 0u64
+                for _i in 0..4000 { percent = bloodql.db.Engines.seen(at, 0); if percent >= part { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                let from = std.sys.Clock.now()
+                bloodql.db.Engines.cancel(at, 5)
+                let r = bloodql.db.wait_for(at, 5, 60_000)
+                bloodql.db.Engines.free(r.handle)
+                let took = (std.sys.Clock.now() - from) / 1_000_000
+                let left = sqlserver_ok(s, bloodql.db.Statement.of(there), .Plain)
+                let said = "$part ${r.status} ${bloodql.db.cell(left.handle, 0, 0) ?? ""} ${bloodql.db.cell(left.handle, 0, 1) ?? ""} ${bloodql.db.cell(left.handle, 0, 2) ?? ""}"
+                bloodql.db.Engines.free(left.handle)
+                std.sys.Stdio.eprintln("$first $said at $percent percent, $took ms ${r.failure.message}")
+                assert said == "$part Status.Stopped ${if first { "0" } else { "1" }} 0 0" && took < 5000
+            }
+            if first {
+                assert bloodql.db.backup(at, 6, save)
+                let r = bloodql.db.wait_for(at, 6, 60_000)
+                assert r.failure.message == ""
+                bloodql.db.Engines.free(r.handle)
+            }
+        }
+        // The same connection goes on, and the restore still works.
+        assert bloodql.db.backup(at, 7, back)
+        let r = bloodql.db.wait_for(at, 7, 60_000)
+        assert r.failure.message == ""
+        bloodql.db.Engines.free(r.handle)
+        // Who may make a database but does not run the server cannot take the files away, so it is said where they are.
+        let maker = "bql_maker_${std.sys.Clock.wall().ns}"
+        defer { let r = sqlserver_run(s, .Plain, [bloodql.db.Statement.of("drop login [$maker]")]); bloodql.db.Engines.free(r.handle) }
+        for sql in ["drop database [${name}_back]", "create login [$maker] with password = 'Lab-only-2'", "alter server role dbcreator add member [$maker]"] { let r = sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain); bloodql.db.Engines.free(r.handle) }
+        let less = c.clone()
+        less.user = maker.clone()
+        less.database = "master"
+        less.password_from = ""
+        let w = less.open("Lab-only-2")
+        defer { bloodql.db.Engines.close(w) }
+        assert bloodql.db.backup(w, 5, back)
+        for _i in 0..4000 { if bloodql.db.Engines.seen(w, 0) >= 20 { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+        bloodql.db.Engines.cancel(w, 5)
+        let e = bloodql.db.wait_for(w, 5, 60_000)
+        bloodql.db.Engines.free(e.handle)
+        let left = sqlserver_ok(s, bloodql.db.Statement.of("select count(*) from sys.databases where name = '${name}_back'"), .Plain)
+        let still = bloodql.db.cell(left.handle, 0, 0) ?? ""
+        bloodql.db.Engines.free(left.handle)
+        // What the test left is taken away by who runs the server.
+        for sql in ["drop database if exists [${name}_back]", "$whole set @path = replace(@path, N'.bak', N'_back.mdf'); exec master.sys.xp_delete_files @path", "$whole set @path = replace(@path, N'.bak', N'_back_log.ldf'); exec master.sys.xp_delete_files @path"] {
+            let gone = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(sql)])
+            bloodql.db.Engines.free(gone.handle)
+        }
+        assert "${e.status} ${e.written} $still ${e.failure.message}" == "Status.Stopped 1 1 The SQL Server query was stopped. The half restored database ${name}_back is still on the server. Somebody who runs the server can drop it."
     } }
 }

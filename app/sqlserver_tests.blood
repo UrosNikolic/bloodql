@@ -1439,8 +1439,11 @@ test "MSSQL-36 points out indexes that do nothing, links without one, and the on
 /// What a session of its own gets while others hold something. It has to be there at once.
 priv fn sqlserver_soon(s: u64, work: bloodql.db.Statement) -> Vec<Vec<Option<str>>> needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
     let from = std.sys.Clock.now()
+    let what = work.sql.clone()
     let done = sqlserver_ok(s, work)
-    assert std.sys.Clock.now() - from < 5_000_000_000
+    let took = (std.sys.Clock.now() - from) / 1_000_000
+    if took >= 5000 { std.sys.Stdio.eprintln("TOOK $took ms ${bloodql.grid.start(what, 200)}") }
+    assert took < 5000
     let out: Vec<Vec<Option<str>>> = []
     for y in 0..done.rows { let row: Vec<Option<str>> = []; for x in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, y, x)) }; out.push(move row) }
     bloodql.db.Engines.free(done.handle)
@@ -1548,5 +1551,73 @@ test "MSSQL-40 a name has brackets when SQL Server wants them and not otherwise"
             sql.push("declare @t$n table (id int, $name int); insert into @t$n (id, $name) values (1, 2); select x.$name, $name.id from @t$n x join @t$n $name on $name.$name = x.$name where x.$name > 0 order by x.$name;\n")
         }
         bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain).handle)
+    } }
+}
+
+/// Tables with everything a table can have. Of each the script is asked, the table dropped, the script run and asked again.
+priv fn scripted() -> Vec<(str, str)> { [
+    ("loose", "create table dbo.loose (id int not null constraint pk_loose primary key nonclustered with (fillfactor = 80, pad_index = on), up int null, a int null constraint ck_a check (a > 0), b int null constraint ck_b check (b > 0), c int null constraint uq_c unique with (ignore_dup_key = on), constraint fk_up foreign key (up) references dbo.loose (id), constraint fk_b foreign key (b) references dbo.loose (id)); create index by_a on dbo.loose (a desc) include (b) where a is not null with (allow_page_locks = off); create index gone on dbo.loose (b, a); alter index gone on dbo.loose disable; alter table dbo.loose nocheck constraint ck_a; alter table dbo.loose nocheck constraint fk_up; alter table dbo.loose nocheck constraint ck_b; alter table dbo.loose check constraint ck_b; alter table dbo.loose nocheck constraint fk_b; alter table dbo.loose check constraint fk_b")
+    ("packed", "create table dbo.packed (id int not null, note varchar(50) null) with (data_compression = page); create unique nonclustered index by_id on dbo.packed (id) with (data_compression = row)")
+    ("store", "create table dbo.store (id int not null, amount money null, note varchar(50) null); create clustered columnstore index cs on dbo.store with (data_compression = columnstore_archive); create index by_id on dbo.store (id)")
+    ("beside", "create table dbo.beside (id int not null primary key, amount money null, done bit null); create nonclustered columnstore index ncs on dbo.beside (amount, done) where done = 1")
+    ("parted", "create table dbo.parted (id int not null, day date not null, constraint pk_parted primary key clustered (id, day) with (data_compression = page on partitions (1, 3)) on by_year (day)); create index by_day on dbo.parted (day) on by_year (day)")
+    ("heaped", "create table dbo.heaped (id int not null, day date not null) on by_year (day) with (data_compression = row on partitions (2))")
+    ("shapes", "create table dbo.shapes (id int not null constraint pk_shapes primary key, doc xml null, place geography null, flat geometry null); create primary xml index px on dbo.shapes (doc); create xml index ax on dbo.shapes (doc) using xml index px for path; create xml index vx on dbo.shapes (doc) using xml index px for value; create spatial index gx on dbo.shapes (place) using geography_auto_grid with (cells_per_object = 12); create spatial index fx on dbo.shapes (flat) using geometry_grid with (bounding_box = (0.1, 0, 500, 200.5), grids = (low, medium, high, low), cells_per_object = 20)")
+    ("kept", "create table dbo.kept (id int not null primary key, price money not null default 0, [since] datetime2(3) generated always as row start hidden not null, until datetime2(3) generated always as row end not null, period for system_time ([since], until)) with (system_versioning = on (history_table = dbo.[kept old]]], history_retention_period = 6 months))")
+    ("quick", "create table dbo.quick (id int identity not null primary key nonclustered hash with (bucket_count = 1024), name nvarchar(40) collate latin1_general_100_bin2 not null, at datetime2 null, index by_name nonclustered (name, at desc), index by_at unique nonclustered hash (at, id) with (bucket_count = 512), constraint ck check (id > 0)) with (memory_optimized = on, durability = schema_only)")
+] }
+
+priv fn must_say(name: str) -> str {
+    match name {
+        "loose" => "fillfactor = 80|pad_index = on|ignore_dup_key = on|allow_page_locks = off|include ([b])|[a] desc|is not null|nocheck constraint [ck_a]|nocheck constraint [fk_up]|with nocheck add constraint [ck_b]|alter index [gone] on [dbo].[loose] disable"
+        "packed" => ") with (data_compression = page)|([id]) with (data_compression = row)|create unique"
+        "store" => "clustered columnstore index [cs]|columnstore_archive"
+        "beside" => "nonclustered columnstore index [ncs] on [dbo].[beside] ([amount], [done]) where"
+        "parted" => "on partitions (1, 3)|on [by_year]([day])\n);|([day]) on [by_year]([day]);"
+        "heaped" => ") on [by_year]([day]) with (data_compression = row on partitions (2));"
+        "shapes" => "create primary xml index [px]|using xml index [px] for path|using xml index [px] for value|geography_auto_grid with (cells_per_object = 12)|500|200.5|grids = (low, medium, high, low)|cells_per_object = 20"
+        "kept" => "row start hidden|row end|period for system_time ([since], [until])|history_table = [dbo].[kept old]]]|history_retention_period = 6 month"
+        "quick" => "nonclustered hash ([id]) with (bucket_count = 1024)|index [by_name] nonclustered ([name], [at] desc)|unique nonclustered hash ([at], [id]) with (bucket_count = 512)|memory_optimized = on, durability = schema_only|identity(1,1)|collate"
+        _ => "nothing is known of this table"
+    }
+}
+
+priv fn script_of(s: u64, name: str) -> str needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let r = sqlserver_ok(s, bloodql.catalog.inside_statement(.SqlServer, bloodql.catalog.Object { schema: "dbo", name: name.clone(), kind: "table", detail: "masks" }, false))
+    let out = ""
+    for f in bloodql.catalog.facts(r.handle, r.rows) { if f.section == "Definition" { out = "${f.value}${f.note}" } }
+    bloodql.db.Engines.free(r.handle)
+    out
+}
+
+@tag("lab")
+test "MSSQL-41 the script of a table makes the same table again" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let first = c.open("")
+        let gone = "if db_id('bloodql_script_test') is not null begin alter database bloodql_script_test set single_user with rollback immediate; drop database bloodql_script_test end"
+        for sql in [gone.clone(), "create database bloodql_script_test", "alter database bloodql_script_test add filegroup kept contains memory_optimized_data",
+            "declare @at nvarchar(400) = convert(nvarchar(300), serverproperty('InstanceDefaultDataPath')) + N'bloodql_script_test_kept'; exec(N'alter database bloodql_script_test add file (name = kept, filename = N''' + @at + N''') to filegroup kept')"] {
+            bloodql.db.Engines.free(sqlserver_ok(first, bloodql.db.Statement.of(sql), .Plain).handle)
+        }
+        c.database = "bloodql_script_test"
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s); bloodql.db.Engines.free(sqlserver_run(first, .Plain, [bloodql.db.Statement.of(gone)]).handle); bloodql.db.Engines.close(first) }
+        for sql in ["create partition function by_year (date) as range right for values ('2025-01-01', '2026-01-01')", "create partition scheme by_year as partition by_year all to ([primary])"] { bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain).handle) }
+        for (name, sql) in scripted() {
+            bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain).handle)
+            let was = script_of(s, name)
+            if name == "kept" { bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of("alter table dbo.kept set (system_versioning = off); drop table dbo.[kept old]]]"), .Plain).handle) }
+            bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of("drop table dbo.[$name]"), .Plain).handle)
+            let again = sqlserver_run(s, .Plain, [bloodql.db.Statement.of(was)])
+            if again.status != .Ok { std.sys.Stdio.eprintln("$name\n$was\n${again.failure.message}") }
+            assert again.status == .Ok
+            bloodql.db.Engines.free(again.handle)
+            let now = script_of(s, name)
+            if now != was { std.sys.Stdio.eprintln("$name\n$was\n--- and then ---\n$now") }
+            assert now == was
+            // What a script forgets it forgets both times.
+            for word in std.text.split(must_say(name), "|") { if !std.text.contains(std.text.lower(was), word) { std.sys.Stdio.eprintln("$name\n$was\n--- lacks ---\n$word") }; assert std.text.contains(std.text.lower(was), word) }
+        }
     } }
 }

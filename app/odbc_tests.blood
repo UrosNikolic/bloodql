@@ -1,0 +1,79 @@
+namespace bloodql.db
+
+test "ODBC-01 missing DSN fails without exposing secrets" {
+    provide { Engines } {
+        let (env, dbc) = (0u64, 0u64)
+        let _ = bloodql.odbc.dispatch(0, 0, mut env, mut dbc, "", "", "")
+        let s = Engines.open(13, "BloodQLMissingDSN\nreader", "synthetic-secret", "", "", "")
+        defer Engines.close(s)
+        assert run(s, 1, .Read, 10, [Statement.of("select 1")])
+        let r = wait()
+        defer Engines.free(r.handle)
+        assert r.status == .Error
+        assert !r.failure.message.contains("synthetic-secret")
+    }
+}
+
+test "ODBC-02 fetches text and nulls and honours the row limit" {
+    provide { std.sys.Host, Engines } {
+        if std.sys.Env.var("BLOODQL_ODBC_TEST") != .Some("1") { return }
+        let (env, dbc) = (0u64, 0u64)
+        let _ = bloodql.odbc.dispatch(0, 0, mut env, mut dbc, "", "", "")
+        let s = Engines.open(13, "BloodQLFixture\nreader", "", "", "", "")
+        defer Engines.close(s)
+        let sql = "select 'café' as word, null as missing, '' as blank, printf('%09000d', 7) as big union all select 'next', null, '', ''"
+        assert run(s, 1, .Read, 1, [Statement.of(sql)])
+        let r = wait()
+        defer Engines.free(r.handle)
+        assert r.status == .Ok
+        assert r.rows == 1 && r.truncated
+        assert r.columns[0].name == "word"
+        assert cell(r.handle, 0, 0) == .Some("café")
+        assert cell(r.handle, 0, 1) is .None
+        assert cell(r.handle, 0, 2) == .Some("")
+        assert (cell(r.handle, 0, 3) ?? "").len() == 9000
+    }
+}
+
+test "ODBC-03 Teradata links and saved connections keep credentials separate" {
+    let .Some((c, password)) = bloodql.connection.from_link("teradata://reader:synthetic@Sample%20DSN") else { assert false; return }
+    assert c.kind == .Teradata && c.kind.number() == 13 && c.access == .ReadOnly
+    assert c.host == "Sample DSN" && c.user == "reader" && password == "synthetic"
+    assert c.target() == "Sample DSN\nreader"
+    assert c.link() == "teradata://reader@Sample%20DSN"
+    let text = bloodql.connection.write_all([c.clone()])
+    assert !text.contains("synthetic")
+    let saved = bloodql.connection.read_all(text)?
+    assert saved.len() == 1 && saved[0].kind == .Teradata && saved[0].target() == c.target()
+    for link in ["teradata://", "teradata://bad%0Auser", "teradata://x%3BPWD%3Dy", "teradata://sample:123"] {
+        assert bloodql.connection.from_link(link) is .None
+    }
+}
+
+test "ODBC-04 rejects writes and batches, reports errors and can cancel and reuse a connection" {
+    provide { std.sys.Host, Engines } {
+        if std.sys.Env.var("BLOODQL_ODBC_TEST") != .Some("1") { return }
+        let (env, dbc) = (0u64, 0u64)
+        let _ = bloodql.odbc.dispatch(0, 0, mut env, mut dbc, "", "", "")
+        let c = bloodql.connection.Connection { kind: .Teradata, host: "BloodQLFixture", user: "reader" }
+        let s = c.open("")
+        defer Engines.close(s)
+        for sql in ["delete from t", "select 1 into test_table", "select 1; select 2", "select * from missing_table"] {
+            assert run(s, 1, .Read, 1, [Statement.of(sql)])
+            let r = wait()
+            assert r.status == .Error
+            if sql.contains("missing_table") { assert r.failure.code.len() == 5 } else { assert r.failure.code == "" }
+            Engines.free(r.handle)
+        }
+        assert run(s, 2, .Read, 0, [Statement.of("select sum(x) from (with recursive n(x) as (select 1 union all select x+1 from n where x<10000000) select x from n)")])
+        Engines.wait(100)
+        Engines.cancel(s, 2)
+        let stopped = wait()
+        assert stopped.status == .Stopped
+        Engines.free(stopped.handle)
+        assert run(s, 3, .Read, 1, [Statement.of("select 42;")])
+        let next = wait()
+        defer Engines.free(next.handle)
+        assert next.status == .Ok && !next.truncated && cell(next.handle, 0, 0) == .Some("42")
+    }
+}

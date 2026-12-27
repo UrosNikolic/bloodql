@@ -79,3 +79,25 @@ Any other instance works too, as long as it is disposable, on the loopback addre
 - [docs/PRD.md](PRD.md) describes every feature, and [docs/RULES.md](RULES.md) says how the code is written
 
 BloodQL is under the MIT license. The IBM Plex fonts are under the SIL Open Font License, in `assets/fonts/OFL.txt`.
+
+## Teradata through ODBC (experimental)
+
+Install a 64-bit unixODBC manager and a compatible Teradata driver on the machine running BloodQL. The manager is loaded on demand. The driver and manager must be visible to that process. On Linux it looks for `libodbc.so.2` and on macOS for `libodbc.2.dylib`. A Windows DSN is separate from a Linux DSN in WSL. This connector does not port the desktop app to Windows.
+
+1. Configure a trusted DSN in the driver manager with the server, default database, UTF-8 session character set, certificate checks and logon mechanism (for example LDAP). Use a database account with read-only permissions. Keep passwords out of the DSN and links.
+2. Choose **Teradata** in Add a database or paste `teradata://reader@SampleDSN`. Enter the password in BloodQL and choose **Test**. The test runs a constant SELECT.
+3. Run `SELECT 42 AS answer` in the editor. Expect a single row containing 42. To check the current database on Teradata, run `SELECT DATABASE`.
+
+The connector accepts one SELECT at a time. It rejects parameters, batches, leading comments, INTO and embedded semicolons, even inside text. CTEs starting with WITH, edits, transactions, table browsing and binary results are outside this first version. The sidebar asks for the current database only. Read-only mode in ODBC is advisory. The server must enforce permissions.
+
+The session worker calls Blood through a native callback. Blood owns the ODBC environment and connection handles until close and releases each statement after fetching. It fetches one row at a time, passing text straight to BloodQL's result buffers for short cells. Longer cells use a temporary buffer up to 16 MiB. A NULL indicator stays distinct from an empty string. Errors show SQLSTATE so driver messages cannot reveal a password.
+
+### Local connector test
+
+After `bin/setup`, install unixODBC and a SQLite 3 ODBC driver. Pass the absolute driver path for your installation, for example
+
+```sh
+bin/test-odbc /usr/lib/x86_64-linux-gnu/odbc/libsqlite3odbc.so
+```
+
+The script creates a temporary DSN for an in-memory SQLite database. It exercises the driver manager and BloodQL session worker without a Teradata login. The two fixture tests only run their database checks with `BLOODQL_ODBC_TEST=1`. Test a real Teradata DSN separately before relying on driver-specific behavior.

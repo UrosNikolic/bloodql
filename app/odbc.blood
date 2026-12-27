@@ -1,0 +1,124 @@
+/// ODBC 3 on 64-bit driver managers. SQLHANDLE and SQLULEN are pointer-sized,
+/// SQLLEN is signed, SQLRETURN and SQLSMALLINT are signed 16-bit values.
+namespace bloodql.odbc
+
+extern service Driver {
+    fn symbol(name: std.ffi.CStr) -> u64 = "bql_odbc_symbol"
+    fn active(ctx: u64, statement: u64) = "bql_odbc_active"
+    fn columns(ctx: u64, count: u32) = "bql_odbc_columns"
+    fn column(ctx: u64, index: u32, name: [u8], kind: i16) = "bql_odbc_column"
+    fn value(ctx: u64, data: [u8], null_value: u32) = "bql_odbc_value"
+    fn stop(ctx: u64) -> u32 = "bql_odbc_stop"
+    fn failure(ctx: u64, state: [u8]) = "bql_odbc_failure"
+
+    @indirect fn alloc(address: u64, kind: i16, parent: u64, mut handle: u64) -> i16
+    @indirect fn free(address: u64, kind: i16, handle: u64) -> i16
+    @indirect fn attribute(address: u64, handle: u64, key: i32, value: u64, length: i32) -> i16
+    @indirect fn connect(address: u64, dbc: u64, @ptr dsn: [u8], n: i16, @ptr user: [u8], u: i16, @ptr password: [u8], p: i16) -> i16
+    @indirect fn one(address: u64, handle: u64) -> i16
+    @indirect fn execute(address: u64, stmt: u64, @ptr sql: [u8], length: i32) -> i16
+    @indirect fn count(address: u64, stmt: u64, mut columns: i16) -> i16
+    @indirect fn describe(address: u64, stmt: u64, column: u16, @ptr mut name: [u8], size: i16, mut length: i16, mut kind: i16, mut width: u64, mut scale: i16, mut nullable: i16) -> i16
+    @indirect fn data(address: u64, stmt: u64, column: u16, kind: i16, @ptr mut buffer: [u8], size: i64, mut length: i64) -> i16
+    @indirect fn diagnostic(address: u64, kind: i16, handle: u64, record: i16, @ptr mut state: [u8], mut native: i32, @ptr mut text: [u8], size: i16, mut length: i16) -> i16
+}
+
+priv fn ok(rc: i16) -> bool { rc == 0 || rc == 1 }
+
+priv fn error(ctx: u64, kind: i16, handle: u64) -> u64 needs { Driver } {
+    // Only expose SQLSTATE. Driver messages can echo credentials or query text.
+    let state = [0u8; 6]
+    let text = [0u8; 2]
+    let native = 0i32
+    let length = 0i16
+    let rc = Driver.diagnostic(Driver.symbol(c"SQLGetDiagRec"), kind, handle, 1, mut state, mut native, mut text, 2, mut length)
+    if ok(rc) { Driver.failure(ctx, state[0..5]) } else { Driver.failure(ctx, "") }
+    0
+}
+
+priv fn query(ctx: u64, dbc: u64, sql: [u8]) -> u64 needs { Driver } {
+    let stmt = 0u64
+    if !ok(Driver.alloc(Driver.symbol(c"SQLAllocHandle"), 3, dbc, mut stmt)) { return error(ctx, 2, dbc) }
+    defer { let _ = Driver.free(Driver.symbol(c"SQLFreeHandle"), 3, stmt) }
+    Driver.active(ctx, stmt)
+    defer Driver.active(ctx, 0)
+    if sql.len() > 2147483647 || !ok(Driver.execute(Driver.symbol(c"SQLExecDirect"), stmt, sql, sql.len().to_i32())) { return error(ctx, 3, stmt) }
+    let count = 0i16
+    if !ok(Driver.count(Driver.symbol(c"SQLNumResultCols"), stmt, mut count)) || count <= 0 { return error(ctx, 3, stmt) }
+    Driver.columns(ctx, count.to_u32())
+    let buf = [0u8; 4096]
+    for i in 0..count.to_u64() {
+        let (length, kind, width, scale, nullable) = (0i16, 0i16, 0u64, 0i16, 0i16)
+        if Driver.describe(Driver.symbol(c"SQLDescribeCol"), stmt, (i + 1).to_u16(), mut buf, 4096, mut length, mut kind, mut width, mut scale, mut nullable) != 0 || length < 0 || length >= 4096 { return error(ctx, 3, stmt) }
+        Driver.column(ctx, i.to_u32(), buf[0..length.to_u64()], kind)
+    }
+    let fetch = Driver.symbol(c"SQLFetch")
+    let data = Driver.symbol(c"SQLGetData")
+    loop {
+        let rc = Driver.one(fetch, stmt)
+        if rc == 100 { return 1 }
+        if !ok(rc) { return error(ctx, 3, stmt) }
+        if Driver.stop(ctx) != 0 { return 1 }
+        for i in 1..=count.to_u64() {
+            let chunks: Vec<u8> = []
+            loop {
+                let n = 0i64
+                let got = Driver.data(data, stmt, i.to_u16(), 1, mut buf, 4096, mut n)
+                if !ok(got) { return error(ctx, 3, stmt) }
+                if n == -1 { Driver.value(ctx, "", 1); break }
+                if got == 1 && (n == -4 || n >= 4096) {
+                    if chunks.len() + 4095 > 16 * 1024 * 1024 { Driver.failure(ctx, "22001"); return 0 }
+                    // A driver may stop before the last byte to avoid splitting a character.
+                    let used = 0u64
+                    while used < 4095 && buf[used] != 0 { chunks.push(buf[used]); used += 1 }
+                    if used == 0 { return error(ctx, 3, stmt) }
+                    continue
+                }
+                if n < 0 || n >= 4096 { return error(ctx, 3, stmt) }
+                if chunks.len() + n.to_u64() > 16 * 1024 * 1024 { Driver.failure(ctx, "22001"); return 0 }
+                if chunks.len() == 0 { Driver.value(ctx, buf[0..n.to_u64()], 0) } else {
+                    for j in 0..n.to_u64() { chunks.push(buf[j]) }
+                    Driver.value(ctx, chunks, 0)
+                }
+                break
+            }
+        }
+    }
+}
+
+/// The session worker owns both handles until close. The cancelling thread
+/// borrows only the active statement while holding the session lock.
+@c_fn("bql_odbc_dispatch")
+pub fn dispatch(op: u32, ctx: u64, mut env: u64, mut dbc: u64, input: [u8], user: [u8], password: [u8]) -> u64 {
+    if op == 0 { return 0 }
+    provide { std.Unsafe } { provide { Driver } {
+        if op == 2 { return query(ctx, dbc, input) }
+        if op == 3 { let _ = Driver.one(Driver.symbol(c"SQLCancel"), ctx); return 1 }
+        let free = Driver.symbol(c"SQLFreeHandle")
+        if op == 4 {
+            let _ = Driver.one(Driver.symbol(c"SQLDisconnect"), dbc)
+            let _ = Driver.free(free, 2, dbc)
+            let _ = Driver.free(free, 1, env)
+            return 1
+        }
+        if input.len() > 32767 || user.len() > 32767 || password.len() > 32767 { return 0 }
+        let alloc = Driver.symbol(c"SQLAllocHandle")
+        if !ok(Driver.alloc(alloc, 1, 0, mut env)) { return 0 }
+        if !ok(Driver.attribute(Driver.symbol(c"SQLSetEnvAttr"), env, 200, 3, 0)) || !ok(Driver.alloc(alloc, 2, env, mut dbc)) {
+            let _ = Driver.free(free, 1, env)
+            return 0
+        }
+        let attr = Driver.symbol(c"SQLSetConnectAttr")
+        let _ = Driver.attribute(attr, dbc, 103, 10, 0)
+        // SQL_ATTR_ACCESS_MODE is advisory. Some managers can forward it
+        // only after connecting. A read-only database account is required.
+        let read_only = ok(Driver.attribute(attr, dbc, 101, 1, 0))
+        let connected = ok(Driver.connect(Driver.symbol(c"SQLConnect"), dbc, input, input.len().to_i16(), user, user.len().to_i16(), password, password.len().to_i16()))
+        if connected && (read_only || ok(Driver.attribute(attr, dbc, 101, 1, 0))) { return 1 }
+        let _ = error(ctx, 2, dbc)
+        if connected { let _ = Driver.one(Driver.symbol(c"SQLDisconnect"), dbc) }
+        let _ = Driver.free(free, 2, dbc)
+        let _ = Driver.free(free, 1, env)
+        0
+    } }
+}

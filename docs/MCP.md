@@ -30,3 +30,7 @@ bloodql mcp --http
 ```
 
 It listens on this computer only, at `http://127.0.0.1:7717/mcp`, and says what to enter. The token is in `agents.token` in the config folder. Another port goes behind `--port`.
+
+## Teradata
+
+Use `add_connection` with a link such as `teradata://reader@SampleDSN`. The person supplies the password in the app. After they grant read access, use `run_query` with one SELECT, for example `SELECT 42 AS answer`. See [ODBC setup and limits](SETUP.md#teradata-through-odbc-experimental).

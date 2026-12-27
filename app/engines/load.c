@@ -420,7 +420,12 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
     if (t->length) {
         uint64_t k = t->in_bytes ? n : letters_in(p, n);
         if (k > t->length && !t->in_bytes) { size_t e = n; while (e && p[e - 1] == ' ' && k > t->length) { e--; k--; } }
-        if (k > t->length) { snprintf(why, room, "This has %llu %s, and the column keeps %llu.", (unsigned long long)k, t->in_bytes ? "bytes" : "letters", (unsigned long long)t->length); return why; }
+        if (k > t->length) {
+            // The table is not there yet, so its column can still be any other.
+            const char *other = l->engine == 't' && l->before && *l->before && !strncasecmp(t->type, "nvarchar", 8) && !t->required ? " Make it nvarchar(max) to keep all of them." : "";
+            snprintf(why, room, "This has %llu %s, and the column keeps %llu.%s", (unsigned long long)k, t->in_bytes ? "bytes" : "letters", (unsigned long long)t->length, other);
+            return why;
+        }
     }
     if (l->engine == 't' && !sqlserver_fits(t, p, n)) return "This is too long for the column.";
     put(l, at, AS_TEXT, p, n);

@@ -205,6 +205,11 @@ pub fn table_name(path: str) -> str {
     if out == "column" { "imported" } else { out }
 }
 
+/// Text of any length takes SQL Server three times as long to load, and it cannot have an index. Rows that nobody looked at get much room.
+priv fn sqlserver_text(longest: u64, all: bool) -> str {
+    if all && longest <= 255 { "nvarchar(255)" } else if longest <= (if all { 4000u64 } else { 1000u64 }) { "nvarchar(4000)" } else { "nvarchar(max)" }
+}
+
 /// The type a new column gets. `all` says that every row was looked at.
 pub fn type_for(kind: bloodql.db.Kind, f: Found, all: bool) -> str {
     let parts = std.text.split(f.word, " ")
@@ -230,14 +235,14 @@ pub fn type_for(kind: bloodql.db.Kind, f: Found, all: bool) -> str {
         "moment" => match kind { .SqlServer => "datetimeoffset(7)", .MySql => "datetime(6)", .ClickHouse => "DateTime64(6, 'UTC')", .Sqlite => "datetime", _ => "timestamptz" }
         "uuid" => match kind { .SqlServer => "uniqueidentifier", .MySql => "char(36)", .ClickHouse => "UUID", .Sqlite => "text", _ => "uuid" }
         "list" | "json" => match kind { .SqlServer => "nvarchar(max)", .MySql => "json", .ClickHouse => "String", .Sqlite => "text", _ => "jsonb" }
-        _ => match kind { .SqlServer => "nvarchar(max)", .ClickHouse => "String", .MySql => if !all || f.longest > 16_000 { "longtext" } else { "text" }, _ => "text" }
+        _ => match kind { .SqlServer => sqlserver_text(f.longest, all), .ClickHouse => "String", .MySql => if !all || f.longest > 16_000 { "longtext" } else { "text" }, _ => "text" }
     }
 }
 
 /// The types a person can choose from. An agent can write any other.
 pub fn types(kind: bloodql.db.Kind) -> Vec<str> {
     match kind {
-        .SqlServer => ["nvarchar(max)", "nvarchar(255)", "bigint", "int", "decimal(18, 2)", "float", "bit", "date", "datetime2(7)", "datetimeoffset(7)", "time", "uniqueidentifier", "varbinary(max)"]
+        .SqlServer => ["nvarchar(255)", "nvarchar(4000)", "nvarchar(max)", "bigint", "int", "decimal(18, 2)", "float", "bit", "date", "datetime2(7)", "datetimeoffset(7)", "time", "uniqueidentifier", "varbinary(max)"]
         .MySql => ["text", "varchar(255)", "bigint", "int", "decimal(18, 2)", "double", "boolean", "date", "datetime(6)", "time(6)", "char(36)", "json", "longtext"]
         .ClickHouse => ["String", "LowCardinality(String)", "Int64", "Int32", "UInt64", "Decimal(18, 2)", "Float64", "Bool", "Date32", "DateTime64(6)", "DateTime64(6, 'UTC')", "UUID"]
         .Sqlite => ["text", "integer", "real", "numeric", "boolean", "date", "datetime", "blob"]
@@ -274,7 +279,8 @@ pub fn new_goes(kind: bloodql.db.Kind, l: Look) -> Vec<Goes> {
     for i in 0..l.columns.len() {
         let type_ = type_for(kind, l.columns[i], l.all)
         // MySQL has no keys on text of any length.
-        if key == .Some(i) && kind == .SqlServer && type_ == "nvarchar(max)" { type_ = "nvarchar(450)" }
+        // A key of SQL Server has room for so much.
+        if key == .Some(i) && kind == .SqlServer && (type_ == "nvarchar(max)" || type_ == "nvarchar(4000)") { type_ = "nvarchar(450)" }
         if key == .Some(i) && kind == .MySql && (type_ == "text" || type_ == "longtext") { type_ = "varchar(255)" }
         out.push(Goes { from: i, on: l.columns[i].word != "nothing", name: names[i].clone(), kind: move type_, needs: key == .Some(i) })
     }
@@ -459,8 +465,14 @@ test "IMPORT-02 every kind of value gets a type in each database" {
     assert made(l, .Postgres) == "create table \"public\".\"orders\" (\n    \"id\" bigint primary key,\n    \"price\" numeric,\n    \"at\" timestamptz,\n    \"note\" text\n)"
     assert made(l, .MySql) == "create table `public`.`orders` (\n    `id` bigint primary key,\n    `price` decimal(18, 2),\n    `at` datetime(6),\n    `note` text\n)"
     assert made(l, .ClickHouse) == "create table `public`.`orders` (\n    `id` Int64,\n    `price` Nullable(Decimal(18, 2)),\n    `at` DateTime64(6, 'UTC'),\n    `note` String\n) engine = MergeTree order by `id`"
+    assert made(l, .SqlServer) == "create table [public].[orders] (\n    [id] bigint primary key,\n    [price] decimal(18, 2),\n    [at] datetimeoffset(7),\n    [note] nvarchar(255)\n)"
     // Rows nobody looked at yet can miss a value or hold longer ones.
     l.all = false
+    assert sqlserver_text(255, true) == "nvarchar(255)" && sqlserver_text(256, true) == "nvarchar(4000)" && sqlserver_text(4001, true) == "nvarchar(max)"
+    assert sqlserver_text(40, false) == "nvarchar(4000)" && sqlserver_text(1001, false) == "nvarchar(max)"
+    l.columns[0].word = "text"
+    assert std.text.contains(made(l, .SqlServer), "[id] nvarchar(450) primary key") && std.text.contains(made(l, .SqlServer), "[note] nvarchar(4000)")
+    l.columns[0].word = "whole"
     assert std.text.contains(made(l, .ClickHouse), "`note` Nullable(String)") && std.text.contains(made(l, .ClickHouse), "`id` Int64,") && std.text.contains(made(l, .MySql), "`note` longtext")
 }
 

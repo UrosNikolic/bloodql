@@ -287,7 +287,7 @@ static bool pin_failed(Result *r, const char *why) {
     return false;
 }
 
-static bool encrypt(Wire *w, Session *s, Result *r, BIO *transport, const char *path, bool strict) {
+static bool seal_line(Wire *w, Session *s, Result *r, BIO *transport, const char *path, bool strict) {
     if (!path && !papers_there(s, r)) { BIO_free_all(transport); return false; }
     X509 *pin = path ? read_pin(path) : NULL;
     if (path && !pin) {
@@ -358,13 +358,13 @@ static bool encrypt(Wire *w, Session *s, Result *r, BIO *transport, const char *
     return ok;
 }
 
-bool wire_encrypt(Wire *w, Session *s, Result *r) { return encrypt(w, s, r, NULL, NULL, false); }
+bool wire_encrypt(Wire *w, Session *s, Result *r) { return seal_line(w, s, r, NULL, NULL, false); }
 
 bool wire_encrypt_tds(Wire *w, Session *s, Result *r, BIO *transport, const char *pin) {
-    return encrypt(w, s, r, transport, pin, false);
+    return seal_line(w, s, r, transport, pin, false);
 }
 
-bool wire_encrypt_strict(Wire *w, Session *s, Result *r, const char *pin) { return encrypt(w, s, r, NULL, pin, true); }
+bool wire_encrypt_strict(Wire *w, Session *s, Result *r, const char *pin) { return seal_line(w, s, r, NULL, pin, true); }
 
 void wire_be_patient(Wire *w) { timeouts(w->fd, 0); }
 void wire_patience(Wire *w, int seconds) { timeouts(w->fd, seconds); }

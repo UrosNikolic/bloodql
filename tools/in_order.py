@@ -81,6 +81,38 @@ def limits(name, agent, home, ask, table):
     return wrong
 
 
+def fresh(name, agent, home, ask, table):
+    """A new table made from a file gets text columns that are quick to load and can have an index, and every value whole."""
+    wrong = {}
+
+    def bring(rows, **more):
+        ask(f"drop table if exists {table}")
+        with open(f"{home}/fresh.csv", "w", newline="", encoding="utf-8") as f:
+            out = csv.writer(f)
+            out.writerow(("id", "t"))
+            out.writerows(rows)
+        good, said = agent.tool("import_file", connection="it", file=f"{home}/fresh.csv", table=table, reason="Trying a new table", **more)
+        return good, said, ask(f"select concat(type_name(user_type_id), ' ', max_length) from sys.columns where object_id = object_id('{table}') and name = 't'")
+
+    # The first hundred thousand rows are looked at, the others are not.
+    many = [(i, f"ž {i}") for i in range(100500)]
+    for title, rows, kind in (("short", [(1, "a"), (2, "ž" * 100)], "nvarchar 510"), ("longer", [(1, "ž" * 4000)], "nvarchar -1"), ("middle", [(1, "x" * 4000)], "nvarchar 8000"), ("long", [(1, "x" * 4001)], "nvarchar -1"), ("many", many, "nvarchar 8000"), ("many and long", [(-1, "x" * 1500), *many], "nvarchar -1")):
+        good, said, got = bring(rows)
+        sizes = ask(f"select concat(count(*), ' ', sum(cast(datalength(t) as bigint))) from {table}") if good else ""
+        if not good or got != kind or sizes != f"{len(rows)} {sum(2 * len(t) for _, t in rows)}":
+            wrong[title] = (got, sizes, said[:300])
+    good, said, got = bring([(1, "x" * 200)])
+    ask(f"create index quick on {table} (t)")
+    late = [*many, (200000, "ž" * 4001)]
+    good, said, got = bring(late)
+    if good or got or "Line 100502" not in said or "nvarchar(max)" not in said:
+        wrong["a long one that comes late"] = (got, said[:300])
+    good, said, got = bring(late, columns="id = id bigint\nt = t nvarchar(max)")
+    if not good or got != "nvarchar -1" or ask(f"select max(datalength(t)) from {table}") != "8002":
+        wrong["a long one with the type it asked for"] = (got, said[:300])
+    return wrong
+
+
 def main():
     name = sys.argv[1]
     port = lab.SERVERS[name][0]
@@ -97,9 +129,10 @@ def main():
         person = arriving.Person(f"{home}/config")
         assert person.says
         agent = files.Agent(dict(os.environ, BLOODQL_HOME=f"{home}/config", XDG_CONFIG_HOME=f"{home}/xdg", HOME=home))
-        odd = {}
+        odd, slow = {}, {}
         try:
             odd = limits(name, agent, home, ask, table)
+            slow = fresh(name, agent, home, ask, table)
             for title, ids in orders().items():
                 with open(f"{home}/rows.csv", "w", newline="", encoding="utf-8") as f:
                     out = csv.writer(f)
@@ -119,6 +152,7 @@ def main():
             agent.run.wait(20)
     files.check("MSSQL-53", "Rows in any order arrive in SQL Server as they are in the file", not wrong, wrong)
     files.check("MSSQL-56", "A value that a column of SQL Server cannot keep is refused and never changed", not odd, odd)
+    files.check("MSSQL-58", "A new table gets text columns that are quick to load and keep every value", not slow, slow)
     sys.exit(files.failed != 0)
 
 

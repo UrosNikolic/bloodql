@@ -8480,6 +8480,123 @@ def own_vim_keys(display, mouse, system, env):
         h.close()
 
 
+def formatting(display, mouse, system, env, engine="postgres"):
+    """Stored values are shown, typed, saved, filtered and copied the way a person writes them."""
+    h = Hands(display, mouse, "window_format_test")
+    ours, other = "0194fdc2-fa2f-7cc0-81d3-ff12045b73c8", "a7000000-0000-4000-8000-0000000000ff"
+    sort, as_hex, given = {
+        "postgres": ("bytea", "encode(owner_uuid, 'hex')", lambda x: f"decode('{x}', 'hex')"),
+        "mysql": ("binary(16)", "lower(hex(owner_uuid))", lambda x: f"unhex('{x}')"),
+        "sqlserver": ("binary(16)", "lower(convert(varchar(40), owner_uuid, 2))", lambda x: "0x" + x),
+    }[engine]
+
+    def box(name):
+        return next((n["box"] for n in h.tree() if (n["name"] == name or n["name"].startswith(name + ", ")) and n["box"]), None)
+
+    def at(name, code=LEFT):
+        here = box(name)
+        if here:
+            mouse.click(here[0] + here[2] // 2, here[1] + here[3] // 2, code)
+            time.sleep(0.4)
+        return here is not None
+
+    def write(text, *keys):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+        for key in keys:
+            display.keys(key)
+            time.sleep(0.4)
+
+    def with_ctrl(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+
+    def copied():
+        with_ctrl("c")
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def file(name, text):
+        os.makedirs(os.path.join(h.home, "formats"), exist_ok=True)
+        with open(os.path.join(h.home, "formats", name + ".toml"), "w") as f:
+            f.write(text)
+
+    try:
+        h.start(engine)
+        table = h.at("orders")
+        h.sql(f"create table {table} (id int primary key, owner_uuid {sort}, total_minor bigint, currency varchar(3), paid_at bigint, status int); "
+              + " ".join(f"insert into {table} values ({i}, {given(ours.replace('-', ''))}, {4900 + i}, 'EUR', {1798675200 + i * 3600}, {i % 3});" for i in range(1, 31)))
+        file("Status", 'columns = "orders.status"\n[words]\n0 = "New"\n1 = "Paid"\n2 = "Sent"\n')
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            seen = h.sees(ours)
+            h.look("format-start")
+            confirm("FORMAT-11", f"A UUID in bytes and the words of a file are there as soon as the table is ({engine})", seen and h.sees("Paid"), h.words()[-600:])
+            file("Money", 'columns = "*_minor"\nshow = "money 2 column currency"\n')
+            confirm("FORMAT-10", f"A file that is saved changes the open table at once ({engine})", h.sees("49.07 EUR"), h.words()[-600:])
+            file("Odd", 'shw = "size"\n')
+            confirm("FORMAT-10", f"A file with a mistake says what is wrong with it ({engine})", h.sees("There is no shw in a format"), h.words()[-600:])
+            # The format of a column by hand, from its menu.
+            def head(name):
+                return next((n["box"] for n in h.tree() if n["name"].startswith(name) and n["box"] and n["box"][1] < 130), None)
+
+            x, y, w, high = head("paid_at") or (0, 0, 0, 0)
+            mouse.click(x + 20, y + high // 2, RIGHT)
+            time.sleep(0.4)
+            write("Show as", "Return")
+            h.look("format-menu")
+            write("Date", "Return")
+            confirm("FORMAT-11", f"A number of seconds becomes a time from the menu of its column ({engine})", h.sees("2026-12-31 01:00:00"), h.words()[-600:])
+            at("49.03 EUR")
+            taken = copied()
+            write("1,250.5", "Return")
+            shown = h.sees("1,250.50 EUR", 3)
+            at("2026-12-31 05:00:00")
+            write("2027-02-28 23:59:59", "Return")
+            here = box("2027-02-28 23:59:59")
+            uuids = [n["box"] for n in h.tree() if n["name"] == ours and n["box"]]
+            if len(uuids) > 5:
+                mouse.click(uuids[5][0] + 40, uuids[5][1] + uuids[5][3] // 2)
+                time.sleep(0.4)
+                write("no uuid", "Return")
+            refused = h.sees("Type a UUID such as", 3)
+            display.keys("Escape")
+            time.sleep(0.3)
+            write(other.upper(), "Return")
+            words = [n["box"] for n in h.tree() if n["name"] == "New" and n["box"]]
+            if words:
+                mouse.click(words[0][0] + 10, words[0][1] + words[0][3] // 2)
+                time.sleep(0.4)
+                write("se", "Return")
+            h.look("format-edited")
+            confirm("FORMAT-11", f"What cannot be stored is refused where it is typed ({engine})", refused, h.words()[-600:])
+            confirm("FORMAT-11", f"An edit stays readable while it waits ({engine})", shown and here is not None and box(other) is not None, h.words()[-600:])
+            confirm("FORMAT-11", f"A copied amount can be typed again and has every cent ({engine})", taken == "49.03", taken)
+            with_ctrl("s")
+            time.sleep(0.5)
+            h.look("format-review")
+            review = h.words()
+            h.press("Save", True)
+            sql = lambda what, where: h.sql(f"select {what} from {table} where {where}").strip()
+            saved = h.until(lambda: sql(as_hex, "id = 6") == other.replace("-", ""), 6)
+            row = [sql("total_minor", "id = 3"), sql("paid_at", "id = 5"), sql("status", "id = 3"), sql("count(*)", f"owner_uuid = {given(ours.replace('-', ''))}")]
+            confirm("FORMAT-11", f"The review shows what is stored, and exactly that is in the database ({engine})", saved and "125050" in review and row == ["125050", "1803859199", "2", "29"], str((saved, row, review[-500:])))
+            # Only the rows of one UUID, and the filter still says it the way it is read.
+            at(other, RIGHT)
+            write("Only rows", "Return")
+            time.sleep(0.8)
+            h.look("format-filter")
+            left = [n["name"].split(",")[0] for n in h.tree() if n["name"].split(",")[0] in (ours, other)]
+            confirm("FORMAT-09", f"Only the rows with one UUID stay ({engine})", left == [other], str((left, h.words()[-400:])))
+            confirm("FORMAT-11", f"The app is still running ({engine})", run.alive())
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            confirm("FORMAT-11", f"The format of a column is there again after quitting ({engine})", h.sees("2026-12-31 01:00:00"), h.words()[-600:])
+        h.end()
+    finally:
+        h.close()
+
+
 def filter_offers(display, mouse, system, env):
     """The filter above the rows offers columns, comparisons and values, by keyboard and by mouse."""
     h = Hands(display, mouse, "window_offer_test")
@@ -12583,6 +12700,9 @@ def main():
         (None, ways_out),
         (None, own_vim_keys),
         (None, filter_offers),
+        (None, formatting),
+        (None, formatting, "mysql"),
+        (None, formatting, "sqlserver"),
         (None, footer_fits),
         (None, filter_servers),
         (None, filter_files),

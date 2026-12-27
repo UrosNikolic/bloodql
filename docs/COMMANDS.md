@@ -70,6 +70,7 @@ A new command goes into the first table when it does something. The second table
 | setting `go_on` | GoOn |
 | setting `suggest` | Suggest |
 | setting `check` | Check |
+| setting `live` | Pulse |
 | setting `sql_case` `sql_wide` `sql_indent` `sql_comma` | TidySet Tidy |
 | setting `vim` `vim_first` `vim_cursor` | VimOn VimFirst VimCursor |
 | setting `keys` | Shortcut |

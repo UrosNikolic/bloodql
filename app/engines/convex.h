@@ -250,6 +250,11 @@ bool convex_command(Convex *c, const char *name, const char *args, Buf *reply, R
 bool convex_file_command(Convex *c, const char *name, Json args, Buf *reply, Result *r, bool *ok);
 void convex_functions_free(Convex *c);
 
+// ---- convex_live.c, hearing of changes
+
+// Tells the window about every change of the tables whose names come with the statements, until it is stopped.
+void convex_hear(Convex *c, Request *q, Result *r);
+
 // ---- convex_change.c, writing
 
 // Notes one change that SQLite asks for, the way `xUpdate` gives it.

@@ -1,0 +1,190 @@
+/// Rows that stay current. Convex tells when the documents of a table change. The rows are then read again, and nothing
+/// moves under the hands of the person who reads them. The cells that changed stay lit for a moment.
+namespace bloodql
+
+struct Pulse {
+    session: u64 = 0
+    ticket: u64 = 0
+    /// The table it listens to, as its tab names it.
+    of: str = ""
+    /// The line is there. It breaks when a computer sleeps, and then the engine makes a new one.
+    on: bool = false
+    /// Something changed that was not read yet.
+    due: bool = false
+    /// The read that nobody asked for by hand, and when it began.
+    reads: u64 = 0
+    asked: u64 = 0
+    /// Not before this, so a table that changes all the time does not keep the deployment busy.
+    next: u64 = 0
+    /// Counts the documents again.
+    counts: u64 = 0
+    /// Rows and columns that changed. A whole row that is new has no column.
+    lit: Vec<(u64, Option<u64>)> = []
+    /// Why nothing is heard, or nothing.
+    problem: str = ""
+}
+
+enum PulseDo { Look, Dim, Live(bool) }
+
+/// What was on screen before the rows came again.
+struct Stood { rows: std.Map<str, u64>, names: Vec<str>, top: str, picked: str, span: Option<(str, str)> }
+
+priv const RARELY: u64 = 400_000_000
+/// A window behind others is read less often.
+priv const BEHIND: u64 = 5_000_000_000
+/// More rows than these are not compared, only read.
+priv const MOST_COMPARED: u64 = 2000
+
+fn close_pulse(mut s: State) needs { bloodql.db.Engines } {
+    if s.pulse.session != 0 { bloodql.db.Engines.close(s.pulse.session) }
+    s.pulse = Pulse {}
+}
+
+/// Whether the rows on screen follow the database by themselves.
+fn is_live(s: State) -> bool { s.pulse.on && s.pulse.ticket != 0 && s.pulse.of != "" && s.pulse.of == pulse_goal(s) }
+
+fn pulse_reads(s: State) -> bool { s.pulse.reads != 0 && s.pulse.reads == s.wants_rows }
+
+/// A read that the app began, which says nothing while it goes on.
+fn quiet_read(s: State) -> bool { vigil_reads(s) || pulse_reads(s) }
+
+/// The table to listen to, or nothing.
+priv fn pulse_goal(s: State) -> str {
+    if !on_convex(s) || !s.prefs.live || s.session == 0 || is_other(s) || in_draft(s) { return "" }
+    if s.current is .Some(c) { if c.single { return "" } }
+    match s.table { .Some(i) => if i < s.has.objects.len() && rows_fit(s.has.objects[i]) { s.has.objects[i].name.clone() } else { "" }, .None => "" }
+}
+
+/// Listens to the table that is open, and reads it again when something was heard.
+fn pulse_tend(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    let goal = pulse_goal(s)
+    if goal != s.pulse.of {
+        if s.pulse.ticket != 0 { bloodql.db.Engines.cancel(s.pulse.session, s.pulse.ticket) }
+        if goal == "" { close_pulse(mut s); return }
+        s.pulse = Pulse { session: s.pulse.session, of: goal.clone() }
+        if s.pulse.session == 0 {
+            let .Some(c) = s.current else { return }
+            s.pulse.session = c.open(known_password(s, c.id))
+            bloodql.db.Engines.listen(s.pulse.session, 1)
+        }
+        let _ = bloodql.db.said(s.pulse.session)
+        s.tickets += 1
+        if bloodql.db.run(s.pulse.session, s.tickets, .Hear, 1, [bloodql.db.Statement { sql: "listen", values: [.Some(move goal)] }]) { s.pulse.ticket = s.tickets }
+    }
+    if s.pulse.session == 0 { return }
+    for one in bloodql.db.said(s.pulse.session) { match one.level { .News => s.pulse.due = true, .Detail => s.pulse.on = true, .Warning => s.pulse.on = false, .Info => () } }
+    pulse_read(mut s)
+}
+
+/// Nobody may lose what they are doing because somebody else changed a row.
+priv fn pulse_rests(s: State) -> bool {
+    s.screen != .Data || s.inside || s.wants_rows != 0 || s.wants_more != 0 || s.wants_fields != 0 || s.wants_full != 0 || s.every || saving(s) || s.problem != "" || s.editing || s.held != 0.0 || s.pop is .Some(_) || s.reading is .Some(_) || s.review || s.confirm || s.cols.going || s.grid.handle == 0 || adds(s).len() > 0
+}
+
+priv fn pulse_read(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    if !s.pulse.due || pulse_rests(s) { return }
+    let now = std.sys.Clock.now()
+    if now < s.pulse.next || !s.front && now < s.pulse.asked + BEHIND { return }
+    s.pulse.due = false
+    let span = s.span.clone()
+    load_rows(mut s)
+    s.span = move span
+    s.pulse.reads = s.wants_rows
+    s.pulse.asked = now
+}
+
+/// What is on screen now, when the rows that came were not asked for by hand.
+fn pulse_stood(s: State, ticket: u64) -> Option<Stood> needs { bloodql.db.Engines } {
+    if ticket == 0 || s.pulse.reads != ticket || s.screen != .Data { return .None }
+    let out = Stood { rows: std.Map<str, u64>.new(), names: [], top: "", picked: "", span: .None }
+    if s.grid.rows > MOST_COMPARED { return .None }
+    for c in s.grid.columns { out.names.push(c.name.clone()) }
+    for r in 0..s.grid.rows { let _ = out.rows.insert(row_sign(s, r), r) }
+    if s.selected < s.grid.rows { out.picked = row_sign(s, s.selected) }
+    let first = bloodql.scroll.shown(s.at, s.grid.rows, 1.0, row_h(s)).first
+    if s.at != 0 && first < s.grid.rows { out.top = row_sign(s, first) }
+    if s.span is .Some(p) { if p.row < s.grid.rows && p.to_row < s.grid.rows { out.span = .Some((row_sign(s, p.row), row_sign(s, p.to_row))) } }
+    .Some(move out)
+}
+
+/// The new rows are in the grid, and the ones from before still in `old`. Puts everything back in its place and lights
+/// what changed.
+fn pulse_came(mut s: State, stood: Option<Stood>, old: u64) needs { bloodql.db.Engines, std.sys.Clock } {
+    if s.pulse.reads == 0 { return }
+    s.pulse.reads = 0
+    let now = std.sys.Clock.now()
+    // At most a tenth of the time is spent on reading.
+    s.pulse.next = now + std.num.max<u64>(RARELY, (now - s.pulse.asked) * 9)
+    s.pulse.lit = []
+    pulse_count(mut s)
+    let .Some(was) = stood else { return }
+    let from: Vec<Option<u64>> = []
+    for c in s.grid.columns { let at = Option<u64>.None; for i in 0..was.names.len() { if was.names[i] == c.name { at = .Some(i) } }; from.push(at) }
+    let picked = Option<u64>.None
+    let top = Option<u64>.None
+    let (start, end) = (Option<u64>.None, Option<u64>.None)
+    for r in 0..s.grid.rows {
+        let sign = row_sign(s, r)
+        if sign == was.picked { picked = .Some(r) }
+        if sign == was.top { top = .Some(r) }
+        if was.span is .Some((a, b)) { if sign == a { start = .Some(r) }; if sign == b { end = .Some(r) } }
+        match was.rows.lookup(sign) {
+            .Some(before) => for i in 0..from.len() {
+                if from[i] is .Some(k) { if bloodql.db.cell(old, before, k) != bloodql.db.cell(s.grid.handle, r, i) || bloodql.db.is_absent(old, before, k) != bloodql.db.is_absent(s.grid.handle, r, i) { s.pulse.lit.push((r, .Some(i))) } }
+            }
+            // One that only slid in at the end was there all the time.
+            .None => if r + 1 < s.grid.rows || !s.grid.more { s.pulse.lit.push((r, .None)) }
+        }
+    }
+    if picked is .Some(r) { s.selected = r }
+    if top is .Some(r) { if was.rows.lookup(was.top) is .Some(before) { s.at += bloodql.scroll.units((r.to_f32() - before.to_f32()) * row_h(s)) } }
+    if s.span is .Some(p) {
+        s.span = .None
+        if start is .Some(a) { if end is .Some(b) { s.span = .Some(Span { row: a, column: p.column, to_row: b, to_column: p.to_column, lines: p.lines }) } }
+    }
+}
+
+/// How many documents there are now, for the list of tables and the words below the rows.
+priv fn pulse_count(mut s: State) needs { bloodql.db.Engines } {
+    if s.pulse.counts != 0 { return }
+    s.pulse.counts = ask(mut s, bloodql.db.Statement.of("select count(*) from ${open_path(s)}"), 1)
+}
+
+/// Whether an answer was for this, which is a count or the end of listening.
+fn pulse_heard(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    if s.pulse.session != 0 && done.session == s.pulse.session {
+        if done.ticket == s.pulse.ticket {
+            s.pulse.ticket = 0
+            if done.status != .Stopped { s.pulse.problem = done.failure.message.clone() }
+        }
+        return true
+    }
+    if s.pulse.counts == 0 || done.ticket != s.pulse.counts || done.session != s.session { return false }
+    s.pulse.counts = 0
+    if done.status != .Ok { return true }
+    let n = std.num.parse_u64(bloodql.db.cell(done.handle, 0, 0) ?? "") catch { _ => return true }
+    for i in 0..s.has.objects.len() { if s.has.objects[i].name == s.pulse.of { s.has.objects[i].rows = .Some(n) } }
+    true
+}
+
+fn pulse_do(mut s: State, what: PulseDo) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    match what {
+        .Look => pulse_tend(mut s)
+        .Dim => s.pulse.lit = []
+        .Live(on) => {
+            s.prefs.live = on
+            keep_settings(mut s)
+            pulse_tend(mut s)
+            if on && s.screen == .Data && s.table is .Some(_) && s.fields.len() > 0 && on_convex(s) { load_rows(mut s) }
+            tell(mut s, if on { "Rows follow the database by themselves" } else { "Rows change when you refresh" })
+        }
+    }
+}
+
+/// Whether a row is new, and which of its cells changed.
+fn glow_of(s: State, row: u64) -> (bool, Vec<u64>) {
+    let cells: Vec<u64> = []
+    if s.screen != .Data { return (false, cells) }
+    for (r, c) in s.pulse.lit { if r == row { match c { .Some(i) => cells.push(i), .None => return (true, []) } } }
+    (false, cells)
+}

@@ -20,12 +20,14 @@ for n, r, a in (
     ("bql_cell", i64, [u64, u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
     ("bql_close", None, [u64]),
     ("bql_cancel", None, [u64, u64]),
+    ("bql_listen", None, [u64, u32]),
+    ("bql_said", i64, [u64, ctypes.c_char_p, ctypes.c_size_t]),
     ("bql_hide", None, [u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
 ):
     f = getattr(L, n)
     f.restype = r
     f.argtypes = a
-READ, WHOLE, EACH, TRIAL = 1, 2, 8, 32
+READ, WHOLE, EACH, TRIAL, HEAR = 1, 2, 8, 32, 256
 
 
 class Answer:
@@ -42,8 +44,8 @@ def text(f, *a):
 
 
 class Db:
-    def __init__(s):
-        port = PLACE.port or (443 if WHERE == "cloud" else 80)
+    def __init__(s, port=0):
+        port = port or PLACE.port or (443 if WHERE == "cloud" else 80)
         t, k = f"host='{PLACE.hostname}' port='{port}' sslmode='{'verify-full' if WHERE == 'cloud' else 'disable'}'", KEY
         t, k = t.encode(), k.encode()
         s.id = L.bql_open(13, t, len(t), k, len(k), b"", 0, b"", 0, b"", 0)
@@ -74,6 +76,9 @@ class Db:
             L.bql_wait(200)
         else:
             raise Exception("no answer")
+        return s.read(h)
+
+    def read(s, h):
         a = Answer()
         n = lambda w: L.bql_number(h, w)
         a.status, a.affected, a.ms, a.more_rows, a.failed_at, a.more = n(2), n(5), n(6) / 1000, bool(n(7)), n(8), n(11)

@@ -43,6 +43,7 @@ WRITES = [
     ("mixed", "CONVEX-07", []),
     ("nothing", "CONVEX-09", []),
     ("write", "CONVEX-08 CONVEX-18", []),
+    ("live", "CONVEX-20", []),
 ]
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.
 APART = [("transfer", "CONVEX-19", [])]

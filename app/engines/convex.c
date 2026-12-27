@@ -299,6 +299,7 @@ static void convex_run(Session *s, Request *q, Result *r) {
         service_fail(r, BQL_ERROR, "", "Convex cannot keep a transaction open. Turn off Commit by hand, or run the statements from begin to commit together.");
         return;
     }
+    if (q->flags & BQL_HEAR) { convex_hear(c, q, r); return; }
     c->reading = read;
     c->trial = trial;
     // A table is made by itself, so there is nothing that could be held together with it.

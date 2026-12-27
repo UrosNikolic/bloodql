@@ -93,6 +93,18 @@ priv fn list_backups(mut s: Server, args: std.json.Value) -> str needs { bloodql
     if out == "" { "There are no backups in $folder yet." } else { out }
 }
 
+/// Whether a server made this backup itself and still has it.
+priv fn knows_backup(mut s: Server, c: bloodql.connection.Connection, session: u64, path: str) -> bool needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    s.ticket += 1
+    if !bloodql.backup.ask_backups(session, s.ticket, c.kind, 300) { bloodql.db.Engines.close(session); fail No { why: "The database could not be reached." } }
+    let done = bloodql.db.wait_for(session, s.ticket, PATIENCE)
+    done = settled(mut s, c, session, move done, "The server did not say within 30 seconds.") catch { No { why } => { bloodql.db.Engines.close(session); fail No { why: why.clone() } } }
+    let known = false
+    for i in 0..done.rows { if bloodql.backup.server_name(bloodql.db.cell(done.handle, i, 0) ?? "") == path { known = true } }
+    bloodql.db.Engines.free(done.handle)
+    known
+}
+
 priv fn restore_backup(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     let c = readable(s, args)?
     if c.agents != .Ask { fail No { why: "Agents may only read ${c.name}. The person can allow more in BloodQL, under Agents." } }
@@ -108,6 +120,15 @@ priv fn restore_backup(mut s: Server, args: std.json.Value) -> str needs { blood
     let names = databases(mut s, c)?
     let session = own_session(c)
     let inside = bloodql.backup.Inside { kind: "server", database: if text_of(args, "database") == "" { bloodql.backup.named_after(path) } else { std.text.trim(text_of(args, "database")).clone() } }
+    // The server goes wherever a path leads as soon as somebody looks into the file, also to another computer. Its own folder and the
+    // backups that it made itself need no question.
+    if c.kind == .SqlServer && (std.text.contains(path, "/") || std.text.contains(path, "\\") || std.text.contains(path, ":")) && !knows_backup(mut s, c, session, path)? {
+        let first = request(s, args) catch { No { why } => { bloodql.db.Engines.close(session); fail No { why: why.clone() } } }
+        first.connection = c.id.clone()
+        first.wants = "read the backup ${bloodql.last_part(path)}"
+        first.settings = "$path\n\nThe server opens this file, wherever it is. Nothing changes yet."
+        allowed(s, first) catch { No { why } => { bloodql.db.Engines.close(session); fail No { why: why.clone() } } }
+    }
     if !server || c.kind == .SqlServer {
         let done = backup_done(mut s, c, session, [bloodql.backup.look(path, prefs.backup_tools)], "The file could not be read.")?
         inside = bloodql.backup.looked(done)

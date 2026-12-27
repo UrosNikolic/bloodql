@@ -133,7 +133,8 @@ bool ntlm_answer(Buf *out, const Buf *hello, const Buf *said, const char *domain
         const uint8_t *value = p + at + i + 4;
         if (id == 7 && len == 8) { now = tds_le(value, 8); signs = true; }
         if (id == 6 && len == 4) flags = (uint32_t)tds_le(value, 4);
-        else tds_add(&target, p + at + i, len + 4);
+        // For whom this is and through which connection is not for the server to say. Somebody between could name another one.
+        else if (id != 9 && id != 10) tds_add(&target, p + at + i, len + 4);
         i += len + 4;
     }
     if (signs) flags |= 2;

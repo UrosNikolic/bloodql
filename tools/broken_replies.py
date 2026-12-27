@@ -70,7 +70,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
     p = realloc(p, n - 1 ? n - 1 : 1);
     Buf out = { 0 };
     tds_shape((TdsShape)(1 + d[0] % 3), p, n - 1, &out);
-    if (out.len > 2000 + n * 200) abort(); // A few bytes cannot ask for that much text.
+    if (out.len > 8000 + n * 200) abort(); // A few bytes cannot ask for that much text.
     free(out.data);
     free(p);
     return 0;
@@ -126,7 +126,7 @@ def main():
                 with open(os.path.join(first, str(i)), "wb") as f:
                     f.write(base64.b64decode(one))
             for i in range(many):
-                jobs.append((name, subprocess.Popen(["nice", os.path.join(folder, name), f"-max_total_time={seconds}", f"-max_len={longest}", "-timeout=5", "-rss_limit_mb=2500",
+                jobs.append((name, subprocess.Popen(["nice", os.path.join(folder, name), f"-max_total_time={seconds}", f"-max_len={longest if i or name != 'shapes' else 40000}", "-timeout=5", "-rss_limit_mb=2500",
                                                      "-malloc_limit_mb=1200", f"-seed={i + 1}", "-print_final_stats=1", f"-artifact_prefix={folder}/broke-", found, first],
                                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")))
         good, runs = True, {}

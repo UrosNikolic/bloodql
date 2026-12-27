@@ -64,7 +64,7 @@ def main():
         with open(f"{home}/config/schedules.toml", "w") as f:
             for name, on in (("nightly", "sa"), ("refused", "weak")):
                 f.write(f'[[schedule]]\nid = "{name}"\nbackup = "everything"\ndatabase = "{D if on == "sa" else "shop"}"\nkeep = "2"\nconnection = "{on}"\ncron = "0 3 * * *"\nform = "compressed"\nagain = "0"\n')
-        arriving.Person(f"{home}/config")
+        person = arriving.Person(f"{home}/config")
         agent = files.Agent(env)
         told = []
 
@@ -124,6 +124,18 @@ def main():
             fine, _ = ask("restore_backup", "sa", backup=odd, into="backing_/:*\"<'>_test")
             back = sql("set nocount on; select n from t", "backing_/:*\"<'>_test").strip() if fine else ""
             check("BACKUP-22", "names with signs that a folder cannot have come back too, also from a connection that never changes anything", good and fine and back == "7")
+
+            # Looking into a file makes the server open it, wherever that is.
+            person.seen.clear()
+            fine, _ = ask("restore_backup", "sa", backup=path, into=f"{D}_known")
+            known = [r["wants"] for r in person.seen]
+            person.seen.clear()
+            person.says = False
+            no, why = ask("restore_backup", "sa", backup="//192.0.2.1/share/x.bak", into=f"{D}_wrong")
+            person.says = True
+            asked = [r["wants"] for r in person.seen]
+            told.append(f"{known} {asked}")
+            check("BACKUP-27", "a file that the server did not make itself is not even opened before the person allows it", fine and len(known) == 1 and "restore" in known[0] and not no and "said no" in why and asked == ["read the backup x.bak"])
 
             wrong = []
             for on, backup, wants in (("sa", "nothing here.bak", "Cannot open backup device"), ("sa", "master.mdf", ""), ("weak", path, "permission"), ("sa", "/etc/passwd", "")):

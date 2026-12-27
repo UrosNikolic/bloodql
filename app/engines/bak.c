@@ -134,10 +134,13 @@ static void list(Session *s, Result *r) {
 }
 
 // What somebody stopped has to be cleaned up all the same.
-static void go_on(Session *s) {
+static void go_on(Session *s, Result *r) {
     pthread_mutex_lock(&s->lock);
+    bool stopped = s->cancelled;
     s->cancelled = false;
     pthread_mutex_unlock(&s->lock);
+    // Its last words may be that it ended abnormally, and 2022 sometimes sends only half of them.
+    if (stopped && r->status == BQL_ERROR) result_fail(r, BQL_CANCELLED, "The SQL Server query was stopped.");
 }
 
 // A stop can also arrive when the work is over, and then all of it counts. `sql` asks how many of it there are.
@@ -154,7 +157,7 @@ static bool was_over(Session *s, Buf *sql, Result *r) {
 // SQL Server takes the file of a backup that was stopped away again, but not when that happened in the moment the file began. It
 // was not there before, and as long as there is no backup in it nobody can miss it.
 static void clear_begun(Session *s, const char *path, const char *last, Result *r) {
-    go_on(s);
+    go_on(s, r);
     Buf sql = { 0 };
     if (r->status != BQL_ERROR && last) {
         say(&sql, "select convert(varchar(9), count(*)) from msdb.dbo.backupset s join msdb.dbo.backupmediafamily f on f.media_set_id = s.media_set_id where s.backup_set_id > ");
@@ -172,8 +175,11 @@ static void clear_begun(Session *s, const char *path, const char *last, Result *
         say(&sql, "declare @p nvarchar(4000) = ");
         quoted(&sql, path);
         say(&sql, ", @is int = 0, @ask nvarchar(200) = N'select @is = count(*) from sys.dm_os_file_exists(@p) where file_exists = 1', @with nvarchar(100) = N'@p nvarchar(4000), @is int output'; "
-                  "begin try exec sys.sp_executesql @ask, @with, @p, @is output; "
-                  "if @is <> 0 begin exec master.sys.xp_delete_files @p; exec sys.sp_executesql @ask, @with, @p, @is output end end try begin catch end catch; "
+                  // The part of the server that wrote it may only end after it said so, and 2025 then leaves an empty file once more.
+                  "declare @gone int = 0, @turn int = 0; begin try while @gone < 4 and @turn < 20 begin "
+                  "exec sys.sp_executesql @ask, @with, @p, @is output; set @turn += 1; "
+                  "if @is = 0 set @gone += 1 else begin set @gone = 0; exec master.sys.xp_delete_files @p end; "
+                  "waitfor delay '00:00:00.040' end; exec sys.sp_executesql @ask, @with, @p, @is output end try begin catch end catch; "
                   "select convert(varchar(9), @is)");
         Result *why = result_new();
         char *left = one(s, &sql, why);
@@ -198,10 +204,15 @@ static void save(Session *s, const Statement *st, Result *r) {
     if (*database) name = copy_text(database); else { say(&sql, "select db_name()"); name = one(s, &sql, r); }
     if (!name) { free(sql.data); return; }
     // Another backup in the same file would stay, but a file that somebody has already is not the place for a new one.
-    say(&sql, "declare @there int, @path nvarchar(4000) = ");
+    say(&sql, "declare @seen table (there int, folder int, above int); declare @there int, @path nvarchar(4000) = ");
     quoted(&sql, path);
     say(&sql, "; if @path not like N'%[/\\]%' set @path = convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) + case when convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) like N'%\\%' then N'\\' else N'/' end + @path; "
-              "if @path is not null and @path not like N'%://%' exec master.dbo.xp_fileexist @path, @there output; select convert(varchar(9), isnull(@there, 0)) + isnull(@path, N'')");
+              "if @path is not null and @path not like N'%://%' begin "
+              // The old way does not tell on Linux whether the folder is there. The new one came with 2017.
+              "begin try insert @seen exec sys.sp_executesql N'select convert(int, file_exists), convert(int, file_is_a_directory), convert(int, parent_directory_exists) from sys.dm_os_file_exists(@p)', N'@p nvarchar(4000)', @path end try "
+              "begin catch insert @seen exec master.dbo.xp_fileexist @path end catch end; "
+              // 2 when the server does not even see the folder, so nobody knows whether the file is there.
+              "select @there = case when there = 1 or folder = 1 then 1 when above = 1 then 0 else 2 end from @seen; select convert(varchar(9), isnull(@there, 2)) + isnull(@path, N'')");
     char *there = one(s, &sql, r);
     if (there && *there == '1') result_fail(r, BQL_ERROR, "The server has a file with this name already. Choose another one.");
     if (r->status != BQL_OK) { free(there); free(name); free(sql.data); return; }
@@ -224,7 +235,15 @@ static void save(Session *s, const Statement *st, Result *r) {
         result_drop(is);
         if (!again) break;
     }
-    if (r->status != BQL_OK && there && there[0] && there[1] && !strstr(there, "://")) clear_begun(s, there + 1, last, r);
+    if (r->status != BQL_OK && there && *there == '0' && there[1] && !strstr(there, "://")) clear_begun(s, there + 1, last, r);
+    else if (r->status != BQL_OK && r->status != BQL_ERROR && there && *there == '2' && there[1] && !strstr(there, "://")) {
+        say(&sql, r->error ? r->error : "");
+        say(&sql, " An unfinished file may be left on the server. ");
+        say(&sql, there + 1);
+        buf_add(&sql, "", 1);
+        result_fail(r, r->status, sql.data);
+        sql.len = 0;
+    }
     free(there);
     free(last);
     if (r->status == BQL_OK) {
@@ -247,7 +266,7 @@ static void save(Session *s, const Statement *st, Result *r) {
 // full size. So those go as well, exactly the ones it lists for a database that was made since we began, and never another.
 // What may not be deleted is told.
 static void sweep(Session *s, const char *to, const char *since, Result *r) {
-    go_on(s);
+    go_on(s, r);
     Buf sql = { 0 };
     if (r->status != BQL_ERROR) {
         say(&sql, "select convert(varchar(9), count(*)) from sys.databases where state = 0 and name = ");

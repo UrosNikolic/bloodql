@@ -20,3 +20,5 @@ bool tsql_next(const char **at, Piece *out);
 bool piece_is(const Piece *one, const char *word);
 bool piece_in(const Piece *one, const char *const *list);
 bool begins_work(const Piece *behind);
+size_t tsql_plain(const char *name, size_t n, char *out, size_t room);
+const char *tsql_refuses(const char *sql, bool planned, bool ours);

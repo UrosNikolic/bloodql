@@ -75,6 +75,13 @@ bool hidden_name(const char *own, const char *name, size_t n) {
     return false;
 }
 
+// The same for a name in a statement. SQL Server finds a column by more than one spelling of its name.
+static bool hidden_here(const char *own, const char *name, size_t n, char engine) {
+    char plain[256];
+    if (hidden_name(own, name, n)) return true;
+    return engine == 't' && (n = tsql_plain(name, n, plain, sizeof plain)) && hidden_name(own, plain, n);
+}
+
 // ---- Values ----
 
 static bool mail_char(char c) { return isalnum((unsigned char)c) || strchr("._%+-", c) || (unsigned char)c >= 128; }
@@ -173,6 +180,12 @@ static Token *split(const char *sql, char engine, size_t *count, bool *odd) {
     Token *t = malloc(cap * sizeof *t);
     if (!t) abort();
     t[0] = (Token){ "", 0, SIGN };
+    Piece one;
+    while (engine == 't' && tsql_next(&sql, &one)) {
+        if (n + 2 > cap) { cap *= 2; t = realloc(t, cap * sizeof *t); if (!t) abort(); }
+        if (one.kind == '?') *odd = true;
+        t[n++] = (Token){ one.from, one.len, one.kind == 'w' ? WORD : one.kind == 'n' ? QUOTED : one.kind == 's' ? TEXT : one.kind == '0' ? NUMBER : SIGN };
+    }
     for (const char *p = over_space(sql, engine); *p; p = over_space(p, engine)) {
         if (n + 2 > cap) { cap *= 2; t = realloc(t, cap * sizeof *t); if (!t) abort(); }
         const char *from = p;
@@ -181,8 +194,7 @@ static Token *split(const char *sql, char engine, size_t *count, bool *odd) {
         if (*p == '\'') { p = over_quote(p, engine == 'm' || engine == 'c'); kind = TEXT; cut = 1; }
         else if (*p == '"' || (*p == '`' && engine != 'p')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"')); kind = QUOTED; cut = 1; }
         else if (*p == '[' && engine == 's') { while (*p && *p != ']') p++; if (*p) p++; kind = QUOTED; cut = 1; }
-        else if (*p == '[' && engine == 't') { p = over_brackets(p); kind = QUOTED; cut = 1; }
-        else if (*p == '$' && engine != 'm' && engine != 't') {
+        else if (*p == '$' && engine != 'm') {
             const char *mark = p + 1;
             while (letter(*mark) || isdigit((unsigned char)*mark)) mark++;
             if (*mark == '$' && !isdigit((unsigned char)p[1])) {
@@ -211,13 +223,13 @@ static Token *split(const char *sql, char engine, size_t *count, bool *odd) {
 }
 
 // The words in a path such as $.contact.email or {contact,email}.
-static bool hidden_path(const char *own, const Token *t) {
+static bool hidden_path(const char *own, const Token *t, char engine) {
     const char *end = t->p + t->n;
     for (const char *p = t->p; p < end; ) {
         while (p < end && !inner(*p) && *p != '-') p++;
         const char *from = p;
         while (p < end && (inner(*p) || *p == '-' || *p == ' ')) p++;
-        if (p > from && hidden_name(own, from, (size_t)(p - from))) return true;
+        if (p > from && hidden_here(own, from, (size_t)(p - from), engine)) return true;
     }
     return false;
 }
@@ -233,6 +245,30 @@ static bool counts_up(const Token *t, size_t i) {
         else if (sign(&t[at], '(') && --deep == 0) return (is(&t[at - 1], "generate_series") || is(&t[at - 1], "unnest")) && !sign(&t[at - 2], '.');
     }
     return false;
+}
+
+// What SQL Server alone has that tells the values of a column, or the statements of others.
+static bool tells_here(const Token *t, size_t i) {
+    static const char *const shows[] = { "query_store_query_text", "query_store_plan", "dm_tran_version_store", "dm_xe_session_targets", "dm_xe_database_session_targets", NULL };
+    static const char *const calls[] = { "dm_db_stats_histogram", "dm_exec_sql_text", "dm_exec_input_buffer", "dm_exec_query_plan*", "dm_exec_text_query_plan", "dm_exec_query_statistics_xml",
+        "dm_exec_cursors", "fn_get_sql", "fn_dblog*", "fn_full_dblog", "fn_dump_dblog*", "fn_xe_*", "fn_trace_gettable", "fn_get_audit_file*", NULL };
+    static const char *const checks[] = { "show_statistics", "page", "inputbuffer", "outputbuffer", "log", "ind", NULL };
+    // These run nothing that somebody wrote.
+    static const char *const known[] = { "sp_rename", "sp_addextendedproperty", "sp_updateextendedproperty", "sp_dropextendedproperty", "sp_refreshview",
+        "sp_refreshsqlmodule", "sp_updatestats", "sp_configure", NULL };
+    static const char *const rights[] = { "grant", "deny", "revoke", NULL };
+    const Token *one = &t[i], *next = one + 1;
+    char plain[256];
+    size_t n = is_name(one) ? tsql_plain(one->p, one->n, plain, sizeof plain) : 0;
+    if (n && (one_of(plain, n, shows) || (sign(next, '(') && named(plain, n, calls)))) return true;
+    // Rows as one text have no columns that could be left out.
+    if (is(one, "for") && (is(next, "json") || is(next, "xml"))) return true;
+    if (is(one, "dbcc") && any(next, checks)) return true;
+    if (!is(one, "exec") && !is(one, "execute")) return false;
+    // GRANT EXECUTE runs nothing.
+    if (any(one - 1, rights) || sign(one - 1, ',')) return false;
+    if (is(next, "sys") && sign(next + 1, '.')) next += 2;
+    return !is_name(next) || !one_of(next->p, next->n, known) || sign(next + 1, '.');
 }
 
 const char *gives_away(const char *own, const char *sql, char engine) {
@@ -252,26 +288,43 @@ const char *gives_away(const char *own, const char *sql, char engine) {
     const char *why = odd ? SHOW_FIRST : NULL;
     if (n == 1) { free(t); return NULL; }
 
-    size_t first = 1;
-    while (first < n && sign(&t[first], '(')) first++;
-    // Whatever stands behind `explain` is what counts.
-    if (is(&t[first], "explain")) {
-        static const char *const reads[] = { "select", "with", "table", "values", "insert", "update", "delete", "create", "alter", NULL };
-        size_t at = first + 1;
-        while (at < n && !any(&t[at], reads)) at++;
-        if (at < n) first = at;
+    size_t first = 1, opens = 0;
+    // The way in front of a statement to ask SQL Server for its plan.
+    if (engine == 't' && is(&t[1], "set")) {
+        size_t at = is(&t[2], "showplan_xml") ? 3 : is(&t[2], "statistics") && is(&t[3], "xml") ? 4 : 0;
+        if (at && is(&t[at], "on") && sign(&t[at + 1], ';')) first = at + 2;
     }
+    while (first < n && sign(&t[first], '(')) { first++; opens++; }
+    // Whatever stands behind `explain` is what counts.
+    if (engine != 't' && (is(&t[first], "explain") || is(&t[first], "describe") || is(&t[first], "desc"))) {
+        static const char *const reads[] = { "select", "with", "table", "values", "insert", "update", "delete", "create", "alter", NULL };
+        // MySQL explains with these as well, and otherwise they tell about a table.
+        static const char *const asked[] = { "select", "with", "insert", "update", "delete", NULL };
+        size_t at = first + 1;
+        while (at < n && !any(&t[at], is(&t[first], "explain") ? reads : asked)) at++;
+        if (at < n) {
+            first = at;
+            for (opens = 0; sign(&t[at - 1], '('); at--) opens++;
+        }
+    }
+    bool selects = false;
+    for (size_t i = 1; i < n; i++) if (is(&t[i], "select")) selects = true;
     bool inserts = is(&t[first], "insert") || is(&t[first], "replace"), updates = is(&t[first], "update");
     bool makes = is(&t[first], "create"), alters = is(&t[first], "alter");
     bool reads = is(&t[first], "select") || is(&t[first], "with") || is(&t[first], "table") || is(&t[first], "values");
-    bool looks = is(&t[first], "show") || is(&t[first], "describe") || is(&t[first], "desc") || is(&t[first], "pragma") || is(&t[first], "set") || is(&t[first], "explain");
-    bool joined = false, selects = false, moved = false;
+    // SQL Server takes another statement right behind SET, and a variable can keep what a SELECT finds.
+    bool sets_one = is(&t[first], "set") && engine != 't' && !selects;
+    bool looks = is(&t[first], "show") || is(&t[first], "describe") || is(&t[first], "desc") || is(&t[first], "pragma") || sets_one || is(&t[first], "explain");
+    bool joined = false, moved = false, renames = false;
     for (size_t i = 1, deep = 0; i < n && !why; i++) {
         if (sign(&t[i], '(')) deep++;
         else if (sign(&t[i], ')')) { if (deep) deep--; }
         else if (any(&t[i], sets) && !sign(&t[i - 1], '*') && !sign(&t[i - 1], '.')) joined = true;
-        if (is(&t[i], "select")) selects = true;
         if (any(&t[i], moves)) moved = true;
+        // A column of SQL Server that is worked out from others.
+        if (engine == 't' && is(&t[i], "as") && sign(&t[i + 1], '(')) moved = true;
+        if (engine == 't' && tells_here(t, i)) why = SHOW_FIRST;
+        if (engine == 't' && is(&t[i], "sp_rename")) renames = true;
         // MySQL says there what a statement became, with values that it already looked up.
         if (engine == 'm' && looks && is(&t[i], "warnings")) why = SHOW_FIRST;
         if (is(&t[i], "natural")) why = SHOW_FIRST;
@@ -315,12 +368,14 @@ const char *gives_away(const char *own, const char *sql, char engine) {
         if (sign(one, '(')) { opened[++deep] = i; continue; }
         if (sign(one, ')')) { if (deep) deep--; continue; }
         // `(select …)` alone in parentheses is no deeper.
-        bool top = deep < first;
+        bool top = deep <= opens;
         const Token *call = deep && opened[deep] > 1 ? &t[opened[deep] - 1] : &t[0];
 
         if (sign(one, '*')) {
             const Token *before = &t[i - 1];
-            bool all = any(before, starts) || sign(before, '.') || (sign(before, ',') && place[i] == LIST) || (sign(before, '(') && sign(next, ')'));
+            // SQL Server has the number of rows between SELECT and the star. Nothing is ever multiplied with what comes here.
+            bool alone = engine == 't' && (next->n == 0 || (next->kind == SIGN && strchr(",;)", *next->p)) || is(next, "from") || is(next, "into"));
+            bool all = alone || any(before, starts) || sign(before, '.') || (sign(before, ',') && place[i] == LIST) || (sign(before, '(') && sign(next, ')'));
             if (!all) continue;
             if (sign(before, '(') && is(call, "count")) continue;
             bool ends = next->n == 0 || sign(next, ',') || sign(next, ';') || sign(next, ')') || is(next, "from") || is(next, "except") || is(next, "exclude");
@@ -330,9 +385,10 @@ const char *gives_away(const char *own, const char *sql, char engine) {
         if (one->kind == TEXT) {
             // A key in JSON.
             const Token *before = &t[i - 1];
-            bool json = false;
+            static const char *const asks[] = { "value", "query", "exist", "nodes", "modify", NULL };
+            bool json = false, xml = engine == 't' && (renames || any(call, asks));
             for (size_t k = 0; is_name(call) && k + 4 <= call->n; k++) if (strncasecmp(call->p + k, "json", 4) == 0) json = true;
-            if ((sign(before, '>') || sign(before, '[') || sign(before, '?') || json || (one->n && *one->p == '$')) && hidden_path(own, one)) why = SHOW_FIRST;
+            if ((sign(before, '>') || sign(before, '[') || sign(before, '?') || json || xml || (one->n && *one->p == '$')) && hidden_path(own, one, engine)) why = SHOW_FIRST;
             continue;
         }
         if (!is_name(one)) continue;
@@ -350,7 +406,9 @@ const char *gives_away(const char *own, const char *sql, char engine) {
         if (engine == 'p' && from == i && place[i] != FROM && !sign(next, '.') && !sign(next, '(') && !is(before, "as") && !queried && !(updates && place[i] == SET))
             for (size_t k = 0; k < row_count; k++)
                 if (rows[k] != i && t[rows[k]].n == one->n && strncasecmp(t[rows[k]].p, one->p, one->n) == 0) why = SHOW_FIRST;
-        if (why || sign(next, '.') || !hidden_name(own, one->p, one->n)) continue;
+        if (why || sign(next, '.') || !hidden_here(own, one->p, one->n, engine)) continue;
+        // What the answer calls it could then not be told from any other column.
+        if (!hidden_name(own, one->p, one->n)) { why = SHOW_FIRST; continue; }
         // The name of a table, or of a column that is only named.
         if (looks || is(before, "as")) continue;
         if (makes || alters) { if (selects || moved) why = SHOW_FIRST; continue; }

@@ -42,7 +42,7 @@ typedef struct {
     // What it asks somebody with a Windows account, and whether it takes an access token.
     Buf asks;
     bool takes_token, asks_more;
-    int64_t attention_until;
+    int64_t attention_until, login_until;
     // What came out of the encryption and nobody took yet, so that a number of four bytes does not go through it alone.
     size_t at, had;
     uint8_t inbox[16384];
@@ -236,8 +236,11 @@ static bool attention(SqlServer *c) {
 static bool take_bytes(void *arg, void *out, size_t len) {
     SqlServer *c = arg;
     char *p = out;
-    int64_t login_until = c->ready ? 0 : millis() + IO_TIMEOUT;
+    // Signing in has one time for all of it, however little the server sends at once.
+    int64_t login_until = c->ready ? 0 : c->login_until;
     short wants = POLLIN;
+    // A server that never ends its answer cannot put off the end of the wait either.
+    if ((c->attended || !c->ready) && millis() > (c->attended ? c->attention_until : login_until)) return false;
     while (len) {
         size_t here = c->had - c->at;
         if (here) {
@@ -598,6 +601,9 @@ static bool sign_in(Session *s, SqlServer *c, Result *r, const char *pin) {
     }
     char *host = wire_host(s), *port = wire_port(s, "1433"), *db = wire_setting(s->target, "dbname", ""), why[900];
     Buf login = { 0 }, proof = { 0 };
+    c->login_until = millis() + 2 * IO_TIMEOUT;
+    // It never moves, so that no piece of a password stays behind.
+    tds_reserve(&login, 8192 + 2 * strlen(password));
     bool windows = kind == SIGN_WINDOWS || kind == SIGN_TICKET, ok = true;
     Proof *person = windows ? proof_new(kind, host, port, user, password) : NULL;
     if (kind == SIGN_LOGIN && !*user) ok = failure(r, BQL_ERROR, "password", "Enter the SQL Server login. Without a user and a password it signs in with the Kerberos ticket of this computer.");
@@ -925,9 +931,8 @@ static bool lock_timeout(const char *sql) {
 static bool permitted(const Session *s, const Request *q, const Statement *st, Result *r) {
     if (!(q->flags & BQL_READ_ONLY) || (s->starting && lock_timeout(st->sql))) return true;
     const char *rest;
-    // Nothing runs when only the plan is asked for.
-    if (wish(st->sql, &rest) == PLANS) return true;
     const char *why = NULL;
+    if (wish(st->sql, &rest) == PLANS) return !(why = tsql_refuses(rest, true, false)) || failure(r, BQL_ERROR, "reading", why);
     if (q->flags & BQL_OURS) {
         // What BloodQL asks for itself may be several questions, and each of them has to be one that only reads.
         Piece one;
@@ -935,13 +940,13 @@ static bool permitted(const Session *s, const Request *q, const Statement *st, R
             if (one.kind != ';') continue;
             char *part = strndup(from, (size_t)(one.from - from));
             if (!part) abort();
-            why = reaches_out(part, 't', false, false);
+            why = tsql_refuses(part, false, true);
             free(part);
             from = rest = at;
         }
         if (why || !*over_space(rest, 't')) return !why || failure(r, BQL_ERROR, "reading", why);
     }
-    why = reaches_out(rest, 't', false, false);
+    why = tsql_refuses(rest, false, q->flags & BQL_OURS);
     return !why || failure(r, BQL_ERROR, "reading", why);
 }
 
@@ -1044,8 +1049,20 @@ static bool stays_inside(const char **at) {
 bool sqlserver_managed_sql(const char *sql) {
     static const char *const boundaries[] = { "commit", "rollback", "save", "implicit_transactions", NULL };
     static const char *const rights[] = { "grant", "deny", "revoke", "for", NULL };
+    // Whatever else comes first is the name of a procedure, which runs without EXEC there.
+    static const char *const starts[] = { "add", "alter", "backup", "begin", "break", "bulk", "checkpoint", "close", "continue", "create", "dbcc", "deallocate",
+        "declare", "delete", "deny", "disable", "drop", "enable", "end", "exec", "execute", "fetch", "get", "goto", "grant", "if", "insert", "kill", "merge",
+        "move", "open", "print", "raiserror", "readtext", "receive", "reconfigure", "restore", "return", "revert", "revoke", "select", "send", "set",
+        "setuser", "shutdown", "throw", "truncate", "update", "updatetext", "use", "waitfor", "while", "with", "writetext", NULL };
     if (makes_module(sql)) return true;
     Piece one, before = { .from = "", .kind = ';' };
+    const char *at = sql;
+    while (tsql_next(&at, &one) && one.kind == ';') sql = at;
+    if (one.kind == 'n' || (one.kind == 'w' && !named(one.from, one.len, starts) && !named(one.from, one.len, boundaries))) {
+        // The name of a place to go to has a colon behind it.
+        Piece then;
+        if (!(tsql_next(&at, &then) && then.kind == ':') && !stays_inside(&sql)) return false;
+    }
     while (tsql_next(&sql, &one)) {
         if (one.kind == '?' || piece_in(&one, boundaries)) return false;
         if (piece_is(&before, "begin") && begins_work(&one)) return false;

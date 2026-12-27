@@ -97,6 +97,7 @@ bool sqlserver_rows(Session *s, const void *data, size_t len, bool last, Result 
 void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n);
 int sqlserver_form(const Target *t);
 bool sqlserver_managed_sql(const char *sql);
+bool sqlserver_fits(const Target *t, const char *p, size_t n);
 
 // The file that a request tells about, with how it is written.
 Source *source_from(const Statement *st);

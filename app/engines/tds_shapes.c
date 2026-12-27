@@ -66,6 +66,10 @@ typedef struct {
     uint8_t version;
     bool round;
     Buf *out;
+    // Where the figures of each shape end, and how far the segments of curves were read.
+    uint32_t *ends, figure, segment;
+    // A few bytes could name the same points again and again, so the text may not grow without an end.
+    size_t most;
 } Shape;
 
 static const uint8_t *piece(Shape *s, uint64_t count, size_t size) {
@@ -123,6 +127,7 @@ static double server_real(const char *d, int scale) {
 
 // Whether fifteen digits are enough for the server.
 static bool is_short(double v) {
+    if (!isfinite(v)) return true;
     char text[40], digits[16];
     snprintf(text, sizeof text, "%.14e", fabs(v));
     digits[0] = text[0];
@@ -168,7 +173,7 @@ static void spot(Shape *s, uint32_t i) {
 }
 
 static bool spots(Shape *s, uint32_t from, uint32_t to) {
-    if (from > to || to > s->npoints) return false;
+    if (from > to || to > s->npoints || s->out->len > s->most) return false;
     say(s, "(");
     for (uint32_t i = from; i < to; i++) { if (i > from) say(s, ", "); spot(s, i); }
     say(s, ")");
@@ -181,17 +186,26 @@ static int32_t parent_of(const Shape *s, uint32_t shape) { return (int32_t)tds_l
 static int32_t figure_of(const Shape *s, uint32_t shape) { return (int32_t)tds_le(s->shapes + (size_t)shape * 9 + 4, 4); }
 
 // Where the figures of a shape end, which is where those of the next one begin.
-static uint32_t past_figures(const Shape *s, uint32_t shape) {
-    for (uint32_t i = shape + 1; i < s->nshapes; i++) if (figure_of(s, i) >= 0) return (uint32_t)figure_of(s, i);
-    return s->nfigures;
+static void find_ends(Shape *s) {
+    s->ends = malloc((size_t)s->nshapes * sizeof *s->ends);
+    if (!s->ends) abort();
+    uint32_t end = s->nfigures;
+    for (uint32_t i = s->nshapes; i--;) {
+        s->ends[i] = end;
+        if (figure_of(s, i) >= 0) end = (uint32_t)figure_of(s, i);
+    }
 }
 
 // The segments of one curve that is made of lines and arcs. Neighbours of a kind share a bracket.
 static bool compound(Shape *s, uint32_t figure) {
-    uint32_t at = 0, from = first_point(s, figure), to = first_point(s, figure + 1);
-    // Every curve of this kind before it has used up some of the segments.
-    for (uint32_t f = 0; f < figure; f++) {
+    uint32_t from = first_point(s, figure), to = first_point(s, figure + 1);
+    // Every curve of this kind before it has used up some of the segments. They come in their order.
+    if (figure < s->figure || figure >= s->nfigures) return false;
+    uint32_t at = s->segment;
+    for (; s->figure < figure; s->figure++) {
+        uint32_t f = s->figure;
         if (s->figures[(size_t)f * 5] != 3) continue;
+        if (first_point(s, f) > first_point(s, f + 1)) return false;
         uint32_t left = first_point(s, f + 1) - first_point(s, f);
         for (left = left ? left - 1 : 0; left && at < s->nsegments; at++) {
             uint32_t step = s->segments[at] & 1 ? 2 : 1;
@@ -199,6 +213,7 @@ static bool compound(Shape *s, uint32_t figure) {
             left -= step;
         }
     }
+    s->segment = at;
     say(s, "COMPOUNDCURVE (");
     for (bool first = true; from + 1 < to; first = false) {
         if (at >= s->nsegments) return false;
@@ -218,11 +233,11 @@ static bool shape_text(Shape *s, uint32_t *at, bool named, int deep) {
     static const char *const names[] = { [POINT] = "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION", "CIRCULARSTRING", "COMPOUNDCURVE", "CURVEPOLYGON", "FULLGLOBE" };
     uint32_t me = (*at)++;
     uint8_t kind = kind_of(s, me);
-    if (kind < POINT || kind > GLOBE || deep > 64) return false;
+    if (kind < POINT || kind > GLOBE || deep > 64 || s->out->len > s->most) return false;
     if (kind == GLOBE) { say(s, "FULLGLOBE"); return true; }
     bool holds = kind >= POINTS && kind <= MANY;
     int32_t figure = figure_of(s, me);
-    uint32_t end = past_figures(s, me);
+    uint32_t end = s->ends[me];
     bool empty = holds ? !(*at < s->nshapes && parent_of(s, *at) == (int32_t)me) : figure < 0 || (uint32_t)figure >= end;
     if (kind == COMPOUND && !empty) return end <= s->nfigures && compound(s, (uint32_t)figure);
     if (named) { say(s, names[kind]); say(s, " "); }
@@ -254,7 +269,7 @@ static bool drawn(bool round, const uint8_t *p, size_t n, Buf *out) {
     if (n < 6) return false;
     int32_t place = (int32_t)tds_le(p, 4);
     if (place == -1) return false;
-    Shape s = { .p = p + 6, .left = n - 6, .version = p[4], .round = round, .out = out };
+    Shape s = { .p = p + 6, .left = n - 6, .version = p[4], .round = round, .out = out, .most = out->len + n * 16 + 4096 };
     uint8_t has = p[5];
     if (s.version != 1 && s.version != 2) return false;
     // The server leaves out in which system the numbers are. The usual one needs no word.
@@ -273,7 +288,10 @@ static bool drawn(bool round, const uint8_t *p, size_t n, Buf *out) {
     if (!number(&s, &s.nshapes) || !(s.shapes = piece(&s, s.nshapes, 9)) || !s.nshapes) return false;
     if (s.version == 2 && s.left) if (!number(&s, &s.nsegments) || !(s.segments = piece(&s, s.nsegments, 1))) return false;
     uint32_t at = 0;
-    return shape_text(&s, &at, true, 0) && at == s.nshapes;
+    find_ends(&s);
+    bool good = shape_text(&s, &at, true, 0) && at == s.nshapes;
+    free(s.ends);
+    return good;
 }
 
 bool tds_shape(TdsShape shape, const uint8_t *p, size_t n, Buf *text) {

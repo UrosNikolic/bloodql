@@ -141,6 +141,15 @@ static void exact(Buf *out, const char *p, size_t n, int scale) {
     for (int i = 0; i < 16; i++) to[2 + i] = (uint8_t)(v >> (8 * i));
 }
 
+// Whether a value has the room that its form gives it, two bytes for its length and 8,000 for itself.
+bool sqlserver_fits(const Target *t, const char *p, size_t n) {
+    if (t->form == BYTES) return n <= 8000;
+    if (t->form != SHORT || n <= 4000) return true;
+    size_t units = 0;
+    for (size_t i = 0; i < n; i++) units += ((uint8_t)p[i] & 0xC0) != 0x80 ? (uint8_t)p[i] >= 0xF0 ? 2 : 1 : 0;
+    return units <= 4000;
+}
+
 static unsigned part(const char *p, int n) {
     unsigned v = 0;
     while (n--) v = v * 10 + (unsigned)(*p++ - '0');
@@ -324,7 +333,7 @@ static bool look(Session *s, Load *l, Result *r) {
         known++;
     }
     // Only when all of them are at hand.
-    if (known != own->keys || own->waits) own->keys = 0;
+    if (known != own->keys || own->keys > MOST_KEYS || own->waits) own->keys = 0;
     if (!ok) result_fail(r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "SQL Server did not describe this table.");
     result_drop(said);
     return ok;

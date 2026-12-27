@@ -6,6 +6,7 @@
 
 - It signs in, and the server gets a proof and never the password or its length.
 - A wrong password is refused in the words of the server.
+- What the server says about whom the proof is for is left out of it, so nobody in between can use it somewhere else.
 - A broken question ends the sign-in with a sentence that says so.
 
 **Checked by.** `tools/signs_in.py`, whose server works out the proof with code of its own and then hands over to a real SQL Server. It also compares the proof with the values that Microsoft publishes, and gives it half a million broken questions

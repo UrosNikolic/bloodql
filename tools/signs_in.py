@@ -54,7 +54,7 @@ class Windows:
         assert first[:12] == b"NTLMSSP\0\1\0\0\0", first[:12]
         self.first, self.asked = first, os.urandom(8)
         pairs = b"".join(struct.pack("<HH", kind, len(value)) + value for kind, value in
-                         [(2, wide(self.domain)), (1, wide("DB"))] + ([(7, struct.pack("<Q", 133_000_000_000_000_000))] if self.signs else [])) + bytes(4)
+                         [(9, wide("cifs/elsewhere")), (10, b"L" * 16), (2, wide(self.domain)), (1, wide("DB"))] + ([(7, struct.pack("<Q", 133_000_000_000_000_000))] if self.signs else [])) + bytes(4)
         name = wide(self.domain)
         self.said = b"NTLMSSP\0" + struct.pack("<IHHII", 2, len(name), len(name), 56, 0x22898205) + self.asked + bytes(8) + struct.pack("<HHI", len(pairs), len(pairs), 56 + len(name)) + bytes(8) + name + pairs
         return self.said, None
@@ -64,7 +64,9 @@ class Windows:
         user, domain, proof = part(36).decode("utf-16-le"), part(28).decode("utf-16-le"), part(20)
         key = lambda secret, data: hmac.new(secret, data, hashlib.md5).digest()
         owner = key(md4(wide(self.password)), wide(user.upper() + domain))
-        good = user == self.user and domain == self.domain and proof[:16] == key(owner, self.asked + proof[16:])
+        # Which server this is for is not for the server to say, or somebody between could use the proof somewhere else.
+        good = wide("cifs/elsewhere") not in answer and b"L" * 16 not in answer
+        good = good and user == self.user and domain == self.domain and proof[:16] == key(owner, self.asked + proof[16:])
         if good and self.signs:
             good = answer[72:88] == key(key(owner, proof[:16]), self.first + self.said + answer[:72] + bytes(16) + answer[88:])
         return None, f"{domain}\\{user}" if good else None
@@ -222,6 +224,15 @@ class Door:
                         self.wrong.append(f"a packet of kind {head[0]}")
                     back, who = keeper.go_on(exactly(guest, struct.unpack(">H", head[2:4])[0] - 8))
             self.seen.append(who)
+            if who == "drips":
+                # A little at a time, and never the end of it.
+                began = time.monotonic()
+                try:
+                    while time.monotonic() - began < 60:
+                        guest.send(struct.pack(">BBHHBB", 4, 0, 25, 0, 1, 0) + b"\xab" + struct.pack("<HIBBHBBI", 14, 1, 1, 0, 0, 0, 0, 1))
+                        time.sleep(0.3)
+                finally:
+                    self.lasted = time.monotonic() - began
             if not who:
                 text, name = wide("Login failed for this account."), wide("DB")
                 body = struct.pack("<IBBH", 18456, 1, 14, len(text) // 2) + text + bytes([2]) + name + b"\0" + struct.pack("<I", 1)
@@ -290,6 +301,17 @@ def windows():
         if good or ("could not read" not in words and "Login failed" not in words):
             wrong.append((name, words))
     check("MSSQL-47", "a server that asks in a broken way gets no answer that breaks anything", not wrong, wrong)
+
+
+def drips():
+    class Drips(Windows):
+        def go_on(self, answer):
+            return None, "drips"
+    door = Door("ms22", lambda: Drips("CORP", "ana", "Lab-only-3"))
+    began = time.monotonic()
+    good, words = said(door.port, "CORP\\ana", "Lab-only-3")
+    took = time.monotonic() - began
+    check("MSSQL-57", "a server that never comes to an end while signing in is left after a while", not good and 15 < took < 28, f"{took:.1f} s {words}")
 
 
 def token():
@@ -398,9 +420,12 @@ int main(void) {
 
 def main():
     published()
+    waits = threading.Thread(target=drips)
+    waits.start()
     windows()
     token()
     tickets()
+    waits.join()
     return 1 if files.failed else 0
 
 

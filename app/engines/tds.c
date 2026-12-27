@@ -79,7 +79,8 @@ bool tds_packet(TdsPackets *p) {
 }
 
 bool tds_available(TdsPackets *p) {
-    while (!p->left && !p->end && !p->bad) tds_packet(p);
+    // No server sends one packet with nothing in it after another.
+    for (int empty = 0; !p->left && !p->end && !p->bad; empty++) if (empty < 64) tds_packet(p); else p->bad = true;
     return !p->bad && p->left != 0;
 }
 
@@ -125,7 +126,10 @@ bool tds_send(TdsWrite write, void *arg, size_t packet_size, uint8_t type, const
     TdsStream one;
     one.held = 0;
     one.sent = 0;
-    return tds_more(&one, write, arg, packet_size, type, data, len, true);
+    bool sent = tds_more(&one, write, arg, packet_size, type, data, len, true);
+    // A password was in it.
+    if (type == TDS_LOGIN || type == TDS_PROOF) for (volatile uint8_t *p = one.packet, *end = p + sizeof one.packet; p < end; p++) *p = 0;
+    return sent;
 }
 
 bool tds_utf16(Buf *out, const char *text) {

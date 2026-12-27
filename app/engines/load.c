@@ -200,6 +200,41 @@ static size_t to_utc(const char *text, char *out) {
     return (size_t)k;
 }
 
+// Writes a number such as 1.5e20 with all of its digits, or gives 0 when there is no room for them.
+static size_t in_digits(char *text, size_t n, size_t room) {
+    char digits[128], out[128];
+    size_t count = 0, at = 0, i = *text == '-';
+    long point = 0;
+    bool behind = false;
+    for (; i < n && (text[i] | 32) != 'e'; i++) {
+        if (text[i] == '.') { behind = true; continue; }
+        if (!isdigit((unsigned char)text[i]) || count == sizeof digits) return 0;
+        digits[count++] = text[i];
+        point += !behind;
+    }
+    long power = 0;
+    bool less = i + 1 < n && text[i + 1] == '-';
+    for (i += 1 + (i + 1 < n && (text[i + 1] == '-' || text[i + 1] == '+')); i < n; i++) if (power < 100000) power = power * 10 + (text[i] - '0');
+    // Zeros around the number are not its digits.
+    size_t from = 0;
+    while (from < count && digits[from] == '0') { from++; point--; }
+    while (count > from && digits[count - 1] == '0') count--;
+    if (from == count) { *text = '0'; return 1; }
+    point += less ? -power : power;
+    if (point > 50 || point < -50 || count - from > 50) return 0;
+    if (*text == '-') out[at++] = '-';
+    if (point <= 0) out[at++] = '0';
+    for (long k = 0; k < point; k++) out[at++] = from < count ? digits[from++] : '0';
+    if (from < count) {
+        out[at++] = '.';
+        for (; point < 0; point++) out[at++] = '0';
+        while (from < count) out[at++] = digits[from++];
+    }
+    if (at >= room) return 0;
+    memcpy(text, out, at);
+    return at;
+}
+
 // Writes one value down for the server, or says why it does not fit.
 static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, char *why, size_t room) {
     Source *s = l->src;
@@ -222,6 +257,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
     switch (t->kind) {
         case KIND_WHOLE: case KIND_EXACT: case KIND_REAL: {
             if (n > 100) {
+                if (l->engine == 't' && t->digits && plain_number(p, n)) { snprintf(why, room, "This number has more digits than %s.", t->type); return why; }
                 if (t->kind == KIND_EXACT && plain_number(p, n)) { put(l, at, AS_NUMBER, p, n); return NULL; }
                 return "This is not a number.";
             }
@@ -244,7 +280,9 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             }
             if (t->kind == KIND_REAL) { put(l, at, AS_NUMBER, small, k); return NULL; }
             const char *power = memchr(small, 'e', k) ? memchr(small, 'e', k) : memchr(small, 'E', k);
-            if (power) {
+            if (power && l->engine == 't' && t->kind == KIND_EXACT) {
+                if (!(k = in_digits(small, k, sizeof small))) { snprintf(why, room, "This number does not fit %s.", t->type); return why; }
+            } else if (power) {
                 // A power of ten is written out, as far as the digits are exact.
                 small[k] = 0;
                 double v = strtod(small, NULL);
@@ -349,6 +387,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
                 n = l->space.len;
             }
             if (t->length && n > t->length) { snprintf(why, room, "This has %zu bytes, and the column keeps %llu.", n, (unsigned long long)t->length); return why; }
+            if (l->engine == 't' && !sqlserver_fits(t, p, n)) return "This is too long for the column.";
             put(l, at, AS_BYTES, p, n);
             return NULL;
         }
@@ -383,6 +422,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
         if (k > t->length && !t->in_bytes) { size_t e = n; while (e && p[e - 1] == ' ' && k > t->length) { e--; k--; } }
         if (k > t->length) { snprintf(why, room, "This has %llu %s, and the column keeps %llu.", (unsigned long long)k, t->in_bytes ? "bytes" : "letters", (unsigned long long)t->length); return why; }
     }
+    if (l->engine == 't' && !sqlserver_fits(t, p, n)) return "This is too long for the column.";
     put(l, at, AS_TEXT, p, n);
     return NULL;
 }
@@ -595,7 +635,7 @@ static void understand_type(Load *l, Target *t) {
     const char *comma = open ? strchr(open, ',') : NULL;
     if (l->engine != 's') {
         if (t->kind == KIND_TEXT && open) {
-            if (!strncasecmp(type, "varchar", 7) || !strncasecmp(type, "char", 4) || !strncasecmp(type, "nvarchar", 8)) t->length = a;
+            if (!strncasecmp(type, "varchar", 7) || !strncasecmp(type, "char", 4) || !strncasecmp(type, "nvarchar", 8) || !strncasecmp(type, "nchar", 5)) t->length = a;
             if (!strncasecmp(type, "FixedString", 11)) { t->length = a; t->in_bytes = true; }
         }
         if (t->kind == KIND_BYTES && open) t->length = a;

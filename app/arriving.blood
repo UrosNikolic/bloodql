@@ -7,6 +7,8 @@ pub struct Listed { pub name: str, pub folder: bool, pub size: str = "", pub whe
 pub struct Bring {
     /// The file is opened as a diagram, and nothing goes into the database.
     plan: bool = false
+    /// The file goes into the storage of Convex as it is, whatever it holds.
+    keep: bool = false
     /// What stands in the field, and the folder whose content is listed.
     path: str
     folder: str = ""
@@ -78,7 +80,7 @@ pub struct Load {
 }
 
 @derive(Copy, Eq)
-pub enum BringStep { Open, Into(u64), Pick(u64), Move(i64), Wheel(f32), Enter, Up, Back, Column(u64), Kind(u64, u64), To(u64, Option<u64>), Apart(u64), Bare(bool), Comma(bool), Sheet(u64), Key(Option<u64>), There(u64), Unique(u64), Go, Focus, Show(u64), Misfits(u64), SaveMisfits, Without(u64), Copy(u64), Database(u64), Visit(u64) }
+pub enum BringStep { Open, Keep, Into(u64), Pick(u64), Move(i64), Wheel(f32), Enter, Up, Back, Column(u64), Kind(u64, u64), To(u64, Option<u64>), Apart(u64), Bare(bool), Comma(bool), Sheet(u64), Key(Option<u64>), There(u64), Unique(u64), Go, Focus, Show(u64), Misfits(u64), SaveMisfits, Without(u64), Copy(u64), Database(u64), Visit(u64) }
 
 /// The files that can be read, by their ending.
 const READS: [str; 11] = [".csv", ".tsv", ".tab", ".txt", ".json", ".jsonl", ".ndjson", ".xlsx", ".parquet", ".sql", ".dbml"]
@@ -101,7 +103,7 @@ pub fn can_read(name: str) -> bool {
 
 /// The files of a folder that can be read, the newest first, and then the folders in it.
 /// The files of a folder that can be imported, or those that can be a backup of one kind of database.
-fn list_folder(folder: str, backup: Option<bloodql.db.Kind>, plans: bool = false) -> Vec<Listed> needs { std.sys.Fs } {
+fn list_folder(folder: str, backup: Option<bloodql.db.Kind>, plans: bool = false, all_files: bool = false) -> Vec<Listed> needs { std.sys.Fs } {
     let files: Vec<Listed> = []
     let folders: Vec<Listed> = []
     let all = std.sys.Fs.list(if folder == "" { "/" } else { folder.clone() }) catch { _ => return [] }
@@ -109,7 +111,7 @@ fn list_folder(folder: str, backup: Option<bloodql.db.Kind>, plans: bool = false
     for e in all {
         if std.text.starts_with(e.name, ".") { continue }
         if e.kind == .Dir { folders.push(Listed { name: e.name.clone(), folder: true }); continue }
-        let known = match backup { .Some(kind) => can_return(kind, e.name), .None => if plans { is_plan(e.name) } else { can_read(e.name) } }
+        let known = all_files || match backup { .Some(kind) => can_return(kind, e.name), .None => if plans { is_plan(e.name) } else { can_read(e.name) } }
         // A link can lead to a folder, and only a look at it says so.
         if !known && e.kind == .File { continue }
         let is = std.sys.Fs.stat("$folder/${e.name}") catch { _ => continue }
@@ -184,6 +186,14 @@ fn draft_ask(mut s: State) needs { std.sys.Fs } {
     s.bring = .Some(Bring { path: "${short_path(folder, s.home)}/", folder: folder.clone(), listed: list_folder(folder, .None, true), plan: true })
 }
 
+/// Asks for a file that goes into the storage.
+fn keep_open(mut s: State) needs { std.sys.Fs } {
+    if !can_bring(s) { tell(mut s, if s.current is .Some(c) { if c.access == .ReadOnly { "${c.name} is set to never change anything" } else { "Wait until the tables are here" } } else { "Connect to a database first" }); return }
+    let folder = if s.prefs.import_folder != "" && (std.sys.Fs.exists(s.prefs.import_folder) catch { _ => false }) { s.prefs.import_folder.clone() } else if std.sys.Fs.exists(s.saves) catch { _ => false } { s.saves.clone() } else { s.home.clone() }
+    s.pop = .None
+    s.bring = .Some(Bring { path: "${short_path(folder, s.home)}/", folder: folder.clone(), listed: list_folder(folder, .None, false, true), keep: true })
+}
+
 /// Lists another folder once the path leads there.
 /// A path that was pasted can come as a link or in quotes. Anything else stays as it is typed, spaces too.
 fn pasted_path(text: str) -> str {
@@ -208,7 +218,7 @@ fn bring_path(mut s: State, text: str) needs { std.sys.Fs } {
     let folder = cut_path(whole_path(s, b.path)).0
     // A server lists its own backups, and there are no folders to go through.
     let kind: Option<bloodql.db.Kind> = match b.back { .Some(r) => .Some(r.c.kind), .None => .None }
-    if folder != b.folder && !(match kind { .Some(k) => bloodql.backup.on_server(k), .None => false }) { b.listed = list_folder(folder, kind, b.plan); b.folder = move folder }
+    if folder != b.folder && !(match kind { .Some(k) => bloodql.backup.on_server(k), .None => false }) { b.listed = list_folder(folder, kind, b.plan, b.keep); b.folder = move folder }
     s.bring = .Some(move b)
 }
 
@@ -235,7 +245,9 @@ priv fn bring_pick(mut s: State, name: str, folder: bool) needs { bloodql.db.Eng
     let path = "${b.folder}/$name"
     if b.back is .Some(_) && (!folder || (std.sys.Fs.exists("$path/toc.dat") catch { _ => false })) { bring_path(mut s, short_path(path, s.home)); back_look(mut s, path); return }
     if folder { bring_path(mut s, "${short_path(path, s.home)}/"); return }
+    let keeps = b.keep
     bring_path(mut s, short_path(path, s.home))
+    if keeps { return }
     bring_look(mut s, bloodql.intake.How { path: move path })
 }
 
@@ -381,6 +393,7 @@ priv fn look_again(mut s: State, change: |mut bloodql.intake.How| -> ()) needs {
 fn bring_step(mut s: State, step: BringStep, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     match step {
         .Open => { bring_open(mut s, .None); c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
+        .Keep => { keep_open(mut s); c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
         .Into(i) => { bring_open(mut s, .Some(i)); c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
         .Focus => { if s.bring is .Some(b) { if b.look is .None && (match b.back { .Some(r) => r.inside is .None, .None => true }) { c.focus(ui.key("root").child("bring-place").child("bring").child("file").child("path").child("box").child("text")) } } }
         .Pick(i) => { if s.bring is .Some(b) { let now = listed_now(s, b); if i < now.len() { let one = now[i].clone(); bring_pick(mut s, one.name, one.folder) } }; c.after(std.time.Duration { ns: 0 }, .Bring(.Focus)) }
@@ -537,9 +550,15 @@ priv fn start_load(mut s: State, move w: Load, skip: bool) -> str needs { bloodq
     ""
 }
 
-fn bring_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+fn bring_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     let .Some(old) = s.bring else { return }
     if old.copy is .Some(_) { copy_go(mut s); return }
+    if old.keep {
+        let path = whole_path(s, old.path)
+        let why = if cut_path(path).1 == "" { "Choose a file first." } else { add_parcel(mut s, path) }
+        if why == "" { s.prefs.import_folder = cut_path(path).0.clone(); s.bring = .None } else { change_bring(mut s) { mut b => b.problem = why.clone() } }
+        return
+    }
     let .Some(l) = old.look else { return }
     let .Some(c) = s.current else { return }
     if old.wants != 0 || old.wants_fields != 0 { return }

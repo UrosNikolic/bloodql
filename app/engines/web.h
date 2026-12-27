@@ -32,6 +32,8 @@ typedef struct {
     FILE *from;
     uint64_t size;
     const char *type;
+    // Hears how much of that file is sent.
+    _Atomic uint64_t *sent;
 } Web;
 
 void web_push(Buf *b, const char *data, size_t len);

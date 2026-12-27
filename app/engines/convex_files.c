@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/evp.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,29 @@ static bool say(Result *r, const char *what, const char *path) {
     return false;
 }
 
+// What is not finished when the program ends is taken away then, since nobody would know what it is.
+static char *halves[32];
+static pthread_mutex_t halves_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void sweep(void) {
+    if (pthread_mutex_trylock(&halves_lock)) return;
+    for (size_t i = 0; i < 32; i++) if (halves[i]) unlink(halves[i]);
+    pthread_mutex_unlock(&halves_lock);
+}
+
+static void half(const char *path, bool there) {
+    static bool asked;
+    pthread_mutex_lock(&halves_lock);
+    if (!asked) asked = !atexit(sweep);
+    for (size_t i = 0; i < 32; i++) {
+        if (there ? halves[i] != NULL : !halves[i] || strcmp(halves[i], path)) continue;
+        free(halves[i]);
+        halves[i] = there ? copy_text(path) : NULL;
+        break;
+    }
+    pthread_mutex_unlock(&halves_lock);
+}
+
 // A path from the text of a statement. `~/` is the home of this person.
 static char *path_of(Json args, const char *name, Result *r) {
     char *path = json_string(json_get(args, name));
@@ -62,8 +86,18 @@ static bool save(Convex *c, const char *address, char *to, const char *name, con
     struct stat is;
     Buf path = { 0 }, part = { 0 };
     buf_say(&path, to);
-    if (!stat(to, &is) && S_ISDIR(is.st_mode)) convex_say(&path, "%s%s.%s", to[strlen(to) - 1] == '/' ? "" : "/", name, end);
-    buf_add(&path, "", 1);
+    if (!stat(to, &is) && S_ISDIR(is.st_mode)) {
+        // In a folder the name is ours, so a second copy gets a number.
+        size_t bare = path.len;
+        for (unsigned n = 1; n < 1000; n++) {
+            path.len = bare;
+            convex_say(&path, "%s%s", to[strlen(to) - 1] == '/' ? "" : "/", name);
+            if (n > 1) convex_say(&path, " (%u)", n);
+            convex_say(&path, ".%s", end);
+            buf_add(&path, "", 1);
+            if (lstat(path.data, &is)) break;
+        }
+    } else buf_add(&path, "", 1);
     convex_say(&part, "%s.part", path.data);
     buf_add(&part, "", 1);
     if (!lstat(path.data, &is)) { say(r, "%s is there already, and BloodQL never writes over a file.", path.data); free(path.data); free(part.data); return false; }
@@ -78,6 +112,8 @@ static bool save(Convex *c, const char *address, char *to, const char *name, con
         free(why.data); free(path.data); free(part.data);
         return false;
     }
+    half(part.data, true);
+    c->session->seen_rows = c->session->seen_bytes = 0;
     Service *v = &c->service;
     EVP_MD_CTX *md = EVP_MD_CTX_new();
     EVP_DigestInit_ex(md, EVP_sha256(), NULL);
@@ -104,6 +140,7 @@ static bool save(Convex *c, const char *address, char *to, const char *name, con
         else if (rename(part.data, path.data)) ok = say(r, "%s could not get its name.", path.data);
     }
     unlink(part.data);
+    half(part.data, false);
     if (ok) {
         reply->len = 0;
         buf_say(reply, "{\"file\":");
@@ -165,9 +202,12 @@ static bool add_file(Convex *c, Json args, Buf *reply, Result *r) {
         web->from = from;
         web->size = (uint64_t)is.st_size;
         web->type = type ? type : type_by(path);
+        web->sent = &c->session->seen_bytes;
+        c->session->seen_bytes = 0;
         ok = address ? convex_send(c, address, "", false, reply, r) : service_fail(r, BQL_ERROR, "", "Convex gave no address for this file.");
         web->from = NULL;
         web->type = NULL;
+        web->sent = NULL;
     }
     if (from) fclose(from);
     if (ok) {

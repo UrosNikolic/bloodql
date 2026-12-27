@@ -153,6 +153,7 @@ bool service_ask(Session *s, Service *v, const char *more, const char *body, boo
             if (fwrite(piece, 1, n, v->into) != n) { service_disconnect(s, v); ok = service_fail(r, BQL_ERROR, "", "The file could not be written to the end. Is the disk full?"); }
             EVP_DigestUpdate(v->sum, piece, n);
             v->poured += n;
+            s->seen_bytes = v->poured;
             continue;
         }
         if (reply->len + n > (size_t)v->about->most << 20) {

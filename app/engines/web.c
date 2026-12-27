@@ -137,6 +137,7 @@ bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
             size_t n = fread(piece, 1, left < 1 << 16 ? (size_t)left : 1 << 16, web->from);
             sent = n && wire_send(&web->wire, piece, n);
             left -= n;
+            if (web->sent) *web->sent = web->size - left;
         }
         free(piece);
     }

@@ -1,0 +1,113 @@
+"""Runs statements through the real engine: driver.py "sql" … and -w to write. `tools/convex.py` says where."""
+
+import ctypes, os, struct, sys, time, urllib.parse
+
+# The address, the key and the library come from the one who runs this.
+URL, KEY = os.environ["BLOODQL_CONVEX"], os.environ["BLOODQL_CONVEX_KEY"]
+PLACE = urllib.parse.urlsplit(URL)
+WHERE = "cloud" if PLACE.scheme == "https" else "local"
+L = ctypes.CDLL(os.environ["BLOODQL_ENGINES"])
+u64, u32, i64 = ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64
+for n, r, a in (
+    ("bql_open", u64, [u32] + [ctypes.c_char_p, ctypes.c_size_t] * 5),
+    ("bql_run", u32, [u64, u64, u32, u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
+    ("bql_take", u64, []),
+    ("bql_wait", None, [u32]),
+    ("bql_free", None, [u64]),
+    ("bql_number", u64, [u64, u32]),
+    ("bql_text", i64, [u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
+    ("bql_column_text", i64, [u64, u32, u32, ctypes.c_char_p, ctypes.c_size_t]),
+    ("bql_cell", i64, [u64, u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
+    ("bql_close", None, [u64]),
+    ("bql_cancel", None, [u64, u64]),
+    ("bql_hide", None, [u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
+):
+    f = getattr(L, n)
+    f.restype = r
+    f.argtypes = a
+READ, WHOLE, EACH, TRIAL = 1, 2, 8, 32
+
+
+class Answer:
+    pass
+
+
+def text(f, *a):
+    n = f(*a, None, 0)
+    if n < 0:
+        return None
+    b = ctypes.create_string_buffer(n + 1)
+    f(*a, b, n)
+    return b.raw[:n].decode("utf-8", "replace")
+
+
+class Db:
+    def __init__(s):
+        port = PLACE.port or (443 if WHERE == "cloud" else 80)
+        t, k = f"host='{PLACE.hostname}' port='{port}' sslmode='{'verify-full' if WHERE == 'cloud' else 'disable'}'", KEY
+        t, k = t.encode(), k.encode()
+        s.id = L.bql_open(13, t, len(t), k, len(k), b"", 0, b"", 0, b"", 0)
+        s.n = 0
+
+    def send(s, sql, params=(), flags=READ, rows=1000, expected=-1):
+        many = [(sql, params, expected)] if isinstance(sql, str) else sql
+        b = b""
+        for q, p, e in many:
+            q = q.encode()
+            b += struct.pack("<I", len(q)) + q + b"\0" + struct.pack("<iI", e, len(p))
+            for v in p:
+                if v is None:
+                    b += struct.pack("<i", -1)
+                else:
+                    v = str(v).encode()
+                    b += struct.pack("<i", len(v)) + v + b"\0"
+        s.n += 1
+        assert L.bql_run(s.id, s.n, flags, rows, len(many), b, len(b))
+        return s.n
+
+    def take(s, most=60):
+        end = time.time() + most
+        while time.time() < end:
+            h = L.bql_take()
+            if h:
+                break
+            L.bql_wait(200)
+        else:
+            raise Exception("no answer")
+        a = Answer()
+        n = lambda w: L.bql_number(h, w)
+        a.status, a.affected, a.ms, a.more_rows, a.failed_at, a.more = n(2), n(5), n(6) / 1000, bool(n(7)), n(8), n(11)
+        a.error, a.code, a.hint = (text(L.bql_text, h, i) or None for i in range(3))
+        c = n(3)
+        a.names = [text(L.bql_column_text, h, i, 0) for i in range(c)]
+        a.types = [text(L.bql_column_text, h, i, 1) for i in range(c)]
+        a.rows = [[text(L.bql_cell, h, y, x) for x in range(c)] for y in range(n(4))]
+        L.bql_free(h)
+        return a
+
+    def run(s, sql, params=(), flags=READ, rows=1000, expected=-1):
+        s.send(sql, params, flags, rows, expected)
+        return s.take()
+
+    def close(s):
+        L.bql_close(s.id)
+
+
+def show(a, most=12, wide=30):
+    if a.error:
+        print(f"  ERROR {a.status} [{a.code}] {a.error}" + (f"\n  hint: {a.hint[:300]}" if a.hint else ""))
+        return
+    print("  " + " | ".join(f"{n}:{t}" for n, t in zip(a.names, a.types)))
+    for r in a.rows[:most]:
+        print("  " + " | ".join("∅" if v is None else v[:wide] for v in r))
+    print(f"  {len(a.rows)} rows{'+' if a.more_rows else ''}, {a.affected} affected, {a.ms:.1f} ms")
+
+
+if __name__ == "__main__":
+    d = Db()
+    w = 0 if "-w" in sys.argv else READ
+    for q in sys.argv[1:]:
+        if q != "-w":
+            print("»", q)
+            show(d.run(q, flags=w))
+    d.close()

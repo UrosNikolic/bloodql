@@ -1,0 +1,120 @@
+/// Files that go into the storage of Convex, and files and backups that come out of it. Each is a job with a session of
+/// its own, so the window stays free while it goes on.
+namespace bloodql
+
+@derive(Eq)
+pub enum Journey { In, Out, Copy }
+
+pub struct Parcel {
+    way: Journey
+    /// The connection it belongs to, and what Convex calls the file.
+    connection: str
+    id: str = ""
+}
+
+fn in_storage(s: State) -> bool { on_convex(s) && s.screen == .Data && (match s.table { .Some(i) => s.has.objects[i].name == "_storage", .None => false }) }
+
+/// The file that the chosen cell stands for, either as a row of the storage or as a link to one.
+fn file_here(s: State) -> str needs { bloodql.db.Engines } {
+    if !on_convex(s) || s.selected >= s.grid.rows || s.column >= s.grid.columns.len() || veiled_cell(s) { return "" }
+    let at = if in_storage(s) { match find_column(s, "_id") { .Some(k) => k, .None => return "" } } else if link_of(s, s.column) == "_storage" { s.column } else { return "" }
+    if bloodql.db.is_absent(s.grid.handle, s.selected, at) { return "" }
+    bloodql.db.cell(s.grid.handle, s.selected, at) ?? ""
+}
+
+fn file_size(s: State) -> Option<u64> needs { bloodql.db.Engines } {
+    let .Some(k) = find_column(s, "size") else { return .None }
+    let text = bloodql.db.cell(s.grid.handle, s.selected, k) ?? ""
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn find_column(s: State, name: str) -> Option<u64> { for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == name { return .Some(i) } }; .None }
+
+/// Saves a file or a whole backup where downloads go. Its name comes from what Convex says it is.
+fn fetch_parcel(mut s: State, way: Journey, id: str, bytes: Option<u64>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if id == "" { return }
+    let sql = if way == .Copy { "call _convex:save_backup({ id: ?1, to: ?2 })" } else { "call _convex:save_file({ id: ?1, to: ?2 })" }
+    bloodql.store.make_folder(s.saves)
+    let to = s.saves.clone()
+    if !send_parcel(mut s, sql, [.Some(id.clone()), .Some(to.clone())], way, id, id, to, bytes) { tell(mut s, "This could not be started. Try again") }
+}
+
+/// Puts a file of this computer into the storage. Says why not.
+fn add_parcel(mut s: State, path: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let is = std.sys.Fs.stat(path) catch { _ => return "There is no file ${short_path(path, s.home)}." }
+    if is.kind == .Dir { return "This is a folder. Choose a file in it." }
+    if send_parcel(mut s, "call _convex:add_file({ from: ?1 })", [.Some(path.clone())], .In, "", last_part(path), path, .Some(is.len)) { "" } else { "This could not be started. Try again." }
+}
+
+priv fn send_parcel(mut s: State, sql: str, move values: Vec<Option<str>>, way: Journey, id: str, name: str, path: str, bytes: Option<u64>) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(c) = s.current.clone() else { return false }
+    let session = session_for(s, c)
+    if session == 0 { return false }
+    s.tickets += 1
+    let ticket = s.tickets
+    let one = bloodql.db.Statement.ours(sql)
+    one.values = move values
+    if !bloodql.db.run(session, ticket, .Plain, 1, [move one]) { bloodql.db.Engines.close(session); return false }
+    add_job(mut s, session, ticket, name, path, bytes)
+    let at = s.jobs.len() - 1
+    s.jobs[at].parcel = .Some(Parcel { way: way.clone(), connection: c.id.clone(), id: id.clone() })
+    true
+}
+
+/// What came of it. The session is closed already.
+fn parcel_came(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let .Some(p) = s.jobs[i].parcel.clone() else { return }
+    if done.status == .Stopped { let _ = s.jobs.remove(i) catch { _ => return }; tell(mut s, if p.way == .In { "Stopped, and the file was not added" } else { "Stopped, and nothing is left of the file" }); return }
+    if done.status != .Ok {
+        s.jobs[i].state = .Failed
+        s.jobs[i].note = sentence(done.failure.message)
+        return
+    }
+    s.jobs[i].state = .Done
+    let first = bloodql.db.cell(done.handle, 0, 0) ?? ""
+    let size = bloodql.db.cell(done.handle, 0, 1) ?? ""
+    s.jobs[i].bytes = std.num.parse_u64(size) catch { _ => s.jobs[i].bytes }
+    if p.way == .In { p.id = move first; s.jobs[i].parcel = .Some(p.clone()) } else { s.jobs[i].path = move first }
+    // Whoever looks at the storage sees the new file right away, unless something is not saved yet.
+    if p.way == .In && in_storage(s) && connection_id(s) == p.connection && waiting(s) == 0 && !s.editing { list_tables(mut s); load_rows(mut s) }
+}
+
+fn parcel_title(j: Job, p: Parcel) -> str {
+    match j.state {
+        .Going => if p.way == .In { "Adding ${j.name}" } else if p.way == .Copy { "Downloading the backup" } else { "Downloading the file" }
+        .Stopping => "Stopping"
+        .Done => if p.way == .In { j.name.clone() } else { last_part(j.path) }
+        .Failed => if p.way == .In { "${j.name} was not added" } else if p.way == .Copy { "The backup was not saved" } else { "The file was not saved" }
+    }
+}
+
+fn parcel_words(j: Job, p: Parcel) -> str {
+    if j.state == .Failed { return j.note.clone() }
+    if j.state == .Done { return "${if p.way == .In { "Added to the storage" } else { "Saved" }}, ${size_text(j.bytes)} in ${took_long(j.micros)}" }
+    match j.whole { .Some(all) => "${size_text(j.bytes)} of ${size_text(all)}", .None => if j.bytes == 0 { "Asking Convex" } else { size_text(j.bytes) } }
+}
+
+fn parcel_does(j: Job, p: Parcel, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    if j.state != .Done { return }
+    v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
+        if p.way != .In { card_button(mut v, t, "show", "Show the file", .JobShow(j.id)) }
+        card_button(mut v, t, "copy", if p.way == .In { "Copy its id" } else { "Copy path" }, .JobPath(j.id))
+    }
+}
+
+test "CONVEX-19 a file on its way says what happens to it" {
+    let j = Job { id: 1, session: 4, ticket: 2, name: "cat.png", path: "/home/me/cat.png", began: 0, whole: .Some(2_000_000) }
+    let p = Parcel { way: .In, connection: "a" }
+    assert parcel_title(j, p) == "Adding cat.png" && parcel_words(j, p) == "0 B of 2 MB"
+    j.state = .Done
+    j.bytes = 2_000_000
+    j.micros = 1_500_000
+    assert parcel_title(j, p) == "cat.png" && parcel_words(j, p) == "Added to the storage, 2 MB in 1.5 s"
+    j.path = "/home/me/Downloads/kg2.png"
+    p.way = .Out
+    assert parcel_title(j, p) == "kg2.png" && parcel_words(j, p) == "Saved, 2 MB in 1.5 s"
+    j.state = .Failed
+    j.note = "There is no file with this id."
+    assert parcel_title(j, p) == "The file was not saved" && parcel_words(j, p) == j.note
+}

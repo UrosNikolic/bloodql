@@ -9835,6 +9835,73 @@ def index_left(display, mouse, system, env):
         h.close()
 
 
+def enter_asks(display, mouse, system, env):
+    """GUARD-16. Enter in the dialogs of an import, a backup and a restore asks for the name, as their buttons do."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    place = os.path.join(display.folder, "shop.db")
+    db = sqlite3.connect(place)
+    db.executescript("create table visits(id integer primary key, name text); insert into visits(name) values ('Ann')")
+    db.commit()
+    count = lambda: db.execute("select count(*) from visits").fetchone()[0]
+    exports = os.path.join(h.home, "exports")
+    os.makedirs(exports, exist_ok=True)
+    with open(f"{exports}/more.csv", "w") as f:
+        f.write("name\nBen\nCleo\n")
+    h.start_file(place, 'copies = "name"\n')
+    with open(os.path.join(h.home, "connections.toml")) as f:
+        text = f.read()
+    with open(os.path.join(h.home, "connections.toml"), "w") as f:
+        f.write(text.replace('changes = "ask"', 'changes = "name"'))
+
+    def key(*names):
+        for name in names:
+            subprocess.run(["wtype", "-s", "100", "-k", name, "-s", "60"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "100", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    with Run(display, "--empty") as run:
+        h.press("Hands")
+        h.press("visits")
+        h.sees("Ann")
+        h.press("Import", True)
+        h.press("more.csv")
+        h.sees("When a row does not fit")
+        time.sleep(0.4)
+        key("Return")
+        asked = h.sees("Change Hands?", 3)
+        h.look("enter-import")
+        time.sleep(1.0)
+        confirm("GUARD-16", "Enter in an import asks for the name and brings nothing in", asked and count() == 1, (asked, count(), h.words()[-300:]))
+        write("Hands")
+        key("Return")
+        confirm("GUARD-16", "With the name the import goes on", h.until(lambda: count() == 3), count())
+
+        before = sorted(os.listdir(exports))
+        key("Escape")
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "k", "-m", "ctrl"], env=display.env, check=True)
+        write("back up")
+        h.look("enter-search")
+        key("Return")
+        time.sleep(0.8)
+        h.look("enter-backup")
+        key("Return")
+        asked = h.sees("Take rows out?", 3)
+        time.sleep(1.0)
+        now = sorted(os.listdir(exports))
+        confirm("GUARD-16", "Enter in a backup asks for the name and writes nothing", asked and now == before, (asked, now, h.words()[-300:]))
+        write("Hands")
+        key("Return")
+        confirm("GUARD-16", "With the name the backup is made", h.until(lambda: len(os.listdir(exports)) == len(before) + 1), os.listdir(exports))
+        confirm("GUARD-16", "It goes on running", run.alive())
+    db.close()
+    h.close()
+
+
 def cloud_window(display, mouse, system, env):
     """Cloudflare D1 as a person uses it, with a pretend server that behaves like the real one."""
     import socket
@@ -12687,6 +12754,7 @@ def main():
         (None, rested_sqlite),
         (None, changes_partly),
         (None, cloud_window),
+        (None, enter_asks),
         (None, file_shared),
         (None, file_cut),
         (None, file_huge),

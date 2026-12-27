@@ -35,6 +35,9 @@ static void read_it(const uint8_t *data, size_t size, uint8_t how) {
     size_t n;
     for (uint64_t i = 0; i < r->rows && i < 50; i++) for (uint32_t k = 0; k < r->columns; k++) result_cell(r, i, k, &n);
     result_drop(r);
+    // Closing the connection does this.
+    free(c.next_host);
+    free(c.asks.data);
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *d, size_t n) {
@@ -100,8 +103,9 @@ def make(folder):
     parts = [os.path.join(folder, name + ".o") for _, name in work[:-2]]
     for name, engine in (("answers", []), ("shapes", ["sqlserver.o"])):
         have = [one for one in parts if not one.endswith("/sqlserver.o")] + [os.path.join(folder, one) for one in engine]
-        subprocess.run(["clang", "-fsanitize=fuzzer,address,undefined", os.path.join(folder, name + ".o"), *have, "-o", os.path.join(folder, name),
-                        f"-L{ROOT}/app/vendor/lib", "-lpq", "-lssl", "-lcrypto", "-lsqlite3", "-lm", "-ldl", "-lpthread"], check=True, stderr=subprocess.PIPE)
+        linked = subprocess.run(["clang", "-fsanitize=fuzzer,address,undefined", os.path.join(folder, name + ".o"), *have, "-o", os.path.join(folder, name),
+                        f"-L{ROOT}/app/vendor/lib", "-lpq", "-lpgcommon", "-lpgport", "-lssl", "-lcrypto", "-lsqlite3", "-lm", "-ldl", "-lpthread"], stderr=subprocess.PIPE, text=True)
+        assert linked.returncode == 0, linked.stderr
 
 
 def main():

@@ -85,7 +85,7 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
                         marks.push(", ")
                     }
                     names.push(bloodql.catalog.name_in(kind, p.column))
-                    marks.push(as_column(kind, place(mut values, kind, p.new), p.kind))
+                    marks.push(mark_of(mut values, kind, p.kind, p.new))
                 }
                 sql.push(" ($names) values ($marks)")
             }
@@ -94,7 +94,7 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
             sql.push("update ${e.path} set ")
             for i in 0..e.parts.len() {
                 if i > 0 { sql.push(", ") }
-                sql.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${as_column(kind, place(mut values, kind, e.parts[i].new), e.parts[i].kind)}")
+                sql.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${mark_of(mut values, kind, e.parts[i].kind, e.parts[i].new)}")
             }
             push_where(mut sql, mut values, kind, e)
         }
@@ -208,6 +208,35 @@ pub fn place(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, value: Option<
     if kind == .Sqlite || kind == .MySql { "?${values.len()}" } else { "$$${values.len()}" }
 }
 
+/// Whether a column keeps bytes and no text.
+pub fn is_bytes(kind: bloodql.db.Kind, column: str) -> bool {
+    let base = plain_name(std.text.lower(column))
+    match kind {
+        .Postgres => base == "bytea"
+        .Sqlite => std.text.ends_with(base, "blob")
+        .MySql => std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary")
+        .SqlServer => base == "binary" || base == "varbinary"
+        _ => false
+    }
+}
+
+/// Bytes as every database takes them in the text of a statement, or nothing when this is another kind of value.
+/// Only the digits 0 to f ever get into the statement, so nothing in a value can end it.
+pub fn bytes_literal(kind: bloodql.db.Kind, column: str, value: Option<str>) -> Option<str> {
+    if !is_bytes(kind, column) { return .None }
+    let .Some(text) = value else { return .Some("null") }
+    let marked = std.text.starts_with(text, "0x") || std.text.starts_with(text, "\\x") || std.text.starts_with(text, "x'")
+    if !marked { return .None }
+    let hex = if text == "0x" || text == "\\x" || text == "x''" { "" } else { let .Some(b) = bloodql.formats.bytes_of(text) else { return .None }; std.enc.hex_str(b) }
+    .Some(match kind { .Postgres => "'\\x$hex'::bytea", .SqlServer => "0x$hex", _ => "x'$hex'" })
+}
+
+/// A value of a statement as its column needs it, beside the statement or as bytes within it.
+priv fn mark_of(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, column: str, value: Option<str>) -> str {
+    if value is .Some(_) { if bytes_literal(kind, column, value) is .Some(bytes) { return bytes } }
+    as_column(kind, place(mut values, kind, value), column)
+}
+
 /// The mark of a value as its column needs it. SQL Server reads the day and the month of a `datetime` in the order of the
 /// login's language, but never those of a `datetime2`.
 priv fn as_column(kind: bloodql.db.Kind, mark: str, column: str) -> str {
@@ -239,7 +268,7 @@ pub fn key_mark(kind: bloodql.db.Kind, mark: str, column: str, value: Option<str
 pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, e: Edit) {
     for i in 0..e.keys.len() {
         sql.push(if i == 0 { " where " } else { " and " })
-        sql.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${key_mark(kind, place(mut values, kind, e.keys[i].old), e.keys[i].kind, e.keys[i].old.clone())}")
+        sql.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${bytes_literal(kind, e.keys[i].kind, e.keys[i].old) ?? key_mark(kind, place(mut values, kind, e.keys[i].old), e.keys[i].kind, e.keys[i].old.clone())}")
     }
     if kind == .SqlServer && e.keys.len() == 0 { sql.push(" where 1 = 0") }
     for p in e.parts {
@@ -247,6 +276,7 @@ pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.K
         // `format` writes a value exactly as reading does. A cast turns `t` into `true` and trims char(n).
         let name = bloodql.catalog.name_in(kind, p.column)
         if kind == .SqlServer && p.old is .None { sql.push(" and $name is null"); continue }
+        if bytes_literal(kind, p.kind, p.old) is .Some(bytes) { sql.push(" and $name ${match kind { .MySql => "<=>", .Sqlite => "is", .SqlServer => "=", _ => "is not distinct from" }} $bytes"); continue }
         let mark = place(mut values, kind, p.old)
         sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else if kind == .SqlServer { " and ${sql_server_same(name, if is_shape(plain_name(std.text.lower(p.kind))) { mark.clone() } else { as_column(kind, mark, p.kind) }, p.kind)}" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
     }
@@ -322,6 +352,7 @@ pub fn traces(all: [Edit], kind: bloodql.db.Kind, old: u64) -> bloodql.db.Statem
 priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, p: Part, value: Option<str>) {
     let name = bloodql.catalog.name_in(kind, p.column)
     if value is .None { sql.push("$name is null"); return }
+    if bytes_literal(kind, p.kind, value) is .Some(bytes) { sql.push("$name = $bytes"); return }
     let mark = place(mut values, kind, value)
     sql.push(match kind {
         .MySql => "(cast(cast($name as char) as binary) <=> cast($mark as binary) or $name <=> $mark)"
@@ -411,6 +442,7 @@ pub fn literal(kind: bloodql.db.Kind, value: Option<str>) -> str {
 pub fn literal_for(kind: bloodql.db.Kind, column: str, value: Option<str>) -> str {
     let plain = literal(kind, value)
     let .Some(text) = value else { return plain }
+    if bytes_literal(kind, column, value) is .Some(bytes) { return bytes }
     if narrow(kind, column, text) is .Some(_) { return plain[1..plain.len()].clone() }
     let shape = plain_name(std.text.lower(column))
     if kind == .SqlServer && (is_shape(shape) || shape == "hierarchyid") {

@@ -217,6 +217,15 @@ def use_certificate(name, which):
             docker("stop", "-t", "0" if name == "ms25s" else "10", full)
             docker("start", full)
             wait_until_ready(name)
+            # It answers before it has read all of its databases again.
+            until = time.time() + 60
+            while time.time() < until:
+                try:
+                    if sqlserver(name, "-Q", "set nocount on; select count(*) from sys.databases where state in (1, 2, 3)", database="master").stdout.strip() == "0":
+                        break
+                except (Refused, subprocess.CalledProcessError):
+                    pass
+                time.sleep(0.3)
         return
     if is_mysql(name):
         for kind in ("crt", "key"):

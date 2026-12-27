@@ -1,12 +1,13 @@
 /// Points, lines and areas as text. Databases keep them as well-known binary, each with something of its own in front.
 namespace bloodql.geo
 
-priv struct Reader { bytes: Vec<u8>, at: u64 = 0, little: bool = true, wrong: bool = false }
+/// `part` is true when only the start of a value is here, and `short` once that start is used up.
+priv struct Reader { bytes: Vec<u8>, at: u64 = 0, little: bool = true, wrong: bool = false, part: bool = false, short: bool = false }
 
-priv fn Reader.byte(mut r: Reader) -> u8 { if r.at >= r.bytes.len() { r.wrong = true; return 0 }; r.at += 1; r.bytes[r.at - 1] }
+priv fn Reader.byte(mut r: Reader) -> u8 { if r.at >= r.bytes.len() { r.wrong = true; r.short = true; return 0 }; r.at += 1; r.bytes[r.at - 1] }
 
 priv fn Reader.word(mut r: Reader, size: u64) -> u64 {
-    if r.at + size > r.bytes.len() { r.wrong = true; return 0 }
+    if r.at + size > r.bytes.len() { r.wrong = true; r.short = true; return 0 }
     let out = 0u64
     for i in 0..size { out = (out << 8) | r.bytes[if r.little { r.at + size - 1 - i } else { r.at + i }].to_u64() }
     r.at += size
@@ -33,10 +34,17 @@ priv fn spot(mut r: Reader, axes: u64, mut out: str) -> bool {
 priv fn spots(mut r: Reader, axes: u64, mut out: str) {
     let n = r.word(4)
     // Each one takes its place, so a count that cannot be true ends here.
-    if n * axes * 8 > r.bytes.len() - r.at { r.wrong = true; return }
+    if !r.part && n * axes * 8 > r.bytes.len() - r.at { r.wrong = true; return }
     if n == 0 { out.push("EMPTY"); return }
     out.push("(")
-    for i in 0..n { if i > 0 { out.push(", ") }; let _ = spot(mut r, axes, mut out); if out.len() > MOST { r.wrong = true }; if r.wrong { return } }
+    for i in 0..n {
+        let before = out.len()
+        if i > 0 { out.push(", ") }
+        let _ = spot(mut r, axes, mut out)
+        if out.len() > MOST { r.wrong = true }
+        // Half of a place is none.
+        if r.wrong { out = out[0..before].clone(); return }
+    }
     out.push(")")
 }
 
@@ -66,7 +74,7 @@ priv fn shape(mut r: Reader, mut out: str, named: bool, deep: u64, mut system: u
     }
     if kind == 2 { spots(mut r, axes, mut out); return }
     let n = r.word(4)
-    if n > r.bytes.len() - r.at { r.wrong = true; return }
+    if !r.part && n > r.bytes.len() - r.at { r.wrong = true; return }
     if n == 0 { out.push("EMPTY"); return }
     out.push("(")
     for i in 0..n {
@@ -90,6 +98,33 @@ pub fn shown(text: str) -> Option<str> {
         if !r.wrong && r.at == r.bytes.len() { return .Some(if system == 0 { out } else { "$out, SRID $system" }) }
     }
     .None
+}
+
+/// The start of a shape of which only the first bytes are here, or nothing when not even one place is.
+pub fn started(text: str) -> Option<str> {
+    let t = if std.text.ends_with(text, "'") { text[0..text.len() - 1].clone() } else { text.clone() }
+    if std.text.starts_with(t, "x'") || std.text.starts_with(t, "X'") { t = "0x${t[2..t.len()]}" }
+    if t.len() % 2 == 1 { t = t[0..t.len() - 1].clone() }
+    let .Some(b) = bloodql.formats.bytes_of(t) else { return .None }
+    for own in [true, false] {
+        if b.len() < 9 { return .None }
+        let r = Reader { bytes: b.clone(), part: true }
+        let system = if own { r.word(4) } else { 0u64 }
+        let out = ""
+        shape(mut r, mut out, true, 0, mut system)
+        if !r.short || !std.text.contains(out, "(") { continue }
+        while out.len() > 0 && (std.text.ends_with(out, " ") || std.text.ends_with(out, ",") || std.text.ends_with(out, "(")) { out = out[0..out.len() - 1].clone() }
+        if std.text.contains(out, "(") { return .Some("$out …") }
+    }
+    .None
+}
+
+// scenario: FORMAT-07
+test "FORMAT-07 the start of a long shape is enough for a cell" {
+    let whole = "0x000000000102000000e8030000000000000000f03f0000000000000040"
+    assert started(whole) == .Some("LINESTRING (1 2 …")
+    for n in 0..whole.len() + 1 { let _ = started(whole[0..n]) }
+    assert started("0x89504e470d0a1a0a0000000d49484452") is .None && started("hello") is .None && started("") is .None
 }
 
 // scenario: FORMAT-07

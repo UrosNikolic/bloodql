@@ -118,7 +118,14 @@ pub fn more(kind: bloodql.db.Kind) -> Vec<str> {
         .SqlServer => ["select 'database', '', d.name, (select sum(convert(bigint, f.size)) * 8192 from sys.master_files f where f.database_id = d.database_id), null, null, null, null, null, null
 from sys.databases d where d.database_id > 4 and d.database_id <> db_id() and d.source_database_id is null and d.name <> 'rdsadmin'"
             "select distinct 'disk', '', coalesce(nullif(v.logical_volume_name, ''), v.volume_mount_point, 'default'), v.total_bytes, null, null, v.available_bytes, null, null, null from sys.database_files f cross apply sys.dm_os_volume_stats(db_id(), f.file_id) v"
-            "select 'backup', '', '', null, null, null, null, datediff(second, max(backup_finish_date), getdate()), null, null from msdb.dbo.backupset where database_name = db_name() and type = 'D' having count(*) > 0"]
+            "select 'backup', '', '', null, null, null, null, datediff(second, max(backup_finish_date), getdate()), null, null from msdb.dbo.backupset where database_name = db_name() and type = 'D' having count(*) > 0"
+            // On the first server of a group there is a row for every copy, and on a copy only its own.
+            "select case when r.is_local = 1 then 'behind' else 'copy' end, '', a.replica_server_name, (isnull(r.log_send_queue_size, 0) + isnull(r.redo_queue_size, 0)) * 1024, null, null, null,
+    -- A server where nobody writes counts seconds although only the last few bytes are on their way.
+    case when isnull(r.log_send_queue_size, 0) + isnull(r.redo_queue_size, 0) >= 64 then isnull(r.secondary_lag_seconds, case when r.last_redone_time < r.last_hardened_time then datediff(second, r.last_redone_time, r.last_hardened_time) end) end, null,
+    case when s.connected_state = 0 then 'not connected' when r.is_suspended = 1 then 'paused' end
+from sys.dm_hadr_database_replica_states r join sys.availability_replicas a on a.replica_id = r.replica_id left join sys.dm_hadr_availability_replica_states s on s.replica_id = r.replica_id and s.group_id = r.group_id
+where r.database_id = db_id() and (r.is_local = 0 or s.role = 2)"]
         _ => []
     }
 }
@@ -183,6 +190,17 @@ test "CH-06 a copy that is down is named once, however many tables it has" {
     }
 }
 
+priv fn copy_row(what: str, name: str, bytes: str, late: Option<str>, note: Option<str>) -> Vec<Option<str>> { [.Some(what.clone()), .Some(""), .Some(name.clone()), .Some(bytes.clone()), .None, .None, .None, late.clone(), .None, note.clone()] }
+
+test "SPACE-07 copies of a SQL Server say how far they are, and which ones do not follow" {
+    let all = read(.SqlServer, [copy_row("copy", "WEST", "0", .Some("0"), .None), copy_row("copy", "EAST", "300000000", .Some("95"), .None), copy_row("copy", "NORTH", "0", .None, .Some("not connected")), copy_row("copy", "SOUTH", "0", .None, .Some("paused"))])
+    let said: Vec<str> = []
+    for w in all.words { said.push("${w.bad} ${w.text}") }
+    assert std.text.join(said, "\n") == "true The copy EAST is 286 MB behind, which is 2 minutes\ntrue The copy NORTH is not connected\ntrue The copy SOUTH is paused\nfalse The copy WEST is up to date"
+    let here = read(.SqlServer, [copy_row("behind", "EAST", "0", .Some("0"), .None)])
+    assert here.words.len() == 1 && here.words[0].text == "This copy is up to date"
+}
+
 /// The changes that are still going, for whoever wants to stop one.
 pub const CHANGES: str = "select concat(database, '.', table, ' ', mutation_id), command, toString(parts_to_do), latest_fail_reason from system.mutations where not is_done"
 
@@ -210,6 +228,7 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
             "file" => out.file = .Some((a ?? 0, e ?? 0))
             "copy" => {
                 let far = a ?? 0
+                if note != "" { out.words.push(Word { text: "The copy $name is $note", bad: true }); continue }
                 // A little is always on its way.
                 out.words.push(if far < 65_536 && (b ?? 0) < 5 { Word { text: "The copy $name is up to date" } } else { Word { text: "The copy $name is ${bloodql.server.size(far.to_f64())} behind${match b { .Some(x) => ", which is ${lasting(x)}", .None => "" }}", bad: (b ?? 0) > 30 || far > 100_000_000 } })
             }

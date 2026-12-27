@@ -139,7 +139,7 @@ void convex_add(Asks *a, const char *path, const char *component, const char *ar
     buf_say(&a->body, ",\"format\":\"convex_encoded_json\"}");
 }
 
-static bool answered(Convex *c, Json one, Json *value, Result *r) {
+bool convex_value(Convex *c, Json one, Json *value, Result *r) {
     static const char *const names[] = { "status", "value", "errorMessage", "errorData" };
     Json f[4], g[2];
     if (!json_fields(&one, names, f, 4)) return garbled(r);
@@ -164,7 +164,7 @@ bool convex_ask(Convex *c, Asks *a, const char *kind, bool read, Buf *reply, Jso
     bool ok = convex_send(c, path, body.data, read, reply, r);
     free(body.data);
     Json all = { reply->data, reply->data + reply->len };
-    if (ok && !many) ok = answered(c, all, values, r);
+    if (ok && !many) ok = convex_value(c, all, values, r);
     else if (ok) {
         Json list = json_get(all, "results");
         ok = json_into(&list, '[');
@@ -172,7 +172,7 @@ bool convex_ask(Convex *c, Asks *a, const char *kind, bool read, Buf *reply, Jso
             values[i] = (Json){ 0 };
             if (!json_more(&list, ']')) { ok = false; break; }
             Result *own = result_new();
-            answered(c, json_next(&list), &values[i], own);
+            convex_value(c, json_next(&list), &values[i], own);
             result_drop(own);
         }
         if (!ok) garbled(r);
@@ -249,6 +249,7 @@ static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
     if (about && convex_stale(c) && sqlite3_get_autocommit(c->rows.here) && !convex_look(c, r)) return false;
     if (about && !convex_lists(c, st->sql, r)) return false;
     if (!about && convex_called(c, q, st, r, &ok)) return ok;
+    if (!about && convex_scripted(c, q, st, r, &ok)) return ok;
     if (!about && convex_table_made(c, st->sql, r, &ok)) { if (ok) ok = convex_look(c, r); return ok; }
     for (bool again = false, dug = false;; again = true) {
         if (c->why) result_drop(c->why);

@@ -229,6 +229,10 @@ Json convex_old(Convex *c, const char *id);
 bool convex_lists(Convex *c, const char *sql, Result *r);
 // Runs `call name({ … })`. False when it is another statement, and `*ok` says how it went.
 bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *ok);
+bool convex_scripted(Convex *c, Request *q, const Statement *st, Result *r, bool *ok);
+bool convex_rows(Convex *c, Request *q, Json value, Json type, Result *r);
+bool convex_value(Convex *c, Json one, Json *value, Result *r);
+void convex_logs(Convex *c, const Buf *reply);
 void convex_functions_free(Convex *c);
 
 // ---- convex_change.c, writing

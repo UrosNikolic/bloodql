@@ -357,7 +357,7 @@ static bool take_args(Convex *c, const Function *f, const char *typed, Buf *out,
 }
 
 // What the function printed goes where a server says something while it works.
-static void tell_logs(Convex *c, const Buf *reply) {
+void convex_logs(Convex *c, const Buf *reply) {
     Json list = json_get((Json){ reply->data, reply->data + reply->len }, "logLines");
     if (json_into(&list, '[')) while (json_more(&list, ']')) {
         Json line = json_next(&list);
@@ -366,6 +366,15 @@ static void tell_logs(Convex *c, const Buf *reply) {
         session_note(c->session, !strncmp(text, "[WARN]", 6) || !strncmp(text, "[ERROR]", 7) ? 'w' : 'i', text);
         free(text);
     }
+}
+
+// The answer of a function becomes a table, so it looks and pages like any other.
+bool convex_rows(Convex *c, Request *q, Json value, Json type, Result *r) {
+    Statement rows = { .sql = "select * from temp.\"the answer\"", .expected = -1 };
+    bool ok = convex_answer(c, value, type, r) && lite_one(&c->rows, q, &rows, r);
+    convex_statement_over(c);
+    convex_answered(c);
+    return ok;
 }
 
 bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *ok) {
@@ -383,14 +392,10 @@ bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *
     if (f->kind != QUERY && c->together) { service_fail(r, BQL_ERROR, "", "A function saves what it changes by itself, so it cannot run together with other statements. Nothing was changed."); goto over; }
     if (!take_args(c, f, typed, &args, r)) goto over;
     *ok = convex_call(c, kinds[f->kind], f->id, f->path, args.data, f->kind == QUERY, &reply, &value, r);
-    if (reply.data) tell_logs(c, &reply);
+    if (reply.data) convex_logs(c, &reply);
     if (f->kind != QUERY) c->looked = 0;
     if (*ok) {
-        *ok = convex_answer(c, value, f->returns, r);
-        Statement rows = { .sql = "select * from temp.\"the answer\"", .expected = -1 };
-        if (*ok) *ok = lite_one(&c->rows, q, &rows, r);
-        convex_statement_over(c);
-        convex_answered(c);
+        *ok = convex_rows(c, q, value, f->returns, r);
     }
 over:
     free(args.data);

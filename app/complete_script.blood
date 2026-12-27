@@ -1,0 +1,355 @@
+/// What could come next in a query in JavaScript. It reads the chain of calls before the caret, such as
+/// `ctx.db.query("orders").withIndex("by_status", q => q.`, and says which tables, indexes, fields and steps fit there.
+namespace bloodql.complete
+
+/// One step of a chain: its name, and for a call the first text between its brackets.
+priv struct Step { name: str, call: bool = false, first: str = "" }
+
+priv struct Code { words: Vec<Word> = [], typed: str = "", from: u64 = 0, quote: str = "", shut: bool = false }
+
+/// The words before the caret. The one being typed is kept apart, and a text that is still open says with which quote.
+priv fn code_before(text: str, caret: u64) -> Option<Code> {
+    let out = Code { from: caret }
+    let i = 0u64
+    while i < caret {
+        let p = bloodql.script.piece(text, i)
+        i = p.to
+        if p.part == .Comment { if caret < p.to || (caret == p.to && text.byte(p.from + 1) == '/') { return .None }; continue }
+        if p.part == .Text {
+            let shut = p.to - p.from > 1 && text.byte(p.to - 1) == text.byte(p.from)
+            if caret < p.to || !shut {
+                out.from = p.from
+                out.quote = text[p.from..p.from + 1].clone()
+                out.typed = std.text.lower(text[p.from + 1..std.num.max<u64>(caret, p.from + 1)])
+                out.shut = shut
+                return .Some(move out)
+            }
+        }
+        if text.byte(p.from) <= ' ' { continue }
+        if caret <= p.to && (p.part == .Plain || p.part == .Keyword) && is_letter(text.byte(p.from)) { out.from = p.from; out.typed = std.text.lower(text[p.from..caret]); return .Some(move out) }
+        if caret <= p.to && p.part == .Number { return .None }
+        out.words.push(Word { text: text[p.from..p.to].clone(), from: p.from, to: p.to, part: p.part })
+    }
+    .Some(move out)
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '$' || b >= 0x80 }
+
+/// The bracket that opens what closes at `at`.
+priv fn opening(w: [Word], at: u64) -> Option<u64> {
+    let deep = 0u64
+    let i = at + 1
+    while i > 0 {
+        i -= 1
+        let t: view str = w[i].text
+        if t == ")" || t == "]" || t == "}" { deep += 1 }
+        if t == "(" || t == "[" || t == "{" { deep -= 1; if deep == 0 { return .Some(i) } }
+    }
+    .None
+}
+
+/// The bracket around a place that is still open there.
+priv fn around_it(w: [Word], end: u64) -> Option<u64> {
+    let i = end
+    while i > 0 {
+        i -= 1
+        let t: view str = w[i].text
+        if t == ")" || t == "]" || t == "}" { let .Some(k) = opening(w, i) else { return .None }; i = k; continue }
+        if t == "(" || t == "[" || t == "{" { return .Some(i) }
+    }
+    .None
+}
+
+/// The chain that ends right before `end`, from its beginning, and where it begins.
+priv fn chain(w: [Word], end: u64) -> (Vec<Step>, u64) {
+    let back: Vec<Step> = []
+    let i = end
+    while i > 0 {
+        let step = Step { name: "" }
+        if w[i - 1].text == ")" {
+            let .Some(k) = opening(w, i - 1) else { break }
+            step.call = true
+            if k + 1 < w.len && w[k + 1].part == .Text && w[k + 1].text.len() > 1 { let t: view str = w[k + 1].text; step.first = t[1..t.len() - 1].clone() }
+            i = k
+        }
+        if i == 0 || !is_letter(w[i - 1].text.byte(0)) || w[i - 1].part == .Keyword {
+            break
+        }
+        step.name = w[i - 1].text.clone()
+        back.push(move step)
+        i -= 1
+        if i > 0 && w[i - 1].text == "." { i -= 1; continue }
+        // `a?.b` comes as two signs.
+        break
+    }
+    let out: Vec<Step> = []
+    for k in 0..back.len() { out.push(back[back.len() - 1 - k].clone()) }
+    (out, i)
+}
+
+/// The table that a chain reads, and nothing when it reads none.
+priv fn table_in(steps: [Step]) -> str { for s in steps { if s.call && s.name == "query" { return s.first.clone() } }; "" }
+
+/// Every table that the script asks for anywhere.
+priv fn tables_read(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (before, last) = ("", "")
+    let i = 0u64
+    while i < text.len() {
+        let p = bloodql.script.piece(text, i)
+        i = p.to
+        if p.part == .Comment || text.byte(p.from) <= ' ' { continue }
+        if p.part == .Text && last == "(" && before == "query" && p.to - p.from > 1 { let name = text[p.from + 1..p.to - 1].clone(); if !std.Vec.contains(out, name) { out.push(name) } }
+        before = move last
+        last = text[p.from..p.to].clone()
+    }
+    out
+}
+
+priv fn steps_of(words: [(str, str)], mut found: Vec<Found>, typed: str) {
+    for (name, about) in words { add(mut found, typed, 0, Item { name: std.text.replace(std.text.replace(name, "($$1)", ""), "(\"$$1\")", ""), text: name.clone(), about: about.clone(), sort: .Snippet }) }
+}
+
+priv fn put_fields(mut found: Vec<Found>, typed: str, known: [bloodql.document.Known], table: str, quote: str) {
+    for k in known { if !k.call && k.owner == table { add(mut found, typed, 0, Item { name: k.name.clone(), text: "$quote${k.name}$quote", about: k.shape.label(k.shape.root()) }) } }
+}
+
+/// What fits at the caret of a script.
+pub fn script(text: str, caret: u64, has: bloodql.catalog.Contents, known: [bloodql.document.Known], indexes: [bloodql.document.Index], asked: bool) -> Offer {
+    let empty = Offer { from: caret }
+    let .Some(at) = code_before(text, caret) else { return move empty }
+    let w = at.words.clone()
+    let n = w.len()
+    let found: Vec<Found> = []
+    // Which call the caret is in, and the chain up to its name.
+    let call: Vec<Step> = []
+    let open = n
+    if around_it(w, n) is .Some(k) { open = k; if w[k].text == "(" { let (steps, _) = chain(w, k); call = steps } }
+    let into = if call.len() > 0 { call[call.len() - 1].name.clone() } else { "" }
+    if at.quote != "" {
+        // A text means something only right behind the bracket of a call.
+        let q: view str = at.quote
+        let first = n > 0 && open == n - 1
+        if first && into == "query" {
+            let system = call.len() > 1 && call[call.len() - 2].name == "system"
+            for o in has.objects {
+                if o.form != .Table { continue }
+                if system != std.text.starts_with(o.name, "_") || std.text.contains(o.name, "/") { continue }
+                add(mut found, at.typed, 0, Item { name: o.name.clone(), text: "$q${o.name}$q", about: o.detail.clone(), sort: .Table })
+            }
+        } else if first && (into == "withIndex" || into == "withSearchIndex") {
+            let table = table_in(call)
+            for x in indexes { if x.table == table && x.search == (into == "withSearchIndex") { add(mut found, at.typed, 0, Item { name: x.name.clone(), text: "$q${x.name}$q", about: std.text.join(x.fields, ", ") }) } }
+            if into == "withIndex" { add(mut found, at.typed, 1, Item { name: "by_creation_time", text: "${q}by_creation_time$q", about: "_creationTime" }) }
+        } else if first && into == "order" {
+            for (word, about) in [("asc", "oldest or smallest first"), ("desc", "newest or biggest first")] { add(mut found, at.typed, 0, Item { name: word.clone(), text: "$q$word$q", about: about.clone(), sort: .Keyword }) }
+        } else if first && into == "runQuery" {
+            for o in has.objects { if o.kind == "query" { add(mut found, at.typed, 0, Item { name: o.name.clone(), text: "$q${o.name}$q", about: o.detail.clone(), sort: .Function }) } }
+        } else if first && into == "field" { put_fields(mut found, at.typed, known, outer_table(w, open), q) }
+        else if first && std.text.contains(" eq gt gte lt lte search ", " $into ") {
+            // The index says which fields can be asked, and in which order.
+            if index_around(w, open, indexes) is .Some(x) {
+                let done: Vec<str> = []
+                for s in call { if s.call { done.push(s.first.clone()) } }
+                for i in 0..x.fields.len() {
+                    if std.Vec.contains(done, x.fields[i]) || (x.search && (i == 0) != (into == "search")) { continue }
+                    let about = ""
+                    for k in known { if !k.call && k.owner == x.table && k.name == x.fields[i] { about = k.shape.label(k.shape.root()) } }
+                    add(mut found, at.typed, 0, Item { name: x.fields[i].clone(), text: "$q${x.fields[i]}$q", about })
+                    // Fields of an index are asked from the first one on.
+                    if !x.search && !asked { break }
+                }
+            }
+        } else if n > 1 && w[n - 1].text == "," && call.len() > 0 {
+            // The value behind the field, where the schema has its words.
+            let (field, table) = compared(w, open)
+            for k in known { if !k.call && k.owner == table && k.name == field { for one in k.shape.literals(k.shape.root()) { if std.text.starts_with(one, "\"") { let word = bloodql.document.unquoted(one); add(mut found, at.typed, 0, Item { name: word.clone(), text: "$q$word$q", sort: .Keyword }) } } } }
+        }
+        // The quote behind the caret belongs to the text and is written again.
+        return sorted(move found, at.from)
+    }
+    if n > 0 && w[n - 1].text == "." {
+        let (steps, begin) = chain(w, n - 1)
+        if steps.len() == 0 { return move empty }
+        let head: view str = steps[0].name
+        let last: view Step = steps[steps.len() - 1]
+        let names: Vec<str> = []
+        for s in steps { names.push(s.name.clone()) }
+        let path = std.text.join(names, ".")
+        if path == "ctx" { steps_of([("db", "the documents"), ("runQuery(\"$$1\")", "one of your queries"), ("storage", "files"), ("auth", "who asks")], mut found, at.typed) }
+        else if path == "ctx.db" { steps_of([("query(\"$$1\")", "documents of a table"), ("get($$1)", "one document by its id"), ("normalizeId(\"$${1:table}\", $${2:id})", "an id, or null"), ("system", "files and scheduled functions")], mut found, at.typed) }
+        else if path == "ctx.db.system" { steps_of([("query(\"$$1\")", "documents of a table"), ("get($$1)", "one document by its id")], mut found, at.typed) }
+        else if path == "ctx.storage" { steps_of([("getUrl($$1)", "the address of a file")], mut found, at.typed) }
+        else if path == "ctx.auth" { steps_of([("getUserIdentity()", "who asks, or null")], mut found, at.typed) }
+        else if head == "ctx" && std.text.contains(" query withIndex withSearchIndex filter order ", " ${last.name} ") && last.call {
+            let had = names.clone()
+            if !std.Vec.contains(had, "withIndex") && !std.Vec.contains(had, "withSearchIndex") && !std.Vec.contains(had, "order") && !std.Vec.contains(had, "filter") {
+                steps_of([("withIndex(\"$${1}\", q => q$${2})", "only what an index finds"), ("withSearchIndex(\"$${1}\", q => q.search(\"$${2}\", \"$${3}\"))", "words in a text")], mut found, at.typed)
+            }
+            if !std.Vec.contains(had, "order") && !std.Vec.contains(had, "withSearchIndex") { steps_of([("order(\"$${1:desc}\")", "asc or desc")], mut found, at.typed) }
+            steps_of([("filter(q => q$$1)", "looks at every document"), ("take($${1:20})", "the first few"), ("collect()", "all of them"), ("first()", "the first, or null"), ("unique()", "the only one, or null"), ("paginate({ numItems: $${1:20}, cursor: null })", "one page")], mut found, at.typed)
+        } else if head == "ctx" && last.call { return move empty }
+        else {
+            // Between the brackets of a comparison the same letter goes on, as in `q.and(q.eq(…), q.…)`.
+            let inside = builder(w, begin)
+            if inside == "filter" && steps.len() == 1 {
+                steps_of([("eq($$1)", "is"), ("neq($$1)", "is not"), ("gt($$1)", "more than"), ("gte($$1)", "at least"), ("lt($$1)", "less than"), ("lte($$1)", "at most"), ("field(\"$$1\")", "a field of the document"), ("and($$1)", "all of them"), ("or($$1)", "one of them"), ("not($$1)", "the opposite"), ("add($$1)", "+"), ("sub($$1)", "-"), ("mul($$1)", "×"), ("div($$1)", "÷"), ("mod($$1)", "the rest"), ("neg($$1)", "the negative")], mut found, at.typed)
+            } else if inside == "withIndex" { steps_of([("eq(\"$${1}\", $${2})", "is"), ("gt(\"$${1}\", $${2})", "more than"), ("gte(\"$${1}\", $${2})", "at least"), ("lt(\"$${1}\", $${2})", "less than"), ("lte(\"$${1}\", $${2})", "at most")], mut found, at.typed) }
+            else if inside == "withSearchIndex" { if steps.len() == 1 { steps_of([("search(\"$${1}\", \"$${2}\")", "words in the text")], mut found, at.typed) } else { steps_of([("eq(\"$${1}\", $${2})", "is")], mut found, at.typed) } }
+            else { deeper(mut found, at.typed, text, steps, known) }
+        }
+        return finish(move found, at)
+    }
+    // A word of its own.
+    if at.typed == "" && !asked { return move empty }
+    for (word, about) in [("ctx", "where everything begins"), ("await", ""), ("return", ""), ("const", ""), ("let", ""), ("for", ""), ("if", ""), ("null", ""), ("true", ""), ("false", ""), ("undefined", "a field that is missing"), ("Promise.all([$$1])", "several at once")] {
+        add(mut found, at.typed, 1, Item { name: std.text.replace(word, "([$$1])", ""), text: word.clone(), about: about.clone(), sort: if std.text.contains(word, "$$") { .Snippet } else { .Keyword } })
+    }
+    // Names that the script made itself.
+    for i in 0..n { if w[i].part == .Plain && is_letter(w[i].text.byte(0)) && (i == 0 || w[i - 1].text != ".") { add(mut found, at.typed, 0, Item { name: w[i].text.clone(), text: w[i].text.clone(), sort: .Alias }) } }
+    finish(move found, at)
+}
+
+/// What only Convex has at the beginning of a statement.
+pub fn openers(text: str, caret: u64) -> Vec<Item> {
+    let (start, _) = around(text, caret, .Sqlite)
+    let typed = std.text.lower(std.text.trim(text[start..caret]))
+    let out: Vec<Item> = []
+    if typed == "" { return move out }
+    for (name, body, about) in [("call", "call ", "a function of your project"), ("ctx.db.query", "ctx.db.query(\"$$1\")$$0", "a query in JavaScript")] {
+        // A script holds the whole text, so nothing may stand before it.
+        if std.text.starts_with(name, typed) && typed != name && (name == "call" || std.text.trim(text[0..start]) == "") { out.push(Item { name: name.clone(), text: body.clone(), about: about.clone(), sort: .Snippet }) }
+    }
+    out
+}
+
+/// Nothing is offered for a word that is complete.
+priv fn finish(move found: Vec<Found>, at: Code) -> Offer {
+    let out = sorted(move found, at.from)
+    if out.items.len() == 1 && at.typed != "" && std.text.lower(out.items[0].text) == at.typed { return Offer { from: at.from } }
+    out
+}
+
+/// Fields of the documents that the script reads, also inside of objects, for `order.address.` and the like.
+priv fn deeper(mut found: Vec<Found>, typed: str, text: str, steps: [Step], known: [bloodql.document.Known]) {
+    for s in steps { if s.call { return } }
+    let all = tables_read(text)
+    for k in known {
+        if k.call || !std.Vec.contains(all, k.owner) { continue }
+        if steps.len == 1 { add(mut found, typed, 0, Item { name: k.name.clone(), text: k.name.clone(), about: k.shape.label(k.shape.root()) }); continue }
+        for start in 1..steps.len {
+            if steps[start].name != k.name { continue }
+            let path: Vec<str> = [k.name.clone()]
+            for i in start + 1..steps.len { path.push(steps[i].name.clone()) }
+            for node in reached(k, path) { for c in k.shape.fields(node) { add(mut found, typed, 0, Item { name: c.name.clone(), text: c.name.clone(), about: k.shape.label(c.node) }) } }
+        }
+    }
+}
+
+/// Which step the letter of a small function belongs to, such as `withIndex` for `q => q.`.
+priv fn builder(w: [Word], at: u64) -> str {
+    let end = at
+    while around_it(w, end) is .Some(k) {
+        if w[k].text == "(" { let (steps, _) = chain(w, k); if steps.len() > 0 { let name = steps[steps.len() - 1].name.clone(); if name == "withIndex" || name == "withSearchIndex" || (name == "filter" && steps[0].name == "ctx") { return name } } }
+        end = k
+    }
+    ""
+}
+
+priv fn index_around(w: [Word], at: u64, indexes: [bloodql.document.Index]) -> Option<bloodql.document.Index> {
+    let end = at
+    while around_it(w, end) is .Some(k) {
+        if w[k].text == "(" {
+            let (steps, _) = chain(w, k)
+            if steps.len() > 0 && (steps[steps.len() - 1].name == "withIndex" || steps[steps.len() - 1].name == "withSearchIndex") && k + 1 < w.len && w[k + 1].part == .Text {
+                let name = w[k + 1].text[1..w[k + 1].text.len() - 1].clone()
+                for x in indexes { if x.table == table_in(steps) && x.name == name { return .Some(x.clone()) } }
+                return .None
+            }
+        }
+        end = k
+    }
+    .None
+}
+
+priv fn outer_table(w: [Word], at: u64) -> str {
+    let end = at
+    while around_it(w, end) is .Some(k) {
+        if w[k].text == "(" { let (steps, _) = chain(w, k); let name = table_in(steps); if name != "" { return name } }
+        end = k
+    }
+    ""
+}
+
+/// The field that a value is compared with, and its table. `eq("status", ` and `eq(q.field("status"), ` are both told.
+priv fn compared(w: [Word], open: u64) -> (str, str) {
+    if open + 1 >= w.len { return ("", "") }
+    if w[open + 1].part == .Text { let t: view str = w[open + 1].text; return (t[1..t.len() - 1].clone(), outer_table(w, open)) }
+    let i = open + 1
+    while i + 2 < w.len { if w[i].text == "field" && w[i + 2].part == .Text { let t: view str = w[i + 2].text; return (t[1..t.len() - 1].clone(), outer_table(w, open)) }; i += 1 }
+    ("", "")
+}
+
+priv fn scripted(marked: str) -> str {
+    let caret = std.text.find(marked, "|") catch { _ => marked.len() }
+    let text = "${marked[0..caret]}${if caret < marked.len() { marked[caret + 1..marked.len()].clone() } else { "" }}"
+    let has = bloodql.catalog.Contents {}
+    for (kind, name) in [("table", "customers"), ("table", "orders"), ("table", "_storage"), ("query", "shop:list"), ("mutation", "shop:rename")] { has.objects.push(bloodql.catalog.Object { name: name.clone(), kind: kind.clone(), form: if kind == "table" { .Table } else { .Other } }) }
+    let index = fn_index("customers", "by_city", ["city", "name"], false)
+    let known = some_known()
+    let indexes = [index, fn_index("customers", "words", ["name", "city"], true), fn_index("orders", "by_status", ["status", "placed"], false)]
+    let o = script(text, caret, has, known, indexes, true)
+    let out: Vec<str> = []
+    for one in o.items { if out.len() < 6 { out.push(one.text.clone()) } }
+    "${text[o.from..caret]}/${std.text.join(out, " | ")}"
+}
+
+priv fn fn_index(table: str, name: str, fields: [str], search: bool) -> bloodql.document.Index {
+    let all: Vec<str> = []
+    for f in fields { all.push(f.clone()) }
+    bloodql.document.Index { table: table.clone(), name: name.clone(), fields: all, search }
+}
+
+// scenario: COMPLETE-12
+test "COMPLETE-12 a query in JavaScript is completed from ctx down to the value" {
+    let wanted: Vec<(str, str)> = [
+        ("ct|", "ct/ctx")
+        ("ctx.|", "/db | runQuery(\"$$1\") | storage | auth")
+        ("ctx.db.q|", "q/query(\"$$1\")")
+        ("ctx.db.query(\"|\")", "\"/\"customers\" | \"orders\"")
+        ("ctx.db.query('cu|", "'cu/'customers'")
+        ("ctx.db.system.query(\"|", "\"/\"_storage\"")
+        ("ctx.runQuery(\"|", "\"/\"shop:list\"")
+        ("ctx.db.query(\"customers\").|", "/withIndex(\"$${1}\", q => q$${2}) | withSearchIndex(\"$${1}\", q => q.search(\"$${2}\", \"$${3}\")) | order(\"$${1:desc}\") | filter(q => q$$1) | take($${1:20}) | collect()")
+        ("ctx.db\n  .query(\"customers\")\n  .t|", "t/take($${1:20})")
+        ("ctx.db.query(\"customers\").withIndex(\"|", "\"/\"by_city\" | \"by_creation_time\"")
+        ("ctx.db.query(\"customers\").withSearchIndex(\"|", "\"/\"words\"")
+        ("ctx.db.query(\"customers\").withIndex(\"by_city\", q => q.|", "/eq(\"$${1}\", $${2}) | gt(\"$${1}\", $${2}) | gte(\"$${1}\", $${2}) | lt(\"$${1}\", $${2}) | lte(\"$${1}\", $${2})")
+        ("ctx.db.query(\"customers\").withIndex(\"by_city\", q => q.eq(\"|", "\"/\"city\" | \"name\"")
+        ("ctx.db.query(\"customers\").withIndex(\"by_city\", q => q.eq(\"city\", \"Oslo\").eq(\"|", "\"/\"name\"")
+        ("ctx.db.query(\"customers\").withSearchIndex(\"words\", q => q.search(\"|", "\"/\"name\"")
+        ("ctx.db.query(\"customers\").withSearchIndex(\"words\", q => q.search(\"name\", \"a\").eq(\"|", "\"/\"city\"")
+        ("ctx.db.query(\"orders\").withIndex(\"by_status\", q => q.eq(\"status\", \"|", "\"/\"sent\"")
+        ("ctx.db.query(\"customers\").filter(q => q.f|", "f/field(\"$$1\")")
+        ("ctx.db.query(\"customers\").filter(q => q.eq(q.field(\"|", "\"/\"address\" | \"status\"")
+        ("ctx.db.query(\"customers\").filter(q => q.or(q.eq(q.field(\"status\"), \"n|", "\"n/\"new\"")
+        ("ctx.db.query(\"customers\").filter(q => q.or(q.eq(1, 2), q.ne|", "ne/neq($$1) | neg($$1)")
+        ("ctx.db.query(\"customers\").order(\"|", "\"/\"asc\" | \"desc\"")
+        ("ctx.db.query(\"customers\").withIndex(\"by_city\").order(\"desc\").c|", "c/collect()")
+        ("const all = await ctx.db.query(\"customers\").collect();\nreturn all.filter(c => c.|", "/address | status")
+        ("const all = await ctx.db.query(\"customers\").collect();\nreturn all.map(c => c.address.at.|", "/lat")
+        ("const all = 5; return all|", "all/all | Promise.all([$$1])")
+        ("ctx.db.query(\"customers\").collect().|", "/")
+        ("ctx.db // qu|", "/"), ("return 12|", "/"), ("return \"|", "\"/"), ("|", "/ctx | await | return | const | let | for")
+    ]
+    let wrong = ""
+    for (text, want) in wanted { let got = scripted(text); if got != want { wrong.push("$text gave $got\n") } }
+    assert wrong == ""
+}
+
+// scenario: COMPLETE-13
+test "COMPLETE-13 a statement for Convex can begin with call or with ctx" {
+    let named: Vec<str> = []
+    for text in ["c", "ca", "ctx.", "select 1; c", "s", ""] { let one = ""; for o in openers(text, text.len()) { one.push("${o.name} ") }; named.push(move one) }
+    assert named == ["call ctx.db.query ", "call ", "ctx.db.query ", "call ", "", ""]
+}

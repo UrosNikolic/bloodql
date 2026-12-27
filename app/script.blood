@@ -1,0 +1,93 @@
+/// JavaScript, which Convex takes for a query as well as SQL. A text is a script when it begins the way only a script can.
+namespace bloodql.script
+
+/// No statement of SQL begins with any of these. `app/engines/convex_script.c` knows the same ones.
+priv const STARTS: str = " ctx await return const let var if for while switch try throw import export function async console "
+priv const KEYWORDS: str = " async await break case catch class const continue default delete do else export extends false finally for from function if import in instanceof let new null of return static super switch this throw true try typeof undefined var void while yield "
+
+priv fn wordy(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '$' || b >= 0x80 }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether a text is a script. Costs nothing for one that begins with anything else, since it is asked for every word.
+pub fn is(text: str) -> bool {
+    let i = 0u64
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b <= ' ' { i += 1; continue }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' { return true }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' { i = past_comment(text, i); continue }
+        break
+    }
+    let from = i
+    while i < n && i < from + 9 && (wordy(text.byte(i)) || digit(text.byte(i))) { i += 1 }
+    if i == from || i == from + 9 || text.byte(from) >= 0x80 { return false }
+    std.text.contains(STARTS, " ${text[from..i]} ")
+}
+
+priv fn past_comment(text: str, at: u64) -> u64 {
+    let i = at + 2
+    while i + 1 < text.len() { if text.byte(i) == '*' && text.byte(i + 1) == '/' { return i + 2 }; i += 1 }
+    text.len()
+}
+
+/// The next piece of a script. The pieces of a text cover all of it, in order.
+pub fn piece(text: str, at: u64) -> bloodql.editor.Piece {
+    let n = text.len()
+    if at >= n { return bloodql.editor.Piece { from: at, to: at, part: .Plain } }
+    let b = text.byte(at)
+    let to = at + 1
+    if b == '/' && to < n && text.byte(to) == '/' { return bloodql.editor.Piece { from: at, to: bloodql.editor.line_end(text, at), part: .Comment } }
+    if b == '/' && to < n && text.byte(to) == '*' { return bloodql.editor.Piece { from: at, to: past_comment(text, at), part: .Comment } }
+    if b == '"' || b == '\'' || b == '`' {
+        // Only a text between backticks goes on in the next line.
+        while to < n && text.byte(to) != b && (b == '`' || text.byte(to) != '\n') { to = if text.byte(to) == '\\' && to + 1 < n { bloodql.editor.next(text, to + 1) } else { to + 1 } }
+        if to < n && text.byte(to) == b { to += 1 }
+        return bloodql.editor.Piece { from: at, to, part: .Text }
+    }
+    if digit(b) {
+        while to < n && (digit(text.byte(to)) || wordy(text.byte(to)) || text.byte(to) == '.') { to += 1 }
+        return bloodql.editor.Piece { from: at, to, part: .Number }
+    }
+    if wordy(b) {
+        while to < n && (wordy(text.byte(to)) || digit(text.byte(to))) { to += 1 }
+        // The name of a field is no keyword, as in `query.from`.
+        let word = to - at < 12 && !(at > 0 && text.byte(at - 1) == '.') && std.text.contains(KEYWORDS, " ${text[at..to]} ")
+        return bloodql.editor.Piece { from: at, to, part: if word { .Keyword } else { .Plain } }
+    }
+    bloodql.editor.Piece { from: at, to, part: .Plain }
+}
+
+/// A script is one statement, however many semicolons are in it.
+pub fn whole(text: str) -> Vec<bloodql.editor.Piece> {
+    let (from, i, end) = (text.len(), 0u64, 0u64)
+    while i < text.len() {
+        let p = piece(text, i)
+        if p.part != .Comment && text.byte(i) > ' ' { if from == text.len() { from = i }; end = p.to }
+        i = p.to
+    }
+    if end == 0 { [] } else { [bloodql.editor.Piece { from, to: end, part: .Plain }] }
+}
+
+// scenario: CONVEX-08
+test "CONVEX-08 a query in JavaScript is told from SQL and read as one statement" {
+    for text in ["ctx.db.query(\"a\")", "  await ctx.db.get(\"x\");", "// why\nreturn 5", "/* why */ const a = 1; return a", "export default query({})", "for await (const d of ctx.db.query(\"a\")) {}", "if(true) return 1"] { assert is(text) }
+    for text in ["select 1", "-- return\nselect 1", "/* return */ select 1", "call shop:list({})", "with const as (select 1) select * from const", "", "constant", "ctxs", "create table a (b)", "/* open"] { assert !is(text) }
+    let code = "// first\nconst a = `x;\n${"$"}{1}`; // same\nreturn { from: a.from, n: 5n, s: 'it\\'s; one' };\n"
+    let all = bloodql.editor.statements(code, .Sqlite)
+    assert all.len() == 1 && code[all[0].from..all[0].to] == code[9..code.len() - 1]
+    let (i, said) = (0u64, "")
+    while i < code.len() {
+        let p = bloodql.editor.piece(code, i, .Sqlite)
+        assert p.from == i && p.to > i
+        if p.part != .Plain { said.push("${match p.part { .Keyword => "k", .Text => "t", .Number => "n", .Comment => "c", _ => "?" }}:${std.text.replace(code[p.from..p.to].clone(), "\n", "/")} ") }
+        i = p.to
+    }
+    assert said == "c:// first k:const t:`x;/${"$"}{1}` c:// same k:return k:from n:5n t:'it\\'s; one' "
+    // What is broken still ends.
+    for text in ["return \"", "return `", "/*", "return '\\", "return /*"] { let k = 0u64; while k < text.len() { let p = piece(text, k); assert p.to > k; k = p.to } }
+    // Nothing in a script is a place to fill in.
+    assert bloodql.params.holes("return a ? b :c", .Sqlite).len() == 0
+    // Other databases go on as before.
+    assert bloodql.editor.statements("return 1; select 2", .SqlServer).len() >= 1 && bloodql.editor.statements("const a; b", .Postgres).len() == 2
+}

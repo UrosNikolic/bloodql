@@ -30,11 +30,17 @@ fn offer_now(mut s: State, asked: bool) {
     s.hint = .None
     if s.screen != .Queries || s.session == 0 || s.code.caret != s.code.anchor || (!asked && !s.prefs.suggest) { return }
     let own: Vec<bloodql.complete.Item> = if is_snippet(s.prefs.query) { [] } else { s.snippets.clone() }
+    if on_script(s) {
+        let offer = bloodql.complete.script(s.code.text, s.code.caret, s.has, s.convex_known, s.convex_indexes, asked)
+        if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked || (s.code.caret > 0 && s.code.text.byte(s.code.caret - 1) == '.') }) }
+        return
+    }
     if on_convex(s) { if bloodql.complete.convex(s.code.text, s.code.caret, s.has, s.convex_known, asked) is .Some(offer) {
         if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked }) }
         return
     } }
     let offer = bloodql.complete.at(kind_of(s), s.code.text, s.code.caret, s.map.whole, s.has, asked || wants_name(s.code.text, s.code.caret), own)
+    if on_convex(s) { let first = bloodql.complete.openers(s.code.text, s.code.caret); for i in 0..first.len() { let _ = offer.items.insert(i, first[i].clone()) catch { _ => break } } }
     if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked }) }
 }
 
@@ -81,25 +87,33 @@ priv fn known_values(s: State, f: bloodql.catalog.Field) -> Vec<(str, str)> need
 /// Asks Convex once what every field and argument may hold.
 fn load_known(mut s: State) needs { bloodql.db.Engines } {
     if !on_convex(s) || s.wants_known != 0 || s.session == 0 { return }
-    let work = bloodql.db.Statement.ours("select 0, tbl, name, type, optional from _convex_fields where type is not null union all select 1, function, name, type, optional from _convex_arguments")
+    let work = bloodql.db.Statement.ours("select 0, tbl, name, case when type is not null then type when name = '_id' then 'v.id(\"' || tbl || '\")' when name = '_creationTime' then 'v.number()' when word in ('string', 'number', 'boolean', 'int64', 'bytes') then 'v.' || word || '()' else '' end, optional from _convex_fields union all select 1, function, name, type, optional from _convex_arguments union all select 2, tbl, name, fields, kind = 'search' from _convex_indexes where kind <> 'vector' and not staged")
     s.wants_known = ask(mut s, move work, 200_000)
 }
 
-priv fn known_from(done: bloodql.db.Outcome) -> Vec<bloodql.document.Known> needs { bloodql.db.Engines } {
-    let out: Vec<bloodql.document.Known> = []
+fn shapes_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    s.convex_known = []
+    s.convex_indexes = []
     for r in 0..done.rows {
         let owner = bloodql.db.cell(done.handle, r, 1) ?? ""
         let name = bloodql.db.cell(done.handle, r, 2) ?? ""
-        let shape = bloodql.document.read(bloodql.db.cell(done.handle, r, 3) ?? "")
-        out.push(bloodql.document.Known {
-            call: (bloodql.db.cell(done.handle, r, 0) ?? "") == "1"
+        let sort = bloodql.db.cell(done.handle, r, 0) ?? ""
+        let text = bloodql.db.cell(done.handle, r, 3) ?? ""
+        if sort == "2" {
+            let fields: Vec<str> = []
+            for f in std.text.split(text, ", ") { fields.push(f.clone()) }
+            s.convex_indexes.push(bloodql.document.Index { table: move owner, name: move name, fields: move fields, search: (bloodql.db.cell(done.handle, r, 4) ?? "") == "1" })
+            continue
+        }
+        let shape = bloodql.document.read(text)
+        s.convex_known.push(bloodql.document.Known {
+            call: sort == "1"
             owner: move owner
             name: move name
             shape: move shape
             optional: (bloodql.db.cell(done.handle, r, 4) ?? "") == "1"
         })
     }
-    out
 }
 
 /// The words that the schema of Convex allows in a field, the way they are shown in a cell.
@@ -174,7 +188,12 @@ fn offer_take(mut s: State, which: Option<u64>) -> bool needs { bloodql.db.Engin
     if h.sieve { if i < h.offer.items.len() { let one = h.clone(); sieve_take(mut s, one, i) }; return false }
     if i >= h.offer.items.len() || h.offer.from > s.code.caret { return false }
     let item = h.offer.items[i].clone()
-    if item.sort == .Snippet { put_snippet(mut s, item.text, h.offer.from); return true }
+    if item.sort == .Snippet {
+        put_snippet(mut s, item.text, h.offer.from)
+        // A table, an index or a function comes next.
+        if on_convex(s) { offer_now(mut s, true) }
+        return true
+    }
     // The quote that is there already is not written twice.
     let shut = item.text.len() > 1 && s.code.caret < s.code.text.len() && (s.code.text.byte(s.code.caret) == '"' || s.code.text.byte(s.code.caret) == '\'') && item.text.byte(item.text.len() - 1) == s.code.text.byte(s.code.caret) && item.text.byte(0) == s.code.text.byte(s.code.caret)
     if shut { let end = s.code.caret; s.code.exchange(end, end + 1, "") }

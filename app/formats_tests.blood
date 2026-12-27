@@ -1,0 +1,115 @@
+/// Values of a format on real databases, from what is typed to the bytes that are stored.
+namespace bloodql
+
+/// Runs one statement and gives its first value.
+priv fn formats_ask(s: State, sql: str) -> str needs { bloodql.db.Engines } {
+    let _ = bloodql.db.run(s.session, 9, .Plain, 10, [bloodql.db.Statement.of(sql)])
+    let r = bloodql.db.wait()
+    let out = if r.failure.message != "" { "failed ${r.failure.message}" } else if r.rows > 0 && r.columns.len() > 0 { bloodql.db.cell(r.handle, 0, 0) ?? "null" } else { "" }
+    bloodql.db.Engines.free(r.handle)
+    out
+}
+
+/// Reads the rows again, the way a query does.
+priv fn formats_read(mut s: State, sql: str) needs { bloodql.db.Engines, std.sys.Fs } {
+    let _ = bloodql.db.run(s.session, 2, .Read, 100, [bloodql.db.Statement.of(sql)])
+    let done = bloodql.db.wait()
+    let origin = origin_of(mut s, done, sql)
+    drop_rows(mut s)
+    s.grid = bloodql.grid.Grid.of(move done, [])
+    s.grid.origin = move origin
+    if s.wants_sources.len() > 0 { let more = bloodql.db.wait(); let _ = known_came(mut s, more); bloodql.db.Engines.free(more.handle) }
+}
+
+// scenario: FORMAT-08
+@tag("lab")
+test "FORMAT-08 a UUID in bytes is edited, copied, duplicated and deleted on every engine, also as the key" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let (one, two, new) = ("0194fdc2-fa2f-7cc0-81d3-ff12045b73c8", "0194fdc2-fa2f-7cc0-81d3-ff12045b73c9", "a7000000-0000-4000-8000-0000000000ff")
+        for (kind, target, password, bytes, hex) in [
+            (bloodql.db.Kind.Postgres, "host=127.0.0.1 port=56414 user=postgres dbname=postgres", "lab-only", "bytea", "encode(COL, 'hex')")
+            (.Postgres, "host=127.0.0.1 port=56419 user=postgres dbname=postgres", "lab-only", "bytea", "encode(COL, 'hex')")
+            (.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only", "binary(16)", "lower(hex(COL))")
+            (.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only", "binary(16)", "lower(hex(COL))")
+            (.Sqlite, "file:formats?mode=memory&cache=shared", "", "blob", "lower(hex(COL))")
+        ] {
+            let s = State { folder: "/tmp/bloodql-formats", screen: .Queries, desks: [Desk {}] }
+            s.session = bloodql.db.Engines.open(kind.number(), target, password, "", "", "")
+            s.own = s.session
+            defer bloodql.db.Engines.close(s.session)
+            s.current = .Some(bloodql.connection.Connection { id: "formats", name: "Lab", kind, access: .Open })
+            if kind == .MySql { for sql in ["create database if not exists formats_test", "use formats_test"] { assert "$sql ${formats_ask(s, sql)}" == "$sql " } }
+            for sql in ["drop table if exists formats_a", "create table formats_a (row_uuid $bytes primary key, owner_uuid $bytes, note varchar(20))"] { assert "$kind ${formats_ask(s, sql)}" == "$kind " }
+            for (id, note) in [(one.clone(), "a"), (two.clone(), "b")] {
+                let into = bloodql.formats.Format { shape: .Uuid }.read(kind, id, "", true) catch { e => e.why.clone() }
+                assert "$kind ${formats_ask(s, "insert into formats_a values (${bloodql.edits.bytes_literal(kind, bytes, .Some(into)) ?? "?"}, null, '$note')")}" == "$kind "
+            }
+            assert bloodql.db.run(s.session, 1, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind))])
+            let list = bloodql.db.wait()
+            s.has = bloodql.catalog.contents(list.handle, list.rows)
+            bloodql.db.Engines.free(list.handle)
+            let all = "select row_uuid, owner_uuid, note from formats_a order by note"
+            formats_read(mut s, all)
+            assert "$kind ${answer_locked(s) ?? ""}" == "$kind "
+            assert "$kind ${seen_at(s, format_of(s, 0), .None, 1, 0)}" == "$kind $two"
+            // The second row gets an owner, typed in capitals.
+            s.selected = 1
+            s.column = 1
+            s.editing = true
+            s.touched = true
+            s.draft = "no uuid"
+            assert !commit(mut s) && s.note != "" && s.edits.len() == 0
+            s.draft = std.text.upper(new)
+            assert "$kind ${commit(mut s)} ${s.note}" == "$kind true "
+            assert "$kind ${seen_at(s, format_of(s, 1), edit_at(s, 1), 1, 1)}" == "$kind $new"
+            save(mut s)
+            let saved = bloodql.db.wait()
+            assert "$kind ${saved.failure.message}" == "$kind "
+            bloodql.db.Engines.free(saved.handle)
+            s.wants_save = 0
+            s.edits = []
+            let plain = std.text.replace(new, "-", "")
+            assert "$kind ${formats_ask(s, "select ${std.text.replace(hex, "COL", "owner_uuid")} from formats_a where note = 'b'")}" == "$kind $plain"
+            assert "$kind ${formats_ask(s, "select count(*) from formats_a where owner_uuid is null and note = 'a'")}" == "$kind 1"
+            // Somebody else changes it in the meantime, so an edit of the old value is refused.
+            formats_read(mut s, all)
+            s.selected = 1
+            s.column = 1
+            s.editing = true
+            s.touched = true
+            s.draft = one.clone()
+            assert commit(mut s)
+            assert formats_ask(s, "update formats_a set owner_uuid = null where note = 'b'") == ""
+            save(mut s)
+            let late = bloodql.db.wait()
+            assert "$kind ${late.status == .Ok}" == "$kind false"
+            bloodql.db.Engines.free(late.handle)
+            s.wants_save = 0
+            s.edits = []
+            assert "$kind ${formats_ask(s, "select count(*) from formats_a where owner_uuid is null")}" == "$kind 2"
+            // The row goes by its key, which is bytes too, and only that one.
+            formats_read(mut s, all)
+            s.selected = 0
+            remove_row(mut s)
+            assert "$kind ${s.edits.len()} ${s.note}" == "$kind 1 "
+            save(mut s)
+            let gone = bloodql.db.wait()
+            assert "$kind ${gone.failure.message}" == "$kind "
+            bloodql.db.Engines.free(gone.handle)
+            assert "$kind ${formats_ask(s, "select min(note) from formats_a")}" == "$kind b"
+            drop_rows(mut s)
+            assert formats_ask(s, "drop table formats_a") == ""
+        }
+    }
+}
+
+// scenario: FORMAT-08
+test "FORMAT-08 nothing but the digits of bytes gets into a statement" {
+    for kind in [bloodql.db.Kind.Postgres, .MySql, .Sqlite, .SqlServer] {
+        let column = match kind { .Postgres => "bytea", .Sqlite => "BLOB", .MySql => "varbinary(20)", _ => "varbinary(max)" }
+        for odd in ["0x'; drop table x; --", "\\x00'", "x'00' or 1=1 --'", "0x0", "0xgg", "hello", ""] { assert bloodql.edits.bytes_literal(kind, column, .Some(odd.clone())) is .None }
+        assert bloodql.edits.bytes_literal(kind, column, .None) == .Some("null") && bloodql.edits.bytes_literal(kind, "text", .Some("0x00")) is .None
+    }
+    assert bloodql.edits.bytes_literal(.MySql, "blob", .Some("0x")) == .Some("x''") && bloodql.edits.bytes_literal(.SqlServer, "varbinary(8)", .Some("0x00FF")) == .Some("0x00ff")
+    assert bloodql.edits.bytes_literal(.Postgres, "bytea", .Some("\\x00ff")) == .Some("'\\x00ff'::bytea")
+}

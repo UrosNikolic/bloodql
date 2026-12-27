@@ -262,6 +262,16 @@ static void save(Session *s, const Statement *st, Result *r) {
         result_fail(r, r->status, sql.data);
         sql.len = 0;
     }
+    // When somebody else starts a backup into the same file at that moment, SQL Server 2025 can say that ours went well and leave
+    // a file that nobody can read.
+    if (r->status == BQL_OK) {
+        say(&sql, "restore headeronly from ");
+        device(&sql, path);
+        Result *is = result_new();
+        if (!go(s, &sql, is) && is->code && (!strcmp(is->code, "3241") || !strcmp(is->code, "3242")))
+            result_fail(r, BQL_ERROR, "The server cannot read the backup it just made. Somebody else wrote to the same file. Make another one with a different name.");
+        result_drop(is);
+    }
     free(there);
     free(last);
     if (r->status == BQL_OK) {

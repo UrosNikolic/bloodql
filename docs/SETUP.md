@@ -32,7 +32,7 @@ Full check uses the name and certificate of the server. For a private CA, choose
 
 Use a login with only SELECT permission for read access. Some table and view scripts also need `VIEW DEFINITION` permission. BloodQL omits a script if a hidden expression would make it incomplete. SQL Server has no read-only transactions. BloodQL checks statements before sending them, but the server decides what a login may do. You can put `SET LOCK_TIMEOUT 5000` in **Run after connecting** to wait at most five seconds for a lock.
 
-Put `GO` on a line of its own to separate batches, and `GO 5` to run one five times. A batch with several answers shows all of them. A query can bind up to 2,098 values. Imports go in with the bulk load of SQL Server, so a million rows take about three seconds. An import into a table that somebody else has locked waits for it, and Stop ends it.
+Put `GO` on a line of its own to separate batches, and `GO 5` to run one five times. A batch with several answers shows all of them. A query can bind up to 2,098 values. Imports go in with the bulk load of SQL Server, so a million rows take about two seconds. An import into a table that somebody else has locked waits for it, and Stop ends it.
 
 Costliest statements and Running now need `VIEW SERVER STATE`. Without it BloodQL shows the statement that grants it. Lists are read without waiting for changes that others have open, so a forgotten migration never keeps them empty.
 

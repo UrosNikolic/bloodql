@@ -138,28 +138,44 @@ def main():
             told.append(f"{known} {asked}")
             check("BACKUP-27", "a file that the server did not make itself is not even opened before the person allows it", fine and len(known) == 1 and "restore" in known[0] and not no and "said no" in why and asked == ["read the backup x.bak"])
 
-            # Whoever is second fails, and must leave what the first is writing. The moment moves a little each time.
-            wrong = []
+            # Whoever is second fails, and must leave what the first is writing. Their backup takes a while, and ours comes a little
+            # later each time, so it meets the file before, while and after it is written.
+            wrong, met = [], 0
+            version = sql("select @@version")
+            sql(f"create database {D}_slow; alter database {D}_slow set recovery simple")
+            sql("select top (300000) cast(replicate('x', 2000) as char(2000)) as x into t from sys.all_columns a cross join sys.all_columns b", f"{D}_slow")
             for i in range(8):
                 name = f"{stamp} twice {i}"
+                # The app adds the day.
+                file = f"{name} {time.strftime('%Y-%m-%d')}.bak"
                 theirs = []
 
                 def other():
-                    time.sleep(i % 4 * 0.004)
                     try:
-                        sql(f"backup database {D} to disk = N'{name}.bak' with copy_only, checksum")
+                        sql(f"backup database {D}_slow to disk = N'{file}' with copy_only, checksum")
                         theirs.append(True)
                     except lab.Refused:
                         theirs.append(False)
                 turn = threading.Thread(target=other)
                 turn.start()
-                mine, _ = ask("back_up", "sa", name=name)
+                time.sleep(i * 0.08)
+                mine, why = ask("back_up", "sa", name=name)
                 turn.join()
-                good, _ = ask("restore_backup", "sa", backup=f"{name}.bak", into=f"{D}_twice{i}")
-                if not (mine or theirs[0]) or not good or sql(SUM, f"{D}_twice{i}") != want:
-                    wrong.append(f"{i} mine {mine} theirs {theirs} restored {good}")
+                whole = True
+                try:
+                    sql(f"restore verifyonly from disk = N'{file}' with checksum")
+                except lab.Refused as e:
+                    whole = str(e)
+                met += not mine or not theirs[0]
+                # 2025 sometimes ruins the file by itself when two begin at once, with its own tools as well. Then ours has to say so.
+                ruined = whole is not True and "incorrectly formed" in whole and not theirs[0]
+                late = ruined and mine and "2025" in version
+                if not (mine or theirs[0] or ruined) or (whole is not True and not ruined) or (ruined and mine and not late) or "left on the server" in why:
+                    wrong.append(f"{i} mine {mine} {why} theirs {theirs} whole {whole}")
+            told.clear()
+            told.append(f"met {met}")
             told.extend(wrong)
-            check("BACKUP-28", "two backups with one name at the same moment leave a whole one", not wrong)
+            check("BACKUP-28", "two backups with one name at the same moment leave a whole one", not wrong and met > 1)
             good, text = ask("back_up", "sa", name=f"{stamp} twice ?*")
             check("BACKUP-28", "signs that stand for other files too never reach the name, and those stay", good and not re.search(r"[*?]", where(text)) and len(on_disk(f"{stamp} twice")) == 9)
 

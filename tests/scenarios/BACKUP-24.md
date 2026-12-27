@@ -1,8 +1,8 @@
 # BACKUP-24 A backup or a restore of SQL Server that is stopped
 
-**Steps.** Back up a database of half a gigabyte and stop it at once, at a fifth and past the half. Restore it and stop that the same way. Then let both finish. Stop a restore once more as somebody who may make databases and does not run the server
+**Steps.** Back up a database of half a gigabyte and stop it as it begins, at once, at a fifth and past the half. Restore it and stop that the same way. Then let both finish. Stop a restore once more as somebody who may make databases and does not run the server
 
-**Expected.** It stops within moments. No backup file, no database and no file of one is left. The same connection goes on, and what is started afterwards finishes. Somebody who does not run the server is told that the half restored database stayed, because SQL Server lets only an administrator drop it
+**Expected.** It stops within moments, also in the very moment it begins. No backup file, no database and no file of one is left. The same connection goes on, and what is started afterwards finishes. Somebody who does not run the server is told that the half restored database stayed, because SQL Server lets only an administrator drop it
 
 **Why it exists.** SQL Server drops a half restored database and leaves its files on the disk at their full size, and nobody would have known.
 

@@ -132,6 +132,46 @@ static void list(Session *s, Result *r) {
     free(sql.data);
 }
 
+// What somebody stopped has to be cleaned up all the same.
+static void go_on(Session *s) {
+    pthread_mutex_lock(&s->lock);
+    s->cancelled = false;
+    pthread_mutex_unlock(&s->lock);
+}
+
+// SQL Server takes the file of a backup that was stopped away again, but not when that happened in the moment the file began. It
+// was not there before, and as long as there is no backup in it nobody can miss it.
+static void clear_begun(Session *s, const char *path, Result *r) {
+    go_on(s);
+    Buf sql = { 0 };
+    say(&sql, "restore headeronly from ");
+    device(&sql, path);
+    Result *sets = result_new();
+    bool holds = go(s, &sql, sets) && sets->rows;
+    result_drop(sets);
+    if (!holds) {
+        say(&sql, "declare @p nvarchar(4000) = ");
+        quoted(&sql, path);
+        say(&sql, ", @is int = 0, @ask nvarchar(200) = N'select @is = count(*) from sys.dm_os_file_exists(@p) where file_exists = 1', @with nvarchar(100) = N'@p nvarchar(4000), @is int output'; "
+                  "begin try exec sys.sp_executesql @ask, @with, @p, @is output; "
+                  "if @is <> 0 begin exec master.sys.xp_delete_files @p; exec sys.sp_executesql @ask, @with, @p, @is output end end try begin catch end catch; "
+                  "select convert(varchar(9), @is)");
+        Result *why = result_new();
+        char *left = one(s, &sql, why);
+        if (left && strcmp(left, "0")) {
+            say(&sql, r->error ? r->error : "");
+            say(&sql, " The unfinished file is still on the server and can be deleted there. ");
+            say(&sql, path);
+            buf_add(&sql, "", 1);
+            result_fail(r, r->status, sql.data);
+            r->written = 1;
+        }
+        free(left);
+        result_drop(why);
+    }
+    free(sql.data);
+}
+
 static void save(Session *s, const Statement *st, Result *r) {
     const char *path = value(st, 0), *database = value(st, 1);
     Buf sql = { 0 };
@@ -142,11 +182,10 @@ static void save(Session *s, const Statement *st, Result *r) {
     say(&sql, "declare @there int, @path nvarchar(4000) = ");
     quoted(&sql, path);
     say(&sql, "; if @path not like N'%[/\\]%' set @path = convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) + case when convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) like N'%\\%' then N'\\' else N'/' end + @path; "
-              "if @path is not null and @path not like N'%://%' exec master.dbo.xp_fileexist @path, @there output; select convert(varchar(9), isnull(@there, 0))");
+              "if @path is not null and @path not like N'%://%' exec master.dbo.xp_fileexist @path, @there output; select convert(varchar(9), isnull(@there, 0)) + isnull(@path, N'')");
     char *there = one(s, &sql, r);
-    if (there && !strcmp(there, "1")) result_fail(r, BQL_ERROR, "The server has a file with this name already. Choose another one.");
+    if (there && *there == '1') result_fail(r, BQL_ERROR, "The server has a file with this name already. Choose another one.");
     if (r->status != BQL_OK) { free(there); free(name); free(sql.data); return; }
-    free(there);
     // It stands apart from the backups that somebody else makes, so it never breaks a row of them. Some editions do not compress.
     for (int small = 1; small >= 0; small--) {
         say(&sql, "backup database ");
@@ -161,6 +200,8 @@ static void save(Session *s, const Statement *st, Result *r) {
         result_drop(is);
         if (!again) break;
     }
+    if (r->status != BQL_OK && there && there[0] && there[1] && !strstr(there, "://")) clear_begun(s, there + 1, r);
+    free(there);
     if (r->status == BQL_OK) {
         say(&sql, "select top (1) convert(varchar(20), isnull(compressed_backup_size, backup_size)) from msdb.dbo.backupset where database_name = ");
         quoted(&sql, name);
@@ -175,13 +216,6 @@ static void save(Session *s, const Statement *st, Result *r) {
     }
     free(name);
     free(sql.data);
-}
-
-// What somebody stopped has to be cleaned up all the same.
-static void go_on(Session *s) {
-    pthread_mutex_lock(&s->lock);
-    s->cancelled = false;
-    pthread_mutex_unlock(&s->lock);
 }
 
 // Half a database that nobody can open is no use to anybody. A server that drops one leaves its files where they are, at their

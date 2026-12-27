@@ -48,6 +48,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.remade = false
     s.said = ""
     s.failed = false
+    leave_watch(mut s)
     if s.session != 0 { bloodql.db.Engines.close(s.session) }
     s.session = 0
     if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
@@ -148,6 +149,8 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
     show(mut s, .Data)
     if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
     s.wants_rows = 0
+    // The table before may be held by somebody, and this one is not.
+    for ticket in [s.wants_fields, s.wants_inside] { if ticket != 0 { bloodql.db.Engines.cancel(s.session, ticket) } }
     s.vigil = .None
     drop_rows(mut s)
     s.table = .Some(i)
@@ -172,14 +175,20 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
     if s.inside || is_other(s) { load_inside(mut s) }
     if is_other(s) { return }
     // The rows follow once the primary key is known.
-    let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i])
-    s.wants_fields = ask(mut s, move work, 5000)
+    ask_fields(mut s)
     // When it was known before, both go at once. If the columns are different by now, the rows are asked for again.
     if s.columns_known.lookup(s.has.objects[i].name) is .Some(known) {
         s.fields = known.clone()
         early_head(mut s)
         load_rows(mut s)
     }
+}
+
+priv fn ask_fields(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(i) = s.table else { return }
+    if i >= s.has.objects.len() { return }
+    let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i], true)
+    s.wants_fields = ask(mut s, move work, 5000)
 }
 
 /// Puts the newest results on screen, and throws away the ones nobody waits for any more.
@@ -204,6 +213,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
         if ticket != 0 && ticket == s.comeback.ticket && done.session == s.session { comeback_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if ticket != 0 && ticket == s.theirs && done.session == s.session { theirs_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if fate_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
+        if ticket != 0 && ticket == s.rows_wait.asked { rows_held(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if ticket != 0 && ticket == s.save_wait.asked { wait_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         // The test in the form reads the server's own words to find the step that failed.
         if done.status == .Lost && ticket != TEST { done.failure.message = plain_failure(done.failure.message) }
@@ -233,6 +243,11 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
             continue
         }
+        if ticket != 0 && ticket == s.server.ticket && (done.session == s.watch || done.session == s.session) {
+            server_came(mut s, done)
+            bloodql.db.Engines.free(done.handle)
+            continue
+        }
         let mine = done.session == s.session && ticket != 0
         if !mine {
             if done.session != 0 && (done.session == s.against.home || done.session == s.against.away) {
@@ -251,7 +266,6 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
             continue
         }
-        if ticket == s.server.ticket { server_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if known_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if ticket == s.wants_columns && ticket != 0 {
             s.wants_columns = 0
@@ -270,6 +284,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             if s.from_last.len() > 0 { let sent = s.was_sent.clone(); tell_kept(mut s, sent) }
         } else if ticket == s.wants_fields {
             s.wants_fields = 0
+            s.fields_rough = done.failure.hint == bloodql.db.WAITED
             if done.status == .Ok {
                 let now = bloodql.catalog.fields(done.handle, done.rows)
                 if s.fields.len() == 0 || s.fields != now {
@@ -312,6 +327,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 if !away { hunt_column(mut s) }
                 s.asked_with = AskedWith { filter: s.filtered.clone(), sorts: s.sorts.clone() }
                 rows_settled(mut s)
+                if s.fields_rough { s.fields_rough = false; ask_fields(mut s) }
             } else {
                 s.turning = .None
                 if done.status != .Stopped && !rows_failed(mut s, done.failure.message) { s.problem = done.failure.message.clone(); went_away(mut s, done.status) }

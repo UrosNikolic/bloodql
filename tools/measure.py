@@ -8211,7 +8211,7 @@ def slow_filter(display, mouse, system, env):
 class Hands:
     """Works in the window by the names of what is on screen, with a lab server behind it."""
 
-    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root")}
+    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root"), "sqlserver": ("ms25", 56625, "sa")}
 
     def __init__(self, display, mouse, base):
         sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -8238,11 +8238,13 @@ class Hands:
         self.engine, (self.server, home, self.user) = engine, self.SERVERS[engine]
         if engine == "mysql":
             self.sql(f"drop database if exists {self.base}; create database {self.base}")
+        elif engine == "sqlserver":
+            self.lab.sqlserver(self.server, "-Q", f"if db_id('{self.base}') is not null begin alter database {self.base} set single_user with rollback immediate; drop database {self.base} end; create database {self.base}", database="master")
         else:
             self.lab.psql(self.server, "-qc", f"drop database if exists {self.base} with (force)", database="postgres")
             self.lab.psql(self.server, "-qc", f"create database {self.base}", database="postgres")
         with open(os.path.join(self.home, "connections.toml"), "w") as f:
-            f.write(f'[[connection]]\nid = "{self.server}"\nname = "Hands"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port or home}"\ndatabase = "{self.base}"\nuser = "{self.user}"\nencryption = "off"\n')
+            f.write(f'[[connection]]\nid = "{self.server}"\nname = "Hands"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port or home}"\ndatabase = "{self.base}"\nuser = "{self.user}"\n' + (f'encryption = "required"\npassword_from = "printf {self.lab.STRONG}"\n' if engine == "sqlserver" else 'encryption = "off"\n'))
 
     def start_file(self, path, more=""):
         """A connection to an SQLite file."""
@@ -8253,12 +8255,16 @@ class Hands:
     def end(self):
         if self.engine == "mysql":
             self.sql(f"drop database {self.base}")
+        elif self.engine == "sqlserver":
+            self.lab.sqlserver(self.server, "-Q", f"alter database {self.base} set single_user with rollback immediate; drop database {self.base}", database="master")
         else:
             self.lab.psql(self.server, "-qc", f"drop database if exists {self.base} with (force)", database="postgres")
 
     def sql(self, text):
         if self.engine == "mysql":
             return self.lab.mysql(self.server, "-N", "-e", text, database=None).stdout.strip()
+        if self.engine == "sqlserver":
+            return self.lab.sqlserver(self.server, "-Q", "set nocount on; " + text, database=self.base).stdout.strip()
         return self.lab.psql(self.server, "-tAqc", text, database=self.base).stdout.strip()
 
     def at(self, table):
@@ -8303,13 +8309,15 @@ class Hands:
 
     def somebody(self):
         """A session of somebody else, who types."""
-        mine = self.engine == "mysql"
-        shell = ["mysql", "--force", "--unbuffered", "-uroot", self.base] if mine else ["psql", "-X", "-q", "-U", "postgres", "-d", self.base]
-        name = f"MYSQL_PWD={self.lab.PASSWORD}" if mine else "PGAPPNAME=psql"
+        shell, name = {
+            "mysql": (["mysql", "--force", "--unbuffered", "-uroot", self.base], f"MYSQL_PWD={self.lab.PASSWORD}"),
+            "sqlserver": (["/opt/mssql-tools18/bin/sqlcmd", "-C", "-I", "-S", "127.0.0.1", "-U", "sa", "-d", self.base], f"SQLCMDPASSWORD={self.lab.STRONG}"),
+        }.get(self.engine, (["psql", "-X", "-q", "-U", "postgres", "-d", self.base], "PGAPPNAME=psql"))
+        end = "\ngo\n" if self.engine == "sqlserver" else ";\n"
         p = subprocess.Popen(["docker", "exec", "-i", "-e", name, self.lab.ours(self.server), *shell], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
 
         def says(text, wait=0.5):
-            p.stdin.write(text + ";\n")
+            p.stdin.write(text + end)
             p.stdin.flush()
             time.sleep(wait)
 
@@ -9179,11 +9187,77 @@ def printed_examples(display, mouse, system, env):
         h.close()
 
 
+def table_held(display, mouse, system, env):
+    """Somebody left a change to a table open. Its rows have to wait and the window says for whom, while everything else goes on."""
+    h = Hands(display, mouse, "window_held_test")
+    try:
+        for engine in ("postgres", "mysql", "sqlserver"):
+            h.start(engine)
+            for name in ("calm", "held"):
+                h.sql(f"create table {h.at(name)} (id int primary key, {name}_note varchar(40))")
+                h.sql(f"insert into {h.at(name)} values (1, '{name} one')")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("calm one")
+                says, leaves = h.somebody()
+                if engine == "mysql":
+                    says("lock tables held write")
+                else:
+                    says("begin transaction")
+                    says("alter table held add late int")
+                h.press("held")
+                waits = "Waiting for " + ("another session" if engine == "mysql" else h.user)
+                said = h.until(lambda: waits in h.words(), 9)
+                h.look(f"held-said-{engine}")
+                confirm("SERVER-05", f"Rows that do not come say who has the table on {engine}", said, h.words()[-500:])
+                h.press("calm")
+                confirm("SERVER-05", f"Another table opens at once on {engine}", h.sees("calm one", 2.5), h.words()[-500:])
+                h.press("held")
+                time.sleep(1)
+                h.press("Server", True)
+                h.press("Running now", True)
+                there = h.until(lambda: "Nothing runs" not in h.words() and ("Holds held" in h.words() or engine == "mysql" and "Waits for" in h.words() or "Keeps 1 waiting" in h.words()), 4)
+                h.look(f"held-running-{engine}")
+                confirm("SERVER-05", f"The page about the server says who holds what, while the window waits on {engine}", there, h.words()[-600:])
+                says("unlock tables" if engine == "mysql" else "rollback")
+                leaves()
+                h.press("Data", True)
+                fresh = h.sees("held one", 6) and h.until(lambda: "late" not in h.words(), 3)
+                h.look(f"held-over-{engine}")
+                confirm("SERVER-05", f"The rows come by themselves once it is over, with the columns there are on {engine}", fresh and run.alive(), h.words()[-500:])
+            h.end()
+        # A server that takes no second connection still shows everything on the first one.
+        h.start("postgres")
+        h.sql("create table calm (id int primary key, calm_note varchar(40)); insert into calm values (1, 'calm one'); drop role if exists held_one; "
+              f"create role held_one login password '{h.lab.PASSWORD}' connection limit 1; grant select on calm to held_one")
+        file = os.path.join(h.home, "connections.toml")
+        with open(file) as f:
+            text = f.read()
+        with open(file, "w") as f:
+            f.write(text.replace(f'user = "{h.user}"', 'user = "held_one"'))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("calm one")
+            h.press("Server", True)
+            h.press("Running now", True)
+            there = h.sees("Nothing runs right now", 4)
+            h.look("held-single")
+            confirm("SERVER-05", "With a single connection the page about the server is there as well", there and run.alive(), h.words()[-500:])
+            h.press("Space", True)
+            confirm("SERVER-05", "With a single connection the next page is there as well", h.sees("public.calm", 4), h.words()[-500:])
+        h.sql("drop owned by held_one; drop role held_one")
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
     try:
-        for engine in ("postgres", "mysql"):
+        for engine in ("postgres", "mysql", "sqlserver"):
             h.start(engine)
             h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
             h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two')")
@@ -9193,7 +9267,7 @@ def save_waits(display, mouse, system, env):
                 h.press("Hands")
                 h.sees("| one |")
                 says, leaves = h.somebody()
-                says("start transaction")
+                says("begin transaction" if engine == "sqlserver" else "start transaction")
                 says("update notes set v = 'theirs' where id = 1")
                 h.type_at(500, 143, "mine")
                 h.press("Review")
@@ -12456,6 +12530,7 @@ def main():
         (None, back_elsewhere),
         (None, printed_examples),
         (None, save_waits),
+        (None, table_held),
         (None, save_deadlock),
         (None, save_without_undo),
         (None, a_database_goes),

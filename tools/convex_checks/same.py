@@ -16,7 +16,15 @@ for t in ("everything", "loose", "customers", "orders", "products", "events"):
         for value, id in seen.items():
             own = "?" if value is not None else "coalesce(?,unset())"
             also = f' or "_id" = ? and "{name}" is null' if value is None else ""
-            asks.append((t, name, value, f'select count(*) from "{t}" where "_id" = ? and shown("{name}") is {own}{also}', (id, value) + ((id,) if value is None else ())))
+            asks.append(
+                (
+                    t,
+                    name,
+                    value,
+                    f'select count(*) from "{t}" where "_id" = ? and shown("{name}") is {own}{also}',
+                    (id, value) + ((id,) if value is None else ()),
+                )
+            )
 n = len(asks)
 
 # Ten statements go together, on as many sessions as a person may have open. One thread takes all of the answers, since they

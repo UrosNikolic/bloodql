@@ -9,8 +9,9 @@ Without a file the key comes from the keyring, saved with
 
 USE A DEPLOYMENT THAT IS ONLY FOR TESTS. This replaces its code and schema and fills its tables anew. It stops before it
 changes anything when it finds a table that is not its own. Names after the command run only those checks. It takes
-about two minutes.
+about three minutes.
 """
+
 import json
 import os
 import re
@@ -44,6 +45,8 @@ WRITES = [
     ("nothing", "CONVEX-09", []),
     ("write", "CONVEX-08 CONVEX-18", []),
     ("live", "CONVEX-20", []),
+    ("bring", "CONVEX-21", []),
+    ("stops", "CONVEX-22", []),
 ]
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.
 APART = [("transfer", "CONVEX-19", [])]
@@ -57,7 +60,9 @@ def library(folder):
 
     def one(source):
         out = os.path.join(folder, os.path.basename(source) + ".o")
-        subprocess.run(["cc", "-w", "-std=gnu17", "-O1", "-D_GNU_SOURCE", "-fPIC", f"-I{APP}/vendor/include", "-c", os.path.join(APP, source), "-o", out], check=True)
+        subprocess.run(
+            ["cc", "-w", "-std=gnu17", "-O1", "-D_GNU_SOURCE", "-fPIC", f"-I{APP}/vendor/include", "-c", os.path.join(APP, source), "-o", out], check=True
+        )
         return out
 
     with ThreadPoolExecutor(6) as pool:

@@ -11,6 +11,7 @@ u64, u32, i64 = ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64
 for n, r, a in (
     ("bql_open", u64, [u32] + [ctypes.c_char_p, ctypes.c_size_t] * 5),
     ("bql_run", u32, [u64, u64, u32, u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
+    ("bql_load", u32, [u64, u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
     ("bql_take", u64, []),
     ("bql_wait", None, [u32]),
     ("bql_free", None, [u64]),
@@ -51,8 +52,8 @@ class Db:
         s.id = L.bql_open(13, t, len(t), k, len(k), b"", 0, b"", 0, b"", 0)
         s.n = 0
 
-    def send(s, sql, params=(), flags=READ, rows=1000, expected=-1):
-        many = [(sql, params, expected)] if isinstance(sql, str) else sql
+    @staticmethod
+    def block(many):
         b = b""
         for q, p, e in many:
             q = q.encode()
@@ -63,6 +64,28 @@ class Db:
                 else:
                     v = str(v).encode()
                     b += struct.pack("<i", len(v)) + v + b"\0"
+        return b
+
+    def bring(s, path, table, columns, names=None, new=False, skip=False, form=None, most=60):
+        """Puts a file into a table. `columns` has the place in the file, the field, its type and maybe the order of its dates."""
+        s.n += 1
+        form = form if form is not None else {"csv": 0, "tsv": 1, "json": 2, "jsonl": 3}[path.rsplit(".", 1)[1]]
+        quoted = '"' + table.replace('"', '""') + '"'
+        to = [x for at, field, kind, *order in columns for x in (at, '"' + field + '"', field, kind, order[0] if order else 0, 0)]
+        b = s.block(
+            [
+                (f"create table {quoted}" if new else "", (), -1),
+                (f"drop table if exists {quoted}" if new else "", (), -1),
+                (quoted, to, -1),
+                (path, [form, 44 if form == 0 else 9, 0, 0, 0, "", int(skip), *(names or [])], -1),
+            ]
+        )
+        assert L.bql_load(s.id, s.n, 4, b, len(b))
+        return s.take(most)
+
+    def send(s, sql, params=(), flags=READ, rows=1000, expected=-1):
+        many = [(sql, params, expected)] if isinstance(sql, str) else sql
+        b = s.block(many)
         s.n += 1
         assert L.bql_run(s.id, s.n, flags, rows, len(many), b, len(b))
         return s.n

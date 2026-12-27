@@ -574,11 +574,39 @@ static bool sample(Convex *c, Buf *reply, Result *r) {
     return ok;
 }
 
+// Takes everything that is known about the tables out of `from` and leaves nothing there.
+static void hand_over(Convex *to, Convex *from) {
+    to->rows.here = from->rows.here; to->shape.here = from->shape.here;
+    to->tables = from->tables; to->count = from->count;
+    to->texts = from->texts; to->text_count = from->text_count;
+    to->places = from->places; to->place_count = from->place_count;
+    to->functions = from->functions; to->function_count = from->function_count;
+    to->listed = from->listed; to->told_functions = from->told_functions;
+    to->log_cursor = from->log_cursor;
+    from->rows.here = from->shape.here = NULL;
+    from->tables = NULL; from->texts = NULL; from->places = NULL; from->functions = NULL;
+    from->count = from->text_count = from->place_count = from->function_count = 0;
+    from->listed = from->told_functions = false;
+    from->log_cursor = 0;
+}
+
+static bool look(Convex *c, Result *r);
+
 bool convex_look(Convex *c, Result *r) {
+    // What was known stays until there is something newer, since somebody may stop this and go on with the old.
+    Convex was = { 0 };
+    hand_over(&was, c);
+    bool ok = look(c, r);
+    if (ok) { convex_forget(&was); return true; }
+    convex_forget(c);
+    hand_over(c, &was);
+    return false;
+}
+
+static bool look(Convex *c, Result *r) {
     Buf reply = { 0 }, second = { 0 }, args = { 0 };
     Json f[6] = { 0 };
     Asks asks = { 0 };
-    convex_forget(c);
     args_of(&args, NULL);
     convex_add(&asks, "_system/frontend/getTableMapping", NULL, args.data);
     convex_add(&asks, "_system/frontend/getSchemas", NULL, args.data);
@@ -633,9 +661,10 @@ bool convex_look(Convex *c, Result *r) {
     free(reply.data);
     free(second.data);
     free(args.data);
+    if (!ok) return false;
     c->looked = now();
     c->grown = false;
-    return ok;
+    return true;
 }
 
 bool convex_stale(const Convex *c) { return c->grown || now() - c->looked > 2000; }

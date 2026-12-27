@@ -164,6 +164,10 @@ void convex_plain(Buf *out, Json v, Json type);
 // Writes a value of SQLite as Convex takes it. `old` is what the document has now, whose type is kept where the schema
 // leaves it open. False with the reason in `why`.
 bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why, size_t room);
+// Writes a value of a file as Convex takes it. It is a plain text, 1 when it stands in JSON as it is, or 2 for a text of JSON.
+bool convex_read(Buf *out, const char *p, size_t n, int from, const Field *f, char *why, size_t room);
+// Whether a type of the schema allows this value, which is written as Convex takes it.
+bool convex_allows(Json v, Json type);
 // How SQLite sees any value but a text. `rank` is 1 for numbers, 2 for texts and 3 for bytes. The caller frees `text`.
 void convex_scalar(Json v, uint32_t kind, const Field *f, uint8_t *rank, bool *exact, int64_t *whole, double *real, char **text, size_t *len);
 void convex_shown(sqlite3_context *to, int count, sqlite3_value **args);

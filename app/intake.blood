@@ -49,6 +49,9 @@ pub struct Look {
     /// The first statements of an SQL file, with their lines.
     pub statements: Vec<(str, str)> = []
     pub problem: str = ""
+    /// The rows go into Convex, where a table has no fixed columns, and `strict` when the schema of the project says what it may have.
+    pub convex: bool = false
+    pub strict: bool = false
 }
 
 /// How many rows there may be, when anybody knows.
@@ -62,6 +65,8 @@ pub struct Goes {
     /// The type in the words of the database.
     pub kind: str
     pub needs: bool = false
+    /// A field that no document of the table has yet.
+    pub fresh: bool = false
 }
 
 /// The schema and the name of a table. A database without schemas has none.
@@ -239,6 +244,19 @@ pub fn type_for(kind: bloodql.db.Kind, f: Found, all: bool) -> str {
     }
 }
 
+/// The same for this file.
+pub fn types_of(kind: bloodql.db.Kind, l: Look) -> Vec<str> {
+    if !l.convex { return types(kind) }
+    let usual = convex_types()
+    if !l.is_json() { return usual }
+    let out: Vec<str> = [AS_IT_IS]
+    for one in usual { if one != "any" { out.push(one.clone()) } }
+    out
+}
+
+/// The same for a column of this file, wherever it goes.
+pub fn type_in(kind: bloodql.db.Kind, l: Look, f: Found) -> str { if l.convex { convex_type(l, f) } else { type_for(kind, f, l.all) } }
+
 /// The types a person can choose from. An agent can write any other.
 pub fn types(kind: bloodql.db.Kind) -> Vec<str> {
     match kind {
@@ -252,6 +270,7 @@ pub fn types(kind: bloodql.db.Kind) -> Vec<str> {
 
 /// The column that tells rows apart, when the file has one called id.
 pub fn key_of(l: Look) -> Option<u64> {
+    if l.convex { return .None }
     for i in 0..l.columns.len() { if l.columns[i].key && std.text.lower(l.columns[i].name) == "id" { return .Some(i) } }
     // With every row seen, a first column such as `Order ID` is one for sure.
     if l.all && l.columns.len() > 0 && l.columns[0].key && std.text.ends_with(easy(l.columns[0].name), "_id") { return .Some(0) }
@@ -273,6 +292,7 @@ pub fn misfit_words(f: Found) -> str {
 
 /// A new table with a column for each column of the file.
 pub fn new_goes(kind: bloodql.db.Kind, l: Look) -> Vec<Goes> {
+    if l.convex { return convex_goes(l) }
     let names = easy_names(l.columns)
     let key = key_of(l)
     let out: Vec<Goes> = []
@@ -302,7 +322,8 @@ pub fn old_goes(l: Look, fields: [bloodql.catalog.Field]) -> Vec<Goes> {
         for k in 0..fields.len { if to is .None && fields[k].filled != "g" && bones(fields[k].name) == bones(c.name) { to = .Some(k) } }
         // A file without names on top goes in from left to right.
         if to is .None && l.how.bare == 1 && (l.how.form == 0 || l.how.form == 1 || l.how.form == 6) && i < fields.len && fields[i].filled != "g" { to = .Some(i) }
-        let goes = Goes { from: i, on: false, name: "", kind: "" }
+        // Documents take any other field as well, unless the schema of the project names them all.
+        let goes = if to is .None && l.convex && !l.strict { convex_goes(l)[i].clone() } else { Goes { from: i, on: false, name: "", kind: "" } }
         if to is .Some(k) { if !std.Vec.contains(taken, fields[k].name) && c.word != "nothing" {
             taken.push(fields[k].name.clone())
             goes = Goes { from: i, name: fields[k].name.clone(), kind: fields[k].kind.clone(), needs: !fields[k].nullable }
@@ -314,6 +335,7 @@ pub fn old_goes(l: Look, fields: [bloodql.catalog.Field]) -> Vec<Goes> {
 
 /// The columns a new table has, one below the other.
 pub fn create(kind: bloodql.db.Kind, l: Look, table: Table, goes: [Goes], key: Option<u64>) -> str {
+    if l.convex { return "create table ${path(kind, table)}" }
     let out = "create table ${path(kind, table)} (\n"
     let first = true
     let by = ""
@@ -338,11 +360,13 @@ pub fn path(kind: bloodql.db.Kind, t: Table) -> str { if t.schema == "" { bloodq
 /// Why it cannot start like this, or nothing.
 pub fn wrong(kind: bloodql.db.Kind, l: Look, table: Table, goes: [Goes], new: bool) -> str {
     if std.text.trim(table.name) == "" { return "Write which table the rows go to." }
+    if l.convex && new { let why = wrong_table(table.name); if why != "" { return why } }
     let names: Vec<str> = []
     for g in goes {
         if !g.on { continue }
         if std.text.trim(g.name) == "" { return "The column ${l.columns[g.from].name} needs a name." }
-        let same = if kind == .Postgres || kind == .ClickHouse { g.name.clone() } else { std.text.lower(g.name) }
+        let same = if kind == .Postgres || kind == .ClickHouse || l.convex { g.name.clone() } else { std.text.lower(g.name) }
+        if l.convex && (new || g.fresh) { let why = wrong_field(g.name); if why != "" { return why } }
         if std.Vec.contains(names, same) { return if new { "Two columns are called ${g.name}." } else { "Two columns go to ${g.name}." } }
         names.push(move same)
     }
@@ -358,6 +382,70 @@ pub fn lacking(goes: [Goes], fields: [bloodql.catalog.Field]) -> str {
         if !has { return f.name.clone() }
     }
     ""
+}
+
+/// What a value of a JSON file already is, it stays.
+pub const AS_IT_IS: str = "as it is"
+
+/// The kinds of values that Convex has, in the words of its schema.
+priv fn convex_types() -> Vec<str> { ["string", "number", "int64", "boolean", "bytes", "array", "object", "any"] }
+
+pub fn Look.is_json(l: Look) -> bool { l.how.form == 2 || l.how.form == 3 }
+
+/// What a column of a file becomes in Convex. A moment is a number there, as Date.now() gives one, and a day stays a text.
+priv fn convex_type(l: Look, f: Found) -> str {
+    if l.is_json() { return AS_IT_IS }
+    let parts = std.text.split(f.word, " ")
+    let digits = if parts.len() > 1 { number(parts[1]) } else { 0u64 }
+    match parts[0] {
+        // JavaScript rounds whole numbers of more than 15 digits.
+        "whole" => if f.longest > 15 { "int64" } else { "number" }
+        "exact" => if digits > 15 { "string" } else { "number" }
+        "real" | "moment" => "number"
+        "bool" => "boolean"
+        "list" => "array"
+        "json" => "any"
+        _ => "string"
+    }
+}
+
+/// A name that Convex takes for a field. Names with a line or a dollar in front are its own.
+priv fn convex_name(name: str) -> str {
+    let out = std.text.trim(name).clone()
+    while out.len() > 0 && (out.byte(0) == '_' || out.byte(0) == '$') { out = out[1..out.len()].clone() }
+    if out == "" { "field" } else { move out }
+}
+
+priv fn convex_goes(l: Look) -> Vec<Goes> {
+    let out: Vec<Goes> = []
+    let taken: Vec<str> = []
+    for i in 0..l.columns.len() {
+        let c: view Found = l.columns[i]
+        let base = convex_name(c.name)
+        let name = base.clone()
+        let n = 2u64
+        while std.Vec.contains(taken, name) { name = "${base}_$n"; n += 1 }
+        taken.push(name.clone())
+        // The id and the time of a document are given by Convex, so those of another one stay out until somebody wants them.
+        let own = c.name == "_id" || c.name == "_creationTime"
+        out.push(Goes { from: i, on: c.word != "nothing" && !own, name: move name, kind: convex_type(l, c), fresh: true })
+    }
+    out
+}
+
+/// Why Convex would not take a field of this name, or nothing.
+pub fn wrong_field(name: str) -> str {
+    if name.len() > 0 && (name.byte(0) == '_' || name.byte(0) == '$') { return "Convex keeps names that begin with ${name[0..1]} for itself, so ${bloodql.grid.start(name, 40)} needs another one." }
+    for i in 0..name.len() { if name.byte(i) < ' ' || name.byte(i) > '~' { return "A field of Convex only takes plain letters, digits and signs, so ${bloodql.grid.start(name, 40)} needs another name." } }
+    if name.len() > 1024 { return "The name ${bloodql.grid.start(name, 40)} is too long for Convex." }
+    ""
+}
+
+pub fn wrong_table(path: str) -> str {
+    let name = path[(match std.text.rfind(path, "/") catch { _ => path.len() } { n => if n == path.len() { 0u64 } else { n + 1 } })..path.len()].clone()
+    let fine = name.len() > 0 && name.len() <= 64 && (name.byte(0) >= 'a' && name.byte(0) <= 'z' || name.byte(0) >= 'A' && name.byte(0) <= 'Z')
+    for i in 0..name.len() { let c = name.byte(i); if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { fine = false } }
+    if fine { "" } else { "A table of Convex begins with a letter and has only letters, digits and lines below, and 64 of them at most." }
 }
 
 /// What happens to rows whose key is in the table already.
@@ -431,7 +519,7 @@ priv fn load(session: u64, ticket: u64, kind: bloodql.db.Kind, l: Look, table: T
     let file = how_values(l.how, if skip { "1" } else { "0" })
     if l.how.form == 2 || l.how.form == 3 { for c in l.columns { file.push(.Some(c.name.clone())) } }
     bloodql.db.load(session, ticket, [
-        bloodql.db.Statement.of(if new { create(kind, l, table, goes, key) } else { "" })
+        bloodql.db.Statement.of(if !new { "" } else { create(kind, l, table, goes, key) })
         bloodql.db.Statement { sql: if new { "drop table if exists $to" } else { "" }, values: move same }
         bloodql.db.Statement { sql: to.clone(), values: move values }
         bloodql.db.Statement { sql: l.how.path.clone(), values: move file }

@@ -603,3 +603,108 @@ bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why
     snprintf(why, room, "\"%s\" holds %s, and \"%.*s\" is not that.", f->name, is ? is : "other kinds of values", (int)(n < 60 ? n : 60), p);
     return false;
 }
+
+// ---- values of a file
+
+static bool code_like(const char *p, size_t n) { size_t at = n && *p == '-'; return n > at + 1 && p[at] == '0' && isdigit((unsigned char)p[at + 1]); }
+
+bool convex_read(Buf *out, const char *p, size_t n, int from, const Field *f, char *why, size_t room) {
+    *why = 0;
+    uint32_t kinds = f->holds & ~(uint32_t)IS_NULL;
+    if (!kinds) kinds = IS_ANY & ~(uint32_t)IS_NULL;
+    size_t start = out->len;
+    if (from == 1) {
+        Json v = { p, p + n };
+        uint32_t kind = convex_kind(v);
+        if (kind == IS_REAL && !(kinds & IS_REAL) && (kinds & IS_WHOLE)) kind = IS_WHOLE;
+        if (kind == IS_WHOLE && *p != '{') { if (as_kind(out, IS_WHOLE, p, n, f, why, room)) return true; }
+        else if (kinds & kind) return nested(out, v, f->type, why, room);
+        out->len = start;
+        if (*why) return false;
+    } else if (from == 2 && (kinds & IS_TEXT)) { json_text(out, p, n); return true; }
+    static const uint32_t order[] = { IS_REAL, IS_WHOLE, IS_YES, IS_BYTES, IS_LIST, IS_OBJECT };
+    int64_t whole;
+    for (size_t i = 0; from != 1 && i < sizeof order / sizeof *order; i++) {
+        uint32_t kind = order[i];
+        if (!(kinds & kind)) continue;
+        if (kinds & IS_TEXT) {
+            // Where a text would do as well, 007 is a code, 1 is a number and nothing but true and false is one of those.
+            if ((kind & (IS_REAL | IS_WHOLE)) && (code_like(p, n) || !plain_number(p, n))) continue;
+            if (kind == IS_YES && n < 4) continue;
+        }
+        // A number that JavaScript would round keeps its digits as an int64.
+        if (kind == IS_REAL && (kinds & IS_WHOLE) && n > 15 && whole_text(p, n, &whole) && (whole > 9007199254740992 || whole < -9007199254740992)) continue;
+        if (as_kind(out, kind, p, n, f, why, room)) return true;
+        if (*why) return false;
+        out->len = start;
+    }
+    if ((kinds & IS_TEXT) && (from != 1 || kinds == IS_TEXT)) { json_text(out, p, n); return true; }
+    const char *is = a_kind(f->holds);
+    snprintf(why, room, "This is not %s.", is ? is : "a value of the kinds that this field holds");
+    return false;
+}
+
+// Two literals. Numbers are the same when they mean the same, however they are written.
+static bool alike(Json a, Json b) {
+    if (convex_kind(a) != convex_kind(b)) return false;
+    if (json_kind(a) == '"') {
+        char *x = json_string(a), *y = json_string(b);
+        bool same = !strcmp(x, y);
+        free(x);
+        free(y);
+        return same;
+    }
+    if (convex_kind(a) == IS_REAL && *a.p != '{' && *b.p != '{') return strtod(a.p, NULL) == strtod(b.p, NULL);
+    return a.end - a.p == b.end - b.p && !memcmp(a.p, b.p, (size_t)(a.end - a.p));
+}
+
+bool convex_allows(Json v, Json type) {
+    static const char *const names[] = { "type", "value", "keys", "values" };
+    static const struct { const char *name; uint32_t kind; } plain[] = { { "null", IS_NULL }, { "number", IS_REAL }, { "bigint", IS_WHOLE }, { "boolean", IS_YES }, { "string", IS_TEXT }, { "id", IS_TEXT }, { "bytes", IS_BYTES } };
+    Json f[4];
+    uint32_t kind = convex_kind(v);
+    // What is not understood is left to Convex.
+    if (!json_fields(&type, names, f, 4)) return true;
+    for (size_t i = 0; i < sizeof plain / sizeof *plain; i++) if (json_is(f[0], plain[i].name)) return kind == plain[i].kind;
+    if (json_is(f[0], "literal")) return alike(v, f[1]);
+    if (json_is(f[0], "union")) {
+        if (!json_into(&f[1], '[')) return true;
+        while (json_more(&f[1], ']')) if (convex_allows(v, json_next(&f[1]))) return true;
+        return false;
+    }
+    if (json_is(f[0], "array")) {
+        if (kind != IS_LIST) return false;
+        json_into(&v, '[');
+        while (json_more(&v, ']')) { Json one = json_next(&v); if (!one.p || !convex_allows(one, f[1])) return false; }
+        return true;
+    }
+    if (json_is(f[0], "record")) {
+        if (kind != IS_OBJECT) return false;
+        Json of = json_get(f[3], "fieldType");
+        json_into(&v, '{');
+        while (json_more(&v, '}')) { Json key = json_next(&v), one = json_next(&v); if (!one.p || !convex_allows(key, f[2]) || !convex_allows(one, of)) return false; }
+        return true;
+    }
+    if (json_is(f[0], "object")) {
+        if (kind != IS_OBJECT) return false;
+        Json fields = f[1], all = v;
+        json_into(&all, '{');
+        while (json_more(&all, '}')) {
+            Json key = json_next(&all), one = json_next(&all), known = { 0 }, look = fields;
+            if (!one.p || !json_into(&look, '{')) return !one.p ? false : true;
+            while (json_more(&look, '}')) { Json name = json_next(&look), about = json_next(&look); if (alike(name, key)) known = json_get(about, "fieldType"); }
+            if (!known.p || !convex_allows(one, known)) return false;
+        }
+        if (!json_into(&fields, '{')) return true;
+        while (json_more(&fields, '}')) {
+            Json name = json_next(&fields), about = json_next(&fields), has = v;
+            if (json_kind(json_get(about, "optional")) == 't') continue;
+            bool there = false;
+            json_into(&has, '{');
+            while (!there && json_more(&has, '}')) { there = alike(json_next(&has), name); json_next(&has); }
+            if (!there) return false;
+        }
+        return true;
+    }
+    return true;
+}

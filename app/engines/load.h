@@ -8,31 +8,6 @@ typedef struct Load Load;
 // the file. The last one changes nothing and only counts how many there are.
 enum { THERE_STOP, THERE_STAY, THERE_PUT, THERE_COUNT };
 
-typedef struct Loader {
-    // How much goes to the server at once.
-    size_t bytes;
-    uint32_t rows;
-    // Starts a transaction where there are any, and makes the table when it is new.
-    bool (*begin)(Session *s, Load *l, Result *r);
-    // Sends the rows from `l->from`, `l->many` of them. When it fails, `l->done` is how many of them are in, and
-    // `l->fault` is the one among them that did not fit, or -1 when nobody knows. `l->fatal` says that no other row would fit either.
-    bool (*send)(Session *s, Load *l, Result *r);
-    // Keeps everything or takes it back.
-    bool (*end)(Session *s, Load *l, Result *r, bool keep);
-    // One statement of a script as it stands, and rows that follow a COPY of PostgreSQL. `begin` comes with the COPY itself.
-    bool (*statement)(Session *s, Request *q, const Statement *st, Result *r);
-    bool (*copied)(Session *s, const char *data, size_t n, bool done, bool begin, Result *r);
-    // Whether every statement by itself would be a journey, and many of them in one, each ending with a zero byte.
-    // `done` is how many went well before one did not.
-    bool (*far)(const Session *s);
-    bool (*together)(Session *s, const char *all, uint32_t count, uint32_t *done, Result *r);
-    // `send` counts by itself for THERE_COUNT and adds to `l->count_of`.
-    bool counts;
-    // Where the server can work on rows while the next ones are read, it hears about every row as soon as it is held.
-    // Rows that are in already are counted in `l->sent`. False ends everything.
-    bool (*ahead)(Session *s, Load *l, Result *r);
-} Loader;
-
 typedef struct {
     // Which value of the file goes here, or UINT32_MAX for none.
     uint32_t from;
@@ -51,6 +26,42 @@ typedef struct {
     // It is one of the columns that say which row is meant.
     bool key;
 } Target;
+
+typedef struct Loader {
+    // How much goes to the server at once.
+    size_t bytes;
+    uint32_t rows;
+    // Starts a transaction where there are any, and makes the table when it is new.
+    bool (*begin)(Session *s, Load *l, Result *r);
+    // Sends the rows from `l->from`, `l->many` of them, or fewer when it writes that down there. When it fails, `l->done` is how many of them are in, and
+    // `l->fault` is the one among them that did not fit, or -1 when nobody knows. `l->fatal` says that no other row would fit either.
+    bool (*send)(Session *s, Load *l, Result *r);
+    // Keeps everything or takes it back.
+    bool (*end)(Session *s, Load *l, Result *r, bool keep);
+    // One statement of a script as it stands, and rows that follow a COPY of PostgreSQL. `begin` comes with the COPY itself.
+    bool (*statement)(Session *s, Request *q, const Statement *st, Result *r);
+    bool (*copied)(Session *s, const char *data, size_t n, bool done, bool begin, Result *r);
+    // Whether every statement by itself would be a journey, and many of them in one, each ending with a zero byte.
+    // `done` is how many went well before one did not.
+    bool (*far)(const Session *s);
+    bool (*together)(Session *s, const char *all, uint32_t count, uint32_t *done, Result *r);
+    // `send` counts by itself for THERE_COUNT and adds to `l->count_of`.
+    bool counts;
+    // Where the server can work on rows while the next ones are read, it hears about every row as soon as it is held.
+    // Rows that are in already are counted in `l->sent`. False ends everything.
+    bool (*ahead)(Session *s, Load *l, Result *r);
+    // For a database that takes no SQL. The letter stands for it where values are written, `know` looks up where they go
+    // before anything else, and `over` forgets that again. `fit` is asked first about every value and says with `mine`
+    // that it wrote it down, or why it does not fit. `put` writes the others.
+    char as;
+    bool (*know)(Session *s, Load *l, Result *r);
+    void (*over)(Load *l);
+    const char *(*fit)(Load *l, uint32_t at, const Target *t, const Cell *c, bool *mine, char *why, size_t room);
+    void (*put)(Load *l, uint32_t at, int as, const char *p, size_t n);
+} Loader;
+
+// How a value goes to `put`.
+enum { LOAD_NULL, LOAD_TEXT, LOAD_BYTES, LOAD_NUMBER, LOAD_LIST };
 
 typedef struct { uint64_t line; uint32_t order; const char *column; char *value, *problem; } Bad;
 
@@ -92,7 +103,7 @@ struct Load {
     void *own;
 };
 
-extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader, sqlserver_loader;
+extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader, sqlserver_loader, convex_loader;
 bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r);
 // Rows for the INSERT BULK before them, one value of such a row, and the form it takes.
 bool sqlserver_rows(Session *s, const void *data, size_t len, bool last, Result *r);
@@ -100,6 +111,9 @@ void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n);
 int sqlserver_form(const Target *t);
 bool sqlserver_managed_sql(const char *sql);
 bool sqlserver_fits(const Target *t, const char *p, size_t n);
+
+// Whether these bytes are text in UTF-8.
+bool good_letters(const uint8_t *p, size_t n);
 
 // The file that a request tells about, with how it is written.
 Source *source_from(const Statement *st);

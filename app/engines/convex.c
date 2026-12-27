@@ -1,6 +1,7 @@
 // Talks to Convex. See `convex.h`.
 #include "convex.h"
 #include "begin.h"
+#include "load.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -339,4 +340,4 @@ static void convex_run(Session *s, Request *q, Result *r) {
     if (r->status == BQL_LOST || service_stopped(s)) convex_close(s);
 }
 
-const Engine convex_engine = { convex_open, convex_run, convex_close, convex_cancel, convex_cut, .speaks = 's', .title = "Convex", .lasting = true, .tries = true };
+const Engine convex_engine = { convex_open, convex_run, convex_close, convex_cancel, convex_cut, .loader = &convex_loader, .speaks = 's', .title = "Convex", .lasting = true, .tries = true };

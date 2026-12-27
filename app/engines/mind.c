@@ -99,7 +99,10 @@ static void mind_run(Session *s, Request *q, Result *r) {
     wire_patience(&web.wire, PATIENCE);
     Buf more = { 0 };
     if (*s->password) {
-        web_say(&more, strcmp(st->values[0], "x-api-key") == 0 ? "x-api-key: " : "Authorization: Bearer ");
+        const char *auth = strcmp(st->values[0], "x-api-key") == 0 ? "x-api-key: "
+            : strcmp(st->values[0], "x-goog-api-key") == 0 ? "x-goog-api-key: "
+            : "Authorization: Bearer ";
+        web_say(&more, auth);
         web_say(&more, s->password);
         web_say(&more, "\r\n");
     }

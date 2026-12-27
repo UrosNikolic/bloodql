@@ -317,7 +317,7 @@ The assistant sits in a panel on the right of every screen and knows the schema 
 | A3 | Writes, explains, fixes and speeds up queries. New SQL opens as a query and never runs by itself. | The SQL is checked against the server before it is shown. |
 | A4 | Explains an error from the place where it appeared. | The failing statement and the message are sent along. |
 | A5 | Builds a board or a tile from a sentence. | The result is ordinary board code that you can edit. |
-| A6 | Works with Anthropic, OpenAI, any compatible address, or a local model through Ollama. You bring your own key. | Without a key, schema questions such as paths and search still work, since those are calculated and not generated. |
+| A6 | Works with Anthropic, OpenAI, Gemini, any compatible address, or a local model through Ollama. You bring your own key. | Without a key, schema questions such as paths and search still work, since those are calculated and not generated. |
 | A7 | Sends names, types and notes only. Sending rows is off, and can be set to ask first or always per connection. | A log shows exactly what was sent. |
 | A8 | Tables and columns can be hidden from it. | Hidden names never leave the computer. |
 | A9 | Conversations are kept per connection on this computer and can be deleted. | Deleting removes the file. |

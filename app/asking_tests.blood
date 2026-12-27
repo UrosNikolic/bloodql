@@ -73,7 +73,7 @@ test "TALK-01 an answer of Anthropic arrives in pieces and goes back exactly as 
 
 test "TALK-02 what was sent before never changes when the talk goes on" {
     let h = hear_all(.Anthropic, CLAUDE)
-    for maker in [Maker.Anthropic, Maker.OpenAi] {
+    for maker in [Maker.Anthropic, Maker.OpenAi, Maker.Gemini] {
         let m = Model { maker, name: "x", address: "https://a.example" }
         let talk = Talk { system: "s", turns: [Turn { asks: true, text: "One" }, h.turn(true)] }
         talk.turns[1].calls[0].result = .Some("Shown.")
@@ -272,4 +272,85 @@ test "MAP-17 two tables with the same name keep their schemas in a join" {
     let sql = "select *\nfrom public.places\njoin old.places on old.places.shop = public.places.shop and old.places.nr = public.places.nr"
     assert joined(d, .Postgres, [0, 2]).sql == sql
     assert path_sql(d, .Postgres, 0, path(d, 0, 2) ?? []) == sql
+}
+
+const GEMINI: [str; 5] = [
+    "{\"modelVersion\":\"gemini-3-flash\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"Checking \"},{\"thought\":true,\"text\":\"orders.\",\"thoughtSignature\":\"ThSig==\"}]}}]}",
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Look at `orders`. Sch\"}]}}]}",
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ön \\\"so\\\"\\n\",\"thoughtSignature\":\"TxSig==\"}]}}]}",
+    "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"show_query\",\"args\":{\"title\":\"All\",\"sql\":\"select 1\"}},\"thoughtSignature\":\"FnSig==\"},{\"functionCall\":{\"name\":\"search_schema\",\"args\":{\"text\":\"orders\"}}}]}}]}",
+    "{\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":25}}",
+]
+
+test "TALK-29 an answer of Gemini arrives in pieces, preserves thought signatures and lists models" {
+    let m = Model { maker: .Gemini, name: "models/gemini-3-flash", effort: "high" }
+    assert Maker.Gemini.word() == "gemini" && Maker.Gemini.name() == "Gemini" && maker_named("gemini") == .Some(.Gemini)
+    assert m.host() == "generativelanguage.googleapis.com" && m.secret() == "assistant generativelanguage.googleapis.com" && m.way() == "x-goog-api-key" && m.headers() == ""
+    assert m.list() == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+    assert m.chat() == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash:streamGenerateContent?alt=sse"
+    assert models("{\"models\":[{\"name\":\"models/gemini-2.5-flash\",\"displayName\":\"Gemini 2.5 Flash\",\"supportedGenerationMethods\":[\"generateContent\",\"countTokens\"]},{\"name\":\"models/text-embedding-004\",\"displayName\":\"Embedding\",\"supportedGenerationMethods\":[\"embedContent\"]},{\"name\":\"models/gemini-3-pro\",\"supportedGenerationMethods\":[\"generateContent\"]}]}") == [("gemini-2.5-flash", "Gemini 2.5 Flash"), ("gemini-3-pro", "gemini-3-pro")]
+
+    let h = hear_all(.Gemini, GEMINI)
+    assert h.stop == "STOP" && h.model == "gemini-3-flash" && h.took == 40 && h.gave == 40
+    let t = h.turn(true)
+    assert t.said() == "Look at `orders`. Schön \"so\"\n"
+    assert t.calls.len() == 2 && t.calls[0].id == "fc_1" && t.calls[0].name == "show_query" && arg(t.calls[0].args, "sql") == "select 1" && t.calls[1].id == "" && t.calls[1].name == "search_schema" && t.waits()
+
+    let talk = Talk { system: "Be \"brief\".", turns: [Turn { asks: true, text: "Which?", extras: [Extra { title: "The open query", text: "select 2" }] }, t.clone()] }
+    talk.turns[1].calls[0].result = .Some("Shown.")
+    talk.turns[1].calls[1].result = .Some("No table.")
+    talk.turns[1].calls[1].wrong = true
+    let text = body(talk, m, 9)
+    let doc = std.json.Value.parse(text)?
+    assert std.text.contains(text, "\"thinkingLevel\":\"high\"")
+    let list = items(doc.get("contents")?)
+    assert list.len() == 3 && word(list[0], "role") == "user" && word(list[1], "role") == "model" && word(list[2], "role") == "user"
+    let back = items(list[1].get("parts")?)
+    assert back.len() == 4
+    assert flag(back[0], "thought") && word(back[0], "text") == "Checking orders." && word(back[0], "thoughtSignature") == "ThSig=="
+    assert word(back[1], "text") == "Look at `orders`. Schön \"so\"\n" && word(back[1], "thoughtSignature") == "TxSig=="
+    assert word(back[2], "thoughtSignature") == "FnSig==" && word(back[2].get("functionCall")?, "id") == "fc_1"
+    assert word(back[3], "thoughtSignature") == "" && word(back[3].get("functionCall")?, "name") == "search_schema"
+    let res = items(list[2].get("parts")?)
+    assert res.len() == 2
+    let r0 = res[0].get("functionResponse")?
+    let r1 = res[1].get("functionResponse")?
+    assert word(r0, "id") == "fc_1" && word(r0, "name") == "show_query" && word(r0.get("response")?, "output") == "Shown."
+    assert !has(r1, "id") && word(r1, "name") == "search_schema" && word(r1.get("response")?, "error") == "No table."
+    let decls = items(items(doc.get("tools")?)[0].get("functionDeclarations")?)
+    assert decls.len() == tools().len()
+
+    // Thinking configuration adapts to the model generation and stays off when effort is usual.
+    assert !std.text.contains(body(talk, Model { maker: .Gemini, name: "gemini-3-flash" }, 9), "thinkingConfig")
+    assert std.text.contains(body(talk, Model { maker: .Gemini, name: "gemini-2.5-pro", effort: "low" }, 9), "\"thinkingBudget\":1024")
+    assert std.text.contains(body(talk, Model { maker: .Gemini, name: "gemini-2.5-flash", effort: "medium" }, 9), "\"thinkingBudget\":8192")
+    assert std.text.contains(body(talk, Model { maker: .Gemini, name: "gemini-2.5-pro", effort: "high" }, 9), "\"thinkingBudget\":24576")
+    assert !std.text.contains(body(talk, Model { maker: .Gemini, name: "gemini-2.0-flash", effort: "high" }, 9), "thinkingConfig")
+
+    // Cross-provider history: switching to Anthropic/OpenAI gives calls without an id a fallback id, and switching to Gemini marks foreign calls.
+    let as_claude = std.json.Value.parse(body(talk, Model { maker: .Anthropic, name: "claude-opus-5-6" }, 9))?
+    let c_back = items(items(as_claude.get("messages")?)[1].get("content")?)
+    let c_res = items(items(as_claude.get("messages")?)[2].get("content")?)
+    assert word(c_back[1], "id") == "fc_1" && word(c_back[2], "id") == "call_1_1" && word(c_res[1], "tool_use_id") == "call_1_1"
+    let from_claude = Talk { system: "s", turns: [Turn { asks: true, text: "One" }, hear_all(.Anthropic, CLAUDE).turn(true)] }
+    from_claude.turns[1].calls[0].result = .Some("Shown.")
+    assert std.text.contains(body(from_claude, m, 9), "\"thoughtSignature\":\"skip_thought_signature_validator\"")
+
+    // Cut-off streams, refusals, prompt blocks and array-wrapped API errors.
+    let cut = hear_all(.Gemini, GEMINI[0..4]).turn(false)
+    assert cut.calls.len() == 0 && cut.said() != "" && !cut.waits()
+    for stop in ["MAX_TOKENS", "SAFETY", "MALFORMED_FUNCTION_CALL"] {
+        let one = hear_all(.Gemini, GEMINI).turn(true)
+        one.stop = stop.clone()
+        assert !one.waits() && stop_text(stop, "Gemini") != ""
+    }
+    let blocked = hear_all(.Gemini, ["{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"])
+    assert blocked.stop == "SAFETY" && stop_text(blocked.stop, "Gemini") == "Gemini declined to answer this."
+    let safe_talk = Talk { system: "s", turns: [Turn { asks: true, text: "One" }, Turn { maker: .Gemini, stop: "SAFETY", bits: [Bit { text: "Nope" }] }, Turn { asks: true, text: "Two" }] }
+    assert !std.text.contains(body(safe_talk, m, 3), "Nope")
+    assert hear_all(.Gemini, GEMINI[0..1]).turn(true).bits.len() == 0
+    assert trouble(m, "400", "[{\"error\":{\"code\":400,\"message\":\"API key not valid\",\"status\":\"INVALID_ARGUMENT\"}}]", "") == "API key not valid."
+    let err_stream = hear_all(.Gemini, ["[{\"error\":{\"message\":\"Quota exceeded\"}}]"])
+    assert err_stream.over && err_stream.wrong == "Quota exceeded"
+    for odd in ["", "no json", "[]", "3", "{\"candidates\":3}", "{\"candidates\":[{\"content\":{\"parts\":3}}]}"] { let _ = hear_all(.Gemini, [odd.clone()]).turn(true) }
 }

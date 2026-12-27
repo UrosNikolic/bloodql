@@ -20,7 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { IO_TIMEOUT = 10000, ROW_LIMIT = 128 << 20 };
+enum { IO_TIMEOUT = 10000, STOP_TIMEOUT = 1000, ROW_LIMIT = 128 << 20 };
 
 typedef struct {
     Wire wire;
@@ -30,6 +30,11 @@ typedef struct {
     uint8_t collation[5];
     uint16_t spid;
     // `attended` is a stop that was asked for, and `enough` one because all the rows that anybody wants are here.
+    // Rows of an import may wait for as long as somebody else has the table, and `patient` says that these are such.
+    // The server hears of a stop only behind the rows, which it may not read for long. So what was stopped gets a moment
+    // to end well, in which the connection can be kept.
+    bool patient, stopping, loading;
+    TdsStream *rows;
     bool dead, ready, interruptible, attended, enough, counted, measuring, several, quiet, waited, strict, silent;
     // Where the server wants this session to go instead, which it says while somebody signs in.
     char *next_host;
@@ -196,22 +201,6 @@ static bool wait_socket(SqlServer *c, short events, int64_t until, bool interrup
     }
 }
 
-static bool send_bytes(void *arg, const void *data, size_t len) {
-    SqlServer *c = arg;
-    const char *p = data;
-    int64_t until = c->attended ? c->attention_until : millis() + IO_TIMEOUT;
-    while (len) {
-        size_t sent = 0;
-        ERR_clear_error();
-        int ok = SSL_write_ex(c->wire.ssl, p, len, &sent);
-        if (ok == 1 && sent) { p += sent; len -= sent; continue; }
-        int why = SSL_get_error(c->wire.ssl, ok);
-        if (why != SSL_ERROR_WANT_READ && why != SSL_ERROR_WANT_WRITE) return false;
-        if (!wait_socket(c, why == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, until, false)) return false;
-    }
-    return true;
-}
-
 static bool signalled(SqlServer *c) {
     char buf[64];
     ssize_t n;
@@ -219,9 +208,27 @@ static bool signalled(SqlServer *c) {
     return n > 0;
 }
 
+static bool send_bytes(void *arg, const void *data, size_t len) {
+    SqlServer *c = arg;
+    const char *p = data;
+    int64_t until = c->attended ? c->attention_until : c->patient ? 0 : millis() + (c->stopping ? STOP_TIMEOUT : IO_TIMEOUT);
+    while (len) {
+        size_t sent = 0;
+        ERR_clear_error();
+        int ok = SSL_write_ex(c->wire.ssl, p, len, &sent);
+        if (ok == 1 && sent) { p += sent; len -= sent; continue; }
+        int why = SSL_get_error(c->wire.ssl, ok);
+        if (why != SSL_ERROR_WANT_READ && why != SSL_ERROR_WANT_WRITE) return false;
+        // A message cannot be stopped in its middle, so whoever stops one that nobody takes gives up the connection.
+        if (c->patient && signalled(c)) { c->attended = true; return false; }
+        if (!wait_socket(c, why == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, until, c->patient)) return false;
+    }
+    return true;
+}
+
 static bool attention(SqlServer *c) {
     c->attended = true;
-    c->attention_until = millis() + IO_TIMEOUT;
+    c->attention_until = millis() + (c->loading ? STOP_TIMEOUT : IO_TIMEOUT);
     return tds_send(send_bytes, c, c->packet_size, TDS_ATTENTION, NULL, 0);
 }
 
@@ -558,6 +565,7 @@ static void hang_up(SqlServer *c) {
     if (c->wake[1] >= 0) close(c->wake[1]);
     free(c->next_host);
     free(c->asks.data);
+    free(c->rows);
     free(c);
 }
 
@@ -963,14 +971,28 @@ bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r)
     return ok;
 }
 
-// Rows follow the INSERT BULK that announced them, already in the form of the protocol.
-bool sqlserver_rows(Session *s, const void *data, size_t len, Result *r) {
+// Rows follow the INSERT BULK that announced them, already in the form of the protocol. The server works on the first ones
+// while the next are still being read, and its answer comes after the last.
+bool sqlserver_rows(Session *s, const void *data, size_t len, bool last, Result *r) {
     SqlServer *c = s->conn;
     if (!c || c->dead) return failure(r, BQL_LOST, NULL, "The SQL Server connection is closed.");
-    c->attended = c->enough = false;
-    c->interruptible = true;
-    r->affected = 0;
-    bool ok = tds_send(send_bytes, c, c->packet_size, TDS_BULK, data, len) ? response(s, c, NULL, r, NULL, 0, false) : bad_reply(c, r);
+    if (!c->rows) {
+        c->rows = calloc(1, sizeof *c->rows);
+        if (!c->rows) abort();
+        c->attended = c->enough = false;
+        c->interruptible = true;
+        r->affected = 0;
+    }
+    c->patient = !s->cancelled;
+    c->stopping = s->cancelled;
+    bool ok = tds_more(c->rows, send_bytes, c, c->packet_size, TDS_BULK, data, len, last);
+    c->patient = c->stopping = false;
+    if (ok && !last) return true;
+    free(c->rows);
+    c->rows = NULL;
+    c->loading = true;
+    ok = ok ? response(s, c, NULL, r, NULL, 0, false) : bad_reply(c, r);
+    c->loading = false;
     s->open = !c->dead && c->transaction != 0;
     return ok;
 }
@@ -1128,8 +1150,9 @@ static bool was_crossed(const SqlServer *c, const Result *r) {
 static void sqlserver_run(Session *s, Request *q, Result *r) {
     SqlServer *c = s->conn;
     bool fresh = false;
-    if (c->dead || wire_gone(&c->wire)) {
-        sqlserver_close(s);
+    // Whoever asks several things in a row may have lost it with the one before.
+    if (!c || c->dead || wire_gone(&c->wire)) {
+        if (c) sqlserver_close(s);
         if (s->open) { result_undone(s, r); return; }
         if (!session_open(s, r)) return;
         fresh = true;

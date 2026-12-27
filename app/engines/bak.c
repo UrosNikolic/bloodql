@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // Where the columns are that `restore headeronly` and `restore filelistonly` answer with.
 enum { SET_KIND = 2, SET_PLACE = 5, SET_DATABASE = 9, SET_MADE = 18, SET_MAJOR = 25, SET_MINOR = 26, SET_BUILD = 27, FILE_NAME = 0, FILE_KIND = 2 };
@@ -139,11 +140,29 @@ static void go_on(Session *s) {
     pthread_mutex_unlock(&s->lock);
 }
 
+// A stop can also arrive when the work is over, and then all of it counts. `sql` asks how many of it there are.
+static bool was_over(Session *s, Buf *sql, Result *r) {
+    Result *why = result_new();
+    char *whole = one(s, sql, why);
+    bool over = whole && strcmp(whole, "0");
+    free(whole);
+    result_drop(why);
+    if (over) result_forget(r);
+    return over;
+}
+
 // SQL Server takes the file of a backup that was stopped away again, but not when that happened in the moment the file began. It
 // was not there before, and as long as there is no backup in it nobody can miss it.
-static void clear_begun(Session *s, const char *path, Result *r) {
+static void clear_begun(Session *s, const char *path, const char *last, Result *r) {
     go_on(s);
     Buf sql = { 0 };
+    if (r->status != BQL_ERROR && last) {
+        say(&sql, "select convert(varchar(9), count(*)) from msdb.dbo.backupset s join msdb.dbo.backupmediafamily f on f.media_set_id = s.media_set_id where s.backup_set_id > ");
+        say(&sql, last);
+        say(&sql, " and f.physical_device_name = ");
+        quoted(&sql, path);
+        if (was_over(s, &sql, r)) { free(sql.data); return; }
+    }
     say(&sql, "restore headeronly from ");
     device(&sql, path);
     Result *sets = result_new();
@@ -186,6 +205,11 @@ static void save(Session *s, const Statement *st, Result *r) {
     char *there = one(s, &sql, r);
     if (there && *there == '1') result_fail(r, BQL_ERROR, "The server has a file with this name already. Choose another one.");
     if (r->status != BQL_OK) { free(there); free(name); free(sql.data); return; }
+    // The server remembers old backups by the name of their file, also when that is gone, so only what comes after these is ours.
+    say(&sql, "select convert(varchar(20), isnull(max(backup_set_id), 0)) from msdb.dbo.backupset");
+    Result *unknown = result_new();
+    char *last = one(s, &sql, unknown);
+    result_drop(unknown);
     // It stands apart from the backups that somebody else makes, so it never breaks a row of them. Some editions do not compress.
     for (int small = 1; small >= 0; small--) {
         say(&sql, "backup database ");
@@ -200,8 +224,9 @@ static void save(Session *s, const Statement *st, Result *r) {
         result_drop(is);
         if (!again) break;
     }
-    if (r->status != BQL_OK && there && there[0] && there[1] && !strstr(there, "://")) clear_begun(s, there + 1, r);
+    if (r->status != BQL_OK && there && there[0] && there[1] && !strstr(there, "://")) clear_begun(s, there + 1, last, r);
     free(there);
+    free(last);
     if (r->status == BQL_OK) {
         say(&sql, "select top (1) convert(varchar(20), isnull(compressed_backup_size, backup_size)) from msdb.dbo.backupset where database_name = ");
         quoted(&sql, name);
@@ -224,23 +249,39 @@ static void save(Session *s, const Statement *st, Result *r) {
 static void sweep(Session *s, const char *to, const char *since, Result *r) {
     go_on(s);
     Buf sql = { 0 };
-    say(&sql, "declare @db sysname = ");
-    quoted(&sql, to);
-    say(&sql, ", @drop nvarchar(600), @p nvarchar(260), @is int, @left nvarchar(max) = N''; declare @files table (p nvarchar(260)); "
-              "if exists (select * from sys.databases where name = @db and state = 1 and create_date >= convert(datetime, ");
-    quoted(&sql, since);
-    say(&sql, ", 126)) begin "
-              "insert @files select physical_name from sys.master_files where database_id = db_id(@db); "
-              "set @drop = N'drop database ' + quotename(@db); exec(@drop); "
-              "declare each_file cursor local fast_forward for select p from @files; open each_file; fetch next from each_file into @p; "
-              "while @@fetch_status = 0 begin "
-              "set @is = 1; "
-              "begin try exec sys.sp_executesql N'select @is = count(*) from sys.dm_os_file_exists(@p) where file_exists = 1', N'@p nvarchar(260), @is int output', @p, @is output end try begin catch set @is = 1 end catch; "
-              "if @is <> 0 begin try exec @is = master.sys.xp_delete_files @p end try begin catch set @is = 1 end catch; "
-              "if isnull(@is, 1) <> 0 set @left += N', ' + @p; "
-              "fetch next from each_file into @p end end; select stuff(@left, 1, 2, N'')");
-    Result *why = result_new();
-    char *left = one(s, &sql, why);
+    if (r->status != BQL_ERROR) {
+        say(&sql, "select convert(varchar(9), count(*)) from sys.databases where state = 0 and name = ");
+        quoted(&sql, to);
+        say(&sql, " and create_date >= convert(datetime, ");
+        quoted(&sql, since);
+        say(&sql, ", 126)");
+        if (was_over(s, &sql, r)) { free(sql.data); return; }
+    }
+    // When the connection was lost the server may be busy with the database a while longer, and then it is asked again.
+    char *left = NULL;
+    for (int again = 0; !left && again < 40; again++) {
+        if (again) nanosleep(&(struct timespec){ .tv_nsec = 500000000 }, NULL);
+        say(&sql, "declare @db sysname = ");
+        quoted(&sql, to);
+        say(&sql, ", @drop nvarchar(600), @p nvarchar(260), @is int, @left nvarchar(max) = N''; declare @files table (p nvarchar(260)); "
+                  "if exists (select * from sys.databases where name = @db and state = 1 and create_date >= convert(datetime, ");
+        quoted(&sql, since);
+        say(&sql, ", 126)) begin "
+                  "insert @files select physical_name from sys.master_files where database_id = db_id(@db); "
+                  "set @drop = N'drop database ' + quotename(@db); exec(@drop); "
+                  "declare each_file cursor local fast_forward for select p from @files; open each_file; fetch next from each_file into @p; "
+                  "while @@fetch_status = 0 begin "
+                  "set @is = 1; "
+                  "begin try exec sys.sp_executesql N'select @is = count(*) from sys.dm_os_file_exists(@p) where file_exists = 1', N'@p nvarchar(260), @is int output', @p, @is output end try begin catch set @is = 1 end catch; "
+                  "if @is <> 0 begin try exec @is = master.sys.xp_delete_files @p end try begin catch set @is = 1 end catch; "
+                  "if isnull(@is, 1) <> 0 set @left += N', ' + @p; "
+                  "fetch next from each_file into @p end end; select stuff(@left, 1, 2, N'')");
+        Result *said = result_new();
+        if (go(s, &sql, said)) left = cell(said, 0, 0);
+        bool busy = said->code && (!strcmp(said->code, "3702") || !strcmp(said->code, "3101") || !strcmp(said->code, "5061"));
+        result_drop(said);
+        if (!busy) break;
+    }
     // SQL Server ends the connection of somebody who does not run it and drops a database that was only half restored.
     if (!left || *left) {
         Buf text = { 0 };
@@ -260,7 +301,6 @@ static void sweep(Session *s, const char *to, const char *since, Result *r) {
     }
     free(left);
     free(sql.data);
-    result_drop(why);
 }
 
 static void restore(Session *s, const Statement *st, Result *r) {

@@ -396,7 +396,7 @@ static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BA
 // Sends what is held. False when nothing more should follow, with the reason in the answer.
 static bool flush(Load *l) {
     Session *s = l->s;
-    uint32_t at = 0;
+    uint32_t at = l->sent;
     if (!l->window) l->window = l->way->rows;
     while (at < l->held) {
         if (l->gone[at]) { at++; continue; }
@@ -437,7 +437,7 @@ static bool flush(Load *l) {
         l->bad_rows++;
         if (too_many(l)) break;
     }
-    l->held = 0;
+    l->held = l->sent = 0;
     l->rows.len = 0;
     return !too_many(l);
 }
@@ -477,6 +477,8 @@ static bool take(Source *src, void *arg) {
     l->lines[l->held] = src->line;
     l->gone[l->held++] = 0;
     l->starts[l->held] = l->rows.len;
+    // After a row that did not fit they go in small parts until all is well again.
+    if (l->way->ahead && (!l->window || l->window >= l->way->rows) && !l->way->ahead(s, l, l->r)) return false;
     return (l->rows.len < l->way->bytes && l->held < l->way->rows) || flush(l);
 }
 

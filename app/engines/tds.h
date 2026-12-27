@@ -40,6 +40,9 @@ void tds_reserve(Buf *b, size_t len);
 bool tds_packet(TdsPackets *p);
 bool tds_available(TdsPackets *p);
 bool tds_payload(void *arg, void *to, size_t len);
+// A message that goes out while the rest of it is still being made. It begins with everything zero.
+typedef struct { size_t held; uint8_t sent, packet[TDS_MAX_PACKET]; } TdsStream;
+bool tds_more(TdsStream *one, TdsWrite write, void *arg, size_t packet_size, uint8_t type, const void *data, size_t len, bool last);
 bool tds_send(TdsWrite write, void *arg, size_t packet_size, uint8_t type, const void *data, size_t len);
 
 bool tds_utf16(Buf *out, const char *text);

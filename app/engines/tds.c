@@ -97,25 +97,35 @@ bool tds_payload(void *arg, void *to, size_t len) {
     return !len && !p->bad;
 }
 
-bool tds_send(TdsWrite write, void *arg, size_t packet_size, uint8_t type, const void *data, size_t len) {
+static bool packet_out(TdsStream *one, TdsWrite write, void *arg, uint8_t type, bool last) {
+    unsigned total = (unsigned)one->held + TDS_HEADER;
+    const uint8_t head[TDS_HEADER] = { type, last, (uint8_t)(total >> 8), (uint8_t)total, 0, 0, ++one->sent, 0 };
+    memcpy(one->packet, head, sizeof head);
+    one->held = 0;
+    return write(arg, one->packet, total);
+}
+
+bool tds_more(TdsStream *one, TdsWrite write, void *arg, size_t packet_size, uint8_t type, const void *data, size_t len, bool last) {
     if (packet_size <= TDS_HEADER || packet_size > TDS_MAX_PACKET) return false;
     const uint8_t *p = data;
-    uint8_t id = 1, packet[TDS_MAX_PACKET];
-    do {
-        size_t n = packet_size - TDS_HEADER;
+    while (len) {
+        // A full packet waits until more follows, since the last one has to say that it is.
+        if (one->held == packet_size - TDS_HEADER && !packet_out(one, write, arg, type, false)) return false;
+        size_t n = packet_size - TDS_HEADER - one->held;
         if (len < n) n = len;
-        unsigned total = (unsigned)n + TDS_HEADER;
-        packet[0] = type;
-        packet[1] = n == len ? 1 : 0;
-        packet[2] = (uint8_t)(total >> 8);
-        packet[3] = (uint8_t)total;
-        packet[4] = packet[5] = packet[7] = 0;
-        packet[6] = id++;
-        if (n) { memcpy(packet + TDS_HEADER, p, n); p += n; }
-        if (!write(arg, packet, total)) return false;
+        memcpy(one->packet + TDS_HEADER + one->held, p, n);
+        one->held += n;
+        p += n;
         len -= n;
-    } while (len);
-    return true;
+    }
+    return !last || packet_out(one, write, arg, type, true);
+}
+
+bool tds_send(TdsWrite write, void *arg, size_t packet_size, uint8_t type, const void *data, size_t len) {
+    TdsStream one;
+    one.held = 0;
+    one.sent = 0;
+    return tds_more(&one, write, arg, packet_size, type, data, len, true);
 }
 
 bool tds_utf16(Buf *out, const char *text) {

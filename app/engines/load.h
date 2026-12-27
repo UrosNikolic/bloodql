@@ -28,6 +28,9 @@ typedef struct Loader {
     bool (*together)(Session *s, const char *all, uint32_t count, uint32_t *done, Result *r);
     // `send` counts by itself for THERE_COUNT and adds to `l->count_of`.
     bool counts;
+    // Where the server can work on rows while the next ones are read, it hears about every row as soon as it is held.
+    // Rows that are in already are counted in `l->sent`. False ends everything.
+    bool (*ahead)(Session *s, Load *l, Result *r);
 } Loader;
 
 typedef struct {
@@ -76,7 +79,7 @@ struct Load {
     uint64_t *lines;
     uint8_t *gone;
     uint32_t held, room;
-    uint32_t from, many, done, window;
+    uint32_t from, many, done, window, sent;
     int64_t fault;
     bool fatal, made, refused;
     // The largest single row the server takes, or zero.
@@ -90,7 +93,7 @@ struct Load {
 extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader, sqlserver_loader;
 bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r);
 // Rows for the INSERT BULK before them, one value of such a row, and the form it takes.
-bool sqlserver_rows(Session *s, const void *data, size_t len, Result *r);
+bool sqlserver_rows(Session *s, const void *data, size_t len, bool last, Result *r);
 void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n);
 int sqlserver_form(const Target *t);
 bool sqlserver_managed_sql(const char *sql);

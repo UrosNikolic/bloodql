@@ -11,13 +11,25 @@
 enum { WHOLE, REAL, SHORT, LONG, BYTES, MANY_BYTES, EXACT, TRUTH, MOMENT };
 // The number that a waiting row has in the file, so that of two rows with one key the right one counts.
 #define NUMBER "[bloodql row]"
+// So much is held before the server gets to work on it.
+enum { AHEAD = 128 << 10, MOST_KEYS = 8 };
 
 typedef struct {
     // One of the columns counts by itself, and these ones may be empty.
     bool numbered, *empty;
     // The rows go through a table of their own first.
     bool waits;
-    Buf head, bulk, match;
+    // `ordered` also says that the rows come in the order of the table, so the server need not sort them.
+    Buf head, bulk, ordered, match;
+    // The whole numbers by which the table is ordered. A column knows its place among them, counted from one.
+    uint32_t keys;
+    uint8_t *place;
+    bool down[MOST_KEYS];
+    int64_t key[MOST_KEYS], before[MOST_KEYS];
+    // Whether every row of this batch came behind the one before, whether one did not after that was announced,
+    // whether a message is on its way, how much of the rows went with it, and whether this batch waits until it is whole.
+    bool climbs, loose, sending, told, stuck;
+    size_t out;
 } Own;
 
 static bool run(Session *s, const char *sql, Result *r) {
@@ -49,6 +61,9 @@ int sqlserver_form(const Target *t) {
     }
 }
 
+// A number that has the size of its column needs no work there, and only then is an order of any use.
+static int whole_size(const Target *t) { return t->bits ? t->bits / 8 : 8; }
+
 static const char *const announced[] = { "bigint", "float", "nvarchar(4000)", "nvarchar(max)", "varbinary(8000)", "varbinary(max)", "decimal", "bit", "datetime2(7)" };
 
 static void describe(Buf *out, const Target *t, bool empty) {
@@ -57,7 +72,7 @@ static void describe(Buf *out, const Target *t, bool empty) {
     // The server wants to hear what it knows already, whether the column may be empty.
     tds_put(out, empty ? 9 : 8, 2);
     switch (t->form) {
-        case WHOLE: tds_put(out, 0x0826, 2); break;
+        case WHOLE: tds_put(out, 0x26, 1); tds_put(out, (uint64_t)whole_size(t), 1); break;
         case REAL: tds_put(out, 0x086d, 2); break;
         case TRUTH: tds_put(out, 0x0168, 2); break;
         case MOMENT: tds_put(out, 0x072a, 2); break;
@@ -155,11 +170,12 @@ static void moment(Buf *out, const char *p, size_t n) {
 
 void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n) {
     Buf *out = &l->rows;
+    Own *own = l->own;
     int form = l->targets[at].form;
     if (!at) {
         tds_put(out, 0xd1, 1);
         // While values are only tried nothing is set up yet, and nothing is sent.
-        if (l->own && ((Own *)l->own)->waits) { tds_put(out, 8, 1); tds_put(out, l->held, 8); }
+        if (own && own->waits) { tds_put(out, 8, 1); tds_put(out, l->held, 8); }
     }
     if (null) {
         if (form == SHORT || form == BYTES) tds_put(out, 0xffff, 2);
@@ -171,8 +187,11 @@ void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n) {
         bool minus = n && *p == '-';
         uint64_t v = 0;
         for (size_t i = minus; i < n; i++) v = v * 10 + (uint64_t)(p[i] - '0');
-        tds_put(out, 8, 1);
-        tds_put(out, minus ? 0 - v : v, 8);
+        if (minus) v = 0 - v;
+        int size = whole_size(&l->targets[at]);
+        tds_put(out, (uint64_t)size, 1);
+        tds_put(out, v, (unsigned)size);
+        if (own && own->place[at]) own->key[own->place[at] - 1] = (int64_t)v;
     } else if (form == REAL) {
         char text[128];
         size_t k = n < sizeof text - 1 ? n : sizeof text - 1;
@@ -228,15 +247,31 @@ static void forget(Load *l) {
     Own *own = l->own;
     if (!own) return;
     free(own->empty);
+    free(own->place);
     free(own->head.data);
     free(own->bulk.data);
+    free(own->ordered.data);
     free(own->match.data);
     free(own);
     l->own = NULL;
 }
 
+// DONE, with nothing to say.
+static bool last_row(Session *s, Result *r) {
+    static const uint8_t done[13] = { 0xfd };
+    return sqlserver_rows(s, done, sizeof done, true, r);
+}
+
 // Keep the error of the row, unless losing the connection makes the outcome uncertain.
 static bool undo(Session *s, Load *l, Result *r) {
+    Own *own = l->own;
+    if (own && own->sending) {
+        // What began has to end before anything else can be said.
+        Result *rest = result_new();
+        last_row(s, rest);
+        result_drop(rest);
+        own->sending = false;
+    }
     Result *back = result_new();
     bool ok = !s->open || run(s, "ROLLBACK TRANSACTION", back);
     if (ok) { Result *off = result_new(); identity(s, l, false, off); result_drop(off); }
@@ -252,7 +287,7 @@ static void quoted(Buf *out, const char *text) {
     buf_say(out, "'");
 }
 
-// Which columns may be empty, and whether one of them counts by itself.
+// Which columns may be empty, whether one of them counts by itself, and which ones the table is ordered by.
 static bool look(Session *s, Load *l, Result *r) {
     Own *own = l->own;
     Buf *out = &l->space;
@@ -260,24 +295,36 @@ static bool look(Session *s, Load *l, Result *r) {
     for (uint32_t i = 0; i < l->count; i++) {
         char number[16];
         snprintf(number, sizeof number, "%u, ", i);
-        buf_say(out, i ? "), (" : "SELECT ISNULL(c.is_nullable, 1), ISNULL(c.is_identity, 0) FROM (VALUES (");
+        buf_say(out, i ? "), (" : "SELECT ISNULL(c.is_nullable, 1), ISNULL(c.is_identity, 0), ISNULL(k.key_ordinal, 0), ISNULL(k.is_descending_key, 0), "
+            "(SELECT COUNT(*) FROM sys.index_columns AS o WHERE o.object_id = c.object_id AND o.index_id = 1 AND o.key_ordinal > 0) FROM (VALUES (");
         buf_say(out, number);
         quoted(out, l->targets[i].name);
     }
     buf_say(out, ")) AS v(i, n) LEFT JOIN sys.columns AS c ON QUOTENAME(c.name) = v.n AND c.object_id = OBJECT_ID(");
     quoted(out, l->table);
-    buf_say(out, ") ORDER BY v.i");
+    buf_say(out, ") LEFT JOIN sys.index_columns AS k ON k.object_id = c.object_id AND k.column_id = c.column_id AND k.index_id = 1 AND k.key_ordinal > 0 ORDER BY v.i");
     buf_add(out, "", 1);
     Result *said = result_new();
     bool ok = run(s, out->data, said) && said->rows == l->count;
     own->empty = calloc(l->count, sizeof *own->empty);
-    if (!own->empty) abort();
+    own->place = calloc(l->count, sizeof *own->place);
+    if (!own->empty || !own->place) abort();
+    uint32_t known = 0;
     for (uint32_t i = 0; ok && i < l->count; i++) {
         size_t n;
         const char *empty = result_cell(said, i, 0, &n), *counts = result_cell(said, i, 1, &n);
         own->empty[i] = !empty || *empty != '0';
         if (counts && *counts == '1') own->numbered = true;
+        const char *place = result_cell(said, i, 2, &n), *down = result_cell(said, i, 3, &n), *all = result_cell(said, i, 4, &n);
+        uint32_t at = place ? (uint32_t)strtoul(place, NULL, 10) : 0;
+        if (all) own->keys = (uint32_t)strtoul(all, NULL, 10);
+        if (!at || at > MOST_KEYS || l->targets[i].form != WHOLE || own->empty[i]) continue;
+        own->place[i] = (uint8_t)at;
+        own->down[at - 1] = down && *down == '1';
+        known++;
     }
+    // Only when all of them are at hand.
+    if (known != own->keys || own->waits) own->keys = 0;
     if (!ok) result_fail(r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "SQL Server did not describe this table.");
     result_drop(said);
     return ok;
@@ -394,7 +441,8 @@ static bool begin(Session *s, Load *l, Result *r) {
         if (i) buf_say(&own->bulk, ", ");
         buf_say(&own->bulk, t->name);
         buf_say(&own->bulk, " ");
-        buf_say(&own->bulk, announced[t->form]);
+        int size = t->form == WHOLE ? whole_size(t) : 0;
+        buf_say(&own->bulk, size == 4 ? "int" : size == 2 ? "smallint" : size == 1 ? "tinyint" : announced[t->form]);
         if (t->form == EXACT) {
             char size[32];
             snprintf(size, sizeof size, "(%d, %d)", t->digits, t->scale);
@@ -403,52 +451,111 @@ static bool begin(Session *s, Load *l, Result *r) {
         describe(&own->head, t, own->empty[i] || is_shape(t));
     }
     // Nothing of what the table asks of its rows is left out. A new table is nobody else's yet, so it may be locked whole.
-    buf_say(&own->bulk, waits || *l->before ? ") WITH (TABLOCK, CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS)" : ") WITH (CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS)");
+    buf_say(&own->bulk, waits || *l->before ? ") WITH (TABLOCK, CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS" : ") WITH (CHECK_CONSTRAINTS, FIRE_TRIGGERS, KEEP_NULLS");
+    if (own->keys) {
+        buf_add(&own->ordered, own->bulk.data, own->bulk.len);
+        for (uint32_t k = 0; k < own->keys; k++) for (uint32_t i = 0; i < l->count; i++) if (own->place[i] == k + 1) {
+            buf_say(&own->ordered, k ? ", " : ", ORDER (");
+            buf_say(&own->ordered, l->targets[i].name);
+            buf_say(&own->ordered, own->down[k] ? " DESC" : " ASC");
+        }
+        buf_say(&own->ordered, "))");
+        buf_add(&own->ordered, "", 1);
+    }
+    buf_say(&own->bulk, ")");
     buf_add(&own->bulk, "", 1);
     if (waits && l->there != THERE_COUNT) match_rows(l, &own->match);
     return true;
 }
 
-static bool send_rows(Session *s, Load *l, Result *r) {
+// Says that rows follow. Everything that is held may already wait for a match, so what waited before goes first.
+static bool announce(Session *s, Load *l, bool ordered, Result *said) {
     Own *own = l->own;
-    size_t from = l->starts[l->from], end = l->starts[l->from + l->many];
-    bool match = own->waits && l->there != THERE_COUNT;
-    Result *said = result_new();
-    bool ok = true;
-    if (match) {
+    if (own->waits && l->there != THERE_COUNT) {
         l->space.len = 0;
         buf_say(&l->space, "TRUNCATE TABLE ");
         load_waiting(l, &l->space);
         buf_add(&l->space, "", 1);
-        ok = run(s, l->space.data, said);
+        if (!run(s, l->space.data, said)) return false;
     }
-    if (ok && run(s, own->bulk.data, said)) {
-        Buf *out = &l->space;
-        out->len = 0;
-        tds_reserve(out, own->head.len + end - from + 13);
-        tds_add(out, own->head.data, own->head.len);
-        tds_add(out, l->rows.data + from, end - from);
-        tds_put(out, 0xfd, 1); // DONE, with nothing to say
-        tds_put(out, 0, 4);
-        tds_put(out, 0, 8);
-        ok = sqlserver_rows(s, out->data, out->len, said);
-    } else ok = false;
-    if (ok && match) {
+    return run(s, ordered ? own->ordered.data : own->bulk.data, said) && sqlserver_rows(s, own->head.data, own->head.len, false, said);
+}
+
+static void refused(Session *s, Load *l, Result *said, Result *r) {
+    result_fail(r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "SQL Server refused these rows.");
+    // A deadlock or a trigger may already have ended the transaction. Never retry outside it.
+    Result *state = result_new();
+    uint64_t usable = 0;
+    l->fatal = said->status != BQL_ERROR || !run(s, "SELECT XACT_STATE()", state) || !result_number(state, &usable) || usable != 1;
+    result_drop(state);
+}
+
+// Whether the last row comes behind the one before it, the way the table is ordered.
+static bool follows(Own *own, bool first) {
+    int64_t way = 0;
+    for (uint32_t k = 0; !first && k < own->keys && !way; k++)
+        if (own->key[k] != own->before[k]) way = (own->key[k] > own->before[k]) != own->down[k] ? 1 : -1;
+    memcpy(own->before, own->key, sizeof own->before);
+    return way >= 0;
+}
+
+static bool ahead(Session *s, Load *l, Result *r) {
+    Own *own = l->own;
+    bool first = l->held == l->sent + 1;
+    if (first) { own->climbs = own->keys && !own->loose; own->stuck = false; }
+    if (own->climbs && !follows(own, first)) {
+        own->climbs = false;
+        if (own->sending && own->told) {
+            // The rows before this one kept their word. They are finished, and the others follow without one.
+            own->loose = true;
+            own->sending = false;
+            uint32_t good = l->held - 1;
+            Result *said = result_new();
+            bool ok = sqlserver_rows(s, l->rows.data + own->out, l->starts[good] - own->out, false, said) && last_row(s, said);
+            if (ok) { l->in += good - l->sent; l->sent = good; s->seen_rows = l->in; }
+            else { l->fatal = false; refused(s, l, said, r); }
+            result_drop(said);
+            if (!ok && l->fatal) return false;
+            // Which row it was comes out when all of them are sent again.
+            if (!ok) { result_forget(r); own->stuck = true; }
+        }
+    }
+    size_t from = own->sending ? own->out : l->starts[l->sent];
+    if (own->stuck || l->rows.len - from < AHEAD) return true;
+    Result *said = result_new();
+    bool ok = true;
+    if (!own->sending) {
+        own->told = own->climbs;
+        own->sending = ok = announce(s, l, own->told, said);
+        own->out = from;
+        // The usual way says what is wrong.
+        if (!ok && said->status == BQL_ERROR) { own->stuck = true; result_drop(said); return true; }
+    }
+    ok = ok && sqlserver_rows(s, l->rows.data + own->out, l->rows.len - own->out, false, said);
+    own->out = l->rows.len;
+    if (!ok) {
+        own->sending = false;
+        result_fail(r, said->status, said->error ? said->error : "The connection to SQL Server ended.");
+    }
+    result_drop(said);
+    return ok;
+}
+
+static bool send_rows(Session *s, Load *l, Result *r) {
+    Own *own = l->own;
+    size_t from = own->sending ? own->out : l->starts[l->from], end = l->starts[l->from + l->many];
+    Result *said = result_new();
+    bool ok = own->sending || announce(s, l, false, said);
+    own->sending = false;
+    ok = ok && sqlserver_rows(s, l->rows.data + from, end - from, false, said) && last_row(s, said);
+    if (ok && own->waits && l->there != THERE_COUNT) {
         uint64_t fresh = 0;
         result_drop(said);
         said = result_new();
         ok = run(s, own->match.data, said) && result_number(said, &fresh);
         if (ok) l->fresh += fresh;
     }
-    if (!ok) {
-        result_fail(r, said->status == BQL_OK ? BQL_ERROR : said->status, said->error ? said->error : "SQL Server refused these rows.");
-        // A deadlock or a trigger may already have ended the transaction. Never retry outside it.
-        Result *state = result_new();
-        uint64_t usable = 0;
-        l->fatal = said->status != BQL_ERROR || !run(s, "SELECT XACT_STATE()", state) ||
-            !result_number(state, &usable) || usable != 1;
-        result_drop(state);
-    }
+    if (!ok) refused(s, l, said, r);
     result_drop(said);
     return ok;
 }
@@ -469,5 +576,5 @@ static bool finish(Session *s, Load *l, Result *r, bool keep) {
     return false;
 }
 
-const Loader sqlserver_loader = { .bytes = 12 << 20, .rows = 100000, .begin = begin, .send = send_rows, .end = finish,
+const Loader sqlserver_loader = { .bytes = 12 << 20, .rows = 100000, .begin = begin, .ahead = ahead, .send = send_rows, .end = finish,
                                   .statement = sqlserver_statement };

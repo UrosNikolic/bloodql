@@ -213,6 +213,8 @@ def sqlserver_checks():
         out += [(scenario, title, state == "pass", f"{name}\n{ran.stdout}{ran.stderr}") for scenario, state, title in told]
         if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
             out.append(("BACKUP-22", "tools/bak.py ran to its end", False, f"{name}\n{ran.stdout}{ran.stderr}"))
+        ran = run(sys.executable, "tools/in_order.py", name, env=env)
+        out.append(("MSSQL-53", "Rows in any order arrive in SQL Server as they are in the file", ran.returncode == 0, f"{name}\n{ran.stdout}{ran.stderr}"))
         return out
 
     together = {}

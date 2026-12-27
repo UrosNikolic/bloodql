@@ -116,10 +116,10 @@ bool service_reach(Session *s, Service *v, bool force, Result *r) {
 
 static bool talk(Session *s, Service *v, const char *more, const char *body, bool read, bool force, Result *r) {
     Web *web = &v->web;
-    size_t room = strlen(s->password) + strlen(v->about->scheme) + strlen(more) + 24;
+    size_t room = strlen(s->password) + strlen(v->about->scheme) + strlen(more) + (v->acting ? strlen(v->acting) : 0) + 24;
     char *head = malloc(room);
     if (!head) abort();
-    snprintf(head, room, "Authorization: %s %s\r\n%s", v->about->scheme, s->password, more);
+    snprintf(head, room, "Authorization: %s %s%s%s\r\n%s", v->about->scheme, s->password, v->acting ? ":" : "", v->acting ? v->acting : "", more);
     bool sent = false;
     // A connection that was open before may have ended meanwhile. Reading is then tried once more, and writing never is.
     for (bool again = (read || force) && web->wire.fd >= 0; service_reach(s, v, force, r); again = false) {

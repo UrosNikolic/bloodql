@@ -1,6 +1,7 @@
 // The functions and crons of a Convex project, and `call shop:list({ city: "Oslo" })`, whose answer comes as rows.
 #include "convex.h"
 
+#include <openssl/evp.h>
 #include <strings.h>
 
 enum { QUERY, MUTATION, ACTION, HTTP };
@@ -291,8 +292,16 @@ static void past_space(const char **p) {
     }
 }
 
-// Splits `call shop:list({ city: "Oslo" })` into the name and what is between the brackets. False when it is something else.
-static bool call_of(const char *sql, char **name, char **args) {
+// The end of a text in quotes that begins here, behind its last quote.
+static const char *past_quotes(const char *p) {
+    char mark = *p++;
+    while (*p && *p != mark) p += *p == '\\' && p[1] ? 2 : 1;
+    return *p ? p + 1 : p;
+}
+
+// Splits `call shop:list({ city: "Oslo" }) as { subject: "ann" }` into the name, what is between the brackets, and who
+// asks, which is null for nobody. False when it is something else.
+static bool call_of(const char *sql, char **name, char **args, char **who) {
     const char *p = sql;
     past_space(&p);
     if (strncasecmp(p, "call", 4) || (!isspace((unsigned char)p[4]) && p[4] != '"')) return false;
@@ -305,7 +314,28 @@ static bool call_of(const char *sql, char **name, char **args) {
     past_space(&p);
     const char *end = p + strlen(p);
     while (end > p && (isspace((unsigned char)end[-1]) || end[-1] == ';')) end--;
-    if (*p == '(' && end > p + 1 && end[-1] == ')') { p++; end--; }
+    *who = NULL;
+    if (*p == '(') {
+        const char *close = ++p;
+        for (int deep = 0; close < end && (deep || *close != ')');) {
+            if (*close == '"' || *close == '\'') { close = past_quotes(close); continue; }
+            const char *here = close;
+            if (!strncmp(close, "//", 2)) while (*close && *close != '\n') close++; else past_space(&close);
+            if (close != here) continue;
+            deep += (*close == '(' || *close == '{' || *close == '[') - (*close == ')' || *close == '}' || *close == ']');
+            close++;
+        }
+        if (close > end) close = end;
+        const char *rest = close < end ? close + 1 : end;
+        past_space(&rest);
+        if (rest < end && !strncasecmp(rest, "as", 2) && !isalnum((unsigned char)rest[2]) && rest[2] != '_') {
+            rest += 2;
+            past_space(&rest);
+            *who = copy_bytes((const uint8_t *)rest, rest < end ? (size_t)(end - rest) : 0);
+            end = close;
+        } else if (rest >= end) end = close;
+        // Anything else behind the brackets stays, and is refused with the rest.
+    }
     *args = copy_bytes((const uint8_t *)p, (size_t)(end - p));
     return true;
 }
@@ -335,15 +365,123 @@ static bool no_function(Convex *c, const char *name, Result *r) {
     return false;
 }
 
+// How the app says that a field is left out.
+static const char left_out[] = "\0unset";
+
+// Takes the last name out again, for a value that is left out.
+static void without(Buf *out, size_t start, const char **p) {
+    out->len = start;
+    past_space(p);
+    if (**p == ',') (*p)++;
+}
+
+// What only the code of Convex has and JSON has not: `5n`, `Bytes("AAEC")` and `undefined`. True when one of them was here.
+static bool own_word(Buf *out, size_t start, const char **p) {
+    const char *at = *p, *end = at + (*at == '-');
+    size_t digits = strspn(end, "0123456789");
+    if (digits && end[digits] == 'n' && !isalnum((unsigned char)end[digits + 1]) && end[digits + 1] != '_') {
+        convex_say(out, "{\"$integer\":\"%.*s\"}", (int)(end + digits - at), at);
+        *p = end + digits + 1;
+        return true;
+    }
+    if (!strncmp(at, "undefined", 9) && !isalnum((unsigned char)at[9]) && at[9] != '_') { *p = at + 9; without(out, start, p); return true; }
+    if (strncmp(at, "Bytes(", 6) || (at[6] != '"' && at[6] != '\'')) return false;
+    const char *from = at + 6, *to = past_quotes(from);
+    if (*to != ')') return false;
+    buf_say(out, "{\"$bytes\":");
+    buf_add(out, from, (size_t)(to - from));
+    buf_say(out, "}");
+    *p = to + 1;
+    return true;
+}
+
+// Writes the arguments as JSON. The values that somebody filled in come where `?1` stands, each as the type that the
+// function wants there, and what is left out goes with its name.
+static bool fill_in(Convex *c, Buf *out, const char *p, const Statement *st, Json type, Result *r) {
+    enum { DEEP = 40 };
+    Json of[DEEP] = { type }, now = type;
+    int deep = 0;
+    char name[80] = "";
+    size_t start = 0;
+    while (*p) {
+        size_t mark = *p == '?' ? 1 : !strncmp(p, "@num", 4) ? 4 : 0;
+        if (mark && isdigit((unsigned char)p[mark])) {
+            char *end;
+            unsigned long k = strtoul(p + mark, &end, 10) - 1;
+            p = end;
+            if (k >= st->params) return service_fail(r, BQL_ERROR, "", "A value of this call is missing.");
+            const char *v = st->values[k];
+            int n = v ? st->sizes ? (int)st->sizes[k] : (int)strlen(v) : 0;
+            if (v && n == (int)sizeof left_out - 1 && !memcmp(v, left_out, (size_t)n)) {
+                without(out, start, &p);
+                continue;
+            }
+            sqlite3_stmt *one = NULL;
+            char why[300] = "";
+            Field want = { .name = *name ? name : (char *)"args", .type = now, .holds = now.p ? convex_holds(now) : IS_ANY };
+            bool ok = sqlite3_prepare_v2(c->shape.here, "select ?1", -1, &one, NULL) == SQLITE_OK && (v ? sqlite3_bind_text(one, 1, v, n, SQLITE_TRANSIENT) : sqlite3_bind_null(one, 1)) == SQLITE_OK
+                && sqlite3_step(one) == SQLITE_ROW && convex_take(out, sqlite3_column_value(one, 0), &want, (Json){ 0 }, why, sizeof why);
+            sqlite3_finalize(one);
+            if (!ok) return service_fail(r, BQL_ERROR, "", *why ? why : "A value does not fit the function.");
+            continue;
+        }
+        const char *from = p;
+        // Comments go away, also those that only SQL has.
+        if (!strncmp(p, "//", 2)) { while (*p && *p != '\n') p++; continue; }
+        past_space(&p);
+        if (p != from) { buf_say(out, " "); continue; }
+        if (own_word(out, start, &p)) continue;
+        if (*p == '{' || *p == '[') {
+            if (deep + 1 < DEEP) { of[deep + 1] = now; deep++; }
+            now = *p == '[' ? convex_inner(now, NULL, 0) : (Json){ 0 };
+            buf_add(out, p++, 1);
+            start = out->len;
+            continue;
+        }
+        if (*p == '}' || *p == ']') { if (deep) deep--; now = of[deep]; }
+        if (*p == ',') { buf_add(out, p++, 1); start = out->len; if (deep && !*name) now = convex_inner(of[deep], NULL, 0); continue; }
+        // A name, with or without quotes, says which type comes next.
+        if (*p == '"' || *p == '\'') p = past_quotes(p); else if (isalpha((unsigned char)*p) || *p == '_' || *p == '$' || (unsigned char)*p >= 0x80) while (isalnum((unsigned char)*p) || *p == '_' || *p == '$' || (unsigned char)*p >= 0x80) p++; else p++;
+        buf_add(out, from, (size_t)(p - from));
+        const char *next = p;
+        past_space(&next);
+        if (*next == ':' && p > from + (*from == '"' || *from == '\'' ? 1 : 0) && *from != ':') {
+            bool quotes = *from == '"' || *from == '\'';
+            size_t n = (size_t)(p - from) - (quotes ? 2 : 0);
+            snprintf(name, sizeof name, "%.*s", (int)n, from + quotes);
+            now = convex_inner(of[deep], from + quotes, n);
+        }
+    }
+    return true;
+}
+
+// Who asks, as Convex wants it behind the key. A text alone is the id of the user.
+static bool take_who(Convex *c, const char *typed, const Statement *st, char **out, Result *r) {
+    Buf json = { 0 }, code = { 0 };
+    sqlite3_stmt *stmt = NULL;
+    bool ok = fill_in(c, &json, typed, st, (Json){ 0 }, r);
+    if (!ok) { free(json.data); return false; }
+    static const char ask[] = "with t(x) as (select case when json_valid(?1, 6) then json(?1) end) select json_patch('{\"issuer\":\"https://bloodql.local\"}', case json_type(x) when 'text' then json_object('subject', x ->> '$') when 'object' then x end) from t where coalesce(x ->> 'subject', x ->> '$') <> '' and json_type(x) in ('text', 'object') and (json_type(x) = 'text' or json_type(x, '$.subject') = 'text')";
+    ok = sqlite3_prepare_v2(c->shape.here, ask, -1, &stmt, NULL) == SQLITE_OK && sqlite3_bind_text(stmt, 1, json.data ? json.data : "", (int)json.len, SQLITE_TRANSIENT) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_TEXT;
+    if (ok) {
+        buf_room(&code, (size_t)sqlite3_column_bytes(stmt, 0) / 3 * 4 + 5);
+        EVP_EncodeBlock((unsigned char *)code.data, sqlite3_column_text(stmt, 0), sqlite3_column_bytes(stmt, 0));
+        *out = code.data;
+    }
+    sqlite3_finalize(stmt);
+    free(json.data);
+    return ok || service_fail(r, BQL_ERROR, "", "Say who asks with the id of a user, such as call shop:list({}) as { subject: \"ann\" }.");
+}
+
 // Turns what somebody typed into arguments that Convex takes. Names need no quotes, as in JavaScript.
-static bool take_args(Convex *c, const Function *f, const char *typed, Buf *out, Result *r) {
+static bool take_args(Convex *c, const Function *f, const char *typed, const Statement *st, Buf *out, Result *r) {
     if (!*typed) { buf_say(out, "{}"); buf_add(out, "", 1); return true; }
     sqlite3_stmt *stmt = NULL;
     // A text in quotes holds the object, the way the command line of Convex has it.
     size_t n = strlen(typed);
     Buf inner = { 0 };
     if (n >= 2 && *typed == '\'' && typed[n - 1] == '\'') for (size_t i = 1; i + 1 < n; i++) { buf_add(&inner, typed + i, 1); if (typed[i] == '\'' && typed[i + 1] == '\'') i++; }
-    else buf_add(&inner, typed, n);
+    else if (!fill_in(c, &inner, typed, st, f->args, r)) { free(inner.data); return false; }
     if (sqlite3_prepare_v2(c->shape.here, "select json(?)", -1, &stmt, NULL) == SQLITE_OK) sqlite3_bind_text(stmt, 1, inner.data, (int)inner.len, SQLITE_TRANSIENT);
     free(inner.data);
     char why[300] = "";
@@ -378,8 +516,8 @@ bool convex_rows(Convex *c, Request *q, Json value, Json type, Result *r) {
 }
 
 bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *ok) {
-    char *name, *typed;
-    if (!call_of(st->sql, &name, &typed)) return false;
+    char *name, *typed, *who, *acting = NULL;
+    if (!call_of(st->sql, &name, &typed, &who)) return false;
     *ok = false;
     const Function *f = NULL;
     Buf args = { 0 }, reply = { 0 };
@@ -390,8 +528,10 @@ bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *
     if (!f) { c->listed = false; if (!functions(c, r)) goto over; f = found(c, name); }
     if (!f) { no_function(c, name, r); goto over; }
     if (f->kind != QUERY && c->together) { service_fail(r, BQL_ERROR, "", "A function saves what it changes by itself, so it cannot run together with other statements. Nothing was changed."); goto over; }
-    if (!take_args(c, f, typed, &args, r)) goto over;
+    if (!take_args(c, f, typed, st, &args, r) || (who && !take_who(c, who, st, &acting, r))) goto over;
+    c->service.acting = acting;
     *ok = convex_call(c, kinds[f->kind], f->id, f->path, args.data, f->kind == QUERY, &reply, &value, r);
+    c->service.acting = NULL;
     if (reply.data) convex_logs(c, &reply);
     if (f->kind != QUERY) c->looked = 0;
     if (*ok) {
@@ -402,5 +542,7 @@ over:
     free(reply.data);
     free(name);
     free(typed);
+    free(who);
+    free(acting);
     return true;
 }

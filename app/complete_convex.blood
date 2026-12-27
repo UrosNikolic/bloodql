@@ -104,6 +104,31 @@ priv fn arguments(text: str, start: u64, caret: u64, name: str, known: [bloodql.
     out
 }
 
+/// What the function wants where a value stands in the call around it, such as `:city` in `call shop:list({ city: :city })`.
+pub struct Wanted { pub label: str, pub optional: bool = false, pub words: Vec<str> = [] }
+
+pub fn wanted(text: str, at: u64, known: [bloodql.document.Known]) -> Option<Wanted> {
+    let (start, stop) = around(text, at, .Sqlite)
+    let .Some((name, open)) = name_called(text[start..stop]) else { return .None }
+    if at <= start + open { return .None }
+    let .Some(here) = slot(text, start + open + 1, at) else { return .None }
+    if here.key || here.path.len() == 0 { return .None }
+    for k in known {
+        if !k.call || k.owner != name || k.name != here.path[0] { continue }
+        let out = Wanted { label: "", optional: here.path.len() == 1 && k.optional }
+        if here.path.len() > 1 {
+            let last: view str = here.path[here.path.len() - 1]
+            for n in reached(k, here.path[0..here.path.len() - 1]) { for c in k.shape.fields(n) { if c.name == last && c.optional { out.optional = true } } }
+        }
+        for n in reached(k, here.path) {
+            if out.label == "" { out.label = k.shape.label(n) }
+            for kind in k.shape.kinds(n) { let node: view bloodql.document.Node = k.shape.nodes[kind]; match node.sort { .Literal => out.words.push(bloodql.document.unquoted(node.text)), .Truth => { out.words.push("true"); out.words.push("false") }, _ => {} } }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
 /// A call to start from, with a place to fill in for everything the function needs.
 pub fn call_of(name: str, known: [bloodql.document.Known]) -> str {
     let parts: Vec<str> = []
@@ -175,6 +200,12 @@ pub fn convex(text: str, caret: u64, has: bloodql.catalog.Contents, known: [bloo
     }
     if name_called(sql) is .Some((name, open)) {
         if here > open {
+            // Behind the call can stand who asks.
+            let k = here
+            while k > open && in_word(sql.byte(k - 1)) { k -= 1 }
+            if (k < here || asked) && std.text.starts_with("as", std.text.lower(sql[k..here])) && slot(sql, open + 1, here) is .None && std.text.ends_with(std.text.trim_end(sql[0..k]), ")") {
+                return .Some(Offer { from: caret - (here - k), items: [Item { name: "as", text: "as { subject: \"$$1\" }$$0", about: "run it as a user", sort: .Snippet }] })
+            }
             let out = arguments(sql, open + 1, here, name, known)
             out.from += start
             return .Some(move out)
@@ -296,6 +327,7 @@ priv fn convex_offered(marked: str) -> str {
 test "COMPLETE-09 behind call come the functions of a Convex deployment" {
     assert convex_offered("call |") == "/shop:list({ $$1 })$$0 | shop:rename({ id: \"$${1:}\", name: \"$${2:}\" })$$0"
     assert convex_offered("CALL  Shop:l|") == "Shop:l/shop:list({ $$1 })$$0"
+    assert convex_offered("call shop:list({}) a|") == "a/as { subject: \"$$1\" }$$0" && convex_offered("call shop:list({}) as { subject: 'x' } |") == "/"
     // One in a folder has signs in its name that are no part of a word, and a closed bracket ends it.
     let has = bloodql.catalog.Contents {}
     has.objects.push(bloodql.catalog.Object { name: "admin/shop:rename", kind: "mutation", form: .Other })
@@ -316,7 +348,7 @@ test "COMPLETE-10 a call of a Convex function is completed down to the last argu
         ("call shop:rename({ to: { |", "/street:  | kind:  | zip: ")
         ("call shop:rename({ to: { street: \"a, {b\", kind: \"|", "\"/\"home\" | \"work\"")
         ("call shop:rename({ tags: [{ word: \"a\" }, { |", "/word: ")
-        ("call shop:rename({ id: \"x\" })|", "/")
+        ("call shop:rename({ id: \"x\" })|", "/as { subject: \"$$1\" }$$0")
         ("select 1; call shop:rename({ |", "/id:  | name:  | status:  | to:  | tags: ")
     ]
     let wrong = ""
@@ -343,4 +375,15 @@ test "COMPLETE-11 fields inside an object, the words of a field and unset are of
     let wrong = ""
     for (text, want) in wanted { let got = convex_offered(text); if got != want { wrong.push("$text gave $got\n") } }
     assert wrong == ""
+}
+
+// scenario: CONVEX-09
+test "CONVEX-09 a value to fill in knows what the function wants there" {
+    let said: Vec<str> = []
+    for marked in ["call shop:rename({ id: |, name: :n })", "select 1; call shop:rename({ id: :id, status: |", "call shop:rename({ to: { street: 'a', zip: | } })", "call shop:rename({ to: { kind: | } })", "call shop:rename({ tags: [{ word: | }] })", "call shop:rename({ | })", "call shop:rename() as |", "select |", "call no:one({ id: | })"] {
+        let caret = std.text.find(marked, "|") catch { _ => 0 }
+        let w = wanted("${marked[0..caret]}${marked[caret + 1..marked.len()]}", caret, some_known())
+        said.push(match w { .Some(x) => "${x.label}${if x.optional { "?" } else { "" }} ${std.text.join(x.words, ",")}", .None => "-" })
+    }
+    assert said == ["id of customers ", "\"new\" or \"paid\"? new,paid", "string? ", "\"home\" or \"work\" home,work", "string ", "-", "-", "-", "-"]
 }

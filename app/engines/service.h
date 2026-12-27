@@ -19,6 +19,8 @@ typedef struct {
     bool forcing;
     // What is on its way is waited for, also when the person stops, since what comes after has to know whether it happened.
     bool held;
+    // What stands behind the key when somebody else is meant to ask, or null.
+    const char *acting;
 } Service;
 
 // Fills the answer and returns false.

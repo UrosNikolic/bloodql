@@ -332,7 +332,9 @@ static bool server_message(Session *s, Result *r, const char *sql, TdsRead *in, 
     size_t procedure = (size_t)tds_read(in, 1);
     tds_take(in, NULL, procedure * 2);
     uint64_t line = tds_read(in, 4);
-    if (!in->bad && error) {
+    // A backup and a restore say how many percent they have done.
+    if (!in->bad && !error && n == 3211) s->seen_rows = strtoull(message + strcspn(message, "0123456789"), NULL, 10);
+    else if (!in->bad && error) {
         if (r->status == BQL_OK) {
             char code[16];
             snprintf(code, sizeof code, "%" PRIu32, n);

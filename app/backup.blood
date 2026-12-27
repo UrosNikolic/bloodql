@@ -57,10 +57,10 @@ fn values(list: [str]) -> Vec<Option<str>> { let out: Vec<Option<str>> = []; for
 fn command(name: str, list: [str]) -> bloodql.db.Statement { bloodql.db.Statement { sql: name.clone(), values: values(list) } }
 
 /// What a backup of this database is called at its end.
-pub fn ending(kind: bloodql.db.Kind, plain: bool) -> str { match kind { .Postgres => if plain { "sql" } else { "dump" }, .MySql => "sql", .ClickHouse => "zip", _ => "db" } }
+pub fn ending(kind: bloodql.db.Kind, plain: bool) -> str { match kind { .Postgres => if plain { "sql" } else { "dump" }, .MySql => "sql", .ClickHouse => "zip", .SqlServer => "bak", _ => "db" } }
 
 /// Whether the server keeps the backup itself, so that its place is no file here.
-pub fn on_server(kind: bloodql.db.Kind) -> bool { kind == .ClickHouse }
+pub fn on_server(kind: bloodql.db.Kind) -> bool { kind == .ClickHouse || kind == .SqlServer }
 
 /// The program that makes backups of this server, and its name elsewhere.
 pub fn program(kind: bloodql.db.Kind) -> str { match kind { .Postgres => "pg_dump", .MySql => "mysqldump", _ => "" } }
@@ -113,6 +113,7 @@ pub fn save(p: Plan) -> Vec<bloodql.db.Statement> {
             [command("save", list)]
         }
         .ClickHouse => [command("save", []), bloodql.db.Statement.of("backup database ${ticks(p.database)} to ${place(p.path)} settings structure_only=${p.what == .Structure}")]
+        .SqlServer => [command("save", [p.path.clone(), p.database.clone()])]
         _ => [command("save", [p.path.clone()])]
     }
 }
@@ -138,6 +139,7 @@ pub fn wrong(kind: bloodql.db.Kind, i: Inside) -> str {
 
 pub fn restore(b: Back) -> Vec<bloodql.db.Statement> {
     let new = if b.new { "new" } else { "old" }
+    if b.kind == .SqlServer { return [command("restore", [b.path.clone(), b.database.clone()])] }
     if b.kind == .ClickHouse {
         // Every table gets the name of the new database, in views too.
         let from = b.inside.database
@@ -160,11 +162,29 @@ pub fn databases_sql(kind: bloodql.db.Kind) -> str {
         .Postgres => "select datname from pg_database where not datistemplate and datallowconn order by datname"
         .MySql => "select schema_name from information_schema.schemata where schema_name not in ('information_schema', 'performance_schema', 'sys', 'mysql') order by schema_name"
         .ClickHouse => "select name from system.databases where lower(name) not in ('information_schema', 'system') order by name"
+        .SqlServer => "select name from sys.databases order by name"
         _ => ""
     }
 }
 
-pub const SERVER_BACKUPS: str = "select name, toUnixTimestamp(max(end_time)) as made, max(compressed_size) from merge('system', '^(backups|backup_log)$$') where status = 'BACKUP_CREATED' group by name order by made desc limit 300"
+const HOUSE_BACKUPS: str = "select name, toUnixTimestamp(max(end_time)) as made, max(compressed_size) from merge('system', '^(backups|backup_log)$$') where status = 'BACKUP_CREATED' group by name order by made desc limit 300"
+
+/// The whole backups that are in one file each. A file in the folder for backups is called by its name alone.
+const SQLSERVER_BACKUPS: str = """
+    with b as (
+        select f.physical_device_name as path, s.backup_finish_date as made, s.time_zone as zone, isnull(s.compressed_backup_size, s.backup_size) as size,
+               row_number() over (partition by f.physical_device_name order by s.backup_set_id desc) as n
+        from msdb.dbo.backupset s join msdb.dbo.backupmediafamily f on f.media_set_id = s.media_set_id and f.device_type in (2, 9)
+        where s.type = 'D' and s.is_snapshot = 0 and not exists (select * from msdb.dbo.backupmediafamily o where o.media_set_id = s.media_set_id and o.family_sequence_number > 1)
+    ), d as (select convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) as folder)
+    select top (300) case when left(b.path, len(d.folder) + 1) in (d.folder + N'/', d.folder + N'\') and charindex(N'/', b.path, len(d.folder) + 2) = 0 and charindex(N'\', b.path, len(d.folder) + 2) = 0
+                          then substring(b.path, len(d.folder) + 2, 4000) else b.path end,
+           datediff_big(second, '1970-01-01', dateadd(minute, case when b.zone between -48 and 56 then -15 * b.zone else datediff(minute, getdate(), getutcdate()) end, b.made)), convert(varchar(20), b.size)
+    from b cross join d where b.n = 1 order by b.made desc
+"""
+
+/// What the server knows of its backups, newest first, with a name, a second and a size.
+pub fn server_backups(kind: bloodql.db.Kind) -> str { if kind == .SqlServer { SQLSERVER_BACKUPS } else { HOUSE_BACKUPS } }
 
 /// `File('orders.zip')` as somebody would type it.
 pub fn server_name(name: str) -> str {

@@ -1,0 +1,259 @@
+#include "bak.h"
+#include "pack.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Where the columns are that `restore headeronly` and `restore filelistonly` answer with.
+enum { SET_KIND = 2, SET_PLACE = 5, SET_DATABASE = 9, SET_MADE = 18, SET_MAJOR = 25, SET_MINOR = 26, SET_BUILD = 27, FILE_NAME = 0, FILE_KIND = 2 };
+
+static bool tell(Session *s, const char *sql, Result *r) {
+    Request q = { .statements = 1, .list = &(Statement){ .sql = sql, .expected = -1 } };
+    s->engine->run(s, &q, r);
+    return r->status == BQL_OK;
+}
+
+static void say(Buf *b, const char *text) { buf_add(b, text, strlen(text)); }
+
+static void quoted(Buf *b, const char *text) {
+    say(b, "N'");
+    for (const char *p = text; *p; p++) buf_add(b, *p == '\'' ? "''" : p, *p == '\'' ? 2 : 1);
+    say(b, "'");
+}
+
+static void named(Buf *b, const char *name) {
+    say(b, "[");
+    for (const char *p = name; *p; p++) buf_add(b, *p == ']' ? "]]" : p, *p == ']' ? 2 : 1);
+    say(b, "]");
+}
+
+// A name goes into the folder that the server has for backups, and an address into the storage it leads to.
+static void device(Buf *b, const char *path) {
+    say(b, !strncasecmp(path, "https://", 8) || !strncasecmp(path, "s3://", 5) ? "url = " : "disk = ");
+    quoted(b, path);
+}
+
+static bool go(Session *s, Buf *sql, Result *r) {
+    buf_add(sql, "", 1);
+    bool ok = tell(s, sql->data, r);
+    sql->len = 0;
+    return ok;
+}
+
+static char *cell(const Result *r, uint64_t row, uint32_t column) {
+    size_t n = 0;
+    const char *p = row < r->rows && column < r->columns ? result_cell(r, row, column, &n) : NULL;
+    char *out = p ? strndup(p, n) : copy_text("");
+    if (!out) abort();
+    return out;
+}
+
+static const char *value(const Statement *st, uint32_t i) { return i < st->params && st->values[i] ? st->values[i] : ""; }
+
+// One value of a question that has only one. The caller frees it.
+static char *one(Session *s, Buf *sql, Result *why) {
+    Result *r = result_new();
+    char *out = NULL;
+    if (go(s, sql, r)) out = cell(r, 0, 0);
+    else result_fail(why, r->status, r->error);
+    result_drop(r);
+    return out;
+}
+
+// The newest whole backup in a file, which may have many. What it says about itself stays in `sets`.
+static bool newest(Session *s, const char *path, Result *sets, uint64_t *which, Result *r) {
+    Buf sql = { 0 };
+    say(&sql, "restore headeronly from ");
+    device(&sql, path);
+    bool ok = go(s, &sql, sets), found = false;
+    free(sql.data);
+    if (!ok) { result_fail(r, sets->status, sets->error); return false; }
+    for (uint64_t i = 0; i < sets->rows; i++) {
+        char *kind = cell(sets, i, SET_KIND);
+        if (!strcmp(kind, "1")) { *which = i; found = true; }
+        free(kind);
+    }
+    if (!found) { result_fail(r, BQL_ERROR, "There is no whole backup of a database in this file."); return false; }
+    sql = (Buf){ 0 };
+    say(&sql, "select convert(varchar(9), serverproperty('ProductMajorVersion'))");
+    char *mine = one(s, &sql, r), *theirs = cell(sets, *which, SET_MAJOR), text[200];
+    free(sql.data);
+    ok = mine != NULL;
+    if (ok && atoi(mine) && atoi(theirs) > atoi(mine)) {
+        snprintf(text, sizeof text, "This backup is of SQL Server %.9s, and this server is %.9s. An older server cannot read what a newer one wrote.", theirs, mine);
+        result_fail(r, BQL_ERROR, text);
+        ok = false;
+    }
+    free(mine);
+    free(theirs);
+    return ok;
+}
+
+static void look(Session *s, const char *path, Result *r) {
+    Result *sets = result_new();
+    uint64_t i = 0;
+    if (newest(s, path, sets, &i, r)) {
+        char *database = cell(sets, i, SET_DATABASE), *made = cell(sets, i, SET_MADE), *major = cell(sets, i, SET_MAJOR), *minor = cell(sets, i, SET_MINOR), *build = cell(sets, i, SET_BUILD), version[64];
+        snprintf(version, sizeof version, "%.9s.%.9s.%.9s", major, minor, build);
+        const char *all[] = { "server", database, version, "", made, "yes", "", "" };
+        result_columns(r, 8);
+        for (int k = 0; k < 8; k++) result_value(r, all[k], strlen(all[k]), false);
+        r->rows = 1;
+        free(database); free(made); free(major); free(minor); free(build);
+    }
+    result_drop(sets);
+}
+
+static void save(Session *s, const Statement *st, Result *r) {
+    const char *path = value(st, 0), *database = value(st, 1);
+    Buf sql = { 0 };
+    char *name = NULL;
+    if (*database) name = copy_text(database); else { say(&sql, "select db_name()"); name = one(s, &sql, r); }
+    if (!name) { free(sql.data); return; }
+    // Another backup in the same file would stay, but a file that somebody has already is not the place for a new one.
+    say(&sql, "declare @there int, @path nvarchar(4000) = ");
+    quoted(&sql, path);
+    say(&sql, "; if @path not like N'%[/\\]%' set @path = convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) + case when convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) like N'%\\%' then N'\\' else N'/' end + @path; "
+              "if @path is not null and @path not like N'%://%' exec master.dbo.xp_fileexist @path, @there output; select convert(varchar(9), isnull(@there, 0))");
+    char *there = one(s, &sql, r);
+    if (there && !strcmp(there, "1")) result_fail(r, BQL_ERROR, "The server has a file with this name already. Choose another one.");
+    if (r->status != BQL_OK) { free(there); free(name); free(sql.data); return; }
+    free(there);
+    // It stands apart from the backups that somebody else makes, so it never breaks a row of them. Some editions do not compress.
+    for (int small = 1; small >= 0; small--) {
+        say(&sql, "backup database ");
+        named(&sql, name);
+        say(&sql, " to ");
+        device(&sql, path);
+        say(&sql, small ? " with copy_only, checksum, compression, stats = 1" : " with copy_only, checksum, stats = 1");
+        Result *is = result_new();
+        bool ok = go(s, &sql, is);
+        bool again = !ok && small && is->code && !strcmp(is->code, "1844");
+        if (!ok && !again) result_fail(r, is->status, is->error);
+        result_drop(is);
+        if (!again) break;
+    }
+    if (r->status == BQL_OK) {
+        say(&sql, "select top (1) convert(varchar(20), isnull(compressed_backup_size, backup_size)) from msdb.dbo.backupset where database_name = ");
+        quoted(&sql, name);
+        say(&sql, " and type = 'D' order by backup_set_id desc");
+        Result *is = result_new();
+        char *size = go(s, &sql, is) ? cell(is, 0, 0) : NULL;
+        r->written = size ? strtoull(size, NULL, 10) : 0;
+        free(size);
+        result_drop(is);
+        result_columns(r, 0);
+        r->affected = 0;
+    }
+    free(name);
+    free(sql.data);
+}
+
+// What somebody stopped has to be cleaned up all the same.
+static void go_on(Session *s) {
+    pthread_mutex_lock(&s->lock);
+    s->cancelled = false;
+    pthread_mutex_unlock(&s->lock);
+}
+
+static void restore(Session *s, const Statement *st, Result *r) {
+    const char *path = value(st, 0), *to = value(st, 1);
+    Result *sets = result_new(), *files = result_new();
+    Buf sql = { 0 }, plain = { 0 };
+    uint64_t which = 0;
+    char *place = NULL, *data = NULL, *logs = NULL;
+    // The files are called like the database, without what a folder cannot have in a name.
+    for (const char *p = to; *p; p++) buf_add(&plain, strchr("/\\:*?\"<>|'", *p) || (unsigned char)*p < 32 ? "_" : p, 1);
+    buf_add(&plain, "", 1);
+    say(&sql, "select case when db_id(");
+    quoted(&sql, to);
+    say(&sql, ") is null then 'free' else 'taken' end");
+    char *free_name = one(s, &sql, r);
+    if (!free_name) goto done;
+    if (strcmp(free_name, "free")) { result_fail(r, BQL_ERROR, "There is a database with this name already. SQL Server brings a backup back into a new one."); goto done; }
+    if (!newest(s, path, sets, &which, r)) goto done;
+    place = cell(sets, which, SET_PLACE);
+    say(&sql, "restore filelistonly from ");
+    device(&sql, path);
+    say(&sql, " with file = ");
+    say(&sql, place);
+    if (!go(s, &sql, files)) { result_fail(r, files->status, files->error); goto done; }
+    say(&sql, "select convert(nvarchar(4000), serverproperty('InstanceDefaultDataPath'))");
+    if (!(data = one(s, &sql, r))) goto done;
+    say(&sql, "select convert(nvarchar(4000), serverproperty('InstanceDefaultLogPath'))");
+    if (!(logs = one(s, &sql, r))) goto done;
+    // A database that was renamed keeps its files, so the name may be free while the files are not.
+    for (int again = 1; again < 10; again++) {
+        say(&sql, "restore database ");
+        named(&sql, to);
+        say(&sql, " from ");
+        device(&sql, path);
+        say(&sql, " with file = ");
+        say(&sql, place);
+        say(&sql, ", stats = 1");
+        unsigned rows = 0, log = 0, other = 0;
+        for (uint64_t i = 0; i < files->rows; i++) {
+            char *name = cell(files, i, FILE_NAME), *kind = cell(files, i, FILE_KIND), more[16] = "", end[40] = "";
+            if (again > 1) snprintf(more, sizeof more, "_%d", again);
+            if (*kind == 'L') { if (log++) snprintf(end, sizeof end, "_log%u.ldf", log); else snprintf(end, sizeof end, "_log.ldf"); }
+            else if (*kind == 'D') { if (rows++) snprintf(end, sizeof end, "_%u.ndf", rows); else snprintf(end, sizeof end, ".mdf"); }
+            else snprintf(end, sizeof end, "_files%u", ++other);
+            Buf goal = { 0 };
+            say(&goal, *kind == 'L' ? logs : data);
+            if (goal.len && !strchr("/\\", goal.data[goal.len - 1])) say(&goal, memchr(goal.data, '\\', goal.len) ? "\\" : "/");
+            say(&goal, plain.data);
+            say(&goal, more);
+            say(&goal, end);
+            buf_add(&goal, "", 1);
+            say(&sql, ", move ");
+            quoted(&sql, name);
+            say(&sql, " to ");
+            quoted(&sql, goal.data);
+            free(goal.data);
+            free(name);
+            free(kind);
+        }
+        s->seen_rows = 0;
+        Result *is = result_new();
+        bool ok = go(s, &sql, is);
+        bool busy = !ok && is->error && (strstr(is->error, plain.data) != NULL) && is->code && (!strcmp(is->code, "1834") || !strcmp(is->code, "3156") || !strcmp(is->code, "5170") || !strcmp(is->code, "3634"));
+        if (!ok && !busy) result_fail(r, is->status, is->error);
+        result_drop(is);
+        if (ok) break;
+        if (busy && again < 9) continue;
+        if (busy) result_fail(r, BQL_ERROR, "The files of this database are there already. Give it another name.");
+        // Half a database that nobody can open is no use to anybody.
+        go_on(s);
+        Buf drop = { 0 };
+        say(&drop, "if exists (select * from sys.databases where state = 1 and name = ");
+        quoted(&drop, to);
+        say(&drop, ") drop database ");
+        named(&drop, to);
+        Result *gone = result_new();
+        go(s, &drop, gone);
+        result_drop(gone);
+        free(drop.data);
+        break;
+    }
+    if (r->status == BQL_OK) { result_columns(r, 0); r->affected = 0; r->written = 0; }
+done:
+    free(free_name);
+    free(place);
+    free(data);
+    free(logs);
+    free(sql.data);
+    free(plain.data);
+    result_drop(sets);
+    result_drop(files);
+}
+
+void bak_run(Session *s, Request *q, Result *r) {
+    const Statement *st = &q->list[0];
+    s->seen_rows = s->seen_bytes = 0;
+    if (!strcmp(st->sql, "save")) save(s, st, r);
+    else if (!strcmp(st->sql, "look")) look(s, value(st, 0), r);
+    else if (!strcmp(st->sql, "restore")) restore(s, st, r);
+    else result_fail(r, BQL_ERROR, "There is nothing like this to do with a backup.");
+}

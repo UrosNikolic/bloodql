@@ -1,6 +1,7 @@
 // Runs pg_dump, pg_restore and mysqldump with the connection a session already has. Nothing secret stands in a
 // command line, where every program on the computer could read it.
 #include "backup.h"
+#include "bak.h"
 #include "cross.h"
 #include "far.h"
 #include "pack.h"
@@ -763,6 +764,7 @@ void backup_run(Session *s, Request *q, Result *r) {
         if (q->statements > 1) house_work(s, &q->list[1], r); else result_fail(r, BQL_ERROR, "ClickHouse makes its own backups.");
         return;
     }
+    if (s->engine == &sqlserver_engine) { bak_run(s, q, r); return; }
     if (s->engine == &pg_engine) pg_reach(s, &to);
     else if (s->engine == &mysql_engine) mysql_reach(s, &to);
     else if (s->engine != &sqlite_engine) { result_fail(r, BQL_ERROR, "There are no backups of this."); return; }

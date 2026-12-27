@@ -106,6 +106,32 @@ static void look(Session *s, const char *path, Result *r) {
     result_drop(sets);
 }
 
+// The whole backups that are in one file each. A file in the folder for backups is called by its name alone. The server
+// remembers those of many years, most of them long gone, so a file on its own disks has to be there still. One on another
+// computer or in a cloud is not asked for, because that could take a minute each. Servers before 2017 cannot tell.
+static void list(Session *s, Result *r) {
+    static const char *LIST =
+        "with b as (select f.physical_device_name as path, s.backup_finish_date as made, s.time_zone as zone, isnull(s.compressed_backup_size, s.backup_size) as size, "
+        "row_number() over (partition by f.physical_device_name order by s.backup_set_id desc) as n "
+        "from msdb.dbo.backupset s join msdb.dbo.backupmediafamily f on f.media_set_id = s.media_set_id and f.device_type in (2, 9) "
+        "where s.type = 'D' and s.is_snapshot = 0 and not exists (select * from msdb.dbo.backupmediafamily o where o.media_set_id = s.media_set_id and o.family_sequence_number > 1)), "
+        "newest as (select top (3000) * from b where n = 1 order by made desc), d as (select convert(nvarchar(4000), serverproperty('InstanceDefaultBackupPath')) as folder) "
+        "select top (300) case when left(b.path, len(d.folder) + 1) in (d.folder + N'/', d.folder + N'\\') and charindex(N'/', b.path, len(d.folder) + 2) = 0 and charindex(N'\\', b.path, len(d.folder) + 2) = 0 "
+        "then substring(b.path, len(d.folder) + 2, 4000) else b.path end, "
+        "datediff(second, '2000-01-01', dateadd(minute, case when b.zone between -48 and 56 then -15 * b.zone else datediff(minute, getdate(), getutcdate()) end, b.made)) + convert(bigint, 946684800), convert(varchar(20), b.size) "
+        "from newest b cross join d where %s order by b.made desc";
+    Buf sql = { 0 };
+    for (int known = 1; known >= 0; known--) {
+        const char *rest = strstr(LIST, "%s");
+        buf_add(&sql, LIST, (size_t)(rest - LIST));
+        say(&sql, known ? "case when b.path like N'/%' or b.path like N'[a-zA-Z]:\\%' then (select h.file_exists from sys.dm_os_file_exists(b.path) h) else 1 end = 1" : "1 = 1");
+        say(&sql, rest + 2);
+        if (go(s, &sql, r) || !known || !r->code || strcmp(r->code, "208")) break;
+        result_forget(r);
+    }
+    free(sql.data);
+}
+
 static void save(Session *s, const Statement *st, Result *r) {
     const char *path = value(st, 0), *database = value(st, 1);
     Buf sql = { 0 };
@@ -293,5 +319,6 @@ void bak_run(Session *s, Request *q, Result *r) {
     if (!strcmp(st->sql, "save")) save(s, st, r);
     else if (!strcmp(st->sql, "look")) look(s, value(st, 0), r);
     else if (!strcmp(st->sql, "restore")) restore(s, st, r);
+    else if (!strcmp(st->sql, "list")) list(s, r);
     else result_fail(r, BQL_ERROR, "There is nothing like this to do with a backup.");
 }

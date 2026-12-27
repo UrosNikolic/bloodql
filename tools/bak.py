@@ -111,6 +111,12 @@ def main():
             told.append(f"{no.returncode} {no.stdout} {no.stderr}")
             check("BACKUP-25", "a schedule makes one on the server, which comes back whole, and says why when it may not", done.returncode == 0 and fine and sql(SUM, f"{D}_nightly") == want and no.returncode == 1 and "permission" in (no.stdout + no.stderr).lower())
 
+            listed = ask("list_backups", "sa")[1]
+            if planned:
+                subprocess.run(["docker", "exec", lab.container(server), "rm", "-f", f"/var/opt/mssql/data/{planned[0]}"], check=True)
+            after, weak = ask("list_backups", "sa")[1], ask("list_backups", "weak")[1]
+            check("BACKUP-26", "a backup whose file is gone is not offered any more, to anybody", planned and planned[0] in listed and planned[0] not in after and planned[0] not in weak and path in after and path in weak)
+
             sql(f"create database [{ODD.replace(']', ']]')}]")
             sql("create table t (n int); insert into t values (7)", ODD)
             good, text = ask("back_up", "odd", name=f"{stamp} ž ' [x]")

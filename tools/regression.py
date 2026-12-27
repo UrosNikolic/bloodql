@@ -15,12 +15,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPORT = os.path.join(ROOT, "build", "regression")
 # These need a clean machine or a Mac. The Mac workflow on GitHub runs them for every pull request.
 ON_GITHUB = {"SETUP-01", "MAC-01", "PACK-02", "RING-04", "RENEW-19", "RENEW-24", "INSTALL-01", "INSTALL-02", "INSTALL-03", "INSTALL-05", "INSTALL-06"}
+# These run once for every version of SQL Server in the lab.
+SQLSERVER = ("app/sqlserver_tests.blood", "app/sqlserver_catalog_tests.blood", "app/tsql_tests.blood")
 ALONE = ("app/board_speed_tests.blood", "app/sort_speed_tests.blood", "app/pages_speed_tests.blood")
 UNIT_TESTS = {"SCROLL-03", "SCROLL-04", "DATA-01", "DATA-02"}
 
 
-def run(*command, cwd=ROOT):
-    return subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+def run(*command, cwd=ROOT, env=None):
+    return subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
 
 
 def ours_passed(ran):
@@ -125,7 +127,7 @@ def schedule_checks():
         os.environ["BLOODQL_PACKED"] = "yes"
     out = []
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/cloudwork.py", "CF-15"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/older.py", "APP-08"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/monkey.py", "MONKEY-01")]):
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/cloudwork.py", "CF-15"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/older.py", "APP-08"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/broken_replies.py", "MSSQL-37"), ("tools/monkey.py", "MONKEY-01")]):
             told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
             log = built.stdout[-2000:] + ran.stdout + ran.stderr
             out += [(name, title, state == "pass", log) for name, state, title in told]
@@ -188,6 +190,45 @@ def ending_with_threads():
     return [("QUIT-01", "Ending with connections at work never crashes", bad == 0, f"{bad} of {len(codes)} crashed")]
 
 
+def sqlserver_checks():
+    """The tests of SQL Server against every version of it in the lab, one version beside the other. What fails on one has failed."""
+    import lab
+    versions = [name for name in lab.SERVERS if lab.is_sqlserver(name)]
+    up = run("bin/lab", "up", *versions)
+
+    def against(name):
+        port = str(lab.SERVERS[name][0])
+        env = {**os.environ, "BLOODQL_SQLSERVER_TEST_PASSWORD_FROM": f"printf {lab.STRONG}", "BLOODQL_SQLSERVER_TEST_PORT": port}
+        out = []
+        for path in SQLSERVER:
+            ran = run("sh", "-c", f". bin/env && blood test {path} --timeout=120", env=env)
+            out += judged(path, ran, f"{name}\n{up.stderr}{ran.stdout}{ran.stderr}", " skipped=0 " in ran.stdout + ran.stderr)
+        ran = run(sys.executable, "tools/sqlserver_in.py", f"127.0.0.1:{port}", "bloodql_test", env=env)
+        told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
+        out += [(scenario, title, state == "pass", f"{name}\n{ran.stdout}{ran.stderr}") for scenario, state, title in told]
+        if not told or (ran.returncode != 0 and all(state == "pass" for _, state, _ in told)):
+            out.append(("MSSQL-19", "tools/sqlserver_in.py ran to its end", False, f"{name}\n{ran.stdout}{ran.stderr}"))
+        return out
+
+    together = {}
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        for scenario, title, passed, log in [one for some in pool.map(against, versions) for one in some]:
+            before = together.get(scenario)
+            if not before or (before[2] and not passed):
+                together[scenario] = (scenario, title, passed, log)
+    return list(together.values())
+
+
+def judged(path, ran, log, whole=True):
+    """What one file with tests says about each scenario it names."""
+    with open(os.path.join(ROOT, path)) as f:
+        named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
+    # A failure names its test. If none is named, nothing ran, so nothing passed.
+    # It may live in another file that this one also runs, which then reports it.
+    blamed = re.findall(r"^(?:refused )?\S+\.([A-Z]+-\d+) .*(?:native|: )", log, re.M)
+    return [(name, title, whole and bool(ours_passed(ran) or (blamed and name not in blamed)), log) for name, title in named]
+
+
 def files_with_tests():
     """Every file with a numbered test, so a new one can never be forgotten. What is timed runs on its own."""
     found = []
@@ -195,7 +236,7 @@ def files_with_tests():
         with open(path) as f:
             if re.search(r'^test "[A-Z]+-\d+ ', f.read(), re.M):
                 found.append(os.path.relpath(path, ROOT))
-    return [path for path in found if path not in ALONE]
+    return [path for path in found if path not in ALONE and path not in SQLSERVER]
 
 
 def database_checks():
@@ -228,20 +269,13 @@ def database_checks():
         done += [test(path) for path in alone]
         for path, ran in done:
             log = lab.stderr + ran.stdout + ran.stderr
-            with open(os.path.join(ROOT, path)) as f:
-                named = re.findall(r'^test "([A-Z]+-\d+) (.+)" \{', f.read(), re.M)
             if path == "app/secret_tests.blood":
                 results.append(("SSH-03", "A tunnel never outlives the app", "SSH-03 pass" in ran.stdout, log))
             if path == "app/far_tests.blood":
                 results.append(("FAR-07", "Nothing stays behind over there", "FAR-07 pass" in ran.stdout, log))
             if path == "app/ways_tests.blood":
                 results.append(("NET-07", "A tunnel ends with everything it started", "NET-07 pass" in ran.stdout, log))
-            for name, title in named:
-                # A failure names its test. If none is named, nothing ran, so nothing passed.
-                # It may live in another file that this one also runs, which then reports it.
-                blamed = re.findall(r"^(?:refused )?\S+\.([A-Z]+-\d+) .*(?:native|: )", log, re.M)
-                passed = ours_passed(ran) or (blamed and name not in blamed)
-                results.append((name, title, passed, log))
+            results += judged(path, ran, log)
     return results
 
 
@@ -266,6 +300,8 @@ def main():
     setup += ending_with_threads()
     setup += speed_checks()
     setup += schedule_checks()
+    # After the program is built again, because some of it asks the program.
+    setup += sqlserver_checks()
     for name in sorted(UNIT_TESTS):
         results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if ours_passed(tests) else "FAIL", "log": tests.stdout + tests.stderr})
     for name, title, passed, log in setup:

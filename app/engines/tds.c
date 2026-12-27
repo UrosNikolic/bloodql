@@ -260,14 +260,14 @@ static bool parameter(Buf *out, const char *name, const char *value, const uint8
     return true;
 }
 
-bool tds_query(Buf *out, const Statement *st, uint64_t transaction, const uint8_t collation[5]) {
+bool tds_query(Buf *out, const Statement *st, uint64_t transaction, const uint8_t collation[5], bool apart) {
     tds_put(out, 22, 4); // ALL_HEADERS length including this field
     tds_put(out, 18, 4);
     tds_put(out, 2, 2); // Transaction Descriptor header
     tds_put(out, transaction, 8);
     tds_put(out, 1, 4); // One outstanding request, including in autocommit
-    if (!st->params) return tds_utf16(out, st->sql);
-    if (st->params > 2098 || !st->values) return false;
+    if (!st->params && !apart) return tds_utf16(out, st->sql);
+    if (st->params > 2098 || (st->params && !st->values)) return false;
     tds_put(out, 0xffff, 2);
     tds_put(out, 10, 2); // sp_executesql
     tds_put(out, 0, 2);
@@ -278,7 +278,7 @@ bool tds_query(Buf *out, const Statement *st, uint64_t transaction, const uint8_
         tds_add(&declarations, field, (size_t)n);
     }
     tds_put(&declarations, 0, 1);
-    bool ok = parameter(out, "", st->sql, collation, &wide) && parameter(out, "", declarations.data, collation, &wide);
+    bool ok = parameter(out, "", st->sql, collation, &wide) && (!st->params || parameter(out, "", declarations.data, collation, &wide));
     for (uint32_t i = 0; ok && i < st->params; i++) {
         char name[16];
         snprintf(name, sizeof name, "@p%u", i + 1);

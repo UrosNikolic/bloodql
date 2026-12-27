@@ -1,10 +1,12 @@
 """Imports files into SQL Server through the program itself, the way an agent does, and compares what arrived.
 
     tools/sqlserver_in.py HOST:PORT DATABASE [USER]    the password comes from BLOODQL_SQLSERVER_TEST_PASSWORD_FROM, a command"""
+import concurrent.futures
 import json
 import os
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -49,6 +51,35 @@ def said(i, kind):
     styles = {"money": 2, "smallmoney": 2, "image": 2, "float": 3, "real": 1, "date": 23, "time(7)": 121}
     style = 2 if "binary" in kind else 126 if "datetime" in kind else styles.get(kind, 0)
     return f"convert(nvarchar(max), {name}, {style})"
+
+
+def crowd(agent, env):
+    """Reads the lists of everything there is while others make and drop tables, which SQL Server settles by ending somebody's read."""
+    over, wrong, lists = time.time() + 6, [], 0
+
+    def busy(i):
+        name, other = f"dbo.bloodql_crowd_{i}", files.Agent(env)
+        # Whoever makes tables wins, so it is always a read that ends.
+        make = (f"set deadlock_priority high; create table {name} (id int identity primary key, a int not null default 1, b nvarchar(40)); create index by_a on {name} (a, b); "
+                f"alter table {name} add c as (a * 2); alter table {name} add constraint {name[4:]}_check check (a > 0); "
+                f"exec sp_addextendedproperty 'MS_Description', 'x', 'schema', 'dbo', 'table', '{name[4:]}'; create statistics s on {name} (b); drop table {name}")
+        while time.time() < over:
+            other.tool("propose_change", connection="s", reason="A test", changes=[{"sql": make}])
+        other.tool("propose_change", connection="s", reason="A test", changes=[{"sql": f"drop table if exists {name}"}])
+        other.run.stdin.close()
+        other.run.wait(20)
+
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        others = [pool.submit(busy, i) for i in range(6)]
+        while time.time() < over:
+            for tool, more in (("list_tables", {}), ("describe_table", {"table": T}), ("get_diagram", {}), ("get_sizes", {}), ("search_schema", {"text": "note"})):
+                good, answer = agent.tool(tool, connection="s", **more)
+                lists += 1
+                if not good:
+                    wrong.append(answer[:300])
+        for one in others:
+            one.result()
+    check("MSSQL-17", "The lists always come while others make and drop tables", not wrong and lists > 100, (lists, wrong[:3]))
 
 
 def main():
@@ -147,6 +178,7 @@ def main():
             check("MSSQL-21", "Triggers run for rows from a file", good and state() == [["1", "a", "fired"], ["2", "b", "fired"]], (answer, state()))
             left = rows("select name from tempdb.sys.tables where name like '#bloodql%'")
             check("MSSQL-21", "No waiting table stays behind", left == [], left)
+            crowd(agent, env)
         finally:
             agent.tool("propose_change", connection="s", reason="A test", changes=[{"sql": f"drop table if exists {T}"}])
             agent.run.stdin.close()

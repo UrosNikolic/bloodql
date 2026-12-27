@@ -27,7 +27,7 @@ typedef struct {
     uint8_t collation[5];
     uint16_t spid;
     // `attended` is a stop that was asked for, and `enough` one because all the rows that anybody wants are here.
-    bool dead, ready, interruptible, attended, enough, counted, routed, measuring, several;
+    bool dead, ready, interruptible, attended, enough, counted, routed, measuring, several, quiet, waited;
     int64_t attention_until;
     // What came out of the encryption and nobody took yet, so that a number of four bytes does not go through it alone.
     size_t at, had;
@@ -318,7 +318,7 @@ static bool server_message(Session *s, Result *r, const char *sql, TdsRead *in, 
             if (!procedure) r->position = line_position(sql, line);
         } else session_note(s, 'w', message);
         if (severity >= 20) *fatal = true;
-    } else if (!in->bad && !(login && (n == 5701 || n == 5703))) session_note(s, severity > 0 ? 'w' : 'i', message); // Every login names its database and language.
+    } else if (!in->bad && !(login && (n == 5701 || n == 5703)) && !(s->conn && ((SqlServer *)s->conn)->quiet)) session_note(s, severity > 0 ? 'w' : 'i', message); // Every login names its database and language.
     free(message);
     return !in->bad;
 }
@@ -520,7 +520,7 @@ static bool setup(Session *s, SqlServer *c, Result *r) {
                             "SET NOCOUNT OFF; SET IMPLICIT_TRANSACTIONS OFF;",
                      .expected = -1 };
     Buf message = { 0 };
-    bool sent = tds_query(&message, &st, 0, c->collation) &&
+    bool sent = tds_query(&message, &st, 0, c->collation, false) &&
                 tds_send(send_bytes, c, c->packet_size, TDS_BATCH, message.data, message.len);
     free(message.data);
     return sent ? response(s, c, NULL, r, st.sql, 0, false) : bad_reply(c, r);
@@ -609,17 +609,56 @@ static bool gives_several(const char *sql) {
     return false;
 }
 
+static const char FREELY[] = "set transaction isolation level read uncommitted; ", IMPATIENT[] = "set lock_timeout 500; ",
+    // Many new tables make the server count its own lists again, and then it thinks about a long question for seconds.
+    KEPT[] = "\noption (keepfixed plan)";
+// A list of what is in the database that BloodQL reads for itself.
+static bool of_catalogue(const Request *q, const Statement *st) {
+    return q && q->flags & (BQL_OURS | BQL_LOOKS) && q->flags & BQL_READ_ONLY && strstr(st->sql, "sys.");
+}
+
+// What takes long because of a lock can be written as `/*[*/this/*|that]*/`, and then `that` is taken when `this` has to
+// wait. Until then it is a comment.
+static char *other_words(const char *sql) {
+    char *out = copy_text(sql), *to = out;
+    for (const char *p = out; *p;) {
+        if (!strncmp(p, "/*[*/", 5)) { memcpy(to, "/*[", 3); to += 3; p += 5; }
+        else if (!strncmp(p, "/*|", 3)) { memcpy(to, "*/", 2); to += 2; p += 3; }
+        else if (!strncmp(p, "]*/", 3)) p += 3;
+        else *to++ = *p++;
+    }
+    *to = 0;
+    return out;
+}
+
 static bool execute(Session *s, Request *q, const Statement *st, Result *r, uint32_t i, bool interruptible) {
     SqlServer *c = s->conn;
     if (c->dead) return bad_reply(c, r);
     if (interruptible && cancelled(s)) return failure(r, BQL_CANCELLED, NULL, "The SQL Server query was stopped.");
-    Buf message = { 0 };
-    bool built = tds_query(&message, st, c->transaction, c->collation);
+    Buf message = { 0 }, free_of_locks = { 0 };
+    Statement asked = *st;
+    // Somebody who makes a table in a transaction that stays open would hold up every list until the end of it. What is set
+    // inside of a statement that is sent apart is over with it, so nothing else on this session reads this way.
+    c->quiet = of_catalogue(q, st);
+    if (c->quiet) {
+        buf_add(&free_of_locks, FREELY, strlen(FREELY));
+        // With XACT_ABORT a wait that is given up would take back what somebody has open here.
+        if (strstr(st->sql, "/*[*/") && !c->transaction && !c->waited) buf_add(&free_of_locks, IMPATIENT, strlen(IMPATIENT));
+        char *words = c->waited ? other_words(st->sql) : NULL;
+        buf_add(&free_of_locks, words ? words : st->sql, strlen(words ? words : st->sql));
+        free(words);
+        const char *first = over_space(st->sql, 't');
+        bool keeps = (!strncmp(first, "with ", 5) || !strncmp(first, "select ", 7)) && !strstr(st->sql, "option (");
+        buf_add(&free_of_locks, keeps ? KEPT : "", keeps ? sizeof KEPT : 1);
+        asked.sql = free_of_locks.data;
+    }
+    bool built = tds_query(&message, &asked, c->transaction, c->collation, c->quiet);
+    free(free_of_locks.data);
     c->attended = c->enough = false;
     c->interruptible = interruptible;
     c->several = q && q->flags & BQL_EACH && gives_several(st->sql);
     r->affected = 0;
-    bool sent = built && tds_send(send_bytes, c, c->packet_size, st->params ? TDS_RPC : TDS_BATCH, message.data, message.len);
+    bool sent = built && tds_send(send_bytes, c, c->packet_size, st->params || c->quiet ? TDS_RPC : TDS_BATCH, message.data, message.len);
     free(message.data);
     if (!built) return failure(r, BQL_ERROR, NULL, "The SQL or its parameters exceed SQL Server's limits or contain invalid UTF-8.");
     if (!sent) return bad_reply(c, r);
@@ -861,7 +900,14 @@ static void attempt(Session *s, Request *q, Result *r) {
     }
 }
 
-static bool deadlocked(const Result *r) { return r->status == BQL_ERROR && r->code && !strcmp(r->code, "1205") && !r->rows && !r->failed_at; }
+static bool failed_with(const Result *r, const char *code) { return r->status == BQL_ERROR && r->code && !strcmp(r->code, code) && !r->rows && !r->failed_at; }
+
+// What only happened because somebody else was changing the same things at that moment.
+static bool was_crossed(const SqlServer *c, const Result *r) {
+    if (failed_with(r, "1205")) return true;
+    // A list that waits for nobody can come across a table that is gone before it has read all of it.
+    return c->quiet && (failed_with(r, "2706") || failed_with(r, "601"));
+}
 
 static void sqlserver_run(Session *s, Request *q, Result *r) {
     SqlServer *c = s->conn;
@@ -876,11 +922,18 @@ static void sqlserver_run(Session *s, Request *q, Result *r) {
     attempt(s, q, r);
     // Two sessions can wait for each other, also when one only reads the list of tables while the other makes one. SQL Server
     // ends one of them then, and that one may ask again as long as nobody has seen a row.
-    for (int again = 0; again < 3 && !was_open && q->flags & BQL_READ_ONLY && !r->flow && deadlocked(r) && !s->cancelled; again++) {
+    for (int again = 0; again < 3 && !was_open && q->flags & BQL_READ_ONLY && !r->flow && was_crossed(s->conn, r) && !s->cancelled; again++) {
         result_forget(r);
         attempt(s, q, r);
     }
     c = s->conn;
+    if (c->quiet && !c->dead && !was_open && q->statements == 1 && !r->flow && r->status == BQL_ERROR && r->code && !strcmp(r->code, "1222") && strstr(q->list[0].sql, "/*[*/") && !s->cancelled) {
+        result_forget(r);
+        c->waited = true;
+        attempt(s, q, r);
+        c->waited = false;
+        if (r->status == BQL_OK && !r->hint) r->hint = copy_text("waited");
+    }
     if (!c->dead) { s->open = c->transaction != 0; return; }
     sqlserver_close(s);
     s->open = false;

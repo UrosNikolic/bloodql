@@ -1419,3 +1419,91 @@ test "MSSQL-36 points out indexes that do nothing, links without one, and the on
         }
     } }
 }
+
+/// What a session of its own gets while others hold something. It has to be there at once.
+priv fn sqlserver_soon(s: u64, work: bloodql.db.Statement) -> Vec<Vec<Option<str>>> needs { std.sys.Stdio, bloodql.db.Engines, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let done = sqlserver_ok(s, work)
+    assert std.sys.Clock.now() - from < 5_000_000_000
+    let out: Vec<Vec<Option<str>>> = []
+    for y in 0..done.rows { let row: Vec<Option<str>> = []; for x in 0..done.columns.len() { row.push(bloodql.db.cell(done.handle, y, x)) }; out.push(move row) }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+@tag("lab")
+test "MSSQL-38 lists come at once while others change tables, and it is told who holds them" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Env = std.sys.SystemEnv, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        // Everybody else in the same database would see the open change as well.
+        let first_of_all = c.open("")
+        bloodql.db.Engines.free(sqlserver_ok(first_of_all, bloodql.db.Statement.of("if db_id('bloodql_open_test') is null create database bloodql_open_test"), .Plain).handle)
+        bloodql.db.Engines.close(first_of_all)
+        c.database = "bloodql_open_test"
+        let look = c.open("")
+        let first = c.open("")
+        let second = c.open("")
+        defer { bloodql.db.Engines.close(look); bloodql.db.Engines.close(first); bloodql.db.Engines.close(second) }
+        let again = "drop table if exists dbo.open_calm, dbo.open_shut, dbo.open_new"
+        for sql in [again.clone(), "create table dbo.open_calm (id int primary key, note nvarchar(20) default 'x')", "create table dbo.open_shut (id int primary key, note nvarchar(20))", "insert dbo.open_calm (id) values (1), (2), (3)"] {
+            bloodql.db.Engines.free(sqlserver_ok(look, bloodql.db.Statement.of(sql), .Plain).handle)
+        }
+        for sql in ["create table dbo.open_new (id int primary key)", "alter table dbo.open_shut add late int default 5"] { bloodql.db.Engines.free(sqlserver_ok(first, bloodql.db.Statement.of(sql), .Hand).handle) }
+        let kind: bloodql.db.Kind = .SqlServer
+        let list = bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind))
+        let seen = 0u64
+        for row in sqlserver_soon(look, list) {
+            let name = row[4].clone() ?? ""
+            if std.text.starts_with(name, "open_") { seen += 1; assert row[6] is .None }
+        }
+        assert seen == 3
+        let calm = bloodql.catalog.Object { schema: "dbo", name: "open_calm", kind: "table" }
+        assert sqlserver_soon(look, bloodql.catalog.fields_statement(kind, calm)).len() == 2
+        assert sqlserver_soon(look, bloodql.catalog.inside_statement(kind, calm, false)).len() > 2
+        // The diagram has every column, and says that the defaults are missing.
+        assert bloodql.db.run(look, 1, .Read, 5000, [{ let one = bloodql.diagram.statement(kind, true); one.ours = true; one }])
+        let drawn = bloodql.db.wait_for(look, 1, 5_000)
+        assert drawn.status == .Ok && drawn.failure.hint == bloodql.db.WAITED
+        for n in bloodql.diagram.read(drawn.handle, drawn.rows).nodes { if n.name == "open_shut" { assert n.fields.len() == 3 } }
+        bloodql.db.Engines.free(drawn.handle)
+        assert sqlserver_soon(look, bloodql.db.Statement.ours(bloodql.starters.columns_sql(kind))).len() > 5
+        let sizes = 0u64
+        for sql in bloodql.space.ask(kind) {
+            for row in sqlserver_soon(look, bloodql.db.Statement.ours(sql)) {
+                let (what, name) = (row[0].clone() ?? "", row[2].clone() ?? "")
+                if what == "table" && std.text.starts_with(name, "open_") { sizes += 1 }
+            }
+        }
+        assert sizes == 3
+        // Somebody who wants rows of the table still has to wait, and is told for whom.
+        assert bloodql.db.run(second, 7, .Plain, 10, [bloodql.db.Statement.of("select count(*) from dbo.open_shut")])
+        let (holder, waiter) = (bloodql.server.Busy { id: "", sql: "" }, bloodql.server.Busy { id: "", sql: "" })
+        for _i in 0..100 {
+            for one in bloodql.server.busy(sqlserver_soon(look, bloodql.db.Statement.looks(bloodql.server.running(kind)))) {
+                if std.text.contains(one.holds, "open_") { holder = one.clone() } else if std.text.contains(one.sql, "from dbo.open_shut") { waiter = one.clone() }
+            }
+            if holder.id != "" && waiter.behind.len() > 0 { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert holder.holds == "open_new, open_shut" && holder.state == "idle in transaction" && holder.open is .Some(_) && holder.user == "sa" && std.text.contains(holder.sql, "late int")
+        assert waiter.behind == [holder.id.clone()] && waiter.state == "active" && waiter.waits == "Lock" && waiter.ms >= 0.0
+        assert std.text.starts_with(in_the_way([holder.clone(), waiter.clone()], waiter.id, ""), "Waiting for sa in BloodQL")
+        // Waiting for one session drops what comes from the others, so the one that is set free is waited for and not this one.
+        assert bloodql.db.run(look, 2, .Plain, 10, [bloodql.db.Statement.of(bloodql.server.stop(kind, holder.id, true))])
+        let came = bloodql.db.wait_for(second, 7, 10_000)
+        assert came.status == .Ok && bloodql.db.cell(came.handle, 0, 0) == .Some("0")
+        bloodql.db.Engines.free(came.handle)
+        // It is all taken back, and the numbers are there again.
+        seen = 0
+        for row in sqlserver_soon(look, list) {
+            let name = row[4].clone() ?? ""
+            if name == "open_calm" { assert row[6] == .Some("3"); seen += 1 }
+            assert name != "open_new"
+        }
+        assert seen == 1
+        // None of it changed how anything else on this session reads or waits.
+        let after = sqlserver_soon(look, bloodql.db.Statement.of("select @@lock_timeout, transaction_isolation_level from sys.dm_exec_sessions where session_id = @@spid"))
+        assert after == [[.Some("-1"), .Some("2")]]
+        bloodql.db.Engines.free(sqlserver_ok(look, bloodql.db.Statement.of(again), .Plain).handle)
+    } }
+}

@@ -8588,10 +8588,29 @@ def formatting(display, mouse, system, env, engine="postgres"):
             left = [n["name"].split(",")[0] for n in h.tree() if n["name"].split(",")[0] in (ours, other)]
             confirm("FORMAT-09", f"Only the rows with one UUID stay ({engine})", left == [other], str((left, h.words()[-400:])))
             confirm("FORMAT-11", f"The app is still running ({engine})", run.alive())
+        with open(os.path.join(h.home, "connections.toml"), "a") as f:
+            f.write('\nagents = "read"\n')
         with Run(display, "--empty") as run:
             time.sleep(1.2)
             h.press("Hands")
             confirm("FORMAT-11", f"The format of a column is there again after quitting ({engine})", h.sees("2026-12-31 01:00:00"), h.words()[-600:])
+            # The same from an agent, and what it saves for every table waits for a yes.
+            agent = Agent(display.env)
+            said = agent.call("arrange_columns", connection="Hands", table="orders", format="total_minor: money 0 USD")
+            confirm("FORMAT-12", f"An agent changes how a column of the open table is shown ({engine})", said[0] and h.sees("4,907 USD"), str((said, h.words()[-500:])))
+            wrong = agent.call("arrange_columns", connection="Hands", table="orders", format="total_minor: pounds")
+            confirm("FORMAT-12", f"An agent is told when there is no such format ({engine})", not wrong[0] and "list_formats" in wrong[1], str(wrong))
+            thread, said = agent.later("save_format", name="Stage", reason="The numbers of status mean nothing to a person", words="0 = Open\n1 = Settled\n2 = Gone", columns="orders.status", replace="yes")
+            asked = h.sees("Allow once")
+            h.look("format-agent")
+            early = os.path.exists(os.path.join(h.home, "formats", "Stage.toml"))
+            # A yes right after it appears does not count.
+            time.sleep(0.8)
+            h.press("Allow once")
+            thread.join(6)
+            kept = os.path.exists(os.path.join(h.home, "formats", "Stage.toml"))
+            confirm("FORMAT-12", f"A format of an agent is saved only after a yes ({engine})", asked and not early and kept and said[:1] == [True], str((asked, early, kept, said)))
+            agent.process.terminate()
         h.end()
     finally:
         h.close()

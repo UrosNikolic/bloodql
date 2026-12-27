@@ -4,4 +4,4 @@
 
 **Expected.** `arrange_columns` sets the format of a column, `save_format` waits for the person, and the open table follows. Every mistake is explained.
 
-**Checked by.** `app/agents.blood`, in the test of all tools
+**Checked by.** `tools/measure.py` in the window, and `app/agents.blood` in the test of all tools

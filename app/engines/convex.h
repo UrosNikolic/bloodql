@@ -58,6 +58,8 @@ typedef struct Table {
     uint32_t index_count;
     // How many documents it had when it was looked up.
     uint64_t rows;
+    // The number that all of its ids begin with, or zero.
+    uint32_t number;
     // Where reading stopped, so that the next page goes on from there.
     struct Plan *plan;
     // All of its documents, for a statement that asks for them again and again, and how often it did.
@@ -176,8 +178,10 @@ void convex_plain(Buf *out, Json v, Json type);
 bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why, size_t room);
 // Writes a value of a file as Convex takes it. It is a plain text, 1 when it stands in JSON as it is, or 2 for a text of JSON.
 bool convex_read(Buf *out, const char *p, size_t n, int from, const Field *f, char *why, size_t room);
-// Whether a type of the schema allows this value, which is written as Convex takes it.
-bool convex_allows(Json v, Json type);
+// Whether a type of the schema allows this value, which is written as Convex takes it. Convex also wants an id to belong
+// to the table that the schema names, which `ids` decides, or nobody when it is null.
+typedef struct { bool (*fits)(void *who, const char *id, const char *table); void *who; } Ids;
+bool convex_allows(Json v, Json type, const Ids *ids);
 // How SQLite sees any value but a text. `rank` is 1 for numbers, 2 for texts and 3 for bytes. The caller frees `text`.
 void convex_scalar(Json v, uint32_t kind, const Field *f, uint8_t *rank, bool *exact, int64_t *whole, double *real, char **text, size_t *len);
 void convex_shown(sqlite3_context *to, int count, sqlite3_value **args);
@@ -214,6 +218,8 @@ Field *convex_field(const Table *t, const char *name, size_t len);
 
 // Whether somebody else may have changed something since.
 bool convex_stale(const Convex *c);
+// Says that something was changed.
+void convex_touch(const Convex *c);
 
 // Keeps what a document had that its table does not know.
 void convex_news(Convex *c, const Table *t, const char *name, size_t len, uint32_t holds);

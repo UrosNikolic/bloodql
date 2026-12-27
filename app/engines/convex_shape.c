@@ -250,6 +250,35 @@ static void share(Convex *c, const char *table, const char *name, size_t len, ui
     pthread_mutex_unlock(&sharing);
 }
 
+// When a session of this program last changed something in a deployment, so that the others look again.
+static struct { char *place; int64_t at; } *touched;
+static uint32_t touched_count;
+
+void convex_touch(const Convex *c) {
+    char place[600];
+    place_of(c, place, sizeof place);
+    pthread_mutex_lock(&sharing);
+    uint32_t i = 0;
+    while (i < touched_count && strcmp(touched[i].place, place)) i++;
+    if (i == touched_count) {
+        touched = more(touched, touched_count, sizeof *touched);
+        touched[touched_count++].place = copy_text(place);
+    }
+    touched[i].at = convex_now();
+    pthread_mutex_unlock(&sharing);
+}
+
+bool convex_stale(const Convex *c) {
+    if (c->grown || convex_now() - c->looked > 2000) return true;
+    char place[600];
+    bool stale = false;
+    place_of(c, place, sizeof place);
+    pthread_mutex_lock(&sharing);
+    for (uint32_t i = 0; i < touched_count; i++) if (!strcmp(touched[i].place, place)) stale = touched[i].at >= c->looked;
+    pthread_mutex_unlock(&sharing);
+    return stale;
+}
+
 void convex_unlearn(Convex *c, const char *table) {
     char place[600];
     place_of(c, place, sizeof place);
@@ -456,13 +485,13 @@ static void describe(Convex *c, Table *t, Buf *out) {
     convex_script(&script, t);
     buf_add(&script, "", 1);
     // How many scheduled functions there are is not told without reading them.
-    convex_sql(out, t->files ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 1, NULL);\n" : t->system ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, 0, 0, NULL, 1, NULL);\n" : "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 0, %Q);\n", t->as, t->path, t->name, t->planned, t->checked, (long long)t->rows, script.data);
+    convex_sql(out, t->files ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 1, NULL, NULL);\n" : t->system ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, 0, 0, NULL, 1, NULL, NULL);\n" : "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 0, %Q, nullif(%d, 0));\n", t->as, t->path, t->name, t->planned, t->checked, (long long)t->rows, script.data, t->number);
     free(script.data);
 }
 
 static bool build(Convex *c, Result *r) {
     Buf all = { 0 };
-    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE VIEW _convex_every_field AS SELECT rowid AS place, * FROM _convex_fields;\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
+    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script, number);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE VIEW _convex_every_field AS SELECT rowid AS place, * FROM _convex_fields;\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
     for (uint32_t i = 0; i < c->count; i++) describe(c, c->tables[i], &all);
     buf_say(&all, "COMMIT;");
     buf_add(&all, "", 1);
@@ -571,10 +600,10 @@ static Table *add_system(Convex *c, const char *component, const char *path, con
 static void take_names(Convex *c, const char *component, const char *path, Json mapping) {
     if (!json_into(&mapping, '{')) return;
     while (json_more(&mapping, '}')) {
-        json_next(&mapping);
-        char *name = json_string(json_next(&mapping));
+        char *number = json_string(json_next(&mapping)), *name = json_string(json_next(&mapping));
         // These have another name for everybody but the server.
-        if (name && *name != '_') add_table(c, component, path, name);
+        if (name && *name != '_') add_table(c, component, path, name)->number = number ? (uint32_t)strtoul(number, NULL, 10) : 0;
+        free(number);
         free(name);
     }
     if (!component) { add_system(c, component, path, "_storage"); add_system(c, component, path, "_scheduled_functions"); }
@@ -661,6 +690,8 @@ static bool look(Convex *c, Result *r) {
     Buf reply = { 0 }, second = { 0 }, args = { 0 };
     Json f[6] = { 0 };
     Asks asks = { 0 };
+    // What changes while Convex answers may not be in the answers.
+    int64_t began = convex_now();
     args_of(&args, NULL);
     convex_add(&asks, "_system/frontend/getTableMapping", NULL, args.data);
     convex_add(&asks, "_system/frontend/getSchemas", NULL, args.data);
@@ -716,9 +747,7 @@ static bool look(Convex *c, Result *r) {
     free(second.data);
     free(args.data);
     if (!ok) return false;
-    c->looked = convex_now();
+    c->looked = began;
     c->grown = false;
     return true;
 }
-
-bool convex_stale(const Convex *c) { return c->grown || convex_now() - c->looked > 2000; }

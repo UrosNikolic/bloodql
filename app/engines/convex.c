@@ -157,7 +157,10 @@ bool convex_send(Convex *c, const char *path, const char *body, bool read, Buf *
     int64_t until = convex_now() + (c->patience ? c->patience : 6) * 1000LL;
     for (int times = 0;; times++) {
         reply->len = 0;
-        if (!service_ask(c->session, v, "", body, read, false, reply, r)) return false;
+        if (v->web.from) rewind(v->web.from);
+        bool came = service_ask(c->session, v, "", body, read, false, reply, r);
+        if (!read) convex_touch(c);
+        if (!came) return false;
         if (v->web.broken || !untouched(c, reply, read) || convex_now() > until) break;
         if (!rest(c, times)) return service_fail(r, BQL_CANCELLED, "", "Stopped.");
     }
@@ -449,6 +452,13 @@ static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
 static void convex_run(Session *s, Request *q, Result *r) {
     Convex *c = s->conn;
     c->marks = r->flow && r->flow->exact && is_cross(r->flow->path);
+    if (c->marks) {
+        // The other side can only tell from the names which of its tables the ids of these documents mean.
+        Buf names = { 0 };
+        for (uint32_t i = 0; i < c->count; i++) if (c->tables[i]->number) convex_say(&names, "\n%u %s\n", c->tables[i]->number, c->tables[i]->as);
+        buf_add(&names, "", 1);
+        cross_tell(r->flow->path, names.data);
+    }
     bool read = q->flags & BQL_READ_ONLY, trial = q->flags & BQL_TRIAL, whole = !read && (q->flags & (BQL_ALL_OR_NOTHING | BQL_TRIAL));
     if (q->flags & BQL_HAND) {
         service_fail(r, BQL_ERROR, "", "Convex cannot keep a transaction open. Turn off Commit by hand, or run the statements from begin to commit together.");

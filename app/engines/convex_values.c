@@ -665,6 +665,16 @@ bool convex_read(Buf *out, const char *p, size_t n, int from, const Field *f, ch
     return false;
 }
 
+// A number of JSON. What is written just now has nothing behind it yet that would end it.
+static double number_of(Json v) {
+    char text[400];
+    size_t n = (size_t)(v.end - v.p);
+    if (n >= sizeof text) n = sizeof text - 1;
+    memcpy(text, v.p, n);
+    text[n] = 0;
+    return strtod(text, NULL);
+}
+
 // Two literals. Numbers are the same when they mean the same, however they are written.
 static bool alike(Json a, Json b) {
     if (convex_kind(a) != convex_kind(b)) return false;
@@ -675,35 +685,42 @@ static bool alike(Json a, Json b) {
         free(y);
         return same;
     }
-    if (convex_kind(a) == IS_REAL && *a.p != '{' && *b.p != '{') return strtod(a.p, NULL) == strtod(b.p, NULL);
+    if (convex_kind(a) == IS_REAL && *a.p != '{' && *b.p != '{') return number_of(a) == number_of(b);
     return a.end - a.p == b.end - b.p && !memcmp(a.p, b.p, (size_t)(a.end - a.p));
 }
 
-bool convex_allows(Json v, Json type) {
-    static const char *const names[] = { "type", "value", "keys", "values" };
+bool convex_allows(Json v, Json type, const Ids *ids) {
+    static const char *const names[] = { "type", "value", "keys", "values", "tableName" };
     static const struct { const char *name; uint32_t kind; } plain[] = { { "null", IS_NULL }, { "number", IS_REAL }, { "bigint", IS_WHOLE }, { "boolean", IS_YES }, { "string", IS_TEXT }, { "id", IS_TEXT }, { "bytes", IS_BYTES } };
-    Json f[4];
+    Json f[5];
     uint32_t kind = convex_kind(v);
     // What is not understood is left to Convex.
-    if (!json_fields(&type, names, f, 4)) return true;
+    if (!json_fields(&type, names, f, 5)) return true;
+    if (json_is(f[0], "id") && kind == IS_TEXT && ids) {
+        char *id = json_string(v), *table = json_string(f[4]);
+        bool fits = !table || ids->fits(ids->who, id, table);
+        free(id);
+        free(table);
+        return fits;
+    }
     for (size_t i = 0; i < sizeof plain / sizeof *plain; i++) if (json_is(f[0], plain[i].name)) return kind == plain[i].kind;
     if (json_is(f[0], "literal")) return alike(v, f[1]);
     if (json_is(f[0], "union")) {
         if (!json_into(&f[1], '[')) return true;
-        while (json_more(&f[1], ']')) if (convex_allows(v, json_next(&f[1]))) return true;
+        while (json_more(&f[1], ']')) if (convex_allows(v, json_next(&f[1]), ids)) return true;
         return false;
     }
     if (json_is(f[0], "array")) {
         if (kind != IS_LIST) return false;
         json_into(&v, '[');
-        while (json_more(&v, ']')) { Json one = json_next(&v); if (!one.p || !convex_allows(one, f[1])) return false; }
+        while (json_more(&v, ']')) { Json one = json_next(&v); if (!one.p || !convex_allows(one, f[1], ids)) return false; }
         return true;
     }
     if (json_is(f[0], "record")) {
         if (kind != IS_OBJECT) return false;
         Json of = json_get(f[3], "fieldType");
         json_into(&v, '{');
-        while (json_more(&v, '}')) { Json key = json_next(&v), one = json_next(&v); if (!one.p || !convex_allows(key, f[2]) || !convex_allows(one, of)) return false; }
+        while (json_more(&v, '}')) { Json key = json_next(&v), one = json_next(&v); if (!one.p || !convex_allows(key, f[2], ids) || !convex_allows(one, of, ids)) return false; }
         return true;
     }
     if (json_is(f[0], "object")) {
@@ -714,7 +731,7 @@ bool convex_allows(Json v, Json type) {
             Json key = json_next(&all), one = json_next(&all), known = { 0 }, look = fields;
             if (!one.p || !json_into(&look, '{')) return !one.p ? false : true;
             while (json_more(&look, '}')) { Json name = json_next(&look), about = json_next(&look); if (alike(name, key)) known = json_get(about, "fieldType"); }
-            if (!known.p || !convex_allows(one, known)) return false;
+            if (!known.p || !convex_allows(one, known, ids)) return false;
         }
         if (!json_into(&fields, '{')) return true;
         while (json_more(&fields, '}')) {

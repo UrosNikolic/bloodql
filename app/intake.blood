@@ -54,6 +54,28 @@ pub struct Look {
     /// The rows go into Convex, where a table has no fixed columns, and `strict` when the schema of the project says what it may have.
     pub convex: bool = false
     pub strict: bool = false
+    /// The documents keep the ids and the times that they have, which Convex only does in an empty table.
+    pub ids: bool = false
+}
+
+/// Whether the first of these samples may be the id of a document.
+priv fn is_id(samples: str) -> bool {
+    let text = samples[0..std.text.find(samples, ",") catch { _ => samples.len() }].clone()
+    if text.len() < 31 || text.len() > 37 { return false }
+    for i in 0..text.len() { let c = text.byte(i); if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' && c != 'i' && c != 'l' && c != 'o' && c != 'u') { return false } }
+    true
+}
+
+/// The two fields that Convex itself puts into every document.
+pub fn is_own(name: str) -> bool { name == "_id" || name == "_creationTime" }
+
+/// Whether the file comes from Convex and goes back there, into a table that has nothing yet.
+pub fn Look.keeps_ids(l: Look, into: Option<bloodql.catalog.Object>) -> bool {
+    if !l.convex { return false }
+    if into is .Some(o) { if o.rows != .Some(0) { return false } }
+    let has = false
+    for c in l.columns { if c.name == "_id" { return is_id(c.sample) }; if c.name == "_creationTime" { has = true } }
+    has
 }
 
 /// How many rows there may be, when anybody knows.
@@ -326,7 +348,7 @@ pub fn old_goes(l: Look, fields: [bloodql.catalog.Field]) -> Vec<Goes> {
         // A file without names on top goes in from left to right.
         if to is .None && l.how.bare == 1 && (l.how.form == 0 || l.how.form == 1 || l.how.form == 6) && i < fields.len && fields[i].filled != "g" { to = .Some(i) }
         // Documents take any other field as well, unless the schema of the project names them all.
-        let goes = if to is .None && l.convex && !l.strict { convex_goes(l)[i].clone() } else { Goes { from: i, on: false, name: "", kind: "" } }
+        let goes = if to is .None && l.convex && (!l.strict || l.ids && is_own(c.name)) { convex_goes(l)[i].clone() } else { Goes { from: i, on: false, name: "", kind: "" } }
         if to is .Some(k) { if !std.Vec.contains(taken, fields[k].name) && c.word != "nothing" {
             taken.push(fields[k].name.clone())
             goes = Goes { from: i, name: fields[k].name.clone(), kind: fields[k].kind.clone(), needs: !fields[k].nullable }
@@ -369,7 +391,7 @@ pub fn wrong(kind: bloodql.db.Kind, l: Look, table: Table, goes: [Goes], new: bo
         if !g.on { continue }
         if std.text.trim(g.name) == "" { return "The column ${l.columns[g.from].name} needs a name." }
         let same = if kind == .Postgres || kind == .ClickHouse || l.convex { g.name.clone() } else { std.text.lower(g.name) }
-        if l.convex && (new || g.fresh) { let why = wrong_field(g.name); if why != "" { return why } }
+        if l.convex && (new || g.fresh) && !(l.ids && is_own(g.name)) { let why = wrong_field(g.name); if why != "" { return why } }
         if std.Vec.contains(names, same) { return if new { "Two columns are called ${g.name}." } else { "Two columns go to ${g.name}." } }
         names.push(move same)
     }
@@ -428,6 +450,7 @@ priv fn convex_goes(l: Look) -> Vec<Goes> {
     let taken: Vec<str> = []
     for i in 0..l.columns.len() {
         let c: view Found = l.columns[i]
+        if l.ids && is_own(c.name) { out.push(Goes { from: i, name: c.name.clone(), kind: if c.name == "_id" { "string" } else { "number" }, fresh: true }); continue }
         let base = convex_name(c.name)
         let name = base.clone()
         let n = 2u64
@@ -435,7 +458,7 @@ priv fn convex_goes(l: Look) -> Vec<Goes> {
         taken.push(name.clone())
         // The id and the time of a document are given by Convex, so those of another one stay out until somebody wants them.
         // A table of another kind of database has them for a reason, and they come along under a name of their own.
-        let own = (c.name == "_id" || c.name == "_creationTime") && (c.kind == "" || c.kind == AS_IT_IS)
+        let own = is_own(c.name) && (c.kind == "" || c.kind == AS_IT_IS)
         out.push(Goes { from: i, on: c.word != "nothing" && !own, name: move name, kind: convex_type(l, c), fresh: true })
     }
     out
@@ -593,4 +616,29 @@ test "IMPORT-03 columns find their place in a table that is there" {
     l.how.bare = 1
     let by_place = old_goes(l, fields)
     assert by_place[2].name == "" && by_place[0].name == "order_id" && by_place[1].name == "note"
+}
+
+priv fn from_convex(sample: str) -> Look {
+    Look { how: How { path: "/x/p.json", form: 2 }, convex: true, columns: [Found { name: "_id", word: "text", sample: sample.clone() }, Found { name: "_creationTime", word: "real" }, Found { name: "name", word: "text" }] }
+}
+
+priv fn there_with(rows: Option<u64>) -> bloodql.catalog.Object { bloodql.catalog.Object { name: "products", kind: "table", form: .Table, rows } }
+
+test "CONVEX-26 a file knows whether its documents can keep their ids" {
+    let id = "js74ejpezz3kp649d2wvv6sqmx8mxpyt"
+    assert from_convex(id).keeps_ids(.None) && from_convex("$id, js77gj3thtvb01j2zjm7fet0wh8mxwvz").keeps_ids(.Some(there_with(.Some(0))))
+    // Where documents are, or may be, the ids stay out.
+    assert !from_convex(id).keeps_ids(.Some(there_with(.Some(3)))) && !from_convex(id).keeps_ids(.Some(there_with(.None)))
+    // What only is called _id is none. Convex never writes the letters i, l, o and u.
+    assert !from_convex("7").keeps_ids(.None) && !from_convex("65b2f0c1a4e8d90012345678").keeps_ids(.None) && !from_convex("js74ejpezz3kp649d2wvv6sqmx8mxpyl").keeps_ids(.None)
+    let other = from_convex(id)
+    other.convex = false
+    assert !other.keeps_ids(.None)
+    let l = from_convex(id)
+    l.ids = true
+    let goes = convex_goes(l)
+    assert goes[0].on && goes[0].name == "_id" && goes[1].on && goes[1].name == "_creationTime" && wrong(.Sqlite, l, Table { name: "products" }, goes, true) == ""
+    l.ids = false
+    let without = convex_goes(l)
+    assert !without[0].on && !without[1].on && without[2].on
 }

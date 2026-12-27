@@ -1,6 +1,7 @@
 // Rows from a file into Convex. Every row becomes a document, and what a field may hold comes from the schema of the
 // project. All of them are held against it before the first one leaves, since Convex cannot take any back.
 #include "convex.h"
+#include "convex_import.h"
 #include "load.h"
 #include "cross.h"
 
@@ -28,6 +29,12 @@ typedef struct {
     // One for each request at the same time, and how many of them there are.
     Convex lines[LINES];
     uint32_t count;
+    // Where the documents go when they keep their ids or their times, or null.
+    Import *import;
+    // The tables of the other Convex that the documents come from, each on a line with its number, or null.
+    char *names;
+    // An id may ask for its table to get another number.
+    bool wishing;
 } Into;
 
 #define NUMBER_OR_INT64 "number or int64"
@@ -50,7 +57,7 @@ static char *plain_name(const char *sql) {
 
 // Whether the schema only asks for a kind of value here, and not for certain ones of them.
 static bool only_kind(Json type) {
-    static const char *const all[] = { "string", "number", "bigint", "boolean", "bytes", "id" };
+    static const char *const all[] = { "string", "number", "bigint", "boolean", "bytes" };
     Json is = json_get(type, "type");
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (json_is(is, all[i])) return true;
     return !type.p;
@@ -58,6 +65,8 @@ static bool only_kind(Json type) {
 
 static bool convex_load_know(Session *s, Load *l, Result *r) {
     Convex *c = s->conn;
+    // Whether a table is empty, and which number it has, decides what can go in, and another session may have changed that.
+    if (convex_stale(c) && !convex_look(c, r)) return false;
     Into *in = calloc(1, sizeof *in);
     if (!in) abort();
     l->own = in;
@@ -74,6 +83,20 @@ static bool convex_load_know(Session *s, Load *l, Result *r) {
         Target *to = &l->targets[i];
         const Field *had = t ? convex_field(t, to->plain, strlen(to->plain)) : NULL;
         Field *f = &in->fields[i];
+        if (!strcmp(to->plain, "_id") || !strcmp(to->plain, "_creationTime")) {
+            if (t && t->rows) { snprintf(why, sizeof why, "%.200s has documents already, and Convex only keeps the ids and times of others in an empty table. Leave out _id and _creationTime, and it gives new ones.", name); ok = service_fail(r, BQL_ERROR, "", why); break; }
+            *f = (Field){ .name = (char *)to->plain, .as = (char *)to->plain, .holds = to->plain[1] == 'i' ? IS_TEXT : IS_REAL, .optional = true };
+            // An id is looked at, like everything that is not simply taken.
+            to->kind = to->plain[1] == 'i' ? KIND_MIXED : KIND_REAL;
+            to->type = "int64";
+            to->bits = 64;
+            to->below = true;
+            to->digits = 0;
+            to->length = 0;
+            to->required = false;
+            if (!in->import) in->import = convex_import_new(c, name);
+            continue;
+        }
         if (*to->plain == '_') { snprintf(why, sizeof why, "Convex sets %.200s by itself. Names that begin with _ are its own.", to->plain); ok = service_fail(r, BQL_ERROR, "", why); break; }
         if (!had && in->strict) { snprintf(why, sizeof why, "The schema of the project has no field \"%.200s\" in %.200s. Add it to convex/schema.ts and deploy that first.", to->plain, name); ok = service_fail(r, BQL_ERROR, "schema", why); break; }
         if (had) *f = *had;
@@ -104,6 +127,8 @@ static void convex_load_over(Load *l) {
     free(in->grows);
     free(in->table);
     free(in->component);
+    convex_import_free(in->import);
+    free(in->names);
     free(in);
     l->own = NULL;
 }
@@ -118,11 +143,53 @@ static Buf *begin_value(Load *l, uint32_t at) {
     return &l->rows;
 }
 
+// Whether an id can stand where the schema wants one of this table. Ids of another deployment only can when the table gets
+// the number that it has there, which needs an empty one.
+static bool id_fits(void *who, const char *id, const char *table) {
+    Load *l = who;
+    Into *in = l->own;
+    const Convex *c = l->s->conn;
+    uint32_t number = convex_id_number(id, strlen(id));
+    if (!number) return false;
+    char *own = plain_name(l->table), *slash = strrchr(own, '/');
+    size_t path = slash ? (size_t)(slash - own) : 0;
+    const Table *t = NULL;
+    for (uint32_t i = 0; !t && i < c->count; i++) if (!strcmp(c->tables[i]->name, table) && strlen(c->tables[i]->path) == path && !strncmp(c->tables[i]->path, own, path)) t = c->tables[i];
+    free(own);
+    uint32_t gets = in->import ? convex_import_number(in->import, table) : 0;
+    if (gets) return gets == number;
+    // What is not known is left to Convex.
+    if (!t || !t->number || t->number == number) return true;
+    if (!in->names && is_cross(l->src->path)) in->names = cross_told(l->src->path);
+    if (in->names) {
+        char line[200];
+        snprintf(line, sizeof line, "\n%u %.150s\n", number, t->as);
+        if (!strstr(in->names, line)) return false;
+    }
+    return in->wishing && in->import && !t->rows && convex_import_wish(in->import, table, number);
+}
+
 // Whether the schema lets a value like this into the field, which starts at `from` in what is held.
 static const char *held_against(Load *l, uint32_t at, size_t from, char *why, size_t room) {
-    const Into *in = l->own;
+    Into *in = l->own;
     const Field *f = &in->fields[at];
-    if (!in->strict || !f->type.p || convex_allows((Json){ l->rows.data + from, l->rows.data + l->rows.len }, f->type)) return NULL;
+    if (in->import && !strcmp(f->name, "_id")) {
+        // The value is a text of JSON, and an id has nothing in it that would be written in another way.
+        size_t n = l->rows.len - from;
+        return n > 2 && convex_import_fits(in->import, convex_id_number(l->rows.data + from + 1, n - 2), why, room) ? NULL : why;
+    }
+    if (!in->strict || !f->type.p) return NULL;
+    Json v = { l->rows.data + from, l->rows.data + l->rows.len };
+    const Ids ids = { id_fits, l };
+    // A field for ids of several tables takes the one that fits as it is, before any table gets another number.
+    in->wishing = false;
+    bool fits = convex_allows(v, f->type, &ids);
+    in->wishing = true;
+    if (fits || convex_allows(v, f->type, &ids)) return NULL;
+    if (convex_allows(v, f->type, NULL)) {
+        snprintf(why, room, "This id is from another deployment or another table, so the schema does not allow it here.");
+        return why;
+    }
     Buf type = { 0 };
     convex_type_text(&type, f->type, 0);
     buf_add(&type, "", 1);
@@ -317,6 +384,7 @@ static void line_ready(Session *s, const Convex *c, Convex *line) {
 
 static bool convex_load_send(Session *s, Load *l, Result *r) {
     Into *in = l->own;
+    if (in->import) { l->fatal = !convex_import_rows(in->import, l, r); return !l->fatal; }
     Batch all[LINES] = { 0 };
     pthread_t threads[LINES];
     bool runs[LINES] = { 0 };
@@ -359,6 +427,10 @@ static bool convex_load_end(Session *s, Load *l, Result *r, bool keep) {
     Convex *c = s->conn;
     // The documents are counted again, and their fields looked at, when somebody asks next.
     c->looked = 0;
+    convex_touch(c);
+    Into *in = l->own;
+    // Until its end nothing of an import is in the table.
+    if (in->import && !(keep = convex_import_end(in->import, keep, r))) l->in = 0;
     if (!keep && l->in && !*l->undo && r->status == BQL_ERROR && r->error) {
         Buf why = { 0 };
         convex_say(&why, "%s %llu %s in before that, and Convex cannot take them back.", r->error, (unsigned long long)l->in, l->in == 1 ? "document went" : "documents went");

@@ -16,7 +16,7 @@
 - What comes back is what left. Numbers are numbers, texts are texts, also `5` and `[1]`, and bytes are bytes. An int64 comes back as one, and from SQLite it does when a number would round one of the values.
 - From Convex into Convex nothing changes at all, and an int64 stays one inside of lists and objects too.
 - Links and indexes come along into the other databases. On the way into Convex the program says that they belong into `convex/schema.ts`.
-- A second copy of the same shop is refused, since the tables are there already.
+- Before a second copy of the same shop the program says that the tables are there already and that its rows are added to the ones in them, also those that are the same. Convex has no keys that could tell them apart.
 
 **Why it exists.** A copy that rounds a number, or turns a text into a list, is found months later. The first run of this check found `1e300` cut to `1e62`, int64 fields that became numbers, and texts that became lists.
 

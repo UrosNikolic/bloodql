@@ -453,6 +453,13 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
 static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo; }
 static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
 
+// Whether a server refused a row because its key is there already. Each has a code of its own for that.
+static bool is_clash(const Result *r) {
+    static const char *const codes[] = { "23505", "1062", "1586", "2627", "2601", "1555", "2067" };
+    for (size_t i = 0; r->code && i < sizeof codes / sizeof *codes; i++) if (!strcmp(r->code, codes[i])) return true;
+    return false;
+}
+
 // Sends what is held. False when nothing more should follow, with the reason in the answer.
 static bool flush(Load *l) {
     Session *s = l->s;
@@ -492,6 +499,7 @@ static bool flush(Load *l) {
         const char *column = NULL;
         if (r->hint && !strncmp(r->hint, "column ", 7)) for (uint32_t i = 0; i < l->count; i++) if (!strcmp(l->targets[i].plain, r->hint + 7)) column = l->targets[i].plain;
         bad_row(l, l->lines[which], column, NULL, 0, r->error ? r->error : "The server did not take this row.");
+        l->clash |= is_clash(r);
         result_forget(r);
         l->gone[which] = 1;
         l->refused = true;
@@ -858,7 +866,8 @@ static bool load_once(Session *s, Request *q, Result *r) {
         else snprintf(why, sizeof why, "%llu %s not fit, so nothing was %s.", (unsigned long long)l->bad_rows, l->bad_rows == 1 ? "row does" : "rows do", is_cross(l->src->path) ? "copied" : "imported");
         result_fail(r, BQL_ERROR, why);
         free(r->code);
-        r->code = copy_text("rows");
+        // Rows that do not fit are one thing, and a table that has them already is another.
+        r->code = copy_text(l->clash && !*l->before ? "there" : "rows");
     }
     if (!fine) r->affected = 0;
     // Without a way back, what is in stays in, and that has to be said.

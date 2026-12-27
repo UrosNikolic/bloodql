@@ -7,6 +7,9 @@ before a release, on a server of your own and on a deployment in the cloud.
 Without a file the key comes from the keyring, saved with
     secret-tool store --label="BloodQL Convex tests" app bloodql-convex-test
 
+A second deployment in BLOODQL_CONVEX_TWIN, with its key in BLOODQL_CONVEX_TWIN_KEY, also gets copies of the tables. It is
+emptied for that.
+
 USE A DEPLOYMENT THAT IS ONLY FOR TESTS. This replaces its code and schema and fills its tables anew. It stops before it
 changes anything when it finds a table that is not its own. Names after the command run only those checks. It takes
 about three minutes.
@@ -50,6 +53,8 @@ WRITES = [
     ("saved", "CONVEX-23", []),
     ("busy", "CONVEX-24", []),
     ("cross", "CONVEX-25", []),
+    ("ids", "CONVEX-26", []),
+    ("twin", "CONVEX-27", []),
 ]
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.
 APART = [("transfer", "CONVEX-19", [])]

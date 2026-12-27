@@ -13,7 +13,8 @@ pub enum Sense { Text, Number, Day, Moment, Truth, Sealed, Other }
 pub struct Cond { pub column: str, pub op: Op, pub value: str = "", pub to: str = "" }
 
 /// A column as the filter knows it.
-pub struct Column { pub name: str, pub kind: str, pub sealed: bool = false }
+/// What it is shown as is also what somebody types about it, and the statement gets the stored value.
+pub struct Column { pub name: str, pub kind: str, pub sealed: bool = false, pub look: bloodql.formats.Format = bloodql.formats.Format {} }
 
 /// Why a filter cannot be asked, and the place of the condition.
 pub struct Wrong { pub group: u64, pub at: u64, pub why: str }
@@ -200,9 +201,26 @@ priv fn span(t: str) -> Option<(str, str)> {
     if unit == "" { .Some((low[0..i].clone(), "day")) } else { .None }
 }
 
+/// Whether a value is written another way than it is stored.
+priv fn dressed(c: Column) -> bool { c.look.shape == .Uuid || c.look.shape == .Money || c.look.shape == .Time }
+
+/// The stored value of what somebody typed about a column. What is stored already stays as it is.
+priv fn stored(kind: bloodql.db.Kind, c: Column, t: str) -> str fails { bloodql.formats.Wrong } {
+    if !dressed(c) || bloodql.edits.bytes_literal(kind, c.kind, .Some(t.clone())) is .Some(_) { return t.clone() }
+    c.look.read(kind, t, "", bloodql.edits.is_bytes(kind, c.kind))?
+}
+
+/// What somebody would have typed for a stored value.
+priv fn typed(c: Column, t: str) -> str {
+    if !dressed(c) { return t.clone() }
+    let out = c.look.typed(t)
+    if c.look.shape == .Time && std.text.ends_with(out, " 00:00:00") { out[0..out.len() - 9].clone() } else { out }
+}
+
 /// A value for the statement, as the column wants it.
 priv fn value_of(kind: bloodql.db.Kind, c: Column, t: str) -> str {
     let which = sense(kind, c)
+    if bloodql.edits.bytes_literal(kind, c.kind, .Some(t.clone())) is .Some(bytes) { return bytes }
     if which == .Number { return t.clone() }
     // SQLite keeps 5 and '5' apart in a column without a type.
     if kind == .Sqlite && which == .Other && is_number(t) { return t.clone() }
@@ -264,6 +282,26 @@ priv fn one_sql(kind: bloodql.db.Kind, c: Column, d: Cond, group: u64, at: u64) 
     }
     let values: Vec<str> = if many { parts(a) } else if d.op == .Between { [a.clone(), b.clone()] } else { [plain(a)] }
     if values.len() == 0 { fail Wrong { group, at, why: "${c.name} needs a value" } }
+    // A count of seconds that shows as a time is asked about like one, so a day is all of it.
+    let days = c.look.shape == .Time && day_number(values[values.len() - 1]) is .Some(_)
+    if c.look.shape == .Time && !inside && !many && days && (d.op == .Is || d.op == .Not || d.op == .Between || d.op == .AtMost || d.op == .More) {
+        let next = day_text((day_number(values[values.len() - 1]) ?? 0) + 1)
+        let to = stored(kind, c, next) catch { e => fail Wrong { group, at, why: e.why.clone() } }
+        let first = stored(kind, c, values[0]) catch { e => fail Wrong { group, at, why: e.why.clone() } }
+        return match d.op {
+            .Is | .Between => "($name >= $first and $name < $to)"
+            .Not => "($name < $first or $name >= $to)"
+            .AtMost => "$name < $to"
+            _ => "$name >= $to"
+        }
+    }
+    if dressed(c) && !inside {
+        let out: Vec<str> = []
+        for one in values { out.push(stored(kind, c, one) catch { e => fail Wrong { group, at, why: e.why.clone() } }) }
+        values = move out
+        a = values[0].clone()
+        b = values[values.len() - 1].clone()
+    }
     if !inside {
         for one in values {
             if which == .Number && !is_number(one) { fail Wrong { group, at, why: "$one is not a number" } }
@@ -409,7 +447,30 @@ priv fn Reader.run(mut r: Reader, all: [str]) -> bool {
     true
 }
 
+/// Bytes the way `bytes_literal` writes them.
+priv fn Reader.bytes(mut r: Reader) -> Option<str> {
+    let from = r.i
+    if r.i >= r.toks.len() { return .None }
+    let got: Option<str> = match r.toks[r.i] {
+        .Text { s } => if r.kind == .Postgres && std.text.starts_with(s, "\\x") { .Some(s.clone()) } else { .None }
+        .Num { s } => if s == "0" && r.i + 1 < r.toks.len() { if r.toks[r.i + 1] is .Word { s: rest } { r.i += 1; .Some("0$rest") } else { .None } } else { .None }
+        .Word { s } => if std.text.lower(s) == "x" && r.i + 1 < r.toks.len() { if r.toks[r.i + 1] is .Text { s: rest } { r.i += 1; .Some("x'$rest'") } else { .None } } else { .None }
+        _ => .None
+    }
+    if got is .None { r.i = from; return .None }
+    r.i += 1
+    if r.kind == .Postgres { let _ = r.run(["::", "bytea"]) }
+    got
+}
+
 priv fn Reader.value(mut r: Reader, c: Column) -> Option<str> {
+    if r.i >= r.toks.len() { return .None }
+    if bloodql.edits.is_bytes(r.kind, c.kind) { if r.bytes() is .Some(one) { return .Some(typed(c, one)) } }
+    if dressed(c) { if r.raw(c) is .Some(one) { return .Some(typed(c, one)) } else { return .None } }
+    r.raw(c)
+}
+
+priv fn Reader.raw(mut r: Reader, c: Column) -> Option<str> {
     if r.i >= r.toks.len() { return .None }
     let date = r.kind == .SqlServer && r.run(["convert", "(", "date", ","])
     if r.i >= r.toks.len() { return .None }
@@ -574,7 +635,7 @@ priv fn joined(kind: bloodql.db.Kind, columns: [Column], g: [Vec<Cond>]) -> Opti
     .None
 }
 
-priv fn timed(kind: bloodql.db.Kind, columns: [Column], name: str) -> bool { for c in columns { if c.name == name { return sense(kind, c) == .Moment } }; false }
+priv fn timed(kind: bloodql.db.Kind, columns: [Column], name: str) -> bool { for c in columns { if c.name == name { return sense(kind, c) == .Moment || c.look.shape == .Time } }; false }
 
 /// How deep brackets may go, and how many groups they may become when they are opened.
 priv const DEEP: u64 = 12

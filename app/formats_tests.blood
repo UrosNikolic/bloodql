@@ -113,3 +113,45 @@ test "FORMAT-08 nothing but the digits of bytes gets into a statement" {
     assert bloodql.edits.bytes_literal(.MySql, "blob", .Some("0x")) == .Some("x''") && bloodql.edits.bytes_literal(.SqlServer, "varbinary(8)", .Some("0x00FF")) == .Some("0x00ff")
     assert bloodql.edits.bytes_literal(.Postgres, "bytea", .Some("\\x00ff")) == .Some("'\\x00ff'::bytea")
 }
+
+// scenario: FORMAT-09
+test "FORMAT-09 a filter takes what is seen and asks for what is stored" {
+    let uuid = "0194fdc2-fa2f-7cc0-81d3-ff12045b73c8"
+    for kind in [bloodql.db.Kind.Postgres, .MySql, .Sqlite, .SqlServer] {
+        let sort = match kind { .Postgres => "bytea", .Sqlite => "blob", _ => "binary(16)" }
+        let columns = [
+            bloodql.where.Column { name: "owner", kind: sort.clone(), look: bloodql.formats.Format { shape: .Uuid } }
+            bloodql.where.Column { name: "cents", kind: "bigint", look: bloodql.formats.Format { shape: .Money, digits: 2 } }
+            bloodql.where.Column { name: "at", kind: "bigint", look: bloodql.formats.Format { shape: .Time, per: 1000 } }
+            bloodql.where.Column { name: "raw", kind: sort }
+        ]
+        let hex = "0194fdc2fa2f7cc081d3ff12045b73c8"
+        let want = match kind { .Postgres => "'\\x$hex'::bytea", .SqlServer => "0x$hex", _ => "x'$hex'" }
+        for (column, op, value, to, sql) in [
+            ("owner", bloodql.where.Op.Is, uuid.clone(), "", "owner = $want")
+            ("owner", .NoneOf, "$uuid, $uuid", "", "owner not in ($want, $want)")
+            ("owner", .NotOrNull, uuid.clone(), "", "(owner <> $want or owner is null)")
+            ("cents", .AtLeast, "12.50", "", "cents >= 1250")
+            ("cents", .Between, "-1.00", "1,078.66", "cents between -100 and 107866")
+            ("at", .Is, "2026-12-31", "", "(at >= 1798675200000 and at < 1798761600000)")
+            ("at", .Not, "2026-12-31", "", "(at < 1798675200000 or at >= 1798761600000)")
+            ("at", .Between, "2026-12-30", "2026-12-31", "(at >= 1798588800000 and at < 1798761600000)")
+            ("at", .Less, "2026-12-31 13:30:01", "", "at < 1798723801000")
+        ] {
+            let groups: Vec<Vec<bloodql.where.Cond>> = [[bloodql.where.Cond { column: column.clone(), op, value: value.clone(), to: to.clone() }]]
+            let got = bloodql.where.sql(kind, columns, groups) catch { e => e.why.clone() }
+            assert "$kind $got" == "$kind $sql"
+            // Reading it back gives the same choice again.
+            let same = bloodql.where.read(kind, columns, got) == .Some(groups.clone())
+            assert "$kind $got $same" == "$kind $got true"
+        }
+        // What cannot be stored is said, not asked.
+        for (column, value) in [("owner", "0194"), ("cents", "12,5"), ("at", "2026-06-31"), ("at", "today")] {
+            let groups: Vec<Vec<bloodql.where.Cond>> = [[bloodql.where.Cond { column: column.clone(), op: .Is, value: value.clone() }]]
+            let asked = bloodql.where.sql(kind, columns, groups) catch { _ => "" }
+            assert "$kind $value $asked" == "$kind $value "
+        }
+        let raw = bloodql.where.sql(kind, columns, [[bloodql.where.Cond { column: "raw", op: .Is, value: match kind { .Postgres => "\\x00ff", .Sqlite => "x'00ff'", _ => "0x00ff" } }]]) catch { e => e.why.clone() }
+        assert "$kind $raw" == "$kind raw = ${match kind { .Postgres => "'\\x00ff'::bytea", .SqlServer => "0x00ff", _ => "x'00ff'" }}"
+    }
+}

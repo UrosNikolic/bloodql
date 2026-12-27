@@ -111,6 +111,8 @@ typedef struct Convex {
     uint32_t news_count;
     // What Convex calls its own version, for when something of it is missing.
     char version[32];
+    // How far the logs were read.
+    double log_cursor;
     // Only reading is allowed right now.
     bool reading;
     // Changes are only tried, so none of them may leave this computer.
@@ -233,6 +235,17 @@ bool convex_scripted(Convex *c, Request *q, const Statement *st, Result *r, bool
 bool convex_rows(Convex *c, Request *q, Json value, Json type, Result *r);
 bool convex_value(Convex *c, Json one, Json *value, Result *r);
 void convex_logs(Convex *c, const Buf *reply);
+// `shop.js:list` is `shop:list` for people, and has the path of its component before it.
+char *convex_short_name(const char *id, const char *path);
+// The name that Convex itself has for a function, or null, and the id of its component.
+const char *convex_function_id(Convex *c, const char *name, const char **component, Result *r);
+
+// ---- convex_server.c, the deployment itself
+
+// Asks for the logs, the health and the like when a statement reads one of these lists.
+bool convex_server_lists(Convex *c, const char *sql, Result *r);
+// Runs one of the functions that begin with `_convex:`. False when the name is another one.
+bool convex_command(Convex *c, const char *name, const char *args, Buf *reply, Result *r, bool *ok);
 void convex_functions_free(Convex *c);
 
 // ---- convex_change.c, writing

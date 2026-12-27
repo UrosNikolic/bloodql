@@ -21,6 +21,8 @@ typedef struct {
     bool held;
     // What stands behind the key when somebody else is meant to ask, or null.
     const char *acting;
+    // How many seconds an answer may take when it is known that it may never come, or zero for as long as it needs.
+    int brief;
 } Service;
 
 // Fills the answer and returns false.

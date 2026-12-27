@@ -27,7 +27,7 @@ void convex_functions_free(Convex *c) {
 // ---- which functions there are
 
 // `shop.js:list` is `shop:list` for people, and the default function of a file has the name of the file.
-static char *short_name(const char *id, const char *path) {
+char *convex_short_name(const char *id, const char *path) {
     const char *colon = strrchr(id, ':');
     size_t n = colon ? (size_t)(colon - id) : strlen(id);
     if (n > 3 && !strncmp(id + n - 3, ".js", 3)) n -= 3;
@@ -77,7 +77,7 @@ static void take_functions(Convex *c, const Place *p, Json list) {
         } else {
             it.id = json_string(f[0]);
             if (!it.id) continue;
-            it.name = short_name(it.id, it.path);
+            it.name = convex_short_name(it.id, it.path);
             it.kind = json_is(f[1], "Mutation") ? MUTATION : json_is(f[1], "Action") ? ACTION : QUERY;
             it.internal = json_is(json_get(f[2], "kind"), "internal");
             it.args = type_in(c, f[3]);
@@ -228,7 +228,7 @@ static void one_cron(Buf *out, const char *path, Json job) {
     static const char *const names[] = { "name", "cronSpec", "lastRun", "nextRun" };
     Json f[4];
     if (!json_fields(&job, names, f, 4)) return;
-    char *name = json_string(f[0]), *what = json_string(json_get(f[1], "udfPath")), *made = what ? short_name(what, path) : NULL;
+    char *name = json_string(f[0]), *what = json_string(json_get(f[1], "udfPath")), *made = what ? convex_short_name(what, path) : NULL;
     Json status = json_get(f[2], "status"), type = json_get(status, "type"), said = json_get(json_get(f[2], "logLines"), "logLines");
     Buf when = { 0 }, args = { 0 }, next = { 0 }, last = { 0 }, error = { 0 };
     schedule_text(&when, json_get(f[1], "cronSchedule"));
@@ -278,7 +278,8 @@ static bool tell_crons(Convex *c, Result *r) {
 
 bool convex_lists(Convex *c, const char *sql, Result *r) {
     if ((strcasestr(sql, "_convex_functions") || strcasestr(sql, "_convex_arguments")) && !tell_functions(c, r)) return false;
-    return !strcasestr(sql, "_convex_crons") || tell_crons(c, r);
+    if (strcasestr(sql, "_convex_crons") && !tell_crons(c, r)) return false;
+    return convex_server_lists(c, sql, r);
 }
 
 // ---- calling one
@@ -348,6 +349,12 @@ static const Function *found(Convex *c, const char *name) {
             if (f->id && !f->path == !pass && (!strcmp(f->name, name) || !strcmp(f->id, name))) return f;
         }
     return NULL;
+}
+
+const char *convex_function_id(Convex *c, const char *name, const char **component, Result *r) {
+    const Function *f = functions(c, r) ? found(c, name) : NULL;
+    *component = f ? f->component : NULL;
+    return f ? f->id : NULL;
 }
 
 static bool no_function(Convex *c, const char *name, Result *r) {
@@ -522,6 +529,13 @@ bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *
     const Function *f = NULL;
     Buf args = { 0 }, reply = { 0 };
     Json value = { 0 };
+    if (!strncmp(name, "_convex:", 8)) {
+        static const Function none = { .kind = MUTATION };
+        if (c->together) { service_fail(r, BQL_ERROR, "", "This takes effect by itself, so it cannot run together with other statements. Nothing was changed."); goto over; }
+        if (take_args(c, &none, typed, st, &args, r)) convex_command(c, name, args.data, &reply, r, ok);
+        if (*ok) { value = (Json){ reply.data, reply.data + reply.len }; static const char nothing[] = "null"; if (!reply.len || json_kind(value) != '{') value = (Json){ nothing, nothing + 4 }; *ok = convex_rows(c, q, value, (Json){ 0 }, r); }
+        goto over;
+    }
     if (!functions(c, r)) goto over;
     f = found(c, name);
     // It may have been put there a moment ago.

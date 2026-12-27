@@ -101,7 +101,7 @@ static const char *header(const char *line, const char *name) {
 bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
     Buf b = { 0 };
     char head[120], line[8192];
-    web_say(&b, body ? "POST " : "GET ");
+    web_say(&b, web->method ? web->method : body ? "POST " : "GET ");
     if (*a->path != '/') web_say(&b, "/");
     web_push(&b, a->path, a->path_len);
     web_say(&b, " HTTP/1.1\r\nHost: ");

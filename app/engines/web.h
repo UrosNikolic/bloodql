@@ -24,6 +24,8 @@ typedef struct {
     bool events;
     // How many seconds the server asks to wait, or zero.
     uint32_t wait;
+    // Another method than the usual one, with a space behind it, or null.
+    const char *method;
 } Web;
 
 void web_push(Buf *b, const char *data, size_t len);

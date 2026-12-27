@@ -110,7 +110,7 @@ bool service_reach(Session *s, Service *v, bool force, Result *r) {
         if (v->address.tls && !wire_encrypt(w, s, r)) { service_disconnect(s, v); return false; }
     }
     // The servers themselves give up on a statement after 30 seconds at most.
-    if (force) wire_patience(w, 10); else if (v->held) wire_patience(w, 40); else wire_be_patient(w);
+    if (force) wire_patience(w, 10); else if (v->brief) wire_patience(w, v->brief); else if (v->held) wire_patience(w, 40); else wire_be_patient(w);
     return (force || !service_stopped(s)) || halted(s, v, r);
 }
 
@@ -122,7 +122,7 @@ static bool talk(Session *s, Service *v, const char *more, const char *body, boo
     snprintf(head, room, "Authorization: %s %s%s%s\r\n%s", v->about->scheme, s->password, v->acting ? ":" : "", v->acting ? v->acting : "", more);
     bool sent = false;
     // A connection that was open before may have ended meanwhile. Reading is then tried once more, and writing never is.
-    for (bool again = (read || force) && web->wire.fd >= 0; service_reach(s, v, force, r); again = false) {
+    for (bool again = (read || force) && !v->brief && web->wire.fd >= 0; service_reach(s, v, force, r); again = false) {
         web->keep = !force;
         web->broken = false;
         if (!read) s->stage = 2;

@@ -428,7 +428,7 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
             }
             rows = rows < 1000 ? rows : 1000;
         } else if (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_IS) {
-            if (!strcmp(f->name, "_id")) { unique = true; rows = 1; }
+            if (!strcmp(f->name, "_id")) rows = 1;
             else {
                 bool led = false;
                 for (uint32_t j = 0; j < t->index_count && !led; j++) led = t->indexes[j].kind == INDEX_PLAIN && !t->indexes[j].staged && t->indexes[j].count && !strcmp(t->indexes[j].fields[0], f->name);
@@ -440,6 +440,9 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
         // Texts are only compared by their bytes here.
         if (sqlite3_stricmp(sqlite3_vtab_collation(info, i), "BINARY")) { all = false; continue; }
         bool in = op == SQLITE_INDEX_CONSTRAINT_EQ && sqlite3_vtab_in(info, i, 1);
+        // Several ids find several documents, and a change would stop at the first one if SQLite took them for one.
+        if (!strcmp(f->name, "_id") && !in && (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_IS)) unique = true;
+        if (in && !strcmp(f->name, "_id")) rows = 5;
         convex_say(&how, "c%d,%d,%d ", k->iColumn, op, in);
         info->aConstraintUsage[i].argvIndex = ++args;
         info->aConstraintUsage[i].omit = 1;

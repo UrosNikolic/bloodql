@@ -187,10 +187,15 @@ ok(
     (why(a), a2.rows, a2.error),
 )
 gone("bql_made")
-threading.Timer(0.25, lambda: L.bql_cancel(d.id, d.n)).start()
-a = d.bring(path, "bql_made", cols, new=True, most=120)
-left = d.run("select name from _convex_tables where name = 'bql_made'").rows
-ok("stopped halfway, the new table is gone", bool(a.error) and a.status == 2 and not left, (a.status, why(a), left))
+left, early = [], 0
+for after in (0.005, 0.02, 0.04, 0.06, 0.09, 0.13, 0.18, 0.25, 0.4):
+    threading.Timer(after * (1 if WHERE == "local" else 4), lambda: L.bql_cancel(d.id, d.n)).start()
+    a = d.bring(path, "bql_made", cols, new=True, most=120)
+    early += a.status == 2
+    time.sleep(0.3)
+    left += [(after, a.status, why(a)) for _ in d.run("select name from _convex_tables where name = 'bql_made'").rows]
+    gone("bql_made")
+ok("stopped at any moment, the new table is gone", early > 4 and not left, (early, left))
 gone("bql_made")
 d.close()
 print("bad", bad)

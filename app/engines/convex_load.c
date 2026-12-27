@@ -6,6 +6,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -203,6 +204,37 @@ static void convex_put(Load *l, uint32_t at, int as, const char *p, size_t n) {
 
 // ---- sending
 
+// Drops the table that was made for this. `sure` when it was made, since a stop may come before Convex says so. What was on
+// its way then can still arrive, and a document makes its table by itself, so there is a second look.
+static bool take_away(Session *s, Load *l, bool sure) {
+    Convex *c = s->conn;
+    pthread_mutex_lock(&s->lock);
+    bool was = s->cancelled, gone = false;
+    if (!s->closing) s->cancelled = false;
+    pthread_mutex_unlock(&s->lock);
+    char *name = plain_name(l->table);
+    for (int i = 0; i < 4; i++) {
+        Result *undo = result_new();
+        bool ok = convex_look(c, undo);
+        const Table *t = ok ? convex_table(c, name) : NULL;
+        gone = ok && !t;
+        // Without an answer to go by, only an empty one can be ours.
+        if (t && !sure && t->rows) i = 4;
+        else if (t && convex_table_made(c, l->undo, undo, &ok) && ok) sure = gone = true;
+        result_drop(undo);
+        if (!was && gone) break;
+        if (i < 3) nanosleep(&(struct timespec){ .tv_nsec = 150000000 }, NULL);
+        // Twice in a row without it is enough.
+        if (gone && i > 0) break;
+    }
+    free(name);
+    c->looked = 0;
+    pthread_mutex_lock(&s->lock);
+    if (was) s->cancelled = true;
+    pthread_mutex_unlock(&s->lock);
+    return gone;
+}
+
 static bool convex_load_begin(Session *s, Load *l, Result *r) {
     Convex *c = s->conn;
     Into *in = l->own;
@@ -210,9 +242,12 @@ static bool convex_load_begin(Session *s, Load *l, Result *r) {
     c->reading = c->trial = c->together = false;
     if (*l->before) {
         bool ok = false;
-        if (!convex_table_made(c, l->before, r, &ok) || !ok) return false;
+        if (!convex_table_made(c, l->before, r, &ok) || !ok) {
+            if (r->status != BQL_ERROR && *l->undo) take_away(s, l, false);
+            return false;
+        }
         l->made = true;
-        if (!convex_look(c, r)) return false;
+        if (!convex_look(c, r)) { if (*l->undo) take_away(s, l, true); return false; }
     }
     char *name = plain_name(l->table);
     const Table *t = convex_table(c, name);
@@ -317,21 +352,8 @@ static bool convex_load_end(Session *s, Load *l, Result *r, bool keep) {
         r->error = why.data;
     }
     if (keep || !l->made || !*l->undo) return keep;
-    Result *undo = result_new();
-    bool ok = false, was = s->cancelled;
-    pthread_mutex_lock(&s->lock);
-    if (!s->closing) s->cancelled = false;
-    pthread_mutex_unlock(&s->lock);
-    char *name = plain_name(l->table);
-    // Whoever stops while the table is made stops before anybody knows of it.
-    bool known = convex_table(c, name) || convex_look(c, undo);
-    free(name);
-    if (known && convex_table_made(c, l->undo, undo, &ok) && ok) l->in = 0;
+    if (take_away(s, l, true)) l->in = 0;
     else service_fail(r, BQL_ERROR, "undo", "Convex could not remove the new table. Check it before trying again.");
-    pthread_mutex_lock(&s->lock);
-    if (was) s->cancelled = true;
-    pthread_mutex_unlock(&s->lock);
-    result_drop(undo);
     return keep;
 }
 

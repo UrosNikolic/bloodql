@@ -6,7 +6,7 @@
 3. Import a CSV with columns that no document has yet into a table without a schema, then into one that `convex/schema.ts` describes.
 4. Import values that the schema forbids: another literal, a list of the wrong kind, an object with a field too many or too few, a null, a missing field, an id that is none.
 5. Import a column called `_id`, and a file into `_storage`.
-6. Import 60,000 rows, and stop the same import halfway.
+6. Import 60,000 rows, and stop the same import at nine different moments.
 
 **Expected.**
 - Every value has the type that was chosen. JSON keeps what it is. An empty place in a CSV is no field.

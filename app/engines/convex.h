@@ -76,7 +76,8 @@ typedef struct {
 } Change;
 
 // A field, or a kind of value in it, that was only seen far inside of a table.
-typedef struct { char *table, *name; uint32_t holds; } News;
+// Or one that somebody is about to put into the first document, which is only `wished` for until that went well.
+typedef struct { char *table, *name; uint32_t holds; bool wished; } News;
 
 typedef struct Function Function;
 
@@ -107,6 +108,8 @@ typedef struct Convex {
     int64_t looked;
     // A document had something that its table does not know yet, and everything of that kind so far.
     bool grown;
+    // The statement failed for want of a field, and would not again.
+    bool wished;
     News *news;
     uint32_t news_count;
     // What Convex calls its own version, for when something of it is missing.

@@ -1151,6 +1151,15 @@ static int live_connect(sqlite3 *db, void *with, int count, const char *const *a
 
 static int live_disconnect(sqlite3_vtab *v) { sqlite3_free(v); return SQLITE_OK; }
 
+// A whole number that stays an int64 where a field could have plain numbers as well.
+static void whole(sqlite3_context *to, int count, sqlite3_value **args) {
+    (void)count;
+    if (sqlite3_value_type(args[0]) == SQLITE_NULL) return;
+    if (sqlite3_value_numeric_type(args[0]) != SQLITE_INTEGER) { sqlite3_result_error(to, "int64() takes a whole number of at most 64 bits.", -1); return; }
+    sqlite3_result_int64(to, sqlite3_value_int64(args[0]));
+    sqlite3_result_subtype(to, LITE_BIG);
+}
+
 static void unset(sqlite3_context *to, int count, sqlite3_value **args) { sqlite3_result_text(to, convex_missing, -1, SQLITE_STATIC); }
 
 static int live_update(sqlite3_vtab *v, int count, sqlite3_value **args, sqlite3_int64 *id) {
@@ -1173,6 +1182,7 @@ bool convex_live(Convex *c, Result *r) {
     bool ok = sqlite3_open(":memory:", &c->rows.here) == SQLITE_OK && sqlite3_create_module(c->rows.here, "convex", &live, c) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "unset", 0, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, unset, NULL, NULL) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "match", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_SUBTYPE, NULL, convex_matches, NULL, NULL) == SQLITE_OK
+        && sqlite3_create_function(c->rows.here, "int64", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_RESULT_SUBTYPE, NULL, whole, NULL, NULL) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "shown", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_SUBTYPE, NULL, convex_shown, NULL, NULL) == SQLITE_OK;
     for (uint32_t i = 0; ok && i < c->count; i++) {
         char *made = sqlite3_mprintf("CREATE VIRTUAL TABLE \"%w\" USING convex()", c->tables[i]->as);

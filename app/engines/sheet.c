@@ -176,7 +176,7 @@ static bool excel_row(Flow *f, const Result *r) {
     buf_say(o, "<row>");
     for (uint32_t i = 0; i < f->columns; i++) {
         const Cell *c = &f->cells[i];
-        int kind = f->kinds[i];
+        int kind = flow_kind(f, i);
         char day[40];
         if (c->null) { buf_say(o, "<c/>"); continue; }
         // Excel keeps 15 digits, so a longer number stays a text.

@@ -12,6 +12,18 @@ for n, r, a in (
     ("bql_open", u64, [u32] + [ctypes.c_char_p, ctypes.c_size_t] * 5),
     ("bql_run", u32, [u64, u64, u32, u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
     ("bql_load", u32, [u64, u64, u32, ctypes.c_char_p, ctypes.c_size_t]),
+    (
+        "bql_run_to",
+        u32,
+        [u64, u64, ctypes.c_char_p, ctypes.c_size_t, u32, u32]
+        + [ctypes.c_char_p, ctypes.c_size_t] * 2
+        + [ctypes.c_void_p, ctypes.c_size_t, u32, ctypes.c_char_p, ctypes.c_size_t],
+    ),
+    (
+        "bql_write",
+        u32,
+        [u64, u64, u32, u32] + [ctypes.c_char_p, ctypes.c_size_t] * 2 + [ctypes.c_void_p, ctypes.c_size_t] * 2 + [u32, ctypes.c_char_p, ctypes.c_size_t],
+    ),
     ("bql_take", u64, []),
     ("bql_wait", None, [u32]),
     ("bql_free", None, [u64]),
@@ -83,6 +95,22 @@ class Db:
         assert L.bql_load(s.id, s.n, 4, b, len(b))
         return s.take(most)
 
+    def save(s, sql, path, form, table="", shown=False):
+        """Writes the rows of a statement to a file. `shown` takes them from the answer that the window has already."""
+        path, table, apart = path.encode(), table.encode(), 44 if form == 0 else 0
+        if shown:
+            s.send(sql, rows=100000)
+            h = s.answer()
+            s.n += 1
+            assert L.bql_write(h, s.n, form, 1, path, len(path), table, len(table), None, 0, None, 0, apart, b"", 0)
+            a = s.take()
+            L.bql_free(h)
+            return a
+        b = s.block([(sql, (), -1)])
+        s.n += 1
+        assert L.bql_run_to(s.id, s.n, b, len(b), form, 1, path, len(path), table, len(table), None, 0, apart, b"", 0)
+        return s.take()
+
     def send(s, sql, params=(), flags=READ, rows=1000, expected=-1):
         many = [(sql, params, expected)] if isinstance(sql, str) else sql
         b = s.block(many)
@@ -91,15 +119,17 @@ class Db:
         return s.n
 
     def take(s, most=60):
+        return s.read(s.answer(most))
+
+    @staticmethod
+    def answer(most=60):
         end = time.time() + most
         while time.time() < end:
             h = L.bql_take()
             if h:
-                break
+                return h
             L.bql_wait(200)
-        else:
-            raise Exception("no answer")
-        return s.read(h)
+        raise Exception("no answer")
 
     def read(s, h):
         a = Answer()

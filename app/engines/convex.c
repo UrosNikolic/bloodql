@@ -198,6 +198,14 @@ static const char *type_of(void *who, const char *table, const char *column) {
     return NULL;
 }
 
+// `Name` and `name` are two fields for Convex and one for SQL.
+static const char *called_of(void *who, const char *table, const char *column) {
+    Convex *c = who;
+    Table *t = convex_table(c, table);
+    for (uint32_t i = 0; t && i < t->count; i++) if (!strcmp(t->fields[i].as, column)) return t->fields[i].as == t->fields[i].name ? NULL : t->fields[i].name;
+    return NULL;
+}
+
 static void convex_close(Session *s) {
     pthread_mutex_lock(&s->lock);
     Convex *c = s->conn;
@@ -226,6 +234,7 @@ static bool convex_open(Session *s, Result *r) {
     c->service.web.wire.fd = -1;
     c->session = s;
     c->rows.type = c->shape.type = type_of;
+    c->rows.called = c->shape.called = called_of;
     c->rows.who = c->shape.who = c;
     if (!service_key(s, &c->service, "a deploy key", r)) { free(c); return false; }
     if (!service_address(s, &c->service.address, "")) { free(c); return service_fail(r, BQL_ERROR, "", "Enter the Cloud URL of the deployment, such as https://happy-otter-123.convex.cloud."); }
@@ -243,6 +252,99 @@ static bool about_tables(const char *sql) {
     for (size_t i = 0; i < sizeof words / sizeof *words; i++)
         for (const char *p = sql; *p; p++) if ((*p | 32) == *words[i] || *p == *words[i]) if (!sqlite3_strnicmp(p, words[i], (int)strlen(words[i]))) return true;
     return false;
+}
+
+// Reads a name of SQL at `p` into `name`, and gives the place behind it.
+static const char *name_at(const char *p, char *name, size_t room) {
+    size_t n = 0;
+    while (isspace((unsigned char)*p)) p++;
+    char end = *p == '"' || *p == '`' ? *p : *p == '[' ? ']' : 0;
+    if (end) {
+        for (p++; *p && (*p != end || p[1] == end); p++) {
+            if (*p == end) p++;
+            if (n + 1 < room) name[n++] = *p;
+        }
+        if (*p) p++;
+    } else for (; isalnum((unsigned char)*p) || *p == '_' || *p == '$' || (unsigned char)*p > 127; p++) if (n + 1 < room) name[n++] = *p;
+    name[n] = 0;
+    return p;
+}
+
+static const char *word_at(const char *p, const char *word) {
+    size_t n = strlen(word);
+    while (isspace((unsigned char)*p)) p++;
+    return !sqlite3_strnicmp(p, word, (int)n) && !isalnum((unsigned char)p[n]) && p[n] != '_' ? p + n : NULL;
+}
+
+// Whether `update … set` gives this field a value, and in which table.
+static bool sets(const char *sql, const char *field, char *table, size_t room) {
+    char name[512];
+    const char *p = word_at(sql, "update"), *next;
+    if (!p) return false;
+    p = name_at(p, table, room);
+    if (!(p = word_at(p, "set"))) return false;
+    for (;;) {
+        p = name_at(p, name, sizeof name);
+        if (!sqlite3_stricmp(name, field)) return true;
+        // On to the next comma that is outside of everything.
+        for (int deep = 0; *p && (deep || *p != ','); p++) {
+            if (*p == '\'' || *p == '"' || *p == '`') { char q = *p; for (p++; *p && *p != q; p++) {} if (!*p) return false; }
+            else if (*p == '(') deep++;
+            else if (*p == ')') deep--;
+            else if (!deep && isspace((unsigned char)*p) && ((next = word_at(p, "where")) || (next = word_at(p, "from")) || (next = word_at(p, "returning")))) return false;
+        }
+        if (!*p++) return false;
+    }
+}
+
+// A document may have any field where no schema says otherwise, so one that nobody had yet is no mistake when it gets a
+// value. True when the table has it now, once the tables are looked up again.
+static bool wish(Convex *c, const char *sql, Result *r) {
+    static const char none[] = "no such column: ", between[] = " has no column named ";
+    char table[512] = "", field[512];
+    const char *at = r->error ? strstr(r->error, between) : NULL;
+    if (at && !strncmp(r->error, "table ", 6)) {
+        snprintf(table, sizeof table, "%.*s", (int)(at - r->error - 6), r->error + 6);
+        snprintf(field, sizeof field, "%s", at + sizeof between - 1);
+    } else if (r->error && !strncmp(r->error, none, sizeof none - 1)) {
+        snprintf(field, sizeof field, "%s", r->error + sizeof none - 1);
+        if (!sets(sql, field, table, sizeof table)) return false;
+    } else return false;
+    Table *t = convex_table(c, table);
+    if (!t || t->system) return false;
+    char why[1200];
+    if (t->checked) {
+        snprintf(why, sizeof why, "The schema of the project has no field \"%s\" in %s. Add it to convex/schema.ts and deploy that first.", field, t->as);
+        return service_fail(r, BQL_ERROR, "42703", why);
+    }
+    if (*field == '_' || !*field) {
+        snprintf(why, sizeof why, "Convex keeps names that begin with _ for itself, so no field can be called \"%s\".", field);
+        return service_fail(r, BQL_ERROR, "42703", why);
+    }
+    convex_news(c, t, field, strlen(field), 0);
+    for (uint32_t i = 0; i < c->news_count; i++) {
+        News *n = &c->news[i];
+        // Once is enough. Whoever wished for it already did not get it.
+        if (!strcmp(n->table, t->as) && !strcmp(n->name, field)) return !n->wished && (n->wished = true);
+    }
+    return false;
+}
+
+// Keeps the fields that came true and forgets the others.
+static void wishes_over(Convex *c, bool came) {
+    uint32_t n = 0;
+    bool gone = false;
+    for (uint32_t i = 0; i < c->news_count; i++) {
+        News one = c->news[i];
+        if (one.wished && !came) { free(one.table); free(one.name); gone = true; continue; }
+        one.wished = false;
+        c->news[n++] = one;
+    }
+    c->news_count = n;
+    if (!gone) return;
+    Result *quiet = result_new();
+    convex_look(c, quiet);
+    result_drop(quiet);
 }
 
 static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
@@ -265,8 +367,15 @@ static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
             dug = true;
             if (convex_dig(c, st->sql) && convex_look(c, r)) { result_forget(r); continue; }
         }
+        if (!ok && !about && (c->wished = wish(c, st->sql, r)) && sqlite3_get_autocommit(c->rows.here)) {
+            c->wished = false;
+            Result *quiet = result_new();
+            bool there = convex_look(c, quiet);
+            result_drop(quiet);
+            if (there) { result_forget(r); again = false; continue; }
+        }
         // A document had a field that nobody knew of, so its column is missing in the answer.
-        if (!ok || again || !c->grown || r->flow || !c->reading || !sqlite3_get_autocommit(c->rows.here)) break;
+        if (!ok || again || !c->grown || (r->flow && !flow_again(r->flow)) || !c->reading || !sqlite3_get_autocommit(c->rows.here)) break;
         if (!convex_look(c, r)) return false;
         result_columns(r, 0);
     }
@@ -301,6 +410,7 @@ static void convex_run(Session *s, Request *q, Result *r) {
         return;
     }
     if (q->flags & BQL_HEAR) { convex_hear(c, q, r); return; }
+    r->documents = true;
     c->reading = read;
     c->trial = trial;
     // A table is made by itself, so there is nothing that could be held together with it.
@@ -316,6 +426,19 @@ static void convex_run(Session *s, Request *q, Result *r) {
             snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The document may have been changed or deleted by someone else.",
                      (unsigned long long)r->affected, r->affected == 1 ? "document" : "documents", (long long)st->expected);
             ok = service_fail(r, BQL_ERROR, "conflict", text);
+        }
+        if (!ok && c->wished && whole && !r->part) {
+            // Nothing of it was sent yet, so all of it begins again with the field that one of them needs.
+            c->wished = false;
+            sqlite3_exec(c->rows.here, "ROLLBACK", NULL, NULL, NULL);
+            convex_undo(c);
+            Result *quiet = result_new();
+            ok = convex_look(c, quiet) && sqlite3_exec(c->rows.here, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
+            result_drop(quiet);
+            if (!ok) break;
+            result_forget(r);
+            i = UINT32_MAX;
+            continue;
         }
         if (!ok) break;
         result_step(s, q, r, i);
@@ -337,6 +460,8 @@ static void convex_run(Session *s, Request *q, Result *r) {
         convex_undo(c);
         if (left) service_fail(r, BQL_ERROR, "", "Convex cannot keep a transaction open, so nothing was changed. Run the statements from begin to commit together.");
     }
+    c->wished = false;
+    wishes_over(c, r->status == BQL_OK && !read && !trial);
     if (r->status == BQL_LOST || service_stopped(s)) convex_close(s);
 }
 

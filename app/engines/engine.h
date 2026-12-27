@@ -59,6 +59,11 @@ typedef struct Result {
     // Where the values go instead of into `text`, and whether the next one is written in SQL as it is.
     struct Flow *flow;
     bool raw;
+    // The rows are documents of Convex, where a field may hold anything. Their values are written so that each says what it is,
+    // such as 5n, "5" and [1], and the next one may be a field that is not there.
+    bool documents, lacks;
+    // What the columns are really called, where SQL needs another name to tell `Name` from `name`. Null for all others.
+    char **called;
     // Texts in quotes are left out of every value. With 2 those in double quotes are texts as well.
     uint8_t blurs;
     // How many bytes a file got.
@@ -205,6 +210,8 @@ uint32_t window_at_work(void);
 /* Asks the window to look again, from any thread. */
 void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);
+// Says what a column is really called, when SQL has another name for it.
+void result_called(Result *r, uint32_t column, const char *name);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
 // A null for a value that is not there at all, which some databases tell from a null.

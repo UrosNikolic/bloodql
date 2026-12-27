@@ -16,6 +16,8 @@ typedef struct {
     bool moved;
     // What a column holds, for an engine that has the rows elsewhere and knows better. It gives null where it does not.
     const char *(*type)(void *who, const char *table, const char *column);
+    // What it is really called, where SQL needs another name for it.
+    const char *(*called)(void *who, const char *table, const char *column);
     void *who;
 } Lite;
 

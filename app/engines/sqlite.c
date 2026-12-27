@@ -85,6 +85,8 @@ bool lite_one(Lite *db, Request *q, const Statement *st, Result *r) {
             const char *table = lite_about(stmt, i, LITE_TABLE), *origin = lite_about(stmt, i, LITE_ORIGIN);
             const char *better = db->type && table && origin ? db->type(db->who, table, origin) : NULL;
             if (better) { free(r->types[i]); r->types[i] = copy_text(better); }
+            const char *called = db->called && table && origin && !strcmp(origin, r->names[i]) ? db->called(db->who, table, origin) : NULL;
+            if (called) result_called(r, (uint32_t)i, called);
             if (table && origin) {
                 size_t n = strlen(table) + strlen(origin) + 3;
                 r->places[i] = malloc(n);
@@ -146,10 +148,11 @@ bool lite_one(Lite *db, Request *q, const Statement *st, Result *r) {
                         n = strlen(exact);
                     }
                 } else if (ways && kind == SQLITE_FLOAT) { text = real < 0 ? "-Infinity" : "Infinity"; n = strlen(text); }
-                if (ways && ways[i] == 1 && kind == SQLITE_INTEGER) { text = lite_whole(stmt, i) ? "true" : "false"; n = strlen(text); }
-                if (!r->flow && kind == SQLITE_INTEGER && mark == LITE_BIG) { snprintf(exact, sizeof exact, "%lldn", (long long)lite_whole(stmt, i)); text = exact; n = strlen(exact); }
+                if (ways && kind == SQLITE_INTEGER && (ways[i] == 1 || mark == LITE_YES)) { text = lite_whole(stmt, i) ? "true" : "false"; n = strlen(text); }
+                bool plain = r->flow && !r->documents;
+                if (!plain && kind == SQLITE_INTEGER && mark == LITE_BIG) { snprintf(exact, sizeof exact, "%lldn", (long long)lite_whole(stmt, i)); text = exact; n = strlen(exact); }
                 if (kind == SQLITE_NULL && mark == LITE_ABSENT) { result_absent(r); continue; }
-                if (!r->flow && kind == SQLITE_TEXT && mark == LITE_QUOTED) {
+                if (!plain && kind == SQLITE_TEXT && mark == LITE_QUOTED) {
                     Buf quoted = { 0 };
                     json_text(&quoted, text, n);
                     result_value(r, quoted.data, quoted.len, false);

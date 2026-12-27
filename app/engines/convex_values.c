@@ -568,11 +568,20 @@ bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why
     if (type == SQLITE_INTEGER || type == SQLITE_FLOAT) {
         int64_t whole = sqlite3_value_int64(v);
         double real = sqlite3_value_double(v);
+        if (sqlite3_value_subtype(v) == LITE_BIG && (holds & IS_WHOLE)) { convex_whole(out, whole); return true; }
         if (type == SQLITE_INTEGER && (holds & (IS_YES | IS_REAL | IS_WHOLE)) == IS_YES && (whole == 0 || whole == 1)) { buf_say(out, whole ? "true" : "false"); return true; }
         // Numbers are what JavaScript makes of digits, so an int64 is only one where the field has them.
         bool exact = type == SQLITE_INTEGER || (real >= -9223372036854775808.0 && real < 9223372036854775808.0 && real == (double)(int64_t)real);
         if ((holds & IS_WHOLE) && exact && (!(holds & IS_REAL) || (type == SQLITE_INTEGER && was == IS_WHOLE))) { convex_whole(out, whole); return true; }
-        if (holds & IS_REAL) { convex_real(out, real); return true; }
+        if (holds & IS_REAL) {
+            // JavaScript would round such a number, and nobody would see it.
+            if (type == SQLITE_INTEGER && (whole == INT64_MIN || llabs(whole) > 1LL << 53) && (int64_t)(real >= 9223372036854775807.0 ? 0 : real) != whole) {
+                snprintf(why, room, holds & IS_WHOLE ? "A number of Convex would round %lld. Write int64(%lld) to keep every digit." : "A number of Convex would round %lld. An int64 or a string does not.", (long long)whole, (long long)whole);
+                return false;
+            }
+            convex_real(out, real);
+            return true;
+        }
         if (!(holds & IS_TEXT)) { const char *is = a_kind(holds); snprintf(why, room, "\"%s\" holds %s, and this is a number.", f->name, is ? is : "other kinds of values"); return false; }
     }
     if (type == SQLITE_BLOB && (holds & IS_BYTES)) { convex_bytes(out, sqlite3_value_blob(v), (size_t)sqlite3_value_bytes(v)); return true; }
@@ -580,6 +589,13 @@ bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why
     size_t n = (size_t)sqlite3_value_bytes(v);
     if (!p) p = "";
     uint32_t real_kinds = holds & ~(uint32_t)IS_NULL;
+    // What json() gives is a value that says itself what it is, such as json('"5"') for a text and json('null') for a null.
+    if (sqlite3_value_subtype(v) == LITE_JSON) {
+        if ((holds & IS_NULL) && n == 4 && !memcmp(p, "null", 4)) { buf_say(out, "null"); return true; }
+        Field as = *f;
+        as.holds = holds;
+        return convex_read(out, p, n, 1, &as, why, room);
+    }
     if (real_kinds == IS_TEXT) { quoted(out, p, n); return true; }
     size_t from = out->len;
     // What somebody types into a cell reads the way cells are written, so 5 is a number there and "5" a text. In SQL '5' is a text already, and json() says that it is none.

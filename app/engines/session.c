@@ -55,7 +55,10 @@ static void clear_rows(Result *r) {
         free(r->names[i]);
         free(r->types[i]);
         free(r->places[i]);
+        if (r->called) free(r->called[i]);
     }
+    free(r->called);
+    r->called = NULL;
     free(r->names);
     free(r->places);
     free(r->types);
@@ -77,6 +80,20 @@ static void clear_rows(Result *r) {
     r->columns = 0;
     r->filled = 0;
     r->truncated = false;
+}
+
+void result_called(Result *r, uint32_t column, const char *name) {
+    if (!r->called) r->called = must(calloc(r->columns, sizeof *r->called));
+    free(r->called[column]);
+    r->called[column] = copy_text(name);
+}
+
+static void same_names(Result *to, const Result *from) {
+    for (uint32_t i = 0; i < from->columns; i++) {
+        to->names[i] = copy_text(from->names[i]);
+        to->types[i] = copy_text(from->types[i]);
+        if (from->called && from->called[i]) result_called(to, i, from->called[i]);
+    }
 }
 
 void result_columns(Result *r, uint32_t n) {
@@ -227,6 +244,7 @@ void result_value(Result *r, const char *data, size_t len, bool null) {
 }
 
 void result_absent(Result *r) {
+    r->lacks = r->flow != NULL;
     result_value(r, "", 0, true);
     if (r->flow) return;
     // A zero that takes two bytes instead of one. Everybody else reads a null.
@@ -1036,6 +1054,7 @@ static Flow *made(uint32_t form, uint32_t engine, const uint8_t *path, size_t pa
     flow_pick(f, columns, wide);
     if (look & 255) f->apart = (char)look;
     f->bare = (look & 256) != 0;
+    f->exact = (look & 512) != 0;
     if (head_len) f->head = copy_bytes(head, head_len);
     return f;
 }
@@ -1167,15 +1186,16 @@ uint64_t bql_seen(uint64_t id, uint32_t what) {
 }
 
 // Reads one row of an answer. A length of -1 is a null.
-typedef struct { const char *p; int64_t n; } Spot;
+typedef struct { const char *p; int64_t n; bool lacks; } Spot;
 
 static void row_at(const Result *a, uint64_t row, Spot *spots) {
     size_t at = (size_t)row * a->columns, skip = at % STEP;
     const uint8_t *p = (const uint8_t *)a->text.data + a->marks[at / STEP];
     for (size_t k = 0; k < skip + a->columns; k++) {
         uint64_t len = 0;
-        for (int shift = 0;; shift += 7) { len |= (uint64_t)(*p & 127) << shift; if (*p++ < 128) break; }
-        if (k >= skip) spots[k - skip] = (Spot){ (const char *)p, (int64_t)len - 1 };
+        int shift = 0;
+        for (;; shift += 7) { len |= (uint64_t)(*p & 127) << shift; if (*p++ < 128) break; }
+        if (k >= skip) spots[k - skip] = (Spot){ (const char *)p, (int64_t)len - 1, !len && shift };
         if (len) p += len - 1;
     }
 }
@@ -1183,8 +1203,9 @@ static void row_at(const Result *a, uint64_t row, Spot *spots) {
 // Sends rows of an answer into the flow of another one.
 static void pour(const Result *a, Result *r, const uint64_t *rows, uint64_t many) {
     Flow *f = r->flow;
+    r->documents = a->documents;
     result_columns(r, a->columns);
-    for (uint32_t i = 0; i < a->columns; i++) { r->names[i] = copy_text(a->names[i]); r->types[i] = copy_text(a->types[i]); }
+    same_names(r, a);
     Spot *spots = must(calloc(a->columns ? a->columns : 1, sizeof *spots));
     for (uint64_t y = 0; y < many && !f->problem; y++) {
         uint64_t row = rows ? rows[y] : y;
@@ -1194,6 +1215,7 @@ static void pour(const Result *a, Result *r, const uint64_t *rows, uint64_t many
             Spot *s = &spots[i];
             // Keep binary literals in the dialect that wrote them.
             r->raw = s->n > 1 && kind_in(r->types[i], f->engine) == KIND_BYTES && (((f->engine == 'm' || f->engine == 't') && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
+            r->lacks = s->lacks;
             result_value(r, s->p, s->n < 0 ? 0 : (size_t)s->n, s->n < 0);
         }
     }
@@ -1253,7 +1275,8 @@ uint32_t bql_write(uint64_t handle, uint64_t ticket, uint32_t form, uint32_t eng
     // A copy, since the rows may be sorted or closed while the file is written.
     w->from = result_new();
     result_columns(w->from, a->columns);
-    for (uint32_t i = 0; i < a->columns; i++) { w->from->names[i] = copy_text(a->names[i]); w->from->types[i] = copy_text(a->types[i]); }
+    same_names(w->from, a);
+    w->from->documents = a->documents;
     w->from->rows = a->rows;
     size_t marks = ((size_t)a->rows * a->columns + STEP - 1) / STEP;
     w->from->text = (Buf){ must(malloc(a->text.len + 1)), a->text.len, a->text.len + 1 };

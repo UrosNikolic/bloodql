@@ -237,14 +237,15 @@ void convex_news(Convex *c, const Table *t, const char *name, size_t len, uint32
     // Nobody looks at more columns than this.
     if (c->news_count >= 2000) return;
     c->news = more(c->news, c->news_count, sizeof *c->news);
-    c->news[c->news_count++] = (News){ copy_text(t->as), copy_bytes((const uint8_t *)name, len), holds };
+    c->news[c->news_count++] = (News){ copy_text(t->as), copy_bytes((const uint8_t *)name, len), holds, false };
 }
 
 static void take_news(Convex *c) {
     for (uint32_t i = 0; i < c->news_count; i++) {
         const News *n = &c->news[i];
         Table *t = convex_table(c, n->table);
-        if (!t || t->checked) continue;
+        // Another table may have the name of one that was dropped, and nothing of an empty one is known.
+        if (!t || t->checked || (!t->rows && !n->wished)) continue;
         uint32_t had = t->count;
         Field *f = add_field(t, n->name, strlen(n->name));
         f->holds |= n->holds;

@@ -17,6 +17,8 @@ FORMS = ("csv", "tsv", "json", "jsonl", "md", "sql", "xlsx", "parquet")
 LONG = 9223372036854775807
 TEXTS = ["plain", "comma, \"quote\"\nand a new line", "Ünï çødé 😀 'one' \\ back\ttab", "", None, "=1+1", " spaces ", "null"]
 TABLE = "files_lab"
+# Its password follows other rules, so it does not come from the stand-in for the keyring.
+SQLSERVER = f'host = "127.0.0.1"\nport = "{lab.SERVERS["ms25"][0]}"\ndatabase = "bloodql_test"\nuser = "sa"\nencryption = "required"\npassword_from = "printf {lab.STRONG}"\n'
 failed = 0
 
 
@@ -34,6 +36,11 @@ def quoted(text, slashes=False):
 
 def server(name, sql):
     """Sends SQL to one of the lab's servers through its own client."""
+    if name == "sqlserver":
+        done = lab.sqlserver("ms25", "-i", "/dev/stdin", database="bloodql_test", input="set nocount on;\n" + sql, check=False)
+        if done.returncode != 0:
+            raise RuntimeError(f"{name}: {(done.stdout + done.stderr)[-600:]}")
+        return done.stdout
     asks = {
         "postgres": ["pg19", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "shop"],
         "mysql": ["my9", "mysql", "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", "shop"],
@@ -51,6 +58,7 @@ CREATE = {
     "mysql": "create table {t} (id bigint primary key, name text, price decimal(20,4), ok tinyint(1), day date, at datetime(6), raw blob, info json) character set utf8mb4",
     "clickhouse": "create table {t} (id Int64, name Nullable(String), price Decimal(20,4), ok Bool, day Date32, at DateTime64(6, 'UTC'), list Array(String)) engine = MergeTree order by id",
     "sqlite": "create table {t} (id integer primary key, name text, price numeric, ok boolean, day date, at datetime, raw blob, share real)",
+    "sqlserver": "create table {t} (id bigint primary key, name nvarchar(max), price decimal(20,4), ok bit, day date, at datetime2(6), raw varbinary(max))",
 }
 
 
@@ -64,6 +72,8 @@ def fill(kind):
             rows.append(f"({number}, {quoted(text)}, {price}, {str(ok).lower()}, '{day}', '{at}+00', '\\x00ff{i:02x}', {quoted(json.dumps({'a': [i, text]}))}, array['x', {quoted(text)}])")
         elif kind == "mysql":
             rows.append(f"({number}, {quoted(text, True)}, {price}, {int(ok)}, '{day}', '{at}', 0x00ff{i:02x}, {quoted(json.dumps({'a': [i, text]}), True)})")
+        elif kind == "sqlserver":
+            rows.append(f"({number}, {'null' if text is None else 'N' + quoted(text)}, {price}, {int(ok)}, '{day}', '{at}', 0x00ff{i:02x})")
         elif kind == "clickhouse":
             rows.append(f"({number}, {quoted(text, True)}, {price}, {str(ok).lower()}, '{day}', '{at}', ['x', {quoted(text or '', True)}])")
         else:
@@ -126,6 +136,7 @@ def main():
             for kind, port, user in (("postgres", 56419, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
                 f.write(f'[[connection]]\nid = "{kind}"\nname = "{kind}"\nengine = "{kind}"\nlabel = "local"\nchanges = "allow"\nagents = "read"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{"default" if kind == "clickhouse" else "shop"}"\nuser = "{user}"\nencryption = "off"\n')
             f.write(f'[[connection]]\nid = "sqlite"\nname = "sqlite"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nagents = "read"\nfile = "{home}/lab.db"\n')
+            f.write(f'[[connection]]\nid = "sqlserver"\nname = "sqlserver"\nengine = "sqlserver"\nlabel = "local"\nchanges = "allow"\nagents = "read"\n{SQLSERVER}')
         lite = sqlite3.connect(f"{home}/lab.db")
 
         def tell(kind, sql):
@@ -214,7 +225,7 @@ def main():
                     same = lite.execute(q.format(t)).fetchall() == lite.execute(q.format(b)).fetchall()
                 elif kind == "clickhouse":
                     same = server(kind, f"select toString(tuple(*)) from {t} order by id") == server(kind, f"select toString(tuple(*)) from {b} order by id")
-                elif kind == "mysql":
+                elif kind in ("mysql", "sqlserver"):
                     same = server(kind, f"select count(*) from (select * from {t} except select * from {b}) x").strip() == "0" and server(kind, f"select count(*) from {b}").strip() == str(len(TEXTS))
                 else:
                     same = server(kind, f"select count(*) from (select t::text from {t} t except select b::text from {b} b) x").strip() == "0" and server(kind, f"select count(*) from {b}").strip() == str(len(TEXTS))

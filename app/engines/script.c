@@ -260,6 +260,14 @@ static bool failed(Run *u, const char *sql, size_t n, uint64_t line) {
     Result *r = u->r;
     if (r->status == BQL_LOST || r->status == BQL_CANCELLED || u->s->cancelled) return false;
     u->failed++;
+    // Between two GO there can be many statements, and the server says in which line the mistake is.
+    if (u->engine == 't' && r->position > 1) {
+        const char *from = sql, *end = sql + n;
+        uint64_t down = 0;
+        for (uint32_t left = r->position - 1; sql < end && left; sql++) if (((uint8_t)sql[1] & 0xC0) != 0x80) { left--; if (*sql == '\n') down++; }
+        if (sql < end) { line += down; n = (size_t)(end - sql); } else sql = from;
+    }
+    r->position = 0;
     if (u->bads < 10000) {
         u->bads++;
         // Kept as texts that end with a zero byte, until everything is over.

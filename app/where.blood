@@ -3,7 +3,7 @@
 namespace bloodql.where
 
 @derive(Copy, Eq)
-pub enum Op { Is, Not, NotOrNull, Contains, Lacks, Starts, Ends, More, AtLeast, Less, AtMost, Between, OneOf, NoneOf, Last, True, False, Null, Filled, Missing, There }
+pub enum Op { Is, Not, NotOrNull, Contains, Lacks, Starts, Ends, More, AtLeast, Less, AtMost, Between, OneOf, NoneOf, Last, True, False, Null, Filled, Missing, There, Finds }
 
 /// What a column holds, as far as it decides what can be asked about it.
 @derive(Copy, Eq)
@@ -14,7 +14,7 @@ pub struct Cond { pub column: str, pub op: Op, pub value: str = "", pub to: str 
 
 /// A column as the filter knows it.
 /// What it is shown as is also what somebody types about it, and the statement gets the stored value.
-pub struct Column { pub name: str, pub kind: str, pub sealed: bool = false, pub gaps: bool = false, pub look: bloodql.formats.Format = bloodql.formats.Format {} }
+pub struct Column { pub name: str, pub kind: str, pub sealed: bool = false, pub gaps: bool = false, pub finds: bool = false, pub look: bloodql.formats.Format = bloodql.formats.Format {} }
 
 /// Why a filter cannot be asked, and the place of the condition.
 pub struct Wrong { pub group: u64, pub at: u64, pub why: str }
@@ -57,6 +57,8 @@ pub fn ops(which: Sense) -> Vec<Op> {
 /// The same for one column. A field of a document can be missing, which is something else than null.
 pub fn ops_of(kind: bloodql.db.Kind, c: Column) -> Vec<Op> {
     let out = ops(sense(kind, c))
+    // A search index looks for words, which is quick however many documents there are.
+    if c.finds { let all: Vec<Op> = [.Finds]; for one in out { all.push(one) }; out = move all }
     if c.gaps { out.push(.Missing); out.push(.There) }
     out
 }
@@ -87,6 +89,7 @@ pub fn op_name(op: Op, which: Sense) -> str {
         .Filled => "is not null"
         .Missing => "is missing"
         .There => "is there"
+        .Finds => "has the words"
     }
 }
 
@@ -267,6 +270,7 @@ priv fn one_sql(kind: bloodql.db.Kind, c: Column, d: Cond, group: u64, at: u64) 
         .Filled => return "$name is not null"
         .Missing => return "$name is unset()"
         .There => return "$name is not unset()"
+        .Finds => { if std.text.trim(d.value) == "" { fail Wrong { group, at, why: "${c.name} needs a value" } }; return "$name match ${bloodql.edits.literal(kind, .Some(d.value.clone()))}" }
         .True => return "$name = ${if kind == .SqlServer { "1" } else { "true" }}"
         .False => return "$name = ${if kind == .SqlServer { "0" } else { "false" }}"
         _ => {}
@@ -554,6 +558,7 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
         return .None
     }
     if which == .Sealed { return .None }
+    if c.finds && r.word("match") { return .Some(Cond { column: name, op: .Finds, value: r.value(c)? }) }
     let no = r.word("not")
     let small = r.word("like")
     if small || r.word("ilike") {
@@ -728,6 +733,15 @@ test "FILTER-16 a filter asks whether a field of a document is missing" {
     let .Some(back) = read(.Sqlite, columns, text) else { assert false; return }
     assert back.len() == 2 && back[0][0].op == .Missing && back[0][1].op == .Filled && back[1][0].op == .There
     assert words(.Sqlite, columns, groups) == "city is missing and name is not null or city is there"
+    // A search index adds its own choice in front.
+    let searched = [Column { name: "name", kind: "string", finds: true }]
+    assert ops_of(.Sqlite, searched[0])[0] == .Finds
+    let words_of: Vec<Vec<Cond>> = [[Cond { column: "name", op: .Finds, value: "it's zoë" }]]
+    let asked = sql(.Sqlite, searched, words_of) catch { _ => "" }
+    assert asked == "name match 'it''s zoë'"
+    let .Some(again) = read(.Sqlite, searched, asked) else { assert false; return }
+    assert again[0][0].op == .Finds && again[0][0].value == "it's zoë" && words(.Sqlite, searched, words_of) == "name has the words it's zoë"
+    assert read(.Sqlite, columns, "name match 'x'") is .None
     // Where nothing can be missing, the words stay a filter that somebody wrote.
     assert read(.Sqlite, columns, "name is unset()") is .None
 }

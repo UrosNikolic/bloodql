@@ -408,7 +408,7 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
     const Table *t = l->t;
     Buf how = { 0 };
     int args = 0, limit = -1, offset = -1;
-    bool all = true, unique = false;
+    bool all = true, unique = false, searched = false;
     double rows = t->rows ? (double)t->rows : 1, cost = 50;
     for (int i = 0; i < info->nConstraint; i++) {
         const struct sqlite3_index_constraint *k = &info->aConstraint[i];
@@ -435,6 +435,9 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
                 v->zErrMsg = sqlite3_mprintf("There is no search index on \"%w\", so match cannot look in it. Use like instead.", f->as);
                 return SQLITE_ERROR;
             }
+            // Convex looks for one text at a time, and match() itself sees to every further one.
+            if (searched) { all = false; continue; }
+            searched = true;
             rows = rows < 1000 ? rows : 1000;
         } else if (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_IS) {
             if (!strcmp(f->name, "_id")) rows = 1;

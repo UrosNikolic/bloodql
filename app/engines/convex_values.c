@@ -1,10 +1,16 @@
 // Values between Convex and SQLite. See `convex.h`.
 #include "convex.h"
 
+#include <locale.h>
 #include <math.h>
 #include <openssl/evp.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <wctype.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 const char convex_missing[] = "__CONVEX_PLACEHOLDER_undefined_I23atX0jcndVbFgXoQZffsih7eAqktCyFjgUuAeNBtfr3ySOljPSPSEOPFgprkdBO3zXNiGEJxmJ5ZFPc5C5qKesG80QRPvlJe8vgSxAt9feLTwxTg4PHfVwUaTEJU67FDwldWmTxp1guMPwxQ2jOuhEryTBf3mQ";
 
@@ -278,9 +284,67 @@ void convex_show(sqlite3_context *to, Json v, const Field *f) {
 }
 
 // The text that a value has on screen, so that a row is found again by what somebody saw.
-// `x match 0` asks whether a field is missing, and `x match 1` whether it is there. Only a search index can look for words.
+// ---- words, as a search index of Convex sees them
+
+static locale_t letters;
+static pthread_once_t letters_once = PTHREAD_ONCE_INIT;
+static void letters_find(void) {
+    letters = newlocale(LC_CTYPE_MASK, "C.UTF-8", NULL);
+    if (!letters) letters = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", NULL);
+}
+
+// Reads one letter and moves on. What is no letter in UTF-8 parts two words.
+static wint_t letter(const char **p, const char *end) {
+    unsigned char a = (unsigned char)*(*p)++;
+    if (a < 0x80) return a;
+    int more = a >= 0xF0 ? 3 : a >= 0xE0 ? 2 : a >= 0xC0 ? 1 : 0;
+    wint_t w = more == 3 ? a & 7 : more == 2 ? a & 15 : a & 31;
+    if (!more || end - *p < more) return ' ';
+    while (more--) w = w << 6 | ((unsigned char)*(*p)++ & 63);
+    return w;
+}
+
+// The next word in small letters, or false at the end. Convex leaves words of 32 bytes and more out.
+typedef struct { wint_t w[32]; uint32_t n; } Word;
+static bool word(const char **p, const char *end, Word *out) {
+    while (*p < end) {
+        size_t bytes = 0;
+        out->n = 0;
+        while (*p < end) {
+            const char *at = *p;
+            wint_t w = letter(p, end);
+            if (!(letters ? iswalnum_l(w, letters) : w > 127 || iswalnum(w))) break;
+            bytes += (size_t)(*p - at);
+            if (out->n < 32) out->w[out->n++] = letters ? towlower_l(w, letters) : w < 128 ? towlower(w) : w;
+        }
+        if (bytes && bytes < 32) return true;
+    }
+    return false;
+}
+
+// Any of the words is enough, and the last one may be the beginning of a word.
+static bool finds(const char *text, size_t len, const char *words, size_t words_len) {
+    pthread_once(&letters_once, letters_find);
+    Word wanted[16], one;
+    uint32_t n = 0;
+    const char *p = words, *end = words + words_len;
+    while (n < 16 && word(&p, end, &wanted[n])) n++;
+    for (p = text, end = text + len; n && word(&p, end, &one);)
+        for (uint32_t i = 0; i < n; i++)
+            if ((one.n == wanted[i].n || (i == n - 1 && one.n > wanted[i].n)) && !memcmp(one.w, wanted[i].w, wanted[i].n * sizeof one.w[0])) return true;
+    return false;
+}
+
+// `x match 0` asks whether a field is missing, and `x match 1` whether it is there. With a text it looks for words, for
+// when the search index cannot do it, such as beside an `or`.
 void convex_matches(sqlite3_context *to, int count, sqlite3_value **args) {
-    if (sqlite3_value_type(args[0]) != SQLITE_INTEGER) { sqlite3_result_error(to, "Only a field with a search index can be asked with match. Use like instead.", -1); return; }
+    if (sqlite3_value_type(args[0]) != SQLITE_INTEGER) {
+        if (sqlite3_value_type(args[0]) == SQLITE_NULL) return;
+        const char *words = (const char *)sqlite3_value_text(args[0]);
+        const char *text = sqlite3_value_type(args[1]) == SQLITE_TEXT ? (const char *)sqlite3_value_text(args[1]) : NULL;
+        sqlite3_result_int(to, text && words && finds(text, (size_t)sqlite3_value_bytes(args[1]), words, (size_t)sqlite3_value_bytes(args[0])));
+        return;
+    }
     // What shown() gives for a missing field is a text.
     int kind = sqlite3_value_type(args[1]);
     bool there = kind == SQLITE_TEXT ? strcmp((const char *)sqlite3_value_text(args[1]), convex_missing) != 0 : kind != SQLITE_NULL || sqlite3_value_subtype(args[1]) != LITE_ABSENT;

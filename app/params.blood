@@ -42,8 +42,41 @@ pub fn may_have(sql: view str, kind: bloodql.db.Kind) -> bool {
         let b = sql.byte(i)
         if b == ':' && bloodql.editor.hole_end(sql, i) is .Some(_) { return true }
         if b == '{' && kind == .ClickHouse { return true }
+        if b == '@' && kind == .SqlServer { return true }
     }
     false
+}
+
+/// The end of `@name` when it can be a name to ask for. `@@rowcount` belongs to the server.
+priv fn at_end(text: str, from: u64, to: u64) -> bool {
+    if to - from < 2 || text.byte(from) != '@' { return false }
+    let first = text.byte(from + 1)
+    if first >= '0' && first <= '9' { return false }
+    for i in from + 1..to { let b = text.byte(i); if b == '@' || b == '#' || b == '$' { return false } }
+    true
+}
+
+/// Where `@name` in a text for SQL Server is a value to ask for. That is so in a statement that begins with one of these
+/// words, and in none that makes its own variables or names what it gives to a procedure.
+priv fn at_names(sql: str) -> Vec<Hole> {
+    let out: Vec<Hole> = []
+    for one in bloodql.editor.statements(sql, .SqlServer) {
+        let found: Vec<Hole> = []
+        let first = ""
+        let own = false
+        let i = one.from
+        while i < one.to && !own {
+            let p = bloodql.editor.rough(sql, i, .SqlServer)
+            i = p.to
+            if p.part != .Plain || sql.byte(p.from) <= ' ' { continue }
+            let w = std.text.lower(sql[p.from..p.to])
+            if first == "" { if w == "(" || w == ";" { continue }; first = w.clone(); own = !(w == "select" || w == "with" || w == "insert" || w == "update" || w == "delete" || w == "merge") }
+            if w == "declare" || w == "exec" || w == "execute" { own = true }
+            if at_end(sql, p.from, p.to) { found.push(Hole { from: p.from, to: p.to, name: sql[p.from + 1..p.to].clone() }) }
+        }
+        if !own { for h in found { out.push(h.clone()) } }
+    }
+    out
 }
 
 /// Every name in the text, in its order. Those in comments and texts are none.
@@ -60,6 +93,11 @@ pub fn holes(sql: str, kind: bloodql.db.Kind) -> Vec<Hole> {
         let cut = std.text.find(inside, ":") catch { _ => continue }
         out.push(Hole { from: p.from, to: p.to, name: std.text.trim(inside[0..cut]).clone(), kind: std.text.trim(inside[cut + 1..inside.len()]).clone() })
     }
+    if kind != .SqlServer { return out }
+    for h in at_names(sql) { out.push(h.clone()) }
+    std.sort.sort_by_key(mut out) { h => h.from }
+    // Large and small letters are the same in a name there.
+    for k in 1..out.len() { for j in 0..k { if out[j].name != out[k].name && std.text.lower(out[j].name) == std.text.lower(out[k].name) { out[k].name = out[j].name.clone(); break } } }
     out
 }
 
@@ -72,8 +110,8 @@ pub fn said(sql: str, kind: bloodql.db.Kind) -> Vec<Said> {
         i = p.to
         if p.part != .Comment || !std.text.starts_with(sql[p.from..p.to], "--") { continue }
         let line = std.text.trim(sql[p.from + 2..p.to]).clone()
-        if line.len() < 2 || line.byte(0) != ':' { continue }
-        let end = bloodql.editor.hole_end(line, 0) ?? continue
+        if line.len() < 2 || (line.byte(0) != ':' && !(kind == .SqlServer && line.byte(0) == '@')) { continue }
+        let end = bloodql.editor.hole_end(":${line[1..line.len()]}", 0) ?? continue
         let one = Said { name: line[1..end].clone(), from: p.from, to: p.to }
         let rest = std.text.trim(line[end..line.len()]).clone()
         let cut = (try std.text.find(rest, "=")).ok()
@@ -86,8 +124,8 @@ pub fn said(sql: str, kind: bloodql.db.Kind) -> Vec<Said> {
 }
 
 /// The line that says the same.
-pub fn line_for(name: str, want: Want, usual: Option<str>) -> str {
-    let out = "-- :$name"
+pub fn line_for(name: str, want: Want, usual: Option<str>, mark: str = ":") -> str {
+    let out = "-- $mark$name"
     if want != .Any { out.push(" ${want.name()}") }
     if usual is .Some(u) { out.push(" = $u") }
     out
@@ -226,7 +264,9 @@ pub fn bound(sql: str, kind: bloodql.db.Kind, given: [Value]) -> Bound fails { U
     if all.len() == 0 { return Bound { statement: bloodql.db.Statement.of(sql) } }
     if kind == .SqlServer {
         for word in bloodql.complete.words(sql, kind) {
-            if word.part == .Plain && sql_server_slot(word.text) { fail Unfit { name: word.text.clone(), why: "Use :name for all parameters in this SQL Server query. ${word.text} is reserved for binding." } }
+            let asked = false
+            for h in all { if h.from == word.from { asked = true } }
+            if !asked && word.part == .Plain && sql_server_slot(word.text) { fail Unfit { name: word.text.clone(), why: "${word.text} is a variable of this script, and BloodQL needs that name for a value. Call it something else" } }
         }
     }
     let out = ""

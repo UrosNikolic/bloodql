@@ -18,7 +18,7 @@ Each statement has its own result. Sort, filter and copy them like a table, and 
 
 ## Values you ask for
 
-Write `:name` in the SQL and BloodQL asks for it before it runs. Give it a type and a usual value, and both are kept in the first lines of the query, as in `-- :since date = 2026-01-01`.
+Write `:name` in the SQL and BloodQL asks for it before it runs. Give it a type and a usual value, and both are kept in the first lines of the query, as in `-- :since date = 2026-01-01`. On SQL Server `@name` works the same way, unless the script declares it.
 
 ## Transactions
 

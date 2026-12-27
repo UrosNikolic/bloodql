@@ -98,7 +98,7 @@ static bool turned_away(Convex *c, const Buf *reply, Result *r) {
     if (code == 401) return service_fail(r, BQL_LOST, "28P01", "Convex refused the deploy key. Check that it belongs to this deployment and was not deleted.");
     if (code == 403) {
         char *why = json_string(f[1]);
-        service_fail(r, BQL_ERROR, "", why ? why : "The deploy key may not do this.");
+        service_fail(r, BQL_ERROR, "42501", why ? why : "The deploy key may not do this.");
         free(why);
         if (!r->hint) r->hint = copy_text("What a deploy key may do is set in the dashboard of Convex.");
         return false;
@@ -247,6 +247,8 @@ static bool about_tables(const char *sql) {
 static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
     bool about = about_tables(st->sql), ok;
     if (about && convex_stale(c) && sqlite3_get_autocommit(c->rows.here) && !convex_look(c, r)) return false;
+    if (about && c->session->agent && strcasestr(st->sql, "_convex_variables")) return service_fail(r, BQL_ERROR, "hidden", "The values of variables are often keys, so agents never see them. Their names are in _convex_variable_names.");
+    if (about && q->hides && strcasestr(st->sql, "_convex_logs")) return service_fail(r, BQL_ERROR, "hidden", "Personal data is hidden here, and functions may write some of it into the logs. Show the data first.");
     if (about && !convex_lists(c, st->sql, r)) return false;
     if (!about && convex_called(c, q, st, r, &ok)) return ok;
     if (!about && convex_scripted(c, q, st, r, &ok)) return ok;

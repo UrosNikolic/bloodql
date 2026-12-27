@@ -980,8 +980,9 @@ void bql_hide(uint64_t id, uint32_t on, const uint8_t *own, size_t len) {
     if (s) {
         pthread_mutex_lock(&s->lock);
         free(s->hides);
-        s->hides = on ? copy_bytes(own, len) : NULL;
-        s->always = on == 2;
+        s->hides = on & 3 ? copy_bytes(own, len) : NULL;
+        s->always = (on & 3) == 2;
+        s->agent = on & 4;
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&all);

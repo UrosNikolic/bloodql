@@ -43,7 +43,7 @@ static bool filled(Convex *c, Buf *all, Result *r) {
 // The function as people call it, and with its component.
 static char *function_name(Json path, Json id) {
     char *in = there(path) ? json_string(path) : NULL, *name = json_string(id), *out = name;
-    if (name) out = !strcmp(name, "testQuery") ? copy_text("a query in JavaScript") : convex_short_name(name, in && *in ? in : NULL);
+    if (name) out = !strcmp(name, "testQuery") ? copy_text("JavaScript query") : convex_short_name(name, in && *in ? in : NULL);
     free(in);
     if (out != name) free(name);
     return out;
@@ -77,12 +77,16 @@ static void one_log(Buf *all, Json e) {
     static const struct { const char *is, *say; } callers[] = { { "HttpApi", "web" }, { "HttpEndpoint", "web address" }, { "SyncWorker", "app" }, { "Cron", "cron" }, { "Scheduler", "schedule" }, { "Tester", "dashboard" }, { "Action", "action" } };
     const char *who = caller;
     for (size_t i = 0; caller && i < sizeof callers / sizeof *callers; i++) if (!strcmp(caller, callers[i].is)) who = callers[i].say;
+    // The place of a mistake that BloodQL asks for in a query in JavaScript is nothing to read.
+    if (error && strstr(error, " @@")) { char *from = strstr(error, " @@"), *to = strstr(from + 3, "@@"); if (to) memmove(from, to + 2, strlen(to + 2) + 1); }
     if (error) { size_t n = strlen(error); while (n && error[n - 1] == '\n') error[--n] = 0; }
     // One that still runs is told again when it is over.
     if (!going) convex_sql(all, "DELETE FROM _convex_logs WHERE run = %Q AND result = 'running';\n", run);
     convex_sql(all, "INSERT INTO _convex_logs SELECT ");
     say_number(&numbers, there(f[14]) ? f[14] : f[5], 1000);
     convex_say(all, "cast(round(%.*s) as integer)", (int)numbers.len, numbers.data);
+    buf_say(all, ", ");
+    say_number(all, f[5], 1000);
     numbers.len = 0;
     say_number(&numbers, f[8], 1000);
     buf_add(&numbers, "", 1);
@@ -111,7 +115,7 @@ static bool tell_logs(Convex *c, Result *r) {
         double at = number_of(json_get(whole, "newCursor"));
         if (at > c->log_cursor) c->log_cursor = at;
     }
-    buf_say(&all, "BEGIN;CREATE TABLE IF NOT EXISTS _convex_logs (at, function, type, caller, result, took, cached, lines, error, read_documents, written_documents, read_bytes, written_bytes, returned_bytes, retried, request, run);\n"
+    buf_say(&all, "BEGIN;CREATE TABLE IF NOT EXISTS _convex_logs (at, ended, function, type, caller, result, took, cached, lines, error, read_documents, written_documents, read_bytes, written_bytes, returned_bytes, retried, request, run);\n"
                   "CREATE INDEX IF NOT EXISTS _convex_logs_run ON _convex_logs (run);\n");
     if (list.p && json_into(&list, '[')) while (json_more(&list, ']')) one_log(&all, json_next(&list));
     convex_say(&all, "DELETE FROM _convex_logs WHERE rowid <= (SELECT max(rowid) FROM _convex_logs) - %d;\n", MOST_LOGS);
@@ -165,7 +169,17 @@ static bool tell_health(Convex *c, const char *sql, Result *r) {
             else list = json_next(&v);
             char *id = json_string(one), *name = NULL;
             if (!id) continue;
-            if (all_of[i].shape == TOP) name = !strcmp(id, "_rest") ? copy_text("everything else") : !strcmp(id, "testQuery.js:default") ? copy_text("a query in JavaScript") : convex_short_name(id, NULL);
+            if (all_of[i].shape == TOP && !strcmp(all_of[i].measure, "reruns") && strrchr(id, ':')) {
+                // Such as `shop.js:list:customers`, which is a function and the table that changed.
+                char *table = strrchr(id, ':');
+                *table = 0;
+                char *function = convex_short_name(id, NULL);
+                Buf t = { 0 };
+                convex_say(&t, "%s, %s", function, table + 1);
+                buf_add(&t, "", 1);
+                free(function);
+                name = t.data;
+            } else if (all_of[i].shape == TOP) name = !strcmp(id, "_rest") ? copy_text("everything else") : !strcmp(id, "testQuery.js:default") ? copy_text("JavaScript query") : convex_short_name(id, NULL);
             else {
                 // Such as `outstanding_functions:isolate:Mutation:queued`.
                 char *kind = strstr(id, "isolate:"), *state = strrchr(id, ':');
@@ -186,14 +200,15 @@ static bool tell_health(Convex *c, const char *sql, Result *r) {
 static bool tell_variables(Convex *c, Result *r) {
     Buf all = { 0 }, reply = { 0 };
     if (!convex_send(c, "/api/v1/environment_variables", NULL, true, &reply, r)) { free(reply.data); return false; }
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_variables;BEGIN;CREATE TABLE _convex_variables (name, value, secret);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_variables;DROP TABLE IF EXISTS _convex_variable_names;BEGIN;CREATE TABLE _convex_variables (name, value, secret);CREATE TABLE _convex_variable_names (name, secret);\n");
     Json list = json_get((Json){ reply.data, reply.data + reply.len }, "items");
     if (json_into(&list, '[')) while (json_more(&list, ']')) {
         static const char *const names[] = { "name", "value", "secret" };
         Json one = json_next(&list), f[3];
         if (!json_fields(&one, names, f, 3)) break;
         char *name = json_string(f[0]), *value = there(f[1]) ? json_string(f[1]) : NULL;
-        convex_sql(&all, "INSERT INTO _convex_variables VALUES (%Q, %Q, %d);\n", name, value, json_kind(f[2]) == 't' || !value);
+        bool secret = json_kind(f[2]) == 't' || !value;
+        convex_sql(&all, "INSERT INTO _convex_variables VALUES (%Q, %Q, %d);INSERT INTO _convex_variable_names VALUES (%Q, %d);\n", name, value, secret, name, secret);
         if (value) OPENSSL_cleanse(value, strlen(value));
         free(name);
         free(value);
@@ -235,15 +250,21 @@ static bool tell_deployment(Convex *c, Result *r) {
     static const char *const shown[][2] = { { "projectName", "Project" }, { "deploymentType", "Kind" }, { "reference", "Deployment" }, { "kind", "Runs on" } };
     for (size_t i = 0; i < sizeof shown / sizeof *shown; i++) {
         char *text = json_string(json_get(v, shown[i][0]));
-        if (text) convex_sql(&all, "INSERT INTO _convex_deployment VALUES (%Q, %Q);\n", shown[i][1], !strcmp(text, "selfHosted") ? "your own server" : !strcmp(text, "cloud") ? "Convex Cloud" : text);
+        if (text) convex_sql(&all, "INSERT INTO _convex_deployment VALUES (%Q, %Q);\n", shown[i][1], !strcmp(text, "selfHosted") ? "Your own server" : !strcmp(text, "cloud") ? "Convex Cloud" : text);
         free(text);
     }
     if (*c->version) convex_sql(&all, "INSERT INTO _convex_deployment VALUES ('Version of Convex', %Q);\n", c->version);
+    Buf state = { 0 };
+    Json now;
+    ok = convex_call(c, "query", "_system/frontend/deploymentState:deploymentState", NULL, "{}", true, &state, &now, r);
+    if (ok) { char *word = json_string(json_get(now, "state")); convex_sql(&all, "INSERT INTO _convex_deployment VALUES ('State', %Q);\n", word); free(word); }
+    free(state.data);
     if (json_kind(json_get(may, "isReadOnly")) == 't') buf_say(&all, "INSERT INTO _convex_deployment VALUES ('Key', 'only reads');\n");
     Json list = json_get(may, "allowedOps");
     if (json_into(&list, '[')) while (json_more(&list, ']')) { char *one = json_string(json_next(&list)); convex_sql(&all, "INSERT INTO _convex_rights VALUES (%Q);\n", one); free(one); }
     free(reply.data);
     free(key.data);
+    if (!ok) { free(all.data); return false; }
     return filled(c, &all, r);
 }
 
@@ -325,7 +346,7 @@ static bool tell_backups(Convex *c, Result *r) {
 bool convex_server_lists(Convex *c, const char *sql, Result *r) {
     if (strcasestr(sql, "_convex_logs") && !tell_logs(c, r)) return false;
     if (strcasestr(sql, "_convex_health") && !tell_health(c, sql, r)) return false;
-    if (strcasestr(sql, "_convex_variables") && !tell_variables(c, r)) return false;
+    if (strcasestr(sql, "_convex_variable") && !tell_variables(c, r)) return false;
     if (strcasestr(sql, "_convex_usage") && !tell_usage(c, r)) return false;
     if ((strcasestr(sql, "_convex_deployment") || strcasestr(sql, "_convex_rights")) && !tell_deployment(c, r)) return false;
     if (strcasestr(sql, "_convex_history") && !tell_history(c, r)) return false;
@@ -400,7 +421,20 @@ bool convex_command(Convex *c, const char *name, const char *typed, Buf *reply, 
     else if (!strcmp(name, "make_backup")) *ok = act(c, "POST ", "/api/v1/backups/request", json_kind(json_get(args, "files")) == 'f' ? "{\"includeStorage\":false}" : "{\"includeStorage\":true}", reply, r);
     else if (!strcmp(name, "stop_backup")) *ok = on_backup(c, args, "POST ", "/cancel", reply, r);
     else if (!strcmp(name, "delete_backup")) *ok = on_backup(c, args, "DELETE ", "", reply, r);
-    else if (!strcmp(name, "cancel_scheduled")) {
+    else if (!strcmp(name, "cancel_run")) {
+        char *id = needed(args, "id", r);
+        *ok = id != NULL;
+        if (id) {
+            Buf body = { 0 };
+            buf_say(&body, "{\"id\":");
+            convex_text(&body, id);
+            buf_say(&body, "}");
+            buf_add(&body, "", 1);
+            *ok = act(c, "POST ", "/api/cancel_job", body.data, reply, r);
+            free(body.data);
+            free(id);
+        }
+    } else if (!strcmp(name, "cancel_scheduled")) {
         // Without a name Convex would cancel everything that is scheduled, so there has to be one.
         char *of = needed(args, "function", r);
         const char *component = NULL, *id = of ? convex_function_id(c, of, &component, r) : NULL;
@@ -416,6 +450,6 @@ bool convex_command(Convex *c, const char *name, const char *typed, Buf *reply, 
             free(body.data);
         } else if (of && !r->error) service_fail(r, BQL_ERROR, "", "There is no function with this name.");
         free(of);
-    } else *ok = service_fail(r, BQL_ERROR, "", "BloodQL knows _convex:set_variable, remove_variable, pause, resume, make_backup, stop_backup, delete_backup and cancel_scheduled.");
+    } else *ok = service_fail(r, BQL_ERROR, "", "BloodQL knows _convex:set_variable, remove_variable, pause, resume, make_backup, stop_backup, delete_backup, cancel_run and cancel_scheduled.");
     return true;
 }

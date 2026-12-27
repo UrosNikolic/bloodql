@@ -2,10 +2,10 @@
 namespace bloodql
 
 @derive(Copy, Eq, Show)
-pub enum ServerView { Costly, Running, News, Space, People, Settings }
+pub enum ServerView { Costly, Running, News, Space, People, Settings, Logs, Health, Later, Variables, Copies, Usage, History, Deployment }
 
 @derive(Copy, Eq)
-enum Asked { Nothing, Probe, Loads, From, Busy, Plan, Quiet, Space, Copies, Pieces, Dials, People, Rights, Changed, Sent, Housed }
+enum Asked { Nothing, Probe, Loads, From, Busy, Plan, Quiet, Space, Copies, Pieces, Dials, People, Rights, Changed, Sent, Housed, Cloud, Told }
 
 struct Server {
     page: ServerView = .Costly
@@ -61,6 +61,9 @@ struct Server {
     seek: str = ""
     welcome: Option<Welcome> = .None
     house: Option<House> = .None
+    /// The pages about a Convex deployment, and whether one of them asks a second question.
+    cloud: Cloud = Cloud {}
+    asked_more: bool = false
     /// What is said, and who is open, once a change of somebody arrived.
     told: str = ""
     after: str = ""
@@ -75,9 +78,12 @@ fn has_server(kind: bloodql.db.Kind) -> bool { kind == .Postgres || kind == .MyS
 
 fn enter_server(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     if s.session == 0 || !(has_server(kind_of(s)) || kind_of(s) == .Sqlite) { return }
-    // A file has no statements of others.
-    if kind_of(s) == .Sqlite && s.server.page != .Settings { s.server.page = .Space }
-    if kind_of(s) != .Postgres && s.server.page == .News { s.server.page = .Running }
+    // The page of another kind of server may still be open. A file has no statements of others.
+    let pages = server_pages(s)
+    let known = false
+    for (page, _name) in pages { if page == s.server.page { known = true } }
+    if !known { s.server.page = if s.server.page == .News { .Running } else { pages[0].0 } }
+    if on_convex(s) { ask_cloud(mut s); return }
     match s.server.page {
         .Costly => if s.server.loads is .None { ask_loads(mut s) }
         .Running => ask_busy(mut s)
@@ -85,6 +91,7 @@ fn enter_server(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
         .Space => ask_space(mut s)
         .People => ask_people(mut s)
         .Settings => if s.server.dials is .None { ask_dials(mut s) }
+        _ => ()
     }
 }
 
@@ -105,7 +112,7 @@ fn server_to(mut s: State, page: ServerView) needs { bloodql.db.Engines, std.sys
 }
 
 /// Puts the list in order again after a word was typed.
-fn server_rank(mut s: State) { match s.server.page { .Costly => rank_loads(mut s), .Space => rank_space(mut s), .Settings => rank_dials(mut s), .People => rank_people(mut s), .Running | .News => () } }
+fn server_rank(mut s: State) { match s.server.page { .Costly => rank_loads(mut s), .Space => rank_space(mut s), .Settings => rank_dials(mut s), .People => rank_people(mut s), .Running | .News => (), _ => rank_cloud(mut s) } }
 
 /// Opens the sizes with one table of the list open.
 fn care_for(mut s: State, i: u64, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
@@ -142,13 +149,14 @@ fn ask_busy(mut s: State) needs { bloodql.db.Engines } {
 fn server_again(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     if s.session == 0 { return }
     if s.server.page == .Costly { s.server.schema = "" }
-    match s.server.page { .Costly => ask_loads(mut s), .Running => ask_busy(mut s), .News => (), .Space => ask_space(mut s), .People => ask_people(mut s), .Settings => ask_dials(mut s) }
+    if on_convex(s) { ask_cloud(mut s); if s.server.page != .Logs { tell(mut s, "Looked again") }; return }
+    match s.server.page { .Costly => ask_loads(mut s), .Running => ask_busy(mut s), .News => (), .Space => ask_space(mut s), .People => ask_people(mut s), .Settings => ask_dials(mut s), _ => () }
     // What is asked for by hand says so when nothing else changes on the page.
     if s.server.page != .Costly && s.server.page != .Running { tell(mut s, "Looked again") }
 }
 
 /// Every few seconds, unless the last answer is still on its way.
-fn busy_again(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } { if s.session != 0 && s.server.ticket == 0 { if s.server.page == .Running { ask_busy(mut s) } else if s.server.page == .Costly { ask_loads(mut s) } } }
+fn busy_again(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } { if s.session != 0 && s.server.ticket == 0 { if on_convex(s) { ask_cloud(mut s) } else if s.server.page == .Running { ask_busy(mut s) } else if s.server.page == .Costly { ask_loads(mut s) } } }
 
 fn answer_rows(done: bloodql.db.Outcome) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines } {
     let rows: Vec<Vec<Option<str>>> = []
@@ -171,6 +179,14 @@ fn server_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
     }
     if asked == .Changed { people_changed(mut s, done); return }
     if asked == .Housed { housed(mut s, done); return }
+    if asked == .Told { cloud_told(mut s, done); return }
+    if asked == .Cloud && done.status != .Ok {
+        s.server.asked_more = false
+        // What shows stays while a single look fails.
+        if s.server.cloud.asked != s.server.page { ask_cloud(mut s); return }
+        if cloud_refusal(done) is .Some(off) { s.server.off = .Some(move off) } else { s.server.problem = done.failure.message.clone() }
+        return
+    }
     if asked == .Sent { let said = if done.status == .Ok { s.server.told.clone() } else { sentence(done.failure.message) }; tell(mut s, said); return }
     if asked == .Copies && done.status != .Ok { copies_came(mut s, []); return }
     if asked == .Pieces && done.status != .Ok {
@@ -223,6 +239,7 @@ fn server_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
         .People => { s.server.problem = ""; people_came(mut s, rows) }
         .Rights => s.server.rights = .Some(bloodql.people.read_rights(rows))
         .Dials => { s.server.problem = ""; dials_came(mut s, rows) }
+        .Cloud => cloud_came(mut s, rows)
         _ => ()
     }
 }
@@ -294,7 +311,9 @@ fn end_change(mut s: State, id: str) needs { bloodql.db.Engines } {
 }
 
 /// What can be looked at on this kind of server.
-fn server_pages(kind: bloodql.db.Kind) -> Vec<(ServerView, str)> {
+fn server_pages(s: State) -> Vec<(ServerView, str)> {
+    if on_convex(s) { return [(.Logs, "Logs"), (.Health, "Health"), (.Later, "Schedules"), (.Variables, "Variables"), (.Copies, "Backups"), (.Usage, "Usage"), (.History, "History"), (.Deployment, "Deployment")] }
+    let kind = kind_of(s)
     let out: Vec<(ServerView, str)> = []
     if kind != .Sqlite { out.push((.Costly, "Costliest statements")); out.push((.Running, "Running now")) }
     if kind == .Postgres { out.push((.News, "Notifications")) }
@@ -305,7 +324,7 @@ fn server_pages(kind: bloodql.db.Kind) -> Vec<(ServerView, str)> {
 }
 
 priv fn server_title(s: State) -> str {
-    for (page, name) in server_pages(kind_of(s)) { if page == s.server.page { return name.clone() } }
+    for (page, name) in server_pages(s) { if page == s.server.page { return name.clone() } }
     "Server"
 }
 
@@ -316,8 +335,8 @@ fn server_list(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let row = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
     let row_on = v.style(ui.Style { bg: .Some(t.on), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
     v.col("body", ui.Box { h: .Fill, gap: 0.0, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 } }) { mut v =>
-        for (page, label) in server_pages(kind_of(s)) {
-            let icon: bloodql.icons.Icon = match page { .Costly => .Clock, .Running => .Play, .News => .Send, .Space => .Box, .People => .Person, .Settings => .Sliders }
+        for (page, label) in server_pages(s) {
+            let icon: bloodql.icons.Icon = match page { .Costly => .Clock, .Running => .Play, .News => .Send, .Space => .Box, .People => .Person, .Settings => .Sliders, .Logs => .Code, .Health => .Board, .Later => .Clock, .Variables => .Key, .Copies => .Box, .Usage => .Part, .History => .Undo, .Deployment => .Server }
             let on = s.server.page == page
             v.row(label, ui.Box { h: fixed(30.0), align: .Center, gap: 9.0, style: if on { row_on } else { row } }) { mut v =>
                 v.on_click(.ServerPage(page))
@@ -348,7 +367,7 @@ fn server_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             v.row("tools", ui.Box { h: fixed(TOOLS_H), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 10.0, bottom: 6.0 } }) { mut v => server_tools(s, t, mut v) }
         }
         rule(mut v, "line", t.line)
-        if s.server.off is .Some(off) { nothing_here(mut v, t, off.title, off.why, off.sql) } else if s.server.problem != "" { not_read(mut v, t, s.server.problem) } else { match s.server.page { .Costly => loads_table(s, w, h, t, mut v), .Running => busy_table(s, w, h, t, mut v), .News => news_table(s, w, h, t, mut v), .Space => space_table(s, w, h, t, mut v), .People => people_table(s, w, h, t, mut v), .Settings => dials_table(s, w, h, t, mut v) } }
+        if s.server.off is .Some(off) { nothing_here(mut v, t, off.title, off.why, off.sql) } else if s.server.problem != "" { not_read(mut v, t, s.server.problem) } else { match s.server.page { .Costly => loads_table(s, w, h, t, mut v), .Running => busy_table(s, w, h, t, mut v), .News => news_table(s, w, h, t, mut v), .Space => space_table(s, w, h, t, mut v), .People => people_table(s, w, h, t, mut v), .Settings => dials_table(s, w, h, t, mut v), _ => cloud_page(s, w, h, t, mut v) } }
     }
 }
 
@@ -364,6 +383,7 @@ priv fn has_tools(s: State) -> bool { s.server.page != .Running && s.server.page
 
 priv fn server_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let kind = kind_of(s)
+    if on_convex(s) { cloud_tools(s, t, mut v); return }
     if s.server.page == .Space && kind != .Sqlite { two_words(mut v, t, "places", "Tables", "Databases", s.server.places, .ServerPlaces(false), .ServerPlaces(true)) }
     if s.server.page == .Settings && kind != .Sqlite { two_words(mut v, t, "every", if kind == .SqlServer { "Pending" } else { "Changed" }, "All", s.server.every, .ServerEvery(false), .ServerEvery(true)) }
     if !(s.server.page == .Settings && kind == .Sqlite) { search_box(s, t, mut v) }
@@ -382,6 +402,7 @@ fn server_room(s: State) -> (f32, f32) {
 priv fn head_words(all: str, wide: f64) -> str { if wide < 660.0 { if (try std.text.find(all, " in ")).ok() is .Some(i) { return all[0..i].clone() } }; all.clone() }
 
 priv fn server_words(s: State) -> str {
+    if on_convex(s) { return cloud_words(s) }
     if s.server.page == .Space { return space_words(s) }
     if s.server.page == .News { return news_words(s) }
     if s.server.page == .Settings { return dials_words(s) }
@@ -411,7 +432,7 @@ fn span_words(s: State) -> str {
     match s.server.span { .Hour => "Last hour", .Day => "Last day", .Week => "Last week", .All => "Everything" }
 }
 
-priv fn search_box(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+fn search_box(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if s.server.find == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.SANS) })
     let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets { left: 9.0, top: 0.0, right: 3.0, bottom: 0.0 } })
     v.row("search", ui.Box { w: fixed(if server_w(s) > 760.0 { 190.0 } else if is_tight(s) { 110.0 } else { 130.0 }), h: fixed(28.0), align: .Center, style: box }) { mut v =>

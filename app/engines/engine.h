@@ -134,6 +134,8 @@ struct Session {
     // Personal data stays hidden, with these names of a person's own, or null.
     char *hides;
     bool always;
+    // An agent or the assistant reads here, so what may be a key stays away from it.
+    bool agent;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
     // The SSH servers on the way to that one, with commas between, and the socket of the agent that has the keys, or null.

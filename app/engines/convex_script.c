@@ -88,6 +88,28 @@ static void missing(Convex *c, const char *sql) {
     }
 }
 
+// What an agent writes may read tables and nothing else. JavaScript here could also see the variables of the project, where
+// people keep keys, in `process.env`, in `Convex.op` or through a function of Convex itself. So only these calls pass, by a
+// list that nothing in the same script can change, and it runs before the script does.
+static const char locked[] = "{ const R = Reflect.apply, E = Error, may = { __proto__: null, "
+    "\"op random\":1,\"op now\":1,\"op performance_now\":1,\"op performance_time_origin\":1,\"op crypto/randomUUID\":1,\"op crypto/getRandomValues\":1,\"op crypto/subtle/digest\":1,"
+    "\"op console/message\":1,\"op console/trace\":1,\"op console/timeStart\":1,\"op console/timeLog\":1,\"op console/timeEnd\":1,\"op error/stack\":1,\"op url/getUrlInfo\":1,"
+    "\"op url/getUrlSearchParamPairs\":1,\"op url/stringifyUrlSearchParams\":1,\"op url/updateUrlInfo\":1,\"op textEncoder/encode\":1,\"op textEncoder/encodeInto\":1,\"op textEncoder/decodeSingle\":1,"
+    "\"op textEncoder/decode\":1,\"op textEncoder/newDecoder\":1,\"op textEncoder/normalizeLabel\":1,\"op atob\":1,\"op btoa\":1,\"op structuredClone\":1,\"syscall 1.0/queryStream\":1,"
+    "\"syscall 1.0/queryCleanup\":1,\"syscall 1.0/db/normalizeId\":1,\"asyncSyscall 1.0/get\":1,\"asyncSyscall 1.0/count\":1,\"asyncSyscall 1.0/queryPage\":1,\"asyncSyscall 1.0/queryStreamNext\":1,"
+    "\"asyncSyscall 1.0/storageGetMetadata\":1,\"asyncSyscall 1.0/storageGetUrl\":1,\"asyncSyscall 1.0/getUserIdentity\":1,\"asyncSyscall 1.0/getFunctionMetadata\":1,"
+    " }; for (const k of [\"op\", \"asyncOp\", \"syscall\", \"asyncSyscall\", \"jsSyscall\"]) { const f = Convex[k]; Convex[k] = (n, ...a) => { if (typeof n !== \"string\" || may[k + \" \" + n] !== 1)"
+    " throw new E(\"Agents only read tables with JavaScript. Variables stay hidden from them, and functions run with call.\"); return R(f, Convex, [n, ...a]); }; } } ";
+
+// Another module could bring its own way in. The word cannot be written in any other way.
+static bool imports(const char *sql) {
+    for (const char *p = sql; (p = strstr(p, "import")); p += 6) {
+        char before = p > sql ? p[-1] : ' ', after = p[6];
+        if (!(isalnum((unsigned char)before) || before == '_' || before == '$' || isalnum((unsigned char)after) || after == '_' || after == '$')) return true;
+    }
+    return false;
+}
+
 bool convex_scripted(Convex *c, Request *q, const Statement *st, Result *r, bool *ok) {
     static const char key[] = "convex:/_system/repl/wrappers.js";
     if (!begins(over(st->sql), starts)) return false;
@@ -95,15 +117,18 @@ bool convex_scripted(Convex *c, Request *q, const Statement *st, Result *r, bool
     size_t len = 0;
     long skipped = 1;
     char most[24];
+    bool agent = c->session->agent;
+    if (q->hides) { *ok = service_fail(r, BQL_ERROR, "hidden", "Personal data is hidden here, and JavaScript could show it in another shape. Write it in SQL, or show the data first."); return true; }
+    if (agent && imports(st->sql)) { *ok = service_fail(r, BQL_ERROR, "", "Agents cannot import anything here. Write the query itself, such as return await ctx.db.query(\"users\").take(5)."); return true; }
     // A whole module stays as it is, apart from what it has to import.
     if (strstr(st->sql, "export default")) {
-        if (!strstr(st->sql, key)) convex_say(&source, "import { query, internalQuery } from \"%s\";\n", key); else skipped = 0;
+        if (!strstr(st->sql, key)) convex_say(&source, "import { query, internalQuery } from \"%s\";%s\n", key, agent ? locked : ""); else skipped = 0;
         buf_say(&source, st->sql);
     } else {
         bool one = single(st->sql, &len);
-        convex_say(&source, "import { query } from \"%s\"; export default query({ handler: async (ctx) => { const seen = new Map(), old = Error.prepareStackTrace;"
+        convex_say(&source, "import { query } from \"%s\"; %sexport default query({ handler: async (ctx) => { const seen = new Map(), old = Error.prepareStackTrace;"
             " Error.prepareStackTrace = (e, all) => { const f = all.find(f => String(f.getFileName()).endsWith(\"testQuery.js\")); if (f) seen.set(e, f.getLineNumber() + \":\" + f.getColumnNumber()); return old ? old(e, all) : \"\"; };"
-            " const run = async () => {%s\n", key, one ? " return (" : "");
+            " const run = async () => {%s\n", key, agent ? locked : "", one ? " return (" : "");
         plain(&source, st->sql, one ? len : strlen(st->sql));
         // A query that nobody asked for its documents gives as many as are shown.
         snprintf(most, sizeof most, "%llu", (unsigned long long)(q->max_rows && q->max_rows < 1000 ? q->max_rows + 1 : 1000));

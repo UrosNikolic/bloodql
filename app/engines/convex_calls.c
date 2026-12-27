@@ -251,10 +251,9 @@ static void one_cron(Buf *out, const char *path, Json job) {
 }
 
 static bool tell_crons(Convex *c, Result *r) {
-    if (c->told_crons) return true;
     Buf all = { 0 };
     bool ok = true;
-    buf_say(&all, "BEGIN;CREATE TABLE _convex_crons (name, component, schedule, function, args, next_run, last_run, last_result, last_error, state, logs);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_crons;BEGIN;CREATE TABLE _convex_crons (name, component, schedule, function, args, next_run, last_run, last_result, last_error, state, logs);\n");
     for (uint32_t i = 0; ok && i <= c->place_count; i++) {
         const Place *p = i ? &c->places[i - 1] : NULL;
         Buf reply = { 0 }, args = { 0 };
@@ -272,7 +271,6 @@ static bool tell_crons(Convex *c, Result *r) {
     buf_add(&all, "", 1);
     ok = ok && (sqlite3_exec(c->shape.here, all.data, NULL, NULL, NULL) == SQLITE_OK || service_fail(r, BQL_ERROR, "", sqlite3_errmsg(c->shape.here)));
     free(all.data);
-    c->told_crons = ok;
     return ok;
 }
 
@@ -536,6 +534,7 @@ bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *
         if (*ok) { value = (Json){ reply.data, reply.data + reply.len }; static const char nothing[] = "null"; if (!reply.len || json_kind(value) != '{') value = (Json){ nothing, nothing + 4 }; *ok = convex_rows(c, q, value, (Json){ 0 }, r); }
         goto over;
     }
+    if (q->hides) { service_fail(r, BQL_ERROR, "hidden", "Personal data is hidden here, and a function may give back any of it. Show the data first."); goto over; }
     if (!functions(c, r)) goto over;
     f = found(c, name);
     // It may have been put there a moment ago.

@@ -100,7 +100,7 @@ typedef struct Convex {
     // The functions of the project, once somebody asked for them, and which lists the app can already read in SQL.
     Function *functions;
     uint32_t function_count;
-    bool listed, told_functions, told_crons;
+    bool listed, told_functions;
     // What a function gave back, while it is read like a table.
     Table *answer;
     // When the tables were looked up, in milliseconds.

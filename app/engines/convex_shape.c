@@ -37,7 +37,8 @@ void convex_forget(Convex *c) {
     for (uint32_t i = 0; i < c->text_count; i++) free(c->texts[i]);
     for (uint32_t i = 0; i < c->place_count; i++) { free(c->places[i].path); free(c->places[i].id); }
     convex_functions_free(c);
-    c->told_functions = c->told_crons = false;
+    c->told_functions = false;
+    c->log_cursor = 0;
     free(c->tables);
     free(c->texts);
     free(c->places);

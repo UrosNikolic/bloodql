@@ -230,6 +230,7 @@ static bool looks_other(const char *p, size_t n, const Field *f) {
     uint32_t others = f->holds & ~(uint32_t)(IS_TEXT | IS_NULL);
     if (!others || !n) return false;
     if (n >= 2 && *p == '"' && p[n - 1] == '"') return true;
+    if (n == 4 && !memcmp(p, "null", 4)) return true;
     // Most texts start with a letter that nothing else starts with.
     if (!strchr("0123456789-+.tTfFnNiIxX[{", *p)) return false;
     char why[200] = "";

@@ -414,6 +414,7 @@ bool convex_command(Convex *c, const char *name, const char *typed, Buf *reply, 
     if (strncmp(name, "_convex:", 8)) return false;
     name += 8;
     Json args = { typed, typed + strlen(typed) };
+    if (convex_file_command(c, name, args, reply, r, ok)) return true;
     if (!strcmp(name, "set_variable")) *ok = set_variable(c, args, false, reply, r);
     else if (!strcmp(name, "remove_variable")) *ok = set_variable(c, args, true, reply, r);
     else if (!strcmp(name, "pause")) *ok = act(c, "POST ", "/api/v1/pause_deployment", "{}", reply, r);
@@ -450,6 +451,6 @@ bool convex_command(Convex *c, const char *name, const char *typed, Buf *reply, 
             free(body.data);
         } else if (of && !r->error) service_fail(r, BQL_ERROR, "", "There is no function with this name.");
         free(of);
-    } else *ok = service_fail(r, BQL_ERROR, "", "BloodQL knows _convex:set_variable, remove_variable, pause, resume, make_backup, stop_backup, delete_backup, cancel_run and cancel_scheduled.");
+    } else *ok = service_fail(r, BQL_ERROR, "", "BloodQL knows _convex:set_variable, remove_variable, pause, resume, make_backup, stop_backup, delete_backup, save_backup, save_file, add_file, cancel_run and cancel_scheduled.");
     return true;
 }

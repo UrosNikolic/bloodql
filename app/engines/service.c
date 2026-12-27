@@ -149,6 +149,12 @@ bool service_ask(Session *s, Service *v, const char *more, const char *body, boo
     char piece[16384];
     size_t n;
     while (ok && (n = web_some(web, piece, sizeof piece))) {
+        if (v->into && web->code == 200) {
+            if (fwrite(piece, 1, n, v->into) != n) { service_disconnect(s, v); ok = service_fail(r, BQL_ERROR, "", "The file could not be written to the end. Is the disk full?"); }
+            EVP_DigestUpdate(v->sum, piece, n);
+            v->poured += n;
+            continue;
+        }
         if (reply->len + n > (size_t)v->about->most << 20) {
             char why[200];
             service_disconnect(s, v);

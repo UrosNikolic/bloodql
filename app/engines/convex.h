@@ -246,6 +246,8 @@ const char *convex_function_id(Convex *c, const char *name, const char **compone
 bool convex_server_lists(Convex *c, const char *sql, Result *r);
 // Runs one of the functions that begin with `_convex:`. False when the name is another one.
 bool convex_command(Convex *c, const char *name, const char *args, Buf *reply, Result *r, bool *ok);
+// Those of them that read or write a file on this computer.
+bool convex_file_command(Convex *c, const char *name, Json args, Buf *reply, Result *r, bool *ok);
 void convex_functions_free(Convex *c);
 
 // ---- convex_change.c, writing

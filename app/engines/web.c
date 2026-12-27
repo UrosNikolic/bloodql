@@ -117,7 +117,9 @@ bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
     }
     web_say(&b, more);
     if (body) {
-        snprintf(head, sizeof head, "Content-Type: application/json\r\nContent-Length: %zu\r\n", strlen(body));
+        web_say(&b, "Content-Type: ");
+        web_say(&b, web->from ? web->type : "application/json");
+        snprintf(head, sizeof head, "\r\nContent-Length: %llu\r\n", web->from ? (unsigned long long)web->size : (unsigned long long)strlen(body));
         web_say(&b, head);
     }
     web_say(&b, "\r\n");
@@ -126,7 +128,18 @@ bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
     // The headers may hold a key.
     OPENSSL_cleanse(b.data, b.len);
     free(b.data);
-    if (sent && body) sent = wire_send(&web->wire, body, strlen(body));
+    if (sent && body && !web->from) sent = wire_send(&web->wire, body, strlen(body));
+    if (sent && body && web->from) {
+        char *piece = malloc(1 << 16);
+        if (!piece) abort();
+        // A file that became shorter meanwhile cannot be sent as promised, so the line ends there.
+        for (uint64_t left = web->size; sent && left;) {
+            size_t n = fread(piece, 1, left < 1 << 16 ? (size_t)left : 1 << 16, web->from);
+            sent = n && wire_send(&web->wire, piece, n);
+            left -= n;
+        }
+        free(piece);
+    }
     while (sent && web_line(&web->wire, line, sizeof line)) {
         int major = 1, minor = 1, code = 0;
         if (sscanf(line, "HTTP/%d.%d %d", &major, &minor, &code) != 3) return false;

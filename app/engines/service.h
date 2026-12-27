@@ -3,6 +3,8 @@
 #pragma once
 #include "web.h"
 
+#include <openssl/evp.h>
+
 typedef struct {
     // How a person knows the database, who runs it, and the word that stands before the key.
     const char *title, *owner, *scheme;
@@ -23,6 +25,10 @@ typedef struct {
     const char *acting;
     // How many seconds an answer may take when it is known that it may never come, or zero for as long as it needs.
     int brief;
+    // Where a good answer goes instead of the memory, with a sum over it and how many bytes there were. Null for most.
+    FILE *into;
+    EVP_MD_CTX *sum;
+    uint64_t poured;
 } Service;
 
 // Fills the answer and returns false.

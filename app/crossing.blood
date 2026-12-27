@@ -220,15 +220,77 @@ pub fn kind_in(from: bloodql.db.Kind, type_: str, to: bloodql.db.Kind, key: bool
     if to == .ClickHouse && nullable && !key && !std.text.starts_with(name, "Array(") { "Nullable($name)" } else { name }
 }
 
+/// What a field of Convex holds. Where documents differ, JSON keeps what each of them has.
+priv fn holds_convex(type_: str) -> Holds {
+    let t = if std.text.ends_with(type_, " | null") { type_[0..type_.len() - 7].clone() } else { type_.clone() }
+    match t {
+        "string" | "null" => .Text(0)
+        // An id has at most 37 letters, and a key needs a length in some databases.
+        "id" => .Text(64)
+        "number" => .Real
+        "int64" => .Whole(64, false)
+        "boolean" => .Truth
+        "bytes" => .Bytes
+        _ => .Json
+    }
+}
+
+/// What it becomes in Convex. A time is a number there, as `Date.now()` gives one, and a day stays a text.
+priv fn name_convex(h: Holds, from: bloodql.db.Kind) -> str {
+    match h {
+        // SQLite has one kind of whole numbers, so its size says nothing, and the values decide.
+        .Whole(bits, _) => if bits < 64 { "number" } else if from == .Sqlite { bloodql.intake.NUMBER_OR_INT64 } else { "int64" }
+        .Exact(all, _) => if from == .Sqlite || all > 0 && all <= 15 { "number" } else { "string" }
+        .Small | .Real | .Stamp | .Moment => "number"
+        .Truth => "boolean"
+        .Bytes => "bytes"
+        .Json => "any"
+        .List(_) => "array"
+        _ => "string"
+    }
+}
+
+/// The two ends of a copy. Convex is told apart by its side.
+@derive(Copy)
+pub struct Ends {
+    pub from: bloodql.db.Kind
+    pub to: bloodql.db.Kind
+    pub from_side: bloodql.catalog.Side = .Own
+    pub to_side: bloodql.catalog.Side = .Own
+}
+
+pub fn between(from: bloodql.connection.Connection, to: bloodql.connection.Connection) -> Ends { Ends { from: from.kind, to: to.kind, from_side: from.side(), to_side: to.side() } }
+
+/// Whether scripts of one side also run on the other one.
+pub fn Ends.alike(e: Ends) -> bool { e.from == e.to && e.from_side != .Convex && e.to_side != .Convex }
+
+/// The type a column gets, whatever the two ends are.
+pub fn fits(e: Ends, type_: str, key: bool, nullable: bool, here: bool) -> str {
+    if e.to_side == .Convex { return if e.from_side == .Convex { bloodql.intake.AS_IT_IS } else { name_convex(holds(e.from, type_), e.from) } }
+    if e.from_side != .Convex { return kind_in(e.from, type_, e.to, key, nullable, here) }
+    named_for(holds_convex(type_), e.to, key, nullable)
+}
+
+priv fn named_for(h: Holds, to: bloodql.db.Kind, key: bool, nullable: bool) -> str {
+    let name = name_of(h, .Sqlite, to, key)
+    if to == .ClickHouse && nullable && !key { "Nullable($name)" } else { name }
+}
+
 /// How the loader has to read the values. ClickHouse keeps bytes as text, and only the first database says which they are.
 pub fn read_as(from: bloodql.db.Kind, type_: str, to: bloodql.db.Kind, kind: str) -> str {
     if to == .ClickHouse && from != .ClickHouse && holds(from, type_) == .Bytes && holds(to, kind) == .Text(0) { "bytea" } else { kind.clone() }
 }
 
+priv fn convex_as(c: Copy, g: bloodql.intake.Goes) -> str {
+    // ClickHouse keeps bytes as text.
+    if c.ends.to == .ClickHouse && std.text.starts_with(c.fields[g.from].kind, "bytes") && holds(.ClickHouse, g.kind) == .Text(0) { "bytea" } else { g.kind.clone() }
+}
+
 /// The columns that tell rows apart. ClickHouse only sorts by its key and can hold the same one twice.
-pub fn keys(from: bloodql.db.Kind, to: bloodql.db.Kind, fields: [bloodql.catalog.Field]) -> Vec<u64> {
+pub fn keys(e: Ends, fields: [bloodql.catalog.Field]) -> Vec<u64> {
     let out: Vec<u64> = []
-    if from == .ClickHouse && to != .ClickHouse { return out }
+    // Convex gives every document an id of its own.
+    if e.from == .ClickHouse && e.to != .ClickHouse || e.to_side == .Convex { return out }
     for i in 0..fields.len { if fields[i].primary { out.push(i) } }
     out
 }
@@ -236,24 +298,43 @@ pub fn keys(from: bloodql.db.Kind, to: bloodql.db.Kind, fields: [bloodql.catalog
 /// The table as something that is read, so that the sheet and the loader treat it like a file.
 pub fn look(name: str, fields: [bloodql.catalog.Field], rows: Option<u64>) -> bloodql.intake.Look {
     let out = bloodql.intake.Look { how: bloodql.intake.How { path: name.clone(), form: 3 }, rows: rows ?? 0, all: true }
-    for f in fields { out.columns.push(bloodql.intake.Found { name: f.name.clone(), word: "text", sample: f.kind.clone() }) }
+    for f in fields { out.columns.push(bloodql.intake.Found { name: if f.called == "" { f.name.clone() } else { f.called.clone() }, word: "text", sample: f.kind.clone() }) }
     out
 }
 
+/// Says what each column becomes in Convex, where the table has no columns of its own. `old` are the fields of one that is there.
+pub fn into_convex(mut l: bloodql.intake.Look, e: Ends, fields: [bloodql.catalog.Field], old: [bloodql.catalog.Field]) {
+    l.convex = e.to_side == .Convex
+    if !l.convex { return }
+    l.strict = false
+    for f in old { if std.text.contains(f.store, "strict") { l.strict = true } }
+    for i in 0..l.columns.len() { if i < fields.len { l.columns[i].kind = fits(e, fields[i].kind, false, true, false) } }
+}
+
 /// A new table with the same columns.
-pub fn new_goes(from: bloodql.db.Kind, to: bloodql.db.Kind, fields: [bloodql.catalog.Field], here: bool) -> Vec<bloodql.intake.Goes> {
-    let key = keys(from, to, fields)
+pub fn new_goes(e: Ends, fields: [bloodql.catalog.Field], here: bool) -> Vec<bloodql.intake.Goes> {
+    if e.to_side == .Convex {
+        let l = look("", fields, .None)
+        into_convex(mut l, e, fields, [])
+        return bloodql.intake.new_goes(e.to, l)
+    }
+    let key = keys(e, fields)
     let out: Vec<bloodql.intake.Goes> = []
     for i in 0..fields.len {
         let f: view bloodql.catalog.Field = fields[i]
         let is_key = std.Vec.contains(key, i)
-        out.push(bloodql.intake.Goes { from: i, name: f.name.clone(), kind: kind_in(from, f.kind, to, is_key, f.nullable, here), needs: !f.nullable || is_key })
+        let made = e.from_side == .Convex && f.name == "_creationTime"
+        // Without a schema the next document can lack any field.
+        let needs = is_key || !f.nullable && (e.from_side != .Convex || made || std.text.contains(f.store, "strict"))
+        let kind = if made { named_for(.Moment, e.to, false, false) } else { fits(e, f.kind, is_key, !needs, here) }
+        out.push(bloodql.intake.Goes { from: i, name: if f.called != "" && (e.to == .Postgres || e.to == .ClickHouse) { f.called.clone() } else { f.name.clone() }, kind: move kind, needs })
     }
     out
 }
 
 /// Makes the new table. Defaults, links and indexes stay where they are, since they often mean something only there.
-pub fn create(to: bloodql.db.Kind, table: bloodql.intake.Table, goes: [bloodql.intake.Goes], keys: [u64]) -> str {
+pub fn create(to: bloodql.db.Kind, table: bloodql.intake.Table, goes: [bloodql.intake.Goes], keys: [u64], side: bloodql.catalog.Side = .Own) -> str {
+    if side == .Convex { return "create table ${bloodql.intake.path(to, table)}" }
     let out = "create table ${bloodql.intake.path(to, table)} (\n"
     let by: Vec<str> = []
     let first = true
@@ -276,18 +357,24 @@ pub fn create(to: bloodql.db.Kind, table: bloodql.intake.Table, goes: [bloodql.i
 }
 
 /// What is asked of the first database.
-pub fn select(from: bloodql.db.Kind, table: bloodql.intake.Table, columns: [str]) -> str {
+priv fn asked(c: Copy) -> str {
     let names: Vec<str> = []
-    for c in columns { names.push(bloodql.catalog.name_in(from, c)) }
-    "select ${joined(names)} from ${bloodql.intake.path(from, table)}"
+    for g in c.goes {
+        if !g.on { continue }
+        let f: view bloodql.catalog.Field = c.fields[g.from]
+        let name = bloodql.catalog.name_in(c.ends.from, f.name)
+        // Convex keeps a time as a number, and no other database reads one as a date.
+        let time = if c.ends.from_side == .Convex && c.ends.to_side != .Convex && std.text.starts_with(f.kind, "number") { holds(c.ends.to, if c.ends.to == .ClickHouse { bare(g.kind) } else { g.kind.clone() }) } else { Holds.Other }
+        names.push(match time { .Stamp | .Moment => "moment($name) as $name", .Day => "substr(moment($name), 1, 10) as $name", _ => name.clone() })
+    }
+    "select ${joined(names)} from ${bloodql.intake.path(c.ends.from, c.source)}"
 }
 
 /// One copy, with everything it needs.
 pub struct Copy {
-    pub from: bloodql.db.Kind
+    pub ends: Ends
     pub source: bloodql.intake.Table
     pub fields: Vec<bloodql.catalog.Field>
-    pub to: bloodql.db.Kind
     pub table: bloodql.intake.Table
     pub goes: Vec<bloodql.intake.Goes>
     pub keys: Vec<u64> = []
@@ -320,6 +407,8 @@ pub fn start(reads: u64, read_ticket: u64, writes: u64, write_ticket: u64, c: Co
 priv fn both(reads: u64, read_ticket: u64, writes: u64, write_ticket: u64, c: Copy, folder: str, move same: Vec<Option<str>>) -> bool needs { bloodql.db.Engines } {
     // Where nothing can be taken back out of a table that is there already, every value is tried first.
     let twice = c.one_file || c.lasting && !c.new && !c.skip
+    // The same where the values say what a field becomes.
+    for g in c.goes { if g.on && g.kind == bloodql.intake.NUMBER_OR_INT64 { twice = true } }
     let id = bloodql.db.Engines.cross(if twice { 1 } else { 0 }, folder)
     if id == 0 { return false }
     let names: Vec<str> = []
@@ -327,20 +416,23 @@ priv fn both(reads: u64, read_ticket: u64, writes: u64, write_ticket: u64, c: Co
     for g in c.goes {
         if !g.on { continue }
         values.push(.Some("${names.len()}"))
-        values.push(.Some(bloodql.catalog.name_in(c.to, g.name)))
+        values.push(.Some(bloodql.catalog.name_in(c.ends.to, g.name)))
         values.push(.Some(g.name.clone()))
-        values.push(.Some(read_as(c.from, c.fields[g.from].kind, c.to, g.kind)))
-        values.push(.Some("0"))
+        values.push(.Some(if c.ends.from_side == .Convex || c.ends.to_side == .Convex { convex_as(c, g) } else { read_as(c.ends.from, c.fields[g.from].kind, c.ends.to, g.kind) }))
+        // JSON that comes out of JSON says itself what is a text.
+        let said = match if c.ends.from_side == .Convex { holds_convex(c.fields[g.from].kind) } else { holds(c.ends.from, c.fields[g.from].kind) } { .Json => c.ends.from != .ClickHouse, _ => false }
+        values.push(.Some(if said { "9" } else { "0" }))
         values.push(.Some(if g.needs { "1" } else { "0" }))
         names.push(c.fields[g.from].name.clone())
     }
-    let to = bloodql.intake.path(c.to, c.table)
+    let to = bloodql.intake.path(c.ends.to, c.table)
+    let exact = c.ends.from_side == .Convex && c.ends.to_side == .Convex
     let path = "cross:$id"
-    let file: Vec<Option<str>> = [.Some("3"), .Some("0"), .Some("0"), .Some("0"), .Some("0"), .Some(""), .Some(if c.skip { "1" } else { "0" })]
+    let file: Vec<Option<str>> = [.Some("3"), .Some("0"), .Some(if exact { "2" } else { "0" }), .Some("0"), .Some("0"), .Some(""), .Some(if c.skip { "1" } else { "0" })]
     for one in names { file.push(.Some(one.clone())) }
-    let ok = bloodql.db.run_to(reads, read_ticket, bloodql.db.Statement.of(select(c.from, c.source, names)), path, bloodql.db.Look { form: .Lines, kind: c.from })
+    let ok = bloodql.db.run_to(reads, read_ticket, bloodql.db.Statement.of(asked(c)), path, bloodql.db.Look { form: .Lines, kind: c.ends.from, exact })
     ok = ok && bloodql.db.load(writes, write_ticket, [
-        bloodql.db.Statement.of(if !c.new { "" } else if c.make != "" { c.make } else { create(c.to, c.table, c.goes, c.keys) })
+        bloodql.db.Statement.of(if !c.new { "" } else if c.make != "" { c.make } else { create(c.ends.to, c.table, c.goes, c.keys, c.ends.to_side) })
         bloodql.db.Statement { sql: if c.new { "drop table if exists $to" } else { "" }, values: move same }
         bloodql.db.Statement { sql: move to, values: move values }
         bloodql.db.Statement { sql: move path, values: move file }
@@ -433,13 +525,64 @@ test "CROSS-02 a copied table keeps its keys, and ClickHouse gives none away" {
         bloodql.catalog.Field { name: "Nr", kind: "bigint", nullable: false, primary: true, link: "" }
         bloodql.catalog.Field { name: "note", kind: "text", nullable: true, primary: false, link: "" }
     ]
-    let goes = new_goes(.Postgres, .ClickHouse, fields, false)
-    assert create(.ClickHouse, bloodql.intake.Table { name: "visits" }, goes, keys(.Postgres, .ClickHouse, fields)) == "create table `visits` (\n    `clinic` Int32,\n    `Nr` Int64,\n    `note` Nullable(String)\n) engine = MergeTree order by (`clinic`, `Nr`)"
-    let same = new_goes(.Postgres, .MySql, fields, false)
-    assert create(.MySql, bloodql.intake.Table { name: "visits" }, same, keys(.Postgres, .MySql, fields)) == "create table `visits` (\n    `clinic` int not null,\n    `Nr` bigint not null,\n    `note` longtext,\n    primary key (`clinic`, `Nr`)\n)"
-    assert keys(.ClickHouse, .Postgres, fields).len() == 0
-    assert keys(.ClickHouse, .ClickHouse, fields).len() == 2
-    assert select(.Postgres, bloodql.intake.Table { schema: "public", name: "visits" }, ["Nr", "note"]) == "select \"Nr\", \"note\" from \"public\".\"visits\""
+    let goes = new_goes(Ends { from: .Postgres, to: .ClickHouse }, fields, false)
+    assert create(.ClickHouse, bloodql.intake.Table { name: "visits" }, goes, keys(Ends { from: .Postgres, to: .ClickHouse }, fields)) == "create table `visits` (\n    `clinic` Int32,\n    `Nr` Int64,\n    `note` Nullable(String)\n) engine = MergeTree order by (`clinic`, `Nr`)"
+    let same = new_goes(Ends { from: .Postgres, to: .MySql }, fields, false)
+    assert create(.MySql, bloodql.intake.Table { name: "visits" }, same, keys(Ends { from: .Postgres, to: .MySql }, fields)) == "create table `visits` (\n    `clinic` int not null,\n    `Nr` bigint not null,\n    `note` longtext,\n    primary key (`clinic`, `Nr`)\n)"
+    assert keys(Ends { from: .ClickHouse, to: .Postgres }, fields).len() == 0
+    assert keys(Ends { from: .ClickHouse, to: .ClickHouse }, fields).len() == 2
+    let some: Vec<bloodql.intake.Goes> = [bloodql.intake.Goes { from: 1, name: "nr", kind: "bigint" }, bloodql.intake.Goes { from: 0, on: false, name: "", kind: "" }, bloodql.intake.Goes { from: 2, name: "note", kind: "text" }]
+    let copy = Copy { ends: Ends { from: .Postgres, to: .MySql }, source: bloodql.intake.Table { schema: "public", name: "visits" }, fields: fields.to_vec(), table: bloodql.intake.Table { name: "visits" }, goes: some, new: true }
+    assert asked(copy) == "select \"Nr\", \"note\" from \"public\".\"visits\""
     assert read_as(.Postgres, "bytea", .ClickHouse, "Nullable(String)") == "bytea"
     assert read_as(.Postgres, "text", .ClickHouse, "String") == "String"
+}
+
+priv fn a_field(name: str, kind: str, nullable: bool, primary: bool) -> bloodql.catalog.Field { bloodql.catalog.Field { name: name.clone(), kind: kind.clone(), nullable, primary, link: "" } }
+
+test "CONVEX-25 a table on its way into Convex and out of it keeps what its columns hold" {
+    let into = Ends { from: .Postgres, to: .Sqlite, to_side: .Convex }
+    let cases: Vec<(str, str)> = [
+        ("bigint", "int64"), ("integer", "number"), ("numeric(12,2)", "number"), ("numeric(20,4)", "string"), ("numeric", "string"), ("real", "number")
+        ("timestamp with time zone", "number"), ("timestamp without time zone", "number"), ("date", "string"), ("time without time zone", "string"), ("text", "string")
+        ("uuid", "string"), ("bytea", "bytes"), ("jsonb", "any"), ("boolean", "boolean"), ("integer[]", "array"), ("interval", "string")
+    ]
+    for (type_, want) in cases { assert fits(into, type_, false, true, false) == want }
+    // SQLite calls every whole number the same, so only the values can tell whether a number holds them.
+    assert fits(Ends { from: .Sqlite, to: .Sqlite, to_side: .Convex }, "integer", false, true, false) == bloodql.intake.NUMBER_OR_INT64
+    let rows = [a_field("id", "bigint", false, true), a_field("_note", "text", true, false), a_field("made", "timestamptz", false, false)]
+    let goes = new_goes(into, rows, false)
+    // Names with a line in front are for Convex itself, and no field has to be there.
+    assert goes[0].kind == "int64" && goes[1].name == "note" && goes[2].kind == "number" && !goes[0].needs && !goes[2].needs
+    assert keys(into, rows).len() == 0
+    assert create(.Sqlite, bloodql.intake.Table { name: "visits" }, goes, [], .Convex) == "create table \"visits\""
+
+    let docs: Vec<bloodql.catalog.Field> = [a_field("_id", "id", false, true), a_field("_creationTime", "number", false, false), a_field("name", "string", false, false), a_field("big", "int64 | null", true, false), a_field("mixed", "string | number", true, false), a_field("tags", "array", true, false), a_field("raw", "bytes", true, false), a_field("seen", "number", true, false)]
+    let out: Vec<(bloodql.db.Kind, str, str, str, str, str)> = [
+        (.Postgres, "varchar(64)", "timestamptz", "text", "bigint", "jsonb")
+        (.MySql, "varchar(64)", "datetime(6)", "longtext", "bigint", "json")
+        (.ClickHouse, "String", "DateTime64(6, 'UTC')", "Nullable(String)", "Nullable(Int64)", "Nullable(String)")
+        (.Sqlite, "text", "datetime", "text", "integer", "text")
+        (.SqlServer, "nvarchar(64)", "datetimeoffset(7)", "nvarchar(max)", "bigint", "nvarchar(max)")
+    ]
+    for (to, id, made, name, big, mixed) in out {
+        let e = Ends { from: .Sqlite, to, from_side: .Convex }
+        let g = new_goes(e, docs, false)
+        assert g[0].kind == id && g[1].kind == made && g[2].kind == name && g[3].kind == big && g[4].kind == mixed && g[5].kind == mixed
+        // Without a schema the next document may lack any field, but never these two.
+        assert g[0].needs && g[1].needs && !g[2].needs
+        let copy = Copy { ends: e, source: bloodql.intake.Table { name: "people" }, fields: docs.clone(), table: bloodql.intake.Table { name: "people" }, goes: g, keys: keys(e, docs), new: true }
+        assert std.text.starts_with(asked(copy), "select _id, moment(_creationTime) as _creationTime, name, ") || std.text.contains(asked(copy), "moment(\"_creationTime\") as \"_creationTime\"")
+        assert !std.text.contains(asked(copy), "moment(seen)")
+    }
+    // Convex tells `Name` from `name`, and so do two of the others.
+    let twins = [a_field("Name", "string", true, false), bloodql.catalog.Field { called: "name", ..a_field("name_2", "string", true, false) }]
+    for (to, name) in [(bloodql.db.Kind.Postgres, "name"), (.ClickHouse, "name"), (.MySql, "name_2"), (.Sqlite, "name_2"), (.SqlServer, "name_2")] {
+        assert new_goes(Ends { from: .Sqlite, to, from_side: .Convex }, twins, false)[1].name == name
+    }
+    assert new_goes(Ends { from: .Sqlite, to: .Sqlite, from_side: .Convex, to_side: .Convex }, twins, false)[1].name == "name"
+    // From one Convex into another one nothing is put into other words.
+    let same = Ends { from: .Sqlite, to: .Sqlite, from_side: .Convex, to_side: .Convex }
+    let g = new_goes(same, docs, false)
+    assert !g[0].on && !g[1].on && g[2].on && g[4].kind == bloodql.intake.AS_IT_IS && !same.alike()
 }

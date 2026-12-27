@@ -5,6 +5,8 @@
 enum { FORM_SCRIPT = FORM_SQL };
 // Date orders, as they are found in a file. The usual one is year, month, day.
 enum { ORDER_YEAR, ORDER_DAY, ORDER_MONTH };
+// For JSON in the same place, that a text is one, also when it looks like a list or an object.
+enum { TEXT_IS_TEXT = 9 };
 // How the letters of a text file are stored.
 enum { CODE_UTF8, CODE_WINDOWS, CODE_WIDE_LITTLE, CODE_WIDE_BIG };
 
@@ -15,6 +17,8 @@ struct Source {
     // For a CSV, the letter between values, whether the first line has no names, and whether numbers have a comma for a point.
     char apart;
     bool bare, comma;
+    // The rows come from one Convex into another one, so every value says itself what it is.
+    bool exact;
     int code;
     // Which sheet of a workbook, and the names of all of them, one on each line.
     char *sheet, *sheets;

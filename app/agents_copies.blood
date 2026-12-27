@@ -38,10 +38,9 @@ priv fn copy_tables(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     }
     if names.len() == 0 { fail No { why: "There are no tables in ${if schema == "" { from.name } else { schema }}." } }
     let all = std.text.lower(text_of(args, "everything")) == "yes"
-    if all && from.kind != to.kind { fail No { why: "Views and functions only go between databases of one kind. Leave out everything, and copy the tables." } }
-    let r = bloodql.moving.begin(from.kind, to.kind, has, there, schema, place, names, all)
-    r.from_side = from.side()
-    r.to_side = to.side()
+    let ends = bloodql.crossing.between(from, to)
+    if all && !ends.alike() { fail No { why: "Views and functions only go between databases of one kind. Leave out everything, and copy the tables." } }
+    let r = bloodql.moving.begin(ends, has, there, schema, place, names, all)
     r.lasting = to.lasting()
     r.one_file = from.same_file(to)
     for a in r.asks.clone() {
@@ -60,7 +59,7 @@ priv fn copy_tables(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     for c in plan.copies {
         let rows: Option<u64> = .None
         for t in r.tables { if t.name == c.source.name { rows = t.rows } }
-        shown.push("\n${c.source.name}${if rows is .Some(n) { ", about ${bloodql.rows_text(n)}" } else { "" }}${if c.new { "" } else { ". It is there already, and rows with the same key are ${match c.same.there { .Refuse => "refused", .Stay => "left alone", .Change => "updated" }}" }}")
+        shown.push("\n${c.source.name}${if rows is .Some(n) { ", about ${bloodql.rows_text(n)}" } else { "" }}${if c.new { "" } else if to.kind == .ClickHouse || to.is_convex() { ". It is there already, and these rows are added to the ones in it, also those that are the same" } else { ". It is there already, and rows with the same key are ${match c.same.there { .Refuse => "refused", .Stay => "left alone", .Change => "updated" }}" }}")
     }
     for one in plan.loose { shown.push("\n\n$one, so that link stays behind.") }
     if plan.left.len() > 0 { shown.push("\n\nWhat stays behind is ${std.text.join(plan.left, ", and ")}.") }
@@ -76,6 +75,8 @@ priv fn copy_tables(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     let micros = 0u64
     let done_tables = 0u64
     let wrong = ""
+    let skipped: Vec<str> = []
+    let misfits: Vec<str> = []
     let reads = from.open("")
     let writes = to.open("")
     for c in plan.copies {
@@ -84,7 +85,9 @@ priv fn copy_tables(mut s: Server, args: std.json.Value) -> str needs { bloodql.
         let done = bloodql.db.wait_for(writes, s.ticket, LONG_PATIENCE)
         if done.status != .Ok { bloodql.db.Engines.cancel(reads, s.ticket - 1) }
         micros += done.micros
-        if done.status != .Ok { wrong = "${c.source.name} did not go in. ${if done.status == .Stopped { "It took longer than ten minutes." } else { done.failure.message }}${misfits_told(done, bloodql.intake.How { path: "", form: 7 })}" }
+        // A table whose rows do not fit stays out, and the others have nothing to do with it.
+        if done.status == .Error && done.failure.code == "rows" { skipped.push(c.table.name.clone()); misfits.push("${c.source.name} did not go in. ${done.failure.message}${misfits_told(done, bloodql.intake.How { path: "", form: 7 })}") }
+        else if done.status != .Ok { wrong = "${c.source.name} did not go in. ${if done.status == .Stopped { "It took longer than ten minutes." } else { done.failure.message }}${misfits_told(done, bloodql.intake.How { path: "", form: 7 })}" }
         else { rows += done.affected; left += done.written; done_tables += 1; noted(mut s, to, "-- copied ${full_name(schema, c.source.name)} from ${from.name} into ${full_name(place, c.table.name)}", done.micros, done.affected, true, done.affected > 0) }
         bloodql.db.Engines.free(done.handle)
         if wrong != "" { break }
@@ -92,11 +95,12 @@ priv fn copy_tables(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     bloodql.db.Engines.close(reads)
     bloodql.db.Engines.close(writes)
     let failed: Vec<str> = []
-    if wrong == "" { for one in plan.after { let said = does(mut s, session, one.sql); if said != "" && !bloodql.moving.is_there(one, said) { failed.push("${one.about}, because ${if one.why != "" { one.why } else { said }}") } } }
+    if wrong == "" { for one in plan.after { if !one.stands(skipped) { continue }; let said = does(mut s, session, one.sql); if said != "" && !bloodql.moving.is_there(one, said) { failed.push("${one.about}, because ${if one.why != "" { one.why } else { said }}") } } }
     bloodql.db.Engines.close(session)
     if done_tables > 0 { took_out(s, from, "copied ${bloodql.how_many(done_tables, "table", "tables")} into ${to.name}", "-- ${std.text.join(names, ", ")}") }
     if wrong != "" { fail No { why: "$wrong\n${if done_tables == 0 { "Nothing was copied." } else { "${bloodql.how_many(done_tables, "table is", "tables are")} in, without indexes and links." }}" } }
-    "Done. ${bloodql.how_many(done_tables, "table", "tables")} with ${bloodql.rows_text(rows)} went into ${to.name}${if left > 0 { ", and ${bloodql.data.grouped(left)} rows did not fit" } else { "" }}.${if failed.len() > 0 { "\n\nThis could not be added.\n${std.text.join(failed, "\n")}" } else { "" }}"
+    if done_tables == 0 && misfits.len() > 0 { fail No { why: "${std.text.join(misfits, "\n\n")}\nNothing was copied." } }
+    "${if misfits.len() == 0 { "Done. " } else { "Not everything went in. " }}${bloodql.how_many(done_tables, "table", "tables")} with ${bloodql.rows_text(rows)} went into ${to.name}${if left > 0 { ", and ${bloodql.data.grouped(left)} rows did not fit" } else { "" }}.${if misfits.len() > 0 { "\n\n${std.text.join(misfits, "\n\n")}" } else { "" }}${if failed.len() > 0 { "\n\nThis could not be added.\n${std.text.join(failed, "\n")}" } else { "" }}${if plan.left.len() > 0 { "\n\nWhat stays behind is ${std.text.join(plan.left, ", and ")}." } else { "" }}"
 }
 
 priv fn old_of(r: bloodql.moving.Reading, name: str) -> Vec<bloodql.catalog.Field> { for i in 0..r.tables.len() { if r.there[i] is .Some(o) { if o.name == name { return r.old[i].clone() } } }; [] }

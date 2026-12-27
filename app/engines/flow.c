@@ -534,8 +534,18 @@ static bool json_row(Flow *f, const Result *r) {
         if (f->cells[i].is == IT_IS_ABSENT) continue;
         if (first && i) { buf_say(&f->out, "{"); buf_add(&f->out, j->keys[i].data + 2, j->keys[i].len - 2); } else buf_add(&f->out, j->keys[i].data, j->keys[i].len);
         first = false;
-        // Another database would not know the ways of Convex.
-        if (f->cells[i].is && !f->cells[i].null && (!is_cross(f->path) || f->exact)) document_cell(&f->out, &f->cells[i]);
+        const Cell *c = &f->cells[i];
+        bool cross = is_cross(f->path);
+        if (cross && f->exact && c->is == IT_IS_DIGITS && !c->null) {
+            // From Convex into Convex an int64 stays one.
+            Cell whole = *c;
+            whole.is = IT_IS_WHOLE;
+            document_cell(&f->out, &whole);
+        } else if (c->is && !c->null && (!cross || f->exact)) document_cell(&f->out, c);
+        else if (c->is && !c->null && c->is != IT_IS_TEXT && c->is != IT_IS_BYTES && (c->is == IT_IS_JSON || c->is == IT_IS_TRUTH || plain_number(c->data, c->len))) {
+            // Another database would not know the ways of Convex, but what is a number, a list or a text stays one.
+            for (size_t k = 0; k < c->len; k++) buf_add(&f->out, c->data[k] == '\n' || c->data[k] == '\r' ? " " : c->data + k, 1);
+        } else if (c->is && !c->null) json_text(&f->out, c->data, c->len);
         else json_cell(&f->out, &f->cells[i], f->kinds[i], f->types[i]);
     }
     if (first) buf_say(&f->out, "{");

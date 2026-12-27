@@ -226,8 +226,55 @@ static void take_page(Table *t, Json value) {
     for (uint32_t i = 0; i < t->count && i < 1024; i++) if (seen[i] < all && *t->fields[i].name != '_') t->fields[i].optional = true;
 }
 
+// What the documents of one deployment showed to any session is good for the next ones as well, since a field that few of
+// them have takes a long look to find.
+static struct { char *place; News news; } *shared;
+static uint32_t shared_count;
+static pthread_mutex_t sharing = PTHREAD_MUTEX_INITIALIZER;
+enum { MOST_SHARED = 20000 };
+
+static void place_of(const Convex *c, char *out, size_t room) { snprintf(out, room, "%s:%s", c->service.address.host, c->service.address.port); }
+
+static void share(Convex *c, const char *table, const char *name, size_t len, uint32_t holds) {
+    char place[600];
+    place_of(c, place, sizeof place);
+    pthread_mutex_lock(&sharing);
+    uint32_t i = 0;
+    while (i < shared_count && (strcmp(shared[i].news.table, table) || strncmp(shared[i].news.name, name, len) || shared[i].news.name[len] || strcmp(shared[i].place, place))) i++;
+    if (i < shared_count) shared[i].news.holds |= holds;
+    else if (i < MOST_SHARED) {
+        shared = more(shared, shared_count, sizeof *shared);
+        shared[shared_count].place = copy_text(place);
+        shared[shared_count++].news = (News){ copy_text(table), copy_bytes((const uint8_t *)name, len), holds, false };
+    }
+    pthread_mutex_unlock(&sharing);
+}
+
+void convex_unlearn(Convex *c, const char *table) {
+    char place[600];
+    place_of(c, place, sizeof place);
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < c->news_count; i++) {
+        if (strcmp(c->news[i].table, table)) { c->news[n++] = c->news[i]; continue; }
+        free(c->news[i].table);
+        free(c->news[i].name);
+    }
+    c->news_count = n;
+    pthread_mutex_lock(&sharing);
+    n = 0;
+    for (uint32_t i = 0; i < shared_count; i++) {
+        if (strcmp(shared[i].news.table, table) || strcmp(shared[i].place, place)) { shared[n++] = shared[i]; continue; }
+        free(shared[i].place);
+        free(shared[i].news.table);
+        free(shared[i].news.name);
+    }
+    shared_count = n;
+    pthread_mutex_unlock(&sharing);
+}
+
 void convex_news(Convex *c, const Table *t, const char *name, size_t len, uint32_t holds) {
     c->grown = true;
+    if (holds) share(c, t->as, name, len, holds);
     for (uint32_t i = 0; i < c->news_count; i++) {
         News *n = &c->news[i];
         if (strcmp(n->table, t->as) || strncmp(n->name, name, len) || n->name[len]) continue;
@@ -240,17 +287,23 @@ void convex_news(Convex *c, const Table *t, const char *name, size_t len, uint32
     c->news[c->news_count++] = (News){ copy_text(t->as), copy_bytes((const uint8_t *)name, len), holds, false };
 }
 
+static void take_one(Convex *c, const News *n) {
+    Table *t = convex_table(c, n->table);
+    // Another table may have the name of one that was dropped, and nothing of an empty one is known.
+    if (!t || t->checked || (!t->rows && !n->wished)) return;
+    uint32_t had = t->count;
+    Field *f = add_field(t, n->name, strlen(n->name));
+    f->holds |= n->holds;
+    if (t->count > had) f->optional = true;
+}
+
 static void take_news(Convex *c) {
-    for (uint32_t i = 0; i < c->news_count; i++) {
-        const News *n = &c->news[i];
-        Table *t = convex_table(c, n->table);
-        // Another table may have the name of one that was dropped, and nothing of an empty one is known.
-        if (!t || t->checked || (!t->rows && !n->wished)) continue;
-        uint32_t had = t->count;
-        Field *f = add_field(t, n->name, strlen(n->name));
-        f->holds |= n->holds;
-        if (t->count > had) f->optional = true;
-    }
+    char place[600];
+    for (uint32_t i = 0; i < c->news_count; i++) take_one(c, &c->news[i]);
+    place_of(c, place, sizeof place);
+    pthread_mutex_lock(&sharing);
+    for (uint32_t i = 0; i < shared_count; i++) if (!strcmp(shared[i].place, place)) take_one(c, &shared[i].news);
+    pthread_mutex_unlock(&sharing);
 }
 
 #ifdef __APPLE__
@@ -409,7 +462,7 @@ static void describe(Convex *c, Table *t, Buf *out) {
 
 static bool build(Convex *c, Result *r) {
     Buf all = { 0 };
-    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
+    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE VIEW _convex_every_field AS SELECT rowid AS place, * FROM _convex_fields;\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
     for (uint32_t i = 0; i < c->count; i++) describe(c, c->tables[i], &all);
     buf_say(&all, "COMMIT;");
     buf_add(&all, "", 1);

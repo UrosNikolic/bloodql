@@ -107,10 +107,15 @@ static double real_of(Json v, Marked m) {
         memcpy(&d, &bits, 8);
         return d;
     }
-    char text[64];
+    // Other databases write a number out in full, and 1e300 has 301 digits.
+    char text[64], *all = text;
     size_t n = (size_t)(v.end - v.p);
-    snprintf(text, sizeof text, "%.*s", (int)(n < 63 ? n : 63), v.p);
-    return strtod(text, NULL);
+    if (n >= sizeof text && !(all = malloc(n + 1))) abort();
+    memcpy(all, v.p, n);
+    all[n] = 0;
+    double d = strtod(all, NULL);
+    if (all != text) free(all);
+    return d;
 }
 
 uint32_t convex_kind(Json v) {

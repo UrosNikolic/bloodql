@@ -255,7 +255,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
     const char *p = c ? c->data : "";
     size_t n = c ? c->len : 0;
     bool null = !c || c->null;
-    if (!null && !text && t->kind != KIND_BYTES) {
+    if (!null && !text && t->kind != KIND_BYTES && !(t->kind == KIND_JSON && json && !c->raw && t->order == TEXT_IS_TEXT)) {
         while (n && (*p == ' ' || *p == '\t')) { p++; n--; }
         while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
         null = n == 0;
@@ -373,7 +373,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
         }
         case KIND_JSON:
             if (json && c->raw) { put(l, at, AS_TEXT, p, n); return NULL; }
-            if (is_json(p, n) && (!json || *p == '{' || *p == '[')) { put(l, at, AS_TEXT, p, n); return NULL; }
+            if (is_json(p, n) && (!json || ((*p == '{' || *p == '[') && t->order != TEXT_IS_TEXT))) { put(l, at, AS_TEXT, p, n); return NULL; }
             if (!json) return "This is not JSON.";
             l->space.len = 0;
             json_text(&l->space, c->data, c->len);
@@ -701,6 +701,7 @@ Source *source_from(const Statement *st) {
     s->form = number(st->values[0]);
     s->apart = (char)number(st->values[1]);
     s->bare = number(st->values[2]) == 1;
+    s->exact = number(st->values[2]) == 2;
     s->comma = number(st->values[3]) == 1;
     s->code = (int)number(st->values[4]);
     s->sheet = copy_text(st->values[5]);
@@ -823,10 +824,15 @@ static bool load_once(Session *s, Request *q, Result *r) {
     }
     // Earlier batches cannot be taken back, so every value is tried before the first one goes in.
     bool fine = !l->way->know || l->way->know(s, l, r);
-    if (fine && !l->skip && lasting(l)) {
+    if (fine && ((!l->skip && lasting(l)) || l->ahead)) {
         l->trying = true;
-        fine = read_all(l) && !l->bad_rows && !s->cancelled;
+        fine = read_all(l) && (l->skip || !l->bad_rows) && !s->cancelled;
         l->trying = false;
+        // The rows that stay out are found and told once more.
+        if (l->skip) {
+            for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); }
+            l->bads = l->bad_rows = 0;
+        }
     }
     if (fine && l->way->begin(s, l, r)) {
         bool read = read_all(l);

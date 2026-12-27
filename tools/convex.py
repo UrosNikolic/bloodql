@@ -26,7 +26,7 @@ import convex_lab
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(os.path.dirname(HERE), "app")
 CHECKS = os.path.join(HERE, "convex_checks")
-OURS = {"customers", "orders", "products", "everything", "events", "loose", "bql_check", "bql_pace", "bql_made"}
+OURS = {"customers", "orders", "products", "everything", "events", "loose", "bql_check", "bql_pace", "bql_made", "bql_shops", "bql_sales"}
 
 # Each has a name, the scenarios it stands for, and what comes after its name. The first ones only read the tables, so
 # they go side by side. The next ones write to tables that the others look at, so they go one after the other.
@@ -49,6 +49,7 @@ WRITES = [
     ("stops", "CONVEX-22", []),
     ("saved", "CONVEX-23", []),
     ("busy", "CONVEX-24", []),
+    ("cross", "CONVEX-25", []),
 ]
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.
 APART = [("transfer", "CONVEX-19", [])]

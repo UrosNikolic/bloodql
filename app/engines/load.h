@@ -81,6 +81,8 @@ struct Load {
     bool skip;
     // Nothing is sent. Every value is only tried.
     bool trying;
+    // Set by `know` when the values decide what a column becomes, so all of them are looked at first.
+    bool ahead;
     // One of the four above, and how many rows were not in the table before.
     int there;
     uint64_t fresh;

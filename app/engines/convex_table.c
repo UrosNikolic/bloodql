@@ -905,7 +905,32 @@ static bool hold(Cursor *u) {
     return true;
 }
 
-bool convex_dig(Convex *c, const char *sql) {
+// Reads documents of a table until there are no more or `most` of them went by, and learns every field on the way.
+static bool walk(Convex *c, Table *t, uint64_t most) {
+    Live own = { .c = c, .t = t };
+    Cursor all = { .base = { &own.base }, .cells = calloc(t->count + 1u, sizeof(Json)), .size = MOST, .limit = UINT64_MAX };
+    if (!all.cells) abort();
+    plan(&all);
+    for (uint64_t k = 0; k < most && next_doc(&all); k++) cells_of(&all);
+    bool ok = !own.base.zErrMsg && !(c->why && c->why->error);
+    cursor_clear(&all);
+    free(all.page.data);
+    free(all.cells);
+    sqlite3_free(own.base.zErrMsg);
+    return ok;
+}
+
+bool convex_read_through(Convex *c, const char *table, Result *r) {
+    Table *t = convex_table(c, table);
+    if (!t || t->checked || t->system || !t->rows) return true;
+    if (c->why) result_drop(c->why);
+    c->why = NULL;
+    c->grown = false;
+    if (!walk(c, t, UINT64_MAX)) return service_fail(r, c->why && c->why->status ? c->why->status : BQL_ERROR, c->why && c->why->code ? c->why->code : "", c->why && c->why->error ? c->why->error : "The table could not be read to its end.");
+    return !c->grown || convex_look(c, r);
+}
+
+bool convex_dig(Convex *c, const char *sql, bool whole) {
     c->grown = false;
     for (uint32_t i = 0; i < c->count; i++) {
         Table *t = c->tables[i];
@@ -913,15 +938,7 @@ bool convex_dig(Convex *c, const char *sql) {
         bool named = false;
         for (const char *p = sql; *p && !named; p++) named = !sqlite3_strnicmp(p, t->as, (int)n);
         if (!named || t->checked || t->system) continue;
-        Live own = { .c = c, .t = t };
-        Cursor all = { .base = { &own.base }, .cells = calloc(t->count + 1u, sizeof(Json)), .size = MOST, .limit = UINT64_MAX };
-        if (!all.cells) abort();
-        plan(&all);
-        for (uint32_t k = 0; k < MOST * 2 && next_doc(&all); k++) cells_of(&all);
-        cursor_clear(&all);
-        free(all.page.data);
-        free(all.cells);
-        sqlite3_free(own.base.zErrMsg);
+        walk(c, t, whole ? UINT64_MAX : MOST * 2);
     }
     return c->grown;
 }
@@ -1117,7 +1134,13 @@ static int live_column(sqlite3_vtab_cursor *v, sqlite3_context *to, int i) {
             return SQLITE_ERROR;
         }
     }
-    convex_show(to, cells_of(u)[i], &t->fields[i]);
+    const Field *f = &t->fields[i];
+    Json value = cells_of(u)[i];
+    if (convex_of(u)->marks && (json_kind(value) == '[' || json_kind(value) == '{')) {
+        Field bare = *f;
+        bare.type = (Json){ 0 };
+        convex_show(to, value, &bare);
+    } else convex_show(to, value, f);
     return SQLITE_OK;
 }
 
@@ -1160,6 +1183,26 @@ static void whole(sqlite3_context *to, int count, sqlite3_value **args) {
     sqlite3_result_subtype(to, LITE_BIG);
 }
 
+// Milliseconds since 1970, which is how Convex keeps a time, as a date that every database reads. Parts of a millisecond stay.
+static void moment(sqlite3_context *to, int count, sqlite3_value **args) {
+    (void)count;
+    int type = sqlite3_value_type(args[0]);
+    if (type != SQLITE_INTEGER && type != SQLITE_FLOAT) { if (type != SQLITE_NULL) sqlite3_result_value(to, args[0]); return; }
+    double ms = sqlite3_value_double(args[0]);
+    // The years 1 to 9999. What lies outside is no time and stays what it was.
+    if (!(ms >= -62135596800000.0 && ms < 253402300800000.0)) { sqlite3_result_value(to, args[0]); return; }
+    int64_t micros = (int64_t)llround(ms * 1000), rest = micros % 1000000;
+    if (rest < 0) rest += 1000000;
+    time_t at = (time_t)((micros - rest) / 1000000);
+    struct tm day;
+    char out[64];
+    gmtime_r(&at, &day);
+    int n = snprintf(out, sizeof out, "%04d-%02d-%02d %02d:%02d:%02d", day.tm_year + 1900, day.tm_mon + 1, day.tm_mday, day.tm_hour, day.tm_min, day.tm_sec);
+    if (rest) n += snprintf(out + n, sizeof out - (size_t)n, rest % 1000 ? ".%06d" : ".%03d", (int)(rest % 1000 ? rest : rest / 1000));
+    snprintf(out + n, sizeof out - (size_t)n, "+00");
+    sqlite3_result_text(to, out, -1, SQLITE_TRANSIENT);
+}
+
 static void unset(sqlite3_context *to, int count, sqlite3_value **args) { sqlite3_result_text(to, convex_missing, -1, SQLITE_STATIC); }
 
 static int live_update(sqlite3_vtab *v, int count, sqlite3_value **args, sqlite3_int64 *id) {
@@ -1183,6 +1226,7 @@ bool convex_live(Convex *c, Result *r) {
         && sqlite3_create_function(c->rows.here, "unset", 0, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, unset, NULL, NULL) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "match", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_SUBTYPE, NULL, convex_matches, NULL, NULL) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "int64", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_RESULT_SUBTYPE, NULL, whole, NULL, NULL) == SQLITE_OK
+        && sqlite3_create_function(c->rows.here, "moment", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, moment, NULL, NULL) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "shown", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_SUBTYPE, NULL, convex_shown, NULL, NULL) == SQLITE_OK;
     for (uint32_t i = 0; ok && i < c->count; i++) {
         char *made = sqlite3_mprintf("CREATE VIRTUAL TABLE \"%w\" USING convex()", c->tables[i]->as);

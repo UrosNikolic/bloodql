@@ -120,6 +120,8 @@ typedef struct Convex {
     int patience;
     // Only reading is allowed right now.
     bool reading;
+    // The rows go into another Convex, so an int64 inside of a list says that it is one, whatever the schema tells here.
+    bool marks;
     // Changes are only tried, so none of them may leave this computer.
     bool trial;
     // Several statements belong together, so nothing may be sent before the last of them.
@@ -222,7 +224,12 @@ void convex_news(Convex *c, const Table *t, const char *name, size_t len, uint32
 bool convex_live(Convex *c, Result *r);
 // Goes through many documents of the tables that this statement names, for fields that nobody has seen yet. True when
 // there were some.
-bool convex_dig(Convex *c, const char *sql);
+// With `whole` every document is looked at, however many there are.
+bool convex_dig(Convex *c, const char *sql, bool whole);
+// Reads a table without a schema to its end, so that every field and every kind of value in it is known.
+bool convex_read_through(Convex *c, const char *table, Result *r);
+// Nothing that was known of the documents of this table counts any more.
+void convex_unlearn(Convex *c, const char *table);
 // Puts a document into a table that is only here.
 void convex_hold(Table *t, Json doc);
 // Sorts with something at hand to compare by, which macOS wants in another order.

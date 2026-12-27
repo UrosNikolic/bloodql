@@ -2,6 +2,7 @@
 #include "convex.h"
 #include "begin.h"
 #include "load.h"
+#include "cross.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -387,6 +388,7 @@ static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
     if (about && c->session->agent && strcasestr(st->sql, "_convex_variables")) return service_fail(r, BQL_ERROR, "hidden", "The values of variables are often keys, so agents never see them. Their names are in _convex_variable_names.");
     if (about && q->hides && strcasestr(st->sql, "_convex_logs")) return service_fail(r, BQL_ERROR, "hidden", "Personal data is hidden here, and functions may write some of it into the logs. Show the data first.");
     if (about && !convex_lists(c, st->sql, r)) return false;
+    if (about && strcasestr(st->sql, "_convex_every_field") && st->values && st->values[0] && !convex_read_through(c, st->values[0], r)) return false;
     if (!about && convex_called(c, q, st, r, &ok)) return ok;
     if (!about && convex_scripted(c, q, st, r, &ok)) return ok;
     if (!about && convex_table_made(c, st->sql, r, &ok)) { if (ok) ok = convex_look(c, r); return ok; }
@@ -407,7 +409,7 @@ static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
         // A field that few documents have is looked for where somebody asks for it by its name.
         if (!ok && !about && !dug && !r->rows && r->error && !strncmp(r->error, "no such column", 14) && sqlite3_get_autocommit(c->rows.here)) {
             dug = true;
-            if (convex_dig(c, st->sql) && convex_look(c, r)) { result_forget(r); continue; }
+            if (convex_dig(c, st->sql, r->flow != NULL) && convex_look(c, r)) { result_forget(r); continue; }
         }
         if (!ok && !about && (c->wished = wish(c, st->sql, r)) && sqlite3_get_autocommit(c->rows.here)) {
             c->wished = false;
@@ -446,6 +448,7 @@ static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
 
 static void convex_run(Session *s, Request *q, Result *r) {
     Convex *c = s->conn;
+    c->marks = r->flow && r->flow->exact && is_cross(r->flow->path);
     bool read = q->flags & BQL_READ_ONLY, trial = q->flags & BQL_TRIAL, whole = !read && (q->flags & (BQL_ALL_OR_NOTHING | BQL_TRIAL));
     if (q->flags & BQL_HAND) {
         service_fail(r, BQL_ERROR, "", "Convex cannot keep a transaction open. Turn off Commit by hand, or run the statements from begin to commit together.");

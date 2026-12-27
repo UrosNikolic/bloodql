@@ -297,6 +297,7 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
         buf_say(&args, "}");
         buf_add(&args, "", 1);
         *ok = convex_send(c, "/api/delete_tables", args.data, false, &reply, r);
+        if (*ok) convex_unlearn(c, t->as);
     }
     if (args.len) c->looked = 0;
     free(name);

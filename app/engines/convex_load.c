@@ -20,6 +20,8 @@ enum { KIND_MIXED = 100 };
 typedef struct {
     // The fields that the values go to, in the order of the targets, with room for those that are new.
     Field *fields;
+    // For fields that hold numbers until one of them is too long for that. Then all of them are an int64.
+    bool *grows;
     // Whether the schema has a word in it, so that everything else is refused.
     bool strict;
     char *table, *component;
@@ -28,8 +30,11 @@ typedef struct {
     uint32_t count;
 } Into;
 
+#define NUMBER_OR_INT64 "number or int64"
+
 static uint32_t kinds_of(const char *word) {
     static const struct { const char *name; uint32_t kinds; } all[] = { { "string", IS_TEXT }, { "number", IS_REAL }, { "int64", IS_WHOLE }, { "boolean", IS_YES }, { "bytes", IS_BYTES },
+        { NUMBER_OR_INT64, IS_REAL },
         { "array", IS_LIST }, { "object", IS_OBJECT } };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (!strcasecmp(all[i].name, word)) return all[i].kinds;
     return IS_ANY;
@@ -63,7 +68,8 @@ static bool convex_load_know(Session *s, Load *l, Result *r) {
     if (!t && !*l->before) { snprintf(why, sizeof why, "There is no table %.200s any more.", name); ok = service_fail(r, BQL_ERROR, "42P01", why); }
     in->strict = t && t->checked;
     in->fields = calloc(l->count + 1, sizeof *in->fields);
-    if (!in->fields) abort();
+    in->grows = calloc(l->count + 1, sizeof *in->grows);
+    if (!in->fields || !in->grows) abort();
     for (uint32_t i = 0; ok && i < l->count; i++) {
         Target *to = &l->targets[i];
         const Field *had = t ? convex_field(t, to->plain, strlen(to->plain)) : NULL;
@@ -77,6 +83,8 @@ static bool convex_load_know(Session *s, Load *l, Result *r) {
         uint32_t only = f->holds & ~(uint32_t)IS_NULL;
         to->kind = only == IS_TEXT ? KIND_TEXT : only == IS_REAL ? KIND_REAL : only == IS_WHOLE ? KIND_WHOLE : only == IS_YES ? KIND_BOOL : only == IS_BYTES ? KIND_BYTES : KIND_MIXED;
         if (in->strict && !only_kind(f->type)) to->kind = KIND_MIXED;
+        in->grows[i] = to->kind == KIND_REAL && !in->strict && !strcasecmp(to->type, NUMBER_OR_INT64);
+        if (in->grows[i]) l->ahead = true;
         to->type = "int64";
         to->bits = 64;
         to->below = true;
@@ -93,6 +101,7 @@ static void convex_load_over(Load *l) {
     if (!in) return;
     for (uint32_t i = 0; i < in->count; i++) if (in->lines[i].session) service_disconnect(l->s, &in->lines[i].service);
     free(in->fields);
+    free(in->grows);
     free(in->table);
     free(in->component);
     free(in);
@@ -125,29 +134,29 @@ static const char *held_against(Load *l, uint32_t at, size_t from, char *why, si
 }
 
 // A date in a field of numbers is one of the kind that Date.now() gives, the milliseconds since 1970.
-static bool as_time(const char *p, size_t n, int order, int64_t *millis) {
+static bool as_time(const char *p, size_t n, int order, int64_t *micros) {
     int kind;
     char day[48];
-    int64_t micros;
     bool zone;
     if (!read_when(p, n, order, &kind, day) && (order == ORDER_YEAR || !read_when(p, n, ORDER_YEAR, &kind, day))) return false;
     if (strlen(day) == 10) memcpy(day + 10, " 00:00:00", 10);
-    if (!read_stamp(day, strlen(day), &micros, &zone)) return false;
-    *millis = micros / 1000 - (micros % 1000 < 0);
-    return true;
+    return read_stamp(day, strlen(day), micros, &zone);
 }
 
 static const char *convex_fit(Load *l, uint32_t at, const Target *t, const Cell *c, bool *mine, char *why, size_t room) {
     const Into *in = l->own;
     const Field *f = &in->fields[at];
-    bool json = (l->src->form == FORM_JSON || l->src->form == FORM_LINES) && !is_cross(l->src->path);
+    // Another database has nulls where a document has no such field, and its values are told apart like those of JSON.
+    bool cross = is_cross(l->src->path), json = (l->src->form == FORM_JSON || l->src->form == FORM_LINES) && (!cross || l->src->exact);
     const char *p = c && c->data ? c->data : "", *no = NULL;
     size_t n = c ? c->len : 0;
+    // In a file nobody can tell an empty value from none. A database can, where its column keeps texts, JSON or bytes.
+    bool as_is = json || t->kind == KIND_TEXT || (cross && (t->kind == KIND_BYTES || (t->kind == KIND_MIXED && t->order == TEXT_IS_TEXT)));
     *mine = true;
     if (!at) buf_say(&l->rows, "{");
-    if (c && !c->null && !json && t->kind != KIND_TEXT) while (n && (*p == ' ' || *p == '\t')) { p++; n--; }
-    if (c && !c->null && !json && t->kind != KIND_TEXT) while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
-    bool null = !c || c->null || (!n && !json && t->kind != KIND_TEXT), said = json && c && c->null && c->raw;
+    if (c && !c->null && !as_is) while (n && (*p == ' ' || *p == '\t')) { p++; n--; }
+    if (c && !c->null && !as_is) while (n && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
+    bool null = !c || c->null || (!n && !as_is), said = json && c && c->null && c->raw;
     if (null) {
         // JSON tells a null from a field that is not there, and so does Convex. A CSV only has empty places.
         if (said && ((f->holds & IS_NULL) || !in->strict)) buf_say(begin_value(l, at), "null");
@@ -158,11 +167,11 @@ static const char *convex_fit(Load *l, uint32_t at, const Target *t, const Cell 
     } else if (t->kind == KIND_MIXED || (json && c->raw)) {
         begin_value(l, at);
         size_t from = l->rows.len;
-        if (!json && !good_letters((const uint8_t *)p, n)) return "These bytes are not text in UTF-8.";
-        if (!convex_read(&l->rows, p, n, json ? c->raw ? 1 : 2 : 0, f, why, room)) return why;
+        if (!json && !good_letters((const uint8_t *)p, n)) return "These bytes are not text in UTF-8. A field of bytes takes them.";
+        if (!convex_read(&l->rows, p, n, json || cross ? c->raw ? 1 : 2 : 0, f, why, room)) return why;
         no = held_against(l, at, from, why, room);
     } else {
-        int64_t millis;
+        int64_t micros;
         if (t->kind == KIND_REAL || t->kind == KIND_WHOLE) {
             // JavaScript would round such a number, and nobody would see it.
             size_t from = *p == '-' || *p == '+', digits = from;
@@ -171,11 +180,15 @@ static const char *convex_fit(Load *l, uint32_t at, const Target *t, const Cell 
                 char whole[48], back[400];
                 snprintf(whole, sizeof whole, "%s%.*s", *p == '-' ? "-" : "", (int)(n - from), p + from);
                 snprintf(back, sizeof back, "%.0f", strtod(whole, NULL));
-                if (strcmp(whole, back)) return "A number of Convex would round this. An int64 or a string does not.";
+                if (strcmp(whole, back) && in->grows[at] && l->trying) {
+                    l->targets[at].kind = KIND_WHOLE;
+                    in->fields[at].holds = IS_WHOLE | (in->fields[at].holds & IS_NULL);
+                } else if (strcmp(whole, back)) return "A number of Convex would round this. An int64 or a string does not.";
             }
-            if (digits < n && n >= 8 && !c->raw && as_time(p, n, t->order, &millis)) {
+            if (digits < n && n >= 8 && !c->raw && as_time(p, n, t->order, &micros)) {
                 begin_value(l, at);
-                if (t->kind == KIND_REAL) convex_real(&l->rows, (double)millis); else convex_whole(&l->rows, millis);
+                // Convex counts the time of a document in parts of a millisecond as well.
+                if (t->kind == KIND_REAL) convex_real(&l->rows, (double)micros / 1000); else convex_whole(&l->rows, micros / 1000 - (micros % 1000 < 0));
                 goto done;
             }
         }

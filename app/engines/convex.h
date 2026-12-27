@@ -116,6 +116,8 @@ typedef struct Convex {
     char version[32];
     // How far the logs were read.
     double log_cursor;
+    // How many seconds a busy Convex is asked again, or zero for the usual few.
+    int patience;
     // Only reading is allowed right now.
     bool reading;
     // Changes are only tried, so none of them may leave this computer.
@@ -135,6 +137,9 @@ typedef struct Convex {
 
 // One or several functions of Convex, which are asked for together. Several can only be queries.
 typedef struct { Buf body; uint32_t count; } Asks;
+
+// Milliseconds that only go forward.
+int64_t convex_now(void);
 
 // `args` is an object as JSON. A path that begins with `_system/` is a function of Convex itself.
 void convex_add(Asks *a, const char *path, const char *component, const char *args);

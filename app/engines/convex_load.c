@@ -254,6 +254,8 @@ static bool convex_load_begin(Session *s, Load *l, Result *r) {
     free(name);
     if (!t) return service_fail(r, BQL_ERROR, "42P01", "The table is not there any more.");
     in->table = copy_text(t->name);
+    // A deployment only takes so much a second, and an import can wait for its turn.
+    for (int i = 0; i < LINES; i++) in->lines[i].patience = 90;
     in->component = t->component ? copy_text(t->component) : NULL;
     // The cloud works on several at the same time. A server on one computer is only slowed down by that.
     const char *host = c->service.address.host, *cloud = ".convex.cloud";

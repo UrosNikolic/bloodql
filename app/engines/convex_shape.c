@@ -483,7 +483,7 @@ bool convex_answer(Convex *c, Json value, Json type, Result *r) {
 
 // ---- asking for all of it
 
-static int64_t now(void) {
+int64_t convex_now(void) {
     struct timespec t;
 #ifdef CLOCK_BOOTTIME
     clock_gettime(CLOCK_BOOTTIME, &t);
@@ -663,9 +663,9 @@ static bool look(Convex *c, Result *r) {
     free(second.data);
     free(args.data);
     if (!ok) return false;
-    c->looked = now();
+    c->looked = convex_now();
     c->grown = false;
     return true;
 }
 
-bool convex_stale(const Convex *c) { return c->grown || now() - c->looked > 2000; }
+bool convex_stale(const Convex *c) { return c->grown || convex_now() - c->looked > 2000; }

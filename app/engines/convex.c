@@ -106,7 +106,13 @@ static bool turned_away(Convex *c, const Buf *reply, Result *r) {
     }
     if (code == 404) return service_fail(r, BQL_LOST, "", "There is no Convex deployment at this address. Copy the whole Cloud URL from the settings of the deployment, with its region.");
     if (code == 413) return service_fail(r, BQL_ERROR, "", "This is too much at once for Convex. Split it into smaller parts.");
-    if (code == 429 || code == 503) return service_fail(r, BQL_LOST, "", "Convex is busy. Try again in a moment.");
+    if (code == 429 || code == 503) {
+        char *why = json_string(f[1]);
+        // Some say what is too much, and what to do about it. The connection is fine all the same.
+        service_fail(r, BQL_ERROR, "busy", why && strncmp(why, "There are no available workers", 30) ? why : "Convex is busy. Try again in a moment.");
+        free(why);
+        return false;
+    }
     if (json_is(f[0], "BadDeploymentState") || json_is(f[0], "DeploymentPaused")) return service_fail(r, BQL_LOST, "", "This deployment is paused. Resume it in the dashboard of Convex.");
     if (f[1].p) return refused(c, f[1], (Json){ 0 }, r);
     char why[100];
@@ -116,6 +122,29 @@ static bool turned_away(Convex *c, const Buf *reply, Result *r) {
 
 static bool garbled(Result *r) { return service_fail(r, BQL_LOST, "", "This does not look like an answer of Convex. Check the address."); }
 
+// Whether Convex says that it did not even begin, or that nothing of it was kept. Then it can safely be asked again, also
+// for a change. These are the codes of its own source that promise that.
+static bool untouched(const Convex *c, const Buf *reply, bool read) {
+    static const char *const names[] = { "code" }, *const codes[] = { "TooManyWrites", "TooManyConcurrentRequests", "OptimisticConcurrencyControlFailure", "CommitterFullError", "ExpiredInQueue",
+        "WorkerOverloaded", "ExecuteFullError", "InitialPermitTimeoutError", "IsolateNotClean", "SearchIndexTooLarge", "VectorIndexTooLarge", "TextIndexTooLarge", "RateLimited" };
+    int code = c->service.web.code;
+    if (code != 429 && code != 503) return false;
+    Json all = { reply->data, reply->data + reply->len }, f[1] = { 0 };
+    json_fields(&all, names, f, 1);
+    for (size_t i = 0; i < sizeof codes / sizeof *codes; i++) if (json_is(f[0], codes[i])) return true;
+    return read;
+}
+
+// Waits a little longer every time, and never in step with the other connections. False when somebody stopped meanwhile.
+static bool rest(Convex *c, int times) {
+    int64_t most = 200LL << (times < 5 ? times : 5), until = convex_now() + most / 2 + (int64_t)((uintptr_t)c / 64 + (uint64_t)convex_now()) % (most / 2);
+    while (convex_now() < until) {
+        if (service_stopped(c->session)) return false;
+        nanosleep(&(struct timespec){ .tv_nsec = 20000000 }, NULL);
+    }
+    return !service_stopped(c->session);
+}
+
 // ---- requests
 
 bool convex_send(Convex *c, const char *path, const char *body, bool read, Buf *reply, Result *r) {
@@ -124,8 +153,13 @@ bool convex_send(Convex *c, const char *path, const char *body, bool read, Buf *
     Service *v = &c->service;
     v->address.path = path;
     v->address.path_len = strlen(path);
-    reply->len = 0;
-    if (!service_ask(c->session, v, "", body, read, false, reply, r)) return false;
+    int64_t until = convex_now() + (c->patience ? c->patience : 6) * 1000LL;
+    for (int times = 0;; times++) {
+        reply->len = 0;
+        if (!service_ask(c->session, v, "", body, read, false, reply, r)) return false;
+        if (v->web.broken || !untouched(c, reply, read) || convex_now() > until) break;
+        if (!rest(c, times)) return service_fail(r, BQL_CANCELLED, "", "Stopped.");
+    }
     // A function that failed can also come with a number of its own.
     if (v->web.broken) return service_fail(r, BQL_LOST, "", read ? "Convex sent an incomplete answer. Try again." : "The answer of Convex broke off. The change may be done, so look before you run it again.");
     return v->web.code < 300 || v->web.code == 560 || turned_away(c, reply, r);
@@ -356,12 +390,20 @@ static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
     if (!about && convex_called(c, q, st, r, &ok)) return ok;
     if (!about && convex_scripted(c, q, st, r, &ok)) return ok;
     if (!about && convex_table_made(c, st->sql, r, &ok)) { if (ok) ok = convex_look(c, r); return ok; }
-    for (bool again = false, dug = false;; again = true) {
+    for (bool again = false, dug = false, fresh = false;; again = true) {
         if (c->why) result_drop(c->why);
         c->why = NULL;
         c->grown = false;
         ok = lite_one(about ? &c->shape : &c->rows, q, st, r);
         convex_statement_over(c);
+        // Somebody else may have made the table a moment ago. A small wait keeps a loop of mistakes from asking all the time.
+        if (!ok && !about && !fresh && r->error && !strncmp(r->error, "no such table", 13) && convex_now() - c->looked > 300 && sqlite3_get_autocommit(c->rows.here)) {
+            fresh = true;
+            Result *quiet = result_new();
+            bool there = convex_look(c, quiet);
+            result_drop(quiet);
+            if (there) { result_forget(r); again = false; continue; }
+        }
         // A field that few documents have is looked for where somebody asks for it by its name.
         if (!ok && !about && !dug && !r->rows && r->error && !strncmp(r->error, "no such column", 14) && sqlite3_get_autocommit(c->rows.here)) {
             dug = true;

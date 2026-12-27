@@ -192,7 +192,9 @@ priv fn arrange_columns(mut s: Server, args: std.json.Value) -> str needs { bloo
     let k = bloodql.habits.at(mut all, o.schema, o.name)
     let old = all[k].layout.clone()
     let now = placed(old, names, args)?
-    if now != old {
+    let had = all[k].looks.clone()
+    all[k].looks = shown_as(s, had, names, text_of(args, "format"))?
+    if now != old || all[k].looks != had {
         if bloodql.settings.load(s.folder).agents == "never" { fail No { why: "The person does not let agents change settings." } }
         all[k].layout = now.clone()
         bloodql.store.make_folder("${s.folder}/tables")
@@ -202,7 +204,88 @@ priv fn arrange_columns(mut s: Server, args: std.json.Value) -> str needs { bloo
     let seen: Vec<str> = []
     let gone: Vec<str> = []
     for n in 0..order.len() { if n + hidden < order.len() { seen.push(names[order[n]].clone()) } else { gone.push(names[order[n]].clone()) } }
-    "From the left they are ${std.text.join(seen, ", ")}.${if hidden > 0 { " Hidden are ${std.text.join(gone, ", ")}." } else { "" }}${if now.frozen > 0 { " The first ${now.frozen} stay in place." } else { "" }}"
+    "From the left they are ${std.text.join(seen, ", ")}.${if hidden > 0 { " Hidden are ${std.text.join(gone, ", ")}." } else { "" }}${if now.frozen > 0 { " The first ${now.frozen} stay in place." } else { "" }}${looks_told(all[k].looks)}"
+}
+
+priv fn looks_told(looks: [(str, str)]) -> str {
+    if looks.len == 0 { return "" }
+    let out: Vec<str> = []
+    for (name, look) in looks { out.push("$name as $look") }
+    " Shown are ${std.text.join(out, ", ")}."
+}
+
+/// The formats of the columns of a table after what an agent asked for.
+priv fn shown_as(s: Server, had: [(str, str)], names: [str], asked: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { No } {
+    let out: Vec<(str, str)> = []
+    for (name, look) in had { out.push((name.clone(), look.clone())) }
+    for one in std.text.split(asked, ",") {
+        if std.text.trim(one) == "" { continue }
+        let at = std.text.find(one, ":") catch { _ => fail No { why: "format is a column, a colon and its format, such as total_minor: money 2 EUR." } }
+        let name = std.text.trim(one[0..at]).clone()
+        let look = std.text.trim(one[at + 1..one.len()]).clone()
+        let _ = named_columns(names, name)?
+        let rest: Vec<(str, str)> = []
+        for (other, kept) in out { if other != name { rest.push((other.clone(), kept.clone())) } }
+        out = move rest
+        if look == "usual" { continue }
+        let (own, _) = bloodql.formats.load(s.folder)
+        for f in own { if std.text.lower(f.name) == std.text.lower(look) || look == "my ${f.name}" { look = "my ${f.name}"; break } }
+        if !std.text.starts_with(look, "my ") && bloodql.formats.read(look) is .None { fail No { why: "$look is no format. list_formats has all of them." } }
+        if std.text.starts_with(look, "my ") { let there = false; for f in own { if look == "my ${f.name}" { there = true } }; if !there { fail No { why: "Nobody saved a format called ${look[3..look.len()]}." } } }
+        out.push((name, look))
+    }
+    out
+}
+
+priv fn list_formats(s: Server) -> str needs { std.sys.Fs } {
+    let out = "A format changes how the window shows a column. The database keeps what it has, and run_query still gives you what is stored.\n"
+    out.push("uuid is 16 bytes in their order, uuid swapped is what MySQL writes with uuid_to_bin(x, 1), and uuid little is what .NET writes.\n")
+    out.push("money 2 EUR has two digits of cents and the currency EUR, and money 2 column currency takes the word from the column currency of the same row. money 0 has none.\n")
+    out.push("time s, time ms, time us and time ns are counts since 1970, shown in UTC.\n")
+    out.push("size is a number of bytes. place is a shape of MySQL or PostGIS. json opens a text as JSON. stored shows the value as it is.\n")
+    let (good, bad) = bloodql.formats.load(s.folder)
+    if good.len() == 0 { out.push("Nobody saved a format yet.") }
+    for one in good { out.push("\n${one.name}\n${one.file()}") }
+    for (name, why) in bad { out.push("\n$name is not used. $why\n") }
+    out
+}
+
+priv fn save_format(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let name = std.text.trim(text_of(args, "name")).clone()
+    if !bloodql.formats.good_name(name) { fail No { why: "Give the format a short name without a slash." } }
+    let now = bloodql.settings.load(s.folder)
+    if now.agents == "never" { fail No { why: "The person does not let agents change settings." } }
+    let path = "${s.folder}/formats/$name.toml"
+    let there = std.sys.Fs.exists(path) catch { _ => true }
+    if text_of(args, "remove") == "yes" {
+        if !there { fail No { why: "Nobody saved a format called $name." } }
+        let r = request(s, args)?
+        r.wants = "take away the format $name"
+        allowed(s, r)?
+        std.sys.Fs.remove(path) catch { _ => fail No { why: "The format could not be taken away." } }
+        return "Taken away. Its columns show what is stored again."
+    }
+    if there && text_of(args, "replace") != "yes" { fail No { why: "There is a format called $name. Pass replace yes to change it." } }
+    let text = ""
+    if text_of(args, "show") != "" { text.push("show = ${toml.format_toml_string(std.text.trim(text_of(args, "show")))}\n") }
+    for key in ["columns", "connections", "engines"] { if text_of(args, key) != "" { text.push("$key = ${toml.format_toml_string(text_of(args, key))}\n") } }
+    if text_of(args, "words") != "" {
+        text.push("[words]\n")
+        for line in std.text.split(text_of(args, "words"), "\n") {
+            if std.text.trim(line) == "" { continue }
+            let at = std.text.find(line, "=") catch { _ => fail No { why: "words has one value on each line, such as 1 = New." } }
+            text.push("${toml.format_toml_string(std.text.trim(line[0..at]))} = ${toml.format_toml_string(std.text.trim(line[at + 1..line.len()]))}\n")
+        }
+    }
+    let own = bloodql.formats.read_own(name, text) catch { e => fail No { why: e.why.clone() } }
+    if now.agents == "ask" {
+        let r = request(s, args)?
+        r.settings = "format $name for ${if own.columns.len() == 0 { "no column yet" } else { std.text.join(own.columns, ", ") }}"
+        allowed(s, r)?
+    }
+    bloodql.store.make_folder("${s.folder}/formats")
+    std.sys.Fs.write_atomic(path, own.file()) catch { _ => fail No { why: "The format could not be saved." } }
+    if own.columns.len() == 0 { "Saved. The person finds it under Show as in the menu of a column, and arrange_columns puts it on one." } else { "Saved. ${std.text.join(own.columns, ", ")} ${if own.columns.len() == 1 { "shows" } else { "show" }} it now." }
 }
 
 /// Whether a text can stand between brackets without getting out of them.

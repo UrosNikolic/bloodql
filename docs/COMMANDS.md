@@ -18,7 +18,7 @@ A new command goes into the first table when it does something. The second table
 | `list_tables` `describe_table` | Table Inside CopyScript Reload |
 | `search_schema` | Search OpenFound Hunt |
 | `find_value` | Sweep |
-| `arrange_columns` | Columns |
+| `arrange_columns` `list_formats` `save_format` | Columns ShowAs |
 | `run_query` `keep_filter` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain |
 | `explain_query` | PlanAdvice TurnPlan CopyPlan TryFix StopTrial OpenFix UseFix CopyFix |
 | `export_rows` | SendOpen SendColumn SendGo Copy CopyNamed CopyAs CopyField CopyRow CopyLines ReadCopy |

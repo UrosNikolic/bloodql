@@ -93,6 +93,14 @@ fn pick_open(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs
         pick_ask(mut s, f)
         return
     }
+    let look = format_of(s, s.column)
+    if look.shape == .Words { let words: Vec<str> = []; for (_, word) in look.words { words.push(word.clone()) }; pick_words(mut s, words, f.nullable); return }
+    // A count of seconds is one in UTC, so the calendar is too.
+    if look.shape == .Time {
+        let at = std.sys.Clock.wall().ns / 1_000_000_000
+        s.pick = .Some(Pick { sort: .Days, day: bloodql.where.day_number(first_letters(s.draft, 10)) ?? (at / 86400), timed: true, ahead: 0 })
+        return
+    }
     let lower = std.text.lower(f.kind)
     let bare = if kind == .ClickHouse { std.text.lower(bloodql.edits.bare(f.kind)) } else { lower.clone() }
     let words: Vec<str> = if lower == "boolean" || bare == "bool" { ["true", "false"] } else if (kind == .MySql && std.text.starts_with(lower, "enum(")) || (kind == .ClickHouse && std.text.starts_with(bare, "enum")) { words_of(f.kind) } else { [] }
@@ -145,7 +153,11 @@ priv fn pick_ask(mut s: State, f: bloodql.catalog.Field) needs { bloodql.db.Engi
     let large = match to { .Some(i) => (s.has.objects[i].rows ?? 0) > MOST_SEARCHED, .None => false }
     let only = ""
     if typed != "" {
-        if large {
+        if bloodql.edits.is_bytes(kind, f.kind) {
+            // Bytes have no text to look in, so a key is given in full or the row is found by its name.
+            only = " where ${match typed_key(s, f, typed) { .Some(v) => "$key = ${bloodql.edits.literal_for(kind, f.kind, .Some(v))}", .None => "1 = 0" }}"
+            if old.label != "" && !large { only.push(" or ${starts(kind, bloodql.catalog.name_in(kind, old.label), typed)} > 0") }
+        } else if large {
             only = if bloodql.edits.wrong(kind, f.kind, typed) is .None { " where $key = ${bloodql.edits.literal_for(kind, f.kind, .Some(typed.clone()))}" } else { " where 1 = 0" }
         } else {
             only = " where ${starts(kind, key, typed)} = 1"
@@ -153,13 +165,20 @@ priv fn pick_ask(mut s: State, f: bloodql.catalog.Field) needs { bloodql.db.Engi
         }
     }
     // Before anything is typed the list begins at the row the cell points at now, which an index finds at once.
-    if typed == "" && s.draft != "" && !s.touched { only = " where $key >= ${bloodql.edits.literal_for(kind, f.kind, .Some(s.draft.clone()))}" }
+    if typed == "" && s.draft != "" && !s.touched { only = " where $key >= ${bloodql.edits.literal_for(kind, f.kind, .Some(typed_key(s, f, s.draft) ?? s.draft.clone()))}" }
     let what = if old.label == "" { "*" } else { "$key, ${bloodql.catalog.name_in(kind, old.label)}" }
     let ticket = ask(mut s, bloodql.db.Statement { sql: first_rows(kind, "$what from $path$only order by $key", 50), values: [] }, 50)
     let p = old.clone()
     p.wants = ticket
     p.asked = move typed
     s.pick = .Some(move p)
+}
+
+/// The stored key somebody typed, or nothing when it cannot be one.
+priv fn typed_key(s: State, f: bloodql.catalog.Field, typed: str) -> Option<str> needs { bloodql.db.Engines } {
+    let v = stored_as(s, s.column, s.selected, typed) catch { _ => return .None }
+    if bloodql.edits.wrong(kind_of(s), f.kind, v) is .Some(_) { return .None }
+    .Some(v)
 }
 
 /// A question that ends after so many rows. `rest` is what follows `select`.
@@ -222,14 +241,15 @@ fn pick_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines 
     let .Some(k) = key else { s.pick = .None; return }
     for y in 0..done.rows {
         let about = match label { .Some(l) => bloodql.db.cell_start(done.handle, y, l) ?? "", .None => "" }
-        p.all.push((bloodql.db.cell(done.handle, y, k), bloodql.grid.one_line(about)))
+        let one: Option<str> = match bloodql.db.cell(done.handle, y, k) { .Some(v) => .Some(typed_as(s, s.column, v)), .None => .None }
+        p.all.push((move one, bloodql.grid.one_line(about)))
     }
     if f.nullable && p.asked == "" { p.all.push((.None, "")) }
     p.top = 0.0
     p.at = .None
     for i in 0..p.all.len() { if p.all[i].0 == .Some(s.draft.clone()) { p.at = .Some(i) } }
     // Words that cannot be a key can only mean the row that was found.
-    if p.at is .None && s.touched && p.all.len() > 0 && s.draft != "" { if bloodql.edits.wrong(kind_of(s), f.kind, s.draft) is .Some(_) { p.at = .Some(0) } }
+    if p.at is .None && s.touched && p.all.len() > 0 && s.draft != "" { if typed_key(s, f, s.draft) is .None { p.at = .Some(0) } }
     let again = p.asked != (if s.touched { std.text.trim(s.draft).clone() } else { "" })
     s.pick = .Some(move p)
     if again { pick_ask(mut s, f) }
@@ -287,7 +307,7 @@ fn pick_waits(s: State, p: Pick, what: PickDo) -> bool needs { bloodql.db.Engine
     if p.sort != .Rows || p.wants == 0 { return false }
     match what {
         .Step(_) => true
-        .Enter | .Aside => p.next.len() > 0 || (s.touched && s.draft != "" && (match field_of(s, s.column) { .Some(f) => bloodql.edits.wrong(kind_of(s), f.kind, s.draft) is .Some(_), .None => false }))
+        .Enter | .Aside => p.next.len() > 0 || (s.touched && s.draft != "" && (match field_of(s, s.column) { .Some(f) => typed_key(s, f, s.draft) is .None, .None => false }))
         _ => false
     }
 }

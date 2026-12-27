@@ -10,7 +10,7 @@ Double-click a value or press Enter on it, and type. Nothing reaches the databas
 
 ## Save
 
-`{review}` shows every change, with the old and the new value and the SQL. Save sends them together. On PostgreSQL and SQLite, and for rows on MySQL, none of them stays if one fails. ClickHouse runs them one after another, and those before a mistake stay.
+`{review}` shows every change, with the old and the new value and the SQL. Save sends them together. On PostgreSQL, SQL Server and SQLite, and for rows on MySQL, none of them stays if one fails. ClickHouse runs them one after another, and those before a mistake stay.
 
 ## Values of every kind
 

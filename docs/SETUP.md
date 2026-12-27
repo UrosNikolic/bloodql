@@ -30,7 +30,9 @@ Full check uses the name and certificate of the server. For a private CA, choose
 
 Use a login with only SELECT permission for read access. Some table and view scripts also need `VIEW DEFINITION` permission. BloodQL omits a script if a hidden expression would make it incomplete. SQL Server has no read-only transactions. BloodQL checks statements before sending them, but the server decides what a login may do. You can put `SET LOCK_TIMEOUT 5000` in **Run after connecting** to wait at most five seconds for a lock. Windows integrated authentication and instance discovery are unavailable.
 
-Put `GO` on a line of its own to separate batches. A query can bind up to 2,098 values. BloodQL splits large imports into groups of up to 1,000 rows.
+Put `GO` on a line of its own to separate batches, and `GO 5` to run one five times. A batch with several answers shows all of them. A query can bind up to 2,098 values. Imports go in with the bulk load of SQL Server, so a million rows take seconds.
+
+Costliest statements and Running now need `VIEW SERVER STATE`. Without it BloodQL shows the statement that grants it. Lists are read without waiting for changes that others have open, so a forgotten migration never keeps them empty.
 
 BloodQL reads text in every collation SQL Server has, also the old ones such as Cyrillic, Greek or Japanese in `char` and `varchar`.
 
@@ -50,14 +52,22 @@ bin/measure     # only speed, memory and mouse checks, on Linux
 
 ### Test with SQL Server
 
-`bin/test` works without SQL Server. To include the database tests, use a disposable instance on the loopback address with an empty database called `bloodql_test`. The tests sign in as `sa`, create and drop schemas, tables and a database user without a login in that database and end one of their own sessions. They use encryption without checking the certificate of the local test instance.
+`bin/test` works without SQL Server. The lab has 2019, 2022 and 2025 in containers. Starting one accepts Microsoft's terms for the Developer edition, so `bin/lab up` alone leaves them out and you name them.
 
-Set `BLOODQL_SQLSERVER_TEST_PASSWORD_FROM` to a command that reads the test password from your password manager. If the instance listens on a port other than 1433, set `BLOODQL_SQLSERVER_TEST_PORT` too. Then run
+```sh
+bin/lab up ms19 ms22 ms25
+bin/regression
+```
+
+`bin/regression` runs every SQL Server scenario on each of the three that is up. For one file on one version, say where it is.
 
 ```sh
 . bin/env
-blood test --timeout=120 app/sqlserver_tests.blood app/sqlserver_catalog_tests.blood app/tsql_tests.blood
+export BLOODQL_SQLSERVER_TEST_PASSWORD_FROM='printf Lab-only-1' BLOODQL_SQLSERVER_TEST_PORT=56625
+blood test --timeout=120 app/sqlserver_tests.blood
 ```
+
+Any other instance works too, as long as it is disposable, on the loopback address and has an empty database called `bloodql_test`. The tests sign in as `sa` and make and drop schemas, tables, users and logins.
 
 ## What is in here
 

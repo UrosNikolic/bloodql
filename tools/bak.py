@@ -167,8 +167,9 @@ def main():
                 except lab.Refused as e:
                     whole = str(e)
                 met += not mine or not theirs[0]
-                # 2025 sometimes ruins the file by itself when two begin at once, with its own tools as well. Then ours has to say so.
-                ruined = whole is not True and "incorrectly formed" in whole and not theirs[0]
+                # 2025 often ruins the file by itself when two begin at once, with its own tools as well, and may tell the first that all
+                # went well. Then ours has to say so.
+                ruined = whole is not True and "incorrectly formed" in whole and (not theirs[0] or "2025" in version)
                 late = ruined and mine and "2025" in version
                 if not (mine or theirs[0] or ruined) or (whole is not True and not ruined) or (ruined and mine and not late) or "left on the server" in why:
                     wrong.append(f"{i} mine {mine} {why} theirs {theirs} whole {whole}")

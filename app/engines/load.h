@@ -82,6 +82,8 @@ struct Load {
     uint32_t from, many, done, window, sent;
     int64_t fault;
     bool fatal, made, refused;
+    // A long text came where a new table of SQL Server has a short column, see `widens`.
+    bool narrow;
     // The largest single row the server takes, or zero.
     size_t largest;
     Bad *bad;

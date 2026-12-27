@@ -235,6 +235,13 @@ static size_t in_digits(char *text, size_t n, size_t room) {
     return at;
 }
 
+// What a text column gets in a new table of SQL Server when there are rows that nobody looked at. It is much quicker to load than
+// one with room for any text, see `sqlserver_text` in intake.blood, and becomes such a one when a longer text turns up.
+#define SHORT_TEXT "nvarchar(4000)"
+#define LONG_TEXT "nvarchar(max)"
+
+static bool widens(const Load *l, const Target *t) { return l->engine == 't' && l->before && *l->before && !t->required && !strcasecmp(t->type, SHORT_TEXT); }
+
 // Writes one value down for the server, or says why it does not fit.
 static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, char *why, size_t room) {
     Source *s = l->src;
@@ -421,13 +428,15 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
         uint64_t k = t->in_bytes ? n : letters_in(p, n);
         if (k > t->length && !t->in_bytes) { size_t e = n; while (e && p[e - 1] == ' ' && k > t->length) { e--; k--; } }
         if (k > t->length) {
-            // The table is not there yet, so its column can still be any other.
-            const char *other = l->engine == 't' && l->before && *l->before && !strncasecmp(t->type, "nvarchar", 8) && !t->required ? " Make it nvarchar(max) to keep all of them." : "";
-            snprintf(why, room, "This has %llu %s, and the column keeps %llu.%s", (unsigned long long)k, t->in_bytes ? "bytes" : "letters", (unsigned long long)t->length, other);
+            if (widens(l, t)) { l->narrow = true; return "narrow"; }
+            snprintf(why, room, "This has %llu %s, and the column keeps %llu.", (unsigned long long)k, t->in_bytes ? "bytes" : "letters", (unsigned long long)t->length);
             return why;
         }
     }
-    if (l->engine == 't' && !sqlserver_fits(t, p, n)) return "This is too long for the column.";
+    if (l->engine == 't' && !sqlserver_fits(t, p, n)) {
+        if (widens(l, t)) { l->narrow = true; return "narrow"; }
+        return "This is too long for the column.";
+    }
     put(l, at, AS_TEXT, p, n);
     return NULL;
 }
@@ -503,6 +512,7 @@ static bool take(Source *src, void *arg) {
         const Target *t = &l->targets[i];
         const Cell *c = t->from < src->count ? &src->cells[t->from] : NULL;
         const char *no = fit(l, i, t, c, why, sizeof why);
+        if (l->narrow) return false;
         if (no) { bad_row(l, src->line, t->plain, c && !c->null ? c->data : NULL, c ? c->len : 0, no); bad = true; }
     }
     if (!bad && l->largest && l->rows.len - from > l->largest) { bad_row(l, src->line, NULL, NULL, 0, "This row is larger than the server takes at once."); bad = true; }
@@ -715,8 +725,49 @@ static bool read_all(Load *l) {
     return source_read(s);
 }
 
+// The table with room for any text, as a request of its own. Its strings are those of `q`, but for what `own` holds.
+static void widen_request(const Request *q, Statement *list, const char **values, Buf *own, Request *out) {
+    memcpy(list, q->list, 4 * sizeof *list);
+    memcpy(values, q->list[2].values, q->list[2].params * sizeof *values);
+    buf_say(own, q->list[0].sql);
+    buf_add(own, "", 1);
+    for (uint32_t i = 0; i + EACH <= q->list[2].params; i += EACH) {
+        if (!values[i + 3] || strcasecmp(values[i + 3], SHORT_TEXT) || number(values[i + 5]) == 1) continue;
+        // `create table` has each column on a line of its own, as its name and its type.
+        Buf line = { 0 };
+        buf_say(&line, "\n    "); buf_say(&line, values[i + 1]); buf_say(&line, " "); buf_say(&line, values[i + 3]); buf_add(&line, "", 1);
+        char *at = strstr(own->data, line.data);
+        // The new one is a letter shorter.
+        if (at) { char *end = at + strlen(line.data); memcpy(end - strlen(SHORT_TEXT), LONG_TEXT, strlen(LONG_TEXT)); memmove(end - 1, end, strlen(end) + 1); }
+        values[i + 3] = LONG_TEXT;
+        free(line.data);
+    }
+    list[0].sql = own->data;
+    list[2].values = values;
+    *out = *q;
+    out->list = list;
+}
+
+static bool load_once(Session *s, Request *q, Result *r);
+
 void load_run(Session *s, Request *q, Result *r) {
-    if (q->statements != 4 || !s->engine->loader || q->list[2].params % EACH || q->list[3].params < PLACE_VALUES) { result_fail(r, BQL_ERROR, "This cannot be imported here."); return; }
+    if (load_once(s, q, r) || s->cancelled) return;
+    // Nothing is in yet, so all of it can begin again. That is rare, since such a text would have to come after 100,000 short ones.
+    result_forget(r);
+    Statement list[4];
+    const char **values = calloc(q->list[2].params, sizeof *values);
+    if (!values) abort();
+    Buf own = { 0 };
+    Request wide;
+    widen_request(q, list, values, &own, &wide);
+    load_once(s, &wide, r);
+    free(own.data);
+    free(values);
+}
+
+// False when a text was too long for a column that can be made wider, and then nothing is in.
+static bool load_once(Session *s, Request *q, Result *r) {
+    if (q->statements != 4 || !s->engine->loader || q->list[2].params % EACH || q->list[3].params < PLACE_VALUES) { result_fail(r, BQL_ERROR, "This cannot be imported here."); return true; }
     // A question first, since it also brings back a connection that went away.
     Statement hello = { .sql = "SELECT 1", .expected = -1 };
     Request ask = { .flags = BQL_READ_ONLY, .statements = 1, .max_rows = 1, .list = &hello };
@@ -725,7 +776,7 @@ void load_run(Session *s, Request *q, Result *r) {
     bool ok = said->status == BQL_OK;
     if (!ok) { result_fail(r, said->status, said->error); r->code = copy_text(said->code); }
     result_drop(said);
-    if (!ok) return;
+    if (!ok) return true;
 
     Load *l = calloc(1, sizeof *l);
     if (!l) abort();
@@ -748,7 +799,7 @@ void load_run(Session *s, Request *q, Result *r) {
     l->there = same->params ? (int)number(same->values[0]) : THERE_STOP;
     uint32_t keys = 0;
     for (uint32_t i = 1; i < same->params; i++) { uint32_t at = number(same->values[i]); if (at < l->count) { l->targets[at].key = true; keys++; } }
-    if (l->there != THERE_STOP && (!keys || l->there > THERE_COUNT || l->engine == 'c')) { result_fail(r, BQL_ERROR, "Rows that are there already cannot be told apart here."); free(l->targets); free(l); return; }
+    if (l->there != THERE_STOP && (!keys || l->there > THERE_COUNT || l->engine == 'c')) { result_fail(r, BQL_ERROR, "Rows that are there already cannot be told apart here."); free(l->targets); free(l); return true; }
     l->src = source_from(&q->list[3]);
     // What does not fit is not counted, and the import says it later.
     l->skip = l->there == THERE_COUNT || number(q->list[3].values[6]) == 1;
@@ -771,7 +822,7 @@ void load_run(Session *s, Request *q, Result *r) {
     }
     if (fine && l->way->begin(s, l, r)) {
         bool read = read_all(l);
-        bool whole = read && !too_many(l) && r->status == BQL_OK && flush(l) && r->status == BQL_OK && !s->cancelled;
+        bool whole = read && !l->narrow && !too_many(l) && r->status == BQL_OK && flush(l) && r->status == BQL_OK && !s->cancelled;
         bool keep = whole && (l->skip || !l->bad_rows);
         if (l->there == THERE_COUNT) { fine = keep && count_waiting(l); keep = false; }
         if (!l->way->end(s, l, r, keep)) keep = false;
@@ -785,7 +836,7 @@ void load_run(Session *s, Request *q, Result *r) {
         fine = false;
     }
     if (s->cancelled && !fine && (!r->code || strcmp(r->code, "undo"))) result_fail(r, BQL_CANCELLED, "Stopped.");
-    if (!fine && r->status == BQL_OK && l->bad_rows) {
+    if (!fine && !l->narrow && r->status == BQL_OK && l->bad_rows) {
         char why[200];
         if (l->in && lasting(l)) snprintf(why, sizeof why, "The server refused a row, and %llu rows before it are in already. %s cannot take them back.", (unsigned long long)l->in, s->engine->title);
         else if (l->bad_rows >= MOST_BAD_STOPPING) snprintf(why, sizeof why, "At least 1,000 rows do not fit, so nothing was %s.", is_cross(l->src->path) ? "copied" : "imported");
@@ -798,7 +849,7 @@ void load_run(Session *s, Request *q, Result *r) {
     // Without a way back, what is in stays in, and that has to be said.
     if (!fine && l->in && lasting(l)) r->affected = l->in;
     r->written = l->bad_rows;
-    if (l->bads && l->there != THERE_COUNT) tell_bad(l, r);
+    if (l->bads && l->there != THERE_COUNT && !l->narrow) tell_bad(l, r);
     free(r->command);
     char what[40] = "IMPORT";
     if (l->there != THERE_STOP) snprintf(what, sizeof what, "IMPORT %llu", (unsigned long long)l->fresh);
@@ -809,5 +860,8 @@ void load_run(Session *s, Request *q, Result *r) {
     free(l->starts); free(l->lines); free(l->gone);
     free(l->targets);
     source_free(l->src);
+    // A server that could not take back what was in has said so, and that stands.
+    bool again = l->narrow && !fine && r->status == BQL_OK;
     free(l);
+    return !again;
 }

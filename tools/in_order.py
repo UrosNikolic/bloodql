@@ -103,13 +103,19 @@ def fresh(name, agent, home, ask, table):
             wrong[title] = (got, sizes, said[:300])
     good, said, got = bring([(1, "x" * 200)])
     ask(f"create index quick on {table} (t)")
-    late = [*many, (200000, "ž" * 4001)]
-    good, said, got = bring(late)
-    if good or got or "Line 100502" not in said or "nvarchar(max)" not in said:
-        wrong["a long one that comes late"] = (got, said[:300])
-    good, said, got = bring(late, columns="id = id bigint\nt = t nvarchar(max)")
-    if not good or got != "nvarchar -1" or ask(f"select max(datalength(t)) from {table}") != "8002":
-        wrong["a long one with the type it asked for"] = (got, said[:300])
+    # The second one has 4,000 letters that take two places each. A row that never fits is left out, and only once.
+    for title, late, more, count in (("one letter more", [*many, (200000, "ž" * 4001), (200001, "")], {}, 100502), ("wide letters", [*many, (200000, "\U0001f600" * 2001)], {}, 100501),
+                                     ("beside a row that does not fit", [*many[:50], ("x", "no number"), *many[50:], (200000, "x" * 90000)], {"skip_bad_rows": "yes"}, 100501)):
+        good, said, got = bring(late, **more)
+        have = ask(f"select concat(count(*), ' ', max(datalength(t))) from {table}") if good else ""
+        if not good or got != "nvarchar -1" or have != f"{count} {max(len(t.encode('utf-16-le')) for _, t in late)}" or ("1 did not fit" in said) != bool(more):
+            wrong[f"late, {title}"] = (got, have, said[:300])
+    good, said, got = bring([*many, (200000, "x" * 5000)], columns="id = id bigint\nt = t NVARCHAR(4000)")
+    if not good or got != "nvarchar -1":
+        wrong["late, in a column that somebody named"] = (got, said[:300])
+    good, said, got = bring([*many, ("x", "no number"), (200000, "x" * 5000), ("y", "")])
+    if good or got or "2 rows do not fit" not in said:
+        wrong["late, and others that do not fit"] = (got, said[:300])
     return wrong
 
 

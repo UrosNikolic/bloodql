@@ -244,7 +244,7 @@ static bool about_tables(const char *sql) {
     return false;
 }
 
-static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
+static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
     bool about = about_tables(st->sql), ok;
     if (about && convex_stale(c) && sqlite3_get_autocommit(c->rows.here) && !convex_look(c, r)) return false;
     if (about && !convex_lists(c, st->sql, r)) return false;
@@ -275,6 +275,18 @@ static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
     c->why->code = c->why->hint = NULL;
     r->position = 0;
     return false;
+}
+
+static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
+    char *sql = NULL;
+    const char *wrong;
+    Statement as = *st;
+    if (!strcasestr(st->sql, "unset")) return one_as(c, q, st, r);
+    if (!convex_lacking(st->sql, &sql, &wrong)) return service_fail(r, BQL_ERROR, "", wrong);
+    if (sql) as.sql = sql;
+    bool ok = one_as(c, q, &as, r);
+    free(sql);
+    return ok;
 }
 
 static void convex_run(Session *s, Request *q, Result *r) {

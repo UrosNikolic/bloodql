@@ -278,6 +278,15 @@ void convex_show(sqlite3_context *to, Json v, const Field *f) {
 }
 
 // The text that a value has on screen, so that a row is found again by what somebody saw.
+// `x match 0` asks whether a field is missing, and `x match 1` whether it is there. Only a search index can look for words.
+void convex_matches(sqlite3_context *to, int count, sqlite3_value **args) {
+    if (sqlite3_value_type(args[0]) != SQLITE_INTEGER) { sqlite3_result_error(to, "Only a field with a search index can be asked with match. Use like instead.", -1); return; }
+    // What shown() gives for a missing field is a text.
+    int kind = sqlite3_value_type(args[1]);
+    bool there = kind == SQLITE_TEXT ? strcmp((const char *)sqlite3_value_text(args[1]), convex_missing) != 0 : kind != SQLITE_NULL || sqlite3_value_subtype(args[1]) != LITE_ABSENT;
+    sqlite3_result_int(to, there == (sqlite3_value_int(args[0]) != 0));
+}
+
 void convex_shown(sqlite3_context *to, int count, sqlite3_value **args) {
     sqlite3_value *v = args[0];
     unsigned mark = sqlite3_value_subtype(v);

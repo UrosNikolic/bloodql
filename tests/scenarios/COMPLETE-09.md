@@ -4,4 +4,4 @@
 
 **Expected.** Queries, mutations and actions are offered with what they are, HTTP actions are not, and choosing one replaces the whole name with everything before its colon. Behind the bracket nothing is offered.
 
-**Checked by.** `app/complete.blood`
+**Checked by.** `app/complete_convex.blood`

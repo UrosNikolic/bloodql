@@ -172,11 +172,6 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
     }
     let n = before.len()
     let found: Vec<Found> = []
-    if calling(sql, here, kind) is .Some(at) {
-        let said = std.text.lower(sql[at..here])
-        for o in has.objects { if o.kind == "query" || o.kind == "mutation" || o.kind == "action" { add(mut found, said, 1, Item { name: o.name.clone(), text: "${o.name}(", about: "${o.kind} ${o.detail}", sort: .Function }) } }
-        if found.len() > 0 { return sorted(move found, start + at) }
-    }
     let read = sources(all, d, kind)
 
     if n > 0 && before[n - 1].text == "." {
@@ -260,18 +255,6 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
     if out.items.len() == 1 && std.text.lower(out.items[0].text) == typed { return move empty }
     if !asked && out.items.len() > 0 && out.items[0].sort == .Keyword && out.items[0].name == typed { for one in own { if one.name == typed { return move out } }; return move empty }
     out
-}
-
-/// Where the name of a function begins that somebody types behind `call`. Those of Convex have signs that are no part of a word, such as admin/shop:list.
-priv fn calling(sql: str, here: u64, kind: bloodql.db.Kind) -> Option<u64> {
-    if kind != .Sqlite { return .None }
-    let i = 0u64
-    while i < here && (sql.byte(i) == ' ' || sql.byte(i) == '\n' || sql.byte(i) == '\t') { i += 1 }
-    if i + 5 > here || std.text.lower(sql[i..i + 4]) != "call" || sql.byte(i + 4) != ' ' { return .None }
-    i += 4
-    while i < here && sql.byte(i) == ' ' { i += 1 }
-    for k in i..here { let c = sql.byte(k); if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '/' || c == ':' || c == '-' || c == '.') { return .None } }
-    .Some(i)
 }
 
 /// The statement the caret is in. It reaches to the semicolon after it, or the end.
@@ -431,7 +414,7 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
 }
 
 /// What fits at that place of a filter. `values` are the ones that are known of its column, as they are written in SQL and as they are shown.
-pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where.Column], values: [(str, str)], asked: bool) -> Offer {
+pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where.Column], values: [(str, str)], asked: bool, document: bool = false) -> Offer {
     let empty = Offer { from: at.from }
     let found: Vec<Found> = []
     // Nobody is interrupted before they have started, or after a condition that is complete.
@@ -463,9 +446,13 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
             if !vague && (which == .Text || which == .Number || which == .Other) { signs.push(("in (", "one of several")) }
             signs.push(("is null", "has no value"))
             signs.push(("is not null", "has a value"))
+            if document { signs.push(("is unset()", "is missing")); signs.push(("is not unset()", "is there")) }
             for (sign, about) in signs { if at.typed == "" || std.text.starts_with(sign, at.typed) { add(mut found, "", 0, Item { name: sign.clone(), text: sign.clone(), about: about.clone(), sort: .Keyword }) } }
         }
-        .Null => for word in ["null", "not null"] { if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) } }
+        .Null => for word in ["null", "not null", "unset()", "not unset()"] {
+            if !document && std.text.contains(word, "unset") { continue }
+            if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) }
+        }
         .List => if at.typed == "" { add(mut found, "", 0, Item { name: "(", text: "(", sort: .Keyword }) }
         .Value => {
             for (sql, shown) in values { if std.text.starts_with(std.text.lower(shown), at.typed) { add(mut found, "", 0, Item { name: shown.clone(), text: sql.clone(), about: "in this table" }) } }
@@ -473,6 +460,8 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
                 let words: Vec<(str, str)> = match which {
                     .Truth => if bits { [("1", "yes"), ("0", "no")] } else { [("true", "yes"), ("false", "no")] }
                     .Day | .Moment => match kind {
+                        // Convex keeps a time as milliseconds since 1970.
+                        .Sqlite if document => [("unixepoch('now', 'start of day') * 1000", "today"), ("unixepoch('now', '-7 days') * 1000", "a week ago"), ("unixepoch('now', '-1 month') * 1000", "a month ago")]
                         .Sqlite => [("date('now')", "today"), ("date('now', '-7 days')", "a week ago"), ("date('now', '-1 month')", "a month ago")]
                         .ClickHouse => [("today()", "today"), ("today() - 7", "a week ago"), ("now() - interval 1 month", "a month ago")]
                         .SqlServer => [("cast(getdate() as date)", "today"), ("dateadd(day, -7, cast(getdate() as date))", "a week ago"), ("dateadd(month, -1, getdate())", "a month ago")]
@@ -652,20 +641,4 @@ test "COMPLETE-08 a filter that is complete is left alone, and the next conditio
     assert sieved(.Postgres, "total between 1 and 5 and st|", false, 9) == "status, customer_id"
     assert sieved(.Postgres, "lower(status) = |", false, 1) == "'new'"
     assert sieved(.Postgres, "st| and id > 5", false, 9) == "status, customer_id"
-}
-
-// scenario: COMPLETE-09
-test "COMPLETE-09 behind call come the functions of a Convex deployment" {
-    let (d, has) = shop()
-    for (kind, name) in [("query", "shop:list"), ("query", "shop:page"), ("mutation", "admin/shop:rename"), ("action", "mail:send"), ("http action", "POST /hook"), ("function", "shop:never")] { has.objects.push(bloodql.catalog.Object { name: name.clone(), kind: kind.clone(), detail: "()", form: .Other }) }
-    let wanted: Vec<(str, str)> = [("call ", "shop:list(, shop:page(, admin/shop:rename(, mail:send("), ("call shop:l", "shop:list("), ("CALL  shop", "shop:list(, shop:page(, admin/shop:rename("), ("select 1; call admin/s", "admin/shop:rename("), ("call mail:send({", "")]
-    for (text, want) in wanted {
-        let o = at(.Sqlite, text, text.len(), d, has, true, [])
-        let names: Vec<str> = []
-        for one in o.items { if std.text.contains(one.about, "()") { names.push(one.text.clone()) } }
-        let got = std.text.join(names, ", ")
-        assert got == want
-    }
-    // The whole name is replaced, with everything before its colon.
-    assert at(.Sqlite, "call shop:l", 11, d, has, false, []).from == 5
 }

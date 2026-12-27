@@ -417,6 +417,15 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
         if (op == SQLITE_INDEX_CONSTRAINT_OFFSET) { if (k->usable) offset = i; continue; }
         if (!k->usable || k->iColumn < 0 || (uint32_t)k->iColumn >= t->count) { all = false; continue; }
         const Field *f = &t->fields[k->iColumn];
+        sqlite3_value *asked = NULL;
+        // Whether the field is there at all.
+        if (op == SQLITE_INDEX_CONSTRAINT_MATCH && sqlite3_vtab_rhs_value(info, i, &asked) == SQLITE_OK && asked && sqlite3_value_type(asked) == SQLITE_INTEGER) {
+            convex_say(&how, "u%d,%d ", k->iColumn, sqlite3_value_int(asked) != 0);
+            info->aConstraintUsage[i].argvIndex = ++args;
+            info->aConstraintUsage[i].omit = 1;
+            rows /= 4;
+            continue;
+        }
         if (op == SQLITE_INDEX_CONSTRAINT_MATCH) {
             bool there = false;
             for (uint32_t j = 0; j < t->index_count && !there; j++) there = t->indexes[j].kind == INDEX_SEARCH && !t->indexes[j].staged && t->indexes[j].count && !strcmp(t->indexes[j].fields[0], f->name);
@@ -1028,7 +1037,12 @@ static int live_filter(sqlite3_vtab_cursor *v, int number, const char *how, int 
     for (const char *p = how; *p; p = strchr(p, ' ') + 1) {
         int field, op, in;
         if (*p == 'c' && sscanf(p, "c%d,%d,%d", &field, &op, &in) == 3) add_check(u, (uint32_t)field, op, args[at++], in);
-        else if (*p == 's' && sscanf(p, "s%d,%d", &field, &op) == 2) {
+        else if (*p == 'u' && sscanf(p, "u%d,%d", &field, &op) == 2) {
+            add_check(u, (uint32_t)field, op ? SQLITE_INDEX_CONSTRAINT_NE : SQLITE_INDEX_CONSTRAINT_IS, args[at++], false);
+            Key *k = &u->checks[u->check_count - 1].keys[0];
+            key_free(k);
+            *k = (Key){ .rank = 2, .text = convex_missing, .len = strlen(convex_missing) };
+        } else if (*p == 's' && sscanf(p, "s%d,%d", &field, &op) == 2) {
             u->orders = realloc(u->orders, (u->order_count + 1) * sizeof *u->orders);
             if (!u->orders) abort();
             u->orders[u->order_count++] = (Order){ (uint32_t)field, op };
@@ -1155,6 +1169,7 @@ static const sqlite3_module live = { .xConnect = live_connect, .xCreate = live_c
 bool convex_live(Convex *c, Result *r) {
     bool ok = sqlite3_open(":memory:", &c->rows.here) == SQLITE_OK && sqlite3_create_module(c->rows.here, "convex", &live, c) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "unset", 0, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, unset, NULL, NULL) == SQLITE_OK
+        && sqlite3_create_function(c->rows.here, "match", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_SUBTYPE, NULL, convex_matches, NULL, NULL) == SQLITE_OK
         && sqlite3_create_function(c->rows.here, "shown", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_SUBTYPE, NULL, convex_shown, NULL, NULL) == SQLITE_OK;
     for (uint32_t i = 0; ok && i < c->count; i++) {
         char *made = sqlite3_mprintf("CREATE VIRTUAL TABLE \"%w\" USING convex()", c->tables[i]->as);

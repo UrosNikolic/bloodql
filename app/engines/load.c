@@ -744,6 +744,7 @@ static void widen_request(const Request *q, Statement *list, const char **values
     }
     list[0].sql = own->data;
     list[2].values = values;
+    list[2].sizes = NULL;
     *out = *q;
     out->list = list;
 }

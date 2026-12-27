@@ -30,6 +30,10 @@ fn offer_now(mut s: State, asked: bool) {
     s.hint = .None
     if s.screen != .Queries || s.session == 0 || s.code.caret != s.code.anchor || (!asked && !s.prefs.suggest) { return }
     let own: Vec<bloodql.complete.Item> = if is_snippet(s.prefs.query) { [] } else { s.snippets.clone() }
+    if on_convex(s) { if bloodql.complete.convex(s.code.text, s.code.caret, s.has, s.convex_known, asked) is .Some(offer) {
+        if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked }) }
+        return
+    } }
     let offer = bloodql.complete.at(kind_of(s), s.code.text, s.code.caret, s.map.whole, s.has, asked || wants_name(s.code.text, s.code.caret), own)
     if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked }) }
 }
@@ -45,6 +49,7 @@ priv fn known_values(s: State, f: bloodql.catalog.Field) -> Vec<(str, str)> need
     // What is hidden on screen, or shown in another form than the database has it, is not told here either.
     let secret = match s.current { .Some(c) => c.is_hidden(f.name) && !s.revealed, .None => false }
     if secret || rule_for(s, f) is .Some(_) { return move out }
+    if on_convex(s) { for one in words_known(s, f) { if out.len() < VALUES_FIT { out.push((bloodql.edits.document_literal(f.kind, .Some(one.clone())), one.clone())) } } }
     for one in words_of(f.kind) { if out.len() < VALUES_FIT { out.push((bloodql.edits.literal(kind, .Some(one.clone())), one.clone())) } }
     if out.len() > 0 { return move out }
     let which = bloodql.where.sense(kind, bloodql.where.Column { name: f.name.clone(), kind: f.kind.clone() })
@@ -73,6 +78,39 @@ priv fn known_values(s: State, f: bloodql.catalog.Field) -> Vec<(str, str)> need
     best
 }
 
+/// Asks Convex once what every field and argument may hold.
+fn load_known(mut s: State) needs { bloodql.db.Engines } {
+    if !on_convex(s) || s.wants_known != 0 || s.session == 0 { return }
+    let work = bloodql.db.Statement.ours("select 0, tbl, name, type, optional from _convex_fields where type is not null union all select 1, function, name, type, optional from _convex_arguments")
+    s.wants_known = ask(mut s, move work, 200_000)
+}
+
+priv fn known_from(done: bloodql.db.Outcome) -> Vec<bloodql.document.Known> needs { bloodql.db.Engines } {
+    let out: Vec<bloodql.document.Known> = []
+    for r in 0..done.rows {
+        let owner = bloodql.db.cell(done.handle, r, 1) ?? ""
+        let name = bloodql.db.cell(done.handle, r, 2) ?? ""
+        let shape = bloodql.document.read(bloodql.db.cell(done.handle, r, 3) ?? "")
+        out.push(bloodql.document.Known {
+            call: (bloodql.db.cell(done.handle, r, 0) ?? "") == "1"
+            owner: move owner
+            name: move name
+            shape: move shape
+            optional: (bloodql.db.cell(done.handle, r, 4) ?? "") == "1"
+        })
+    }
+    out
+}
+
+/// The words that the schema of Convex allows in a field, the way they are shown in a cell.
+fn words_known(s: State, f: bloodql.catalog.Field) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(open) = s.table else { return move out }
+    if open >= s.has.objects.len() { return move out }
+    for k in s.convex_known { if !k.call && k.owner == s.has.objects[open].name && k.name == f.name { for one in k.shape.literals(k.shape.root()) { out.push(if std.text.starts_with(one, "\"") { bloodql.document.unquoted(one) } else if f.kind == "int64" && std.text.ends_with(one, "n") { one[0..one.len() - 1].clone() } else { one.clone() }) } } }
+    out
+}
+
 /// Looks again at what fits in the filter above the rows.
 fn sieve_now(mut s: State, asked: bool) needs { bloodql.db.Engines } {
     s.hint = .None
@@ -82,7 +120,7 @@ fn sieve_now(mut s: State, asked: bool) needs { bloodql.db.Engines } {
     let place = bloodql.complete.spot(kind_of(s), s.filter, caret, columns)
     let values: Vec<(str, str)> = []
     if place.need == .Value { if place.column is .Some(k) { for f in s.fields { if f.name == columns[k].name { values = known_values(s, f) } } } }
-    let offer = bloodql.complete.sieve(kind_of(s), s.filter, place, columns, values, asked)
+    let offer = bloodql.complete.sieve(kind_of(s), s.filter, place, columns, values, asked, on_convex(s))
     // Enter shows the rows of a filter that is complete, and goes on with one that is not.
     if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked || (place.typed == "" && bloodql.complete.lacks(place.need)), sieve: true }) }
 }
@@ -137,14 +175,17 @@ fn offer_take(mut s: State, which: Option<u64>) -> bool needs { bloodql.db.Engin
     if i >= h.offer.items.len() || h.offer.from > s.code.caret { return false }
     let item = h.offer.items[i].clone()
     if item.sort == .Snippet { put_snippet(mut s, item.text, h.offer.from); return true }
+    // The quote that is there already is not written twice.
+    let shut = item.text.len() > 1 && s.code.caret < s.code.text.len() && (s.code.text.byte(s.code.caret) == '"' || s.code.text.byte(s.code.caret) == '\'') && item.text.byte(item.text.len() - 1) == s.code.text.byte(s.code.caret) && item.text.byte(0) == s.code.text.byte(s.code.caret)
+    if shut { let end = s.code.caret; s.code.exchange(end, end + 1, "") }
     let schema = item.sort == .Schema
     let words = if schema { "${item.text}." } else { item.text.clone() }
     let typed = s.code.caret - h.offer.from
     // With several places to type at, all of them get it.
     s.code.each { mut e => e.exchange(e.caret - std.num.min<u64>(typed, e.caret), e.caret, words) }
     follow_field(mut s)
-    // A schema is only the first half of a name.
-    if schema { offer_now(mut s, true) }
+    // A schema is only the first half of a name, and an argument needs its value.
+    if schema || (on_convex(s) && (std.text.ends_with(words, ": ") || std.text.ends_with(words, "{ ") || std.text.ends_with(words, "["))) { offer_now(mut s, true) }
     follow(mut s)
     true
 }

@@ -163,6 +163,73 @@ static bool word(const char **p, const char *is) {
     return true;
 }
 
+// SQLite has only null for a field that is not there, so `x is unset()` would be false wherever Convex is not asked it.
+// It becomes `x match 0` and `x is not unset()` becomes `x match 1`, which look at the mark of the value. The length stays,
+// so the place of a mistake stays too. What a field is set to is left as it is.
+bool convex_lacking(const char *sql, char **out, const char **wrong) {
+    enum { NONE, SAME, OTHER, IS_DISTINCT, NOT_DISTINCT, SETS } op = NONE;
+    char *all = NULL;
+    const char *op_at = NULL;
+    uint64_t lists = 0;     // for each open bracket whether it belongs to an `in`
+    int deep = 0, set = -1;
+    bool in = false, when = false, first = false;
+    *out = NULL;
+    *wrong = "Put the field first when you ask whether it is missing, such as city is unset().";
+    for (const char *p = over_blank(sql); *p; p = over_blank(p)) {
+        const char *from = p;
+        if (*p == '\'' || *p == '"' || *p == '`' || *p == '[') {
+            char end = *p == '[' ? ']' : *p;
+            for (p++; *p && (*p != end || (end != ']' && p[1] == end)); p++) if (*p == end) p++;
+            if (*p) p++;
+        } else if (isalpha((unsigned char)*p) || *p == '_' || (unsigned char)*p > 127) {
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '$' || (unsigned char)*p > 127) p++;
+            size_t n = (size_t)(p - from);
+            bool was_when = when;
+            in = when = false;
+#define IS(text) (n == sizeof text - 1 && !sqlite3_strnicmp(from, text, (int)n))
+            if (IS("is")) { op = SAME; op_at = from; continue; }
+            if (IS("not") && op == SAME && (*op_at | 32) == 'i') { op = OTHER; continue; }
+            if (IS("distinct") && (op == SAME || op == OTHER)) { op = op == SAME ? IS_DISTINCT : NOT_DISTINCT; continue; }
+            if (IS("from") && (op == IS_DISTINCT || op == NOT_DISTINCT)) { op = op == IS_DISTINCT ? OTHER : SAME; continue; }
+            if (IS("set")) { set = deep; first = true; }
+            else if (set == deep && (IS("where") || IS("from") || IS("returning"))) set = -1;
+            in = IS("in");
+            when = IS("when");
+            const char *open = over_blank(p), *shut = *open == '(' ? over_blank(open + 1) : open;
+            if (IS("unset") && *open == '(' && *shut == ')') {
+                p = shut + 1;
+                if (op == SAME || op == OTHER) {
+                    if (!all && !(all = strdup(sql))) abort();
+                    memset(all + (op_at - sql), ' ', (size_t)(p - op_at));
+                    memcpy(all + (op_at - sql), op == SAME ? " match 0" : " match 1", 8);
+                } else if (op != SETS) {
+                    const char *next = over_blank(p);
+                    bool asks = *next == '=' || *next == '<' || *next == '>' || *next == '!' || (!sqlite3_strnicmp(next, "is", 2) && !isalnum((unsigned char)next[2]) && next[2] != '_');
+                    if (asks || was_when || (deep && deep <= 64 && lists >> (deep - 1) & 1)) { free(all); return false; }
+                }
+            }
+#undef IS
+        } else if (*p == '=' || (*p == '<' && p[1] == '>') || (*p == '!' && p[1] == '=')) {
+            bool sets = *p == '=' && set == deep && first;
+            if (sets) first = false;
+            op = sets ? SETS : *p == '=' ? SAME : OTHER;
+            op_at = from;
+            p += p[1] == '=' || p[1] == '>' ? 2 : 1;
+            in = when = false;
+            continue;
+        } else {
+            if (*p == '(') { if (deep < 64) { if (in) lists |= 1ull << deep; else lists &= ~(1ull << deep); } deep++; }
+            else if (*p == ')') { if (deep) deep--; if (set > deep) set = -1; }
+            else if (*p == ',' && set == deep) first = true;
+            p++;
+            in = when = false;
+        }
+        op = NONE;
+    }
+    *out = all;
+    return true;
+}
+
 static char *name_at(const char **p) {
     const char *at = over_blank(*p);
     char end = *at == '"' || *at == '`' ? *at : *at == '[' ? ']' : 0;

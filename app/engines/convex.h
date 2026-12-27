@@ -165,6 +165,7 @@ bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why
 // How SQLite sees any value but a text. `rank` is 1 for numbers, 2 for texts and 3 for bytes. The caller frees `text`.
 void convex_scalar(Json v, uint32_t kind, const Field *f, uint8_t *rank, bool *exact, int64_t *whole, double *real, char **text, size_t *len);
 void convex_shown(sqlite3_context *to, int count, sqlite3_value **args);
+void convex_matches(sqlite3_context *to, int count, sqlite3_value **args);
 void convex_real(Buf *out, double v);
 void convex_whole(Buf *out, int64_t v);
 void convex_bytes(Buf *out, const unsigned char *data, size_t n);
@@ -215,6 +216,7 @@ typedef int Compare(const void *a, const void *b, void *who);
 void convex_sort(void *all, size_t count, size_t size, Compare *order, void *who);
 // Whether a statement begins or ends a transaction.
 bool convex_ends(const char *sql);
+bool convex_lacking(const char *sql, char **out, const char **wrong);
 // Forgets what was read of a table, or of all of them when a statement is over.
 void convex_table_drop(Table *t);
 void convex_statement_over(Convex *c);

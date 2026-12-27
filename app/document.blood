@@ -1,0 +1,183 @@
+/// What a field of a document or an argument of a function holds, as Convex writes it in a project, such as
+/// `v.optional(v.union(v.literal("new"), v.literal("paid")))`.
+namespace bloodql.document
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Text, Number, Whole, Truth, Null, Bytes, Any, Id, Literal, List, Object, Record, Union }
+
+pub struct Child { pub name: str, pub optional: bool, pub node: u64 }
+
+/// `text` is the literal as it is written, or the table of an id. A list has one child, a record its values.
+pub struct Node { pub sort: Sort, pub text: str = "", pub kids: Vec<Child> = [] }
+
+/// The last node is the outermost one.
+pub struct Shape { pub nodes: Vec<Node> = [], pub optional: bool = false }
+
+/// The shape of one field, which belongs to a table, or of one argument, which belongs to a function.
+pub struct Known { pub call: bool, pub owner: str, pub name: str, pub shape: Shape, pub optional: bool = false }
+
+priv struct Reader { text: str, at: u64 = 0, nodes: Vec<Node> = [] }
+
+priv fn Reader.skip(mut r: Reader) { while r.at < r.text.len() && (r.text.byte(r.at) <= ' ' || r.text.byte(r.at) == ',') { r.at += 1 } }
+priv fn Reader.eat(mut r: Reader, sign: str) -> bool {
+    r.skip()
+    if !std.text.starts_with(r.text[r.at..r.text.len()], sign) { return false }
+    r.at += sign.len()
+    true
+}
+
+/// A text in quotes, or a word or number without. The quotes stay.
+priv fn Reader.token(mut r: Reader) -> str {
+    r.skip()
+    let from = r.at
+    if r.at < r.text.len() && r.text.byte(r.at) == '"' {
+        r.at += 1
+        while r.at < r.text.len() && r.text.byte(r.at) != '"' { r.at += if r.text.byte(r.at) == '\\' { 2 } else { 1 } }
+        r.at = std.num.min<u64>(r.at + 1, r.text.len())
+        return r.text[from..r.at].clone()
+    }
+    while r.at < r.text.len() { let c = r.text.byte(r.at); if c <= ' ' || c == ',' || c == ':' || c == '(' || c == ')' || c == '{' || c == '}' { break }; r.at += 1 }
+    r.text[from..r.at].clone()
+}
+
+priv fn Reader.put(mut r: Reader, move n: Node) -> u64 { r.nodes.push(n); r.nodes.len() - 1 }
+
+/// Reads one type and says where it is, and whether it was optional.
+priv fn Reader.one(mut r: Reader, deep: u64) -> (u64, bool) {
+    if deep > 40 || !r.eat("v.") { r.at = r.text.len(); return (r.put(Node { sort: .Any }), false) }
+    let word = r.token()
+    let _ = r.eat("(")
+    if word == "optional" { let (node, _) = r.one(deep + 1); let _ = r.eat(")"); return (node, true) }
+    let n = Node { sort: .Any }
+    match word {
+        "string" => n.sort = .Text
+        "number" => n.sort = .Number
+        "int64" | "bigint" => n.sort = .Whole
+        "boolean" => n.sort = .Truth
+        "null" => n.sort = .Null
+        "bytes" => n.sort = .Bytes
+        "id" => { n.sort = .Id; n.text = unquoted(r.token()) }
+        "literal" => { n.sort = .Literal; n.text = r.token() }
+        "array" => { n.sort = .List; let (node, _) = r.one(deep + 1); n.kids.push(Child { name: "", optional: false, node }) }
+        "record" => { n.sort = .Record; let _ = r.one(deep + 1); let (node, _) = r.one(deep + 1); n.kids.push(Child { name: "", optional: false, node }) }
+        "union" => { n.sort = .Union; while !r.eat(")") && r.at < r.text.len() { let (node, _) = r.one(deep + 1); n.kids.push(Child { name: "", optional: false, node }) }; return (r.put(n), false) }
+        "object" => {
+            n.sort = .Object
+            if r.eat("{") { while !r.eat("}") && r.at < r.text.len() {
+                let name = unquoted(r.token())
+                let _ = r.eat(":")
+                let (node, optional) = r.one(deep + 1)
+                n.kids.push(Child { name: move name, optional, node })
+            } }
+        }
+        _ => ()
+    }
+    let _ = r.eat(")")
+    (r.put(n), false)
+}
+
+pub fn read(text: str) -> Shape {
+    let r = Reader { text: text.clone() }
+    let (_, optional) = r.one(0)
+    Shape { nodes: r.nodes.clone(), optional }
+}
+
+/// What a text in quotes says.
+pub fn unquoted(text: str) -> str {
+    if !std.text.starts_with(text, "\"") { return text.clone() }
+    match std.json.Value.parse(text) catch { _ => return text.clone() } { .Str { value } => value.clone(), _ => text.clone() }
+}
+
+pub fn Shape.root(s: Shape) -> u64 { if s.nodes.len() == 0 { 0 } else { s.nodes.len() - 1 } }
+
+/// Every kind that a node can be, without the unions around them.
+pub fn Shape.kinds(s: Shape, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if at >= s.nodes.len() { return move out }
+    if s.nodes[at].sort != .Union { return [at] }
+    for c in s.nodes[at].kids { for k in s.kinds(c.node) { out.push(k) } }
+    out
+}
+
+/// The fields that a node can have. In a union of objects each field counts once, and only one that all of them need is needed.
+pub fn Shape.fields(s: Shape, at: u64) -> Vec<Child> {
+    let out: Vec<Child> = []
+    let objects = 0u64
+    let times: Vec<u64> = []
+    for k in s.kinds(at) {
+        if s.nodes[k].sort != .Object { continue }
+        objects += 1
+        for c in s.nodes[k].kids {
+            let seen = false
+            for i in 0..out.len() { if out[i].name == c.name { seen = true; times[i] += 1; if c.optional { out[i].optional = true } } }
+            if !seen { out.push(Child { name: c.name.clone(), optional: c.optional, node: c.node }); times.push(1) }
+        }
+    }
+    for i in 0..out.len() { if times[i] < objects { out[i].optional = true } }
+    out
+}
+
+/// Goes into a field by its name, or into a list or record by `[]`.
+pub fn Shape.into(s: Shape, at: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in s.kinds(at) {
+        let n: view Node = s.nodes[k]
+        if n.sort == .Object { for c in n.kids { if c.name == name { out.push(c.node) } } }
+        if n.sort == .Record || (n.sort == .List && (name == "[]" || is_place(name))) { out.push(n.kids[0].node) }
+    }
+    out
+}
+
+priv fn is_place(name: str) -> bool { if name == "" { return false }; for i in 0..name.len() { if name.byte(i) < '0' || name.byte(i) > '9' { return false } }; true }
+
+/// The literals that a node can be, as they are written in JavaScript.
+pub fn Shape.literals(s: Shape, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.kinds(at) { if s.nodes[k].sort == .Literal { out.push(s.nodes[k].text.clone()) } }
+    out
+}
+
+/// A few words for people, such as `string or null`.
+pub fn Shape.label(s: Shape, at: u64) -> str {
+    let words: Vec<str> = []
+    for k in s.kinds(at) {
+        let n: view Node = s.nodes[k]
+        let word: str = match n.sort {
+            .Text => "string", .Number => "number", .Whole => "int64", .Truth => "boolean", .Null => "null", .Bytes => "bytes", .Any => "any", .Object => "object", .Record => "record", .Union => "", .Literal => n.text.clone()
+            .Id => "id of ${n.text}"
+            .List => "${s.label(n.kids[0].node)}[]"
+        }
+        if !std.Vec.contains(words, word) { words.push(move word) }
+    }
+    std.text.join(words, " or ")
+}
+
+/// A value to start from, which already has the right type.
+pub fn Shape.sample(s: Shape, at: u64) -> str {
+    let kinds = s.kinds(at)
+    if kinds.len() == 0 { return "null" }
+    let n: view Node = s.nodes[kinds[0]]
+    match n.sort { .Text | .Id => "\"\"", .Number => "0", .Whole => "0n", .Truth => "true", .Null | .Any => "null", .Bytes => "Bytes(\"\")", .Literal => n.text.clone(), .List => "[]", .Object | .Record => "{}", .Union => "null" }
+}
+
+// scenario: CONVEX-06
+test "CONVEX-06 every type that a project can write is read, with what is inside" {
+    let s = read("v.optional(v.object({\n  name: v.string(),\n  \"odd key\": v.optional(v.int64()),\n  status: v.union(v.literal(\"new\"), v.literal(\"a \\\"b\\\"\"), v.literal(5), v.null()),\n  lines: v.array(v.object({ item: v.id(\"items\"), count: v.number() })),\n  prices: v.record(v.string(), v.number()),\n}))")
+    assert s.optional
+    let all = s.fields(s.root())
+    let names: Vec<str> = []
+    for c in all { names.push("${c.name}${if c.optional { "?" } else { "" }} ${s.label(c.node)}") }
+    assert names == ["name string", "odd key? int64", "status \"new\" or \"a \\\"b\\\"\" or 5 or null", "lines object[]", "prices record"]
+    assert s.literals(all[2].node) == ["\"new\"", "\"a \\\"b\\\"\"", "5"]
+    assert unquoted("\"a \\\"b\\\"\"") == "a \"b\""
+    let line = s.into(s.into(s.root(), "lines")[0], "[]")
+    assert line.len() == 1 && s.label(s.into(line[0], "item")[0]) == "id of items"
+    assert s.label(s.into(s.into(s.root(), "prices")[0], "anything")[0]) == "number"
+    // A union of objects offers the fields of all of them.
+    let u = read("v.union(v.object({ kind: v.literal(\"card\"), last4: v.string() }), v.object({ kind: v.literal(\"cash\") }))")
+    let both = u.fields(u.root())
+    assert both.len() == 2 && !both[0].optional && both[1].optional
+    // Something new or broken never hangs, and is taken for anything.
+    for odd in ["", "v.", "v.object({", "v.union(", "v.array(", "v.future()", "nonsense", "v.object({ a: "] { let _ = read(odd) }
+    assert read("v.future()").label(0) == "any"
+}

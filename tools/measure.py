@@ -12369,8 +12369,9 @@ def keeping_every_word(display, mouse, system, env):
         confirm("SAVE-04", "Then Quit ends it", run.process.poll() == 0)
 
 
-def on_its_own_display(size, body, x11=False):
-    """Behaviour does not depend on timing, so these run side by side, each on a private display."""
+def on_its_own_display(size, body, x11=False, given=()):
+    """Behaviour does not depend on timing, so these run side by side, each on a private display.
+    What is in `given` is told to the check as well, such as the server it is about."""
     system = "X11" if x11 else "Wayland"
     # A helper that ends a moment later may still write a line while the folder goes. That is no reason to stop.
     with tempfile.TemporaryDirectory(prefix="bloodql-", ignore_cleanup_errors=True) as folder:
@@ -12387,7 +12388,7 @@ def on_its_own_display(size, body, x11=False):
             mouse = Mouse(display)
             if size:
                 display.resize(*size)
-            body(display, mouse, system, env)
+            body(display, mouse, system, env, *given)
         except Exception as error:
             confirm("RUN-01", f"{body.__name__} on {system} stopped early, {type(error).__name__} {error}", False)
         finally:
@@ -12720,8 +12721,8 @@ def main():
         (None, own_vim_keys),
         (None, filter_offers),
         (None, formatting),
-        (None, formatting, "mysql"),
-        (None, formatting, "sqlserver"),
+        (None, formatting, False, ("mysql",)),
+        (None, formatting, False, ("sqlserver",)),
         (None, footer_fits),
         (None, filter_servers),
         (None, filter_files),

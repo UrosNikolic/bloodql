@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -136,6 +137,31 @@ def main():
             asked = [r["wants"] for r in person.seen]
             told.append(f"{known} {asked}")
             check("BACKUP-27", "a file that the server did not make itself is not even opened before the person allows it", fine and len(known) == 1 and "restore" in known[0] and not no and "said no" in why and asked == ["read the backup x.bak"])
+
+            # Whoever is second fails, and must leave what the first is writing. The moment moves a little each time.
+            wrong = []
+            for i in range(8):
+                name = f"{stamp} twice {i}"
+                theirs = []
+
+                def other():
+                    time.sleep(i % 4 * 0.004)
+                    try:
+                        sql(f"backup database {D} to disk = N'{name}.bak' with copy_only, checksum")
+                        theirs.append(True)
+                    except lab.Refused:
+                        theirs.append(False)
+                turn = threading.Thread(target=other)
+                turn.start()
+                mine, _ = ask("back_up", "sa", name=name)
+                turn.join()
+                good, _ = ask("restore_backup", "sa", backup=f"{name}.bak", into=f"{D}_twice{i}")
+                if not (mine or theirs[0]) or not good or sql(SUM, f"{D}_twice{i}") != want:
+                    wrong.append(f"{i} mine {mine} theirs {theirs} restored {good}")
+            told.extend(wrong)
+            check("BACKUP-28", "two backups with one name at the same moment leave a whole one", not wrong)
+            good, text = ask("back_up", "sa", name=f"{stamp} twice ?*")
+            check("BACKUP-28", "signs that stand for other files too never reach the name, and those stay", good and not re.search(r"[*?]", where(text)) and len(on_disk(f"{stamp} twice")) == 9)
 
             wrong = []
             for on, backup, wants in (("sa", "nothing here.bak", "Cannot open backup device"), ("sa", "master.mdf", ""), ("weak", path, "permission"), ("sa", "/etc/passwd", "")):

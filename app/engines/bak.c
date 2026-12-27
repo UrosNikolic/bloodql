@@ -154,6 +154,9 @@ static bool was_over(Session *s, Buf *sql, Result *r) {
     return over;
 }
 
+// What SQL Server says when somebody else has the file, or it cannot be made there. Then nothing in it is ours.
+#define CANNOT_OPEN "3201"
+
 // SQL Server takes the file of a backup that was stopped away again, but not when that happened in the moment the file began. It
 // was not there before, and as long as there is no backup in it nobody can miss it.
 static void clear_begun(Session *s, const char *path, const char *last, Result *r) {
@@ -166,33 +169,43 @@ static void clear_begun(Session *s, const char *path, const char *last, Result *
         quoted(&sql, path);
         if (was_over(s, &sql, r)) { free(sql.data); return; }
     }
-    say(&sql, "restore headeronly from ");
-    device(&sql, path);
-    Result *sets = result_new();
-    bool holds = go(s, &sql, sets) && sets->rows;
-    result_drop(sets);
-    if (!holds) {
-        say(&sql, "declare @p nvarchar(4000) = ");
+    // The part of the server that wrote it may only end after it said so, and 2025 then leaves an empty file once more. So it has
+    // to be gone a few times in a row. A backup that can be read is never deleted, and neither is a file that is still in use,
+    // because by then it can belong to somebody else.
+    int gone = 0;
+    bool known = true, holds = false;
+    for (int turn = 0; turn < 20 && gone < 4 && known && !holds; turn++) {
+        if (turn) nanosleep(&(struct timespec){ .tv_nsec = 40000000 }, NULL);
+        Result *said = result_new();
+        say(&sql, "select convert(varchar(9), count(*)) from sys.dm_os_file_exists(");
         quoted(&sql, path);
-        say(&sql, ", @is int = 0, @ask nvarchar(200) = N'select @is = count(*) from sys.dm_os_file_exists(@p) where file_exists = 1', @with nvarchar(100) = N'@p nvarchar(4000), @is int output'; "
-                  // The part of the server that wrote it may only end after it said so, and 2025 then leaves an empty file once more.
-                  "declare @gone int = 0, @turn int = 0; begin try while @gone < 4 and @turn < 20 begin "
-                  "exec sys.sp_executesql @ask, @with, @p, @is output; set @turn += 1; "
-                  "if @is = 0 set @gone += 1 else begin set @gone = 0; exec master.sys.xp_delete_files @p end; "
-                  "waitfor delay '00:00:00.040' end; exec sys.sp_executesql @ask, @with, @p, @is output end try begin catch end catch; "
-                  "select convert(varchar(9), @is)");
-        Result *why = result_new();
-        char *left = one(s, &sql, why);
-        if (left && strcmp(left, "0")) {
-            say(&sql, r->error ? r->error : "");
-            say(&sql, " The unfinished file is still on the server and can be deleted there. ");
-            say(&sql, path);
-            buf_add(&sql, "", 1);
-            result_fail(r, r->status, sql.data);
-            r->written = 1;
+        say(&sql, ") where file_exists = 1");
+        char *there = one(s, &sql, said);
+        known = there != NULL;
+        gone = known && !strcmp(there, "0") ? gone + 1 : 0;
+        free(there);
+        result_forget(said);
+        if (known && !gone) {
+            say(&sql, "restore headeronly from ");
+            device(&sql, path);
+            holds = go(s, &sql, said) && said->rows;
+            bool busy = said->code && !strcmp(said->code, CANNOT_OPEN);
+            result_forget(said);
+            if (!holds && !busy) {
+                say(&sql, "exec master.sys.xp_delete_files ");
+                quoted(&sql, path);
+                go(s, &sql, said);
+            }
         }
-        free(left);
-        result_drop(why);
+        result_drop(said);
+    }
+    if (!holds && gone < 4) {
+        say(&sql, r->error ? r->error : "");
+        say(&sql, known ? " The unfinished file is still on the server and can be deleted there. " : " An unfinished file may be left on the server. ");
+        say(&sql, path);
+        buf_add(&sql, "", 1);
+        result_fail(r, r->status, sql.data);
+        r->written = 1;
     }
     free(sql.data);
 }
@@ -201,6 +214,8 @@ static void save(Session *s, const Statement *st, Result *r) {
     const char *path = value(st, 0), *database = value(st, 1);
     Buf sql = { 0 };
     char *name = NULL;
+    // The server takes these for any letters when it deletes a file, and then others would go as well.
+    if (strpbrk(path, "*?") && !strstr(path, "://")) { result_fail(r, BQL_ERROR, "The name of a backup cannot have * or ? in it."); return; }
     if (*database) name = copy_text(database); else { say(&sql, "select db_name()"); name = one(s, &sql, r); }
     if (!name) { free(sql.data); return; }
     // Another backup in the same file would stay, but a file that somebody has already is not the place for a new one.
@@ -222,6 +237,7 @@ static void save(Session *s, const Statement *st, Result *r) {
     char *last = one(s, &sql, unknown);
     result_drop(unknown);
     // It stands apart from the backups that somebody else makes, so it never breaks a row of them. Some editions do not compress.
+    bool taken = false;
     for (int small = 1; small >= 0; small--) {
         say(&sql, "backup database ");
         named(&sql, name);
@@ -232,10 +248,12 @@ static void save(Session *s, const Statement *st, Result *r) {
         bool ok = go(s, &sql, is);
         bool again = !ok && small && is->code && !strcmp(is->code, "1844");
         if (!ok && !again) result_fail(r, is->status, is->error);
+        taken = is->code && !strcmp(is->code, CANNOT_OPEN);
         result_drop(is);
         if (!again) break;
     }
-    if (r->status != BQL_OK && there && *there == '0' && there[1] && !strstr(there, "://")) clear_begun(s, there + 1, last, r);
+    if (taken) go_on(s, r);
+    else if (r->status != BQL_OK && there && *there == '0' && there[1] && !strstr(there, "://")) clear_begun(s, there + 1, last, r);
     else if (r->status != BQL_OK && r->status != BQL_ERROR && there && *there == '2' && there[1] && !strstr(there, "://")) {
         say(&sql, r->error ? r->error : "");
         say(&sql, " An unfinished file may be left on the server. ");
@@ -292,7 +310,7 @@ static void sweep(Session *s, const char *to, const char *since, Result *r) {
                   "while @@fetch_status = 0 begin "
                   "set @is = 1; "
                   "begin try exec sys.sp_executesql N'select @is = count(*) from sys.dm_os_file_exists(@p) where file_exists = 1', N'@p nvarchar(260), @is int output', @p, @is output end try begin catch set @is = 1 end catch; "
-                  "if @is <> 0 begin try exec @is = master.sys.xp_delete_files @p end try begin catch set @is = 1 end catch; "
+                  "if @is <> 0 begin try if @p like N'%[*?]%' set @is = 1 else exec @is = master.sys.xp_delete_files @p end try begin catch set @is = 1 end catch; "
                   "if isnull(@is, 1) <> 0 set @left += N', ' + @p; "
                   "fetch next from each_file into @p end end; select stuff(@left, 1, 2, N'')");
         Result *said = result_new();

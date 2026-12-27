@@ -1049,16 +1049,11 @@ static bool stays_inside(const char **at) {
 bool sqlserver_managed_sql(const char *sql) {
     static const char *const boundaries[] = { "commit", "rollback", "save", "implicit_transactions", NULL };
     static const char *const rights[] = { "grant", "deny", "revoke", "for", NULL };
-    // Whatever else comes first is the name of a procedure, which runs without EXEC there.
-    static const char *const starts[] = { "add", "alter", "backup", "begin", "break", "bulk", "checkpoint", "close", "continue", "create", "dbcc", "deallocate",
-        "declare", "delete", "deny", "disable", "drop", "enable", "end", "exec", "execute", "fetch", "get", "goto", "grant", "if", "insert", "kill", "merge",
-        "move", "open", "print", "raiserror", "readtext", "receive", "reconfigure", "restore", "return", "revert", "revoke", "select", "send", "set",
-        "setuser", "shutdown", "throw", "truncate", "update", "updatetext", "use", "waitfor", "while", "with", "writetext", NULL };
     if (makes_module(sql)) return true;
     Piece one, before = { .from = "", .kind = ';' };
     const char *at = sql;
     while (tsql_next(&at, &one) && one.kind == ';') sql = at;
-    if (one.kind == 'n' || (one.kind == 'w' && !named(one.from, one.len, starts) && !named(one.from, one.len, boundaries))) {
+    if (one.kind == 'n' || (one.kind == 'w' && !starts_tsql(one.from, one.len) && !named(one.from, one.len, boundaries))) {
         // The name of a place to go to has a colon behind it.
         Piece then;
         if (!(tsql_next(&at, &then) && then.kind == ':') && !stays_inside(&sql)) return false;

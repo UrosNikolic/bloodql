@@ -6,6 +6,7 @@
 #include "pack.h"
 #include "wire.h"
 #include "papers.h"
+#include "reading.h"
 
 #include <ctype.h>
 #include <openssl/evp.h>
@@ -481,20 +482,7 @@ static void mysql_cancel(Session *s) {
 
 // Goes to the next word or sign of the statement, past comments. A comment that starts with an
 // exclamation mark is run by the server, so its inside counts too.
-static const char *skip(const char *p) {
-    for (;;) {
-        if (isspace((unsigned char)*p)) p++;
-        else if (*p == '#' || (p[0] == '-' && p[1] == '-' && (!p[2] || isspace((unsigned char)p[2])))) while (*p && *p != '\n') p++;
-        else if (p[0] == '/' && p[1] == '*' && (p[2] == '!' || (p[2] == 'M' && p[3] == '!'))) {
-            p += p[2] == '!' ? 3 : 4;
-            while (isdigit((unsigned char)*p)) p++;
-        } else if (p[0] == '*' && p[1] == '/') p += 2;
-        else if (p[0] == '/' && p[1] == '*') {
-            const char *stop = strstr(p + 2, "*/");
-            p = stop ? stop + 2 : p + strlen(p);
-        } else return p;
-    }
-}
+static const char *skip(const char *p) { return over_space(p, 'm'); }
 
 static const char *past_quote_as(const char *p, bool slashes, bool in_double) {
     char q = *p++;
@@ -517,6 +505,7 @@ static const char *not_reading(const char *sql, bool starting, bool slashes, boo
     static const char *const no = "Only reading is allowed here, and this statement does more than read.";
     // Sizes as they are now and not as they were a day ago. It is for this session alone.
     if (!strcmp(sql, "set session information_schema_stats_expiry = 0")) return NULL;
+    if (two_ways(sql)) return no;
     bool first = true, into = false, sets = false, initial = false;
     for (const char *p = skip(sql); *p; p = skip(p)) {
         if (sets && *p == '`') return no;

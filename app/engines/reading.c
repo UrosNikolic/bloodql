@@ -57,23 +57,36 @@ const char *over_space(const char *p, char engine) {
         size_t sign = engine == 't' ? parts(p, &space) : 0;
         if (sign && space) p += sign;
         else if (isspace((unsigned char)*p) || (engine == 't' && *p > 0 && *p < ' ')) p++;
-        else if ((p[0] == '-' && p[1] == '-' && (engine != 'm' || !p[2] || isspace((unsigned char)p[2]))) || (*p == '#' && engine != 'p' && engine != 't'))
-            while (*p && *p != '\n' && (engine != 't' || *p != '\r')) p++;
+        else if ((p[0] == '-' && p[1] == '-' && (engine != 'm' || !p[2] || isspace((unsigned char)p[2]) || iscntrl((unsigned char)p[2]))) || (*p == '#' && (engine == 'm' || engine == 'c')))
+            // Only in these two does a carriage return alone end the line.
+            while (*p && *p != '\n' && ((engine != 't' && engine != 'p') || *p != '\r')) p++;
         else if (engine == 'm' && p[0] == '/' && p[1] == '*' && (p[2] == '!' || (p[2] == 'M' && p[3] == '!'))) {
             // MySQL runs what stands in these.
             p += p[2] == '!' ? 3 : 4;
             while (isdigit((unsigned char)*p)) p++;
         } else if (engine == 'm' && p[0] == '*' && p[1] == '/') p += 2;
         else if (p[0] == '/' && p[1] == '*') {
-            // Comments inside comments count, except in MySQL.
+            // Comments inside comments count, except in MySQL and SQLite.
             int deep = 1;
             for (p += 2; *p && deep; ) {
                 if (p[0] == '*' && p[1] == '/') { deep--; p += 2; }
-                else if (engine != 'm' && p[0] == '/' && p[1] == '*') { deep++; p += 2; }
+                else if (engine != 'm' && engine != 's' && p[0] == '/' && p[1] == '*') { deep++; p += 2; }
                 else p++;
             }
         } else return p;
     }
+}
+
+// MySQL runs what stands behind /*! only from the version on that is named there. With a quote or another comment inside,
+// what follows would be read in two ways.
+bool two_ways(const char *sql) {
+    for (const char *p = sql; (p = strstr(p, "/*")); p += 2) {
+        if (p[2] != '!' && !(p[2] == 'M' && p[3] == '!')) continue;
+        const char *from = p + 3, *end = strstr(from, "*/");
+        size_t n = end ? (size_t)(end - from) : strlen(from);
+        for (size_t i = 0; i < n; i++) if (strchr("'\"`#", from[i]) || (from[i] == '-' && from[i + 1] == '-') || (from[i] == '/' && from[i + 1] == '*')) return true;
+    }
+    return false;
 }
 
 // Where a text or a name in quotes ends. Two quotes in a row are one, and are simply read as two texts.
@@ -172,6 +185,16 @@ size_t tsql_plain(const char *name, size_t n, char *out, size_t room) {
     return at;
 }
 
+// Whether a T-SQL statement can start with this word. Whatever else comes first in a batch is the name of a procedure, which runs
+// without EXEC there.
+bool starts_tsql(const char *p, size_t n) {
+    static const char *const starts[] = { "add", "alter", "backup", "begin", "break", "bulk", "checkpoint", "close", "continue", "create", "dbcc", "deallocate",
+        "declare", "delete", "deny", "disable", "drop", "enable", "end", "exec", "execute", "fetch", "get", "goto", "grant", "if", "insert", "kill", "merge",
+        "move", "open", "print", "raiserror", "readtext", "receive", "reconfigure", "restore", "return", "revert", "revoke", "select", "send", "set",
+        "setuser", "shutdown", "throw", "truncate", "update", "updatetext", "use", "waitfor", "while", "with", "writetext", NULL };
+    return named(p, n, starts);
+}
+
 // Whether BEGIN with this behind it opens a transaction, and not a block.
 bool begins_work(const Piece *behind) {
     static const char *const kinds[] = { "tran", "transaction", "distributed", NULL };
@@ -196,14 +219,15 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
         "ai_generate_embeddings", NULL };
     // This one reads another statement, and calls what is outside in it.
     static const char *const describes[] = { "dm_exec_describe_first_result_set*", NULL };
-    static const char *const sources[] = { "from", "join", "apply", NULL }, *const outside[] = { "select", "where", "group", "having", "order", NULL };
+    static const char *const sources[] = { "from", "join", "apply", "oj", NULL }, *const outside[] = { "select", "where", "group", "having", "order", NULL };
+    static const char *const planning[] = { "showplan_xml", "showplan_all", "showplan_text", "noexec", NULL };
     static const char *const inside[] = { "value", "query", "exist", "nodes", NULL };
     static const char *const escapes[] = { "fn", "d", "t", "ts", "guid", "oj", NULL };
     static const char *const no = "Only a SELECT or a WITH that reads rows can run here. Run changes separately with permission.";
     static const char *const far = "Only reading is allowed here, and this can reach files, programs or other servers.";
     const char *p = sql;
     Piece one, then, before = { .from = "", .kind = ';' };
-    bool first = true, selected = false, source = false;
+    bool first = true, selected = false, source = false, named_before = false;
     // Whether this is the part behind FROM, one bit for every open bracket.
     uint64_t within = 0;
     int dots = 0, deep = 0;
@@ -227,9 +251,10 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
         if (one.kind == '{' && !piece_in(&then, escapes)) return no;
         // What a text says that is run cannot be told.
         if (planned && (piece_is(&one, "exec") || piece_is(&one, "execute")) && then.kind == '(') return far;
-        if (planned && piece_is(&one, "at") && !piece_is(&then, "time")) return far;
+        // The server opens the file already to plan this.
+        if (planned && piece_is(&one, "bulk") && piece_is(&then, "insert")) return far;
         // What is planned cannot end the planning.
-        if (planned && piece_is(&one, "set") && (piece_is(&then, "showplan_xml") || piece_is(&then, "showplan_all") || piece_is(&then, "showplan_text") || piece_is(&then, "noexec"))) return no;
+        if (planned && (piece_is(&before, "set") || before.kind == ',') && piece_in(&one, planning)) return no;
         bool name = one.kind == 'w' || one.kind == 'n';
         if (name && then.kind == '(') {
             char plain[80];
@@ -243,7 +268,7 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
         }
         if (!planned && (piece_is(&one, "enable") || piece_is(&one, "disable")) && piece_is(&then, "trigger")) return no;
         if (!planned && piece_is(&one, "send") && piece_is(&then, "on")) return no;
-        if (!planned && piece_is(&one, "receive") && before.kind != '.') return no;
+        if (!planned && piece_is(&one, "receive") && !(before.kind == '.' && named_before)) return no;
         if (!planned && piece_is(&one, "conversation")) {
             if (piece_is(&before, "move") || piece_is(&before, "get")) return no;
             // Behind a CASE it can still be the name of the column.
@@ -257,6 +282,7 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
             if (before.kind != '.') { dots = 0; source = planned || piece_in(&before, sources) || ((before.kind == ',' || before.kind == '(') && (within & 1)); }
             else if (source && dots >= 3 && !(then.kind == '(' && piece_in(&one, inside))) return far;
         }
+        named_before = name;
         before = one;
     }
     return selected || planned ? NULL : no;
@@ -268,6 +294,7 @@ const char *reaches_out(const char *sql, char engine, bool slashes, bool in_doub
     if (engine == 't') return tsql_refuses(sql, false, false);
     static const char *const no = "Only reading is allowed here, and this can reach files, programs or other servers.";
     const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : CLICKHOUSE;
+    if (engine == 'm' && two_ways(sql)) return no;
     bool first = true;
     for (const char *p = over_space(sql, engine); *p; p = over_space(p, engine)) {
         const char *from = p;

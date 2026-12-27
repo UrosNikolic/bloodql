@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-    <img src="docs/pictures/hero.svg" width="100%" alt="BloodQL, the fastest open source database GUI. PostgreSQL, MySQL, SQLite and ClickHouse. Count Starcula, a small red star drop with fangs, floats over a city at night.">
+    <img src="docs/pictures/hero.svg" width="100%" alt="BloodQL, the fastest open source database GUI. PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse. Count Starcula, a small red star drop with fangs, floats over a city at night.">
   </picture>
 </p>
 

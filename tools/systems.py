@@ -19,7 +19,7 @@ WORK = os.path.join(ROOT, "build", "systems")
 OUT = os.path.join(ROOT, "build", "release")
 NAMES = {"deb": "BloodQL-linux-x86_64.deb", "rpm": "BloodQL-linux-x86_64.rpm", "appimage": "BloodQL-linux-x86_64.AppImage"}
 ABOUT = "The fastest open source database GUI"
-LONG = "A desktop app for PostgreSQL, MySQL, SQLite and ClickHouse. Browse and edit tables, write queries, draw the schema and build dashboards. Coding agents can use it through MCP, and you decide what they may do."
+LONG = "A desktop app for PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse. Browse and edit tables, write queries, draw the schema and build dashboards. Coding agents can use it through MCP, and you decide what they may do."
 SITE = "https://bloodql.com"
 SOURCE = "https://github.com/UrosNikolic/bloodql"
 # The part of an AppImage that starts it. It needs nothing from the system, not even FUSE 2.

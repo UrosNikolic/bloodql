@@ -187,13 +187,13 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **Hands on the keyboard** the whole way, diagram included, and a screen reader on Linux can read all of it
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have, or typed into the connection
-- **[SQL Server](docs/SETUP.md#sql-server)** over TLS with a SQL login. Browse schemas, edit rows and query from the app or an agent without installing a driver
+- **[SQL Server](docs/SETUP.md#sql-server)** with no driver to install. Sign in with a login, a Windows account, Kerberos or Microsoft Entra, see which index a slow query wants, and pull in a million rows in about three seconds
 - **Cloudflare D1** like any other database. Ids of any size are exact, and edits you save together all go in or none does
 - **SQLite files on another computer** over SSH. All it needs there is Python 3, and 50,000 rows went in in 0.8 seconds over a line of 80 ms
 - **Your old connections** pulled over from DBeaver, DataGrip, DBX, pgAdmin and TablePlus
 - **Any database into any other**, so PostgreSQL to ClickHouse is one table and one press on Copy
 - **Reports while you sleep** by email or webhook, from a query or a dashboard
-- **Backups** made with the database’s own tools where available. For SQL Server, run `BACKUP DATABASE` on the server
+- **Backups** made with the database’s own tools, by hand or on a schedule, and restored into a new database so nothing you have is overwritten
 - **Parquet, Excel, CSV and JSON** in and out, without a converter in between
 - **Your own AI model** in [a side panel](docs/ASSISTANT.md), and it sees nothing until you pick one
 

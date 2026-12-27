@@ -21,7 +21,7 @@ Every new connection is closed to agents until you open it under Agents. You cho
 
 Give `add_connection` a link such as `sqlserver://reader@db.example.com/shop`. The person enters the password in BloodQL. Both `add_connection` and `update_connection` accept `server_certificate` for an exact match. Use `sqlserver` for the engine in `plan_schema`.
 
-Use schema names such as `sales.orders` and T-SQL for queries. For a read-only login, grant only the permissions it needs on the server. Changes need the same approval as in the app. Some server views need extra permissions. Stopping someone else's work ends their whole session. BloodQL does not offer local backups or graphical plans for SQL Server.
+Use schema names such as `sales.orders` and T-SQL for queries. For a read-only login, grant only the permissions it needs on the server. Changes need the same approval as in the app. Some server views need extra permissions. Stopping someone else's work ends their whole session. Backups are written by the server on its own disks, and plans come with the index the server would like to have.
 
 ## Agents that need an address
 

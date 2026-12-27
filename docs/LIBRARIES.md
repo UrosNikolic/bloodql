@@ -5,7 +5,7 @@ They are built from source by `bin/setup`, with their version and checksum writt
 | Library | What it does | Licence |
 | --- | --- | --- |
 | libpq 18, the official Postgres client | Talks to Postgres | PostgreSQL |
-| OpenSSL 3.5 | Encrypts connections to Postgres, MySQL and ClickHouse, and checks certificates | Apache 2.0 |
+| OpenSSL 3.5 | Encrypts connections to Postgres, MySQL, SQL Server and ClickHouse, and checks certificates | Apache 2.0 |
 | SQLite | Reads and writes SQLite files | Public domain |
 | wgpu-native, on Linux | Draws the window | MIT or Apache 2.0 |
 

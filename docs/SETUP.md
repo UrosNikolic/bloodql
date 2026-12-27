@@ -24,13 +24,15 @@ It takes x86-64, clang, Rust, Perl, make, bison and flex, plus the usual desktop
 
 ## SQL Server
 
-Choose **SQL Server** in the connection form or paste `sqlserver://reader@db.example.com:1433/shop`. A link that starts with `mssql://` works too. Enter the password in the app. Use a SQL Server login and the TCP port of the instance. BloodQL speaks TDS 7.4 directly over TLS. It needs no ODBC driver or command line client.
+Choose **SQL Server** in the connection form or paste `sqlserver://reader@db.example.com:1433/shop`. A link that starts with `mssql://` works too. A connection string of .NET, ODBC or Java works as it is. Enter the password in the app. An instance with a name, as in `db.example.com\SALES`, is found by itself. BloodQL speaks TDS 7.4 and 8.0 directly over TLS. It needs no ODBC driver or command line client.
+
+It signs in with a SQL Server login, with a Windows account written as `CORP\ana`, with the Kerberos ticket of your computer when user and password are empty, or with a Microsoft Entra token that a command gives. A server that wants Extended Protection for Windows accounts is not supported.
 
 Full check uses the name and certificate of the server. For a private CA, choose its certificate. To trust one exact server certificate instead, choose that certificate from a trusted source. Replace it when the server changes its certificate. The **Required** setting encrypts the connection without checking who answered.
 
-Use a login with only SELECT permission for read access. Some table and view scripts also need `VIEW DEFINITION` permission. BloodQL omits a script if a hidden expression would make it incomplete. SQL Server has no read-only transactions. BloodQL checks statements before sending them, but the server decides what a login may do. You can put `SET LOCK_TIMEOUT 5000` in **Run after connecting** to wait at most five seconds for a lock. Windows integrated authentication and instance discovery are unavailable.
+Use a login with only SELECT permission for read access. Some table and view scripts also need `VIEW DEFINITION` permission. BloodQL omits a script if a hidden expression would make it incomplete. SQL Server has no read-only transactions. BloodQL checks statements before sending them, but the server decides what a login may do. You can put `SET LOCK_TIMEOUT 5000` in **Run after connecting** to wait at most five seconds for a lock.
 
-Put `GO` on a line of its own to separate batches, and `GO 5` to run one five times. A batch with several answers shows all of them. A query can bind up to 2,098 values. Imports go in with the bulk load of SQL Server, so a million rows take seconds.
+Put `GO` on a line of its own to separate batches, and `GO 5` to run one five times. A batch with several answers shows all of them. A query can bind up to 2,098 values. Imports go in with the bulk load of SQL Server, so a million rows take about three seconds. An import into a table that somebody else has locked waits for it, and Stop ends it.
 
 Costliest statements and Running now need `VIEW SERVER STATE`. Without it BloodQL shows the statement that grants it. Lists are read without waiting for changes that others have open, so a forgotten migration never keeps them empty.
 

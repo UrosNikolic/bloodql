@@ -6,4 +6,4 @@
 
 **Why it exists.** On MySQL the last two showed hidden values up to 0.9.17.
 
-**Checked by.** `GUARD-06` in `app/hiding_tests.blood`
+**Checked by.** `GUARD-14` in `app/hiding_tests.blood`

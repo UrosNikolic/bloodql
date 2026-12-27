@@ -6,4 +6,4 @@
 
 **Why it exists.** The mode was left out, so a string that asked for a full check came in with encryption alone.
 
-**Checked by.** `MSSQL-46` in `app/sqlserver_tests.blood`
+**Checked by.** `CONN-33` in `app/sqlserver_tests.blood`

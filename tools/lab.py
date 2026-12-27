@@ -179,6 +179,11 @@ def make_certificates():
 last_swap = 0
 
 
+def log(full, since):
+    done = subprocess.run(["docker", "logs", "--since", since, full], capture_output=True, text=True)
+    return done.stdout + done.stderr
+
+
 def use_certificate(name, which):
     """Gives a running server another certificate, without restarting it."""
     full = ours(name)
@@ -215,17 +220,13 @@ def use_certificate(name, which):
             except (Refused, subprocess.CalledProcessError):
                 pass  # The line breaks off together with the server.
             docker("stop", "-t", "0" if name == "ms25s" else "10", full)
+            begun = str(int(time.time()))
             docker("start", full)
             wait_until_ready(name)
-            # It answers before it has read all of its databases again.
-            until = time.time() + 60
-            while time.time() < until:
-                try:
-                    if sqlserver(name, "-Q", "set nocount on; select count(*) from sys.databases where state in (1, 2, 3)", database="master").stdout.strip() == "0":
-                        break
-                except (Refused, subprocess.CalledProcessError):
-                    pass
-                time.sleep(0.3)
+            # It answers before it has read its databases again, and with a bad certificate only its own log can be asked.
+            until = time.time() + 25
+            while time.time() < until and "Recovery is complete" not in log(full, begun):
+                time.sleep(0.2)
         return
     if is_mysql(name):
         for kind in ("crt", "key"):

@@ -6,4 +6,4 @@
 
 **Why it exists.** SQL Server 2019 asked a function about over a thousand columns before it picked the tables, which took 45 ms each time and waited for locks.
 
-**Checked by.** `MSSQL-03`, `MSSQL-26` and by hand with the measured plan
+**Checked by.** `MSSQL-51` in `app/sqlserver_tests.blood`, and by hand with the measured plan

@@ -6,4 +6,4 @@
 
 **Why it exists.** The new row started on the id, and the first thing somebody typed was refused.
 
-**Checked by.** By hand
+**Checked by.** `MSSQL-50` in `app/sqlserver_tests.blood`, and by hand

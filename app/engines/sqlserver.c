@@ -459,7 +459,7 @@ static bool response(Session *s, SqlServer *c, Request *q, Result *r, const char
                 }
                 if (show && described) {
                     if (r->flow) { failure(r, BQL_ERROR, NULL, "Export needs one SQL Server result set."); show = false; }
-                    else if (q->flags & BQL_EACH) result_more(s, q, r, index);
+                    else if (q->flags & BQL_EACH && !c->measuring) result_more(s, q, r, index);
                 }
                 ok = metadata(&in, &rows, show ? r : NULL);
                 // Measured statements send their rows first. Only the plan behind them is wanted.

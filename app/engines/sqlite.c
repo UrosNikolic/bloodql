@@ -1,6 +1,7 @@
 #include "begin.h"
 #include "far.h"
 #include "load.h"
+#include "read.h"
 
 #include <errno.h>
 #include <math.h>
@@ -126,6 +127,8 @@ bool lite_one(Lite *db, Request *q, const Statement *st, Result *r) {
                 free(hex);
             } else {
                 double real = kind == SQLITE_FLOAT ? lite_real(stmt, i) : 0;
+                // SQLite forgets this when it makes a text of a number, so it is asked first.
+                unsigned mark = ways ? sqlite3_value_subtype(sqlite3_column_value(stmt->here, i)) : 0;
                 size_t n;
                 const char *text = lite_text(stmt, i, &n);
                 char exact[40];
@@ -138,13 +141,21 @@ bool lite_one(Lite *db, Request *q, const Statement *st, Result *r) {
                     n = strlen(exact);
                     // A zero below zero is another value for Convex.
                     if (ways && real == 0 && signbit(real)) { strcpy(exact, "-0.0"); n = 4; }
-                    if (ways && ways[i] == 2) {
+                    if (ways && !(real == 0 && signbit(real)) && (ways[i] == 2 || !r->flow || strchr(exact, 'e'))) {
                         for (int most = 15; most <= 17; most++) { snprintf(exact, sizeof exact, "%.*g", most, real); if (strtod(exact, NULL) == real) break; }
                         n = strlen(exact);
                     }
                 } else if (ways && kind == SQLITE_FLOAT) { text = real < 0 ? "-Infinity" : "Infinity"; n = strlen(text); }
                 if (ways && ways[i] == 1 && kind == SQLITE_INTEGER) { text = lite_whole(stmt, i) ? "true" : "false"; n = strlen(text); }
-                if (ways && kind == SQLITE_NULL && sqlite3_value_subtype(sqlite3_column_value(stmt->here, i)) == LITE_ABSENT) { result_absent(r); continue; }
+                if (!r->flow && kind == SQLITE_INTEGER && mark == LITE_BIG) { snprintf(exact, sizeof exact, "%lldn", (long long)lite_whole(stmt, i)); text = exact; n = strlen(exact); }
+                if (kind == SQLITE_NULL && mark == LITE_ABSENT) { result_absent(r); continue; }
+                if (!r->flow && kind == SQLITE_TEXT && mark == LITE_QUOTED) {
+                    Buf quoted = { 0 };
+                    json_text(&quoted, text, n);
+                    result_value(r, quoted.data, quoted.len, false);
+                    free(quoted.data);
+                    continue;
+                }
                 // A number is one here whatever the column says.
                 r->raw = r->flow && (kind == SQLITE_INTEGER || kind == SQLITE_FLOAT);
                 result_value(r, text, n, kind == SQLITE_NULL);

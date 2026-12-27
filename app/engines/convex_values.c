@@ -216,6 +216,24 @@ void convex_plain(Buf *out, Json v, Json type) {
     } else buf_add(out, v.p, (size_t)(v.end - v.p));
 }
 
+static bool as_kind(Buf *out, uint32_t kind, const char *p, size_t n, const Field *f, char *why, size_t room);
+
+// Whether somebody who typed this text into the field would get something else than a text.
+static bool looks_other(const char *p, size_t n, const Field *f) {
+    static const uint32_t all[] = { IS_REAL, IS_WHOLE, IS_YES, IS_BYTES, IS_LIST, IS_OBJECT };
+    uint32_t others = f->holds & ~(uint32_t)(IS_TEXT | IS_NULL);
+    if (!others || !n) return false;
+    if (n >= 2 && *p == '"' && p[n - 1] == '"') return true;
+    // Most texts start with a letter that nothing else starts with.
+    if (!strchr("0123456789-+.tTfFnNiIxX[{", *p)) return false;
+    char why[200] = "";
+    Buf out = { 0 };
+    bool other = false;
+    for (size_t i = 0; i < sizeof all / sizeof *all && !other; i++) if ((others & all[i]) && (all[i] != IS_YES || n > 1)) other = as_kind(&out, all[i], p, n, f, why, sizeof why) || *why;
+    free(out.data);
+    return other;
+}
+
 void convex_show(sqlite3_context *to, Json v, const Field *f) {
     Marked m = json_kind(v) == '{' ? marked(v) : (Marked){ 0 };
     size_t n;
@@ -223,7 +241,7 @@ void convex_show(sqlite3_context *to, Json v, const Field *f) {
         // Told apart from a null by whoever looks.
         case 0: sqlite3_result_null(to); sqlite3_result_subtype(to, LITE_ABSENT); return;
         case IS_NULL: sqlite3_result_null(to); return;
-        case IS_WHOLE: sqlite3_result_int64(to, (int64_t)eight(m.text)); return;
+        case IS_WHOLE: sqlite3_result_int64(to, (int64_t)eight(m.text)); if (f->holds & IS_REAL) sqlite3_result_subtype(to, LITE_BIG); return;
         case IS_REAL: {
             double d = real_of(v, m);
             // SQLite has no such number and would make it a null.
@@ -241,10 +259,16 @@ void convex_show(sqlite3_context *to, Json v, const Field *f) {
         }
         case IS_TEXT: {
             n = (size_t)(v.end - v.p) - 2;
-            if (!memchr(v.p + 1, '\\', n)) { sqlite3_result_text64(to, v.p + 1, n, SQLITE_TRANSIENT, SQLITE_UTF8); return; }
+            if (!memchr(v.p + 1, '\\', n)) {
+                sqlite3_result_text64(to, v.p + 1, n, SQLITE_TRANSIENT, SQLITE_UTF8);
+                if (looks_other(v.p + 1, n, f)) sqlite3_result_subtype(to, LITE_QUOTED);
+                return;
+            }
             Buf plain = { 0 };
             json_plain(&plain, v.p + 1, n);
+            bool other = looks_other(plain.data ? plain.data : "", plain.len, f);
             sqlite3_result_text64(to, plain.data ? plain.data : "", plain.len, plain.data ? free : SQLITE_STATIC, SQLITE_UTF8);
+            if (other) sqlite3_result_subtype(to, LITE_QUOTED);
             return;
         }
     }
@@ -284,8 +308,12 @@ static const char *a_kind(uint32_t holds) {
     return NULL;
 }
 
+// Written as 5, as 5n the way JavaScript does, or as {"$integer":"5"} the way it stands inside of a list.
 static bool whole_text(const char *p, size_t n, int64_t *out) {
+    static const char open[] = "{\"$integer\":\"";
     char text[32], *end;
+    if (n > sizeof open + 1 && !memcmp(p, open, sizeof open - 1) && !memcmp(p + n - 2, "\"}", 2)) { p += sizeof open - 1; n -= sizeof open + 1; }
+    else if (n > 1 && p[n - 1] == 'n') n--;
     if (!n || n >= sizeof text) return false;
     memcpy(text, p, n);
     text[n] = 0;
@@ -424,7 +452,7 @@ bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why
         if (type == SQLITE_INTEGER && (holds & (IS_YES | IS_REAL | IS_WHOLE)) == IS_YES && (whole == 0 || whole == 1)) { buf_say(out, whole ? "true" : "false"); return true; }
         // Numbers are what JavaScript makes of digits, so an int64 is only one where the field has them.
         bool exact = type == SQLITE_INTEGER || (real >= -9223372036854775808.0 && real < 9223372036854775808.0 && real == (double)(int64_t)real);
-        if ((holds & IS_WHOLE) && exact && (!(holds & IS_REAL) || (type == SQLITE_INTEGER && was != IS_REAL && (was == IS_WHOLE || f->holds != IS_ANY)))) { convex_whole(out, whole); return true; }
+        if ((holds & IS_WHOLE) && exact && (!(holds & IS_REAL) || (type == SQLITE_INTEGER && was == IS_WHOLE))) { convex_whole(out, whole); return true; }
         if (holds & IS_REAL) { convex_real(out, real); return true; }
         if (!(holds & IS_TEXT)) { const char *is = a_kind(holds); snprintf(why, room, "\"%s\" holds %s, and this is a number.", f->name, is ? is : "other kinds of values"); return false; }
     }
@@ -435,19 +463,17 @@ bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why
     uint32_t real_kinds = holds & ~(uint32_t)IS_NULL;
     if (real_kinds == IS_TEXT) { quoted(out, p, n); return true; }
     size_t from = out->len;
-    // What the document has now comes first, and then what can be told apart by how it looks.
-    if (was && was != IS_NULL && was != IS_TEXT && (real_kinds & was) && as_kind(out, was, p, n, f, why, room)) return true;
-    if (*why) return false;
-    out->len = from;
+    // What somebody types into a cell reads the way cells are written, so 5 is a number there and "5" a text. In SQL '5' is a text already, and json() says that it is none.
+    bool typed = sqlite3_value_frombind(v), said = sqlite3_value_subtype(v) == LITE_JSON;
+    uint32_t number = typed || said || !(real_kinds & IS_TEXT) || !strcasecmp(p, "nan") ? 0 : (uint32_t)(IS_REAL | IS_WHOLE | IS_BYTES);
+    if (n && *p == '{') number &= ~(uint32_t)IS_WHOLE;
     static const uint32_t order[] = { IS_REAL, IS_WHOLE, IS_YES, IS_BYTES, IS_LIST, IS_OBJECT };
-    if (!(was == IS_TEXT && (real_kinds & IS_TEXT))) {
-        for (size_t i = 0; i < sizeof order / sizeof *order; i++) {
-            // `1` and `NaN` are only told from a text where one of them has to be meant.
-            bool only = !(real_kinds & (IS_TEXT | IS_REAL | IS_WHOLE)) || order[i] != IS_YES || n > 1;
-            if ((real_kinds & order[i]) && only && as_kind(out, order[i], p, n, f, why, room)) return true;
-            if (*why) return false;
-            out->len = from;
-        }
+    for (size_t i = 0; i < sizeof order / sizeof *order; i++) {
+        // `1` is only a yes where nothing else can be meant.
+        bool only = !(real_kinds & (IS_TEXT | IS_REAL | IS_WHOLE)) || order[i] != IS_YES || n > 1;
+        if ((real_kinds & order[i] & ~number) && only && as_kind(out, order[i], p, n, f, why, room)) return true;
+        if (*why) return false;
+        out->len = from;
     }
     if (real_kinds & IS_TEXT) {
         // Quotes say that a text is meant, such as "5" where a number would be as good.

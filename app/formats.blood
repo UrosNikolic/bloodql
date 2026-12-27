@@ -137,7 +137,11 @@ const FIRST_SECOND: i64 = -62_135_596_800
 const LAST_SECOND: i64 = 253_402_300_799
 
 priv fn time_shown(per: i64, text: str) -> Option<str> {
-    let n = std.num.parse_i64(text) catch { _ => return .None }
+    // A number with a point has parts of the smallest unit, and none of them gets lost.
+    let point = std.text.find(text, ".") catch { _ => text.len() }
+    let rest_of = if point < text.len() { text[point + 1..text.len()].clone() } else { "" }
+    if point < text.len() && (per == 1 || !is_digits(rest_of) || rest_of.len() > 9 || std.text.starts_with(text, "-")) { return .None }
+    let n = std.num.parse_i64(text[0..point]) catch { _ => return .None }
     let second = std.i64.div_floor(n, per)
     if second < FIRST_SECOND || second > LAST_SECOND { return .None }
     let day = std.i64.div_floor(second, 86_400)
@@ -147,14 +151,23 @@ priv fn time_shown(per: i64, text: str) -> Option<str> {
     while year.len() < 4 { year = "0$year" }
     let out = "$year-${two(m)}-${two(d)} ${two(rest / 3600)}:${two(rest % 3600 / 60)}:${two(rest % 60)}"
     let part = n - second * per
-    if part != 0 { let tail = "$part"; while tail.len() < behind(per) { tail = "0$tail" }; out.push(".$tail") }
+    if part != 0 || rest_of != "" { let tail = "$part"; while tail.len() < behind(per) { tail = "0$tail" }; out.push(".$tail$rest_of") }
     .Some(out)
 }
 
-priv fn time_read(per: i64, typed: str) -> str fails { Wrong } {
+/// Whether a column of this type has room for parts of a whole number.
+priv fn has_parts(column: str) -> bool {
+    let base = bloodql.edits.plain_name(std.text.lower(column))
+    for one in ["number", "double", "double precision", "real", "float", "float4", "float8", "float64", "numeric", "decimal"] { if base == one { return true } }
+    false
+}
+
+/// With `parts` there may be more digits than the unit has, and they come behind a point.
+priv fn time_read(per: i64, typed: str, parts: bool) -> str fails { Wrong } {
     let hint = "Type a time such as 2026-12-31 18:30:00, or the stored number."
     let t = std.text.trim(typed).clone()
     if whole(t) is .Some(_) { return t }
+    if parts { let bare = if std.text.starts_with(t, "-") { t[1..t.len()].clone() } else { t.clone() }; let at = std.text.find(bare, ".") catch { _ => 0u64 }; if at > 0 && is_digits(bare[0..at]) && is_digits(bare[at + 1..bare.len()]) { return t } }
     if std.text.ends_with(t, "Z") { t = t[0..t.len() - 1].clone() }
     if t.len() == 10 { t.push(" 00:00:00") }
     if t.len() == 16 { t.push(":00") }
@@ -171,19 +184,23 @@ priv fn time_read(per: i64, typed: str) -> str fails { Wrong } {
     if n[0] < 1 || n[1] < 1 || n[1] > 12 || bloodql.board.civil(day) != (n[0], n[1], n[2]) { fail Wrong { why: "There is no such day." } }
     if n[3] > 23 || n[4] > 59 || n[5] > 59 { fail Wrong { why: "There is no such time of day." } }
     let part: i64 = 0i64
+    let more = ""
     if t.len() > 19 {
         let tail = t[20..t.len()].clone()
         if t.byte(19) != '.' || !is_digits(tail) { fail Wrong { why: hint } }
         while tail.len() > behind(per) && std.text.ends_with(tail, "0") { tail = tail[0..tail.len() - 1].clone() }
+        if parts && per > 1 && second_of(n) >= 0 && tail.len() > behind(per) { more = ".${tail[behind(per)..tail.len()]}"; tail = tail[0..behind(per)].clone() }
         if tail.len() > behind(per) { fail Wrong { why: if per == 1 { "This column keeps whole seconds." } else { "This column keeps ${behind(per)} digits after the second." } } }
         while tail.len() < behind(per) { tail.push("0") }
         if tail != "" { part = std.num.parse_i64(tail) catch { _ => 0i64 } }
     }
-    let second = day * 86_400 + n[3] * 3600 + n[4] * 60 + n[5]
+    let second = second_of(n)
     // A count of nanoseconds only reaches from 1677 to 2262.
     if second > std.i64.MAX / per - 1 || second < std.i64.MIN / per + 1 { fail Wrong { why: "This time does not fit into the column." } }
-    "${second * per + part}"
+    "${second * per + part}$more"
 }
+
+priv fn second_of(n: [i64]) -> i64 { bloodql.board.days(n[0], n[1], n[2]) * 86_400 + n[3] * 3600 + n[4] * 60 + n[5] }
 
 priv fn size_shown(text: str) -> Option<str> {
     let .Some((less, digits)) = whole(text) else { return .None }
@@ -230,7 +247,7 @@ pub fn Format.read(f: Format, kind: bloodql.db.Kind, typed: str, currency: str, 
             as_bytes(kind, out)
         }
         .Money => money_read(f, typed, currency)?
-        .Time => time_read(f.per, typed)?
+        .Time => time_read(f.per, typed, false)?
         .Size => { let t = std.text.trim(typed).clone(); if whole(t) is .None { fail Wrong { why: "Type the number of bytes." } }; t }
         .Place => fail Wrong { why: "Shapes cannot be edited yet." }
         .Words => {
@@ -244,6 +261,12 @@ pub fn Format.read(f: Format, kind: bloodql.db.Kind, typed: str, currency: str, 
             fail Wrong { why: "Type one of $out${if f.words.len() > 6 { " and ${f.words.len() - 6} more" } else { "" }}." }
         }
     }
+}
+
+/// The same for a column of this type, which may keep more of a time than whole units.
+pub fn Format.read_for(f: Format, kind: bloodql.db.Kind, column: str, typed: str, currency: str) -> str fails { Wrong } {
+    if f.shape == .Time && has_parts(column) { return time_read(f.per, typed, true)? }
+    f.read(kind, typed, currency, bloodql.edits.is_bytes(kind, column))?
 }
 
 /// The unit that makes a number a time between 1980 and 2100, or nothing when there is none.
@@ -304,6 +327,8 @@ pub fn read(text: str) -> Option<Format> {
 
 /// The format of a column whose type or name already says it. Everything else shows as stored until somebody chooses.
 pub fn usual(kind: bloodql.db.Kind, name: str, column: str) -> Format {
+    // Convex writes these itself, always as milliseconds.
+    if kind == .Sqlite && column == "number" && (name == "_creationTime" || name == "scheduledTime" || name == "completedTime") { return Format { shape: .Time, per: 1_000 } }
     let t = std.text.lower(column)
     let base = bloodql.edits.plain_name(t)
     let n = std.text.lower(name)
@@ -383,4 +408,18 @@ test "FORMAT-06 only a type or a name that is clear gets a format by itself" {
     assert usual(.MySql, "id", "binary(16)") == Format { shape: .Uuid } && usual(.Postgres, "owner_uuid", "bytea") == Format { shape: .Uuid } && usual(.Sqlite, "guid", "BLOB") == Format { shape: .Uuid }
     assert usual(.MySql, "spot", "point") == Format { shape: .Place } && usual(.Postgres, "area", "geometry(Polygon,4326)") == Format { shape: .Place }
     for (kind, name, column) in [(bloodql.db.Kind.Postgres, "photo", "bytea"), (.Sqlite, "photo", "blob"), (.MySql, "hash", "binary(32)"), (.SqlServer, "hash", "binary(16)"), (.Postgres, "created_at", "bigint"), (.Postgres, "price", "integer"), (.Postgres, "id", "uuid")] { assert usual(kind, name, column) == Format {} }
+}
+
+// scenario: FORMAT-13
+test "FORMAT-13 a time with parts of a millisecond keeps all of them both ways" {
+    let f = Format { shape: .Time, per: 1_000 }
+    for (stored, seen) in [("1798399367556.2075", "2026-12-27 19:22:47.5562075"), ("1798399367000.5", "2026-12-27 19:22:47.0005"), ("1798399367458.6143", "2026-12-27 19:22:47.4586143")] {
+        assert f.shown(stored, "") == .Some(seen.clone())
+        assert (f.read_for(.Sqlite, "number", seen, "") catch { e => e.why.clone() }) == stored
+        assert (f.read_for(.Sqlite, "number", stored, "") catch { e => e.why.clone() }) == stored
+    }
+    // A column of whole numbers has no room for them.
+    assert (f.read_for(.Postgres, "bigint", "2026-12-27 19:22:47.5562075", "") catch { e => e.why.clone() }) == "This column keeps 3 digits after the second."
+    for odd in ["-5.5", "5.", ".5", "1.2.3", "1e+300", "NaN", "Infinity"] { assert f.shown(odd, "") is .None }
+    assert usual(.Sqlite, "_creationTime", "number").shape == .Time && usual(.Sqlite, "_creationTime", "INTEGER").shape == .Stored && usual(.Postgres, "_creationTime", "number").shape == .Stored
 }

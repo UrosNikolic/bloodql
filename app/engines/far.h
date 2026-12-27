@@ -14,6 +14,9 @@ typedef struct {
     Seat *there;
     // Another file is at the path now, or none.
     bool moved;
+    // What a column holds, for an engine that has the rows elsewhere and knows better. It gives null where it does not.
+    const char *(*type)(void *who, const char *table, const char *column);
+    void *who;
 } Lite;
 
 typedef struct { int kind; int64_t whole; double real; const char *text; uint32_t len; } LiteCell;
@@ -34,6 +37,11 @@ typedef struct {
     char said[48];
     uint32_t said_len;
 } LiteStmt;
+
+// How SQLite says that a null stands for a value that is not there at all. Only engines of ours do that.
+enum { LITE_ABSENT = 77 };
+// Runs one statement and puts its rows into `r`.
+bool lite_one(Lite *db, Request *q, const Statement *st, Result *r);
 
 // Opens the file of the session. Fills `r` when it cannot.
 Lite *lite_open(Session *s, Result *r);

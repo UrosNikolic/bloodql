@@ -83,6 +83,8 @@ pub struct Connection {
     pub lock: u64 = 0
     /// The Cloudflare account for D1. Other SQLite connections open a file.
     pub account: str = ""
+    /// Its rows are documents of Convex, and the host is the address of the deployment.
+    pub convex: bool = false
     pub host: str = ""
     pub port: str = ""
     pub database: str = ""
@@ -170,7 +172,7 @@ pub fn Connection.is_hidden(c: Connection, column: str) -> bool needs { bloodql.
 
 /// Starts a session. What this connection hides is hidden from the first statement on.
 pub fn Connection.open(c: Connection, password: str) -> u64 needs { bloodql.db.Engines } {
-    let session = bloodql.db.Engines.open(if c.is_d1() { bloodql.db.D1_ENGINE } else { c.kind.number() }, c.target(), password, c.id, c.ssh, c.ssh_key)
+    let session = bloodql.db.Engines.open(if c.is_d1() { bloodql.db.D1_ENGINE } else if c.is_convex() { bloodql.db.CONVEX_ENGINE } else { c.kind.number() }, c.target(), password, c.id, c.ssh, c.ssh_key)
     if session == 0 { return 0 }
     if c.hides { bloodql.db.Engines.hide(session, 1, c.own_names()) }
     if !c.is_file() { for (what, text) in [(0u32, c.proxy.clone()), (1u32, c.proxy_command.clone()), (2u32, c.server_name.clone())] { bloodql.db.Engines.way(session, what, text) } }
@@ -198,6 +200,8 @@ pub fn Connection.has_instance(c: Connection) -> bool { c.kind == .SqlServer && 
 /// What is used when nothing is filled in.
 pub fn Connection.first_port(c: Connection) -> str {
     if c.is_d1() { return if c.tls == .Off { "80" } else { "443" } }
+    // A deployment on one's own computer answers there.
+    if c.is_convex() { return if c.tls == .Off { "3210" } else { "443" } }
     match c.kind {
         .MySql => "3306"
         .SqlServer => "1433"
@@ -247,7 +251,7 @@ pub fn Connection.same_file(a: Connection, b: Connection) -> bool { a.is_file() 
 /// Where it goes, in one short line for lists.
 pub fn Connection.place(c: Connection) -> str {
     if c.is_d1() { return "${if c.host == "" || c.host == D1_HOST { c.account } else { c.host }}/${c.database}" }
-    if c.kind == .Sqlite { return if c.ssh == "" { c.file.clone() } else { "${c.ssh}:${c.file}" } }
+    if c.is_file() { return if c.ssh == "" { c.file.clone() } else { "${c.ssh}:${c.file}" } }
     let host = if c.host == "" { "localhost" } else { c.host }
     let port = if c.port == "" || c.port == c.first_port() { "" } else { ":${c.port}" }
     let database = if c.database == "" { first_database(c.kind) } else { c.database.clone() }
@@ -260,6 +264,8 @@ pub fn Connection.problem(c: Connection) -> Option<str> {
     if bloodql.rules.problem(c.rules, c.kind) is .Some(why) { return .Some(why.clone()) }
     if c.is_d1() {
         if cloud_problem(c) is .Some(why) { return .Some(why.clone()) }
+    } else if c.is_convex() {
+        if convex_problem(c) is .Some(why) { return .Some(why.clone()) }
     } else if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
     if c.port != "" {
         let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
@@ -316,6 +322,12 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let .Some((c, token)) = from_cloud_link(kind, text[scheme + 3..text.len()]) else { return .None }
         let one = settled_link(c)
         return .Some((move one, token.clone()))
+    }
+    if is_convex_link(kind, text) {
+        let .Some((c, key)) = from_convex_link(kind, text[scheme + 3..text.len()]) else { return .None }
+        let one = settled_link(c)
+        if key_label(key) is .Some(l) { if l == .Staging && one.label == .Production { one.label = .Staging; one.access = .Ask; one.copies = .Open } }
+        return .Some((move one, key.clone()))
     }
     let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "sqlserver" || kind == "mssql" { .SqlServer } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
@@ -395,6 +407,7 @@ fn settled_link(from: Connection) -> Connection {
 /// A link that somebody else can paste. The password and the paths of keys stay here, since they are of no use elsewhere.
 pub fn Connection.link(c: Connection) -> str {
     if c.is_d1() { return cloud_link(c) }
+    if c.is_convex() { return convex_link(c) }
     if c.kind == .Sqlite {
         if c.ssh == "" { return c.file.clone() }
         // Without a slash in front it starts at home there.
@@ -430,6 +443,7 @@ pub fn from_file(path: str) -> Connection {
 
 pub fn suggested_name(c: Connection) -> str {
     if c.is_d1() { return if c.database == "" { "Cloudflare D1" } else { c.database.clone() } }
+    if c.is_convex() { return if c.host == "" { "Convex" } else if is_local(c.host) { "convex" } else { c.host[0..std.text.find(c.host, ".") catch { _ => c.host.len() }].clone() } }
     if c.kind == .Sqlite {
         let slash = std.text.rfind(c.file, "/") catch { _ => c.file.len() }
         return if slash + 1 < c.file.len() { c.file[slash + 1..c.file.len()].clone() } else { c.file.clone() }
@@ -466,7 +480,7 @@ pub fn write_all(list: [Connection]) -> str {
         out.push("\n[[connection]]\n")
         push_line(mut out, "id", c.id)
         push_line(mut out, "name", c.name)
-        push_line(mut out, "engine", match c.kind { .Sqlite => "sqlite", .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", _ => "postgres" })
+        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
         if c.tint != .Plain { push_line(mut out, "color", std.text.lower(c.tint.name())) }
         push_line(mut out, "folder", c.folder)
@@ -533,7 +547,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         let one = Connection {
             id: item.get_str("id") ?? ""
             name: written(item, "name")
-            kind: match item.get_str("engine") ?? "" { "sqlite" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, _ => .Postgres }
+            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, _ => .Postgres }
             tint: tint_of(item.get_str("color") ?? "") ?? .Plain
             folder: std.text.trim(item.get_str("folder") ?? "").clone()
             theme: { let id = item.get_str("theme") ?? ""; if bloodql.theme.known(id) { id.clone() } else { "" } }
@@ -551,11 +565,12 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             assistant: bloodql.asking.may_named(item.get_str("assistant") ?? "names") ?? .Nothing
             kept_from: names_in(item, "assistant_hides")
             account: written(item, "account")
+            convex: (item.get_str("engine") ?? "") == "convex"
             host: item.get_str("host") ?? ""
             port: written(item, "port")
             database: written(item, "database")
             user: written(item, "user")
-            tls: if (item.get_str("engine") ?? "") == "sqlite" && written(item, "account") == "" { .Off } else { match item.get_str("encryption") ?? (if written(item, "account") != "" || written(item, "engine") == "sqlserver" || written(item, "engine") == "mssql" { "full" } else { "" }) { "off" => .Off, "check-certificate" => .CheckCertificate, "full" => .Full, _ => .Required } }
+            tls: if (item.get_str("engine") ?? "") == "sqlite" && written(item, "account") == "" { .Off } else { match item.get_str("encryption") ?? (if written(item, "account") != "" || written(item, "engine") == "convex" || written(item, "engine") == "sqlserver" || written(item, "engine") == "mssql" { "full" } else { "" }) { "off" => .Off, "check-certificate" => .CheckCertificate, "full" => .Full, _ => .Required } }
             ca: item.get_str("ca") ?? ""
             server_certificate: item.get_str("server_certificate") ?? ""
             certificate: item.get_str("certificate") ?? ""

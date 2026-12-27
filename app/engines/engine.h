@@ -117,6 +117,8 @@ typedef struct {
     const char *title;
     // What it was sent stays, because no transaction can be kept open for more than one journey.
     bool lasting;
+    // It can run changes and take them back, or hold them back, so that a trial changes nothing.
+    bool tries;
 } Engine;
 
 struct Session {
@@ -187,7 +189,7 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
+extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);
@@ -201,6 +203,8 @@ void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
+// A null for a value that is not there at all, which some databases tell from a null.
+void result_absent(Result *r);
 /// Two signs for every byte, without an end. Pictures have millions of them.
 void hex_of(char *to, const void *from, size_t n);
 // The first value of an answer as a whole number. Values have no end mark, only a length.

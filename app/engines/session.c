@@ -226,6 +226,14 @@ void result_value(Result *r, const char *data, size_t len, bool null) {
     }
 }
 
+void result_absent(Result *r) {
+    result_value(r, "", 0, true);
+    if (r->flow) return;
+    // A zero that takes two bytes instead of one. Everybody else reads a null.
+    r->text.data[r->text.len - 1] = (char)128;
+    r->text.data[r->text.len++] = 0;
+}
+
 bool result_number(const Result *r, uint64_t *out) {
     if (!r->rows || r->text.len < 2) return false;
     // More than 127 bytes are never a number, so the length is the one byte before it.
@@ -656,7 +664,7 @@ static void *session_main(void *arg) {
             if (s->listens && !q->flow && !q->load && !q->backup) s->seen_rows = 0;
             r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : s->engine->speaks == 'm' ? 2 : 1;
             if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
-            else if (q->flags & BQL_TRIAL && s->engine != &pg_engine && s->engine->speaks != 't') result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            else if (q->flags & BQL_TRIAL && !s->engine->tries) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
             else if (q->backup) backup_run(s, q, r);
             else if (q->load && q->statements == 1) script_run(s, q, r);
             else if (q->load) load_run(s, q, r);
@@ -756,11 +764,11 @@ int32_t bql_wake_fd(void) {
 }
 
 // `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring, 3 for MySQL and
-// 4 for ClickHouse. D1 uses 11 and SQL Server uses 12. Nothing is contacted until
+// 4 for ClickHouse. D1 uses 11, SQL Server uses 12 and Convex uses 13. Nothing is contacted until
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine, &convex_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));

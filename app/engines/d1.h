@@ -2,7 +2,7 @@
 // journey of its own that takes far longer than the work in the database, so what can go together goes together.
 #pragma once
 #include "read.h"
-#include "web.h"
+#include "service.h"
 
 enum { D1_PARAMS = 100, D1_SQL = 100000 };
 // The largest whole number that Cloudflare does not round, since its answers go through JavaScript.
@@ -12,12 +12,8 @@ enum { D1_PARAMS = 100, D1_SQL = 100000 };
 enum { D1_ALONG = 4 };
 
 typedef struct {
-    Web web;
-    Address address;
-    // What runs now has to happen, also when the person stopped everything else.
-    bool forcing;
-    // What is on its way is waited for, also when the person stops, since what comes after has to know whether it happened.
-    bool held;
+    // First, so that a session of this kind is a service as well.
+    Service service;
     // Answers to what still waits, which came along with an earlier one. `kept_for` has the ticket of each.
     Buf kept;
     uint64_t kept_for[D1_ALONG + 1];

@@ -1,0 +1,401 @@
+// The functions and crons of a Convex project, and `call shop:list({ city: "Oslo" })`, whose answer comes as rows.
+#include "convex.h"
+
+#include <strings.h>
+
+enum { QUERY, MUTATION, ACTION, HTTP };
+
+struct Function {
+    // As people call it, such as `shop:list`, and with the file as Convex has it.
+    char *name, *id;
+    // The path and the id of the component that has it, or null for the app itself.
+    const char *path, *component;
+    int kind;
+    bool internal;
+    Json args, returns;
+};
+
+void convex_functions_free(Convex *c) {
+    for (uint32_t i = 0; i < c->function_count; i++) { free(c->functions[i].name); free(c->functions[i].id); }
+    free(c->functions);
+    c->functions = NULL;
+    c->function_count = 0;
+    c->listed = false;
+}
+
+// ---- which functions there are
+
+// `shop.js:list` is `shop:list` for people, and the default function of a file has the name of the file.
+static char *short_name(const char *id, const char *path) {
+    const char *colon = strrchr(id, ':');
+    size_t n = colon ? (size_t)(colon - id) : strlen(id);
+    if (n > 3 && !strncmp(id + n - 3, ".js", 3)) n -= 3;
+    Buf out = { 0 };
+    if (path) convex_say(&out, "%s/", path);
+    buf_add(&out, id, n);
+    if (colon && strcmp(colon, ":default")) buf_say(&out, colon);
+    buf_add(&out, "", 1);
+    return out.data;
+}
+
+static void add_function(Convex *c, Function f) {
+    if (!(c->function_count & (c->function_count - 1))) {
+        c->functions = realloc(c->functions, (c->function_count ? (size_t)c->function_count * 2 : 1) * sizeof f);
+        if (!c->functions) abort();
+    }
+    c->functions[c->function_count++] = f;
+}
+
+// A type of the schema, which comes as text from the newer function and as it is from the older one.
+static Json type_in(Convex *c, Json v) {
+    if (json_kind(v) != '"') return v;
+    char *text = json_string(v);
+    if (!text) return (Json){ 0 };
+    convex_keep(c, text);
+    Json in = { text, text + strlen(text) };
+    return json_kind(in) == '{' ? in : (Json){ 0 };
+}
+
+static void take_functions(Convex *c, const Place *p, Json list) {
+    static const char *const names[] = { "identifier", "functionType", "visibility", "args", "returns", "method", "path" };
+    Json f[7];
+    if (!json_into(&list, '[')) return;
+    while (json_more(&list, ']')) {
+        Json one = json_next(&list);
+        if (!json_fields(&one, names, f, 7)) return;
+        Function it = { .path = p ? p->path : NULL, .component = p ? p->id : NULL };
+        if (json_is(f[1], "HttpAction")) {
+            char *method = json_string(f[5]), *path = json_string(f[6]);
+            Buf name = { 0 };
+            convex_say(&name, "%s %s", method ? method : "", path ? path : "");
+            buf_add(&name, "", 1);
+            it.name = name.data;
+            it.kind = HTTP;
+            free(method);
+            free(path);
+        } else {
+            it.id = json_string(f[0]);
+            if (!it.id) continue;
+            it.name = short_name(it.id, it.path);
+            it.kind = json_is(f[1], "Mutation") ? MUTATION : json_is(f[1], "Action") ? ACTION : QUERY;
+            it.internal = json_is(json_get(f[2], "kind"), "internal");
+            it.args = type_in(c, f[3]);
+            it.returns = type_in(c, f[4]);
+        }
+        add_function(c, it);
+    }
+}
+
+// The functions of the app or of one component, a page at a time. An older server only knows them all at once.
+static bool list_of(Convex *c, const Place *p, Result *r) {
+    char *cursor = NULL;
+    bool ok = true;
+    for (bool over = false; ok && !over;) {
+        Buf reply = { 0 }, args = { 0 };
+        Json value;
+        buf_say(&args, "{\"componentId\":");
+        convex_text(&args, p ? p->id : NULL);
+        buf_say(&args, ",\"paginationOpts\":{\"numItems\":200,\"cursor\":");
+        convex_text(&args, cursor);
+        buf_say(&args, "}}");
+        buf_add(&args, "", 1);
+        Result *why = result_new();
+        if (convex_call(c, "query", "_system/cli/modules:paginatedApiSpec", NULL, args.data, true, &reply, &value, why)) {
+            Json page = json_get(value, "page");
+            take_functions(c, p, page);
+            free(cursor);
+            cursor = json_string(json_get(value, "continueCursor"));
+            over = !cursor || json_kind(json_get(value, "isDone")) != 'f';
+            free(reply.data);
+        } else {
+            args.len = 0;
+            buf_say(&args, "{\"componentId\":");
+            convex_text(&args, p ? p->id : NULL);
+            buf_say(&args, "}");
+            buf_add(&args, "", 1);
+            ok = convex_call(c, "query", "_system/cli/modules:apiSpec", NULL, args.data, true, &reply, &value, r);
+            if (ok) { take_functions(c, p, value); convex_keep(c, reply.data); } else free(reply.data);
+            over = true;
+        }
+        result_drop(why);
+        free(args.data);
+    }
+    free(cursor);
+    return ok;
+}
+
+static bool functions(Convex *c, Result *r) {
+    if (c->listed) return true;
+    convex_functions_free(c);
+    bool ok = list_of(c, NULL, r);
+    for (uint32_t i = 0; ok && i < c->place_count; i++) ok = list_of(c, &c->places[i], r);
+    c->listed = ok;
+    return ok;
+}
+
+static const char *const kinds[] = { "query", "mutation", "action", "http action" };
+
+static void say_type(Buf *out, Json type) {
+    if (type.p) convex_type_text(out, type, 0);
+    buf_add(out, "", 1);
+}
+
+static bool tell_functions(Convex *c, Result *r) {
+    if (c->told_functions) return true;
+    if (!functions(c, r)) return false;
+    Buf all = { 0 };
+    buf_say(&all, "BEGIN;CREATE TABLE _convex_functions (name, component, type, visibility, takes, args, returns);\nCREATE TABLE _convex_arguments (function, name, type, optional);\n");
+    for (uint32_t i = 0; i < c->function_count; i++) {
+        const Function *f = &c->functions[i];
+        static const char *const names[] = { "type", "value" }, *const about[] = { "fieldType", "optional" };
+        Buf args = { 0 }, returns = { 0 }, takes = { 0 };
+        Json g[2], h[2], at = f->args;
+        say_type(&args, f->args);
+        say_type(&returns, f->returns);
+        if (json_fields(&at, names, g, 2) && json_is(g[0], "object") && json_into(&g[1], '{')) {
+            while (json_more(&g[1], '}')) {
+                Json key = json_next(&g[1]), value = json_next(&g[1]);
+                char *name = json_string(key);
+                if (!name || !json_fields(&value, about, h, 2)) { free(name); break; }
+                bool optional = json_kind(h[1]) == 't';
+                Buf type = { 0 };
+                say_type(&type, h[0]);
+                convex_sql(&all, "INSERT INTO _convex_arguments VALUES (%Q, %Q, %Q, %d);\n", f->name, name, type.data, optional);
+                convex_say(&takes, "%s%s%s", takes.len ? ", " : "", name, optional ? "?" : "");
+                free(type.data);
+                free(name);
+            }
+        }
+        buf_add(&takes, "", 1);
+        convex_sql(&all, "INSERT INTO _convex_functions VALUES (%Q, %Q, %Q, %Q, %Q, %Q, %Q);\n", f->name, f->path ? f->path : "", kinds[f->kind], f->internal ? "internal" : "public",
+                   f->kind == HTTP ? "" : takes.data, f->args.p ? args.data : NULL, f->returns.p ? returns.data : NULL);
+        free(args.data);
+        free(returns.data);
+        free(takes.data);
+    }
+    buf_say(&all, "COMMIT;");
+    buf_add(&all, "", 1);
+    bool ok = sqlite3_exec(c->shape.here, all.data, NULL, NULL, NULL) == SQLITE_OK;
+    free(all.data);
+    c->told_functions = ok;
+    return ok || service_fail(r, BQL_ERROR, "", sqlite3_errmsg(c->shape.here));
+}
+
+// ---- crons
+
+static long number_in(Json v, const char *name, long otherwise) {
+    Json in = json_get(v, name);
+    if (!in.p) return otherwise;
+    Buf plain = { 0 };
+    static const char whole[] = "{\"type\":\"bigint\"}";
+    convex_plain(&plain, in, (Json){ whole, whole + sizeof whole - 1 });
+    buf_add(&plain, "", 1);
+    long n = (long)strtod(plain.data, NULL);
+    free(plain.data);
+    return n;
+}
+
+// When a cron runs, as somebody would say it. Convex has all of its hours in UTC.
+static void schedule_text(Buf *out, Json how) {
+    static const char *const days[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+    Json type = json_get(how, "type");
+    long minute = number_in(how, "minuteUTC", 0), hour = number_in(how, "hourUTC", 0);
+    if (json_is(type, "interval")) {
+        long n = number_in(how, "seconds", 0);
+        const char *unit = "second";
+        if (n && n % 3600 == 0) { n /= 3600; unit = "hour"; } else if (n && n % 60 == 0) { n /= 60; unit = "minute"; }
+        if (n == 1) convex_say(out, "every %s", unit); else convex_say(out, "every %ld %ss", n, unit);
+    } else if (json_is(type, "hourly")) convex_say(out, "every hour at minute %ld", minute);
+    else if (json_is(type, "daily")) convex_say(out, "every day at %02ld:%02ld UTC", hour, minute);
+    else if (json_is(type, "weekly")) { long day = number_in(how, "dayOfWeek", 0); convex_say(out, "every %s at %02ld:%02ld UTC", day >= 0 && day < 7 ? days[day] : "week", hour, minute); }
+    else if (json_is(type, "monthly")) convex_say(out, "on day %ld of every month at %02ld:%02ld UTC", number_in(how, "day", 1), hour, minute);
+    else { char *text = json_string(json_get(how, "cronExpr")); buf_say(out, text ? text : ""); free(text); }
+}
+
+// A time that Convex keeps in nanoseconds, in the milliseconds that it has everywhere else.
+static void time_text(Buf *out, Json ns) {
+    if (!ns.p || json_kind(ns) == 'n') { buf_say(out, "NULL"); return; }
+    static const char whole[] = "{\"type\":\"bigint\"}";
+    Buf plain = { 0 };
+    convex_plain(&plain, ns, (Json){ whole, whole + sizeof whole - 1 });
+    buf_add(&plain, "", 1);
+    convex_say(out, "%lld", strtoll(plain.data, NULL, 10) / 1000000);
+    free(plain.data);
+}
+
+static void one_cron(Buf *out, const char *path, Json job) {
+    static const char *const names[] = { "name", "cronSpec", "lastRun", "nextRun" };
+    Json f[4];
+    if (!json_fields(&job, names, f, 4)) return;
+    char *name = json_string(f[0]), *what = json_string(json_get(f[1], "udfPath")), *made = what ? short_name(what, path) : NULL;
+    Json status = json_get(f[2], "status"), type = json_get(status, "type"), said = json_get(json_get(f[2], "logLines"), "logLines");
+    Buf when = { 0 }, args = { 0 }, next = { 0 }, last = { 0 }, error = { 0 };
+    schedule_text(&when, json_get(f[1], "cronSchedule"));
+    // The arguments are bytes that hold a list with a single object.
+    convex_unpack(&args, json_get(f[1], "udfArgs"));
+    if (args.len > 2 && *args.data == '[') { memmove(args.data, args.data + 1, args.len - 2); args.len -= 2; }
+    if (json_kind(json_get(status, "error")) == '"') { char *text = json_string(json_get(status, "error")); buf_say(&error, text ? text : ""); free(text); }
+    else if (json_is(type, "err")) { Json e = json_get(status, "error"); buf_add(&error, e.p, (size_t)(e.end - e.p)); }
+    time_text(&next, json_get(f[3], "nextTs"));
+    time_text(&last, json_get(f[2], "ts"));
+    Buf *const all[] = { &when, &args, &next, &last, &error };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) buf_add(all[i], "", 1);
+    bool logs = json_kind(said) == '[' && said.end - said.p > 2;
+    char *lines = logs ? copy_bytes((const uint8_t *)said.p, (size_t)(said.end - said.p)) : NULL;
+    convex_sql(out, "INSERT INTO _convex_crons VALUES (%Q, %Q, %Q, %Q, %Q, %s, %s, %Q, %Q, %Q, %Q);\n", name, path ? path : "", when.data, made, args.data, next.data, last.data,
+               !f[2].p || json_kind(f[2]) == 'n' ? NULL : json_is(type, "success") ? "success" : json_is(type, "canceled") ? "canceled" : "failed", *error.data ? error.data : NULL,
+               json_is(json_get(json_get(f[3], "state"), "type"), "inProgress") ? "running" : "waiting", lines);
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) free(all[i]->data);
+    free(lines); free(name); free(what); free(made);
+}
+
+static bool tell_crons(Convex *c, Result *r) {
+    if (c->told_crons) return true;
+    Buf all = { 0 };
+    bool ok = true;
+    buf_say(&all, "BEGIN;CREATE TABLE _convex_crons (name, component, schedule, function, args, next_run, last_run, last_result, last_error, state, logs);\n");
+    for (uint32_t i = 0; ok && i <= c->place_count; i++) {
+        const Place *p = i ? &c->places[i - 1] : NULL;
+        Buf reply = { 0 }, args = { 0 };
+        Json value;
+        buf_say(&args, "{\"componentId\":");
+        convex_text(&args, p ? p->id : NULL);
+        buf_say(&args, "}");
+        buf_add(&args, "", 1);
+        ok = convex_call(c, "query", "_system/frontend/listCronJobs", NULL, args.data, true, &reply, &value, r);
+        if (ok && json_into(&value, '[')) while (json_more(&value, ']')) one_cron(&all, p ? p->path : NULL, json_next(&value));
+        free(args.data);
+        free(reply.data);
+    }
+    buf_say(&all, "COMMIT;");
+    buf_add(&all, "", 1);
+    ok = ok && (sqlite3_exec(c->shape.here, all.data, NULL, NULL, NULL) == SQLITE_OK || service_fail(r, BQL_ERROR, "", sqlite3_errmsg(c->shape.here)));
+    free(all.data);
+    c->told_crons = ok;
+    return ok;
+}
+
+bool convex_lists(Convex *c, const char *sql, Result *r) {
+    if ((strcasestr(sql, "_convex_functions") || strcasestr(sql, "_convex_arguments")) && !tell_functions(c, r)) return false;
+    return !strcasestr(sql, "_convex_crons") || tell_crons(c, r);
+}
+
+// ---- calling one
+
+static void past_space(const char **p) {
+    for (;;) {
+        while (isspace((unsigned char)**p)) (*p)++;
+        if (!strncmp(*p, "--", 2)) while (**p && **p != '\n') (*p)++;
+        else if (!strncmp(*p, "/*", 2)) { const char *end = strstr(*p + 2, "*/"); *p = end ? end + 2 : *p + strlen(*p); }
+        else return;
+    }
+}
+
+// Splits `call shop:list({ city: "Oslo" })` into the name and what is between the brackets. False when it is something else.
+static bool call_of(const char *sql, char **name, char **args) {
+    const char *p = sql;
+    past_space(&p);
+    if (strncasecmp(p, "call", 4) || (!isspace((unsigned char)p[4]) && p[4] != '"')) return false;
+    p += 4;
+    past_space(&p);
+    const char *from = p;
+    if (*p == '"') { from = ++p; while (*p && *p != '"') p++; } else while (*p && *p != '(' && *p != ';' && !isspace((unsigned char)*p)) p++;
+    *name = copy_bytes((const uint8_t *)from, (size_t)(p - from));
+    if (*p == '"') p++;
+    past_space(&p);
+    const char *end = p + strlen(p);
+    while (end > p && (isspace((unsigned char)end[-1]) || end[-1] == ';')) end--;
+    if (*p == '(' && end > p + 1 && end[-1] == ')') { p++; end--; }
+    *args = copy_bytes((const uint8_t *)p, (size_t)(end - p));
+    return true;
+}
+
+static const Function *found(Convex *c, const char *name) {
+    // What the project itself has comes before the function of a component with the same name.
+    for (int pass = 0; pass < 2; pass++)
+        for (uint32_t i = 0; i < c->function_count; i++) {
+            const Function *f = &c->functions[i];
+            if (f->id && !f->path == !pass && (!strcmp(f->name, name) || !strcmp(f->id, name))) return f;
+        }
+    return NULL;
+}
+
+static bool no_function(Convex *c, const char *name, Result *r) {
+    char *why = sqlite3_mprintf("There is no function \"%s\" in this deployment.", name), *hint = NULL;
+    size_t n = strlen(name);
+    for (uint32_t i = 0; !hint && n && i < c->function_count; i++) {
+        const Function *f = &c->functions[i];
+        size_t m = strlen(f->name);
+        if (f->id && ((m > n && f->name[m - n - 1] == ':' && !strcasecmp(f->name + m - n, name)) || !strcasecmp(f->name, name))) hint = sqlite3_mprintf("Did you mean %s?", f->name);
+    }
+    service_fail(r, BQL_ERROR, "", why ? why : "");
+    if (hint) { free(r->hint); r->hint = copy_text(hint); }
+    sqlite3_free(why);
+    sqlite3_free(hint);
+    return false;
+}
+
+// Turns what somebody typed into arguments that Convex takes. Names need no quotes, as in JavaScript.
+static bool take_args(Convex *c, const Function *f, const char *typed, Buf *out, Result *r) {
+    if (!*typed) { buf_say(out, "{}"); buf_add(out, "", 1); return true; }
+    sqlite3_stmt *stmt = NULL;
+    // A text in quotes holds the object, the way the command line of Convex has it.
+    size_t n = strlen(typed);
+    Buf inner = { 0 };
+    if (n >= 2 && *typed == '\'' && typed[n - 1] == '\'') for (size_t i = 1; i + 1 < n; i++) { buf_add(&inner, typed + i, 1); if (typed[i] == '\'' && typed[i + 1] == '\'') i++; }
+    else buf_add(&inner, typed, n);
+    if (sqlite3_prepare_v2(c->shape.here, "select json(?)", -1, &stmt, NULL) == SQLITE_OK) sqlite3_bind_text(stmt, 1, inner.data, (int)inner.len, SQLITE_TRANSIENT);
+    free(inner.data);
+    char why[300] = "";
+    bool ok = stmt && sqlite3_step(stmt) == SQLITE_ROW && *(const char *)sqlite3_column_text(stmt, 0) == '{';
+    if (!ok) { sqlite3_finalize(stmt); return service_fail(r, BQL_ERROR, "", "The arguments are an object, such as call shop:list({ city: \"Oslo\" })."); }
+    Field of = { .name = "args", .type = f->args, .holds = IS_OBJECT };
+    ok = convex_take(out, sqlite3_column_value(stmt, 0), &of, (Json){ 0 }, why, sizeof why);
+    sqlite3_finalize(stmt);
+    buf_add(out, "", 1);
+    return ok || service_fail(r, BQL_ERROR, "", *why ? why : "These arguments do not fit the function.");
+}
+
+// What the function printed goes where a server says something while it works.
+static void tell_logs(Convex *c, const Buf *reply) {
+    Json list = json_get((Json){ reply->data, reply->data + reply->len }, "logLines");
+    if (json_into(&list, '[')) while (json_more(&list, ']')) {
+        Json line = json_next(&list);
+        char *text = json_string(line);
+        if (!text) continue;
+        session_note(c->session, !strncmp(text, "[WARN]", 6) || !strncmp(text, "[ERROR]", 7) ? 'w' : 'i', text);
+        free(text);
+    }
+}
+
+bool convex_called(Convex *c, Request *q, const Statement *st, Result *r, bool *ok) {
+    char *name, *typed;
+    if (!call_of(st->sql, &name, &typed)) return false;
+    *ok = false;
+    const Function *f = NULL;
+    Buf args = { 0 }, reply = { 0 };
+    Json value = { 0 };
+    if (!functions(c, r)) goto over;
+    f = found(c, name);
+    // It may have been put there a moment ago.
+    if (!f) { c->listed = false; if (!functions(c, r)) goto over; f = found(c, name); }
+    if (!f) { no_function(c, name, r); goto over; }
+    if (f->kind != QUERY && c->together) { service_fail(r, BQL_ERROR, "", "A function saves what it changes by itself, so it cannot run together with other statements. Nothing was changed."); goto over; }
+    if (!take_args(c, f, typed, &args, r)) goto over;
+    *ok = convex_call(c, kinds[f->kind], f->id, f->path, args.data, f->kind == QUERY, &reply, &value, r);
+    if (reply.data) tell_logs(c, &reply);
+    if (f->kind != QUERY) c->looked = 0;
+    if (*ok) {
+        *ok = convex_answer(c, value, f->returns, r);
+        Statement rows = { .sql = "select * from temp.\"the answer\"", .expected = -1 };
+        if (*ok) *ok = lite_one(&c->rows, q, &rows, r);
+        convex_statement_over(c);
+        convex_answered(c);
+    }
+over:
+    free(args.data);
+    free(reply.data);
+    free(name);
+    free(typed);
+    return true;
+}

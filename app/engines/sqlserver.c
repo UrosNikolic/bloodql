@@ -1201,4 +1201,4 @@ static void sqlserver_run(Session *s, Request *q, Result *r) {
 }
 
 const Engine sqlserver_engine = { sqlserver_open, sqlserver_run, sqlserver_close, sqlserver_cancel, sqlserver_cut,
-    .loader = &sqlserver_loader, .speaks = 't', .title = "SQL Server" };
+    .loader = &sqlserver_loader, .speaks = 't', .title = "SQL Server", .tries = true };

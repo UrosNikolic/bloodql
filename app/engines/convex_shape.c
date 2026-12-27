@@ -1,0 +1,640 @@
+// Finds out which tables there are and what is in them. See `convex.h`.
+#include "convex.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+// How many documents show what a table without a schema has, from its newest end and from its oldest.
+enum { SAMPLE = 50, TOGETHER = 60 };
+
+static void *more(void *old, uint32_t count, size_t each) {
+    // Doubles whenever the number is a power of two.
+    if (count & (count - 1)) return old;
+    void *p = realloc(old, (count ? (size_t)count * 2 : 1) * each);
+    if (!p) abort();
+    memset((char *)p + (size_t)count * each, 0, (count ? (size_t)count : 1) * each);
+    return p;
+}
+
+static void table_free(Table *t) {
+    for (uint32_t i = 0; i < t->count; i++) { if (t->fields[i].as != t->fields[i].name) free(t->fields[i].as); free(t->fields[i].name); free(t->fields[i].to); free(t->fields[i].word); }
+    for (uint32_t i = 0; i < t->index_count; i++) {
+        for (uint32_t j = 0; j < t->indexes[i].count; j++) free(t->indexes[i].fields[j]);
+        free(t->indexes[i].fields);
+        free(t->indexes[i].name);
+    }
+    convex_table_drop(t);
+    free(t->fields); free(t->sorted); free(t->indexes); free(t->name); free(t->as); free(t->component); free(t->path);
+    free(t);
+}
+
+void convex_forget(Convex *c) {
+    sqlite3_close_v2(c->rows.here);
+    sqlite3_close_v2(c->shape.here);
+    c->rows.here = c->shape.here = NULL;
+    for (uint32_t i = 0; i < c->count; i++) table_free(c->tables[i]);
+    for (uint32_t i = 0; i < c->text_count; i++) free(c->texts[i]);
+    for (uint32_t i = 0; i < c->place_count; i++) { free(c->places[i].path); free(c->places[i].id); }
+    convex_functions_free(c);
+    c->told_functions = c->told_crons = false;
+    free(c->tables);
+    free(c->texts);
+    free(c->places);
+    c->places = NULL;
+    c->place_count = 0;
+    c->tables = NULL;
+    c->texts = NULL;
+    c->count = c->text_count = 0;
+}
+
+char *convex_keep(Convex *c, char *text) {
+    c->texts = more(c->texts, c->text_count, sizeof *c->texts);
+    return c->texts[c->text_count++] = text;
+}
+
+Table *convex_table(Convex *c, const char *as) {
+    if (c->answer && !strcmp(c->answer->as, as)) return c->answer;
+    for (uint32_t i = 0; i < c->count; i++) if (!sqlite3_stricmp(c->tables[i]->as, as)) return c->tables[i];
+    return NULL;
+}
+
+static Table *named(Convex *c, const char *path, const char *name) {
+    for (uint32_t i = 0; i < c->count; i++) if (!strcmp(c->tables[i]->name, name) && !strcmp(c->tables[i]->path, path)) return c->tables[i];
+    return NULL;
+}
+
+Field *convex_field(const Table *t, const char *name, size_t len) {
+    for (uint32_t i = 0; i < t->count; i++) if (strlen(t->fields[i].name) == len && !memcmp(t->fields[i].name, name, len)) return &t->fields[i];
+    return NULL;
+}
+
+static Table *add_table(Convex *c, const char *component, const char *path, const char *name) {
+    Table *t = named(c, path, name);
+    if (t) return t;
+    t = calloc(1, sizeof *t);
+    if (!t) abort();
+    t->name = copy_text(name);
+    t->path = copy_text(path);
+    t->component = component ? copy_text(component) : NULL;
+    t->system = *name == '_';
+    Buf as = { 0 };
+    if (*path) convex_say(&as, "%s/", path);
+    // SQLite keeps names like these for itself.
+    if (!*path && !sqlite3_strnicmp(name, "sqlite_", 7)) buf_say(&as, "convex_");
+    buf_say(&as, name);
+    size_t base = as.len;
+    buf_add(&as, "", 1);
+    // `Users` and `users` are two tables in Convex and one in SQL.
+    for (int n = 2; convex_table(c, as.data); n++) { as.len = base; convex_say(&as, "_%d", n); buf_add(&as, "", 1); }
+    t->as = as.data;
+    c->tables = more(c->tables, c->count, sizeof *c->tables);
+    return c->tables[c->count++] = t;
+}
+
+static Field *add_field(Table *t, const char *name, size_t len) {
+    Field *f = convex_field(t, name, len);
+    if (f) return f;
+    t->fields = more(t->fields, t->count, sizeof *t->fields);
+    f = &t->fields[t->count++];
+    f->name = copy_bytes((const uint8_t *)name, len);
+    return f;
+}
+
+// ---- the schema
+
+// A type for a field that several shapes of a document have.
+static Json both(Convex *c, Json a, Json b) {
+    if (!a.p || !b.p) return a.p ? a : b;
+    size_t n = (size_t)(a.end - a.p), m = (size_t)(b.end - b.p);
+    if (n == m && !memcmp(a.p, b.p, n)) return a;
+    Buf out = { 0 };
+    buf_say(&out, "{\"type\":\"union\",\"value\":[");
+    buf_add(&out, a.p, n);
+    buf_say(&out, ",");
+    buf_add(&out, b.p, m);
+    buf_say(&out, "]}");
+    n = out.len;
+    buf_add(&out, "", 1);
+    char *text = convex_keep(c, out.data);
+    return (Json){ text, text + n };
+}
+
+// The fields of an object, or of all objects that a document can be. False when it can be anything.
+static bool take_shape(Convex *c, Table *t, Json type, bool first) {
+    static const char *const names[] = { "type", "value" }, *const about[] = { "fieldType", "optional" };
+    Json f[2], g[2];
+    if (!json_fields(&type, names, f, 2)) return false;
+    if (json_is(f[0], "union")) {
+        bool known = json_into(&f[1], '[');
+        for (; known && json_more(&f[1], ']'); first = false) known = take_shape(c, t, json_next(&f[1]), first);
+        return known && !first;
+    }
+    if (!json_is(f[0], "object") || !json_into(&f[1], '{')) return false;
+    uint32_t before = t->count;
+    bool *here = calloc(before + 1u, 1);
+    if (!here) abort();
+    while (json_more(&f[1], '}')) {
+        Json key = json_next(&f[1]), value = json_next(&f[1]);
+        char *name = json_string(key);
+        if (!name || !json_fields(&value, about, g, 2)) { free(name); break; }
+        uint32_t had = t->count;
+        Field *one = add_field(t, name, strlen(name));
+        bool fresh = t->count > had;
+        if (!fresh && one - t->fields < before) here[one - t->fields] = true;
+        one->type = fresh ? g[0] : both(c, one->type, g[0]);
+        one->optional |= json_kind(g[1]) == 't' || (fresh && !first);
+        one->holds |= convex_holds(g[0]);
+        free(name);
+    }
+    // What another shape has and this one has not can be missing.
+    for (uint32_t i = 0; i < before; i++) if (!here[i] && *t->fields[i].name != '_') t->fields[i].optional = true;
+    free(here);
+    return true;
+}
+
+static void take_indexes(Table *t, Json list, int kind, bool staged) {
+    static const char *const names[] = { "indexDescriptor", "fields", "searchField", "vectorField", "filterFields", "dimensions" };
+    Json f[6];
+    if (!json_into(&list, '[')) return;
+    while (json_more(&list, ']')) {
+        Json one = json_next(&list);
+        if (!json_fields(&one, names, f, 6)) return;
+        t->indexes = more(t->indexes, t->index_count, sizeof *t->indexes);
+        Index *x = &t->indexes[t->index_count++];
+        *x = (Index){ .name = json_string(f[0]), .kind = kind, .staged = staged };
+        if (f[5].p) x->dimensions = (uint32_t)strtod(f[5].p, NULL);
+        Json lead = kind == INDEX_SEARCH ? f[2] : f[3], rest = kind == INDEX_PLAIN ? f[1] : f[4];
+        if (kind != INDEX_PLAIN && lead.p) { x->fields = more(x->fields, x->count, sizeof *x->fields); x->fields[x->count++] = json_string(lead); }
+        if (json_into(&rest, '[')) while (json_more(&rest, ']')) {
+            Json name = json_next(&rest);
+            // Convex puts the time behind every index by itself.
+            if (json_is(name, "_creationTime")) continue;
+            x->fields = more(x->fields, x->count, sizeof *x->fields);
+            x->fields[x->count++] = json_string(name);
+        }
+    }
+}
+
+static void take_schema(Convex *c, const char *component, const char *path, Json value) {
+    static const char *const names[] = { "tables", "schemaValidation" };
+    static const char *const about[] = { "tableName", "documentType", "indexes", "stagedDbIndexes", "searchIndexes", "stagedSearchIndexes", "vectorIndexes", "stagedVectorIndexes" };
+    char *text = json_string(json_get(value, "active"));
+    Json f[2], g[8];
+    if (!text) return;
+    convex_keep(c, text);
+    Json all = { text, text + strlen(text) };
+    if (!json_fields(&all, names, f, 2) || !json_into(&f[0], '[')) return;
+    while (json_more(&f[0], ']')) {
+        Json one = json_next(&f[0]);
+        if (!json_fields(&one, about, g, 8)) return;
+        char *name = json_string(g[0]);
+        if (!name) return;
+        Table *t = add_table(c, component, path, name);
+        t->planned = true;
+        t->shape = g[1];
+        t->checked = take_shape(c, t, g[1], true) && json_kind(f[1]) != 'f';
+        for (int i = 0; i < 6; i++) take_indexes(t, g[2 + i], i / 2, i % 2);
+        free(name);
+    }
+}
+
+// ---- what documents show
+
+static void take_document(Table *t, Json doc, bool first, uint32_t *seen) {
+    if (!json_into(&doc, '{')) return;
+    while (json_more(&doc, '}')) {
+        Json key = json_next(&doc), value = json_next(&doc);
+        char *name = json_string(key);
+        if (!name) return;
+        uint32_t had = t->count;
+        Field *f = add_field(t, name, strlen(name));
+        if (t->count > had && !first) f->optional = true;
+        f->holds |= convex_kind(value);
+        if (f - t->fields < 1024) seen[f - t->fields]++;
+        free(name);
+    }
+}
+
+static void take_page(Table *t, Json value) {
+    Json page = json_get(value, "page");
+    uint32_t seen[1024] = { 0 }, all = 0;
+    bool first = t->count <= 2;
+    if (!json_into(&page, '[')) return;
+    for (; json_more(&page, ']'); first = false, all++) take_document(t, json_next(&page), first, seen);
+    for (uint32_t i = 0; i < t->count && i < 1024; i++) if (seen[i] < all && *t->fields[i].name != '_') t->fields[i].optional = true;
+}
+
+void convex_news(Convex *c, const Table *t, const char *name, size_t len, uint32_t holds) {
+    c->grown = true;
+    for (uint32_t i = 0; i < c->news_count; i++) {
+        News *n = &c->news[i];
+        if (strcmp(n->table, t->as) || strncmp(n->name, name, len) || n->name[len]) continue;
+        n->holds |= holds;
+        return;
+    }
+    // Nobody looks at more columns than this.
+    if (c->news_count >= 2000) return;
+    c->news = more(c->news, c->news_count, sizeof *c->news);
+    c->news[c->news_count++] = (News){ copy_text(t->as), copy_bytes((const uint8_t *)name, len), holds };
+}
+
+static void take_news(Convex *c) {
+    for (uint32_t i = 0; i < c->news_count; i++) {
+        const News *n = &c->news[i];
+        Table *t = convex_table(c, n->table);
+        if (!t || t->checked) continue;
+        uint32_t had = t->count;
+        Field *f = add_field(t, n->name, strlen(n->name));
+        f->holds |= n->holds;
+        if (t->count > had) f->optional = true;
+    }
+}
+
+#ifdef __APPLE__
+typedef struct { Compare *order; void *who; } Turned;
+
+static int turned(void *who, const void *a, const void *b) { const Turned *t = who; return t->order(a, b, t->who); }
+
+void convex_sort(void *all, size_t count, size_t size, Compare *order, void *who) {
+    if (count < 2) return;
+    Turned t = { order, who };
+    qsort_r(all, count, size, &t, turned);
+}
+#else
+void convex_sort(void *all, size_t count, size_t size, Compare *order, void *who) { if (count > 1) qsort_r(all, count, size, order, who); }
+#endif
+
+static int by_name(const void *a, const void *b, void *with) {
+    const Table *t = with;
+    return strcmp(t->fields[*(const uint32_t *)a].name, t->fields[*(const uint32_t *)b].name);
+}
+
+// The own fields of Convex stand around the others, and every field gets a name that SQL can tell apart.
+static void settle(Table *t, bool stored) {
+    static const char *const own[] = { "_id", "_creationTime" };
+    for (int i = 0; i < 2; i++) {
+        // What a function gave back is no document, so it only has these when they came along.
+        if (!stored && !convex_field(t, own[i], strlen(own[i]))) continue;
+        Field *f = add_field(t, own[i], strlen(own[i]));
+        Field one = *f;
+        one.holds = i ? IS_REAL : IS_TEXT;
+        one.optional = false;
+        uint32_t at = (uint32_t)(f - t->fields);
+        memmove(&t->fields[at], &t->fields[at + 1], (t->count - at - 1) * sizeof one);
+        uint32_t to = i ? t->count - 1 : 0;
+        memmove(&t->fields[to + 1], &t->fields[to], (t->count - 1 - to) * sizeof one);
+        t->fields[to] = one;
+    }
+    t->sorted = malloc(t->count * sizeof *t->sorted);
+    if (!t->sorted) abort();
+    for (uint32_t i = 0; i < t->count; i++) {
+        Field *f = &t->fields[i];
+        t->sorted[i] = i;
+        f->as = f->name;
+        bool taken = !*f->name;
+        for (uint32_t j = 0; j < i && !taken; j++) taken = !sqlite3_stricmp(t->fields[j].as, f->as);
+        for (int n = 2; taken; n++) {
+            Buf as = { 0 };
+            convex_say(&as, "%s_%d", f->name, n);
+            buf_add(&as, "", 1);
+            if (f->as != f->name) free(f->as);
+            f->as = as.data;
+            taken = false;
+            for (uint32_t j = 0; j < t->count && !taken; j++) taken = j != i && t->fields[j].as && !sqlite3_stricmp(t->fields[j].as, f->as);
+        }
+        if (f->type.p && !f->to) f->to = convex_link(f->type);
+        uint32_t kind = f->holds & ~(uint32_t)IS_NULL;
+        f->sure = (t->checked || *f->name == '_') && kind && !(kind & (kind - 1)) && kind < IS_LIST;
+    }
+    convex_sort(t->sorted, t->count, sizeof *t->sorted, by_name, t);
+}
+
+// ---- the tables in SQLite
+
+// The name that Convex has for what a field holds, as TypeScript would write it.
+static void type_name(Buf *out, const Field *f) {
+    static const struct { uint32_t kind; const char *name; } all[] = { { IS_TEXT, "string" }, { IS_REAL, "number" }, { IS_WHOLE, "int64" }, { IS_YES, "boolean" }, { IS_BYTES, "bytes" }, { IS_LIST, "array" }, { IS_OBJECT, "object" } };
+    uint32_t holds = f->holds & ~(uint32_t)IS_NULL;
+    if (!strcmp(f->name, "_id") || (f->to && holds == IS_TEXT)) { buf_say(out, "id"); return; }
+    if (!f->holds || (f->holds & IS_ANY) == IS_ANY) { buf_say(out, "any"); return; }
+    if (!holds) { buf_say(out, "null"); return; }
+    bool first = true;
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        if (!(holds & all[i].kind)) continue;
+        if (!first) buf_say(out, " | ");
+        first = false;
+        if (all[i].kind != IS_LIST || !f->type.p) { buf_say(out, all[i].name); continue; }
+        Field of = { .name = "", .type = convex_inner(f->type, NULL, 0) };
+        of.holds = of.type.p ? convex_holds(of.type) : 0;
+        of.to = of.type.p ? convex_link(of.type) : NULL;
+        // A list of a single kind is that kind with brackets.
+        if (of.holds && !(of.holds & (of.holds - 1))) { type_name(out, &of); buf_say(out, "[]"); } else buf_say(out, "array");
+        free(of.to);
+    }
+}
+
+// The path of a field inside of others, such as `address.city`.
+static void index_field(Buf *out, const Table *t, const char *path) {
+    const char *dot = strchr(path, '.');
+    const Field *f = convex_field(t, path, dot ? (size_t)(dot - path) : strlen(path));
+    char *made = !f ? sqlite3_mprintf("'%q'", path) : dot ? sqlite3_mprintf("json_extract(\"%w\", '$.%q')", f->as, dot + 1) : sqlite3_mprintf("\"%w\"", f->as);
+    if (!made) abort();
+    buf_say(out, made);
+    sqlite3_free(made);
+}
+
+void convex_sql(Buf *out, const char *how, ...) {
+    va_list all;
+    va_start(all, how);
+    char *made = sqlite3_vmprintf(how, all);
+    va_end(all);
+    if (!made) abort();
+    buf_say(out, made);
+    sqlite3_free(made);
+}
+
+static void give_words(Table *t) {
+    for (uint32_t i = 0; i < t->count; i++) {
+        Buf type = { 0 };
+        type_name(&type, &t->fields[i]);
+        buf_add(&type, "", 1);
+        t->fields[i].word = type.data;
+    }
+}
+
+static void describe(Convex *c, Table *t, Buf *out) {
+    static const char *const kinds[] = { "database", "search", "vector" };
+    convex_sql(out, "CREATE TABLE \"%w\" (", t->as);
+    for (uint32_t i = 0; i < t->count; i++) {
+        const Field *f = &t->fields[i];
+        convex_sql(out, "%s\n    \"%w\" \"%w\"%s", i ? "," : "", f->as, f->word, i == 0 ? " PRIMARY KEY NOT NULL" : f->optional || (f->holds & IS_NULL) || !t->checked ? *f->name == '_' ? " NOT NULL" : "" : " NOT NULL");
+        // A list of ids is no link that SQL knows.
+        Table *to = f->to && (f->holds & IS_TEXT) ? named(c, t->path, f->to) : NULL;
+        if (to) convex_sql(out, " REFERENCES \"%w\"(\"_id\")", to->as);
+    }
+    buf_say(out, "\n) WITHOUT ROWID;\n");
+    for (uint32_t i = 0; i < t->index_count; i++) {
+        const Index *x = &t->indexes[i];
+        Buf names = { 0 };
+        for (uint32_t j = 0; j < x->count; j++) { if (j) buf_say(&names, ", "); buf_say(&names, x->fields[j]); }
+        buf_add(&names, "", 1);
+        convex_sql(out, "INSERT INTO _convex_indexes VALUES (%Q, %Q, %Q, %Q, %d, %d);\n", t->as, x->name, kinds[x->kind], names.data, x->staged, (int)x->dimensions);
+        free(names.data);
+        if (x->kind != INDEX_PLAIN || x->staged || !x->count) continue;
+        // Convex has names for indexes in every table, and SQLite only once.
+        convex_sql(out, "CREATE INDEX \"%w.%w\" ON \"%w\" (", t->as, x->name, t->as);
+        for (uint32_t j = 0; j < x->count; j++) { if (j) buf_say(out, ", "); index_field(out, t, x->fields[j]); }
+        buf_say(out, ");\n");
+    }
+    for (uint32_t i = 0; i < t->count; i++) {
+        const Field *f = &t->fields[i];
+        Buf type = { 0 };
+        if (f->type.p) convex_type_text(&type, f->type, 0);
+        buf_add(&type, "", 1);
+        Table *to = f->to ? named(c, t->path, f->to) : NULL;
+        convex_sql(out, "INSERT INTO _convex_fields VALUES (%Q, %Q, %Q, %d, %Q, %Q, %Q, %d);\n", t->as, f->as, f->name, f->optional, f->type.p ? type.data : NULL, to ? to->as : NULL, f->word,
+            *f->name != '_' && (f->optional || (f->holds & IS_NULL) || !t->checked));
+        free(type.data);
+    }
+    Buf script = { 0 };
+    convex_script(&script, t);
+    buf_add(&script, "", 1);
+    // How many scheduled functions there are is not told without reading them.
+    convex_sql(out, t->files ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 1, NULL);\n" : t->system ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, 0, 0, NULL, 1, NULL);\n" : "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 0, %Q);\n", t->as, t->path, t->name, t->planned, t->checked, (long long)t->rows, script.data);
+    free(script.data);
+}
+
+static bool build(Convex *c, Result *r) {
+    Buf all = { 0 };
+    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty);\nBEGIN;\n");
+    for (uint32_t i = 0; i < c->count; i++) describe(c, c->tables[i], &all);
+    buf_say(&all, "COMMIT;");
+    buf_add(&all, "", 1);
+    bool ok = sqlite3_open(":memory:", &c->shape.here) == SQLITE_OK && sqlite3_exec(c->shape.here, all.data, NULL, NULL, NULL) == SQLITE_OK;
+    free(all.data);
+    if (!ok) return service_fail(r, BQL_ERROR, "", sqlite3_errmsg(c->shape.here));
+    return convex_live(c, r);
+}
+
+// ---- what a function gave back
+
+void convex_answered(Convex *c) {
+    if (!c->answer) return;
+    if (c->rows.here) sqlite3_exec(c->rows.here, "DROP TABLE IF EXISTS temp.\"the answer\"", NULL, NULL, NULL);
+    table_free(c->answer);
+    c->answer = NULL;
+}
+
+static bool all_objects(Json list) {
+    bool some = false;
+    if (!json_into(&list, '[')) return false;
+    for (; json_more(&list, ']'); some = true) if (convex_kind(json_next(&list)) != IS_OBJECT) return false;
+    return some;
+}
+
+static void take_answer(Table *t, Json doc, bool bare) {
+    uint32_t seen[1024] = { 0 };
+    Buf made = { 0 };
+    if (bare) {
+        buf_say(&made, "{\"value\":");
+        if (doc.p) buf_add(&made, doc.p, (size_t)(doc.end - doc.p)); else buf_say(&made, "null");
+        buf_say(&made, "}");
+        doc = (Json){ made.data, made.data + made.len };
+    }
+    take_document(t, doc, true, seen);
+    convex_hold(t, doc);
+    t->rows++;
+    free(made.data);
+}
+
+bool convex_answer(Convex *c, Json value, Json type, Result *r) {
+    convex_answered(c);
+    Table *t = calloc(1, sizeof *t);
+    if (!t) abort();
+    c->answer = t;
+    t->name = copy_text("the answer");
+    t->as = copy_text("the answer");
+    t->path = copy_text("");
+    t->system = true;
+    // A page of a query stands for its rows.
+    Json page = convex_kind(value) == IS_OBJECT ? json_get(value, "page") : (Json){ 0 };
+    if (json_kind(page) == '[' && json_get(value, "isDone").p) { value = page; type = type.p ? convex_inner(type, "page", 4) : type; }
+    Json of = type.p && json_kind(value) == '[' ? convex_inner(type, NULL, 0) : (Json){ 0 };
+    bool list = json_kind(value) == '[', rows = all_objects(value);
+    if (list) {
+        Json at = value;
+        if (rows && of.p) take_shape(c, t, of, true);
+        for (json_into(&at, '['); json_more(&at, ']');) take_answer(t, json_next(&at), !rows);
+        if (!t->rows) add_field(t, "value", 5);
+    } else {
+        bool one = convex_kind(value) == IS_OBJECT && value.end - value.p > 2;
+        if (one && type.p) take_shape(c, t, type, true);
+        take_answer(t, value, !one);
+    }
+    // Without any rows there is still something to read.
+    convex_hold(t, (Json){ 0 });
+    settle(t, false);
+    give_words(t);
+    return sqlite3_exec(c->rows.here, "CREATE VIRTUAL TABLE temp.\"the answer\" USING convex()", NULL, NULL, NULL) == SQLITE_OK || service_fail(r, BQL_ERROR, "", sqlite3_errmsg(c->rows.here));
+}
+
+// ---- asking for all of it
+
+static int64_t now(void) {
+    struct timespec t;
+#ifdef CLOCK_BOOTTIME
+    clock_gettime(CLOCK_BOOTTIME, &t);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#endif
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void args_of(Buf *out, const char *component) {
+    out->len = 0;
+    buf_say(out, "{\"componentId\":");
+    convex_text(out, component);
+    buf_say(out, "}");
+    buf_add(out, "", 1);
+}
+
+// Files and scheduled functions have the same fields in every deployment, and no schema that would say so.
+static Table *add_system(Convex *c, const char *component, const char *path, const char *name) {
+    static const struct { const char *name; uint32_t holds; bool optional; } files[] = { { "contentType", IS_TEXT, true }, { "sha256", IS_TEXT, false }, { "size", IS_REAL, false }, { "url", IS_TEXT, true } },
+        jobs[] = { { "name", IS_TEXT, false }, { "args", IS_LIST, false }, { "scheduledTime", IS_REAL, false }, { "completedTime", IS_REAL, true }, { "state", IS_OBJECT, false } };
+    Table *t = add_table(c, component, path, name);
+    t->files = !strcmp(name, "_storage");
+    for (size_t i = 0; i < (t->files ? sizeof files / sizeof *files : sizeof jobs / sizeof *jobs); i++) {
+        Field *f = add_field(t, t->files ? files[i].name : jobs[i].name, strlen(t->files ? files[i].name : jobs[i].name));
+        f->holds |= t->files ? files[i].holds : jobs[i].holds;
+        f->optional = t->files ? files[i].optional : jobs[i].optional;
+    }
+    return t;
+}
+
+static void take_names(Convex *c, const char *component, const char *path, Json mapping) {
+    if (!json_into(&mapping, '{')) return;
+    while (json_more(&mapping, '}')) {
+        json_next(&mapping);
+        char *name = json_string(json_next(&mapping));
+        // These have another name for everybody but the server.
+        if (name && *name != '_') add_table(c, component, path, name);
+        free(name);
+    }
+    if (!component) { add_system(c, component, path, "_storage"); add_system(c, component, path, "_scheduled_functions"); }
+}
+
+static void take_more_names(Convex *c, Json value) {
+    Json page = json_get(value, "page");
+    if (json_into(&page, '[')) while (json_more(&page, ']')) {
+        char *name = json_string(json_get(json_next(&page), "name"));
+        if (name && *name != '_') add_table(c, NULL, "", name);
+        free(name);
+    }
+}
+
+// The size of every table, and some documents of those that no schema describes.
+static bool sample(Convex *c, Buf *reply, Result *r) {
+    typedef struct { Table *t; bool page; } Wanted;
+    Wanted *all = NULL;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < c->count; i++) for (int k = 0; k < (c->tables[i]->system ? 0 : c->tables[i]->checked ? 1 : 3); k++) {
+        all = more(all, count, sizeof *all);
+        all[count++] = (Wanted){ c->tables[i], k > 0 };
+    }
+    static const char *const ends[] = { "eyJjbGF1c2VzIjpbXSwib3JkZXIiOiJkZXNjIn0=", "eyJjbGF1c2VzIjpbXSwib3JkZXIiOiJhc2MifQ==" };
+    bool ok = true;
+    Buf args = { 0 };
+    for (uint32_t from = 0, n; ok && from < count; from += n) {
+        Json values[TOGETHER];
+        Asks asks = { 0 };
+        n = count - from < TOGETHER ? count - from : TOGETHER;
+        for (uint32_t i = 0; i < n; i++) {
+            const Wanted *w = &all[from + i];
+            bool second = w->page && i && all[from + i - 1].page && all[from + i - 1].t == w->t;
+            args.len = 0;
+            convex_say(&args, w->page ? "{\"table\":\"%s\",\"componentId\":" : "{\"tableName\":\"%s\",\"componentId\":", w->t->name);
+            convex_text(&args, w->t->component);
+            if (w->page) convex_say(&args, ",\"filters\":\"%s\",\"paginationOpts\":{\"numItems\":%d,\"cursor\":null}", ends[second], SAMPLE);
+            buf_say(&args, "}");
+            buf_add(&args, "", 1);
+            convex_add(&asks, w->page ? "_system/frontend/paginatedTableDocuments" : "_system/frontend/tableSize", NULL, args.data);
+        }
+        ok = convex_ask(c, &asks, "query", true, reply, values, r);
+        for (uint32_t i = 0; ok && i < n; i++) {
+            Table *t = all[from + i].t;
+            if (all[from + i].page) take_page(t, values[i]);
+            else if (values[i].p) t->rows = (uint64_t)strtod(values[i].p, NULL);
+        }
+    }
+    free(args.data);
+    free(all);
+    return ok;
+}
+
+bool convex_look(Convex *c, Result *r) {
+    Buf reply = { 0 }, second = { 0 }, args = { 0 };
+    Json f[6] = { 0 };
+    Asks asks = { 0 };
+    convex_forget(c);
+    args_of(&args, NULL);
+    convex_add(&asks, "_system/frontend/getTableMapping", NULL, args.data);
+    convex_add(&asks, "_system/frontend/getSchemas", NULL, args.data);
+    convex_add(&asks, "_system/frontend/components:list", NULL, "{}");
+    convex_add(&asks, "_system/frontend/getVersion", NULL, "{}");
+    convex_add(&asks, "_system/cli/tables", NULL, "{\"paginationOpts\":{\"numItems\":8000,\"cursor\":null}}");
+    convex_add(&asks, "_system/frontend/fileStorageV2:numFiles", NULL, args.data);
+    bool ok = convex_ask(c, &asks, "query", true, &reply, f, r);
+    if (ok && json_kind(f[0]) != '{') {
+        // Asked by itself, the function says why it did not answer.
+        ok = convex_call(c, "query", "_system/frontend/getTableMapping", NULL, args.data, true, &second, &f[0], r) && json_kind(f[0]) == '{';
+        if (!ok && r->status == BQL_OK) service_fail(r, BQL_ERROR, "", "Convex did not say which tables there are.");
+    }
+    if (ok) {
+        char *version = json_string(f[3]);
+        snprintf(c->version, sizeof c->version, "%s", version ? version : "");
+        free(version);
+        take_names(c, NULL, "", f[0]);
+        take_more_names(c, f[4]);
+        take_schema(c, NULL, "", f[1]);
+        static const char *const names[] = { "id", "path", "state" };
+        if (f[5].p) named(c, "", "_storage")->rows = (uint64_t)strtod(f[5].p, NULL);
+        Json list = f[2], g[3];
+        if (json_into(&list, '[')) while (ok && json_more(&list, ']')) {
+            Json one = json_next(&list), h[3] = { 0 };
+            if (!json_fields(&one, names, g, 3)) break;
+            char *id = json_string(g[0]), *path = json_string(g[1]);
+            if (id && path && *path) {
+                args_of(&args, id);
+                convex_add(&asks, "_system/frontend/getTableMapping", NULL, args.data);
+                convex_add(&asks, "_system/frontend/getSchemas", NULL, args.data);
+                convex_add(&asks, "_system/frontend/fileStorageV2:numFiles", NULL, args.data);
+                if ((ok = convex_ask(c, &asks, "query", true, &second, h, r))) {
+                    take_names(c, id, path, h[0]);
+                    take_schema(c, id, path, h[1]);
+                    // Most components keep no files, and an empty list of them would only be in the way.
+                    uint64_t files = h[2].p ? (uint64_t)strtod(h[2].p, NULL) : 0;
+                    if (files) add_system(c, id, path, "_storage")->rows = files;
+                }
+                c->places = more(c->places, c->place_count, sizeof *c->places);
+                c->places[c->place_count++] = (Place){ path, id };
+                id = path = NULL;
+            }
+            free(id);
+            free(path);
+        }
+    }
+    ok = ok && sample(c, &reply, r);
+    if (ok) take_news(c);
+    for (uint32_t i = 0; ok && i < c->count; i++) { settle(c->tables[i], true); give_words(c->tables[i]); }
+    ok = ok && build(c, r);
+    free(reply.data);
+    free(second.data);
+    free(args.data);
+    c->looked = now();
+    c->grown = false;
+    return ok;
+}
+
+bool convex_stale(const Convex *c) { return c->grown || now() - c->looked > 2000; }

@@ -1,0 +1,460 @@
+// Values between Convex and SQLite. See `convex.h`.
+#include "convex.h"
+
+#include <math.h>
+#include <openssl/evp.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+const char convex_missing[] = "__CONVEX_PLACEHOLDER_undefined_I23atX0jcndVbFgXoQZffsih7eAqktCyFjgUuAeNBtfr3ySOljPSPSEOPFgprkdBO3zXNiGEJxmJ5ZFPc5C5qKesG80QRPvlJe8vgSxAt9feLTwxTg4PHfVwUaTEJU67FDwldWmTxp1guMPwxQ2jOuhEryTBf3mQ";
+
+// ---- how Convex writes what JSON has no word for
+
+typedef struct { uint32_t kind; Json text; } Marked;
+
+// The only field of an object like `{"$integer":"…"}`, or nothing for any other object.
+static Marked marked(Json v) {
+    static const struct { const char *name; uint32_t kind; } all[] = { { "$integer", IS_WHOLE }, { "$float", IS_REAL }, { "$bytes", IS_BYTES } };
+    Marked none = { 0 };
+    if (json_kind(v) != '{' || !json_into(&v, '{') || !json_more(&v, '}')) return none;
+    if (v.end - v.p < 2 || v.p[0] != '"' || v.p[1] != '$') return none;
+    Json key = json_next(&v), value = json_next(&v);
+    if (json_kind(value) != '"' || json_more(&v, '}')) return none;
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (json_is(key, all[i].name)) return (Marked){ all[i].kind, value };
+    return none;
+}
+
+static unsigned char *unpacked(Json text, size_t *n) {
+    size_t len = (size_t)(text.end - text.p) - 2;
+    const char *p = text.p + 1;
+    *n = 0;
+    unsigned char *out = malloc(len / 4 * 3 + 4);
+    if (!out) abort();
+    if (len % 4) { free(out); return NULL; }
+    int got = len ? EVP_DecodeBlock(out, (const unsigned char *)p, (int)len) : 0;
+    if (got < 0) { free(out); return NULL; }
+    for (size_t i = len; i && p[i - 1] == '=' && got; i--) got--;
+    *n = (size_t)got;
+    return out;
+}
+
+void convex_unpack(Buf *out, Json v) {
+    Marked m = marked(v);
+    size_t n;
+    unsigned char *b = m.kind == IS_BYTES ? unpacked(m.text, &n) : NULL;
+    if (b) buf_add(out, b, n);
+    free(b);
+}
+
+static void packed(Buf *out, const char *name, const void *data, size_t n) {
+    buf_say(out, "{\"");
+    buf_say(out, name);
+    buf_say(out, "\":\"");
+    buf_room(out, n / 3 * 4 + 8);
+    out->len += (size_t)EVP_EncodeBlock((unsigned char *)out->data + out->len, data, (int)n);
+    buf_say(out, "\"}");
+}
+
+void convex_bytes(Buf *out, const unsigned char *data, size_t n) { packed(out, "$bytes", n ? (const void *)data : "", n); }
+
+void convex_whole(Buf *out, int64_t v) {
+    unsigned char b[8];
+    for (int i = 0; i < 8; i++) b[i] = (unsigned char)((uint64_t)v >> (8 * i));
+    packed(out, "$integer", b, 8);
+}
+
+// The shortest digits that give the same number again.
+static void digits(char *to, size_t room, double v) {
+    for (int most = 15; most <= 17; most++) {
+        snprintf(to, room, "%.*g", most, v);
+        if (strtod(to, NULL) == v) return;
+    }
+}
+
+void convex_real(Buf *out, double v) {
+    if (isfinite(v) && (v != 0 || !signbit(v))) {
+        char text[40];
+        digits(text, sizeof text, v);
+        buf_say(out, text);
+        return;
+    }
+    uint64_t bits;
+    unsigned char b[8];
+    if (isnan(v)) bits = 0x7FF8000000000000u; else memcpy(&bits, &v, 8);
+    for (int i = 0; i < 8; i++) b[i] = (unsigned char)(bits >> (8 * i));
+    packed(out, "$float", b, 8);
+}
+
+static uint64_t eight(Json text) {
+    size_t n;
+    uint64_t v = 0;
+    unsigned char *b = unpacked(text, &n);
+    for (size_t i = 0; b && n == 8 && i < 8; i++) v |= (uint64_t)b[i] << (8 * i);
+    free(b);
+    return v;
+}
+
+static double real_of(Json v, Marked m) {
+    if (m.kind == IS_REAL) {
+        uint64_t bits = eight(m.text);
+        double d;
+        memcpy(&d, &bits, 8);
+        return d;
+    }
+    char text[64];
+    size_t n = (size_t)(v.end - v.p);
+    snprintf(text, sizeof text, "%.*s", (int)(n < 63 ? n : 63), v.p);
+    return strtod(text, NULL);
+}
+
+uint32_t convex_kind(Json v) {
+    switch (json_kind(v)) {
+        case 0: return 0;
+        case 'n': return IS_NULL;
+        case 't': case 'f': return IS_YES;
+        case '"': return IS_TEXT;
+        case '[': return IS_LIST;
+        case '{': { uint32_t kind = marked(v).kind; return kind ? kind : IS_OBJECT; }
+    }
+    return IS_REAL;
+}
+
+// ---- what the schema says
+
+uint32_t convex_holds(Json type) {
+    static const struct { const char *name; uint32_t kind; } all[] = { { "null", IS_NULL }, { "number", IS_REAL }, { "bigint", IS_WHOLE }, { "boolean", IS_YES }, { "string", IS_TEXT },
+        { "bytes", IS_BYTES }, { "array", IS_LIST }, { "object", IS_OBJECT }, { "record", IS_OBJECT }, { "id", IS_TEXT } };
+    static const char *const names[] = { "type", "value" };
+    Json f[2], at = type;
+    if (!json_fields(&at, names, f, 2)) return IS_ANY;
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (json_is(f[0], all[i].name)) return all[i].kind;
+    if (json_is(f[0], "literal")) return convex_kind(f[1]);
+    uint32_t holds = 0;
+    if (json_is(f[0], "union") && json_into(&f[1], '[')) while (json_more(&f[1], ']')) holds |= convex_holds(json_next(&f[1]));
+    return holds ? holds : IS_ANY;
+}
+
+Json convex_inner(Json type, const char *key, size_t len) {
+    static const char *const names[] = { "type", "value", "values" };
+    Json f[3], none = { 0 };
+    if (!json_fields(&type, names, f, 3)) return none;
+    if (json_is(f[0], "array")) return key ? none : f[1];
+    if (json_is(f[0], "record")) return key ? json_get(f[2], "fieldType") : none;
+    if (json_is(f[0], "object") && key && json_into(&f[1], '{')) {
+        while (json_more(&f[1], '}')) {
+            Json name = json_next(&f[1]), about = json_next(&f[1]);
+            if ((size_t)(name.end - name.p) == len + 2 && !memcmp(name.p + 1, key, len)) return json_get(about, "fieldType");
+        }
+        return none;
+    }
+    // Which of several shapes a value has is not known here. Only what a single one of them says is certain.
+    Json found = none;
+    if (json_is(f[0], "union") && json_into(&f[1], '[')) {
+        while (json_more(&f[1], ']')) {
+            Json one = convex_inner(json_next(&f[1]), key, len);
+            if (one.p && found.p) return none;
+            if (one.p) found = one;
+        }
+    }
+    return found;
+}
+
+char *convex_link(Json type) {
+    static const char *const names[] = { "type", "value", "tableName" };
+    Json f[3];
+    if (!json_fields(&type, names, f, 3)) return NULL;
+    if (json_is(f[0], "id")) return json_string(f[2]);
+    // A list of ids points at that table as well.
+    if (json_is(f[0], "array")) return convex_link(f[1]);
+    char *found = NULL;
+    if (json_is(f[0], "union") && json_into(&f[1], '[')) {
+        while (json_more(&f[1], ']')) {
+            char *one = convex_link(json_next(&f[1]));
+            if (one && found && strcmp(one, found)) { free(one); free(found); return NULL; }
+            if (one && found) free(one); else if (one) found = one;
+        }
+    }
+    return found;
+}
+
+// ---- towards people
+
+void convex_plain(Buf *out, Json v, Json type) {
+    Marked m = json_kind(v) == '{' ? marked(v) : (Marked){ 0 };
+    if (m.kind == IS_WHOLE) {
+        char text[48];
+        snprintf(text, sizeof text, convex_holds(type) == IS_WHOLE ? "%lld" : "{\"$integer\":\"%lld\"}", (long long)(int64_t)eight(m.text));
+        buf_say(out, text);
+    } else if (json_kind(v) == '{' && !m.kind) {
+        json_into(&v, '{');
+        buf_say(out, "{");
+        for (bool first = true; json_more(&v, '}'); first = false) {
+            Json key = json_next(&v), value = json_next(&v);
+            if (!value.p) break;
+            if (!first) buf_say(out, ",");
+            buf_add(out, key.p, (size_t)(key.end - key.p));
+            buf_say(out, ":");
+            // Without a type nothing further in has one either.
+            convex_plain(out, value, type.p ? convex_inner(type, key.p + 1, (size_t)(key.end - key.p) - 2) : type);
+        }
+        buf_say(out, "}");
+    } else if (json_kind(v) == '[') {
+        Json of = type.p ? convex_inner(type, NULL, 0) : type;
+        json_into(&v, '[');
+        buf_say(out, "[");
+        for (bool first = true; json_more(&v, ']'); first = false) {
+            Json value = json_next(&v);
+            if (!value.p) break;
+            if (!first) buf_say(out, ",");
+            convex_plain(out, value, of);
+        }
+        buf_say(out, "]");
+    } else if (convex_kind(v) == IS_REAL && !m.kind) {
+        char text[40];
+        digits(text, sizeof text, real_of(v, m));
+        buf_say(out, text);
+    } else buf_add(out, v.p, (size_t)(v.end - v.p));
+}
+
+void convex_show(sqlite3_context *to, Json v, const Field *f) {
+    Marked m = json_kind(v) == '{' ? marked(v) : (Marked){ 0 };
+    size_t n;
+    switch (m.kind ? m.kind : convex_kind(v)) {
+        // Told apart from a null by whoever looks.
+        case 0: sqlite3_result_null(to); sqlite3_result_subtype(to, LITE_ABSENT); return;
+        case IS_NULL: sqlite3_result_null(to); return;
+        case IS_WHOLE: sqlite3_result_int64(to, (int64_t)eight(m.text)); return;
+        case IS_REAL: {
+            double d = real_of(v, m);
+            // SQLite has no such number and would make it a null.
+            if (isnan(d)) sqlite3_result_text(to, "NaN", 3, SQLITE_STATIC); else sqlite3_result_double(to, d);
+            return;
+        }
+        case IS_YES:
+            if (!(f->holds & ~(uint32_t)(IS_YES | IS_NULL))) sqlite3_result_int(to, *v.p == 't');
+            else sqlite3_result_text(to, *v.p == 't' ? "true" : "false", -1, SQLITE_STATIC);
+            return;
+        case IS_BYTES: {
+            unsigned char *data = unpacked(m.text, &n);
+            sqlite3_result_blob64(to, data ? data : (void *)"", n, data ? free : SQLITE_STATIC);
+            return;
+        }
+        case IS_TEXT: {
+            n = (size_t)(v.end - v.p) - 2;
+            if (!memchr(v.p + 1, '\\', n)) { sqlite3_result_text64(to, v.p + 1, n, SQLITE_TRANSIENT, SQLITE_UTF8); return; }
+            Buf plain = { 0 };
+            json_plain(&plain, v.p + 1, n);
+            sqlite3_result_text64(to, plain.data ? plain.data : "", plain.len, plain.data ? free : SQLITE_STATIC, SQLITE_UTF8);
+            return;
+        }
+    }
+    Buf out = { 0 };
+    convex_plain(&out, v, f->type);
+    sqlite3_result_text64(to, out.data, out.len, free, SQLITE_UTF8);
+}
+
+void convex_scalar(Json v, uint32_t kind, const Field *f, uint8_t *rank, bool *exact, int64_t *whole, double *real, char **text, size_t *len) {
+    Marked m = json_kind(v) == '{' ? marked(v) : (Marked){ 0 };
+    Buf out = { 0 };
+    *rank = 1;
+    if (kind == IS_WHOLE) { *exact = true; *whole = (int64_t)eight(m.text); *real = (double)*whole; return; }
+    if (kind == IS_REAL) {
+        *real = real_of(v, m);
+        if (!isnan(*real)) return;
+        buf_say(&out, "NaN");
+    } else if (kind == IS_YES) {
+        if (!(f->holds & ~(uint32_t)(IS_YES | IS_NULL))) { *exact = true; *whole = *v.p == 't'; *real = (double)*whole; return; }
+        buf_say(&out, *v.p == 't' ? "true" : "false");
+    } else if (kind == IS_BYTES) {
+        *rank = 3;
+        *text = (char *)unpacked(m.text, len);
+        return;
+    } else convex_plain(&out, v, f->type);
+    *rank = 2;
+    *text = out.data;
+    *len = out.len;
+}
+
+// ---- towards Convex
+
+static const char *a_kind(uint32_t holds) {
+    static const struct { uint32_t kind; const char *name; } all[] = { { IS_WHOLE, "a whole number" }, { IS_REAL, "a number" }, { IS_YES, "true or false" }, { IS_TEXT, "a text" }, { IS_BYTES, "bytes" },
+        { IS_LIST, "a list such as [1, 2]" }, { IS_OBJECT, "an object such as {\"a\": 1}" }, { IS_NULL, "null" } };
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if ((holds & ~(uint32_t)IS_NULL) == all[i].kind || holds == all[i].kind) return all[i].name;
+    return NULL;
+}
+
+static bool whole_text(const char *p, size_t n, int64_t *out) {
+    char text[32], *end;
+    if (!n || n >= sizeof text) return false;
+    memcpy(text, p, n);
+    text[n] = 0;
+    if (!isdigit((unsigned char)text[n - 1]) || (!isdigit((unsigned char)*text) && *text != '-' && *text != '+')) return false;
+    errno = 0;
+    *out = strtoll(text, &end, 10);
+    return !errno && !*end;
+}
+
+static bool real_text(const char *p, size_t n, double *out) {
+    char text[400], *end;
+    if (!n || n >= sizeof text) return false;
+    memcpy(text, p, n);
+    text[n] = 0;
+    bool minus = *text == '-';
+    const char *word = text + (minus || *text == '+');
+    if (!strcasecmp(word, "nan")) { *out = NAN; return true; }
+    if (!strcasecmp(word, "infinity") || !strcasecmp(word, "inf")) { *out = minus ? -INFINITY : INFINITY; return true; }
+    // No spaces, and none of the forms with letters that only C knows.
+    if (text[strspn(text, "+-0123456789.eE")]) return false;
+    *out = strtod(text, &end);
+    return end != text && !*end && isfinite(*out);
+}
+
+static bool hex_text(const char *p, size_t n, Buf *out) {
+    size_t from;
+    if (n >= 3 && (*p == 'x' || *p == 'X') && p[1] == '\'' && p[n - 1] == '\'') { from = 2; n--; }
+    else if (n >= 2 && ((*p == '0' && (p[1] == 'x' || p[1] == 'X')) || (*p == '\\' && p[1] == 'x'))) from = 2;
+    else return false;
+    if ((n - from) % 2) return false;
+    for (; from < n; from += 2) {
+        if (!isxdigit((unsigned char)p[from]) || !isxdigit((unsigned char)p[from + 1])) return false;
+        char two[3] = { p[from], p[from + 1], 0 }, byte = (char)strtol(two, NULL, 16);
+        buf_add(out, &byte, 1);
+    }
+    return true;
+}
+
+static void quoted(Buf *out, const char *p, size_t n) { json_text(out, p, n); }
+
+// Rewrites JSON of a person as Convex takes it.
+static bool nested(Buf *out, Json v, Json type, char *why, size_t room) {
+    uint32_t holds = type.p ? convex_holds(type) : IS_ANY;
+    char first = json_kind(v);
+    if (first == '{') {
+        Marked m = marked(v);
+        int64_t whole;
+        // Digits of a person, or the bytes of Convex itself.
+        if (m.kind == IS_WHOLE && whole_text(m.text.p + 1, (size_t)(m.text.end - m.text.p) - 2, &whole)) { convex_whole(out, whole); return true; }
+        if (m.kind) {
+            size_t n;
+            unsigned char *b = unpacked(m.text, &n);
+            bool good = b && (m.kind == IS_BYTES || n == 8);
+            free(b);
+            if (!good) { snprintf(why, room, "%s has to be written in base64.", m.kind == IS_BYTES ? "$bytes" : m.kind == IS_WHOLE ? "$integer" : "$float"); return false; }
+            buf_add(out, v.p, (size_t)(v.end - v.p));
+            return true;
+        }
+        json_into(&v, '{');
+        buf_say(out, "{");
+        for (bool start = true; json_more(&v, '}'); start = false) {
+            Json key = json_next(&v), value = json_next(&v);
+            if (!value.p) break;
+            if (!start) buf_say(out, ",");
+            buf_add(out, key.p, (size_t)(key.end - key.p));
+            buf_say(out, ":");
+            if (!nested(out, value, type.p ? convex_inner(type, key.p + 1, (size_t)(key.end - key.p) - 2) : type, why, room)) return false;
+        }
+        buf_say(out, "}");
+        return true;
+    }
+    if (first == '[') {
+        Json of = type.p ? convex_inner(type, NULL, 0) : type;
+        json_into(&v, '[');
+        buf_say(out, "[");
+        for (bool start = true; json_more(&v, ']'); start = false) {
+            Json value = json_next(&v);
+            if (!value.p) break;
+            if (!start) buf_say(out, ",");
+            if (!nested(out, value, of, why, room)) return false;
+        }
+        buf_say(out, "]");
+        return true;
+    }
+    if (convex_kind(v) == IS_REAL && (holds & (IS_WHOLE | IS_REAL)) == IS_WHOLE) {
+        int64_t whole;
+        if (!whole_text(v.p, (size_t)(v.end - v.p), &whole)) { snprintf(why, room, "%.*s is not a whole number that fits into 64 bits.", (int)(v.end - v.p < 40 ? v.end - v.p : 40), v.p); return false; }
+        convex_whole(out, whole);
+        return true;
+    }
+    if (convex_kind(v) == IS_REAL) { convex_real(out, real_of(v, (Marked){ 0 })); return true; }
+    buf_add(out, v.p, (size_t)(v.end - v.p));
+    return true;
+}
+
+// A typed text for one kind of value. False when it is none of that kind.
+static bool as_kind(Buf *out, uint32_t kind, const char *p, size_t n, const Field *f, char *why, size_t room) {
+    int64_t whole;
+    double real;
+    Buf bytes = { 0 };
+    switch (kind) {
+        case IS_WHOLE: if (!whole_text(p, n, &whole)) return false; convex_whole(out, whole); return true;
+        case IS_REAL: if (!real_text(p, n, &real)) return false; convex_real(out, real); return true;
+        case IS_YES: {
+            bool yes = (n == 4 && !strncasecmp(p, "true", 4)) || (n == 1 && *p == '1'), no = (n == 5 && !strncasecmp(p, "false", 5)) || (n == 1 && *p == '0');
+            if (yes || no) buf_say(out, yes ? "true" : "false");
+            return yes || no;
+        }
+        case IS_BYTES: {
+            bool good = hex_text(p, n, &bytes);
+            if (good) convex_bytes(out, (unsigned char *)bytes.data, bytes.len);
+            free(bytes.data);
+            return good;
+        }
+        case IS_LIST: case IS_OBJECT: {
+            Json v = { p, p + n };
+            json_skip(&v);
+            if (json_kind(v) != (kind == IS_LIST ? '[' : '{') || !is_json(p, n)) return false;
+            Json one = json_next(&v);
+            return one.p && convex_kind(one) == kind && nested(out, one, f->type, why, room);
+        }
+    }
+    return false;
+}
+
+bool convex_take(Buf *out, sqlite3_value *v, const Field *f, Json old, char *why, size_t room) {
+    *why = 0;
+    uint32_t holds = f->holds, was = convex_kind(old);
+    // A field that nothing is known about yet takes everything.
+    if (!holds || !(holds & ~(uint32_t)IS_NULL)) holds = f->type.p && holds ? holds : IS_ANY;
+    int type = sqlite3_value_type(v);
+    if (type == SQLITE_NULL) { buf_say(out, "null"); return true; }
+    if (type == SQLITE_INTEGER || type == SQLITE_FLOAT) {
+        int64_t whole = sqlite3_value_int64(v);
+        double real = sqlite3_value_double(v);
+        if (type == SQLITE_INTEGER && (holds & (IS_YES | IS_REAL | IS_WHOLE)) == IS_YES && (whole == 0 || whole == 1)) { buf_say(out, whole ? "true" : "false"); return true; }
+        // Numbers are what JavaScript makes of digits, so an int64 is only one where the field has them.
+        bool exact = type == SQLITE_INTEGER || (real >= -9223372036854775808.0 && real < 9223372036854775808.0 && real == (double)(int64_t)real);
+        if ((holds & IS_WHOLE) && exact && (!(holds & IS_REAL) || (type == SQLITE_INTEGER && was != IS_REAL && (was == IS_WHOLE || f->holds != IS_ANY)))) { convex_whole(out, whole); return true; }
+        if (holds & IS_REAL) { convex_real(out, real); return true; }
+        if (!(holds & IS_TEXT)) { const char *is = a_kind(holds); snprintf(why, room, "\"%s\" holds %s, and this is a number.", f->name, is ? is : "other kinds of values"); return false; }
+    }
+    if (type == SQLITE_BLOB && (holds & IS_BYTES)) { convex_bytes(out, sqlite3_value_blob(v), (size_t)sqlite3_value_bytes(v)); return true; }
+    const char *p = (const char *)sqlite3_value_text(v);
+    size_t n = (size_t)sqlite3_value_bytes(v);
+    if (!p) p = "";
+    uint32_t real_kinds = holds & ~(uint32_t)IS_NULL;
+    if (real_kinds == IS_TEXT) { quoted(out, p, n); return true; }
+    size_t from = out->len;
+    // What the document has now comes first, and then what can be told apart by how it looks.
+    if (was && was != IS_NULL && was != IS_TEXT && (real_kinds & was) && as_kind(out, was, p, n, f, why, room)) return true;
+    if (*why) return false;
+    out->len = from;
+    static const uint32_t order[] = { IS_REAL, IS_WHOLE, IS_YES, IS_BYTES, IS_LIST, IS_OBJECT };
+    if (!(was == IS_TEXT && (real_kinds & IS_TEXT))) {
+        for (size_t i = 0; i < sizeof order / sizeof *order; i++) {
+            // `1` and `NaN` are only told from a text where one of them has to be meant.
+            bool only = !(real_kinds & (IS_TEXT | IS_REAL | IS_WHOLE)) || order[i] != IS_YES || n > 1;
+            if ((real_kinds & order[i]) && only && as_kind(out, order[i], p, n, f, why, room)) return true;
+            if (*why) return false;
+            out->len = from;
+        }
+    }
+    if (real_kinds & IS_TEXT) {
+        // Quotes say that a text is meant, such as "5" where a number would be as good.
+        if (n >= 2 && *p == '"' && p[n - 1] == '"' && is_json(p, n)) buf_add(out, p, n); else quoted(out, p, n);
+        return true;
+    }
+    const char *is = a_kind(holds);
+    snprintf(why, room, "\"%s\" holds %s, and \"%.*s\" is not that.", f->name, is ? is : "other kinds of values", (int)(n < 60 ? n : 60), p);
+    return false;
+}

@@ -41,18 +41,29 @@ def main():
     states = lambda: sql("set nocount on; select name, state_desc from sys.databases where state <> 0 and name like 'backing%'").strip()
     on_disk = lambda what: subprocess.run(["docker", "exec", lab.container(server), "bash", "-c", f"ls /var/opt/mssql/data | grep -F -- '{what}'"], capture_output=True, text=True).stdout.split("\n")[:-1]
     stamp = f"backing {time.time_ns()}"
+    # The name a schedule gives has the day and the minute in it.
+    planned = []
 
     def clean():
         for one in names():
             quoted = one.replace("]", "]]")
             sql(f"alter database [{quoted}] set single_user with rollback immediate; drop database [{quoted}]")
         subprocess.run(["docker", "exec", lab.container(server), "bash", "-c", f"rm -f '/var/opt/mssql/data/{stamp}'* /var/opt/mssql/data/backing_test_big*"], check=True)
+        for one in planned:
+            subprocess.run(["docker", "exec", lab.container(server), "rm", "-f", f"/var/opt/mssql/data/{one}"], check=True)
 
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         env = arriving.settle(home)
         with open(f"{home}/config/connections.toml", "w") as f:
             for name, base, user, word, changes in (("sa", D, "sa", lab.STRONG, "ask"), ("odd", ODD, "sa", lab.STRONG, "never"), ("big", f"{D}_big", "sa", lab.STRONG, "ask"), ("weak", "shop", "reader", "Lab-only-2", "ask")):
                 f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlserver"\nlabel = "local"\nchanges = "{changes}"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{lab.SERVERS[server][0]}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "required"\npassword_from = "printf {word}"\n')
+        # A stand-in for the system's notifications, so a test never shows one on a real screen.
+        with open(f"{home}/bin/notify-send", "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(f"{home}/bin/notify-send", 0o755)
+        with open(f"{home}/config/schedules.toml", "w") as f:
+            for name, on in (("nightly", "sa"), ("refused", "weak")):
+                f.write(f'[[schedule]]\nid = "{name}"\nbackup = "everything"\ndatabase = "{D if on == "sa" else "shop"}"\nkeep = "2"\nconnection = "{on}"\ncron = "0 3 * * *"\nform = "compressed"\nagain = "0"\n')
         arriving.Person(f"{home}/config")
         agent = files.Agent(env)
         told = []
@@ -89,6 +100,16 @@ def main():
             sql(f"alter database {D}_there modify name = backing_renamed")
             other, _ = ask("restore_backup", "sa", backup=path, into=f"{D}_there")
             check("BACKUP-22", "it finds a free name itself, and files that are left from a renamed database are no hindrance", fine and f"{D}_restored" in made and other and sql(SUM, f"{D}_there") == want)
+
+            run = lambda name: subprocess.run([f"{ROOT}/build/bloodql", "run", name], env=env, capture_output=True, text=True, timeout=60)
+            done = run("nightly")
+            told.append(f"{done.returncode} {done.stdout} {done.stderr}")
+            found = re.search(rf"{D} \d{{4}}-\d\d-\d\d \d{{4}}\.bak", done.stdout + ask("list_backups", "sa")[1].split("\n")[0])
+            planned.extend([found.group(0)] if found else [])
+            fine = found and ask("restore_backup", "sa", backup=found.group(0), into=f"{D}_nightly")[0]
+            no = run("refused")
+            told.append(f"{no.returncode} {no.stdout} {no.stderr}")
+            check("BACKUP-25", "a schedule makes one on the server, which comes back whole, and says why when it may not", done.returncode == 0 and fine and sql(SUM, f"{D}_nightly") == want and no.returncode == 1 and "permission" in (no.stdout + no.stderr).lower())
 
             sql(f"create database [{ODD.replace(']', ']]')}]")
             sql("create table t (n int); insert into t values (7)", ODD)

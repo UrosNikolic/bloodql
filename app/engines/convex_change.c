@@ -262,6 +262,8 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
     if (word(&p, "if")) { quiet = true; if (make) word(&p, "not"); word(&p, "exists"); }
     char *name = name_at(&p);
     if (*over_blank(p) == '.') { p = over_blank(p) + 1; free(name); name = name_at(&p); }
+    // Somebody else may have made or dropped it since, and a stop may have come before anybody knew.
+    if (convex_stale(c) && !c->reading && !c->trial && !c->together && !convex_look(c, r)) { free(name); return true; }
     Table *t = convex_table(c, name);
     Buf args = { 0 }, reply = { 0 };
     Json value;
@@ -296,6 +298,7 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
         buf_add(&args, "", 1);
         *ok = convex_send(c, "/api/delete_tables", args.data, false, &reply, r);
     }
+    if (args.len) c->looked = 0;
     free(name);
     free(args.data);
     free(reply.data);

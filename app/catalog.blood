@@ -52,6 +52,8 @@ pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary
     /// Where the table it links to is, and the column there.
     pub link_schema: str = ""
     pub link_column: str = ""
+    /// When several columns make the link together, all of them, each with the column it points at. Empty for a link of its own.
+    pub pairs: Vec<(str, str)> = []
     /// The number Postgres has for it, which stays when others are dropped.
     pub number: u32 = 0
     /// Whether the database writes something here by itself. `d` is a default, and `g` is worked out and takes no value. SQL Server
@@ -424,21 +426,23 @@ priv fn fields_sql(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement {
         .ClickHouse => bloodql.db.Statement { sql: CLICKHOUSE_FIELDS.clone(), values: [.Some(t.schema.clone()), .Some(t.name.clone())] }
         .SqlServer => sqlserver_fields(t)
         _ => bloodql.db.Statement {
-            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case when a.attgenerated <> '' then 'g' when a.atthasdef or a.attidentity <> '' or (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
+            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case when a.attgenerated <> '' then 'g' when a.atthasdef or a.attidentity <> '' or (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end, null, null, l.pairs from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname, case when pg_catalog.cardinality(k.conkey) > 1 then (select pg_catalog.string_agg(x.attname || chr(31) || y.attname, chr(30) order by o.at) from unnest(k.conkey, k.confkey) with ordinality o(mine, theirs, at) join pg_catalog.pg_attribute x on x.attrelid = k.conrelid and x.attnum = o.mine join pg_catalog.pg_attribute y on y.attrelid = k.confrelid and y.attnum = o.theirs) end as pairs from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
             values: [.Some(t.schema.clone()), .Some(t.name.clone())]
         }
     }
 }
 
-priv fn sqlite_field(of: str) -> str {
+priv fn sqlite_field(of: str, named: bool = false) -> str {
     let link = "from pragma_foreign_key_list($of) l where l.\"from\" = c.name limit 1"
-    "c.name, lower(c.type), c.\"notnull\" = 0 and c.pk = 0, c.pk > 0, (select l.\"table\" $link), '', '', '', (select coalesce(l.\"to\", (select p.name from pragma_table_info(l.\"table\") p where p.pk = 1)) $link), null, case when c.dflt_value is not null or (c.pk > 0 and lower(c.type) = 'integer') then 'd' else '' end"
+    let pairs = "(select group_concat(x.\"from\" || char(31) || coalesce(x.\"to\", (select p.name from pragma_table_info(x.\"table\") p where p.pk = x.seq + 1)), char(30)) from pragma_foreign_key_list($of) x where x.id = (select l.id $link) having count(*) > 1)"
+    let rest = ", ${if named { "t.name" } else { "null" }}, null, $pairs"
+    "c.name, lower(c.type), c.\"notnull\" = 0 and c.pk = 0, c.pk > 0, (select l.\"table\" $link), '', '', '', (select coalesce(l.\"to\", (select p.name from pragma_table_info(l.\"table\") p where p.pk = l.seq + 1)) $link), null, case when c.dflt_value is not null or (c.pk > 0 and lower(c.type) = 'integer') then 'd' else '' end$rest"
 }
 
 /// The columns of all tables of a SQLite database, with the name of the table behind each. With very many tables nothing comes.
 pub fn every_field_statement(side: Side = .D1) -> bloodql.db.Statement {
     if side == .Convex { return bloodql.db.Statement.ours("$CONVEX_FIELDS and (select count(*) from _convex_tables) <= 300 order by f.rowid") }
-    bloodql.db.Statement.ours("select ${sqlite_field("t.name")}, t.name from pragma_table_list t, pragma_table_info(t.name) c where t.schema = 'main' and t.type = 'table' and t.name not like 'sqlite^_%' escape '^' and t.name not like '^_cf^_%' escape '^' and (select count(*) from sqlite_schema where type = 'table') <= 300 order by t.name, c.cid")
+    bloodql.db.Statement.ours("select ${sqlite_field("t.name", true)} from pragma_table_list t, pragma_table_info(t.name) c where t.schema = 'main' and t.type = 'table' and t.name not like 'sqlite^_%' escape '^' and t.name not like '^_cf^_%' escape '^' and (select count(*) from sqlite_schema where type = 'table') <= 300 order by t.name, c.cid")
 }
 
 /// Those columns, by the name of the table.
@@ -496,6 +500,14 @@ pub fn keys(result: u64, rows: u64) -> Vec<Vec<str>> needs { bloodql.db.Engines 
 
 pub fn yes(text: Option<str>) -> bool { match text { .Some(t) => t == "t" || t == "1" || t == "true", .None => false } }
 
+/// Reads the columns of a link. Signs that no name has stand between them, since every server can write those.
+priv fn pairs_of(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if text == "" { return out }
+    for one in std.text.split(text, "\u{1e}") { let both = std.text.split(one, "\u{1f}"); if both.len() == 2 { out.push((both[0].clone(), both[1].clone())) } }
+    out
+}
+
 pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines } {
     let out: Vec<Field> = []
     for r in 0..rows {
@@ -511,6 +523,7 @@ pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines }
             link_column: bloodql.db.cell(result, r, 8) ?? ""
             number: std.num.parse_u32(bloodql.db.cell(result, r, 9) ?? "0") catch { _ => 0 }
             filled: bloodql.db.cell(result, r, 10) ?? ""
+            pairs: pairs_of(bloodql.db.cell(result, r, 13) ?? "")
             called: { let own = bloodql.db.cell(result, r, 12) ?? ""; if own == (bloodql.db.cell(result, r, 0) ?? "") { "" } else { move own } }
         })
     }

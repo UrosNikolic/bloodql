@@ -282,8 +282,7 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
         if (!(*ok = quiet)) service_fail(r, BQL_ERROR, "", why);
     } else if (t && t->system) service_fail(r, BQL_ERROR, "", "Convex keeps this table itself, so it stays.");
     else if (t && t->planned) {
-        snprintf(why, sizeof why, "%.200s is in the schema of the project. Take it out of convex/schema.ts and deploy that first.", name);
-        service_fail(r, BQL_ERROR, "", why);
+        service_fail(r, BQL_ERROR, "", "The schema of the project has this table. Take it out of convex/schema.ts and deploy that first.");
     } else if (make) {
         // Everything before the last stroke names a component.
         const char *cut = strrchr(name, '/'), *component = NULL;

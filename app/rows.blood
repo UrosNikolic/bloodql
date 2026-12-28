@@ -34,20 +34,20 @@ fn key_hidden(s: State, row: u64) -> Option<str> needs { bloodql.db.Engines } {
     if !is_hiding(s) || row >= s.grid.rows { return .None }
     let fields: [bloodql.catalog.Field] = if s.screen == .Queries { if known_at(s, s.grid.origin.path) is .Some(k) { s.sources[k].fields } else { [] } } else { s.fields }
     for f in fields {
-        if !f.primary { continue }
+        if !f.tells() { continue }
         for i in 0..s.grid.columns.len() { if is_column(s, i, f.name) && bloodql.db.cell_start(s.grid.handle, row, i) == .Some(HIDDEN.clone()) { return .Some("The key of this row is hidden. Show personal data to edit it.") } }
     }
     .None
 }
 
-/// What finds a row again, or nothing when its table has no primary key.
+/// What finds a row again, or nothing when nothing in its table is unique.
 fn keys_at(s: State, row: u64) -> Vec<bloodql.edits.Part> needs { bloodql.db.Engines } {
     if key_hidden(s, row) is .Some(_) { return [] }
     let out: Vec<bloodql.edits.Part> = []
     let fields: [bloodql.catalog.Field] = if s.screen == .Queries { if known_at(s, s.grid.origin.path) is .Some(k) { s.sources[k].fields } else { [] } } else { s.fields }
     let kind = kind_of(s)
     for f in fields {
-        if !f.primary { continue }
+        if !f.tells() { continue }
         if kind == .ClickHouse && !comes_first(f) { continue }
         if kind == .SqlServer && bloodql.edits.refused(kind, f.kind) is .Some(_) { return [] }
         let before = out.len()
@@ -203,8 +203,19 @@ fn short_of(s: State) -> Option<(u64, u64, str)> needs { bloodql.db.Engines } {
     .None
 }
 
-/// Why the open table cannot be changed, or nothing when it can.
+/// Why the rows of the open table cannot be changed, or nothing when they can.
 fn locked(s: State) -> Option<str> needs { bloodql.db.Engines } {
+    if closed(s) is .Some(why) { return .Some(why.clone()) }
+    if s.screen == .Queries || kind_of(s) == .ClickHouse { return .None }
+    for f in s.fields { if f.tells() { return .None } }
+    .Some("Nothing in this table is unique, so a row cannot be told apart from its copies. New rows can be added.")
+}
+
+/// The same for one row. A new one is known without a key.
+fn held(s: State, row: u64) -> Option<str> needs { bloodql.db.Engines } { if s.screen == .Data && row >= s.grid.rows { closed(s) } else { locked(s) } }
+
+/// Why the open table takes no changes at all, not even new rows.
+fn closed(s: State) -> Option<str> needs { bloodql.db.Engines } {
     if s.screen == .Queries { return answer_locked(s) }
     let .Some(open) = s.table else { return .Some("Open a table first.") }
     let .Some(c) = s.current else { return .Some("Open a table first.") }
@@ -222,13 +233,10 @@ fn locked(s: State) -> Option<str> needs { bloodql.db.Engines } {
         }
         return .None
     }
-    let keyed = false
-    for f in s.fields { if f.primary {
-        keyed = true
+    for f in s.fields { if f.tells() {
         if hides_name(s, f.name) { return .Some("The key of this table is hidden, so its rows cannot be told apart. Show personal data to edit them.") }
         if kind_of(s) == .SqlServer && bloodql.edits.refused(.SqlServer, f.kind) is .Some(_) { return .Some("The key ${f.name} is of a type that cannot be compared exactly, so its rows cannot be edited here.") }
     } }
-    if !keyed { return .Some("This table has no primary key, so a row cannot be told apart from its copies.") }
     .None
 }
 
@@ -247,7 +255,7 @@ fn field_of(s: State, column: u64) -> Option<bloodql.catalog.Field> {
 fn may_type(mut s: State) -> Option<str> needs { bloodql.db.Engines } {
     s.note = ""
     if s.editing || s.selected >= total(s) { return .None }
-    if locked(s) is .Some(why) { s.note = why.clone(); return .None }
+    if held(s, s.selected) is .Some(why) { s.note = why.clone(); return .None }
     let .Some(f) = field_of(s, s.column) else { s.note = worked_out(s); return .None }
     if stays(s, f) is .Some(why) { s.note = why.clone(); return .None }
     if refused_here(s, s.column, f) is .Some(why) { s.note = why.clone(); return .None }
@@ -376,7 +384,7 @@ priv fn set_nothing(mut s: State, value: Option<str>) needs { bloodql.db.Engines
     s.note = ""
     if s.selected >= total(s) { return }
     if is_block(s) { let _ = set_cells(mut s, value); return }
-    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    if held(s, s.selected) is .Some(why) { s.note = why.clone(); return }
     let .Some(f) = field_of(s, s.column) else { s.note = worked_out(s); return }
     if stays(s, f) is .Some(why) { s.note = why.clone(); return }
     if no_room(s, f, value) is .Some(why) { s.note = why.clone(); return }
@@ -396,7 +404,7 @@ fn no_room(s: State, f: bloodql.catalog.Field, value: Option<str>) -> Option<str
 /// Adds a row, empty or as a copy of the selected one. A copy gets a key of its own.
 /// Why no row can be added to the open table, or nothing when one can.
 fn full(s: State) -> Option<str> needs { bloodql.db.Engines } {
-    if locked(s) is .Some(why) { return .Some(why.clone()) }
+    if closed(s) is .Some(why) { return .Some(why.clone()) }
     if s.table is .Some(i) { if s.has.objects[i].kind == "system table" { return .Some("Convex writes ${s.has.objects[i].name} itself, so no row can be added.") } }
     .None
 }
@@ -414,7 +422,7 @@ fn add_row(mut s: State, copy: bool) needs { bloodql.db.Engines } {
         for i in 0..s.grid.columns.len() {
             let .Some(f) = field_of(s, i) else { continue }
             if rule_for(s, f) is .Some(_) { s.note = "${f.name} is read by a rule and was left out of the copy."; continue }
-            if (f.primary && !ch) || f.fixed == "nested" || (kind_of(s) == .SqlServer && (f.filled == "g" || f.filled == "n")) || refused_here(s, i, f) is .Some(_) { continue }
+            if (f.tells() && !ch) || f.fixed == "nested" || (kind_of(s) == .SqlServer && (f.filled == "g" || f.filled == "n")) || refused_here(s, i, f) is .Some(_) { continue }
             let value = shown(s, from, s.selected, i, true)
             if !value.unset { new.set(f.name, .None, value.text) }
             if needs_type(s, f) { if new.part(f.name) is .Some(p) { new.parts[p].kind = f.kind.clone() } }
@@ -445,7 +453,7 @@ priv fn first_to_fill(s: State) -> Option<u64> needs { bloodql.db.Engines } {
 fn remove_row(mut s: State) needs { bloodql.db.Engines } {
     s.note = ""
     if s.selected >= total(s) { return }
-    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    if held(s, s.selected) is .Some(why) { s.note = why.clone(); return }
     if key_hidden(s, s.selected) is .Some(why) { s.note = why.clone(); return }
     trace_from(mut s)
     let edit = edit_at(s, s.selected)
@@ -464,7 +472,7 @@ fn remove_row(mut s: State) needs { bloodql.db.Engines } {
     for i in 0..s.grid.columns.len() {
         if kind_of(s) == .ClickHouse { break }
         let .Some(f) = field_of(s, i) else { continue }
-        if f.primary || refused_here(s, i, f) is .Some(_) { continue }
+        if f.tells() || refused_here(s, i, f) is .Some(_) { continue }
         // SQL Server writes a date or a part of a number in another way when it turns it into text.
         gone.parts.push(bloodql.edits.Part { column: f.name.clone(), old: value_at(s, s.selected, i), kind: if kind_of(s) == .SqlServer || bloodql.edits.is_bytes(kind_of(s), f.kind) { f.kind.clone() } else { "" } })
     }

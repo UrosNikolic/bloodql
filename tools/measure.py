@@ -9991,6 +9991,52 @@ def long_values(display, mouse, system, env, engine):
         h.close()
 
 
+def keyboard_after_sheets(display, mouse, system, env):
+    """The keyboard goes back to the rows when a sheet over them closes, however it closes."""
+    h = Hands(display, mouse, "window_back_test")
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "150", *args], env=display.env, check=True), time.sleep(0.4))
+    review = lambda: (keys("-M", "ctrl", "-k", "s", "-m", "ctrl"), h.sees("Save 1 edit?", 5))
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 20) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| v1 |")
+
+            def marks(what):
+                """Delete marks a row, and once more takes the mark away."""
+                keys("-k", "Delete")
+                good = h.sees("Review 1 edit", 3)
+                keys("-k", "Delete")
+                h.until(lambda: "Review 1 edit" not in h.words(), 3)
+                confirm("KEYS-08", f"Delete works after {what}", good, h.words()[-300:])
+
+            h.type_at(500, 143, "new1")
+            review()
+            h.press("Save", True)
+            h.until(lambda: h.sql("select v from notes where id = 1") == "new1", 5)
+            h.sees("Saved 1 change", 5)
+            marks("a save with the mouse")
+            h.type_at(500, 143, "new2")
+            review()
+            keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+            h.until(lambda: h.sql("select v from notes where id = 1") == "new2", 5)
+            time.sleep(0.6)
+            marks("a save with the keyboard")
+            h.type_at(500, 143, "new3")
+            review()
+            h.press("Undo all", True)
+            marks("undoing everything")
+            keys("-M", "ctrl", "-k", "comma", "-m", "ctrl")
+            keys("-k", "Escape")
+            marks("the settings")
+            confirm("KEYS-08", "The app is still there", run.alive())
+    finally:
+        h.close()
+
+
 def save_many(display, mouse, system, env):
     """5,000 edits of which one breaks a rule, and the app killed while all of them are on their way."""
     h = Hands(display, mouse, "window_many_test")
@@ -13026,6 +13072,7 @@ def main():
         (None, long_values, False, ("postgres",)),
         (None, long_values, False, ("mysql",)),
         (None, save_many),
+        (None, keyboard_after_sheets),
         (None, server_away),
         (None, index_left),
         (None, disk_full),

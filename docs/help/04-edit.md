@@ -26,4 +26,6 @@ Until you save, `{undo}` takes back one change after the other, and `{redo}` doe
 
 ## When a table cannot be edited
 
-BloodQL says why. The table may have no primary key, the connection may only read, or the database may not allow you to. When a right is missing you get the grant to send to somebody who can give it.
+BloodQL says why. The connection may only read, or the database may not allow you to. When a right is missing you get the grant to send to somebody who can give it.
+
+A row can be changed when something tells it apart from its copies. That is a primary key, or a unique index over columns that are never empty. A table without either still takes new rows.

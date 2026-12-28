@@ -61,7 +61,12 @@ pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary
     pub filled: str = ""
     /// What the database itself calls it, where that is not the name of the column, as with `name` beside `Name` in Convex.
     pub called: str = ""
+    /// Part of a unique index that is always filled, in a table without a primary key.
+    pub unique: bool = false
 }
+
+/// Whether it is a part of what tells the rows of its table apart.
+pub fn Field.tells(f: Field) -> bool { f.primary || f.unique }
 
 /// A name written so the database reads it exactly as it is.
 pub fn quoted(name: str) -> str {
@@ -426,7 +431,7 @@ priv fn fields_sql(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement {
         .ClickHouse => bloodql.db.Statement { sql: CLICKHOUSE_FIELDS.clone(), values: [.Some(t.schema.clone()), .Some(t.name.clone())] }
         .SqlServer => sqlserver_fields(t)
         _ => bloodql.db.Statement {
-            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case when a.attgenerated <> '' then 'g' when a.atthasdef or a.attidentity <> '' or (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end, null, null, l.pairs from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname, case when pg_catalog.cardinality(k.conkey) > 1 then (select pg_catalog.string_agg(x.attname || chr(31) || y.attname, chr(30) order by o.at) from unnest(k.conkey, k.confkey) with ordinality o(mine, theirs, at) join pg_catalog.pg_attribute x on x.attrelid = k.conrelid and x.attnum = o.mine join pg_catalog.pg_attribute y on y.attrelid = k.confrelid and y.attnum = o.theirs) end as pairs from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
+            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case when a.attgenerated <> '' then 'g' when a.atthasdef or a.attidentity <> '' or (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end, null, null, l.pairs, coalesce(a.attnum = any(u.cols), false) from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname, case when pg_catalog.cardinality(k.conkey) > 1 then (select pg_catalog.string_agg(x.attname || chr(31) || y.attname, chr(30) order by o.at) from unnest(k.conkey, k.confkey) with ordinality o(mine, theirs, at) join pg_catalog.pg_attribute x on x.attrelid = k.conrelid and x.attnum = o.mine join pg_catalog.pg_attribute y on y.attrelid = k.confrelid and y.attnum = o.theirs) end as pairs from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true left join lateral (select array(select k.number from unnest(x.indkey::int2[]) with ordinality k(number, at) where k.at <= coalesce((pg_catalog.to_jsonb(x) ->> 'indnkeyatts')::int, x.indnatts)) as cols from pg_catalog.pg_index x where x.indrelid = c.oid and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and not exists (select 1 from pg_catalog.pg_index p where p.indrelid = c.oid and p.indisprimary) and not exists (select 1 from pg_catalog.pg_attribute q where q.attrelid = c.oid and q.attnum = any(x.indkey) and not q.attnotnull) order by x.indnatts, x.indexrelid limit 1) u on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
             values: [.Some(t.schema.clone()), .Some(t.name.clone())]
         }
     }
@@ -435,7 +440,9 @@ priv fn fields_sql(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement {
 priv fn sqlite_field(of: str, named: bool = false) -> str {
     let link = "from pragma_foreign_key_list($of) l where l.\"from\" = c.name limit 1"
     let pairs = "(select group_concat(x.\"from\" || char(31) || coalesce(x.\"to\", (select p.name from pragma_table_info(x.\"table\") p where p.pk = x.seq + 1)), char(30)) from pragma_foreign_key_list($of) x where x.id = (select l.id $link) having count(*) > 1)"
-    let rest = ", ${if named { "t.name" } else { "null" }}, null, $pairs"
+    // Of the unique indexes, the shortest one over columns that are never empty.
+    let alone = "(select l.name from pragma_index_list($of) l where l.\"unique\" and not l.partial and not exists (select 1 from pragma_table_info($of) k where k.pk > 0) and not exists (select 1 from pragma_index_info(l.name) i left join pragma_table_info($of) k on k.name = i.name where coalesce(k.\"notnull\", 0) = 0) order by (select count(*) from pragma_index_info(l.name)), l.name limit 1)"
+    let rest = ", ${if named { "t.name" } else { "null" }}, null, $pairs, exists (select 1 from pragma_index_info($alone) i where i.name = c.name)"
     "c.name, lower(c.type), c.\"notnull\" = 0 and c.pk = 0, c.pk > 0, (select l.\"table\" $link), '', '', '', (select coalesce(l.\"to\", (select p.name from pragma_table_info(l.\"table\") p where p.pk = l.seq + 1)) $link), null, case when c.dflt_value is not null or (c.pk > 0 and lower(c.type) = 'integer') then 'd' else '' end$rest"
 }
 
@@ -524,6 +531,7 @@ pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines }
             number: std.num.parse_u32(bloodql.db.cell(result, r, 9) ?? "0") catch { _ => 0 }
             filled: bloodql.db.cell(result, r, 10) ?? ""
             pairs: pairs_of(bloodql.db.cell(result, r, 13) ?? "")
+            unique: yes(bloodql.db.cell(result, r, 14))
             called: { let own = bloodql.db.cell(result, r, 12) ?? ""; if own == (bloodql.db.cell(result, r, 0) ?? "") { "" } else { move own } }
         })
     }

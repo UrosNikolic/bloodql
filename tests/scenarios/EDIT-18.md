@@ -6,4 +6,4 @@
 
 **Why it exists.** Everybody who comes from a spreadsheet presses F2, and it did nothing.
 
-**Checked by.** by hand
+**Checked by.** `tools/measure.py`

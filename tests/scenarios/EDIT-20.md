@@ -6,4 +6,4 @@
 
 **Why it exists.** The menu offered to edit a row that was about to go, and to delete it a second time.
 
-**Checked by.** by hand
+**Checked by.** `tools/measure.py`

@@ -6,4 +6,4 @@
 
 **Why it exists.** The second press did nothing and said nothing, so a changed query looked as if it had run.
 
-**Checked by.** by hand
+**Checked by.** `tools/measure.py`

@@ -4,4 +4,4 @@
 
 **Expected.** The message names the field, the filter stays so it can be fixed, and Clear filter stands beside Try again. It brings all rows back. After a lost connection there is no Clear filter, since the filter is not to blame.
 
-**Checked by.** by hand
+**Checked by.** `tools/measure.py`

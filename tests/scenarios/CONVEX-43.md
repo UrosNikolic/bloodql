@@ -6,4 +6,4 @@
 
 **Why it exists.** The pages of the server offered buttons that could only say no, while the rows had none.
 
-**Checked by.** by hand
+**Checked by.** `tools/convex_window.py`

@@ -6,4 +6,4 @@
 
 **Why it exists.** The letters were rounded up to the next quarter of a pixel, so at 125 percent whole lines of the help ended in dots.
 
-**Checked by.** By hand
+**Checked by.** `tools/letters.c`, which `tools/regression.py` runs

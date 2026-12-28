@@ -4,4 +4,4 @@
 
 **Expected.** Only the tables of the project and of its components are drawn at first, as large as they fit. Choosing or ticking one of Convex's own tables puts it on screen. A linked `_storage` is there from the start, with its line.
 
-**Checked by.** By hand
+**Checked by.** `tools/convex_window.py`

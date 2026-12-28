@@ -4,4 +4,4 @@
 
 **Expected.** The first time the list goes to its top, where the new document is and is chosen. Sorted or filtered, the list stays where it was, since nobody can say where the document went. The review lists what is saved, and the count goes up.
 
-**Checked by.** by hand
+**Checked by.** `tools/convex_window.py`

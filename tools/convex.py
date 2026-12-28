@@ -15,9 +15,9 @@ changes anything when it finds a table that is not its own. Names after the comm
 about three minutes.
 """
 
-import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,7 +57,7 @@ WRITES = [
     ("saved", "CONVEX-23", []),
     ("crowd", "CONVEX-48", []),
     ("busy", "CONVEX-24", []),
-    ("cross", "CONVEX-25", []),
+    ("cross", "CONVEX-25 MOVE-08", []),
     ("ids", "CONVEX-26", []),
     ("asks", "CONVEX-44", []),
     ("twin", "CONVEX-27", []),
@@ -65,6 +65,8 @@ WRITES = [
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.
 APART = [("transfer", "CONVEX-19", []), ("reader", "CONVEX-30", [])]
 ALONE = [("told", "CONVEX-12 CONVEX-28", []), ("server", "CONVEX-13 CONVEX-14 CONVEX-15 CONVEX-29", []), ("restore", "CONVEX-32", [])]
+# What only the window shows. It opens the program on screens of its own, so it needs `bin/build` first.
+WINDOW = ("window", "CONVEX-34 CONVEX-37 CONVEX-43 CONVEX-45 KEYS-06 MAP-45 MOVE-09 SWEEP-10", [])
 
 
 def library(folder):
@@ -97,9 +99,10 @@ def key_of(url):
 
 def check(one, env):
     name, scenarios, more = one
+    path, most = (os.path.join(CHECKS, name + ".py"), 240) if one is not WINDOW else (os.path.join(HERE, "convex_window.py"), 600)
     began = time.time()
     try:
-        ran = subprocess.run([sys.executable, os.path.join(CHECKS, name + ".py"), *more], env=env, capture_output=True, text=True, timeout=240)
+        ran = subprocess.run([sys.executable, path, *more], env=env, capture_output=True, text=True, timeout=most)
         said, good = ran.stdout + ran.stderr, ran.returncode == 0
     except subprocess.TimeoutExpired as e:
         said, good = f"{(e.stdout or b'').decode(errors='replace')[-2000:]}\nBAD it took too long", False
@@ -108,7 +111,7 @@ def check(one, env):
     print(f"{'pass' if good else 'FAIL'}  {name:9} {scenarios}, {time.time() - began:.0f} s", flush=True)
     if not good:
         lines = said.splitlines()
-        wrong = [line for line in lines if line.startswith(("BAD", "DIFF"))]
+        wrong = [line for line in lines if line.startswith(("BAD", "DIFF", "FAIL", "      it saw"))]
         print("\n".join("      " + line[:400] for line in (wrong[:12] or lines[-12:])), flush=True)
     return good
 
@@ -141,6 +144,12 @@ def main():
             good += [one.result() for one in apart]
         good += [check(one, env) for one in pick(ALONE)]
         subprocess.run([sys.executable, os.path.join(CHECKS, "seed.py")], env=env, check=True)
+        if pick([WINDOW]):
+            if os.path.exists(os.path.join(os.path.dirname(HERE), "build", "bloodql")) and shutil.which("sway"):
+                good.append(check(WINDOW, env))
+                subprocess.run([sys.executable, os.path.join(CHECKS, "seed.py")], env=env, check=True)
+            else:
+                print("skip  window    needs the program in build/bloodql, and sway")
     print(f"{sum(good)} of {len(good)} are fine")
     return 0 if all(good) else 1
 

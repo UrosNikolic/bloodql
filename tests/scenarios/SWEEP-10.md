@@ -6,4 +6,4 @@
 
 **Why it exists.** Convex lets a document or a file go while others still point at it, and the search for whole values missed ids inside lists.
 
-**Checked by.** by hand
+**Checked by.** `tools/convex_window.py`

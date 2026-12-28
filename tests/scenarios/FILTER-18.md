@@ -6,4 +6,4 @@
 
 **Why it exists.** After Escape the text stayed in the box over rows that it had not filtered, so it looked as if every row matched.
 
-**Checked by.** by hand
+**Checked by.** `tools/measure.py`

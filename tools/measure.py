@@ -8616,6 +8616,100 @@ def formatting(display, mouse, system, env, engine="postgres"):
         h.close()
 
 
+def small_kindnesses(display, mouse, system, env):
+    """F2, the menu of a deleted row, filters that are wrong or not applied, and a query that is run twice."""
+    h = Hands(display, mouse, "window_small_test")
+
+    def key(*names, wait=0.4):
+        subprocess.run(["wtype", "-s", "120", *names], env=display.env, check=True)
+        time.sleep(wait)
+
+    def write(text):
+        key("--", text)
+
+    def spot(name, nth=0):
+        found = [n["box"] for n in h.tree() if n["box"] and (n["name"] == name or n["name"].startswith(name + ", ")) and n["box"][0] > 310]
+        return found[nth] if len(found) > nth else None
+
+    def click(box, code=LEFT):
+        mouse.click(int(box[0] + 20), int(box[1] + box[3] / 2), code)
+        time.sleep(0.5)
+
+    def field():
+        return next(n for n in h.tree() if n["name"].startswith("Filter, such as"))
+
+    def rows():
+        return h.words()
+
+    try:
+        h.start("postgres")
+        h.sql("create table jars (id int primary key, label text, note text); insert into jars select g, 'jar ' || g, 'n' || g from generate_series(1, 150) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("150 rows")
+            box = spot("jar 3")
+            click(box)
+            key("-k", "F2")
+            write("!")
+            key("-k", "Return")
+            confirm("EDIT-18", "F2 opens a value with the caret at its end", h.sees("jar 3!", 3) and "Review 1 edit" in rows(), rows()[-400:])
+
+            click(spot("jar 5"))
+            key("-k", "Delete")
+            h.sees("Review 2 edits", 3)
+            click(spot("jar 5"), 0x111)
+            h.look("kindness-gone")
+            menu = rows()
+            offered = [one for one in ("Set to null", "Paste", "Duplicate row", "Delete row") if one in menu]
+            confirm("EDIT-20", "The menu of a deleted row only offers to keep it", "Keep the row" in menu and "Copy value" in menu and not offered, offered or menu[-500:])
+            keep = next((n["box"] for n in h.tree() if n["name"] == "Keep the row"), None)
+            keep and click(keep)
+            confirm("EDIT-20", "Keep the row takes the mark away", h.sees("Review 1 edit", 3), rows()[-300:])
+            h.press("Review")
+            time.sleep(0.5)
+            h.press("Undo all")
+            time.sleep(0.5)
+
+            click([*field()["box"]])
+            write("labell = 'jar 7'")
+            key("-k", "Return")
+            wrong = h.sees("Clear filter", 6)
+            h.look("kindness-wrong")
+            confirm("FILTER-17", "A wrong filter says what is wrong, stays, and can be cleared there", wrong and "labell" in rows() and "Try again" in rows() and field()["text"] == "labell = 'jar 7'", rows()[-500:])
+            h.press("Clear filter")
+            confirm("FILTER-17", "Clear filter brings every row back", h.sees("150 rows", 6) and spot("jar 1") is not None, rows()[-400:])
+
+            click([*field()["box"]])
+            write("id > 100")
+            key("-k", "Escape")
+            key("-k", "Escape")
+            waits = h.sees("Apply", 3)
+            kept = field()["text"]
+            confirm("FILTER-18", "A filter that is typed and not applied stays and offers Apply", waits and kept == "id > 100" and "150 rows" in rows(), f"{kept!r} {rows()[-300:]}")
+            h.look("kindness-waits")
+            h.press("Apply the filter", True)
+            confirm("FILTER-18", "Apply filters, and goes away", h.sees("| 50 rows", 6) and h.until(lambda: "Apply" not in rows(), 3), rows()[-300:])
+
+            h.press("Queries", True)
+            time.sleep(0.8)
+            write("select pg_sleep(4), 'slept' as done")
+            key("-k", "Escape", wait=0.1)
+            key("-M", "ctrl", "-k", "Return", "-m", "ctrl", wait=0.6)
+            key("-M", "ctrl", "-k", "Return", "-m", "ctrl", wait=0.6)
+            h.look("kindness-twice")
+            second = rows()
+            running = int(h.sql("select count(*) from pg_stat_activity where query like 'select pg_sleep(4)%' and state = 'active'"))
+            stops = "Stop" in second and "still" in second
+            confirm("RUN-05", "Running again says that the last run is still going, and offers Stop", stops and running == 1, f"{running} {second[-400:]}")
+            over = h.until(lambda: "slept" in rows() and "still" not in rows(), 8)
+            confirm("RUN-05", "The message goes when the run is over, and it ran once", over, rows()[-400:])
+            confirm("RUN-05", "The app is alive", run.alive())
+    finally:
+        h.close()
+        h.end()
+
+
 def filter_offers(display, mouse, system, env):
     """The filter above the rows offers columns, comparisons and values, by keyboard and by mouse."""
     h = Hands(display, mouse, "window_offer_test")
@@ -12925,6 +13019,7 @@ def main():
         (None, ways_out),
         (None, own_vim_keys),
         (None, filter_offers),
+        (None, small_kindnesses),
         (None, formatting),
         (None, formatting, False, ("mysql",)),
         (None, formatting, False, ("sqlserver",)),

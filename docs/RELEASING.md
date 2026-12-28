@@ -1,7 +1,7 @@
 # Releasing a version
 
 1. Set `VERSION` in `app/news.blood` and write what is new in `docs/releases/VERSION.md`, one point on each line that begins with a dash.
-2. Run `bin/regression`. Everything has to pass. Run `tools/d1.py` as well, which needs a token for a D1 database that is only for tests.
+2. Run `bin/regression`. Everything has to pass. Run `tools/d1.py` as well, which needs a token for a D1 database that is only for tests. With `BLOODQL_CONVEX` set the regression also runs `tools/convex.py`. Run that one twice, on a server of your own and on a deployment in the cloud, both only for tests.
 3. Merge, then tag it with `git tag v1.2.0 && git push origin v1.2.0`. GitHub builds the packages for Linux and for a Mac.
 4. Run `bin/release publish`. It fetches those packages, puts them into the bucket, and signs the list last. From then on every app offers the update.
 5. Run `python3 tools/brew.py --tap ~/Projects/homebrew-tap`. It writes the version that is out into the recipe for Homebrew, and GitHub installs it on a Mac to see that it works.

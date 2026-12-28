@@ -166,7 +166,27 @@ def misplaced_handlers():
             # The functions that only add a handler to what their caller has drawn begin this way.
             if before.endswith(("{", "=>")) and not re.match(r"(priv )?fn \w+\(mut v", before):
                 lost.append(f"{os.path.relpath(path, ROOT)}:{i + 1}")
-    return [("SCROLL-06", "Every handler of the wheel belongs to an element", not lost, "\n".join(lost))]
+    return [("SCROLL-06", "Every handler of the wheel belongs to an element", not lost, "\n".join(lost)), misplaced_stops()]
+
+
+def misplaced_stops():
+    """What Tab and a screen reader find goes to the element that began last. Behind a closed one that is something inside it."""
+    lost = []
+    for path in sorted(glob.glob(os.path.join(ROOT, "app", "*.blood"))):
+        with open(path) as f:
+            lines = f.read().split("\n")
+        for i, line in enumerate(lines):
+            if not re.search(r"\bv\.(tab_stop|describe_text|window_part)\(", line):
+                continue
+            deep = len(line) - len(line.lstrip())
+            for before in reversed(lines[:i]):
+                room = len(before) - len(before.lstrip())
+                if not before.strip() or room > deep or before.strip().startswith("//"):
+                    continue
+                if room < deep or before.strip() == "}":
+                    room < deep or lost.append(f"{os.path.relpath(path, ROOT)}:{i + 1}")
+                    break
+    return ("KEYS-06", "Every stop for Tab is said inside its element", not lost, "\n".join(lost))
 
 
 def agents_can_too():
@@ -188,6 +208,20 @@ def ending_with_threads():
         codes = list(pool.map(lambda _: subprocess.run([program, str(random.randrange(4000))], preexec_fn=lambda: __import__("resource").setrlimit(__import__("resource").RLIMIT_CORE, (0, 0))).returncode, range(600)))
     bad = sum(code != 0 for code in codes)
     return [("QUIT-01", "Ending with connections at work never crashes", bad == 0, f"{bad} of {len(codes)} crashed")]
+
+
+def letters_at_every_size():
+    """Shapes a line in every size with the drawing of the ui library. A Mac draws its letters in another way."""
+    if sys.platform != "linux":
+        return []
+    name, program = "No line is drawn wider than its true width at any text size", os.path.join(ROOT, "build", "letters")
+    needs = ["harfbuzz", "freetype2", "fontconfig"]
+    flags = run("pkg-config", "--cflags", *needs).stdout.split(), run("pkg-config", "--libs", *needs).stdout.split()
+    made = run("cc", "-O1", "-w", *flags[0], "tools/letters.c", "-o", program, *flags[1], "-lm", "-lpthread")
+    if made.returncode:
+        return [("SIZE-02", name, False, made.stderr[-600:])]
+    ran = run(program, "assets/fonts")
+    return [("SIZE-02", name, ran.returncode == 0, ran.stdout + ran.stderr)]
 
 
 def sqlserver_checks():
@@ -227,6 +261,23 @@ def sqlserver_checks():
             if not before or (before[2] and not passed):
                 together[scenario] = (scenario, title, passed, log)
     return list(together.values())
+
+
+def convex_checks():
+    """Everything about Convex, on the deployment that BLOODQL_CONVEX names. Without one nothing here is told as passed."""
+    if not os.environ.get("BLOODQL_CONVEX"):
+        return []
+    ran = run(sys.executable, "tools/convex.py")
+    log = ran.stdout + ran.stderr
+    told = re.findall(r"^(pass|FAIL)  (\w+) +((?:[A-Z]+-\d+ ?)+), \d+ s$", ran.stdout, re.M)
+    out = [(scenario, f"tools/convex.py, {name}", state == "pass", log) for state, name, all in told for scenario in all.split()]
+    if not told or (ran.returncode != 0 and all_passed(told)):
+        out.append(("CONVEX-08", "tools/convex.py ran to its end", False, log))
+    return out
+
+
+def all_passed(told):
+    return all(state == "pass" for state, *_ in told)
 
 
 def judged(path, ran, log, whole=True):
@@ -308,10 +359,13 @@ def main():
     setup += clashing_names()
     setup += agents_can_too()
     setup += ending_with_threads()
+    setup += letters_at_every_size()
     setup += speed_checks()
     setup += schedule_checks()
     # After the program is built again, because some of it asks the program.
-    setup += sqlserver_checks()
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        for some in [pool.submit(sqlserver_checks), pool.submit(convex_checks)]:
+            setup += some.result()
     for name in sorted(UNIT_TESTS):
         results.append({"scenario": name, "name": known.get(name, name), "state": "pass" if ours_passed(tests) else "FAIL", "log": tests.stdout + tests.stderr})
     for name, title, passed, log in setup:

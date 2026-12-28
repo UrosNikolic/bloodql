@@ -6,4 +6,4 @@
 
 **Why it exists.** Changing the value of a key put it on one line, and a server that reads it fails without a word.
 
-**Checked by.** `app/longtext.blood`, by hand with `tools/convex.py` for the variables themselves
+**Checked by.** `app/longtext.blood` and `tools/convex_window.py`

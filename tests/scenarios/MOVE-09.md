@@ -6,4 +6,4 @@
 
 **Why it exists.** The window opened with the same database on both sides and an empty table ticked, and only refused at the end.
 
-**Checked by.** by hand
+**Checked by.** `tools/convex_window.py`

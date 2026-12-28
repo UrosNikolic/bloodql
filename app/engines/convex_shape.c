@@ -396,11 +396,28 @@ static void settle(Table *t, bool stored) {
 
 // ---- the tables in SQLite
 
+// An id of one table or of one of several, and nothing else but null.
+static bool only_ids(Json type) {
+    static const char *const names[] = { "type", "value" };
+    Json f[2];
+    if (!json_fields(&type, names, f, 2)) return false;
+    if (json_is(f[0], "id")) return true;
+    if (!json_is(f[0], "union") || !json_into(&f[1], '[')) return false;
+    bool some = false;
+    while (json_more(&f[1], ']')) {
+        Json one = json_next(&f[1]);
+        if (json_is(json_get(one, "type"), "null")) continue;
+        if (!only_ids(one)) return false;
+        some = true;
+    }
+    return some;
+}
+
 // The name that Convex has for what a field holds, as TypeScript would write it.
 static void type_name(Buf *out, const Field *f) {
     static const struct { uint32_t kind; const char *name; } all[] = { { IS_TEXT, "string" }, { IS_REAL, "number" }, { IS_WHOLE, "int64" }, { IS_YES, "boolean" }, { IS_BYTES, "bytes" }, { IS_LIST, "array" }, { IS_OBJECT, "object" } };
     uint32_t holds = f->holds & ~(uint32_t)IS_NULL;
-    if (!strcmp(f->name, "_id") || (f->to && holds == IS_TEXT)) { buf_say(out, "id"); return; }
+    if (!strcmp(f->name, "_id") || (holds == IS_TEXT && (f->to || only_ids(f->type)))) { buf_say(out, "id"); return; }
     if (!f->holds || (f->holds & IS_ANY) == IS_ANY) { buf_say(out, "any"); return; }
     if (!holds) { buf_say(out, "null"); return; }
     bool first = true;

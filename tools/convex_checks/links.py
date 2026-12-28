@@ -55,6 +55,9 @@ got = {tuple(r[:4]) for r in known}
 ok("every place of an id is known", want <= got, want - got)
 ok("nothing else is", all(r[2] for r in known) and not [r for r in known if r[0] == "loose"], known)
 
+kinds = dict(d.run("select name, word from _convex_fields where tbl = 'events'").rows)
+ok("an id of either of two tables is called an id", kinds["about"] == "id" and kinds["items"] == "object[]" and kinds["kind"] == "string", kinds)
+
 for table, name, points, label, joins in known:
     if table not in ("events", "orders") or points == "_storage":
         continue

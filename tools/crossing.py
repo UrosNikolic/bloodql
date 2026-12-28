@@ -48,11 +48,13 @@ def main():
         try:
             if "--far" in sys.argv:
                 far_days(tell, clean, copy, ask)
+                bare_json(tell, clean, copy, ask)
                 return 1 if files.failed else 0
             if not large:
                 there_and_back(tell, clean, copy, ask)
                 refusals(person, agent, tell, clean, copy, ask)
                 far_days(tell, clean, copy, ask)
+                bare_json(tell, clean, copy, ask)
             big(agent, large or 250000, tell, clean, copy, ask)
         finally:
             agent.run.stdin.close()
@@ -162,6 +164,24 @@ def far_days(tell, clean, copy, ask):
     for kind in KINDS:
         clean(kind)
     files.check("CROSS-10", "Days without an end stay what they are where they can, and rows that do not fit are told by their key", not wrong, wrong)
+
+
+def bare_json(tell, clean, copy, ask):
+    """JSON does not have to be an object. Alone, a text and a number look alike without their quotes."""
+    values = ['"just text"', '"12"', '""', '"null"', '"a \\"b\\" \\\\ c"', '" x "', "12", "true", "[1]", '{"a": "b"}', '"[1]"']
+    wrong = {}
+    for b in KINDS:
+        clean("postgres")
+        clean(b)
+        tell("postgres", f"create table {T} (id int primary key, word jsonb); create table {T}_back (id int primary key, word jsonb); insert into {T} values " + ", ".join(f"({i}, '{v}')" for i, v in enumerate(values)))
+        first, one = copy("postgres", T, b, f"{T}_there")
+        second, two = copy(b, f"{T}_there", "postgres", f"{T}_back")
+        bad = json.loads(ask("postgres", f"select a.word::text, b.word::text from {T} a left join {T}_back b using (id) where a.word is distinct from b.word"))["rows"]
+        if not first or not second or bad:
+            wrong[b] = (one, two, bad)
+    for kind in KINDS:
+        clean(kind)
+    files.check("CROSS-11", "JSON that is only a text or a number comes back as the same JSON", not wrong, wrong)
 
 
 def big(agent, n, tell, clean, copy, ask):

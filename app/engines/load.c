@@ -406,7 +406,8 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
         }
         case KIND_JSON:
             if (json && c->raw) { put(l, at, AS_TEXT, p, n); return NULL; }
-            if (is_json(p, n) && (!json || ((*p == '{' || *p == '[') && t->order != TEXT_IS_TEXT))) { put(l, at, AS_TEXT, p, n); return NULL; }
+            // A column of text in another database that holds JSON is read the way a CSV is.
+            if (is_json(p, n) && (!json || (t->order != TEXT_IS_TEXT && (*p == '{' || *p == '[' || is_cross(s->path))))) { put(l, at, AS_TEXT, p, n); return NULL; }
             if (!json) return "This is not JSON.";
             l->space.len = 0;
             json_text(&l->space, c->data, c->len);
@@ -457,6 +458,13 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             if (is) { snprintf(small, sizeof small, "%.8s-%.4s-%.4s-%.4s-%.12s", p, p + 8, p + 12, p + 16, p + 20); p = small; n = 36; }
         }
         if (!is_uuid(p, n)) return "This is not a UUID.";
+    }
+    // JSON that is only a text keeps its quotes in a column of text, or it would not be JSON any more.
+    if (text && json && !c->raw && t->order == TEXT_IS_TEXT && is_cross(s->path)) {
+        l->space.len = 0;
+        json_text(&l->space, p, n);
+        p = l->space.data;
+        n = l->space.len;
     }
     if (!good_letters((const uint8_t *)p, n)) {
         if (l->engine != 'c') return "These bytes are not text in UTF-8.";

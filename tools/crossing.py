@@ -1,6 +1,6 @@
 """Copies tables between every two kinds of database through the program itself, and compares what came out.
 
-`--large N` does it with N rows and watches the memory."""
+`--large N` does it with N rows and watches the memory, and `--far` only looks at odd days and numbers."""
 import json
 import os
 import re
@@ -46,9 +46,13 @@ def main():
             return agent.tool("run_query", connection=kind, sql=sql)[1]
 
         try:
+            if "--far" in sys.argv:
+                far_days(tell, clean, copy, ask)
+                return 1 if files.failed else 0
             if not large:
                 there_and_back(tell, clean, copy, ask)
                 refusals(person, agent, tell, clean, copy, ask)
+                far_days(tell, clean, copy, ask)
             big(agent, large or 250000, tell, clean, copy, ask)
         finally:
             agent.run.stdin.close()
@@ -106,7 +110,7 @@ def refusals(person, agent, tell, clean, copy, ask):
         tell(b, f"truncate table {T}_few" if b != "sqlite" else f"delete from {T}_few")
         good, said = copy(a, T, b, f"{T}_few", columns="id = id\nword = amount")
         count = json.loads(ask(b, f"select count(*) from {T}_few"))["rows"][0][0]
-        if good or "Row 2, amount, many" not in said and "Row 2, word, many" not in said or str(count) != "0":
+        if good or not re.search(r"\n(Row|id) 2, (amount|word), many", said) or str(count) != "0":
             wrong[f"{a} to {b} stops"] = (said, count)
         good, said = copy(a, T, b, f"{T}_few", columns="id = id\nword = amount", skip_bad_rows="yes")
         rows = json.loads(ask(b, f"select id, amount from {T}_few order by id"))["rows"]
@@ -115,6 +119,49 @@ def refusals(person, agent, tell, clean, copy, ask):
     for kind in KINDS:
         clean(kind)
     files.check("CROSS-05", "Chosen columns go into a table that is there, and a row that does not fit stops all or stays out", not wrong, wrong)
+
+
+def far_days(tell, clean, copy, ask):
+    """Postgres has days without an end, before the year one and after 9999, and numbers that are none."""
+    rows = [
+        (71, "0044-03-15 12:30:00+00 BC", "0044-03-15 BC", "1.50"),
+        (72, "12024-05-01 10:00:00+00", "12024-05-01", "2.50"),
+        (73, "infinity", "-infinity", "3.50"),
+        (74, "2024-05-01 10:00:00+00", "2024-05-01", "NaN"),
+        (75, "2024-05-01 10:00:00+00", "2024-05-01", "5.50"),
+    ]
+    clean("postgres")
+    made = "id int primary key, moment timestamptz, day date, amount numeric(10, 2)"
+    tell("postgres", f"create table {T} ({made}); insert into {T} values " + ", ".join(f"({i}, '{m}', '{d}', '{n}')" for i, m, d, n in reversed(rows)))
+    wrong = {}
+    for b in KINDS:
+        if b != "postgres":
+            clean(b)
+        good, said = copy("postgres", T, b, f"{T}_there")
+        if b == "postgres":
+            same = json.loads(ask(b, f"select (select count(*) from {T}), count(*) from {T} a join {T}_there b on a::text = b::text"))["rows"][0]
+            if not good or [str(v) for v in same] != ["5", "5"]:
+                wrong[b] = (said, same)
+        elif b == "sqlite":
+            # Days are text there. Only the number that is none has no place.
+            if good or "id 74, amount, NaN. This database cannot keep a number like this." not in said or said.count("\nid ") != 1:
+                wrong[b] = said
+            good, said = copy("postgres", T, b, f"{T}_there", skip_bad_rows="yes")
+            kept = json.loads(ask(b, f"select id, moment, day from {T}_there order by id"))["rows"] if good else said
+            if not good or len(kept) != 4 or [[r[1], r[2]] for r in kept[:3]] != [[m, d] for _, m, d, _ in rows[:3]]:
+                wrong[f"{b} without them"] = (said, kept)
+        else:
+            # Each row is told by its key, and says what the database cannot keep.
+            told = [f"id {i}, {c}, {v}. This database cannot keep a {w} like this." for i, c, v, w in ((71, "day", rows[0][2], "date"), (72, "moment", rows[1][1], "date"), (73, "moment", "infinity", "date"), (74, "amount", "NaN", "number"))]
+            if good or any(one not in said for one in told) or "id 75" in said:
+                wrong[b] = said
+            good, said = copy("postgres", T, b, f"{T}_there", skip_bad_rows="yes")
+            kept = json.loads(ask(b, f"select id from {T}_there"))["rows"] if good else said
+            if not good or [[int(v) for v in r] for r in kept] != [[75]]:
+                wrong[f"{b} without them"] = (said, kept)
+    for kind in KINDS:
+        clean(kind)
+    files.check("CROSS-10", "Days without an end stay what they are where they can, and rows that do not fit are told by their key", not wrong, wrong)
 
 
 def big(agent, n, tell, clean, copy, ask):

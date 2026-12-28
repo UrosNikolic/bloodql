@@ -496,7 +496,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 - Secrets never appear in logs, exported files, history, crash reports or agent answers. A test searches for planted secrets in every output.
 - Temporary results are written with access for your user only, and are deleted on close.
 - The app may lock after a time without use, with Touch ID or the system password to open it.
-- An outside security review of connections, secrets, the MCP server and the updater comes before 1.0. Blood's own encryption code has had no audit, so it is not used for connections until it has.
+- Blood's own encryption code has had no audit, so it is not used for connections until it has.
 - Clipboard copies of passwords clear after 30 seconds.
 
 ## Files
@@ -712,7 +712,6 @@ Each of these runs on every supported version of PostgreSQL, MySQL, SQL Server, 
 | X2 | Generated tests make random edits, renames and pastes, and check that the database ends up exactly as the review window said. |
 | X3 | Files, links, server answers and MCP messages are tested with broken input. |
 | X4 | Speed and memory are measured on each change on two fixed machines. A drop of more than 5% stops the change. |
-| X5 | Twenty people outside the project use it for real work for four weeks before 1.0. |
 
 ## Shipping
 
@@ -743,7 +742,7 @@ Each step ends with something that works completely and is tested. 1.0 is releas
 | 6. Agents and assistant | MCP server, approvals, log, chat panel | M1 to M9 and A1 to A10 pass |
 | 7. Boards, reports and schedules | Board language, all tiles, PDF, alerts, scheduler | B1 to B14 and Q21 to Q27 pass |
 | 8. Server care and moving data | Activity, locks, roles, import, export, backup | O1 to O8 and I1 to I6 pass |
-| 9. Release | Screen readers, input methods, packages, updater, security review, outside testers | Every requirement and every scenario passes |
+| 9. Release | Screen readers, input methods, packages, updater | Every requirement and every scenario passes |
 
 The regression lab is part of step 1, so every later step is tested against real databases from its first day.
 

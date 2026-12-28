@@ -40,6 +40,7 @@ RIGHTS = {
     "shut": 'agents = "ask"\nchanges = "never"',
     "looks": 'agents = "read"\nchanges = "ask"',
     "off": 'agents = "off"\nchanges = "ask"',
+    "careful": 'agents = "ask"\nchanges = "ask"',
 }
 with open(f"{HOME}/config/connections.toml", "w") as f:
     for name, rights in RIGHTS.items():
@@ -161,6 +162,21 @@ ok(
     good and 'host = "happy-otter-123.eu-west-1.convex.cloud"' in said and "port =" not in said,
     said or text,
 )
+# Paranoid is reached without a question, and from then on nothing gets through.
+good, text, asked = tool("protect_connection", connection="careful", level="paranoid", reason="a check")
+ok("an agent may protect more at once", good and not asked, (text, asked))
+good, text, asked = change(f"update {T} set n = 99 where n = 1", on="careful", rows=1)
+ok("a paranoid connection changes nothing for an agent", not good and not asked and now(f"select count(*) from {T} where n = 99") == [["0"]], text)
+good, text, asked = tool("run_query", connection="careful", sql="call shop:rename({ id: 'x', name: 'y' })")
+ok("nor through a function", not good and not asked, (text, asked))
+good, text, asked = tool("run_query", connection="careful", sql="select email from customers limit 5")
+ok("and shows no personal data", good and "@example.com" not in text, text)
+person.says = False
+good, text, asked = tool("protect_connection", connection="careful", level="open", reason="a check")
+person.says = True
+ok("protecting less waits for the person", not good and len(asked) == 1, (text, asked))
+good, text, asked = change(f"update {T} set n = 99 where n = 1", on="careful", rows=1)
+ok("and a no leaves it as it was", not good and not asked, text)
 good, text, asked = tool("update_connection", connection="open", reason="r", password="x")
 ok("a key is never taken from an agent", not good and not asked, text)
 good, text, asked = tool("add_connection", link=f"convex://{'dev:happy-otter-123'}%7Cabc@happy-otter-123.convex.cloud", reason="r")

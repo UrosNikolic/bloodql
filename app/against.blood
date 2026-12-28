@@ -78,7 +78,7 @@ fn open_compare(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys
 priv fn comparable(s: State, c: bloodql.connection.Connection) -> bool {
     let .Some(now) = s.current else { return false }
     // With one schema there is nothing else in it to compare with.
-    c.kind == now.kind && !(c.id == now.id && s.has.schemas.len() < 2)
+    c.kind == now.kind && c.is_convex() == now.is_convex() && !(c.id == now.id && s.has.schemas.len() < 2)
 }
 
 fn session_for(s: State, c: bloodql.connection.Connection) -> u64 needs { bloodql.db.Engines } {
@@ -107,11 +107,11 @@ fn compare_with(mut s: State, c: bloodql.connection.Connection) needs { bloodql.
     }
     s.against.away = session_for(s, c)
     s.against.lists = 1
-    if !ask_list(s, s.against.away) { s.against.problem = "${c.name} could not be reached." }
+    if !ask_list(s, s.against.away, true) { s.against.problem = "${c.name} could not be reached." }
 }
 
-priv fn ask_list(s: State, session: u64) -> bool needs { bloodql.db.Engines } {
-    bloodql.db.run(session, LIST_TICKET, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind_of(s)))])
+priv fn ask_list(s: State, session: u64, other: bool) -> bool needs { bloodql.db.Engines } {
+    bloodql.db.run(session, LIST_TICKET, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind_of(s), side_there(s, other)))])
 }
 
 /// Picks the schema that is most likely meant when none is given, and starts when there is one.
@@ -150,12 +150,12 @@ fn read_both(mut s: State) needs { bloodql.db.Engines } {
     s.against.problem = ""
     s.against.sure = false
     s.against.lists = if same { 1 } else { 2 }
-    let ok = ask_list(s, s.against.home)
-    if !same { ok = ask_list(s, s.against.away) && ok }
+    let ok = ask_list(s, s.against.home, false)
+    if !same { ok = ask_list(s, s.against.away, true) && ok }
     s.against.drawn = false
     s.against.drawings = 0
     for one in if same { [s.against.home].to_vec() } else { [s.against.home, s.against.away].to_vec() } {
-        let ask = bloodql.diagram.statement(kind_of(s))
+        let ask = bloodql.diagram.statement(kind_of(s), false, side_of(s))
         ask.ours = true
         if bloodql.db.run(one, DRAW_TICKET, .Read, 200_000, [move ask]) { s.against.drawings += 1 }
     }
@@ -173,15 +173,25 @@ priv fn spotted(all: [str], one: str) -> bool {
     false
 }
 
-/// Whether one of the two sides is Cloudflare, which answers another question about a table.
-priv fn is_cloud_side(s: State, other: bool) -> bool {
-    if other { match s.against.with { .Some(c) => c.is_d1(), .None => false } } else { on_d1(s) }
+/// Who keeps one of the two sides, since a service answers another question about a table.
+priv fn side_there(s: State, other: bool) -> bloodql.catalog.Side {
+    if other { match s.against.with { .Some(c) => c.side(), .None => .Own } } else { side_of(s) }
 }
 
 /// Asks for everything inside the things of one side.
 priv fn ask_inside(mut s: State, other: bool, has: bloodql.catalog.Contents) needs { bloodql.db.Engines } {
     let kind = kind_of(s)
     let session = if other { s.against.away } else { s.against.home }
+    if on_convex(s) {
+        for (name, sql) in bloodql.catalog.convex_project() {
+            let one = bloodql.compare.Thing { object: bloodql.catalog.Object { name: name.clone() } }
+            let i = if other { s.against.b.len() } else { s.against.a.len() }
+            if other { s.against.b.push(move one) } else { s.against.a.push(move one) }
+            s.against.asked.push((other, i, false))
+            let _ = bloodql.db.run(session, FIRST_TICKET + s.against.asked.len() - 1, .Read, 100_000, [bloodql.db.Statement.ours(sql)])
+        }
+        return
+    }
     let schema = if other { s.against.model.clone() } else { s.against.mine.clone() }
     let kept: Vec<str> = []
     for o in has.objects {
@@ -198,7 +208,7 @@ priv fn ask_inside(mut s: State, other: bool, has: bloodql.catalog.Contents) nee
                 let _ = bloodql.db.run(session, KEEP_TICKET, .Read, 1, [bloodql.db.Statement.ours(make)])
             }
             let _ = bloodql.db.run(session, ticket, .Read, 20_000, [bloodql.db.Statement.ours(use_it)])
-        } else { let _ = bloodql.db.run(session, ticket, .Read, 20_000, [bloodql.catalog.inside_statement(kind, o, is_cloud_side(s, other))]) }
+        } else { let _ = bloodql.db.run(session, ticket, .Read, 20_000, [bloodql.catalog.inside_statement(kind, o, side_there(s, other))]) }
         if bloodql.catalog.script_statement(kind, o) is .Some(more) {
             s.against.asked.push((other, i, true))
             let _ = bloodql.db.run(session, FIRST_TICKET + s.against.asked.len() - 1, .Read, 100, [more.clone()])
@@ -255,7 +265,7 @@ fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
         // Behind some poolers every question can reach another server, which does not know the plan.
         if !script && done.failure.code == "26000" {
             let o = if other { s.against.b[i].object.clone() } else { s.against.a[i].object.clone() }
-            let _ = bloodql.db.run(done.session, done.ticket, .Read, 20_000, [bloodql.catalog.inside_statement(kind_of(s), o, is_cloud_side(s, other))])
+            let _ = bloodql.db.run(done.session, done.ticket, .Read, 20_000, [bloodql.catalog.inside_statement(kind_of(s), o, side_there(s, other))])
             return
         }
         s.against.came += 1
@@ -267,11 +277,27 @@ fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
     if s.against.step == .Reading && s.against.lists == 0 && s.against.drawings == 0 && s.against.came == s.against.asked.len() { finish_compare(mut s) }
 }
 
+const ANSWERED: str = "answered"
+
 priv fn take_facts(mut one: bloodql.compare.Thing, done: bloodql.db.Outcome, script: bool) needs { bloodql.db.Engines } {
-    if script { bloodql.catalog.add_script(mut one.facts, done) } else { one.facts = bloodql.catalog.facts(done.handle, done.rows) }
+    if script { bloodql.catalog.add_script(mut one.facts, done) } else { one.facts = bloodql.catalog.facts(done.handle, done.rows); if one.object.kind == "" { one.script = ANSWERED.clone() } }
+}
+
+/// One side of Convex. Only the lists that were answered have the word.
+priv fn project_of(things: [bloodql.compare.Thing]) -> bloodql.compare.Project {
+    let out = bloodql.compare.Project {}
+    for one in things { if one.script == ANSWERED { out.read.push(one.object.name.clone()); for f in one.facts { out.pieces.push(f.clone()) } } }
+    out
 }
 
 priv fn finish_compare(mut s: State) {
+    if on_convex(s) {
+        s.against.found = bloodql.compare.projects(project_of(s.against.a), project_of(s.against.b))
+        s.against.a = []
+        s.against.b = []
+        end_compare(mut s)
+        return
+    }
     let kind = kind_of(s)
     let a = bloodql.compare.Side { schema: s.against.mine.clone() }
     for one in s.against.a { a.things.push(bloodql.compare.Thing.of(kind, one.object, one.facts)) }
@@ -280,6 +306,10 @@ priv fn finish_compare(mut s: State) {
     s.against.a = []
     s.against.b = []
     s.against.found = bloodql.compare.between(kind, a, b)
+    end_compare(mut s)
+}
+
+priv fn end_compare(mut s: State) {
     s.against.script = s.against.found.script()
     s.against.losses = losses_in(s.against.found)
     s.against.drawn = s.against.was.nodes.len() + s.against.now.nodes.len() > 0
@@ -399,7 +429,7 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
     let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
     let small = v.style(ui.Style { hover_bg: .Some(t.hover), radius: 6.0 })
-    let room = work_w(s) - RAIL_W - EDGE - (if s.sidebar { side_w(s) + EDGE } else { 0.0 }) - 38.0
+    let room = work_w(s) - RAIL_W - EDGE - (if list_shown(s) { side_w(s) + EDGE } else { 0.0 }) - 38.0
     let g: view Against = s.against
     let here = match s.current { .Some(c) => c.name.clone(), .None => "" }
     v.col("compare", ui.Box { h: .Fill, style: panel }) { mut v =>
@@ -452,7 +482,12 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 for k in 0..std.num.min<u64>(g.dates.len(), if room > 820.0 { 12 } else { 6 }) { if g.dates[k].0 == g.since { chosen = k }; days.push(g.dates[k].1.clone()); quiet.push("") }
                 chips(mut v, t, "since", if names.len() > 0 || g.schemas.len() > 1 { "Or since" } else { "Since" }, days, quiet, chosen, room) { i => .CompareSince(i) }
             }
-            if names.len() == 0 && g.schemas.len() < 2 && g.dates.len() == 0 { v.text_box("nothing", "There is nothing to compare with yet. Add another ${engine_word(s)} connection first.", .Fill, .Hug, dim) }
+            if names.len() == 0 && g.schemas.len() < 2 && g.dates.len() == 0 {
+                v.row("none", ui.Box { h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                    v.text_box("nothing", "There is nothing to compare with yet. Add another ${engine_word(s)} connection first.", .Fill, .Hug, dim)
+                    button(mut v, t, "add", "Add a database", false, .Connections)
+                }
+            }
         }
         rule(mut v, "line-2", t.line)
         if g.problem != "" {
@@ -464,7 +499,7 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         } else if g.step == .Choosing {
             v.spacer("empty", .Fill, .Fill)
         } else if g.found.list.len() == 0 {
-            v.row("same", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("text", if g.since != 0 { "No table changed since then" } else { "Nothing differs" }, mid) }
+            v.col("same", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v => v.text("text", if g.since != 0 { "No table changed since then" } else { "Nothing differs" }, mid); if g.found.left_out() != "" { v.text("unseen", g.found.left_out(), dim) } }
         } else {
             let split = room > 820.0 && g.script != ""
             let half = (room + 38.0) * 0.42
@@ -488,9 +523,9 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 } else {
                     let count = g.found.list.len()
                     v.text("count", "${bloodql.data.grouped(count)} ${if count == 1 { "difference" } else { "differences" }}", dim)
-                    if n > 0 && !may_change(s) { v.text("locked", "$here is read only", dim) }
+                    if on_convex(s) { v.text_box("where", if g.found.left_out() != "" { g.found.left_out() } else { "Change the code of $here to match, and deploy it" }, .Fill, .Hug, dim) } else if n > 0 && !may_change(s) { v.text("locked", "$here is read only", dim) }
                 }
-                v.spacer("push", .Fill, fixed(1.0))
+                if !on_convex(s) { v.spacer("push", .Fill, fixed(1.0)) }
                 if g.step == .Applying { v.text("busy", "Running", dim) } else if g.sure {
                     button(mut v, t, "no", "Cancel", false, .CompareUnsure)
                     button(mut v, t, "yes", if n == 1 { "Run 1 statement" } else { "Run $n statements" }, true, .CompareApply)
@@ -507,7 +542,7 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn engine_word(s: State) -> str { match kind_of(s) { .Sqlite => "SQLite", .MySql => "MySQL", .ClickHouse => "ClickHouse", _ => "Postgres" } }
+priv fn engine_word(s: State) -> str { match kind_of(s) { .Sqlite => if on_convex(s) { "Convex" } else { "SQLite" }, .MySql => "MySQL", .ClickHouse => "ClickHouse", .SqlServer => "SQL Server", _ => "Postgres" } }
 
 /// The place in the list of connections of the one shown at this place on the page.
 fn comparable_at(s: State, at: u64) -> Option<bloodql.connection.Connection> {

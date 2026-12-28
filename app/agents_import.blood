@@ -23,6 +23,7 @@ priv fn look_at_file(mut s: Server, c: bloodql.connection.Connection, how: blood
     if !bloodql.intake.look(s.ticket, how, c.kind) { fail No { why: "The file could not be read." } }
     let done = bloodql.db.wait_for(0, s.ticket, LONG_PATIENCE)
     let l = bloodql.intake.looked(how, done)
+    l.convex = c.is_convex()
     bloodql.db.Engines.free(done.handle)
     if l.problem != "" { fail No { why: l.problem.clone() } }
     if !l.how.is_sql() && l.columns.len() == 0 { fail No { why: "There is nothing in this file." } }
@@ -31,22 +32,23 @@ priv fn look_at_file(mut s: Server, c: bloodql.connection.Connection, how: blood
 
 priv fn form_name(l: bloodql.intake.Look) -> str { for f in bloodql.db.FILES { if f.number() == l.how.form { return f.name().clone() } }; "SQL" }
 
-priv fn much_of(l: bloodql.intake.Look) -> str {
-    let what = if l.how.is_sql() { "statement" } else { "row" }
-    "${if l.all || l.counted { "" } else { "more than " }}${bloodql.data.grouped(l.rows)} $what${if l.rows == 1 { "" } else { "s" }}"
+priv fn much_of(kind: bloodql.db.Kind, l: bloodql.intake.Look) -> str {
+    let much = if l.how.is_sql() { bloodql.intake.parts_text(kind, l.rows) } else { "${bloodql.data.grouped(l.rows)} ${if l.rows == 1 { "row" } else { "rows" }}" }
+    if l.all || l.counted { much } else { "more than $much" }
 }
 
 /// What a file holds, with the type each column would get.
 priv fn look_told(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
     let c = readable(s, args)?
     let l = look_at_file(mut s, c, file_of(s, args)?)?
-    let out = "${form_name(l)}, ${bloodql.size_text(l.bytes)}, ${much_of(l)}\n"
+    let out = "${form_name(l)}, ${bloodql.size_text(l.bytes)}, ${much_of(c.kind, l)}\n"
     if l.sheets.len() > 1 { out.push("Sheets: "); for i in 0..l.sheets.len() { out.push("${if i > 0 { ", " } else { "" }}${l.sheets[i]}") }; out.push("\n") }
     if l.odd > 0 { out.push("${l.odd} lines have more or fewer values than the others\n") }
     if l.how.is_sql() {
         for i in 0..std.num.min<u64>(l.statements.len(), SCRIPT_SHOWN) { out.push("Line ${l.statements[i].0}: ${bloodql.grid.start(l.statements[i].1, 200)}\n") }
         return out
     }
+    l.ids = l.keeps_ids(.None)
     let goes = bloodql.intake.new_goes(c.kind, l)
     for i in 0..l.columns.len() {
         if out.len() > MOST_TEXT { break }
@@ -173,10 +175,10 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     let new = true
     let same = bloodql.intake.Same { there: there_wanted(args)? }
     if sql {
-        r.wants = "run ${parts[parts.len() - 1]}, ${much_of(l)}"
+        r.wants = "run ${parts[parts.len() - 1]}, ${much_of(c.kind, l)}"
         let shown = "${l.how.path}\n"
         for i in 0..std.num.min<u64>(l.statements.len(), SCRIPT_SHOWN) { shown.push("\n${bloodql.grid.start(l.statements[i].1, 300)};") }
-        if !l.all || l.rows > SCRIPT_SHOWN { shown.push("\n\nThese are the first $SCRIPT_SHOWN. The file has ${much_of(l)}.") }
+        if !l.all || l.rows > SCRIPT_SHOWN { shown.push("\n\nThese are the first $SCRIPT_SHOWN. The file has ${much_of(c.kind, l)}.") }
         r.settings = move shown
     } else {
         let has = contents(mut s, c)?
@@ -186,15 +188,19 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
         for one in has.schemas { if std.text.starts_with(name, "$one.") && name.len() > one.len() + 1 { table = bloodql.intake.Table { schema: one.clone(), name: name[one.len() + 1..name.len()].clone() } } }
         let fields: Vec<bloodql.catalog.Field> = []
         let unique: Vec<Vec<str>> = []
+        let into: Option<bloodql.catalog.Object> = .None
         for o in has.objects {
             if o.form == .Other || o.schema != table.schema || o.name != table.name { continue }
             if !bloodql.rows_fit(o) { fail No { why: "${o.name} is a ${o.kind}, and rows cannot go into it." } }
             new = false
-            let done = run(mut s, c, .Read, 5000, [bloodql.catalog.fields_statement(c.kind, o)])?
+            into = .Some(o.clone())
+            let done = run(mut s, c, .Read, 5000, [bloodql.catalog.fields_statement(c.kind, o, false, c.side())])?
             fields = bloodql.catalog.fields(done.handle, done.rows)
+            for f in fields { if std.text.contains(f.store, "strict") { l.strict = true } }
             bloodql.db.Engines.free(done.handle)
             if same.there != .Refuse { unique = keys_of(mut s, c, o)? }
         }
+        l.ids = l.keeps_ids(into)
         goes = told_goes(l, if new { bloodql.intake.new_goes(c.kind, l) } else { bloodql.intake.old_goes(l, fields) }, text_of(args, "columns"), fields, new)?
         if new {
             key = bloodql.intake.key_of(l)
@@ -211,7 +217,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
         let why = bloodql.intake.wrong(c.kind, l, table, goes, new)
         if why != "" { fail No { why } }
         r.wants = "import ${parts[parts.len() - 1]} into ${if new { "a new table" } else { table.name.clone() }}"
-        let shown = "${much_of(l)} from ${l.how.path}\n"
+        let shown = "${much_of(c.kind, l)} from ${l.how.path}\n"
         if new { shown.push("\n${bloodql.intake.create(c.kind, l, table, goes, key)}") } else { for g in goes { if g.on { shown.push("\n${l.columns[g.from].name} goes to ${g.name}") } } }
         if !new && same.there != .Refuse {
             shown.push("\n\n${counted_rows(mut s, c, l, table, goes, same)?}")
@@ -239,9 +245,9 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     let left = done.written
     let fresh = bloodql.intake.fresh(done)
     bloodql.db.Engines.free(done.handle)
-    if status == .Stopped { fail No { why: "This took longer than ten minutes and was stopped.${if n > 0 { " ${bloodql.data.grouped(n)} ${if sql { "statements" } else { "rows" }} are in already." } else { "" }}" } }
+    if status == .Stopped { fail No { why: "This took longer than ten minutes and was stopped.${if n > 0 { " ${if sql { bloodql.intake.parts_text(c.kind, n) } else { "${bloodql.data.grouped(n)} rows" }} are in already." } else { "" }}" } }
     if status != .Ok { fail No { why: "$message$bad" } }
-    if sql { return "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "statement" } else { "statements" }} ran${if left > 0 { ", and ${bloodql.data.grouped(left)} failed" } else { "" }}.$bad" }
+    if sql { return "Done. ${bloodql.intake.parts_text(c.kind, n)} ran${if left > 0 { ", and ${bloodql.data.grouped(left)} failed" } else { "" }}.$bad" }
     if fresh is .Some(f) { return "${known_told(n, f, full_name(table.schema, table.name), same.there, left)}$bad" }
     "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }} went into ${full_name(table.schema, table.name)}${if left > 0 { ", and ${bloodql.data.grouped(left)} did not fit" } else { "" }}.$bad"
 }
@@ -249,7 +255,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
 /// Where a table goes when nobody names a schema.
 priv fn home_schema(c: bloodql.connection.Connection, all: [str]) -> str {
     if all.len == 0 { return "" }
-    let wanted = if c.kind == .Postgres { "public" } else { c.database.clone() }
+    let wanted = if c.kind == .Postgres { "public" } else if c.kind == .SqlServer { "dbo" } else { c.database.clone() }
     for one in all { if one == wanted { return wanted } }
     all[0].clone()
 }

@@ -77,6 +77,8 @@ class Display:
     def __init__(self, folder):
         self.folder = folder
         self.size = (WIDTH, HEIGHT)
+        # What was started for this screen and would stay behind without it.
+        self.readers = []
         config = os.path.join(folder, "sway.conf")
         with open(config, "w") as f:
             f.write(f"output HEADLESS-1 mode --custom {WIDTH}x{HEIGHT}@{HERTZ}Hz\n")
@@ -160,6 +162,8 @@ class Display:
         return subprocess.Popen(command, env=self.env)
 
     def close(self):
+        for one in self.readers:
+            one.close()
         self.process.terminate()
         self.process.wait()
         self.log.close()
@@ -1700,6 +1704,8 @@ def row_editing(display, mouse, system, env):
         write("GIFT")
         press("Return", "Down", "Down", "Delete")
         control("n")
+        # The new row starts at the customer, behind the id that the database gives, and the coupon is four further.
+        press("Right", "Right", "Right", "Right")
         write("NEW")
         press("Return")
         save(4)
@@ -1769,21 +1775,21 @@ def connection_form(display, mouse, system, env):
         write("postgres://postgres:wrong@127.0.0.1:56419/shop?sslmode=require")
         click(490, 517)
         before = picture("form")
-        click(503, 638, 1.2)
+        click(503, 658, 1.2)
         refused = picture("form-refused")
         confirm("FORM-03", "A failed test says why and saves nothing", refused.area(*sheet) != before.area(*sheet) and file() == "")
         # The sheet grew by one line, so everything above moved up by half of it.
-        click(860, 527)
+        click(860, 547)
         control("a")
         write("lab-only")
         picture("form-typed")
-        click(503, 638, 1.2)
+        click(503, 658, 1.2)
         picture("form-works")
-        click(585, 297)
+        click(585, 317)
         picture("form-encryption")
-        click(518, 297)
+        click(518, 317)
         picture("form-ssh")
-        click(800, 297)
+        click(800, 317)
         picture("form-safety")
         display.keys("Return")
         time.sleep(1.2)
@@ -4340,11 +4346,11 @@ def an_agent_at_work(display, mouse, system, env):
             waits, said = agent.later("add_connection", link=link, reason="You asked for the shop database.", name="Shop", label="local")
             time.sleep(1)
             picture("agent-connection")
-            mouse.click(870, 543)
+            mouse.click(870, 563)
             time.sleep(0.3)
             subprocess.run(["wtype", "-s", "150", "--", lab.PASSWORD], env=display.env, check=True)
             time.sleep(0.3)
-            click(942, 638, 1.5)
+            click(942, 658, 1.5)
             waits.join(3)
             confirm("AGENT-01", "A connection an agent prepared is saved once a person adds the password", bool(said) and said[0] and '"Shop"' in agent.call("list_connections")[1])
             confirm("AGENT-02", "A new connection is closed to agents", not agent.call("run_query", connection="Shop", sql="select 1")[0])
@@ -8211,7 +8217,7 @@ def slow_filter(display, mouse, system, env):
 class Hands:
     """Works in the window by the names of what is on screen, with a lab server behind it."""
 
-    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root")}
+    SERVERS = {"postgres": ("pg19", 56419, "postgres"), "mysql": ("my84", 56484, "root"), "sqlserver": ("ms25", 56625, "sa")}
 
     def __init__(self, display, mouse, base):
         sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -8229,6 +8235,7 @@ class Hands:
         with open(os.path.join(self.home, "settings.toml"), "w") as f:
             f.write('updates = "off"\n')
         self.ear = reader.Reader(display)
+        display.readers.append(self.ear)
 
     def close(self):
         self.ear.close()
@@ -8238,11 +8245,13 @@ class Hands:
         self.engine, (self.server, home, self.user) = engine, self.SERVERS[engine]
         if engine == "mysql":
             self.sql(f"drop database if exists {self.base}; create database {self.base}")
+        elif engine == "sqlserver":
+            self.lab.sqlserver(self.server, "-Q", f"if db_id('{self.base}') is not null begin alter database {self.base} set single_user with rollback immediate; drop database {self.base} end; create database {self.base}", database="master")
         else:
             self.lab.psql(self.server, "-qc", f"drop database if exists {self.base} with (force)", database="postgres")
             self.lab.psql(self.server, "-qc", f"create database {self.base}", database="postgres")
         with open(os.path.join(self.home, "connections.toml"), "w") as f:
-            f.write(f'[[connection]]\nid = "{self.server}"\nname = "Hands"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port or home}"\ndatabase = "{self.base}"\nuser = "{self.user}"\nencryption = "off"\n')
+            f.write(f'[[connection]]\nid = "{self.server}"\nname = "Hands"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nhost = "127.0.0.1"\nport = "{port or home}"\ndatabase = "{self.base}"\nuser = "{self.user}"\n' + (f'encryption = "required"\npassword_from = "printf {self.lab.STRONG}"\n' if engine == "sqlserver" else 'encryption = "off"\n'))
 
     def start_file(self, path, more=""):
         """A connection to an SQLite file."""
@@ -8253,12 +8262,16 @@ class Hands:
     def end(self):
         if self.engine == "mysql":
             self.sql(f"drop database {self.base}")
+        elif self.engine == "sqlserver":
+            self.lab.sqlserver(self.server, "-Q", f"alter database {self.base} set single_user with rollback immediate; drop database {self.base}", database="master")
         else:
             self.lab.psql(self.server, "-qc", f"drop database if exists {self.base} with (force)", database="postgres")
 
     def sql(self, text):
         if self.engine == "mysql":
             return self.lab.mysql(self.server, "-N", "-e", text, database=None).stdout.strip()
+        if self.engine == "sqlserver":
+            return self.lab.sqlserver(self.server, "-Q", "set nocount on; " + text, database=self.base).stdout.strip()
         return self.lab.psql(self.server, "-tAqc", text, database=self.base).stdout.strip()
 
     def at(self, table):
@@ -8303,13 +8316,15 @@ class Hands:
 
     def somebody(self):
         """A session of somebody else, who types."""
-        mine = self.engine == "mysql"
-        shell = ["mysql", "--force", "--unbuffered", "-uroot", self.base] if mine else ["psql", "-X", "-q", "-U", "postgres", "-d", self.base]
-        name = f"MYSQL_PWD={self.lab.PASSWORD}" if mine else "PGAPPNAME=psql"
+        shell, name = {
+            "mysql": (["mysql", "--force", "--unbuffered", "-uroot", self.base], f"MYSQL_PWD={self.lab.PASSWORD}"),
+            "sqlserver": (["/opt/mssql-tools18/bin/sqlcmd", "-C", "-I", "-S", "127.0.0.1", "-U", "sa", "-d", self.base], f"SQLCMDPASSWORD={self.lab.STRONG}"),
+        }.get(self.engine, (["psql", "-X", "-q", "-U", "postgres", "-d", self.base], "PGAPPNAME=psql"))
+        end = "\ngo\n" if self.engine == "sqlserver" else ";\n"
         p = subprocess.Popen(["docker", "exec", "-i", "-e", name, self.lab.ours(self.server), *shell], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
 
         def says(text, wait=0.5):
-            p.stdin.write(text + ";\n")
+            p.stdin.write(text + end)
             p.stdin.flush()
             time.sleep(wait)
 
@@ -8470,6 +8485,240 @@ def own_vim_keys(display, mouse, system, env):
             confirm("VIM-36", "The window is still there", run.alive())
     finally:
         h.close()
+
+
+def formatting(display, mouse, system, env, engine="postgres"):
+    """Stored values are shown, typed, saved, filtered and copied the way a person writes them."""
+    h = Hands(display, mouse, "window_format_test")
+    ours, other = "0194fdc2-fa2f-7cc0-81d3-ff12045b73c8", "a7000000-0000-4000-8000-0000000000ff"
+    sort, as_hex, given = {
+        "postgres": ("bytea", "encode(owner_uuid, 'hex')", lambda x: f"decode('{x}', 'hex')"),
+        "mysql": ("binary(16)", "lower(hex(owner_uuid))", lambda x: f"unhex('{x}')"),
+        "sqlserver": ("binary(16)", "lower(convert(varchar(40), owner_uuid, 2))", lambda x: "0x" + x),
+    }[engine]
+
+    def box(name):
+        return next((n["box"] for n in h.tree() if (n["name"] == name or n["name"].startswith(name + ", ")) and n["box"]), None)
+
+    def at(name, code=LEFT):
+        here = box(name)
+        if here:
+            mouse.click(here[0] + here[2] // 2, here[1] + here[3] // 2, code)
+            time.sleep(0.4)
+        return here is not None
+
+    def write(text, *keys):
+        subprocess.run(["wtype", "-s", "150", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+        for key in keys:
+            display.keys(key)
+            time.sleep(0.4)
+
+    def with_ctrl(key):
+        subprocess.run(["wtype", "-s", "150", "-M", "ctrl", "-k", key, "-m", "ctrl", "-s", "200"], env=display.env, check=True)
+
+    def copied():
+        with_ctrl("c")
+        return subprocess.run(["wl-paste", "-n"], env=display.env, capture_output=True, text=True, timeout=5).stdout
+
+    def file(name, text):
+        os.makedirs(os.path.join(h.home, "formats"), exist_ok=True)
+        with open(os.path.join(h.home, "formats", name + ".toml"), "w") as f:
+            f.write(text)
+
+    try:
+        h.start(engine)
+        table = h.at("orders")
+        h.sql(f"create table {table} (id int primary key, owner_uuid {sort}, total_minor bigint, currency varchar(3), paid_at bigint, status int); "
+              + " ".join(f"insert into {table} values ({i}, {given(ours.replace('-', ''))}, {4900 + i}, 'EUR', {1798675200 + i * 3600}, {i % 3});" for i in range(1, 31)))
+        file("Status", 'columns = "orders.status"\n[words]\n0 = "New"\n1 = "Paid"\n2 = "Sent"\n')
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            seen = h.sees(ours)
+            h.look("format-start")
+            confirm("FORMAT-11", f"A UUID in bytes and the words of a file are there as soon as the table is ({engine})", seen and h.sees("Paid"), h.words()[-600:])
+            file("Money", 'columns = "*_minor"\nshow = "money 2 column currency"\n')
+            confirm("FORMAT-10", f"A file that is saved changes the open table at once ({engine})", h.sees("49.07 EUR"), h.words()[-600:])
+            file("Odd", 'shw = "size"\n')
+            confirm("FORMAT-10", f"A file with a mistake says what is wrong with it ({engine})", h.sees("There is no shw in a format"), h.words()[-600:])
+            # The format of a column by hand, from its menu.
+            def head(name):
+                return next((n["box"] for n in h.tree() if n["name"].startswith(name) and n["box"] and n["box"][1] < 130), None)
+
+            x, y, w, high = head("paid_at") or (0, 0, 0, 0)
+            mouse.click(x + 20, y + high // 2, RIGHT)
+            time.sleep(0.4)
+            write("Show as", "Return")
+            h.look("format-menu")
+            write("Date", "Return")
+            confirm("FORMAT-11", f"A number of seconds becomes a time from the menu of its column ({engine})", h.sees("2026-12-31 01:00:00"), h.words()[-600:])
+            at("49.03 EUR")
+            taken = copied()
+            write("1,250.5", "Return")
+            shown = h.sees("1,250.50 EUR", 3)
+            at("2026-12-31 05:00:00")
+            write("2027-02-28 23:59:59", "Return")
+            here = box("2027-02-28 23:59:59")
+            uuids = [n["box"] for n in h.tree() if n["name"] == ours and n["box"]]
+            if len(uuids) > 5:
+                mouse.click(uuids[5][0] + 40, uuids[5][1] + uuids[5][3] // 2)
+                time.sleep(0.4)
+                write("no uuid", "Return")
+            refused = h.sees("Type a UUID such as", 3)
+            display.keys("Escape")
+            time.sleep(0.3)
+            write(other.upper(), "Return")
+            words = [n["box"] for n in h.tree() if n["name"] == "New" and n["box"]]
+            if words:
+                mouse.click(words[0][0] + 10, words[0][1] + words[0][3] // 2)
+                time.sleep(0.4)
+                write("se", "Return")
+            h.look("format-edited")
+            confirm("FORMAT-11", f"What cannot be stored is refused where it is typed ({engine})", refused, h.words()[-600:])
+            confirm("FORMAT-11", f"An edit stays readable while it waits ({engine})", shown and here is not None and box(other) is not None, h.words()[-600:])
+            confirm("FORMAT-11", f"A copied amount can be typed again and has every cent ({engine})", taken == "49.03", taken)
+            with_ctrl("s")
+            time.sleep(0.5)
+            h.look("format-review")
+            review = h.words()
+            h.press("Show SQL")
+            time.sleep(0.4)
+            h.look("format-sent")
+            sent = h.words()
+            h.press("Save", True)
+            sql = lambda what, where: h.sql(f"select {what} from {table} where {where}").strip()
+            saved = h.until(lambda: sql(as_hex, "id = 6") == other.replace("-", ""), 6)
+            row = [sql("total_minor", "id = 3"), sql("paid_at", "id = 5"), sql("status", "id = 3"), sql("count(*)", f"owner_uuid = {given(ours.replace('-', ''))}")]
+            confirm("FORMAT-11", f"The review reads like the cells, its SQL has what is stored, and exactly that is in the database ({engine})", saved and "1,250.50" in review and "125050" not in review and "125050" in sent and row == ["125050", "1803859199", "2", "29"], str((saved, row, review[-500:])))
+            # Only the rows of one UUID, and the filter still says it the way it is read.
+            at(other, RIGHT)
+            write("Only rows", "Return")
+            time.sleep(0.8)
+            h.look("format-filter")
+            left = [n["name"].split(",")[0] for n in h.tree() if n["name"].split(",")[0] in (ours, other)]
+            confirm("FORMAT-09", f"Only the rows with one UUID stay ({engine})", left == [other], str((left, h.words()[-400:])))
+            confirm("FORMAT-11", f"The app is still running ({engine})", run.alive())
+        with open(os.path.join(h.home, "connections.toml"), "a") as f:
+            f.write('\nagents = "read"\n')
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            confirm("FORMAT-11", f"The format of a column is there again after quitting ({engine})", h.sees("2026-12-31 01:00:00"), h.words()[-600:])
+            # The same from an agent, and what it saves for every table waits for a yes.
+            agent = Agent(display.env)
+            said = agent.call("arrange_columns", connection="Hands", table="orders", format="total_minor: money 0 USD")
+            confirm("FORMAT-12", f"An agent changes how a column of the open table is shown ({engine})", said[0] and h.sees("4,907 USD"), str((said, h.words()[-500:])))
+            wrong = agent.call("arrange_columns", connection="Hands", table="orders", format="total_minor: pounds")
+            confirm("FORMAT-12", f"An agent is told when there is no such format ({engine})", not wrong[0] and "list_formats" in wrong[1], str(wrong))
+            thread, said = agent.later("save_format", name="Stage", reason="The numbers of status mean nothing to a person", words="0 = Open\n1 = Settled\n2 = Gone", columns="orders.status", replace="yes")
+            asked = h.sees("Allow once")
+            h.look("format-agent")
+            early = os.path.exists(os.path.join(h.home, "formats", "Stage.toml"))
+            # A yes right after it appears does not count.
+            time.sleep(0.8)
+            h.press("Allow once")
+            thread.join(6)
+            kept = os.path.exists(os.path.join(h.home, "formats", "Stage.toml"))
+            confirm("FORMAT-12", f"A format of an agent is saved only after a yes ({engine})", asked and not early and kept and said[:1] == [True], str((asked, early, kept, said)))
+            agent.process.terminate()
+        h.end()
+    finally:
+        h.close()
+
+
+def small_kindnesses(display, mouse, system, env):
+    """F2, the menu of a deleted row, filters that are wrong or not applied, and a query that is run twice."""
+    h = Hands(display, mouse, "window_small_test")
+
+    def key(*names, wait=0.4):
+        subprocess.run(["wtype", "-s", "120", *names], env=display.env, check=True)
+        time.sleep(wait)
+
+    def write(text):
+        key("--", text)
+
+    def spot(name, nth=0):
+        found = [n["box"] for n in h.tree() if n["box"] and (n["name"] == name or n["name"].startswith(name + ", ")) and n["box"][0] > 310]
+        return found[nth] if len(found) > nth else None
+
+    def click(box, code=LEFT):
+        mouse.click(int(box[0] + 20), int(box[1] + box[3] / 2), code)
+        time.sleep(0.5)
+
+    def field():
+        return next(n for n in h.tree() if n["name"].startswith("Filter, such as"))
+
+    def rows():
+        return h.words()
+
+    try:
+        h.start("postgres")
+        h.sql("create table jars (id int primary key, label text, note text); insert into jars select g, 'jar ' || g, 'n' || g from generate_series(1, 150) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("150 rows")
+            box = spot("jar 3")
+            click(box)
+            key("-k", "F2")
+            write("!")
+            key("-k", "Return")
+            confirm("EDIT-18", "F2 opens a value with the caret at its end", h.sees("jar 3!", 3) and "Review 1 edit" in rows(), rows()[-400:])
+
+            click(spot("jar 5"))
+            key("-k", "Delete")
+            h.sees("Review 2 edits", 3)
+            click(spot("jar 5"), 0x111)
+            h.look("kindness-gone")
+            menu = rows()
+            offered = [one for one in ("Set to null", "Paste", "Duplicate row", "Delete row") if one in menu]
+            confirm("EDIT-20", "The menu of a deleted row only offers to keep it", "Keep the row" in menu and "Copy value" in menu and not offered, offered or menu[-500:])
+            keep = next((n["box"] for n in h.tree() if n["name"] == "Keep the row"), None)
+            keep and click(keep)
+            confirm("EDIT-20", "Keep the row takes the mark away", h.sees("Review 1 edit", 3), rows()[-300:])
+            h.press("Review")
+            time.sleep(0.5)
+            h.press("Undo all")
+            time.sleep(0.5)
+
+            click([*field()["box"]])
+            write("labell = 'jar 7'")
+            key("-k", "Return")
+            wrong = h.sees("Clear filter", 6)
+            h.look("kindness-wrong")
+            confirm("FILTER-17", "A wrong filter says what is wrong, stays, and can be cleared there", wrong and "labell" in rows() and "Try again" in rows() and field()["text"] == "labell = 'jar 7'", rows()[-500:])
+            h.press("Clear filter")
+            confirm("FILTER-17", "Clear filter brings every row back", h.sees("150 rows", 6) and spot("jar 1") is not None, rows()[-400:])
+
+            click([*field()["box"]])
+            write("id > 100")
+            key("-k", "Escape")
+            key("-k", "Escape")
+            waits = h.sees("Apply", 3)
+            kept = field()["text"]
+            confirm("FILTER-18", "A filter that is typed and not applied stays and offers Apply", waits and kept == "id > 100" and "150 rows" in rows(), f"{kept!r} {rows()[-300:]}")
+            h.look("kindness-waits")
+            h.press("Apply the filter", True)
+            confirm("FILTER-18", "Apply filters, and goes away", h.sees("| 50 rows", 6) and h.until(lambda: "Apply" not in rows(), 3), rows()[-300:])
+
+            h.press("Queries", True)
+            time.sleep(0.8)
+            write("select pg_sleep(4), 'slept' as done")
+            key("-k", "Escape", wait=0.1)
+            key("-M", "ctrl", "-k", "Return", "-m", "ctrl", wait=0.6)
+            key("-M", "ctrl", "-k", "Return", "-m", "ctrl", wait=0.6)
+            h.look("kindness-twice")
+            second = rows()
+            running = int(h.sql("select count(*) from pg_stat_activity where query like 'select pg_sleep(4)%' and state = 'active'"))
+            stops = "Stop" in second and "still" in second
+            confirm("RUN-05", "Running again says that the last run is still going, and offers Stop", stops and running == 1, f"{running} {second[-400:]}")
+            over = h.until(lambda: "slept" in rows() and "still" not in rows(), 8)
+            confirm("RUN-05", "The message goes when the run is over, and it ran once", over, rows()[-400:])
+            confirm("RUN-05", "The app is alive", run.alive())
+    finally:
+        h.close()
+        h.end()
 
 
 def filter_offers(display, mouse, system, env):
@@ -8810,7 +9059,8 @@ def ways_out(display, mouse, system, env):
 
     try:
         h.start("postgres")
-        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 300) g")
+        # A second schema gives Copy tables somewhere to go with this one connection.
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 300) g; create schema archive")
         stuck, corners, twice = [], {}, set()
 
         def twins(where):
@@ -8963,7 +9213,7 @@ def place_kept(display, mouse, system, env):
                 h.press("Review")
                 time.sleep(0.5)
                 h.look("place-review")
-                order = [int(n) for n in re.findall(r"notes, id (\d+)", h.words())]
+                order = [int(n) for n in re.findall(r"\| id (\d+) \|", h.words())]
                 confirm("EDIT-15", f"The review has the rows in their order on {engine}", len(order) >= 3 and order == sorted(order), order)
                 h.press("Save", True)
                 h.sees("Saved 3 changes")
@@ -9179,11 +9429,77 @@ def printed_examples(display, mouse, system, env):
         h.close()
 
 
+def table_held(display, mouse, system, env):
+    """Somebody left a change to a table open. Its rows have to wait and the window says for whom, while everything else goes on."""
+    h = Hands(display, mouse, "window_held_test")
+    try:
+        for engine in ("postgres", "mysql", "sqlserver"):
+            h.start(engine)
+            for name in ("calm", "held"):
+                h.sql(f"create table {h.at(name)} (id int primary key, {name}_note varchar(40))")
+                h.sql(f"insert into {h.at(name)} values (1, '{name} one')")
+            with Run(display, "--empty") as run:
+                time.sleep(1.2)
+                h.press("Hands")
+                h.sees("calm one")
+                says, leaves = h.somebody()
+                if engine == "mysql":
+                    says("lock tables held write")
+                else:
+                    says("begin transaction")
+                    says("alter table held add late int")
+                h.press("held")
+                waits = "Waiting for " + ("another session" if engine == "mysql" else h.user)
+                said = h.until(lambda: waits in h.words(), 9)
+                h.look(f"held-said-{engine}")
+                confirm("SERVER-05", f"Rows that do not come say who has the table on {engine}", said, h.words()[-500:])
+                h.press("calm")
+                confirm("SERVER-05", f"Another table opens at once on {engine}", h.sees("calm one", 2.5), h.words()[-500:])
+                h.press("held")
+                time.sleep(1)
+                h.press("Server", True)
+                h.press("Running now", True)
+                there = h.until(lambda: "Nothing runs" not in h.words() and ("Holds held" in h.words() or engine == "mysql" and "Waits for" in h.words() or "Keeps 1 waiting" in h.words()), 4)
+                h.look(f"held-running-{engine}")
+                confirm("SERVER-05", f"The page about the server says who holds what, while the window waits on {engine}", there, h.words()[-600:])
+                says("unlock tables" if engine == "mysql" else "rollback")
+                leaves()
+                h.press("Data", True)
+                fresh = h.sees("held one", 6) and h.until(lambda: "late" not in h.words(), 3)
+                h.look(f"held-over-{engine}")
+                confirm("SERVER-05", f"The rows come by themselves once it is over, with the columns there are on {engine}", fresh and run.alive(), h.words()[-500:])
+            h.end()
+        # A server that takes no second connection still shows everything on the first one.
+        h.start("postgres")
+        h.sql("create table calm (id int primary key, calm_note varchar(40)); insert into calm values (1, 'calm one'); drop role if exists held_one; "
+              f"create role held_one login password '{h.lab.PASSWORD}' connection limit 1; grant select on calm to held_one")
+        file = os.path.join(h.home, "connections.toml")
+        with open(file) as f:
+            text = f.read()
+        with open(file, "w") as f:
+            f.write(text.replace(f'user = "{h.user}"', 'user = "held_one"'))
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("calm one")
+            h.press("Server", True)
+            h.press("Running now", True)
+            there = h.sees("Nothing runs right now", 4)
+            h.look("held-single")
+            confirm("SERVER-05", "With a single connection the page about the server is there as well", there and run.alive(), h.words()[-500:])
+            h.press("Space", True)
+            confirm("SERVER-05", "With a single connection the next page is there as well", h.sees("public.calm", 4), h.words()[-500:])
+        h.sql("drop owned by held_one; drop role held_one")
+        h.end()
+    finally:
+        h.close()
+
+
 def save_waits(display, mouse, system, env):
     """Somebody has the row locked. The window says who, Stop lets go, and afterwards the edit is saved."""
     h = Hands(display, mouse, "window_waits_test")
     try:
-        for engine in ("postgres", "mysql"):
+        for engine in ("postgres", "mysql", "sqlserver"):
             h.start(engine)
             h.sql(f"create table {h.at('notes')} (id int primary key, v varchar(40))")
             h.sql(f"insert into {h.at('notes')} values (1, 'one'), (2, 'two')")
@@ -9193,7 +9509,7 @@ def save_waits(display, mouse, system, env):
                 h.press("Hands")
                 h.sees("| one |")
                 says, leaves = h.somebody()
-                says("start transaction")
+                says("begin transaction" if engine == "sqlserver" else "start transaction")
                 says("update notes set v = 'theirs' where id = 1")
                 h.type_at(500, 143, "mine")
                 h.press("Review")
@@ -9481,7 +9797,7 @@ def cell_left(display, mouse, system, env):
             h.press("Review")
             time.sleep(0.6)
             words = h.words()
-            confirm("ROWS-10", "The review names the row it was typed in", back and "notes, id 1" in words and "others" not in words.split("Save 1 edit?")[-1], words[-500:])
+            confirm("ROWS-10", "The review names the row it was typed in", back and "| id 1 |" in words and "notes |" in words.split("Save 1 edit?")[-1] and "others" not in words.split("Save 1 edit?")[-1], words[-500:])
             h.press("Undo all")
             time.sleep(0.6)
             cell = next(((n["x"] + 20, n["y"] + 8) for n in h.tree() if n["name"] == "2" and n.get("x", 0) > 560), None)
@@ -9495,6 +9811,141 @@ def cell_left(display, mouse, system, env):
             time.sleep(0.4)
             held("2")
             confirm("ROWS-10", "After Escape the way is free", h.sees("| first |", 3) and run.alive(), h.words()[-400:])
+            held("1")
+            h.sees("| three |")
+            h.press("Add row")
+            time.sleep(0.6)
+
+            def typed(*steps):
+                subprocess.run(["wtype", "-s", "150", *steps, "-s", "150"], env=display.env, check=True)
+                time.sleep(0.3)
+
+            tab, back = ("-k", "Tab"), ("-M", "shift", "-k", "Tab", "-m", "shift")
+            typed("41")
+            typed(*tab)
+            typed(*tab)
+            typed("77")
+            typed(*back)
+            typed("four")
+            typed(*tab)
+            words = h.words()
+            h.look("left-walk")
+            confirm("ROWS-11", "Tab and Shift Tab go from value to value in a new row", "| 41 |" in words and "| four |" in words and "| 77" in words and "Review 1 edit" in words, words[-500:])
+            typed(*tab)
+            typed("9")
+            words = h.words()
+            confirm("ROWS-11", "Behind the last value Tab leaves the table", run.alive() and "| 41 |" in words and "| 77" in words and "79" not in words, words[-500:])
+        h.end()
+    finally:
+        h.close()
+
+
+def long_values(display, mouse, system, env, engine):
+    """A text of several lines is changed in its window, and every line end that nobody touched is as it was."""
+    h = Hands(display, mouse, "window_long_test")
+
+    def keys(*steps):
+        subprocess.run(["wtype", "-s", "120", *steps, "-s", "120"], env=display.env, check=True)
+        time.sleep(0.25)
+
+    key = lambda name: keys("-k", name)
+    held = lambda name, mod="ctrl": keys("-M", mod, "-k", name, "-m", mod)
+    text = lambda t: ("E" if engine == "postgres" else "") + "'" + t.replace("\\", "\\\\").replace("'", "''").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "'"
+    pem = "-----BEGIN KEY-----\nabc\n\tdef  \n-----END KEY-----\n"
+    line = '{"b":1,"a":[1,2],"t":"x: y, z"}'
+    own = '{\n   "deep": true\n}\n'
+    windows = "one\r\nz\u00fcrich \u65e5\u672c\r\nthree\r\n"
+    now = lambda column: h.sql(f"select {'encode(convert_to(' + column + ", 'UTF8'), 'hex')" if engine == "postgres" else f"hex({column})"} from {h.at('notes')} where id = 1").lower()
+    is_ = lambda column, want: now(column) == want.encode().hex()
+
+    def open_edit(column, by="Return"):
+        """From the first cell of the row to the one that is changed."""
+        mouse.click(340, 143)
+        time.sleep(0.2)
+        for _ in range(column):
+            key("Right")
+        key(by)
+        time.sleep(0.4)
+        key("Return")
+        time.sleep(0.5)
+
+    try:
+        h.start(engine)
+        h.sql(f"create table {h.at('notes')} (id int primary key, pem text, line text, own text, win text)")
+        h.sql(f"insert into {h.at('notes')} values (1, {text(pem)}, {text(line)}, {text(own)}, {text(windows)}), (2, 'two', '{{}}', '[]', 'w')")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| two |")
+            open_edit(1)
+            h.look("long-open")
+            confirm("VALUE-05", "Return opens a text of several lines and changes it in its window", "Done" in h.words() and "Cancel" in h.words(), h.words()[-400:])
+            held("Home")
+            key("Down")
+            key("End")
+            keys("XY")
+            key("Return")
+            keys("new")
+            held("z")
+            held("z")
+            held("z")
+            held("z")
+            held("z")
+            keys("Q")
+            h.look("long-typed")
+            key("Escape")
+            time.sleep(0.4)
+            warned = "not kept yet" in h.words() and "Done" in h.words()
+            h.look("long-warned")
+            confirm("VALUE-05", "Escape asks before what was typed is lost", warned, h.words()[-500:])
+            held("Return")
+            time.sleep(0.5)
+            confirm("VALUE-05", "Done keeps it as an edit", "Review 1 edit" in h.words() and "Cancel" not in h.words(), h.words()[-400:])
+            # JSON on one line is short enough for its cell, and Space gives it room.
+            open_edit(2, "space")
+            h.look("long-json")
+            for _ in range(2):
+                key("Down")
+            held("End")
+            key("Left")
+            key("BackSpace")
+            keys(',"n":5')
+            held("Return")
+            time.sleep(0.5)
+            open_edit(3)
+            held("Home")
+            key("Down")
+            key("End")
+            keys(",")
+            key("Return")
+            keys('"m": 2')
+            held("Return")
+            time.sleep(0.5)
+            open_edit(4)
+            held("Home")
+            key("Down")
+            key("End")
+            keys("!")
+            key("Return")
+            keys("new")
+            h.look("long-windows")
+            held("Return")
+            time.sleep(0.5)
+            open_edit(1)
+            key("Escape")
+            time.sleep(0.3)
+            key("Escape")
+            time.sleep(0.4)
+            confirm("VALUE-05", "Leaving without typing asks nothing and changes nothing", "not kept yet" not in h.words() and "Cancel" not in h.words(), h.words()[-400:])
+            h.press("Review")
+            time.sleep(0.6)
+            h.look("long-review")
+            h.press("Save")
+            h.until(lambda: "new" in bytes.fromhex(now("win")).decode())
+            time.sleep(0.4)
+            for column, want in (("pem", pem.replace("abc", "abcQ")), ("line", line[:-1] + ',"n":5}'), ("own", '{\n   "deep": true,\n   "m": 2\n}\n'), ("win", windows.replace("\u672c", "\u672c!\r\nnew"))):
+                confirm("VALUE-05", f"{engine} has exactly what was typed in {column}", is_(column, want), repr(bytes.fromhex(now(column)).decode()))
+            confirm("VALUE-05", "The app goes on", run.alive())
         h.end()
     finally:
         h.close()
@@ -9623,6 +10074,73 @@ def index_left(display, mouse, system, env):
             h.end()
     finally:
         h.close()
+
+
+def enter_asks(display, mouse, system, env):
+    """GUARD-16. Enter in the dialogs of an import, a backup and a restore asks for the name, as their buttons do."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    place = os.path.join(display.folder, "shop.db")
+    db = sqlite3.connect(place)
+    db.executescript("create table visits(id integer primary key, name text); insert into visits(name) values ('Ann')")
+    db.commit()
+    count = lambda: db.execute("select count(*) from visits").fetchone()[0]
+    exports = os.path.join(h.home, "exports")
+    os.makedirs(exports, exist_ok=True)
+    with open(f"{exports}/more.csv", "w") as f:
+        f.write("name\nBen\nCleo\n")
+    h.start_file(place, 'copies = "name"\n')
+    with open(os.path.join(h.home, "connections.toml")) as f:
+        text = f.read()
+    with open(os.path.join(h.home, "connections.toml"), "w") as f:
+        f.write(text.replace('changes = "ask"', 'changes = "name"'))
+
+    def key(*names):
+        for name in names:
+            subprocess.run(["wtype", "-s", "100", "-k", name, "-s", "60"], env=display.env, check=True)
+        time.sleep(0.5)
+
+    def write(text):
+        subprocess.run(["wtype", "-s", "100", "--", text], env=display.env, check=True)
+        time.sleep(0.3)
+
+    with Run(display, "--empty") as run:
+        h.press("Hands")
+        h.press("visits")
+        h.sees("Ann")
+        h.press("Import", True)
+        h.press("more.csv")
+        h.sees("When a row does not fit")
+        time.sleep(0.4)
+        key("Return")
+        asked = h.sees("Change Hands?", 3)
+        h.look("enter-import")
+        time.sleep(1.0)
+        confirm("GUARD-16", "Enter in an import asks for the name and brings nothing in", asked and count() == 1, (asked, count(), h.words()[-300:]))
+        write("Hands")
+        key("Return")
+        confirm("GUARD-16", "With the name the import goes on", h.until(lambda: count() == 3), count())
+
+        before = sorted(os.listdir(exports))
+        key("Escape")
+        subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "k", "-m", "ctrl"], env=display.env, check=True)
+        write("back up")
+        h.look("enter-search")
+        key("Return")
+        time.sleep(0.8)
+        h.look("enter-backup")
+        key("Return")
+        asked = h.sees("Take rows out?", 3)
+        time.sleep(1.0)
+        now = sorted(os.listdir(exports))
+        confirm("GUARD-16", "Enter in a backup asks for the name and writes nothing", asked and now == before, (asked, now, h.words()[-300:]))
+        write("Hands")
+        key("Return")
+        confirm("GUARD-16", "With the name the backup is made", h.until(lambda: len(os.listdir(exports)) == len(before) + 1), os.listdir(exports))
+        confirm("GUARD-16", "It goes on running", run.alive())
+    db.close()
+    h.close()
 
 
 def cloud_window(display, mouse, system, env):
@@ -12159,8 +12677,9 @@ def keeping_every_word(display, mouse, system, env):
         confirm("SAVE-04", "Then Quit ends it", run.process.poll() == 0)
 
 
-def on_its_own_display(size, body, x11=False):
-    """Behaviour does not depend on timing, so these run side by side, each on a private display."""
+def on_its_own_display(size, body, x11=False, given=()):
+    """Behaviour does not depend on timing, so these run side by side, each on a private display.
+    What is in `given` is told to the check as well, such as the server it is about."""
     system = "X11" if x11 else "Wayland"
     # A helper that ends a moment later may still write a line while the folder goes. That is no reason to stop.
     with tempfile.TemporaryDirectory(prefix="bloodql-", ignore_cleanup_errors=True) as folder:
@@ -12177,7 +12696,7 @@ def on_its_own_display(size, body, x11=False):
             mouse = Mouse(display)
             if size:
                 display.resize(*size)
-            body(display, mouse, system, env)
+            body(display, mouse, system, env, *given)
         except Exception as error:
             confirm("RUN-01", f"{body.__name__} on {system} stopped early, {type(error).__name__} {error}", False)
         finally:
@@ -12456,12 +12975,15 @@ def main():
         (None, back_elsewhere),
         (None, printed_examples),
         (None, save_waits),
+        (None, table_held),
         (None, save_deadlock),
         (None, save_without_undo),
         (None, a_database_goes),
         (None, save_lost),
         (None, save_conflict),
         (None, cell_left),
+        (None, long_values, False, ("postgres",)),
+        (None, long_values, False, ("mysql",)),
         (None, save_many),
         (None, server_away),
         (None, index_left),
@@ -12475,6 +12997,7 @@ def main():
         (None, rested_sqlite),
         (None, changes_partly),
         (None, cloud_window),
+        (None, enter_asks),
         (None, file_shared),
         (None, file_cut),
         (None, file_huge),
@@ -12508,6 +13031,10 @@ def main():
         (None, ways_out),
         (None, own_vim_keys),
         (None, filter_offers),
+        (None, small_kindnesses),
+        (None, formatting),
+        (None, formatting, False, ("mysql",)),
+        (None, formatting, False, ("sqlserver",)),
         (None, footer_fits),
         (None, filter_servers),
         (None, filter_files),

@@ -39,7 +39,8 @@ priv fn in_script(w: What) -> bool { w == .Kind || w == .Required || w == .Defau
 
 pub fn Change.path(c: Change, kind: bloodql.db.Kind) -> str {
     let name = bloodql.catalog.name_in(kind, c.table)
-    if c.schema == "" { name } else { "${bloodql.catalog.name_in(kind, c.schema)}.$name" }
+    let schema = if c.schema == "" && kind == .SqlServer { "dbo" } else { c.schema.clone() }
+    if schema == "" { name } else { "${bloodql.catalog.name_in(kind, schema)}.$name" }
 }
 
 /// Whether text typed as a type or a default stays inside its place in the statement.
@@ -88,6 +89,13 @@ priv fn wrong(c: Change, kind: bloodql.db.Kind) -> str {
     }
     if c.what == .DropTrigger && kind == .ClickHouse { return "ClickHouse has no triggers." }
     if c.what == .DropRule && kind == .Sqlite { return "SQLite rules cannot be removed here yet." }
+    if kind == .SqlServer {
+        if c.what == .Required && !whole(c.kind) { return "SQL Server needs the column type to change whether it is required." }
+        if (c.what == .Note || c.what == .AddColumn) && std.text.char_count(c.to) > 3750 { return "SQL Server notes can have up to 3,750 characters." }
+        // It would forget how the column is masked and sorted, and nobody would notice.
+        if (c.what == .Kind || c.what == .Required) && bloodql.ddl.column(bloodql.ddl.first(c.script), c.name) is .None { return "The script of ${c.table} could not be read in full, so ${c.name} was left alone." }
+        if (c.what == .NameColumn || c.what == .NameTable) && std.text.char_count(c.to) > 128 { return "SQL Server names can have up to 128 characters." }
+    }
     ""
 }
 
@@ -197,6 +205,10 @@ pub fn Change.cost(c: Change, kind: bloodql.db.Kind) -> str {
             }
         }
         .Sqlite => if c.what == .Kind || c.what == .Required || c.what == .Default || c.what == .AddRule { "$t is written again with its new shape, in one go." } else { "" }
+        .SqlServer => match c.what {
+            .Kind | .Required | .AddIndex | .AddRule => "This may block other work on $t while SQL Server checks or changes the table."
+            _ => ""
+        }
         _ => match c.what {
             .Kind | .Required => "Changing ${c.name} writes this column again in every part of $t."
             .AddIndex => "${c.name} is worked out for every part of $t."
@@ -207,7 +219,7 @@ pub fn Change.cost(c: Change, kind: bloodql.db.Kind) -> str {
 
 /// Turns waiting changes into statements. Nothing runs here.
 pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
-    let out = Plan { mode: if kind == .Postgres { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain } }
+    let out = Plan { mode: if kind == .Postgres || kind == .SqlServer { .Whole } else if kind == .Sqlite { .Rebuild } else { .Plain } }
     for i in 0..all.len {
         let why = wrong(all[i], kind)
         if why != "" { return Plan { problem: why, at: i } }
@@ -250,6 +262,13 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
             }
             let name = bloodql.catalog.name_in(kind, c.name)
             let to = bloodql.catalog.name_in(kind, c.to)
+            if kind == .SqlServer && (step == .Kind || step == .Required || step == .Default || step == .DropColumn) {
+                let kind_too = false
+                let default_too = false
+                for other in all { if other.name == c.name && other.path(kind) == path { if other.what == .Kind { kind_too = true } else if other.what == .Default { default_too = true } } }
+                for sql in sqlserver_column(c, path, kind_too, default_too) { out.add(i, sql) }
+                continue
+            }
             match step {
                 .Kind => out.add(i, if kind == .ClickHouse { "alter table $path modify column $name ${c.to}" } else { "alter table $path alter column $name type ${c.to} using $name::${c.to}" })
                 .Required => {
@@ -267,26 +286,28 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                 .Default => {
                     if kind == .ClickHouse { out.add(i, if c.to == "" { "alter table $path modify column $name remove default" } else { "alter table $path modify column $name default ${c.to}" }) } else { out.add(i, if c.to == "" { "alter table $path alter column $name drop default" } else { "alter table $path alter column $name set default ${c.to}" }) }
                 }
-                .Note => out.add(i, if kind == .ClickHouse { "alter table $path comment column $name ${note(kind, c.to)}" } else { "comment on column $path.$name is ${if c.to == "" { "null" } else { note(kind, c.to) }}" })
+                .Note => out.add(i, if kind == .SqlServer { sqlserver_note(sqlserver_place(c), c.name, c.before, c.to) } else if kind == .ClickHouse { "alter table $path comment column $name ${note(kind, c.to)}" } else { "comment on column $path.$name is ${if c.to == "" { "null" } else { note(kind, c.to) }}" })
                 .DropIndex => out.add(i, match kind {
                     .Postgres => "drop index ${if c.gently { "concurrently " } else { "" }}${bloodql.catalog.name_in(kind, c.schema)}.$name"
                     .Sqlite => "drop index $name"
-                    .MySql => "drop index $name on $path"
+                    .MySql | .SqlServer => "drop index $name on $path"
                     _ => "alter table $path drop index $name"
                 })
-                .DropTrigger => out.add(i, match kind { .Postgres => "drop trigger $name on $path", .MySql => "drop trigger ${bloodql.catalog.name_in(kind, c.schema)}.$name", _ => "drop trigger $name" })
+                .DropTrigger => out.add(i, match kind { .Postgres => "drop trigger $name on $path", .MySql => "drop trigger ${bloodql.catalog.name_in(kind, c.schema)}.$name", .SqlServer => "drop trigger ${bloodql.catalog.name_in(kind, if c.schema == "" { "dbo" } else { c.schema.clone() })}.$name", _ => "drop trigger $name" })
                 .DropRule => out.add(i, "alter table $path drop constraint $name")
                 .DropColumn => out.add(i, "alter table $path drop column $name")
-                .NameColumn => out.add(i, "alter table $path rename column $name to $to")
+                .NameColumn => out.add(i, if kind == .SqlServer { sql_server_rename("$path.$name", c.to, "COLUMN") } else { "alter table $path rename column $name to $to" })
                 .AddColumn => {
-                    let sql = "alter table $path add column $name"
+                    let sql = "alter table $path add ${if kind == .SqlServer { "" } else { "column " }}$name"
                     let wanted = if kind == .ClickHouse && !c.on { "Nullable(${bloodql.edits.bare(c.kind)})" } else { c.kind.clone() }
                     if wanted != "" { sql.push(" $wanted") }
                     if c.on && kind != .ClickHouse { sql.push(" not null") }
+                    if !c.on && kind == .SqlServer { sql.push(" null") }
                     if c.default != "" { sql.push(" default ${c.default}") }
                     if c.to != "" && (kind == .MySql || kind == .ClickHouse) { sql.push(" comment ${note(kind, c.to)}") }
                     out.add(i, sql)
                     if c.to != "" && kind == .Postgres { out.add(i, "comment on column $path.$name is ${note(kind, c.to)}") }
+                    if c.to != "" && kind == .SqlServer { out.add(i, sqlserver_note(sqlserver_place(c), c.name, "", c.to)) }
                 }
                 .AddIndex => {
                     let list = names(c, all, kind)
@@ -297,7 +318,7 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
                     } else { out.add(i, "create ${if c.on { "unique " } else { "" }}index ${if c.gently && kind == .Postgres { "concurrently " } else { "" }}$name on $path ($list)") }
                 }
                 .AddRule => out.add(i, "alter table $path add ${rule_text(c, all, kind)}")
-                .NameTable => out.add(i, if kind == .ClickHouse { "rename table $path to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else if kind == .MySql { "alter table $path rename to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else { "alter table $path rename to $to" })
+                .NameTable => out.add(i, if kind == .ClickHouse { "rename table $path to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else if kind == .MySql { "alter table $path rename to ${bloodql.catalog.name_in(kind, c.schema)}.$to" } else if kind == .SqlServer { sql_server_rename(path, c.to, "OBJECT") } else { "alter table $path rename to $to" })
                 .EmptyTable => out.add(i, if kind == .Sqlite { "delete from $path" } else { "truncate table $path" })
                 .DropTable => out.add(i, "drop table $path")
                 // Written when it was chosen, with everybody and everything in it already in quotes.
@@ -306,6 +327,60 @@ pub fn plan(all: [Change], kind: bloodql.db.Kind) -> Plan {
         }
     }
     out
+}
+
+/// Another type, default or need for a value on SQL Server, or the end of a column. A default there is a rule with a name of
+/// its own, and the server refuses another type and the end of a column as long as it is there.
+priv fn sqlserver_column(c: Change, path: str, kind_too: bool, default_too: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let name = bloodql.catalog.name_in(.SqlServer, c.name)
+    let script = bloodql.ddl.first(c.script)
+    let text = if bloodql.ddl.column(script, c.name) is .Some(d) { script[d.from..d.to].clone() } else { "" }
+    let rule = bloodql.ddl.default_rule(text)
+    // The type goes first, and takes the default off by itself.
+    if c.what == .Kind || c.what == .DropColumn || (c.what == .Default && !kind_too) {
+        if text != "" && !(c.what == .DropColumn && (kind_too || default_too)) {
+            if rule != "" { out.push("alter table $path drop constraint $rule") }
+        } else if c.what == .DropColumn || c.before != "" {
+            // Without a script nobody here knows what the rule is called, so it gets a name that is known.
+            let schema = note(.SqlServer, bloodql.catalog.name_in(.SqlServer, if c.schema == "" { "dbo" } else { c.schema.clone() }))
+            out.push("declare @rule nvarchar(1035) = (select $schema + N'.' + quotename(name) from sys.default_constraints where parent_object_id = object_id(${note(.SqlServer, path)}) and col_name(parent_object_id, parent_column_id) = ${note(.SqlServer, c.name)}); if @rule is not null begin exec sys.sp_rename @rule, N'bloodql old default', N'OBJECT'; alter table $path drop constraint [bloodql old default] end")
+        }
+    }
+    if c.what == .DropColumn { out.push("alter table $path drop column $name"); return out }
+    // A name the server made up itself is not worth keeping.
+    let named = if rule == "" || std.text.starts_with(rule, "[DF__") { "" } else { "constraint $rule " }
+    if c.what == .Default {
+        if c.to != "" { out.push("alter table $path add ${named}default ${c.to} for $name") }
+        return out
+    }
+    let to = if c.what == .Kind { c.to.clone() } else { c.kind.clone() }
+    let said = std.text.lower(to)
+    // The server forgets the order of letters, the mask and that a column is sparse, unless they are said again.
+    if std.text.contains(said, "char") && !std.text.contains(said, "[") && !std.text.contains(said, " collate ") {
+        if bloodql.ddl.clause(text, ["collate"]) is .Some(at) { let order = bloodql.ddl.token(text, at.to); to.push(" collate ${text[order.from..order.to]}") }
+    }
+    let mask = bloodql.ddl.mask(text)
+    if mask != "" { to.push(" $mask") }
+    if !c.on && bloodql.ddl.clause(text, ["sparse"]) is .Some(_) { to.push(" sparse") }
+    out.push("alter table $path alter column $name $to ${if c.on { "not null" } else { "null" }}")
+    if c.what == .Kind && !default_too && rule != "" { out.push("alter table $path add ${named}default ${bloodql.ddl.default_of(script, c.name)} for $name") }
+    out
+}
+
+/// Where a note of SQL Server belongs, the way its procedures want to hear it.
+priv fn sqlserver_place(c: Change) -> str { "N'SCHEMA', ${note(.SqlServer, if c.schema == "" { "dbo" } else { c.schema.clone() })}, N'TABLE', ${note(.SqlServer, c.table)}" }
+
+/// Gives a table or a column of SQL Server a note, changes it or takes it away.
+pub fn sqlserver_note(at: str, column: str, before: str, now: str) -> str {
+    let how = if before == "" { "add" } else if now == "" { "drop" } else { "update" }
+    let text = if now == "" { "" } else { ", ${note(.SqlServer, now)}" }
+    let of = if column == "" { "" } else { ", N'COLUMN', ${note(.SqlServer, column)}" }
+    "exec sys.sp_${how}extendedproperty N'MS_Description'$text, $at$of"
+}
+
+pub fn sql_server_rename(path: str, name: str, what: str) -> str {
+    "exec sys.sp_rename ${note(.SqlServer, path)}, ${note(.SqlServer, name)}, ${note(.SqlServer, what)}"
 }
 
 priv fn Plan.add(mut p: Plan, i: u64, sql: str) {

@@ -3,6 +3,7 @@
 #include "papers.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libpq-fe.h>
@@ -10,6 +11,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
 #include <stdio.h>
@@ -22,9 +24,77 @@
 
 enum { ROOM = 32768, PATIENCE = 10 };
 
+// libpq does not know servercert. Remove that one keyword while preserving the rest of its grammar.
+static char *without_pin(const char *target, char **pin) {
+    char *text = copy_text(target), *out = text;
+    for (const char *p = target; *p;) {
+        const char *start = p;
+        while (isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *key = p;
+        while (*p && *p != '=' && !isspace((unsigned char)*p)) p++;
+        bool ours = p - key == 10 && !memcmp(key, "servercert", 10);
+        while (isspace((unsigned char)*p)) p++;
+        if (*p++ != '=') goto bad;
+        while (isspace((unsigned char)*p)) p++;
+        bool quoted = *p == '\'';
+        if (quoted) p++;
+        const char *value = p;
+        while (*p && (quoted ? *p != '\'' : !isspace((unsigned char)*p))) {
+            if (*p == '\\') {
+                if (!p[1]) goto bad;
+                p++;
+            }
+            p++;
+        }
+        const char *end = p;
+        if (quoted && *p++ != '\'') goto bad;
+        if (!ours) {
+            memcpy(out, start, (size_t)(p - start));
+            out += p - start;
+        } else {
+            if (value == end) goto bad;
+            free(*pin);
+            *pin = copy_bytes((const uint8_t *)value, (size_t)(end - value));
+            char *decoded = *pin;
+            for (; value < end; value++) {
+                if (*value == '\\') value++;
+                *decoded++ = *value;
+            }
+            *decoded = 0;
+        }
+    }
+    *out = 0;
+    return text;
+bad:
+    free(text);
+    free(*pin);
+    *pin = NULL;
+    return NULL;
+}
+
+bool wire_server_pin(const char *target, char **pin) {
+    *pin = NULL;
+    PQconninfoOption *all = PQconninfoParse(target, NULL);
+    if (!all) {
+        char *text = without_pin(target, pin);
+        if (text && *pin) all = PQconninfoParse(text, NULL);
+        free(text);
+    }
+    if (!all) { free(*pin); *pin = NULL; return false; }
+    PQconninfoFree(all);
+    return true;
+}
+
 // Every engine's connection text is written the way the Postgres library reads them.
 char *wire_setting(const char *target, const char *name, const char *otherwise) {
     PQconninfoOption *all = PQconninfoParse(target, NULL);
+    if (!all && strstr(target, "servercert")) {
+        char *pin = NULL, *text = without_pin(target, &pin);
+        if (text && pin) all = PQconninfoParse(text, NULL);
+        free(text);
+        free(pin);
+    }
     char *out = NULL;
     for (PQconninfoOption *o = all; o && o->keyword; o++) {
         if (strcmp(o->keyword, name) == 0 && o->val && *o->val) out = copy_text(o->val);
@@ -32,6 +102,13 @@ char *wire_setting(const char *target, const char *name, const char *otherwise) 
     PQconninfoFree(all);
     return out ? out : copy_text(otherwise);
 }
+
+char *wire_host(const Session *s) {
+    char *host = s->moved_host ? copy_text(s->moved_host) : wire_setting(s->target, "host", "localhost");
+    host[strcspn(host, "\\")] = 0;
+    return host;
+}
+char *wire_port(const Session *s, const char *otherwise) { return s->moved_port ? copy_text(s->moved_port) : wire_setting(s->target, "port", otherwise); }
 
 bool wire_wants_tls(const char *target) {
     char *mode = wire_setting(target, "sslmode", "require");
@@ -63,7 +140,7 @@ static void keep_alive(int fd) {
 }
 
 // Returns the socket, or -1 with `errno` set.
-static int reach(const struct sockaddr *to, socklen_t len) {
+static int reach(const struct sockaddr *to, socklen_t len, int patience) {
     int fd = socket(to->sa_family, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -75,7 +152,7 @@ static int reach(const struct sockaddr *to, socklen_t len) {
         if (why == EINPROGRESS) {
             struct pollfd p = { .fd = fd, .events = POLLOUT };
             int ready;
-            do ready = poll(&p, 1, PATIENCE * 1000); while (ready < 0 && errno == EINTR);
+            do ready = poll(&p, 1, patience * 1000); while (ready < 0 && errno == EINTR);
             socklen_t n = sizeof why;
             if (ready == 0) why = ETIMEDOUT;
             else if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &why, &n) != 0) why = errno;
@@ -87,18 +164,18 @@ static int reach(const struct sockaddr *to, socklen_t len) {
         return -1;
     }
     fcntl(fd, F_SETFL, flags);
-    timeouts(fd, PATIENCE);
+    timeouts(fd, patience);
     return fd;
 }
 
-static bool dial(Wire *w, const char *host, const char *port, Result *r) {
+static bool dial(Wire *w, const char *host, const char *port, int patience, Result *r) {
     char text[700];
     w->fd = -1;
     if (host[0] == '/') {
         struct sockaddr_un a = { .sun_family = AF_UNIX };
         if (strlen(host) < sizeof a.sun_path) {
             strcpy(a.sun_path, host);
-            w->fd = reach((struct sockaddr *)&a, sizeof a);
+            w->fd = reach((struct sockaddr *)&a, sizeof a, patience);
         } else errno = ENAMETOOLONG;
         if (w->fd < 0) {
             snprintf(text, sizeof text, "Could not connect to %s. %s.", host, strerror(errno));
@@ -115,7 +192,7 @@ static bool dial(Wire *w, const char *host, const char *port, Result *r) {
     }
     int why = 0;
     for (struct addrinfo *a = all; a && w->fd < 0; a = a->ai_next) {
-        w->fd = reach(a->ai_addr, a->ai_addrlen);
+        w->fd = reach(a->ai_addr, a->ai_addrlen, patience);
         if (w->fd < 0) why = errno;
     }
     freeaddrinfo(all);
@@ -131,9 +208,13 @@ static bool dial(Wire *w, const char *host, const char *port, Result *r) {
 bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunnel, Result *r) {
     memset(w, 0, sizeof *w);
     char local[8];
-    char *host = wire_setting(s->target, "host", "localhost"), *asked = wire_setting(s->target, "port", port);
+    char *host = wire_host(s), *asked = wire_port(s, port);
     if (tunnel) snprintf(local, sizeof local, "%d", tunnel_port(tunnel));
-    bool ok = tunnel ? dial(w, "127.0.0.1", local, r) : dial(w, host, asked, r);
+    char *seconds = wire_setting(s->target, "connect_timeout", "");
+    long wait = strtol(seconds, NULL, 10);
+    free(seconds);
+    int patience = wait > 0 && wait < PATIENCE ? (int)wait : PATIENCE;
+    bool ok = tunnel ? dial(w, "127.0.0.1", local, patience, r) : dial(w, host, asked, patience, r);
     free(host);
     free(asked);
     if (!ok) return false;
@@ -145,7 +226,7 @@ bool wire_open_beside(Wire *w, Session *s, const char *port, const Tunnel *tunne
 bool wire_open(Wire *w, Session *s, const char *port, Result *r) {
     Tunnel *tunnel = NULL;
     if (tunnel_wanted(s)) {
-        char *host = wire_setting(s->target, "host", "localhost"), *asked = wire_setting(s->target, "port", port);
+        char *host = wire_host(s), *asked = wire_port(s, port);
         tunnel = tunnel_open(s, host, asked, r);
         free(host);
         free(asked);
@@ -174,17 +255,63 @@ static bool tls_failed(Wire *w, const char *what, const char *host, Result *r) {
     return false;
 }
 
-bool wire_encrypt(Wire *w, Session *s, Result *r) {
-    if (!papers_there(s, r)) return false;
-    char *mode = wire_setting(s->target, "sslmode", "require"), *ca = wire_setting(s->target, "sslrootcert", "");
+static X509 *read_pin(const char *path) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return NULL;
+    X509 *cert = PEM_read_X509(file, NULL, NULL, NULL);
+    if (!cert) {
+        ERR_clear_error();
+        rewind(file);
+        cert = d2i_X509_fp(file, NULL);
+    }
+    fclose(file);
+    return cert;
+}
+
+static bool pins_equal(SSL *ssl, X509 *pin) {
+    X509 *peer = SSL_get1_peer_certificate(ssl);
+    unsigned char *actual = NULL, *expected = NULL;
+    int n = peer ? i2d_X509(peer, &actual) : 0, m = i2d_X509(pin, &expected);
+    bool equal = n > 0 && n == m && memcmp(actual, expected, (size_t)n) == 0;
+    OPENSSL_free(actual);
+    OPENSSL_free(expected);
+    X509_free(peer);
+    return equal;
+}
+
+static bool pin_failed(Result *r, const char *why) {
+    result_fail(r, BQL_LOST, why);
+    free(r->code);
+    r->code = copy_text("certificate");
+    ERR_clear_error();
+    return false;
+}
+
+static bool seal_line(Wire *w, Session *s, Result *r, BIO *transport, const char *path, bool strict) {
+    if (!path && !papers_there(s, r)) { BIO_free_all(transport); return false; }
+    X509 *pin = path ? read_pin(path) : NULL;
+    if (path && !pin) {
+        BIO_free_all(transport);
+        return pin_failed(r, "The file chosen for the SQL Server certificate does not contain a readable PEM or DER certificate.");
+    }
+    char *mode = wire_setting(s->target, "sslmode", transport || strict ? "verify-full" : "require"), *ca = wire_setting(s->target, "sslrootcert", "");
     char *certificate = wire_setting(s->target, "sslcert", ""), *key = wire_setting(s->target, "sslkey", "");
-    char *host = s->server_name ? copy_text(s->server_name) : wire_setting(s->target, "host", "localhost");
-    bool full = strcmp(mode, "verify-full") == 0, check = full || strcmp(mode, "verify-ca") == 0, ok = true;
+    // The name a person gave is for the server at the address they gave, and not for one it sends on to.
+    char *host = s->server_name && !s->moved_host ? copy_text(s->server_name) : wire_host(s);
+    bool full = !pin && strcmp(mode, "verify-full") == 0;
+    bool check = !pin && (full || strcmp(mode, "verify-ca") == 0), ok = true;
     char *unlocked = NULL;
     ERR_clear_error();
     w->ctx = SSL_CTX_new(TLS_client_method());
     if (!w->ctx) abort();
     SSL_CTX_set_min_proto_version(w->ctx, TLS1_2_VERSION);
+    // TDS 7.x uses the TLS 1.2 handshake inside PRELOGIN packets.
+    if (transport) {
+        SSL_CTX_set_max_proto_version(w->ctx, TLS1_2_VERSION);
+        SSL_CTX_set_options(w->ctx, SSL_OP_NO_RENEGOTIATION);
+    }
+    static const unsigned char tds8[] = "\x07tds/8.0";
+    if (strict && SSL_CTX_set_alpn_protos(w->ctx, tds8, sizeof tds8 - 1) != 0) abort();
     if (check) {
         SSL_CTX_set_verify(w->ctx, SSL_VERIFY_PEER, NULL);
         bool own = *ca && strcmp(ca, "system") != 0;
@@ -212,11 +339,17 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
             if (address) X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(w->ssl), host);
             else SSL_set1_host(w->ssl, host);
         }
-        SSL_set_fd(w->ssl, w->fd);
+        if (transport) {
+            SSL_set_bio(w->ssl, transport, transport);
+            transport = NULL;
+        } else SSL_set_fd(w->ssl, w->fd);
         SSL_set_mode(w->ssl, SSL_MODE_AUTO_RETRY);
         if (SSL_connect(w->ssl) != 1) ok = tls_failed(w, "Could not start an encrypted connection.", host, r);
+        else if (pin && !pins_equal(w->ssl, pin)) ok = pin_failed(r, "SQL Server presented a different certificate than the one chosen for this connection.");
         else papers_keep(s, w->ssl);
     }
+    BIO_free_all(transport);
+    X509_free(pin);
     free(mode);
     free(ca);
     free(certificate);
@@ -225,16 +358,30 @@ bool wire_encrypt(Wire *w, Session *s, Result *r) {
     return ok;
 }
 
+bool wire_encrypt(Wire *w, Session *s, Result *r) { return seal_line(w, s, r, NULL, NULL, false); }
+
+bool wire_encrypt_tds(Wire *w, Session *s, Result *r, BIO *transport, const char *pin) {
+    return seal_line(w, s, r, transport, pin, false);
+}
+
+bool wire_encrypt_strict(Wire *w, Session *s, Result *r, const char *pin) { return seal_line(w, s, r, NULL, pin, true); }
+
 void wire_be_patient(Wire *w) { timeouts(w->fd, 0); }
 void wire_patience(Wire *w, int seconds) { timeouts(w->fd, seconds); }
 void wire_stop(Wire *w) { if (w->fd >= 0) shutdown(w->fd, SHUT_RDWR); }
 
-void wire_close(Wire *w) {
+static void drop_tls(Wire *w) {
     if (w->ssl) {
         SSL_set_quiet_shutdown(w->ssl, 1);
         SSL_free(w->ssl);
     }
-    if (w->ctx) SSL_CTX_free(w->ctx);
+    SSL_CTX_free(w->ctx);
+    w->ssl = NULL;
+    w->ctx = NULL;
+}
+
+void wire_close(Wire *w) {
+    drop_tls(w);
     if (w->fd >= 0 && w->data) close(w->fd);
     tunnel_close(w->tunnel);
     free(w->data);

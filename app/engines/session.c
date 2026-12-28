@@ -55,7 +55,10 @@ static void clear_rows(Result *r) {
         free(r->names[i]);
         free(r->types[i]);
         free(r->places[i]);
+        if (r->called) free(r->called[i]);
     }
+    free(r->called);
+    r->called = NULL;
     free(r->names);
     free(r->places);
     free(r->types);
@@ -79,6 +82,20 @@ static void clear_rows(Result *r) {
     r->truncated = false;
 }
 
+void result_called(Result *r, uint32_t column, const char *name) {
+    if (!r->called) r->called = must(calloc(r->columns, sizeof *r->called));
+    free(r->called[column]);
+    r->called[column] = copy_text(name);
+}
+
+static void same_names(Result *to, const Result *from) {
+    for (uint32_t i = 0; i < from->columns; i++) {
+        to->names[i] = copy_text(from->names[i]);
+        to->types[i] = copy_text(from->types[i]);
+        if (from->called && from->called[i]) result_called(to, i, from->called[i]);
+    }
+}
+
 void result_columns(Result *r, uint32_t n) {
     clear_rows(r);
     r->columns = n;
@@ -98,7 +115,8 @@ static void veil(Result *r) {
     r->veiled = must(calloc(r->columns ? r->columns : 1, 1));
     for (uint32_t i = 0; i < r->columns; i++) {
         const char *name = r->names[i] ? r->names[i] : "", *place = r->places[i] ? strrchr(r->places[i], '\n') : NULL;
-        bool numbers = r->types[i] && kind_of(r->types[i]) != KIND_TEXT && kind_of(r->types[i]) != KIND_JSON && kind_of(r->types[i]) != KIND_NESTED;
+        int kind = r->types[i] ? kind_in(r->types[i], r->flow ? r->flow->engine : 0) : KIND_TEXT;
+        bool numbers = kind != KIND_TEXT && kind != KIND_JSON && kind != KIND_NESTED;
         r->veiled[i] = (hidden_name(r->hides, name, strlen(name)) || (place && hidden_name(r->hides, place + 1, strlen(place + 1)))) ? 1 : numbers ? 2 : 0;
         // A column of numbers in a file cannot hold dots.
         if (r->veiled[i] == 1 && r->flow && numbers) r->veiled[i] = 3;
@@ -114,6 +132,10 @@ static void quiet(char *text) {
         if (strncmp(p, ")=(", 3) == 0) { from = p + 3; to = strrchr(from, ')'); }
         else if (strncmp(p, "row contains (", 14) == 0) { from = p + 14; to = strrchr(from, ')'); }
         else if (strncmp(p, "Duplicate entry '", 17) == 0) { from = p + 17; to = strstr(from, "' for key"); }
+        // SQL Server: a key that is there already, a text that is too long, and one that is no number or date.
+        else if (strncmp(p, "duplicate key value is (", 24) == 0) { from = p + 24; to = strrchr(from, ')'); }
+        else if (strncmp(p, "Truncated value: '", 18) == 0) { from = p + 18; to = strrchr(from, '\''); }
+        else if (strncmp(p, "char value '", 12) == 0) { from = p + 12; to = strstr(from, "' to data type"); if (!to) to = strstr(from, "' overflowed"); }
         if (!from || !to || to < from) { p++; continue; }
         // Three dots always fit where a value was, or it was shorter than that and tells little.
         size_t wide = (size_t)(to - from), dots = wide < 3 ? wide : 3;
@@ -221,6 +243,15 @@ void result_value(Result *r, const char *data, size_t len, bool null) {
     }
 }
 
+void result_absent(Result *r) {
+    r->lacks = r->flow != NULL;
+    result_value(r, "", 0, true);
+    if (r->flow) return;
+    // A zero that takes two bytes instead of one. Everybody else reads a null.
+    r->text.data[r->text.len - 1] = (char)128;
+    r->text.data[r->text.len++] = 0;
+}
+
 bool result_number(const Result *r, uint64_t *out) {
     if (!r->rows || r->text.len < 2) return false;
     // More than 127 bytes are never a number, so the length is the one byte before it.
@@ -245,10 +276,12 @@ uint64_t bql_append(uint64_t to, uint64_t from) {
     const uint8_t *p = (const uint8_t *)b->text.data;
     for (uint64_t i = 0; i < b->rows * b->columns; i++) {
         uint64_t len = 0;
-        for (int shift = 0;; shift += 7) {
+        int shift = 0;
+        for (;; shift += 7) {
             len |= (uint64_t)(*p & 127) << shift;
             if (*p++ < 128) break;
         }
+        if (!len && shift) { result_absent(a); continue; }
         result_value(a, (const char *)p, len ? (size_t)len - 1 : 0, len == 0);
         if (len) p += len - 1;
     }
@@ -327,7 +360,7 @@ static void free_request(Request *q) {
     if (!q) return;
     // Whatever became of it, nobody waits for rows that were to go through here.
     if (q->load) for (uint32_t i = 0; i < q->statements; i++) cross_done(q->list[i].sql);
-    for (uint32_t i = 0; i < q->statements; i++) free(q->list[i].values);
+    for (uint32_t i = 0; i < q->statements; i++) { free(q->list[i].values); free(q->list[i].sizes); }
     free(q->list);
     free(q->block);
     free(q->hides);
@@ -372,6 +405,7 @@ void result_forget(Result *r) {
     r->error = r->code = r->hint = NULL;
     r->status = BQL_OK;
     r->position = 0;
+    r->part = 0;
 }
 
 void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags & BQL_EACH && i + 1 < q->statements) result_piece(s, q, r, i); }
@@ -379,7 +413,7 @@ void result_step(Session *s, Request *q, Result *r, uint32_t i) { if (q->flags &
 void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     Result *out = must(malloc(sizeof *out));
     *out = *r;
-    *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides };
+    *r = (Result){ .session = s->id, .ticket = q->ticket, .hides = q->hides, .part = r->part + 1 };
     if (out->hides) quiet_failure(out);
     out->hides = NULL;
     out->more = true;
@@ -393,6 +427,13 @@ void result_piece(Session *s, Request *q, Result *r, uint32_t i) {
     pthread_mutex_unlock(&s->lock);
     out->window = s->window;
     if (closing) free_result(out); else deliver(out);
+}
+
+void result_more(Session *s, Request *q, Result *r, uint32_t i) {
+    enum { MOST = 1000 };
+    if (r->part < MOST - 1) { result_piece(s, q, r, i); return; }
+    if (r->part < MOST) session_note(s, 'w', "This gave more than 1,000 answers. The first 999 and the last one are kept.");
+    r->part = MOST;
 }
 
 void result_undone(Session *s, Result *r) {
@@ -545,7 +586,10 @@ bool session_open(Session *s, Result *r) {
     return ok;
 }
 
-static uint32_t engine_number(const Engine *e) { return e->speaks == 's' ? 1 : e->speaks == 'm' ? 3 : e->speaks == 'c' ? 4 : 0; }
+// Blood's Kind.number also includes jobs that do not talk to databases.
+static char speaks(uint32_t kind) {
+    return kind == 12 ? 't' : kind < 5 ? "pskmc"[kind] : 'p';
+}
 
 // Seconds that go on while the computer sleeps.
 static int64_t seconds_awake_or_not(void) {
@@ -632,15 +676,15 @@ static void *session_main(void *arg) {
             // An empty request only connects, which is how a connection is tested.
             const char *tells = !q->hides ? NULL : q->backup || q->load ? "Personal data is hidden here, and this would take all of it along. Show it first."
                 : q->flow && is_cross(q->flow->path) ? "Personal data is hidden here, so the copy would lack it. Show it first." : NULL;
-            for (uint32_t i = 0; i < q->statements && q->hides && !tells && !(q->flags & BQL_LOOKS); i++) tells = gives_away(q->hides, q->list[i].sql, "pskmc"[engine_number(s->engine)]);
+            for (uint32_t i = 0; i < q->statements && q->hides && !tells && !(q->flags & BQL_LOOKS); i++) tells = gives_away(q->hides, q->list[i].sql, s->engine->speaks);
             r->hides = q->hides;
             s->quiet = q->hides != NULL;
             s->seen_all = 0;
             limit(s, q);
             if (s->listens && !q->flow && !q->load && !q->backup) s->seen_rows = 0;
-            r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : engine_number(s->engine) == 3 ? 2 : 1;
+            r->blurs = !q->hides || !(q->flags & BQL_LOOKS) ? 0 : s->engine->speaks == 'm' ? 2 : 1;
             if (tells) { result_fail(r, BQL_ERROR, tells); r->code = copy_text("HIDDEN"); }
-            else if (q->flags & BQL_TRIAL && s->engine != &pg_engine) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
+            else if (q->flags & BQL_TRIAL && !s->engine->tries) result_fail(r, BQL_ERROR, "This database cannot take a trial back.");
             else if (q->backup) backup_run(s, q, r);
             else if (q->load && q->statements == 1) script_run(s, q, r);
             else if (q->load) load_run(s, q, r);
@@ -696,6 +740,8 @@ static void *session_main(void *arg) {
     free(s->proxy);
     free(s->proxy_command);
     free(s->server_name);
+    free(s->moved_host);
+    free(s->moved_port);
     secret_wipe(s->proxy_password);
     secret_wipe(s->key_password);
     free(s->papers);
@@ -738,11 +784,11 @@ int32_t bql_wake_fd(void) {
 }
 
 // `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring, 3 for MySQL and
-// 4 for ClickHouse. Nothing is contacted until
+// 4 for ClickHouse. D1 uses 11, SQL Server uses 12 and Convex uses 13. Nothing is contacted until
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine, &convex_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));
@@ -812,6 +858,7 @@ static Request *unpacked(uint64_t ticket, uint32_t statements, const uint8_t *bl
         p += 8;
         if (st->params > (size_t)(end - p) / 4) goto bad;
         st->values = must(calloc(st->params ? st->params : 1, sizeof *st->values));
+        st->sizes = must(calloc(st->params ? st->params : 1, sizeof *st->sizes));
         for (uint32_t k = 0; k < st->params; k++) {
             if (end - p < 4) goto bad;
             int32_t size = (int32_t)read_u32(p);
@@ -819,6 +866,7 @@ static Request *unpacked(uint64_t ticket, uint32_t statements, const uint8_t *bl
             if (size < 0) continue;
             if ((size_t)(end - p) < (size_t)size + 1) goto bad;
             st->values[k] = p;
+            st->sizes[k] = (uint32_t)size;
             p += (size_t)size + 1;
         }
     }
@@ -950,8 +998,9 @@ void bql_hide(uint64_t id, uint32_t on, const uint8_t *own, size_t len) {
     if (s) {
         pthread_mutex_lock(&s->lock);
         free(s->hides);
-        s->hides = on ? copy_bytes(own, len) : NULL;
-        s->always = on == 2;
+        s->hides = on & 3 ? copy_bytes(own, len) : NULL;
+        s->always = (on & 3) == 2;
+        s->agent = on & 4;
         pthread_mutex_unlock(&s->lock);
     }
     pthread_mutex_unlock(&all);
@@ -984,7 +1033,7 @@ uint32_t bql_is_hidden(const uint8_t *own, size_t len, const uint8_t *name, size
 // Whether a statement would be refused while things are hidden.
 uint32_t bql_gives_away(uint32_t engine, const uint8_t *own, size_t len, const uint8_t *sql, size_t sql_len) {
     char *names = copy_bytes(own, len), *text = copy_bytes(sql, sql_len);
-    bool yes = gives_away(names, text, "pskmc"[engine < 5 ? engine : 0]) != NULL;
+    bool yes = gives_away(names, text, speaks(engine)) != NULL;
     free(names);
     free(text);
     return yes;
@@ -998,13 +1047,14 @@ uint32_t bql_run(uint64_t id, uint64_t ticket, uint32_t flags, uint64_t max_rows
 static Flow *made(uint32_t form, uint32_t engine, const uint8_t *path, size_t path_len, const uint8_t *name, size_t name_len, const uint32_t *columns, size_t wide,
                   uint32_t look, const uint8_t *head, size_t head_len) {
     char *where = copy_bytes(path, path_len), *table = copy_bytes(name, name_len);
-    Flow *f = flow_new(form, "pskmc"[engine < 5 ? engine : 0], where, table);
+    Flow *f = flow_new(form, speaks(engine), where, table);
     free(where);
     free(table);
     if (!f) return NULL;
     flow_pick(f, columns, wide);
     if (look & 255) f->apart = (char)look;
     f->bare = (look & 256) != 0;
+    f->exact = (look & 512) != 0;
     if (head_len) f->head = copy_bytes(head, head_len);
     return f;
 }
@@ -1056,17 +1106,19 @@ uint32_t bql_look(uint64_t ticket, const uint8_t *block, size_t len) {
 
 enum { MOST_SAID = 1 << 20 };
 
-void session_note(Session *s, char level, const char *text) {
+// Keeps one message for the window. `veiled` says that nobody can tell what is in it while personal data is hidden.
+static void keep_note(Session *s, char level, const char *text, bool veiled) {
     // Nobody can tell what a server puts into its own words.
     static const char *const hidden = "The server said something, which stays hidden together with personal data.";
     pthread_mutex_lock(&s->lock);
     bool first = false;
+    veiled = veiled && s->quiet;
     if (s->listens) {
         first = s->said.len == 0 && s->unsaid == 0;
-        if (s->quiet) text = hidden;
+        if (veiled) text = hidden;
         size_t n = strlen(text);
         while (n && (text[n - 1] == '\n' || text[n - 1] == ' ')) n--;
-        if (s->quiet && !first) {}
+        if (veiled && !first) {}
         else if (s->said.len + n + 3 > MOST_SAID) s->unsaid++;
         else {
             if (s->said.len + n + 3 > s->said.cap) {
@@ -1083,6 +1135,9 @@ void session_note(Session *s, char level, const char *text) {
     // The window reads all of it at once, so it is only told about the first.
     if (first) session_wake();
 }
+
+void session_note(Session *s, char level, const char *text) { keep_note(s, level, text, true); }
+void session_signal(Session *s, char level, const char *text) { keep_note(s, level, text, false); }
 
 // From now on what the server says is kept for `bql_said`.
 void bql_listen(uint64_t id, uint32_t on) {
@@ -1136,15 +1191,16 @@ uint64_t bql_seen(uint64_t id, uint32_t what) {
 }
 
 // Reads one row of an answer. A length of -1 is a null.
-typedef struct { const char *p; int64_t n; } Spot;
+typedef struct { const char *p; int64_t n; bool lacks; } Spot;
 
 static void row_at(const Result *a, uint64_t row, Spot *spots) {
     size_t at = (size_t)row * a->columns, skip = at % STEP;
     const uint8_t *p = (const uint8_t *)a->text.data + a->marks[at / STEP];
     for (size_t k = 0; k < skip + a->columns; k++) {
         uint64_t len = 0;
-        for (int shift = 0;; shift += 7) { len |= (uint64_t)(*p & 127) << shift; if (*p++ < 128) break; }
-        if (k >= skip) spots[k - skip] = (Spot){ (const char *)p, (int64_t)len - 1 };
+        int shift = 0;
+        for (;; shift += 7) { len |= (uint64_t)(*p & 127) << shift; if (*p++ < 128) break; }
+        if (k >= skip) spots[k - skip] = (Spot){ (const char *)p, (int64_t)len - 1, !len && shift };
         if (len) p += len - 1;
     }
 }
@@ -1152,8 +1208,9 @@ static void row_at(const Result *a, uint64_t row, Spot *spots) {
 // Sends rows of an answer into the flow of another one.
 static void pour(const Result *a, Result *r, const uint64_t *rows, uint64_t many) {
     Flow *f = r->flow;
+    r->documents = a->documents;
     result_columns(r, a->columns);
-    for (uint32_t i = 0; i < a->columns; i++) { r->names[i] = copy_text(a->names[i]); r->types[i] = copy_text(a->types[i]); }
+    same_names(r, a);
     Spot *spots = must(calloc(a->columns ? a->columns : 1, sizeof *spots));
     for (uint64_t y = 0; y < many && !f->problem; y++) {
         uint64_t row = rows ? rows[y] : y;
@@ -1161,8 +1218,9 @@ static void pour(const Result *a, Result *r, const uint64_t *rows, uint64_t many
         row_at(a, row, spots);
         for (uint32_t i = 0; i < a->columns; i++) {
             Spot *s = &spots[i];
-            // These two write their bytes the way they stand in SQL.
-            r->raw = s->n > 1 && kind_of(r->types[i]) == KIND_BYTES && ((f->engine == 'm' && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
+            // Keep binary literals in the dialect that wrote them.
+            r->raw = s->n > 1 && kind_in(r->types[i], f->engine) == KIND_BYTES && (((f->engine == 'm' || f->engine == 't') && s->p[0] == '0' && s->p[1] == 'x') || (f->engine == 's' && s->p[0] == 'x' && s->p[1] == '\''));
+            r->lacks = s->lacks;
             result_value(r, s->p, s->n < 0 ? 0 : (size_t)s->n, s->n < 0);
         }
     }
@@ -1222,7 +1280,8 @@ uint32_t bql_write(uint64_t handle, uint64_t ticket, uint32_t form, uint32_t eng
     // A copy, since the rows may be sorted or closed while the file is written.
     w->from = result_new();
     result_columns(w->from, a->columns);
-    for (uint32_t i = 0; i < a->columns; i++) { w->from->names[i] = copy_text(a->names[i]); w->from->types[i] = copy_text(a->types[i]); }
+    same_names(w->from, a);
+    w->from->documents = a->documents;
     w->from->rows = a->rows;
     size_t marks = ((size_t)a->rows * a->columns + STEP - 1) / STEP;
     w->from->text = (Buf){ must(malloc(a->text.len + 1)), a->text.len, a->text.len + 1 };
@@ -1445,6 +1504,9 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 11: return r->more;
     case 12: return r->open;
     case 13: return r->written;
+    case 15: return r->looked;
+    case 16: return r->sifted;
+    case 14: return r->part;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;
     }
@@ -1481,20 +1543,22 @@ const char *result_cell(const Result *r, uint64_t row, uint32_t column, size_t *
     const uint8_t *p = (const uint8_t *)r->text.data + r->marks[at / STEP];
     for (size_t skip = at % STEP;; skip--) {
         uint64_t size = 0;
-        for (int shift = 0;; shift += 7) {
+        int shift = 0;
+        for (;; shift += 7) {
             size |= (uint64_t)(*p & 127) << shift;
             if (*p++ < 128) break;
         }
-        if (skip == 0) { *len = size ? (size_t)size - 1 : 0; return size ? (const char *)p : NULL; }
+        // Without a value the length says whether there is a null, or nothing at all.
+        if (skip == 0) { *len = size ? (size_t)size - 1 : shift ? 1 : 0; return size ? (const char *)p : NULL; }
         if (size) p += size - 1;
     }
 }
 
-// Returns -1 for null.
+// Returns -1 for null, and -2 where a document of Convex has no such field.
 int64_t bql_cell(uint64_t handle, uint64_t row, uint32_t column, uint8_t *out, size_t room) {
     const Result *r = held(handle);
     if (row >= r->rows || column >= r->columns) return -1;
     size_t len;
     const char *text = result_cell(r, row, column, &len);
-    return text ? give(text, len, out, room) : -1;
+    return text ? give(text, len, out, room) : len ? -2 : -1;
 }

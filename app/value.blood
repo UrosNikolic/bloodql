@@ -2,6 +2,8 @@
 namespace bloodql
 
 priv const TALL: f32 = 20.0
+/// The height of the window for a value of a few lines.
+priv const SMALL: f32 = 360.0
 priv const STEP_IN: f32 = 16.0
 priv const FACE: f32 = 13.0
 
@@ -190,11 +192,16 @@ pub struct Reading {
     pub on: u64 = 0
     /// It is no value of a row, so there are no neighbours and nothing to edit.
     pub loose: bool = false
+    /// More lines than the small window holds. Once it grew it stays that way, so it never jumps between two sizes.
+    pub big: bool = false
 }
 
-priv fn reading_w(w: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(w - 80.0, 920.0), 320.0) }
+fn reading_w(w: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(w - 80.0, 920.0), 320.0) }
 priv fn reading_h(h: f32) -> f32 { std.num.max<f32>(std.num.min<f32>(h - 100.0, 760.0), 240.0) }
-priv fn page_h(h: f32) -> f32 { reading_h(h) - 48.0 - 1.0 }
+/// What is left for the lines.
+fn Reading.page(r: Reading, h: f32) -> f32 { (if r.big { reading_h(h) } else { std.num.min<f32>(reading_h(h), SMALL) }) - 48.0 - 1.0 }
+/// Makes room for so many lines.
+fn Reading.grow(mut r: Reading, lines: u64) { if lines.to_f32() * TALL + 24.0 > SMALL - 49.0 { r.big = true } }
 priv fn letters_in(w: f32) -> u64 { ((reading_w(w) - 60.0) / LETTER_W).to_u64() }
 
 /// Works out the lines on screen again, after folding or a change of the window.
@@ -210,11 +217,13 @@ fn Reading.break_up(mut r: Reading) {
             let to = from
             let n = 0u64
             let gap = 0u64
-            while to < one.to && n < room {
+            while to < one.to {
+                let wide = long_wide(r.laid.text, to)
+                if n + wide > room { break }
                 if r.laid.text.byte(to) == ' ' && n > room / 2 { gap = to + 1 }
                 to += 1
                 while to < one.to && r.laid.text.byte(to) & 0xc0 == 0x80 { to += 1 }
-                n += 1
+                n += wide
             }
             // Between two words where there are any.
             if to < one.to && gap > from { to = gap }
@@ -226,6 +235,7 @@ fn Reading.break_up(mut r: Reading) {
         i = if r.folded.contains(i) { one.close } else { i }
         i += 1
     }
+    r.grow(out.len())
     r.bits = move out
 }
 
@@ -249,7 +259,7 @@ fn Reading.reveal(mut r: Reading, h: f32) {
     if hidden { r.break_up() }
     for k in 0..r.bits.len() { if r.bits[k].line == line {
         let y = k.to_f32() * TALL
-        if y < r.at || y + TALL > r.at + page_h(h) - 24.0 { r.at = y - page_h(h) / 3.0 }
+        if y < r.at || y + TALL > r.at + r.page(h) - 24.0 { r.at = y - r.page(h) / 3.0 }
         r.hold(h)
         return
     } }
@@ -265,7 +275,7 @@ fn Reading.thumb(r: Reading, page: f32) -> (f32, f32) {
 
 /// Scrolls so that the bar's upper end is `y` points down.
 fn read_to(mut r: Reading, y: f32, held: f32, h: f32) {
-    let page = page_h(h)
+    let page = r.page(h)
     let (_, long) = r.thumb(page)
     if long <= 0.0 || page <= long { return }
     r.held = held
@@ -274,7 +284,7 @@ fn read_to(mut r: Reading, y: f32, held: f32, h: f32) {
 }
 
 fn Reading.hold(mut r: Reading, h: f32) {
-    let most = r.bits.len().to_f32() * TALL + 24.0 - page_h(h)
+    let most = r.bits.len().to_f32() * TALL + 24.0 - r.page(h)
     if r.at > most { r.at = most }
     if r.at < 0.0 { r.at = 0.0 }
 }
@@ -307,7 +317,7 @@ fn path_to(r: Reading, line: u64, kind: bloodql.db.Kind) -> str {
     }
     if kind == .Postgres { return out }
     if kind == .MySql { return "$column->>${bloodql.edits.literal(kind, .Some(out))}" }
-    if kind == .ClickHouse { return "JSON_VALUE($column, ${bloodql.edits.literal(kind, .Some(out))})" }
+    if kind == .ClickHouse || kind == .SqlServer { return "JSON_VALUE($column, ${bloodql.edits.literal(kind, .Some(out))})" }
     "$column->>${bloodql.edits.literal(kind, .Some(out))}"
 }
 
@@ -352,16 +362,19 @@ fn reads_better(s: State) -> bool needs { bloodql.db.Engines } {
     if s.column >= s.grid.columns.len() || s.selected >= total(s) { return false }
     if (s.screen == .Queries && locked(s) is .Some(_)) || reads_through(s, s.column) { return true }
     let .Some(text) = shown(s, edit_at(s, s.selected), s.selected, s.column, false).text else { return false }
-    if std.text.starts_with(std.text.lower(s.grid.columns[s.column].kind), "json") { return text.len() > 2 }
+    if std.text.starts_with(std.text.lower(s.grid.columns[s.column].kind), "json") || format_of(s, s.column).shape == .Json { return text.len() > 2 }
     std.text.contains(text, "\n") || is_start(s, s.selected, s.column)
 }
 
 /// Shows the chosen value on its own. What was looked for stays while stepping through rows.
 fn read_value(mut s: State) needs { bloodql.db.Engines } {
     if s.column >= s.grid.columns.len() || s.selected >= total(s) { return }
-    let text = shown(s, edit_at(s, s.selected), s.selected, s.column, true).text
-    let find = match s.reading { .Some(r) => r.find.clone(), .None => "" }
-    let r = Reading { name: s.grid.columns[s.column].name.clone(), kind: s.grid.columns[s.column].kind.clone(), none: text is .None, laid: lay_out(text ?? "null"), size: (text ?? "").len(), letters: letters_in(s.win.w), find: move find }
+    s.long = .None
+    let now = shown(s, edit_at(s, s.selected), s.selected, s.column, true)
+    let nothing = cell_word(s, s.selected, s.column, now.unset)
+    let text: Option<str> = match now.text { .Some(one) => .Some(written_as(s, format_of(s, s.column), one, edit_at(s, s.selected), s.selected) ?? one.clone()), .None => .None }
+    let (find, big) = match s.reading { .Some(r) => (r.find.clone(), r.big), .None => ("", false) }
+    let r = Reading { name: s.grid.columns[s.column].name.clone(), kind: s.grid.columns[s.column].kind.clone(), none: text is .None, laid: lay_out(text ?? nothing), size: (text ?? "").len(), letters: letters_in(s.win.w), find: move find, big }
     r.break_up()
     r.search()
     r.reveal(s.win.h)
@@ -392,13 +405,13 @@ fn fold_all(mut r: Reading, h: f32) {
     r.hold(h)
 }
 
-priv fn size_of(n: u64) -> str { if n < 1000 { "$n characters" } else if n < 1_000_000 { "${n / 1000}.${n / 100 % 10} KB" } else { "${n / 1_000_000}.${n / 100_000 % 10} MB" } }
+priv fn size_of(n: u64) -> str { if n == 1 { "1 character" } else if n < 1000 { "$n characters" } else if n < 1_000_000 { "${n / 1000}.${n / 100 % 10} KB" } else { "${n / 1_000_000}.${n / 100_000 % 10} MB" } }
 
 @derive(Copy, Eq)
-priv enum Hue { Key, Text, Number, Word, Plain }
+enum Hue { Key, Text, Number, Word, Plain }
 
 /// The colours of one line of JSON, as pieces that cover all of it.
-priv fn hues(text: str, one: Line) -> Vec<(u64, Hue)> {
+fn hues(text: str, one: Line) -> Vec<(u64, Hue)> {
     let out: Vec<(u64, Hue)> = []
     let i = one.from
     while i < one.to {
@@ -435,8 +448,9 @@ fn reading_sheet(s: State, r: Reading, t: bloodql.theme.Theme, mut v: ui.View<Ms
     let hit = v.style(ui.Style { bg: .Some(t.hover), cursor: .Some(.Default) })
     let here = v.style(ui.Style { bg: .Some(t.select), cursor: .Some(.Default) })
     let w = reading_w(v.vp().w)
-    let h = reading_h(v.vp().h)
-    let page = page_h(v.vp().h)
+    let page = r.page(v.vp().h)
+    let h = page + 49.0
+    let edits = !r.loose && s.screen != .Boards && locked(s) is .None && can_change(s)
     v.stack("shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Close); v.pointer_only() }
     v.col("value-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("value-sheet", ui.Box { w: fixed(w), h: fixed(h), style: panel }) { mut v =>
@@ -444,8 +458,15 @@ fn reading_sheet(s: State, r: Reading, t: bloodql.theme.Theme, mut v: ui.View<Ms
             v.row("title", ui.Box { h: fixed(48.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 11.0, bottom: 0.0 } }) { mut v =>
                 v.text("name", r.name, title)
                 v.text("kind", r.kind, mono)
-                if !r.none { v.text("size", size_of(r.size), dim) }
+                if s.long is .Some(l) { v.text("size", size_of(l.e.text.len()), dim) } else if !r.none && r.size >= 100 { v.text("size", size_of(r.size), dim) }
                 v.spacer("push", .Fill, fixed(1.0))
+                if s.long is .Some(l) {
+                    if l.json && l.squeezed is .None { button(mut v, t, "neat", "Lay out", false, .ReadNeat) }
+                    button(mut v, t, "back", "Cancel", false, .ReadBack)
+                    button(mut v, t, "keep", "Done", true, .ReadKeep)
+                    cross(mut v, t, .Close)
+                    return
+                }
                 let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(4.0, 0.0) })
                 let typed = v.style(ui.Style { bg: .Some(t.bg), hover_bg: .Some(t.bg), pressed_bg: .Some(t.bg), color: .Some(if r.find == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.SANS) })
                 v.row("find", ui.Box { w: fixed(190.0), h: fixed(28.0), align: .Center, style: box }) { mut v =>
@@ -455,11 +476,12 @@ fn reading_sheet(s: State, r: Reading, t: bloodql.theme.Theme, mut v: ui.View<Ms
                     if r.find != "" { v.text("count", if r.found.len() == 0 { "None" } else { "${r.on + 1} of ${r.found.len()}" }, dim); v.spacer("end", fixed(5.0), fixed(1.0)) }
                 }
                 if r.laid.json && r.laid.lines.len() > 3 { button(mut v, t, "fold", if r.folded.len() > 0 { "Unfold" } else { "Fold" }, false, .ReadFoldAll) }
-                if !r.loose && s.screen != .Boards && locked(s) is .None && can_change(s) { button(mut v, t, "edit", "Edit", false, .ReadEdit) }
+                if edits { button(mut v, t, "edit", "Edit", false, .ReadEdit) }
                 if !r.none { button(mut v, t, "copy", "Copy", false, .ReadCopy) }
                 cross(mut v, t, .Close)
             }
             rule(mut v, "line", t.line)
+            if s.long is .Some(l) { long_field(l, r.name, "", s.beat, false, t, mut v); return }
             let first = (std.num.max<f32>(r.at - 12.0, 0.0) / TALL).to_u64()
             let end = std.num.min<u64>(first + (page / TALL).to_u64() + 2, r.bits.len())
             v.stack("value-page", ui.Box { h: fixed(page), style: clip }) { mut v =>
@@ -477,12 +499,21 @@ fn reading_sheet(s: State, r: Reading, t: bloodql.theme.Theme, mut v: ui.View<Ms
                                 for (to, hue) in hues(r.laid.text, one) {
                                     let a = std.num.max<u64>(from, bit.from)
                                     let b = std.num.min<u64>(to, bit.to)
-                                    if a < b { v.text("p$n", r.laid.text[a..b], match hue { .Key => key, .Text => quote, .Number => number, .Word => word, .Plain => plain }) }
+                                    if a < b && hue == .Text && a == from && b == to && b - a > 32 && whose_id(s, r.laid.text[a + 1..b - 1]) != "" {
+                                        let id = r.laid.text[a + 1..b - 1].clone()
+                                        let table = whose_id(s, id)
+                                        v.row("p$n", ui.Box { w: .Hug, h: fixed(TALL), align: .Center, style: opens }) { mut v =>
+                                            v.text("id", r.laid.text[a..b], quote)
+                                            v.on_click(.FollowId(id.clone()))
+                                            v.named("Open in $table")
+                                            tip_input(mut v, .Part(bit.line), table, false)
+                                        }
+                                    } else if a < b { v.text("p$n", r.laid.text[a..b], match hue { .Key => key, .Text => quote, .Number => number, .Word => word, .Plain => plain }) }
                                     n += 1
                                     from = to
                                 }
                                 if r.folded.contains(bit.line) && bit.to == one.to { v.text("folded", " … ${if r.laid.text.byte(one.to - 1) == '[' { "]" } else { "}" }}", plain) }
-                            } else { v.text("words", r.laid.text[bit.from..bit.to], plain) }
+                            } else { v.text("words", long_shown(r.laid.text[bit.from..bit.to].clone()), plain) }
                         }
                         let line = bit.line
                         let folds = one.close > 0
@@ -525,6 +556,7 @@ fn reading_sheet(s: State, r: Reading, t: bloodql.theme.Theme, mut v: ui.View<Ms
                             .PageUp => .Send(.ReadScroll(TALL - page))
                             .Home => .Send(.ReadScroll(-1.0e9))
                             .End => .Send(.ReadScroll(1.0e9))
+                            .Enter if edits => .Send(.ReadEdit)
                             .Escape | .Enter | .Space => .Send(.Close)
                             _ => .Take
                         }
@@ -565,7 +597,20 @@ test "VALUE-02 long lines go on below, folds hide lines, and a match opens its f
     let line = r.found[0]
     assert path_to(r, line, .Postgres) == "doc->'a'->'list'->1->>'x'"
     assert path_to(r, line, .MySql) == "doc->>'$.\"a\".\"list\"[1].\"x\"'"
+    assert path_to(r, line, .SqlServer) == "JSON_VALUE(doc, N'$.\"a\".\"list\"[1].\"x\"')"
     assert part_at(r, line) == "2"
+}
+
+test "VALUE-06 Chinese, Japanese and Korean lines end inside the window" {
+    let words = ""
+    for _ in 0..90 { words.push("日本語のテキスト") }
+    let r = Reading { name: "note", laid: lay_out(words), letters: 60 }
+    r.break_up()
+    assert r.bits.len() == 24
+    let all = 0u64
+    for b in r.bits { assert bloodql.grid.letters(r.laid.text[b.from..b.to]) <= 60; all += b.to - b.from }
+    assert all == words.len()
+    assert bloodql.grid.letters("Oslo") == 4 && bloodql.grid.letters("東京 a") == 6 && bloodql.grid.letters("wörd 🩸") == 7
 }
 
 test "VALUE-04 the bar beside a long value stands where the page is" {
@@ -573,7 +618,7 @@ test "VALUE-04 the bar beside a long value stands where the page is" {
     for i in 0..400 { words.push("line $i\n") }
     let r = Reading { name: "note", laid: lay_out(words), letters: 80 }
     r.break_up()
-    let page = page_h(700.0)
+    let page = r.page(700.0)
     let (top, long) = r.thumb(page)
     assert top == 0.0 && long >= 36.0 && long < page
     r.at = 1.0e9
@@ -586,8 +631,11 @@ test "VALUE-04 the bar beside a long value stands where the page is" {
     assert r.at == end && r.held == 4.0
     read_to(mut r, 0.0, 4.0, 700.0)
     assert r.at == 0.0
-    // A value that fits has none.
+    // A value that fits has none, and a window that is no bigger than it needs. It never shrinks again.
     let short = Reading { name: "note", laid: lay_out("one"), letters: 80 }
     short.break_up()
-    assert short.thumb(page) == (0.0, 0.0)
+    assert !short.big && short.page(700.0) < page && short.thumb(short.page(700.0)) == (0.0, 0.0)
+    short.grow(40)
+    short.break_up()
+    assert short.big && short.page(700.0) == page
 }

@@ -21,6 +21,7 @@ priv fn changed(old: bloodql.connection.Connection, args: std.json.Value) -> blo
     c.ssh_agent = given(args, "ssh_agent", c.ssh_agent)
     way_of_mind(mut c, args)?
     c.ca = given(args, "ca", c.ca)
+    c.server_certificate = given(args, "server_certificate", c.server_certificate)
     c.certificate = given(args, "certificate", c.certificate)
     c.key = given(args, "key", c.key)
     c.label = match text_of(args, "label") { "" => c.label, "local" => .Local, "staging" => .Staging, "production" => .Production, _ => fail No { why: "label is one of local, staging and production." } }
@@ -29,9 +30,17 @@ priv fn changed(old: bloodql.connection.Connection, args: std.json.Value) -> blo
     session_of_mind(mut c, args)?
     rule_of_mind(mut c, old, args)?
     if c.port != "" { let n = std.num.parse_u64(c.port) catch { _ => 0u64 }; if n == 0 || n > 65535 { fail No { why: "port is a number up to 65535." } } }
+    if c.kind == .SqlServer || c.server_certificate != "" { if c.problem() is .Some(why) { fail No { why: why.clone() } } }
     if old.is_d1() {
         if !c.is_d1() || c.user != old.user || c.file != old.file { fail No { why: "Use an account ID and a database ID for Cloudflare D1." } }
         if text_of(args, "token") != "" { fail No { why: "Leave the API token out. The person types it in BloodQL." } }
+        if c.problem() is .Some(why) { fail No { why: why.clone() } }
+    } else if old.is_convex() {
+        // The port belongs to the old address.
+        if text_of(args, "host") != "" && text_of(args, "port") == "" { c.port = "" }
+        c.settle_address()
+        if c.user != old.user || c.file != old.file || c.database != old.database || c.account != old.account { fail No { why: "Convex has a Cloud URL, which goes into host, and nothing else that says where it is." } }
+        if text_of(args, "token") != "" || text_of(args, "password") != "" { fail No { why: "Leave the deploy key out. The person types it in BloodQL." } }
         if c.problem() is .Some(why) { fail No { why: why.clone() } }
     } else if c.account != old.account { fail No { why: "Only a Cloudflare D1 connection has an account ID." } }
     if c.is_file() && (c.host != old.host || c.port != old.port || c.user != old.user || c.database != old.database || c.tls != old.tls || c.proxy != old.proxy) { fail No { why: "${old.name} is a SQLite file. It has a file, a name and a label, and ssh when it is on another computer." } }
@@ -82,11 +91,11 @@ fn rule_of_mind(mut c: bloodql.connection.Connection, old: bloodql.connection.Co
         return
     }
     if std.text.contains(with, "…") { fail No { why: "The dots stand for a text that only the person sees. Write a word in braces there, and BloodQL asks them for it." } }
-    for name in bloodql.rules.needed([bloodql.rules.Rule { columns: columns.clone(), with: with.clone() }]) {
+    for name in bloodql.rules.needed([bloodql.rules.Rule { columns: columns.clone(), with: with.clone() }], c.kind) {
         for one in old.values { if one.name == name { fail No { why: "The person already gave a value for {$name}. Use another name, and BloodQL asks them for its value." } } }
     }
     let rule = bloodql.rules.Rule { columns: move columns, with: move with }
-    if bloodql.rules.problem([rule.clone()]) is .Some(why) { fail No { why: why.clone() } }
+    if bloodql.rules.problem([rule.clone()], c.kind) is .Some(why) { fail No { why: why.clone() } }
     if at is .Some(i) { c.rules[i] = move rule } else { c.rules.push(move rule) }
 }
 
@@ -180,7 +189,7 @@ priv fn arrange_columns(mut s: Server, args: std.json.Value) -> str needs { bloo
     for i in 0..has.objects.len() { if found is .None && is_called(has.objects[i].schema, has.objects[i].name, wanted) { found = .Some(i) } }
     let .Some(i) = found else { fail No { why: "There is no table called $wanted. list_tables shows them." } }
     let o = has.objects[i].clone()
-    let done = run(mut s, c, .Read, 20_000, [bloodql.catalog.fields_statement(c.kind, o)])?
+    let done = run(mut s, c, .Read, 20_000, [bloodql.catalog.fields_statement(c.kind, o, false, c.side())])?
     let names: Vec<str> = []
     for f in bloodql.catalog.fields(done.handle, done.rows) { names.push(f.name.clone()) }
     bloodql.db.Engines.free(done.handle)
@@ -190,7 +199,9 @@ priv fn arrange_columns(mut s: Server, args: std.json.Value) -> str needs { bloo
     let k = bloodql.habits.at(mut all, o.schema, o.name)
     let old = all[k].layout.clone()
     let now = placed(old, names, args)?
-    if now != old {
+    let had = all[k].looks.clone()
+    all[k].looks = shown_as(s, had, names, text_of(args, "format"))?
+    if now != old || all[k].looks != had {
         if bloodql.settings.load(s.folder).agents == "never" { fail No { why: "The person does not let agents change settings." } }
         all[k].layout = now.clone()
         bloodql.store.make_folder("${s.folder}/tables")
@@ -200,7 +211,88 @@ priv fn arrange_columns(mut s: Server, args: std.json.Value) -> str needs { bloo
     let seen: Vec<str> = []
     let gone: Vec<str> = []
     for n in 0..order.len() { if n + hidden < order.len() { seen.push(names[order[n]].clone()) } else { gone.push(names[order[n]].clone()) } }
-    "From the left they are ${std.text.join(seen, ", ")}.${if hidden > 0 { " Hidden are ${std.text.join(gone, ", ")}." } else { "" }}${if now.frozen > 0 { " The first ${now.frozen} stay in place." } else { "" }}"
+    "From the left they are ${std.text.join(seen, ", ")}.${if hidden > 0 { " Hidden are ${std.text.join(gone, ", ")}." } else { "" }}${if now.frozen > 0 { " The first ${now.frozen} stay in place." } else { "" }}${looks_told(all[k].looks)}"
+}
+
+priv fn looks_told(looks: [(str, str)]) -> str {
+    if looks.len == 0 { return "" }
+    let out: Vec<str> = []
+    for (name, look) in looks { out.push("$name as $look") }
+    " Shown are ${std.text.join(out, ", ")}."
+}
+
+/// The formats of the columns of a table after what an agent asked for.
+priv fn shown_as(s: Server, had: [(str, str)], names: [str], asked: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { No } {
+    let out: Vec<(str, str)> = []
+    for (name, look) in had { out.push((name.clone(), look.clone())) }
+    for one in std.text.split(asked, ",") {
+        if std.text.trim(one) == "" { continue }
+        let at = std.text.find(one, ":") catch { _ => fail No { why: "format is a column, a colon and its format, such as total_minor: money 2 EUR." } }
+        let name = std.text.trim(one[0..at]).clone()
+        let look = std.text.trim(one[at + 1..one.len()]).clone()
+        let _ = named_columns(names, name)?
+        let rest: Vec<(str, str)> = []
+        for (other, kept) in out { if other != name { rest.push((other.clone(), kept.clone())) } }
+        out = move rest
+        if look == "usual" { continue }
+        let (own, _) = bloodql.formats.load(s.folder)
+        for f in own { if std.text.lower(f.name) == std.text.lower(look) || look == "my ${f.name}" { look = "my ${f.name}"; break } }
+        if !std.text.starts_with(look, "my ") && bloodql.formats.read(look) is .None { fail No { why: "$look is no format. list_formats has all of them." } }
+        if std.text.starts_with(look, "my ") { let there = false; for f in own { if look == "my ${f.name}" { there = true } }; if !there { fail No { why: "Nobody saved a format called ${look[3..look.len()]}." } } }
+        out.push((name, look))
+    }
+    out
+}
+
+priv fn list_formats(s: Server) -> str needs { std.sys.Fs } {
+    let out = "A format changes how the window shows a column. The database keeps what it has, and run_query still gives you what is stored.\n"
+    out.push("uuid is 16 bytes in their order, uuid swapped is what MySQL writes with uuid_to_bin(x, 1), and uuid little is what .NET writes.\n")
+    out.push("money 2 EUR has two digits of cents and the currency EUR, and money 2 column currency takes the word from the column currency of the same row. money 0 has none.\n")
+    out.push("time s, time ms, time us and time ns are counts since 1970, shown in UTC.\n")
+    out.push("size is a number of bytes. place is a shape of MySQL or PostGIS. json opens a text as JSON. stored shows the value as it is.\n")
+    let (good, bad) = bloodql.formats.load(s.folder)
+    if good.len() == 0 { out.push("Nobody saved a format yet.") }
+    for one in good { out.push("\n${one.name}\n${one.file()}") }
+    for (name, why) in bad { out.push("\n$name is not used. $why\n") }
+    out
+}
+
+priv fn save_format(s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    let name = std.text.trim(text_of(args, "name")).clone()
+    if !bloodql.formats.good_name(name) { fail No { why: "Give the format a short name without a slash." } }
+    let now = bloodql.settings.load(s.folder)
+    if now.agents == "never" { fail No { why: "The person does not let agents change settings." } }
+    let path = "${s.folder}/formats/$name.toml"
+    let there = std.sys.Fs.exists(path) catch { _ => true }
+    if text_of(args, "remove") == "yes" {
+        if !there { fail No { why: "Nobody saved a format called $name." } }
+        let r = request(s, args)?
+        r.wants = "take away the format $name"
+        allowed(s, r)?
+        std.sys.Fs.remove(path) catch { _ => fail No { why: "The format could not be taken away." } }
+        return "Taken away. Its columns show what is stored again."
+    }
+    if there && text_of(args, "replace") != "yes" { fail No { why: "There is a format called $name. Pass replace yes to change it." } }
+    let text = ""
+    if text_of(args, "show") != "" { text.push("show = ${toml.format_toml_string(std.text.trim(text_of(args, "show")))}\n") }
+    for key in ["columns", "connections", "engines"] { if text_of(args, key) != "" { text.push("$key = ${toml.format_toml_string(text_of(args, key))}\n") } }
+    if text_of(args, "words") != "" {
+        text.push("[words]\n")
+        for line in std.text.split(text_of(args, "words"), "\n") {
+            if std.text.trim(line) == "" { continue }
+            let at = std.text.find(line, "=") catch { _ => fail No { why: "words has one value on each line, such as 1 = New." } }
+            text.push("${toml.format_toml_string(std.text.trim(line[0..at]))} = ${toml.format_toml_string(std.text.trim(line[at + 1..line.len()]))}\n")
+        }
+    }
+    let own = bloodql.formats.read_own(name, text) catch { e => fail No { why: e.why.clone() } }
+    if now.agents == "ask" {
+        let r = request(s, args)?
+        r.settings = "format $name for ${if own.columns.len() == 0 { "no column yet" } else { std.text.join(own.columns, ", ") }}"
+        allowed(s, r)?
+    }
+    bloodql.store.make_folder("${s.folder}/formats")
+    std.sys.Fs.write_atomic(path, own.file()) catch { _ => fail No { why: "The format could not be saved." } }
+    if own.columns.len() == 0 { "Saved. The person finds it under Show as in the menu of a column, and arrange_columns puts it on one." } else { "Saved. ${std.text.join(own.columns, ", ")} ${if own.columns.len() == 1 { "shows" } else { "show" }} it now." }
 }
 
 /// Whether a text can stand between brackets without getting out of them.
@@ -243,7 +335,8 @@ priv fn keep_filter(mut s: Server, args: std.json.Value) -> str needs { bloodql.
         if is_there { return "It is kept already." }
         if !one_condition(filter, c.kind) { fail No { why: "A filter is one condition, such as total > 100." } }
         // The end of a line ends a note somebody wrote behind the condition.
-        let done = run(mut s, c, .Read, 20_000, [bloodql.db.Statement.of("select 1 from ${o.path(c.kind)} where ($filter\n) limit 0")])?
+        let none = if c.kind == .SqlServer { "select top (0) 1 from ${o.path(c.kind)} where ($filter\n)" } else { "select 1 from ${o.path(c.kind)} where ($filter\n) limit 0" }
+        let done = run(mut s, c, .Read, 20_000, [bloodql.db.Statement.of(none)])?
         bloodql.db.Engines.free(done.handle)
         all[k].filters.push(filter.clone())
         "Kept. The person finds it in the menu of the filter of $wanted."
@@ -321,7 +414,7 @@ priv fn diagram_for(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     let form = text_of(args, "format")
     let known: Vec<str> = ["", "mermaid", "dbml", "svg", "png", "pdf"]
     if !std.Vec.contains(known, form) { fail No { why: "format is one of mermaid, dbml, svg, png and pdf." } }
-    let d = asked_part(drawing(mut s, c)?, text_of(args, "tables"), columns_wanted(args)?)?
+    let d = asked_part(drawing(mut s, c, true)?, text_of(args, "tables"), columns_wanted(args)?)?
     if d.nodes.len() == 0 { fail No { why: "This database has no tables." } }
     let (groups, remarks) = bloodql.diagram.read_remarks(std.sys.Fs.read_text(bloodql.marked_file(s.folder, c.id)) catch { _ => "" })
     d.groups = move groups
@@ -367,7 +460,7 @@ priv fn mark_diagram(mut s: Server, args: std.json.Value) -> str needs { bloodql
         groups = move left
         remarks = move kept
     } else if group != "" {
-        let d = asked_part(drawing(mut s, c)?, text_of(args, "tables"), .Names)?
+        let d = asked_part(drawing(mut s, c, true)?, text_of(args, "tables"), .Names)?
         if std.text.trim(text_of(args, "tables")) == "" { fail No { why: "Name the tables of the group in tables." } }
         let keys: Vec<str> = []
         for n in d.nodes { keys.push(bloodql.diagram.node_key(n)) }
@@ -386,7 +479,7 @@ priv fn mark_diagram(mut s: Server, args: std.json.Value) -> str needs { bloodql
     } else {
         let wanted = std.text.trim(text_of(args, "table")).clone()
         if wanted == "" { fail No { why: "Name the table of the note in table." } }
-        let d = asked_part(drawing(mut s, c)?, wanted, .Names)?
+        let d = asked_part(drawing(mut s, c, true)?, wanted, .Names)?
         said = "The note is on ${d.nodes[0].name}."
         remarks.push(bloodql.diagram.Remark { text: note.clone(), tint, at: bloodql.diagram.node_key(d.nodes[0]), low: true, dy: 16.0, fresh: true })
     }
@@ -408,7 +501,7 @@ priv fn settle_link(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     let c = readable(s, args)?
     let answer = text_of(args, "keep")
     if answer != "true" && answer != "false" { fail No { why: "keep is true or false." } }
-    let d = drawing(mut s, c)?
+    let d = drawing(mut s, c, true)?
     let (from, field) = column_called(d, text_of(args, "from"))?
     let (to, target) = column_called(d, text_of(args, "to"))?
     for l in d.links { if l.sure == .Key && l.from == from && l.field == field && l.to == to && l.target == target { fail No { why: "The database has a foreign key for that already." } } }
@@ -426,7 +519,7 @@ priv fn plan_schema(mut s: Server, args: std.json.Value) -> str needs { bloodql.
     let form = text_of(args, "format")
     let known: Vec<str> = ["", "sql", "mermaid", "dbml", "svg", "png", "pdf"]
     if !std.Vec.contains(known, form) { fail No { why: "format is one of sql, dbml, mermaid, svg, png and pdf." } }
-    let engine: Option<bloodql.db.Kind> = match text_of(args, "engine") { "" => .None, "postgres" => .Some(.Postgres), "mysql" => .Some(.MySql), "sqlite" => .Some(.Sqlite), "clickhouse" => .Some(.ClickHouse), _ => fail No { why: "engine is one of postgres, mysql, sqlite and clickhouse." } }
+    let engine: Option<bloodql.db.Kind> = match text_of(args, "engine") { "" => .None, "postgres" => .Some(.Postgres), "mysql" => .Some(.MySql), "sqlite" => .Some(.Sqlite), "clickhouse" => .Some(.ClickHouse), "sqlserver" | "mssql" => .Some(.SqlServer), _ => fail No { why: "engine is one of postgres, mysql, sqlite, clickhouse and sqlserver." } }
     let code = text_of(args, "code")
     let file = text_of(args, "file")
     if (code == "") == (file == "") { fail No { why: "Give either code or file." } }

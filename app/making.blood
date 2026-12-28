@@ -19,6 +19,8 @@ pub struct Making {
     pub columns: Vec<NewColumn> = []
     pub problem: str = ""
     pub ticket: u64 = 0
+    /// Its columns come from what is put into it, so it only gets a name.
+    pub bare: bool = false
 }
 
 pub enum MakeDo { Open, OpenIn(u64), Name(str), Schema(u64), Column(u64, Part, str), Kind(u64, u64), Default(u64, u64), Key(u64), Must(u64), Drop(u64), Below(u64), Focus(u64), FocusName, Step { row: u64, part: Part, back: bool }, At(u64, Part), Query, Go }
@@ -34,6 +36,7 @@ fn make_defaults(kind: bloodql.db.Kind) -> Vec<str> {
         .MySql => ["", NEXT, "current_timestamp", "0", "true", "false", "''", "(uuid())"]
         .Sqlite => ["", NEXT, "current_timestamp", "current_date", "0", "''"]
         .ClickHouse => ["", "now()", "today()", "0", "true", "false", "''", "generateUUIDv4()"]
+        .SqlServer => ["", NEXT, "current_timestamp", "sysutcdatetime()", "0", "1", "N''", "newid()"]
         _ => ["", NEXT, "now()", "current_date", "0", "true", "false", "''", "gen_random_uuid()", "'{}'"]
     }
 }
@@ -46,9 +49,9 @@ fn likely_kind(kind: bloodql.db.Kind, name: str) -> str {
     let all = bloodql.intake.types(kind)
     if n == "" { return "" }
     if n == "id" || std.text.ends_with(n, "_id") || std.text.ends_with(n, "count") { return first_of(all, ["bigint", "UInt64", "integer"]) }
-    if std.text.ends_with(n, "_at") { return first_of(all, ["timestamptz", "datetime(6)", "DateTime64(6)", "datetime"]) }
+    if std.text.ends_with(n, "_at") { return first_of(all, ["timestamptz", "datetime(6)", "DateTime64(6)", "datetime2", "datetime2(7)", "datetime"]) }
     if std.text.ends_with(n, "date") || std.text.ends_with(n, "_on") || n == "birthday" { return first_of(all, ["date", "Date32"]) }
-    if std.text.starts_with(n, "is_") || std.text.starts_with(n, "has_") { return first_of(all, ["boolean", "Bool"]) }
+    if std.text.starts_with(n, "is_") || std.text.starts_with(n, "has_") { return first_of(all, ["boolean", "Bool", "bit"]) }
     for one in ["price", "total", "amount", "cost"] { if std.text.ends_with(n, one) { return first_of(all, ["numeric", "decimal(18, 2)", "Decimal(18, 2)"]) } }
     all[0].clone()
 }
@@ -69,11 +72,13 @@ priv fn real_columns(m: Making) -> Vec<NewColumn> {
 
 fn make_path(kind: bloodql.db.Kind, m: Making) -> str {
     let name = bloodql.catalog.name_in(kind, std.text.trim(m.name))
+    if kind == .SqlServer { return "${bloodql.catalog.name_in(kind, bloodql.catalog.sqlserver_schema(m.schema))}.$name" }
     if m.schema == "" { name } else { "${bloodql.catalog.name_in(kind, m.schema)}.$name" }
 }
 
 /// The statement for the table as it is described now.
 fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
+    if m.bare { return "create table ${if std.text.trim(m.name) == "" { "…" } else { make_path(kind, m) }}" }
     let all = real_columns(m)
     let keys: Vec<str> = []
     for c in all { if c.key { keys.push(bloodql.catalog.name_in(kind, std.text.trim(c.name))) } }
@@ -92,6 +97,12 @@ fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
         }
         // Only this very type counts by itself in SQLite.
         if type_of != "" { out.push(" ${if kind == .Sqlite && counts && alone { "integer" } else { type_of }}") }
+        if kind == .SqlServer {
+            if counts { out.push(" identity(1,1)") } else if start != "" { out.push(" default $start") }
+            out.push(if c.must || c.key { " not null" } else { " null" })
+            if alone { out.push(" primary key") }
+            continue
+        }
         if counts && kind == .Postgres { out.push(" generated always as identity") }
         if (c.must || c.key && kind == .Sqlite) && !alone { out.push(" not null") }
         if counts && kind == .MySql { out.push(" auto_increment") }
@@ -109,16 +120,18 @@ fn make_wrong(kind: bloodql.db.Kind, m: Making, has: bloodql.catalog.Contents) -
     let name = std.text.trim(m.name).clone()
     if name == "" { return "The table needs a name." }
     for o in has.objects { if o.schema == m.schema && o.form != .Other && (o.name == name || kind == .Sqlite && std.text.lower(o.name) == std.text.lower(name)) { return "There is already a ${o.kind} called $name." } }
+    if m.bare { return if name.byte(0) == '_' { "Names that begin with _ belong to Convex." } else { "" } }
     let all = real_columns(m)
     if all.len() == 0 { return "The table needs a column." }
     let names: Vec<str> = []
     let keys = 0u64
+    let identity = false
     for c in all { if c.key { keys += 1 } }
     for i in 0..all.len() {
         let c: view NewColumn = all[i]
         let n = std.text.trim(c.name).clone()
         if n == "" { return "Column ${i + 1} needs a name." }
-        let low = if kind == .Postgres || kind == .ClickHouse { n.clone() } else { std.text.lower(n).clone() }
+        let low = if kind == .Postgres || kind == .ClickHouse || kind == .SqlServer { n.clone() } else { std.text.lower(n).clone() }
         if std.Vec.contains(names, low) { return "Two columns are called $n." }
         names.push(low)
         if kind != .Sqlite && std.text.trim(c.kind) == "" { return "$n needs a type." }
@@ -127,6 +140,10 @@ fn make_wrong(kind: bloodql.db.Kind, m: Making, has: bloodql.catalog.Contents) -
         if start == NEXT {
             if kind == .ClickHouse { return "ClickHouse does not count rows by itself, so $n needs another default." }
             if kind == .Sqlite && !(c.key && keys == 1) { return "SQLite only counts the key of a table, and only when it is one column." }
+            if kind == .SqlServer {
+                if identity { return "SQL Server allows one identity column per table." }
+                identity = true
+            }
         } else if start != "" && !bloodql.changes.whole(start) { return "The default of $n is not finished. Text needs quotes around it." }
     }
     ""
@@ -138,9 +155,11 @@ fn make_open(mut s: State, schema: str) {
     let id = connection_id(s)
     let kept = match s.making_kept { .Some(m) => m.connection == id, .None => false }
     let m = if kept { s.making_kept.clone() ?? fresh_making(kind_of(s), id, schema) } else { fresh_making(kind_of(s), id, schema) }
+    m.bare = lacks(s, .Shape) is .Some(_)
     m.ticket = 0
     m.problem = ""
     if schema != "" || !kept { m.schema = schema.clone() }
+    if kind_of(s) == .SqlServer { m.schema = bloodql.catalog.sqlserver_schema(m.schema) }
     s.making = .Some(move m)
 }
 
@@ -311,28 +330,32 @@ fn make_sheet(s: State, m: Making, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
     let default_w = if wide < 700.0 { 130.0f32 } else { 190.0 }
     v.stack("make-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing); v.pointer_only() }
     v.col("make-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
-        v.col("make", ui.Box { w: fixed(wide), h: fixed(tall), style: panel }) { mut v =>
+        v.col("make", ui.Box { w: fixed(if m.bare { std.num.min<f32>(520.0, wide) } else { wide }), h: if m.bare { .Hug } else { fixed(tall) }, style: panel }) { mut v =>
             dialog(mut v)
             v.row("title", ui.Box { h: fixed(66.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
                 v.text("text", "New table", title)
                 v.row("name", ui.Box { h: fixed(34.0), align: .Center, style: box }) { mut v =>
                     v.field("text", "Name", m.name, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .Make(.Name(move text)) }
-                    v.on_key(.Enter, ui.Mods {}, .Make(.Focus(m.columns.len() - 1)))
-                    v.on_key(.Tab, ui.Mods {}, .Make(.Focus(0)))
+                    // Where the documents make the columns, the name is all there is to type.
+                    if m.bare { v.on_key(.Enter, ui.Mods {}, .Make(.Go)) } else {
+                        v.on_key(.Enter, ui.Mods {}, .Make(.Focus(m.columns.len() - 1)))
+                        v.on_key(.Tab, ui.Mods {}, .Make(.Focus(0)))
+                    }
                     v.on_key(.Enter, ui.Mods { cmd: true }, .Make(.Go))
                 }
                 if s.has.schemas.len() > 0 { chooser(mut v, t, "schema", "in", bloodql.grid.start(m.schema, 24), .MakeSchema) }
             }
             rule(mut v, "title-line", t.line)
-            v.row("head", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+            if m.bare { v.col("about", ui.Box { h: .Hug, pad: ui.Insets.xy(22.0, 18.0) }) { mut v => v.text_box("text", "The columns are whatever its documents have. To fix them, describe the table in convex/schema.ts of your project.", .Fill, .Hug, mid) } }
+            if !m.bare { v.row("head", ui.Box { h: fixed(32.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 0.0 } }) { mut v =>
                 v.text_box("name", "Column", .Fill, .Hug, dim)
                 v.text_box("type", "Type", fixed(kind_w), .Hug, dim)
                 v.text_box("default", "Default", fixed(default_w), .Hug, dim)
                 v.text_box("must", "Required", fixed(58.0), .Hug, dim)
                 v.text_box("key", "Key", fixed(30.0), .Hug, dim)
                 v.spacer("drop", fixed(26.0), fixed(1.0))
-            }
-            v.scroll("columns", ui.Box { h: .Fill, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 8.0 } }) { mut v =>
+            } }
+            if !m.bare { v.scroll("columns", ui.Box { h: .Fill, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 8.0 } }) { mut v =>
                 for i in 0..m.columns.len() {
                     let c: view NewColumn = m.columns[i]
                     let blank = i + 1 == m.columns.len()
@@ -351,8 +374,8 @@ fn make_sheet(s: State, m: Making, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                         }
                     }
                 }
-            }
-            v.col("sql", ui.Box { h: fixed(sql_h), pad: ui.Insets { left: 22.0, top: 6.0, right: 22.0, bottom: 0.0 } }) { mut v =>
+            } }
+            v.col("sql", ui.Box { h: fixed(if m.bare { 48.0 } else { sql_h }), pad: ui.Insets { left: 22.0, top: 6.0, right: 22.0, bottom: 0.0 } }) { mut v =>
                 v.scroll("block", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 10.0), style: block }) { mut v =>
                     let lines = std.text.split(make_sql(kind, m), "\n")
                     for i in 0..lines.len() { v.row_at("line", i, ui.Box { h: .Hug }) { mut v => v.text_box("text", lines[i], .Fill, .Hug, code) } }

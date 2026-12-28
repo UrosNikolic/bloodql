@@ -87,3 +87,40 @@ test "EXPLAIN-17 a plan names the settings that shaped it" {
     let all = findings(.Postgres, p, "select 1")
     assert all.len() == 1 && all[0].title == "Postgres is told to avoid whole tables" && all[0].sql == "set enable_seqscan = on" && all[0].whole
 }
+
+test "EXPLAIN-19 a plan of SQL Server keeps what the server says about it" {
+    let head = "<ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple StatementText=\"a > b\"><QueryPlan CompileTime=\"3\">"
+    let missing = "<MissingIndexes><MissingIndexGroup Impact=\"91.5\"><MissingIndex Database=\"[s]\" Schema=\"[Sales]\" Table=\"[Order Lines]\"><ColumnGroup Usage=\"EQUALITY\"><Column Name=\"[shop]\" ColumnId=\"2\"/></ColumnGroup><ColumnGroup Usage=\"INEQUALITY\"><Column Name=\"[on day]\" ColumnId=\"3\"/></ColumnGroup><ColumnGroup Usage=\"INCLUDE\"><Column Name=\"[total]\" ColumnId=\"4\"/></ColumnGroup></MissingIndex></MissingIndexGroup></MissingIndexes>"
+    let counters = "<RunTimeInformation><RunTimeCountersPerThread Thread=\"2\" ActualRows=\"40\" ActualRowsRead=\"30000\" ActualElapsedms=\"70\" ActualExecutions=\"1\" ActualLogicalReads=\"100\"/><RunTimeCountersPerThread Thread=\"1\" ActualRows=\"60\" ActualRowsRead=\"30000\" ActualElapsedms=\"80\" ActualExecutions=\"1\" ActualLogicalReads=\"28\"/></RunTimeInformation>"
+    let scan = "<RelOp PhysicalOp=\"Clustered Index Scan\" LogicalOp=\"Clustered Index Scan\" EstimateRows=\"100\" EstimatedTotalSubtreeCost=\"2.5\" Parallel=\"1\">$counters<IndexScan><Object Schema=\"[Sales]\" Table=\"[Order Lines]\" Alias=\"[o]\" Index=\"[PK_o]\"/><Predicate><ScalarOperator ScalarString=\"CONVERT_IMPLICIT(nvarchar(20),[s].[Sales].[Order Lines].[code] as [o].[code],0)&gt;=N&apos;a&lt;[b]&apos; AND [s].[Sales].[Order Lines].[shop] as [o].[shop]=[@1]\"><Compare/></ScalarOperator></Predicate></IndexScan></RelOp>"
+    let sort = "<RelOp PhysicalOp=\"Sort\" LogicalOp=\"TopN Sort\" EstimateRows=\"5\" EstimatedTotalSubtreeCost=\"3\" Parallel=\"0\"><RunTimeInformation><RunTimeCountersPerThread Thread=\"0\" ActualRows=\"5\" ActualElapsedms=\"100\" ActualExecutions=\"1\"/></RunTimeInformation><Warnings><SpillToTempDb SpillLevel=\"1\"/><SortSpillDetails WritesToTempDb=\"128\"/></Warnings><TopSort Rows=\"5\"><OrderBy><OrderByColumn Ascending=\"0\"><ColumnReference Table=\"[Order Lines]\" Alias=\"[o]\" Column=\"total\"/></OrderByColumn><OrderByColumn Ascending=\"1\"><ColumnReference Table=\"[Order Lines]\" Alias=\"[o]\" Column=\"id\"/></OrderByColumn></OrderBy>$scan</TopSort></RelOp>"
+    let text = "$head<Warnings><PlanAffectingConvert ConvertIssue=\"Seek Plan\" Expression=\"CONVERT_IMPLICIT(nvarchar(20),[o].[code],0)&gt;=N&apos;a&apos;\"/></Warnings>$missing<WaitStats><Wait WaitType=\"IO_COMPLETION\" WaitTimeMs=\"12\"/></WaitStats><QueryTimeStats ElapsedTime=\"101\" CpuTime=\"90\"/>$sort</QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"
+    let p = read(.SqlServer, ["Microsoft SQL Server 2005 XML Showplan"], [[.Some(text.clone())]])?
+    assert "${drawn(p)}" == "Top N Sort\n  Clustered Index Scan [Order Lines o using PK_o]\n"
+    assert p.total == .Some(101.0) && p.planning == .Some(3.0) && p.measured && p.slowest == .Some(1)
+    assert "${note(p.steps[1], "filter")}" == "o.code >= N'a<[b]' AND o.shop = @1"
+    assert "${note(p.steps[0], "sorted by")}" == "o.total desc, o.id"
+    assert p.steps[1].rows == .Some(100.0) && p.steps[1].ms == .Some(80.0) && note(p.steps[1], "rows read") == "60,000" && note(p.steps[1], "workers") == "2" && note(p.steps[1], "read from memory") == "1,024 kB"
+    assert "${note(p.steps[0], "waited for")}" == "IO_COMPLETION 12 ms"
+    let all = findings(.SqlServer, p, "select top (5) * from Sales.[Order Lines] o where shop = 3 and code >= N'a' order by total desc, id")
+    let said = ""
+    for f in all { said.push("${f.title} | ${f.sql}\n") }
+    assert std.text.contains(said, "create index order_lines_shop_on_day on Sales.[Order Lines] (shop, [on day]) include (total)")
+    assert std.text.contains(said, "Top N Sort did not fit in memory") && std.text.contains(said, "A value has another type than its column")
+    // Half of it, or none, is no plan and no crash.
+    for n in 0..60 { let _ = (try read(.SqlServer, ["XML"], [[.Some(text[0..text.len() * n / 60].clone())]])).ok() }
+}
+
+test "CONVEX-40 a plan of Convex speaks of documents and of convex/schema.ts" {
+    let rows: Vec<Vec<Option<str>>> = [[.Some("4"), .Some("0"), .Some("0"), .Some("SCAN o")], [.Some("9"), .Some("0"), .Some("0"), .Some("SEARCH c USING PRIMARY KEY (_id=?)")]]
+    let p = read(.Sqlite, ["id", "parent", "notused", "detail"], rows)?
+    let sql = "select * from orders o join customers c on c._id = o.customer where o.rating = 5 and o.city = 'Oslo'"
+    let tips = findings(.Sqlite, p, sql, true)
+    assert tips.len() == 1 && tips[0].title == "Reads every document of orders" && std.text.contains(tips[0].help, "convex/schema.ts")
+    assert std.text.starts_with(tips[0].sql, ".index(\"by_") && !std.text.contains(tips[0].sql, "create")
+    assert schema_index(["city", "rating"]) == ".index(\"by_city_and_rating\", [\"city\", \"rating\"])"
+    // The same plan of an SQLite file keeps its statement.
+    assert std.text.starts_with(findings(.Sqlite, p, sql)[0].sql, "create index")
+    // A field that is worked on first has no index there, and neither does what is only read in an order.
+    assert findings(.Sqlite, p, "select * from orders o where lower(o.city) = 'oslo'", true).len() == 0
+}

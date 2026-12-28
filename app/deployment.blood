@@ -1,0 +1,522 @@
+/// What a Convex deployment says about itself. Reads what the engine lists and says it in words, without a window.
+namespace bloodql.deployment
+
+/// One time that a function ran.
+@derive(Eq)
+pub struct Run {
+    pub at: i64 = 0
+    pub ended: f64 = 0.0
+    pub name: str = ""
+    pub kind: str = ""
+    pub caller: str = ""
+    pub result: str = ""
+    pub took: Option<f64> = .None
+    pub cached: bool = false
+    pub lines: str = ""
+    pub error: str = ""
+    pub read: u64 = 0
+    pub written: u64 = 0
+    pub read_bytes: u64 = 0
+    pub written_bytes: u64 = 0
+    pub returned: Option<u64> = .None
+    pub again: bool = false
+    pub request: str = ""
+    pub id: str = ""
+}
+
+/// How many runs the page keeps. Convex itself forgets old ones sooner.
+pub const MOST_RUNS: u64 = 5000
+
+/// The runs that ended after the last one that is known, with a moment to spare. Those that are known are left out later.
+pub fn ask_runs(after: f64) -> str {
+    "select at, ended, function, type, caller, result, took, cached, lines, error, read_documents, written_documents, read_bytes, written_bytes, returned_bytes, retried, request, run from _convex_logs where ended >= ${(after - 2000.0).to_i64()} order by ended desc limit $MOST_RUNS"
+}
+
+pub fn text_at(row: [Option<str>], i: u64) -> str { if i < row.len { row[i].clone() ?? "" } else { "" } }
+
+fn decimal(text: str) -> Option<f64> { (try std.num.parse_f64(text)).ok() }
+
+fn whole(text: str) -> u64 { match decimal(text) { .Some(n) => if n > 0.0 { n.to_u64() } else { 0u64 }, .None => 0u64 } }
+
+fn moment(text: str) -> i64 { match decimal(text) { .Some(n) => n.to_i64(), .None => 0 } }
+
+pub fn read_run(row: [Option<str>]) -> Run {
+    Run {
+        at: moment(text_at(row, 0)), ended: decimal(text_at(row, 1)) ?? 0.0, name: text_at(row, 2), kind: text_at(row, 3), caller: text_at(row, 4), result: text_at(row, 5), took: decimal(text_at(row, 6)), cached: text_at(row, 7) == "1",
+        lines: text_at(row, 8), error: text_at(row, 9), read: whole(text_at(row, 10)), written: whole(text_at(row, 11)), read_bytes: whole(text_at(row, 12)), written_bytes: whole(text_at(row, 13)),
+        returned: if text_at(row, 14) == "" { .None } else { .Some(whole(text_at(row, 14))) }, again: text_at(row, 15) == "1", request: text_at(row, 16), id: text_at(row, 17)
+    }
+}
+
+/// Puts what is new before what was known, newest first, and says how many came. One that still ran is replaced by how
+/// it ended.
+pub fn join_runs(old: [Run], fresh: [Run]) -> (Vec<Run>, u64) {
+    let out: Vec<Run> = []
+    let came = 0u64
+    // Only the newest ones that are known can come again.
+    for one in fresh {
+        let known = false
+        for before in old { if before.ended + 4000.0 < one.ended { break }; if before.id == one.id && before.result == one.result { known = true; break } }
+        if !known { out.push(one.clone()); came += 1 }
+    }
+    for before in old {
+        if out.len() >= MOST_RUNS { break }
+        if before.result == "running" { let over = false; for one in fresh { if one.id == before.id && one.result != "running" { over = true; break } }; if over { continue } }
+        out.push(before.clone())
+    }
+    (out, came)
+}
+
+/// The first thing a run said, which is its error when it has one.
+pub fn first_words(r: Run) -> str {
+    let all = if r.error != "" { r.error.clone() } else { r.lines.clone() }
+    let first = std.text.split(all, "\n")[0].clone()
+    // What every line begins with says nothing in a list.
+    for start in ["Uncaught ", "[LOG] "] { if std.text.starts_with(first, start) { first = first[start.len()..first.len()].clone() } }
+    first
+}
+
+/// Which runs show. Several words all have to be there somewhere.
+pub fn found_runs(all: [Run], words: str, failed: bool, request: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wanted: Vec<str> = []
+    for w in std.text.split(std.text.lower(words), " ") { if w != "" { wanted.push(w.clone()) } }
+    for i in 0..all.len {
+        let r: view Run = all[i]
+        if failed && r.error == "" { continue }
+        if request != "" && r.request != request { continue }
+        let fits = true
+        if wanted.len() > 0 {
+            let text = std.text.lower("${r.name} ${r.kind} ${r.caller} ${r.result} ${r.request} ${r.error} ${r.lines}")
+            for w in wanted { if !std.text.contains(text, w) { fits = false; break } }
+        }
+        if fits { out.push(i) }
+    }
+    out
+}
+
+/// Who asked, in a few words.
+pub fn caller_words(caller: str) -> str {
+    match caller {
+        "web" => "A request over HTTP"
+        "web address" => "An HTTP action"
+        "app" => "An app that listens"
+        "cron" => "A cron job"
+        "schedule" => "It was scheduled"
+        "dashboard" => "A one-off query"
+        "action" => "An action"
+        "" => "Unknown"
+        _ => caller.clone()
+    }
+}
+
+// ---- health
+
+/// Numbers of the last hour, one for each minute, for one thing.
+pub struct Series { pub name: str, pub values: Vec<Option<f64>> = [] }
+
+/// One chart. `times` belong to the values of all of its lines.
+pub struct Chart { pub measure: str, pub title: str, pub unit: str = "", pub times: Vec<i64> = [], pub lines: Vec<Series> = [], pub said: str = "" }
+
+pub const HEALTH: str = "select measure, name, at, value from _convex_health order by rowid"
+
+/// The same for one function, with how long it took.
+pub fn health_of(function: str) -> str { "select measure, name, at, value from _convex_health where name = '${std.text.replace(function, "'", "''")}' order by rowid" }
+
+/// Lines in one chart. More of them cannot be told apart.
+pub const MOST_LINES: u64 = 6
+
+/// The charts of one function. The run time has a line for the usual run, and two for the slow ones.
+pub fn read_function(rows: [Vec<Option<str>>]) -> Vec<Chart> {
+    let out: Vec<Chart> = [
+        Chart { measure: "calls", title: "Calls", unit: "a minute" },
+        Chart { measure: "errors", title: "Errors", unit: "a minute" },
+        Chart { measure: "took", title: "Run time", unit: "ms" },
+        Chart { measure: "cached", title: "Answered from the cache", unit: "%" },
+    ]
+    // Convex says 0 for a minute without any run, and that is not a quick one.
+    let idle: Vec<bool> = []
+    for row in rows { if text_at(row, 0) == "calls" { idle.push((decimal(text_at(row, 3)) ?? 0.0) == 0.0) } }
+    let (was, minute) = ("", 0u64)
+    for row in rows {
+        let measure = text_at(row, 0)
+        if measure == was { minute += 1 } else { minute = 0 }
+        was = measure.clone()
+        let part = if std.text.starts_with(measure, "took") { "p${measure[4..measure.len()]}" } else { "" }
+        let of: str = if part == "" { measure.clone() } else { "took" }
+        for k in 0..out.len() {
+            if out[k].measure != of { continue }
+            let n = out[k].lines.len()
+            if n == 0 || out[k].lines[n - 1].name != part { out[k].lines.push(Series { name: part.clone() }); n += 1 }
+            if n == 1 { out[k].times.push(moment(text_at(row, 2))) }
+            let quiet = (of == "took" || of == "cached") && minute < idle.len() && idle[minute]
+            out[k].lines[n - 1].values.push(if quiet { .None } else { decimal(text_at(row, 3)) })
+            break
+        }
+    }
+    for k in 0..out.len() { let said = chart_words(out[k]); out[k].said = move said }
+    // Only a query has a cache.
+    if out[3].lines.len() == 0 { let _ = out.pop() catch { _ => return out } }
+    out
+}
+
+pub fn read_charts(rows: [Vec<Option<str>>]) -> Vec<Chart> {
+    let out: Vec<Chart> = [
+        Chart { measure: "calls", title: "Function calls", unit: "a minute" },
+        Chart { measure: "failed", title: "Failures", unit: "%" },
+        Chart { measure: "cached", title: "Answered from the cache", unit: "%" },
+        Chart { measure: "running", title: "Running at once" },
+        Chart { measure: "listeners", title: "Queries that apps listen to" },
+        Chart { measure: "reruns", title: "Queries that ran again after a change", unit: "a minute" },
+        Chart { measure: "delay", title: "Delay of scheduled functions", unit: "s" },
+    ]
+    for row in rows {
+        let measure = text_at(row, 0)
+        for k in 0..out.len() {
+            if out[k].measure != measure { continue }
+            let name = text_at(row, 1)
+            let n = out[k].lines.len()
+            if n == 0 || out[k].lines[n - 1].name != name { out[k].lines.push(Series { name: move name }); n += 1 }
+            if n == 1 { out[k].times.push(moment(text_at(row, 2))) }
+            out[k].lines[n - 1].values.push(decimal(text_at(row, 3)))
+            break
+        }
+    }
+    for k in 0..out.len() {
+        let said = chart_words(out[k])
+        out[k].said = move said
+        let best = strongest(out[k].lines)
+        out[k].lines = move best
+    }
+    out
+}
+
+fn sum(one: Series) -> f64 { let all = 0.0; for x in one.values { all += x ?? 0.0 }; all }
+
+/// The lines with the most to say, and none that is nothing but zeros beside others.
+fn strongest(all: [Series]) -> Vec<Series> {
+    let order: Vec<u64> = []
+    for i in 0..all.len { order.push(i) }
+    std.sort.sort_by_key(mut order) { i => -sum(all[i]) }
+    let out: Vec<Series> = []
+    for i in order {
+        if out.len() >= MOST_LINES { break }
+        if out.len() > 0 && sum(all[i]) == 0.0 { break }
+        out.push(Series { name: all[i].name.clone(), values: all[i].values.clone() })
+    }
+    out
+}
+
+/// One number that says it all, for the line above the chart.
+fn chart_words(c: Chart) -> str {
+    let (total, seen, most, last) = (0.0f64, 0u64, 0.0f64, 0.0f64)
+    for one in c.lines { for x in one.values { if x is .Some(n) { total += n; seen += 1; most = std.f64.max(most, n) } } }
+    for one in c.lines { let k = one.values.len(); while k > 0 { k -= 1; if one.values[k] is .Some(n) { last += n; break } } }
+    match c.measure {
+        "calls" => "${bloodql.data.grouped((total + 0.5).to_u64())} in the last hour"
+        "reruns" => if total < 0.5 { "none" } else { "${bloodql.data.grouped((total + 0.5).to_u64())} in the last hour" }
+        "errors" => if total < 0.5 { "none" } else { "${bloodql.data.grouped((total + 0.5).to_u64())} in the last hour" }
+        "took" => if seen == 0 { "" } else { "up to ${bloodql.board.digits(most, 0)} ms" }
+        "cached" => ""
+        "failed" => if seen == 0 { "" } else if most < 0.05 { "none" } else { "up to ${bloodql.board.digits(most, 1)}%" }
+        "listeners" => "${bloodql.data.grouped(last.to_u64())} now"
+        "running" => "at most ${bloodql.data.grouped(most.to_u64())}"
+        "delay" => if most < 1.0 { "none" } else { "up to ${bloodql.board.digits(most, 0)} s" }
+        _ => ""
+    }
+}
+
+/// Whether anything happened at all in it.
+pub fn is_flat(c: Chart) -> bool { for one in c.lines { if sum(one) != 0.0 { return false } }; true }
+
+// ---- what runs later
+
+/// One time that a cron job ran.
+@derive(Eq)
+pub struct Past { pub at: i64 = 0, pub state: str = "", pub took: Option<f64> = .None, pub error: str = "" }
+
+@derive(Eq)
+pub struct Later {
+    pub id: str = ""
+    pub name: str = ""
+    /// Said in words for a cron job, and empty for a function that was scheduled once.
+    pub every: str = ""
+    pub args: str = ""
+    pub at: i64 = 0
+    pub over: i64 = 0
+    pub state: str = ""
+    pub error: str = ""
+    pub cron: bool = false
+    pub calls: str = ""
+    /// The component that scheduled it, or nothing for the app itself.
+    pub component: str = ""
+    pub runs: Vec<Past> = []
+}
+
+/// Its last runs come along in one text, a line for each and a tab between what is known of it.
+pub const CRONS: str = "select name, schedule, function, args, next_run, last_run, last_result, last_error, state, (select group_concat(line, char(10)) from (select r.at || char(9) || r.result || char(9) || coalesce(r.took, '') || char(9) || coalesce(replace(replace(substr(r.error, 1, 200), char(10), ' '), char(9), ' '), '') as line from _convex_cron_runs r where r.cron = c.name and r.component = c.component order by r.at desc)) from _convex_crons c order by next_run"
+/// What waits inside components, which `_scheduled_functions` does not have.
+pub const WAITING: str = "select id, function, args, at, null, state, null, component from _convex_waiting where component <> '' order by at"
+pub const PLANNED: str = "select _id, name, json(args), scheduledTime, completedTime, state ->> 'kind', state ->> 'error' from _scheduled_functions order by scheduledTime desc limit 1000"
+
+/// `every day at 07:30 UTC` begins large, and a rule of cron is said in words where there are some.
+fn every_words(text: str) -> str {
+    let said = bloodql.when.said(text)
+    if said != text { return "$said UTC" }
+    if text == "" { "" } else { "${std.text.upper(text[0..1])}${text[1..text.len()]}" }
+}
+
+pub fn read_cron(row: [Option<str>]) -> Later {
+    Later { id: "cron ${text_at(row, 0)}", name: text_at(row, 0), every: every_words(text_at(row, 1)), calls: text_at(row, 2), args: one_argument(text_at(row, 3)), at: moment(text_at(row, 4)), over: moment(text_at(row, 5)), state: text_at(row, 6), error: text_at(row, 7), cron: true, runs: read_past(text_at(row, 9)) }
+}
+
+/// Convex keeps the arguments as a list with one object in it.
+fn one_argument(text: str) -> str { if text == "{}" { "" } else if std.text.starts_with(text, "[") && std.text.ends_with(text, "]") { let inner = text[1..text.len() - 1].clone(); if inner == "{}" { "" } else { inner } } else { text.clone() } }
+
+pub fn read_planned(row: [Option<str>]) -> Later {
+    let name = std.text.replace(text_at(row, 1), ".js:", ":").clone()
+    Later { id: text_at(row, 0), calls: name.clone(), name: move name, args: one_argument(text_at(row, 2)), at: moment(text_at(row, 3)), over: moment(text_at(row, 4)), state: text_at(row, 5), error: text_at(row, 6), component: text_at(row, 7) }
+}
+
+fn read_past(text: str) -> Vec<Past> {
+    let out: Vec<Past> = []
+    for line in std.text.split(text, "\n") {
+        let parts = std.text.split(line, "\t")
+        if parts.len() < 4 { continue }
+        out.push(Past { at: moment(parts[0]), state: parts[1].clone(), took: decimal(parts[2]), error: parts[3].clone() })
+    }
+    out
+}
+
+/// How it stands with one that was scheduled.
+pub fn state_words(state: str) -> str {
+    match state { "pending" => "Waits", "inProgress" => "Running", "success" => "Done", "failed" => "Failed", "canceled" => "Cancelled", "" => "Not yet", _ => state.clone() }
+}
+
+// ---- variables, backups, usage, history and the deployment
+
+@derive(Eq)
+pub struct Variable { pub name: str, pub value: Option<str> = .None, pub secret: bool = false }
+
+pub const VARIABLES: str = "select name, value, secret from _convex_variables order by name"
+
+pub fn read_variable(row: [Option<str>]) -> Variable { Variable { name: text_at(row, 0), value: if row.len > 1 { row[1].clone() } else { .None }, secret: text_at(row, 2) == "1" } }
+
+/// Why this cannot be the name of a variable, or nothing.
+pub fn wrong_name(name: str) -> str {
+    if name == "" { return "Type a name" }
+    if name.len() > 40 { return "Convex takes names of up to 40 characters" }
+    for i in 0..name.len() {
+        let letter = name.byte(i) >= 'a' && name.byte(i) <= 'z' || name.byte(i) >= 'A' && name.byte(i) <= 'Z'
+        if i == 0 && !letter { return "It has to begin with a letter" }
+        if !letter && !(name.byte(i) >= '0' && name.byte(i) <= '9') && name.byte(i) != 95 { return "It can only have letters, digits and _" }
+    }
+    if name == "CONVEX_CLOUD_URL" || name == "CONVEX_SITE_URL" { return "Convex sets this one itself" }
+    ""
+}
+
+@derive(Eq)
+pub struct Backup { pub id: str, pub state: str, pub made: i64 = 0, pub done: i64 = 0, pub until: i64 = 0, pub bytes: Option<u64> = .None, pub files: bool = false, pub progress: str = "" }
+
+pub const BACKUPS: str = "select id, state, made, done, until, bytes, files, progress from _convex_backups order by made desc"
+
+pub fn read_backup(row: [Option<str>]) -> Backup {
+    Backup { id: text_at(row, 0), state: text_at(row, 1), made: moment(text_at(row, 2)), done: moment(text_at(row, 3)), until: moment(text_at(row, 4)), bytes: if text_at(row, 5) == "" { .None } else { .Some(whole(text_at(row, 5))) }, files: text_at(row, 6) == "1", progress: text_at(row, 7) }
+}
+
+/// How Convex makes backups by itself. `day` is 0 for every day, and 1 to 7 for Monday to Sunday.
+@derive(Eq)
+pub struct Timetable { pub day: u64 = 0, pub at: str = "03:00", pub days: u64 = 7, pub files: bool = true, pub next: i64 = 0 }
+
+pub const TIMETABLE: str = "select every, at, days, files, next_run from _convex_backup_schedule"
+pub const DAYS: [str; 8] = ["Every day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+pub fn read_timetable(row: [Option<str>]) -> Timetable {
+    let day = 0u64
+    for i in 1..8 { if std.text.lower(DAYS[i]) == text_at(row, 0) { day = i } }
+    Timetable { day, at: text_at(row, 1), days: std.num.parse_u64(text_at(row, 2)) catch { _ => 7u64 }, files: text_at(row, 3) == "1", next: moment(text_at(row, 4)) }
+}
+
+/// A time as a person types it, such as `3:30` or `0330`, the way Convex wants it, or nothing.
+pub fn clock(text: str) -> str {
+    let digits: Vec<u64> = []
+    let cut: Option<u64> = .None
+    let typed = std.text.trim(text)
+    for i in 0..typed.len() { let b = typed.byte(i); if b >= '0' && b <= '9' { digits.push(b.to_u64() - 48) } else if (b == ':' || b == '.') && cut is .None { cut = .Some(digits.len()) } else { return "" } }
+    let front = cut ?? if digits.len() > 2 { digits.len() - 2 } else { digits.len() }
+    if front == 0 || front > 2 || digits.len() > 4 || (digits.len() != front && digits.len() - front != 2) || (cut is .Some(_) && digits.len() == front) { return "" }
+    let hour = 0u64
+    let minute = 0u64
+    for i in 0..digits.len() { if i < front { hour = hour * 10 + digits[i] } else { minute = minute * 10 + digits[i] } }
+    if hour > 23 || minute > 59 { return "" }
+    "${if hour < 10 { "0" } else { "" }}$hour:${if minute < 10 { "0" } else { "" }}$minute"
+}
+
+pub fn backup_words(state: str) -> str { match state { "waiting" => "Waits", "running" => "Running", "ready" => "Ready", "failed" => "Failed", "canceled" => "Cancelled", _ => state.clone() } }
+
+@derive(Eq)
+pub struct Used { pub name: str, pub unit: str, pub today: f64 = 0.0, pub month: f64 = 0.0 }
+
+pub const USAGE: str = "select measure, unit, today, this_month from _convex_usage order by case measure when 'Function calls' then 0 when 'Database reads and writes' then 1 when 'Data sent out' then 2 else 3 end, measure"
+
+pub fn read_used(row: [Option<str>]) -> Used { Used { name: text_at(row, 0), unit: text_at(row, 1), today: decimal(text_at(row, 2)) ?? 0.0, month: decimal(text_at(row, 3)) ?? 0.0 } }
+
+/// An amount in the unit that a person would use for it.
+pub fn amount(n: f64, unit: str) -> str {
+    if n == 0.0 { return "0" }
+    if unit == "calls" { return bloodql.data.grouped(n.to_u64()) }
+    if std.text.ends_with(unit, "GB") {
+        let bytes = n * 1.0e9
+        let text = if bytes < 1000.0 { "${bytes.to_u64()} B" } else if bytes < 1.0e6 { "${bloodql.board.digits(bytes / 1000.0, 1)} KB" } else if bytes < 1.0e9 { "${bloodql.board.digits(bytes / 1.0e6, 1)} MB" } else { "${bloodql.board.digits(n, 2)} GB" }
+        return text
+    }
+    if unit == "GB-hours" { return if n < 0.001 { "< 0.001 GB-hours" } else { "${bloodql.board.digits(n, 3)} GB-hours" } }
+    if unit == "dollars" { return if n < 0.01 { "< $$0.01" } else { "$$${bloodql.board.digits(n, 2)}" } }
+    "${bloodql.board.digits(n, 2)} $unit"
+}
+
+@derive(Eq)
+pub struct Event { pub at: i64, pub action: str, pub who: str = "", pub details: str = "", pub address: str = "", pub program: str = "" }
+
+pub const HISTORY: str = "select at, action, who, details, address, program from _convex_history order by at desc"
+
+pub fn read_event(row: [Option<str>]) -> Event { Event { at: moment(text_at(row, 0)), action: text_at(row, 1), who: text_at(row, 2), details: text_at(row, 3), address: text_at(row, 4), program: text_at(row, 5) } }
+
+/// `build_indexes` and `UpdateEnvironmentVariable` as words.
+pub fn action_words(action: str) -> str {
+    let out = ""
+    for i in 0..action.len() {
+        let big = action.byte(i) >= 'A' && action.byte(i) <= 'Z'
+        if action.byte(i) == '_' || action.byte(i) == '.' { out.push(" "); continue }
+        if big && i > 0 && action.byte(i - 1) >= 'a' && action.byte(i - 1) <= 'z' { out.push(" ") }
+        let one = action[i..i + 1]
+        out.push(if out == "" { std.text.upper(one) } else { std.text.lower(one) })
+    }
+    out
+}
+
+/// What there is to know about the deployment, and what its key may do. The two are told apart by the first column.
+/// One row when the deploy key may only read. A key without any rights listed may do everything.
+pub const READER: str = "select 1 from (select count(*) as n, sum(may in ('WriteData', 'All')) as writes from _convex_rights) where n > 0 and writes = 0"
+
+pub const ABOUT: str = "select 'is', name, value from _convex_deployment union all select 'may', may, null from _convex_rights"
+
+/// The rights of a key in the words of the pages here, with those that it lacks.
+pub fn rights(may: [str]) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for (op, words) in every_right() {
+        // A key without a list may do everything.
+        let has = may.len == 0
+        for one in may { if one == op { has = true; break } }
+        out.push((words.clone(), has))
+    }
+    out
+}
+
+priv fn every_right() -> Vec<(str, str)> {
+    [
+        ("ViewData", "Read the tables"), ("WriteData", "Change the tables"), ("RunInternalQueries", "Run queries"), ("RunInternalMutations", "Run mutations"), ("RunInternalActions", "Run actions"), ("RunTestQuery", "Run JavaScript that reads"),
+        ("ActAsUser", "Run functions as a user"), ("ViewLogs", "See the logs"), ("ViewMetrics", "See the health"), ("ViewUsage", "See the usage"), ("ViewAuditLog", "See the history"), ("ViewEnvironmentVariables", "See the variables"),
+        ("WriteEnvironmentVariables", "Change the variables"), ("ViewBackups", "See the backups"), ("CreateBackups", "Make backups"), ("DeleteBackups", "Delete backups"), ("DownloadBackups", "Download backups"), ("ImportBackups", "Restore backups"), ("ConfigurePeriodicBackups", "Schedule backups"),
+        ("PauseDeployment", "Pause the deployment"), ("UnpauseDeployment", "Resume the deployment"), ("Deploy", "Deploy code"),
+    ]
+}
+
+test "CONVEX-14 the logs are joined, found and said in words" {
+    let one = read_run([.Some("1000"), .Some("1010.5"), .Some("shop:list"), .Some("query"), .Some("web"), .Some("done"), .Some("10.5"), .Some("1"), .Some("[LOG] 'a'\n[WARN] 'b'"), .None, .Some("5"), .Some("0"), .Some("300"), .Some("0"), .None, .Some("0"), .Some("r1"), .Some("e1")])
+    assert one.at == 1000 && one.cached && one.took == .Some(10.5) && one.read == 5 && one.returned is .None
+    assert first_words(one) == "'a'"
+    let going = Run { ended: 2000.0, name: "mail:send", result: "running", id: "e2", request: "r2" }
+    let (all, came) = join_runs([one.clone()], [going.clone(), one.clone()])
+    assert came == 1 && all.len() == 2 && all[0].id == "e2"
+    // The one that ran is over, with an error, and it stands once.
+    let over = Run { ended: 9000.0, name: "mail:send", result: "failed", error: "Uncaught Error: no\n  at x", id: "e2", request: "r2" }
+    let (more, new) = join_runs(all, [over])
+    assert new == 1 && more.len() == 2 && more[0].result == "failed"
+    assert found_runs(more, "", true, "") == [0u64]
+    assert found_runs(more, "SHOP warn", false, "") == [1u64]
+    assert found_runs(more, "shop send", false, "").len() == 0
+    assert found_runs(more, "", false, "r1") == [1u64]
+    assert first_words(more[0]) == "Error: no"
+}
+
+test "CONVEX-15 health, names of variables and amounts" {
+    let rows: Vec<Vec<Option<str>>> = [
+        [.Some("calls"), .Some("shop:a"), .Some("1000"), .Some("0")], [.Some("calls"), .Some("shop:a"), .Some("2000"), .Some("0")],
+        [.Some("calls"), .Some("shop:b"), .Some("1000"), .Some("4")], [.Some("calls"), .Some("shop:b"), .Some("2000"), .None],
+        [.Some("delay"), .Some(""), .Some("1000"), .Some("0")],
+    ]
+    let all = read_charts(rows)
+    assert all[0].times == [1000i64, 2000i64]
+    assert all[0].lines.len() == 1 && all[0].lines[0].name == "shop:b"
+    assert all[0].said == "4 in the last hour"
+    assert is_flat(all[6]) && !is_flat(all[0])
+    for (name, good) in [("KEY", true), ("a_1", true), ("", false), ("1a", false), ("a b", false), ("é", false), ("CONVEX_SITE_URL", false)] { assert (wrong_name(name) == "") == good }
+    for (n, unit, want) in [(0.0f64, "GB", "0"), (373.0, "calls", "373"), (0.55, "GB", "550 MB"), (0.00000005, "GB-hours", "< 0.001 GB-hours"), (1.5, "dollars", "$$1.5")] {
+        let got = amount(n, unit)
+        assert got == want
+    }
+    assert one_argument("[{\"a\":1}]") == "{\"a\":1}" && one_argument("[{}]") == "" && one_argument("") == ""
+    for (text, want) in [("every day at 07:30 UTC", "Every day at 07:30 UTC"), ("30 9 * * *", "Every day at 09:30 UTC"), ("15 3 * * 1-5", "Every weekday at 03:15 UTC"), ("", "")] { assert every_words(text) == want }
+    assert action_words("build_indexes") == "Build indexes" && action_words("UpdateVariable") == "Update variable"
+    assert rights([]).len() == rights(["ViewData"]).len()
+    assert rights(["ViewData"])[0].1 && !rights(["ViewData"])[1].1
+}
+
+/// The number of the table an id of Convex belongs to, or 0 when the text is no id. In front stands the number, then 16
+/// bytes that are its own, then 2 that everything before adds up to.
+pub fn number_of_id(text: view str) -> u64 {
+    if text.len() < 31 || text.len() > 37 { return 0 }
+    let bytes: Vec<u64> = []
+    let bits = 0u64
+    let have = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // Letters that look like others are left out.
+        let five = if b >= '0' && b <= '9' { b.to_u64() - 48 } else if b >= 'a' && b <= 'z' && b != 'i' && b != 'l' && b != 'o' && b != 'u' {
+            b.to_u64() - 87 - (if b > 'i' { 1 } else { 0 }) - (if b > 'l' { 1 } else { 0 }) - (if b > 'o' { 1 } else { 0 }) - (if b > 'u' { 1 } else { 0 })
+        } else { return 0 }
+        bits = bits << 5 | five
+        have += 5
+        if have >= 8 { have -= 8; bytes.push(bits >> have); bits = bits & ((1u64 << have) - 1) }
+    }
+    if bits != 0 || bytes.len() < 19 { return 0 }
+    let number = 0u64
+    let at = 0u64
+    while at < 5 {
+        number = number | (bytes[at] & 127) << (7 * at)
+        at += 1
+        if bytes[at - 1] < 128 { break }
+    }
+    if bytes.len() != at + 18 { return 0 }
+    let one = 0u64
+    let two = 0u64
+    for i in 0..at + 16 { one = (one + bytes[i]) & 255; two = (two + one) & 255 }
+    if bytes[at + 16] == one && bytes[at + 17] == two { number } else { 0 }
+}
+
+/// What putting a backup back does to one table. `after` is how many documents it has then.
+@derive(Eq)
+pub struct Swap { pub table: str, pub now: u64, pub after: u64 }
+
+/// The plan of Convex for a backup, without the tables that are empty and stay so. The largest loss comes first.
+pub fn read_swaps(text: str) -> Vec<Swap> {
+    let out: Vec<Swap> = []
+    let out_at = 0u64
+    let v = std.json.Value.parse(text) catch { _ => return out }
+    loop {
+        let one = v.at(out_at) catch { _ => break }
+        out_at += 1
+        let (now, add, less) = (swap_count(one, "existingDocuments"), swap_count(one, "documentsToAdd"), swap_count(one, "documentsToDelete"))
+        let after = now + add - std.num.min<u64>(less, now + add)
+        if now == 0 && after == 0 { continue }
+        let part = swap_word(one, "componentPath")
+        let table = swap_word(one, "tableName")
+        out.push(Swap { table: if part == "" { table } else { "$part/$table" }, now, after })
+    }
+    std.sort.sort_by_key(mut out) { x => (if x.after < x.now { 0u64 } else if x.after > x.now { 1u64 } else { 2u64 }, x.table.clone()) }
+    out
+}
+
+priv fn swap_word(one: std.json.Value, name: str) -> str { match one.get(name) catch { _ => return "" } { .Str { value } => value.clone(), .Number { value } => value.text.clone(), _ => "" } }
+priv fn swap_count(one: std.json.Value, name: str) -> u64 { std.num.parse_u64(swap_word(one, name)) catch { _ => 0u64 } }

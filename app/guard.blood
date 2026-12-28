@@ -6,7 +6,7 @@ namespace bloodql
 const DOOR: u64 = 999_997
 
 /// Something that waits until a person confirms it. `name` is what has to be typed, or empty when a click is enough.
-pub struct Proof { pub title: str, pub about: str, pub button: str, pub name: str = "", pub typed: str = "", pub then: Msg, pub once: str = "" }
+pub struct Proof { pub title: str, pub about: str, pub button: str, pub name: str = "", pub typed: str = "", pub then: Msg, pub once: str = "", pub swaps: Vec<bloodql.deployment.Swap> = [] }
 
 /// A window that locked itself.
 pub struct Door { pub typed: str = "", pub said: str = "", pub session: u64 = 0, pub by_name: bool = false }
@@ -42,7 +42,7 @@ priv fn copies_rows(s: State, msg: Msg) -> Option<u64> {
 /// Whether a click sends rows somewhere else than the clipboard.
 priv fn sends_rows(s: State, msg: Msg) -> bool {
     match msg {
-        .SendGo | .BoardSave(_) => true
+        .SendGo | .BoardSave(_) | .Cloud(.SaveFile | .OpenFile | .SaveBackup) => true
         .Bring(.Go) => if s.bring is .Some(b) { b.copy is .Some(_) } else { false }
         .Trip(.Go) => s.trip is .Some(_)
         .Backup(.Go) => s.backing is .Some(_)
@@ -100,7 +100,7 @@ priv fn change_words(s: State, msg: Msg) -> str {
         .RunAnyway => how_many(s.running.len(), "statement", "statements")
         .Decide(_) => if s.asked[0].changes.len() == 0 { "What ${s.asked[0].agent} asked for" } else { how_many(s.asked[0].changes.len(), "statement from ${s.asked[0].agent}", "statements from ${s.asked[0].agent}") }
         .Backup(_) => "A restored backup"
-        .Bring(_) | .Trip(_) => "New rows"
+        .Bring(_) | .Trip(_) => if s.bring is .Some(b) { if b.whole { "A backup" } else if b.keep { "A new file" } else { "New rows" } } else { "New rows" }
         .Make(_) => "A new table"
         .Fire(_) => "A new trigger"
         .NewName(_) => "A new name"
@@ -139,6 +139,7 @@ fn gate(s: State, msg: Msg) -> Gate {
     }
     if msg is .People(what) { return people_gate(s, what, msg) }
     if msg is .House(what) { return house_gate(s, what, msg) }
+    if msg is .Cloud(what) { if !(what is .SaveFile | .OpenFile | .SaveBackup) { return cloud_gate(s, what, msg) } }
     if msg is .Hear(.Send) {
         let .Some(c) = s.current else { return .Pass }
         if c.access == .Name && std.text.trim(s.ear.channel) != "" { return .Ask { proof: Proof { title: "Send to ${std.text.trim(s.ear.channel)}?", about: "${place_words(c)}. Every program that listens to this channel gets it.", button: "Send", name: c.name.clone(), then: msg.clone() } } }
@@ -181,6 +182,19 @@ fn looser_words(a: bloodql.connection.Connection, b: bloodql.connection.Connecti
 }
 
 priv fn copies_words(b: bloodql.connection.Connection) -> str { match b.copies { .Open => "Rows can be copied freely.", .Ask => "Copying asks only once.", .Name => "Rows can be copied with its name.", .Never => "" } }
+
+/// Enter in a dialog is the same as its button once there is something to do, so it is asked about like the button.
+fn meant(s: State, msg: Msg) -> Option<Msg> needs { bloodql.db.Engines, std.sys.Fs } {
+    if msg is .Bring(.Enter) { if s.bring is .Some(b) {
+        if b.look is .Some(_) { return .Some(.Bring(.Go)) }
+        if b.keep { let path = whole_path(s, b.path); if cut_path(path).1 != "" && is_folder(path) == .Some(false) { return .Some(.Bring(.Go)) } }
+    } }
+    if msg is .Backup(.Enter) {
+        if s.backing is .Some(b) { return if backup_ready(b) { .Some(.Backup(.Go)) } else { .None } }
+        return .Some(.Backup(.Go))
+    }
+    .None
+}
 
 /// Holds a click back when it has to be confirmed. Says whether it did.
 fn held_back(mut s: State, msg: Msg, mut c: ui.Cmds<Msg>) -> bool {
@@ -309,6 +323,7 @@ fn take_guard(mut s: State, c: bloodql.connection.Connection) needs { bloodql.db
     if now.hides && !c.hides && s.revealed { let _ = bloodql.db.Engines.unveil(c.id, 0); s.revealed = false }
     for session in sessions_of(s) { bloodql.db.Engines.hide(session, if c.hides { 1 } else { 0 }, c.own_names()) }
     s.current = .Some(c.clone())
+    hold_reader(mut s)
     if hid != (c.hides && !s.revealed) || hid && names { show_anew(mut s) }
 }
 
@@ -317,6 +332,7 @@ priv fn sessions_of(s: State) -> Vec<u64> {
     let out: Vec<u64> = []
     if s.session != 0 { out.push(s.session) }
     if s.own != 0 && s.own != s.session { out.push(s.own) }
+    if s.watch != 0 && s.watch != s.session { out.push(s.watch) }
     for i in 0..s.desks.len() { if i != s.desk && s.desks[i].session != 0 { out.push(s.desks[i].session) } }
     for (one, open) in s.boards.sessions { if one == connection_id(s) { out.push(open) } }
     out
@@ -339,7 +355,7 @@ fn hides_here(s: State) -> bool needs { bloodql.db.Engines } {
 
 /// Writes down what a click is about to take out of a database.
 fn note_taken(s: State, msg: Msg) needs { std.sys.Clock, std.sys.Fs } {
-    let what = if copies_rows(s, msg) is .Some(n) { "Copied ${rows_text(n)}" } else if sends_rows(s, msg) { match msg { .Backup(_) => "Made a backup", .PlanSave => "Scheduled backups", .Bring(_) => "Copied a table to another database", .Trip(_) => if s.trip is .Some(b) { "Copied ${how_many(trip_count(b), "table", "tables")} to ${b.to.name}" } else { "Copied tables" }, .BoardSave(_) => "Exported a board", _ => "Exported rows" } } else { return }
+    let what = if copies_rows(s, msg) is .Some(n) { "Copied ${rows_text(n)}" } else if sends_rows(s, msg) { match msg { .Backup(_) => "Made a backup", .PlanSave => "Scheduled backups", .Bring(_) => "Copied a table to another database", .Trip(_) => if s.trip is .Some(b) { "Copied ${how_many(trip_count(b), "table", "tables")} to ${b.to.name}" } else { "Copied tables" }, .BoardSave(_) => "Exported a board", .Cloud(.SaveFile | .OpenFile) => "Saved a file", .Cloud(_) => "Saved a backup", _ => "Exported rows" } } else { return }
     let .Some(c) = rows_from(s, msg) else { return }
     let sql = if s.trip is .Some(b) { let names: Vec<str> = []; for i in 0..b.tables.len() { if b.on[i] { names.push(b.tables[i].name.clone()) } }; std.text.join(names, ", ") } else if s.screen == .Queries { std.text.join(s.running, ";\n") } else if s.screen == .Data && s.table is .Some(_) { "select * from ${open_path(s)}${if s.filtered == "" { "" } else { " where ${s.filtered}" }}" } else { "" }
     bloodql.taken.note(s.folder, c.name, what, sql)
@@ -384,7 +400,10 @@ fn lock_now(mut s: State, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
     s.proof = .None
     s.pop = .None
     s.tip = .None
+    // What somebody types is kept with the other changes.
+    if s.reading is .Some(_) { let _ = long_keep(mut s) }
     s.reading = .None
+    s.long = .None
     s.door = .Some(Door {})
     c.after(std.time.Duration { ns: 0 }, .FocusDoor)
 }
@@ -454,6 +473,32 @@ fn guard_words(c: bloodql.connection.Connection) -> str {
 }
 
 /// Asks somebody to mean it. A name has to be typed, so a key that is held or pressed twice passes nothing.
+/// What every table has now and has afterwards.
+priv fn swap_list(all: [bloodql.deployment.Swap], t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { border: .Some(t.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let head = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    let head_right = v.style(ui.Style { color: .Some(t.dim), font: ui.Font.aligned(12.0, bloodql.theme.SANS, .Right) })
+    let name = ink(mut v, 12.5, bloodql.theme.MONO, t.ink)
+    let count = v.style(ui.Style { color: .Some(t.mid), font: ui.Font.aligned(12.5, bloodql.theme.MONO, .Right) })
+    let less = v.style(ui.Style { color: .Some(t.red), font: ui.Font.aligned(12.5, bloodql.theme.MONO, .Right) })
+    let pad = ui.Insets.xy(12.0, 0.0)
+    v.col("swaps", ui.Box { h: fixed(30.0 + 26.0 * std.num.min<f32>(all.len.to_f32(), 8.5)), style: box }) { mut v =>
+        v.row("head", ui.Box { h: fixed(28.0), align: .Center, pad }) { mut v =>
+            v.text_box("table", "Table", .Fill, .Hug, head)
+            v.text_box("now", "Now", fixed(90.0), .Hug, head_right)
+            v.text_box("after", "Afterwards", fixed(90.0), .Hug, head_right)
+        }
+        rule(mut v, "line", t.line)
+        v.scroll("list", ui.Box { h: .Fill }) { mut v => for i in 0..all.len {
+            v.row_at("table", i, ui.Box { h: fixed(26.0), align: .Center, pad }) { mut v =>
+                v.text_box("name", bloodql.board.fit(if all[i].table == "_storage" { "Files" } else { all[i].table.clone() }, 190.0, 12.5, 1), .Fill, .Hug, name)
+                v.text_box("now", bloodql.data.grouped(all[i].now), fixed(90.0), .Hug, count)
+                v.text_box("after", bloodql.data.grouped(all[i].after), fixed(90.0), .Hug, if all[i].after < all[i].now { less } else { count })
+            }
+        } }
+    }
+}
+
 fn proof_sheet(s: State, p: Proof, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
     let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
@@ -471,6 +516,7 @@ fn proof_sheet(s: State, p: Proof, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
             v.col("words", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 20.0 } }) { mut v =>
                 v.text_box("title", p.title, .Fill, .Hug, title)
                 v.text_box("about", p.about, .Fill, .Hug, mid)
+                if p.swaps.len() > 0 { swap_list(p.swaps, t, mut v) }
                 if p.name != "" {
                     v.spacer("gap", fixed(1.0), fixed(2.0))
                     v.text_box("ask", "Type ${p.name} to go on.", .Fill, .Hug, mid)
@@ -483,7 +529,7 @@ fn proof_sheet(s: State, p: Proof, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
             }
             rule(mut v, "line", t.line)
             v.row("foot", ui.Box { h: fixed(62.0), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
-                button(mut v, t, "stay", "Cancel", false, .ProofStop)
+                button(mut v, t, "stay", if std.text.starts_with(p.button, "Cancel") { "Keep it" } else { "Cancel" }, false, .ProofStop)
                 if is_proven(p) { button(mut v, t, "go", p.button, true, .ProofGo) } else {
                     v.row("go", ui.Box { w: .Hug, h: fixed(32.0), align: .Center, style: idle }) { mut v => v.text("name", p.button, faint) }
                 }

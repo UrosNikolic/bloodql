@@ -1,7 +1,7 @@
 /// The sheet that finds a value in every table, and what it found.
 namespace bloodql
 
-pub enum SweepDo { Open, For(str), Focus, Word(str), Only(str), Whole(bool), Go, Pause, Stop, Pick(u64), Step(i64), Wheel(f32) }
+pub enum SweepDo { Open, For(str), Uses(str), Focus, Word(str), Only(str), Whole(bool), Go, Pause, Stop, Pick(u64), Step(i64), Wheel(f32) }
 
 /// One value that was found, or a table with more of them than are listed, or one that could not be read.
 pub struct Caught { schema: str, table: str, column: str = "", text: str = "", more: bool = false, why: str = "" }
@@ -11,6 +11,8 @@ pub struct Sweep {
     word: str = ""
     only: str = ""
     whole: bool = false
+    /// Looks for what points at an id, so the document that has it does not count.
+    uses: bool = false
     /// The word that the list below belongs to.
     sought: str = ""
     session: u64 = 0
@@ -42,7 +44,7 @@ priv fn sweep_tables(s: State) -> Vec<bloodql.comb.Table> needs { bloodql.db.Eng
         if !bloodql.comb.chosen(n.schema, n.name, s.sweep.only) { continue }
         let one = bloodql.comb.Table { schema: n.schema.clone(), name: n.name.clone() }
         if table_named(s, n.schema, n.name) is .Some(i) { one.rows = s.has.objects[i].rows }
-        for f in n.fields { if !hides_name(s, f.name) { one.columns.push(bloodql.comb.Column { name: f.name.clone(), kind: f.kind.clone() }) } }
+        for f in n.fields { if !hides_name(s, f.name) && !(s.sweep.uses && f.name == "_id") { one.columns.push(bloodql.comb.Column { name: f.name.clone(), kind: f.kind.clone() }) } }
         out.push(move one)
     }
     // Small ones first, so something is there early.
@@ -65,11 +67,14 @@ fn sweep_do(mut s: State, move what: SweepDo, mut c: ui.Cmds<Msg>) needs { blood
             if s.sweep.running { sweep_end(mut s) }
             s.sweep.word = move text
             s.sweep.whole = true
+            s.sweep.uses = false
             s.sweep.only = ""
             s.sweep.at = .None
         }
+        // An id can stand inside a list or an object, and no other value has it as a part.
+        .Uses(text) => { sweep_do(mut s, .For(move text), mut c); s.sweep.whole = false; s.sweep.uses = true }
         .Focus => c.focus(ui.key("root").child("sweep-place").child("sweep").child("ask").child("word").child("text"))
-        .Word(text) => { s.sweep.word = move text; s.sweep.at = .None }
+        .Word(text) => { s.sweep.word = move text; s.sweep.uses = false; s.sweep.at = .None }
         .Only(text) => { s.sweep.only = move text; s.sweep.at = .None }
         .Whole(on) => { s.sweep.whole = on; s.sweep.at = .None }
         .Go => {
@@ -105,13 +110,14 @@ fn sweep_do(mut s: State, move what: SweepDo, mut c: ui.Cmds<Msg>) needs { blood
             if !commit(mut s) { return }
             s.sweep.open = false
             s.screen = .Data
-            open_table(mut s, to)
             s.inside = false
+            turn_to_table(mut s, to)
             if one.column != "" {
                 s.looked_for = one.column.clone()
                 s.filter = sweep_filter(s, one)
                 s.filtered = s.filter.clone()
             }
+            rows_at_once(mut s)
             c.after(std.time.Duration { ns: 0 }, .FocusTable)
         }
         .Step(by) => {
@@ -137,7 +143,9 @@ priv fn sweep_filter(s: State, one: Caught) -> str {
     for n in s.map.whole.nodes { if n.name == one.table && n.schema == one.schema { for f in n.fields { if f.name == one.column { t.columns.push(bloodql.comb.Column { name: f.name.clone(), kind: f.kind.clone() }) } } } }
     if bloodql.comb.question(kind, t, s.sweep.sought, s.sweep.whole) is .Some(q) {
         let from = std.text.find(q.sql, " where ") catch { _ => return "" }
-        let to = q.sql.len() - " limit ${bloodql.comb.MOST + 1}".len()
+        // SQL Server says at the start how many rows it wants.
+        let tail = " limit ${bloodql.comb.MOST + 1}"
+        let to = if kind != .SqlServer && std.text.ends_with(q.sql, tail) { q.sql.len() - tail.len() } else { q.sql.len() }
         return q.sql[from + 7..to].clone()
     }
     ""
@@ -204,7 +212,7 @@ priv fn sweep_said(s: State) -> str needs { bloodql.db.Engines } {
         let at = std.num.min<u64>(w.done, w.tables.len() - 1)
         return "${if w.paused { "Paused before" } else { "Reading" }} ${w.tables[at].name}, ${bloodql.data.grouped(w.done + 1)} of ${bloodql.data.grouped(w.tables.len())}. $found so far."
     }
-    if w.sought != "" && w.sought == w.word { return if w.done < w.tables.len() { "Stopped after ${bloodql.data.grouped(w.done)} of ${how_many(w.tables.len(), "table", "tables")}. $found." } else { "${if w.found == 0 { "Nothing found" } else { found }} in ${how_many(w.tables.len(), "table", "tables")}." } }
+    if w.sought != "" && w.sought == w.word { return if w.done < w.tables.len() { "Stopped after ${bloodql.data.grouped(w.done)} of ${how_many(w.tables.len(), "table", "tables")}. $found." } else { "${if w.found == 0 { if w.uses { "Nothing uses it" } else { "Nothing found" } } else { found }} in ${how_many(w.tables.len(), "table", "tables")}." } }
     "Reads ${much_to_read(sweep_tables(s))}, one table at a time. Nothing is changed."
 }
 
@@ -235,7 +243,7 @@ fn sweep_sheet(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bl
     v.col("sweep-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("sweep", ui.Box { w: fixed(std.num.min<f32>(760.0, v.vp().w - 40.0)), h: .Hug, style: panel }) { mut v =>
             dialog(mut v)
-            v.row("title", ui.Box { h: fixed(60.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", "Find a value in every table", title) }
+            v.row("title", ui.Box { h: fixed(60.0), align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v => v.text("text", if w.uses { "Find where it is used" } else { "Find a value in every table" }, title) }
             v.row("ask", ui.Box { h: fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
                 v.row("word", ui.Box { w: .Fill, h: fixed(36.0), align: .Center, style: box }) { mut v =>
                     v.field("text", "An email address, a number, part of a note", w.word, ui.FieldSpec { h: fixed(34.0), style: word_style }) { move text => .Sweep(.Word(move text)) }

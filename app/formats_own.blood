@@ -1,0 +1,179 @@
+/// Formats somebody wrote, one small file each in the folder `formats`. A file says how a value is shown and for which columns.
+namespace bloodql.formats
+
+@derive(Eq)
+pub struct Own {
+    /// The name of the file, which is also the name in the menu.
+    pub name: str
+    pub format: Format = Format {}
+    /// Such as `total_minor`, `orders.total_minor` or `*_uuid`. Without one it is only used where somebody chooses it.
+    pub columns: Vec<str> = []
+    /// Names of connections and of databases such as `mysql`. Nothing is all of them.
+    pub connections: Vec<str> = []
+    pub engines: Vec<str> = []
+}
+
+/// What a file may hold in its lists, and how many words it may give.
+priv const MOST_COLUMNS: u64 = 200
+priv const MOST_WORDS: u64 = 500
+
+priv fn one_of(list: [str], name: str) -> bool { for one in list { if one == name { return true } }; false }
+
+/// A text or a list of texts.
+priv fn texts(doc: toml.Value, key: str) -> Vec<str> fails { Wrong } {
+    let out: Vec<str> = []
+    if doc.get(key) is .None { return out }
+    if doc.get_str(key) is .Some(one) { for part in std.text.split(one, ",") { let t = std.text.trim(part).clone(); if t != "" { out.push(t) } }; return out }
+    let .Some(all) = doc.get_array(key) else { fail Wrong { why: "$key is a text or a list of texts." } }
+    if all.len() > MOST_COLUMNS { fail Wrong { why: "$key has more than $MOST_COLUMNS names." } }
+    for one in all { match one { .Str { v } => { let t = std.text.trim(v).clone(); if t != "" { out.push(t) } }, _ => fail Wrong { why: "$key is a text or a list of texts." } } }
+    out
+}
+
+/// Reads one file, or says what is wrong with it in words that lead to the line to change.
+pub fn read_own(name: str, text: str) -> Own fails { Wrong } {
+    let doc = toml.parse(text) catch { e => fail Wrong { why: "Line ${e.line} cannot be read. ${e.msg}" } }
+    let .Table { entries } = doc else { fail Wrong { why: "This is not a format." } }
+    for e in entries { if !one_of(["show", "columns", "connections", "engines", "words"], e.key) { fail Wrong { why: "There is no ${e.key} in a format. It takes show, columns, connections, engines and words." } } }
+    let own = Own { name: name.clone(), columns: texts(doc, "columns")?, connections: texts(doc, "connections")?, engines: texts(doc, "engines")? }
+    for one in own.engines { if !one_of(["postgres", "mysql", "sqlite", "d1", "convex", "clickhouse", "sqlserver"], std.text.lower(one)) { fail Wrong { why: "There is no database called $one. Use postgres, mysql, sqlite, d1, convex, clickhouse or sqlserver." } } }
+    let show = doc.get_str("show") ?? ""
+    if doc.get_table("words") is .Some(table) {
+        if show != "" && show != "words" { fail Wrong { why: "A format has either words or show, not both." } }
+        let .Table { entries: all } = table else { fail Wrong { why: "words is a table such as 1 = \"New\"." } }
+        if all.len() == 0 || all.len() > MOST_WORDS { fail Wrong { why: "Give between one and $MOST_WORDS words." } }
+        let words: Vec<(str, str)> = []
+        for e in all {
+            let .Str { v } = e.value else { fail Wrong { why: "The word for ${e.key} is a text in quotes." } }
+            let word = std.text.trim(v).clone()
+            if word == "" || std.text.contains(word, "\n") { fail Wrong { why: "The word for ${e.key} is empty or has more than one line." } }
+            // The same word for two values could not be typed back.
+            for (_, had) in words { if std.text.lower(had) == std.text.lower(word) { fail Wrong { why: "$word stands for two values." } } }
+            words.push((e.key.clone(), word))
+        }
+        own.format = Format { shape: .Words, words: move words }
+        return own
+    }
+    if show == "" { fail Wrong { why: "Say how it is shown, such as show = \"money 2 EUR\"." } }
+    let .Some(f) = read(show) else { fail Wrong { why: "$show is no format. Use $EXAMPLES." } }
+    own.format = move f
+    own
+}
+
+/// What `show` can say.
+pub const EXAMPLES: str = "uuid, uuid swapped, uuid little, money 2 EUR, money 2 column currency, time s, time ms, time us, time ns, size, json, place or stored"
+
+/// Whether a name fits a pattern in which `*` stands for any letters. Capitals do not matter.
+pub fn fits(pattern: str, name: str) -> bool {
+    let p = std.text.lower(pattern)
+    let n = std.text.lower(name)
+    let (i, k) = (0u64, 0u64)
+    let star: Option<u64> = .None
+    let from = 0u64
+    while k < n.len() {
+        if i < p.len() && p.byte(i) == '*' { star = .Some(i); from = k; i += 1; continue }
+        if i < p.len() && p.byte(i) == n.byte(k) { i += 1; k += 1; continue }
+        // The last star takes one more letter. Going back further than that never helps, so this stays quick.
+        let .Some(at) = star else { return false }
+        from += 1
+        k = from
+        i = at + 1
+    }
+    while i < p.len() && p.byte(i) == '*' { i += 1 }
+    i == p.len()
+}
+
+/// Whether a format is for this connection.
+pub fn Own.here(o: Own, connection: str, engine: str) -> bool {
+    let named = o.connections.len() == 0
+    for one in o.connections { if fits(one, connection) { named = true } }
+    let runs = o.engines.len() == 0
+    for one in o.engines { if std.text.lower(one) == engine { runs = true } }
+    named && runs
+}
+
+/// Whether a format is for a column, which `table` names when it is known.
+pub fn Own.takes(o: Own, schema: str, table: str, column: str) -> bool {
+    for one in o.columns {
+        if !std.text.contains(one, ".") { if fits(one, column) { return true }; continue }
+        if table != "" && (fits(one, "$table.$column") || (schema != "" && fits(one, "$schema.$table.$column"))) { return true }
+    }
+    false
+}
+
+priv fn listed(all: [str]) -> str { let out: Vec<str> = []; for one in all { out.push(toml.format_toml_string(one)) }; "[${std.text.join(out, ", ")}]" }
+
+/// The file of a format.
+pub fn Own.file(o: Own) -> str {
+    let out = "# How BloodQL shows a value, and for which columns. The database stays as it is.\n"
+    if o.format.shape != .Words { out.push("show = ${toml.format_toml_string(o.format.written())}\n") }
+    if o.columns.len() > 0 { out.push("columns = ${listed(o.columns)}\n") }
+    if o.connections.len() > 0 { out.push("connections = ${listed(o.connections)}\n") }
+    if o.engines.len() > 0 { out.push("engines = ${listed(o.engines)}\n") }
+    if o.format.shape == .Words { out.push("\n[words]\n"); for (value, word) in o.format.words { out.push("${toml.format_toml_string(value)} = ${toml.format_toml_string(word)}\n") } }
+    out
+}
+
+/// A file to begin with. With a few different values it gives each its word, and otherwise it says what else there is.
+pub fn draft(column: str, values: [str]) -> str {
+    let out = "# How BloodQL shows this column. The database stays as it is.\ncolumns = ${toml.format_toml_string(column)}\n"
+    if values.len > 0 && values.len <= 20 {
+        out.push("\n# On the left is what the database keeps, and on the right what you want to read.\n[words]\n")
+        let had: Vec<str> = []
+        for one in values { let low = std.text.lower(std.text.trim(one)); if low == "" || std.Vec.contains(had, low) { continue }; had.push(move low); out.push("${toml.format_toml_string(one)} = ${toml.format_toml_string(std.text.trim(one))}\n") }
+        return out
+    }
+    out.push("show = \"stored\"\n\n# Instead of stored it can say $EXAMPLES.\n# Or take that line out and give every value its word.\n# [words]\n# 1 = \"New\"\n# 2 = \"Paid\"\n")
+    out
+}
+
+/// Whether a text can be the name of a file here.
+pub fn good_name(name: str) -> bool { name != "" && name.len() <= 60 && std.text.trim(name) == name && !std.text.starts_with(name, ".") && !std.text.contains(name, "/") && !std.text.contains(name, "\n") && !std.text.contains(name, "\t") && !std.text.contains(name, "\\") }
+
+/// Every format in the folder, and what is wrong with those that cannot be read.
+pub fn load(folder: str) -> (Vec<Own>, Vec<(str, str)>) needs { std.sys.Fs } {
+    let good: Vec<Own> = []
+    let bad: Vec<(str, str)> = []
+    for name in bloodql.library.names_of("$folder/formats", ".toml") {
+        let text = std.sys.Fs.read_text("$folder/formats/$name.toml") catch { _ => { bad.push((name.clone(), "The file could not be read.")); continue } }
+        let one = read_own(name, text) catch { e => { bad.push((name.clone(), e.why.clone())); continue } }
+        good.push(one)
+    }
+    (good, bad)
+}
+
+// scenario: FORMAT-10
+test "FORMAT-10 a format in a file says what it shows, for which columns, and what is wrong with it" {
+    let one = read_own("Status", "columns = \"orders.status, *_state\"\nengines = [\"mysql\"]\nconnections = [\"Shop*\"]\n[words]\n1 = \"New\"\n\"2\" = \"Paid\"\n")?
+    assert one.format.shown("2", "") == .Some("Paid") && one.format.shown("7", "") is .None && one.format.typed("1") == "New"
+    assert one.format.read(.MySql, " paid ", "", false)? == "2" && one.format.read(.MySql, "1", "", false)? == "1" && one.format.read(.MySql, "7", "", false)? == "7"
+    let refused = one.format.read(.MySql, "Payd", "", false) catch { e => e.why.clone() }
+    assert refused == "Type one of New and Paid."
+    assert one.takes("", "orders", "status") && one.takes("shop", "ORDERS", "Status") && one.takes("", "", "old_state") && !one.takes("", "", "status") && !one.takes("", "carts", "status")
+    assert one.here("Shop live", "mysql") && !one.here("Bank", "mysql") && !one.here("Shop", "sqlite")
+    assert read_own("Status", one.file())? == one
+    let money = read_own("Total", "show = \"money 2 column currency\"\ncolumns = [\"public.orders.total\"]")?
+    assert money.takes("public", "orders", "total") && !money.takes("other", "orders", "total") && read_own("Total", money.file())? == money
+    for (text, why) in [
+        ("show = 1", "Say how it is shown, such as show = \"money 2 EUR\".")
+        ("show = \"pounds\"", "pounds is no format. Use $EXAMPLES.")
+        ("shw = \"size\"", "There is no shw in a format. It takes show, columns, connections, engines and words.")
+        ("show = \"size\"\nengines = \"oracle\"", "There is no database called oracle. Use postgres, mysql, sqlite, d1, convex, clickhouse or sqlserver.")
+        ("[words]\n1 = \"New\"\n2 = \"new\"", "new stands for two values.")
+        ("[words]\n1 = 2", "The word for 1 is a text in quotes.")
+        ("show = \"size\"\n[words]\n1 = \"a\"", "A format has either words or show, not both.")
+        ("columns = [1]\nshow = \"size\"", "columns is a text or a list of texts.")
+    ] {
+        let got = "read"
+        let _ = read_own("x", text) catch { e => { got = e.why.clone(); Own { name: "" } } }
+        assert "$text $got" == "$text $why"
+    }
+    // What the window writes to begin with can be read again.
+    assert read_own("x", draft("orders.status", ["0", "it's \"new\"", "A", "a", " "]))?.format.words.len() == 3
+    assert read_own("x", draft("a b.c", []))?.format == Format {}
+    // Patterns that go back and forth stay quick.
+    let long = "a".repeat(4000)
+    assert !fits("*a*a*a*a*a*a*a*a*a*b", long) && fits("*a*", long) && fits("*", "") && fits("a*c", "abcabc") && !fits("", "a") && fits("*_uuid", "order_uuid")
+    for bad in ["", ".x", "a/b", "../a", "a\nb", " a", "a\\b"] { assert !good_name(bad) }
+    assert good_name("Order status")
+}

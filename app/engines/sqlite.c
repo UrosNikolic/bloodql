@@ -1,6 +1,7 @@
 #include "begin.h"
 #include "far.h"
 #include "load.h"
+#include "read.h"
 
 #include <errno.h>
 #include <math.h>
@@ -40,7 +41,7 @@ static void failure(Lite *db, Result *r) {
     r->position = offset < 0 ? 0 : (uint32_t)offset + 1;
 }
 
-static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
+bool lite_one(Lite *db, Request *q, const Statement *st, Result *r) {
     LiteStmt *stmt = NULL;
     const char *rest = NULL;
     if (lite_prepare(db, st->sql, &stmt, &rest) != SQLITE_OK) {
@@ -70,7 +71,7 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
             long long whole = strtoll(st->values[i], &end, 10);
             if (!*end && !errno) lite_bind_whole(stmt, (int)i + 1, whole);
             else lite_bind_real(stmt, (int)i + 1, strtod(st->values[i], NULL));
-        } else if (st->values[i]) lite_bind_text(stmt, (int)i + 1, st->values[i], strlen(st->values[i]));
+        } else if (st->values[i]) lite_bind_text(stmt, (int)i + 1, st->values[i], st->sizes ? st->sizes[i] : strlen(st->values[i]));
         else lite_bind_null(stmt, (int)i + 1);
     }
     int columns = lite_columns(stmt);
@@ -82,6 +83,10 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
             r->names[i] = copy_text(lite_about(stmt, i, LITE_NAME));
             r->types[i] = copy_text(type);
             const char *table = lite_about(stmt, i, LITE_TABLE), *origin = lite_about(stmt, i, LITE_ORIGIN);
+            const char *better = db->type && table && origin ? db->type(db->who, table, origin) : NULL;
+            if (better) { free(r->types[i]); r->types[i] = copy_text(better); }
+            const char *called = db->called && table && origin && !strcmp(origin, r->names[i]) ? db->called(db->who, table, origin) : NULL;
+            if (called) result_called(r, (uint32_t)i, called);
             if (table && origin) {
                 size_t n = strlen(table) + strlen(origin) + 3;
                 r->places[i] = malloc(n);
@@ -95,6 +100,9 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
     uint32_t ahead = !lite_reads(stmt) || !q->max_rows || q->max_rows > 5000 ? 5000 : (uint32_t)q->max_rows + 1;
     int rc;
     // What a column that was worked out holds. 1 is whole numbers, 2 is others, 4 is anything else.
+    // An engine of ours says `true` and `false`, and writes a number without a point where there are no others.
+    uint8_t *ways = db->type && columns ? calloc((size_t)columns, 1) : NULL;
+    for (int i = 0; ways && i < columns; i++) ways[i] = !strcmp(r->types[i], "boolean") ? 1 : !*r->types[i] || !strcmp(r->types[i], "number") ? 2 : 0;
     uint8_t *holds = r->flow || !columns ? NULL : calloc((size_t)columns, 1);
     while ((rc = lite_step(stmt, ahead)) == SQLITE_ROW) {
         if ((q->max_rows && r->rows >= q->max_rows) || r->truncated) {
@@ -121,6 +129,8 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
                 free(hex);
             } else {
                 double real = kind == SQLITE_FLOAT ? lite_real(stmt, i) : 0;
+                // SQLite forgets this when it makes a text of a number, so it is asked first.
+                unsigned mark = ways ? sqlite3_value_subtype(sqlite3_column_value(stmt->here, i)) : 0;
                 size_t n;
                 const char *text = lite_text(stmt, i, &n);
                 char exact[40];
@@ -131,6 +141,34 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
                     if (strtod(exact, NULL) != real) snprintf(exact, sizeof exact, "%.17g", real);
                     text = exact;
                     n = strlen(exact);
+                    // A zero below zero is another value for Convex.
+                    if (ways && real == 0 && signbit(real)) { strcpy(exact, "-0.0"); n = 4; }
+                    if (ways && !(real == 0 && signbit(real)) && (ways[i] == 2 || !r->flow || strchr(exact, 'e'))) {
+                        for (int most = 15; most <= 17; most++) { snprintf(exact, sizeof exact, "%.*g", most, real); if (strtod(exact, NULL) == real) break; }
+                        n = strlen(exact);
+                    }
+                } else if (ways && kind == SQLITE_FLOAT) { text = real < 0 ? "-Infinity" : "Infinity"; n = strlen(text); }
+                const char *told = ways && kind == SQLITE_TEXT && sqlite3_stmt_isexplain(stmt->here) == 2 ? strstr(text, " VIRTUAL TABLE INDEX 0:") : NULL;
+                if (told) {
+                    // "SCAN o VIRTUAL TABLE INDEX 0:!USING INDEX by_status (status=?)" and then what only the engine reads.
+                    const char *from = told + 23, *over = strchr(from, '\t'), *name = strchr(text, ' ');
+                    bool found = *from == '!';
+                    int most = over ? (int)(over - from) - found : 0;
+                    char *line = sqlite3_mprintf("%s%.*s%s%.*s", found ? "SEARCH" : "SCAN", (int)(told - name), name, most ? " " : "", most, from + found);
+                    result_value(r, line, strlen(line), false);
+                    sqlite3_free(line);
+                    continue;
+                }
+                if (ways && kind == SQLITE_INTEGER && (ways[i] == 1 || mark == LITE_YES)) { text = lite_whole(stmt, i) ? "true" : "false"; n = strlen(text); }
+                bool plain = r->flow && !r->documents;
+                if (!plain && kind == SQLITE_INTEGER && mark == LITE_BIG) { snprintf(exact, sizeof exact, "%lldn", (long long)lite_whole(stmt, i)); text = exact; n = strlen(exact); }
+                if (kind == SQLITE_NULL && mark == LITE_ABSENT) { result_absent(r); continue; }
+                if (!plain && kind == SQLITE_TEXT && mark == LITE_QUOTED) {
+                    Buf quoted = { 0 };
+                    json_text(&quoted, text, n);
+                    result_value(r, quoted.data, quoted.len, false);
+                    free(quoted.data);
+                    continue;
                 }
                 // A number is one here whatever the column says.
                 r->raw = r->flow && (kind == SQLITE_INTEGER || kind == SQLITE_FLOAT);
@@ -141,6 +179,7 @@ static bool one(Lite *db, Request *q, const Statement *st, Result *r) {
     // A count or a sum has no type in SQLite. With nothing but numbers in it, it is one everywhere a number counts.
     for (int i = 0; holds && i < columns; i++) if (!*r->types[i] && !r->places[i] && holds[i] && holds[i] < 4) { free(r->types[i]); r->types[i] = copy_text(holds[i] == 1 ? "integer" : "real"); }
     free(holds);
+    free(ways);
     bool ok = rc == SQLITE_DONE;
     if (!ok) failure(db, r);
     r->affected = ok ? (lite_reads(stmt) ? r->rows : (uint64_t)(lite_changes(db) - before)) : 0;
@@ -237,7 +276,7 @@ static void attempt(Session *s, Request *q, Result *r) {
         // A statement that fails undoes itself here, and stopping one ends the whole transaction.
         bool ours = hand && lite_autocommit(db) && !controls(st->sql, 's');
         if (ours) lite_exec(db, "BEGIN");
-        ok = links && st->params == 2 && sqlite3_strnicmp(st->sql, "create table", 12) == 0 ? rebuild(db, st, r) : one(db, q, st, r);
+        ok = links && st->params == 2 && sqlite3_strnicmp(st->sql, "create table", 12) == 0 ? rebuild(db, st, r) : lite_one(db, q, st, r);
         if (ours && !ok && !lite_autocommit(db)) lite_exec(db, "ROLLBACK");
         s->open = !whole && !lite_autocommit(db);
         if (ok && q->list[i].expected >= 0 && r->affected != (uint64_t)q->list[i].expected) {
@@ -494,7 +533,7 @@ static bool sqlite_load_end(Session *s, Load *l, Result *r, bool keep) {
     return keep;
 }
 
-static bool sqlite_statement(Session *s, Request *q, const Statement *st, Result *r) { return one(s->conn, q, st, r); }
+static bool sqlite_statement(Session *s, Request *q, const Statement *st, Result *r) { return lite_one(s->conn, q, st, r); }
 
 static bool sqlite_is_far(const Session *s) { return s->conn && ((Lite *)s->conn)->there; }
 

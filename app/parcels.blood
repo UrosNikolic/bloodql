@@ -1,0 +1,232 @@
+/// Files that go into the storage of Convex, and files and backups that come out of it. Each is a job with a session of
+/// its own, so the window stays free while it goes on.
+namespace bloodql
+
+@derive(Eq)
+pub enum Journey { In, Out, Copy, Look, Back }
+
+/// A backup that Convex has read. Nothing changes before a person agrees to what it would do.
+pub struct Restoring { pub c: bloodql.connection.Connection, pub import: str, pub words: str, pub swaps: Vec<bloodql.deployment.Swap> }
+
+pub struct Parcel {
+    way: Journey
+    /// The connection it belongs to, and what Convex calls the file.
+    connection: str
+    id: str = ""
+    /// Shown in the program for it as soon as it is here.
+    opens: bool = false
+}
+
+/// Whether a file is one to look at. The engine opens no others, since they could run.
+fn is_viewed(path: str) -> bool {
+    let low = std.text.lower(path)
+    for end in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".heic", ".ico", ".pdf", ".txt", ".md", ".csv", ".tsv", ".json", ".xlsx", ".mp3", ".wav", ".ogg", ".m4a", ".mp4", ".mov", ".webm"] { if std.text.ends_with(low, end) { return true } }
+    false
+}
+
+/// Whether the chosen file can be looked at, as far as its row says. A link to one does not say it.
+fn file_opens(s: State) -> bool needs { bloodql.db.Engines } {
+    if file_here(s) == "" { return false }
+    if !in_storage(s) { return true }
+    let .Some(k) = find_column(s, "contentType") else { return true }
+    let kind = std.text.lower(bloodql.db.cell(s.grid.handle, s.selected, k) ?? "")
+    for one in ["image/svg", "text/html", "text/css", "text/javascript"] { if std.text.starts_with(kind, one) { return false } }
+    for one in ["image/", "video/", "audio/", "text/", "application/pdf", "application/json"] { if std.text.starts_with(kind, one) { return true } }
+    false
+}
+
+/// Opens a stored file. One that was fetched before does not come again.
+fn open_parcel(mut s: State, id: str, bytes: Option<u64>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    for j in s.jobs { if j.state == .Done { if j.parcel is .Some(p) { if p.way == .Out && p.id == id && is_viewed(j.path) && (std.sys.Fs.exists(j.path) catch { _ => false }) { bloodql.db.Engines.view(j.path); return } } } }
+    let had = s.jobs.len()
+    fetch_parcel(mut s, .Out, id, bytes, "")
+    if s.jobs.len() > had { let at = s.jobs.len() - 1; if s.jobs[at].parcel.take() is .Some(was) { let p = was; p.opens = true; s.jobs[at].parcel = .Some(move p) } }
+}
+
+fn in_storage(s: State) -> bool { on_convex(s) && s.screen == .Data && (match s.table { .Some(i) => s.has.objects[i].name == "_storage", .None => false }) }
+
+/// The file that the chosen cell stands for, either as a row of the storage or as a link to one.
+fn file_here(s: State) -> str needs { bloodql.db.Engines } {
+    if !on_convex(s) || s.selected >= s.grid.rows || s.column >= s.grid.columns.len() || veiled_cell(s) { return "" }
+    let at = if in_storage(s) { match find_column(s, "_id") { .Some(k) => k, .None => return "" } } else if link_of(s, s.column) == "_storage" { s.column } else { return "" }
+    if bloodql.db.is_absent(s.grid.handle, s.selected, at) { return "" }
+    bloodql.db.cell(s.grid.handle, s.selected, at) ?? ""
+}
+
+fn file_size(s: State) -> Option<u64> needs { bloodql.db.Engines } {
+    let .Some(k) = find_column(s, "size") else { return .None }
+    let text = bloodql.db.cell(s.grid.handle, s.selected, k) ?? ""
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn find_column(s: State, name: str) -> Option<u64> { for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == name { return .Some(i) } }; .None }
+
+/// Saves a file or a whole backup where downloads go. Its name comes from what Convex says it is.
+fn fetch_parcel(mut s: State, way: Journey, id: str, bytes: Option<u64>, called: str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    if id == "" { return }
+    let sql = if way == .Copy { "call _convex:save_backup({ id: ?1, to: ?2, name: ?3 })" } else { "call _convex:save_file({ id: ?1, to: ?2 })" }
+    bloodql.store.make_folder(s.saves)
+    let to = s.saves.clone()
+    let values: Vec<Option<str>> = [.Some(id.clone()), .Some(to.clone())]
+    if way == .Copy { values.push(.Some(called.clone())) }
+    if !send_parcel(mut s, .None, sql, move values, way, id, id, to, bytes) { tell(mut s, "This could not be started. Try again") }
+}
+
+/// Puts a file of this computer into the storage. Says why not.
+fn add_parcel(mut s: State, path: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    let is = std.sys.Fs.stat(path) catch { _ => return "There is no file ${short_path(path, s.home)}." }
+    if is.kind == .Dir { return "This is a folder. Choose a file in it." }
+    if send_parcel(mut s, .None, "call _convex:add_file({ from: ?1 })", [.Some(path.clone())], .In, "", last_part(path), path, .Some(is.len)) { "" } else { "This could not be started. Try again." }
+}
+
+/// Has Convex read a backup, either one that it keeps or a file of this computer. Says why not.
+fn read_backup(mut s: State, id: str, path: str, words: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    for j in s.jobs { if j.state == .Going { if j.parcel is .Some(p) { if p.way == .Look || p.way == .Back { let why = "One backup is on its way already."; if path == "" { tell(mut s, why) }; return why } } } }
+    forget_restore(mut s)
+    let bytes: Option<u64> = .None
+    if path != "" {
+        let is = std.sys.Fs.stat(path) catch { _ => return "There is no file ${short_path(path, s.home)}." }
+        if is.kind == .Dir { return "This is a folder. Choose a file in it." }
+        bytes = .Some(is.len)
+    }
+    let ok = if path != "" { send_parcel(mut s, .None, "call _convex:read_backup({ from: ?1 })", [.Some(path.clone())], .Look, "", words, path, bytes) }
+        else { send_parcel(mut s, .None, "call _convex:read_backup({ id: ?1 })", [.Some(id.clone())], .Look, id, words, "", .None) }
+    if ok { return "" }
+    if path == "" { tell(mut s, "This could not be started. Try again") }
+    "This could not be started. Try again."
+}
+
+/// Shows what the backup would do, and asks for the name of the connection.
+fn ask_restore(mut s: State) {
+    let .Some(r) = s.restoring else { return }
+    let lost = 0u64
+    for one in r.swaps { if one.after < one.now { lost += 1 } }
+    let about = "All of this is replaced at once by ${if std.text.ends_with(std.text.lower(r.words), ".zip") { "" } else { "the backup from " }}${r.words}. Whatever came after it is gone, and that cannot be undone."
+    if r.swaps.len() == 0 { about = "This backup has no documents, and neither has ${r.c.name}." }
+    s.proof = .Some(Proof { title: "Restore this backup into ${r.c.name}?", about, button: "Restore", name: r.c.name.clone(), then: .Cloud(.Restore), swaps: r.swaps.clone() })
+    s.jobs = jobs_left(s)
+}
+
+/// The card that offered the question goes when the question is there.
+priv fn jobs_left(s: State) -> Vec<Job> {
+    let out: Vec<Job> = []
+    for j in s.jobs { let waits = j.state == .Done && (match j.parcel { .Some(p) => p.way == .Look, .None => false }); if !waits { out.push(j.clone()) } }
+    out
+}
+
+fn restore_now(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(r) = s.restoring.clone() else { return }
+    s.restoring = .None
+    if !send_parcel(mut s, .Some(r.c.clone()), "call _convex:restore_backup({ import: ?1 })", [.Some(r.import.clone())], .Back, "", r.words, "", .None) { tell(mut s, "This could not be started. Try again") }
+}
+
+/// Convex would keep the backup it read for a while, so it hears that nobody wants it.
+fn forget_restore(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(r) = s.restoring.clone() else { return }
+    s.restoring = .None
+    let here = match s.current { .Some(c) => c.id == r.c.id, .None => false }
+    if here && s.session != 0 { let one = bloodql.db.Statement.ours("call _convex:forget_restore({ import: ?1 })"); one.values = [.Some(r.import.clone())]; s.tickets += 1; let _ = bloodql.db.run(s.session, s.tickets, .Plain, 1, [move one]) }
+}
+
+priv fn send_parcel(mut s: State, to: Option<bloodql.connection.Connection>, sql: str, move values: Vec<Option<str>>, way: Journey, id: str, name: str, path: str, bytes: Option<u64>) -> bool needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(c) = (match to { .Some(c) => Option<bloodql.connection.Connection>.Some(c.clone()), .None => s.current.clone() }) else { return false }
+    let session = session_for(s, c)
+    if session == 0 { return false }
+    s.tickets += 1
+    let ticket = s.tickets
+    let one = bloodql.db.Statement.ours(sql)
+    one.values = move values
+    if !bloodql.db.run(session, ticket, .Plain, 1, [move one]) { bloodql.db.Engines.close(session); return false }
+    add_job(mut s, session, ticket, name, path, bytes)
+    let at = s.jobs.len() - 1
+    s.jobs[at].parcel = .Some(Parcel { way: way.clone(), connection: c.id.clone(), id: id.clone() })
+    true
+}
+
+/// What came of it. The session is closed already.
+fn parcel_came(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    let .Some(p) = s.jobs[i].parcel.clone() else { return }
+    if done.status == .Stopped { let _ = s.jobs.remove(i) catch { _ => return }; tell(mut s, if p.way == .Look || p.way == .Back { "Stopped, and nothing was changed" } else if p.way == .In { "Stopped, and the file was not added" } else { "Stopped, and nothing is left of the file" }); return }
+    if done.status != .Ok {
+        s.jobs[i].state = .Failed
+        s.jobs[i].note = sentence(done.failure.message)
+        return
+    }
+    s.jobs[i].state = .Done
+    if p.way == .Look { backup_read(mut s, i, done, p); return }
+    if p.way == .Back {
+        s.jobs[i].rows = std.num.parse_u64(bloodql.db.cell(done.handle, 0, 0) ?? "") catch { _ => 0u64 }
+        // Everything on screen may be another document now.
+        if connection_id(s) == p.connection && waiting(s) == 0 && !s.editing { s.map.loaded = false; list_tables(mut s); if s.table is .Some(_) { load_rows(mut s) } }
+        return
+    }
+    let first = bloodql.db.cell(done.handle, 0, 0) ?? ""
+    let size = bloodql.db.cell(done.handle, 0, 1) ?? ""
+    s.jobs[i].bytes = std.num.parse_u64(size) catch { _ => s.jobs[i].bytes }
+    if p.way == .In { p.id = move first; s.jobs[i].parcel = .Some(p.clone()) } else { s.jobs[i].path = move first }
+    if p.opens && is_viewed(s.jobs[i].path) { bloodql.db.Engines.view(s.jobs[i].path) }
+    // Whoever looks at the storage sees the new file right away, unless something is not saved yet.
+    if p.way == .In && in_storage(s) && connection_id(s) == p.connection && waiting(s) == 0 && !s.editing { list_tables(mut s); load_rows(mut s) }
+}
+
+/// Convex said what the backup would change. The question comes right away when nothing else is going on, and else a card offers it.
+priv fn backup_read(mut s: State, i: u64, done: bloodql.db.Outcome, p: Parcel) needs { bloodql.db.Engines } {
+    let import = bloodql.db.cell(done.handle, 0, 0) ?? ""
+    let swaps = bloodql.deployment.read_swaps(bloodql.db.cell(done.handle, 0, 1) ?? "")
+    let c: Option<bloodql.connection.Connection> = if connection_id(s) == p.connection { s.current.clone() } else { .None }
+    for one in s.connections { if one.id == p.connection && one.id != "" { c = .Some(one.clone()) } }
+    let .Some(to) = c else { return }
+    for one in swaps { s.jobs[i].rows += one.after }
+    s.restoring = .Some(Restoring { c: to, import, words: s.jobs[i].name.clone(), swaps })
+    if s.screen == .Server && s.proof is .None && s.bring is .None && s.form is .None && s.reading is .None && s.server.cloud.form is .None && s.server.cloud.timing is .None { ask_restore(mut s) }
+}
+
+fn parcel_title(j: Job, p: Parcel) -> str {
+    if p.way == .Look { return match j.state { .Going => "Reading the backup", .Stopping => "Stopping", .Done => "The backup is ready to restore", .Failed => "The backup could not be read" } }
+    if p.way == .Back { return match j.state { .Going => "Restoring the backup", .Stopping => "Stopping", .Done => "The backup is back", .Failed => "The backup was not restored" } }
+    match j.state {
+        .Going => if p.way == .In { "Adding ${j.name}" } else if p.way == .Copy { "Downloading the backup" } else { "Downloading the file" }
+        .Stopping => "Stopping"
+        .Done => if p.way == .In { j.name.clone() } else { last_part(j.path) }
+        .Failed => if p.way == .In { "${j.name} was not added" } else if p.way == .Copy { "The backup was not saved" } else { "The file was not saved" }
+    }
+}
+
+fn parcel_words(j: Job, p: Parcel) -> str {
+    if j.state == .Failed { return j.note.clone() }
+    if p.way == .Look && (j.state == .Done || j.whole is .None) { return if j.state == .Done { "${how_many(j.rows, "document", "documents")} from ${j.name}" } else { "Nothing changes before you say so" } }
+    if p.way == .Back { return if j.state == .Done { "${how_many(j.rows, "document", "documents")} in ${took_long(j.micros)}" } else { "Everything changes at once at the end" } }
+    if j.state == .Done { return "${if p.way == .In { "Added to the storage" } else { "Saved" }}, ${size_text(j.bytes)} in ${took_long(j.micros)}" }
+    match j.whole { .Some(all) => "${size_text(j.bytes)} of ${size_text(all)}", .None => if j.bytes == 0 { "Asking Convex" } else { size_text(j.bytes) } }
+}
+
+fn parcel_does(j: Job, p: Parcel, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    if j.state != .Done || p.way == .Back { return }
+    if p.way == .Look { v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v => card_button(mut v, t, "look", "See what changes", .Cloud(.RestoreAsk)) }; return }
+    v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
+        if p.way == .Out && is_viewed(j.path) { card_button(mut v, t, "open", "Open", .JobOpen(j.id)) }
+        if p.way != .In { card_button(mut v, t, "show", "Show the file", .JobShow(j.id)) }
+        card_button(mut v, t, "copy", if p.way == .In { "Copy its id" } else { "Copy path" }, .JobPath(j.id))
+    }
+}
+
+test "CONVEX-42 only files that are looked at are opened" {
+    for (path, yes) in [("/home/me/kg2.png", true), ("/home/me/A.PDF", true), ("/home/me/orders.csv", true), ("/home/me/x.html", false), ("/home/me/x.svg", false), ("/home/me/x.sh", false), ("/home/me/x.desktop", false), ("/home/me/x.bin", false), ("/home/me/png", false)] { assert is_viewed(path) == yes }
+}
+
+test "CONVEX-19 a file on its way says what happens to it" {
+    let j = Job { id: 1, session: 4, ticket: 2, name: "cat.png", path: "/home/me/cat.png", began: 0, whole: .Some(2_000_000) }
+    let p = Parcel { way: .In, connection: "a" }
+    assert parcel_title(j, p) == "Adding cat.png" && parcel_words(j, p) == "0 B of 2 MB"
+    j.state = .Done
+    j.bytes = 2_000_000
+    j.micros = 1_500_000
+    assert parcel_title(j, p) == "cat.png" && parcel_words(j, p) == "Added to the storage, 2 MB in 1.5 s"
+    j.path = "/home/me/Downloads/kg2.png"
+    p.way = .Out
+    assert parcel_title(j, p) == "kg2.png" && parcel_words(j, p) == "Saved, 2 MB in 1.5 s"
+    j.state = .Failed
+    j.note = "There is no file with this id."
+    assert parcel_title(j, p) == "The file was not saved" && parcel_words(j, p) == j.note
+}

@@ -2,7 +2,7 @@
 
 ## What this is
 
-BloodQL is a desktop database client for PostgreSQL, MySQL, SQLite and ClickHouse, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
+BloodQL is a desktop database client for PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
 
 BloodQL is open source under the MIT licence.
 
@@ -84,6 +84,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 | --- | --- | --- |
 | C1 | Connect to PostgreSQL 14 and later, MySQL 8.0 and later, SQLite 3 files, and ClickHouse 24.8 and later. | The regression run passes against every supported major version. |
 | C1a | Connect to Cloudflare D1 with an account, a database and an API token. | The CF scenarios pass, and `tools/d1.py` finds no difference between the pretend server and the real one. |
+| C1b | Connect to SQL Server 2019 and later with a login, a Windows account, a Kerberos ticket or a Microsoft Entra token. | The MSSQL scenarios pass on 2019, 2022 and 2025, and on one that only takes strict encryption. |
 | C2 | Paste a link or a file path. The app reads engine, host, port, database, user and options from it. | `postgres://`, `mysql://`, `clickhouse://`, `sqlite:` and plain paths all work, and a bad link says which part is wrong. |
 | C3 | A full form with Server, SSH, Certificates and Network. | Every field in a link can also be set by hand. |
 | C4 | Test shows each step, which are network, SSH, encryption, sign in and server version. | A failure names the step, the cause and one thing to try. |
@@ -154,7 +155,7 @@ A locked window opens with the password of your account on this computer. Where 
 | D2 | Each type has a fitting editor. Enums and foreign keys get a searchable list, JSON gets a tree and a text view, dates get a calendar that also accepts typing, and binary gets a hex view and file save. | A value that the column cannot hold is refused at once, with the reason. |
 | D3 | Null, empty text and default are three different things and look different. | Each has its own shortcut. |
 | D4 | Edits wait in the tab, marked in the cell, until you review and save. | Edits survive a filter, a page change and a restart. |
-| D5 | The review window lists every change with old and new value, the exact SQL, and undo per change. | On PostgreSQL, MySQL and SQLite, all row changes save in one transaction or none do. |
+| D5 | The review window lists every change with old and new value, the exact SQL, and undo per change. | On PostgreSQL, MySQL, SQL Server and SQLite, all row changes save in one transaction or none do. |
 | D6 | If someone else changed the row in the meantime, the save stops and shows both versions. | Tested with two sessions on the same row. |
 | D7 | Add, duplicate and delete rows. Paste rows from a spreadsheet. Fill down. Set one value for all selected rows. | A paste shows how columns map before anything is staged. |
 | D8 | Pagination with first, previous, next, last, page number and page size, plus continuous scrolling as a setting. | Going to the next page is as fast on page 10,000 as on page 1 when the sort has an index. |
@@ -592,7 +593,7 @@ When you say **run the regression test**, an agent starts the databases, runs ev
 
 ### Scenarios for every engine
 
-Each of these runs on every supported version of PostgreSQL, MySQL, SQLite and ClickHouse, where it applies.
+Each of these runs on every supported version of PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse, where it applies.
 
 | ID | Scenario | Expected |
 | --- | --- | --- |
@@ -776,7 +777,7 @@ Step 1 comes first because it answers the largest question, which is whether Blo
 | Motion | Smooth transitions with a setting to turn them off, decided 23 December 2026 |
 | Agents | Everything can be configured and done by an agent, decided 23 December 2026 |
 | Polish | Every piece gets ten rounds of polish, and every check that was run is written down as a scenario, decided 23 December 2026 |
-| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026 |
+| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. SQL Server came with a contribution, decided 27 December 2026 |
 | Is the name safe to use | Open. Suggested to ask Anomaly before the first public release, since it plays on their language's name |
 | Do we require Apple Silicon | Open. Suggested yes, until Blood supports more |
 | Do schedules need a server from the start | Open. Suggested no, since the command line tool covers it |

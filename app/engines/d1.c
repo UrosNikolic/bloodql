@@ -1,94 +1,23 @@
 // Talks to Cloudflare D1. See `d1.h`.
 #include "begin.h"
 #include "load.h"
-#include "papers.h"
 #include "d1.h"
+#include "walk.h"
 
-#include <ctype.h>
-#include <openssl/crypto.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { D1_MAX_REPLY = 64u << 20 };
+static const About d1_about = { "Cloudflare D1", "Cloudflare", "Bearer", 64, "Add a LIMIT to narrow the result." };
 
-bool d1_fail(Result *r, uint32_t status, const char *code, const char *why) {
-    result_fail(r, status, why);
-    free(r->code);
-    r->code = copy_text(code);
-    return false;
-}
+bool d1_fail(Result *r, uint32_t status, const char *code, const char *why) { return service_fail(r, status, code, why); }
 
 bool d1_invalid(Result *r) {
     return d1_fail(r, BQL_LOST, "", "Cloudflare D1 sent an incomplete answer. Check the connection and try again.");
 }
 
-static bool d1_stopped(Session *s) {
-    pthread_mutex_lock(&s->lock);
-    bool stopped = s->cancelled;
-    pthread_mutex_unlock(&s->lock);
-    return stopped;
-}
-
 // ---- reading an answer
-
-// A place in an answer. Rows are read from it in order, so an export needs no second copy of them.
-typedef struct { const char *p, *end; } D1Json;
-
-static char d1_kind(D1Json v) { return v.p && v.p < v.end ? *v.p : 0; }
-
-static void d1_skip(D1Json *v) {
-    while (v->p < v->end && (*v->p == ',' || *v->p == ':' || isspace((unsigned char)*v->p))) v->p++;
-}
-
-// Steps into a list or an object. Then `d1_more` says whether there is another value, and steps out behind the last one.
-static bool d1_into(D1Json *v, char open) {
-    if (!v->p) return false;
-    d1_skip(v);
-    if (d1_kind(*v) != open) return false;
-    v->p++;
-    return true;
-}
-
-static bool d1_more(D1Json *v, char close) {
-    d1_skip(v);
-    if (v->p >= v->end) return false;
-    if (*v->p != close) return true;
-    v->p++;
-    return false;
-}
-
-static D1Json d1_next(D1Json *v) {
-    d1_skip(v);
-    const char *from = v->p, *stop = from ? json_over(from, v->end, 0) : NULL;
-    if (!stop) { v->p = v->end; return (D1Json){ 0 }; }
-    v->p = stop;
-    return (D1Json){ from, stop };
-}
-
-// Goes over one object once and keeps the fields with these names. False when it is no object or is broken.
-static bool d1_fields(D1Json *v, const char *const *names, D1Json *out, int n) {
-    for (int i = 0; i < n; i++) out[i] = (D1Json){ 0 };
-    if (!d1_into(v, '{')) return false;
-    while (d1_more(v, '}')) {
-        D1Json key = d1_next(v), value = d1_next(v);
-        if (!value.p) return false;
-        for (int i = 0; i < n; i++) {
-            size_t len = strlen(names[i]);
-            if ((size_t)(key.end - key.p) == len + 2 && !memcmp(key.p + 1, names[i], len)) out[i] = value;
-        }
-    }
-    return v->p[-1] == '}';
-}
-
-static char *d1_text(D1Json v) {
-    if (d1_kind(v) != '"') return NULL;
-    Buf out = { 0 };
-    json_plain(&out, v.p + 1, (size_t)(v.end - v.p) - 2);
-    web_say(&out, "");
-    return out.data;
-}
 
 enum { ROOT_SUCCESS, ROOT_RESULT, ROOT_ERRORS, ROOT_ERROR, ROOT_FIELDS };
 static const char *const root_names[] = { "success", "result", "errors", "error" };
@@ -97,19 +26,19 @@ static const char *const item_names[] = { "success", "results", "error" };
 enum { TABLE_COLUMNS, TABLE_ROWS, TABLE_FIELDS };
 static const char *const table_names[] = { "columns", "rows" };
 
-static bool d1_root(const Buf *reply, D1Json *fields) {
-    D1Json all = { reply->data, reply->data + reply->len };
-    if (!d1_fields(&all, root_names, fields, ROOT_FIELDS)) return false;
-    d1_skip(&all);
+static bool d1_root(const Buf *reply, Json *fields) {
+    Json all = { reply->data, reply->data + reply->len };
+    if (!json_fields(&all, root_names, fields, ROOT_FIELDS)) return false;
+    json_skip(&all);
     return all.p == all.end;
 }
 
 // What Cloudflare says about a statement that failed. The errors come first, and then an error by itself.
-static bool d1_refused(Session *s, D1Json errors, D1Json error, Result *r) {
+static bool d1_refused(Session *s, Json errors, Json error, Result *r) {
     static const char *const names[] = { "message" };
-    D1Json said = { 0 };
-    if (d1_into(&errors, '[') && d1_more(&errors, ']')) d1_fields(&errors, names, &said, 1);
-    char *why = d1_text(said.p ? said : error);
+    Json said = { 0 };
+    if (json_into(&errors, '[') && json_more(&errors, ']')) json_fields(&errors, names, &said, 1);
+    char *why = json_string(said.p ? said : error);
     if (!why || (strlen(s->password) >= 4 && strstr(why, s->password))) {
         free(why);
         return d1_fail(r, BQL_ERROR, "", "Cloudflare D1 refused the statement. Check the SQL and what the API token may do.");
@@ -142,7 +71,7 @@ static bool d1_beyond(const char *digits, size_t n) {
 }
 
 // Whether rows may hold a whole number that Cloudflare rounded. Texts that look like one only cost a second question.
-static bool d1_rounded(D1Json rows) {
+static bool d1_rounded(Json rows) {
     const char *p = rows.p;
     while (p && rows.end - p > 16) {
         // The 16th character ahead is no digit, so no long number begins before it.
@@ -186,16 +115,16 @@ static void d1_typed(Result *r, uint32_t i, uint8_t holds) {
 // How whole numbers come. Most are as they are, some stand behind a mark, and some were rounded with no way to ask again.
 enum { AS_SENT, AS_MARKED, AS_ROUNDED };
 
-static bool d1_rows(D1Json names, D1Json rows, int how, Result *r, uint64_t limit) {
+static bool d1_rows(Json names, Json rows, int how, Result *r, uint64_t limit) {
     uint32_t width = 0;
-    D1Json rest = names;
-    if (!d1_into(&rest, '[') || !d1_into(&rows, '[')) return d1_invalid(r);
-    while (d1_more(&rest, ']') && d1_next(&rest).p) width++;
+    Json rest = names;
+    if (!json_into(&rest, '[') || !json_into(&rows, '[')) return d1_invalid(r);
+    while (json_more(&rest, ']') && json_next(&rest).p) width++;
     result_columns(r, width);
-    d1_into(&names, '[');
+    json_into(&names, '[');
     for (uint32_t i = 0; i < width; i++) {
-        d1_skip(&names);
-        r->names[i] = d1_text(d1_next(&names));
+        json_skip(&names);
+        r->names[i] = json_string(json_next(&names));
         if (!r->names[i]) return d1_invalid(r);
         r->types[i] = copy_text("");
     }
@@ -203,12 +132,12 @@ static bool d1_rows(D1Json names, D1Json rows, int how, Result *r, uint64_t limi
     if (!holds) abort();
     Buf plain = { 0 };
     bool good = true;
-    while (good && d1_more(&rows, ']')) {
+    while (good && json_more(&rows, ']')) {
         if ((limit && r->rows >= limit) || r->truncated) { r->truncated = true; break; }
-        good = width && d1_into(&rows, '[');
+        good = width && json_into(&rows, '[');
         for (uint32_t i = 0; good && i < width; i++) {
-            D1Json value = { 0 };
-            good = d1_more(&rows, ']') && (value = d1_next(&rows)).p;
+            Json value = { 0 };
+            good = json_more(&rows, ']') && (value = json_next(&rows)).p;
             if (!good) break;
             const char *p = value.p;
             size_t n = (size_t)(value.end - value.p);
@@ -222,10 +151,10 @@ static bool d1_rows(D1Json names, D1Json rows, int how, Result *r, uint64_t limi
                 is = 8;
                 plain.len = 0;
                 web_say(&plain, "x'");
-                D1Json bytes = value;
-                d1_into(&bytes, '[');
-                while (good && d1_more(&bytes, ']')) {
-                    D1Json byte = d1_next(&bytes);
+                Json bytes = value;
+                json_into(&bytes, '[');
+                while (good && json_more(&bytes, ']')) {
+                    Json byte = json_next(&bytes);
                     char *end = NULL, hex[2];
                     unsigned long x = byte.p ? strtoul(byte.p, &end, 10) : 256;
                     good = x <= 255 && end == byte.end;
@@ -250,7 +179,7 @@ static bool d1_rows(D1Json names, D1Json rows, int how, Result *r, uint64_t limi
             r->raw = is == 8 || (r->flow && is && is != 4);
             if (good) result_value(r, p, n, !is);
         }
-        good = good && !d1_more(&rows, ']');
+        good = good && !json_more(&rows, ']');
     }
     for (uint32_t i = 0; i < width && !r->flow; i++) d1_typed(r, i, holds[i]);
     free(plain.data);
@@ -260,88 +189,18 @@ static bool d1_rows(D1Json names, D1Json rows, int how, Result *r, uint64_t limi
 
 // ---- sending a request
 
-static void d1_disconnect(Session *s, D1 *c) {
-    pthread_mutex_lock(&s->lock);
-    wire_close(&c->web.wire);
-    pthread_mutex_unlock(&s->lock);
-}
-
-static bool d1_halted(Session *s, D1 *c, Result *r) {
-    d1_disconnect(s, c);
-    return d1_fail(r, BQL_CANCELLED, "", "Stopped.");
-}
-
-// The same after something was sent. Cloudflare goes on with a change when nobody listens any more.
-static bool d1_left(Session *s, D1 *c, bool read, Result *r) {
-    d1_halted(s, c, r);
-    return read ? false : d1_fail(r, BQL_CANCELLED, "", "Stopped. Cloudflare may still have done it, so look before you run it again.");
-}
-
-void d1_hold(Session *s, bool on) {
-    D1 *c = s->conn;
-    if (!c) return;
-    pthread_mutex_lock(&s->lock);
-    c->held = on;
-    pthread_mutex_unlock(&s->lock);
-}
-
-// Connects when nothing is connected.
-static bool d1_reach(Session *s, D1 *c, bool force, Result *r) {
-    Wire *w = &c->web.wire;
-    if (w->fd >= 0 && wire_gone(w)) d1_disconnect(s, c);
-    if (w->fd < 0) {
-        // Connecting gives up when somebody stopped, which must not happen to what has to be done anyway.
-        bool was = false;
-        pthread_mutex_lock(&s->lock);
-        if (force && !s->closing) { was = s->cancelled; s->cancelled = false; }
-        pthread_mutex_unlock(&s->lock);
-        Wire fresh = { .fd = -1 };
-        bool opened = wire_open(&fresh, s, c->address.port, r);
-        pthread_mutex_lock(&s->lock);
-        if (was) s->cancelled = true;
-        if (opened) *w = fresh;
-        pthread_mutex_unlock(&s->lock);
-        if (!opened) return false;
-        if (!force && d1_stopped(s)) return d1_halted(s, c, r);
-        if (c->address.tls && !wire_encrypt(w, s, r)) { d1_disconnect(s, c); return false; }
-    }
-    // Cloudflare itself gives up on a statement after 30 seconds.
-    if (force) wire_patience(w, 10); else if (c->held) wire_patience(w, 40); else wire_be_patient(w);
-    return (force || !d1_stopped(s)) || d1_halted(s, c, r);
-}
-
-static bool d1_talk(Session *s, D1 *c, const char *body, bool read, bool force, Result *r) {
-    Web *web = &c->web;
-    size_t room = strlen(s->password) + 40;
-    char *auth = malloc(room);
-    if (!auth) abort();
-    snprintf(auth, room, "Authorization: Bearer %s\r\n", s->password);
-    bool sent = false;
-    // A connection that was open before may have ended meanwhile. Reading is then tried once more, and writing never is.
-    for (bool again = (read || force) && web->wire.fd >= 0; d1_reach(s, c, force, r); again = false) {
-        web->keep = !force;
-        web->broken = false;
-        if (!read) s->stage = 2;
-        if ((sent = web_ask(web, &c->address, auth, body))) break;
-        d1_disconnect(s, c);
-        if (!force && d1_stopped(s)) { d1_left(s, c, read, r); break; }
-        if (!again) { d1_fail(r, BQL_LOST, "", "Cloudflare D1 closed the connection. Check the database before trying again."); break; }
-    }
-    OPENSSL_cleanse(auth, room);
-    free(auth);
-    return sent;
-}
+void d1_hold(Session *s, bool on) { if (s->conn) service_hold(s, s->conn, on); }
 
 // Whether the answer is one about SQL, with its problems in it. Everything else is told in our words.
 static bool d1_answered(Session *s, D1 *c, const Buf *reply, Result *r) {
-    int code = c->web.code;
+    int code = c->service.web.code;
     if (code == 401 || code == 403) return d1_fail(r, BQL_LOST, "28P01", "Cloudflare D1 refused the API token. Check its permissions.");
     if (code == 404) return d1_fail(r, BQL_LOST, "", "Cloudflare D1 cannot find this database. Check the account ID and database ID.");
     if (code == 413) return d1_fail(r, BQL_ERROR, "", "This is too much at once for Cloudflare D1. Split it into smaller parts.");
     if (code == 429) return d1_fail(r, BQL_LOST, "", "Cloudflare D1 is busy. Try again later.");
-    if (code < 400 && !c->web.broken) return true;
-    D1Json root[ROOT_FIELDS];
-    if (!c->web.broken && d1_root(reply, root) && (d1_kind(root[ROOT_ERRORS]) == '[' || root[ROOT_ERROR].p)) return d1_refused(s, root[ROOT_ERRORS], root[ROOT_ERROR], r);
+    if (code < 400 && !c->service.web.broken) return true;
+    Json root[ROOT_FIELDS];
+    if (!c->service.web.broken && d1_root(reply, root) && (json_kind(root[ROOT_ERRORS]) == '[' || root[ROOT_ERROR].p)) return d1_refused(s, root[ROOT_ERRORS], root[ROOT_ERROR], r);
     if (code >= 500) return d1_fail(r, BQL_LOST, "", "Cloudflare D1 is busy. Try again later.");
     if (code < 400) return d1_invalid(r);
     char why[120];
@@ -351,32 +210,8 @@ static bool d1_answered(Session *s, D1 *c, const Buf *reply, Result *r) {
 
 bool d1_post(Session *s, D1Batch *b, bool read, bool force, Buf *reply, Result *r) {
     D1 *c = s->conn;
-    Web *web = &c->web;
-    pthread_mutex_lock(&s->lock);
-    c->forcing = force;
-    pthread_mutex_unlock(&s->lock);
     web_say(&b->body, "]}");
-    bool ok = d1_talk(s, c, b->body.data, read, force, r);
-    if (ok && web->code >= 300 && web->code < 400) {
-        d1_disconnect(s, c);
-        ok = d1_fail(r, BQL_ERROR, "", "Cloudflare D1 sent a redirect. Check the host.");
-    }
-    char piece[16384];
-    size_t n;
-    while (ok && (n = web_some(web, piece, sizeof piece))) {
-        if (reply->len + n > D1_MAX_REPLY) {
-            d1_disconnect(s, c);
-            ok = d1_fail(r, BQL_ERROR, "", "Cloudflare D1 sent an answer larger than 64 MB. Add a LIMIT to narrow the result.");
-        } else web_push(reply, piece, n);
-    }
-    if (ok) {
-        if (!web->keep || web->broken) d1_disconnect(s, c);
-        ok = !force && !c->held && d1_stopped(s) ? d1_left(s, c, read, r) : d1_answered(s, c, reply, r);
-    }
-    pthread_mutex_lock(&s->lock);
-    c->forcing = false;
-    pthread_mutex_unlock(&s->lock);
-    return ok;
+    return service_ask(s, &c->service, "", b->body.data, read, force, reply, r) && d1_answered(s, c, reply, r);
 }
 
 // ---- batches
@@ -431,21 +266,21 @@ void d1_drop(D1Batch *b) {
     *b = (D1Batch){ 0 };
 }
 
-static uint64_t d1_count_of(D1Json table) {
-    D1Json parts[TABLE_FIELDS];
-    if (!d1_fields(&table, table_names, parts, TABLE_FIELDS)) return 0;
-    D1Json rows = parts[TABLE_ROWS];
-    return d1_into(&rows, '[') && d1_into(&rows, '[') && d1_more(&rows, ']') ? strtoull(rows.p, NULL, 10) : 0;
+static uint64_t d1_count_of(Json table) {
+    Json parts[TABLE_FIELDS];
+    if (!json_fields(&table, table_names, parts, TABLE_FIELDS)) return 0;
+    Json rows = parts[TABLE_ROWS];
+    return json_into(&rows, '[') && json_into(&rows, '[') && json_more(&rows, ']') ? strtoull(rows.p, NULL, 10) : 0;
 }
 
 // The rows of one statement. When Cloudflare rounded a number in them, the same question is asked again without that.
-static bool d1_table(Session *s, const Statement *st, D1Json table, Result *r, uint64_t limit) {
-    D1Json parts[TABLE_FIELDS];
-    if (!d1_fields(&table, table_names, parts, TABLE_FIELDS)) return d1_invalid(r);
+static bool d1_table(Session *s, const Statement *st, Json table, Result *r, uint64_t limit) {
+    Json parts[TABLE_FIELDS];
+    if (!json_fields(&table, table_names, parts, TABLE_FIELDS)) return d1_invalid(r);
     if (!d1_rounded(parts[TABLE_ROWS])) return d1_rows(parts[TABLE_COLUMNS], parts[TABLE_ROWS], AS_SENT, r, limit);
     uint32_t width = 0;
-    D1Json names = parts[TABLE_COLUMNS];
-    for (d1_into(&names, '['); d1_more(&names, ']') && d1_next(&names).p;) width++;
+    Json names = parts[TABLE_COLUMNS];
+    for (json_into(&names, '['); json_more(&names, ']') && json_next(&names).p;) width++;
     Buf sql = { 0 }, reply = { 0 };
     D1Looks looks;
     D1Batch b = { 0 };
@@ -459,11 +294,11 @@ static bool d1_table(Session *s, const Statement *st, D1Json table, Result *r, u
     }
     Statement again = *st;
     again.sql = exact;
-    D1Json root[ROOT_FIELDS], item[ITEM_FIELDS], second[TABLE_FIELDS];
+    Json root[ROOT_FIELDS], item[ITEM_FIELDS], second[TABLE_FIELDS];
     ok = d1_add(&b, &again, 0, true, r) && d1_post(s, &b, true, false, &reply, r);
     if (ok) {
-        ok = d1_root(&reply, root) && d1_into(&root[ROOT_RESULT], '[') && d1_fields(&root[ROOT_RESULT], item_names, item, ITEM_FIELDS)
-            && d1_fields(&item[ITEM_RESULTS], table_names, second, TABLE_FIELDS);
+        ok = d1_root(&reply, root) && json_into(&root[ROOT_RESULT], '[') && json_fields(&root[ROOT_RESULT], item_names, item, ITEM_FIELDS)
+            && json_fields(&item[ITEM_RESULTS], table_names, second, TABLE_FIELDS);
         ok = ok ? d1_rows(parts[TABLE_COLUMNS], second[TABLE_ROWS], AS_MARKED, r, limit) : d1_invalid(r);
     }
     free(exact); free(reply.data);
@@ -472,22 +307,22 @@ static bool d1_table(Session *s, const Statement *st, D1Json table, Result *r, u
 }
 
 static bool d1_answers(Session *s, const D1Batch *b, Request *q, uint32_t at, const Buf *reply, Result *r) {
-    D1Json root[ROOT_FIELDS], item[ITEM_FIELDS], none = { 0 };
+    Json root[ROOT_FIELDS], item[ITEM_FIELDS], none = { 0 };
     if (!d1_root(reply, root)) return d1_invalid(r);
-    if (d1_kind(root[ROOT_SUCCESS]) != 't') return d1_refused(s, root[ROOT_ERRORS], root[ROOT_ERROR], r);
-    D1Json *items = &root[ROOT_RESULT];
-    if (!d1_into(items, '[')) return d1_invalid(r);
+    if (json_kind(root[ROOT_SUCCESS]) != 't') return d1_refused(s, root[ROOT_ERRORS], root[ROOT_ERROR], r);
+    Json *items = &root[ROOT_RESULT];
+    if (!json_into(items, '[')) return d1_invalid(r);
     uint64_t changed = 0;
     for (uint32_t i = 0; i < b->count; i++) {
         if (q) r->failed_at = at;
-        if (!d1_more(items, ']') || !d1_fields(items, item_names, item, ITEM_FIELDS)) return d1_invalid(r);
-        if (d1_kind(item[ITEM_SUCCESS]) != 't') return d1_refused(s, none, item[ITEM_ERROR], r);
-        D1Json table = item[ITEM_RESULTS];
+        if (!json_more(items, ']') || !json_fields(items, item_names, item, ITEM_FIELDS)) return d1_invalid(r);
+        if (json_kind(item[ITEM_SUCCESS]) != 't') return d1_refused(s, none, item[ITEM_ERROR], r);
+        Json table = item[ITEM_RESULTS];
         bool asked = i + 1 < b->count && b->asks.data[i + 1];
         uint64_t changes = 0;
         if (asked) {
             i++;
-            if (!d1_more(items, ']') || !d1_fields(items, item_names, item, ITEM_FIELDS)) return d1_invalid(r);
+            if (!json_more(items, ']') || !json_fields(items, item_names, item, ITEM_FIELDS)) return d1_invalid(r);
             changes = d1_count_of(item[ITEM_RESULTS]);
         }
         if (asked) changed = changes;
@@ -523,59 +358,42 @@ static void d1_close(Session *s) {
     s->conn = NULL;
     pthread_mutex_unlock(&s->lock);
     if (!c) return;
-    wire_close(&c->web.wire);
-    sqlite3_free((void *)c->address.path);
+    wire_close(&c->service.web.wire);
+    sqlite3_free((void *)c->service.address.path);
     free(c->kept.data);
     free(c);
 }
 
-static void d1_cancel(Session *s) {
-    D1 *c = s->conn;
-    if (c && !c->forcing && !c->held) wire_stop(&c->web.wire);
-}
-
-static void d1_cut(Session *s) {
-    D1 *c = s->conn;
-    if (!c) return;
-    wire_stop(&c->web.wire);
-    tunnel_dead(c->web.wire.tunnel);
-}
+static void d1_cancel(Session *s) { if (s->conn) service_cancel(s->conn); }
+static void d1_cut(Session *s) { if (s->conn) service_cut(s->conn); }
 
 static bool d1_id(const char *id) { return *id && !id[strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")]; }
 
 static bool d1_address(Session *s, Address *a) {
-    a->tls = wire_wants_tls(s->target);
-    const char *usual = a->tls ? "443" : "80";
     char *account = wire_setting(s->target, "user", ""), *database = wire_setting(s->target, "dbname", "");
-    char *host = wire_setting(s->target, "host", "api.cloudflare.com"), *port = wire_setting(s->target, "port", usual);
-    int number = strlen(port) <= 5 && !port[strspn(port, "0123456789")] ? atoi(port) : 0;
-    bool ok = d1_id(account) && d1_id(database) && web_plain(host) && number > 0 && number <= 65535;
+    bool ok = d1_id(account) && d1_id(database) && service_address(s, a, "api.cloudflare.com");
     if (ok) {
-        snprintf(a->host, sizeof a->host, "%s", host);
-        snprintf(a->port, sizeof a->port, "%s", port);
-        a->own_port = strcmp(port, usual) != 0;
         a->path = sqlite3_mprintf("/client/v4/accounts/%s/d1/database/%s/raw", account, database);
         if (!a->path) abort();
         a->path_len = strlen(a->path);
     }
-    free(host); free(port); free(account); free(database);
+    free(account); free(database);
     return ok;
 }
 
 static bool d1_open(Session *s, Result *r) {
-    if (!*s->password) return d1_fail(r, BQL_LOST, "password", "Cloudflare D1 wants an API token. Enter one in the connection settings.");
-    for (const unsigned char *p = (const unsigned char *)s->password; *p; p++)
-        if (*p <= ' ' || *p >= 127) return d1_fail(r, BQL_LOST, "28P01", "Cloudflare D1 refused the API token. Check it for spaces or line breaks.");
     D1 *c = calloc(1, sizeof *c);
     if (!c) abort();
-    c->web.wire.fd = -1;
-    if (!d1_address(s, &c->address)) { free(c); return d1_fail(r, BQL_ERROR, "", "Check the Cloudflare D1 host, port, account ID and database ID."); }
+    c->service.about = &d1_about;
+    c->service.web.wire.fd = -1;
+    if (!service_key(s, &c->service, "an API token", r)) { free(c); return false; }
+    if (!d1_address(s, &c->service.address)) { free(c); return d1_fail(r, BQL_ERROR, "", "Check the Cloudflare D1 host, port, account ID and database ID."); }
     pthread_mutex_lock(&s->lock);
     s->conn = c;
     pthread_mutex_unlock(&s->lock);
     // The first question tells whether the token is good, and asking for that alone would take as long again. Only a
     // token that a command gave has to be tried now, since the command can still be asked for a new one.
-    bool ok = d1_reach(s, c, false, r);
+    bool ok = service_reach(s, &c->service, false, r);
     if (ok && (s->asks || s->start)) {
         Result *probe = result_new();
         ok = d1_ask(s, &(Statement){ .sql = "SELECT 1", .expected = -1 }, probe) || d1_fail(r, probe->status, probe->code, probe->error);
@@ -597,10 +415,10 @@ static void d1_forget(D1 *c) {
 
 static bool d1_kept(Session *s, uint32_t at, Request *q, Result *r) {
     D1 *c = s->conn;
-    D1Json root[ROOT_FIELDS], item[ITEM_FIELDS];
-    if (!d1_root(&c->kept, root) || !d1_into(&root[ROOT_RESULT], '[')) return d1_invalid(r);
-    for (uint32_t i = 0; i < at; i++) if (!d1_more(&root[ROOT_RESULT], ']') || !d1_next(&root[ROOT_RESULT]).p) return d1_invalid(r);
-    if (!d1_more(&root[ROOT_RESULT], ']') || !d1_fields(&root[ROOT_RESULT], item_names, item, ITEM_FIELDS)) return d1_invalid(r);
+    Json root[ROOT_FIELDS], item[ITEM_FIELDS];
+    if (!d1_root(&c->kept, root) || !json_into(&root[ROOT_RESULT], '[')) return d1_invalid(r);
+    for (uint32_t i = 0; i < at; i++) if (!json_more(&root[ROOT_RESULT], ']') || !json_next(&root[ROOT_RESULT]).p) return d1_invalid(r);
+    if (!json_more(&root[ROOT_RESULT], ']') || !json_fields(&root[ROOT_RESULT], item_names, item, ITEM_FIELDS)) return d1_invalid(r);
     if (!d1_table(s, &q->list[0], item[ITEM_RESULTS], r, q->max_rows)) return false;
     r->affected = r->rows;
     return true;
@@ -636,13 +454,13 @@ static bool d1_along(Session *s, Request *q, Result *r, bool *ok) {
     }
     pthread_mutex_unlock(&s->lock);
     Buf reply = { 0 };
-    D1Json root[ROOT_FIELDS];
+    Json root[ROOT_FIELDS];
     bool went = b.count > 1;
     if (went) {
         *ok = d1_post(s, &b, true, false, &reply, r);
         // Without a connection there is no use in trying again. Everything else may be the fault of what went along.
-        if (!*ok) went = r->status != BQL_ERROR || d1_stopped(s);
-        else if ((went = d1_root(&reply, root) && d1_kind(root[ROOT_SUCCESS]) == 't')) {
+        if (!*ok) went = r->status != BQL_ERROR || service_stopped(s);
+        else if ((went = d1_root(&reply, root) && json_kind(root[ROOT_SUCCESS]) == 't')) {
             c->kept = reply;
             reply = (Buf){ 0 };
             memcpy(c->kept_for, tickets, sizeof tickets);
@@ -697,7 +515,7 @@ static void d1_run(Session *s, Request *q, Result *r) {
     }
     if (d1_reads(q)) {
         d1_look(s, q, r);
-        if (r->status == BQL_LOST || d1_stopped(s)) d1_close(s);
+        if (r->status == BQL_LOST || service_stopped(s)) d1_close(s);
         return;
     }
     d1_forget(s->conn);
@@ -705,7 +523,7 @@ static void d1_run(Session *s, Request *q, Result *r) {
     bool ok = !read && (q->flags & BQL_REBUILD) ? d1_rebuild(s, q, r)
         : !read && (q->flags & BQL_ALL_OR_NOTHING) ? d1_whole(s, q, r) : d1_each(s, q, r);
     if (ok) r->failed_at = 0;
-    if (r->status == BQL_LOST || d1_stopped(s)) d1_close(s);
+    if (r->status == BQL_LOST || service_stopped(s)) d1_close(s);
 }
 
 const Engine d1_engine = { d1_open, d1_run, d1_close, d1_cancel, d1_cut, .loader = &d1_loader, .speaks = 's', .title = "Cloudflare D1", .lasting = true };

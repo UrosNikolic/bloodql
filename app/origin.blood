@@ -39,21 +39,43 @@ fn origin_of(mut s: State, done: bloodql.db.Outcome, sql: str) -> bloodql.grid.O
     let out = bloodql.grid.Origin {}
     let kind = kind_of(s)
     if done.columns.len() == 0 { return out }
+    if kind == .SqlServer { return ask_origin(mut s, sql) }
     if kind == .ClickHouse { out.why = "ClickHouse does not say which table a value comes from. Open the table in Data to edit it."; return out }
-    let found: Option<u64> = .None
+    let from: Vec<Source> = []
     for c in done.columns {
         let parts = std.text.split(c.place, "\n")
         let at: Option<u64> = .None
         if c.table_id != 0 { let id = "${c.table_id}"; for i in 0..s.has.objects.len() { if s.has.objects[i].id == id && s.has.objects[i].form != .Other { at = .Some(i) } } }
         else if parts.len() == 3 { for i in 0..s.has.objects.len() { if s.has.objects[i].name == parts[1] && s.has.objects[i].schema == parts[0] && s.has.objects[i].form != .Other { at = .Some(i) } } }
-        if at is .None {
-            if c.table_id != 0 || c.place != "" { out.why = "These rows come from a table that is not in the list, so they cannot be edited here."; return out }
+        from.push(Source { at, unknown: c.table_id != 0 || c.place != "", number: c.table_column, name: if parts.len() == 3 { parts[2].clone() } else { "" } })
+    }
+    origin_from(mut s, from, sql)
+}
+
+/// Where one column of an answer comes from.
+priv struct Source {
+    /// The table in the list, if it is there.
+    at: Option<u64>
+    /// It comes from a table, but not from one that is in the list.
+    unknown: bool = false
+    number: u32 = 0
+    name: str = ""
+}
+
+/// The one table behind these columns, or why there is none.
+priv fn origin_from(mut s: State, from: [Source], sql: str) -> bloodql.grid.Origin needs { bloodql.db.Engines } {
+    let out = bloodql.grid.Origin {}
+    let kind = kind_of(s)
+    let found: Option<u64> = .None
+    for c in from {
+        if c.at is .None {
+            if c.unknown { out.why = "These rows come from a table that is not in the list, so they cannot be edited here."; return out }
             out.columns.push((0, ""))
             continue
         }
-        if found is .Some(_) && found != at { out.why = "These rows come from more than one table, so they cannot be edited here."; return out }
-        found = at
-        out.columns.push((c.table_column, if parts.len() == 3 { parts[2].clone() } else { "" }))
+        if found is .Some(_) && found != c.at { out.why = "These rows come from more than one table, so they cannot be edited here."; return out }
+        found = c.at
+        out.columns.push((c.number, c.name.clone()))
     }
     let .Some(i) = found else { out.why = "These values are worked out by the query, so there is no row to edit."; return out }
     let o = s.has.objects[i].clone()
@@ -66,11 +88,93 @@ fn origin_of(mut s: State, done: bloodql.db.Outcome, sql: str) -> bloodql.grid.O
     out
 }
 
+/// The database that this connection starts in. A query can go to another one with `use`, and changes are never sent there.
+priv const SQLSERVER_HOME: str = "coalesce(nullif(original_db_name(), N''), (select p.default_database_name from sys.server_principals p where p.sid = suser_sid()))"
+
+/// Asks SQL Server where the columns of a statement come from. It reads the statement for that and does not run it again.
+priv fn ask_origin(mut s: State, sql: str) -> bloodql.grid.Origin needs { bloodql.db.Engines } {
+    let out = bloodql.grid.Origin { why: "Run the query again to edit its rows." }
+    if s.uncommitted || s.own == 0 { return out }
+    let sent = bloodql.params.bound(sql, .SqlServer, s.given) catch { _ => return out }
+    let places: Vec<str> = []
+    for i in 0..sent.statement.values.len() { places.push("@p${i + 1} nvarchar(max)") }
+    s.tickets += 1
+    let ask = "select d.name, d.source_column, case when d.source_table is null then 0 when d.source_database = $SQLSERVER_HOME then object_id(quotename(d.source_database) + N'.' + quotename(d.source_schema) + N'.' + quotename(d.source_table)) else -1 end, d.error_message from sys.dm_exec_describe_first_result_set(@p1, @p2, 1) d where d.is_hidden = 0 or d.error_number is not null order by d.column_ordinal"
+    let values: Vec<Option<str>> = [.Some(sent.statement.sql.clone()), .Some(std.text.join(places, ", "))]
+    if !bloodql.db.run(s.own, s.tickets, .Read, 4096, [bloodql.db.Statement { sql: ask, values: move values, ours: true }]) { return out }
+    s.wants_origins.push((s.tickets, sql.clone()))
+    out.why = "Looking at where these rows come from. One moment."
+    out.asked = s.tickets
+    out
+}
+
+/// Names that hide which table is read, such as a view or a synonym.
+priv fn goes_through(s: State, sql: str) -> str {
+    let names: Vec<str> = []
+    let i = 0u64
+    while i < sql.len() {
+        let p = bloodql.editor.piece(sql, i, .SqlServer)
+        i = p.to
+        if p.part == .Name && p.to - p.from > 2 { names.push(std.text.lower(sql[p.from + 1..p.to - 1])) } else if p.part == .Plain && p.to > p.from { names.push(std.text.lower(sql[p.from..p.to])) }
+    }
+    for o in s.has.objects {
+        if o.form == .View || o.kind == "synonym" || o.kind == "function" { if std.Vec.contains(names, std.text.lower(o.name)) { return o.name.clone() } }
+    }
+    ""
+}
+
+/// Takes what SQL Server said about the columns. Says whether the answer was that.
+fn origin_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
+    if done.ticket == 0 { return false }
+    for i in 0..s.wants_origins.len() {
+        let (ticket, sql) = s.wants_origins[i].clone()
+        if ticket != done.ticket { continue }
+        let _ = s.wants_origins.remove(i) catch { _ => return true }
+        let names: Vec<str> = []
+        let from: Vec<Source> = []
+        let why = if done.status != .Ok { "SQL Server could not say where these rows come from." } else { "" }
+        for r in 0..done.rows {
+            if bloodql.db.cell(done.handle, r, 3) is .Some(said) { why = "SQL Server could not say where these rows come from. $said"; break }
+            names.push(bloodql.db.cell(done.handle, r, 0) ?? "")
+            let id = bloodql.db.cell(done.handle, r, 2) ?? "-1"
+            let at: Option<u64> = .None
+            if id != "0" { for k in 0..s.has.objects.len() { if s.has.objects[k].form == .Table && s.has.objects[k].id == id { at = .Some(k) } } }
+            from.push(Source { at, unknown: id != "0", name: bloodql.db.cell(done.handle, r, 1) ?? "" })
+        }
+        let through = goes_through(s, sql)
+        let origin = if why != "" { bloodql.grid.Origin { why } } else if through != "" && from.len() > 0 { bloodql.grid.Origin { why: "This query reads through $through, so its rows cannot be edited here." } } else { origin_from(mut s, from, sql) }
+        // Nothing can be edited when the columns are not the ones that were asked about.
+        origin_settled(mut s.grid, ticket, names, origin)
+        origin_settled(mut s.other.grid, ticket, names, origin)
+        for k in 0..s.answers.len() { origin_settled(mut s.answers[k].pane.grid, ticket, names, origin) }
+        for d in 0..s.desks.len() {
+            origin_settled(mut s.desks[d].pane.grid, ticket, names, origin)
+            for k in 0..s.desks[d].answers.len() { origin_settled(mut s.desks[d].answers[k].pane.grid, ticket, names, origin) }
+        }
+        return true
+    }
+    false
+}
+
+priv fn origin_settled(mut g: bloodql.grid.Grid, ticket: u64, names: [str], origin: bloodql.grid.Origin) {
+    if g.origin.asked != ticket { return }
+    let out = origin.clone()
+    out.columns = []
+    // The columns may have been moved since the rows came.
+    let same = names.len == g.columns.len()
+    if same { for i in 0..names.len {
+        let home = g.home(i)
+        if home >= names.len || names[home] != g.columns[i].name { same = false; break }
+        if home < origin.columns.len() { out.columns.push(origin.columns[home].clone()) }
+    } }
+    g.origin = if same || origin.why != "" { move out } else { bloodql.grid.Origin { why: "Run the query again to edit its rows." } }
+}
+
 priv fn learn(mut s: State, o: bloodql.catalog.Object, path: str) needs { bloodql.db.Engines } {
     if known_at(s, path) is .Some(_) || s.session == 0 { return }
     for (_, p) in s.wants_sources { if p == path { return } }
     s.tickets += 1
-    if bloodql.db.run(s.session, s.tickets, .Read, 5000, [bloodql.catalog.fields_statement(kind_of(s), o)]) { s.wants_sources.push((s.tickets, path.clone())) }
+    if bloodql.db.run(s.session, s.tickets, .Read, 5000, [bloodql.catalog.fields_statement(kind_of(s), o, false, side_of(s))]) { s.wants_sources.push((s.tickets, path.clone())) }
 }
 
 /// Takes the columns of such a table. Says whether the answer was one.
@@ -79,7 +183,7 @@ fn known_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db
         let (ticket, path) = s.wants_sources[i].clone()
         if ticket != done.ticket { continue }
         let _ = s.wants_sources.remove(i) catch { _ => return true }
-        if done.status == .Ok { s.sources.push(Known { path: move path, fields: bloodql.catalog.fields(done.handle, done.rows) }) }
+        if done.status == .Ok { s.sources.push(Known { path: move path, fields: bloodql.catalog.fields(done.handle, done.rows) }); dress_all(mut s) }
         return true
     }
     false

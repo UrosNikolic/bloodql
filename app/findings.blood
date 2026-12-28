@@ -160,7 +160,7 @@ priv fn index_for(list: [Clause]) -> Vec<str> {
 priv fn has_text(list: [str], x: str) -> bool { for one in list { if one == x { return true } }; false }
 
 /// `a, b and c`.
-priv fn listed(all: [str]) -> str {
+pub fn listed(all: [str]) -> str {
     let out = ""
     for i in 0..all.len { if i > 0 { out.push(if i + 1 == all.len { " and " } else { ", " }) }; out.push(all[i]) }
     out
@@ -180,10 +180,20 @@ pub fn make_index(kind: bloodql.db.Kind, path: str, columns: [str]) -> str {
     let inside: Vec<str> = []
     for c in columns {
         name.push("_${letters_of(c)}")
-        inside.push(if is_plain(c) { bloodql.complete.written(kind, c) } else if kind == .Postgres || kind == .MySql { "($c)" } else { c.clone() })
+        inside.push(if is_plain(c) || kind == .SqlServer { bloodql.complete.written(kind, c) } else if kind == .Postgres || kind == .MySql { "($c)" } else { c.clone() })
     }
     if name.len() > 60 { name = name[0..60].clone() }
     "create index ${if kind == .Postgres { "concurrently " } else { "" }}$name on $path (${std.text.join(inside, ", ")})"
+}
+
+/// The line of convex/schema.ts that makes an index.
+pub fn schema_index(columns: [str]) -> str {
+    let (name, quoted) = ("by", "")
+    for i in 0..columns.len {
+        name.push("${if i == 0 { "_" } else { "_and_" }}${columns[i]}")
+        quoted.push("${if i == 0 { "" } else { ", " }}\"${columns[i]}\"")
+    }
+    ".index(\"$name\", [$quoted])"
 }
 
 /// A table as the statement calls it, with its schema where that was written.
@@ -233,7 +243,7 @@ priv fn told_not_to(mut w: Work, p: Plan) {
     w.out.push(Finding { whole: true, step: 0, title: "Postgres is told to avoid ${listed(ways)}", why: "${listed(names)} ${if one { "is" } else { "are" }} off, so another way is taken even where this is faster.", help: "Turn ${if one { "it" } else { "them" }} on for this session and measure again.", sql: std.text.join(fix, ";\n"), part: if instead { 1.0 } else { 0.2 } })
 }
 
-priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [] }
+priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [], convex: bool = false }
 
 /// The step with the name of its table where the statement gave it another one.
 pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
@@ -250,13 +260,14 @@ pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
 }
 
 /// Everything worth saying about a plan, with the most expensive first.
-pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str) -> Vec<Finding> {
-    let w = Work { kind, tables: [] }
+/// `convex` says that the tables are Convex's, where an index is a line in convex/schema.ts.
+pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false) -> Vec<Finding> {
+    let w = Work { kind, tables: [], convex }
     for (alias, schema, table) in bloodql.check.tables(kind, sql) {
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
-    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p), _ => () } } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
+    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p), .SqlServer => sqlserver_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
     told_not_to(mut w, p)
     // The most first, and what weighs the same stays in order.
     let out: Vec<Finding> = []
@@ -295,6 +306,8 @@ priv fn wasted(mut w: Work, p: Plan, i: u64, on: Named, condition: str, used: st
     for c in before { both.push(c.clone()) }
     for c in all { both.push(c.clone()) }
     let columns = index_for(both)
+    // SQL Server indexes columns only, and not what is worked out from them.
+    if w.kind == .SqlServer { for c in columns { if !is_plain(c) { columns = []; break } } }
     let again = s.loops >= 10.0 && used == ""
     let title = if again { "Reads all of ${on.table} again ${many(s.loops)} times" } else if used == "" { "Reads all ${rows_text(read)} of ${on.table} to keep ${many(kept)}" } else { "Looks up ${rows_text(read)} of ${on.table} to keep ${many(kept)}" }
     let work = ""
@@ -385,7 +398,7 @@ priv fn misjudged(mut w: Work, p: Plan) {
     let same: Vec<str> = []
     for c in clauses(filter_of(p, i), on.alias, on.table) { if c.how == .Same && c.column != "" && !has_text(same, c.column) { same.push(c.column.clone()) } }
     let together = w.kind == .Postgres && same.len() > 1
-    let sql = match w.kind { .Postgres => "analyze ${on.path}", .MySql => "analyze table ${on.path}", _ => "" }
+    let sql = match w.kind { .Postgres => "analyze ${on.path}", .MySql => "analyze table ${on.path}", .SqlServer => "update statistics ${on.path}", _ => "" }
     if together { let quoted: Vec<str> = []; for c in same { quoted.push(bloodql.complete.written(w.kind, c)) }; let name = letters_of(on.table); for c in same { name.push("_${letters_of(c)}") }; let at = std.text.split(on.path, "."); if at.len() > 1 { name = "${at[0]}.$name" }
         // With the usual number of values it only knows the most common ones, and guesses the others like before.
         sql = "create statistics ${name}_together on ${std.text.join(quoted, ", ")} from ${on.path};\nalter statistics ${name}_together set statistics 1000;\n$sql" }
@@ -590,6 +603,14 @@ priv fn sqlite_findings(mut w: Work, p: Plan, sql: str) {
         let columns = index_for(clauses(bloodql.check.condition(.Sqlite, sql), t.alias, if w.tables.len() == 1 { t.table } else { t.alias }))
         // In a statement with several tables only names with their table are sure.
         if columns.len() == 0 { continue }
+        if w.convex {
+            // An index there is on fields as they are, and one in use only for the order says so.
+            let plain = std.text.split(s.about, " ").len() == 1
+            for one in columns { if !is_plain(one) { plain = false } }
+            if !plain { continue }
+            w.out.push(Finding { step: i, title: "Reads every document of ${t.table}", why: "No index leads to the ones that the condition asks for.", help: "This behind ${t.table} in convex/schema.ts leads straight to them.", sql: schema_index(columns), part: 0.5 })
+            continue
+        }
         w.out.push(Finding { step: i, title: "Reads every row of ${t.table}", why: "No index leads to the rows that the condition asks for.", help: "An index on ${listed(columns)} leads straight to them.", sql: make_index(.Sqlite, t.path, columns), part: 0.5 })
     }
 }

@@ -1,0 +1,76 @@
+/// What is different about changing a document of Convex. A field can be missing, which is not the same as null, and a
+/// field without a type of its own can hold a number in one document and a text in the next.
+namespace bloodql.edits
+
+/// Stands for a field that is not there, in the place of a value. Nobody can type the sign it starts with.
+pub const UNSET: str = "\u{0}unset"
+
+/// What an edit of a document has in `store`.
+pub const DOCUMENT: str = "document"
+
+pub fn Edit.documents(e: Edit) -> bool { e.store == DOCUMENT }
+
+/// Whether there is no value, be it null or a field that is not there.
+pub fn is_nothing(value: Option<str>) -> bool { match value { .Some(text) => text == UNSET, .None => true } }
+
+/// Whether a field may be left out, and whether it may hold null. The list of fields says so in `store`.
+pub fn may_lack(store: str) -> bool { std.text.contains(store, "gaps") }
+pub fn may_null(store: str) -> bool { std.text.contains(store, "nulls") }
+/// Whether the schema refuses a document without it.
+pub fn is_needed(store: str) -> bool { std.text.contains(store, "needed") }
+/// Whether a search index looks for words in it.
+pub fn may_find(store: str) -> bool { std.text.contains(store, "finds") }
+
+/// Whether a typed text stands for null, which it does where a text would have to stand in quotes to be told apart.
+pub fn means_null(column: str, text: str) -> bool { std.text.trim(text) == "null" && (column == "any" || std.text.contains(column, " | ")) }
+
+priv fn is_figure(text: str) -> bool {
+    let body: view str = if std.text.starts_with(text, "-") { text[1..text.len()] } else { text }
+    let point = std.text.find(body, ".") catch { _ => body.len() }
+    digits(body[0..point]) && (point == body.len() || digits(body[point + 1..body.len()]))
+}
+
+/// A value in the text of a statement, so that running it gives the document exactly what is on screen.
+pub fn document_literal(column: str, value: Option<str>) -> str {
+    let .Some(text) = value else { return "null" }
+    if text == UNSET { return "unset()" }
+    let plain = literal(.Sqlite, value)
+    if column == "string" || column == "id" { return plain }
+    // A field that cannot hold bytes has a text here that only looks like them.
+    let bytes = column == "" || std.text.contains(column, "bytes") || std.text.contains(column, "any")
+    if bytes && text.len() >= 3 && std.text.starts_with(text, "x'") && std.text.ends_with(text, "'") { return text.clone() }
+    if column == "boolean" && (text == "true" || text == "false") { return text.clone() }
+    if column == "int64" { return if is_figure(text) { text.clone() } else { plain } }
+    // Without a point it would stay an int64 where the document has one now.
+    if is_figure(text) { return if std.text.contains(text, ".") || column == "number" { text.clone() } else { "$text.0" } }
+    if std.text.ends_with(text, "n") && is_figure(text[0..text.len() - 1]) && !std.text.contains(text, ".") { return "json('{\"$$integer\":\"${text[0..text.len() - 1]}\"}')" }
+    plain
+}
+
+// scenario: CONVEX-04
+test "CONVEX-04 a value of a document in a statement stays the value that is on screen" {
+    let wanted: Vec<(str, str, str)> = [
+        ("string", "5", "'5'"), ("string", "it's", "'it''s'"), ("id", "jx7", "'jx7'"), ("int64", "-5", "-5"), ("number", "5", "5"), ("number", "2.5", "2.5"), ("number", "NaN", "'NaN'"), ("number", "-0.0", "-0.0")
+        ("boolean", "true", "true"), ("bytes", "x'00ff'", "x'00ff'"), ("any", "5", "5.0"), ("any", "5n", "json('{\"$$integer\":\"5\"}')"), ("any", "\"5\"", "'\"5\"'"), ("any", "true", "'true'"), ("any", "[1]", "'[1]'")
+        ("string | number", "abc", "'abc'"), ("any", "2.5n", "'2.5n'"), ("any", UNSET.clone(), "unset()")
+    ]
+    for (column, text, want) in wanted { assert document_literal(column, .Some(text.clone())) == want }
+    assert document_literal("any", .None) == "null"
+}
+
+// scenario: CONVEX-05
+test "CONVEX-05 a field that is missing and one that is null are two different things" {
+    let e = Edit { connection: "c", path: "\"customers\"", table: "customers", act: .Change, keys: [Part { column: "_id", old: .Some("k1") }], store: DOCUMENT.clone() }
+    e.set("city", .Some(UNSET.clone()), .None)
+    e.set("points", .Some("5"), .Some(UNSET.clone()))
+    e.set("vip", .Some("true"), .Some("false"))
+    let one = e.statement(.Sqlite)
+    assert one.sql == "update \"customers\" set \"city\" = ?1, \"points\" = unset(), \"vip\" = ?2 where \"_id\" = ?3 and shown(\"city\") is unset() and shown(\"points\") is ?4 and shown(\"vip\") is ?5"
+    assert one.values == [.None, .Some("false"), .Some("k1"), .Some("5"), .Some("true")]
+    assert e.sql(.Sqlite) == "update \"customers\" set \"city\" = null, \"points\" = unset(), \"vip\" = 'false'\nwhere \"_id\" = 'k1';"
+    // Back to what it was, and nothing is left to save.
+    e.set("city", .Some(UNSET.clone()), .Some(UNSET.clone()))
+    e.set("points", .Some("5"), .Some("5"))
+    e.set("vip", .Some("true"), .Some("true"))
+    assert e.parts.len() == 0
+}

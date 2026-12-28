@@ -6,6 +6,7 @@
 #include "pack.h"
 #include "wire.h"
 #include "papers.h"
+#include "reading.h"
 
 #include <ctype.h>
 #include <openssl/evp.h>
@@ -481,20 +482,7 @@ static void mysql_cancel(Session *s) {
 
 // Goes to the next word or sign of the statement, past comments. A comment that starts with an
 // exclamation mark is run by the server, so its inside counts too.
-static const char *skip(const char *p) {
-    for (;;) {
-        if (isspace((unsigned char)*p)) p++;
-        else if (*p == '#' || (p[0] == '-' && p[1] == '-' && (!p[2] || isspace((unsigned char)p[2])))) while (*p && *p != '\n') p++;
-        else if (p[0] == '/' && p[1] == '*' && (p[2] == '!' || (p[2] == 'M' && p[3] == '!'))) {
-            p += p[2] == '!' ? 3 : 4;
-            while (isdigit((unsigned char)*p)) p++;
-        } else if (p[0] == '*' && p[1] == '/') p += 2;
-        else if (p[0] == '/' && p[1] == '*') {
-            const char *stop = strstr(p + 2, "*/");
-            p = stop ? stop + 2 : p + strlen(p);
-        } else return p;
-    }
-}
+static const char *skip(const char *p) { return over_space(p, 'm'); }
 
 static const char *past_quote_as(const char *p, bool slashes, bool in_double) {
     char q = *p++;
@@ -517,6 +505,7 @@ static const char *not_reading(const char *sql, bool starting, bool slashes, boo
     static const char *const no = "Only reading is allowed here, and this statement does more than read.";
     // Sizes as they are now and not as they were a day ago. It is for this session alone.
     if (!strcmp(sql, "set session information_schema_stats_expiry = 0")) return NULL;
+    if (two_ways(sql)) return no;
     bool first = true, into = false, sets = false, initial = false;
     for (const char *p = skip(sql); *p; p = skip(p)) {
         if (sets && *p == '`') return no;
@@ -793,7 +782,7 @@ static void tell_warnings(Session *s, uint32_t many) {
     }
 }
 
-static bool one(Session *s, Request *q, const Statement *st, Result *r) {
+static bool one_at(Session *s, Request *q, const Statement *st, Result *r, uint32_t index) {
     Conn *c = s->conn;
     const char *no = NULL;
     if (q->flags & BQL_READ_ONLY) {
@@ -819,6 +808,7 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
         return false;
     }
     r->affected = 0;
+    bool given = false;
     do {
         c->status = c->warnings = 0;
         if (!receive(c)) {
@@ -842,7 +832,12 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
             counted(&p, NULL);
             c->status = (uint16_t)number(&p, 2);
             c->warnings = (uint16_t)number(&p, 2);
-        } else if (!rows(s, q, r, st->sql)) return false;
+        } else {
+            // A procedure can give several sets of rows, and each is an answer of its own.
+            if (given && q->flags & BQL_EACH) result_more(s, q, r, index);
+            given = true;
+            if (!rows(s, q, r, st->sql)) return false;
+        }
     } while (c->status & MORE_RESULTS);
     const char *p = skip(st->sql);
     size_t n = 0;
@@ -855,12 +850,14 @@ static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     return true;
 }
 
+static bool one(Session *s, Request *q, const Statement *st, Result *r) { return one_at(s, q, st, r, 0); }
+
 // Runs a statement in the transaction that is open, or opens one. When it fails only it is undone.
-static bool by_hand(Session *s, Request *q, const Statement *st, Result *r) {
+static bool by_hand(Session *s, Request *q, const Statement *st, Result *r, uint32_t index) {
     Conn *c = s->conn;
     bool ours = !controls(st->sql, 'm') && !s->open;
     if (ours && !simple(c, r, "START TRANSACTION")) return false;
-    bool ok = one(s, q, st, r);
+    bool ok = one_at(s, q, st, r, index);
     if (c->dead) return ok;
     if (ours && !ok && !simple(c, NULL, "ROLLBACK") && !c->dead) simple(c, NULL, "ROLLBACK");
     // An error does not say whether the transaction is still open, and some errors end it. A stop that
@@ -884,7 +881,7 @@ static void attempt(Session *s, Request *q, Result *r) {
     for (; i < q->statements; i++) {
         const Statement *st = &q->list[i];
         if (read && !simple(c, r, "START TRANSACTION READ ONLY")) { ok = false; break; }
-        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r) : one(s, q, st, r);
+        ok = q->flags & BQL_HAND ? by_hand(s, q, st, r, i) : one_at(s, q, st, r, i);
         s->open = !c->dead && !read && !whole && (c->status & IN_TRANSACTION) != 0;
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[160];

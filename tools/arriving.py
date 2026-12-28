@@ -21,7 +21,7 @@ import files
 import lab
 
 T = "arriving_lab"
-KINDS = ("postgres", "mysql", "clickhouse", "sqlite")
+KINDS = ("postgres", "mysql", "clickhouse", "sqlite", "sqlserver")
 FORMS = ("csv", "tsv", "json", "jsonl", "xlsx", "parquet")
 
 
@@ -56,7 +56,7 @@ class Person(threading.Thread):
                 if os.path.exists(f"{path}.answer"):
                     continue
                 self.seen.append(r)
-                whole = r["prepared"] + r["wants"] + r["settings"]
+                whole = "".join(f"{c['sql']}\n;;\n{c.get('rows', 'any')}\n" for c in r.get("change", [])) + "".join(r[part] for part in ("prepared", "wants", "settings", "guards", "does"))
                 with open(f"{path}.new", "w", newline="") as f:
                     f.write("yes\n" + whole if self.says else "no")
                 os.replace(f"{path}.new", f"{path}.answer")
@@ -74,6 +74,7 @@ def settle(home):
         for kind, port, user in (("postgres", 56419, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
             f.write(f'[[connection]]\nid = "{kind}"\nname = "{kind}"\nengine = "{kind}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{"default" if kind == "clickhouse" else "shop"}"\nuser = "{user}"\nencryption = "off"\n')
         f.write(f'[[connection]]\nid = "sqlite"\nname = "sqlite"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nfile = "{home}/lab.db"\n')
+        f.write(f'[[connection]]\nid = "sqlserver"\nname = "sqlserver"\nengine = "sqlserver"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\n{files.SQLSERVER}')
         f.write(f'[[connection]]\nid = "shut"\nname = "shut"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nagents = "ask"\nfile = "{home}/lab.db"\n')
     return env
 
@@ -185,6 +186,16 @@ def main():
                 wrong = {k: v for one in pool.map(misfits, only) for k, v in one.items()}
             check("IMPORT-05", "Rows that do not fit are named with their line, and stay out only when somebody says so", not wrong, wrong)
 
+            if "postgres" in only:
+                with open(f"{home}/money.csv", "w") as f:
+                    f.write('id,price\n1,1234.50\n2,"$1,234.56"\n3,-3.45\n4,"$1,000,000.10"\n')
+                clean("postgres")
+                tell("postgres", f"create table {T}_new (id int primary key, price money)")
+                good, said = agents["postgres"].tool("import_file", connection="postgres", file=f"{home}/money.csv", table=f"{T}_new", reason="A test")
+                got = agents["postgres"].tool("run_query", connection="postgres", sql=f"select price::numeric::text as price from {T}_new order by id")[1]
+                check("IMPORT-17", "Money goes into Postgres with and without its sign", good and json.loads(got).get("rows") == [["1234.50"], ["1234.56"], ["-3.45"], ["1000000.10"]], (said, got))
+                clean("postgres")
+
             wrong = {}
             script = f"-- a; comment\ncreate table {T}_new (id int, note {{text}});\ninsert into {T}_new values (1, 'a;b'), (2, 'it''s');\ninsert into {T}_new values (3, 'last')"
             for kind in only:
@@ -193,7 +204,8 @@ def main():
                     f.write(script.format(text="varchar(50)") if kind != "clickhouse" else script.format(text="String").replace(";\ninsert", " engine = MergeTree order by id;\ninsert", 1))
                 good, said = agents[kind].tool("import_file", connection=kind, file=path, reason="A test")
                 count = agents[kind].tool("run_query", connection=kind, sql=f"select note from {T}_new order by id")[1]
-                if not good or "3 statements ran" not in said or '"a;b"' not in count or "last" not in count:
+                # Without a GO in it, SQL Server gets the whole file at once.
+                if not good or ("1 batch ran" if kind == "sqlserver" else "3 statements ran") not in said or '"a;b"' not in count or "last" not in count:
                     wrong[kind] = (said, count)
                 asked = person.seen[-1]
                 if "run " not in asked["wants"] or f"create table {T}_new" not in asked["settings"]:
@@ -202,7 +214,7 @@ def main():
                     f.write(f"insert into {T}_new values (4, 'x');\nselect nothing from nowhere;\n")
                 good, said = agents[kind].tool("import_file", connection=kind, file=f"{home}/broken.sql", reason="A test")
                 count = agents[kind].tool("run_query", connection=kind, sql=f"select count(*) as c from {T}_new")[1]
-                want = "3" if kind in ("postgres", "sqlite") else "4"
+                want = "3" if kind in ("postgres", "sqlite", "sqlserver") else "4"
                 if good or "Line 2" not in said or f'"rows":[[{want}]]' not in count.replace('"' + want + '"', want):
                     wrong[f"{kind} broken"] = (said, count)
             check("IMPORT-06", "An SQL file runs whole, and where the database can, a mistake takes all of it back", not wrong, wrong)
@@ -220,7 +232,8 @@ def main():
                     "postgres": "(id bigint generated always as identity primary key, note text default 'x', twice bigint generated always as (n * 2) stored, n bigint not null, city text not null)",
                     "mysql": "(id bigint auto_increment primary key, note text, twice bigint generated always as (n * 2), n bigint not null, city varchar(20) not null)",
                     "clickhouse": "(id UInt64 default 7, note String, twice Int64 materialized n * 2, n Int64, city String) engine = MergeTree order by n",
-                    "sqlite": "(id integer primary key, note text default 'x', twice integer generated always as (n * 2), n bigint not null, city text not null)"}[kind])
+                    "sqlite": "(id integer primary key, note text default 'x', twice integer generated always as (n * 2), n bigint not null, city text not null)",
+                    "sqlserver": "(id bigint identity primary key, note nvarchar(50) default 'x', twice as (n * 2), n bigint not null, city nvarchar(20) not null)"}[kind])
                 with open(f"{home}/some.csv", "w") as f:
                     f.write("n,twice\n1,9\n2,9\n")
                 agent = agents[kind]
@@ -251,7 +264,7 @@ def main():
                 clean(kind)
                 looked = agent.tool("look_at_file", connection=kind, file=f"{home}/late.csv")[1]
                 good, said = agent.tool("import_file", connection=kind, file=f"{home}/late.csv", table=f"{T}_new", reason="A test")
-                got = agent.tool("run_query", connection=kind, sql=f"select count(*) as a, count(n) as b, max(length(note)) as c from {T}_new")[1]
+                got = agent.tool("run_query", connection=kind, sql=f"select count(*) as a, count(n) as b, max({"len" if kind == "sqlserver" else "length"}(note)) as c from {T}_new")[1]
                 if "more than 100,000 rows" not in looked or not good or not re.search(r'120002"?,"?120001"?,"?(100000|99999)', got):
                     wrong[f"{kind} late"] = (looked[:80], said, got)
                 clean(kind)
@@ -274,6 +287,7 @@ def many(n):
         "mysql": f"set session cte_max_recursion_depth = {n + 1}; create table {T}_all (id bigint primary key, name text, price decimal(18, 2), ok boolean, day date) as with recursive g(i) as (select 1 union all select i + 1 from g where i < {n}) select i as id, concat('name ', i) as name, (i * 7 % 100000) / 100 as price, i % 3 = 0 as ok, date_add('2020-01-01', interval i % 2000 day) as day from g",
         "clickhouse": f"create table {T}_all engine = MergeTree order by id as select toInt64(number + 1) as id, concat('name ', toString(id)) as name, toDecimal64(id * 7 % 100000, 2) / 100 as price, (id % 3 = 0)::Bool as ok, toDate32('2020-01-01') + id % 2000 as day from numbers({n})",
         "sqlite": f"create table {T}_all as with recursive g(i) as (select 1 union all select i + 1 from g where i < {n}) select i as id, 'name ' || i as name, (i * 7 % 100000) / 100.0 as price, i % 3 = 0 as ok, date('2020-01-01', (i % 2000) || ' days') as day from g",
+        "sqlserver": f"with ten as (select v from (values (0), (0), (0), (0), (0), (0), (0), (0), (0), (0)) t(v)), g as (select top ({n}) convert(bigint, row_number() over (order by (select null))) as i from ten a, ten b, ten c, ten d, ten e, ten f, ten h) select isnull(i, 0) as id, concat(N'name ', i) as name, convert(decimal(18, 2), (i * 7 % 100000) / 100.0) as price, convert(bit, iif(i % 3 = 0, 1, 0)) as ok, dateadd(day, i % 2000, convert(date, '2020-01-01')) as day into {T}_all from g",
     }
 
 
@@ -290,7 +304,7 @@ def big(agents, kinds, n, tell, export, clean, forms=FORMS):
         clean(kind)
         tell(kind, many(n)[kind])
         # A sum of real numbers in SQLite differs in its last digits with the order, so cents are counted there.
-        ask = sums.replace("sum(price)", "sum(cast(round(price * 100) as integer))") if kind == "sqlite" else sums
+        ask = sums.replace("sum(price)", "sum(cast(round(price * 100) as integer))") if kind == "sqlite" else sums.replace("when ok then", "when ok = 1 then") if kind == "sqlserver" else sums
         want = agent.tool("run_query", connection=kind, sql=ask + f"{T}_all")[1]
         for form in forms:
             if form == "xlsx" and n > 1048575:

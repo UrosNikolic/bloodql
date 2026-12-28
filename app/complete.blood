@@ -37,8 +37,12 @@ pub fn words(sql: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Word> {
 }
 
 /// A name without its quotes. While somebody types it the second one is not there yet.
-pub fn bare(name: str) -> str {
+pub fn bare(name: str, kind: bloodql.db.Kind = .Postgres) -> str {
     let n = name.len()
+    if kind == .SqlServer && n > 0 && name.byte(0) == '[' {
+        let to = if n > 1 && name.byte(n - 1) == ']' { n - 1 } else { n }
+        return std.text.replace(name[1..to].clone(), "]]", "]")
+    }
     if n < 2 || (name.byte(0) != '"' && name.byte(0) != '`') { return name.clone() }
     name[1..if name.byte(n - 1) == name.byte(0) { n - 1 } else { n }].clone()
 }
@@ -60,7 +64,7 @@ pub fn node_of(d: bloodql.diagram.Diagram, schema: str, name: str) -> Option<u64
 }
 
 /// Every table after from, join, into and update, with its other name.
-priv fn sources(all: [Word], d: bloodql.diagram.Diagram) -> Vec<Source> {
+priv fn sources(all: [Word], d: bloodql.diagram.Diagram, kind: bloodql.db.Kind) -> Vec<Source> {
     let out: Vec<Source> = []
     let i = 0u64
     // In a from list a comma brings the next table.
@@ -78,16 +82,16 @@ priv fn sources(all: [Word], d: bloodql.diagram.Diagram) -> Vec<Source> {
         while i < all.len && is_word(all[i], " only lateral ") { i += 1 }
         if i >= all.len || !is_name(all[i]) { continue }
         let schema = ""
-        let table = bare(all[i].text)
+        let table = bare(all[i].text, kind)
         while i + 2 < all.len && all[i + 1].text == "." && is_name(all[i + 2]) {
             schema = move table
-            table = bare(all[i + 2].text)
+            table = bare(all[i + 2].text, kind)
             i += 2
         }
         i += 1
         let alias = ""
         if i < all.len && is_word(all[i], " as ") { i += 1 }
-        if i < all.len && is_name(all[i]) { alias = bare(all[i].text); i += 1 }
+        if i < all.len && is_name(all[i]) { alias = bare(all[i].text, kind); i += 1 }
         out.push(Source { node: node_of(d, schema, table), table, alias })
     }
     out
@@ -113,6 +117,7 @@ fn fits(name: str, typed: str) -> Option<u64> {
 
 /// A name the way it has to be written. Only names that need it get quotes.
 pub fn written(kind: bloodql.db.Kind, name: str) -> str {
+    if kind == .SqlServer { return bloodql.catalog.easy_name(kind, name) }
     let plain = name != "" && !(name.byte(0) >= '0' && name.byte(0) <= '9')
     for i in 0..name.len() {
         let c = name.byte(i)
@@ -135,7 +140,9 @@ const PG: str = "date_trunc to_char extract string_agg array_agg jsonb_agg json_
 const MYSQL: str = "date_format date_add date_sub datediff group_concat ifnull json_extract json_arrayagg json_object greatest least curdate str_to_date timestampdiff substring_index"
 const SQLITE: str = "strftime date datetime julianday group_concat ifnull iif json_extract json_group_array printf instr random total"
 const CLICKHOUSE: str = "toDate toDateTime toStartOfDay toStartOfHour toStartOfMonth uniq uniqExact countIf sumIf avgIf quantile argMax argMin groupArray arrayJoin toString toInt64 formatDateTime dateDiff any topK if multiIf"
+const SQL_SERVER_FUNCTIONS: str = "count count_big sum avg min max coalesce nullif lower upper len datalength trim substring replace concat round floor ceiling abs cast convert try_cast try_convert row_number rank dense_rank lag lead first_value last_value dateadd datediff datefromparts eomonth getdate sysdatetime sysdatetimeoffset string_agg json_value json_query isnull newid"
 const WORDS: str = "select from where join left inner on group by order having limit offset as and or not in is null like between exists distinct union all with case when then else end asc desc insert into values update set delete create table view index drop alter returning explain true false"
+const SQL_SERVER_WORDS: str = "select top from where join left inner cross outer apply on group by order having offset fetch next rows only as and or not in is null like between exists distinct union all with case when then else end asc desc insert into values update set delete merge output create table view index drop alter exec"
 
 /// Everything that fits at the caret. `asked` is when somebody pressed the keys for it, which also offers things when nothing was typed yet.
 pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagram, has: bloodql.catalog.Contents, asked: bool, own: [Item]) -> Offer {
@@ -159,18 +166,18 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
         if last.from < here && last.to >= here && (is_name(last) || last.part == .Keyword) {
             from = last.from
             typed = std.text.lower(sql[last.from..here])
-            if last.part == .Name { typed = typed[1..typed.len()].clone() }
+            if last.part == .Name { typed = if kind == .SqlServer { bare(typed, kind) } else { typed[1..typed.len()].clone() } }
             let _ = before.remove(before.len() - 1) catch { _ => return move empty }
         }
     }
     let n = before.len()
     let found: Vec<Found> = []
-    let read = sources(all, d)
+    let read = sources(all, d, kind)
 
     if n > 0 && before[n - 1].text == "." {
         // After a point come the columns of a table, or the tables of a schema.
         if n < 2 || !is_name(before[n - 2]) { return move empty }
-        let owner = bare(before[n - 2].text)
+        let owner = bare(before[n - 2].text, kind)
         let node: Option<u64> = .None
         for s in read { if node is .None && same(s.alias, owner) { node = s.node } }
         for s in read { if node is .None && same(s.table, owner) { node = s.node } }
@@ -208,7 +215,7 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
         for i in 0..all.len() {
             // Names given in `with`.
             if i + 1 < all.len() && is_name(all[i]) && is_word(all[i + 1], " as ") && i > 0 && (is_word(all[i - 1], " with recursive ") || (all[i - 1].text == "," && i + 2 < all.len() && all[i + 2].text == "(")) {
-                add(mut found, typed, 0, Item { name: bare(all[i].text), text: all[i].text.clone(), about: "with", sort: .Table })
+                add(mut found, typed, 0, Item { name: bare(all[i].text, kind), text: all[i].text.clone(), about: "with", sort: .Table })
             }
         }
         if typed != "" { for w in ["select", "lateral", "only"] { add(mut found, typed, 5, Item { name: w.clone(), text: w.clone(), sort: .Keyword }) } }
@@ -231,11 +238,12 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
     }
     if typed != "" || asked {
         for one in own { add(mut found, typed, 2, one.clone()) }
-        for name in std.text.split("$FUNCTIONS ${match kind { .MySql => MYSQL, .Sqlite => SQLITE, .ClickHouse => CLICKHOUSE, _ => PG }}", " ") {
+        let functions = if kind == .SqlServer { SQL_SERVER_FUNCTIONS.clone() } else { "$FUNCTIONS ${match kind { .MySql => MYSQL, .Sqlite => SQLITE, .ClickHouse => CLICKHOUSE, _ => PG }}" }
+        for name in std.text.split(functions, " ") {
             add(mut found, typed, 3, Item { name: name.clone(), text: "$name(", sort: .Function })
         }
-        for o in has.objects { if o.kind == "function" || o.kind == "aggregate" { add(mut found, typed, 4, Item { name: o.name.clone(), text: "${written(kind, o.name)}(", about: o.detail.clone(), sort: .Function }) } }
-        for w in std.text.split(WORDS, " ") { add(mut found, typed, 3, Item { name: w.clone(), text: w.clone(), sort: .Keyword }) }
+        for o in has.objects { if o.kind == "function" || o.kind == "aggregate" { add(mut found, typed, 4, Item { name: o.name.clone(), text: "${if kind == .SqlServer { "${written(kind, bloodql.catalog.sqlserver_schema(o.schema))}." } else { "" }}${written(kind, o.name)}(", about: o.detail.clone(), sort: .Function }) } }
+        for w in std.text.split(if kind == .SqlServer { SQL_SERVER_WORDS } else { WORDS }, " ") { add(mut found, typed, 3, Item { name: w.clone(), text: w.clone(), sort: .Keyword }) }
         // With no table chosen yet, every column there is may be meant.
         if read.len() == 0 && typed.len() >= 2 {
             for o in has.objects { if o.form != .Other { add(mut found, typed, 5, table_item(kind, o, true)) } }
@@ -251,10 +259,11 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
 
 /// The statement the caret is in. It reaches to the semicolon after it, or the end.
 priv fn around(text: str, caret: u64, kind: bloodql.db.Kind) -> (u64, u64) {
+    let script = bloodql.script.holds(text, kind)
     let start = 0u64
     let i = 0u64
     while i < text.len() {
-        let p = bloodql.editor.rough(text, i, kind)
+        let p = bloodql.editor.known_piece(text, i, kind, script)
         i = p.to
         if p.part == .Plain && text.byte(p.from) == ';' { if p.from >= caret { return (start, p.from) } else { start = p.to } }
     }
@@ -262,9 +271,10 @@ priv fn around(text: str, caret: u64, kind: bloodql.db.Kind) -> (u64, u64) {
 }
 
 priv fn in_comment(sql: str, here: u64, kind: bloodql.db.Kind) -> bool {
+    let script = bloodql.script.holds(sql, kind)
     let i = 0u64
     while i < here {
-        let p = bloodql.editor.rough(sql, i, kind)
+        let p = bloodql.editor.known_piece(sql, i, kind, script)
         if p.part == .Comment && p.from < here && (here < p.to || (here == p.to && (p.to == sql.len() || sql.byte(p.from) == '-'))) { return true }
         i = p.to
     }
@@ -297,7 +307,14 @@ priv fn joins(kind: bloodql.db.Kind, d: bloodql.diagram.Diagram, read: [Source],
                 let all_of_it = bloodql.diagram.together(d, i)
                 if all_of_it[0] != i { continue }
                 let parts: Vec<str> = []
-                for k in all_of_it { let o = d.links[k]; parts.push("${owner_of(kind, read[from], d.nodes[o.from].fields[o.field].name)} = ${owner_of(kind, read[to], d.nodes[o.to].fields[o.target].name)}") }
+                // An id inside a list has a long condition, so it goes by its place there.
+                if l.how > 0 {
+                    let place = "${if read[from].alias != "" { read[from].alias } else { read[from].table }}.${bloodql.diagram.end_name(d, l)} = ${owner_of(kind, read[to], d.nodes[l.to].fields[l.target].name)}"
+                    let text = bloodql.diagram.joins_on(d, l, owner_of(kind, read[from], d.nodes[l.from].fields[l.field].name), owner_of(kind, read[to], d.nodes[l.to].fields[l.target].name))
+                    add(mut found, typed, 0, Item { name: move place, text: move text, about: "id inside", sort: .Join })
+                    continue
+                }
+                for k in all_of_it { let o = d.links[k]; parts.push(bloodql.diagram.joins_on(d, o, owner_of(kind, read[from], d.nodes[o.from].fields[o.field].name), owner_of(kind, read[to], d.nodes[o.to].fields[o.target].name))) }
                 let whole = std.text.join(parts, " and ")
                 add(mut found, typed, 0, Item { name: whole.clone(), text: whole.clone(), sort: .Join })
             }
@@ -341,11 +358,13 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
             if last.part == .Number { return move out }
             if last.part == .Text {
                 // A text that has its second quote is complete.
-                let shut = last.text.len() > 1 && last.text.byte(last.text.len() - 1) == '\''
+                // The N of SQL Server belongs to it.
+                let start = if kind == .SqlServer && last.text.byte(0) != '\'' { 2u64 } else { 1u64 }
+                let shut = last.text.len() > start && last.text.byte(last.text.len() - 1) == '\''
                 if last.to > caret || shut { return move out }
                 out.quoted = true
                 out.from = last.from
-                out.typed = std.text.lower(last.text[1..last.text.len()])
+                out.typed = std.text.lower(last.text[start..last.text.len()])
                 let _ = before.pop() catch { _ => return move out }
             } else if is_name(last) || last.part == .Keyword {
                 out.from = last.from
@@ -369,7 +388,7 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
                 if word == "exists" || word == "select" || word == "case" { return Spot { from: caret } }
                 out.column = .None
                 if is_name(w) || w.part == .Keyword {
-                    let called = bare(w.text)
+                    let called = bare(w.text, kind)
                     for k in 0..columns.len { if out.column is .None && same(columns[k].name, called) { out.column = .Some(k) } }
                     // Something is done with the column first, as in lower(name).
                     if out.column is .None && i < before.len() && before[i].text == "(" { i += 1; continue }
@@ -377,7 +396,7 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
                 need = .Sign
             }
             .Sign => {
-                if word == "is" { need = .Null } else if word == "in" { need = .List } else if word == "between" { need = .Value; pair = true } else if word == "like" || word == "ilike" || (w.part == .Plain && (w.text.byte(0) == '=' || w.text.byte(0) == '<' || w.text.byte(0) == '>' || w.text.byte(0) == '!' || w.text.byte(0) == '~')) { need = .Value } else if word == "and" || word == "or" { need = .Column }
+                if word == "is" { need = .Null } else if word == "in" { need = .List } else if word == "between" { need = .Value; pair = true } else if word == "like" || word == "ilike" || word == "match" || (w.part == .Plain && (w.text.byte(0) == '=' || w.text.byte(0) == '<' || w.text.byte(0) == '>' || w.text.byte(0) == '!' || w.text.byte(0) == '~')) { need = .Value } else if word == "and" || word == "or" { need = .Column }
             }
             .Null => if word != "not" { need = .Join }
             .List => if w.text == "(" { need = .Value; list = true }
@@ -404,7 +423,7 @@ pub fn spot(kind: bloodql.db.Kind, text: str, caret: u64, columns: [bloodql.wher
 }
 
 /// What fits at that place of a filter. `values` are the ones that are known of its column, as they are written in SQL and as they are shown.
-pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where.Column], values: [(str, str)], asked: bool) -> Offer {
+pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where.Column], values: [(str, str)], asked: bool, document: bool = false) -> Offer {
     let empty = Offer { from: at.from }
     let found: Vec<Found> = []
     // Nobody is interrupted before they have started, or after a condition that is complete.
@@ -413,6 +432,10 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
         if at.from > 0 && text.byte(at.from - 1) > ' ' && at.need != .Value && at.need != .Column { return move empty }
     }
     let which = match at.column { .Some(k) => bloodql.where.sense(kind, columns[k]), .None => bloodql.where.Sense.Other }
+    // SQL Server has no words for yes and no, and cannot compare its old long texts or XML.
+    let bits = kind == .SqlServer
+    let base = match at.column { .Some(k) => std.text.lower(columns[k].kind), .None => "" }
+    let vague = bits && (base == "text" || base == "ntext" || std.text.starts_with(base, "xml"))
     match at.need {
         .Column => {
             for c in columns { add(mut found, at.typed, 0, Item { name: c.name.clone(), text: written(kind, c.name), about: c.kind.clone() }) }
@@ -420,29 +443,38 @@ pub fn sieve(kind: bloodql.db.Kind, text: str, at: Spot, columns: [bloodql.where
         }
         .Sign => {
             let signs: Vec<(str, str)> = match which {
+                _ if vague => if which == .Text { [("like", "looks like, with %")] } else { [] }
                 .Text => [("=", "is"), ("<>", "is not"), ("like", "looks like, with %")]
                 .Number => [("=", "is"), ("<>", "is not"), (">", "more than"), (">=", "at least"), ("<", "less than"), ("<=", "at most"), ("between", "from one to another")]
                 .Day | .Moment => [(">=", "from"), ("<", "before"), ("=", "is"), ("<>", "is not"), ("between", "from one to another")]
-                .Truth => [("= true", "yes"), ("= false", "no")]
+                .Truth => if bits { [("= 1", "yes"), ("= 0", "no")] } else { [("= true", "yes"), ("= false", "no")] }
                 .Sealed => []
                 .Other => [("=", "is"), ("<>", "is not")]
             }
             if which == .Text && (kind == .Postgres || kind == .ClickHouse) { signs.push(("ilike", "the same, in any case")) }
-            if which == .Text || which == .Number || which == .Other { signs.push(("in (", "one of several")) }
+            if !vague && (which == .Text || which == .Number || which == .Other) { signs.push(("in (", "one of several")) }
+            if at.column is .Some(k) { if columns[k].finds { signs.push(("match", "has the words")) } }
             signs.push(("is null", "has no value"))
             signs.push(("is not null", "has a value"))
+            if document { signs.push(("is unset()", "is missing")); signs.push(("is not unset()", "is there")) }
             for (sign, about) in signs { if at.typed == "" || std.text.starts_with(sign, at.typed) { add(mut found, "", 0, Item { name: sign.clone(), text: sign.clone(), about: about.clone(), sort: .Keyword }) } }
         }
-        .Null => for word in ["null", "not null"] { if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) } }
+        .Null => for word in ["null", "not null", "unset()", "not unset()"] {
+            if !document && std.text.contains(word, "unset") { continue }
+            if std.text.starts_with(word, at.typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), sort: .Keyword }) }
+        }
         .List => if at.typed == "" { add(mut found, "", 0, Item { name: "(", text: "(", sort: .Keyword }) }
         .Value => {
             for (sql, shown) in values { if std.text.starts_with(std.text.lower(shown), at.typed) { add(mut found, "", 0, Item { name: shown.clone(), text: sql.clone(), about: "in this table" }) } }
             if !at.quoted {
                 let words: Vec<(str, str)> = match which {
-                    .Truth => [("true", "yes"), ("false", "no")]
+                    .Truth => if bits { [("1", "yes"), ("0", "no")] } else { [("true", "yes"), ("false", "no")] }
                     .Day | .Moment => match kind {
+                        // Convex keeps a time as milliseconds since 1970.
+                        .Sqlite if document => [("unixepoch('now', 'start of day') * 1000", "today"), ("unixepoch('now', '-7 days') * 1000", "a week ago"), ("unixepoch('now', '-1 month') * 1000", "a month ago")]
                         .Sqlite => [("date('now')", "today"), ("date('now', '-7 days')", "a week ago"), ("date('now', '-1 month')", "a month ago")]
                         .ClickHouse => [("today()", "today"), ("today() - 7", "a week ago"), ("now() - interval 1 month", "a month ago")]
+                        .SqlServer => [("cast(getdate() as date)", "today"), ("dateadd(day, -7, cast(getdate() as date))", "a week ago"), ("dateadd(month, -1, getdate())", "a month ago")]
                         .MySql => [("curdate()", "today"), ("curdate() - interval 7 day", "a week ago"), ("curdate() - interval 1 month", "a month ago")]
                         _ => [("current_date", "today"), ("current_date - 7", "a week ago"), ("now() - interval '1 month'", "a month ago")]
                     }
@@ -558,7 +590,8 @@ test "COMPLETE-06 a quoted name that is still being typed keeps all its letters"
 /// The first things offered in a filter where the bar is.
 priv fn sieved(kind: bloodql.db.Kind, marked: str, asked: bool, most: u64) -> str {
     let columns: Vec<bloodql.where.Column> = []
-    for (name, sort) in [("id", "bigint"), ("status", "text"), ("total", "numeric"), ("created_at", "timestamp"), ("paid", "boolean"), ("customer_id", "bigint"), ("Odd Name", "text")] { columns.push(bloodql.where.Column { name: name.clone(), kind: sort.clone() }) }
+    for (name, sort) in [("id", "bigint"), ("status", "text"), ("total", "numeric"), ("created_at", "timestamp"), ("paid", "boolean"), ("customer_id", "bigint"), ("Odd Name", "text")] { columns.push(bloodql.where.Column { name: name.clone(), kind: if kind != .SqlServer { sort.clone() } else { match sort { "text" => "varchar(40)", "timestamp" => "datetime2(7)", "boolean" => "bit", _ => sort.clone() } } }) }
+    if kind == .SqlServer { for (name, sort) in [("memo", "ntext"), ("doc", "xml")] { columns.push(bloodql.where.Column { name: name.clone(), kind: sort.clone() }) } }
     columns.push(bloodql.where.Column { name: "card", kind: "bytea", sealed: true })
     let caret = std.text.find(marked, "|") catch { _ => marked.len() }
     let text = "${marked[0..caret]}${if caret < marked.len() { marked[caret + 1..marked.len()] } else { "" }}"
@@ -590,6 +623,21 @@ test "COMPLETE-07 a filter offers columns, then what can be asked about them, th
     assert sieved(.Postgres, "created_at >= to|", false, 9) == "current_date"
 }
 
+test "MSSQL-22 a filter on SQL Server is offered in its own words" {
+    assert sieved(.SqlServer, "odd|", false, 9) == "[Odd Name]"
+    assert sieved(.SqlServer, "[odd|", false, 9) == "[Odd Name]"
+    assert sieved(.SqlServer, "[Odd Name] |", false, 9) == "=, <>, like, in (, is null, is not null"
+    assert sieved(.SqlServer, "[Odd Name] = 'x' and st|", false, 9) == "status, customer_id"
+    assert sieved(.SqlServer, "paid |", false, 9) == "= 1, = 0, is null, is not null"
+    assert sieved(.SqlServer, "paid = |", false, 9) == "1, 0"
+    assert sieved(.SqlServer, "created_at >= |", false, 1) == "cast(getdate() as date)"
+    assert sieved(.SqlServer, "created_at >= today|", false, 9) == "cast(getdate() as date)"
+    assert sieved(.SqlServer, "memo |", false, 9) == "like, is null, is not null"
+    assert sieved(.SqlServer, "doc |", false, 9) == "is null, is not null"
+    assert sieved(.SqlServer, "status = 'pa|", false, 9) == "'paid'"
+    assert sieved(.SqlServer, "status = N'pa|", false, 9) == "'paid'"
+}
+
 test "COMPLETE-08 a filter that is complete is left alone, and the next condition starts anew" {
     for whole in ["|", "id > 100|", "id > 100 |", "status = 'paid'|", "status = 'paid' |", "status is null|", "status in ('new', 'paid')|", "total between 1 and 5|", "created_at > now()|", "created_at > now() |", "paid|", "exists (select 1 |", "id = 5 -- st|"] {
         assert sieved(.Postgres, whole, false, 9) == ""
@@ -603,4 +651,15 @@ test "COMPLETE-08 a filter that is complete is left alone, and the next conditio
     assert sieved(.Postgres, "total between 1 and 5 and st|", false, 9) == "status, customer_id"
     assert sieved(.Postgres, "lower(status) = |", false, 1) == "'new'"
     assert sieved(.Postgres, "st| and id > 5", false, 9) == "status, customer_id"
+}
+
+test "CONVEX-41 a join along an id inside a list goes by its place there" {
+    let (d, has) = shop()
+    d.deep.push(bloodql.diagram.Deep { label: "total[].customer", joins: "{to} in (select value ->> '$$.customer' from json_each({from}))" })
+    d.links.push(bloodql.diagram.Link { from: 1, field: 2, to: 0, target: 0, how: 1 })
+    let text = "select * from orders o join customers c on "
+    let o = at(.Sqlite, text, text.len(), d, has, true, [])
+    assert o.items[0].text == "o.customer_id = c.id" && o.items[0].about == ""
+    assert o.items[1].name == "o.total[].customer = c.id" && o.items[1].about == "id inside"
+    assert o.items[1].text == "c.id in (select value ->> '$$.customer' from json_each(o.total))"
 }

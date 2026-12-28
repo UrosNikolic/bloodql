@@ -48,6 +48,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.remade = false
     s.said = ""
     s.failed = false
+    leave_watch(mut s)
     if s.session != 0 { bloodql.db.Engines.close(s.session) }
     s.session = 0
     if s.through.ring != 0 { bloodql.db.Engines.close(s.through.ring) }
@@ -56,6 +57,7 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     close_boards(mut s)
     leave_server(mut s)
     close_ear(mut s)
+    close_pulse(mut s)
     s.vigil = .None
     s.current = .None
     s.has = bloodql.catalog.Contents {}
@@ -82,6 +84,9 @@ fn leave(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     s.wire = Wire {}
     s.sketch = []
     s.wants_map = 0
+    s.convex_known = []
+    s.convex_indexes = []
+    s.wants_known = 0
     close_compare(mut s)
 }
 
@@ -95,6 +100,8 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
     let secret = if password == "" { known_password(s, c.id) } else { password.clone() }
     s.session = c.open(secret)
     s.current = .Some(c.clone())
+    s.barred = false
+    s.wants_rights = 0
     if c.certificate != "" {
         let soon = ends_soon(c, bloodql.db.Engines.certificate_ends(c.certificate), std.sys.Clock.wall().ns / 1_000_000_000)
         if soon != "" { tell(mut s, soon) }
@@ -111,20 +118,30 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
 /// Why this connection cannot do something that others of its kind can.
 fn lacks(s: State, what: bloodql.powers.Power) -> Option<str> { match s.current { .Some(c) => bloodql.powers.lacks(c, what), .None => .None } }
 
-fn on_d1(s: State) -> bool { match s.current { .Some(c) => c.is_d1(), .None => false } }
+/// Whether it lives behind the web address of a service, where every journey takes long.
+fn side_of(s: State) -> bloodql.catalog.Side { match s.current { .Some(c) => c.side(), .None => .Own } }
+
+fn on_service(s: State) -> bool { match s.current { .Some(c) => c.is_service(), .None => false } }
 
 fn kind_of(s: State) -> bloodql.db.Kind { match s.current { .Some(c) => c.kind, .None => .Postgres } }
+
+/// A deploy key that only reads makes the open connection one that only reads. What is saved about it stays as it was.
+fn hold_reader(mut s: State) {
+    if !s.barred { return }
+    if s.current.clone() is .Some(c) { if c.access != .ReadOnly { c.access = .ReadOnly; s.current = .Some(move c) } }
+}
 
 fn list_tables(mut s: State) needs { bloodql.db.Engines } {
     s.problem = ""
     // Every journey to the cloud takes long, so the columns of all tables come along, and before the list that opens one.
-    if on_d1(s) { s.wants_columns = ask(mut s, bloodql.catalog.every_field_statement(), 20_000) }
+    if on_service(s) { s.wants_columns = ask(mut s, bloodql.catalog.every_field_statement(side_of(s)), 20_000) }
     // These answers come first, because everything is asked in order.
     s.guarded = []
     s.guarded_from = s.tickets + 1
-    for sql in bloodql.catalog.guarded_sql(kind_of(s)) { let _ = ask(mut s, bloodql.db.Statement.ours(sql), 10_000) }
-    let work = bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind_of(s)))
+    for sql in bloodql.catalog.guarded_sql(kind_of(s), side_of(s)) { let _ = ask(mut s, bloodql.db.Statement.ours(sql), 10_000) }
+    let work = bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind_of(s), side_of(s)))
     s.wants_tables = ask(mut s, move work, 50_000)
+    if on_convex(s) { s.wants_rights = ask(mut s, bloodql.db.Statement.ours(bloodql.deployment.READER), 1) }
 }
 
 /// The table that was open before a reload, or the first one.
@@ -143,11 +160,19 @@ fn open_first(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
 }
 
 fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    turn_to_table(mut s, i)
+    rows_at_once(mut s)
+}
+
+/// Opens a table without asking for its rows. Whoever sets a filter or a place does that next, and then calls `rows_at_once`.
+fn turn_to_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
     if !commit(mut s) { return }
     s.note = ""
     show(mut s, .Data)
     if s.wants_rows != 0 { bloodql.db.Engines.cancel(s.session, s.wants_rows) }
     s.wants_rows = 0
+    // The table before may be held by somebody, and this one is not.
+    for ticket in [s.wants_fields, s.wants_inside] { if ticket != 0 { bloodql.db.Engines.cancel(s.session, ticket) } }
     s.vigil = .None
     drop_rows(mut s)
     s.table = .Some(i)
@@ -164,6 +189,7 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
     s.problem = ""
     s.sources = []
     s.wants_sources = []
+    s.wants_origins = []
     s.facts = []
     s.shape = .None
     through_anew(mut s)
@@ -171,14 +197,26 @@ fn open_table(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Fs } {
     if s.inside || is_other(s) { load_inside(mut s) }
     if is_other(s) { return }
     // The rows follow once the primary key is known.
-    let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i])
-    s.wants_fields = ask(mut s, move work, 5000)
-    // When it was known before, both go at once. If the columns are different by now, the rows are asked for again.
+    ask_fields(mut s)
+}
+
+/// When the columns were known before, the rows go with them. If they are different by now, the rows are asked for again.
+fn rows_at_once(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    let .Some(i) = s.table else { return }
+    if s.wants_fields == 0 || s.fields.len() > 0 || is_other(s) { return }
     if s.columns_known.lookup(s.has.objects[i].name) is .Some(known) {
         s.fields = known.clone()
         early_head(mut s)
         load_rows(mut s)
     }
+}
+
+priv fn ask_fields(mut s: State) needs { bloodql.db.Engines } {
+    let .Some(i) = s.table else { return }
+    if i >= s.has.objects.len() { return }
+    let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i], true, side_of(s))
+    s.fields_quiet = false
+    s.wants_fields = ask(mut s, move work, 5000)
 }
 
 /// Puts the newest results on screen, and throws away the ones nobody waits for any more.
@@ -193,7 +231,10 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
         if backup_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if bring_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if ear_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
+        if pulse_heard(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if job_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
+        // It was asked on the session of the tab, which can be in another database than the list of tables.
+        if origin_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if done.session != 0 && done.session == s.asker.mind { mind_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if done.session != 0 && done.session == s.asker.data { errand_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if done.session != 0 && done.session == s.asker.trying { asker_listed(mut s, done); bloodql.db.Engines.free(done.handle); continue }
@@ -201,6 +242,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
         if ticket != 0 && ticket == s.comeback.ticket && done.session == s.session { comeback_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if ticket != 0 && ticket == s.theirs && done.session == s.session { theirs_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if fate_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
+        if ticket != 0 && ticket == s.rows_wait.asked { rows_held(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if ticket != 0 && ticket == s.save_wait.asked { wait_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         // The test in the form reads the server's own words to find the step that failed.
         if done.status == .Lost && ticket != TEST { done.failure.message = plain_failure(done.failure.message) }
@@ -225,15 +267,20 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
             continue
         }
+        if boards_hold(s, done.session, ticket) {
+            board_came(mut s, done)
+            bloodql.db.Engines.free(done.handle)
+            continue
+        }
+        if ticket != 0 && ticket == s.server.ticket && (done.session == s.watch || done.session == s.session) {
+            server_came(mut s, done)
+            bloodql.db.Engines.free(done.handle)
+            continue
+        }
         let mine = done.session == s.session && ticket != 0
         if !mine {
             if done.session != 0 && (done.session == s.against.home || done.session == s.against.away) {
                 compare_came(mut s, done)
-                bloodql.db.Engines.free(done.handle)
-                continue
-            }
-            if boards_hold(s, done.session) {
-                board_came(mut s, done)
                 bloodql.db.Engines.free(done.handle)
                 continue
             }
@@ -248,7 +295,6 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
             continue
         }
-        if ticket == s.server.ticket { server_came(mut s, done); bloodql.db.Engines.free(done.handle); continue }
         if known_came(mut s, done) { bloodql.db.Engines.free(done.handle); continue }
         if ticket == s.wants_columns && ticket != 0 {
             s.wants_columns = 0
@@ -256,6 +302,10 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
         } else if ticket >= s.guarded_from && ticket < s.wants_tables {
             if done.status == .Ok { for o in bloodql.catalog.contents(done.handle, done.rows).objects { s.guarded.push(o.clone()) } }
+            bloodql.db.Engines.free(done.handle)
+        } else if ticket == s.wants_rights && ticket != 0 {
+            s.wants_rights = 0
+            if done.status == .Ok { s.barred = done.rows > 0; hold_reader(mut s) }
             bloodql.db.Engines.free(done.handle)
         } else if ticket == s.counts.ticket {
             count_came(mut s, done)
@@ -267,12 +317,16 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             if s.from_last.len() > 0 { let sent = s.was_sent.clone(); tell_kept(mut s, sent) }
         } else if ticket == s.wants_fields {
             s.wants_fields = 0
+            s.fields_rough = done.failure.hint == bloodql.db.WAITED
             if done.status == .Ok {
                 let now = bloodql.catalog.fields(done.handle, done.rows)
-                if s.fields.len() == 0 || s.fields != now {
+                if s.fields_quiet && s.fields.len() > 0 {
+                    s.fields = move now
+                    if s.table is .Some(i) { s.columns_known.insert(s.has.objects[i].name.clone(), s.fields.clone()) }
+                } else if s.fields.len() == 0 || s.fields != now {
                     if s.fields.len() > 0 { drop_rows(mut s) }
                     s.fields = move now
-                    if on_d1(s) { if s.table is .Some(i) { s.columns_known.insert(s.has.objects[i].name.clone(), s.fields.clone()) } }
+                    if on_service(s) { if s.table is .Some(i) { s.columns_known.insert(s.has.objects[i].name.clone(), s.fields.clone()) } }
                     early_head(mut s)
                     load_rows(mut s)
                 }
@@ -280,6 +334,7 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 s.problem = done.failure.message.clone()
                 went_away(mut s, done.status)
             }
+            s.fields_quiet = false
             bloodql.db.Engines.free(done.handle)
         } else if ticket == s.wants_rows {
             s.wants_rows = 0
@@ -292,15 +347,23 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 let away = s.screen == .Queries
                 if away { swap(mut s) }
                 let picked = vigil_pick(s, ticket)
+                let stood = pulse_stood(s, ticket)
                 let old = s.grid.handle
-                // Widths somebody chose stay when the same columns come back.
+                // Widths somebody chose stay when the same columns come back. Without rows only the names had a say in them.
                 let before = s.grid.widths.clone()
                 let laid = if s.grid.columns.len() > 0 { s.grid.laid() } else { kept_layout(s) }
-                let same = before.len() == done.columns.len() && s.grid.handle != 0
+                let same = before.len() == done.columns.len() && s.grid.handle != 0 && s.grid.rows > 0
                 let cut = tell_starts(s, mut done)
                 s.grid = bloodql.grid.Grid.of(move done, move cut)
-                if old != 0 { bloodql.db.Engines.free(old) }
                 s.grid.lay(laid)
+                read_looks(mut s)
+                pulse_came(mut s, stood, old)
+                if old != 0 { bloodql.db.Engines.free(old) }
+                if on_convex(s) && !away && s.wants_fields == 0 && s.fields.len() > 0 {
+                    let new = false
+                    for c in s.grid.columns { let known = false; for f in s.fields { if f.name == c.name { known = true } }; if !known { new = true } }
+                    if new { ask_fields(mut s); s.fields_quiet = s.wants_fields != 0 }
+                }
                 if same { s.grid.widths = move before }
                 if turns { turned(mut s, cut_off) }
                 vigil_came(mut s, ticket, picked)
@@ -309,9 +372,10 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 if !away { hunt_column(mut s) }
                 s.asked_with = AskedWith { filter: s.filtered.clone(), sorts: s.sorts.clone() }
                 rows_settled(mut s)
+                if s.fields_rough { s.fields_rough = false; ask_fields(mut s) }
             } else {
                 s.turning = .None
-                if done.status != .Stopped && !rows_failed(mut s, done.failure.message) { s.problem = done.failure.message.clone(); went_away(mut s, done.status) }
+                if done.status != .Stopped && !rows_failed(mut s, done.failure.message) { s.problem = if done.status == .Error { filter_wrong(s, done.failure.message) } else { done.failure.message.clone() }; went_away(mut s, done.status) }
                 bloodql.db.Engines.free(done.handle)
             }
         } else {
@@ -357,6 +421,12 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
                 bloodql.db.Engines.free(done.handle)
                 continue
             }
+            if ticket == s.wants_known && ticket != 0 {
+                s.wants_known = 0
+                if done.status == .Ok { shapes_came(mut s, done) }
+                bloodql.db.Engines.free(done.handle)
+                continue
+            }
             if ticket == s.wants_map && ticket != 0 {
                 s.wants_map = 0
                 map_came(mut s, done)
@@ -379,6 +449,7 @@ fn tables_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
         for o in s.guarded { s.has.objects.push(o.clone()) }
         s.guarded = []
         bloodql.db.Engines.free(done.handle)
+        load_known(mut s)
         settle_boards(mut s)
         // The editor offers columns, and those come with the diagram.
         if s.screen == .Queries { load_map(mut s) }
@@ -478,11 +549,19 @@ fn forget_connection(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.F
     for mark in ["#ssh", "#proxy", "#key"] { forget_password("$gone$mark") }
 }
 
-fn connect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+fn connect(mut s: State, mut next: ui.Cmds<Msg>) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if s.trying is .Some(_) { return }
     s.link_problem = ""
-    let .Some((c, password)) = bloodql.connection.from_link(s.link) else {
-        s.link_problem = "Start with postgres://, mysql://, clickhouse:// or d1://, or use a file ending in .db or .sqlite"
+    if std.text.contains(s.link, "dashboard.convex.dev") { s.link_problem = "This is the address of the dashboard. Copy the Cloud URL from the settings of the deployment."; return }
+    let .Some((c, password)) = bloodql.connection.from_paste(s.link) else {
+        s.link_problem = "Start with postgres://, mysql://, clickhouse://, sqlserver:// or d1://, paste the Cloud URL of a Convex deployment, or use a file ending in .db or .sqlite"
+        return
+    }
+    // A service opens with a key, so what is missing is asked for in the form, with the rest filled in.
+    if c.is_service() && c.password_from == "" && (password == "" || c.is_convex() && c.host == "") {
+        open_form(mut s, .None)
+        s.link = ""
+        next.after(std.time.Duration { ns: 0 }, .FocusMissing)
         return
     }
     whole_files(s, mut c)
@@ -501,7 +580,7 @@ fn by_itself(msg: Msg) -> bool {
     match msg {
         .Woke | .Tick | .Beat | .WaitStep | .RowsSlow(_) | .SaveSlow(_) | .FateAsk(_) | .ComeBack | .UndoneOver(_) | .JobOver(_) | .JobStep => true
         .LockTick | .BoardTime | .ServerTime | .MapStep | .Changed | .PayOwed | .Sized { .. } | .VimSave(_) | .VimLate(_) => true
-        .Vigil(.Look) | .Renew(.Look(false)) | .Talk(.Step) => true
+        .Vigil(.Look) | .Pulse(.Look) | .Pulse(.Dim) | .Renew(.Look(false)) | .Talk(.Step) => true
         _ => false
     }
 }
@@ -541,6 +620,7 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     if s.row_open && s.wants_full == 0 && s.selected < s.grid.rows && needs_full(s) { ask_full(mut s, .None) }
     more_rows(mut s)
     fit_reading(mut s)
+    fit_long(mut s)
     if s.again && !still_reading(s) { s.again = false; if s.problem == "" { tell(mut s, "Up to date") } }
     // What was over quickly was watched, so its card leaves by itself. The others wait for somebody to come back.
     for i in 0..s.jobs.len() { if s.jobs[i].state == .Done && !s.jobs[i].leaves && !keeps_list(s.jobs[i]) && s.jobs[i].micros < LONG_JOB { s.jobs[i].leaves = true; c.after(std.time.millis(12_000), .JobOver(s.jobs[i].id)) } }
@@ -551,10 +631,11 @@ fn on(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engin
     }
     // Long enough to read, and longer when it can be taken back.
     // What says that rows take long goes away when they come.
-    if s.undone is .Some(u) { if u.halts != 0 && (u.halts != s.wants_rows || s.screen != .Data) { s.undone = .None } }
+    if s.undone is .Some(u) { if u.halts != 0 && !(u.halts == s.wants_rows && s.screen == .Data || u.halts == s.wants_query && s.screen == .Queries) { s.undone = .None } }
     comeback_next(mut s, mut c)
     if s.fate is .Some(known) { if known.again { let f = known.clone(); let ticket = f.ticket; f.again = false; s.fate = .Some(f); c.after(std.time.millis(2_000), .FateAsk(ticket)) } }
-    if s.undone_count != before { if s.undone is .Some(u) { if u.halts == 0 { c.after(std.time.millis(if u.back() || u.command != "" { 10_000 } else if u.refused { 4_000 + u.text.len().to_i64() * 40 } else { 2_400 }), .UndoneOver(u.number)) } } }
+    if s.undone_count != before && s.screen == .Data && total(s) > 0 && row_is_low(s.at, s.selected, rows_height(s), row_h(s)) { if s.undone.take() is .Some(was) { let u = was; u.up = true; s.undone = .Some(move u) } }
+    if s.undone_count != before { if s.undone is .Some(u) { if u.halts == 0 { c.after(std.time.millis(if u.back() || u.command != "" || u.reveals || u.connects { 10_000 } else if u.refused { 4_000 + u.text.len().to_i64() * 40 } else { 2_400 }), .UndoneOver(u.number)) } } }
     // The slowest step may be further down than what fits.
     if s.shows.how_new && s.screen == .Queries { s.shows.how_new = false; if s.shows.how_at is .Some(i) { show_step(mut s, i) } }
     text_fresh(mut s)
@@ -574,11 +655,12 @@ fn text_fresh(mut s: State) needs { bloodql.db.Engines } {
     read_finds(mut s)
     draw_boards(mut s)
     draw_answer(mut s)
+    draw_health(mut s)
 }
 
 /// How many lines and letters of code fit.
 priv fn measure_code(mut s: State) {
-    let room = work_w(s) - RAIL_W - EDGE - gutter_w(s) - (if s.sidebar { side_w(s) + EDGE } else { 0.0 }) - (if s.row_open { aside_w(s) + EDGE } else { 0.0 })
+    let room = work_w(s) - RAIL_W - EDGE - gutter_w(s) - (if list_shown(s) { side_w(s) + EDGE } else { 0.0 }) - (if s.row_open { aside_w(s) + EDGE } else { 0.0 })
     let strip = if s.prefs.vim { STRIP_H } else { 0.0 }
     s.code_lines = ((code_height(s.win.h, s.prefs.split) - BAR_H - 18.0 - strip - (if s.find is .Some(_) { FIND_H } else { 0.0 }) - blanks_h(s)) / LINE_H).to_u64()
     if s.screen == .Boards {
@@ -594,11 +676,12 @@ priv fn focus_code(mut s: State, mut c: ui.Cmds<Msg>) { if s.screen == .Boards {
 fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let rows = total(s)
     s.now = std.sys.Clock.wall().ns
-    if (s.screen == .Queries || s.screen == .Boards || s.asker.typing) && !(msg is .Beat | .WaitStep | .Talk(.Step)) { s.beat = 0; s.beats += 1 }
+    if (s.screen == .Queries || s.screen == .Boards || s.asker.typing || long_here(s)) && !(msg is .Beat | .WaitStep | .Talk(.Step)) { s.beat = 0; s.beats += 1 }
     // Only one place shows a caret, and that is where the keys go.
     if msg is .Hunt(.Focus) | .SeekFocus | .Seek(_) | .FindTo(_) | .FindText(_) | .FindWith(_) | .NameTyped(_) | .FocusName | .FocusRetitle { s.aside = true }
     note_touch(mut s, msg)
     if s.door is .Some(_) && !passes_door(msg) { return }
+    if meant(s, msg) is .Some(does) { react(mut s, does.clone(), mut c); return }
     if held_back(mut s, msg, mut c) { return }
     note_taken(s, msg)
     note_opened(mut s, msg)
@@ -616,7 +699,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Reveal => reveal(mut s, true)
         .Conceal => reveal(mut s, false)
         .ProofTyped(text) => if s.proof is .Some(p) { let next = p.clone(); next.typed = move text; s.proof = .Some(move next) }
-        .ProofStop => { s.proof = .None; back_to_work(s, mut c) }
+        .ProofStop => { if s.proof is .Some(p) { if p.then is .Cloud(.Restore) { forget_restore(mut s) } }; s.proof = .None; back_to_work(s, mut c) }
         .ProofGo => {
             let .Some(p) = s.proof.clone() else { return }
             if !is_proven(p) { return }
@@ -664,6 +747,8 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             sort_by(mut s, i, how, true)
         }
         .Columns(what) => columns_do(mut s, move what, mut c)
+        .ShowAs(i, look) => show_as(mut s, i, look)
+        .FormatNew(i) => new_format(mut s, i)
         .SpanDown { row, column, keep } => {
             s.in_table = true
             if s.editing && row == s.selected && column == s.column { return }
@@ -716,6 +801,10 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .Sweep(what) => sweep_do(mut s, what, mut c)
         .Remarks(what) => remarks_do(mut s, what)
         .FoldShut(folder) => fold_shut(mut s, folder)
+        .FocusMissing => if s.form is .Some(f) {
+            let page = ui.key("root").child("place").child("form").child("fields").child("server").child("all")
+            c.focus((if f.c.is_convex() && f.c.host == "" { page.child("where").child("host") } else if f.c.is_d1() { page.child("who").child("password") } else { page.child("password") }).child("box").child("text"))
+        }
         .FocusFolder => c.focus(ui.key("root").child("place").child("form").child("fields").child("server").child("all").child("called").child("folder").child("box").child("text"))
         .FocusSign => c.focus(ui.key("root").child("sign-place").child("sign").child("words").child("box").child("text"))
         .Draft(text) => {
@@ -734,12 +823,22 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             cell_in_view(mut s)
             c.after(std.time.Duration { ns: 0 }, .FocusTable)
         }
+        .DoneBefore => if commit(mut s) {
+            if s.column > 0 { s.column -= 1 }
+            cell_in_view(mut s)
+            c.after(std.time.Duration { ns: 0 }, .FocusTable)
+        }
+        .Beside(by) => {
+            s.column = std.num.clamp<i64>(s.column.to_i64() + by, 0, std.num.max<i64>(s.grid.seen().to_i64() - 1, 0)).to_u64()
+            cell_in_view(mut s)
+        }
         .CancelCell => {
             s.editing = false
             s.note = ""
             c.after(std.time.Duration { ns: 0 }, .FocusTable)
         }
         .Null => set_null(mut s)
+        .Unset => unset_field(mut s)
         .PasteHere => { s.cell_paste = true; s.paste = true }
         .FillDown => fill_down(mut s)
         .Pasting(what) => paste_do(mut s, what, mut c)
@@ -750,7 +849,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             let chosen = now.clone()
             let password = s.answer.clone()
             let user = std.text.trim(s.answer_user)
-            if !chosen.is_d1() && chosen.user == "" && user != "" {
+            if !chosen.is_service() && chosen.user == "" && user != "" {
                 chosen.user = user
                 for i in 0..s.connections.len() { if s.connections[i].id == chosen.id { s.connections[i].user = chosen.user.clone() } }
                 let _ = bloodql.store.save(s.folder, s.connections)
@@ -807,6 +906,16 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             s.x = x
         }
         .Review => if commit(mut s) && waiting(s) > 0 {
+            if short_of(s) is .Some((row, column, why)) {
+                // The field may be hidden or far to the right.
+                s.selected = row
+                s.column = show_column(mut s, column)
+                s.span = .None
+                cell_in_view(mut s)
+                tell(mut s, why)
+                c.after(std.time.Duration { ns: 0 }, .FocusTable)
+                return
+            }
             s.review = true
             s.typed_name = ""
             s.save_problem = ""
@@ -956,7 +1065,13 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .ReadFocus => if s.reading is .Some(_) { c.focus(reading_id()) }
         .ReadSearch => c.focus(ui.key("root").child("value-place").child("value-sheet").child("title").child("find").child("text"))
         .ReadCopy => if s.reading is .Some(r) { let text = r.laid.whole(); copy_out(mut s, text, "Copied the value") }
-        .ReadEdit => { s.reading = .None; begin(mut s, .None, mut c) }
+        // What is chosen from a list or a calendar is changed in its cell. Everything else gets room.
+        .ReadEdit => if has_picks(s) { s.reading = .None; begin(mut s, .None, mut c) } else { long_begin(mut s, false, mut c) }
+        .ReadKeep => if long_keep(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusBack(true)) }
+        .ReadBack => { let alone = if s.long is .Some(l) { l.alone } else { false }; s.long = .None; if alone { s.reading = .None; c.after(std.time.Duration { ns: 0 }, .FocusBack(true)) } else { c.after(std.time.Duration { ns: 0 }, .ReadFocus) } }
+        .ReadNeat => { long_neat(mut s); c.after(std.time.Duration { ns: 0 }, .LongFocus) }
+        .Long(what) => long_do(mut s, what, mut c)
+        .LongFocus => if long_here(s) { let at = long_id(s); c.focus(at) }
         .ReadFoldAll => { let h = s.win.h; change_reading(mut s) { mut r => fold_all(mut r, h) } }
         .ReadFold(line) => { let h = s.win.h; change_reading(mut s) { mut r => if !r.folded.remove(line) { let _ = r.folded.insert(line) }; r.break_up(); r.hold(h) }; c.after(std.time.Duration { ns: 0 }, .ReadFocus) }
         .ReadScroll(by) => { let h = s.win.h; change_reading(mut s) { mut r => r.at += by; r.hold(h) } }
@@ -977,6 +1092,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             copy_out(mut s, text, if path { "Copied the path" } else { "Copied the value" })
         }
         .Follow => { follow_cell(mut s); in_list(mut s, mut c) }
+        .FollowId(id) => { let id = id.clone(); s.reading = .None; follow_id(mut s, id); in_list(mut s, mut c) }
         .FollowField(i) => if i < s.fields.len() { let f = s.fields[i].clone(); go_along(mut s, f, .None); in_list(mut s, mut c) }
         .GoBack => { go_back(mut s); in_list(mut s, mut c) }
         .Tip(tip) => s.tip = tip.clone()
@@ -1054,8 +1170,9 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .JobStep => look_at_jobs(mut s)
         .JobStop(id) => stop_job(mut s, id)
         .JobClose(id) => close_job(mut s, id)
+        .JobOpen(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { bloodql.db.Engines.view(s.jobs[i].path) } }; close_job(mut s, id) }
         .JobShow(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { bloodql.db.Engines.reveal(s.jobs[i].path) } }; close_job(mut s, id) }
-        .JobPath(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { let path = s.jobs[i].path.clone(); copy_out(mut s, path, "Copied the path"); return } } }
+        .JobPath(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id { if s.jobs[i].parcel is .Some(p) { if p.way == .In { let file = p.id.clone(); copy_out(mut s, file, "Copied the id"); return } }; let path = s.jobs[i].path.clone(); copy_out(mut s, path, "Copied the path"); return } } }
         .FolderName(i) => { if i >= s.folders.len() { return }; let name = s.folders[i].clone(); s.marked = []; s.carried = .None; s.retitle = .Some(Retitle { board: false, folder: true, from: name.clone(), text: bloodql.library.split_name(name).1 }); let short = bloodql.library.split_name(name).1; name_from(mut s, short); c.after(std.time.Duration { ns: 0 }, .FocusRetitle) }
         .FolderNew(at) => {
             let inside = match at { .Some(i) => s.folders[i].clone(), .None => "" }
@@ -1121,12 +1238,12 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             let out = ""
             for i in 0..s.grid.seen() {
                 if i > 0 { out.push("\t") }
-                out.push(bloodql.grid.tabbed(shown(s, edit_at(s, s.selected), s.selected, i, true).text ?? ""))
+                out.push(bloodql.grid.tabbed(seen_at(s, format_of(s, i), edit_at(s, s.selected), s.selected, i)))
             }
             copy_out(mut s, out, "Copied the row")
         }
         // Without a database there is no row, and the panel would only push the start page aside.
-        .Row => if s.current is .Some(_) || s.grid.rows > 0 { s.row_open = !s.row_open; panels_keep(s) }
+        .Row => if s.current is .Some(_) || s.grid.rows > 0 { s.row_open = !s.row_open; panels_keep(s); if s.row_open { column_in_view(mut s) } }
         .Search(text) => { s.search = move text; if s.screen == .Schema { map_seek(mut s) } }
         .Link(text) => {
             s.link = move text
@@ -1137,7 +1254,10 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             hear_news(mut s)
             if s.front { say_ring(mut s) }
             if s.front { let link = bloodql.db.link_next(); if link != "" { came(mut s, link, mut c) } }
+            let asked = s.proof is .Some(_)
             collect(mut s)
+            if !asked && s.proof is .Some(_) { c.after(std.time.Duration { ns: 0 }, .FocusProof) }
+            pulse_tend(mut s)
             if s.handed != "" && s.current is .Some(_) && s.session != 0 { given_open(mut s) }
             pick_go_on(mut s, mut c)
             if sign_look(mut s) { c.after(std.time.Duration { ns: 0 }, .FocusSign) }
@@ -1180,6 +1300,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             if s.bring is .Some(_) { hang_up_bring(mut s); c.after(std.time.Duration { ns: 0 }, .FocusBack(s.screen != .Queries)); return }
             if s.send is .Some(_) { s.send = .None; c.after(std.time.Duration { ns: 0 }, .FocusBack(s.screen != .Queries)); return }
             if s.boards.hold is .Some(_) { if let_go(mut s) { keep_soon(mut s, mut c) }; return }
+            if s.reading is .Some(_) && s.long is .Some(_) { if !long_holds(mut s) { react(mut s, .ReadBack, mut c) }; return }
             if s.reading is .Some(_) { s.reading = .None; if s.screen == .Boards { return }; c.after(std.time.Duration { ns: 0 }, .FocusBack(true)); return }
             if saving(s) { return }
             close_form(mut s)
@@ -1195,7 +1316,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
             s.renew.going = 0
             s.confirm = false
         }
-        .Connect => connect(mut s)
+        .Connect => connect(mut s, mut c)
         .Use(i) => {
             let chosen = s.connections[i].clone()
             s.trying = .None
@@ -1204,7 +1325,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         }
         .AskForget(i) => s.forgetting = .Some(i)
         .Share(which) => share(mut s, which)
-        .CopyLink(i) => { if i < s.connections.len() { let link = s.connections[i].link(); let said = if s.connections[i].is_d1() { "Copied the link without its API token" } else if s.connections[i].kind == .Sqlite { "Copied the path" } else { "Copied the link without its password" }; copy_out(mut s, link, said) } }
+        .CopyLink(i) => { if i < s.connections.len() { let link = s.connections[i].link(); let said = if s.connections[i].is_service() { "Copied the link without its ${s.connections[i].secret()}" } else if s.connections[i].kind == .Sqlite { "Copied the path" } else { "Copied the link without its password" }; copy_out(mut s, link, said) } }
         .Twin(i) => { if i < s.connections.len() {
             s.link = ""
             open_form(mut s, .None)
@@ -1259,6 +1380,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         }
         .Pasted(text) => {
             if s.asker.paste { s.asker.paste = false; s.asker.words.insert(without_returns(text)); return }
+            if long_here(s) { change_long(mut s) { mut l => l.paste = false; l.insert(text) }; return }
             if s.cell_paste { s.cell_paste = false; paste_cells(mut s, without_returns(text)); return }
             s.hint = .None
             if s.prefs.vim { vim_paste(mut s, without_returns(text), mut c); return }
@@ -1388,7 +1510,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .BlankGo(i) => if i < s.blanks.len() { c.focus(blank_id(s, i)) }
         .Explain(measure) => { explain_query(mut s, measure); if s.blank_at is .Some(i) { c.focus(blank_id(s, i)) } }
         .PlanStep(i) => { let (w, _h) = answer_room(s); s.shows.how_at = if s.shows.how_at == .Some(i) && advice_width(w.to_f32()) == 0.0 { .None } else { .Some(i) }; show_step(mut s, i) }
-        .ServerPage(page) => server_to(mut s, page)
+        .ServerPage(page) => { if s.server.cloud.only != "" { s.server.cloud.only = ""; s.server.cloud.charts = .None }; server_to(mut s, page) }
         .ServerRank(by) => { s.server.rank = by; s.server.at = 0; rank_space(mut s) }
         .ServerTable(key) => open_room(mut s, key)
         .ServerRows(key) => { for i in 0..s.has.objects.len() { if s.has.objects[i].form == .Table && (table_key(s.has.objects[i].schema, s.has.objects[i].name) == key || s.has.objects[i].name == key) { react(mut s, .Show(.Data), mut c); react(mut s, .OpenRows(i), mut c); react(mut s, .Inside(false), mut c); return } }; tell(mut s, "The list of tables does not have it yet") }
@@ -1401,11 +1523,13 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .ServerPerson(key) => open_person(mut s, key)
         .People(what) => people_do(mut s, move what, mut c)
         .House(what) => house_do(mut s, move what, mut c)
+        .Cloud(what) => cloud_do(mut s, move what, mut c)
         .Hear(what) => ear_do(mut s, move what)
         .Vigil(what) => vigil_do(mut s, what)
+        .Pulse(what) => pulse_do(mut s, what)
         .ServerBy(by) => { s.server.by = by; s.server.at = 0; rank_loads(mut s) }
         .ServerFind(text) => { s.server.find = move text; s.server.at = 0; server_rank(mut s) }
-        .ServerLoad(id) => if s.server.page == .Costly { open_load_at(mut s, id) } else { s.server.open = if s.server.open == id { "" } else { move id } }
+        .ServerLoad(id) => if s.server.page == .Costly { open_load_at(mut s, id) } else { s.server.cloud.timing = .None; s.server.open = if s.server.open == id { "" } else { move id } }
         .ServerOpen(sql) => { react(mut s, .Show(.Queries), mut c); new_query(mut s, sql); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .ServerCopy(sql) => copy_out(mut s, sql, "Copied the statement")
         .ServerAgain => server_again(mut s)
@@ -1423,6 +1547,7 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .StopTrial => stop_trial(mut s)
         .OpenFix(i) => if i < s.shows.tips.len() { let sql = s.shows.tips[i].sql.clone(); new_query(mut s, "$sql;"); c.after(std.time.Duration { ns: 0 }, .FocusCode) }
         .CopyFix(i) => if i < s.shows.tips.len() { let sql = s.shows.tips[i].sql.clone(); copy_out(mut s, sql, "Copied the fix") }
+        .CopyWrong => { let text = s.said.clone(); copy_out(mut s, text, "Copied the error") }
         .CopyPlan => if s.shows.how is .Some(p) { let text = whole_plan_text(s, p); copy_out(mut s, text, "Copied the plan") }
         .AnswerFace(face) => show_face(mut s, face)
         .ChartUse(mark) => s.shows.mark = mark.clone()
@@ -1507,6 +1632,8 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         .LoadAll => { s.stuck = false; s.every = !s.every }
         .Reload => {
             s.again = s.screen != .Queries
+            // What kept it from listening may be over.
+            if s.pulse.problem != "" { close_pulse(mut s) }
             if s.screen == .Boards { ask_board(mut s, true); return }
             if s.screen == .Server { server_again(mut s); return }
             if s.session == 0 { return }
@@ -1566,7 +1693,8 @@ fn react(mut s: State, move msg: Msg, mut c: ui.Cmds<Msg>) needs { bloodql.db.En
         // Days may have changed since, so what the filters mean is worked out again.
         .BoardTime => { sort_questions(mut s); ask_board(mut s, true) }
         .KeepBoard => { keep_board(mut s); ask_board(mut s, false) }
-        .Sidebar => { s.sidebar = !s.sidebar; panels_keep(s) }
+        // What stands in the place of the list goes away first.
+        .Sidebar => { if s.sidebar && !list_shown(s) { if s.screen == .Schema { map_choose(mut s, .None) } else { s.row_open = false } } else { s.sidebar = !s.sidebar }; panels_keep(s) }
         .WaitStep => s.waited += 1
         .RowsSlow(ticket) => rows_slow(mut s, ticket)
         .SaveSlow(ticket) => { s.save_for = ticket; wait_look(mut s, ticket, mut c) }
@@ -1643,7 +1771,7 @@ priv fn close_menu(mut s: State, mut c: ui.Cmds<Msg>) {
 
 fn copy_cell(mut s: State, column: u64) needs { bloodql.db.Engines } {
     if s.selected >= total(s) || column >= s.grid.columns.len() { return }
-    let text = shown(s, edit_at(s, s.selected), s.selected, column, true).text ?? ""
+    let text = seen_at(s, format_of(s, column), edit_at(s, s.selected), s.selected, column)
     copy_out(mut s, text, "Copied the value")
 }
 
@@ -1717,13 +1845,16 @@ fn declare(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     sh.on_change { info => .Sized { w: info.w, h: info.h, here: info.focused } }
     sh.on_close(.ShutWindow)
     // It rests after half a minute, so an idle window can sleep.
-    if (s.screen == .Queries && s.session != 0 || s.screen == .Boards && s.boards.coding || s.asker.typing) && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_) || s.plan is .Some(_)) {
+    if (s.screen == .Queries && s.session != 0 || s.screen == .Boards && s.boards.coding || s.asker.typing || long_here(s)) && s.beat < 216 && !(s.settings || s.sheet || s.review || s.confirm || s.form is .Some(_) || s.plan is .Some(_)) {
         let step = s.beat % 8
         sh.every("$n caret ${s.beats} $step", std.time.millis(if step == 0 { 560 } else if step == 4 { 260 } else { 40 }), .Beat)
     }
     if s.screen == .Boards && s.current is .Some(_) { if s.boards.refresh is .Some(wait) { sh.every("$n board ${s.boards.name} $wait", std.time.millis(wait.to_i64() * 1000), .BoardTime) } }
     if s.screen == .Server && s.session != 0 && s.server.problem == "" && (s.server.page == .Running || s.server.from is .Some(_)) { sh.every("$n busy ${s.server.page == .Running}", std.time.millis(if s.server.page == .Running { BUSY_EVERY } else { LOADS_EVERY }), .ServerTime) }
+    if s.screen == .Server && s.session != 0 && s.server.problem == "" && s.server.off is .None { if cloud_every(s) is .Some(wait) { sh.every("$n cloud ${s.server.page}", std.time.millis(wait), .ServerTime) } }
     if s.screen == .Data && s.session != 0 && !s.inside && s.vigil is .Some(_) { sh.every("$n vigil", std.time.millis(VIGIL_EVERY), .Vigil(.Look)) }
+    if s.pulse.due && s.screen == .Data { sh.every("$n pulse", std.time.millis(200), .Pulse(.Look)) }
+    if s.pulse.lit.len() > 0 { sh.every("$n glow ${s.pulse.asked}", std.time.millis(1600), .Pulse(.Dim)) }
     if s.screen == .Schema && s.map.aim is .Some(_) { sh.every("$n glide", std.time.millis(8), .MapStep) }
     if s.current is .Some(c) { if c.lock != 0 && s.door is .None && s.session != 0 { sh.every("$n lock", std.time.millis(5000), .LockTick) } }
     // What a new version says goes away by itself, like everything that is said later.

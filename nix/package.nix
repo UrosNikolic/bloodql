@@ -123,7 +123,7 @@ stdenv.mkDerivation {
   ];
 
   meta = {
-    description = "Desktop client for PostgreSQL, MySQL, SQLite and ClickHouse";
+    description = "Desktop client for PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse";
     homepage = "https://bloodql.com";
     downloadPage = "https://github.com/UrosNikolic/bloodql";
     license = with lib.licenses; [

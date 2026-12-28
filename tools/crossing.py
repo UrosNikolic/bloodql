@@ -122,7 +122,10 @@ def big(agent, n, tell, clean, copy, ask):
 
     def total(kind, table):
         cents = "sum(cast(round(price * 100) as integer))" if kind in ("sqlite", "postgres") else "sum(toInt64(round(price * 100)))" if kind == "clickhouse" else "sum(cast(round(price * 100) as signed))"
-        row = json.loads(ask(kind, sums.format(cents=cents) + table))["rows"][0]
+        sql = sums.format(cents=cents) + table
+        if kind == "sqlserver":
+            sql = f"select count(*), sum(convert(bigint, id)), sum(convert(bigint, round(price * 100, 0))), sum(case when ok = 1 then convert(bigint, id) else 0 end), count(distinct name collate Latin1_General_100_BIN2), convert(char(10), min(day), 23), convert(char(10), max(day), 23) from {table}"
+        row = json.loads(ask(kind, sql))["rows"][0]
         return [str(v) for v in row]
 
     for kind in KINDS:

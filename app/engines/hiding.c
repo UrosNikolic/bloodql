@@ -1,4 +1,5 @@
 #include "hiding.h"
+#include "convex_id.h"
 #include "reading.h"
 
 #include <ctype.h>
@@ -59,9 +60,12 @@ static bool matches(const char *p, size_t n, const char *name, size_t m) {
 }
 
 bool hidden_name(const char *own, const char *name, size_t n) {
+    // ClickHouse calls a column users.badge when two tables have it.
+    size_t dot = n;
+    while (dot && name[dot - 1] != '.') dot--;
     for (const char *p = own; p && *p; ) {
         const char *end = p + strcspn(p, "\n");
-        if (end > p + 1 && matches(p + 1, (size_t)(end - p) - 1, name, n)) return *p == '+';
+        if (end > p + 1 && (matches(p + 1, (size_t)(end - p) - 1, name, n) || (dot && matches(p + 1, (size_t)(end - p) - 1, name + dot, n - dot)))) return *p == '+';
         p = *end ? end + 1 : end;
     }
     char words[256];
@@ -73,6 +77,56 @@ bool hidden_name(const char *own, const char *name, size_t n) {
     if (first && one_of(words, (size_t)(first - words), STARTS)) return false;
     for (const char *const *w = PERSONAL; *w; w++) if (has_words(words, *w)) return true;
     return false;
+}
+
+// Small letters for the big ones of Latin, Greek and Cyrillic, and i and k for the two that MySQL takes for them.
+static unsigned small(unsigned c) {
+    if (c == 0x130) return 'i';
+    if (c == 0x212A) return 'k';
+    if ((c >= 0xC0 && c <= 0xDE && c != 0xD7) || (c >= 0x391 && c <= 0x3AB) || (c >= 0x410 && c <= 0x42F)) return c + 32;
+    if (c >= 0x400 && c <= 0x40F) return c + 80;
+    if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) return c + (c & 1);
+    if ((c >= 0x100 && c <= 0x177) || (c >= 0x460 && c <= 0x4BF) || (c >= 0x1E00 && c <= 0x1EFF)) return c | 1;
+    return c;
+}
+
+static size_t in_small(const char *name, size_t n, char *out, size_t room) {
+    size_t at = 0;
+    for (size_t i = 0; i < n && at + 4 < room; ) {
+        const unsigned char *b = (const unsigned char *)name + i;
+        unsigned c = 0;
+        size_t more = 1;
+        if ((b[0] & 0xE0) == 0xC0 && i + 1 < n) { c = (b[0] & 0x1Fu) << 6 | (b[1] & 0x3Fu); more = 2; }
+        else if ((b[0] & 0xF0) == 0xE0 && i + 2 < n) { c = (b[0] & 0x0Fu) << 12 | (b[1] & 0x3Fu) << 6 | (b[2] & 0x3Fu); more = 3; }
+        c = small(c);
+        if (more == 1) out[at++] = (char)tolower(b[0]);
+        else if (c < 0x80) out[at++] = (char)c;
+        else if (c < 0x800) { out[at++] = (char)(0xC0 | c >> 6); out[at++] = (char)(0x80 | (c & 63)); }
+        else { out[at++] = (char)(0xE0 | c >> 12); out[at++] = (char)(0x80 | (c >> 6 & 63)); out[at++] = (char)(0x80 | (c & 63)); }
+        i += more;
+    }
+    out[at] = 0;
+    return at;
+}
+
+// The same for a name in a statement. MySQL and SQL Server find a column by more than one spelling of its name.
+static bool hidden_here(const char *own, const char *name, size_t n, char engine) {
+    char plain[256];
+    if (hidden_name(own, name, n)) return true;
+    if (engine != 't' && engine != 'm') return false;
+    size_t many = engine == 't' ? tsql_plain(name, n, plain, sizeof plain) : 0;
+    if (many && hidden_name(own, plain, many)) return true;
+    bool ascii = true;
+    for (size_t i = 0; i < n; i++) if ((unsigned char)name[i] >= 128) ascii = false;
+    if (ascii) return false;
+    // What a person wrote down can have such letters as well.
+    char *low = malloc(own ? strlen(own) * 2 + 8 : 8);
+    if (!low) abort();
+    in_small(own ? own : "", own ? strlen(own) : 0, low, own ? strlen(own) * 2 + 8 : 8);
+    many = in_small(name, n, plain, sizeof plain);
+    bool yes = hidden_name(low, plain, many);
+    free(low);
+    return yes;
 }
 
 // ---- Values ----
@@ -145,7 +199,8 @@ bool personal_value(const char *p, size_t n, bool text) {
         if (isdigit((unsigned char)p[i])) digits[d++] = p[i];
         else if (!strchr(" -().+/", p[i]) || !p[i] || (p[i] == '+' && i)) { plain = false; break; }
     }
-    if (!plain) return is_iban(p, n);
+    // One id of Convex in a few hundred would pass for the number of a bank account.
+    if (!plain) return is_iban(p, n) && !convex_is_id(p, n);
     if (p[0] == '+') return d >= 8 && d <= 15;
     if (p[0] == '(') return d >= 9 && d <= 11;
     if (n == 11 && p[3] == '-' && p[6] == '-' && d == 9) return true;
@@ -157,30 +212,58 @@ bool personal_value(const char *p, size_t n, bool text) {
 // ---- Statements ----
 
 enum { WORD, QUOTED, TEXT, NUMBER, SIGN };
-typedef struct { const char *p; size_t n; uint8_t kind; } Token;
+// `label` is a word that can only be a name where it stands, such as behind AS or a dot.
+typedef struct { const char *p; size_t n; uint8_t kind; bool label; } Token;
 enum { OTHER, LIST, FROM, SET, ARGS };
 
-static bool is(const Token *t, const char *w) { return t->kind == WORD && t->n == strlen(w) && strncasecmp(t->p, w, t->n) == 0; }
+static bool is(const Token *t, const char *w) { return t->kind == WORD && !t->label && t->n == strlen(w) && strncasecmp(t->p, w, t->n) == 0; }
 static bool sign(const Token *t, char c) { return t->kind == SIGN && *t->p == c; }
+// The sign behind the last piece. An empty text or name is not that.
+static bool last_one(const Token *t) { return t->kind == SIGN && !t->n; }
 static bool is_name(const Token *t) { return t->kind == WORD || t->kind == QUOTED; }
-static bool any(const Token *t, const char *const *list) { return t->kind == WORD && one_of(t->p, t->n, list); }
+static bool any(const Token *t, const char *const *list) { return t->kind == WORD && !t->label && one_of(t->p, t->n, list); }
 
 static const char *const SHOW_FIRST = "Personal data is hidden here, and this could give some of it away. Show it first, or leave those columns out.";
 
-// Splits a statement. The list ends with an empty sign, and begins with one as well.
-static Token *split(const char *sql, char engine, size_t *count, bool *odd) {
+// Past a number. `riddle` says that letters stand right behind it, which some versions read as the next word.
+static const char *over_number(const char *p, bool *riddle) {
+    bool hex = p[0] == '0' && p[1] && strchr("xXbBoO", p[1]);
+    if (hex) for (p += 2; isxdigit((unsigned char)*p) || *p == '_'; ) p++;
+    else {
+        while (isdigit((unsigned char)*p) || (*p == '_' && isdigit((unsigned char)p[1]))) p++;
+        if (*p == '.') for (p++; isdigit((unsigned char)*p) || (*p == '_' && isdigit((unsigned char)p[1])); ) p++;
+        if (*p == 'e' || *p == 'E') {
+            const char *power = p + 1 + (p[1] == '+' || p[1] == '-');
+            if (isdigit((unsigned char)*power)) for (p = power; isdigit((unsigned char)*p); ) p++;
+        }
+    }
+    *riddle = inner(*p);
+    return p;
+}
+
+// Splits a statement. The list ends with an empty sign, and begins with one as well. `other` reads a backslash in a text the
+// other way, since a setting of the session says whether it keeps the quote behind it.
+static Token *split(const char *sql, char engine, bool other, size_t *count, bool *odd) {
     size_t cap = 64, n = 1;
     Token *t = malloc(cap * sizeof *t);
     if (!t) abort();
-    t[0] = (Token){ "", 0, SIGN };
+    t[0] = (Token){ "", 0, SIGN, false };
+    Piece one;
+    while (engine == 't' && tsql_next(&sql, &one)) {
+        if (n + 2 > cap) { cap *= 2; t = realloc(t, cap * sizeof *t); if (!t) abort(); }
+        if (one.kind == '?') *odd = true;
+        t[n++] = (Token){ one.from, one.len, one.kind == 'w' ? WORD : one.kind == 'n' ? QUOTED : one.kind == 's' ? TEXT : one.kind == '0' ? NUMBER : SIGN, false };
+    }
     for (const char *p = over_space(sql, engine); *p; p = over_space(p, engine)) {
         if (n + 2 > cap) { cap *= 2; t = realloc(t, cap * sizeof *t); if (!t) abort(); }
         const char *from = p;
         uint8_t kind = SIGN;
         size_t cut = 0;
-        if (*p == '\'') { p = over_quote(p, engine == 'm' || engine == 'c'); kind = TEXT; cut = 1; }
-        else if (*p == '"' || (*p == '`' && engine != 'p')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"')); kind = QUOTED; cut = 1; }
+        if (*p == '\'') { p = over_quote(p, engine == 'c' || (engine == 'm') != other); kind = TEXT; cut = 1; }
+        else if (*p == '"' || (*p == '`' && engine != 'p')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"' && !other)); kind = QUOTED; cut = 1; }
         else if (*p == '[' && engine == 's') { while (*p && *p != ']') p++; if (*p) p++; kind = QUOTED; cut = 1; }
+        // What stands for a value in SQLite can have brackets and quotes of its own, and nothing gives one here.
+        else if (engine == 's' && strchr("$@#:?", *p)) { *odd = true; p++; }
         else if (*p == '$' && engine != 'm') {
             const char *mark = p + 1;
             while (letter(*mark) || isdigit((unsigned char)*mark)) mark++;
@@ -198,25 +281,35 @@ static Token *split(const char *sql, char engine, size_t *count, bool *odd) {
             if (engine == 'p' && w == 1 && *p == '\'' && strchr("eEbBxXnN", *from)) { p = over_quote(p, *from == 'e' || *from == 'E'); kind = TEXT; }
             // Names and texts written in codes can say anything.
             if (engine == 'p' && w == 1 && (*from == 'u' || *from == 'U') && *p == '&') *odd = true;
-        } else if (isdigit((unsigned char)*p)) { while (inner(*p) || *p == '.') p++; kind = NUMBER; }
+        } else if (isdigit((unsigned char)*p)) {
+            bool riddle;
+            p = over_number(p, &riddle);
+            kind = NUMBER;
+            // A name can start with a digit in MySQL.
+            if (riddle && engine == 'm' && !memchr(from, '.', (size_t)(p - from))) kind = WORD; else if (riddle) *odd = true;
+            if (riddle) while (inner(*p)) p++;
+        }
         else p++;
         size_t len = (size_t)(p - from);
         if (cut && len >= 2) { from++; len -= 2; if (kind == QUOTED && engine == 'c' && memchr(from, '\\', len)) *odd = true; }
-        t[n++] = (Token){ from, len, kind };
+        t[n++] = (Token){ from, len, kind, false };
     }
-    t[n] = (Token){ "", 0, SIGN };
+    t[n] = (Token){ "", 0, SIGN, false };
+    // A query can stand behind AS too.
+    static const char *const queries[] = { "select", "with", "table", "values", "materialized", "not", NULL };
+    for (size_t i = 1; i < n; i++) if (t[i].kind == WORD) t[i].label = sign(&t[i - 1], '.') || (is(&t[i - 1], "as") && !any(&t[i], queries));
     *count = n;
     return t;
 }
 
 // The words in a path such as $.contact.email or {contact,email}.
-static bool hidden_path(const char *own, const Token *t) {
+static bool hidden_path(const char *own, const Token *t, char engine) {
     const char *end = t->p + t->n;
     for (const char *p = t->p; p < end; ) {
         while (p < end && !inner(*p) && *p != '-') p++;
         const char *from = p;
         while (p < end && (inner(*p) || *p == '-' || *p == ' ')) p++;
-        if (p > from && hidden_name(own, from, (size_t)(p - from))) return true;
+        if (p > from && hidden_here(own, from, (size_t)(p - from), engine)) return true;
     }
     return false;
 }
@@ -234,47 +327,169 @@ static bool counts_up(const Token *t, size_t i) {
     return false;
 }
 
-const char *gives_away(const char *own, const char *sql, char engine) {
-    static const char *const starts[] = { "select", "distinct", "all", "returning", NULL };
+// The procedures of SQL Server that run nothing somebody wrote.
+static bool harmless(const Token *t) {
+    static const char *const known[] = { "sp_rename", "sp_addextendedproperty", "sp_updateextendedproperty", "sp_dropextendedproperty", "sp_refreshview",
+        "sp_refreshsqlmodule", "sp_updatestats", "sp_configure", NULL };
+    if (is(t, "sys") && sign(t + 1, '.')) t += 2;
+    return is_name(t) && one_of(t->p, t->n, known) && !sign(t + 1, '.');
+}
+
+// What SQL Server alone has that tells the values of a column, or the statements of others.
+static bool tells_here(const Token *t, size_t i) {
+    static const char *const shows[] = { "query_store_query_text", "query_store_plan", "syscacheobjects", "plan_guides", "sp_executesql", "sp_execute", "sp_prepare", "sp_prepexec", "sp_cursor*", "dm_tran_version_store", "dm_xe_session_targets", "dm_xe_database_session_targets", NULL };
+    static const char *const calls[] = { "dm_db_stats_histogram", "dm_exec_sql_text", "dm_exec_input_buffer", "dm_exec_query_plan*", "dm_exec_text_query_plan", "dm_exec_query_statistics_xml",
+        "dm_exec_cursors", "fn_get_sql", "fn_dblog*", "fn_full_dblog", "fn_dump_dblog*", "fn_xe_*", "fn_trace_gettable", "fn_get_audit_file*", NULL };
+    static const char *const checks[] = { "show_statistics", "page", "inputbuffer", "outputbuffer", "log", "ind", NULL };
+    static const char *const rights[] = { "grant", "deny", "revoke", NULL };
+    const Token *one = &t[i], *next = one + 1;
+    char plain[256];
+    size_t n = is_name(one) ? tsql_plain(one->p, one->n, plain, sizeof plain) : 0;
+    if (n && (named(plain, n, shows) || (sign(next, '(') && named(plain, n, calls)))) return true;
+    // Rows as one text have no columns that could be left out.
+    if (is(one, "for") && (is(next, "json") || is(next, "xml"))) return true;
+    if (is(one, "dbcc") && any(next, checks)) return true;
+    if (is(one, "cursor")) return true;
+    if (!is(one, "exec") && !is(one, "execute")) return false;
+    // GRANT EXECUTE runs nothing.
+    if (any(one - 1, rights) || sign(one - 1, ',')) return false;
+    return !harmless(next);
+}
+
+// Whether rows are put in order, or into groups, by the number of a column.
+static bool by_number(const Token *t, size_t n, char engine) {
+    static const char *const ends[] = { "limit", "offset", "fetch", "for", "union", "intersect", "except", "having", "window", "rows", "range", "groups", "settings", "format", "into", "option", NULL };
+    for (size_t k = 2; k < n; k++) {
+        if (!is(&t[k], "by") && !(is(&t[k], "on") && is(&t[k - 1], "distinct"))) continue;
+        size_t deep = 0;
+        bool item = true;
+        for (size_t i = k + 1; i < n; i++) {
+            if (sign(&t[i], '(')) { deep++; continue; }
+            if (sign(&t[i], ')')) { if (!deep) break; deep--; continue; }
+            if (!deep && (sign(&t[i], ';') || any(&t[i], ends))) break;
+            if (sign(&t[i], ',') && (!deep || is(&t[k], "on"))) { item = true; continue; }
+            if (item && (sign(&t[i], '+') || sign(&t[i], '-'))) continue;
+            if (item && (t[i].kind == NUMBER || (engine == 'c' && is(&t[i], "all")))) return true;
+            item = false;
+        }
+    }
+    return false;
+}
+
+// Whether the star at `i` multiplies. Otherwise it stands for every column.
+static bool times(const Token *t, size_t i) {
+    static const char *const before[] = { "select", "distinct", "all", "returning", "output", "percent", "ties", "union", "by", "and", "or", "not", "then", "else", "when", "case", "in", "like", "between", "as", NULL };
+    static const char *const after[] = { "from", "into", "except", "exclude", "replace", "rename", "apply", "where", "limit", "order", "union", "intersect", "minus", "group", "having", "offset", "fetch",
+        "for", "option", "window", "qualify", "settings", "format", "array", "final", "prewhere", "using", "on", NULL };
+    const Token *a = &t[i - 1], *b = &t[i + 1];
+    bool left = a->kind == NUMBER || a->kind == TEXT || (a->n && a->kind == SIGN && strchr(")]}?", *a->p)) || (is_name(a) && !any(a, before));
+    bool right = b->kind == NUMBER || b->kind == TEXT || (b->n && b->kind == SIGN && strchr("(-+@$:?[{~", *b->p)) || (is_name(b) && !any(b, after));
+    // ~* compares in PostgreSQL.
+    return (left && right) || (sign(a, '~') && right);
+}
+
+// Whether what is called `i` holds single values and never whole rows. It stands behind the bracket of a query or a function.
+static bool plain_rows(const Token *t, size_t i) {
+    static const char *const single[] = { "generate_series", "generate_subscripts", "unnest", "string_to_table", "regexp_split_to_table", "json_*", "jsonb_*", "pg_*", NULL };
+    size_t at = is(&t[i - 1], "as") ? i - 2 : i - 1, deep = 0;
+    if (at >= 2 && is(&t[at], "ordinality") && is(&t[at - 1], "with")) at -= 2;
+    if (!sign(&t[at], ')')) return false;
+    for (; at > 1; at--) {
+        if (sign(&t[at], ')')) deep++;
+        else if (sign(&t[at], '(') && --deep == 0) break;
+    }
+    // A query in brackets has nothing hidden, or it was refused itself.
+    if (is(&t[at + 1], "select") || is(&t[at + 1], "with") || is(&t[at + 1], "values")) return true;
+    return is_name(&t[at - 1]) && named(t[at - 1].p, t[at - 1].n, single);
+}
+
+static const char *tells(const char *own, const char *sql, char engine, bool other) {
+    static const char *const starts[] = { "select", "distinct", "all", "returning", "output", NULL };
     static const char *const elsewhere[] = { "where", "on", "having", "order", "group", "limit", "window", "using", "qualify", "prewhere", "offset", "fetch", "values", "sample", NULL };
     static const char *const sets[] = { "union", "intersect", "except", "minus", NULL };
     static const char *const bodies[] = { "function", "procedure", "trigger", "view", "rule", "event", "policy", "dictionary", "statistics", NULL };
+    // What keeps the statements of others, or pieces of the values.
     static const char *const sources[] = { "pg_stats", "pg_statistic", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic_ext_data", "pg_stat_activity",
-        "pg_stat_statements", "column_statistics", "processlist", "query_log", "query_thread_log", "query_views_log", "text_log", "processes",
-        "sqlite_stat3", "sqlite_stat4", "events_statements_history", "events_statements_history_long", "events_statements_current", NULL };
-    static const char *const calls[] = { "table_to_xml*", "schema_to_xml*", "database_to_xml*", "cursor_to_xml*", "query_to_xml*", "dictget*", "columns", "mergetreeindex", "untuple", "currentof", NULL };
-    static const char *const moves[] = { "rename", "change", "using", "update", "select", "generated", NULL };
+        "pg_stat_statements", "pg_stat_monitor", "pg_prepared_statements", "pg_cursors", "column_statistics", "processlist", "x$processlist", "x$session", "processes",
+        "query_log*", "query_thread_log*", "query_views_log*", "text_log*", "query_cache", "asynchronous_insert*", "opentelemetry_span_log*",
+        "general_log", "slow_log", "innodb_trx", "data_locks", "prepared_statements_instances", "user_variables_by_thread", "processlist_info", "events_statements_*",
+        "sqlite_stat3", "sqlite_stat4", "sqlite_dbpage", "sqlite_stmt", NULL };
+    static const char *const calls[] = { "table_to_xml*", "schema_to_xml*", "database_to_xml*", "cursor_to_xml*", "query_to_xml*", "dictget*", "columns", "mergetree*", "untuple", "currentof",
+        "ts_stat", "ts_rewrite", "crosstab*", "connectby", "xpath_table", "pg_stat_get_activity", "pg_stat_get_backend_activity", "pg_logical_slot_*", "get_raw_page*", "heap_page_item*", "bt_page_*",
+        "brin_page_*", "gin_*page_*", "gist_page_*", "hash_page_*", "tuple_data_split", "fsm_page_contents", NULL };
+    static const char *const moves[] = { "rename", "change", "using", "update", "select", NULL };
+    // Behind these, up to the next column, stands how a column is worked out.
+    static const char *const works[] = { "as", "default", "materialized", "alias", "ephemeral", NULL };
 
     size_t n = 0;
     bool odd = false;
-    Token *t = split(sql, engine, &n, &odd);
+    Token *t = split(sql, engine, other, &n, &odd);
     const char *why = odd ? SHOW_FIRST : NULL;
-    if (n == 1) { free(t); return NULL; }
+    if (n == 1) { free(t); return why; }
 
-    size_t first = 1;
-    while (first < n && sign(&t[first], '(')) first++;
-    // Whatever stands behind `explain` is what counts.
-    if (is(&t[first], "explain")) {
-        static const char *const reads[] = { "select", "with", "table", "values", "insert", "update", "delete", "create", "alter", NULL };
-        size_t at = first + 1;
-        while (at < n && !any(&t[at], reads)) at++;
-        if (at < n) first = at;
+    size_t first = 1, opens = 0;
+    // The way in front of a statement to ask SQL Server for its plan.
+    if (engine == 't' && is(&t[1], "set")) {
+        size_t at = is(&t[2], "showplan_xml") ? 3 : is(&t[2], "statistics") && is(&t[3], "xml") ? 4 : 0;
+        if (at && is(&t[at], "on") && sign(&t[at + 1], ';')) first = at + 2;
     }
+    while (first < n && sign(&t[first], '(')) { first++; opens++; }
+    // Whatever stands behind `explain` is what counts.
+    if (engine != 't' && (is(&t[first], "explain") || is(&t[first], "describe") || is(&t[first], "desc"))) {
+        static const char *const reads[] = { "select", "with", "table", "values", "insert", "replace", "update", "delete", "create", "alter", NULL };
+        // MySQL explains with these as well, and otherwise they tell about a table.
+        static const char *const asked[] = { "select", "with", "insert", "replace", "update", "delete", NULL };
+        size_t at = first + 1;
+        while (at < n && !any(&t[at], is(&t[first], "explain") ? reads : asked)) at++;
+        if (at < n) {
+            first = at;
+            for (opens = 0; sign(&t[at - 1], '('); at--) opens++;
+        }
+    }
+    // A name alone runs a procedure of SQL Server.
+    static const char *const ends_work[] = { "commit", "rollback", "save", NULL };
+    if (engine == 't' && first < n && is_name(&t[first]) && (t[first].kind == QUOTED || (!starts_tsql(t[first].p, t[first].n) && !any(&t[first], ends_work))) && !sign(&t[first + 1], ':') && !harmless(&t[first])) why = SHOW_FIRST;
+    bool selects = false;
+    for (size_t i = 1; i < n; i++) if (is(&t[i], "select")) selects = true;
     bool inserts = is(&t[first], "insert") || is(&t[first], "replace"), updates = is(&t[first], "update");
     bool makes = is(&t[first], "create"), alters = is(&t[first], "alter");
+    // Another statement can follow, in SQL Server without any sign between them.
+    for (size_t i = first + 1; i < n; i++) {
+        if (engine != 't' && !sign(&t[i - 1], ';')) continue;
+        if (is(&t[i], "create")) makes = true;
+        if (is(&t[i], "alter")) alters = true;
+    }
     bool reads = is(&t[first], "select") || is(&t[first], "with") || is(&t[first], "table") || is(&t[first], "values");
-    bool looks = is(&t[first], "show") || is(&t[first], "describe") || is(&t[first], "desc") || is(&t[first], "pragma") || is(&t[first], "set") || is(&t[first], "explain");
-    bool joined = false, selects = false, moved = false;
+    // SQL Server takes another statement right behind SET, and a variable can keep what a SELECT finds.
+    bool sets_one = is(&t[first], "set") && engine != 't' && !selects;
+    bool looks = is(&t[first], "show") || is(&t[first], "describe") || is(&t[first], "desc") || is(&t[first], "pragma") || sets_one || is(&t[first], "explain");
+    bool joined = false, moved = false, renames = false, outs = false;
+    bool kind_only = makes && (is(&t[first + 1], "type") || is(&t[first + 1], "domain"));
     for (size_t i = 1, deep = 0; i < n && !why; i++) {
         if (sign(&t[i], '(')) deep++;
         else if (sign(&t[i], ')')) { if (deep) deep--; }
-        else if (any(&t[i], sets) && !sign(&t[i - 1], '*') && !sign(&t[i - 1], '.')) joined = true;
-        if (is(&t[i], "select")) selects = true;
+        else if (any(&t[i], sets) && !sign(&t[i - 1], '*')) joined = true;
+        // What a change gives back can go into columns with other names.
+        if (engine == 't' && is(&t[i], "output")) outs = true;
+        if (outs && is(&t[i], "into")) joined = true;
         if (any(&t[i], moves)) moved = true;
-        // MySQL says there what a statement became, with values that it already looked up.
-        if (engine == 'm' && looks && is(&t[i], "warnings")) why = SHOW_FIRST;
+        if (engine == 't' && tells_here(t, i)) why = SHOW_FIRST;
+        if (engine == 't' && is_name(&t[i]) && one_of(t[i].p, t[i].n, (const char *const[]){ "sp_rename", NULL })) renames = true;
+        if (engine == 'm') {
+            // MySQL says there what a statement became, with values that it already looked up.
+            if (looks && is(&t[i], "warnings")) why = SHOW_FIRST;
+            // A variable or a file forgets where a value came from.
+            if (is(&t[i], "into") && (sign(&t[i + 1], '@') || is(&t[i + 1], "outfile") || is(&t[i + 1], "dumpfile"))) why = SHOW_FIRST;
+            // The last deadlock with its statements, and the threads with what they run.
+            if (is(&t[i], "engine") && is(&t[i + 2], "status")) why = SHOW_FIRST;
+            static const char *const inside[] = { "performance_schema", "mysql", "sys", NULL }, *const others[] = { "threads", "session", NULL };
+            if (i >= 3 && sign(&t[i - 1], '.') && is_name(&t[i]) && one_of(t[i].p, t[i].n, others) && is_name(&t[i - 2]) && one_of(t[i - 2].p, t[i - 2].n, inside)) why = SHOW_FIRST;
+            if (i == first && is(&t[i], "use") && is_name(&t[i + 1]) && one_of(t[i + 1].p, t[i + 1].n, inside)) why = SHOW_FIRST;
+        }
+        // Another name for what is renamed.
+        if (renames && t[i].kind == WORD && *t[i].p == '@' && !sign(&t[i + 1], '=')) why = SHOW_FIRST;
         if (is(&t[i], "natural")) why = SHOW_FIRST;
-        if (is_name(&t[i]) && one_of(t[i].p, t[i].n, sources)) why = SHOW_FIRST;
+        if (is_name(&t[i]) && named(t[i].p, t[i].n, sources)) why = SHOW_FIRST;
         if (is_name(&t[i]) && sign(&t[i + 1], '(') && named(t[i].p, t[i].n, calls)) why = SHOW_FIRST;
         // What is made here could be asked later.
         if (makes && i < first + 6 && any(&t[i], bodies)) why = SHOW_FIRST;
@@ -284,55 +499,111 @@ const char *gives_away(const char *own, const char *sql, char engine) {
     if (is(&t[first], "do") || is(&t[first], "prepare") || is(&t[first], "execute") || is(&t[first], "call") || is(&t[first], "handler") || is(&t[first], "declare")) why = SHOW_FIRST;
 
     uint8_t *state = calloc(n + 2, 1);
+    // Whether a SELECT began there that has no FROM yet.
+    uint8_t *listing = calloc(n + 2, 1);
     // The names in `from`, which stand for whole rows in PostgreSQL.
     size_t *rows = malloc((n + 2) * sizeof *rows), row_count = 0;
     size_t *opened = calloc(n + 2, sizeof *opened);
     uint8_t *place = calloc(n + 2, 1);
-    if (!state || !rows || !opened || !place) abort();
-    size_t deep = 0;
+    // Whether it stands in a list such as [1, email], and whether it is the table that INTO makes.
+    uint8_t *boxed = calloc(n + 2, 1), *target = calloc(n + 2, 1);
+    // Where the statement began that it stands in.
+    size_t *part = calloc(n + 2, sizeof *part);
+    if (!state || !listing || !rows || !opened || !place || !boxed || !target || !part) abort();
+    for (size_t i = 1; i < n; i++) part[i] = sign(&t[i], ';') ? i : part[i - 1];
+    size_t deep = 0, boxes = 0;
     for (size_t i = 1; i < n; i++) {
-        const Token *one = &t[i];
-        if (sign(one, '(')) { deep++; state[deep] = ARGS; opened[deep] = i; place[i] = ARGS; continue; }
+        const Token *one = &t[i], *last = &t[i - 1];
+        if (sign(one, '(')) {
+            // Tables that are joined in brackets.
+            bool tables = state[deep] == FROM && (is(last, "from") || is(last, "join") || sign(last, ',') || sign(last, '('));
+            state[++deep] = tables ? FROM : ARGS;
+            listing[deep] = 0;
+            opened[deep] = i; place[i] = ARGS; continue;
+        }
         if (sign(one, ')')) { if (deep) deep--; continue; }
-        if (sign(&t[i - 1], '.')) { place[i] = state[deep]; continue; }
-        if (is(one, "select") || is(one, "returning")) state[deep] = LIST;
-        else if (is(one, "from") && (state[deep] == LIST || (state[deep] != ARGS && !is(&t[i - 1], "distinct")))) state[deep] = FROM;
+        if (sign(one, '[') || sign(one, '{')) boxes++;
+        else if ((sign(one, ']') || sign(one, '}')) && boxes) boxes--;
+        boxed[i] = boxes != 0;
+        if (sign(last, '.')) { place[i] = state[deep]; continue; }
+        // The next statement begins.
+        static const char *const begins[] = { "create", "alter", "insert", "update", "delete", "merge", "drop", "exec", "execute", "declare", NULL };
+        if ((sign(one, ';') && !deep) || (engine == 't' && any(one, begins))) { state[deep] = OTHER; listing[deep] = 0; }
+        // `a is distinct from b`
+        bool compares = is(one, "from") && is(last, "distinct") && (is(&t[i - 2], "is") || (is(&t[i - 2], "not") && is(&t[i - 3], "is")));
+        // PostgreSQL and MySQL have TABLE users for SELECT * FROM users.
+        static const char *const goes_on[] = { "union", "intersect", "except", "all", "distinct", "as", NULL };
+        if ((engine == 'p' || engine == 'm') && is(one, "table") && i > first && !listing[deep] && is_name(&t[i + 1])
+            && (sign(last, '(') || sign(last, ')') || any(last, goes_on) || (inserts && is_name(last) && !is(last, "into")))) why = SHOW_FIRST;
+        // ClickHouse takes FROM users for SELECT * FROM users, unless SELECT comes behind it.
+        if (engine == 'c' && is(one, "from") && (i == first || sign(last, '(') || sign(last, ')') || any(last, goes_on)) && (state[deep] != LIST)) {
+            size_t k = i, inner_deep = 0;
+            for (; k < n; k++) {
+                if (sign(&t[k], '(')) inner_deep++;
+                else if (sign(&t[k], ')') && !inner_deep--) break;
+                else if (!inner_deep && (sign(&t[k], ';') || any(&t[k], sets) || is(&t[k], "select"))) break;
+            }
+            if ((k >= n || !is(&t[k], "select")) && (deep > opens || joined || by_number(t, n, engine))) why = SHOW_FIRST;
+        }
+        if (is(one, "select") || is(one, "returning") || (engine == 't' && is(one, "output"))) { state[deep] = LIST; listing[deep] = 1; }
+        else if (is(one, "from") && !compares && state[deep] != ARGS) { state[deep] = FROM; listing[deep] = 0; }
+        // Before FROM these are only what a column is called.
+        else if ((is(one, "join") || is(one, "table")) && listing[deep]) {}
+        // The columns that ClickHouse unfolds.
+        else if (is(one, "join") && is(last, "array")) state[deep] = OTHER;
+        else if (is(one, "into") && listing[deep]) {
+            static const char *const words[] = { "temporary", "temp", "unlogged", "table", NULL };
+            size_t k = i + 1;
+            while (any(&t[k], words)) k++;
+            while (is_name(&t[k]) && sign(&t[k + 1], '.')) k += 2;
+            if (is_name(&t[k])) target[k] = 1;
+        }
         else if (is(one, "join") || is(one, "into") || (is(one, "update") && i == first) || is(one, "table")) state[deep] = FROM;
         else if (is(one, "set") && updates) state[deep] = SET;
-        else if (any(one, elsewhere) || (any(one, sets) && !sign(&t[i - 1], '*'))) state[deep] = OTHER;
+        else if (any(one, sets) && !sign(last, '*')) { state[deep] = OTHER; listing[deep] = 0; }
+        else if (any(one, elsewhere) && !(is(one, "on") && is(last, "distinct"))) state[deep] = OTHER;
         place[i] = state[deep];
         // A name, or what it is called here.
         if (state[deep] == FROM && is_name(one) && !sign(&t[i + 1], '.') && !is(one, "from") && !is(one, "join") && !is(one, "as")
             // What a function or a query in parentheses gives holds nothing hidden, or it was refused itself.
-            && !sign(&t[i - 1], ')') && !(is(&t[i - 1], "as") && sign(&t[i - 2], ')'))) rows[row_count++] = i;
+            && !((sign(last, ')') || (is(last, "as") && sign(&t[i - 2], ')'))) && plain_rows(t, i))) rows[row_count++] = i;
     }
     for (size_t i = 1; i < n; i++) if (place[i] == FROM && sign(&t[i - 1], '.') && is_name(&t[i]) && !sign(&t[i + 1], '.')) rows[row_count++] = i;
 
+    bool numbers = by_number(t, n, engine);
+    if (is(&t[first], "table") && (joined || numbers)) why = SHOW_FIRST;
+    // Up to where a column is worked out, and how deep that began.
+    bool working = false;
+    size_t work_deep = 0;
     deep = 0;
     for (size_t i = 1; i < n && !why; i++) {
         const Token *one = &t[i], *next = &t[i + 1];
         if (sign(one, '(')) { opened[++deep] = i; continue; }
-        if (sign(one, ')')) { if (deep) deep--; continue; }
+        if (sign(one, ')')) { if (deep) deep--; if (deep < work_deep) working = false; continue; }
+        if (sign(one, ',') && deep <= work_deep) working = false;
+        if (sign(one, ';')) working = false;
+        if ((makes || alters) && !kind_only && any(one, works) && !working) { working = true; work_deep = deep; }
         // `(select …)` alone in parentheses is no deeper.
-        bool top = deep < first;
+        bool top = deep <= opens;
         const Token *call = deep && opened[deep] > 1 ? &t[opened[deep] - 1] : &t[0];
 
         if (sign(one, '*')) {
             const Token *before = &t[i - 1];
-            bool all = any(before, starts) || sign(before, '.') || (sign(before, ',') && place[i] == LIST) || (sign(before, '(') && sign(next, ')'));
-            if (!all) continue;
-            if (sign(before, '(') && is(call, "count")) continue;
-            bool ends = next->n == 0 || sign(next, ',') || sign(next, ';') || sign(next, ')') || is(next, "from") || is(next, "except") || is(next, "exclude");
-            if (!top || !ends || joined || !reads || place[i] != LIST) why = SHOW_FIRST;
+            if (times(t, i)) continue;
+            if (sign(before, '(') && (is(call, "count") || (engine == 't' && is(call, "count_big")))) continue;
+            bool ends = last_one(next) || sign(next, ',') || sign(next, ';') || sign(next, ')') || is(next, "from") || is(next, "except") || is(next, "exclude");
+            if (!top || !ends || joined || !reads || place[i] != LIST || boxed[i] || numbers) why = SHOW_FIRST;
             continue;
         }
-        if (one->kind == TEXT) {
-            // A key in JSON.
+        // A key in JSON, or in a tuple. MySQL takes double quotes around it as well.
+        if (one->kind == TEXT || one->kind == QUOTED) {
             const Token *before = &t[i - 1];
-            bool json = false;
+            static const char *const asks[] = { "value", "query", "exist", "nodes", "modify", NULL };
+            bool json = is_name(call) && (one_of(call->p, call->n, (const char *const[]){ "tupleelement", "getsubcolumn", NULL }));
+            bool xml = engine == 't' && (renames || (is_name(call) && one_of(call->p, call->n, asks)));
             for (size_t k = 0; is_name(call) && k + 4 <= call->n; k++) if (strncasecmp(call->p + k, "json", 4) == 0) json = true;
-            if ((sign(before, '>') || sign(before, '[') || sign(before, '?') || json || (one->n && *one->p == '$')) && hidden_path(own, one)) why = SHOW_FIRST;
-            continue;
+            if ((sign(before, '>') || (sign(before, '[') && one->kind == TEXT) || sign(before, '?') || json || xml || (one->n && *one->p == '$')) && hidden_path(own, one, engine)) why = SHOW_FIRST;
+            if (one->kind == TEXT) continue;
         }
         if (!is_name(one)) continue;
         size_t from = i;
@@ -346,24 +617,41 @@ const char *gives_away(const char *own, const char *sql, char engine) {
         }
         // `with a as (`
         bool queried = is(next, "as") && (sign(&t[i + 2], '(') || (is(&t[i + 2], "materialized") && sign(&t[i + 3], '(')) || (is(&t[i + 2], "not") && is(&t[i + 3], "materialized")));
-        if (engine == 'p' && from == i && place[i] != FROM && !sign(next, '.') && !sign(next, '(') && !is(before, "as") && !queried && !(updates && place[i] == SET))
+        if (engine == 'p' && from == i && place[i] != FROM && !sign(next, '.') && !sign(next, '(') && !is(before, "as") && !queried && !(updates && place[i] == SET && sign(next, '=')))
             for (size_t k = 0; k < row_count; k++)
-                if (rows[k] != i && t[rows[k]].n == one->n && strncasecmp(t[rows[k]].p, one->p, one->n) == 0) why = SHOW_FIRST;
-        if (why || sign(next, '.') || !hidden_name(own, one->p, one->n)) continue;
+                if (rows[k] != i && part[rows[k]] == part[i] && t[rows[k]].n == one->n && strncasecmp(t[rows[k]].p, one->p, one->n) == 0) why = SHOW_FIRST;
+        if (why || sign(next, '.') || !hidden_here(own, one->p, one->n, engine)) continue;
+        // What the answer calls it could then not be told from any other column.
+        if (!hidden_name(own, one->p, one->n)) { why = SHOW_FIRST; continue; }
         // The name of a table, or of a column that is only named.
-        if (looks || is(before, "as")) continue;
-        if (makes || alters) { if (selects || moved) why = SHOW_FIRST; continue; }
+        if (looks) continue;
+        if ((makes || alters) && !(is(before, "as") && place[i] == LIST)) { if (selects || moved || working) why = SHOW_FIRST; continue; }
+        if (is(before, "as") || target[i]) continue;
         if (place[i] == FROM && (is(before, "from") || is(before, "join") || is(before, "into") || is(before, "table") || is(before, "update") || is(before, "only") || is(before, "exists") || sign(before, ','))) continue;
         if (place[i] == FROM && is_name(before)) continue;
         if (inserts && !selects && place[i] != LIST && !sign(next, '=')) { if (deep == 1 && sign(before, ',')) continue; if (deep == 1 && sign(before, '(')) continue; }
         if (updates && place[i] == SET && (sign(before, ',') || is(before, "set")) && sign(next, '=')) continue;
-        bool ends = next->n == 0 || sign(next, ',') || sign(next, ';') || sign(next, ')') || is(next, "from") || is(next, "into");
+        bool ends = last_one(next) || sign(next, ',') || sign(next, ';') || sign(next, ')') || is(next, "from") || is(next, "into") || (outs && (is(next, "values") || is(next, "where")));
         const Token *called = is(next, "as") ? &t[i + 2] : next;
         bool renamed = !ends && !(is_name(called) && hidden_name(own, called->p, called->n));
-        if (!top || place[i] != LIST || !begins || renamed || joined || (inserts && selects)) why = SHOW_FIRST;
         // The order of the rows tells something as well.
-        for (size_t k = i; k + 1 < n && !why; k++) if (is(&t[k], "by") && t[k + 1].kind == NUMBER) why = SHOW_FIRST;
+        if (!top || place[i] != LIST || !begins || renamed || joined || boxed[i] || numbers || (inserts && selects)) why = SHOW_FIRST;
     }
-    free(state); free(rows); free(opened); free(place); free(t);
+    free(state); free(listing); free(rows); free(opened); free(place); free(boxed); free(target); free(part); free(t);
+    return why;
+}
+
+// Only Convex takes a call among those that speak like SQLite.
+static bool is_call(const char *sql, char engine) {
+    const char *p = over_space(sql, engine);
+    return engine == 's' && !strncasecmp(p, "call", 4) && !inner(p[4]);
+}
+
+const char *gives_away(const char *own, const char *sql, char engine) {
+    if (is_call(sql, engine)) return "Personal data is hidden here, and a function may give back any of it. Show the data first.";
+    // MySQL runs what stands in these comments, or does not, depending on its version.
+    if (engine == 'm' && (strstr(sql, "/*!") || strstr(sql, "/*M!"))) return SHOW_FIRST;
+    const char *why = tells(own, sql, engine, false);
+    if (!why && (engine == 'm' || engine == 'p') && strchr(sql, '\\')) why = tells(own, sql, engine, true);
     return why;
 }

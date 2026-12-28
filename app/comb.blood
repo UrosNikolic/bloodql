@@ -26,9 +26,15 @@ pub fn could_hold(db: bloodql.db.Kind, kind: str, word: str) -> bool {
     let low = std.text.lower(bloodql.edits.bare(kind))
     // Any value may stand in any column of a SQLite table, except that nobody searches pictures.
     if db == .Sqlite { return !std.text.contains(low, "blob") }
+    if db == .SqlServer {
+        let base = bloodql.edits.plain_name(low)
+        for unsupported in ["image", "timestamp", "rowversion", "geography", "geometry", "hierarchyid", "sql_variant", "vector"] { if base == unsupported { return false } }
+        if base == "uniqueidentifier" { return only(std.text.lower(word), "abcdef-") }
+    }
     for one in ["bytea", "blob", "tinyblob", "mediumblob", "longblob", "binary", "varbinary", "bit", "bool", "geometry", "point", "polygon", "line", "aggregatefunction", "simpleaggregatefunction", "tsvector"] { if std.text.starts_with(low, one) && !std.text.starts_with(low, "linestring") { return false } }
     if std.text.ends_with(low, "[]") || std.text.starts_with(low, "array") { return true }
-    if bloodql.copies.counts(kind) { return only(word, ".-+e") }
+    // PostgreSQL writes money with its sign and with thousands apart.
+    if bloodql.copies.counts(kind) && (db != .Postgres || low != "money") { return only(word, ".-+e") }
     if std.text.starts_with(low, "date") || std.text.starts_with(low, "time") { return only(word, "-:. TZ+") }
     if low == "uuid" { return only(std.text.lower(word), "abcdef-") }
     true
@@ -67,20 +73,23 @@ pub fn question(db: bloodql.db.Kind, t: Table, word: str, whole: bool) -> Option
     let names: Vec<str> = []
     // With an exclamation mark in front a sign stands for itself, in every one of them.
     let plain = std.text.replace(std.text.replace(std.text.replace(word, "!", "!!"), "%", "!%"), "_", "!_")
+    if db == .SqlServer { plain = std.text.replace(plain, "[", "![") }
     let like = bloodql.edits.literal(db, .Some("%$plain%"))
     let same = bloodql.edits.literal(db, .Some(word.clone()))
     for c in t.columns {
         if !could_hold(db, c.kind, word) { continue }
         let name = bloodql.catalog.easy_name(db, c.name)
-        let text = match db { .Postgres => "$name::text", .MySql => "cast($name as char)", .ClickHouse => "toString($name)", _ => "cast($name as text)" }
+        let text = match db { .Postgres => "$name::text", .MySql => "cast($name as char)", .ClickHouse => "toString($name)", .SqlServer => if std.text.contains(std.text.lower(c.kind), "date") { "convert(nvarchar(max), $name, 121)" } else { "cast($name as nvarchar(max))" }, _ => "cast($name as text)" }
         let fits = if whole { "$text = $same" } else { match db { .Postgres => "$text ilike $like escape '!'", .ClickHouse => "positionCaseInsensitiveUTF8($text, $same) > 0", _ => "$text like $like escape '!'" } }
-        let start = match db { .Postgres | .MySql => "left($text, 300)", .ClickHouse => "substringUTF8($text, 1, 300)", _ => "substr($text, 1, 300)" }
+        let start = match db { .Postgres | .MySql | .SqlServer => "left($text, 300)", .ClickHouse => "substringUTF8($text, 1, 300)", _ => "substr($text, 1, 300)" }
         picks.push("case when $fits then $start end")
         tests.push(fits)
         names.push(c.name.clone())
     }
     if names.len() == 0 { return .None }
-    let from = if t.schema == "" || db == .Sqlite { bloodql.catalog.easy_name(db, t.name) } else { "${bloodql.catalog.easy_name(db, t.schema)}.${bloodql.catalog.easy_name(db, t.name)}" }
+    let schema = if db == .SqlServer && t.schema == "" { "dbo" } else { t.schema.clone() }
+    let from = if schema == "" || db == .Sqlite { bloodql.catalog.easy_name(db, t.name) } else { "${bloodql.catalog.easy_name(db, schema)}.${bloodql.catalog.easy_name(db, t.name)}" }
+    if db == .SqlServer { return .Some(Question { sql: "select top (${MOST + 1}) ${std.text.join(picks, ", ")} from $from where ${std.text.join(tests, " or ")}", columns: names }) }
     .Some(Question { sql: "select ${std.text.join(picks, ", ")} from $from where ${std.text.join(tests, " or ")} limit ${MOST + 1}", columns: names })
 }
 

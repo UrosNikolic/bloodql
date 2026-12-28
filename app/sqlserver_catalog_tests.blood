@@ -1,0 +1,103 @@
+/// Offline checks for the SQL Server catalog and the scripts built from it.
+namespace bloodql.catalog
+
+test "MSSQL-04 catalog requests use two parameters and default to dbo" {
+    let table = Object { name: "Odd] table'", kind: "table" }
+    assert table.path(.SqlServer) == "[dbo].[Odd]] table']"
+    assert name_in(.SqlServer, "end]") == "[end]]]"
+    let fields = fields_statement(.SqlServer, table)
+    let keys = keys_statement(.SqlServer, table)
+    let inside = inside_statement(.SqlServer, table, .Own)
+    for one in [fields.clone(), keys.clone(), inside.clone()] {
+        assert one.ours
+        assert one.values == [.Some("dbo"), .Some("Odd] table'")]
+        assert std.text.contains(one.sql, "object_id(quotename(@p1) + N'.' + quotename(@p2))")
+        assert !std.text.contains(one.sql, "Odd] table'")
+    }
+    let tree = contents_sql(.SqlServer)
+    assert std.text.contains(tree, "sys.schemas") && std.text.contains(tree, "sys.partitions")
+    assert std.text.contains(fields.sql, "c.max_length / case when t.name in ('nvarchar', 'nchar') then 2")
+    assert std.text.contains(fields.sql, "c.is_computed = 1 or c.is_rowversion = 1 or c.generated_type <> 0 then 'g' when c.is_identity = 1 then 'n'")
+    assert std.text.contains(keys.sql, "k.has_filter = 0 and k.is_disabled = 0")
+    assert std.text.contains(keys.sql, "ic.key_ordinal > 0")
+    assert std.text.contains(inside.sql, "for xml path(''), type") && !std.text.contains(inside.sql, "string_agg")
+    assert std.text.starts_with(inside.sql, "with ")
+    assert std.text.contains(inside.sql, "order by f.constraint_column_id")
+    // The server's own texts have another collation than names, and joined without this they fail.
+    for one in ["lower(i.type_desc)", "N'constraint '", "N'create '"] { assert std.text.contains(inside.sql, "$one collate database_default") }
+    assert std.text.contains(sqlserver_diagram(false), "delete_referential_action_desc, '_', ' ')) collate database_default")
+    // The server reads a `with` again wherever it is used, which took an old one half a minute and a new one seconds to plan.
+    // Asked in one piece it needs so much room for the plan that the server lets only one through at a time.
+    assert std.text.split(inside.sql, "option (keepfixed plan);").len() == 7
+    for once in ["from index_scripts", "from index_words", "from named_indexes"] { assert std.text.split(inside.sql, once).len() == 2 }
+    // Older servers, and newer ones at an older compatibility level, know none of these.
+    let (.Some(advice), .Some(use)) = (script_statement(.SqlServer, table), use_statement(.SqlServer, table)) else { assert false; return }
+    assert advice.values == keys.values && use.values == keys.values
+    // Not every user may see the counters, so what everybody may know never asks for them.
+    assert !std.text.contains(advice.sql, "sys.dm_") && std.text.contains(use.sql, "sys.dm_db_index_usage_stats")
+    for sql in [tree.clone(), fields.sql.clone(), keys.sql.clone(), inside.sql.clone(), sqlserver_diagram(false), advice.sql.clone(), use.sql.clone()] {
+        for new in ["try_convert", "try_cast", "string_agg", "concat_ws", "json_value", "openjson"] { assert !std.text.contains(sql, new) }
+    }
+    assert std.text.contains(contents_sql(.Sqlite), "sqlite_schema")
+    assert !std.text.contains(inside_statement(.Sqlite, table, .D1).sql, "pragma_page_size")
+}
+
+test "MSSQL-05 object scripts quote names and preserve a view body" {
+    let report = Object { schema: "report]s", name: "weekly totals", form: .View, kind: "view" }
+    let body = " ([week]) as\nselect 'a;b'"
+    let script = "-- from sys.sql_modules\nCREATE OR ALTER VIEW [old]] one].[previous]] view]$body"
+    assert bloodql.objects.edited(.SqlServer, report, script) == "-- from sys.sql_modules\nalter view [report]]s].[weekly totals]$body"
+    assert bloodql.objects.dropped(.SqlServer, report) == "drop view [report]]s].[weekly totals]"
+    assert bloodql.objects.copied(.SqlServer, Object { name: "orders" }, "", []) == "select * into [dbo].[orders_copy] from [dbo].[orders]"
+    assert std.text.contains(bloodql.objects.fresh(.SqlServer, ""), "[dbo].[new_table] (\n    [id] bigint identity(1,1) not null")
+    assert bloodql.databases.rename(.SqlServer, "Sales]", "Sales copy") == "alter database [Sales]]] modify name = [Sales copy]"
+}
+
+priv fn sqlserver_comparison_side(schema: str, rule: str, index: bool) -> bloodql.compare.Side {
+    let prefix = "${name_in(.SqlServer, schema)}."
+    let parent = Object { schema: schema.clone(), name: "parents", kind: "table" }
+    let child = Object { schema: schema.clone(), name: "children", kind: "table" }
+    let both: Vec<Fact> = [Fact { section: "Columns", name: "id", kind: "int", detail: "required", value: "", note: "" }]
+    let parent_sql = "create table ${prefix}[parents] ([id] int not null, constraint [parents_pk] primary key ([id]));${if index { "\ncreate unique nonclustered index [chosen]] key] on ${prefix}[parents] ([id]);" } else { "" }}"
+    let child_sql = "create table ${prefix}[children] ([id] int not null);\nalter table ${prefix}[children] add constraint [children] foreign key ([id]) references ${prefix}[parents] ([id]) on delete $rule;"
+    bloodql.compare.Side { schema: schema.clone(), things: [
+        bloodql.compare.Thing { object: parent, facts: both.clone(), script: parent_sql },
+        bloodql.compare.Thing { object: child, facts: both.clone(), script: child_sql },
+    ] }
+}
+
+test "MSSQL-06 schema comparison orders foreign keys and indexes by dependency" {
+    let old = sqlserver_comparison_side("target] schema", "cascade", false)
+    let model = sqlserver_comparison_side("model", "no action", true)
+    let diff = bloodql.compare.between(.SqlServer, old, model)
+    assert diff.mode == .Whole
+    assert diff.work.len() == 3
+    assert diff.work[0].sql == "alter table [target]] schema].[children] drop constraint [children]"
+    assert diff.work[1].sql == "create unique nonclustered index [chosen]] key] on [target]] schema].[parents] ([id])"
+    assert diff.work[2].sql == "alter table [target]] schema].[children] add constraint [children] foreign key ([id]) references [target]] schema].[parents] ([id]) on delete no action"
+    let again = bloodql.compare.between(.SqlServer, sqlserver_comparison_side("target] schema", "no action", true), model)
+    assert again.work.len() == 0 && again.list.len() == 0
+}
+
+test "MSSQL-07 diagram SQL uses declared key order and identity options" {
+    assert bloodql.ddl.meant_for("create table t (id int identity (-10, 1))", .Postgres) == .SqlServer
+    assert bloodql.ddl.meant_for("create table t (id int generated always as identity (start with 10))", .Postgres) == .Postgres
+    assert bloodql.ddl.meant_for("select 'identity(1,1)'", .Postgres) == .Postgres
+    let left = bloodql.diagram.Node { schema: "dbo", name: "parent", fields: [
+        bloodql.diagram.Field { name: "x", kind: "int", nullable: false, primary: true, unique: false, linked: false, primary_at: 2 },
+        bloodql.diagram.Field { name: "y", kind: "bigint", nullable: false, primary: true, unique: false, linked: false, primary_at: 1, counts: true, identity_sql: "identity(20,5)" },
+    ] }
+    let right = bloodql.diagram.Node { schema: "O'Neil]", name: "child", fields: [
+        bloodql.diagram.Field { name: "a", kind: "int", nullable: true, primary: false, unique: false, linked: true },
+        bloodql.diagram.Field { name: "b", kind: "bigint", nullable: true, primary: false, unique: false, linked: true },
+    ] }
+    let d = bloodql.diagram.Diagram { nodes: [left, right], links: [
+        bloodql.diagram.Link { from: 1, field: 0, to: 0, target: 0, key: 0, ordinal: 2, deleted: .Empty },
+        bloodql.diagram.Link { from: 1, field: 1, to: 0, target: 1, key: 0, ordinal: 1, deleted: .Empty },
+    ] }
+    let sql = bloodql.diagram.script(d, .SqlServer)
+    assert std.text.contains(sql, "if schema_id(N'O''Neil]') is null exec(N'create schema [O''Neil]]]');")
+    assert std.text.contains(sql, "y bigint identity(20,5) not null")
+    assert std.text.contains(sql, "primary key (y, x)")
+    assert std.text.contains(sql, "foreign key (b, a) references dbo.parent (y, x) on delete set null")
+}

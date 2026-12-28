@@ -701,4 +701,4 @@ static bool pg_script_rows(Session *s, const char *data, size_t n, bool done, bo
 
 const Loader pg_loader = { 8 << 20, 100000, pg_load_begin, pg_load_send, pg_load_end, one, pg_script_rows };
 
-const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel, pg_cut, .loader = &pg_loader, .speaks = 'p', .title = "PostgreSQL" };
+const Engine pg_engine = { pg_open, pg_run, pg_close, pg_cancel, pg_cut, .loader = &pg_loader, .speaks = 'p', .title = "PostgreSQL", .tries = true };

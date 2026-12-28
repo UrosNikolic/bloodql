@@ -1,6 +1,6 @@
 """Uses the app like somebody in a hurry, at random. It must never end by itself.
 
-    python3 tools/monkey.py [--on pg19,my84,ch26] [SECONDS] [SEED…]
+    python3 tools/monkey.py [--on pg19,my84,ch26,ms22] [SECONDS] [SEED…]
 
 Without anything it does eight seeds on files and two on every kind of server.
 Every seed does the same things again. With an even seed two agents work beside the person and call every tool there is. The app runs without a network, without a home folder and without the desktop, so nothing
@@ -59,6 +59,20 @@ def ground(server, name):
                      f"insert into {name}.orders select number, 1 + number % 1500, number * 1.5, ['a', 'ž'], map('a', number) from numbers(4000)",
                      f"create view {name}.rich as select * from {name}.orders where total > 100"):
             lab.clickhouse(server, "--query", text, database="default")
+    elif lab.is_sqlserver(server):
+        # It owns this database and knows no other. A backup would leave a file that nobody takes away.
+        for text, place in ((f"create login {name} with password = '{lab.STRONG}', check_policy = off; create database {name}; alter database {name} set recovery simple", "master"),
+                            (f"create user {name} for login {name}; alter role db_owner add member {name}; deny backup database, backup log to {name}", name),
+                            ("create schema shop", name),
+                            ("""create table people (id int identity primary key, name nvarchar(100), about nvarchar(max), born date, mood varchar(4) check (mood in ('good', 'bad')), [odd " ]]žuto] xml);
+                                create table orders (id int identity primary key, person_id int references people, total decimal(12, 2), raw varbinary(max), extra nvarchar(max), at datetimeoffset default sysdatetimeoffset(), twice as total * 2, version rowversion);
+                                create table shop.stock (a int, b int, primary key (a, b));
+                                with n as (select top 4000 row_number() over (order by (select 1)) i from sys.all_columns a cross join sys.all_columns b)
+                                insert into people (name, about, born, mood) select concat('Person ', i), case when i % 7 > 0 then replicate(N'ž☕' + nchar(10), i % 5) end, '2020-01-01', 'good' from n where i <= 1500;
+                                with n as (select top 4000 row_number() over (order by (select 1)) i from sys.all_columns a cross join sys.all_columns b)
+                                insert into orders (person_id, total, raw, extra) select 1 + i % 1500, i * 1.5, convert(varbinary(max), replicate('x', i % 9)), concat('{"a":', i, '}') from n""", name),
+                            ("create view rich as select * from orders where total > 100", name)):
+            lab.sqlserver(server, "-Q", text, database=place)
     else:
         lab.psql(server, "-qc", f"create role {name} login password '{lab.PASSWORD}'", database="postgres")
         lab.psql(server, "-qc", f"create database {name} owner {name}", database="postgres")
@@ -78,6 +92,8 @@ def away(server, name):
     elif lab.is_clickhouse(server):
         for text in (f"drop database if exists {name}", f"drop user if exists {name}"):
             lab.clickhouse(server, "--query", text, database="default")
+    elif lab.is_sqlserver(server):
+        lab.sqlserver(server, "-Q", f"if db_id('{name}') is not null begin alter database {name} set single_user with rollback immediate; drop database {name} end; if suser_id('{name}') is not null drop login {name}", database="master")
     else:
         lab.psql(server, "-qc", f"drop database if exists {name} with (force)", database="postgres")
         lab.psql(server, "-qc", f"drop role if exists {name}", database="postgres")
@@ -192,7 +208,7 @@ def one(seed, seconds, server=None):
         program = [os.path.join(ROOT, "build", "bloodql")]
         ours = f"monkey_{server}_{seed}_test"
         if server:
-            engine = "mysql" if lab.is_mysql(server) else "clickhouse" if lab.is_clickhouse(server) else "postgres"
+            engine = "mysql" if lab.is_mysql(server) else "clickhouse" if lab.is_clickhouse(server) else "sqlserver" if lab.is_sqlserver(server) else "postgres"
             ground(server, ours)
             door = socket.socket(socket.AF_UNIX)
             door.bind(f"{folder}/door")
@@ -201,10 +217,10 @@ def one(seed, seconds, server=None):
             joined(door, lambda: socket.create_connection(("127.0.0.1", port), 5))
             os.makedirs(f"{folder}/tools")
             with open(f"{folder}/tools/secret-tool", "w") as f:
-                f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.PASSWORD}"\nexit 0\n')
+                f.write(f'#!/bin/sh\n[ "$1" = lookup ] && printf %s "{lab.STRONG if lab.is_sqlserver(server) else lab.PASSWORD}"\nexit 0\n')
             os.chmod(f"{folder}/tools/secret-tool", 0o755)
             display.env["PATH"] = f"{folder}/tools:{display.env['PATH']}"
-            where = dict.fromkeys(where, f'engine = "{engine}"\nhost = "127.0.0.1"\nport = "5000"\ndatabase = "{ours}"\nuser = "{ours}"\nencryption = "off"')
+            where = dict.fromkeys(where, f'engine = "{engine}"\nhost = "127.0.0.1"\nport = "5000"\ndatabase = "{ours}"\nuser = "{ours}"\nencryption = "{"required" if lab.is_sqlserver(server) else "off"}"')
             program = [sys.executable, os.path.abspath(__file__), "--inside", f"{folder}/door", *program]
         else:
             for name in where:
@@ -316,7 +332,7 @@ def main():
     turns = [(v, s) for s in seeds for v in servers]
     if len(sys.argv) == 1:
         # Seed 12 once left a table with a cell open, which only a server shows.
-        turns += [(v, s) for s in (12, 13) for v in ("pg19", "my84", "ch26")]
+        turns += [(v, s) for s in (12, 13) for v in ("pg19", "my84", "ch26", "ms22")]
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         for (server, _), (seed, code, starts, did, heard, said) in zip(turns, pool.map(lambda turn: one(turn[1], seconds, turn[0]), turns)):

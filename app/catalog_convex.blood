@@ -1,0 +1,132 @@
+/// What a Convex deployment holds. Its engine keeps lists of the tables, indexes, functions and crons, which these read.
+namespace bloodql.catalog
+
+const CONVEX_OBJECTS: str = r#"
+with everything(rank, section, form, kind, name, detail, documents, id, number, planned) as (
+    select case when system then 3 when component <> '' then 2 else 1 end, case when system then 'System tables' when component <> '' then 'Component tables' else 'Tables' end, 't',
+        case when system then 'system table' else 'table' end, name, '', documents, name, number, planned from _convex_tables
+    union all
+    select 4, 'Indexes', '', case kind when 'search' then 'search index' when 'vector' then 'vector index' else 'index' end, name, tbl, null, tbl || '.' || name, null, 0 from _convex_indexes
+)
+select '', section, form, kind, name, detail, documents, id, number, planned from everything order by rank, name collate nocase, detail collate nocase
+"#
+
+/// These come from the code of the project, so a deploy key that may not see it leaves them out.
+const CONVEX_FUNCTIONS: str = r#"
+select '', case type when 'http action' then 'HTTP actions' else 'Functions' end, '', type, name, case type when 'http action' then '' else '(' || takes || ')' end, null, name
+from _convex_functions order by type = 'http action', name collate nocase
+"#
+
+/// Every field with what its ids point at, also those in a list or further in. The last two say where the id is and how to join.
+pub const CONVEX_DIAGRAM: str = r#"
+select '', f.tbl, f.name, f.word, f.empty, f.name = '_id', 0, '', l.points, '_id', l.label || ' ' || l.points, null, null, null, 0, null, null, null, null, null, null, null, 0, l.label, l.joins
+from _convex_fields f left join _convex_links l on l.tbl = f.tbl and l.name = f.name order by f.tbl, f.rowid, l.rowid
+"#
+
+const CONVEX_CRONS: str = "select '', 'Crons', '', 'cron', name, '', null, component || '/' || name from _convex_crons order by name collate nocase"
+
+/// The same columns as for a file of SQLite, with the table behind them.
+const CONVEX_FIELDS: str = r#"
+select f.name, f.word, f.empty, f.name = '_id', f.links, case when t.system then 'Convex keeps this table itself.' when f.name = '_id' then 'Convex gives every document its id.' when f.name = '_creationTime' then 'Convex writes down when a document was made.' else '' end,
+    trim(case when f.optional or f.empty and f.type is null then 'gaps' else '' end || case when f.nulls then ' nulls' else '' end || case when exists (select 1 from _convex_indexes x where x.tbl = f.tbl and x.kind = 'search' and not x.staged and (x.fields = f.own or x.fields like replace(f.own, '_', '\_') || ',%' escape '\')) then ' finds' else '' end || case when t.checked and not f.optional and f.type is not null and f.name not in ('_id', '_creationTime') then ' needed' else '' end || case when t.checked then ' strict' else '' end), '', case when f.links is not null then '_id' end, null, case when f.name in ('_id', '_creationTime') then 'g' else '' end, f.tbl, f.own
+from _convex_fields f join _convex_tables t on t.name = f.tbl where true
+"#
+
+const CONVEX_TABLE: str = r#"
+with ix as (select rowid as n, name, kind, fields, staged, dimensions from _convex_indexes where tbl = ?1),
+everything(rank, at, section, name, kind, detail, value, note) as (
+    select 1, rowid, 'Columns', name, word, rtrim(case when optional then 'optional, ' else '' end || case when links is not null then 'links to ' || links || ', ' else '' end, ', '),
+        case when type like 'v.object%' or type like 'v.union%' or type like 'v.record%' or type like 'v.literal%' or type like 'v.array(v.%(%' and type not in ('v.array(v.string())', 'v.array(v.number())', 'v.array(v.int64())', 'v.array(v.any())') then type end,
+        case when own <> name then 'Convex calls it ' || own || '.' end from _convex_fields where tbl = ?1
+    union all
+    select 2, n, 'Indexes', name, case kind when 'database' then '' else kind end, rtrim(case when staged then 'staged, so nothing uses it yet, ' else '' end || case when kind = 'vector' then dimensions || ' dimensions, ' else '' end, ', '), '(' || fields || ')', null from ix
+    union all
+    select 3, f.rowid, 'Suggestions', f.name, '', '', 'No index starts with ' || f.name || ', so finding what belongs to one of ' || f.links || ' reads all of ' || ?1 || '. This in convex/schema.ts helps: .index("by_' || f.name || '", ["' || f.own || '"])', null
+        from _convex_fields f where f.tbl = ?1 and f.links is not null and f.word = 'id' and f.links not like '\_%' escape '\' and not exists (select 1 from ix where kind = 'database' and not staged and (fields = f.own or fields like f.own || ', %'))
+            and (select planned from _convex_tables where name = ?1)
+    union all
+    select 3, 1000 + a.n, 'Suggestions', a.name, '', '', case when a.fields = b.fields then 'Does the same as ' else 'Starts the same as ' end || min(b.name) || ', which can do its work.', null
+        from ix a join ix b on a.n <> b.n and a.kind = 'database' and b.kind = 'database' and not a.staged and not b.staged and (b.fields like a.fields || ', %' or a.fields = b.fields and a.n > b.n) group by a.name
+    union all
+    select 4, 1, 'Storage', 'Documents', '', '', cast(documents as text), null from _convex_tables where name = ?1 and not system
+    union all
+    select 4, 2, 'Storage', 'Schema', '', '', case when checked then 'every document follows convex/schema.ts' when planned then 'in convex/schema.ts, and documents may differ from it' else 'none, so the columns are what the documents show' end, null from _convex_tables where name = ?1 and not system
+    union all
+    select 4, 3, 'Storage', 'Component', '', '', component, null from _convex_tables where name = ?1 and component <> ''
+    union all
+    select 5, 0, 'Definition', '', '', '', script, null from _convex_tables where name = ?1 and script is not null
+)
+select section, name, kind, detail, value, note from everything order by rank, at
+"#
+
+const CONVEX_INDEX: str = r#"
+select 'Index', 'Table', '', '', tbl, null from _convex_indexes where tbl || '.' || name = ?1
+union all select 'Index', case kind when 'database' then 'Fields' when 'search' then 'Searches in' else 'Vectors in' end, '', '', case when kind = 'database' or instr(fields, ', ') = 0 then fields else substr(fields, 1, instr(fields, ', ') - 1) end, null from _convex_indexes where tbl || '.' || name = ?1
+union all select 'Index', 'Narrows down by', '', '', substr(fields, instr(fields, ', ') + 2), null from _convex_indexes where tbl || '.' || name = ?1 and kind <> 'database' and instr(fields, ', ') > 0
+union all select 'Index', 'Dimensions', '', '', cast(dimensions as text), null from _convex_indexes where tbl || '.' || name = ?1 and kind = 'vector'
+union all select 'Index', 'Staged', '', '', 'yes, so nothing uses it yet', null from _convex_indexes where tbl || '.' || name = ?1 and staged
+"#
+
+/// The script of a function calls it, with something in every place that has to be filled.
+const CONVEX_FUNCTION: str = r#"
+select 'Arguments', name, '', case when optional then 'optional' else '' end, type, null from _convex_arguments where function = ?1
+union all select 'Arguments', 'Anything', '', '', 'This function does not say what it takes.', null from _convex_functions where name = ?1 and args = 'v.any()' and type <> 'http action'
+union all select 'Returns', 'Type', '', '', returns, null from _convex_functions where name = ?1 and returns is not null and returns <> 'v.any()'
+union all select 'About', 'Kind', '', '', type, null from _convex_functions where name = ?1
+union all select 'About', 'Who can call it', '', '', case visibility when 'internal' then 'only other functions, and you with a deploy key' else 'everybody with the address of the deployment' end, null from _convex_functions where name = ?1
+union all select 'About', 'Component', '', '', component, null from _convex_functions where name = ?1 and component <> ''
+union all select 'Definition', '', '', '', 'call ' || name || '(' || coalesce('{ ' || (select group_concat(case when a.name glob '*[^a-zA-Z0-9_$]*' or a.name glob '[0-9]*' then json_quote(a.name) else a.name end || ': :' || case when a.name glob '*[^a-zA-Z0-9_]*' or a.name glob '[0-9]*' then 'value_' || a.rowid else a.name end, ', ' order by a.optional, a.rowid) from _convex_arguments a where a.function = ?1) || ' }', '') || ');', null from _convex_functions where name = ?1 and type <> 'http action'
+"#
+
+const CONVEX_CRON: str = r#"
+select 'Cron', 'Runs', '', '', schedule, null from _convex_crons where component || '/' || name = ?1
+union all select 'Cron', 'Function', '', '', function, null from _convex_crons where component || '/' || name = ?1
+union all select 'Cron', 'Arguments', '', '', args, null from _convex_crons where component || '/' || name = ?1 and args <> '{}'
+union all select 'Cron', 'Next run', '', '', case when state = 'running' then 'running now' else datetime(next_run / 1000, 'unixepoch') || ' UTC' end, null from _convex_crons where component || '/' || name = ?1
+union all select 'Last run', 'Started', '', '', coalesce(datetime(last_run / 1000, 'unixepoch') || ' UTC', 'not yet'), null from _convex_crons where component || '/' || name = ?1
+union all select 'Last run', 'Result', '', '', last_result, null from _convex_crons where component || '/' || name = ?1 and last_result is not null
+union all select 'Last run', 'Error', '', '', last_error, null from _convex_crons where component || '/' || name = ?1 and last_error is not null
+union all select 'Last run', 'Printed', '', '', (select group_concat(value, char(10)) from json_each(logs)), null from _convex_crons where component || '/' || name = ?1 and logs is not null
+union all select 'Definition', '', '', '', 'call ' || function || '(' || args || ');', null from _convex_crons where component || '/' || name = ?1
+"#
+
+priv fn convex_inside(o: Object) -> bloodql.db.Statement {
+    let sql: str = if o.kind == "table" || o.kind == "system table" { CONVEX_TABLE.clone() } else if std.text.ends_with(o.kind, "index") { CONVEX_INDEX.clone() } else if o.kind == "cron" { CONVEX_CRON.clone() } else { CONVEX_FUNCTION.clone() }
+    bloodql.db.Statement { sql, values: [.Some(if o.id == "" { o.name.clone() } else { o.id.clone() })] }
+}
+
+/// All that the code of a project says about its deployment, for holding two against each other. The section is what a thing
+/// is, and every row one piece of it, with the word for the piece, its name and its text.
+const CONVEX_ALL_TABLES: str = r#"
+with t as (select * from _convex_tables where not system),
+pieces(rank, at, table_name, piece, name, text) as (
+    select 0, 0, name, 'schema', '', case when planned then 'yes' else 'no' end from t
+    union all select 1, 0, name, 'checked', '', case when checked then 'yes' else 'no' end from t where planned
+    union all select 2, f.place, f.tbl, 'field', f.own, case when f.optional then 'v.optional(' || f.type || ')' else f.type end from _convex_every_field f join t on t.name = f.tbl where t.planned and f.type is not null
+    union all select 3, x.rowid, x.tbl, 'index', x.name, case x.kind when 'database' then '' else x.kind || ' ' end || '(' || x.fields || ')' || case when x.kind = 'vector' then ' of ' || x.dimensions else '' end || case when x.staged then ', staged' else '' end from _convex_indexes x join t on t.name = x.tbl
+)
+select 'table', table_name, piece, name, text, null from pieces order by table_name collate nocase, table_name, rank, at
+"#
+
+const CONVEX_ALL_FUNCTIONS: str = r#"
+with pieces(rank, function, piece, text) as (
+    select 0, name, 'kind', type from _convex_functions
+    union all select 1, name, 'who', visibility from _convex_functions where type <> 'http action'
+    union all select 2, name, 'takes', coalesce(args, 'v.any()') from _convex_functions where type <> 'http action'
+    union all select 3, name, 'returns', coalesce(returns, 'v.any()') from _convex_functions where type <> 'http action'
+)
+select 'function', function, piece, '', text, null from pieces order by function collate nocase, function, rank
+"#
+
+const CONVEX_ALL_CRONS: str = r#"
+with c as (select case when component = '' then name else component || '/' || name end as title, * from _convex_crons),
+pieces(rank, cron, piece, text) as (
+    select 0, title, 'runs', schedule from c
+    union all select 1, title, 'calls', function from c
+    union all select 2, title, 'with', args from c
+)
+select 'cron', cron, piece, '', text, null from pieces order by cron collate nocase, cron, rank
+"#
+
+/// Each is asked for by itself, because not every deploy key may see all of them.
+pub fn convex_project() -> Vec<(str, str)> { [("tables", CONVEX_ALL_TABLES.clone()), ("functions", CONVEX_ALL_FUNCTIONS.clone()), ("crons", CONVEX_ALL_CRONS.clone())] }

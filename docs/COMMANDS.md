@@ -18,14 +18,14 @@ A new command goes into the first table when it does something. The second table
 | `list_tables` `describe_table` | Table Inside CopyScript Reload |
 | `search_schema` | Search OpenFound Hunt |
 | `find_value` | Sweep |
-| `arrange_columns` | Columns |
-| `run_query` `keep_filter` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain |
-| `explain_query` | PlanAdvice TurnPlan CopyPlan TryFix StopTrial OpenFix UseFix CopyFix |
+| `arrange_columns` `list_formats` `save_format` | Columns ShowAs FormatNew |
+| `run_query` `keep_filter` | Run RunAll RunOn RunAnyway Stop Filter Apply ApplyBack ClearFilter Sift OnlyValue Narrow Sort SortBy SortMore Follow FollowField FollowId LoadAll Page CopyGrant OpenRows BoardRows Read Pin Unpin PinOnly Explain |
+| `explain_query` | PlanAdvice TurnPlan CopyPlan CopyWrong TryFix StopTrial OpenFix UseFix CopyFix |
 | `export_rows` | SendOpen SendColumn SendGo Copy CopyNamed CopyAs CopyField CopyRow CopyLines ReadCopy |
 | `look_at_file` `import_file` | Bring Pasted PasteHere Pasting |
 | `copy_table` `copy_tables` | Trip |
 | `back_up` `list_backups` `restore_backup` | Backup |
-| `propose_change` | Begin Draft Done DropLeft DoneAside Null AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make NewName Fire People House |
+| `propose_change` | Cloud Begin Draft Done ReadEdit ReadKeep Long DropLeft DoneAside DoneBefore Null Unset AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make NewName Fire People House |
 | `get_diagram` | MapCopy MapSave MapOnly MapEverything MapReach MapAround MapColumns |
 | `settle_link` | SayLink |
 | `mark_diagram` | Scribe |
@@ -70,6 +70,7 @@ A new command goes into the first table when it does something. The second table
 | setting `go_on` | GoOn |
 | setting `suggest` | Suggest |
 | setting `check` | Check |
+| setting `live` | Pulse |
 | setting `sql_case` `sql_wide` `sql_indent` `sql_comma` | TidySet Tidy |
 | setting `vim` `vim_first` `vim_cursor` | VimOn VimFirst VimCursor |
 | setting `keys` | Shortcut |
@@ -80,12 +81,12 @@ A new command goes into the first table when it does something. The second table
 
 | Why an agent needs none | Commands |
 | --- | --- |
-| It chooses, scrolls or drags what is on screen | Select Move ScrollTo Wheel Grab Cell SpanDown SpanMove SpanUp SpanStep SpanAll Side Resize Row Flip FoldShut InList Tip GoColumn Sidebar SheetWheel SendWheel ServerWheel ServerRows OfferWheel FilterKey MenuWheel ReadScroll ReadTo ReadStep ReadPart ReadFold ReadFoldAll ReadSearch ReadFind ReadNext ReadFocus ReadEdit Remarks AnswerFace PickAnswer NextAnswer ChartUse ChartBy ChartShow ChartOver ChartTo PlanStep PlanShow BoardWheel |
-| It opens, closes or sets out a page, a tab, a menu or a folder | Show Back Turn SettingsPage AgentSettings Agent AgentKind CopySetup ShowDesk CloseDesk CloseThis CloseOthers NextDesk Reopen Menu MenuPick MenuStep MenuType MenuEnter MenuClose Switcher Folder Mark MapMenu BoardMenu BoardCode CodeBoard BoardWall OtherBoards CompareClose CloseShape DraftClose MapJoinClose GoneOpen GoBack JobStep JobShow JobPath JobOver JobClose ServerFrom |
+| It chooses, scrolls or drags what is on screen | Select Move Beside ScrollTo Wheel Grab Cell SpanDown SpanMove SpanUp SpanStep SpanAll Side Resize Row Flip FoldShut InList Tip GoColumn Sidebar SheetWheel SendWheel ServerWheel ServerRows OfferWheel FilterKey MenuWheel ReadScroll ReadTo ReadStep ReadPart ReadFold ReadFoldAll ReadSearch ReadFind ReadNext ReadFocus ReadBack ReadNeat LongFocus Remarks AnswerFace PickAnswer NextAnswer ChartUse ChartBy ChartShow ChartOver ChartTo PlanStep PlanShow BoardWheel |
+| It opens, closes or sets out a page, a tab, a menu or a folder | Show Back Turn SettingsPage AgentSettings Agent AgentKind CopySetup ShowDesk CloseDesk CloseThis CloseOthers NextDesk Reopen Menu MenuPick MenuStep MenuType MenuEnter MenuClose Switcher Folder Mark MapMenu BoardMenu BoardCode CodeBoard BoardWall OtherBoards CompareClose CloseShape DraftClose MapJoinClose GoneOpen GoBack JobStep JobShow JobOpen JobPath JobOver JobClose ServerFrom |
 | It moves about in the diagram | MapDown MapMove MapUp MapWheel MapZoom MapFit MapPick MapTidy Lay Draw MapStep MapLeave MapLasso MapTick MapTickAll MapField MapSmall |
 | It moves tiles or saved things by hand | ShelfHold ShelfDrag ShelfDrop ShelfLet BoardHold BoardDrag BoardLet BoardOver |
 | It types or edits text in the editor | Key CellKey Typed Press PressLine CodeWheel CodeDo CodeMenu Let FoldLine Folds Gutter FindOpen FindStep FindText FindWith FindFlag FindSwap FindTo FindClose Spot SpotStep SpotFix OfferTake VimLate VimWait Put IntoTyped CellMenu |
-| It puts the keyboard somewhere | FocusCell FocusTable FocusBack FocusCode FocusFilter FocusProof FocusDoor FocusRule FocusMapName FocusMenu FocusRetitle FocusName FocusLink FocusLogin FocusShape FocusSign FocusFolder SeekFocus PastFocus |
+| It puts the keyboard somewhere | FocusCell FocusTable FocusBack FocusCode FocusFilter FocusProof FocusDoor FocusRule FocusMapName FocusMenu FocusRetitle FocusName FocusLink FocusLogin FocusShape FocusSign FocusFolder FocusMissing SeekFocus PastFocus |
 | It goes back before anything is saved | CancelCell Undo UndoAll SaveStop FateLeave UndoShape RetitleStop TakeBack Retrace UndoneOver AskForget JobStop |
 | It watches a table for new rows, which an agent does by running its query again | Vigil |
 | The app does it by itself | Woke Sized Tick Beat WaitStep LockTick BoardTime Changed PayOwed RowsSlow SaveSlow FateAsk ComeBack Nothing ServerTime |

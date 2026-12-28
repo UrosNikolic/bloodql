@@ -89,13 +89,21 @@ priv fn cells_text(n: u64) -> str { "${bloodql.data.grouped(n)} ${if n == 1 { "v
 /// Why nothing can be put into a column, or nothing when it can. `new` is for a row that is not saved yet.
 priv fn cannot_take(s: State, column: u64, new: bool) -> Option<str> needs { bloodql.db.Engines } {
     let .Some(f) = field_of(s, column) else { return .Some(worked_out(s)) }
-    if bloodql.edits.refused(kind_of(s), f.kind) is .Some(why) { return .Some("${f.name} cannot be filled. $why") }
+    if refused_here(s, column, f) is .Some(why) { return .Some("${f.name} cannot be filled. $why") }
     if f.filled == "g" { return .Some("${f.name} is worked out by the database.") }
+    if f.filled == "n" { return .Some("SQL Server numbers ${f.name} itself.") }
     kept_as(s, f, !new)
+}
+
+/// Why a pasted text cannot go into a column, or nothing.
+priv fn paste_wrong(s: State, column: u64, row: u64, f: bloodql.catalog.Field, text: str) -> Option<str> needs { bloodql.db.Engines } {
+    let stored = stored_as(s, column, row, text) catch { e => return .Some(e.why.clone()) }
+    bloodql.edits.wrong(kind_of(s), f.kind, stored)
 }
 
 /// What a pasted text becomes in a column. An empty one is null where that is possible.
 priv fn pasted_value(kind: bloodql.db.Kind, f: bloodql.catalog.Field, text: str) -> Option<str> {
+    if bloodql.edits.means_null(f.kind, text) { return .None }
     if f.nullable && (text == "" || (std.text.lower(text) == "null" && bloodql.edits.wrong(kind, f.kind, text) is .Some(_))) { return .None }
     .Some(text.clone())
 }
@@ -112,10 +120,12 @@ priv fn put_rows(mut s: State, work: [(u64, Vec<(u64, Option<str>)>)]) -> u64 ne
         let row = one.0
         let e = s.edits.len()
         if row < s.grid.rows {
+            if key_hidden(s, row) is .Some(_) { continue }
             let keys = keys_at(s, row)
             let known = key_words_of(keys)
             if there.get_cloned(known) is .Some(i) { e = i } else {
                 let edit = blank(s, .Change)
+                edit.called = row_called(s, row, keys)
                 edit.keys = move keys
                 s.edits.push(move edit)
                 there.insert(move known, e)
@@ -124,11 +134,11 @@ priv fn put_rows(mut s: State, work: [(u64, Vec<(u64, Option<str>)>)]) -> u64 ne
         if s.edits[e].act == .Remove { continue }
         for cell in one.1 {
             let name = column_name(s, cell.0)
-            let old: Option<str> = if row < s.grid.rows { value_at(s, row, cell.0) } else { .None }
+            let old: Option<str> = if row < s.grid.rows { saved_value(s, row, cell.0) } else { .None }
             let was: Option<str> = if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].new.clone() } else { old.clone() }
             if was != cell.1 || (row >= s.grid.rows && s.edits[e].part(name) is .None) { n += 1 }
             s.edits[e].set(name, old, cell.1)
-            if kind == .ClickHouse { if field_of(s, cell.0) is .Some(f) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
+            if field_of(s, cell.0) is .Some(f) { if needs_type(s, f) { if s.edits[e].part(name) is .Some(p) { s.edits[e].parts[p].kind = f.kind.clone() } } }
         }
     }
     // What was set back to its old value is no edit any more.
@@ -167,9 +177,10 @@ fn set_cells(mut s: State, value: Option<str>) -> bool needs { bloodql.db.Engine
     for i in left..right + 1 {
         if cannot_take(s, i, first >= s.grid.rows) is .Some(why) { s.note = why.clone(); return false }
         let .Some(f) = field_of(s, i) else { return false }
+        if bloodql.edits.is_nothing(value) { if no_room(s, f, value) is .Some(why) { s.note = why.clone(); return false }; continue }
         match value {
             .Some(text) => if bloodql.edits.wrong(kind_of(s), f.kind, text) is .Some(why) { s.note = if left == right { why.clone() } else { "${f.name} does not take this. $why" }; return false }
-            .None => if !f.nullable { s.note = "${f.name} cannot be null."; return false }
+            .None => ()
         }
     }
     let was = s.edits.clone()
@@ -199,7 +210,7 @@ fn fill_down(mut s: State) needs { bloodql.db.Engines } {
         if cannot_take(s, i, to >= s.grid.rows) is .Some(why) { s.note = why.clone(); return }
         let one = shown(s, above, from, i, true)
         if is_hiding(s) && !one.changed && one.text == .Some(HIDDEN.clone()) { s.note = "This value is hidden. Show personal data to copy it."; return }
-        if one.unset { continue }
+        if one.unset { if on_convex(s) { cells.push((i, .Some(bloodql.edits.UNSET.clone()))) }; continue }
         cells.push((i, one.text.clone()))
     }
     let was = s.edits.clone()
@@ -224,7 +235,7 @@ fn paste_cells(mut s: State, text: str) needs { bloodql.db.Engines } {
     if rows.len() == 1 && wide == 1 && total(s) > 0 {
         let .Some(f) = field_of(s, s.column) else { s.note = worked_out(s); return }
         let one = rows[0][0].clone()
-        let value = if one == "" { pasted_value(kind_of(s), f, one) } else { Option<str>.Some(move one) }
+        let value = if one == "" { pasted_value(kind_of(s), f, one) } else { Option<str>.Some(stored_as(s, s.column, s.selected, one) catch { e => { s.note = e.why.clone(); return } }) }
         let _ = set_cells(mut s, value)
         return
     }
@@ -290,7 +301,7 @@ priv fn paste_check(s: State, mut p: Paste) needs { bloodql.db.Engines } {
             if i >= p.rows[y].len() { continue }
             let text = p.rows[y][i].clone()
             if p.new && text == "" && f.filled != "" { continue }
-            if pasted_value(kind_of(s), f, text) is .Some(value) { if bloodql.edits.wrong(kind_of(s), f.kind, value) is .Some(why) {
+            if pasted_value(kind_of(s), f, text) is .Some(value) { if paste_wrong(s, k, p.row + y - from, f, value) is .Some(why) {
                 p.problem = "${if text == "" { "Line ${y + 1} has nothing for ${f.name}" } else { "Line ${y + 1} has ${bloodql.grid.start(in_line(text), 30)} for ${f.name}" }}. $why"
                 return
             } }
@@ -362,7 +373,8 @@ priv fn paste_go(mut s: State, p: Paste, mut c: ui.Cmds<Msg>) needs { bloodql.db
             if i >= p.rows[y + skip].len() { continue }
             let text = p.rows[y + skip][i].clone()
             if row >= s.grid.rows && text == "" && f.filled != "" { continue }
-            cells.push((k, pasted_value(kind_of(s), f, text)))
+            let value: Option<str> = match pasted_value(kind_of(s), f, text) { .Some(v) => .Some(stored_as(s, k, row, v) catch { _ => v.clone() }), .None => .None }
+            cells.push((k, move value))
         }
         work.push((row, move cells))
     }

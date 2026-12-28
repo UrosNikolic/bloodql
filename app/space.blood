@@ -85,6 +85,19 @@ union all select 'work', '', coalesce(p.relid::pg_catalog.regclass::text, ''), p
         .MySql => ["set session information_schema_stats_expiry = 0"
             "select 'table', table_schema, table_name, data_length, index_length, table_rows, data_free, null, null, null from information_schema.tables where table_type = 'BASE TABLE' and table_schema not in ('mysql', 'sys', 'performance_schema', 'information_schema') and table_schema = coalesce(database(), table_schema)
 union all select 'database', '', s.schema_name, coalesce(sum(t.data_length + t.index_length), 0), null, null, null, null, null, case when s.schema_name = database() then 'here' end from information_schema.schemata s left join information_schema.tables t on t.table_schema = s.schema_name where s.schema_name not in ('mysql', 'sys', 'performance_schema', 'information_schema') group by s.schema_name"]
+        // Everything here is told to every user. The counters of the server would say it too, but not to everybody.
+        .SqlServer => ["with pages as (
+    select p.object_id, sum(case when p.index_id < 2 then a.used_pages else 0 end) as own, sum(case when p.index_id >= 2 then a.used_pages else 0 end) as beside
+    from sys.partitions p join sys.allocation_units a on a.container_id = case when a.type = 2 then p.partition_id else p.hobt_id end group by p.object_id
+), heaps as (select object_id, /*[*/sum(rows)/*|cast(null as bigint)]*/ as rows, count(*) as parts from sys.partitions where index_id < 2 group by object_id)
+select 'table', s.name, t.name, isnull(g.own, 0) * 8192, isnull(g.beside, 0) * 8192, h.rows, null, null,
+    datediff(second, /*[*/(select max(stats_date(x.object_id, x.stats_id)) from sys.stats x where x.object_id = t.object_id)/*|null]*/, getdate()), case when h.parts > 1 then convert(nvarchar(4000), h.parts) end
+from sys.tables t join sys.schemas s on s.schema_id = t.schema_id left join pages g on g.object_id = t.object_id left join heaps h on h.object_id = t.object_id
+where t.is_ms_shipped = 0
+union all select 'database', '', db_name(), sum(convert(bigint, size)) * 8192, null, null, null, null, null, 'here' from sys.database_files
+union all select 'log', '', '', f.log, null, null, f.data, null, null, d.log_reuse_wait_desc collate database_default
+    from sys.databases d cross join (select sum(case when type = 1 then convert(bigint, size) else 0 end) * 8192 as log, sum(case when type = 1 then 0 else convert(bigint, size) end) * 8192 as data from sys.database_files) f
+    where d.database_id = db_id()"]
         .ClickHouse => ["select 'table' as what, database, table, toString(sum(bytes_on_disk)), toString(sum(secondary_indices_compressed_bytes)), toString(sum(rows)), toString(count()), null, null, null from system.parts where active and database = currentDatabase() group by database, table
 union all select 'database', '', d.name, toString(sum(p.bytes_on_disk)), null, null, null, null, null, if(d.name = currentDatabase(), 'here', null) from system.databases d left join (select database, bytes_on_disk from system.parts where active) p on p.database = d.name where d.name not in ('system', 'INFORMATION_SCHEMA', 'information_schema') group by d.name
 union all select 'work', database, table, toString(total_size_bytes_compressed), null, null, toString(num_parts), toString(progress), toString(elapsed), if(is_mutation, 'Changing', 'Merging') from system.merges where database <> 'system'
@@ -98,16 +111,45 @@ union all select 'file', '', '', (select page_count * page_size from pragma_page
     }
 }
 
-/// What a MySQL server says about being a copy. Many users may not see it, so it is asked on its own.
-pub const MYSQL_COPIES: str = "select 'behind', '', c.channel_name, null, null, null, null,
+/// What only some users may see. Each is asked on its own, and one that is refused is no reason to say anything.
+pub fn more(kind: bloodql.db.Kind) -> Vec<str> {
+    match kind {
+        .MySql => [MYSQL_COPIES.clone()]
+        .SqlServer => ["select 'database', '', d.name, (select sum(convert(bigint, f.size)) * 8192 from sys.master_files f where f.database_id = d.database_id), null, null, null, null, null, null
+from sys.databases d where d.database_id > 4 and d.database_id <> db_id() and d.source_database_id is null and d.name <> 'rdsadmin'"
+            "select distinct 'disk', '', coalesce(nullif(v.logical_volume_name, ''), v.volume_mount_point, 'default'), v.total_bytes, null, null, v.available_bytes, null, null, null from sys.database_files f cross apply sys.dm_os_volume_stats(db_id(), f.file_id) v"
+            "select 'backup', '', '', null, null, null, null, datediff(second, max(backup_finish_date), getdate()), null, null from msdb.dbo.backupset where database_name = db_name() and type = 'D' having count(*) > 0"
+            // On the first server of a group there is a row for every copy, and on a copy only its own.
+            "select case when r.is_local = 1 then 'behind' else 'copy' end, '', a.replica_server_name, (isnull(r.log_send_queue_size, 0) + isnull(r.redo_queue_size, 0)) * 1024, null, null, null,
+    -- A server where nobody writes counts seconds although only the last few bytes are on their way.
+    case when isnull(r.log_send_queue_size, 0) + isnull(r.redo_queue_size, 0) >= 64 then isnull(r.secondary_lag_seconds, case when r.last_redone_time < r.last_hardened_time then datediff(second, r.last_redone_time, r.last_hardened_time) end) end, null,
+    case when s.connected_state = 0 then 'not connected' when r.is_suspended = 1 then 'paused' end
+from sys.dm_hadr_database_replica_states r join sys.availability_replicas a on a.replica_id = r.replica_id left join sys.dm_hadr_availability_replica_states s on s.replica_id = r.replica_id and s.group_id = r.group_id
+where r.database_id = db_id() and (r.is_local = 0 or s.role = 2)"]
+        _ => []
+    }
+}
+
+/// What a MySQL server says about being a copy.
+priv const MYSQL_COPIES: str = "select 'behind', '', c.channel_name, null, null, null, null,
   (select cast(coalesce(max(case when w.applying_transaction <> '' then timestampdiff(second, w.applying_transaction_original_commit_timestamp, now(6)) else 0 end), 0) as char) from performance_schema.replication_applier_status_by_worker w where w.channel_name = c.channel_name), null,
   case when c.service_state = 'OFF' or a.service_state = 'OFF' then concat('stopped', case when c.last_error_message <> '' then concat('. ', c.last_error_message) else '' end) end
 from performance_schema.replication_connection_status c join performance_schema.replication_applier_status a on a.channel_name = c.channel_name"
 
-/// The pieces of one table. Its indexes, or its columns in ClickHouse, where those are what takes the room.
-pub fn pieces(kind: bloodql.db.Kind) -> str {
+/// The pieces of one table. Its indexes, or its columns in ClickHouse, where those are what takes the room. How often each was
+/// used is not for every user of SQL Server to know, so it can be left out.
+pub fn pieces(kind: bloodql.db.Kind, uses: bool = true) -> str {
     match kind {
         .Postgres => "select x.relname::text, pg_catalog.pg_relation_size(i.indexrelid)::text, coalesce(s.idx_scan, 0)::text, concat_ws(', ', case when i.indisprimary then 'primary key' when i.indisunique then 'unique' end, case when not i.indisvalid then 'broken' end) from pg_catalog.pg_index i join pg_catalog.pg_class x on x.oid = i.indexrelid join pg_catalog.pg_class c on c.oid = i.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join pg_catalog.pg_stat_all_indexes s on s.indexrelid = i.indexrelid where n.nspname = $$1 and c.relname = $$2 order by pg_catalog.pg_relation_size(i.indexrelid) desc"
+        .SqlServer => {
+            let (read, from) = if uses { ("convert(nvarchar(30), isnull(max(u.user_seeks + u.user_scans + u.user_lookups), 0))", "left join sys.dm_db_index_usage_stats u on u.database_id = db_id() and u.object_id = i.object_id and u.index_id = i.index_id") } else { ("null", "") }
+            "select i.name, sum(a.used_pages) * 8192, $read,
+    stuff(case when i.is_primary_key = 1 then ', primary key' when i.is_unique = 1 then ', unique' else '' end + case i.type when 1 then ', with the rows in it' when 5 then ', with the rows in it' when 2 then '' else ', ' + lower(i.type_desc) collate database_default end + case when i.is_disabled = 1 then ', off' else '' end, 1, 2, '')
+from sys.indexes i join sys.partitions p on p.object_id = i.object_id and p.index_id = i.index_id
+join sys.allocation_units a on a.container_id = case when a.type = 2 then p.partition_id else p.hobt_id end $from
+where i.object_id = object_id(quotename(@p1) + '.' + quotename(@p2)) and i.index_id > 0
+group by i.name, i.is_primary_key, i.is_unique, i.type, i.type_desc, i.is_disabled order by 2 desc"
+        }
         .MySql => "select s.index_name, max(s.stat_value) * @@innodb_page_size, max(u.count_star), if(s.index_name = 'PRIMARY', 'primary key, with the rows in it', '') from mysql.innodb_index_stats s left join performance_schema.table_io_waits_summary_by_index_usage u on u.object_schema = s.database_name and u.object_name = s.table_name and u.index_name = s.index_name where s.database_name = ? and s.table_name = ? and s.stat_name = 'size' group by s.index_name order by 2 desc"
         .ClickHouse => "select name, toString(data_compressed_bytes + marks_bytes), null, if(data_compressed_bytes = 0, '', concat('packed ', toString(round(data_uncompressed_bytes / data_compressed_bytes, 1)), ' to 1')) from system.columns where database = {p1:String} and table = {p2:String} order by data_compressed_bytes desc"
         .Sqlite => "select m.name, sum(d.pgsize), null, '' from sqlite_schema m join dbstat d on d.name = m.name and d.aggregate = 1 where m.type = 'index' and ?1 = '' and m.tbl_name = ?2 and (select page_count * page_size from pragma_page_count, pragma_page_size) < $LARGE_FILE group by m.name order by 2 desc"
@@ -148,6 +190,17 @@ test "CH-06 a copy that is down is named once, however many tables it has" {
     }
 }
 
+priv fn copy_row(what: str, name: str, bytes: str, late: Option<str>, note: Option<str>) -> Vec<Option<str>> { [.Some(what.clone()), .Some(""), .Some(name.clone()), .Some(bytes.clone()), .None, .None, .None, late.clone(), .None, note.clone()] }
+
+test "SPACE-07 copies of a SQL Server say how far they are, and which ones do not follow" {
+    let all = read(.SqlServer, [copy_row("copy", "WEST", "0", .Some("0"), .None), copy_row("copy", "EAST", "300000000", .Some("95"), .None), copy_row("copy", "NORTH", "0", .None, .Some("not connected")), copy_row("copy", "SOUTH", "0", .None, .Some("paused"))])
+    let said: Vec<str> = []
+    for w in all.words { said.push("${w.bad} ${w.text}") }
+    assert std.text.join(said, "\n") == "true The copy EAST is 286 MB behind, which is 2 minutes\ntrue The copy NORTH is not connected\ntrue The copy SOUTH is paused\nfalse The copy WEST is up to date"
+    let here = read(.SqlServer, [copy_row("behind", "EAST", "0", .Some("0"), .None)])
+    assert here.words.len() == 1 && here.words[0].text == "This copy is up to date"
+}
+
 /// The changes that are still going, for whoever wants to stop one.
 pub const CHANGES: str = "select concat(database, '.', table, ' ', mutation_id), command, toString(parts_to_do), latest_fail_reason from system.mutations where not is_done"
 
@@ -175,6 +228,7 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
             "file" => out.file = .Some((a ?? 0, e ?? 0))
             "copy" => {
                 let far = a ?? 0
+                if note != "" { out.words.push(Word { text: "The copy $name is $note", bad: true }); continue }
                 // A little is always on its way.
                 out.words.push(if far < 65_536 && (b ?? 0) < 5 { Word { text: "The copy $name is up to date" } } else { Word { text: "The copy $name is ${bloodql.server.size(far.to_f64())} behind${match b { .Some(x) => ", which is ${lasting(x)}", .None => "" }}", bad: (b ?? 0) > 30 || far > 100_000_000 } })
             }
@@ -194,6 +248,12 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
                 out.words.push(Word { text: "$note ${e ?? 0} ${if (e ?? 0) == 1 { "part" } else { "parts" }} of $full, ${(part * 100.0).to_u64()}% done" })
             }
             "change" => out.words.push(Word { text: "A change of $full still has ${e ?? 0} ${if (e ?? 0) == 1 { "part" } else { "parts" }} to go${if note == "" { "" } else { " and is stuck. ${reason(note)}" }}", bad: note != "", stop: "$full ${r[3].clone() ?? ""}" })
+            // A log that is larger than what it is about waits for something.
+            "log" => if (a ?? 0) > 1_073_741_824 && (a ?? 0) > (e ?? 0) {
+                let why = match note { "LOG_BACKUP" => " and waits for a log backup", "ACTIVE_TRANSACTION" => " and waits for an open transaction", "REPLICATION" => " and waits for replication", "AVAILABILITY_REPLICA" => " and waits for a copy", _ => "" }
+                out.words.push(Word { text: "The log takes ${bloodql.server.size((a ?? 0).to_f64())}, more than the data$why", bad: why != "" })
+            }
+            "backup" => if b is .Some(x) { out.words.push(Word { text: "The last full backup was ${ago(x)}" }) }
             "disk" => {
                 let (all, free) = (a ?? 0, e ?? 0)
                 if all > 0 { out.words.push(Word { text: "${bloodql.server.size(free.to_f64())} of ${bloodql.server.size(all.to_f64())} is free on the disk${if name == "default" { "" } else { " $name" }}", bad: free < all / 10 }) }
@@ -201,13 +261,23 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
             _ => ()
         }
     }
-    // What needs somebody comes first.
-    let sorted: Vec<Word> = []
-    for bad in [true, false] { for w in out.words { if w.bad == bad { sorted.push(w.clone()) } } }
-    out.words = move sorted
-    // The largest first, like the tables, and those that tell nothing last.
-    std.sort.sort_by_key(mut out.places) { one => ~(one.bytes ?? 0) }
+    out.in_order()
     out
+}
+
+/// What needs somebody comes first. The largest databases too, and those that tell nothing last.
+priv fn Space.in_order(mut all: Space) {
+    let sorted: Vec<Word> = []
+    for bad in [true, false] { for w in all.words { if w.bad == bad { sorted.push(w.clone()) } } }
+    all.words = move sorted
+    std.sort.sort_by_key(mut all.places) { one => ~(one.bytes ?? 0) }
+}
+
+/// Puts what some users may see beside what everybody may.
+pub fn Space.and(mut all: Space, more: Space) {
+    for w in more.words { all.words.push(w.clone()) }
+    for p in more.places { all.places.push(p.clone()) }
+    all.in_order()
 }
 
 pub fn read_pieces(rows: [Vec<Option<str>>]) -> Vec<Piece> {

@@ -36,6 +36,8 @@ typedef struct Result {
     bool open;
     // The answers of later statements follow, with the same ticket.
     bool more;
+    // How many answers of the same request came before this one. A statement can have several.
+    uint32_t part;
     // Which statement of a batch failed, counted from zero.
     uint32_t failed_at;
     // How far into the statement the error is, counted in characters from one. Zero when unknown.
@@ -57,10 +59,18 @@ typedef struct Result {
     // Where the values go instead of into `text`, and whether the next one is written in SQL as it is.
     struct Flow *flow;
     bool raw;
+    // The rows are documents of Convex, where a field may hold anything. Their values are written so that each says what it is,
+    // such as 5n, "5" and [1], and the next one may be a field that is not there.
+    bool documents, lacks;
+    // What the columns are really called, where SQL needs another name to tell `Name` from `name`. Null for all others.
+    char **called;
     // Texts in quotes are left out of every value. With 2 those in double quotes are texts as well.
     uint8_t blurs;
     // How many bytes a file got.
     uint64_t written;
+    // How many documents of Convex came for this answer, and whether Convex had to look through a table without an index.
+    uint64_t looked;
+    bool sifted;
     // Personal data is taken out, with these names of a person's own, and which columns are hidden as a whole.
     const char *hides;
     uint8_t *veiled;
@@ -70,6 +80,8 @@ typedef struct {
     const char *sql;
     uint32_t params;
     const char **values;
+    // How long each of them is, since a text can have a zero byte inside.
+    uint32_t *sizes;
     // How many rows this statement must change, or -1 when it does not matter.
     int64_t expected;
 } Statement;
@@ -110,11 +122,13 @@ typedef struct {
     bool finishes;
     // How rows of a file get in, or null.
     const struct Loader *loader;
-    // Which SQL it takes: 'p' for PostgreSQL, 's' for SQLite, 'm' for MySQL and 'c' for ClickHouse. What it is called.
+    // Which SQL it takes: 'p' for PostgreSQL, 's' for SQLite, 'm' for MySQL, 'c' for ClickHouse and 't' for SQL Server. What it is called.
     char speaks;
     const char *title;
     // What it was sent stays, because no transaction can be kept open for more than one journey.
     bool lasting;
+    // It can run changes and take them back, or hold them back, so that a trial changes nothing.
+    bool tries;
 } Engine;
 
 struct Session {
@@ -128,6 +142,8 @@ struct Session {
     // Personal data stays hidden, with these names of a person's own, or null.
     char *hides;
     bool always;
+    // An agent or the assistant reads here, so what may be a key stays away from it.
+    bool agent;
     // The SSH server and key file to go through, or empty.
     char *ssh, *ssh_key;
     // The SSH servers on the way to that one, with commas between, and the socket of the agent that has the keys, or null.
@@ -136,6 +152,8 @@ struct Session {
     char *proxy, *proxy_command;
     // The name that the certificate of the server has to show when it is not the host, or null.
     char *server_name;
+    // Where the server sent this session on to while it signed in, or null.
+    char *moved_host, *moved_port;
     // What a person typed for the proxy and for the client key. Null means the keyring is asked.
     char *proxy_password, *key_password;
     // How the server showed itself. See `papers.c`.
@@ -183,20 +201,26 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, mysql_engine, clickhouse_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
+extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);
 
 // Something a server said beside its answer. `level` is i for a remark, w for a warning and d for a detail.
 void session_note(Session *s, char level, const char *text);
+// The same for words of our own, which hold nothing personal and may not get lost.
+void session_signal(Session *s, char level, const char *text);
 // The number of the window that is at work.
 uint32_t window_at_work(void);
 /* Asks the window to look again, from any thread. */
 void session_wake(void);
 void result_fail(Result *r, uint32_t status, const char *message);
+// Says what a column is really called, when SQL has another name for it.
+void result_called(Result *r, uint32_t column, const char *name);
 void result_columns(Result *r, uint32_t n);
 void result_value(Result *r, const char *data, size_t len, bool null);
+// A null for a value that is not there at all, which some databases tell from a null.
+void result_absent(Result *r);
 /// Two signs for every byte, without an end. Pictures have millions of them.
 void hex_of(char *to, const void *from, size_t n);
 // The first value of an answer as a whole number. Values have no end mark, only a length.
@@ -210,6 +234,8 @@ void result_forget(Result *r);
 void result_step(Session *s, Request *q, Result *r, uint32_t i);
 // Hands over what there is so far, always, and `r` is empty after that.
 void result_piece(Session *s, Request *q, Result *r, uint32_t i);
+// The same for a statement that goes on with another set of rows. A loop can give endlessly many, so that stops at some point.
+void result_more(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
 const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double);

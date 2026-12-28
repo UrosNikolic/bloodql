@@ -2,7 +2,11 @@
 /// and the others wait here.
 namespace bloodql
 
-struct Answer { pane: Pane = Pane {}, said: str = "", failed: bool = false, sql: str = "" }
+struct Answer {
+    pane: Pane = Pane {}, said: str = "", failed: bool = false, sql: str = ""
+    /// Which statement of the run it belongs to. A procedure can give several answers.
+    of: u64 = 0
+}
 
 /// Changes places with a waiting answer. The rows of the queries have to be on screen, or swapped in.
 priv fn trade(mut s: State, mut a: Answer) {
@@ -25,9 +29,7 @@ fn pick_answer(mut s: State, i: u64) {
     if away { swap(mut s) }
     for at in [s.seen, i] {
         let a = std.mem.replace(mut s.answers[at], Answer {})
-        let sql = a.sql.clone()
         trade(mut s, mut a)
-        a.sql = move sql
         s.answers[at] = move a
     }
     s.seen = i
@@ -52,13 +54,59 @@ fn took(micros: u64) -> str { if micros < 1000 { "under 1 ms" } else if micros <
 
 fn rows_text(n: u64) -> str { "${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }}" }
 
+/// What Convex had to read for an answer, where that is more than the answer shows.
+fn read_text(done: bloodql.db.Outcome) -> str {
+    if done.sifted { return ", searched without an index" }
+    if done.looked <= done.rows || done.looked <= done.affected || done.looked < 2 { "" } else { " from ${bloodql.data.grouped(done.looked)} documents" }
+}
+
 /// What one finished statement says for itself.
 fn outcome_text(done: bloodql.db.Outcome, writes: bool) -> str {
     if done.status == .Stopped { return "Stopped" }
-    if done.status != .Ok { return done.failure.message.clone() }
-    let time = took(done.micros)
+    if done.status != .Ok { return wrong_text(done.failure) }
+    let time = "${took(done.micros)}${read_text(done)}"
     if done.columns.len() == 0 { return if writes && done.affected > 0 { "${rows_text(done.affected)} changed in $time" } else { "Done in $time" } }
     if done.truncated { "First ${rows_text(done.rows)} in $time" } else { "${rows_text(done.rows)} in $time" }
+}
+
+/// What went wrong, and below it what the database says could help.
+fn wrong_text(f: bloodql.db.Failure) -> str {
+    let hint = std.text.trim(f.hint).clone()
+    if hint == "" || std.text.contains(f.message, hint) { f.message.clone() } else { "${f.message}\n$hint" }
+}
+
+/// How much of a long message is drawn. All of it can be copied.
+priv const MOST_WRONG: u64 = 20000
+
+/// What a failed statement says above its place, and what has room only below. Two lines fit above.
+fn wrong_parts(said: str, room: f64) -> (str, str) {
+    let end = std.text.find(said, "\n") catch { _ => said.len() }
+    let first = said[0..end].clone()
+    let whole = end == said.len()
+    if bloodql.board.text_width(first, 13.0, 0) <= room || whole && bloodql.board.wrapped(first, room, 13.0, 0).len() <= 2 && !long_word(first, room) { return (first, if whole { "" } else { std.text.trim(said[end..said.len()]).clone() }) }
+    let most = std.num.min<u64>(said.len(), MOST_WRONG)
+    while most < said.len() && said.byte(most) & 0xc0 == 0x80 { most -= 1 }
+    (bloodql.board.fit(first, room, 13.0, 0), said[0..most].clone())
+}
+
+/// Whether one of the words has no room in a line, where it would be cut.
+priv fn long_word(text: str, room: f64) -> bool { for word in std.text.split(text, " ") { if bloodql.board.text_width(word, 13.0, 0) > room { return true } }; false }
+
+/// The room for words above an answer, beside everything that can be pressed there.
+fn wrong_room(s: State) -> f64 needs { bloodql.db.Engines } {
+    let (w, _) = answer_room(s)
+    let tabs = if s.answers.len() > 1 { std.f64.max(w * 0.45, 220.0) } else { 0.0 }
+    let taken = 36.0 + 60.0 + tabs + (if asker_ready(s) { 70.0 } else { 0.0 }) + (if hides_here(s) { 150.0 } else { 0.0 })
+    std.f64.max(w - taken, 160.0)
+}
+
+/// The rest of a long message, in the place where the rows would be.
+fn wrong_below(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) needs { bloodql.db.Engines } {
+    let (_, rest) = wrong_parts(s.said, wrong_room(s))
+    if rest == "" { return }
+    let (w, _) = answer_room(s)
+    let look = ink(mut v, 13.0, bloodql.theme.SANS, t.ink)
+    v.scroll("wrong", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 12.0 } }) { mut v => prose(mut v, "rest", rest, w.to_f32() - 36.0, look) }
 }
 
 /// Puts the answer of one statement on screen, or behind the others. The rows of the queries are swapped in.
@@ -70,18 +118,17 @@ fn answer_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
         drop_rows(mut s)
     }
     // After a lost connection reading starts over, and the first answers come a second time.
-    if which < s.answers.len() { bloodql.db.Engines.free(done.handle); return }
-    let a = Answer { said: outcome_text(done, s.writes), failed: done.status != .Ok && done.status != .Stopped, sql: if which < s.running.len() { s.running[which].clone() } else { "" } }
-    if done.status == .Ok { let origin = origin_of(mut s, done, a.sql); a.pane.grid = bloodql.grid.Grid.of(move done, []); a.pane.grid.origin = move origin } else { bloodql.db.Engines.free(done.handle) }
-    let (failed, sql) = (a.failed, a.sql.clone())
+    if s.earlier + done.part < s.answers.len() { bloodql.db.Engines.free(done.handle); return }
+    let a = Answer { said: outcome_text(done, s.writes), failed: done.status != .Ok && done.status != .Stopped, sql: if which < s.running.len() { s.running[which].clone() } else { "" }, of: which }
+    if done.status == .Ok { let origin = if kind_of(s) == .SqlServer && s.answers.len() > 0 && s.answers[s.answers.len() - 1].of == which { bloodql.grid.Origin { why: "Its statement gave several answers, and only the rows of the first can be edited." } } else { origin_of(mut s, done, a.sql) }; a.pane.grid = bloodql.grid.Grid.of(move done, []); a.pane.grid.origin = move origin } else { bloodql.db.Engines.free(done.handle) }
+    let failed = a.failed
     if s.answers.len() == 0 {
         s.at = 0
         s.x = 0.0
         s.selected = 0
-        s.answers.push(Answer { sql })
         s.seen = 0
         trade(mut s, mut a)
-        s.answers[0] = Answer { sql: s.answers[0].sql.clone() }
+        s.answers.push(Answer { sql: a.sql.clone(), of: a.of })
         return
     }
     s.answers.push(move a)
@@ -98,6 +145,7 @@ fn answer_came(mut s: State, move done: bloodql.db.Outcome) needs { bloodql.db.E
 fn taken_back(mut s: State) {
     let n = s.answers.len()
     if n == 0 { return }
+    let failed = s.answers[n - 1].of + 1
     // MySQL keeps everything as soon as a table changes, even when that very change fails.
     let kept = false
     for i in 0..n { if commits_itself(s.answers[i].sql, kind_of(s)) { kept = true } }
@@ -105,8 +153,22 @@ fn taken_back(mut s: State) {
     if kept { return }
     for i in 0..n {
         if i + 1 == n { continue }
-        if i == s.seen { s.said = "Taken back, because statement $n failed" } else { s.answers[i].said = "Taken back, because statement $n failed" }
+        if i == s.seen { s.said = "Taken back, because statement $failed failed" } else { s.answers[i].said = "Taken back, because statement $failed failed" }
     }
+}
+
+/// Whether its statement gave others as well.
+fn one_of_several(s: State, i: u64) -> bool {
+    (i > 0 && s.answers[i - 1].of == s.answers[i].of) || (i + 1 < s.answers.len() && s.answers[i + 1].of == s.answers[i].of)
+}
+
+/// What an answer is about. Several of one statement are told apart by what stands in them.
+priv fn answer_name(s: State, i: u64) -> str {
+    if one_of_several(s, i) {
+        let g: view bloodql.grid.Grid = if i == s.seen && s.screen == .Queries { s.grid } else { s.answers[i].pane.grid }
+        if g.columns.len() > 0 && g.columns[0].name != "" { return g.columns[0].name.clone() }
+    }
+    about(s.answers[i].sql)
 }
 
 /// The answers to choose from, above the rows.
@@ -126,7 +188,7 @@ fn answer_tabs(s: State, room: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>)
             v.row_at("answer", i, ui.Box { w: fixed(w), h: fixed(28.0), align: .Center, style: if here { on } else { off } }) { mut v =>
                 v.on_click(.PickAnswer(i))
                 chosen_one(mut v, here)
-                line(mut v, "name", bloodql.board.fit("${i + 1}  ${about(s.answers[i].sql)}", (w - 20.0).to_f64(), 12.5, if here { 1 } else { 0 }), if bad { red } else if here { bright } else { quiet })
+                line(mut v, "name", bloodql.board.fit("${i + 1}  ${answer_name(s, i)}", (w - 20.0).to_f64(), 12.5, if here { 1 } else { 0 }), if bad { red } else if here { bright } else { quiet })
             }
         }
     }
@@ -159,4 +221,33 @@ test "ANSWER-03 an answer is named after its table" {
     for (sql, want) in [("select * from orders where id = 1", "orders"), ("SELECT 1", "select"), ("insert into shop.people values (1)", "people"), ("update people set a = 1", "people"), ("-- from nowhere\nselect 2", "select"), ("with x as (select 1) select * from x", "x"), ("select * from (select 1) y", "select"), ("vacuum", "vacuum"), ("", "")] {
         assert "$sql ${about(sql)}" == "$sql $want"
     }
+}
+
+// scenario: ANSWER-11
+test "ANSWER-11 a long error is there as a whole, with what the database advises" {
+    let f = bloodql.db.Failure { message: "column \"naem\" does not exist", code: "42703", hint: "Perhaps you meant to reference the column \"people.name\".", position: 0, statement: 0 }
+    let (above, below) = wrong_parts(wrong_text(f), 700.0)
+    assert above == f.message && below == f.hint
+    // One line that goes over into a second still has its place above.
+    assert wrong_parts("There is no table \"nowhere\".", 700.0) == ("There is no table \"nowhere\".", "")
+    let long = std.text.join(["Value does not match validator.", "Path: .id", "Value: 5", "Validator: v.id(\"customers\")"].to_vec(), "\n")
+    assert wrong_parts(long, 700.0).1 == "Path: .id\nValue: 5\nValidator: v.id(\"customers\")"
+    // A name too wide for a line would be cut, so all of it stands below.
+    let name = "There is no field \"a_name_that_goes_on_and_on_and_on\"."
+    assert wrong_parts(name, 200.0).1 == name && wrong_parts(name, 700.0).1 == ""
+    // Where the first line is cut, all of it stands below.
+    let wide = "Value does not match validator and this goes on and on"
+    assert std.text.ends_with(wrong_parts(wide, 160.0).0, "…") && wrong_parts(wide, 160.0).1 == wide
+}
+
+// scenario: CONVEX-33
+test "CONVEX-33 the words above an answer say what Convex had to read for it" {
+    let done = bloodql.db.Outcome { session: 0, ticket: 0, status: .Ok, failure: bloodql.db.Failure { message: "", code: "", hint: "", position: 0, statement: 0 }, columns: [bloodql.db.Column { name: "n", kind: "integer", kind_id: 0, table_id: 0, table_column: 0 }], rows: 1, affected: 1, micros: 120_000, truncated: false, open: false, more: false, part: 0, command: "", handle: 0 }
+    assert outcome_text(done, false) == "1 row in 120 ms"
+    done.looked = 1
+    assert outcome_text(done, false) == "1 row in 120 ms"
+    done.looked = 6000
+    assert outcome_text(done, false) == "1 row in 120 ms from 6,000 documents"
+    done.sifted = true
+    assert outcome_text(done, false) == "1 row in 120 ms, searched without an index"
 }

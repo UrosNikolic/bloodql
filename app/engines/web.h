@@ -2,6 +2,8 @@
 #pragma once
 #include "wire.h"
 
+#include <stdio.h>
+
 typedef struct {
     bool tls;
     // Whether the address named the port itself.
@@ -24,6 +26,14 @@ typedef struct {
     bool events;
     // How many seconds the server asks to wait, or zero.
     uint32_t wait;
+    // Another method than the usual one, with a space behind it, or null.
+    const char *method;
+    // A file that is the body instead of the text, how long it is, and what it holds. Null for everything else.
+    FILE *from;
+    uint64_t size;
+    const char *type;
+    // Hears how much of that file is sent.
+    _Atomic uint64_t *sent;
 } Web;
 
 void web_push(Buf *b, const char *data, size_t len);

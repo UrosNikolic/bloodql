@@ -1,12 +1,14 @@
 """The test databases. Everything here runs in containers this file starts and labels itself.
 
-    bin/lab up [NAME ...]        start all test servers, or the named ones, with data in them
+    bin/lab up [NAME ...]        start all test servers but SQL Server, or the named ones, with data in them
     bin/lab down [NAME ...]      stop and remove them
     bin/lab status               list them
     bin/lab link NAME            print the link to connect to one
     bin/lab psql NAME [ARG ...]  open the server's own psql, which our client is checked against
     bin/lab break NAME HOW       cut, slow, stop, or expire-cert
     bin/lab fix NAME             undo every break
+
+SQL Server is ms19, ms22, ms25 and ms25s, which takes nothing but strict encryption. Starting one accepts Microsoft's terms for the Developer edition, so it has to be named.
 """
 
 import concurrent.futures
@@ -22,6 +24,8 @@ CERTIFICATES = os.path.join(ROOT, "build", "lab", "certificates")
 HELPER = "bloodql-lab-helper"
 LABEL = "co.bloodql.lab"
 PASSWORD = "lab-only"
+# SQL Server refuses a password without a large letter and a number.
+STRONG = "Lab-only-1"
 ORDERS = 10_000
 
 # Fixed versions, so a failure is never caused by a server that changed by itself.
@@ -37,6 +41,11 @@ SERVERS = {
     "my9": (56490, "mysql:9@sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96"),
     "ch24": (56424, "clickhouse/clickhouse-server:24.8@sha256:1ffa82edee000a42c09313bd9f1293d94c570aee74babc1b3ca9983a35fa597b"),
     "ch26": (56426, "clickhouse/clickhouse-server@sha256:30aaf1793584875cc525690af0bb7c8efe96523fc1346e03a29fd9345e1a292d"),
+    "ms19": (56619, "mcr.microsoft.com/mssql/server@sha256:e3c2c8911e8f28802fc739927755be889bb28576442a639275f2cf6c4a3dce5e"),
+    "ms22": (56622, "mcr.microsoft.com/mssql/server@sha256:aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff"),
+    "ms25": (56625, "mcr.microsoft.com/mssql/server@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901"),
+    # The same once more, which hangs up on whoever does not speak TDS 8, the strict encryption.
+    "ms25s": (56635, "mcr.microsoft.com/mssql/server@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901"),
 }
 
 
@@ -81,8 +90,15 @@ def is_clickhouse(name):
     return name.startswith("ch")
 
 
-def link(name, database="shop", user=None, password=PASSWORD):
+def is_sqlserver(name):
+    return name.startswith("ms")
+
+
+def link(name, database="shop", user=None, password=None):
     container(name)
+    if is_sqlserver(name):
+        return f"sqlserver://{user or 'sa'}:{password or STRONG}@127.0.0.1:{SERVERS[name][0]}/{database}"
+    password = PASSWORD if password is None else password
     if is_mysql(name):
         return f"mysql://{user or 'root'}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
     if is_clickhouse(name):
@@ -113,6 +129,16 @@ def clickhouse(name, *arguments, database="shop", **options):
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     interactive = ["-i"] if "input" in options else []
     return docker("exec", *interactive, full, "clickhouse-client", "--password", PASSWORD, "--database", database, *arguments, **options)
+
+
+def sqlserver(name, *arguments, database="shop", **options):
+    full = ours(name)
+    if not full:
+        raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
+    # -b ends with an error when a statement fails, -I takes "names in quotes" as the app does, and -f is the encoding.
+    trust = ["-Ns", "-J", "/var/opt/mssql/lab.crt"] if name == "ms25s" else ["-C"]
+    return docker("exec", "-i", "-e", f"SQLCMDPASSWORD={STRONG}", full, "/opt/mssql-tools18/bin/sqlcmd", "-b", "-I", *trust, "-S", "127.0.0.1", "-U", "sa", "-d", database,
+                  "-h", "-1", "-W", "-f", "65001", *arguments, **options)
 
 
 def openssl(*arguments):
@@ -153,6 +179,11 @@ def make_certificates():
 last_swap = 0
 
 
+def log(full, since):
+    done = subprocess.run(["docker", "logs", "--since", since, full], capture_output=True, text=True)
+    return done.stdout + done.stderr
+
+
 def use_certificate(name, which):
     """Gives a running server another certificate, without restarting it."""
     full = ours(name)
@@ -171,6 +202,31 @@ def use_certificate(name, which):
                 docker("cp", copy.name, f"{full}:/etc/clickhouse-server/lab.{kind}")
         if running(name):
             clickhouse(name, "--query", "system reload config", database="default")
+        return
+    if is_sqlserver(name):
+        # It reads the certificate only when it starts.
+        for kind in ("crt", "key"):
+            with tempfile.NamedTemporaryFile("w") as copy:
+                with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
+                    copy.write(f.read())
+                copy.flush()
+                os.chmod(copy.name, 0o644)
+                docker("cp", copy.name, f"{full}:/var/opt/mssql/lab.{kind}")
+        if running(name):
+            # Docker's signal to stop never reaches the server, which ends at once when it is told in SQL.
+            try:
+                if name != "ms25s":
+                    sqlserver(name, "-Q", "shutdown with nowait", database="master")
+            except (Refused, subprocess.CalledProcessError):
+                pass  # The line breaks off together with the server.
+            docker("stop", "-t", "0" if name == "ms25s" else "10", full)
+            begun = str(int(time.time()))
+            docker("start", full)
+            wait_until_ready(name)
+            # It answers before it has read its databases again, and with a bad certificate only its own log can be asked.
+            until = time.time() + 25
+            while time.time() < until and "Recovery is complete" not in log(full, begun):
+                time.sleep(0.2)
         return
     if is_mysql(name):
         for kind in ("crt", "key"):
@@ -201,6 +257,21 @@ def wait_until_ready(name):
                 return
             time.sleep(0.1)
         raise Refused(f"{name} did not start. See docker logs {full}")
+    if name == "ms25s":
+        # Microsoft's own program does not get past an expired certificate here, so the server's log has to do.
+        began = docker("inspect", "-f", "{{.State.StartedAt}}", full).stdout.strip()
+        for _ in range(900):
+            told = docker("logs", "--since", began, full, check=False)
+            if "Recovery is complete" in told.stdout + told.stderr:
+                return
+            time.sleep(0.2)
+        raise Refused(f"{name} did not start. See docker logs {full}")
+    if is_sqlserver(name):
+        for _ in range(900):
+            if sqlserver(name, "-l", "2", "-Q", "select 1", database="master", check=False).returncode == 0:
+                return
+            time.sleep(0.2)
+        raise Refused(f"{name} did not start. See docker logs {full}")
     if is_mysql(name):
         for _ in range(900):
             if docker("exec", "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "-h127.0.0.1", "-uroot", "-e", "select 1", check=False).returncode == 0:
@@ -220,6 +291,20 @@ def add_objects(name):
         if clickhouse(name, "--query", "exists database objects", database="default").stdout.strip() != "1":
             with open(os.path.join(ROOT, "lab", "objects.clickhouse.sql")) as f:
                 clickhouse(name, "--multiquery", "--allow_experimental_projection_optimization", "1", database="default", input=f.read())
+        return
+    if is_sqlserver(name):
+        # The tests make and drop what they need in bloodql_test. The shop is only read.
+        have = sqlserver(name, "-Q", "set nocount on; select name from sys.databases", database="master").stdout.split()
+        if "bloodql_test" not in have:
+            sqlserver(name, "-Q", "create database bloodql_test", database="master")
+        if "shop" not in have:
+            sqlserver(name, "-Q", "create database shop", database="master")
+            with open(os.path.join(ROOT, "lab", "shop.sqlserver.sql")) as f:
+                made = sqlserver(name, "-v", f"orders={ORDERS}", "-i", "/dev/stdin", input=f.read(), check=False)
+            if made.returncode:
+                # Half a shop would be taken for a whole one the next time.
+                sqlserver(name, "-Q", "alter database shop set single_user with rollback immediate; drop database shop", database="master")
+                raise Refused(f"The shop could not be made in {name}. {made.stdout.strip()}")
         return
     if is_mysql(name):
         if not mysql(name, "-Ne", "show databases like 'objects'").stdout.strip():
@@ -253,6 +338,15 @@ def up(name):
         clickhouse(name, "--query", "create database shop", database="default")
         with open(os.path.join(ROOT, "lab", "shop.clickhouse.sql")) as f:
             clickhouse(name, "--multiquery", input=f.read().replace("{orders}", str(ORDERS)))
+        add_objects(name)
+        return f"{name} is up at {link(name)}"
+    if is_sqlserver(name):
+        docker("create", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:1433", "--memory", "5g",
+               "-e", "ACCEPT_EULA=Y", "-e", "MSSQL_PID=Developer", "-e", f"MSSQL_SA_PASSWORD={STRONG}", "-e", "MSSQL_MEMORY_LIMIT_MB=3072", "-e", "MSSQL_TELEMETRY_ENABLED=false", image)
+        docker("cp", os.path.join(ROOT, "lab", "sqlserver-strict.conf" if name == "ms25s" else "sqlserver.conf"), f"{container(name)}:/var/opt/mssql/mssql.conf")
+        use_certificate(name, "good")
+        docker("start", container(name))
+        wait_until_ready(name)
         add_objects(name)
         return f"{name} is up at {link(name)}"
     if is_mysql(name):
@@ -340,7 +434,7 @@ def main(arguments):
     if command == "up":
         [container(name) for name in rest]
         make_certificates()
-        every(up, rest or SERVERS)
+        every(up, rest or [name for name in SERVERS if not is_sqlserver(name)])
     elif command == "down":
         [container(name) for name in rest]
         every(down, rest or SERVERS)

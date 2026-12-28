@@ -33,6 +33,10 @@ fn start_of(kind: bloodql.db.Kind, f: bloodql.catalog.Field, name: str) -> str {
         if std.text.contains(k, "text") || std.text.contains(k, "blob") { return "left($name, $START)" }
         if (std.text.starts_with(k, "varchar(") || std.text.starts_with(k, "varbinary(")) && (room_of(k) ?? 0) > START { return "left($name, $START)" }
     }
+    if kind == .SqlServer {
+        let base = bloodql.edits.plain_name(k)
+        if base == "text" || base == "ntext" || base == "xml" || (base == "varchar" || base == "nvarchar") && (room_of(k) ?? START + 1) > START { return "left(convert(nvarchar(max), $name), $START)" }
+    }
     // A file is read as fast as it is, and ClickHouse needs whole rows to find them again.
     ""
 }
@@ -57,7 +61,7 @@ fn column_list(s: State, short: bool, mut values: Vec<Option<str>>) -> str needs
 fn order_of(s: State, up: bool = false) -> str needs { bloodql.db.Engines } {
     let kind = kind_of(s)
     // The column itself and not its start, so an index is used.
-    let from = if kind == .Postgres || kind == .MySql { "${open_path(s)}." } else { "" }
+    let from = if kind == .Postgres || kind == .MySql || kind == .SqlServer { "${open_path(s)}." } else { "" }
     let out = ""
     for (name, down) in ways(s, up) {
         if out != "" { out.push(", ") }
@@ -72,13 +76,39 @@ priv fn ends_empty(s: State, name: str) -> bool {
     true
 }
 
+/// A row limit after an order, when a query reads from an offset.
+fn window_of(kind: bloodql.db.Kind, order: str, skip: u64, most: u64) -> str {
+    if kind == .SqlServer { return "${if order == "" { " order by (select null)" } else { order.clone() }} offset $skip rows fetch next $most rows only" }
+    "$order limit $most offset $skip"
+}
+
+/// Without an order the rows of a table come as they are stored, as long as only one of the server's workers reads them.
+priv fn steady(s: State, order: str) -> str {
+    if order != "" { return "" }
+    match s.table { .Some(i) => if s.has.objects[i].kind == "table" { " option (maxdop 1)" } else { "" }, .None => "" }
+}
+
+/// The filter as a part of a statement. It ends on a line of its own, so a comment in it cannot hide the rest.
+fn only_where(s: State) -> str needs { bloodql.db.Engines } { if s.filtered == "" { "" } else { " where (${bloodql.where.sent(kind_of(s), sift_columns(s), s.filtered).0}\n)" } }
+
+/// What is wrong with the filter in words of its own, when the database could only point at the statement around it.
+fn filter_wrong(s: State, said: str) -> str needs { bloodql.db.Engines } {
+    let why = bloodql.where.sent(kind_of(s), sift_columns(s), s.filtered).1
+    if why == "" { said.clone() } else { why }
+}
+
 /// The statement for `most` rows, after so many others or behind the row with these values. `up` reads towards the start.
 fn page_statement(s: State, skip: u64, after: [Edge], most: u64, up: bool = false) -> bloodql.db.Statement needs { bloodql.db.Engines } {
-    // On a line of its own, so a comment in the filter cannot hide the rest.
-    let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
+    let only = only_where(s)
     let values: Vec<Option<str>> = []
     let count = ""
     let list = column_list(s, true, mut values)
+    if kind_of(s) == .SqlServer {
+        let order = order_of(s, up)
+        if after.len() > 0 { only.push("${if only == "" { " where" } else { " and" }} ${behind(s, after, up, mut values)}") }
+        if skip == 0 || after.len() > 0 { return bloodql.db.Statement { sql: "select top (${most + 1}) $list from ${open_path(s)}$only$order", values } }
+        return bloodql.db.Statement { sql: "select $list from ${open_path(s)}$only${window_of(.SqlServer, order, skip, most + 1)}${steady(s, order)}", values }
+    }
     if after.len() > 0 { only.push("${if only == "" { " where" } else { " and" }} ${behind(s, after, up, mut values)}") }
     if skip > 0 && after.len() == 0 { if from_count(s, skip, up) is .Some(from) { only.push("${if only == "" { " where" } else { " and" }} $from") } else { count = " offset $skip" } }
     // One row more than is kept, which tells whether there are any more.
@@ -88,6 +118,8 @@ fn page_statement(s: State, skip: u64, after: [Edge], most: u64, up: bool = fals
 /// The condition for the rows from a place on. The place is counted in the index alone, so nothing of the skipped rows is read or shortened. None when that would not find the same rows.
 fn from_count(s: State, skip: u64, up: bool) -> Option<str> needs { bloodql.db.Engines } {
     let kind = kind_of(s)
+    // Convex remembers where its pages began, and that is much faster than counting.
+    if on_convex(s) { return .None }
     let all = ways(s, up)
     let keyed = false
     for f in s.fields { if f.primary { if hides_name(s, f.name) { return .None }; keyed = true } }
@@ -100,7 +132,7 @@ fn from_count(s: State, skip: u64, up: bool) -> Option<str> needs { bloodql.db.E
         if names != "" { names.push(", ") }
         names.push("${if kind == .Sqlite { "" } else { "${open_path(s)}." }}${bloodql.catalog.name_in(kind, name)}")
     }
-    let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
+    let only = only_where(s)
     .Some("($names) ${if all[0].1 { "<=" } else { ">=" }} (select $names from ${open_path(s)}$only${order_of(s, up)} limit 1 offset $skip)")
 }
 
@@ -202,6 +234,7 @@ fn early_head(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
         g.right.push(false)
     }
     g.lay(kept_layout(s))
+    read_looks(mut s)
     s.grid = move g
 }
 
@@ -214,7 +247,7 @@ fn tell_starts(s: State, mut done: bloodql.db.Outcome) -> Vec<bool> {
         for f in s.fields {
             if f.name != done.columns[i].name { continue }
             if rule_for(s, f) is .Some(_) {
-                cut = kind == .Postgres || kind == .MySql
+                cut = kind == .Postgres || kind == .MySql || kind == .SqlServer
                 done.columns[i].kind = "${short_kind(f.kind, kind)} → text"
                 continue
             }
@@ -272,7 +305,7 @@ fn ask_full(mut s: State, then: Option<Msg>) needs { bloodql.db.Engines } {
         // Without a key it is found by its place, and compared with the row on screen when it comes.
         let at = spot_now(s)
         let place = at.from + (if at.back { std.num.max<u64>(s.grid.rows, s.selected + 1) - 1 - s.selected } else { s.selected })
-        sql.push("${if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }}${order_of(s, at.back)} limit 1 offset $place")
+        sql.push("${only_where(s)}${window_of(kind, order_of(s, at.back), place, 1)}")
     }
     s.wants_full = ask(mut s, bloodql.db.Statement { sql: move sql, values: move values }, 1)
 }
@@ -293,7 +326,7 @@ fn full_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines 
 
 /// Whether a message works with whole values of the selected row.
 fn wants_whole(m: Msg) -> bool {
-    match m { .Copy | .CopyNamed | .CopyAs(_) | .CopyRow | .CopyField(_) | .Begin(_) | .Null | .CopyAsNew | .RemoveRow | .OnlyValue(_) | .Read | .Follow => true, _ => false }
+    match m { .Copy | .CopyNamed | .CopyAs(_) | .CopyRow | .CopyField(_) | .Begin(_) | .Null | .Unset | .CopyAsNew | .RemoveRow | .OnlyValue(_) | .Read | .ReadEdit | .Follow => true, _ => false }
 }
 
 test "PAGE-01 only columns that can be large are cut, and a key never is" {

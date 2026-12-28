@@ -14,10 +14,57 @@
 #include <sys/event.h>
 #include <sys/time.h>
 #else
+#include <dirent.h>
+#include <errno.h>
 #include <sys/inotify.h>
+#include <sys/stat.h>
+#include <sys/timerfd.h>
 #endif
 
 static int watching = -1;
+
+#ifndef __APPLE__
+// Linux gives every person a limited number of watchers, and other programs can have all of them. A clock takes the place
+// of ours then, and with each second the folders are compared with what was there before.
+static char *folders[16];
+static size_t folder_count;
+static bool by_clock;
+static uint64_t before;
+
+static void mix(uint64_t *sum, const void *what, size_t n) { for (size_t i = 0; i < n; i++) *sum = (*sum ^ ((const uint8_t *)what)[i]) * 1099511628211u; }
+
+static uint64_t folders_now(void) {
+    uint64_t all = 0;
+    for (size_t i = 0; i < folder_count; i++) {
+        DIR *d = opendir(folders[i]);
+        if (!d) continue;
+        for (struct dirent *one; (one = readdir(d));) {
+            struct stat s;
+            if (one->d_name[0] == '.' || fstatat(dirfd(d), one->d_name, &s, 0) != 0 || S_ISDIR(s.st_mode)) continue;
+            // Added up, since the files can come in any order.
+            uint64_t sum = 14695981039346656037u + i;
+            mix(&sum, one->d_name, strlen(one->d_name));
+            mix(&sum, &s.st_mtim, sizeof s.st_mtim);
+            mix(&sum, &s.st_ino, sizeof s.st_ino);
+            mix(&sum, &s.st_size, sizeof s.st_size);
+            all += sum;
+        }
+        closedir(d);
+    }
+    return all;
+}
+
+// The window may wait on the old file already, so the clock takes its number.
+static void use_clock(void) {
+    int clock = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (clock < 0) return;
+    struct itimerspec each = { .it_interval.tv_sec = 1, .it_value.tv_sec = 1 };
+    timerfd_settime(clock, 0, &each, NULL);
+    if (watching < 0) watching = clock;
+    else { dup3(clock, watching, O_CLOEXEC); close(clock); }
+    by_clock = true;
+}
+#endif
 
 // Adds a folder. Returns something the window can wait on, the same one every time.
 int32_t bql_watch(const uint8_t *path, size_t len) {
@@ -38,7 +85,10 @@ int32_t bql_watch(const uint8_t *path, size_t len) {
     }
 #else
     if (watching < 0) watching = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (watching >= 0) inotify_add_watch(watching, name, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM);
+    bool none = watching < 0 || (!by_clock && inotify_add_watch(watching, name, IN_CLOSE_WRITE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM) < 0 && (errno == ENOSPC || errno == ENOMEM));
+    if (folder_count < sizeof folders / sizeof *folders) folders[folder_count++] = strdup(name);
+    if (none) use_clock();
+    if (by_clock) before = folders_now();
 #endif
     free(name);
     return watching;
@@ -55,6 +105,11 @@ uint32_t bql_watched(void) {
 #else
     char events[4096] __attribute__((aligned(8)));
     while (read(watching, events, sizeof events) > 0) any = 1;
+    if (by_clock) {
+        uint64_t now = folders_now();
+        any = now != before;
+        before = now;
+    }
 #endif
     return any;
 }

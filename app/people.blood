@@ -18,6 +18,10 @@ pub struct Person {
     pub until: str = ""
     /// Written in a file of the server, so nobody can change it from here.
     pub fixed: bool = false
+    /// Surely a user, also while it is kept out. Only SQL Server tells the two apart.
+    pub user: bool = false
+    /// On SQL Server the login whose password it signs in with. An empty one means that the database keeps the password.
+    pub login: Option<str> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -27,11 +31,14 @@ pub const WAYS: [Way; 4] = [.Read, .Add, .Change, .Delete]
 
 /// A right somebody has. No table means all of the schema, and no schema means everything.
 @derive(Eq)
-pub struct Right { pub who: str, pub schema: str = "", pub table: str = "", pub way: Way = .Read, pub owner: bool = false }
+pub struct Right { pub who: str, pub schema: str = "", pub table: str = "", pub way: Way = .Read, pub owner: bool = false, pub denied: bool = false }
 
 /// Where a right comes from.
 @derive(Eq)
-pub enum Hold { No, Here, Wide, Owner, Admin, Through(str) }
+pub enum Hold { No, Here, Wide, Owner, Admin, Through(str), Denied(str) }
+
+/// What somebody is called in a list.
+pub fn Person.sort(p: Person) -> str { if p.signs_in { "User" } else if p.user { "Kept out" } else { "Role" } }
 
 pub fn Person.key(p: Person) -> str { if p.host == "" { p.name.clone() } else { "${p.name}@${p.host}" } }
 
@@ -50,6 +57,22 @@ pub fn everybody(kind: bloodql.db.Kind) -> str {
   (select count(*) from pg_catalog.pg_stat_activity a where a.usesysid = r.oid)::text,
   case when r.rolvaliduntil < now() then 'over' when r.rolvaliduntil < 'infinity' then pg_catalog.to_char(r.rolvaliduntil, 'YYYY-MM-DD') end, null
 from pg_catalog.pg_roles r where r.rolname !~ '^pg_' order by not r.rolcanlogin, 1"
+        .SqlServer => "select p.name, '', case when p.type <> 'R' and (p.name = 'dbo' or exists (select 1 from sys.database_permissions c where c.grantee_principal_id = p.principal_id and c.class = 0 and c.permission_name = 'CONNECT' and c.state in ('G', 'W'))) then 1 else 0 end,
+    case when p.name in ('dbo', 'db_owner') then 1 when p.type <> 'R' and is_srvrolemember('sysadmin', suser_sname(p.sid)) = 1 then 1
+        when exists (select 1 from sys.database_permissions x where x.grantee_principal_id = p.principal_id and x.state = 'D') then 0
+        when exists (select 1 from sys.database_role_members a where a.member_principal_id = p.principal_id and a.role_principal_id = user_id('db_owner')) then 1 else 0 end,
+    case when p.type = 'U' then 'A Windows user' when p.type = 'G' then 'A Windows group' when p.type = 'E' then 'A Microsoft Entra user' when p.type = 'X' then 'A Microsoft Entra group'
+        when p.type = 'S' and p.name not in ('dbo', 'guest') and p.authentication_type = 0 then 'It has no login' end,
+    stuff((select char(10) + g.name from sys.database_role_members m join sys.database_principals g on g.principal_id = m.role_principal_id
+        where m.member_principal_id = p.principal_id order by g.name for xml path(''), type).value('.', 'nvarchar(max)'), 1, 1, ''),
+    case when p.type <> 'R' then (select count(*) from sys.dm_exec_sessions e where e.is_user_process = 1 and e.database_id = db_id() and e.security_id = p.sid) end,
+    case when p.type = 'S' and convert(int, loginproperty(suser_sname(p.sid), 'IsExpired')) = 1 then 'over'
+        when p.type = 'S' then convert(varchar(10), dateadd(day, convert(int, loginproperty(suser_sname(p.sid), 'DaysUntilExpiration')), sysdatetime()), 23) end,
+    case when p.is_fixed_role = 1 or p.name in ('dbo', 'guest') then 'server' end,
+    case when p.type = 'S' and p.authentication_type = 2 then '' when p.type = 'S' and p.authentication_type = 1 then suser_sname(p.sid) end,
+    case when p.type <> 'R' then 1 else 0 end
+from sys.database_principals p where p.type in ('S','U','G','R','E','X') and p.name not in ('INFORMATION_SCHEMA', 'sys', 'public')
+order by case when p.type = 'R' then 1 + p.is_fixed_role else 0 end, p.name"
         .MySql => "select u.user, u.host, if(u.account_locked = 'Y', 0, 1), if(u.super_priv = 'Y' or (u.select_priv = 'Y' and u.insert_priv = 'Y' and u.update_priv = 'Y' and u.delete_priv = 'Y' and u.grant_priv = 'Y'), 1, 0),
   concat_ws(',', if(u.create_priv = 'Y', 'Creates databases', null), if(u.create_user_priv = 'Y', 'Creates users', null), if(u.repl_slave_priv = 'Y', 'Copies the server', null)),
   (select group_concat(concat(e.from_user, '@', e.from_host) order by 1 separator '\\n') from mysql.role_edges e where e.to_user = u.user and e.to_host = u.host),
@@ -84,6 +107,18 @@ where x.privilege_type = 'USAGE' and n.nspname not in ('pg_catalog', 'informatio
 union all select replace(grantee, '''', ''), table_schema, '', group_concat(privilege_type), 0 from information_schema.schema_privileges where grantee in ($who) and privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'DELETE') group by grantee, table_schema
 union all select replace(grantee, '''', ''), table_schema, table_name, group_concat(privilege_type), 0 from information_schema.table_privileges where grantee in ($who) and privilege_type in ('SELECT', 'INSERT', 'UPDATE', 'DELETE') group by grantee, table_schema, table_name"
         }
+        // Objects of the server itself are readable for everybody, and have numbers that `sys.objects` does not know.
+        .SqlServer => "select case when p.name = 'public' then 'everybody' else p.name end collate database_default, coalesce(s.name, '') collate database_default, coalesce(o.name, '') collate database_default,
+    case d.permission_name when 'CONTROL' then 'ALL' else d.permission_name end collate database_default, 0, case d.state when 'D' then 1 else 0 end
+from sys.database_permissions d join sys.database_principals p on d.grantee_principal_id = p.principal_id
+left join sys.objects o on d.class = 1 and o.object_id = d.major_id
+left join sys.schemas s on s.schema_id = case d.class when 3 then d.major_id else o.schema_id end
+where d.class in (0, 1, 3) and d.minor_id = 0 and d.permission_name in ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CONTROL') and (d.class <> 1 or o.object_id is not null)
+    and (p.name = 'public' or p.name in (${list_of(kind, names)}))
+union all select user_name(coalesce(o.principal_id, s.principal_id)), s.name, o.name, 'ALL', 1, 0
+from sys.objects o join sys.schemas s on s.schema_id = o.schema_id where o.type in ('U', 'V') and user_name(coalesce(o.principal_id, s.principal_id)) in (${list_of(kind, names)})
+union all select v.who, '', '', v.may, 0, v.no from (values ('db_owner', 'ALL', 0), ('db_datareader', 'SELECT', 0), ('db_datawriter', 'INSERT,UPDATE,DELETE', 0),
+    ('db_denydatareader', 'SELECT', 1), ('db_denydatawriter', 'INSERT,UPDATE,DELETE', 1)) as v(who, may, no) where v.who in (${list_of(kind, names)})"
         .ClickHouse => "select coalesce(user_name, role_name), coalesce(database, ''), coalesce(table, ''), arrayStringConcat(groupArray(toString(access_type)), ','), '0' from system.grants where coalesce(user_name, role_name) in (${list_of(kind, names)}) and column is null and not is_partial_revoke group by 1, 2, 3"
         _ => ""
     }
@@ -100,6 +135,7 @@ pub fn read_people(rows: [Vec<Option<str>>]) -> Vec<Person> {
     for r in rows {
         if r.len() < 9 { continue }
         let p = Person { name: r[0].clone() ?? "", host: r[1].clone() ?? "", signs_in: r[2].clone() == .Some("1"), admin: r[3].clone() == .Some("1"), until: r[7].clone() ?? "", fixed: r[8].clone() is .Some(_) }
+        if r.len() > 10 { p.login = r[9].clone(); p.user = r[10].clone() == .Some("1") }
         for w in std.text.split(r[4].clone() ?? "", ",") { if w != "" { p.powers.push(w.clone()) } }
         for w in std.text.split(r[5].clone() ?? "", "\n") { if w != "" { p.groups.push(w.clone()) } }
         if r[6].clone() is .Some(n) { p.sessions = (try std.num.parse_u64(n)).ok() }
@@ -119,7 +155,7 @@ pub fn read_rights(rows: [Vec<Option<str>>]) -> Vec<Right> {
             for w in words {
                 if w == "ALL" || match way { .Read => w == "SELECT", .Add => w == "INSERT", .Change => w == "UPDATE" || w == "ALTER UPDATE" || w == "ALTER TABLE" || w == "ALTER", .Delete => w == "DELETE" || w == "ALTER DELETE" || w == "ALTER TABLE" || w == "ALTER", .Enter => false } { has = true }
             }
-            if has { out.push(Right { who: r[0].clone() ?? "", schema: r[1].clone() ?? "", table: r[2].clone() ?? "", way, owner: r[4].clone() == .Some("1") }) }
+            if has { out.push(Right { who: r[0].clone() ?? "", schema: r[1].clone() ?? "", table: r[2].clone() ?? "", way, owner: r[4].clone() == .Some("1"), denied: r.len() > 5 && r[5].clone() == .Some("1") }) }
         }
     }
     out
@@ -155,18 +191,22 @@ priv fn fits_from(p: str, i: u64, n: str, k: u64) -> bool {
 
 /// Whether somebody may do something with a table, or with a whole schema when there is no table, and why.
 pub fn holds(kind: bloodql.db.Kind, all: [Right], p: Person, schema: str, table: str, way: Way) -> Hold {
-    if p.admin && kind == .Postgres { return .Admin }
+    if p.admin && (kind == .Postgres || kind == .SqlServer) { return .Admin }
     let best = Hold.No
+    // Nothing that is given outweighs a denial, except that a table belongs to somebody.
+    let denied = Option<str>.None
     for r in all {
         if r.way != way { continue }
         let here = if r.schema == "" { true } else if kind == .MySql { fits(r.schema, schema) } else { r.schema == schema }
         if !here || (r.table != "" && r.table != table) { continue }
+        if r.denied { if denied is .None || r.who == p.key() { denied = .Some(r.who.clone()) }; continue }
         if r.who == p.key() {
             if r.owner { return .Owner }
-            if r.table == table && r.schema != "" { return .Here }
-            best = if p.admin { .Admin } else { .Wide }
+            if r.table == table && r.schema != "" { best = .Here; continue }
+            if best != .Here { best = if p.admin { .Admin } else { .Wide } }
         } else if best == .No { best = .Through(if r.who == "everybody" { "everybody" } else { r.who.clone() }) }
     }
+    if denied is .Some(who) { return .Denied(who.clone()) }
     best
 }
 
@@ -186,14 +226,17 @@ pub fn called(kind: bloodql.db.Kind, key: str) -> str {
 /// Gives a right on a table or on a whole schema, or takes it away.
 pub fn give(kind: bloodql.db.Kind, key: str, schema: str, table: str, way: Way, on: bool) -> str {
     let s = bloodql.catalog.name_in(kind, schema)
-    let place = if table != "" { "$s.${bloodql.catalog.name_in(kind, table)}" } else if kind == .Postgres { "all tables in schema $s" } else { "$s.*" }
+    let place = if table != "" { "$s.${bloodql.catalog.name_in(kind, table)}" } else if kind == .Postgres { "all tables in schema $s" } else if kind == .SqlServer { "schema::$s" } else { "$s.*" }
     "${if on { "grant" } else { "revoke" }} ${word(kind, way)} on $place ${if on { "to" } else { "from" }} ${called(kind, key)}"
 }
 
 /// Without this no right on a table inside does anything in PostgreSQL.
 pub fn enter(key: str, schema: str) -> str { "grant usage on schema ${bloodql.catalog.name_in(.Postgres, schema)} to ${called(.Postgres, key)}" }
 
-pub fn join(kind: bloodql.db.Kind, key: str, role: str, on: bool) -> str { "${if on { "grant" } else { "revoke" }} ${called(kind, role)} ${if on { "to" } else { "from" }} ${called(kind, key)}" }
+pub fn join(kind: bloodql.db.Kind, key: str, role: str, on: bool) -> str {
+    if kind == .SqlServer { return "alter role ${called(kind, role)} ${if on { "add" } else { "drop" }} member ${called(kind, key)}" }
+    "${if on { "grant" } else { "revoke" }} ${called(kind, role)} ${if on { "to" } else { "from" }} ${called(kind, key)}"
+}
 
 /// The password the way the server keeps it, so nobody finds it in a log or in the list of what runs.
 /// MySQL leaves passwords out of its logs by itself, and wants to seal them on its own.
@@ -231,19 +274,32 @@ pub fn create(kind: bloodql.db.Kind, name: str, password: str) -> Vec<str> {
     let who = called(kind, name)
     let secret = bloodql.edits.literal(kind, .Some(password.clone()))
     if password == "" { return ["create role $who"] }
+    if kind == .SqlServer {
+        // A database on Azure, and one that contains its users, keeps the password by itself. Elsewhere it belongs to a login of the server.
+        let taken = bloodql.edits.literal(kind, .Some("$name has a login on this server already. Leave the password empty to let it into this database."))
+        return ["set xact_abort on; begin transaction; if serverproperty('EngineEdition') = 5 or (select containment from sys.databases where database_id = db_id()) = 1 create user $who with password = $secret
+else if suser_id(${bloodql.edits.literal(kind, .Some(name.clone()))}) is not null throw 50000, $taken, 1
+else begin create login $who with password = $secret; create user $who for login $who end; commit transaction"]
+    }
     match kind { .Postgres => ["create role $who login password $secret"], .MySql => ["create user $who identified by $secret"], _ => ["create user $who identified with sha256_hash by $secret"] }
 }
 
-pub fn new_password(kind: bloodql.db.Kind, key: str, password: str) -> str {
+/// Lets a login that the server knows already into this database of SQL Server.
+pub fn admit(name: str) -> str { "create user ${called(.SqlServer, name)} for login ${called(.SqlServer, name)}" }
+
+pub fn new_password(kind: bloodql.db.Kind, p: Person, password: str) -> str {
+    let key = p.key()
     let secret = bloodql.edits.literal(kind, .Some(password.clone()))
-    match kind { .Postgres => "alter role ${called(kind, key)} password $secret", .MySql => "alter user ${called(kind, key)} identified by $secret", _ => "alter user ${called(kind, key)} identified with sha256_hash by $secret" }
+    match kind { .Postgres => "alter role ${called(kind, key)} password $secret", .MySql => "alter user ${called(kind, key)} identified by $secret"
+        .SqlServer => { let login = p.login.clone() ?? ""; "alter ${if login == "" { "user ${called(kind, key)}" } else { "login ${called(kind, login)}" }} with password = $secret" }
+        _ => "alter user ${called(kind, key)} identified with sha256_hash by $secret" }
 }
 
-pub fn drop(kind: bloodql.db.Kind, p: Person) -> str { "drop ${if kind == .Postgres || !p.signs_in { "role" } else { "user" }} ${called(kind, p.key())}" }
+pub fn drop(kind: bloodql.db.Kind, p: Person) -> str { "drop ${if kind == .Postgres || !(p.signs_in || p.user) { "role" } else { "user" }} ${called(kind, p.key())}" }
 
 /// Lets somebody in, or keeps them out without deleting anything.
 pub fn let_in(kind: bloodql.db.Kind, key: str, on: bool) -> str {
-    match kind { .Postgres => "alter role ${called(kind, key)} ${if on { "login" } else { "nologin" }}", .MySql => "alter user ${called(kind, key)} account ${if on { "unlock" } else { "lock" }}", _ => "" }
+    match kind { .Postgres => "alter role ${called(kind, key)} ${if on { "login" } else { "nologin" }}", .MySql => "alter user ${called(kind, key)} account ${if on { "unlock" } else { "lock" }}", .SqlServer => "${if on { "grant connect to" } else { "revoke connect from" }} ${called(kind, key)}", _ => "" }
 }
 
 test "PEOPLE-02 a password is sealed before it leaves" {

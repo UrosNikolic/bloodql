@@ -45,6 +45,9 @@ pub struct Trek {
     rows: u64 = 0
     bad: u64 = 0
     failed: Vec<str> = []
+    /// Tables that stayed out because some of their rows do not fit, and what was wrong with the first one of them.
+    skipped: Vec<str> = []
+    misfit: str = ""
 }
 
 /// The tables of one schema that can be copied by themselves.
@@ -64,6 +67,12 @@ fn trip_there(t: Trip, name: str) -> bool { table_in(t.to.kind, t.has, bloodql.i
 
 fn trip_count(t: Trip) -> u64 { let n = 0u64; for one in t.on { if one { n += 1 } }; n }
 
+/// Whether it is there and has nothing yet, as right after a project was deployed. Only Convex counts exactly enough to say so.
+priv fn trip_empty(t: Trip, name: str) -> bool {
+    if !t.to.is_convex() { return false }
+    match table_in(t.to.kind, t.has, bloodql.intake.Table { schema: t.place.clone(), name: name.clone() }) { .Some(i) => t.has.objects[i].rows == .Some(0), .None => false }
+}
+
 priv fn trip_every(t: Trip) -> bool { for o in t.tables { if !trip_there(t, o.name) { return false } }; true }
 
 /// Whether some of the chosen tables are on the other side already.
@@ -75,6 +84,12 @@ fn trip_open(mut s: State, schema: str, only: str) needs { bloodql.db.Engines } 
     let tables = trip_tables(s.has, schema)
     if tables.len() == 0 { tell(mut s, "There are no tables to copy"); return }
     let .Some(to) = likely_target(s, from.id) else { tell(mut s, "Every connection is set to never change anything"); return }
+    // Tables keep their names, so one that has no other schema cannot take its own.
+    if s.connections[to].id == from.id && s.has.schemas.len() < 2 {
+        tell(mut s, "There is no other database to copy to yet")
+        if s.undone.take() is .Some(was) { let u = was; u.connects = true; s.undone = .Some(move u) }
+        return
+    }
     hang_up_trip(mut s)
     s.pop = .None
     let on: Vec<bool> = []
@@ -96,15 +111,15 @@ priv fn trip_to(mut s: State, at: u64) needs { bloodql.db.Engines } {
     t.problem = ""
     s.tickets += 1
     t.wants = s.tickets
-    let _ = bloodql.db.run(t.away, t.wants, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(t.to.kind))])
+    let _ = bloodql.db.run(t.away, t.wants, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(t.to.kind, t.to.side()))])
     s.copied_to = t.to.id.clone()
     s.trip = .Some(move t)
 }
 
-/// Tables that are there already stay out until somebody wants them.
+/// Tables that have rows there already stay out until somebody wants them.
 priv fn trip_ticks(mut t: Trip) {
     if t.chosen { return }
-    for i in 0..t.tables.len() { t.on[i] = !trip_there(t, t.tables[i].name) }
+    for i in 0..t.tables.len() { t.on[i] = !trip_there(t, t.tables[i].name) || trip_empty(t, t.tables[i].name) }
 }
 
 fn hang_up_trip(mut s: State) needs { bloodql.db.Engines } {
@@ -163,8 +178,7 @@ priv fn trip_go(mut s: State) needs { bloodql.db.Engines } {
     t.problem = if names.len() == 0 { if trip_every(t) { "Every table is there already. Tick the ones that should get the rows as well." } else { "No table is ticked." } } else if t.from.id == t.to.id && t.schema == t.place { "This is where they are already. Choose another database or schema." } else { "" }
     if t.problem == "" {
         t.home = session_for(s, t.from)
-        let r = bloodql.moving.begin(t.from.kind, t.to.kind, s.has, t.has, t.schema, t.place, names, t.all && t.from.kind == t.to.kind)
-        r.from_cloud = t.from.is_d1()
+        let r = bloodql.moving.begin(bloodql.crossing.between(t.from, t.to), s.has, t.has, t.schema, t.place, names, t.all)
         r.lasting = t.to.lasting()
         r.one_file = t.from.same_file(t.to)
         t.first = s.tickets + 1
@@ -184,7 +198,7 @@ priv fn trip_go(mut s: State) needs { bloodql.db.Engines } {
 priv fn trip_leave(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
     let .Some(old) = s.trip else { return }
     let .Some(r) = old.reading else { return }
-    let plan = bloodql.moving.plan(r, old.there, old.skip, old.all && old.from.kind == old.to.kind)
+    let plan = bloodql.moving.plan(r, old.there, old.skip, old.all)
     let wrong = ""
     for c in plan.copies { if !c.new && wrong == "" { for k in 0..r.tables.len() { if r.tables[k].name == c.source.name {
         let lacks = bloodql.intake.lacking(c.goes, r.old[k])
@@ -215,6 +229,7 @@ fn trek_next(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Clock } {
     let copies = t.plan.copies.len()
     s.jobs[i].state = .Going
     s.jobs[i].note = ""
+    while t.skipped.len() > 0 && t.at >= kinds + copies && t.at < kinds + copies + t.plan.after.len() && !t.plan.after[t.at - kinds - copies].stands(t.skipped) { t.at += 1 }
     if t.at >= kinds && t.at < kinds + copies {
         if t.reads == 0 { t.reads = session_for(s, t.from) }
         if t.writes == 0 { t.writes = session_for(s, t.to) }
@@ -257,10 +272,43 @@ fn trek_next(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Clock } {
     s.jobs[i].micros = ((std.sys.Clock.wall().ns - s.jobs[i].began) / 1000).to_u64()
     if t.plan.loose.len() > 0 { s.jobs[i].note = "${t.plan.loose[0]}${if t.plan.loose.len() > 1 { ", and ${how_many(t.plan.loose.len() - 1, "more link", "more links")} stayed behind" } else { ", so that link stayed behind" }}." }
     if t.failed.len() > 0 { s.jobs[i].note = "${how_many(t.failed.len(), "thing", "things")} could not be added. ${bloodql.grid.start(t.failed[0], 240)}" }
+    if t.skipped.len() > 0 {
+        let there = copies - t.skipped.len()
+        s.jobs[i].state = .Failed
+        s.jobs[i].note = "${skipped_words(t.skipped)} stayed out. ${bloodql.grid.start(t.misfit, 300)}${if there == 0 { "" } else { "\n${how_many(there, "table is", "tables are")} there." }}${if s.jobs[i].note == "" { "" } else { "\n${s.jobs[i].note}" }}"
+    }
     let here = match s.current { .Some(now) => now.id == t.to.id, .None => false }
     s.jobs[i].trek = .Some(move t)
     if s.jobs[i].micros > LONG_JOB { bloodql.db.Engines.told(job_title(s.jobs[i]), job_words(s.jobs[i])) }
     if here { s.map.loaded = false; list_tables(mut s) }
+}
+
+/// Such as `orders`, or `orders and 3 more tables`.
+priv fn skipped_words(names: [str]) -> str { if names.len == 1 { names[0].clone() } else { "${names[0]} and ${how_many(names.len - 1, "more table", "more tables")}" } }
+
+/// What is wrong with the first row that does not fit.
+priv fn first_misfit(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines } {
+    if done.rows == 0 { return done.failure.message.clone() }
+    let value = match bloodql.db.cell(done.handle, 0, 2) { .Some(v) => ", ${bloodql.grid.start(v, 40)}", .None => "" }
+    let column = match bloodql.db.cell(done.handle, 0, 1) { .Some(name) => if name == "" { "" } else { " has ${bloodql.grid.start(name, 40)}$value" }, .None => "" }
+    "Row ${bloodql.db.cell(done.handle, 0, 0) ?? "1"}$column. ${bloodql.db.cell(done.handle, 0, 3) ?? ""}"
+}
+
+/// The tables that stayed out go again, this time without the rows that do not fit.
+priv fn trek_rest(mut s: State, i: u64) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(old) = s.jobs[i].trek else { return }
+    let t = old.clone()
+    let copies: Vec<bloodql.crossing.Copy> = []
+    for c in t.plan.copies { if std.Vec.contains(t.skipped, c.table.name) { let one = c.clone(); one.skip = true; copies.push(move one) } }
+    let after: Vec<bloodql.moving.Step> = []
+    for one in t.plan.after { if !one.stands(t.skipped) { after.push(one.clone()) } }
+    t.plan.copies = move copies
+    t.plan.after = move after
+    t.at = t.plan.kinds.len()
+    t.skipped = []
+    t.failed = []
+    s.jobs[i].trek = .Some(move t)
+    trek_next(mut s, i)
 }
 
 /// Closes what this step used, and says why it did not work.
@@ -309,11 +357,16 @@ fn trek_came(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.
     }
     let why = if done.status == .Ok { "" } else { done.failure.message.clone() }
     if table {
-        if why != "" { trek_fails(mut s, i, why); return }
+        // Rows that are there already end it, since the tables after this one would get theirs twice.
+        if why != "" && done.failure.code != "rows" { trek_fails(mut s, i, if done.failure.code == "there" { "$why ${first_misfit(done)}" } else { why }); return }
+        if why != "" {
+            // The person said to skip such a table, and the others have nothing to do with it.
+            if t.skipped.len() == 0 { t.misfit = first_misfit(done) }
+            t.skipped.push(t.plan.copies[t.at - kinds].table.name.clone())
+        }
         s.jobs[i].reads = 0
         s.jobs[i].session = 0
-        t.rows += done.affected
-        t.bad += done.written
+        if why == "" { t.rows += done.affected; t.bad += done.written }
     } else if t.at < kinds {
         // It may be there from an earlier time.
         if why != "" && !bloodql.moving.is_there(t.plan.kinds[t.at], why) { trek_fails(mut s, i, why); return }
@@ -343,7 +396,7 @@ fn trek_does(s: State, j: Job, w: Trek, t: bloodql.theme.Theme, mut v: ui.View<M
     let here = match s.current { .Some(now) => now.id == w.to.id, .None => false }
     if j.state != .Failed && (j.state != .Done || here || place_of(s, w.to.id) is .None) { return }
     v.row("does", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 9.0, bottom: 12.0 } }) { mut v =>
-        if j.state == .Failed { card_button(mut v, t, "again", "Go on from here", .Trip(.Again(j.id))) } else { card_button(mut v, t, "open", "Open ${bloodql.grid.start(w.to.name, 24)}", .Trip(.Visit(j.id))) }
+        if j.state == .Failed && w.skipped.len() > 0 { card_button(mut v, t, "rest", "Copy it without those rows", .Trip(.Again(j.id))) } else if j.state == .Failed { card_button(mut v, t, "again", "Go on from here", .Trip(.Again(j.id))) } else { card_button(mut v, t, "open", "Open ${bloodql.grid.start(w.to.name, 24)}", .Trip(.Visit(j.id))) }
     }
 }
 
@@ -354,7 +407,11 @@ fn trip_step(mut s: State, step: TripStep, mut c: ui.Cmds<Msg>) needs { bloodql.
         .One(i) => { if i < s.has.objects.len() { let schema = s.has.objects[i].schema.clone(); let name = s.has.objects[i].name.clone(); trip_open(mut s, schema, name) } }
         .Database(i) => trip_to(mut s, i)
         .Go => trip_go(mut s)
-        .Again(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id && s.jobs[i].state == .Failed { trek_next(mut s, i); return } } }
+        .Again(id) => { for i in 0..s.jobs.len() { if s.jobs[i].id == id && s.jobs[i].state == .Failed {
+            let rest = match s.jobs[i].trek { .Some(w) => w.skipped.len() > 0, .None => false }
+            if rest { trek_rest(mut s, i) } else { trek_next(mut s, i) }
+            return
+        } } }
         .Visit(id) => {
             let at: Option<u64> = .None
             for j in s.jobs { if j.id == id { if j.trek is .Some(w) { at = place_of(s, w.to.id) } } }
@@ -384,6 +441,15 @@ fn trip_step(mut s: State, step: TripStep, mut c: ui.Cmds<Msg>) needs { bloodql.
 
 const TRIP_ROW: f32 = 32.0
 
+/// What becomes of the ids of the documents, between two deployments of Convex.
+priv fn trip_ids(b: Trip) -> str {
+    let ends = bloodql.crossing.between(b.from, b.to)
+    let new: Vec<str> = []
+    for i in 0..b.tables.len() { if b.on[i] && !ends.keeps_ids(b.tables[i].number, b.has, b.tables[i].name) { new.push(b.tables[i].name.clone()) } }
+    if new.len() == 0 { return "The documents keep their ids, and indexes belong into convex/schema.ts" }
+    "The documents of ${if new.len() == 1 { bloodql.grid.start(new[0], 24) } else { how_many(new.len(), "table", "tables") }} get new ids, so links to them lead nowhere"
+}
+
 fn trip_sheet(s: State, b: Trip, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.62)), cursor: .Some(.Default), fade_enter: true, fade_exit: true })
     let float = v.style(ui.Style { fade_enter: true, fade_exit: true, enter_dy: 8.0 })
@@ -404,7 +470,7 @@ fn trip_sheet(s: State, b: Trip, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let rows = 0u64
     for i in 0..b.tables.len() { if b.on[i] { if b.tables[i].rows is .Some(n) { rows += n } } }
     let lost = b.lost != ""
-    let alike = b.from.kind == b.to.kind
+    let alike = bloodql.crossing.between(b.from, b.to).alike()
     let busy = b.reading is .Some(_)
     let meets = false
     if b.wants == 0 { for o in b.tables { if trip_there(b, o.name) { meets = true } } }
@@ -435,7 +501,7 @@ fn trip_sheet(s: State, b: Trip, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                                     tick_box(mut v, t, o.name, if b.on[i] { 2 } else { 0 }, .Trip(.Tick(i)))
                                     line(mut v, "name", bloodql.board.fit(o.name, (inner - 340.0).to_f64(), 13.0, 1), if b.on[i] { name } else { gone })
                                     if o.rows is .Some(n) { v.text_box("rows", bloodql.data.grouped(n), fixed(110.0), .Hug, number) }
-                                    if meets { v.text_box("there", if trip_there(b, o.name) { "Already there" } else { "New" }, fixed(92.0), .Hug, number) }
+                                    if meets { v.text_box("there", if trip_empty(b, o.name) { "Empty there" } else if trip_there(b, o.name) { "Already there" } else { "New" }, fixed(92.0), .Hug, number) }
                                 }
                             }
                         }
@@ -443,13 +509,13 @@ fn trip_sheet(s: State, b: Trip, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
             if !lost { v.col("choices", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 6.0, right: 22.0, bottom: 0.0 } }) { mut v =>
-                if trip_meets(b) && b.to.kind != .ClickHouse { choice_row(mut v, t, "there", "Rows that are already there", ["Refuse", "Leave alone", "Update"], match b.there { .Refuse => 0u64, .Stay => 1, .Change => 2 }, .TripThere) }
+                if trip_meets(b) && b.to.kind != .ClickHouse && !b.to.is_convex() { choice_row(mut v, t, "there", "Rows that are already there", ["Refuse", "Leave alone", "Update"], match b.there { .Refuse => 0u64, .Stay => 1, .Change => 2 }, .TripThere) }
                 if alike { choice_row(mut v, t, "all", "Views, functions and triggers", ["Leave them out", "Take them along"], if b.all { 1 } else { 0 }, .TripAll) }
                 choice_row(mut v, t, "skip", "When a row does not fit", ["Skip the table", "Skip the row"], if b.skip { 1 } else { 0 }, .TripSkip)
             } }
             if b.problem != "" { v.col("problem", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 10.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", b.problem, .Fill, .Hug, red) } }
             v.row("foot", ui.Box { h: fixed(66.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
-                if !lost { v.text("left", if busy { "Reading the tables" } else if b.wants != 0 { "Connecting" } else if alike { "Keys, indexes and links come along" } else if b.to.kind == .ClickHouse { "ClickHouse has no links between tables" } else { "Keys, indexes and links come along, defaults do not" }, if busy { mid } else { dim }) }
+                if !lost { v.text("left", if busy { "Reading the tables" } else if b.wants != 0 { "Connecting" } else if alike { "Keys, indexes and links come along" } else if b.from.is_convex() && b.to.is_convex() { trip_ids(b) } else if b.to.is_convex() { "Every row becomes a document, and indexes belong into convex/schema.ts" } else if b.to.kind == .ClickHouse { "ClickHouse has no links between tables" } else { "Keys, indexes and links come along, defaults do not" }, if busy { mid } else { dim }) }
                 v.spacer("push", .Fill, fixed(1.0))
                 if b.to.label == .Production && !lost { v.text("where", "${bloodql.grid.start(b.to.name, 24)} is production", red); v.spacer("gap", fixed(6.0), fixed(1.0)) }
                 button(mut v, t, "cancel", "Cancel", false, .Close)
@@ -468,7 +534,7 @@ priv fn trip_lost(s: State, b: Trip, t: bloodql.theme.Theme, mut v: ui.View<Msg>
 
 test "MOVE-07 the card says how far a copy of several tables is" {
     let copies: Vec<bloodql.crossing.Copy> = []
-    for name in ["shops", "orders"] { copies.push(bloodql.crossing.Copy { from: .Postgres, source: bloodql.intake.Table { name: name.clone() }, fields: [], to: .Postgres, table: bloodql.intake.Table { name: name.clone() }, goes: [], new: true }) }
+    for name in ["shops", "orders"] { copies.push(bloodql.crossing.Copy { ends: bloodql.crossing.Ends { from: .Postgres, to: .Postgres }, source: bloodql.intake.Table { name: name.clone() }, fields: [], table: bloodql.intake.Table { name: name.clone() }, goes: [], new: true }) }
     let plan = bloodql.moving.Plan { copies }
     for i in 0..3 { plan.after.push(bloodql.moving.Step { about: "$i", sql: "" }) }
     let t = Trek { from: bloodql.connection.Connection { name: "shop" }, to: bloodql.connection.Connection { name: "reporting" }, plan }
@@ -488,4 +554,8 @@ test "MOVE-07 the card says how far a copy of several tables is" {
     j.note = "It stopped"
     assert trek_title(j, t) == "Not everything went to reporting"
     assert trek_words(j, t) == "It stopped"
+    assert skipped_words(["orders"]) == "orders" && skipped_words(["orders", "shops"]) == "orders and 1 more table" && skipped_words(["a", "b", "c"]) == "a and 2 more tables"
+    // An index and a link go without a table that stayed out, and everything else stands.
+    let link = bloodql.moving.Step { about: "the link from orders to shops", sql: "", tables: ["orders", "shops"] }
+    assert link.stands([]) && link.stands(["visits"]) && !link.stands(["shops"]) && !link.stands(["visits", "orders"])
 }

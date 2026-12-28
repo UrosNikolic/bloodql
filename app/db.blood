@@ -2,6 +2,7 @@
 namespace bloodql.db
 
 pub const D1_ENGINE: u32 = 11
+pub const CONVEX_ENGINE: u32 = 13
 
 /// The C side, in `engines/session.c`.
 extern service Engines {
@@ -102,6 +103,7 @@ extern service Engines {
     fn told(title: [u8], body: [u8]) = "bql_told"
     /// Shows a file in the program for files.
     fn reveal(path: [u8]) = "bql_reveal"
+    fn view(path: [u8]) = "bql_view"
     /// Starts or ends a timer whose files are in place. `file` is where launchd finds it.
     fn timer(on: u32, name: [u8], file: [u8]) -> u32 = "bql_timer"
     fn is_mac() -> u32 = "bql_is_mac"
@@ -135,19 +137,20 @@ extern service Engines {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Kind { Postgres, Sqlite, Keyring, MySql, ClickHouse, Timer, Webhook, Mail, Door, Mind, Renew }
+pub enum Kind { Postgres, Sqlite, Keyring, MySql, ClickHouse, Timer, Webhook, Mail, Door, Mind, Renew, SqlServer }
 
-pub fn Kind.name(k: Kind) -> str { match k { .Postgres => "PostgreSQL", .Sqlite => "SQLite", .MySql => "MySQL", .ClickHouse => "ClickHouse", _ => "" } }
+pub fn Kind.name(k: Kind) -> str { match k { .Postgres => "PostgreSQL", .Sqlite => "SQLite", .MySql => "MySQL", .ClickHouse => "ClickHouse", .SqlServer => "SQL Server", _ => "" } }
 
-pub fn Kind.number(k: Kind) -> u32 { match k { .Postgres => 0, .Sqlite => 1, .Keyring => 2, .MySql => 3, .ClickHouse => 4, .Timer => 5, .Webhook => 6, .Mail => 7, .Door => 8, .Mind => 9, .Renew => 10 } }
+pub fn Kind.number(k: Kind) -> u32 { match k { .Postgres => 0, .Sqlite => 1, .Keyring => 2, .MySql => 3, .ClickHouse => 4, .Timer => 5, .Webhook => 6, .Mail => 7, .Door => 8, .Mind => 9, .Renew => 10, .SqlServer => 12 } }
 
-/// How a batch of statements runs. `Read` is refused every write by the database itself.
+/// How a batch of statements runs. `Read` is refused every write by the database itself. SQL Server has no such transaction,
+/// so BloodQL only sends it what reads there. `Look` does the same and takes everything back at the end as well.
 /// `Whole` changes everything or nothing. `Rebuild` is the same for SQLite, where a `create table` with two
 /// values, the table and the name in the script, takes the place of that table with everything in it. `Plain` runs statements one by one, as written.
 /// `Hand` runs them in a transaction that stays open until somebody commits it or takes it back.
 /// `Hear` runs them and then waits for notifications of PostgreSQL until it is stopped.
 @derive(Copy, Eq, Show)
-pub enum Mode { Read, Whole, Plain, Rebuild, Hand, Trial, Hear }
+pub enum Mode { Read, Whole, Plain, Rebuild, Hand, Trial, Hear, Look }
 
 @derive(Copy, Eq, Show)
 pub enum Status { Ok, Error, Stopped, Lost }
@@ -177,6 +180,9 @@ pub struct Column { pub name: str, pub kind: str, pub kind_id: u32, pub table_id
     pub place: str = ""
 }
 
+/// The hint of an answer that left something out, because it would have had to wait for others who change a table.
+pub const WAITED: str = "waited"
+
 pub struct Failure { pub message: str, pub code: str, pub hint: str, pub position: u32, pub statement: u64 }
 
 /// A finished piece of work. Its rows stay on the C side until `free`.
@@ -194,9 +200,14 @@ pub struct Outcome {
     pub open: bool = false
     /// The answers of later statements follow. Its place is `failure.statement`.
     pub more: bool
+    /// How many answers of this run came before it. A statement can have several.
+    pub part: u64 = 0
     pub command: str
     /// How many bytes went to a file.
     pub written: u64 = 0
+    /// How many documents Convex sent for this answer, and whether it had to look through a table without an index.
+    pub looked: u64 = 0
+    pub sifted: bool = false
     pub handle: u64
 }
 
@@ -226,13 +237,13 @@ pub fn pack(list: [Statement]) -> Vec<u8> {
 }
 
 pub fn run(session: u64, ticket: u64, mode: Mode, max_rows: u64, list: [Statement]) -> bool needs { Engines } {
-    let flags = match mode { .Read => 1u32, .Whole => 2u32, .Plain => 0u32, .Rebuild => 6u32, .Hand => 16u32, .Trial => 32u32, .Hear => 256u32 } | own_flag(list)
+    let flags = match mode { .Read => 1u32, .Whole => 2u32, .Plain => 0u32, .Rebuild => 6u32, .Hand => 16u32, .Trial => 32u32, .Hear => 256u32, .Look => 33u32 } | own_flag(list)
     Engines.run(session, ticket, flags, max_rows, list.len.to_u32(), pack(list)) == 1
 }
 
 /// The same, with an answer for every statement. All of them carry the ticket, and all but the last say that more follow.
 pub fn run_each(session: u64, ticket: u64, mode: Mode, max_rows: u64, list: [Statement]) -> bool needs { Engines } {
-    let flags = match mode { .Read => 9u32, .Whole => 10u32, .Plain => 8u32, .Rebuild => 6u32, .Hand => 24u32, .Trial => 40u32, .Hear => 264u32 }
+    let flags = match mode { .Read => 9u32, .Whole => 10u32, .Plain => 8u32, .Rebuild => 6u32, .Hand => 24u32, .Trial => 40u32, .Hear => 264u32, .Look => 41u32 }
     Engines.run(session, ticket, flags, max_rows, list.len.to_u32(), pack(list)) == 1
 }
 
@@ -260,11 +271,13 @@ pub struct Look {
     /// The letter between the values of a CSV, and whether the names stand above them.
     pub apart: u8 = ','
     pub names: bool = true
+    /// The rows go from one Convex into another one, so every value keeps the kind it has there.
+    pub exact: bool = false
     /// What stands before the first statement of SQL.
     pub head: str = ""
 }
 
-priv fn Look.bits(l: Look) -> u32 { (if l.form == .Csv { l.apart.to_u32() } else { 0 }) + (if l.names { 0 } else { 256 }) }
+priv fn Look.bits(l: Look) -> u32 { (if l.form == .Csv { l.apart.to_u32() } else { 0 }) + (if l.names { 0 } else { 256 }) + (if l.exact { 512 } else { 0 }) }
 
 /// Runs a statement that reads and puts all its rows in a file. The answer has no rows, only how many there were.
 /// Its `command` is where the file is, and `failure.hint` says what is not quite as in the database.
@@ -310,6 +323,12 @@ pub fn cell(result: u64, row: u64, column: u64) -> Option<str> needs { Engines }
     let all = std.bytes.Bytes.zeroed(n.to_u64())
     let _ = Engines.cell(result, row, column.to_u32(), mut all.slice_mut(0, n.to_u64()))
     .Some(std.text.from_utf8_lossy(all.view_of()))
+}
+
+/// Whether there is not even a null, since a document of Convex has no such field.
+pub fn is_absent(result: u64, row: u64, column: u64) -> bool needs { Engines } {
+    let none = [0u8; 1]
+    Engines.cell(result, row, column.to_u32(), mut none) == -2
 }
 
 /// At most the first 256 bytes of a value, which is all a cell on screen can show.
@@ -374,8 +393,11 @@ pub fn take() -> Option<Outcome> needs { Engines } {
         truncated: Engines.number(h, 7) == 1
         open: Engines.number(h, 12) == 1
         more: Engines.number(h, 11) == 1
+        part: Engines.number(h, 14)
         command: text { mut out => Engines.text(h, 3, mut out) }
         written: Engines.number(h, 13)
+        looked: Engines.number(h, 15)
+        sifted: Engines.number(h, 16) == 1
         handle: h
     })
 }

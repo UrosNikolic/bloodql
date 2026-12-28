@@ -7,7 +7,11 @@ pub struct Copying {
     source: bloodql.intake.Table
     fields: Vec<bloodql.catalog.Field> = []
     rows: Option<u64> = .None
+    /// What the ids of its documents begin with, when they are in Convex.
+    number: u64 = 0
     wants_source: u64 = 0
+    /// A session of its own for the first side, where reading its columns can take a while.
+    home: u64 = 0
     /// Where they go, with what is there already.
     to: bloodql.connection.Connection
     has: bloodql.catalog.Contents = bloodql.catalog.Contents {}
@@ -25,10 +29,10 @@ fn bring_kind(s: State, b: Bring) -> bloodql.db.Kind { match b.copy { .Some(w) =
 
 /// The schema a table goes to when nobody names one.
 fn usual_schema(c: bloodql.connection.Connection, all: [str], like: str) -> str {
-    if all.len == 0 { return "" }
+    if all.len == 0 { return if c.kind == .SqlServer { "dbo" } else { "" } }
     // Tables stay in a schema of the same name, as `sales` or `audit` mean the same everywhere.
     for one in all { if one == like { return one.clone() } }
-    let wanted = if c.kind == .Postgres { "public" } else { c.database.clone() }
+    let wanted = if c.kind == .Postgres { "public" } else if c.kind == .SqlServer { "dbo" } else { c.database.clone() }
     for one in all { if one == wanted { return one.clone() } }
     all[0].clone()
 }
@@ -70,8 +74,15 @@ fn copy_open(mut s: State, i: u64) needs { bloodql.db.Engines } {
     hang_up_bring(mut s)
     s.pop = .None
     let source = bloodql.intake.Table { schema: o.schema.clone(), name: o.name.clone() }
-    let wants_source = ask(mut s, bloodql.catalog.fields_statement(from.kind, o), 5000)
-    let work = Copying { from: from.clone(), source: source.clone(), rows: o.rows, wants_source, to: s.connections[to].clone() }
+    let fields = bloodql.catalog.whole_fields_statement(from.kind, o, from.side())
+    let home = if from.is_convex() { session_for(s, from) } else { 0 }
+    let wants_source = 0u64
+    if home == 0 { wants_source = ask(mut s, fields, 5000) } else {
+        s.tickets += 1
+        wants_source = s.tickets
+        let _ = bloodql.db.run(home, wants_source, .Read, 5000, [fields.clone()])
+    }
+    let work = Copying { from: from.clone(), source: source.clone(), rows: o.rows, number: o.number, wants_source, home, to: s.connections[to].clone() }
     s.bring = .Some(Bring { path: "", to: source.name.clone(), named: true, look: .Some(bloodql.crossing.look(source.name, [], o.rows)), copy: .Some(move work) })
     copy_to(mut s, to)
 }
@@ -89,7 +100,7 @@ fn copy_to(mut s: State, at: u64) needs { bloodql.db.Engines } {
     w.session = session_for(s, w.to)
     s.tickets += 1
     w.wants_there = s.tickets
-    let _ = bloodql.db.run(w.session, w.wants_there, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(w.to.kind))])
+    let _ = bloodql.db.run(w.session, w.wants_there, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(w.to.kind, w.to.side()))])
     s.copied_to = w.to.id.clone()
     if w.fields.len() > 0 || w.wants_source != 0 { w.lost = "" }
     w.locked = false
@@ -106,11 +117,20 @@ fn copy_to(mut s: State, at: u64) needs { bloodql.db.Engines } {
 /// Whether both ends are the same database, which knows all of its own types.
 priv fn at_home(w: Copying) -> bool { w.from.id == w.to.id }
 
+/// The two ends, and whether documents of Convex keep their ids in the table of this name.
+fn ends_of(w: Copying, name: str) -> bloodql.crossing.Ends {
+    let ends = bloodql.crossing.between(w.from, w.to)
+    ends.ids = ends.keeps_ids(w.number, w.has, std.text.trim(name))
+    ends
+}
+
 /// Works out where the columns go once everything is known.
 fn copy_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
     let .Some(old) = b.copy else { return }
     let w = old.clone()
     if w.fields.len() == 0 || w.wants_there != 0 || w.lost != "" { return }
+    let ends = ends_of(w, b.to)
+    if b.look is .Some(was) { let l = was.clone(); bloodql.crossing.into_convex(mut l, ends, w.fields, []); b.look = .Some(move l) }
     // A copy beside the table it comes from needs a name of its own.
     if b.named && at_home(w) && b.to == w.source.name {
         b.to = "${w.source.name}_copy"
@@ -127,7 +147,7 @@ fn copy_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
         b.by = 0
         s.tickets += 2
         b.wants_fields = s.tickets - 1
-        let _ = bloodql.db.run(w.session, b.wants_fields, .Read, 5000, [bloodql.catalog.fields_statement(w.to.kind, w.has.objects[i])])
+        let _ = bloodql.db.run(w.session, b.wants_fields, .Read, 5000, [bloodql.catalog.fields_statement(w.to.kind, w.has.objects[i], false, w.to.side())])
         if w.to.kind != .ClickHouse {
             b.wants_unique = s.tickets
             let _ = bloodql.db.run(w.session, b.wants_unique, .Read, 1000, [bloodql.catalog.keys_statement(w.to.kind, w.has.objects[i])])
@@ -137,8 +157,8 @@ fn copy_places(mut s: State, mut b: Bring) needs { bloodql.db.Engines } {
     b.wants_fields = 0
     b.fields = []
     if was is .None && b.goes.len() > 0 { return }
-    b.goes = bloodql.crossing.new_goes(w.from.kind, w.to.kind, w.fields, at_home(w))
-    w.keys = bloodql.crossing.keys(w.from.kind, w.to.kind, w.fields)
+    b.goes = bloodql.crossing.new_goes(ends, w.fields, at_home(w))
+    w.keys = bloodql.crossing.keys(ends, w.fields)
     b.copy = .Some(move w)
 }
 
@@ -151,6 +171,7 @@ fn copy_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
     let w = was.clone()
     if done.ticket == was.wants_source {
         w.wants_source = 0
+        if w.home != 0 { bloodql.db.Engines.close(w.home); w.home = 0 }
         if done.status == .Ok {
             w.fields = bloodql.catalog.fields(done.handle, done.rows)
             let l = bloodql.crossing.look(w.source.name, w.fields, w.rows)
@@ -172,10 +193,10 @@ fn asks_password(why: str) -> bool { refused_password(why) || std.text.contains(
 
 /// The types a column can get, with the one that fits its old type first when it is not a usual one.
 fn bring_types(s: State, b: Bring, i: u64) -> Vec<str> {
-    let all = bloodql.intake.types(bring_kind(s, b))
+    let all = match b.look { .Some(l) => bloodql.intake.types_of(bring_kind(s, b), l), .None => bloodql.intake.types(bring_kind(s, b)) }
     if b.copy is .Some(w) { if i < w.fields.len() {
         let key = std.Vec.contains(w.keys, i)
-        let fits = bloodql.crossing.kind_in(w.from.kind, w.fields[i].kind, w.to.kind, key, w.fields[i].nullable, at_home(w))
+        let fits = bloodql.crossing.fits(bloodql.crossing.between(w.from, w.to), w.fields[i].kind, key, w.fields[i].nullable, at_home(w))
         if !std.Vec.contains(all, fits) { let out: Vec<str> = [move fits]; for one in all { out.push(one.clone()) }; return out }
     } }
     all
@@ -212,7 +233,7 @@ fn copy_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock } {
         // Half a key tells no rows apart.
         for k in w.keys { if !b.goes[k].on { keys = [] } }
         let copy = bloodql.crossing.Copy {
-            from: w.from.kind, source: w.source.clone(), fields: w.fields.clone(), to: w.to.kind, table: table.clone(), goes: b.goes.clone(), keys: move keys, new: b.old is .None, skip: b.skip, same: bring_same(b)
+            ends: bloodql.crossing.between(w.from, w.to), source: w.source.clone(), fields: w.fields.clone(), table: table.clone(), goes: b.goes.clone(), keys: move keys, new: b.old is .None, skip: b.skip, same: bring_same(b)
             one_file: w.from.same_file(w.to), lasting: w.to.lasting()
         }
         b.problem = start_copy(mut s, Load { look: l.clone(), table: move table, goes: b.goes.clone(), new: b.old is .None, same: move same, c: w.to.clone(), copy: .Some(move copy), from: .Some(w.from.clone()) }, b.skip)
@@ -244,7 +265,7 @@ fn start_copy(mut s: State, move w: Load, skip: bool) -> str needs { bloodql.db.
 
 /// Closes the sheet, and the session that only looked for it.
 fn hang_up_bring(mut s: State) needs { bloodql.db.Engines } {
-    if s.bring is .Some(b) { if b.counts.session != 0 { stop_count(b) }; if b.copy is .Some(w) { if w.session != 0 { bloodql.db.Engines.close(w.session) } }; if b.back is .Some(r) { if r.session != 0 { bloodql.db.Engines.close(r.session) } } }
+    if s.bring is .Some(b) { if b.counts.session != 0 { stop_count(b) }; if b.copy is .Some(w) { if w.session != 0 { bloodql.db.Engines.close(w.session) }; if w.home != 0 { bloodql.db.Engines.close(w.home) } }; if b.back is .Some(r) { if r.session != 0 { bloodql.db.Engines.close(r.session) } } }
     s.bring = .None
 }
 

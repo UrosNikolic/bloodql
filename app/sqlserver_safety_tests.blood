@@ -1,0 +1,66 @@
+/// What a statement may do to a SQL Server when it may only read, only plan, or has to stay inside of a transaction.
+namespace bloodql
+
+test "MSSQL-54 a plan never runs the statement, with values or without" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let made = sqlserver_run(s, .Whole, [
+            bloodql.db.Statement.of("drop table if exists dbo.safety_plan_test"),
+            bloodql.db.Statement.of("create table dbo.safety_plan_test (id int primary key, note nvarchar(20))"),
+            bloodql.db.Statement.of("insert into dbo.safety_plan_test values (1, N'a'), (2, N'b'), (3, N'c')"),
+        ])
+        assert "${made.failure.message}" == ""
+        bloodql.db.Engines.free(made.handle)
+        let readers = c.clone()
+        readers.access = .ReadOnly
+        let r = readers.open("")
+        defer { bloodql.db.Engines.close(r) }
+        let wrong: Vec<str> = []
+        for on in [s, r] {
+            for (sql, value) in [("delete from dbo.safety_plan_test", ""), ("delete from dbo.safety_plan_test where id = @p1", "1"), ("update dbo.safety_plan_test set note = @p1", "x"), ("insert into dbo.safety_plan_test values (@p1, N'd')", "4")] {
+                let values: Vec<Option<str>> = []
+                if value != "" { values.push(.Some(value.clone())) }
+                let plan = sqlserver_run(on, .Read, [bloodql.db.Statement { sql: "set showplan_xml on; ${sql}", values }])
+                if plan.status != .Ok { wrong.push("$sql ${plan.failure.message}") }
+                bloodql.db.Engines.free(plan.handle)
+                let rows = sqlserver_rows(on, "select concat(count(*), ' ', string_agg(concat(id, note), ' ') within group (order by id)) from dbo.safety_plan_test")
+                let left = rows[0][0].clone() ?? ""
+                if left != "3 1a 2b 3c" { wrong.push("$sql left $left") }
+            }
+        }
+        // Measuring runs the statement, so it is no way around the check. Neither is a plan that opens a file or another server.
+        for sql in ["set statistics xml on; delete from dbo.safety_plan_test", "set statistics xml on; delete from dbo.safety_plan_test where id = 1", "set showplan_xml on; select * from openrowset(bulk '/etc/passwd', single_clob) x",
+            "set showplan_xml on; select * from other.shop.dbo.people", "set showplan_xml on; exec ('delete from t') at other", "set showplan_xml on; set showplan_xml off; delete from dbo.safety_plan_test", "set showplan_xml off; delete from dbo.safety_plan_test",
+            "/* x */ set statistics xml on;; -- y\r delete from dbo.safety_plan_test"] {
+            let no = sqlserver_run(r, .Read, [bloodql.db.Statement.of(sql)])
+            if no.status != .Error || no.failure.code != "reading" { wrong.push("$sql ran as ${no.status} ${no.failure.code} ${no.failure.message}") }
+            bloodql.db.Engines.free(no.handle)
+        }
+        let rows = sqlserver_rows(s, "select concat(count(*), '') from dbo.safety_plan_test")
+        assert std.text.join(wrong, "\n") == "" && rows[0][0] == .Some("3")
+        let drop = sqlserver_run(s, .Whole, [bloodql.db.Statement.of("drop table dbo.safety_plan_test")])
+        bloodql.db.Engines.free(drop.handle)
+    } }
+}
+
+test "MSSQL-55 a procedure that is called by its name alone stays out of a transaction of BloodQL" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Random.Fixed } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        let wrong: Vec<str> = []
+        for sql in ["dbo.close_month", "[dbo].[close_month] 1", "\"close_month\"", "xp_cmdshell 'echo x'", ";;close_month", "/* a */ close_month -- b", "exec close_month", "exec ('close_month')", "commit", "select 1 commit"] {
+            let no = sqlserver_run(s, .Whole, [bloodql.db.Statement.of(sql)])
+            if no.status != .Error || !std.text.contains(no.failure.message, "one transaction") { wrong.push("$sql ran as ${no.status} ${no.failure.message}") }
+            bloodql.db.Engines.free(no.handle)
+        }
+        for sql in ["select 1", "declare @x int = 1; select @x", "again: select 1", "with a as (select 1 as b) select b from a", "if 1 = 1 select 1", "print 'x'", "begin select 1 end", ";with a as (select 1 as b) select b from a", "(select 1)"] {
+            let yes = sqlserver_run(s, .Whole, [bloodql.db.Statement.of(sql)])
+            if yes.status != .Ok { wrong.push("$sql ${yes.failure.message}") }
+            bloodql.db.Engines.free(yes.handle)
+        }
+        assert std.text.join(wrong, "\n") == ""
+    } }
+}

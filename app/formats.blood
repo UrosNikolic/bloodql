@@ -1,0 +1,452 @@
+/// How a stored value is written for a person, and how what a person types becomes the stored value again.
+/// Nothing here changes a database. What cannot be read as its format shows the way it is stored.
+namespace bloodql.formats
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Stored, Uuid, Money, Time, Size, Json, Place, Words }
+
+/// How the sixteen bytes of a UUID lie. MySQL turns its parts around with `uuid_to_bin(x, 1)`, and .NET writes the first three from their end.
+@derive(Copy, Eq, Show)
+pub enum Order { Plain, Swapped, Little }
+
+/// One format. `digits` says how many of the last digits of money are cents, and `per` how many parts a second has.
+/// The currency is a word such as EUR, or the column of the same row that says it. `words` has a word for a stored value, such as New for 1.
+@derive(Eq)
+pub struct Format { pub shape: Shape = .Stored, pub order: Order = .Plain, pub digits: u64 = 0, pub per: i64 = 1, pub currency: str = "", pub beside: str = "", pub words: Vec<(str, str)> = []
+    /// Whether it was only guessed from a name, so a value that does not look like it stays as it is.
+    pub guessed: bool = false
+}
+
+/// The bytes a database wrote as `\x01`, `0x01` or `x'01'`. PostGIS writes them without anything in front.
+pub fn bytes_of(text: str) -> Option<Vec<u8>> {
+    let n = text.len()
+    let (from, to) = if n >= 2 && text.byte(1) == 'x' && (text.byte(0) == '\\' || text.byte(0) == '0') { (2u64, n) } else if n >= 3 && (text.byte(0) == 'x' || text.byte(0) == 'X') && text.byte(1) == '\'' && text.byte(n - 1) == '\'' { (2u64, n - 1) } else { (0u64, n) }
+    if to <= from || (to - from) % 2 != 0 { return .None }
+    for i in from..to { if std.enc.hex_nibble(text.byte(i)) is .None { return .None } }
+    (try std.enc.hex_decode_vec(text[from..to])).ok()
+}
+
+/// Bytes written the way the database of `like` writes them.
+priv fn as_bytes(kind: bloodql.db.Kind, bytes: [u8]) -> str {
+    let hex = std.enc.hex_str(bytes)
+    match kind { .Postgres => "\\x$hex", .Sqlite => "x'$hex'", _ => "0x$hex" }
+}
+
+/// The place of each byte on screen within the stored ones.
+priv fn places(order: Order) -> Vec<u64> {
+    match order {
+        .Plain => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        .Swapped => [4, 5, 6, 7, 2, 3, 0, 1, 8, 9, 10, 11, 12, 13, 14, 15]
+        .Little => [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    }
+}
+
+priv fn dashed(hex: str) -> str { "${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}" }
+
+/// The 32 digits of a typed UUID, with or without its dashes and braces.
+pub fn uuid_digits(typed: str) -> Option<str> {
+    let t = std.text.lower(std.text.trim(typed))
+    if t.len() >= 2 && t.byte(0) == '{' && t.byte(t.len() - 1) == '}' { t = t[1..t.len() - 1].clone() }
+    if t.len() == 36 {
+        for i in [8u64, 13, 18, 23] { if t.byte(i) != '-' { return .None } }
+        t = std.text.replace(t, "-", "")
+    }
+    if t.len() != 32 { return .None }
+    for i in 0..32u64 { if std.enc.hex_nibble(t.byte(i)) is .None { return .None } }
+    .Some(t)
+}
+
+priv fn uuid_shown(order: Order, text: str) -> Option<str> {
+    // Text of 32 digits is a UUID without its dashes, and those are never turned around.
+    let bare = text.len() == 32 && uuid_digits(text) is .Some(_)
+    let .Some(b) = bytes_of(text) else { return .None }
+    if b.len() != 16 { return .None }
+    let out: Vec<u8> = []
+    for i in places(if bare { .Plain } else { order }) { out.push(b[i]) }
+    .Some(dashed(std.enc.hex_str(out)))
+}
+
+priv fn is_digits(t: str) -> bool { if t.len() == 0 { return false }; for i in 0..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return false } }; true }
+
+/// A whole number taken apart into its sign and its digits.
+priv fn whole(text: str) -> Option<(bool, str)> {
+    let less = std.text.starts_with(text, "-")
+    let body = if less { text[1..text.len()].clone() } else { text.clone() }
+    if is_digits(body) { .Some((less, body)) } else { .None }
+}
+
+priv fn in_threes(digits: str) -> str {
+    let out = ""
+    let n = digits.len()
+    for i in 0..n { if i > 0 && (n - i) % 3 == 0 { out.push(",") }; out.push(digits[i..i + 1]) }
+    out
+}
+
+/// Takes the commas out when they stand after every third digit, and says nothing when they stand anywhere else.
+priv fn without_commas(t: str) -> Option<str> {
+    if !std.text.contains(t, ",") { return .Some(t.clone()) }
+    let parts = std.text.split(t, ",")
+    for i in 0..parts.len() { if !is_digits(parts[i]) || parts[i].len() > 3 || (i > 0 && parts[i].len() != 3) { return .None } }
+    .Some(std.text.join(parts, ""))
+}
+
+priv fn money_shown(f: Format, text: str, currency: str) -> Option<str> {
+    let (less, digits, rest) = if whole(text) is .Some((less, body)) {
+        while body.len() <= f.digits { body = "0$body" }
+        let at = body.len() - f.digits
+        (less, body[0..at].clone(), body[at..body.len()].clone())
+    } else {
+        // A decimal column has its cents already.
+        if f.digits > 0 { return .None }
+        let at = std.text.find(text, ".") catch { _ => return .None }
+        let .Some((less, body)) = whole(text[0..at].clone()) else { return .None }
+        let cents = text[at + 1..text.len()].clone()
+        if !is_digits(cents) { return .None }
+        (less, body, cents)
+    }
+    let sign = if less { "-" } else { "" }
+    .Some("$sign${in_threes(digits)}${if rest == "" { "" } else { ".$rest" }}${if currency == "" { "" } else { " $currency" }}")
+}
+
+priv fn money_read(f: Format, typed: str, currency: str) -> str fails { Wrong } {
+    let t = std.text.trim(typed).clone()
+    if currency != "" && std.text.ends_with(std.text.lower(t), std.text.lower(currency)) { t = std.text.trim(t[0..t.len() - currency.len()]).clone() }
+    let less = std.text.starts_with(t, "-")
+    if less || std.text.starts_with(t, "+") { t = std.text.trim(t[1..t.len()]).clone() }
+    let at = std.text.find(t, ".") catch { _ => t.len() }
+    let cents = if at < t.len() { t[at + 1..t.len()].clone() } else { "" }
+    let .Some(front) = without_commas(t[0..at].clone()) else { fail Wrong { why: "Type an amount such as ${example(f)}." } }
+    if !is_digits(front) || (at < t.len() && !is_digits(cents)) { fail Wrong { why: "Type an amount such as ${example(f)}." } }
+    if f.digits == 0 { return "${if less { "-" } else { "" }}$front${if cents == "" { "" } else { ".$cents" }}" }
+    if cents.len() > f.digits { fail Wrong { why: "This amount has ${f.digits} ${if f.digits == 1 { "digit" } else { "digits" }} after the point." } }
+    while cents.len() < f.digits { cents.push("0") }
+    let all = "$front$cents"
+    let from = 0u64
+    while from + 1 < all.len() && all.byte(from) == '0' { from += 1 }
+    let digits = all[from..all.len()].clone()
+    "${if less && digits != "0" { "-" } else { "" }}$digits"
+}
+
+priv fn example(f: Format) -> str { if f.digits == 0 { "1250" } else { let zeros = ""; for _ in 1..f.digits { zeros.push("0") }; "1250.5$zeros" } }
+
+pub struct Wrong { pub why: str }
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn behind(per: i64) -> u64 { if per == 1_000 { 3 } else if per == 1_000_000 { 6 } else if per == 1_000_000_000 { 9 } else { 0 } }
+
+/// From the year 1 to 9999, in universal time.
+const FIRST_SECOND: i64 = -62_135_596_800
+const LAST_SECOND: i64 = 253_402_300_799
+
+priv fn time_shown(per: i64, text: str) -> Option<str> {
+    // A number with a point has parts of the smallest unit, and none of them gets lost.
+    let point = std.text.find(text, ".") catch { _ => text.len() }
+    let rest_of = if point < text.len() { text[point + 1..text.len()].clone() } else { "" }
+    if point < text.len() && (per == 1 || !is_digits(rest_of) || rest_of.len() > 9 || std.text.starts_with(text, "-")) { return .None }
+    let n = std.num.parse_i64(text[0..point]) catch { _ => return .None }
+    let second = std.i64.div_floor(n, per)
+    if second < FIRST_SECOND || second > LAST_SECOND { return .None }
+    let day = std.i64.div_floor(second, 86_400)
+    let (y, m, d) = bloodql.board.civil(day)
+    let rest = second - day * 86_400
+    let year = "$y"
+    while year.len() < 4 { year = "0$year" }
+    let out = "$year-${two(m)}-${two(d)} ${two(rest / 3600)}:${two(rest % 3600 / 60)}:${two(rest % 60)}"
+    let part = n - second * per
+    if part != 0 || rest_of != "" { let tail = "$part"; while tail.len() < behind(per) { tail = "0$tail" }; out.push(".$tail$rest_of") }
+    .Some(out)
+}
+
+/// Whether a column of this type has room for parts of a whole number.
+priv fn has_parts(column: str) -> bool {
+    let base = bloodql.edits.plain_name(std.text.lower(column))
+    for one in ["number", "double", "double precision", "real", "float", "float4", "float8", "float64", "numeric", "decimal"] { if base == one { return true } }
+    false
+}
+
+/// With `parts` there may be more digits than the unit has, and they come behind a point.
+priv fn time_read(per: i64, typed: str, parts: bool) -> str fails { Wrong } {
+    let hint = "Type a time such as 2026-12-31 18:30:00, or the stored number."
+    let t = std.text.trim(typed).clone()
+    if whole(t) is .Some(_) { return t }
+    if parts { let bare = if std.text.starts_with(t, "-") { t[1..t.len()].clone() } else { t.clone() }; let at = std.text.find(bare, ".") catch { _ => 0u64 }; if at > 0 && is_digits(bare[0..at]) && is_digits(bare[at + 1..bare.len()]) { return t } }
+    if std.text.ends_with(t, "Z") { t = t[0..t.len() - 1].clone() }
+    if t.len() == 10 { t.push(" 00:00:00") }
+    if t.len() == 16 { t.push(":00") }
+    if t.len() < 19 { fail Wrong { why: hint } }
+    for (i, want) in [(4u64, 45u8), (7u64, 45u8), (13u64, 58u8), (16u64, 58u8)] { if t.byte(i) != want { fail Wrong { why: hint } } }
+    if t.byte(10) != ' ' && t.byte(10) != 'T' { fail Wrong { why: hint } }
+    let n: Vec<i64> = []
+    for (from, to) in [(0u64, 4u64), (5u64, 7u64), (8u64, 10u64), (11u64, 13u64), (14u64, 16u64), (17u64, 19u64)] {
+        if !is_digits(t[from..to]) { fail Wrong { why: hint } }
+        n.push(std.num.parse_i64(t[from..to]) catch { _ => 0i64 })
+    }
+    let day = bloodql.board.days(n[0], n[1], n[2])
+    // The 31st of June would become the 1st of July.
+    if n[0] < 1 || n[1] < 1 || n[1] > 12 || bloodql.board.civil(day) != (n[0], n[1], n[2]) { fail Wrong { why: "There is no such day." } }
+    if n[3] > 23 || n[4] > 59 || n[5] > 59 { fail Wrong { why: "There is no such time of day." } }
+    let part: i64 = 0i64
+    let more = ""
+    if t.len() > 19 {
+        let tail = t[20..t.len()].clone()
+        if t.byte(19) != '.' || !is_digits(tail) { fail Wrong { why: hint } }
+        while tail.len() > behind(per) && std.text.ends_with(tail, "0") { tail = tail[0..tail.len() - 1].clone() }
+        if parts && per > 1 && second_of(n) >= 0 && tail.len() > behind(per) { more = ".${tail[behind(per)..tail.len()]}"; tail = tail[0..behind(per)].clone() }
+        if tail.len() > behind(per) { fail Wrong { why: if per == 1 { "This column keeps whole seconds." } else { "This column keeps ${behind(per)} digits after the second." } } }
+        while tail.len() < behind(per) { tail.push("0") }
+        if tail != "" { part = std.num.parse_i64(tail) catch { _ => 0i64 } }
+    }
+    let second = second_of(n)
+    // A count of nanoseconds only reaches from 1677 to 2262.
+    if second > std.i64.MAX / per - 1 || second < std.i64.MIN / per + 1 { fail Wrong { why: "This time does not fit into the column." } }
+    "${second * per + part}$more"
+}
+
+priv fn second_of(n: [i64]) -> i64 { bloodql.board.days(n[0], n[1], n[2]) * 86_400 + n[3] * 3600 + n[4] * 60 + n[5] }
+
+priv fn size_shown(text: str) -> Option<str> {
+    let .Some((less, digits)) = whole(text) else { return .None }
+    let n = (std.num.parse_u64(digits) catch { _ => return .None }).to_f64()
+    let sign = if less { "-" } else { "" }
+    if n < 1000.0 { return .Some("$sign$digits B") }
+    for name in ["KB", "MB", "GB", "TB", "PB"] {
+        n = n / 1000.0
+        if n < 999.95 || name == "PB" {
+            let tenths = (n * 10.0 + 0.5).to_u64()
+            return .Some("$sign${tenths / 10}${if tenths % 10 == 0 { "" } else { ".${tenths % 10}" }} $name")
+        }
+    }
+    .None
+}
+
+/// A value for a person, or nothing when it is not what the format is for. `currency` is the word for this row.
+pub fn Format.shown(f: Format, text: str, currency: str) -> Option<str> {
+    match f.shape {
+        .Stored | .Json => .None
+        .Uuid => uuid_shown(f.order, text)
+        .Money => money_shown(f, text, currency)
+        .Time => if f.guessed && unit_of(text[0..std.text.find(text, ".") catch { _ => text.len() }]) != .Some(f.per) { .None } else { time_shown(f.per, text) }
+        .Size => size_shown(text)
+        .Place => bloodql.geo.shown(text)
+        .Words => { for (value, word) in f.words { if value == text { return .Some(word.clone()) } }; .None }
+    }
+}
+
+/// What stands in the field when somebody edits. A size is rounded, so its number is edited and not its words.
+pub fn Format.typed(f: Format, text: str) -> str { if f.shape == .Size { text.clone() } else { f.shown(text, "") ?? text.clone() } }
+
+/// What the database gets for something typed. The stored value is written the way `kind` writes bytes.
+pub fn Format.read(f: Format, kind: bloodql.db.Kind, typed: str, currency: str, bytes: bool) -> str fails { Wrong } {
+    match f.shape {
+        .Stored | .Json => typed.clone()
+        .Uuid => {
+            let .Some(digits) = uuid_digits(typed) else { fail Wrong { why: "Type a UUID such as 0194fdc2-fa2f-7cc0-81d3-ff12045b73c8." } }
+            if !bytes { return digits }
+            let given = std.enc.hex_decode_vec(digits) catch { _ => fail Wrong { why: "This is not a UUID." } }
+            let out: Vec<u8> = given.clone()
+            let to = places(f.order)
+            for i in 0..16u64 { out[to[i]] = given[i] }
+            as_bytes(kind, out)
+        }
+        .Money => money_read(f, typed, currency)?
+        .Time => time_read(f.per, typed, false)?
+        .Size => { let t = std.text.trim(typed).clone(); if whole(t) is .None { fail Wrong { why: "Type the number of bytes." } }; t }
+        .Place => fail Wrong { why: "Shapes cannot be edited yet." }
+        .Words => {
+            let t = std.text.lower(std.text.trim(typed))
+            for (value, word) in f.words { if std.text.lower(word) == t { return value.clone() } }
+            for (value, _) in f.words { if value == typed { return value.clone() } }
+            // A number without a word yet stays a number.
+            if whole(std.text.trim(typed)) is .Some(_) { return std.text.trim(typed).clone() }
+            let out = ""
+            for i in 0..std.num.min<u64>(f.words.len(), 6) { if i > 0 { out.push(if i + 1 == f.words.len() { " and " } else { ", " }) }; out.push(f.words[i].1) }
+            fail Wrong { why: "Type one of $out${if f.words.len() > 6 { " and ${f.words.len() - 6} more" } else { "" }}." }
+        }
+    }
+}
+
+/// The same for a column of this type, which may keep more of a time than whole units.
+pub fn Format.read_for(f: Format, kind: bloodql.db.Kind, column: str, typed: str, currency: str) -> str fails { Wrong } {
+    if f.shape == .Time && has_parts(column) { return time_read(f.per, typed, true)? }
+    f.read(kind, typed, currency, bloodql.edits.is_bytes(kind, column))?
+}
+
+/// The unit that makes a number a time between 1980 and 2100, or nothing when there is none.
+pub fn unit_of(text: str) -> Option<i64> {
+    let n = std.num.parse_i64(text) catch { _ => return .None }
+    for per in [1i64, 1_000, 1_000_000, 1_000_000_000] { if n / per >= 315_532_800 && n / per < 4_102_444_800 { return .Some(per) } }
+    .None
+}
+
+/// The format as one word after another, for the file of a connection.
+pub fn Format.written(f: Format) -> str {
+    match f.shape {
+        .Stored => "stored"
+        .Uuid => match f.order { .Plain => "uuid", .Swapped => "uuid swapped", .Little => "uuid little" }
+        .Money => "money ${f.digits}${if f.beside != "" { " column ${f.beside}" } else if f.currency != "" { " ${f.currency}" } else { "" }}"
+        .Time => match f.per { 1_000 => "time ms", 1_000_000 => "time us", 1_000_000_000 => "time ns", _ => "time s" }
+        .Size => "size"
+        .Json => "json"
+        .Place => "place"
+        .Words => "words"
+    }
+}
+
+/// Reads what `written` wrote, or what a person or an agent did. Nothing for words that say nothing here.
+pub fn read(text: str) -> Option<Format> {
+    let t = std.text.trim(text)
+    let at = std.text.find(t, " ") catch { _ => t.len() }
+    let rest = std.text.trim(t[at..t.len()]).clone()
+    let f = Format {}
+    match std.text.lower(t[0..at]) {
+        "stored" => if rest != "" { return .None }
+        "size" => { if rest != "" { return .None }; f.shape = .Size }
+        "json" => { if rest != "" { return .None }; f.shape = .Json }
+        "place" => { if rest != "" { return .None }; f.shape = .Place }
+        "uuid" => {
+            f.shape = .Uuid
+            f.order = match std.text.lower(rest) { "" | "plain" => .Plain, "swapped" => .Swapped, "little" => .Little, _ => return .None }
+        }
+        "time" => {
+            f.shape = .Time
+            f.per = match std.text.lower(rest) { "" | "s" => 1, "ms" => 1_000, "us" => 1_000_000, "ns" => 1_000_000_000, _ => return .None }
+        }
+        "money" => {
+            f.shape = .Money
+            let to = std.text.find(rest, " ") catch { _ => rest.len() }
+            if to > 0 { f.digits = std.num.parse_u64(rest[0..to]) catch { _ => return .None } }
+            if f.digits > 18 { return .None }
+            let word = std.text.trim(rest[to..rest.len()]).clone()
+            if std.text.starts_with(word, "column ") { f.beside = std.text.trim(word[7..word.len()]).clone() } else {
+                if word.len() > 12 || std.text.contains(word, " ") { return .None }
+                f.currency = word
+            }
+        }
+        _ => return .None
+    }
+    .Some(f)
+}
+
+/// Whether a name says that it is about a moment, such as `createdAt`, `paid_at` or `startTime`.
+priv fn is_moment(name: str) -> bool {
+    let low = std.text.lower(name)
+    for one in ["at", "time", "date", "timestamp"] { if low == one || std.text.ends_with(low, "_$one") { return true } }
+    for one in ["At", "Time", "Date", "Timestamp"] { if std.text.ends_with(name, one) && name.len() > one.len() { return true } }
+    false
+}
+
+/// The format of a column whose type or name already says it. Everything else shows as stored until somebody chooses.
+pub fn usual(kind: bloodql.db.Kind, name: str, column: str) -> Format {
+    // Convex writes these itself, always as milliseconds.
+    if kind == .Sqlite && column == "number" && (name == "_creationTime" || name == "scheduledTime" || name == "completedTime") { return Format { shape: .Time, per: 1_000 } }
+    // Convex has no type for a time. Everybody keeps `Date.now()` as a number under such a name.
+    if kind == .Sqlite && (column == "number" || column == "int64") && is_moment(name) { return Format { shape: .Time, per: 1_000, guessed: true } }
+    let t = std.text.lower(column)
+    let base = bloodql.edits.plain_name(t)
+    let n = std.text.lower(name)
+    let named = std.text.ends_with(n, "uuid") || std.text.ends_with(n, "guid")
+    if kind == .MySql && (t == "binary(16)" || (t == "varbinary(16)" && named)) { return Format { shape: .Uuid } }
+    if kind == .SqlServer && (t == "binary(16)" || t == "varbinary(16)") && named { return Format { shape: .Uuid } }
+    if ((kind == .Postgres && t == "bytea") || (kind == .Sqlite && base == "blob")) && named { return Format { shape: .Uuid } }
+    if kind == .MySql { for one in ["geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection", "geometrycollection"] { if base == one { return Format { shape: .Place } } } }
+    if kind == .Postgres && (base == "geometry" || base == "geography") { return Format { shape: .Place } }
+    Format {}
+}
+
+// scenario: FORMAT-01
+test "FORMAT-01 a UUID in bytes is read and written in every order" {
+    let id = "0194fdc2-fa2f-7cc0-81d3-ff12045b73c8"
+    for (order, hex) in [(Order.Plain, "0194fdc2fa2f7cc081d3ff12045b73c8"), (.Swapped, "7cc0fa2f0194fdc281d3ff12045b73c8"), (.Little, "c2fd94012ffac07c81d3ff12045b73c8")] {
+        let f = Format { shape: .Uuid, order }
+        for (kind, stored) in [(bloodql.db.Kind.Postgres, "\\x$hex"), (.MySql, "0x$hex"), (.SqlServer, "0x$hex"), (.Sqlite, "x'$hex'")] {
+            assert f.shown(stored, "") == .Some(id.clone())
+            for typed in [id.clone(), std.text.upper(id), "{$id}", " $id ", std.text.replace(id, "-", "")] { assert (f.read(kind, typed, "", true) catch { e => e.why.clone() }) == stored }
+        }
+    }
+    let f = Format { shape: .Uuid, order: .Swapped }
+    assert f.shown("0194fdc2fa2f7cc081d3ff12045b73c8", "") == .Some(id.clone())
+    assert (f.read(.MySql, id, "", false) catch { e => e.why.clone() }) == "0194fdc2fa2f7cc081d3ff12045b73c8"
+    for odd in ["", "0x", "0x01", "\\x0194fdc2fa2f7cc081d3ff12045b73", "0x0194fdc2fa2f7cc081d3ff12045b73zz", "x'", "é", "0x0194fdc2fa2f7cc081d3ff12045b73c800"] { assert f.shown(odd, "") is .None }
+    for odd in ["", "abc", "0194fdc2-fa2f-7cc0-81d3-ff12045b73c", "0194fdc2+fa2f-7cc0-81d3-ff12045b73c8", "{}", "ééééééééééééééééé"] { assert (try f.read(.MySql, odd, "", true)).ok() is .None }
+}
+
+// scenario: FORMAT-02
+test "FORMAT-02 money keeps every cent both ways" {
+    let cents = Format { shape: .Money, digits: 2 }
+    for (stored, seen) in [("0", "0.00"), ("5", "0.05"), ("-5", "-0.05"), ("125000", "1,250.00"), ("-123456789012345678901234567890", "-1,234,567,890,123,456,789,012,345,678.90")] {
+        assert cents.shown(stored, "") == .Some(seen.clone()) && cents.shown(stored, "EUR") == .Some("$seen EUR")
+        assert (cents.read(.Postgres, seen, "", false) catch { e => e.why.clone() }) == stored
+        assert (cents.read(.Postgres, "$seen eur", "EUR", false) catch { e => e.why.clone() }) == stored
+    }
+    for (typed, stored) in [("12", "1200"), ("12.5", "1250"), ("+3", "300"), ("-0", "0"), ("0.00", "0")] { assert (cents.read(.MySql, typed, "", false) catch { e => e.why.clone() }) == stored }
+    // A comma for the cents would be a hundred times too much, so it is refused.
+    for odd in ["", ".", "12,50", "1,2345", "12.345", "1.250,00", "abc", "--1", "12 EUR", "1e3"] { assert (try cents.read(.MySql, odd, "", false)).ok() is .None }
+    let plain = Format { shape: .Money, currency: "USD" }
+    assert plain.shown("1234.5600", "USD") == .Some("1,234.5600 USD") && plain.shown("-7", "") == .Some("-7") && plain.shown("NaN", "") is .None
+    assert Format { shape: .Money, digits: 3 }.shown("1", "KWD") == .Some("0.001 KWD") && cents.shown("12.5", "") is .None
+}
+
+// scenario: FORMAT-03
+test "FORMAT-03 a count of seconds is a time in every unit" {
+    for (per, stored, seen) in [(1i64, "0", "1970-01-01 00:00:00"), (1, "1798720200", "2026-12-31 12:30:00"), (1, "-1", "1969-12-31 23:59:59"), (1_000, "1798720200000", "2026-12-31 12:30:00"), (1_000, "-1", "1969-12-31 23:59:59.999"), (1_000_000, "1798720200000005", "2026-12-31 12:30:00.000005"), (1_000_000_000, "1798720200123456789", "2026-12-31 12:30:00.123456789"), (1, "-62135596800", "0001-01-01 00:00:00"), (1, "253402300799", "9999-12-31 23:59:59")] {
+        let f = Format { shape: .Time, per }
+        assert f.shown(stored, "") == .Some(seen.clone())
+        assert (f.read(.Postgres, seen, "", false) catch { e => e.why.clone() }) == stored
+        assert (f.read(.Postgres, "${std.text.replace(seen, " ", "T")}Z", "", false) catch { e => e.why.clone() }) == stored
+    }
+    let f = Format { shape: .Time }
+    assert (f.read(.MySql, "2026-12-31", "", false) catch { e => e.why.clone() }) == "1798675200" && (f.read(.MySql, "77", "", false) catch { e => e.why.clone() }) == "77"
+    for odd in ["", "2026-06-31", "2026-13-01", "2026-12-31 24:00:00", "2026-12-31 12:30:00.5", "2026/12/31", "tomorrow", "0000-01-01"] { assert (try f.read(.MySql, odd, "", false)).ok() is .None }
+    assert (try Format { shape: .Time, per: 1_000_000_000 }.read(.MySql, "2500-01-01", "", false)).ok() is .None
+    for odd in ["", "x", "253402300800", "99999999999999999999"] { assert f.shown(odd, "") is .None }
+    assert unit_of("1798720200") == .Some(1) && unit_of("1798720200000") == .Some(1_000) && unit_of("1798720200000005") == .Some(1_000_000) && unit_of("1798720200123456789") == .Some(1_000_000_000) && unit_of("42") is .None
+}
+
+// scenario: FORMAT-04
+test "FORMAT-04 a size is short to read and exact to edit" {
+    let f = Format { shape: .Size }
+    for (stored, seen) in [("0", "0 B"), ("999", "999 B"), ("1000", "1 KB"), ("1536", "1.5 KB"), ("999949", "999.9 KB"), ("999950", "1 MB"), ("-2500000", "-2.5 MB"), ("18446744073709551615", "18446.7 PB")] { assert f.shown(stored, "") == .Some(seen.clone()) && f.typed(stored) == stored }
+    assert f.shown("1.5", "") is .None && (try f.read(.MySql, "1.5 KB", "", false)).ok() is .None
+}
+
+// scenario: FORMAT-05
+test "FORMAT-05 a format comes back from its file the way it was" {
+    for f in [Format {}, Format { shape: .Uuid }, Format { shape: .Uuid, order: .Swapped }, Format { shape: .Uuid, order: .Little }, Format { shape: .Money, digits: 2 }, Format { shape: .Money, digits: 2, currency: "EUR" }, Format { shape: .Money, beside: "the currency" }, Format { shape: .Time }, Format { shape: .Time, per: 1_000 }, Format { shape: .Time, per: 1_000_000 }, Format { shape: .Time, per: 1_000_000_000 }, Format { shape: .Size }, Format { shape: .Json }, Format { shape: .Place }] { assert read(f.written()) == .Some(f.clone()) }
+    for odd in ["", "uuid upside", "money x", "money 19", "money 2 two words", "time h", "size 2", "map"] { assert read(odd) is .None }
+}
+
+// scenario: FORMAT-06
+test "FORMAT-06 only a type or a name that is clear gets a format by itself" {
+    assert usual(.MySql, "id", "binary(16)") == Format { shape: .Uuid } && usual(.Postgres, "owner_uuid", "bytea") == Format { shape: .Uuid } && usual(.Sqlite, "guid", "BLOB") == Format { shape: .Uuid }
+    assert usual(.MySql, "spot", "point") == Format { shape: .Place } && usual(.Postgres, "area", "geometry(Polygon,4326)") == Format { shape: .Place }
+    for (kind, name, column) in [(bloodql.db.Kind.Postgres, "photo", "bytea"), (.Sqlite, "photo", "blob"), (.MySql, "hash", "binary(32)"), (.SqlServer, "hash", "binary(16)"), (.Postgres, "created_at", "bigint"), (.Postgres, "price", "integer"), (.Postgres, "id", "uuid")] { assert usual(kind, name, column) == Format {} }
+}
+
+// scenario: FORMAT-13
+test "FORMAT-13 a time with parts of a millisecond keeps all of them both ways" {
+    let f = Format { shape: .Time, per: 1_000 }
+    for (stored, seen) in [("1798399367556.2075", "2026-12-27 19:22:47.5562075"), ("1798399367000.5", "2026-12-27 19:22:47.0005"), ("1798399367458.6143", "2026-12-27 19:22:47.4586143")] {
+        assert f.shown(stored, "") == .Some(seen.clone())
+        assert (f.read_for(.Sqlite, "number", seen, "") catch { e => e.why.clone() }) == stored
+        assert (f.read_for(.Sqlite, "number", stored, "") catch { e => e.why.clone() }) == stored
+    }
+    // A column of whole numbers has no room for them.
+    assert (f.read_for(.Postgres, "bigint", "2026-12-27 19:22:47.5562075", "") catch { e => e.why.clone() }) == "This column keeps 3 digits after the second."
+    for odd in ["-5.5", "5.", ".5", "1.2.3", "1e+300", "NaN", "Infinity"] { assert f.shown(odd, "") is .None }
+    assert usual(.Sqlite, "_creationTime", "number").shape == .Time && usual(.Sqlite, "_creationTime", "INTEGER").shape == .Stored && usual(.Postgres, "_creationTime", "number").shape == .Stored
+}
+
+// scenario: FORMAT-14
+test "FORMAT-14 a number of Convex under the name of a moment shows as one when it looks like one" {
+    for name in ["createdAt", "updated_at", "startTime", "end_time", "dueDate", "birth_date", "at", "timestamp", "eventTimestamp"] { assert "$name ${usual(.Sqlite, name, "number").shown("1700375210047", "") ?? "stays"}" == "$name 2023-11-19 06:26:50.047" }
+    for name in ["cat", "format", "seat", "update", "flat", "runtime", "At", "total", "candidate", "atoms"] { assert "$name ${usual(.Sqlite, name, "number").shown("1700375210047", "") ?? "stays"}" == "$name stays" || name == "At" }
+    let f = usual(.Sqlite, "responseTime", "int64")
+    // Seconds, a short time in milliseconds, nothing, and no number at all.
+    for text in ["1700375210", "230", "0", "", "-5", "NaN", "soon", "1e300", "99999999999999999"] { assert "$text ${f.shown(text, "") ?? "stays"}" == "$text stays" }
+    assert f.shown("1700375210047.25", "") == .Some("2023-11-19 06:26:50.04725")
+    // It is written back as it was, and a plain number may be typed.
+    for (typed, stored) in [("2023-11-19 06:26:50.047", "1700375210047"), ("2023-11-19", "1700352000000"), ("230", "230")] { assert (f.read_for(.Sqlite, "int64", typed, "") catch { e => e.why.clone() }) == stored }
+    // Other databases have types for it.
+    assert usual(.Postgres, "createdAt", "bigint").shape == .Stored && usual(.Sqlite, "createdAt", "INTEGER").shape == .Stored && usual(.MySql, "created_at", "int64").shape == .Stored
+}

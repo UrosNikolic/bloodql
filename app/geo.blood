@@ -1,0 +1,157 @@
+/// Points, lines and areas as text. Databases keep them as well-known binary, each with something of its own in front.
+namespace bloodql.geo
+
+/// `part` is true when only the start of a value is here, and `short` once that start is used up.
+priv struct Reader { bytes: Vec<u8>, at: u64 = 0, little: bool = true, wrong: bool = false, part: bool = false, short: bool = false }
+
+priv fn Reader.byte(mut r: Reader) -> u8 { if r.at >= r.bytes.len() { r.wrong = true; r.short = true; return 0 }; r.at += 1; r.bytes[r.at - 1] }
+
+priv fn Reader.word(mut r: Reader, size: u64) -> u64 {
+    if r.at + size > r.bytes.len() { r.wrong = true; r.short = true; return 0 }
+    let out = 0u64
+    for i in 0..size { out = (out << 8) | r.bytes[if r.little { r.at + size - 1 - i } else { r.at + i }].to_u64() }
+    r.at += size
+    out
+}
+
+/// So long that nobody reads it, and a grid would only show its start.
+const MOST: u64 = 100_000
+
+priv const NAMES: [str; 8] = ["", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION"]
+
+priv fn spot(mut r: Reader, axes: u64, mut out: str) -> bool {
+    let empty = true
+    for i in 0..axes {
+        let x = std.f64.from_bits(r.word(8))
+        if x == x { empty = false }
+        if i > 0 { out.push(" ") }
+        let text = "$x"
+        out.push(if std.text.ends_with(text, ".0") { text[0..text.len() - 2].clone() } else { text })
+    }
+    empty
+}
+
+priv fn spots(mut r: Reader, axes: u64, mut out: str) {
+    let n = r.word(4)
+    // Each one takes its place, so a count that cannot be true ends here.
+    if !r.part && n * axes * 8 > r.bytes.len() - r.at { r.wrong = true; return }
+    if n == 0 { out.push("EMPTY"); return }
+    out.push("(")
+    for i in 0..n {
+        let before = out.len()
+        if i > 0 { out.push(", ") }
+        let _ = spot(mut r, axes, mut out)
+        if out.len() > MOST { r.wrong = true }
+        // Half of a place is none.
+        if r.wrong { out = out[0..before].clone(); return }
+    }
+    out.push(")")
+}
+
+/// One shape. `named` is false inside a shape of many, where the name says nothing new.
+priv fn shape(mut r: Reader, mut out: str, named: bool, deep: u64, mut system: u64) {
+    if deep > 8 { r.wrong = true; return }
+    let order = r.byte()
+    if order > 1 { r.wrong = true; return }
+    r.little = order == 1
+    let code = r.word(4)
+    let axes = 2u64
+    let tail = ""
+    // PostGIS marks more axes with high bits, and the standard with thousands.
+    let low = code & 0x0fff_ffff
+    let high = low / 1000
+    if high > 3 { r.wrong = true; return }
+    if code & 0x8000_0000 != 0 || high == 1 || high == 3 { axes += 1; tail.push("Z") }
+    if code & 0x4000_0000 != 0 || high == 2 || high == 3 { axes += 1; tail.push("M") }
+    if code & 0x2000_0000 != 0 { system = r.word(4) }
+    let kind = low % 1000
+    if r.wrong || kind == 0 || kind > 7 { r.wrong = true; return }
+    if named { out.push("${NAMES[kind]}${if tail == "" { "" } else { " $tail" }} ") }
+    if kind == 1 {
+        let one = ""
+        out.push(if spot(mut r, axes, mut one) { "EMPTY" } else { "($one)" })
+        return
+    }
+    if kind == 2 { spots(mut r, axes, mut out); return }
+    let n = r.word(4)
+    if !r.part && n > r.bytes.len() - r.at { r.wrong = true; return }
+    if n == 0 { out.push("EMPTY"); return }
+    out.push("(")
+    for i in 0..n {
+        if i > 0 { out.push(", ") }
+        if kind == 3 { spots(mut r, axes, mut out) } else { shape(mut r, mut out, kind == 7, deep + 1, mut system) }
+        if r.wrong || out.len() > MOST { r.wrong = true; return }
+    }
+    out.push(")")
+}
+
+/// A shape as well-known text, or nothing when these bytes are none.
+pub fn shown(text: str) -> Option<str> {
+    let .Some(b) = bloodql.formats.bytes_of(text) else { return .None }
+    // MySQL writes the system in four bytes of its own first. Without them this is the usual form.
+    for own in [true, false] {
+        if b.len() < (if own { 9 } else { 5 }) { continue }
+        let r = Reader { bytes: b.clone() }
+        let system = if own { r.word(4) } else { 0u64 }
+        let out = ""
+        shape(mut r, mut out, true, 0, mut system)
+        if !r.wrong && r.at == r.bytes.len() { return .Some(if system == 0 { out } else { "$out, SRID $system" }) }
+    }
+    .None
+}
+
+/// The start of a shape of which only the first bytes are here, or nothing when not even one place is.
+pub fn started(text: str) -> Option<str> {
+    let t = if std.text.ends_with(text, "'") { text[0..text.len() - 1].clone() } else { text.clone() }
+    if std.text.starts_with(t, "x'") || std.text.starts_with(t, "X'") { t = "0x${t[2..t.len()]}" }
+    if t.len() % 2 == 1 { t = t[0..t.len() - 1].clone() }
+    let .Some(b) = bloodql.formats.bytes_of(t) else { return .None }
+    for own in [true, false] {
+        if b.len() < 9 { return .None }
+        let r = Reader { bytes: b.clone(), part: true }
+        let system = if own { r.word(4) } else { 0u64 }
+        let out = ""
+        shape(mut r, mut out, true, 0, mut system)
+        if !r.short || !std.text.contains(out, "(") { continue }
+        while out.len() > 0 && (std.text.ends_with(out, " ") || std.text.ends_with(out, ",") || std.text.ends_with(out, "(")) { out = out[0..out.len() - 1].clone() }
+        if std.text.contains(out, "(") { return .Some("$out …") }
+    }
+    .None
+}
+
+// scenario: FORMAT-07
+test "FORMAT-07 the start of a long shape is enough for a cell" {
+    let whole = "0x000000000102000000e8030000000000000000f03f0000000000000040"
+    assert started(whole) == .Some("LINESTRING (1 2 …")
+    for n in 0..whole.len() + 1 { let _ = started(whole[0..n]) }
+    assert started("0x89504e470d0a1a0a0000000d49484452") is .None && started("hello") is .None && started("") is .None
+}
+
+// scenario: FORMAT-07
+test "FORMAT-07 shapes of MySQL and PostGIS are read as text" {
+    for (hex, want) in [
+        ("0x000000000101000000000000000000f03f0000000000000040", "POINT (1 2)"),
+        ("0xe61000000101000000000000000000f03f0000000000000040", "POINT (1 2), SRID 4326"),
+        ("0101000020E6100000000000000000F03F0000000000000040", "POINT (1 2), SRID 4326"),
+        ("00000000013ff00000000000004000000000000000", "POINT (1 2)"),
+        ("0101000080000000000000f03f00000000000000400000000000000840", "POINT Z (1 2 3)"),
+        ("01e9030000000000000000f03f00000000000000400000000000000840", "POINT Z (1 2 3)"),
+        ("0101000000000000000000f87f000000000000f87f", "POINT EMPTY"),
+        ("010200000002000000000000000000f03f000000000000004000000000000008400000000000001040", "LINESTRING (1 2, 3 4)"),
+        ("0104000000010000000101000000000000000000f03f0000000000000040", "MULTIPOINT ((1 2))"),
+        ("0107000000010000000101000000000000000000f03f0000000000000040", "GEOMETRYCOLLECTION (POINT (1 2))"),
+        ("010300000000000000", "POLYGON EMPTY")
+    ] { assert "$hex ${shown(hex) ?? "none"}" == "$hex $want" }
+    for odd in ["", "0x", "0x00", "0101", "0101000000", "0x0000000001010000", "010200000002000000ffff", "0102000000ffffffff", "0103000000ffffffff", "0108000000000000000000f03f0000000000000040", "0301000000000000000000f03f0000000000000040", "hello"] { assert shown(odd) is .None }
+}
+
+// scenario: FORMAT-07
+test "FORMAT-07 a shape that is cut anywhere is no shape and never a crash" {
+    let whole = "0103000000010000000400000000000000000000000000000000000000000000000000f03f0000000000000000000000000000f03f000000000000f03f00000000000000000000000000000000"
+    assert shown(whole) is .Some(_)
+    for n in 0..whole.len() { if n % 2 == 0 { assert shown(whole[0..n]) is .None } }
+    // A shape within a shape, over and over.
+    let deep = ""
+    for _ in 0..200 { deep.push("010700000001000000") }
+    assert shown(deep) is .None
+}

@@ -10,11 +10,27 @@ Search for Import from another app. BloodQL reads the connections of DBeaver, Da
 
 The Network page of a connection goes through SSH, with one or more servers on the way, a SOCKS or HTTP proxy, or a command of your own that makes the tunnel. Write several jump servers with commas between them, first the one you reach first. Your OpenSSH settings and keys work as they are, and an SSH agent that listens somewhere else, such as the one of 1Password, only needs the path of its socket. With a jump server on the way, BloodQL asks for the SSH password every time and keeps none. A SQLite file on another computer opens over SSH too, and all it needs there is Python 3.
 
+## SQL Server
+
+Choose SQL Server or paste an address such as `sqlserver://ana@db.example.com/shop`. A connection string of .NET, ODBC or Java works as it is, such as `Server=db.example.com;Database=shop;User Id=ana;Password=…`. One of several servers on a computer is written with its name, as in `db.example.com\SALES`, and BloodQL asks for its port.
+
+A user such as `ana` is a login of SQL Server, and `CORP\ana` is a Windows account. Without a user and a password it signs in with the Kerberos ticket of your computer, which `kinit` gets. For Microsoft Entra, leave the user empty and let a command give the token, such as `az account get-access-token --resource https://database.windows.net/ --query accessToken -o tsv`.
+
+The strictest choice under Certificates wants a certificate that is made out to the name of the server. For one with a certificate of its own, choose that file there.
+
+`GO` on a line of its own ends a batch, and `GO 5` runs it five times. A batch with several answers shows all of them. The lists come at once, also while somebody else has a change to a table open.
+
+Costliest statements and Running now need the right to look at the server. Without it the page shows the one statement that an administrator can run for you.
+
 ## Cloudflare D1
 
 Choose SQLite, then Cloudflare D1, and fill in the account ID, the database ID and an API token that may edit D1. Cloudflare shows both IDs on the page of the database. An address such as `d1://account/database` works too, and so does the one that the API of Cloudflare has for the database. The token is kept like any password.
 
 Tables, edits, queries, boards, the diagram, imports, copies and agents work as they do with a file. Changes that you save together all happen or none of them does. A transaction cannot stay open, so run everything from begin to commit at once. Backups, sizes and settings are in the dashboard of Cloudflare.
+
+## Convex
+
+Choose Convex and paste the Cloud URL of the deployment and its deploy key, both from its settings in the dashboard. Copy the whole address, because the region is part of it. A server of your own takes an address such as `http://127.0.0.1:3210` and its admin key. Work with Convex has the rest.
 
 ## Passwords
 

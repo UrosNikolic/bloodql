@@ -1,0 +1,412 @@
+/// What could come next where only Convex has something to say. These are the arguments of a function behind `call`, the
+/// fields inside an object, and the words that a field may hold.
+namespace bloodql.complete
+
+/// Where the caret stands among the arguments of a call.
+priv struct Slot { path: Vec<str> = [], key: bool = false, from: u64, typed: str = "", quoted: bool = false, used: Vec<str> = [] }
+
+priv struct Level { list: bool, name: str = "", value: bool = false, used: Vec<str> = [] }
+
+priv fn in_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$' || c == '-' || c == '.' || c >= 0x80 }
+
+/// Reads the arguments from their bracket up to the caret. Nothing when the caret is behind them, or in a place without a name.
+priv fn slot(text: str, start: u64, caret: u64) -> Option<Slot> {
+    let levels: Vec<Level> = []
+    let i = start
+    let (from, typed, quoted) = (caret, "", false)
+    let over = false
+    while i < caret {
+        let c = text.byte(i)
+        if c <= ' ' { i += 1; continue }
+        if over { return .None }
+        let n = levels.len()
+        if c == '{' || c == '[' { levels.push(Level { list: c == '[' }); i += 1; continue }
+        if c == '}' || c == ']' { let _ = levels.pop() catch { _ => return .None }; if levels.len() == 0 { over = true }; i += 1; continue }
+        if c == ')' { return .None }
+        if n == 0 { return .None }
+        if c == ',' { levels[n - 1].value = false; i += 1; continue }
+        if c == ':' { levels[n - 1].value = true; i += 1; continue }
+        let begin = i
+        let word = ""
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < caret && text.byte(i) != c { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            if i >= caret { from = begin; typed = text[std.num.min<u64>(begin + 1, caret)..caret].clone(); quoted = true; break }
+            word = text[begin + 1..i].clone()
+            i += 1
+        } else if in_word(c) {
+            while i < caret && in_word(text.byte(i)) { i += 1 }
+            word = text[begin..i].clone()
+            if i == caret { from = begin; typed = move word; break }
+        } else { i += 1; continue }
+        if !levels[n - 1].list && !levels[n - 1].value { levels[n - 1].name = word.clone(); levels[n - 1].used.push(move word) }
+    }
+    if over || levels.len() == 0 { return .None }
+    let out = Slot { from, typed: std.text.lower(typed), quoted }
+    let last = levels.len() - 1
+    out.key = !levels[last].list && !levels[last].value
+    out.used = levels[last].used.clone()
+    for k in 0..levels.len() { if k < last || !out.key { out.path.push(if levels[k].list { "[]" } else { levels[k].name.clone() }) } }
+    .Some(move out)
+}
+
+/// The nodes at the end of a path that starts with the name of a field or an argument.
+priv fn reached(k: bloodql.document.Known, path: [str]) -> Vec<u64> {
+    let at = [k.shape.root()]
+    for i in 1..path.len {
+        let next: Vec<u64> = []
+        for n in at { for m in k.shape.into(n, path[i]) { next.push(m) } }
+        at = move next
+    }
+    at
+}
+
+priv fn easy_key(name: str) -> str {
+    let plain = name != "" && !(name.byte(0) >= '0' && name.byte(0) <= '9')
+    for i in 0..name.len() { let c = name.byte(i); if !in_word(c) || c == '-' || c == '.' { plain = false } }
+    if plain { name.clone() } else { (std.json.Value.Str { value: name.clone() }).encode() }
+}
+
+priv fn add_key(mut found: Vec<Found>, at: Slot, name: str, about: str, optional: bool) {
+    if std.Vec.contains(at.used, name) { return }
+    add(mut found, at.typed, if optional { 1 } else { 0 }, Item { name: name.clone(), text: "${easy_key(name)}: ", about: if optional { "$about, optional" } else { about.clone() } })
+}
+
+/// The arguments of the function that fit at the caret, or the values that one of them takes.
+priv fn arguments(text: str, start: u64, caret: u64, name: str, known: [bloodql.document.Known]) -> Offer {
+    let empty = Offer { from: caret }
+    let .Some(at) = slot(text, start, caret) else { return move empty }
+    let found: Vec<Found> = []
+    if at.key && at.path.len() == 0 {
+        for k in known { if k.call && k.owner == name { add_key(mut found, at, k.name, k.shape.label(k.shape.root()), k.optional) } }
+        return sorted(move found, at.from)
+    }
+    for k in known {
+        if !k.call || k.owner != name || at.path.len() == 0 || k.name != at.path[0] { continue }
+        for n in reached(k, at.path) {
+            if at.key { for c in k.shape.fields(n) { add_key(mut found, at, c.name, k.shape.label(c.node), c.optional) }; continue }
+            for kind in k.shape.kinds(n) {
+                let node: view bloodql.document.Node = k.shape.nodes[kind]
+                let words: Vec<(str, str)> = match node.sort {
+                    .Literal => [(node.text.clone(), "")], .Truth => [("true", "yes"), ("false", "no")], .Null => [("null", "")], .Object | .Record => [("{ ", "object")], .List => [("[", "list")]
+                    .Text => [("\"\"", "string")], .Id => [("\"\"", "id of ${node.text}")], .Bytes => [("Bytes(\"", "base64")], _ => []
+                }
+                for (word, about) in words {
+                    let shown = std.text.trim(word)
+                    if at.quoted && !std.text.starts_with(word, "\"") || at.quoted && word == "\"\"" { continue }
+                    add(mut found, at.typed, 0, Item { name: if at.quoted { bloodql.document.unquoted(shown) } else { shown.clone() }, text: word.clone(), about: about.clone(), sort: .Keyword })
+                }
+            }
+        }
+    }
+    let out = sorted(move found, at.from)
+    if out.items.len() == 1 && std.text.lower(out.items[0].text) == at.typed { return move empty }
+    out
+}
+
+/// What the function wants where a value stands in the call around it, such as `:city` in `call shop:list({ city: :city })`.
+pub struct Wanted { pub label: str, pub optional: bool = false, pub words: Vec<str> = [], pub nulls: bool = false, pub texts: bool = false }
+
+pub fn wanted(text: str, at: u64, known: [bloodql.document.Known]) -> Option<Wanted> {
+    let (start, stop) = around(text, at, .Sqlite)
+    let .Some((name, open)) = name_called(text[start..stop]) else { return .None }
+    if at <= start + open { return .None }
+    let .Some(here) = slot(text, start + open + 1, at) else { return .None }
+    if here.key || here.path.len() == 0 { return .None }
+    for k in known {
+        if !k.call || k.owner != name || k.name != here.path[0] { continue }
+        let out = Wanted { label: "", optional: here.path.len() == 1 && k.optional }
+        if here.path.len() > 1 {
+            let last: view str = here.path[here.path.len() - 1]
+            for n in reached(k, here.path[0..here.path.len() - 1]) { for c in k.shape.fields(n) { if c.name == last && c.optional { out.optional = true } } }
+        }
+        for n in reached(k, here.path) {
+            if out.label == "" { out.label = k.shape.label(n) }
+            for kind in k.shape.kinds(n) { let node: view bloodql.document.Node = k.shape.nodes[kind]; match node.sort { .Literal => out.words.push(bloodql.document.unquoted(node.text)), .Truth => { out.words.push("true"); out.words.push("false") }, .Null => out.nulls = true, .Text => out.texts = true, .Any => { out.nulls = true; out.texts = true }, _ => {} } }
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// A call to start from, with a place to fill in for everything the function needs.
+pub fn call_of(name: str, known: [bloodql.document.Known]) -> str {
+    let parts: Vec<str> = []
+    for k in known {
+        if !k.call || k.owner != name || k.optional { continue }
+        let sample = bloodql.snippets.escaped(k.shape.sample(k.shape.root()))
+        let n = parts.len() + 1
+        // The caret goes between the quotes.
+        parts.push("${bloodql.snippets.escaped(easy_key(k.name))}: ${if std.text.starts_with(sample, "\"") && std.text.ends_with(sample, "\"") && sample.len() >= 2 { "\"$${$n:${sample[1..sample.len() - 1]}}\"" } else { "$${$n:$sample}" }}")
+    }
+    "${bloodql.snippets.escaped(name)}({ ${if parts.len() == 0 { "$$1" } else { std.text.join(parts, ", ") }} })$$0"
+}
+
+/// Reads backwards what stands before `end`, such as `c.address ->> 'city'`. The first part is the column, and the rest is the way into it.
+priv fn operand(sql: str, end: u64) -> Option<Vec<str>> {
+    let path: Vec<str> = []
+    let i = end
+    while true {
+        while i > 0 && sql.byte(i - 1) <= ' ' { i -= 1 }
+        if i == 0 { return .None }
+        let last = sql.byte(i - 1)
+        let word = ""
+        if last == '\'' || last == '"' {
+            let to = i - 1
+            i = to
+            while i > 0 && sql.byte(i - 1) != last { i -= 1 }
+            if i == 0 { return .None }
+            word = sql[i..to].clone()
+            i -= 1
+        } else {
+            let to = i
+            while i > 0 && in_word(sql.byte(i - 1)) && sql.byte(i - 1) != '-' && sql.byte(i - 1) != '.' { i -= 1 }
+            if i == to { return .None }
+            word = sql[i..to].clone()
+        }
+        path.push(word)
+        let k = i
+        while k > 0 && sql.byte(k - 1) <= ' ' { k -= 1 }
+        if k >= 3 && sql[k - 3..k] == "->>" { i = k - 3; continue }
+        if k >= 2 && sql[k - 2..k] == "->" { i = k - 2; continue }
+        let out: Vec<str> = []
+        for n in 0..path.len() { out.push(path[path.len() - 1 - n].clone()) }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// A literal of JavaScript as SQL has it.
+priv fn in_sql(text: str) -> str {
+    if std.text.starts_with(text, "\"") { return bloodql.edits.literal(.Sqlite, .Some(bloodql.document.unquoted(text))) }
+    if std.text.ends_with(text, "n") { text[0..text.len() - 1].clone() } else { text.clone() }
+}
+
+/// What fits in a statement for Convex and in no other. Nothing means that the usual words may be offered.
+pub fn convex(text: str, caret: u64, has: bloodql.catalog.Contents, known: [bloodql.document.Known], asked: bool) -> Option<Offer> {
+    let (start, stop) = around(text, caret, .Sqlite)
+    let sql = text[start..stop].clone()
+    let here = caret - start
+    if in_comment(sql, here, .Sqlite) { return .None }
+    let found: Vec<Found> = []
+    if calling(sql, here, .Sqlite) is .Some(at) {
+        let said = std.text.lower(sql[at..here])
+        let open = here < sql.len() && sql.byte(here) == '('
+        for o in has.objects {
+            if o.kind != "query" && o.kind != "mutation" && o.kind != "action" { continue }
+            add(mut found, said, 1, Item { name: o.name.clone(), text: if open { o.name.clone() } else { call_of(o.name, known) }, about: "${o.kind} ${o.detail}", sort: if open { .Function } else { .Snippet } })
+        }
+        return .Some(sorted(move found, caret - (here - at)))
+    }
+    if name_called(sql) is .Some((name, open)) {
+        if here > open {
+            // Behind the call can stand who asks.
+            let k = here
+            while k > open && in_word(sql.byte(k - 1)) { k -= 1 }
+            if (k < here || asked) && std.text.starts_with("as", std.text.lower(sql[k..here])) && slot(sql, open + 1, here) is .None && std.text.ends_with(std.text.trim_end(sql[0..k]), ")") {
+                return .Some(Offer { from: caret - (here - k), items: [Item { name: "as", text: "as { subject: \"$$1\" }$$0", about: "run it as a user", sort: .Snippet }] })
+            }
+            let out = arguments(sql, open + 1, here, name, known)
+            out.from += start
+            return .Some(move out)
+        }
+        return .None
+    }
+    // A quote that is still open before the caret.
+    let i = here
+    let quoted = false
+    for w in words(sql, .Sqlite) { if w.part == .Text && w.from < here && (here < w.to || (here == w.to && (w.text.len() < 2 || w.text.byte(w.text.len() - 1) != '\''))) { i = w.from; quoted = true } }
+    if !quoted { while i > 0 && in_word(sql.byte(i - 1)) { i -= 1 } }
+    let typed = std.text.lower(sql[(if quoted { std.num.min<u64>(i + 1, here) } else { i })..here])
+    let before = i
+    while before > 0 && sql.byte(before - 1) <= ' ' { before -= 1 }
+    // The closing quote goes with what is replaced.
+    let step: Option<u64> = if before >= 3 && sql[before - 3..before] == "->>" { .Some(3) } else if before >= 2 && sql[before - 2..before] == "->" { .Some(2) } else { .None }
+    let mentioned: Vec<str> = []
+    for w in words(sql, .Sqlite) { if is_name(w) || w.part == .Keyword { mentioned.push(std.text.lower(bare(w.text, .Sqlite))) } }
+    if step is .Some(n) {
+        let .Some(path) = operand(sql, before - n) else { return .None }
+        for k in known {
+            if k.call || !same(k.name, path[0]) || !std.Vec.contains(mentioned, std.text.lower(k.owner)) { continue }
+            for node in reached(k, path) { for c in k.shape.fields(node) { add(mut found, typed, 0, Item { name: c.name.clone(), text: bloodql.edits.literal(.Sqlite, .Some(c.name.clone())), about: k.shape.label(c.node) }) } }
+        }
+        return if found.len() > 0 { .Some(sorted(move found, caret - (here - i))) } else { .None }
+    }
+    // The words that a field may hold, behind a sign that asks for one.
+    let at: Option<u64> = .None
+    let nothing = false
+    if before > 0 && sql.byte(before - 1) == '=' {
+        let k = before - 1
+        if k > 0 && (sql.byte(k - 1) == '!' || sql.byte(k - 1) == '=') { k -= 1 }
+        if k == 0 || (sql.byte(k - 1) != '<' && sql.byte(k - 1) != '>') { at = .Some(k) }
+    } else if before > 1 && sql[before - 2..before] == "<>" { at = .Some(before - 2) } else {
+        let low = std.text.lower(sql[0..before])
+        if !quoted && (std.text.ends_with(low, " is") || std.text.ends_with(low, " is not")) { nothing = true }
+        if list_of(low) is .Some(k) { at = .Some(k) }
+    }
+    if nothing {
+        if typed == "" && !asked && before == here { return .None }
+        let no = std.text.ends_with(std.text.lower(sql[0..before]), "not")
+        // Inside an object only null can be asked for.
+        let inside = match operand(sql, before - (if no { 6 } else { 2 })) { .Some(path) => path.len() > 1, .None => false }
+        for (word, about) in [("null", "holds null, or is missing"), ("unset()", "is missing"), ("not null", "has a value"), ("not unset()", "is there")] {
+            if (no && std.text.starts_with(word, "not")) || (inside && std.text.contains(word, "unset")) { continue }
+            if std.text.starts_with(word, typed) { add(mut found, "", 0, Item { name: word.clone(), text: word.clone(), about: about.clone(), sort: .Keyword }) }
+        }
+        return .Some(sorted(move found, caret - (here - i)))
+    }
+    if at is .Some(end) {
+        let .Some(path) = operand(sql, end) else { return .None }
+        for k in known {
+            if k.call || !same(k.name, path[0]) || !std.Vec.contains(mentioned, std.text.lower(k.owner)) { continue }
+            for node in reached(k, path) { for one in k.shape.literals(node) {
+                let text = in_sql(one)
+                if quoted && !std.text.starts_with(text, "'") { continue }
+                add(mut found, typed, 0, Item { name: bloodql.document.unquoted(one), text, sort: .Keyword })
+            } }
+        }
+    }
+    if found.len() > 0 { .Some(sorted(move found, caret - (here - i))) } else { .None }
+}
+
+/// What SQL on Convex has beside the functions of SQLite.
+pub fn convex_helpers() -> Vec<Item> {
+    let out: Vec<Item> = []
+    for (name, text, about) in [
+        ("unset()", "unset()", "no value at all, so the field is gone"), ("int64", "int64(", "a whole number as an int64"), ("json", "json(", "exactly this value, such as json('[1, 2]')")
+        ("moment", "moment(", "milliseconds as a date and time"), ("shown", "shown(", "the value the way the rows show it")
+    ] { out.push(Item { name: name.clone(), text: text.clone(), about: about.clone(), sort: .Function }) }
+    out.push(Item { name: "match", text: "match '", about: "has these words, in a search index", sort: .Keyword })
+    out
+}
+
+/// Where the operand before `in (` ends, when the text ends within that list.
+priv fn list_of(low: str) -> Option<u64> {
+    let i = low.len()
+    if i == 0 || (low.byte(i - 1) != '(' && low.byte(i - 1) != ',') { return .None }
+    while i > 0 && low.byte(i - 1) != '(' { if low.byte(i - 1) == ')' { return .None }; i -= 1 }
+    if i == 0 { return .None }
+    let head = std.text.trim_end(low[0..i - 1])
+    if std.text.ends_with(head, " not in") { return .Some(head.len() - 7) }
+    if std.text.ends_with(head, " in") { .Some(head.len() - 3) } else { .None }
+}
+
+/// Where the name of a function begins that somebody types behind `call`. Those of Convex have signs that are no part of a word, such as admin/shop:list.
+priv fn calling(sql: str, here: u64, kind: bloodql.db.Kind) -> Option<u64> {
+    if kind != .Sqlite { return .None }
+    let i = 0u64
+    while i < here && (sql.byte(i) == ' ' || sql.byte(i) == '\n' || sql.byte(i) == '\t') { i += 1 }
+    if i + 5 > here || std.text.lower(sql[i..i + 4]) != "call" || sql.byte(i + 4) != ' ' { return .None }
+    i += 4
+    while i < here && sql.byte(i) == ' ' { i += 1 }
+    for k in i..here { let c = sql.byte(k); if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '/' || c == ':' || c == '-' || c == '.') { return .None } }
+    .Some(i)
+}
+
+/// The function that a statement calls, and where its bracket opens.
+priv fn name_called(sql: str) -> Option<(str, u64)> {
+    let i = 0u64
+    while i < sql.len() && sql.byte(i) <= ' ' { i += 1 }
+    if i + 5 > sql.len() || std.text.lower(sql[i..i + 4]) != "call" || sql.byte(i + 4) > ' ' { return .None }
+    let open = std.text.find(sql, "(") catch { _ => return .None }
+    if open < i + 5 { return .None }
+    .Some((std.text.trim(sql[i + 5..open]).clone(), open))
+}
+
+priv fn some_known() -> Vec<bloodql.document.Known> {
+    let out: Vec<bloodql.document.Known> = []
+    for (call, owner, name, type_) in [
+        (true, "shop:rename", "id", "v.id(\"customers\")"), (true, "shop:rename", "name", "v.string()"), (true, "shop:rename", "status", "v.optional(v.union(v.literal(\"new\"), v.literal(\"paid\")))")
+        (true, "shop:rename", "to", "v.optional(v.object({ street: v.string(), zip: v.optional(v.string()), kind: v.union(v.literal(\"home\"), v.literal(\"work\")) }))"), (true, "shop:rename", "tags", "v.optional(v.array(v.object({ word: v.string() })))")
+        (false, "customers", "address", "v.optional(v.object({ street: v.string(), at: v.object({ lat: v.number() }) }))"), (false, "customers", "status", "v.union(v.literal(\"new\"), v.literal(\"it's\"), v.literal(7n), v.null())"), (false, "orders", "status", "v.literal(\"sent\")")
+    ] { let shape = bloodql.document.read(type_); out.push(bloodql.document.Known { call, owner: owner.clone(), name: name.clone(), optional: shape.optional, shape }) }
+    out
+}
+
+priv fn convex_offered(marked: str) -> str {
+    let caret = std.text.find(marked, "|") catch { _ => marked.len() }
+    let text = "${marked[0..caret]}${if caret < marked.len() { marked[caret + 1..marked.len()] } else { "" }}"
+    let has = bloodql.catalog.Contents {}
+    for (kind, name) in [("query", "shop:list"), ("mutation", "shop:rename"), ("http action", "POST /hook")] { has.objects.push(bloodql.catalog.Object { name: name.clone(), kind: kind.clone(), detail: "()", form: .Other }) }
+    let .Some(o) = convex(text, caret, has, some_known(), true) else { return "usual" }
+    let out: Vec<str> = []
+    for one in o.items { out.push(one.text.clone()) }
+    "${text[o.from..caret]}/${std.text.join(out, " | ")}"
+}
+
+// scenario: COMPLETE-09
+test "COMPLETE-09 behind call come the functions of a Convex deployment" {
+    assert convex_offered("call |") == "/shop:list({ $$1 })$$0 | shop:rename({ id: \"$${1:}\", name: \"$${2:}\" })$$0"
+    assert convex_offered("CALL  Shop:l|") == "Shop:l/shop:list({ $$1 })$$0"
+    assert convex_offered("call shop:list({}) a|") == "a/as { subject: \"$$1\" }$$0" && convex_offered("call shop:list({}) as { subject: 'x' } |") == "/"
+    // One in a folder has signs in its name that are no part of a word, and a closed bracket ends it.
+    let has = bloodql.catalog.Contents {}
+    has.objects.push(bloodql.catalog.Object { name: "admin/shop:rename", kind: "mutation", form: .Other })
+    let .Some(o) = convex("call admin/s", 12, has, [], false) else { assert false; return }
+    assert o.from == 5 && o.items.len() == 1 && o.items[0].name == "admin/shop:rename"
+}
+
+// scenario: COMPLETE-10
+test "COMPLETE-10 a call of a Convex function is completed down to the last argument" {
+    let wanted: Vec<(str, str)> = [
+        ("call shop:r|", "shop:r/shop:rename({ id: \"$${1:}\", name: \"$${2:}\" })$$0")
+        ("call shop:l|", "shop:l/shop:list({ $$1 })$$0")
+        ("call shop:r|({})", "shop:r/shop:rename")
+        ("call shop:rename({ |", "/id:  | name:  | status:  | to:  | tags: ")
+        ("call shop:rename({ id: \"x\", na|", "na/name: ")
+        ("call shop:rename({ id: \"x\", status: |", "/\"new\" | \"paid\"")
+        ("call shop:rename({ id: \"x\", status: \"p|", "\"p/\"paid\"")
+        ("call shop:rename({ to: { |", "/street:  | kind:  | zip: ")
+        ("call shop:rename({ to: { street: \"a, {b\", kind: \"|", "\"/\"home\" | \"work\"")
+        ("call shop:rename({ tags: [{ word: \"a\" }, { |", "/word: ")
+        ("call shop:rename({ id: \"x\" })|", "/as { subject: \"$$1\" }$$0")
+        ("select 1; call shop:rename({ |", "/id:  | name:  | status:  | to:  | tags: ")
+    ]
+    let wrong = ""
+    for (text, want) in wanted { let got = convex_offered(text); if got != want { wrong.push("$text gave $got\n") } }
+    assert wrong == ""
+}
+
+// scenario: COMPLETE-11
+test "COMPLETE-11 fields inside an object, the words of a field and unset are offered in SQL on Convex" {
+    let wanted: Vec<(str, str)> = [
+        ("select address ->> '| from customers", "usual")
+        ("select * from customers where address ->> '|", "'/'street' | 'at'")
+        ("select * from customers c where c.address ->> 's|", "'s/'street'")
+        ("select * from customers where address -> 'at' ->> |", "/'lat'")
+        ("select * from customers where status = |", "/'new' | 'it''s' | 7")
+        ("select * from customers where status = 'n|", "'n/'new'")
+        ("select * from orders where status <> '|", "'/'sent'")
+        ("select * from customers where status in ('new', '|", "'/'new' | 'it''s'")
+        ("select * from customers where status is |", "/null | unset() | not null | not unset()")
+        ("select * from customers where status is not u|", "u/unset()")
+        ("select * from customers where address ->> 'street' is |", "/null | not null")
+        ("select * from customers where status >= |", "usual"), ("select * from customers where |", "usual"), ("select 'status = |", "usual")
+    ]
+    let wrong = ""
+    for (text, want) in wanted { let got = convex_offered(text); if got != want { wrong.push("$text gave $got\n") } }
+    assert wrong == ""
+}
+
+// scenario: COMPLETE-11
+test "COMPLETE-11 the functions that only SQL on Convex has are offered with what they do" {
+    let has = bloodql.catalog.Contents {}
+    let d = bloodql.diagram.Diagram {}
+    for (text, want) in [("update customers set points = int", "int64("), ("select mom", "moment("), ("update customers set city = uns", "unset()"), ("select * from customers where name mat", "match '"), ("select sho", "shown(")] {
+        let o = at(.Sqlite, text, text.len(), d, has, false, convex_helpers())
+        let there = false
+        for one in o.items { if one.text == want { there = one.about != "" } }
+        assert there
+    }
+}
+
+// scenario: CONVEX-09
+test "CONVEX-09 a value to fill in knows what the function wants there" {
+    let said: Vec<str> = []
+    for marked in ["call shop:rename({ id: |, name: :n })", "select 1; call shop:rename({ id: :id, status: |", "call shop:rename({ to: { street: 'a', zip: | } })", "call shop:rename({ to: { kind: | } })", "call shop:rename({ tags: [{ word: | }] })", "call shop:rename({ | })", "call shop:rename() as |", "select |", "call no:one({ id: | })"] {
+        let caret = std.text.find(marked, "|") catch { _ => 0 }
+        let w = wanted("${marked[0..caret]}${marked[caret + 1..marked.len()]}", caret, some_known())
+        said.push(match w { .Some(x) => "${x.label}${if x.optional { "?" } else { "" }} ${std.text.join(x.words, ",")}", .None => "-" })
+    }
+    assert said == ["id of customers ", "\"new\" or \"paid\"? new,paid", "string? ", "\"home\" or \"work\" home,work", "string ", "-", "-", "-", "-"]
+}

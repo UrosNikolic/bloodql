@@ -15,6 +15,9 @@ void bql_cross_drop(uint64_t id);
 int cross_write(const char *path);
 // Nothing more will be written. `why` says what went wrong, or is null when everything is there. A second call does nothing.
 void cross_wrote(const char *path, const char *why);
+// Something that the reading side should know before the first row, which takes over the text, and a copy of it for that side or null.
+void cross_tell(const char *path, char *text);
+char *cross_told(const char *path);
 // The end that is read from, which the caller closes. Where the rows are read twice, this waits until all of them are there.
 int cross_read(const char *path);
 // Whether everything came through, once the end was read. Otherwise `why` gets the reason.

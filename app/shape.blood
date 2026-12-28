@@ -55,6 +55,9 @@ fn shape_locked(s: State) -> Option<str> {
     .None
 }
 
+/// The same for its columns, indexes and rules, which not every service lets anybody change from outside.
+priv fn shape_fixed(s: State) -> Option<str> { match shape_locked(s) { .Some(why) => .Some(why.clone()), .None => lacks(s, .Shape) } }
+
 priv fn blank_change(s: State, what: bloodql.changes.What) -> bloodql.changes.Change {
     let c = bloodql.changes.Change { connection: connection_id(s), table: table_name(s), what }
     if s.table is .Some(i) { c.schema = s.has.objects[i].schema.clone() }
@@ -98,7 +101,7 @@ fn column_now(s: State, name: str) -> Now {
 
 fn draft_column(mut s: State, name: str) {
     s.note = ""
-    if shape_locked(s) is .Some(why) { s.note = why.clone(); return }
+    if shape_fixed(s) is .Some(why) { s.note = why.clone(); return }
     let now = column_now(s, name)
     if now.computed { s.note = "$name is computed, so it cannot be changed here yet."; return }
     let d = Draft { what: .Column, of: .Some(name.clone()), name: name.clone(), kind: now.kind.clone(), default: now.default.clone(), note: now.note.clone(), on: now.required }
@@ -113,7 +116,7 @@ fn draft_column(mut s: State, name: str) {
 
 fn draft_new(mut s: State, what: Draws) {
     s.note = ""
-    if shape_locked(s) is .Some(why) { s.note = why.clone(); return }
+    if shape_fixed(s) is .Some(why) { s.note = why.clone(); return }
     let d = Draft { what }
     if what == .Table { d.name = match change_of(s, .NameTable, "") { .Some(i) => s.changes[i].to.clone(), .None => table_name(s) } }
     s.shape = .Some(move d)
@@ -132,6 +135,24 @@ fn draft_index(mut s: State, columns: str) {
     d.name = index_name(s, columns)
     d.columns = columns.clone()
     s.shape = .Some(move d)
+}
+
+/// The columns in a text with commas between them. A name may have a comma of its own.
+priv fn columns_said(known: [bloodql.catalog.Fact], text: str) -> Vec<str> {
+    let parts = std.text.split(text, ",")
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < parts.len() {
+        let (name, next) = (std.text.trim(parts[i]).clone(), i + 1)
+        let longer = parts[i].clone()
+        for k in i + 1..parts.len() {
+            longer.push(",${parts[k]}")
+            for f in known { if f.section == "Columns" && f.name == std.text.trim(longer) { name = f.name.clone(); next = k + 1 } }
+        }
+        if name != "" { out.push(name.clone()) }
+        i = next
+    }
+    out
 }
 
 fn draft_type(mut s: State, part: Part, text: str) {
@@ -175,24 +196,24 @@ fn keep_draft(mut s: State) {
         let c = blank_change(s, .AddIndex)
         c.name = name.clone()
         c.on = d.on
-        for one in std.text.split(d.columns, ",") { let t = std.text.trim(one); if t != "" { c.columns.push(t.clone()) } }
+        c.columns = columns_said(s.facts, d.columns)
         s.changes.push(move c)
     } else if d.what == .Rule {
         let c = blank_change(s, .AddRule)
         let rule = if kind_of(s) == .ClickHouse { 2u64 } else { d.rule }
         c.kind = RULES[rule].clone()
         c.name = if name != "" { name.clone() } else { "${table_name(s)}_${match rule { 0 => "key", 1 => "unique", 2 => "check", _ => "link" }}" }
-        if rule == 2 { c.to = std.text.trim(d.columns).clone() } else { for one in std.text.split(d.columns, ",") { let t = std.text.trim(one); if t != "" { c.columns.push(t.clone()) } } }
+        if rule == 2 { c.to = std.text.trim(d.columns).clone() } else { c.columns = columns_said(s.facts, d.columns) }
         if rule == 3 { c.to = std.text.trim(d.target).clone() }
         s.changes.push(move c)
     } else if d.of is .Some(of) {
         let now = column_now(s, of)
         let kind = kind_of(s)
         put_change(mut s, .NameColumn, of, of, name, false, name != of, now)
-        put_change(mut s, .Kind, of, now.kind, std.text.trim(d.kind), false, std.text.trim(d.kind) != now.kind, now)
-        // The type may have changed in the same go, and ClickHouse keeps both in one place.
+        put_change(mut s, .Kind, of, now.kind, std.text.trim(d.kind), kind == .SqlServer && now.required, std.text.trim(d.kind) != now.kind, now)
+        // These engines need the type again when changing whether a column is required.
         let later = now.clone()
-        if kind == .ClickHouse { later.kind = std.text.trim(d.kind).clone() }
+        if kind == .ClickHouse || kind == .SqlServer { later.kind = std.text.trim(d.kind).clone() }
         put_change(mut s, .Required, of, if now.required { "required" } else { "may be empty" }, if d.on { "required" } else { "may be empty" }, d.on, d.on != (if kind == .ClickHouse { !bloodql.edits.nullable(d.kind) } else { now.required }), later)
         put_change(mut s, .Default, of, now.default, std.text.trim(d.default), false, std.text.trim(d.default) != now.default, now)
         put_change(mut s, .Note, of, now.note, d.note, false, d.note != now.note, now)
@@ -223,7 +244,7 @@ fn keep_draft(mut s: State) {
 /// Marks a column, index, rule or the table to be removed, or takes the mark away.
 fn mark_gone(mut s: State, what: bloodql.changes.What, name: str) {
     s.note = ""
-    if shape_locked(s) is .Some(why) { s.note = why.clone(); return }
+    if (if what == .EmptyTable || what == .DropTable { shape_locked(s) } else { shape_fixed(s) }) is .Some(why) { s.note = why.clone(); return }
     trace_from(mut s)
     if change_of(s, what, name) is .Some(i) { let _ = s.changes.remove(i) catch { _ => return }; return }
     if what == .DropColumn {
@@ -346,7 +367,7 @@ fn draft_panel(s: State, d: Draft, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
         v.row("fields", ui.Box { gap: 10.0, align: .End }) { mut v =>
             draft_field(mut v, t, "name", if d.what == .Table { "Table name" } else { "Name" }, "", d.name, if d.what == .Table { fixed(320.0) } else { .Fill }, .Name)
             if d.what == .Column {
-                draft_field(mut v, t, "type", "Type", if kind == .ClickHouse { "String" } else { "text" }, d.kind, .Fill, .Type)
+                draft_field(mut v, t, "type", "Type", if kind == .ClickHouse { "String" } else if kind == .SqlServer { "nvarchar(100)" } else { "text" }, d.kind, .Fill, .Type)
                 draft_field(mut v, t, "default", "Default", "none", d.default, .Fill, .Default)
             } else if d.what == .Index {
                 draft_field(mut v, t, "columns", "Columns, with commas between", s_first_column(s), d.columns, .Fill, .Columns)
@@ -392,4 +413,12 @@ fn pending(s: State, section: str, name: str) -> (str, bool) {
         out.push(if out == "" { words } else if std.text.starts_with(words, "New") { "new note" } else { "will${words[4..words.len()]}" })
     }
     (out, gone)
+}
+
+test "MSSQL-36 a column with a comma in its name stays one column" {
+    let known: Vec<bloodql.catalog.Fact> = []
+    for (section, name) in [("Columns", "a"), ("Columns", "d, x"), ("Columns", "d"), ("Indexes", "a, d")] { known.push(bloodql.catalog.Fact { section: section.clone(), name: name.clone(), kind: "", detail: "", value: "", note: "" }) }
+    assert columns_said(known, "a, d, x") == ["a", "d, x"]
+    assert columns_said(known, " d,a ,, new") == ["d", "a", "new"]
+    assert columns_said(known, "").len() == 0
 }

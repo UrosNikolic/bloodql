@@ -1,0 +1,250 @@
+/// How the values of each column are written on screen. The rows themselves stay the way the database has them.
+namespace bloodql
+
+/// Takes over what somebody chose for the open table.
+/// Reads the formats somebody wrote, and says what is wrong with one that was just changed.
+fn read_formats(mut s: State, say: bool) needs { bloodql.db.Engines, std.sys.Fs } {
+    let (good, bad) = bloodql.formats.load(s.folder)
+    let fresh = good != s.formats
+    if say { for (name, why) in bad { if !std.Vec.contains(s.bad_formats, (name.clone(), why.clone())) { tell(mut s, "The format $name is not used. $why") } } }
+    s.formats = move good
+    s.bad_formats = move bad
+    if fresh && s.grid.columns.len() > 0 && s.grid.compared is .None { for i in 0..s.grid.columns.len() { dress(mut s, i) } }
+}
+
+/// The name of the database for a format that is only for some of them.
+priv fn engine_name(s: State) -> str {
+    match kind_of(s) { .Postgres => "postgres", .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", _ => if s.current is .Some(c) { if c.is_convex() { "convex" } else if c.is_d1() { "d1" } else { "sqlite" } } else { "sqlite" } }
+}
+
+/// The formats of the folder that are for this connection.
+priv fn formats_here(s: State) -> Vec<bloodql.formats.Own> {
+    let out: Vec<bloodql.formats.Own> = []
+    if s.formats.len() == 0 { return out }
+    let engine = engine_name(s)
+    let name = if s.current is .Some(c) { c.name.clone() } else { "" }
+    for one in s.formats { if one.here(name, engine) { out.push(one.clone()) } }
+    out
+}
+
+/// What the words of a chosen format mean. One of somebody's own is `my` and its name.
+priv fn look_in(s: State, words: str) -> bloodql.formats.Format {
+    if std.text.starts_with(words, "my ") { for one in s.formats { if one.name == words[3..words.len()] { return one.format.clone() } }; return bloodql.formats.Format {} }
+    bloodql.formats.read(words) ?? bloodql.formats.Format {}
+}
+
+/// The format of the folder that names this column, or nothing.
+priv fn own_for(s: State, column: str) -> Option<bloodql.formats.Format> { match own_file(s, column) { .Some(one) => .Some(one.format.clone()), .None => .None } }
+
+priv fn own_file(s: State, column: str) -> Option<bloodql.formats.Own> {
+    if s.formats.len() == 0 { return .None }
+    let engine = engine_name(s)
+    let name: view str = if s.current is .Some(c) { c.name } else { "" }
+    let (schema, table) = if s.screen == .Data { match s.table { .Some(i) => if i < s.has.objects.len() { (s.has.objects[i].schema.clone(), s.has.objects[i].name.clone()) } else { ("", "") }, .None => ("", "") } } else { ("", "") }
+    for one in s.formats { if one.columns.len() > 0 && one.takes(schema, table, column) && one.here(name, engine) { return .Some(one.clone()) } }
+    .None
+}
+
+fn read_looks(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
+    s.looks = if habit_of(s) is .Some(h) { h.looks.clone() } else { [] }
+    dress_all(mut s)
+}
+
+/// Gives every column that has a format the room it needs.
+fn dress_all(mut s: State) needs { bloodql.db.Engines } { for i in 0..s.grid.columns.len() { if format_of(s, i).shape != .Stored { dress(mut s, i) } } }
+
+/// Gives a column the room its values need the way they are written now, and puts amounts and sizes on the right.
+priv fn dress(mut s: State, i: u64) needs { bloodql.db.Engines } {
+    let f = format_of(s, i)
+    let plain = f.shape == .Stored || (f.guessed && !any_shown(s, f, i, 60))
+    s.grid.right[i] = f.shape == .Money || f.shape == .Size || (plain && bloodql.grid.on_right(s.grid.columns[i].kind, s.grid.columns[i].name))
+    // A width that somebody chose stays.
+    if (i < s.grid.set.len() && s.grid.set[i]) || s.grid.rows == 0 { return }
+    let head = (s.grid.columns[i].name.len().to_f32() * 7.6) + (s.grid.columns[i].kind.len().to_f32() * 7.2) + 40.0
+    s.grid.widths[i] = std.f32.clamp(std.f32.max(head, longest_seen(s, f, i, 60).to_f32() * 7.6 + (if s.grid.right[i] { 46.0 } else { 28.0 })), 80.0, bloodql.grid.WIDEST)
+}
+
+/// Whether a guess fits at least one of the first values, or nothing speaks against it.
+priv fn any_shown(s: State, f: bloodql.formats.Format, column: u64, rows: u64) -> bool needs { bloodql.db.Engines } {
+    let any = false
+    for row in 0..std.num.min<u64>(s.grid.rows, rows) { if bloodql.db.cell_start(s.grid.handle, row, column) is .Some(text) { if f.shown(text, "") is .Some(_) { return true }; any = true } }
+    !any
+}
+
+/// How many letters the longest of the first values has on screen.
+fn longest_seen(s: State, f: bloodql.formats.Format, column: u64, rows: u64) -> u64 needs { bloodql.db.Engines } {
+    let longest = 0u64
+    for row in 0..std.num.min<u64>(s.grid.rows, rows) {
+        let text = bloodql.db.cell_start(s.grid.handle, row, column) ?? "null"
+        longest = std.num.max<u64>(longest, bloodql.grid.letters(written_as(s, f, text, .None, row) ?? text))
+    }
+    longest
+}
+
+/// What somebody chose for a column, or nothing.
+fn chosen_look(s: State, name: str) -> Option<str> {
+    if s.screen != .Data { return .None }
+    for (one, look) in s.looks { if one == name { return .Some(look.clone()) } }
+    .None
+}
+
+/// The format of a column on screen. A format of a newer version, which says nothing here, leaves the value as it is stored.
+fn format_of(s: State, column: u64) -> bloodql.formats.Format {
+    if column >= s.grid.columns.len() || s.screen == .Boards || reads_through(s, column) { return bloodql.formats.Format {} }
+    // A value a query worked out comes from no column, so it goes by the name it has in the answer.
+    let name = { let own = column_name(s, column); if own == "" { s.grid.columns[column].name.clone() } else { own } }
+    if chosen_look(s, name) is .Some(look) { return look_in(s, look) }
+    if own_for(s, name) is .Some(f) { return f.clone() }
+    match field_of(s, column) { .Some(f) => bloodql.formats.usual(kind_of(s), f.name, f.kind), .None => bloodql.formats.usual(kind_of(s), name, s.grid.columns[column].kind) }
+}
+
+/// The format of a column of the open table, also when it is not on screen.
+fn look_named(s: State, f: bloodql.catalog.Field) -> bloodql.formats.Format {
+    if chosen_look(s, f.name) is .Some(look) { return look_in(s, look) }
+    if own_for(s, f.name) is .Some(one) { return one.clone() }
+    bloodql.formats.usual(kind_of(s), f.name, f.kind)
+}
+
+/// The formats of all columns, worked out once for a whole screen of rows.
+fn formats_now(s: State) -> Vec<bloodql.formats.Format> { let out: Vec<bloodql.formats.Format> = []; for i in 0..s.grid.columns.len() { out.push(format_of(s, i)) }; out }
+
+/// The currency of a row, which is a word of the format or the value of another column.
+fn currency_at(s: State, f: bloodql.formats.Format, edit: Option<u64>, row: u64) -> str needs { bloodql.db.Engines } {
+    if f.beside == "" { return f.currency.clone() }
+    for i in 0..s.grid.columns.len() { if s.grid.columns[i].name == f.beside {
+        let word = std.text.trim(shown(s, edit, row, i, false).text ?? "").clone()
+        return if word.len() > 12 || word == HIDDEN { "" } else { word }
+    } }
+    ""
+}
+
+/// A value as its column writes it, or nothing when it shows the way it is stored.
+fn written_as(s: State, f: bloodql.formats.Format, text: str, edit: Option<u64>, row: u64) -> Option<str> needs { bloodql.db.Engines } {
+    if f.shape == .Stored { return .None }
+    if f.shown(text, currency_at(s, f, edit, row)) is .Some(out) { return .Some(out) }
+    if f.shape == .Place && text.len() > 100 { bloodql.geo.started(text) } else { .None }
+}
+
+/// Chooses how a column is written, and remembers it for this table. Nothing brings back what its type says.
+fn show_as(mut s: State, column: u64, look: str) needs { bloodql.db.Engines, std.sys.Fs } {
+    if s.screen != .Data || column >= s.grid.columns.len() { return }
+    let name = column_name(s, column)
+    let rest: Vec<(str, str)> = []
+    for (one, had) in s.looks { if one != name { rest.push((one.clone(), had.clone())) } }
+    if look != "" { rest.push((name.clone(), look.clone())) }
+    let kept = change_habit(mut s, "The format could not be remembered") { mut h => h.looks = rest.clone() }
+    if !kept { return }
+    s.looks = move rest
+    dress(mut s, column)
+}
+
+/// The unit in which a column counts time, from the first values on screen that are a time.
+fn unit_here(s: State, column: u64) -> i64 needs { bloodql.db.Engines } {
+    for row in 0..std.num.min<u64>(s.grid.rows, 200) { if bloodql.db.cell_start(s.grid.handle, row, column) is .Some(text) { if bloodql.formats.unit_of(text) is .Some(per) { return per } } }
+    1
+}
+
+/// The column of this table that says a currency, or an empty name.
+fn currency_column(s: State) -> str {
+    for i in 0..s.grid.columns.len() { let n = std.text.lower(s.grid.columns[i].name); if n == "currency" || n == "currency_code" || std.text.ends_with(n, "_currency") { return s.grid.columns[i].name.clone() } }
+    ""
+}
+
+/// Whether a format says something about the values on screen.
+priv fn fits_here(s: State, column: u64, f: bloodql.formats.Format) -> bool needs { bloodql.db.Engines } {
+    for row in 0..std.num.min<u64>(s.grid.rows, 200) { if bloodql.db.cell_start(s.grid.handle, row, column) is .Some(text) {
+        // Every small number is some second of 1970, which nobody means.
+        if f.shape == .Time && bloodql.formats.unit_of(text) is .None { continue }
+        if written_as(s, f, text, .None, row) is .Some(_) { return true }
+    } }
+    false
+}
+
+/// Every way to write a column that fits its values, with the one in use marked.
+fn look_items(s: State, column: u64) -> Vec<Item> needs { bloodql.db.Engines } {
+    let out: Vec<Item> = []
+    if column >= s.grid.columns.len() { return out }
+    let now = bloodql.formats.Format { guessed: false, ..format_of(s, column) }
+    let beside = currency_column(s)
+    let money = bloodql.formats.Format { shape: .Money, digits: 2, beside: if beside == column_name(s, column) { "" } else { beside } }
+    let time = bloodql.formats.Format { shape: .Time, per: unit_here(s, column) }
+    let marked = false
+    for one in formats_here(s) {
+        if one.format != now && !fits_here(s, column, one.format) { continue }
+        let on = one.format == now && !marked
+        marked = marked || on
+        out.push(Item { name: one.name.clone(), on, apart: false, does: [.ShowAs(column, "my ${one.name}")] })
+    }
+    let mine = out.len()
+    let all: Vec<(str, bloodql.formats.Format)> = [
+        ("UUID", bloodql.formats.Format { shape: .Uuid })
+        ("UUID, swapped by MySQL", bloodql.formats.Format { shape: .Uuid, order: .Swapped })
+        ("UUID, from .NET", bloodql.formats.Format { shape: .Uuid, order: .Little })
+        ("Money, stored in cents", money.clone())
+        ("Money, stored as it is", bloodql.formats.Format { digits: 0, ..money.clone() })
+        ("Date and time", time)
+        ("File size", bloodql.formats.Format { shape: .Size })
+        ("Shape", bloodql.formats.Format { shape: .Place })
+        ("As stored", bloodql.formats.Format {})
+    ]
+    for (name, f) in all {
+        if f.shape != .Stored && f != now && !fits_here(s, column, f) { continue }
+        out.push(Item { name: name.clone(), on: f == now && !marked, apart: f.shape == .Stored || (mine > 0 && out.len() == mine), does: [.ShowAs(column, f.written())] })
+    }
+    out.push(Item { name: "Make your own", apart: true, does: [.FormatNew(column)] })
+    out
+}
+
+/// Why a column cannot be edited, or nothing when it can. Bytes can be once they are written as a UUID.
+fn refused_here(s: State, column: u64, f: bloodql.catalog.Field) -> Option<str> {
+    if format_of(s, column).shape == .Uuid && bloodql.edits.is_bytes(kind_of(s), f.kind) { return .None }
+    refused_as(s, f)
+}
+
+/// The same without the way it is shown. Convex keeps the type with every value, so a field without one of its own is fine there.
+fn refused_as(s: State, f: bloodql.catalog.Field) -> Option<str> { if on_convex(s) { .None } else { bloodql.edits.refused(kind_of(s), f.kind) } }
+
+/// What the database gets for a text that somebody typed or pasted into a column, or why it cannot be.
+fn stored_as(s: State, column: u64, row: u64, typed: str) -> str needs { bloodql.db.Engines } fails { bloodql.formats.Wrong } {
+    let f = format_of(s, column)
+    if f.shape == .Stored || f.shape == .Json || f.shape == .Place { return typed.clone() }
+    let kind = match field_of(s, column) { .Some(one) => one.kind.clone(), .None => "" }
+    let bytes = bloodql.edits.is_bytes(kind_of(s), kind)
+    // Bytes the way the database writes them stay as they are.
+    if bytes { if bloodql.edits.bytes_literal(kind_of(s), kind, .Some(typed.clone())) is .Some(_) { return typed.clone() } }
+    f.read_for(kind_of(s), kind, typed, currency_at(s, f, edit_at(s, row), row))?
+}
+
+/// What stands in the field once somebody edits a value.
+fn typed_as(s: State, column: u64, text: str) -> str { format_of(s, column).typed(text) }
+
+/// A value for copying one or several cells. It is the one that can be typed and pasted again, so no cent and no byte is lost.
+fn seen_at(s: State, f: bloodql.formats.Format, edit: Option<u64>, row: u64, column: u64) -> str needs { bloodql.db.Engines } {
+    f.typed(shown(s, edit, row, column, true).text ?? "")
+}
+
+/// Writes a file for a format of somebody's own, with the values that are on screen to give words to, and shows where it is.
+fn new_format(mut s: State, column: u64) needs { bloodql.db.Engines, std.sys.Fs } {
+    if s.screen != .Data || column >= s.grid.columns.len() { return }
+    let name = column_name(s, column)
+    let table = match s.table { .Some(i) => s.has.objects[i].name.clone(), .None => return }
+    let called = "$table $name"
+    for bad in ["/", "\\", "\n", "\t"] { called = std.text.replace(called, bad, " ") }
+    if !bloodql.formats.good_name(called) { called = "Format" }
+    // The one that is in use already is the one to change.
+    if own_file(s, name) is .Some(one) { called = one.name.clone() }
+    let path = "${s.folder}/formats/$called.toml"
+    if !(std.sys.Fs.exists(path) catch { _ => true }) {
+        let values: Vec<str> = []
+        // What hides a value on screen hides it here too, and what a rule reads is not what is stored.
+        if !hides_name(s, name) && !reads_through(s, column) { for row in 0..std.num.min<u64>(s.grid.rows, 2000) { if bloodql.db.cell_start(s.grid.handle, row, column) is .Some(text) {
+            if text.len() > 40 || values.len() > 20 { values = []; break }
+            if text != "" && !std.Vec.contains(values, text) { values.push(text.clone()) }
+        } } }
+        bloodql.store.make_folder("${s.folder}/formats")
+        std.sys.Fs.write_atomic(path, bloodql.formats.draft("$table.$name", values)) catch { _ => { tell(mut s, "The file could not be written"); return } }
+        read_formats(mut s, true)
+    }
+    bloodql.db.Engines.reveal(path)
+    tell(mut s, "Open $called.toml and save it. The column follows at once")
+}

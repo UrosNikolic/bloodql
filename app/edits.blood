@@ -28,8 +28,10 @@ pub struct Edit {
     pub parts: Vec<Part> = []
     /// How many of the keys are worth naming to a person. Nothing means all of them.
     pub named: Option<u64> = .None
-    /// How ClickHouse changes and deletes rows of this table, and how large the table is, one on each line.
+    /// How ClickHouse changes and deletes rows of this table, and how large the table is, one on each line. For Convex it is `DOCUMENT`.
     pub store: str = ""
+    /// What a person calls the row, where its key is only a long row of letters. Nothing means by its key.
+    pub called: str = ""
 }
 
 /// Whether two rows are the same one.
@@ -85,7 +87,7 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
                         marks.push(", ")
                     }
                     names.push(bloodql.catalog.name_in(kind, p.column))
-                    marks.push(place(mut values, kind, p.new))
+                    marks.push(mark_of(mut values, kind, p.kind, p.new))
                 }
                 sql.push(" ($names) values ($marks)")
             }
@@ -94,7 +96,7 @@ pub fn Edit.statement(e: Edit, kind: bloodql.db.Kind) -> bloodql.db.Statement {
             sql.push("update ${e.path} set ")
             for i in 0..e.parts.len() {
                 if i > 0 { sql.push(", ") }
-                sql.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${place(mut values, kind, e.parts[i].new)}")
+                sql.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${mark_of(mut values, kind, e.parts[i].kind, e.parts[i].new)}")
             }
             push_where(mut sql, mut values, kind, e)
         }
@@ -204,21 +206,100 @@ pub fn place(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, value: Option<
         return "{p${values.len()}:String}"
     }
     values.push(value.clone())
+    if kind == .SqlServer { return "@p${values.len()}" }
     if kind == .Sqlite || kind == .MySql { "?${values.len()}" } else { "$$${values.len()}" }
+}
+
+/// Whether a column keeps bytes and no text.
+pub fn is_bytes(kind: bloodql.db.Kind, column: str) -> bool {
+    let base = plain_name(std.text.lower(column))
+    match kind {
+        .Postgres => base == "bytea"
+        .Sqlite => std.text.ends_with(base, "blob")
+        .MySql => std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary")
+        .SqlServer => base == "binary" || base == "varbinary"
+        _ => false
+    }
+}
+
+/// Bytes as every database takes them in the text of a statement, or nothing when this is another kind of value.
+/// Only the digits 0 to f ever get into the statement, so nothing in a value can end it.
+pub fn bytes_literal(kind: bloodql.db.Kind, column: str, value: Option<str>) -> Option<str> {
+    if !is_bytes(kind, column) { return .None }
+    let .Some(text) = value else { return .Some("null") }
+    let marked = std.text.starts_with(text, "0x") || std.text.starts_with(text, "\\x") || std.text.starts_with(text, "x'")
+    if !marked { return .None }
+    let hex = if text == "0x" || text == "\\x" || text == "x''" { "" } else { let .Some(b) = bloodql.formats.bytes_of(text) else { return .None }; std.enc.hex_str(b) }
+    // A server with old settings reads a backslash in quotes another way, so Postgres gets none.
+    .Some(match kind { .Postgres => "decode('$hex', 'hex')", .SqlServer => "0x$hex", _ => "x'$hex'" })
+}
+
+/// A value of a statement as its column needs it, beside the statement or as bytes within it.
+priv fn mark_of(mut values: Vec<Option<str>>, kind: bloodql.db.Kind, column: str, value: Option<str>) -> str {
+    if value == .Some(UNSET.clone()) { return "unset()" }
+    if value is .Some(_) { if bytes_literal(kind, column, value) is .Some(bytes) { return bytes } }
+    as_column(kind, place(mut values, kind, value), column)
+}
+
+/// The mark of a value as its column needs it. SQL Server reads the day and the month of a `datetime` in the order of the
+/// login's language, but never those of a `datetime2`.
+priv fn as_column(kind: bloodql.db.Kind, mark: str, column: str) -> str {
+    if kind == .SqlServer {
+        let base = plain_name(std.text.lower(column))
+        if base == "datetime" || base == "smalldatetime" { return "convert($base, convert(datetime2(7), $mark))" }
+        if base == "hierarchyid" { return "convert(hierarchyid, $mark)" }
+        // A shape that is not in the usual system says so in front.
+        if is_shape(base) { return "case when $mark like N'SRID=%;%' then $base::STGeomFromText(substring($mark, charindex(N';', $mark) + 1, 2147483647), convert(int, substring($mark, 6, charindex(N';', $mark) - 6))) else $base::Parse($mark) end" }
+    }
+    mark.clone()
+}
+
+/// The size of a `varchar(20)` or `char(20)` that holds this text whatever its code page is, or nothing.
+priv fn narrow(kind: bloodql.db.Kind, column: str, text: str) -> Option<str> {
+    let low = std.text.lower(column)
+    if kind != .SqlServer || !among(plain_name(low), ["char", "varchar"]) || !is_ascii(text) { return .None }
+    .Some(low)
+}
+
+pub fn is_ascii(text: str) -> bool { for i in 0..text.len() { if text.byte(i) >= 0x80 { return false } }; true }
+
+/// The mark of a key. Beside a wide text SQL Server may read every row of a narrow text column, and not its index.
+pub fn key_mark(kind: bloodql.db.Kind, mark: str, column: str, value: Option<str>) -> str {
+    if value is .Some(text) { if narrow(kind, column, text) is .Some(size) { if std.text.ends_with(size, ")") && !std.text.contains(size, "max") { return "convert($size, $mark)" } } }
+    as_column(kind, mark, column)
 }
 
 pub fn push_where(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, e: Edit) {
     for i in 0..e.keys.len() {
         sql.push(if i == 0 { " where " } else { " and " })
-        sql.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${place(mut values, kind, e.keys[i].old)}")
+        sql.push("${bloodql.catalog.name_in(kind, e.keys[i].column)} = ${bytes_literal(kind, e.keys[i].kind, e.keys[i].old) ?? key_mark(kind, place(mut values, kind, e.keys[i].old), e.keys[i].kind, e.keys[i].old.clone())}")
     }
+    if kind == .SqlServer && e.keys.len() == 0 { sql.push(" where 1 = 0") }
     for p in e.parts {
         // Compared as text, since that is how it was read, and some types cannot be compared at all.
         // `format` writes a value exactly as reading does. A cast turns `t` into `true` and trims char(n).
         let name = bloodql.catalog.name_in(kind, p.column)
+        if e.documents() { sql.push(" and shown($name) is ${if p.old == .Some(UNSET.clone()) { "unset()" } else { place(mut values, kind, p.old) }}"); continue }
+        if kind == .SqlServer && p.old is .None { sql.push(" and $name is null"); continue }
+        if bytes_literal(kind, p.kind, p.old) is .Some(bytes) { sql.push(" and $name ${match kind { .MySql => "<=>", .Sqlite => "is", .SqlServer => "=", _ => "is not distinct from" }} $bytes"); continue }
         let mark = place(mut values, kind, p.old)
-        sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
+        sql.push(if kind == .MySql { " and cast(cast($name as char) as binary) <=> cast($mark as binary)" } else if kind == .Sqlite { " and cast($name as text) is $mark" } else if kind == .SqlServer { " and ${sql_server_same(name, if is_shape(plain_name(std.text.lower(p.kind))) { mark.clone() } else { as_column(kind, mark, p.kind) }, p.kind)}" } else { " and case when $name is not null then format('%s', $name) end is not distinct from $mark" })
     }
+}
+
+priv fn is_shape(base: str) -> bool { base == "geometry" || base == "geography" }
+
+/// Compare text byte for byte. SQL Server's usual string equality can ignore case and trailing spaces.
+priv fn sql_server_same(name: str, mark: str, kind: str) -> str {
+    let base = plain_name(std.text.lower(kind))
+    if base != "" && !among(base, ["char", "nchar", "varchar", "nvarchar", "text", "ntext", "json", "xml", "vector", "geometry", "geography"]) { return "$name = $mark" }
+    // The way a shape is read.
+    let stored = if is_shape(base) { "(case when $name.STSrid = ${if base == "geometry" { "0" } else { "4326" }} then N'' else concat(N'SRID=', $name.STSrid, N';') end + $name.ToString())" } else { "convert(nvarchar(max), $name)" }
+    let sent = "convert(nvarchar(max), $mark)"
+    let same = "(datalength($stored) = datalength($sent) and convert(varbinary(max), $stored) = convert(varbinary(max), $sent))"
+    if !is_shape(base) { return same }
+    // The last digit of a coordinate depends on the .NET of the server, so another text can still be the same shape.
+    "(case when $same then 1 when convert(varbinary(max), $name) = convert(varbinary(max), ${as_column(.SqlServer, sent, base)}) then 1 else 0 end = 1)"
 }
 
 /// Asks what a row holds now, in the columns that an edit changes.
@@ -260,10 +341,10 @@ pub fn traces(all: [Edit], kind: bloodql.db.Kind, old: u64) -> bloodql.db.Statem
             // A key that changed is looked for by its new value.
             if all[n].part(k.column) is .Some(_) { continue }
             sql.push(if first { "" } else { " and " })
-            push_same(mut sql, mut values, kind, k.column, k.old)
+            push_same(mut sql, mut values, kind, k, k.old, all[n].documents())
             first = false
         }
-        for p in all[n].parts { sql.push(if first { "" } else { " and " }); push_same(mut sql, mut values, kind, p.column, p.new); first = false }
+        for p in all[n].parts { sql.push(if first { "" } else { " and " }); push_same(mut sql, mut values, kind, p, p.new, all[n].documents()); first = false }
         sql.push(close)
     }
     // The order of a union is up to the server.
@@ -273,14 +354,18 @@ pub fn traces(all: [Edit], kind: bloodql.db.Kind, old: u64) -> bloodql.db.Statem
 }
 
 /// Compares the way a value was typed as well as the way it is shown.
-priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, column: str, value: Option<str>) {
-    let name = bloodql.catalog.name_in(kind, column)
+priv fn push_same(mut sql: str, mut values: Vec<Option<str>>, kind: bloodql.db.Kind, p: Part, value: Option<str>, document: bool) {
+    let name = bloodql.catalog.name_in(kind, p.column)
+    if value == .Some(UNSET.clone()) { sql.push("shown($name) is unset()"); return }
     if value is .None { sql.push("$name is null"); return }
+    if bytes_literal(kind, p.kind, value) is .Some(bytes) { sql.push("$name = $bytes"); return }
     let mark = place(mut values, kind, value)
+    if document { sql.push("(shown($name) is $mark or $name is $mark)"); return }
     sql.push(match kind {
         .MySql => "(cast(cast($name as char) as binary) <=> cast($mark as binary) or $name <=> $mark)"
         .Sqlite => "(cast($name as text) is $mark or $name is $mark)"
         .ClickHouse => "toString($name) = $mark"
+        .SqlServer => if among(plain_name(std.text.lower(p.kind)), ["text", "ntext", "json", "xml", "vector", "geometry", "geography"]) { sql_server_same(name, mark, p.kind) } else { "$name = ${as_column(kind, mark, p.kind)}" }
         _ => "case when $name is not null then format('%s', $name) end = $mark"
     })
 }
@@ -316,6 +401,8 @@ test "ALL-05 one sure edit speaks for the others, and two that disagree say noth
     assert trace(.Remove, false, false) == .There && trace(.Change, false, false) == .Unclear
 }
 
+priv fn Edit.written(e: Edit, kind: bloodql.db.Kind, column: str, value: Option<str>) -> str { if e.documents() { document_literal(column, value) } else { literal_for(kind, column, value) } }
+
 /// The statement as a person would write it, for the review.
 pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
     let out = ""
@@ -330,7 +417,7 @@ pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
                     values.push(", ")
                 }
                 names.push(bloodql.catalog.name_in(kind, p.column))
-                values.push(literal(kind, p.new))
+                values.push(e.written(kind, p.kind, p.new))
             }
             return "insert into ${e.path} ($names)\nvalues ($values);"
         }
@@ -338,7 +425,7 @@ pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
             out.push(if kind == .ClickHouse && !e.patches() { "alter table ${e.path} update " } else { "update ${e.path} set " })
             for i in 0..e.parts.len() {
                 if i > 0 { out.push(", ") }
-                out.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${literal(kind, e.parts[i].new)}")
+                out.push("${bloodql.catalog.name_in(kind, e.parts[i].column)} = ${e.written(kind, e.parts[i].kind, e.parts[i].new)}")
             }
         }
         .Remove => out.push(if kind == .ClickHouse && !e.marks() { "alter table ${e.path} delete" } else { "delete from ${e.path}" })
@@ -347,7 +434,7 @@ pub fn Edit.sql(e: Edit, kind: bloodql.db.Kind) -> str {
         out.push(if i == 0 { "\nwhere " } else { " and " })
         // The rest of a ClickHouse row is compared too, but only its sorting key says something to a person.
         if e.named is .Some(n) { if n > 0 && i >= n { continue } }
-        out.push("${bloodql.catalog.name_in(kind, e.keys[i].column)}${if e.keys[i].old is .None { " is null" } else { " = ${literal(kind, e.keys[i].old)}" }}")
+        out.push("${bloodql.catalog.name_in(kind, e.keys[i].column)}${if e.keys[i].old is .None { " is null" } else { " = ${literal_for(kind, e.keys[i].kind, e.keys[i].old)}" }}")
     }
     out.push(";")
     out
@@ -357,12 +444,44 @@ pub fn literal(kind: bloodql.db.Kind, value: Option<str>) -> str {
     let .Some(text) = value else { return "null" }
     let safe = std.text.replace(text, "'", "''")
     // Both read a backslash as the start of something special.
-    "'${if kind == .MySql || kind == .ClickHouse { std.text.replace(safe, "\\", "\\\\") } else { safe }}'"
+    "${if kind == .SqlServer { "N" } else { "" }}'${if kind == .MySql || kind == .ClickHouse { std.text.replace(safe, "\\", "\\\\") } else { safe }}'"
 }
 
-/// How a row is called in the review, such as `id 42`.
+/// A value in the text of a statement, for a column of this type. It means the same for every login, and an index can find it.
+pub fn literal_for(kind: bloodql.db.Kind, column: str, value: Option<str>) -> str {
+    let plain = literal(kind, value)
+    let .Some(text) = value else { return plain }
+    if bytes_literal(kind, column, value) is .Some(bytes) { return bytes }
+    if narrow(kind, column, text) is .Some(_) { return plain[1..plain.len()].clone() }
+    let shape = plain_name(std.text.lower(column))
+    if kind == .SqlServer && (is_shape(shape) || shape == "hierarchyid") {
+        // A text becomes one of these on its own.
+        if !std.text.starts_with(text, "SRID=") { return plain }
+        let at = std.text.find(text, ";") catch { _ => return plain }
+        let system = text[5..at].clone()
+        if system == "" || system.len() > 9 { return plain }
+        for i in 0..system.len() { if system.byte(i) < '0' || system.byte(i) > '9' { return plain } }
+        return "$shape::STGeomFromText(${literal(kind, .Some(text[at + 1..text.len()].clone()))}, ${text[5..at]})"
+    }
+    let far = as_column(kind, plain, column)
+    // With a T between the day and the time they are read alike everywhere, and that is easier to read.
+    if far != plain && (text.len() == 19 || (text.len() == 23 && text.byte(19) == '.')) && text.byte(10) == ' ' && text.byte(4) == '-' && text.byte(13) == ':' && text.byte(16) == ':' { return literal(kind, .Some("${text[0..10]}T${text[11..text.len()]}")) }
+    far
+}
+
+/// Whether a key says nothing to a person, as made-up ids do.
+pub fn is_opaque(keys: [Part]) -> bool { keys.len == 1 && (keys[0].old ?? "").len() >= 16 }
+
+/// Columns that name a row, the best ones first.
+pub const NAMING: [str; 14] = ["name", "fullname", "displayname", "title", "label", "username", "email", "firstname", "subject", "slug", "sku", "code", "number", "reference"]
+
+/// Whether a column is this one, however its words are put together.
+pub fn is_naming(column: str, name: str) -> bool { std.text.replace(std.text.lower(column), "_", "") == name }
+
+/// How a row is called in the review, such as `id 42` or `Ana Moreau`.
 pub fn Edit.place(e: Edit) -> str {
     if e.act == .Add { return "new row" }
+    if e.called != "" { return e.called.clone() }
     let out = ""
     let most = if e.named is .Some(n) { if n > 0 { n } else { 2u64 } } else { e.keys.len() }
     for i in 0..e.keys.len() {
@@ -378,6 +497,11 @@ pub fn Edit.place(e: Edit) -> str {
 pub fn refused(kind: bloodql.db.Kind, column: str) -> Option<str> {
     let name = std.text.lower(column)
     if name == "bytea" || name == "blob" { return .Some("Binary values cannot be edited yet.") }
+    if kind == .SqlServer {
+        let base = plain_name(name)
+        if among(base, ["binary", "varbinary", "image", "timestamp", "rowversion"]) { return .Some("Binary values cannot be edited yet.") }
+        if base == "sql_variant" { return .Some("Values of this type cannot be edited yet.") }
+    }
     if kind == .MySql {
         let base = plain_name(name)
         if std.text.ends_with(base, "blob") || std.text.ends_with(base, "binary") { return .Some("Binary values cannot be edited yet.") }
@@ -421,8 +545,13 @@ priv fn digits(text: str) -> bool {
 
 /// What is wrong with a typed value, for the types where that is certain. The database checks the rest.
 pub fn wrong(kind: bloodql.db.Kind, column: str, value: str) -> Option<str> {
-    let name = if kind == .MySql { plain_name(std.text.lower(column)) } else if kind == .ClickHouse { std.text.lower(bare(column)) } else { std.text.lower(column) }
+    let name = if kind == .MySql || kind == .SqlServer { plain_name(std.text.lower(column)) } else if kind == .ClickHouse { std.text.lower(bare(column)) } else { std.text.lower(column) }
     let text = std.text.trim(value)
+    if kind == .SqlServer && text == "" {
+        // It would keep one of these without a word.
+        if among(name, ["bit", "float", "real", "money", "smallmoney"]) { return .Some("SQL Server would store 0 for an empty value. Type 0, or use null.") }
+        if among(name, ["date", "datetime", "datetime2", "smalldatetime", "datetimeoffset", "time"]) { return .Some("SQL Server would store a date in 1900, or midnight, for an empty value. Type a value, or use null.") }
+    }
     let body: view str = if std.text.starts_with(text, "-") || std.text.starts_with(text, "+") { text[1..text.len()] } else { text }
     if among(name, ["integer", "bigint", "smallint", "int", "int2", "int4", "int8", "tinyint", "mediumint", "int16", "int32", "int64", "int128", "int256", "uint8", "uint16", "uint32", "uint64", "uint128", "uint256"]) {
         if digits(body) { return .None }
@@ -479,4 +608,17 @@ test "ROWS-03 values a column cannot hold are refused at once" {
     assert refused(.Postgres, "bytea") is .Some(_)
     assert refused(.Sqlite, "") is .Some(_)
     assert refused(.Sqlite, "text") is .None
+}
+
+test "EDIT-19 a row is called by its name where the key says nothing" {
+    let long: Vec<Part> = [Part { column: "_id", old: .Some("jd76jnmyx7t9f0h8wht11sd78n8mwd40") }]
+    assert is_opaque(long) && !is_opaque(key("42")) && !is_opaque([])
+    assert is_naming("fullName", "fullname") && is_naming("Full_Name", "fullname") && !is_naming("nameless", "name")
+    let e = Edit { connection: "c", path: "t", table: "people", act: .Change, keys: move long }
+    assert e.place() == "_id jd76jnmyx7t9f0h8wht11sd78n8mwd40"
+    e.called = "Ana Moreau"
+    assert e.place() == "Ana Moreau"
+    // The name is only for people. The row is still found by its key.
+    e.act = .Remove
+    assert e.statement(.Sqlite).values[0] == .Some("jd76jnmyx7t9f0h8wht11sd78n8mwd40")
 }

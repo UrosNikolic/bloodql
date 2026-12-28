@@ -17,6 +17,7 @@ typedef struct {
     int in, out;
     bool twice, wrote, done;
     char why[500];
+    char *told;
 } Cross;
 
 static Cross all[MOST];
@@ -38,6 +39,7 @@ static void leave(Cross *c) {
     if (!c->wrote || !c->done) return;
     if (c->in >= 0) close(c->in);
     if (c->out >= 0) close(c->out);
+    free(c->told);
     *c = (Cross){ .in = -1, .out = -1 };
 }
 
@@ -68,6 +70,22 @@ uint64_t bql_cross(uint32_t twice, const uint8_t *folder, size_t folder_len) {
     pthread_mutex_unlock(&lock);
     if (!id) for (int i = 0; i < 2; i++) if (ends[i] >= 0) close(ends[i]);
     return id;
+}
+
+void cross_tell(const char *path, char *text) {
+    pthread_mutex_lock(&lock);
+    Cross *c = found(path);
+    if (c && !c->told) { c->told = text; text = NULL; }
+    pthread_mutex_unlock(&lock);
+    free(text);
+}
+
+char *cross_told(const char *path) {
+    pthread_mutex_lock(&lock);
+    Cross *c = found(path);
+    char *text = c && c->told ? strdup(c->told) : NULL;
+    pthread_mutex_unlock(&lock);
+    return text;
 }
 
 int cross_write(const char *path) {

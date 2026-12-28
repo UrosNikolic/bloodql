@@ -100,7 +100,7 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             if (c->mode == M_LINE) { if (p == '\n') c->mode = M_PLAIN; continue; }
             if (c->mode == M_BLOCK) {
                 if (p == '*' && q == '/') { i++; if (!--c->deep) c->mode = M_PLAIN; }
-                else if (p == '/' && q == '*' && c->engine == 'p') { i++; c->deep++; }
+                else if (p == '/' && q == '*' && (c->engine == 'p' || c->engine == 't')) { i++; c->deep++; }
                 continue;
             }
             if (c->mode == M_TAG) {
@@ -110,8 +110,33 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             }
             if (c->mode) {
                 if (p == '\\' && c->slash) { if (q == '\n') c->line++; i++; }
+                else if (c->mode == ']' && p == ']' && q == ']') i++;
                 else if (p == c->mode) c->mode = M_PLAIN;
                 continue;
+            }
+            // T-SQL variables and BEGIN blocks live until GO, even across semicolons.
+            if (c->engine == 't' && (p == 'G' || p == 'g') && (q == 'O' || q == 'o')) {
+                size_t start = i, end = i + 2;
+                while (start && isblank((unsigned char)from[start - 1])) start--;
+                while (end < left && isblank((unsigned char)from[end])) end++;
+                // `GO 5` runs what stands before it five times.
+                uint64_t times = 1;
+                size_t digits = end;
+                if (end > i + 2 && end < left && isdigit((unsigned char)from[end])) {
+                    for (times = 0; end < left && isdigit((unsigned char)from[end]); end++) if (end - digits < 10) times = times * 10 + (uint64_t)(from[end] - '0');
+                    digits = end;
+                    while (end < left && isblank((unsigned char)from[end])) end++;
+                } else digits = i + 2;
+                if (end >= left - 1 && !last) break;
+                if ((!start || from[start - 1] == '\n' || from[start - 1] == '\r') &&
+                    (end == left || from[end] == '\r' || from[end] == '\n' ||
+                     (end + 1 < left && from[end] == '-' && from[end + 1] == '-'))) {
+                    if (c->solid) for (uint64_t k = 0; k < times; k++) if (!hand(c, from, c->begin, start)) return used;
+                    used += digits;
+                    afresh(c);
+                    found = true;
+                    break;
+                }
             }
             bool fresh = !c->solid;
             if (fresh) {
@@ -156,7 +181,7 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             }
             size_t k = strlen(c->ends);
             bool open = c->parens > 0 || c->blocks > 0 || (c->trigger && !c->ended);
-            if (p == *c->ends && i + k <= left && !memcmp(from + i, c->ends, k) && !open) {
+            if (c->engine != 't' && p == *c->ends && i + k <= left && !memcmp(from + i, c->ends, k) && !open) {
                 if (c->solid && !hand(c, from, c->begin, i)) return used;
                 used += i + k;
                 bool rows = c->copying;
@@ -176,6 +201,9 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             if (p == '\'' || p == '"' || (p == '`' && c->engine != 'p')) {
                 c->mode = p;
                 c->slash = c->engine == 'm' || c->engine == 'c' ? p != '`' || c->engine == 'c' : c->engine == 'p' && p == '\'' && (before | 32) == 'e';
+            } else if (p == '[' && c->engine == 't') {
+                c->mode = ']';
+                c->slash = false;
             } else if (p == '$' && (c->engine == 'p' || c->engine == 'c')) {
                 size_t e = i + 1;
                 while (e < left && e - i < sizeof c->tag - 2 && letter(from[e])) e++;
@@ -232,6 +260,14 @@ static bool failed(Run *u, const char *sql, size_t n, uint64_t line) {
     Result *r = u->r;
     if (r->status == BQL_LOST || r->status == BQL_CANCELLED || u->s->cancelled) return false;
     u->failed++;
+    // Between two GO there can be many statements, and the server says in which line the mistake is.
+    if (u->engine == 't' && r->position > 1) {
+        const char *from = sql, *end = sql + n;
+        uint64_t down = 0;
+        for (uint32_t left = r->position - 1; sql < end && left; sql++) if (((uint8_t)sql[1] & 0xC0) != 0x80) { left--; if (*sql == '\n') down++; }
+        if (sql < end) { line += down; n = (size_t)(end - sql); } else sql = from;
+    }
+    r->position = 0;
     if (u->bads < 10000) {
         u->bads++;
         // Kept as texts that end with a zero byte, until everything is over.
@@ -328,13 +364,18 @@ static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
     if (u->engine == 'p' && is_word(sql, "set") && turns_off_unknown(u, sql)) return true;
     bool turns = is_word(sql, "begin") || is_word(sql, "commit") || is_word(sql, "start transaction") || (is_word(sql, "end") && n < 20);
     if (u->engine == 's' && s->engine->lasting) { if (turns) return true; }
-    else if (!u->skip && (u->engine == 'p' || u->engine == 's')) {
+    else if (!u->skip && (u->engine == 'p' || u->engine == 's' || u->engine == 't')) {
         // It all stays one transaction, also where the file has its own. SQLite only listens to a PRAGMA outside of one.
-        if (turns) return true;
+        if (u->engine == 't') {
+            if (!sqlserver_managed_sql(sql)) {
+                result_fail(u->r, BQL_ERROR, "Remove procedures and transaction commands before importing a SQL Server file in one transaction.");
+                return failed(u, sql, n, line);
+            }
+        } else if (turns) return true;
         if (!u->open && !(u->engine == 's' && is_word(sql, "pragma"))) {
             // A PRAGMA that waits has to be there before this begins.
             if (u->waits && !send_group(u)) return false;
-            if (!raw_run(u, u->engine == 's' ? "BEGIN IMMEDIATE" : "BEGIN")) return false;
+            if (!raw_run(u, u->engine == 's' ? "BEGIN IMMEDIATE" : u->engine == 't' ? "BEGIN TRANSACTION" : "BEGIN")) return false;
             u->open = true;
         }
     }
@@ -373,7 +414,7 @@ static bool some_rows(Script *c, const char *data, size_t n, bool done) {
 }
 
 void script_run(Session *s, Request *q, Result *r) {
-    if (q->list[0].params < 6 || !s->engine->loader) { result_fail(r, BQL_ERROR, "This cannot be imported here."); return; }
+    if (q->list[0].params < 7 || !s->engine->loader) { result_fail(r, BQL_ERROR, "This cannot be imported here."); return; }
     if (s->open) { result_fail(r, BQL_ERROR, "A transaction is open here. Commit it or roll it back first."); return; }
     Run u = { .s = s, .q = q, .r = r, .engine = s->engine->speaks };
     u.skip = q->list[0].values[6] && *q->list[0].values[6] == '1';

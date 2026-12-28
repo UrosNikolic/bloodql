@@ -83,12 +83,16 @@ pub struct Connection {
     pub lock: u64 = 0
     /// The Cloudflare account for D1. Other SQLite connections open a file.
     pub account: str = ""
+    /// Its rows are documents of Convex, and the host is the address of the deployment.
+    pub convex: bool = false
     pub host: str = ""
     pub port: str = ""
     pub database: str = ""
     pub user: str = ""
     pub tls: Tls = .Required
     pub ca: str = ""
+    /// The exact certificate to expect from a SQL Server with a private issuer.
+    pub server_certificate: str = ""
     pub certificate: str = ""
     pub key: str = ""
     pub ssh: str = ""
@@ -168,7 +172,7 @@ pub fn Connection.is_hidden(c: Connection, column: str) -> bool needs { bloodql.
 
 /// Starts a session. What this connection hides is hidden from the first statement on.
 pub fn Connection.open(c: Connection, password: str) -> u64 needs { bloodql.db.Engines } {
-    let session = bloodql.db.Engines.open(if c.is_d1() { bloodql.db.D1_ENGINE } else { c.kind.number() }, c.target(), password, c.id, c.ssh, c.ssh_key)
+    let session = bloodql.db.Engines.open(if c.is_d1() { bloodql.db.D1_ENGINE } else if c.is_convex() { bloodql.db.CONVEX_ENGINE } else { c.kind.number() }, c.target(), password, c.id, c.ssh, c.ssh_key)
     if session == 0 { return 0 }
     if c.hides { bloodql.db.Engines.hide(session, 1, c.own_names()) }
     if !c.is_file() { for (what, text) in [(0u32, c.proxy.clone()), (1u32, c.proxy_command.clone()), (2u32, c.server_name.clone())] { bloodql.db.Engines.way(session, what, text) } }
@@ -188,13 +192,19 @@ pub fn ssh_words(ssh: str) -> str {
     "-p $port ${ssh[0..colon]}"
 }
 
-pub fn is_local(host: str) -> bool { host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
+pub fn is_local(of: str) -> bool { let host: view str = of[0..std.text.find(of, "\\") catch { _ => of.len() }]; host == "" || host == "localhost" || host == "127.0.0.1" || host == "::1" || std.text.starts_with(host, "/") }
+
+/// Whether the host is written as `computer\instance`, the way SQL Server names several on one computer.
+pub fn Connection.has_instance(c: Connection) -> bool { c.kind == .SqlServer && std.text.contains(c.host, "\\") }
 
 /// What is used when nothing is filled in.
 pub fn Connection.first_port(c: Connection) -> str {
     if c.is_d1() { return if c.tls == .Off { "80" } else { "443" } }
+    // A deployment on one's own computer answers there.
+    if c.is_convex() { return if c.tls == .Off { "3210" } else { "443" } }
     match c.kind {
         .MySql => "3306"
+        .SqlServer => "1433"
         .ClickHouse => if c.tls == .Off { "8123" } else { "8443" }
         _ => "5432"
     }
@@ -217,14 +227,16 @@ pub fn Connection.target(c: Connection) -> str {
     let out = ""
     push_pair(mut out, "host", if c.host != "" { c.host } else if c.is_d1() { D1_HOST } else { "localhost" })
     // Links for ClickHouse often name the port of its own client. The same server answers here as well.
-    let port = if c.port == "" { c.first_port() } else if c.kind == .ClickHouse && c.port == "9000" { "8123" } else if c.kind == .ClickHouse && c.port == "9440" { "8443" } else { c.port.clone() }
+    // Which port an instance of SQL Server has is asked for when it connects.
+    let port = if c.port == "" { if c.has_instance() { "" } else { c.first_port() } } else if c.kind == .ClickHouse && c.port == "9000" { "8123" } else if c.kind == .ClickHouse && c.port == "9440" { "8443" } else { c.port.clone() }
     push_pair(mut out, "port", port)
     push_pair(mut out, "dbname", if c.database == "" { first_database(c.kind) } else { c.database })
     push_pair(mut out, "user", if c.is_d1() { c.account } else { c.user })
-    push_pair(mut out, "connect_timeout", "10")
+    push_pair(mut out, "connect_timeout", if c.kind == .SqlServer { "5" } else { "10" })
     push_pair(mut out, "sslmode", match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" })
     // Without a file of its own, a full check uses the certificates this computer trusts.
     if c.ca != "" { push_pair(mut out, "sslrootcert", c.ca) } else if c.tls == .Full { push_pair(mut out, "sslrootcert", "system") }
+    if c.kind == .SqlServer { push_pair(mut out, "servercert", c.server_certificate) }
     push_pair(mut out, "sslcert", c.certificate)
     push_pair(mut out, "sslkey", c.key)
     out
@@ -239,7 +251,7 @@ pub fn Connection.same_file(a: Connection, b: Connection) -> bool { a.is_file() 
 /// Where it goes, in one short line for lists.
 pub fn Connection.place(c: Connection) -> str {
     if c.is_d1() { return "${if c.host == "" || c.host == D1_HOST { c.account } else { c.host }}/${c.database}" }
-    if c.kind == .Sqlite { return if c.ssh == "" { c.file.clone() } else { "${c.ssh}:${c.file}" } }
+    if c.is_file() { return if c.ssh == "" { c.file.clone() } else { "${c.ssh}:${c.file}" } }
     let host = if c.host == "" { "localhost" } else { c.host }
     let port = if c.port == "" || c.port == c.first_port() { "" } else { ":${c.port}" }
     let database = if c.database == "" { first_database(c.kind) } else { c.database.clone() }
@@ -248,13 +260,19 @@ pub fn Connection.place(c: Connection) -> str {
 
 /// What is missing or cannot work, or nothing when it is ready to use.
 pub fn Connection.problem(c: Connection) -> Option<str> {
-    if bloodql.rules.problem(c.rules) is .Some(why) { return .Some(why.clone()) }
+    if c.kind != .SqlServer && c.server_certificate != "" { return .Some("Only SQL Server takes an exact server certificate.") }
+    if bloodql.rules.problem(c.rules, c.kind) is .Some(why) { return .Some(why.clone()) }
     if c.is_d1() {
         if cloud_problem(c) is .Some(why) { return .Some(why.clone()) }
+    } else if c.is_convex() {
+        if convex_problem(c) is .Some(why) { return .Some(why.clone()) }
     } else if c.kind == .Sqlite { return if c.file == "" { .Some("Choose a database file.") } else { .None } }
     if c.port != "" {
         let port = std.num.parse_u64(c.port) catch { _ => 0u64 }
         if port == 0 || port > 65535 { return .Some("The port is a number from 1 to 65535.") }
+    }
+    if c.kind == .SqlServer {
+        if c.tls == .Off { return .Some("SQL Server needs encryption. Choose Full check or supply the server certificate.") }
     }
     if c.tls == .CheckCertificate && c.ca == "" { return .Some("Checking the certificate needs a CA file. Full check can use the ones this computer trusts.") }
     if c.proxy != "" && !bloodql.db.is_proxy(c.proxy) { return .Some("The proxy is written as socks5://host:1080 or http://host:3128.") }
@@ -274,8 +292,10 @@ pub fn decode(s: [u8]) -> str {
 pub fn from_link(link: str) -> Option<(Connection, str)> {
     let text = std.text.trim(link)
     if text == "" { return .None }
+    if std.text.starts_with(std.text.lower(text), "jdbc:") { return bloodql.others.from_jdbc(text) }
     let scheme = std.text.find(text, "://") catch { _ => text.len() }
-    if scheme == text.len() {
+    if scheme == text.len() || std.text.contains(text[0..scheme], ";") {
+        if from_words(text) is .Some((c, password)) { let one = settled_link(c); return .Some((move one, password.clone())) }
         let looks = std.text.ends_with(text, ".db") || std.text.ends_with(text, ".sqlite") || std.text.ends_with(text, ".sqlite3") || std.text.starts_with(text, "/") || std.text.starts_with(text, "~/")
         return if looks { .Some((from_file(text), "")) } else { .None }
     }
@@ -303,9 +323,17 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let one = settled_link(c)
         return .Some((move one, token.clone()))
     }
-    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
+    if is_convex_link(kind, text) {
+        let .Some((c, key)) = from_convex_link(kind, text[scheme + 3..text.len()]) else { return .None }
+        let one = settled_link(c)
+        if key_label(key) is .Some(l) { if l == .Staging && one.label == .Production { one.label = .Staging; one.access = .Ask; one.copies = .Open } }
+        return .Some((move one, key.clone()))
+    }
+    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "sqlserver" || kind == "mssql" { .SqlServer } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
+    // The Java driver puts its options behind semicolons, which are never part of a host or a database.
+    if engine == .SqlServer && std.text.contains(rest, ";") { return bloodql.others.from_jdbc(text) }
     let question = std.text.find(rest, "?") catch { _ => rest.len() }
     let main: view str = rest[0..question]
     // A password may hold an unescaped @, so the last one before the path counts.
@@ -331,7 +359,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
     c.host = if std.text.starts_with(host, "[") && host.len() > 2 { host[1..host.len() - 1].clone() } else { decode(host) }
     if colon < server.len() { c.port = server[colon + 1..server.len()].clone() }
     if slash + 1 < main.len() { c.database = decode(main[slash + 1..main.len()]) }
-    c.tls = if kind == "http" || (is_local(c.host) && kind != "https" && kind != "clickhouses") { .Off } else { .Required }
+    c.tls = if engine == .SqlServer { .Full } else if kind == "http" || (is_local(c.host) && kind != "https" && kind != "clickhouses") { .Off } else { .Required }
     if engine == .ClickHouse {
         if c.port == "8443" || c.port == "9440" { c.tls = .Required } else if c.port == "8123" || c.port == "9000" { c.tls = .Off }
     }
@@ -366,7 +394,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
 }
 
 /// Whatever is on another computer begins as something to be careful with.
-priv fn settled_link(from: Connection) -> Connection {
+fn settled_link(from: Connection) -> Connection {
     let c = from.clone()
     c.name = suggested_name(c)
     let here = c.ssh == "" && is_local(c.host) && (!c.is_d1() || c.host != "")
@@ -379,6 +407,7 @@ priv fn settled_link(from: Connection) -> Connection {
 /// A link that somebody else can paste. The password and the paths of keys stay here, since they are of no use elsewhere.
 pub fn Connection.link(c: Connection) -> str {
     if c.is_d1() { return cloud_link(c) }
+    if c.is_convex() { return convex_link(c) }
     if c.kind == .Sqlite {
         if c.ssh == "" { return c.file.clone() }
         // Without a slash in front it starts at home there.
@@ -386,15 +415,16 @@ pub fn Connection.link(c: Connection) -> str {
         for part in std.text.split(c.file, "/") { if part != "" { far.push("/"); if part == "~" { far.push("~") } else { std.enc.push_percent(mut far, part, .Component) } } }
         return far
     }
-    let out = match c.kind { .MySql => "mysql://", .ClickHouse => "clickhouse://", _ => "postgres://" }
+    let out = match c.kind { .MySql => "mysql://", .SqlServer => "sqlserver://", .ClickHouse => "clickhouse://", _ => "postgres://" }
     if c.user != "" { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
     let host = if c.host == "" { "localhost" } else { c.host.clone() }
-    if std.text.starts_with(host, "/") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
+    if std.text.starts_with(host, "/") || std.text.contains(host, "\\") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
     if c.port != "" { out.push(":${c.port}") }
     if c.database != "" { out.push("/"); std.enc.push_percent(mut out, c.database, .Component) }
     let more: Vec<str> = []
     let local = is_local(c.host)
     match c.kind {
+        .SqlServer => if c.tls != .Full { more.push("sslmode=${match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" }}") }
         .ClickHouse => if c.tls == .Off { if !local { more.push("secure=false") } } else { more.push("secure=true") }
         .MySql => if c.tls != (if local { Tls.Off } else { Tls.Required }) { more.push("ssl-mode=${match c.tls { .Off => "disabled", .Required => "required", .CheckCertificate => "verify_ca", .Full => "verify_identity" }}") }
         _ => if c.tls != (if local { Tls.Off } else { Tls.Required }) { more.push("sslmode=${match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" }}") }
@@ -413,6 +443,7 @@ pub fn from_file(path: str) -> Connection {
 
 pub fn suggested_name(c: Connection) -> str {
     if c.is_d1() { return if c.database == "" { "Cloudflare D1" } else { c.database.clone() } }
+    if c.is_convex() { return if c.host == "" { "Convex" } else if is_local(c.host) { "convex" } else { c.host[0..std.text.find(c.host, ".") catch { _ => c.host.len() }].clone() } }
     if c.kind == .Sqlite {
         let slash = std.text.rfind(c.file, "/") catch { _ => c.file.len() }
         return if slash + 1 < c.file.len() { c.file[slash + 1..c.file.len()].clone() } else { c.file.clone() }
@@ -449,7 +480,7 @@ pub fn write_all(list: [Connection]) -> str {
         out.push("\n[[connection]]\n")
         push_line(mut out, "id", c.id)
         push_line(mut out, "name", c.name)
-        push_line(mut out, "engine", match c.kind { .Sqlite => "sqlite", .MySql => "mysql", .ClickHouse => "clickhouse", _ => "postgres" })
+        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
         if c.tint != .Plain { push_line(mut out, "color", std.text.lower(c.tint.name())) }
         push_line(mut out, "folder", c.folder)
@@ -471,6 +502,7 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "user", c.user)
         if !c.is_file() { push_line(mut out, "encryption", match c.tls { .Off => "off", .Required => "required", .CheckCertificate => "check-certificate", .Full => "full" }) }
         push_line(mut out, "ca", c.ca)
+        if c.kind == .SqlServer { push_line(mut out, "server_certificate", c.server_certificate) }
         push_line(mut out, "certificate", c.certificate)
         push_line(mut out, "key", c.key)
         push_line(mut out, "ssh", c.ssh)
@@ -515,7 +547,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         let one = Connection {
             id: item.get_str("id") ?? ""
             name: written(item, "name")
-            kind: match item.get_str("engine") ?? "" { "sqlite" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, _ => .Postgres }
+            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, _ => .Postgres }
             tint: tint_of(item.get_str("color") ?? "") ?? .Plain
             folder: std.text.trim(item.get_str("folder") ?? "").clone()
             theme: { let id = item.get_str("theme") ?? ""; if bloodql.theme.known(id) { id.clone() } else { "" } }
@@ -533,12 +565,14 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             assistant: bloodql.asking.may_named(item.get_str("assistant") ?? "names") ?? .Nothing
             kept_from: names_in(item, "assistant_hides")
             account: written(item, "account")
+            convex: (item.get_str("engine") ?? "") == "convex"
             host: item.get_str("host") ?? ""
             port: written(item, "port")
             database: written(item, "database")
             user: written(item, "user")
-            tls: if (item.get_str("engine") ?? "") == "sqlite" && written(item, "account") == "" { .Off } else { match item.get_str("encryption") ?? (if written(item, "account") != "" { "full" } else { "" }) { "off" => .Off, "check-certificate" => .CheckCertificate, "full" => .Full, _ => .Required } }
+            tls: if (item.get_str("engine") ?? "") == "sqlite" && written(item, "account") == "" { .Off } else { match item.get_str("encryption") ?? (if written(item, "account") != "" || written(item, "engine") == "convex" || written(item, "engine") == "sqlserver" || written(item, "engine") == "mssql" { "full" } else { "" }) { "off" => .Off, "check-certificate" => .CheckCertificate, "full" => .Full, _ => .Required } }
             ca: item.get_str("ca") ?? ""
+            server_certificate: item.get_str("server_certificate") ?? ""
             certificate: item.get_str("certificate") ?? ""
             key: item.get_str("key") ?? ""
             ssh: item.get_str("ssh") ?? ""
@@ -555,6 +589,8 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             single: (item.get_str("sessions") ?? "") == "one"
             file: item.get_str("file") ?? ""
         }
+        // Whoever writes the file by hand may put the whole address there, the way the dashboard shows it.
+        if one.convex && std.text.contains(one.host, "://") { one.settle_address() }
         for r in item.get_array("read") ?? Vec.new() { one.rules.push(bloodql.rules.Rule { columns: r.get_str("columns") ?? "", with: r.get_str("with") ?? "" }) }
         for r in item.get_array("value") ?? Vec.new() {
             // A value that is not marked as open is a secret, and its text is not taken from the file.

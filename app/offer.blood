@@ -30,7 +30,18 @@ fn offer_now(mut s: State, asked: bool) {
     s.hint = .None
     if s.screen != .Queries || s.session == 0 || s.code.caret != s.code.anchor || (!asked && !s.prefs.suggest) { return }
     let own: Vec<bloodql.complete.Item> = if is_snippet(s.prefs.query) { [] } else { s.snippets.clone() }
+    if on_script(s) {
+        let offer = bloodql.complete.script(s.code.text, s.code.caret, s.has, s.convex_known, s.convex_indexes, asked)
+        if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked || (s.code.caret > 0 && s.code.text.byte(s.code.caret - 1) == '.') }) }
+        return
+    }
+    if on_convex(s) { if bloodql.complete.convex(s.code.text, s.code.caret, s.has, s.convex_known, asked) is .Some(offer) {
+        if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked }) }
+        return
+    } }
+    if on_convex(s) { for one in bloodql.complete.convex_helpers() { own.push(one.clone()) } }
     let offer = bloodql.complete.at(kind_of(s), s.code.text, s.code.caret, s.map.whole, s.has, asked || wants_name(s.code.text, s.code.caret), own)
+    if on_convex(s) { let first = bloodql.complete.openers(s.code.text, s.code.caret); for i in 0..first.len() { let _ = offer.items.insert(i, first[i].clone()) catch { _ => break } } }
     if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked }) }
 }
 
@@ -45,6 +56,7 @@ priv fn known_values(s: State, f: bloodql.catalog.Field) -> Vec<(str, str)> need
     // What is hidden on screen, or shown in another form than the database has it, is not told here either.
     let secret = match s.current { .Some(c) => c.is_hidden(f.name) && !s.revealed, .None => false }
     if secret || rule_for(s, f) is .Some(_) { return move out }
+    if on_convex(s) { for one in words_known(s, f) { if out.len() < VALUES_FIT { let (seen, said) = document_said(f.kind, one); if !seen { out.push((said, one.clone())) } } } }
     for one in words_of(f.kind) { if out.len() < VALUES_FIT { out.push((bloodql.edits.literal(kind, .Some(one.clone())), one.clone())) } }
     if out.len() > 0 { return move out }
     let which = bloodql.where.sense(kind, bloodql.where.Column { name: f.name.clone(), kind: f.kind.clone() })
@@ -59,7 +71,7 @@ priv fn known_values(s: State, f: bloodql.catalog.Field) -> Vec<(str, str)> need
         if value == "" || value.len() > 60 || std.text.contains(value, "\n") { continue }
         let seen = false
         for i in 0..out.len() { if !seen && out[i].1 == value { times[i] += 1; seen = true } }
-        if !seen && out.len() < 200 { out.push((bloodql.edits.literal(kind, .Some(value.clone())), move value)); times.push(1) }
+        if !seen && out.len() < 200 { out.push((if on_convex(s) { document_said(f.kind, value).1 } else if kind == .SqlServer { bloodql.edits.literal_for(kind, f.kind, .Some(value.clone())) } else { bloodql.edits.literal(kind, .Some(value.clone())) }, move value)); times.push(1) }
     }
     // The most frequent ones first.
     let best: Vec<(str, str)> = []
@@ -73,6 +85,48 @@ priv fn known_values(s: State, f: bloodql.catalog.Field) -> Vec<(str, str)> need
     best
 }
 
+/// Asks Convex once what every field and argument may hold.
+fn load_known(mut s: State) needs { bloodql.db.Engines } {
+    if !on_convex(s) || s.wants_known != 0 || s.session == 0 { return }
+    let work = bloodql.db.Statement.ours("select 0, tbl, name, case when type is not null then type when name = '_id' then 'v.id(\"' || tbl || '\")' when name = '_creationTime' then 'v.number()' when word in ('string', 'number', 'boolean', 'int64', 'bytes') then 'v.' || word || '()' else '' end, optional from _convex_fields union all select 1, function, name, type, optional from _convex_arguments union all select 2, tbl, name, fields, kind = 'search' from _convex_indexes where kind <> 'vector' and not staged")
+    s.wants_known = ask(mut s, move work, 200_000)
+}
+
+fn shapes_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    s.convex_known = []
+    s.convex_indexes = []
+    for r in 0..done.rows {
+        let owner = bloodql.db.cell(done.handle, r, 1) ?? ""
+        let name = bloodql.db.cell(done.handle, r, 2) ?? ""
+        let sort = bloodql.db.cell(done.handle, r, 0) ?? ""
+        let text = bloodql.db.cell(done.handle, r, 3) ?? ""
+        if sort == "2" {
+            let fields: Vec<str> = []
+            for f in std.text.split(text, ", ") { fields.push(f.clone()) }
+            s.convex_indexes.push(bloodql.document.Index { table: move owner, name: move name, fields: move fields, search: (bloodql.db.cell(done.handle, r, 4) ?? "") == "1" })
+            continue
+        }
+        let shape = bloodql.document.read(text)
+        s.convex_known.push(bloodql.document.Known {
+            call: sort == "1"
+            owner: move owner
+            name: move name
+            shape: move shape
+            optional: (bloodql.db.cell(done.handle, r, 4) ?? "") == "1"
+        })
+    }
+    fit_blanks(mut s)
+}
+
+/// The words that the schema of Convex allows in a field, the way they are shown in a cell.
+fn words_known(s: State, f: bloodql.catalog.Field) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(open) = s.table else { return move out }
+    if open >= s.has.objects.len() { return move out }
+    for k in s.convex_known { if !k.call && k.owner == s.has.objects[open].name && k.name == f.name { for one in k.shape.literals(k.shape.root()) { out.push(if std.text.starts_with(one, "\"") { bloodql.document.unquoted(one) } else if f.kind == "int64" && std.text.ends_with(one, "n") { one[0..one.len() - 1].clone() } else { one.clone() }) } } }
+    out
+}
+
 /// Looks again at what fits in the filter above the rows.
 fn sieve_now(mut s: State, asked: bool) needs { bloodql.db.Engines } {
     s.hint = .None
@@ -82,7 +136,7 @@ fn sieve_now(mut s: State, asked: bool) needs { bloodql.db.Engines } {
     let place = bloodql.complete.spot(kind_of(s), s.filter, caret, columns)
     let values: Vec<(str, str)> = []
     if place.need == .Value { if place.column is .Some(k) { for f in s.fields { if f.name == columns[k].name { values = known_values(s, f) } } } }
-    let offer = bloodql.complete.sieve(kind_of(s), s.filter, place, columns, values, asked)
+    let offer = bloodql.complete.sieve(kind_of(s), s.filter, place, columns, values, asked, on_convex(s))
     // Enter shows the rows of a filter that is complete, and goes on with one that is not.
     if offer.items.len() > 0 { s.hint = .Some(Hint { offer: move offer, sure: asked || (place.typed == "" && bloodql.complete.lacks(place.need)), sieve: true }) }
 }
@@ -136,15 +190,23 @@ fn offer_take(mut s: State, which: Option<u64>) -> bool needs { bloodql.db.Engin
     if h.sieve { if i < h.offer.items.len() { let one = h.clone(); sieve_take(mut s, one, i) }; return false }
     if i >= h.offer.items.len() || h.offer.from > s.code.caret { return false }
     let item = h.offer.items[i].clone()
-    if item.sort == .Snippet { put_snippet(mut s, item.text, h.offer.from); return true }
+    if item.sort == .Snippet {
+        put_snippet(mut s, item.text, h.offer.from)
+        // A table, an index or a function comes next.
+        if on_convex(s) { offer_now(mut s, true) }
+        return true
+    }
+    // The quote that is there already is not written twice.
+    let shut = item.text.len() > 1 && s.code.caret < s.code.text.len() && (s.code.text.byte(s.code.caret) == '"' || s.code.text.byte(s.code.caret) == '\'') && item.text.byte(item.text.len() - 1) == s.code.text.byte(s.code.caret) && item.text.byte(0) == s.code.text.byte(s.code.caret)
+    if shut { let end = s.code.caret; s.code.exchange(end, end + 1, "") }
     let schema = item.sort == .Schema
     let words = if schema { "${item.text}." } else { item.text.clone() }
     let typed = s.code.caret - h.offer.from
     // With several places to type at, all of them get it.
     s.code.each { mut e => e.exchange(e.caret - std.num.min<u64>(typed, e.caret), e.caret, words) }
     follow_field(mut s)
-    // A schema is only the first half of a name.
-    if schema { offer_now(mut s, true) }
+    // A schema is only the first half of a name, and an argument needs its value.
+    if schema || (on_convex(s) && (std.text.ends_with(words, ": ") || std.text.ends_with(words, "{ ") || std.text.ends_with(words, "["))) { offer_now(mut s, true) }
     follow(mut s)
     true
 }
@@ -191,7 +253,7 @@ fn offer_box(s: State, h: Hint, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     if from < shown || row_at < first || row_at >= first + s.code_lines { return }
     let n = std.num.min<u64>(h.offer.items.len(), OFFER_FIT)
     let tall = n.to_f32() * OFFER_ROW + 12.0
-    let side = RAIL_W + 1.0 + (if s.sidebar { side_w(s) + EDGE } else { 0.0 })
+    let side = RAIL_W + 1.0 + (if list_shown(s) { side_w(s) + EDGE } else { 0.0 })
     // Its words stand right under the ones being typed.
     let x = side + gutter_w(s) + v.measure_text(body[shown..from], code_font()) - 15.0
     let above = top_h() + BAR_H + 9.0 + (row_at - first).to_f32() * LINE_H
@@ -214,9 +276,9 @@ fn offer_list(h: Hint, t: bloodql.theme.Theme, x: f32, above: f32, tall: f32, mu
                 v.row_at("item", i - h.top, ui.Box { h: fixed(OFFER_ROW), align: .Center, gap: 12.0, style: if i == h.at { lit } else { row } }) { mut v =>
                     v.on_click(.OfferTake(i))
                     lit_one(mut v, i == h.at)
-                    let shown = if one.sort == .Join { one.text.clone() } else { one.name.clone() }
+                    let shown = if one.sort == .Join && one.about == "" { one.text.clone() } else { one.name.clone() }
                     line(mut v, "name", shown, name)
-                    let about: str = match one.sort { .Function => if one.about == "" { "function" } else { one.about.clone() }, .Join => "foreign key", .View => if one.about == "" { "view" } else { one.about.clone() }, _ => one.about.clone() }
+                    let about: str = match one.sort { .Function => if one.about == "" { "function" } else { one.about.clone() }, .Join => if one.about == "" { "foreign key" } else { one.about.clone() }, .View => if one.about == "" { "view" } else { one.about.clone() }, _ => one.about.clone() }
                     if about != "" { v.text("about", bloodql.grid.start(about, 28), quiet) }
                 }
             }

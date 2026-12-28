@@ -1,6 +1,6 @@
 # Change rows
 
-Double-click a value or press Enter on it, and type. Nothing reaches the database yet. What you changed is marked, and waits.
+Double-click a value, or press Enter or F2 on it, and type. Nothing reaches the database yet. What you changed is marked, and waits.
 
 - `{add_row}` adds a row
 - `{copy_row}` duplicates the row
@@ -10,11 +10,11 @@ Double-click a value or press Enter on it, and type. Nothing reaches the databas
 
 ## Save
 
-`{review}` shows every change, with the old and the new value and the SQL. Save sends them together. On PostgreSQL and SQLite, and for rows on MySQL, none of them stays if one fails. ClickHouse runs them one after another, and those before a mistake stay.
+`{review}` shows every change, with the old and the new value and the SQL. Save sends them together. On PostgreSQL, SQL Server and SQLite, and for rows on MySQL, none of them stays if one fails. ClickHouse runs them one after another, and those before a mistake stay.
 
 ## Values of every kind
 
-Lists such as enums and foreign keys can be searched. JSON opens as a tree or as text, dates have a calendar, and binary values can be saved as a file. Empty and null are two different things and look different.
+Lists such as enums and foreign keys can be searched. A text of several lines and JSON open in a window of their own, where Edit changes them line by line. Dates have a calendar, and binary values can be saved as a file. Empty and null are two different things and look different.
 
 ## Somebody else was faster
 

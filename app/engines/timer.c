@@ -95,6 +95,16 @@ static void *visit_main(void *arg) {
     return NULL;
 }
 
+// A file in the program that this computer uses for it. Only kinds that are looked at, since others can run.
+void bql_view(const uint8_t *path, uint64_t len) {
+    static const char *const kinds[] = { "png", "jpg", "jpeg", "gif", "webp", "avif", "heic", "ico", "pdf", "txt", "md", "csv", "tsv", "json", "xlsx", "mp3", "wav", "ogg", "m4a", "mp4", "mov", "webm" };
+    if (len < 3 || *path != '/') return;
+    for (size_t i = 0; i < sizeof kinds / sizeof *kinds; i++) {
+        size_t n = strlen(kinds[i]);
+        if (len > n + 1 && path[len - n - 1] == '.' && !strncasecmp((const char *)path + len - n, kinds[i], n)) { apart(visit_main, path, len, (const uint8_t *)"", 0); return; }
+    }
+}
+
 // Only a page of the web, so nothing else can be started this way.
 void bql_visit(const uint8_t *url, uint64_t len) { if (len > 8 && memcmp(url, "https://", 8) == 0) apart(visit_main, url, len, (const uint8_t *)"", 0); }
 

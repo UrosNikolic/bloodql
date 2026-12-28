@@ -1,0 +1,150 @@
+/// Convex, whose documents look like rows here. A deployment has an address of its own, and a deploy key takes the
+/// place of a password.
+namespace bloodql.connection
+
+pub const CONVEX_PLACE: str = "https://happy-otter-123.convex.cloud"
+
+pub fn Connection.is_convex(c: Connection) -> bool { c.kind == .Sqlite && c.convex }
+
+/// Whether it speaks like SQLite and lives behind the web address of a service.
+pub fn Connection.is_service(c: Connection) -> bool { c.is_d1() || c.is_convex() }
+
+/// What people call this kind of database.
+pub fn Connection.engine(c: Connection) -> str { if c.is_d1() { "Cloudflare D1" } else if c.is_convex() { "Convex" } else { c.kind.name() } }
+
+fn convex_problem(c: Connection) -> Option<str> {
+    if c.host == "" { return .Some("Enter the Cloud URL of the deployment, such as $CONVEX_PLACE.") }
+    let low = std.text.lower(c.host)
+    if low == "dashboard.convex.dev" || low == "convex.dev" || low == "api.convex.dev" { return .Some("This is the address of the dashboard. The Cloud URL is in the settings of the deployment and ends with convex.cloud.") }
+    if !is_plain(c.host, '.') || c.host.len() > 253 { return .Some("The Cloud URL looks like $CONVEX_PLACE.") }
+    .None
+}
+
+/// Takes apart what somebody typed or pasted as the address, which may be a whole link. The address for HTTP actions
+/// belongs to the same deployment.
+pub fn Connection.settle_address(mut c: Connection) {
+    let text = std.text.trim(c.host).clone()
+    let from = std.text.find(text, "://") catch { _ => text.len() }
+    let said = from < text.len()
+    if said {
+        c.tls = if std.text.lower(text[0..from]) == "http" { .Off } else if c.tls == .Off { .Full } else { c.tls }
+        text = text[from + 3..text.len()].clone()
+    }
+    let slash = std.text.find(text, "/") catch { _ => text.len() }
+    text = text[0..slash].clone()
+    let colon = std.text.rfind(text, ":") catch { _ => text.len() }
+    if colon < text.len() { c.port = text[colon + 1..text.len()].clone(); text = text[0..colon].clone() }
+    if !said && is_local(text) && text != "" && c.port != "443" { c.tls = .Off }
+    let low = std.text.lower(text)
+    if std.text.ends_with(low, ".convex.site") { text = "${text[0..text.len() - 5]}.cloud" }
+    c.host = move text
+    if c.port == c.first_port() { c.port = "" }
+}
+
+/// Whether Convex runs it. Backups and the history of changes are only made there.
+pub fn Connection.in_their_cloud(c: Connection) -> bool { c.is_convex() && std.text.ends_with(c.host, ".convex.cloud") }
+
+/// Whether a link leads to a deployment.
+fn is_convex_link(kind: str, link: str) -> bool {
+    if kind == "convex" { return true }
+    if kind != "https" { return false }
+    let rest: view str = link[8..link.len()]
+    let low = std.text.lower(rest[0..std.text.find(rest, "/") catch { _ => rest.len() }])
+    std.text.ends_with(low, ".convex.cloud") || std.text.ends_with(low, ".convex.site")
+}
+
+/// Reads `https://name.convex.cloud` or `convex://key@host:port`.
+fn from_convex_link(kind: str, rest: str) -> Option<(Connection, str)> {
+    let question = std.text.find(rest, "?") catch { _ => rest.len() }
+    let path = rest[0..question].clone()
+    let at = std.text.rfind(path, "@") catch { _ => 0u64 }
+    // Some write a name before the key, as a link of another database would have it, and then the first sign is a colon.
+    let who = path[(if at > 0 && path.byte(0) == ':' { 1u64 } else { 0u64 })..at].clone()
+    let c = Connection { kind: .Sqlite, convex: true, tls: .Full, host: path[(if at > 0 { at + 1 } else { 0u64 })..path.len()].clone() }
+    if kind == "https" { c.host = "https://${c.host}" }
+    c.settle_address()
+    if question < rest.len() && kind == "convex" {
+        let more = rest[question + 1..rest.len()].clone()
+        for pair in std.text.split(more, "&") {
+            let equals = std.text.find(pair, "=") catch { _ => pair.len() }
+            let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
+            match pair[0..equals] {
+                "ssh" => c.ssh = move value
+                "ssh_jump" => c.ssh_jump = move value
+                "sslmode" => c.tls = match value { "disable" => .Off, "require" => .Required, "verify-ca" => .CheckCertificate, _ => .Full }
+                // Anything else may be a key in the wrong place, which must not end up in a list of connections.
+                _ => return .None
+            }
+        }
+    }
+    if (Connection { tls: .Full, ..c.clone() }).problem() is .Some(_) { return .None }
+    .Some((move c, decode(who)))
+}
+
+fn convex_link(c: Connection) -> str {
+    let mode = match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "" }
+    let port = if c.port == "" { "" } else { ":${c.port}" }
+    if mode == "" && port == "" && c.ssh == "" { return "https://${c.host}" }
+    let out = "convex://${c.host}$port"
+    let sign = "?"
+    for (key, value) in [("sslmode", mode), ("ssh", c.ssh.clone()), ("ssh_jump", c.ssh_jump.clone())] {
+        if value == "" { continue }
+        out.push("$sign$key=")
+        std.enc.push_percent(mut out, value, .Component)
+        sign = "&"
+    }
+    out
+}
+
+/// What somebody pastes from the dashboard besides a whole link: the address without `https://`, or only a deploy key.
+pub fn from_dashboard(pasted: str) -> Option<(Connection, str)> {
+    let text = std.text.trim(pasted)
+    if text == "" || std.text.contains(text, "://") || std.text.contains(text, " ") { return .None }
+    let first = text[0..std.text.find(text, "/") catch { _ => text.len() }].clone()
+    if !std.text.contains(text, "|") { return if is_convex_link("https", "https://$first") { from_link("https://$text") } else { .None } }
+    let stroke = std.text.find(text, "|") catch { _ => 0u64 }
+    // The key of a server of one's own has a name in front that says nothing, and then only its length tells.
+    let known = key_label(text) is .Some(_) || key_problem(text) is .Some(_)
+    if stroke == 0 || !known && (text.len() - stroke < 40 || std.text.contains(text[0..stroke], "/")) { return .None }
+    let c = Connection { kind: .Sqlite, convex: true, tls: .Full }
+    if key_label(text) is .Some(l) { c.label = l }
+    .Some((move c, text.clone()))
+}
+
+/// Why this key does not open this deployment, as far as the two say it themselves.
+pub fn key_misfit(c: Connection, key: str) -> Option<str> {
+    if key_problem(key) is .Some(why) { return .Some(why.clone()) }
+    if key_label(key) is .None || !std.text.ends_with(c.host, ".convex.cloud") { return .None }
+    let text = std.text.trim(key)
+    let head = std.text.split(text, "|")[0].clone()
+    let name = head[(std.text.find(head, ":") catch { _ => return .None }) + 1..head.len()].clone()
+    let place = std.text.split(c.host, ".")[0].clone()
+    if name == "" || name == place { .None } else { .Some("This key opens $name, and the Cloud URL leads to $place.") }
+}
+
+/// Whatever somebody pastes to open a database.
+pub fn from_paste(text: str) -> Option<(Connection, str)> {
+    if from_dashboard(text) is .Some((c, key)) { return .Some((c.clone(), key.clone())) }
+    from_link(text)
+}
+
+/// What a deploy key says about its deployment before the stroke, such as production.
+pub fn key_label(key: str) -> Option<Label> {
+    let text = std.text.trim(key)
+    let stroke = std.text.find(text, "|") catch { _ => return .None }
+    let head = text[0..stroke].clone()
+    let colon = std.text.find(head, ":") catch { _ => return .None }
+    match head[0..colon] { "prod" => .Some(.Production), "dev" | "preview" => .Some(.Staging), "local" | "anonymous" => .Some(.Local), _ => .None }
+}
+
+/// Why a key opens no deployment, or nothing.
+pub fn key_problem(key: str) -> Option<str> {
+    let text = std.text.trim(key)
+    let stroke = std.text.find(text, "|") catch { _ => return if text == "" { .None } else { .Some("A deploy key has a | in it. Copy the whole key from the settings of the deployment.") } }
+    let head = text[0..stroke].clone()
+    if std.text.starts_with(head, "project:") || (std.text.starts_with(head, "preview:") && std.text.split(head, ":").len() == 3) { return .Some("This key is for a whole project. Create a deploy key in the settings of one deployment.") }
+    .None
+}
+
+/// How to talk to a deployment, for agents and for the assistant.
+pub const SPEAKS: str = "Every table is read with SQL in the dialect of SQLite, joins included, and changed with insert, update and delete. A document is a row with _id and _creationTime, which is in milliseconds. A field that a document does not have is not the same as null. Find those with `field is unset()` and take a field away with `set field = unset()`. Read inside objects and arrays with address ->> 'zip' and json_each. Ask a search index with `name match 'word'`. Filters on indexed fields read little, and _convex_indexes lists the indexes. A query can also be JavaScript that only reads, such as ctx.db.query(\"users\").withIndex(\"by_email\", q => q.eq(\"email\", \"a@b.c\")).take(5). Run a function with call messages:list({ channel: \"general\" }), and as a user with as { subject: \"id\" } behind it. Queries count as reading. Mutations and actions count as changes and stand alone. These tables tell about the project: _convex_fields, _convex_indexes, _convex_functions, _convex_arguments, _convex_crons, _convex_cron_runs, _scheduled_functions, _convex_waiting for what components scheduled, _storage, _convex_logs with every run and its lines and errors, _convex_health with the last hour, _convex_usage, _convex_deployment, _convex_rights, _convex_history, _convex_backups, _convex_backup_schedule and _convex_variable_names. The deployment itself changes with call _convex:set_variable({ name, value }), remove_variable({ name }), make_backup(), delete_backup({ id }), cancel_scheduled({ function }), cancel_run({ id }), pause() and resume(). create table and drop table work for tables that the schema of the project does not have. Everything in the schema, indexes, functions and cron jobs are code of the project, in its folder convex, and cannot change from here."

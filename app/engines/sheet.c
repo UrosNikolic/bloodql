@@ -1,5 +1,6 @@
 // Excel files. An xlsx is a zip of a few small XML files and one for each sheet, which is written while rows come.
 #include "flow.h"
+#include "zip.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -8,67 +9,27 @@
 
 enum { MOST_ROWS = 1048576, MOST_LETTERS = 32767, BLOCK = 1 << 18 };
 
-typedef struct { char name[40]; uint32_t crc; uint64_t size, packed, at; } Entry;
-
 typedef struct {
-    Entry *entries;
-    uint32_t count, sheets;
-    Entry now;
+    Zip zip;
+    uint32_t sheets;
+    // What is not packed yet of the file that is being written.
     Buf xml;
-    Deflate deflate;
     uint64_t row, cut;
     bool moved, open;
 } Sheet;
 
-static void put16(Buf *b, uint32_t v) { uint8_t x[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; buf_add(b, x, 2); }
-static void put32(Buf *b, uint32_t v) { put16(b, v & 0xffff); put16(b, v >> 16); }
-static void put64(Buf *b, uint64_t v) { put32(b, (uint32_t)v); put32(b, (uint32_t)(v >> 32)); }
-
 static void entry_begin(Flow *f, Sheet *s, const char *name) {
-    s->now = (Entry){ .at = f->written + f->out.len };
-    snprintf(s->now.name, sizeof s->now.name, "%s", name);
     s->xml.len = 0;
-    s->deflate.bits = 0;
-    s->deflate.count = 0;
-    // The sizes follow the data, which bit 3 says. Bit 11 is for names in UTF-8. The date is 1 January 1980.
-    put32(&f->out, 0x04034b50);
-    put16(&f->out, 45);
-    put16(&f->out, 8 | 2048);
-    put16(&f->out, 8);
-    put32(&f->out, 0x00210000);
-    put32(&f->out, 0);
-    put32(&f->out, 0xffffffff);
-    put32(&f->out, 0xffffffff);
-    put16(&f->out, (uint32_t)strlen(name));
-    // With this part every reader expects sizes of 64 bits behind the data.
-    put16(&f->out, 20);
-    buf_say(&f->out, s->now.name);
-    put16(&f->out, 1);
-    put16(&f->out, 16);
-    put64(&f->out, 0);
-    put64(&f->out, 0);
+    zip_begin(&s->zip, &f->out, f->written, name);
 }
 
 static void entry_some(Flow *f, Sheet *s, bool last) {
-    s->now.crc = crc32_more(s->now.crc, s->xml.data, s->xml.len);
-    s->now.size += s->xml.len;
-    size_t before = f->out.len;
-    deflate_block(&s->deflate, &f->out, (const uint8_t *)s->xml.data, s->xml.len, last);
-    s->now.packed += f->out.len - before;
+    buf_add(&s->xml, "", 0);
+    zip_some(&s->zip, &f->out, s->xml.data, s->xml.len, last);
     s->xml.len = 0;
 }
 
-static void entry_end(Flow *f, Sheet *s) {
-    buf_add(&s->xml, "", 0);
-    entry_some(f, s, true);
-    put32(&f->out, 0x08074b50);
-    put32(&f->out, s->now.crc);
-    put64(&f->out, s->now.packed);
-    put64(&f->out, s->now.size);
-    s->entries = realloc(s->entries, (s->count + 1) * sizeof *s->entries);
-    if (!s->entries) abort();
-    s->entries[s->count++] = s->now;
-}
+static void entry_end(Flow *f, Sheet *s) { entry_some(f, s, true); }
 
 // Text in XML. What XML cannot hold is written the way Excel does it.
 static void xml_text(Buf *o, const char *p, size_t n) {
@@ -176,7 +137,7 @@ static bool excel_row(Flow *f, const Result *r) {
     buf_say(o, "<row>");
     for (uint32_t i = 0; i < f->columns; i++) {
         const Cell *c = &f->cells[i];
-        int kind = f->kinds[i];
+        int kind = flow_kind(f, i);
         char day[40];
         if (c->null) { buf_say(o, "<c/>"); continue; }
         // Excel keeps 15 digits, so a longer number stays a text.
@@ -249,27 +210,7 @@ static bool excel_end(Flow *f, const Result *r) {
     }
     buf_say(o, "</Types>");
     entry_end(f, s);
-    // The list of what is inside, at the very end.
-    uint64_t from = f->written + f->out.len;
-    Buf *z = &f->out;
-    for (uint32_t i = 0; i < s->count; i++) {
-        const Entry *e = &s->entries[i];
-        put32(z, 0x02014b50);
-        put16(z, 45); put16(z, 45); put16(z, 8 | 2048); put16(z, 8);
-        put32(z, 0x00210000);
-        put32(z, e->crc);
-        put32(z, 0xffffffff); put32(z, 0xffffffff);
-        put16(z, (uint32_t)strlen(e->name)); put16(z, 28); put16(z, 0); put16(z, 0); put16(z, 0);
-        put32(z, 0); put32(z, 0xffffffff);
-        buf_say(z, e->name);
-        put16(z, 1); put16(z, 24);
-        put64(z, e->size); put64(z, e->packed); put64(z, e->at);
-    }
-    uint64_t end = f->written + f->out.len;
-    put32(z, 0x06064b50); put64(z, 44); put16(z, 45); put16(z, 45); put32(z, 0); put32(z, 0);
-    put64(z, s->count); put64(z, s->count); put64(z, end - from); put64(z, from);
-    put32(z, 0x07064b50); put32(z, 0); put64(z, end); put32(z, 1);
-    put32(z, 0x06054b50); put16(z, 0); put16(z, 0); put16(z, 0xffff); put16(z, 0xffff); put32(z, 0xffffffff); put32(z, 0xffffffff); put16(z, 0);
+    zip_close(&s->zip, &f->out, f->written);
     if (s->cut || s->moved) {
         char note[300] = "";
         size_t k = 0;
@@ -284,9 +225,8 @@ static bool excel_end(Flow *f, const Result *r) {
 static void excel_drop(Flow *f) {
     Sheet *s = f->own;
     if (!s) return;
-    free(s->entries);
+    zip_free(&s->zip);
     free(s->xml.data);
-    deflate_free(&s->deflate);
     free(s);
     f->own = NULL;
 }

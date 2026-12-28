@@ -396,7 +396,7 @@ priv fn past_quote(text: str, at: u64, quote: u8, escapes: bool) -> u64 {
 pub fn is_keyword(word: str, kind: bloodql.db.Kind = .Postgres) -> bool {
     if word.len() > 13 { return false }
     let w = " ${std.text.lower(word)} "
-    std.text.contains(KEYWORDS, w) || std.text.contains(match kind { .Postgres => FOR_POSTGRES, .MySql => FOR_MYSQL, .ClickHouse => FOR_CLICKHOUSE, .Sqlite => FOR_SQLITE, _ => "" }, w)
+    std.text.contains(KEYWORDS, w) || std.text.contains(match kind { .Postgres => FOR_POSTGRES, .MySql => FOR_MYSQL, .ClickHouse => FOR_CLICKHOUSE, .Sqlite => FOR_SQLITE, .SqlServer => FOR_SQL_SERVER, _ => "" }, w)
 }
 
 // What only one of them has a word for. Words that are often names of columns are left out.
@@ -404,10 +404,12 @@ priv const FOR_POSTGRES: str = " returns language declare loop elsif perform rai
 priv const FOR_MYSQL: str = " describe ignore duplicate straight_join regexp rlike div mod xor force unsigned auto_increment engine charset algorithm unlock lock tables databases delimiter returns declare loop leave iterate handler cursor "
 priv const FOR_CLICKHOUSE: str = " prewhere final sample settings format global any asof semi anti engine ttl codec array dictionary optimize system attach detach describe totals rollup cube interpolate projection kill mutation granularity "
 priv const FOR_SQLITE: str = " pragma glob autoincrement virtual rowid without strict indexed attach detach vacuum reindex conflict abort "
+priv const FOR_SQL_SERVER: str = " apply backup bulk clustered convert dbcc declare deny exec execute go identity merge next nocount nonclustered openquery openrowset option output percent pivot print raiserror reconfigure restore rowcount rowguidcol save textsize throw ties top tran transaction try unpivot use waitfor within writetext "
 
 
 pub fn piece(text: str, at: u64, kind: bloodql.db.Kind = .Postgres) -> Piece {
-    let p = rough(text, at, kind)
+    if at < text.len() && bloodql.script.holds(text, kind) { return bloodql.script.piece(text, at) }
+    let p = sql_piece(text, at, kind)
     if p.part == .Plain && p.to - p.from > 1 { if is_keyword(text[p.from..p.to], kind) { return Piece { part: .Keyword, ..p } } }
     p
 }
@@ -435,30 +437,57 @@ priv fn braced_end(text: str, at: u64) -> Option<u64> {
     if i < n && text.byte(i) == '}' && i > from + 1 { .Some(i + 1) } else { .None }
 }
 
+priv fn sql_server_line_end(text: str, at: u64) -> u64 {
+    let to = at
+    while to < text.len() && text.byte(to) != '\n' && text.byte(to) != '\r' { to += 1 }
+    to
+}
+
 /// The same, but a keyword is a word like any other, which is a lot quicker to see.
 pub fn rough(text: str, at: u64, kind: bloodql.db.Kind = .Postgres) -> Piece {
+    // Convex has the SQL of SQLite, and JavaScript.
+    if at < text.len() && bloodql.script.holds(text, kind) { bloodql.script.piece(text, at) } else { sql_piece(text, at, kind) }
+}
+
+/// The same for whoever walks over all of a text and asked once whether it is a script.
+pub fn known_piece(text: str, at: u64, kind: bloodql.db.Kind, script: bool) -> Piece {
+    if script { bloodql.script.piece(text, at) } else { sql_piece(text, at, kind) }
+}
+
+/// The same for a text that is SQL for sure.
+pub fn sql_piece(text: str, at: u64, kind: bloodql.db.Kind) -> Piece {
     if at >= text.len() { return Piece { from: at, to: at, part: .Plain } }
     let b = text.byte(at)
     let n = text.len()
     let slashes = kind == .MySql || kind == .ClickHouse
     // Two minus signs are arithmetic in MySQL unless something empty follows.
     if b == '#' && (kind == .MySql || (kind == .ClickHouse && (at + 1 >= n || text.byte(at + 1) == ' ' || text.byte(at + 1) == '!'))) { return Piece { from: at, to: line_end(text, at), part: .Comment } }
-    if starts(text, at, "--") && (kind != .MySql || at + 2 >= n || text.byte(at + 2) <= ' ') { return Piece { from: at, to: line_end(text, at), part: .Comment } }
+    if starts(text, at, "--") && (kind != .MySql || at + 2 >= n || text.byte(at + 2) <= ' ') { return Piece { from: at, to: if kind == .SqlServer { sql_server_line_end(text, at) } else { line_end(text, at) }, part: .Comment } }
     if starts(text, at, "/*") {
         let i = at + 2
         let deep = 1u64
         while i < n && deep > 0 {
-            if starts(text, i, "*/") { deep -= 1; i += 2 } else if kind == .Postgres && starts(text, i, "/*") { deep += 1; i += 2 } else { i += 1 }
+            if starts(text, i, "*/") { deep -= 1; i += 2 } else if (kind == .Postgres || kind == .SqlServer) && starts(text, i, "/*") { deep += 1; i += 2 } else { i += 1 }
         }
         return Piece { from: at, to: i, part: .Comment }
     }
     if b == '\'' { return Piece { from: at, to: std.num.min<u64>(past_quote(text, at, '\'', slashes), n), part: .Text } }
+    if kind == .SqlServer {
+        if b == '[' { return Piece { from: at, to: past_quote(text, at, ']', false), part: .Name } }
+        if (b == 'n' || b == 'N') && at + 1 < n && text.byte(at + 1) == '\'' { return Piece { from: at, to: past_quote(text, at + 1, '\'', false), part: .Text } }
+        if b == '@' || b == '#' {
+            let i = at + 1
+            if i < n && text.byte(i) == b { i += 1 }
+            while i < n && (is_word(text.byte(i)) || text.byte(i) == '$' || text.byte(i) == '#' || text.byte(i) == '@') { i += 1 }
+            return Piece { from: at, to: i, part: .Plain }
+        }
+    }
     if kind == .Postgres && (b == 'e' || b == 'E') && at + 1 < n && text.byte(at + 1) == '\'' {
         let to = past_quote(text, at + 1, '\'', true)
         return Piece { from: at, to: if to > n { n } else { to }, part: .Text }
     }
     if b == '"' { return Piece { from: at, to: std.num.min<u64>(past_quote(text, at, '"', slashes), n), part: if kind == .MySql { .Text } else { .Name } } }
-    if b == '`' { return Piece { from: at, to: past_quote(text, at, '`', false), part: .Name } }
+    if b == '`' && kind != .SqlServer { return Piece { from: at, to: past_quote(text, at, '`', false), part: .Name } }
     if b == '$' {
         // Postgres can quote with a word of your own between dollar signs.
         let i = at + 1
@@ -487,8 +516,73 @@ pub fn rough(text: str, at: u64, kind: bloodql.db.Kind = .Postgres) -> Piece {
     Piece { from: at, to: at + 1, part: .Plain }
 }
 
+priv fn past_blanks(text: str, at: u64) -> u64 {
+    let end = at
+    while end < text.len() && (text.byte(end) == ' ' || text.byte(end) == '\t') { end += 1 }
+    end
+}
+
+/// The end of a standalone SQL Server batch separator, including how often it runs the batch and a trailing line comment.
+priv fn batch_end(text: str, p: Piece) -> Option<u64> {
+    if p.part != .Plain || p.to - p.from != 2 || std.text.lower(text[p.from..p.to]) != "go" { return .None }
+    let from = p.from
+    while from > 0 && text.byte(from - 1) != '\n' && text.byte(from - 1) != '\r' {
+        if text.byte(from - 1) != ' ' && text.byte(from - 1) != '\t' { return .None }
+        from -= 1
+    }
+    let end = past_blanks(text, p.to)
+    if end > p.to && end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' {
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        end = past_blanks(text, end)
+    }
+    if end == text.len() || text.byte(end) == '\n' || text.byte(end) == '\r' { return .Some(end) }
+    if starts(text, end, "--") { return .Some(sql_server_line_end(text, end)) }
+    .None
+}
+
+/// Whether a statement of SQL Server takes the rest of its batch for its body.
+priv fn makes_module(text: str, at: u64) -> bool {
+    let i = at
+    let n = 0u64
+    while i < text.len() {
+        let p = rough(text, i, .SqlServer)
+        i = p.to
+        if p.part == .Comment || text.byte(p.from) <= ' ' { continue }
+        let w = std.text.lower(text[p.from..p.to])
+        if n == 0 && w != "create" && w != "alter" { return false }
+        // `create or alter` is two words more.
+        if n == 3 || n == 1 && w != "or" { return w == "procedure" || w == "proc" || w == "function" || w == "trigger" }
+        n += 1
+    }
+    false
+}
+
+/// Whether the batch of SQL Server that begins here has to stay in one piece. Variables, blocks and what is known about the
+/// last statement all end with their batch, so what comes behind a semicolon can need what stands before it.
+priv fn stays_whole(text: str, at: u64) -> bool {
+    let i = at
+    // Whether the word before was `begin`, and whether a statement starts here.
+    let begins = false
+    let fresh = true
+    while i < text.len() {
+        let p = rough(text, i, .SqlServer)
+        if batch_end(text, p) is .Some(_) { return false }
+        i = p.to
+        if p.part == .Comment || text.byte(p.from) <= ' ' { continue }
+        let w = if p.part == .Plain { std.text.lower(text[p.from..p.to]) } else { "" }
+        if begins && w != "tran" && w != "transaction" && w != "distributed" && w != ";" { return true }
+        if fresh && w == "else" { return true }
+        if fresh && makes_module(text, p.from) { return false }
+        for one in ["declare", "return", "goto", "scope_identity", "@@rowcount", "@@error", "@@fetch_status"] { if w == one { return true } }
+        begins = w == "begin"
+        fresh = w == ";"
+    }
+    false
+}
+
 /// Where each statement begins and ends, without its semicolon. Empty ones are left out.
 pub fn statements(text: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Piece> {
+    if bloodql.script.holds(text, kind) { return bloodql.script.whole(text) }
     let out: Vec<Piece> = []
     let from = 0u64
     let i = 0u64
@@ -500,11 +594,21 @@ pub fn statements(text: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Piece> {
     let holds = false
     let deep = 0u64
     let ended = false
+    let server = kind == .SqlServer
+    let whole = server && stays_whole(text, 0)
     while i < text.len() {
-        let p = rough(text, i, kind)
+        let p = sql_piece(text, i, kind)
+        if server { if batch_end(text, p) is .Some(to) {
+            if begun { out.push(Piece { from, to: end, part: .Plain }) }
+            begun = false
+            i = to
+            whole = stays_whole(text, to)
+            continue
+        } }
         let b = text.byte(i)
+        if server && !begun && !whole && p.part == .Plain && is_word(b) { whole = makes_module(text, i) }
         // Only what starts with create can hold semicolons of its own.
-        if p.part == .Plain && is_word(b) && (!begun || made) {
+        if !server && p.part == .Plain && is_word(b) && (!begun || made) {
             let w = std.text.lower(text[p.from..p.to])
             if !begun { made = w == "create"; holds = false; deep = 0; ended = false }
             if made && deep == 0 && (w == "trigger" || w == "procedure" || w == "function" || w == "event") { holds = true }
@@ -519,6 +623,7 @@ pub fn statements(text: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Piece> {
             ended = false
         }
         if p.part == .Plain && b == ';' && deep == 0 {
+            if whole { i = p.to; continue }
             if begun { out.push(Piece { from, to: end, part: .Plain }) }
             begun = false
         } else if p.part != .Comment && b > ' ' {
@@ -530,6 +635,38 @@ pub fn statements(text: str, kind: bloodql.db.Kind = .Postgres) -> Vec<Piece> {
     }
     if begun { out.push(Piece { from, to: end, part: .Plain }) }
     out
+}
+
+/// The most statements that repeating a batch may make here.
+pub const MOST_RUNS: u64 = 10_000
+
+/// The statements in the order they run. `GO 5` runs the batch before it five times on SQL Server. Nothing when that is too much.
+pub fn runs(text: str, kind: bloodql.db.Kind) -> Option<Vec<Piece>> {
+    let all = statements(text, kind)
+    if kind != .SqlServer { return .Some(move all) }
+    let out: Vec<Piece> = []
+    // The first statement of the batch, and whether any batch runs more than once.
+    let first = 0u64
+    let several = false
+    let i = 0u64
+    while i < text.len() {
+        let p = rough(text, i, kind)
+        i = p.to
+        let .Some(to) = batch_end(text, p) else { continue }
+        i = to
+        let last = first
+        while last < all.len() && all[last].from < p.from { last += 1 }
+        let at = past_blanks(text, p.to)
+        let end = at
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        let times = if end > at { std.num.parse_u64(text[at..end]) catch { _ => MOST_RUNS + 1 } } else { 1u64 }
+        if times != 1 { several = true }
+        if last > first && times > MOST_RUNS { return .None }
+        for _ in 0..times { if last == first { break }; for k in first..last { out.push(all[k].clone()) }; if several && out.len() > MOST_RUNS { return .None } }
+        first = last
+    }
+    for k in first..all.len() { out.push(all[k].clone()) }
+    .Some(move out)
 }
 
 /// The statement the caret is in or just behind.
@@ -950,4 +1087,26 @@ test "EDIT-10 every engine has its own quotes and comments" {
             while i < text.len() { let p = piece(text, i, kind); assert p.from == i && p.to > i && p.to <= text.len(); i = p.to }
         }
     }
+}
+
+test "MSSQL-30 GO with a number runs its batch that many times" {
+    let said = runs_said("select 1; select 2\nGO 3 -- three\nselect 3\n go\t2\r\nselect 4\nGO")
+    assert said == "select 1|select 2|select 1|select 2|select 1|select 2|select 3|select 3|select 4"
+    assert runs_said("select 1\nGO 0\nselect 2") == "select 2"
+    // In a text or beside other words it is no separator.
+    assert runs_said("select 'a\nGO 2\nb'") == "select 'a\nGO 2\nb'"
+    assert statements("select 1\nGO 2 times", .SqlServer).len() == 1
+    assert statements("select 1\nGO 2\nselect 2", .SqlServer).len() == 2
+    assert runs_said("GO 99999999999999999999\nselect 1") == "select 1"
+    assert runs_said("select 1\nGO 99999999999999999999") == "too often"
+    assert runs_said("select 1\nGO 10001") == "too often"
+    assert (runs("select 1\nGO 10000", .SqlServer) ?? []).len() == 10_000
+    assert (runs("select 1;\nGO 5", .Postgres) ?? []).len() == 2
+}
+
+priv fn runs_said(text: str) -> str {
+    let .Some(all) = runs(text, .SqlServer) else { return "too often" }
+    let out = ""
+    for p in all { if out != "" { out.push("|") }; out.push(text[p.from..p.to]) }
+    out
 }

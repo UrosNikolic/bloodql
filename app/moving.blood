@@ -16,6 +16,10 @@ pub fn indexes_statement(kind: bloodql.db.Kind, schema: str) -> bloodql.db.State
             values: [.Some(schema.clone())]
         }
         .ClickHouse => bloodql.db.Statement.of("select '', '', '', '' where 1 = 0")
+        .SqlServer => bloodql.db.Statement {
+            sql: "select t.name, i.name, i.is_unique, case when i.type in (1, 2) and i.has_filter = 0 and c.is_computed = 0 and k.is_descending_key = 0 and not exists (select 1 from sys.index_columns j where j.object_id = i.object_id and j.index_id = i.index_id and j.is_included_column = 1) then c.name end from sys.tables t join sys.schemas s on s.schema_id = t.schema_id join sys.indexes i on i.object_id = t.object_id left join sys.index_columns k on k.object_id = i.object_id and k.index_id = i.index_id and k.key_ordinal > 0 left join sys.columns c on c.object_id = k.object_id and c.column_id = k.column_id where s.name = @p1 and i.index_id > 0 and i.is_primary_key = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 order by t.name, i.name, k.key_ordinal"
+            values: [.Some(schema.clone())]
+        }
         _ => bloodql.db.Statement {
             sql: "select c.relname, i.relname, x.indisunique, case when x.indpred is null and am.amname = 'btree' then a.attname end from pg_catalog.pg_index x join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_am am on am.oid = i.relam join pg_catalog.pg_class c on c.oid = x.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(x.indkey::int2[]) with ordinality k(number, at) left join pg_catalog.pg_attribute a on a.attrelid = x.indrelid and a.attnum = k.number and k.number > 0 where n.nspname = $$1 and not x.indisprimary and x.indisvalid and k.at <= x.indnkeyatts order by c.relname, i.relname, k.at"
             values: [.Some(schema.clone())]
@@ -34,6 +38,10 @@ pub fn links_statement(kind: bloodql.db.Kind, schema: str) -> bloodql.db.Stateme
             values: [.Some(schema.clone())]
         }
         .ClickHouse => bloodql.db.Statement.of("select '', '', '', '', '', '', '' where 1 = 0")
+        .SqlServer => bloodql.db.Statement {
+            sql: "select t.name, f.name, c.name, fs.name, ft.name, fc.name, lower(replace(f.delete_referential_action_desc, '_', ' ')) from sys.foreign_keys f join sys.foreign_key_columns k on k.constraint_object_id = f.object_id join sys.tables t on t.object_id = k.parent_object_id join sys.schemas s on s.schema_id = t.schema_id join sys.columns c on c.object_id = k.parent_object_id and c.column_id = k.parent_column_id join sys.tables ft on ft.object_id = k.referenced_object_id join sys.schemas fs on fs.schema_id = ft.schema_id join sys.columns fc on fc.object_id = k.referenced_object_id and fc.column_id = k.referenced_column_id where s.name = @p1 and f.is_disabled = 0 order by t.name, f.name, k.constraint_column_id"
+            values: [.Some(schema.clone())]
+        }
         _ => bloodql.db.Statement {
             sql: "select c.relname, k.conname, a.attname, fn.nspname, fc.relname, fa.attname, case k.confdeltype when 'c' then 'cascade' when 'n' then 'set null' when 'd' then 'set default' when 'r' then 'restrict' else 'no action' end from pg_catalog.pg_constraint k join pg_catalog.pg_class c on c.oid = k.conrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace join pg_catalog.pg_class fc on fc.oid = k.confrelid join pg_catalog.pg_namespace fn on fn.oid = fc.relnamespace cross join lateral unnest(k.conkey, k.confkey) with ordinality u(mine, theirs, at) join pg_catalog.pg_attribute a on a.attrelid = k.conrelid and a.attnum = u.mine join pg_catalog.pg_attribute fa on fa.attrelid = k.confrelid and fa.attnum = u.theirs where k.contype = 'f' and k.conparentid = 0 and n.nspname = $$1 order by c.relname, k.conname, u.at"
             values: [.Some(schema.clone())]
@@ -92,7 +100,11 @@ pub fn in_order(tables: [str], links: [Link]) -> Vec<str> {
 /// Something that is done once the rows are there. `about` says to a person what it is.
 /// `why` is what to say when it fails, where the database has no words for it.
 /// `may_be` is for what can be there from an earlier time, and stays as it is then.
-pub struct Step { pub about: str, pub sql: str, pub why: str = "", pub may_be: bool = false }
+/// `tables` are those it needs, so it is left out when one of them did not go in.
+pub struct Step { pub about: str, pub sql: str, pub why: str = "", pub may_be: bool = false, pub tables: Vec<str> = [] }
+
+/// Whether a step can still be done without these tables.
+pub fn Step.stands(one: Step, without: [str]) -> bool { for t in without { if std.Vec.contains(one.tables, t) { return false } }; true }
 
 /// Whether a step that failed did so only because its thing is there already.
 pub fn is_there(one: Step, said: str) -> bool { one.may_be && std.text.contains(said, "already exists") }
@@ -108,12 +120,12 @@ pub fn after(to: bloodql.db.Kind, schema: str, tables: [str], indexes: [Index], 
     let out: Vec<Step> = []
     if to == .ClickHouse { return out }
     let chosen = tables.to_vec()
-    // An index has a name of its own in a whole schema in PostgreSQL and SQLite, and only in its table in MySQL.
+    // PostgreSQL and SQLite require distinct index names within a schema.
     let used: Vec<str> = []
     for i in indexes {
         if !std.Vec.contains(chosen, i.table) { continue }
         let name = if std.text.starts_with(i.name, "sqlite_autoindex_") { "${i.table}_${std.text.join(i.columns, "_")}_key" } else { i.name.clone() }
-        if to != .MySql && std.Vec.contains(used, name) { name = "${i.table}_$name" }
+        if to != .MySql && to != .SqlServer && std.Vec.contains(used, name) { name = "${i.table}_$name" }
         used.push(name.clone())
         let columns: Vec<str> = []
         for c in i.columns {
@@ -122,14 +134,14 @@ pub fn after(to: bloodql.db.Kind, schema: str, tables: [str], indexes: [Index], 
             columns.push("${bloodql.catalog.name_in(to, c)}$part")
         }
         let table = bloodql.intake.path(to, bloodql.intake.Table { schema: if to == .Sqlite { "" } else { schema.clone() }, name: i.table.clone() })
-        out.push(Step { about: "the index $name", sql: "create ${if i.unique { "unique " } else { "" }}index ${bloodql.catalog.name_in(to, name)} on $table (${std.text.join(columns, ", ")})" })
+        out.push(Step { about: "the index $name", sql: "create ${if i.unique { "unique " } else { "" }}index ${bloodql.catalog.name_in(to, name)} on $table (${std.text.join(columns, ", ")})", tables: [i.table.clone()] })
     }
     if to == .Sqlite { return out }
     for l in links {
         if !std.Vec.contains(chosen, l.table) || !std.Vec.contains(chosen, l.target) { continue }
         let table = bloodql.intake.path(to, bloodql.intake.Table { schema: schema.clone(), name: l.table.clone() })
         let target = bloodql.intake.path(to, bloodql.intake.Table { schema: schema.clone(), name: l.target.clone() })
-        out.push(Step { about: "the link from ${l.table} to ${l.target}", sql: "alter table $table add foreign key (${listed(to, l.columns)}) references $target (${listed(to, l.targets)})${when_gone(l.gone)}" })
+        out.push(Step { about: "the link from ${l.table} to ${l.target}", sql: "alter table $table add foreign key (${listed(to, l.columns)}) references $target (${listed(to, l.targets)})${when_gone(l.gone)}", tables: [l.table.clone(), l.target.clone()] })
     }
     out
 }
@@ -149,7 +161,7 @@ pub fn counters(schema: str, table: str, fields: [bloodql.catalog.Field]) -> Vec
     for f in fields {
         if f.filled == "" || f.filled == "g" || !std.text.contains(f.kind, "int") || std.text.contains(f.kind, "[]") { continue }
         let counter = "pg_catalog.pg_get_serial_sequence('${std.text.replace(path, "'", "''")}', '${std.text.replace(f.name, "'", "''")}')"
-        out.push(Step { about: "the counter of ${f.name}", sql: "select pg_catalog.setval($counter, m) from (select max(${bloodql.catalog.quoted(f.name)}) as m from $path) x where m > 0 and $counter is not null" })
+        out.push(Step { about: "the counter of ${f.name}", sql: "select pg_catalog.setval($counter, m) from (select max(${bloodql.catalog.quoted(f.name)}) as m from $path) x where m > 0 and $counter is not null", tables: [table.clone()] })
     }
     out
 }
@@ -162,8 +174,7 @@ pub enum Ask { Fields(u64), Inside(u64), Script(u64), Indexes, Links, There(u64)
 pub struct Reading {
     pub from: bloodql.db.Kind
     pub to: bloodql.db.Kind
-    /// It reads from Cloudflare, which answers another question about a table.
-    pub from_cloud: bool = false
+    pub ends: bloodql.crossing.Ends
     /// What was sent to the other side stays there, also when the rest does not fit.
     pub lasting: bool = false
     pub one_file: bool = false
@@ -185,11 +196,16 @@ pub struct Reading {
     pub asks: Vec<Ask> = []
     /// Every name that is on the other side already.
     pub known: Vec<str> = []
+    /// Whether the documents of a table keep their ids, between two deployments of Convex.
+    pub ids: Vec<bool> = []
 }
 
 /// `all` brings views, functions and everything else along, which only works between databases of one kind.
-pub fn begin(from: bloodql.db.Kind, to: bloodql.db.Kind, has: bloodql.catalog.Contents, there: bloodql.catalog.Contents, schema: str, place: str, names: [str], all: bool) -> Reading {
-    let out = Reading { from, to, lasting: to == .ClickHouse, schema: schema.clone(), place: place.clone() }
+pub fn begin(ends: bloodql.crossing.Ends, has: bloodql.catalog.Contents, there: bloodql.catalog.Contents, schema: str, place: str, names: [str], all: bool) -> Reading {
+    let from = ends.from
+    let to = ends.to
+    let alike = ends.alike()
+    let out = Reading { from, to, ends, lasting: to == .ClickHouse, schema: schema.clone(), place: place.clone() }
     let chosen = names.to_vec()
     for t in there.objects { if t.schema == place && t.form != .Other { out.known.push(t.name.clone()) } }
     for o in has.objects {
@@ -198,6 +214,7 @@ pub fn begin(from: bloodql.db.Kind, to: bloodql.db.Kind, has: bloodql.catalog.Co
         if wanted {
             let i = out.tables.len()
             out.tables.push(o.clone())
+            out.ids.push(ends.keeps_ids(o.number, there, o.name))
             out.fields.push([])
             out.old.push([])
             out.keys.push([])
@@ -207,7 +224,7 @@ pub fn begin(from: bloodql.db.Kind, to: bloodql.db.Kind, has: bloodql.catalog.Co
             if same is .Some(_) { out.asks.push(.There(i)); if to != .ClickHouse { out.asks.push(.Keys(i)) } }
             out.there.push(move same)
         }
-        if from == to && bloodql.compare.counts(from, o) && (wanted || !bloodql.rows_fit(o) || o.kind == "partition") {
+        if alike && bloodql.compare.counts(from, o) && (wanted || !bloodql.rows_fit(o) || o.kind == "partition") {
             // What belongs to an extension, or is a view nobody asked for, is not worth a question.
             if !wanted && !all && (o.kind == "view" || o.kind == "materialized view" || o.kind == "trigger") { continue }
             let k = out.things.len()
@@ -218,7 +235,7 @@ pub fn begin(from: bloodql.db.Kind, to: bloodql.db.Kind, has: bloodql.catalog.Co
         }
     }
     out.asks.push(.Links)
-    if from != to { out.asks.push(.Indexes) }
+    if !alike { out.asks.push(.Indexes) }
     out
 }
 
@@ -226,12 +243,12 @@ pub fn begin(from: bloodql.db.Kind, to: bloodql.db.Kind, has: bloodql.catalog.Co
 pub fn question(r: Reading, a: Ask) -> (bool, bloodql.db.Statement) {
     let none = bloodql.db.Statement.of("select 1 where 1 = 0")
     match a {
-        .Fields(i) => (false, bloodql.catalog.fields_statement(r.from, r.tables[i]))
-        .Inside(i) => (false, bloodql.catalog.inside_statement(r.from, r.things[i], r.from_cloud))
+        .Fields(i) => (false, bloodql.catalog.whole_fields_statement(r.from, r.tables[i], r.ends.from_side))
+        .Inside(i) => (false, bloodql.catalog.inside_statement(r.from, r.things[i], r.ends.from_side))
         .Script(i) => (false, match bloodql.catalog.script_statement(r.from, r.things[i]) { .Some(one) => one.clone(), .None => none })
         .Indexes => (false, indexes_statement(r.from, r.schema))
         .Links => (false, links_statement(r.from, r.schema))
-        .There(i) => (true, match r.there[i] { .Some(o) => bloodql.catalog.fields_statement(r.to, o), .None => none })
+        .There(i) => (true, match r.there[i] { .Some(o) => bloodql.catalog.fields_statement(r.to, o, false, r.ends.to_side), .None => none })
         .Keys(i) => (true, match r.there[i] { .Some(o) => bloodql.catalog.keys_statement(r.to, o), .None => none })
     }
 }
@@ -242,7 +259,13 @@ pub fn answer(mut r: Reading, a: Ask, done: bloodql.db.Outcome) needs { bloodql.
         .Fields(i) => r.fields[i] = bloodql.catalog.fields(done.handle, done.rows)
         .Inside(i) => r.facts[i] = bloodql.catalog.facts(done.handle, done.rows)
         .Script(i) => bloodql.catalog.add_script(mut r.facts[i], done)
-        .Indexes => { let (all, odd) = indexes(done.handle, done.rows); r.indexes = move all; r.odd = move odd }
+        .Indexes => {
+            let (all, odd) = indexes(done.handle, done.rows)
+            // Convex has a name once in every table, and SQLite got it with the table in front.
+            if r.ends.from_side == .Convex { for k in 0..all.len() { if std.text.starts_with(all[k].name, "${all[k].table}.") { all[k].name = all[k].name[all[k].table.len() + 1..all[k].name.len()].clone() } } }
+            r.indexes = move all
+            r.odd = move odd
+        }
         .Links => r.links = links(done.handle, done.rows)
         .There(i) => r.old[i] = bloodql.catalog.fields(done.handle, done.rows)
         .Keys(i) => r.keys[i] = bloodql.catalog.keys(done.handle, done.rows)
@@ -281,7 +304,8 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
     let names: Vec<str> = []
     for t in r.tables { names.push(t.name.clone()) }
     let order = in_order(names, r.links)
-    let alike = r.from == r.to
+    let alike = r.ends.alike()
+    let convex = r.ends.to_side == .Convex
     let again = bloodql.compare.Afresh {}
     if alike {
         let side = bloodql.compare.Side { schema: r.schema.clone() }
@@ -298,10 +322,13 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
         let i = 0u64
         for k in 0..r.tables.len() { if r.tables[k].name == name { i = k } }
         let l = bloodql.crossing.look(name, r.fields[i], r.tables[i].rows)
+        let ends = r.ends
+        ends.ids = r.ids[i]
+        bloodql.crossing.into_convex(mut l, ends, r.fields[i], r.old[i])
         let table = bloodql.intake.Table { schema: if r.to == .Sqlite { "" } else { r.place.clone() }, name: name.clone() }
         let copy = bloodql.crossing.Copy {
-            from: r.from, source: bloodql.intake.Table { schema: if r.from == .Sqlite { "" } else { r.schema.clone() }, name: name.clone() }, fields: r.fields[i].clone(), to: r.to, table: move table
-            goes: bloodql.crossing.new_goes(r.from, r.to, r.fields[i], alike), keys: bloodql.crossing.keys(r.from, r.to, r.fields[i]), new: r.there[i] is .None, skip, one_file: r.one_file, lasting: r.lasting
+            ends, source: bloodql.intake.Table { schema: if r.from == .Sqlite { "" } else { r.schema.clone() }, name: name.clone() }, fields: r.fields[i].clone(), table: move table
+            goes: bloodql.crossing.new_goes(ends, r.fields[i], alike), keys: bloodql.crossing.keys(r.ends, r.fields[i]), new: r.there[i] is .None, skip, one_file: r.one_file, lasting: r.lasting
         }
         if r.there[i] is .Some(o) {
             copy.table.name = o.name.clone()
@@ -322,11 +349,11 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
                     let strict = false
                     for one in r.indexes { if one.table == name && one.unique && std.Vec.contains(one.columns, f.name) { strict = true } }
                     for one in r.links { if one.table == name && std.Vec.contains(one.columns, f.name) || one.target == name && std.Vec.contains(one.targets, f.name) { strict = true } }
-                    if strict { copy.goes[k].kind = bloodql.crossing.kind_in(r.from, f.kind, r.to, true, f.nullable, false) }
+                    if strict { copy.goes[k].kind = bloodql.crossing.fits(r.ends, f.kind, true, f.nullable, false) }
                     let kind = std.text.lower(copy.goes[k].kind)
                     if std.text.ends_with(kind, "text") || std.text.ends_with(kind, "blob") { long.push((name.clone(), f.name.clone())) }
                 }
-            } else if r.to == .Sqlite {
+            } else if r.to == .Sqlite && !convex {
                 let sql = bloodql.crossing.create(r.to, copy.table, copy.goes, copy.keys)
                 copy.make = "${sql[0..sql.len() - 2]}${links_inside(name, names, r.links)}\n)"
             }
@@ -339,15 +366,23 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
         out.loose.push("${l.table} points at ${l.target}, which is not there")
     }
     // SQLite takes the links with the table and looks at them only here, when both ends are there.
-    if r.to == .Sqlite { for name in made { for l in r.links { if l.table == name {
-        out.after.push(Step { about: "every link of $name", sql: "select json(case when exists (select 1 from pragma_foreign_key_check('${std.text.replace(name, "'", "''")}')) then '' else '1' end)", why: "some of its rows point at rows that did not come along" })
+    if r.to == .Sqlite && !convex { for name in made { for l in r.links { if l.table == name {
+        out.after.push(Step { about: "every link of $name", sql: "select json(case when exists (select 1 from pragma_foreign_key_check('${std.text.replace(name, "'", "''")}')) then '' else '1' end)", why: "some of its rows point at rows that did not come along", tables: [name.clone()] })
         break
     } } } }
     // Only a table that is new gets indexes and links, since the others have theirs.
     if alike {
-        for (name, sql) in again.last { if std.Vec.contains(made, name) { out.after.push(Step { about: "a part of $name", sql: sql.clone() }) } }
-        for (name, sql) in again.links { if std.Vec.contains(made, name) && !points_away(sql, name, r, names) { out.after.push(Step { about: "a link of $name", sql: sql.clone() }) } }
+        for (name, sql) in again.last { if std.Vec.contains(made, name) { out.after.push(Step { about: "a part of $name", sql: sql.clone(), tables: [name.clone()] }) } }
+        for (name, sql) in again.links { if std.Vec.contains(made, name) && !points_away(sql, name, r, names) { out.after.push(Step { about: "a link of $name", sql: sql.clone(), tables: [name.clone()] }) } }
         for (name, sql) in again.views { out.after.push(Step { about: name.clone(), sql: sql.clone(), may_be: true }) }
+        return out
+    }
+    if convex {
+        if r.indexes.len() > 0 || r.links.len() > 0 { out.left.push("indexes and links, which belong into convex/schema.ts") }
+        let new: Vec<str> = []
+        for i in 0..r.tables.len() { if !r.ids[i] { new.push(r.tables[i].name.clone()) } }
+        if r.ends.from_side == .Convex && new.len() > 0 { out.left.push("the ids and times of ${if new.len() <= 4 { std.text.join(new, ", ") } else { "${new.len()} tables" }}, whose documents get new ones, so links to them lead nowhere") }
+        out.left.push("defaults, rules, views and functions")
         return out
     }
     let odd = 0u64

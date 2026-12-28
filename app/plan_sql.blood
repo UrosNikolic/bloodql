@@ -54,6 +54,11 @@ pub fn usual_in(was: bloodql.db.Kind, kind: bloodql.db.Kind, usual: str) -> str 
     if was == kind || usual == "" { return usual.clone() }
     let .Some(one) = simple(usual) else { return "" }
     if one == "current_timestamp" { return if kind == .ClickHouse { "now()" } else if kind == .MySql { "current_timestamp(6)" } else { one } }
+    if kind == .SqlServer {
+        if one == "true" { return "1" }
+        if one == "false" { return "0" }
+        if std.text.starts_with(one, "'") { return "N$one" }
+    }
     one
 }
 
@@ -74,6 +79,21 @@ priv struct Toward { from: u64, mine: Vec<str>, schema: str, table: str, theirs:
 /// What the text says about the database it is for.
 pub fn meant_for(text: str, usual: bloodql.db.Kind) -> bloodql.db.Kind {
     let lower = std.text.lower(text)
+    // PostgreSQL writes AS IDENTITY (START WITH ...). SQL Server puts the seed first.
+    if std.text.contains(lower, "identity") {
+        let at = 0u64
+        while at < lower.len() {
+            let word = token(lower, at)
+            at = word.to
+            if !is(lower, word, "identity") { continue }
+            let open = token(lower, at)
+            if !is(lower, open, "(") { continue }
+            let seed = token(lower, open.to)
+            if any(lower, seed, ["+", "-"]) { seed = token(lower, seed.to) }
+            if seed.from < seed.to && lower.byte(seed.from) >= '0' && lower.byte(seed.from) <= '9' { return .SqlServer }
+        }
+    }
+    for sign in ["[dbo].", "datetimeoffset(", "nvarchar(max)", " uniqueidentifier"] { if std.text.contains(lower, sign) { return .SqlServer } }
     for (kind, signs) in [(bloodql.db.Kind.ClickHouse, ["mergetree", "lowcardinality(", "nullable("]), (bloodql.db.Kind.MySql, ["auto_increment", "engine=", "engine ="]), (bloodql.db.Kind.Sqlite, ["autoincrement", "pragma ", "without rowid"]), (bloodql.db.Kind.Postgres, ["pg_catalog", "::", "serial"])] {
         for one in signs { if std.text.contains(lower, one) { return kind } }
     }
@@ -83,6 +103,21 @@ pub fn meant_for(text: str, usual: bloodql.db.Kind) -> bloodql.db.Kind {
         for one in signs { if std.text.contains(lower, one) { return kind } }
     }
     usual
+}
+
+/// The generic DDL reader understands doubled double quotes. Convert T-SQL bracket names to that form.
+priv fn sql_server_names(sql: str) -> str {
+    let out = ""
+    let at = 0u64
+    while at < sql.len() {
+        let p = bloodql.editor.rough(sql, at, .SqlServer)
+        if p.part == .Name && sql.byte(at) == '[' {
+            out.push(bloodql.catalog.quoted(bloodql.complete.bare(sql[at..p.to].clone(), .SqlServer)))
+        } else if p.part == .Comment { out.push(" ") }
+        else { out.push(sql[at..p.to]) }
+        at = p.to
+    }
+    out
 }
 
 /// MySQL and ClickHouse also write a quote in a text with a backslash. From here on only two quotes mean that.
@@ -204,7 +239,7 @@ priv fn define(s: str, d: Span, mut n: bloodql.diagram.Node, me: u64, mut links:
         return
     }
     let three = token(s, two.to)
-    if is(s, one, "unique") && (is(s, two, "(") || any(s, two, ["key", "index"]) || is(s, three, "(") && kind == .MySql) {
+    if is(s, one, "unique") && (is(s, two, "(") || any(s, two, ["key", "index"]) || is(s, three, "(") && kind == .MySql || kind == .SqlServer && any(s, two, ["clustered", "nonclustered"])) {
         if bracket(s, one.to, d.to) is .Some(open) { mark(mut n, names_in(s, open), false) }
         return
     }
@@ -222,13 +257,14 @@ priv fn define(s: str, d: Span, mut n: bloodql.diagram.Node, me: u64, mut links:
     while at < d.to {
         let t = token(s, at)
         if t.from >= d.to || t.to == t.from || any(s, t, CLAUSES) || any(s, t, ["codec", "ttl", "materialized", "alias", "virtual", "stored", "encode", "compression"]) { break }
+        if kind == .SqlServer && any(s, t, ["identity", "rowguidcol", "sparse", "masked"]) { break }
         if t.from != begin && (is(s, t, "character") || is(s, t, "charset")) { break }
         at = if is(s, t, "(") { past_bracket(s, t) } else { t.to }
         end = at
     }
     f.kind = one_line(s[begin..end])
     let counts = std.text.lower(f.kind)
-    if std.text.contains(counts, "serial") && kind != .Sqlite { f.counts = true; f.nullable = false; f.kind = std.text.replace(counts, "serial", if std.text.starts_with(counts, "serial") { "integer" } else { "int" }) }
+    if std.text.contains(counts, "serial") && kind != .Sqlite && kind != .SqlServer { f.counts = true; f.nullable = false; f.kind = std.text.replace(counts, "serial", if std.text.starts_with(counts, "serial") { "integer" } else { "int" }) }
     if kind == .ClickHouse { f.nullable = std.text.starts_with(f.kind, "Nullable(") || std.text.starts_with(f.kind, "LowCardinality(Nullable(") }
     while at < d.to {
         let t = token(s, at)
@@ -238,6 +274,7 @@ priv fn define(s: str, d: Span, mut n: bloodql.diagram.Node, me: u64, mut links:
         else if is(s, t, "primary") { f.primary = true; f.nullable = false; if past(s, at, ["key"]) is .Some(i) { at = i } }
         else if is(s, t, "unique") { f.unique = true }
         else if any(s, t, ["auto_increment", "autoincrement"]) { f.counts = true }
+        else if kind == .SqlServer && is(s, t, "identity") { f.counts = true; f.nullable = false }
         else if is(s, t, "references") { links.push(toward(s, at, d.to, me, [f.name.clone()])); at = path_at(s, at).1 }
         else if is(s, t, "on") {
             // The rule of a link, which was read with it. Its `set default` is no default of the column.
@@ -284,7 +321,7 @@ pub fn read_plan(text: str, usual: bloodql.db.Kind) -> Read {
     let out = Read { kind }
     let links: Vec<Toward> = []
     for piece in bloodql.editor.statements(text, kind) {
-        let s = if kind == .MySql || kind == .ClickHouse { doubled(text[piece.from..piece.to].clone()) } else { text[piece.from..piece.to].clone() }
+        let s = if kind == .MySql || kind == .ClickHouse { doubled(text[piece.from..piece.to].clone()) } else if kind == .SqlServer { sql_server_names(text[piece.from..piece.to].clone()) } else { text[piece.from..piece.to].clone() }
         let first = token(s, 0)
         if is(s, first, "create") { made(mut out, mut links, s, first.to) } else if is(s, first, "alter") { altered(mut out, mut links, s, first.to) }
     }
@@ -340,7 +377,7 @@ priv fn made(mut out: Read, mut links: Vec<Toward>, s: str, from: u64) {
     }
     if past(s, at, ["if", "not", "exists"]) is .Some(i) { at = i }
     let (schema, name) = home_and_name(path_at(s, at).0)
-    let n = bloodql.diagram.Node { schema, name }
+    let n = bloodql.diagram.Node { schema: if out.kind == .SqlServer { bloodql.catalog.sqlserver_schema(schema) } else { schema.clone() }, name }
     let me = out.d.nodes.len()
     let all = definitions(s)
     let own: Vec<Toward> = []
@@ -372,7 +409,7 @@ priv fn altered(mut out: Read, mut links: Vec<Toward>, s: str, from: u64) {
     if past(s, at, ["only"]) is .Some(i) { at = i }
     let (path, begin) = path_at(s, at)
     let (schema, name) = home_and_name(path)
-    let .Some(k) = find_table(out.d, schema, name) else { return }
+    let .Some(k) = find_table(out.d, if out.kind == .SqlServer { bloodql.catalog.sqlserver_schema(schema) } else { schema.clone() }, name) else { return }
     let i = begin
     while i < s.len() {
         let start = i

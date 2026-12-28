@@ -14,4 +14,4 @@ Copy to a database in the menu of a table takes it to any other connection, also
 
 ## Backups
 
-Search for Back up. BloodQL uses the tools of the database itself. A backup can be restored into a new database, so nothing you have is overwritten.
+Search for Back up. BloodQL uses the tools of the database itself. A backup can be restored into a new database, so nothing you have is overwritten. SQL Server writes its backups on the server itself, into its own folder unless you give a whole path, and also to an address of Azure or S3 that it has the keys for. They stand apart from the backups somebody else schedules, so they never break a row of them.

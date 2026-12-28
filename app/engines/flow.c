@@ -4,6 +4,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <openssl/evp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +67,17 @@ int kind_of(const char *type) {
     static const char *const whole[] = { "int", "uint", "smallint", "bigint", "tinyint", "mediumint", "serial", "bigserial", "smallserial", "year" };
     for (size_t i = 0; i < sizeof whole / sizeof *whole; i++) if (begins(type, whole[i])) return KIND_WHOLE;
     return KIND_TEXT;
+}
+
+// Some names mean something else in SQL Server. PostgreSQL writes money with a sign and commas, and its bit is a row of bits.
+int kind_in(const char *type, char engine) {
+    if (engine != 't') return kind_of(type);
+    if (begins(type, "money") || begins(type, "smallmoney")) return KIND_EXACT;
+    if (strcasecmp(type, "bit") == 0) return KIND_BOOL;
+    if (strcasecmp(type, "image") == 0 || strcasecmp(type, "timestamp") == 0 || strcasecmp(type, "rowversion") == 0) return KIND_BYTES;
+    if (begins(type, "datetimeoffset")) return KIND_MOMENT;
+    if (begins(type, "smalldatetime")) return KIND_STAMP;
+    return kind_of(type);
 }
 
 bool plain_number(const char *p, size_t n) {
@@ -173,7 +186,7 @@ static bool csv_begin(Flow *f, const Result *r) {
     char apart = f->apart;
     for (uint32_t i = 0; i < f->columns; i++) {
         if (i) buf_add(&f->out, &apart, 1);
-        Cell c = { f->names[i], strlen(f->names[i]), false, false };
+        Cell c = { f->names[i], strlen(f->names[i]), false, false, IT_IS_AS_USUAL };
         sheet_cell(f, &c, apart);
     }
     buf_add(&f->out, "\n", 1);
@@ -355,6 +368,126 @@ static bool json_list(Buf *o, const char *p, size_t n, const char *type) {
     return false;
 }
 
+// Whether a column holds texts only, other things as well, or was worked out in SQL and has a type from there.
+enum { ONLY_TEXTS, MIXED, WORKED_OUT };
+static int what_kind(const char *type) {
+    static const char *const texts[] = { "string", "id", "null" }, *const others[] = { "number", "int64", "boolean", "bytes", "array", "object", "any" };
+    int is = *type ? ONLY_TEXTS : WORKED_OUT;
+    for (const char *p = type; *p;) {
+        size_t n = strcspn(p, " |");
+        bool text = false, other = n > 2 && !strncmp(p + n - 2, "[]", 2);
+        for (size_t i = 0; !text && i < sizeof texts / sizeof *texts; i++) text = strlen(texts[i]) == n && !strncmp(p, texts[i], n);
+        for (size_t i = 0; !text && !other && i < sizeof others / sizeof *others; i++) other = strlen(others[i]) == n && !strncmp(p, others[i], n);
+        if (!text && !other) return WORKED_OUT;
+        if (other) is = MIXED;
+        p += n;
+        p += strspn(p, " |");
+    }
+    return is;
+}
+
+// What a column of Convex holds, when that is one kind of value.
+static int kind_of_document(const char *type) {
+    static const struct { const char *name; int kind; } all[] = { { "number", KIND_REAL }, { "int64", KIND_WHOLE }, { "boolean", KIND_BOOL }, { "bytes", KIND_BYTES }, { "object", KIND_JSON }, { "array", KIND_JSON } };
+    size_t n = strcspn(type, " ");
+    if (type[n] && strcmp(type + n, " | null")) return KIND_TEXT;
+    if (n > 2 && !strncmp(type + n - 2, "[]", 2)) return KIND_JSON;
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) if (strlen(all[i].name) == n && !strncmp(type, all[i].name, n)) return all[i].kind;
+    return KIND_TEXT;
+}
+
+int flow_kind(const Flow *f, uint32_t column) {
+    const Cell *c = &f->cells[column];
+    if (!c->is || c->null) return f->kinds[column];
+    return c->is == IT_IS_NUMBER ? KIND_REAL : c->is == IT_IS_WHOLE || c->is == IT_IS_DIGITS ? KIND_WHOLE : c->is == IT_IS_TRUTH ? KIND_BOOL : KIND_TEXT;
+}
+
+static bool is_special(const char *p, size_t n) { return (n == 3 && !memcmp(p, "NaN", 3)) || (n == 8 && !memcmp(p, "Infinity", 8)) || (n == 9 && !memcmp(p, "-Infinity", 9)); }
+
+// Whether a column can hold this kind of value, by the words for its type.
+static bool can_hold(const char *type, const char *word) {
+    for (const char *p = type; *p;) {
+        size_t n = strcspn(p, " |");
+        if ((n == 3 && !strncmp(p, "any", 3)) || (strlen(word) == n && !strncmp(p, word, n)) || (*word == 'a' && n > 2 && !strncmp(p + n - 2, "[]", 2))) return true;
+        p += n;
+        p += strspn(p, " |");
+    }
+    return false;
+}
+
+// Finds out what a value of Convex is from the way it is written, and leaves the plain text of it.
+static void settle_document(Cell *c, char *p, const char *type) {
+    size_t n = c->len;
+    int kind = what_kind(type);
+    c->is = kind == WORKED_OUT ? IT_IS_AS_USUAL : IT_IS_TEXT;
+    if (c->null || kind != MIXED) return;
+    bool number = can_hold(type, "number"), whole = can_hold(type, "int64"), text = can_hold(type, "string") || can_hold(type, "id");
+    if (text && n >= 2 && *p == '"' && p[n - 1] == '"' && is_json(p, n)) {
+        Buf plain = { 0 };
+        json_plain(&plain, p + 1, n - 2);
+        // It never gets longer without its quotes.
+        memcpy(p, plain.data ? plain.data : "", plain.len);
+        c->len = plain.len;
+        free(plain.data);
+    } else if (whole && n > 1 && p[n - 1] == 'n' && plain_number(p, n - 1)) { c->is = IT_IS_WHOLE; c->len = n - 1; }
+    // Where nothing but whole numbers can be, digits say enough.
+    else if ((number || whole) && plain_number(p, n)) c->is = number ? IT_IS_NUMBER : IT_IS_DIGITS;
+    else if (number && is_special(p, n)) c->is = IT_IS_NUMBER;
+    else if (can_hold(type, "boolean") && ((n == 4 && !memcmp(p, "true", 4)) || (n == 5 && !memcmp(p, "false", 5)))) c->is = IT_IS_TRUTH;
+    else if (can_hold(type, "bytes") && n >= 3 && !memcmp(p, "x'", 2) && p[n - 1] == '\'') c->is = IT_IS_BYTES;
+    else if (n && (*p == '{' ? can_hold(type, "object") : *p == '[' && can_hold(type, "array")) && is_json(p, n)) c->is = IT_IS_JSON;
+}
+
+static unsigned char half(char c) { return (unsigned char)(c <= '9' ? c - '0' : (c | 32) - 'a' + 10); }
+
+static void in_64(Buf *o, const unsigned char *data, size_t n) {
+    buf_room(o, n * 4 / 3 + 8);
+    o->len += (size_t)EVP_EncodeBlock((unsigned char *)o->data + o->len, data, (int)n);
+}
+
+// JSON has no int64, no bytes, no NaN and no end, so they stand there the way Convex itself writes them. Nothing of a
+// document is lost that way, also when it comes back from the file.
+static void document_cell(Buf *o, const Cell *c) {
+    switch (c->is) {
+        case IT_IS_NUMBER: {
+            if (plain_number(c->data, c->len)) { buf_add(o, c->data, c->len); return; }
+            double v = *c->data == 'N' ? (double)NAN : *c->data == '-' ? -(double)INFINITY : (double)INFINITY;
+            unsigned char eight[8];
+            memcpy(eight, &v, 8);
+            buf_say(o, "{\"$float\":\"");
+            in_64(o, eight, 8);
+            buf_say(o, "\"}");
+            return;
+        }
+        case IT_IS_WHOLE: {
+            char digits[32];
+            snprintf(digits, sizeof digits, "%.*s", (int)c->len, c->data);
+            uint64_t v = (uint64_t)strtoll(digits, NULL, 10);
+            unsigned char eight[8];
+            // The smallest byte comes first, whatever this computer does.
+            for (int i = 0; i < 8; i++) eight[i] = (unsigned char)(v >> i * 8);
+            buf_say(o, "{\"$integer\":\"");
+            in_64(o, eight, 8);
+            buf_say(o, "\"}");
+            return;
+        }
+        case IT_IS_BYTES: {
+            size_t n = (c->len - 3) / 2;
+            unsigned char *data = malloc(n + 1);
+            if (!data) abort();
+            for (size_t i = 0; i < n; i++) data[i] = (unsigned char)(half(c->data[2 + i * 2]) << 4 | half(c->data[3 + i * 2]));
+            buf_say(o, "{\"$bytes\":\"");
+            in_64(o, data, n);
+            buf_say(o, "\"}");
+            free(data);
+            return;
+        }
+        case IT_IS_DIGITS: case IT_IS_TRUTH: buf_add(o, c->data, c->len); return;
+        case IT_IS_JSON: for (size_t i = 0; i < c->len; i++) { char b = c->data[i]; buf_add(o, b == '\n' || b == '\r' ? " " : &b, 1); } return;
+        default: json_text(o, c->data, c->len);
+    }
+}
+
 static void json_cell(Buf *o, const Cell *c, int kind, const char *type) {
     if (c->null) buf_say(o, "null");
     else if (kind == KIND_NESTED && c->len && json_list(o, c->data, c->len, type)) return;
@@ -395,10 +528,27 @@ static bool json_row(Flow *f, const Result *r) {
     (void)r;
     Json *j = f->own;
     if (f->which == FORM_JSON) buf_say(&f->out, f->rows ? ",\n  " : "\n  ");
+    bool first = true;
     for (uint32_t i = 0; i < f->columns; i++) {
-        buf_add(&f->out, j->keys[i].data, j->keys[i].len);
-        json_cell(&f->out, &f->cells[i], f->kinds[i], f->types[i]);
+        // A field that a document does not have is not there either.
+        if (f->cells[i].is == IT_IS_ABSENT) continue;
+        if (first && i) { buf_say(&f->out, "{"); buf_add(&f->out, j->keys[i].data + 2, j->keys[i].len - 2); } else buf_add(&f->out, j->keys[i].data, j->keys[i].len);
+        first = false;
+        const Cell *c = &f->cells[i];
+        bool cross = is_cross(f->path);
+        if (cross && f->exact && c->is == IT_IS_DIGITS && !c->null) {
+            // From Convex into Convex an int64 stays one.
+            Cell whole = *c;
+            whole.is = IT_IS_WHOLE;
+            document_cell(&f->out, &whole);
+        } else if (c->is && !c->null && (!cross || f->exact)) document_cell(&f->out, c);
+        else if (c->is && !c->null && c->is != IT_IS_TEXT && c->is != IT_IS_BYTES && (c->is == IT_IS_JSON || c->is == IT_IS_TRUTH || plain_number(c->data, c->len))) {
+            // Another database would not know the ways of Convex, but what is a number, a list or a text stays one.
+            for (size_t k = 0; k < c->len; k++) buf_add(&f->out, c->data[k] == '\n' || c->data[k] == '\r' ? " " : c->data + k, 1);
+        } else if (c->is && !c->null) json_text(&f->out, c->data, c->len);
+        else json_cell(&f->out, &f->cells[i], f->kinds[i], f->types[i]);
     }
+    if (first) buf_say(&f->out, "{");
     buf_say(&f->out, f->which == FORM_JSON ? "}" : "}\n");
     return true;
 }
@@ -453,19 +603,56 @@ static void sql_name(Buf *o, const char *name, char engine) {
     buf_add(o, &quote, 1);
 }
 
+// The same in the SQL that is understood for Convex. json() says that a value is meant where a text would do as well.
+static bool document_sql(Buf *o, const Cell *c) {
+    Buf plain = { 0 };
+    // A text that reads like another kind of value says that it is one.
+    static const char *const words[] = { "true", "false", "null", "nan" };
+    bool alike = false;
+    if (c->is == IT_IS_TEXT && !c->null) {
+        alike = c->len && *c->data && strchr("[{\"", *c->data) != NULL;
+        for (size_t i = 0; i < sizeof words / sizeof *words && !alike; i++) alike = strlen(words[i]) == c->len && !strncasecmp(c->data, words[i], c->len);
+        if (!alike) return false;
+    }
+    if (c->is == IT_IS_WHOLE || c->is == IT_IS_DIGITS) { buf_say(o, "int64("); buf_add(o, c->data, c->len); buf_say(o, ")"); return true; }
+    bool number = c->is == IT_IS_NUMBER && plain_number(c->data, c->len) && !(c->data[0] == '-' && strspn(c->data, "-0.") == c->len);
+    if (c->is == IT_IS_ABSENT) { buf_say(o, "unset()"); return true; }
+    // A null alone means no field in an insert, as if the column was not named.
+    if (c->null) { buf_say(o, "json('null')"); return true; }
+    if (!c->is) return false;
+    if (c->is == IT_IS_BYTES || number) { buf_add(o, c->data, c->len); return true; }
+    if (c->is == IT_IS_NUMBER && plain_number(c->data, c->len)) buf_say(&plain, "{\"$float\":\"AAAAAAAAAIA=\"}"); else document_cell(&plain, c);
+    buf_say(o, "json('");
+    for (size_t i = 0; i < plain.len; i++) { if (plain.data[i] == '\'') buf_add(o, "'", 1); buf_add(o, plain.data + i, 1); }
+    buf_say(o, "')");
+    free(plain.data);
+    return true;
+}
+
 static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
     if (c->null) { buf_say(o, "null"); return; }
+    // SQL of SQLite ends at a zero, also inside of a text.
+    if (engine == 's' && !c->raw && c->len && memchr(c->data, 0, c->len)) {
+        buf_say(o, "cast(x'");
+        buf_room(o, c->len * 2 + 1);
+        hex_of(o->data + o->len, (const unsigned char *)c->data, c->len);
+        o->len += c->len * 2;
+        buf_say(o, "' as text)");
+        return;
+    }
     // The ways to write no bytes and no end, which have no literal of their own.
     if (c->raw && engine == 'm' && c->len == 2) { buf_say(o, "''"); return; }
     if (c->raw && engine == 's' && c->len >= 3 && !strncasecmp(c->data + c->len - 3, "inf", 3)) { buf_say(o, c->data[0] == '-' ? "-9e999" : "9e999"); return; }
-    if (c->raw || (kind == KIND_NESTED && engine == 'c') || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len))) {
+    if (c->raw || (kind == KIND_NESTED && engine == 'c') || (kind == KIND_BOOL && engine == 't' && is_truth(c)) || ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len))) {
         buf_add(o, c->data, c->len);
         return;
     }
     bool slashes = engine == 'm' || engine == 'c';
-    buf_say(o, kind == KIND_BITS && engine == 'm' ? "b'" : "'");
+    // A space makes datetime and smalldatetime depend on the login's DATEFORMAT.
+    bool stamp = engine == 't' && kind == KIND_STAMP && c->len > 10 && c->data[10] == ' ';
+    buf_say(o, kind == KIND_BITS && engine == 'm' ? "b'" : engine == 't' ? "N'" : "'");
     for (size_t i = 0; i < c->len; i++) {
-        char b = c->data[i];
+        char b = stamp && i == 10 ? 'T' : c->data[i];
         if (b == '\'') buf_add(o, "'", 1);
         if (b == '\\' && slashes) buf_add(o, "\\", 1);
         buf_add(o, &b, 1);
@@ -476,7 +663,6 @@ static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
 static bool sql_begin(Flow *f, const Result *r) { (void)r; if (f->head) buf_say(&f->out, f->head); return true; }
 
 static bool sql_row(Flow *f, const Result *r) {
-    (void)r;
     Buf *o = &f->out;
     if (f->rows % 500 == 0) {
         if (f->rows) buf_say(o, ";\n");
@@ -487,7 +673,12 @@ static bool sql_row(Flow *f, const Result *r) {
         buf_say(o, ") values\n");
     } else buf_say(o, ",\n");
     buf_say(o, "  (");
-    for (uint32_t i = 0; i < f->columns; i++) { if (i) buf_say(o, ", "); sql_cell(o, &f->cells[i], f->kinds[i], f->engine); }
+    for (uint32_t i = 0; i < f->columns; i++) {
+        const Cell *c = &f->cells[i];
+        if (i) buf_say(o, ", ");
+        if (r->documents && f->engine == 's' && document_sql(o, c)) continue;
+        sql_cell(o, c, f->kinds[i], f->engine);
+    }
     buf_say(o, ")");
     return true;
 }
@@ -549,6 +740,8 @@ void flow_free(Flow *f) {
     free(f->name);
     free(f->problem);
     free(f->note);
+    if (f->picked) for (uint32_t i = 0; i < f->picks; i++) free(f->picked[i]);
+    free(f->picked);
     free(f->pick);
     free(f->head);
     free(f);
@@ -560,6 +753,18 @@ void flow_pick(Flow *f, const uint32_t *columns, size_t n) {
     if (!f->pick) abort();
     memcpy(f->pick, columns, n * sizeof *f->pick);
     f->picks = (uint32_t)n;
+}
+
+bool flow_again(Flow *f) {
+    if (f->shown || is_cross(f->path) || f->problem) return false;
+    if (f->pick && !f->picked && f->names && f->rows) {
+        f->picked = calloc(f->picks, sizeof *f->picked);
+        if (!f->picked) abort();
+        for (uint32_t i = 0; i < f->picks; i++) f->picked[i] = copy_text(f->names[i]);
+    }
+    f->out.len = f->row.len = 0;
+    f->rows = f->written = 0;
+    return true;
 }
 
 void flow_columns(Flow *f, uint32_t columns) {
@@ -583,10 +788,13 @@ void flow_columns(Flow *f, uint32_t columns) {
 static bool begin(Flow *f, const Result *r) {
     for (uint32_t i = 0; i < f->columns; i++) {
         uint32_t at = f->pick ? f->pick[i] : i;
+        for (uint32_t k = 0; f->picked && k < r->columns; k++) if (!strcmp(f->picked[i], r->called && r->called[k] ? r->called[k] : r->names[k]) || !strcmp(f->picked[i], r->names[k])) f->pick[i] = at = k;
         if (at >= r->columns) return flow_fail(f, "The columns are not the ones they were.");
-        f->names[i] = copy_text(r->names[at]);
+        // SQL and other databases get the names that SQL has, and a file the real ones.
+        bool real = r->called && r->called[at] && f->form != &sql_form && !is_cross(f->path);
+        f->names[i] = copy_text(real ? r->called[at] : r->names[at]);
         f->types[i] = copy_text(r->types[at]);
-        f->kinds[i] = (uint8_t)kind_of(f->types[i]);
+        f->kinds[i] = (uint8_t)(r->documents && what_kind(f->types[i]) != WORKED_OUT ? kind_of_document(f->types[i]) : kind_in(f->types[i], f->engine));
     }
     if (f->shown) { f->fd = 0; return !f->form->begin || f->form->begin(f, r); }
     f->fd = is_cross(f->path) ? cross_write(f->path) : open(f->part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
@@ -601,8 +809,8 @@ static bool begin(Flow *f, const Result *r) {
 void flow_value(Flow *f, Result *r, const char *data, size_t len, bool null) {
     uint32_t i = r->filled;
     f->starts[i] = f->row.len;
-    f->coming[i] = (Cell){ NULL, null ? 0 : len, null, r->raw };
-    r->raw = false;
+    f->coming[i] = (Cell){ NULL, null ? 0 : len, null, r->raw, r->lacks ? IT_IS_ABSENT : IT_IS_AS_USUAL };
+    r->raw = r->lacks = false;
     if (!null) buf_add(&f->row, data, len);
     // Something to point at, even when the text is empty.
     buf_add(&f->row, "", 1);
@@ -613,6 +821,7 @@ void flow_value(Flow *f, Result *r, const char *data, size_t len, bool null) {
         if (at >= r->columns) { flow_fail(f, "The columns are not the ones they were."); break; }
         f->cells[k] = f->coming[at];
         f->cells[k].data = f->row.data + f->starts[at];
+        if (r->documents && !f->cells[k].is) settle_document(&f->cells[k], f->row.data + f->starts[at], r->types[at] ? r->types[at] : "");
     }
     bool ok = !f->problem && (f->fd >= 0 || begin(f, r)) && f->form->row(f, r);
     f->row.len = 0;

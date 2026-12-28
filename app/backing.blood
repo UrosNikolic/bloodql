@@ -155,8 +155,8 @@ priv fn open_backup(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std
 
 fn backup_filled(mut s: State, slot: Slot, text: str) {
     match slot {
-        .BackPath => change_backup(mut s) { mut b => b.path = pasted_path(text); b.typed = true }
-        .BackTools => change_backup(mut s) { mut b => b.tools = pasted_path(text) }
+        .BackPath => change_backup(mut s) { mut b => b.path = pasted_behind(b.path, text); b.typed = true }
+        .BackTools => change_backup(mut s) { mut b => b.tools = pasted_behind(b.tools, text) }
         _ => ()
     }
 }
@@ -185,6 +185,9 @@ priv fn tables_of(s: State, c: bloodql.connection.Connection, database: str) -> 
     for o in s.has.objects { if rows_fit(o) && (!many_databases(c.kind) || o.schema == database) { n += 1 } }
     .Some(n)
 }
+
+/// Nothing is waited for, and the program that makes it is there.
+fn backup_ready(b: Backing) -> bool { b.wants == 0 && !(match b.tool { .Some(t) => !t.fits, .None => bloodql.backup.program(b.c.kind) != "" }) }
 
 priv fn go_backup(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     let .Some(old) = s.backing else { return }
@@ -222,7 +225,7 @@ priv fn go_backup(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.s
 /// Files that can be a backup of such a database.
 fn can_return(kind: bloodql.db.Kind, name: str) -> bool {
     let low = std.text.lower(name)
-    let ends: Vec<str> = match kind { .Postgres => [".dump", ".backup", ".pgdump", ".tar", ".bak", ".sql", ".sql.gz"], .MySql => [".sql", ".sql.gz", ".dump"], .Sqlite => [".db", ".sqlite", ".sqlite3", ".db3", ".bak", ".sql", ".sql.gz"], _ => [".zip"] }
+    let ends: Vec<str> = match kind { .Postgres => [".dump", ".backup", ".pgdump", ".tar", ".bak", ".sql", ".sql.gz"], .MySql => [".sql", ".sql.gz", ".dump"], .Sqlite => [".db", ".sqlite", ".sqlite3", ".db3", ".bak", ".sql", ".sql.gz"], .SqlServer => [".bak"], _ => [".zip"] }
     for one in ends { if std.text.ends_with(low, one) { return true } }
     // What a restore left beside a SQLite database, as `shop.db.before2`.
     kind == .Sqlite && std.text.contains(low, ".before")
@@ -245,7 +248,7 @@ priv fn open_restore(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
     if bloodql.backup.on_server(c.kind) {
         // Its list comes from the server, with a ticket right behind the other one.
         s.tickets += 1
-        let _ = bloodql.db.run(session, s.tickets, .Read, 1000, [bloodql.db.Statement.ours(bloodql.backup.SERVER_BACKUPS)])
+        let _ = bloodql.backup.ask_backups(session, s.tickets, c.kind, 1000)
         s.bring = .Some(Bring { path: "", back: .Some(move r) })
         return
     }
@@ -260,7 +263,7 @@ fn back_look(mut s: State, path: str) needs { bloodql.db.Engines, std.sys.Fs } {
     let .Some(r) = old.back else { return }
     let new = r.clone()
     new.path = path.clone()
-    if bloodql.backup.on_server(r.c.kind) {
+    if r.c.kind == .ClickHouse {
         // Only the server can look into it, so its name has to do.
         new.inside = .Some(bloodql.backup.Inside { kind: "server", database: bloodql.backup.named_after(path) })
         let b = old.clone()
@@ -370,7 +373,7 @@ priv fn go_restore(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.
     let to = if kind == .Sqlite && !r.c.is_far() { whole_path(s, b.to) } else { std.text.trim(b.to).clone() }
     let there = back_there(s, b, r)
     let own = i.chooses != ""
-    b.problem = if own { "" } else if to == "" { if kind == .Sqlite { "Write where the new file goes." } else { "Give the database a name." } } else if kind == .ClickHouse && there { "There is a database called $to already. ClickHouse brings a backup back into a new one." } else if kind == .ClickHouse && std.text.trim(i.database) == "" { "Write which database is in the backup." } else if kind == .Sqlite && !r.c.is_far() && !there && (std.sys.Fs.exists(to) catch { _ => false }) { "There is a file with this name already. Choose another one." } else if kind == .Sqlite && !r.c.is_far() && !(std.sys.Fs.exists(bloodql.store.parent(to)) catch { _ => false }) { "There is no folder ${short_path(bloodql.store.parent(to), s.home)}." } else { "" }
+    b.problem = if own { "" } else if to == "" { if kind == .Sqlite { "Write where the new file goes." } else { "Give the database a name." } } else if bloodql.backup.on_server(kind) && there { "There is a database called $to already. ${kind.name()} brings a backup back into a new one." } else if kind == .ClickHouse && std.text.trim(i.database) == "" { "Write which database is in the backup." } else if kind == .Sqlite && !r.c.is_far() && !there && (std.sys.Fs.exists(to) catch { _ => false }) { "There is a file with this name already. Choose another one." } else if kind == .Sqlite && !r.c.is_far() && !(std.sys.Fs.exists(bloodql.store.parent(to)) catch { _ => false }) { "There is no folder ${short_path(bloodql.store.parent(to), s.home)}." } else { "" }
     if b.problem != "" { s.bring = .Some(move b); return }
     if (there || own) && !r.sure { change_back(mut s) { mut r => r.sure = true }; return }
     s.tickets += 1
@@ -413,8 +416,7 @@ fn backup_step(mut s: State, step: BackStep, mut c: ui.Cmds<Msg>) needs { bloodq
             if s.backing is .Some(b) {
                 // The folder that was just typed is looked at first.
                 if b.wants != 0 { return }
-                let lacks = match b.tool { .Some(t) => !t.fits, .None => bloodql.backup.program(b.c.kind) != "" }
-                if lacks { find_tool(mut s) } else { go_backup(mut s) }
+                if backup_ready(b) { go_backup(mut s) } else { find_tool(mut s) }
             } else { go_restore(mut s) }
         }
         .Sure => change_back(mut s) { mut r => r.sure = false }
@@ -428,7 +430,8 @@ fn held_came(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.
     let j = s.jobs[i].clone()
     let .Some(old) = j.back else { return }
     let h = old.clone()
-    if done.status == .Stopped {
+    // When the files of half a database stay on the server, the card says where they are.
+    if done.status == .Stopped && done.written == 0 {
         let _ = s.jobs.remove(i) catch { _ => return }
         tell(mut s, if !h.restore { "Stopped, and nothing is left of the backup" } else if h.new { "Stopped, and nothing is left of ${j.name}" } else if h.c.kind == .MySql { "Stopped. Some tables of ${j.name} are replaced already" } else { "Stopped, and ${j.name} is as it was" })
         return
@@ -460,7 +463,7 @@ priv fn read_anew(mut s: State) needs { bloodql.db.Engines } {
     // What somebody typed is not thrown away.
     if s.editing || s.edits.len() > 0 || is_other(s) { return }
     s.fields = []
-    let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i])
+    let work = bloodql.catalog.fields_statement(kind_of(s), s.has.objects[i], false, side_of(s))
     s.wants_fields = ask(mut s, move work, 5000)
 }
 
@@ -538,7 +541,7 @@ fn held_words(j: Job, h: Rescue) -> str {
     let lite = h.c.kind == .Sqlite && h.whole == 0
     let size = if j.bytes > 0 { size_text(j.bytes) } else { "" }
     if j.state != .Done {
-        if lite || bloodql.backup.on_server(h.c.kind) { return if size == "" { if h.restore { "Reading the backup" } else { "Waiting for the server" } } else { size } }
+        if lite || bloodql.backup.on_server(h.c.kind) { return if j.rows > 0 && h.c.kind == .SqlServer { "${j.rows} percent" } else if size == "" { if h.restore { "Reading the backup" } else { "Waiting for the server" } } else { size } }
         let much = match h.tables { .Some(n) => if j.rows == 0 || n == 0 { "" } else { "${bloodql.data.grouped(std.num.min<u64>(j.rows, n))} of ${how_many(n, "table", "tables")}" }, .None => if j.rows == 0 { "" } else { how_many(j.rows, "table", "tables") } }
         return if much != "" && size != "" && !h.restore { "$much, $size" } else if much != "" { much } else if size != "" { size } else if h.restore { "Reading the backup" } else { "Reading the structure" }
     }
@@ -553,7 +556,7 @@ fn held_words(j: Job, h: Rescue) -> str {
 fn held_part(j: Job, h: Rescue) -> Option<f32> {
     if j.state != .Going || j.rows == 0 && j.bytes == 0 { return .None }
 
-    let (a, b) = if h.whole > 0 { (j.bytes, h.whole) } else if h.c.kind == .Sqlite { (j.rows, 1000u64) } else { match h.tables { .Some(n) => (j.rows, n), .None => (0u64, 0u64) } }
+    let (a, b) = if h.whole > 0 { (j.bytes, h.whole) } else if h.c.kind == .Sqlite { (j.rows, 1000u64) } else if h.c.kind == .SqlServer { (j.rows, 100u64) } else { match h.tables { .Some(n) => (j.rows, n), .None => (0u64, 0u64) } }
     if b == 0 || a == 0 { return .None }
     .Some(std.num.min<f32>(a.to_f32() / b.to_f32(), 0.97))
 }

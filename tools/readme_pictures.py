@@ -99,12 +99,12 @@ def hero(letters, phone=False):
         out.append(f'<g transform="translate(200 40) scale(1.6)"><g class="f">{star()}</g></g>')
         out.append(letters(360, 480, "BloodQL", 124, "#fff", 600, "middle"))
         out.append(letters(360, 548, "The fastest open source database GUI", 36, "#fff", 500, "middle"))
-        out.append(letters(360, 600, "PostgreSQL, MySQL, SQLite and ClickHouse", 28, "#b9c0ea", 400, "middle"))
+        out.append(letters(360, 600, "PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse", 25, "#b9c0ea", 400, "middle"))
     else:
         out.append(f'<g transform="translate(842 52) scale(1.45)"><g class="f">{star()}</g></g>')
         out.append(letters(76, 178, "BloodQL", 118, "#fff", 600))
         out.append(letters(80, 246, "The fastest open source database GUI", 36, "#fff"))
-        out.append(letters(80, 296, "PostgreSQL, MySQL, SQLite and ClickHouse", 23, "#b9c0ea", 400))
+        out.append(letters(80, 296, "PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse", 23, "#b9c0ea", 400))
     out.append("</g>")
     save("hero-phone.svg" if phone else "hero.svg", w, h, "BloodQL, the fastest open source database GUI", BLINK + ".f{animation:f 6s ease-in-out infinite}@keyframes f{50%{transform:translateY(-9px)}}.w{animation:w .5s both}@keyframes w{from{opacity:0}}.t{animation:t 4s infinite}@keyframes t{50%{opacity:.15}}", "".join(out))
 

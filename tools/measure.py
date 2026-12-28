@@ -12859,7 +12859,7 @@ def main():
                     idle.append(run.memory())
             own, graphics = sorted(idle, key=sum)[1]
             print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory in the middle of {idle}")
-            check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=102)
+            check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=80)
 
             with Run(display, "--rows", "1000000", "--auto-scroll") as run:
                 seen = 30

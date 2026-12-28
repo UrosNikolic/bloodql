@@ -1,0 +1,146 @@
+The sheet of letters starts with 512 rows and doubles when it needs more.
+
+It had 2048 rows from the start, 4 MB of graphics memory, and a window in one language and one
+size fills a few hundred.
+
+--- a/pkg/ui/linux/shaders.wgsl.inc
++++ b/pkg/ui/linux/shaders.wgsl.inc
+@@ -502,7 +502,9 @@
+             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
+         }
+     }
+-    var cov = textureSampleLevel(atlas, atlas_samp, in.uv, 0.0).r;
++    // The atlas starts low and grows downwards, and uv is made for its full height.
++    let uv = in.uv * vec2<f32>(1.0, 2048.0 / f32(textureDimensions(atlas).y));
++    var cov = textureSampleLevel(atlas, atlas_samp, uv, 0.0).r;
+     if (in.frac.x > 0.0 || in.frac.y > 0.0) {
+         // The glyph is frac of a pixel right of and below this pixel grid, so each pixel takes its
+         // own texel and the ones to the left and above, weighted by frac: the bitmap moved by a
+@@ -512,9 +514,9 @@
+         let here = step(in.cell, in.size);
+         let back = step(vec2<f32>(1.0), in.cell);
+         let c00 = cov * here.x * here.y;
+-        let c10 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
+-        let c01 = textureSampleLevel(atlas, atlas_samp, in.uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
+-        let c11 = textureSampleLevel(atlas, atlas_samp, in.uv - texel, 0.0).r * back.x * back.y;
++        let c10 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(texel.x, 0.0), 0.0).r * back.x * here.y;
++        let c01 = textureSampleLevel(atlas, atlas_samp, uv - vec2<f32>(0.0, texel.y), 0.0).r * here.x * back.y;
++        let c11 = textureSampleLevel(atlas, atlas_samp, uv - texel, 0.0).r * back.x * back.y;
+         cov = mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y);
+     }
+     if (cov <= 0.002) { discard; }
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -41,6 +41,7 @@
+ #include "shaders_wgsl.h"
+ #include "../ui_clips.h"
+ 
++#define ATLAS_FIRST_ROWS 512u
+ #define MAX_QUADS       4096u
+ #define MAX_TRIS        4096u
+ #define MAX_STROKES     4096u
+@@ -96,6 +97,7 @@
+     WGPUBuffer          image_buf;
+     WGPUTexture         atlas_tex;
+     WGPUTextureView     atlas_view;
++    uint32_t            atlas_h; // Rows of the atlas the GPU holds. It doubles when letters need more.
+     WGPUSampler         nearest;
+     WGPUSampler         linear;
+     WGPUBindGroup       frame_bg;
+@@ -404,6 +406,42 @@
+     return g->tri_pso && g->quad_pso && g->glyph_pso && g->stroke_pso;
+ }
+ 
++// A glyph atlas of this many rows, and the bind group that shows it to every pipeline. The one
++// before stays alive for as long as a submitted frame still reads it. When there is no memory for
++// it, everything stays as it was.
++static bool make_atlas(UiGpu *g, uint32_t rows) {
++    WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    ad.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
++    ad.size = (WGPUExtent3D){ UI_ATLAS_DIM, rows, 1 };
++    ad.format = WGPUTextureFormat_R8Unorm;
++    WGPUTexture tex = wgpuDeviceCreateTexture(g->device, &ad);
++    WGPUTextureView view = tex ? wgpuTextureCreateView(tex, NULL) : NULL;
++    WGPUBindGroupEntry be[9];
++    memset(be, 0, sizeof(be));
++    WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
++    for (uint32_t b = 0; b < 6; b++) {
++        be[b].binding = b;
++        be[b].buffer = bufs[b];
++        be[b].size = wgpuBufferGetSize(bufs[b]);
++    }
++    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
++    be[6].binding = 6; be[6].textureView = view;
++    be[7].binding = 7; be[7].sampler = g->nearest;
++    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
++    WGPUBindGroup bg = view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
++    if (!bg) {
++        if (view) wgpuTextureViewRelease(view);
++        if (tex) wgpuTextureRelease(tex);
++        return false;
++    }
++    if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
++    if (g->atlas_view) wgpuTextureViewRelease(g->atlas_view);
++    if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
++    g->atlas_tex = tex; g->atlas_view = view; g->frame_bg = bg; g->atlas_h = rows;
++    return true;
++}
++
+ static bool make_resources(UiGpu *g) {
+     g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
+     g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_QUADS * sizeof(QuadInst));
+@@ -414,13 +452,6 @@
+     g->image_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_IMAGE_INSTS * sizeof(ImageInst));
+     if (!g->tri_buf || !g->uni_buf || !g->quad_buf || !g->glyph_buf || !g->clip_buf || !g->stroke_buf || !g->image_buf) return false;
+ 
+-    WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
+-    ad.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+-    ad.size = (WGPUExtent3D){ UI_ATLAS_DIM, UI_ATLAS_DIM, 1 };
+-    ad.format = WGPUTextureFormat_R8Unorm;
+-    g->atlas_tex = wgpuDeviceCreateTexture(g->device, &ad);
+-    g->atlas_view = g->atlas_tex ? wgpuTextureCreateView(g->atlas_tex, NULL) : NULL;
+-
+     WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+     sd.addressModeU = WGPUAddressMode_ClampToEdge;
+     sd.addressModeV = WGPUAddressMode_ClampToEdge;
+@@ -428,22 +459,9 @@
+     g->nearest = wgpuDeviceCreateSampler(g->device, &sd);
+     sd.magFilter = WGPUFilterMode_Linear; sd.minFilter = WGPUFilterMode_Linear;
+     g->linear = wgpuDeviceCreateSampler(g->device, &sd);
+-    if (!g->atlas_view || !g->nearest || !g->linear) return false;
++    if (!g->nearest || !g->linear) return false;
+ 
+-    WGPUBindGroupEntry be[9];
+-    memset(be, 0, sizeof(be));
+-    WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
+-    for (uint32_t b = 0; b < 6; b++) {
+-        be[b].binding = b;
+-        be[b].buffer = bufs[b];
+-        be[b].size = wgpuBufferGetSize(bufs[b]);
+-    }
+-    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
+-    be[6].binding = 6; be[6].textureView = g->atlas_view;
+-    be[7].binding = 7; be[7].sampler = g->nearest;
+-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
+-    g->frame_bg = wgpuDeviceCreateBindGroup(g->device, &bgd);
++    if (!make_atlas(g, ATLAS_FIRST_ROWS)) return false;
+ 
+     g->quads = calloc(MAX_QUADS, sizeof(QuadInst));
+     g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
+@@ -1029,6 +1047,14 @@
+     }
+     uint32_t dy0 = 0, dy1 = 0;
+     if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
++        uint32_t rows = g->atlas_h;
++        while (rows < dy1 && rows < UI_ATLAS_DIM) rows *= 2u;
++        // A new texture is empty, so it gets every row that is used.
++        if (rows != g->atlas_h && make_atlas(g, rows)) dy0 = 0;
++        if (dy1 > g->atlas_h) dy1 = g->atlas_h;
++        if (dy0 > dy1) dy0 = dy1;
++    }
++    if (dy1 > dy0) {
+         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+         dst.texture = g->atlas_tex;
+         dst.origin = (WGPUOrigin3D){ 0, dy0, 0 };

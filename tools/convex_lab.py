@@ -28,7 +28,11 @@ class Convex:
                 self.line = None
                 if last or fresh: raise
     def post(self, path, body):
-        code, said = self.send("POST", path, body)
+        for tries in range(30):
+            code, said = self.send("POST", path, body)
+            # With these answers nothing was written, so the same request may go again.
+            if code not in (429, 503) or not any(c in said for c in (b'"TooManyWrites"', b'"TooManyConcurrentRequests"', b'"RateLimited"')): break
+            time.sleep(1)
         if code >= 300 and code != 560: raise Refused(f"{path} {code} {said[:600].decode(errors='replace')}")
         return json.loads(said) if said else None
     def call(self, path, args=None, kind="query", component=None):

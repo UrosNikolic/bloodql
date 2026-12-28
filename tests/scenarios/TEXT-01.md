@@ -2,6 +2,6 @@
 
 **Steps.** Open a table with Japanese and Arabic in it.
 
-**Expected.** The words are drawn with a font of this computer, and joined where the language joins them. Colour emoji still show as boxes.
+**Expected.** The words are drawn with a font of this computer, and joined where the language joins them.
 
 **Checked by.** `tools/measure.py`

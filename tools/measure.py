@@ -885,6 +885,46 @@ def saved_queries(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using saved queries", run.alive())
 
 
+def emoji(display, mouse, system, env):
+    """Pictures inside text. They bring their own colours, and one made of several signs is still one."""
+    if sys.platform != "linux" or "color=True" not in subprocess.run(["fc-match", "-f", "color=%{color}", "emoji"], capture_output=True, text=True).stdout:
+        print("skip  TEXT-05    This computer has no font with emoji")
+        return
+    path = os.path.join(display.folder, "pictures.db")
+    with sqlite3.connect(path) as shop:
+        shop.execute("create table said (what text)")
+        shop.executemany("insert into said values (?)", [("The first row is the chosen one",), ("\U0001f600",), ("\U0001f468\u200d\U0001f469\u200d\U0001f467",), ("\U0001f1e9\U0001f1ea",), ("\U0001f44d\U0001f3fd",), ("\u2764",), ("\u2764\ufe0f",), ("ab \U0001f525",)])
+    with Run(display, "--empty", env=env) as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", path], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(1000, 600)
+        time.sleep(0.4)
+        seen = display.picture()
+
+        def drawn(row):
+            """The columns that hold anything, and how many pixels are red or yellow."""
+            y0 = 163 + row * 32
+            around = seen.at(420, y0 + 10)
+            wide, warm = [], 0
+            for x in range(328, 420):
+                column = [seen.at(x, y0 + dy) for dy in range(22)]
+                if any(sum(abs(a - b) for a, b in zip(c[:3], around[:3])) > 60 for c in column):
+                    wide.append(x)
+                warm += sum(max(c[:3]) - min(c[:3]) > 90 for c in column)
+            return (wide[-1] - wide[0] + 1 if wide else 0), warm
+
+        rows = [drawn(i) for i in range(7)]
+        confirm("TEXT-05", "An emoji has its colours", rows[0][1] > 60 and rows[2][1] > 60 and rows[6][1] > 40, rows)
+        confirm("TEXT-05", "One made of several signs is drawn as one", all(abs(rows[i][0] - rows[0][0]) <= 4 for i in (1, 2, 3)), rows)
+        confirm("TEXT-05", "A heart is a letter until the text asks for the picture", rows[4][1] == 0 and rows[5][1] > 60, rows)
+        confirm("TEXT-05", "The app is still there", run.alive())
+
+
 def objects_and_structure(display, mouse, system, env):
     """Everything a database holds, and what is inside each thing."""
     path = os.path.join(display.folder, "things.db")
@@ -12915,6 +12955,7 @@ def main():
         (None, a_bad_line),
         (None, opening_a_plan),
         (None, objects_and_structure),
+        (None, emoji),
         (None, row_editing),
         (None, connection_form),
         (None, session_page),

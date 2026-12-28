@@ -9655,6 +9655,8 @@ class Line:
         import socket, threading
 
         self.port, self.word, self.lets_through, self.down, self.broke = port, None, False, 0.0, 0
+        # So many seconds every answer takes longer.
+        self.slow = 0.0
         self.ear = socket.socket()
         self.ear.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.ear.bind(("127.0.0.1", 0))
@@ -9698,6 +9700,8 @@ class Line:
                         time.sleep(0.6)
                     self.broke += 1
                     break
+                if a == "far" and self.slow:
+                    time.sleep(self.slow)
                 pair[b].sendall(data)
         except OSError:
             pass
@@ -10029,6 +10033,124 @@ def ends_of_a_field(display, mouse, system, env):
             confirm("KEYS-07", "The app goes on", run.alive())
         h.end()
     finally:
+        h.close()
+
+
+def slow_disk(display, mouse, system, env):
+    """A disk where every flush takes most of a second. The window goes on as if nothing was."""
+    h = Hands(display, mouse, "window_disk_test")
+    slow, log = os.path.join(display.folder, "slow_disk.so"), os.path.join(display.folder, "flushes.txt")
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", slow, os.path.join(ROOT, "tools", "slow_disk.c"), "-ldl"], check=True)
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "120", *args], env=display.env, check=True), time.sleep(0.3))
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 50) g")
+        with Run(display, "--empty", env={**display.env, "LD_PRELOAD": slow, "SLOW_MS": "800", "SLOW_LOG": log}) as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("| v1 |")
+            keys("-M", "ctrl", "-k", "2", "-m", "ctrl")
+            keys("--", "select 40 + 2 as sum")
+            keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+            ran = h.sees("| 42", 4)
+            h.look("slow-disk-query")
+            keys("-M", "ctrl", "-k", "1", "-m", "ctrl")
+            h.type_at(500, 143, "mine")
+            edited = h.sees("Review 1 edit", 4)
+            keys("-M", "ctrl", "-k", "k", "-m", "ctrl")
+            keys("--", "notes")
+            keys("-k", "Return")
+            h.look("slow-disk")
+            time.sleep(1)
+            with open(log) as f:
+                waits = sorted({os.path.basename(line.split(" ", 1)[1].strip()) for line in f if line.startswith("window ")})
+            confirm("SAVED-14", "A query runs and a value is edited", ran and edited and run.alive(), (ran, edited, h.words()[-300:]))
+            confirm("SAVED-14", "The window waits for no file", waits == [], waits)
+        with open(os.path.join(h.home, "waiting.json")) as f:
+            confirm("SAVED-14", "What waits for review is in its file", "mine" in f.read())
+        h.end()
+    finally:
+        h.close()
+
+
+def pressed_once(display, mouse, system, env):
+    """The app is held still right after a key goes down, and the key is let go meanwhile."""
+    import signal
+
+    h = Hands(display, mouse, "window_once_test")
+
+    def count():
+        n, todo = 0, [json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout)]
+        while todo:
+            one = todo.pop()
+            n += bool(one.get("pid"))
+            todo += one.get("nodes", []) + one.get("floating_nodes", [])
+        return n
+
+    path = os.path.join(display.folder, "once.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+    seen = []
+    try:
+        # It only went wrong while the first picture of the new window was made, so several moments are tried.
+        for ms in (5, 10, 15, 25):
+            with Run(display, "--empty") as run:
+                h.sees("Hands", 10)
+                h.press("Hands")
+                h.sees("notes")
+                time.sleep(0.5)
+                hand = subprocess.Popen(["wtype", "-s", "300", "-M", "ctrl", "-M", "shift", "-P", "n", "-s", "250", "-p", "n", "-m", "shift", "-m", "ctrl"], env=display.env)
+                time.sleep(0.3 + ms / 1000)
+                run.process.send_signal(signal.SIGSTOP)
+                time.sleep(1)
+                run.process.send_signal(signal.SIGCONT)
+                hand.wait()
+                time.sleep(1.2)
+                seen.append(count())
+            for file in ("windows.tsv",):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(os.path.join(h.home, file))
+        confirm("KEYS-09", "One press of Ctrl Shift N opens one window while the app is busy", seen == [2] * 4, seen)
+    finally:
+        h.close()
+
+
+def page_is_kept(display, mouse, system, env):
+    """Somebody chooses a table and goes to Queries while the database still opens. The table was made anew since last time."""
+    h = Hands(display, mouse, "window_page_test")
+    line = Line(h.SERVERS["postgres"][1])
+    try:
+        h.start("postgres", line.own)
+        make = "create table notes (id int primary key, v varchar(40)); insert into notes values (1, 'one')"
+        h.sql(make)
+        with Run(display, "--empty"):
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("| one |")
+            time.sleep(0.5)
+        h.sql("drop table notes; " + make)
+        line.slow = 0.25
+        with Run(display, "--empty") as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("notes")
+            # The list of last time is there at once, and a table can be chosen from it.
+            mouse.click(140, 213)
+            time.sleep(0.2)
+            h.look("page-chosen")
+            subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "2", "-m", "ctrl"], env=display.env, check=True)
+            there = h.sees("Search queries and history", 3)
+            time.sleep(9)
+            h.look("page-kept")
+            confirm("CONN-35", "The page somebody went to stays while the database opens", there and "Search queries and history" in h.words(), h.words()[-300:])
+            line.slow = 0.0
+            subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "1", "-m", "ctrl"], env=display.env, check=True)
+            confirm("CONN-35", "Back on Data the table of last time opens", h.sees("| one |", 6) and run.alive(), h.words()[-300:])
+        h.end()
+    finally:
+        line.close()
         h.close()
 
 
@@ -13171,6 +13293,9 @@ def main():
         (None, file_cut),
         (None, file_huge),
         (None, long_script),
+        (None, slow_disk),
+        (None, pressed_once),
+        (None, page_is_kept),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

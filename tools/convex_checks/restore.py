@@ -50,7 +50,8 @@ for args, why in (
 ok("no schedule is there", go("select * from _convex_backup_schedule", (), READ).rows == [])
 a = go("call _convex:schedule_backups({ every: 'monday', at: '03:30', days: 7 })")
 if a.error:
-    ok("a plan without schedules says so", a.code == "plan" and "Pro plan" in a.error, a.error)
+    lacks = a.code == "42501" and "lacks deployment:backups:configurePeriodic" in a.error
+    ok("a plan or a key without schedules says so", lacks or a.code == "plan" and "Pro plan" in a.error, a.error)
 else:
     ok("the schedule is there", go("select every, at, days, files from _convex_backup_schedule", (), READ).rows == [["monday", "03:30", "7", "1"]])
     ok("and gone again", not go("call _convex:unschedule_backups()").error and not go("select * from _convex_backup_schedule", (), READ).rows)

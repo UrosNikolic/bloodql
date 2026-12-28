@@ -75,6 +75,20 @@ bool convex_against_schema(const char *why, Result *r) {
     return told;
 }
 
+// A key can do some things and not others, and Convex names the right that is missing.
+static bool not_allowed(const char *why, Result *r) {
+    const char *lacks = why ? strstr(why, "You do not have permission to perform this operation (") : NULL;
+    if (!lacks) return false;
+    lacks = strchr(lacks, '(') + 1;
+    Buf say = { 0 };
+    convex_say(&say, "The deploy key may not do this. It lacks %.*s.", (int)strcspn(lacks, ")"), lacks);
+    buf_add(&say, "", 1);
+    service_fail(r, BQL_ERROR, "42501", say.data);
+    if (!r->hint) r->hint = copy_text("What a deploy key may do is set in the dashboard of Convex.");
+    free(say.data);
+    return true;
+}
+
 static bool refused(Convex *c, Json message, Json data, Result *r) {
     char *why = json_string(json_kind(data) == '"' ? data : message);
     if (!why) return service_fail(r, BQL_ERROR, "", "Convex refused this without a reason.");
@@ -83,19 +97,7 @@ static bool refused(Convex *c, Json message, Json data, Result *r) {
     plainly(why);
     if (!strcmp(why, "Server Error")) { free(why); why = copy_text("The function failed. Convex hides the reason on a production deployment, and its logs have it."); }
     if (convex_against_schema(why, r)) { free(why); return false; }
-    char *lacks = strstr(why, "You do not have permission to perform this operation (");
-    if (lacks) {
-        lacks = strchr(lacks, '(') + 1;
-        lacks[strcspn(lacks, ")")] = 0;
-        Buf say = { 0 };
-        convex_say(&say, "The deploy key may not do this. It lacks %s.", lacks);
-        buf_add(&say, "", 1);
-        service_fail(r, BQL_ERROR, "42501", say.data);
-        if (!r->hint) r->hint = copy_text("What a deploy key may do is set in the dashboard of Convex.");
-        free(say.data);
-        free(why);
-        return false;
-    }
+    if (not_allowed(why, r)) { free(why); return false; }
     char *more = strstr(why, "\n\n");
     if (more) *more = 0;
     service_fail(r, BQL_ERROR, "", why);
@@ -113,7 +115,7 @@ static bool turned_away(Convex *c, const Buf *reply, Result *r) {
     if (code == 401) return service_fail(r, BQL_LOST, "28P01", "Convex refused the deploy key. Check that it belongs to this deployment and was not deleted.");
     if (code == 403) {
         char *why = json_string(f[1]);
-        service_fail(r, BQL_ERROR, "42501", why ? why : "The deploy key may not do this.");
+        if (!not_allowed(why, r)) service_fail(r, BQL_ERROR, "42501", why ? why : "The deploy key may not do this.");
         free(why);
         if (!r->hint) r->hint = copy_text("What a deploy key may do is set in the dashboard of Convex.");
         return false;

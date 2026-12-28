@@ -16,7 +16,7 @@ Convex tells more kinds of value apart than most databases, and so do the cells.
 - `"5"` with its quotes is a text, and so is `"null"`
 - `null` is a value, and `unset` means that the document does not have the field
 
-Convex keeps a time as a number. Under a name such as `createdAt` it shows as a date, with a calendar when you edit it. Show as in the menu of a column does the same for any other.
+Convex keeps a time as a number. Under a name such as `createdAt` it shows as a date, with a calendar when you edit it, and a filter finds it by its day. Show as in the menu of a column does the same for any other.
 
 Remove the field in the menu of a cell takes it out of the document. The schema of the project is checked before anything is sent, and a value that it does not take says why.
 

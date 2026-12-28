@@ -10,7 +10,7 @@ Click a table and its rows are there. Scroll as far as you like, even through mi
 
 ## Filter and sort
 
-Click the name of a column to sort. Write a filter above the rows, such as `total > 100 and status = 'paid'`. It suggests columns, comparisons and values as you type, Tab or Enter takes one, and Ctrl Space shows all of them. Or right-click a value and choose Only rows with this value. Filters you use often can be kept for the table. Then sort by this in the menu of a column sorts by several.
+Click the name of a column to sort. Write a filter above the rows, such as `total > 100 and status = 'paid'`. It suggests columns, comparisons and values as you type, Tab or Enter takes one, and Ctrl Space shows all of them. For dates, write a day such as `created_at > '2026-12-28'`, or press the button in front of the filter and choose is in the last. Or right-click a value and choose Only rows with this value. Filters you use often can be kept for the table. Then sort by this in the menu of a column sorts by several.
 
 ## Find a value anywhere
 

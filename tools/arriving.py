@@ -32,6 +32,8 @@ class Person(threading.Thread):
     def __init__(self, folder):
         super().__init__(daemon=True)
         self.folder, self.seen, self.says = folder, [], True
+        # What happens in the window while the agent waits, if anything.
+        self.meanwhile = None
         os.makedirs(f"{folder}/requests", exist_ok=True)
         self.window = open(f"{folder}/window", "w")
         fcntl.flock(self.window, fcntl.LOCK_SH)
@@ -57,6 +59,8 @@ class Person(threading.Thread):
                 if os.path.exists(f"{path}.answer"):
                     continue
                 self.seen.append(r)
+                if self.meanwhile:
+                    self.meanwhile()
                 whole = "".join(f"{c['sql']}\n;;\n{c.get('rows', 'any')}\n" for c in r.get("change", [])) + "".join(r[part] for part in ("prepared", "wants", "settings", "guards", "does"))
                 with open(f"{path}.new", "w", newline="") as f:
                     f.write("yes\n" + whole if self.says else "no")

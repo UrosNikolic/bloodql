@@ -285,13 +285,65 @@ priv fn torn(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Adds one line to the history, readable only by its owner.
+/// The same SQL with every text in it left out, for whoever may not see what somebody looked for.
+pub fn without_texts(sql: str) -> str { texts_out(sql, false) }
+
+/// A statement that sets a password goes into the history without it. What stands there instead is no SQL, so running it again
+/// can never set another password by mistake.
+pub fn without_password(sql: str) -> str {
+    let first = bloodql.ddl.token(sql, 0)
+    let word = std.text.lower(sql[first.from..first.to])
+    if word != "create" && word != "alter" && word != "set" && word != "grant" && word != "exec" { return sql.clone() }
+    texts_out(sql, true)
+}
+
+priv fn texts_out(sql: str, only_passwords: bool) -> str {
+    let out = ""
+    let at = 0u64
+    let secret = false
+    // Whether a password was named at all, as in set password for 'ana'@'%' = 'x'.
+    let named = false
+    loop {
+        let t = bloodql.ddl.token(sql, at)
+        if t.to <= t.from { break }
+        let word: view str = sql[t.from..t.to]
+        let first = word.byte(0)
+        out.push(sql[at..t.from])
+        // Where such a text ends depends on the database, so nothing after it is taken for harmless.
+        if (!only_passwords || named) && (first == '$' || first == '\'' && std.text.contains(word, "\\")) { out.push(if only_passwords { "<left out>" } else { "'…'" }); return out }
+        let quoted = first == '\''
+        if quoted && !only_passwords { out.push("'…'") } else if quoted && secret { out.push("<left out>") } else { out.push(word) }
+        let low = std.text.lower(word)
+        if quoted || low == ";" || low == "," || low == "for" { secret = false } else if low == "password" || low == "by" || low == "secret" || low == "old_password" { secret = true; named = true } else if low == "=" && named { secret = true }
+        at = t.to
+    }
+    out.push(sql[at..sql.len()])
+    out
+}
+
+test "SAVED-13 a password that a statement sets never reaches the history" {
+    for (sql, kept) in [
+        ("alter user ana with password 'hush' valid until '2027-01-01'", "alter user ana with password <left out> valid until '2027-01-01'"),
+        ("CREATE USER 'ana'@'%' IDENTIFIED WITH caching_sha2_password BY 'hu''sh', 'bo'@'%' IDENTIFIED BY 'x'", "CREATE USER 'ana'@'%' IDENTIFIED WITH caching_sha2_password BY <left out>, 'bo'@'%' IDENTIFIED BY <left out>"),
+        ("set password for 'ana'@'%' = 'hush'", "set password for 'ana'@'%' = <left out>"),
+        ("alter login ana with password = N'hush' old_password = N'was'", "alter login ana with password = N<left out> old_password = N<left out>"),
+        ("create user mapping for ana server s options (user 'ana', password 'hush')", "create user mapping for ana server s options (user 'ana', password <left out>)"),
+        ("alter user ana password 'hu\\'sh' x", "alter user ana password <left out>"),
+        ("select * from users where password = 'x'", "select * from users where password = 'x'"),
+        ("create table a (b text default 'c')", "create table a (b text default 'c')")
+    ] { assert without_password(sql) == kept }
+    assert without_texts("select * from people where email = 'ann@x' and note = $$hi$$") == "select * from people where email = '…' and note = '…'"
+}
+
 pub fn remember(folder: str, r: Run) needs { std.sys.Fs } {
     bloodql.store.make_folder(folder)
+    let kept = r.clone()
+    kept.sql = without_password(r.sql)
     let begin = if torn("$folder/history.tsv") { "\n" } else { "" }
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$folder/history.tsv"), .Append, 0o600)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, "$begin${r.line()}")?
+        std.sys.Fs.write_all(fd, "$begin${kept.line()}")?
     } catch { _ => () }
 }
 

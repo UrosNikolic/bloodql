@@ -56,6 +56,12 @@ Server has the logs as they come, the health of every function, cron jobs with t
 
 The same is there in SQL, for a board or a query of your own. Try `select * from _convex_logs where error is not null`. More lists are `_convex_health`, `_convex_functions`, `_convex_indexes`, `_convex_cron_runs`, `_convex_waiting`, `_convex_usage` and `_convex_backups`.
 
+## Files
+
+The files of your project are in `_storage`. Right-click one to open it, to save it, or to find which documents use it. Add file puts one there. An id of a file in any other table opens it as well.
+
+Find where it is used is there for every document. Convex lets one go while others still point at it, so look before you delete.
+
 ## Backups
 
 Make one on the Backups page, download it, or restore it. Restore reads the backup first and shows what every table has now and afterwards, and nothing changes before you type the name. Restore a file does the same with one you downloaded, also into another deployment or a server of your own.

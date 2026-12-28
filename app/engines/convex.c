@@ -406,6 +406,12 @@ static void wishes_over(Convex *c, bool came) {
     result_drop(quiet);
 }
 
+// Joins and sums are worked out on this computer, where cutting the line to Convex ends nothing.
+static int halted_here(void *of) {
+    Convex *c = of;
+    return !c->service.forcing && !c->service.held && service_stopped(c->session);
+}
+
 static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
     bool about = about_tables(st->sql), ok;
     if (about && convex_stale(c) && sqlite3_get_autocommit(c->rows.here) && !convex_look(c, r)) return false;
@@ -420,7 +426,10 @@ static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
         if (c->why) result_drop(c->why);
         c->why = NULL;
         c->grown = false;
-        ok = lite_one(about ? &c->shape : &c->rows, q, st, r);
+        Lite *lite = about ? &c->shape : &c->rows;
+        sqlite3_progress_handler(lite->here, 5000, halted_here, c);
+        ok = lite_one(lite, q, st, r);
+        sqlite3_progress_handler(lite->here, 0, NULL, NULL);
         convex_statement_over(c);
         // Somebody else may have made the table a moment ago. A small wait keeps a loop of mistakes from asking all the time.
         if (!ok && !about && !fresh && r->error && !strncmp(r->error, "no such table", 13) && convex_now() - c->looked > 300 && sqlite3_get_autocommit(c->rows.here)) {

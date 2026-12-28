@@ -31,6 +31,21 @@ for i in range(40 if WHERE == "local" else 24):
     if b.error or c.error or b.rows != whole.rows or c.rows != [["1"]]:
         bad += 1
         print("BAD", sql, a.status, a.error, "| then", b.error, c.error, b.rows, c.rows)
+# What is only worked out on this computer stops as fast, and it is no use to cut the line for that.
+for sql in (
+    "with recursive n(i) as (select 1 union all select i + 1 from n where i < 400000000) select max(i) from n",
+    "select count(*) from customers a, customers b, customers c, customers d where a.name < b.name and c.city < d.city",
+):
+    ticket = d.send(sql, flags=READ)
+    time.sleep(0.6)
+    t = time.time()
+    L.bql_cancel(d.id, ticket)
+    a = d.take()
+    took = time.time() - t
+    b = d.run("select count(*) from customers")
+    if a.status != 2 or took > 0.3 or b.error or b.rows != whole.rows:
+        bad += 1
+        print("BAD a calculation goes on after a stop", a.status, a.error, round(took, 2), b.error)
 print("ok " if not bad else "BAD", f"{stopped} stopped and {done} done, and the next statement always worked")
 time.sleep(0.1)
 a = d.run("drop table if exists bql_made", flags=0)

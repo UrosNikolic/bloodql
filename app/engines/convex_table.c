@@ -1201,7 +1201,7 @@ static void moment(sqlite3_context *to, int count, sqlite3_value **args) {
     gmtime_r(&at, &day);
     int n = snprintf(out, sizeof out, "%04d-%02d-%02d %02d:%02d:%02d", day.tm_year + 1900, day.tm_mon + 1, day.tm_mday, day.tm_hour, day.tm_min, day.tm_sec);
     if (rest) n += snprintf(out + n, sizeof out - (size_t)n, rest % 1000 ? ".%06d" : ".%03d", (int)(rest % 1000 ? rest : rest / 1000));
-    snprintf(out + n, sizeof out - (size_t)n, "+00");
+    snprintf(out + n, sizeof out - (size_t)n, "+00:00");
     sqlite3_result_text(to, out, -1, SQLITE_TRANSIENT);
 }
 

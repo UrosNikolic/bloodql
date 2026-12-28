@@ -20,15 +20,32 @@ pub fn columns_sql(kind: bloodql.db.Kind) -> str {
     }
 }
 
+/// The fields of every table of a Convex project. Times are plain numbers there, so only the name of a field tells them apart.
+const CONVEX_COLUMNS: str = r"select '', t.name, f.name, case when f.name = '_creationTime' or f.word in ('number', 'int64') and (f.name glob '*At' or f.name glob '*_at' or f.name glob '*Date' or f.name glob '*Time' or lower(f.name) in ('date', 'day', 'time', 'timestamp', 'created', 'placed', 'ordered', 'paid', 'sold')) then 'time' else f.word end from _convex_every_field f join _convex_tables t on t.name = f.tbl where not t.system and t.component = '' order by f.place"
+
+pub fn columns_of(c: bloodql.connection.Connection) -> str { if c.is_convex() { CONVEX_COLUMNS.clone() } else { columns_sql(c.kind) } }
+
 pub fn columns_from(done: bloodql.db.Outcome) -> Vec<Column> needs { bloodql.db.Engines } {
     let out: Vec<Column> = []
     for r in 0..done.rows { out.push(Column { schema: bloodql.db.cell(done.handle, r, 0) ?? "", table: bloodql.db.cell(done.handle, r, 1) ?? "", name: bloodql.db.cell(done.handle, r, 2) ?? "", kind: bloodql.db.cell(done.handle, r, 3) ?? "" }) }
     out
 }
 
+/// `totalAmount` as `total_amount`, so both ways to write a name are found by the same words.
+priv fn apart_words(name: str) -> str {
+    let out = ""
+    let from = 0u64
+    for i in 1..name.len() {
+        let (b, before) = (name.byte(i), name.byte(i - 1))
+        if b >= 'A' && b <= 'Z' && before >= 'a' && before <= 'z' { out.push("${name[from..i]}_"); from = i }
+    }
+    out.push(name[from..name.len()])
+    std.text.lower(out)
+}
+
 /// How well a name fits, where the first word of the list fits best.
 priv fn fits(name: str, words: [str]) -> u64 {
-    let low = std.text.lower(name)
+    let low = apart_words(name)
     for i in 0..words.len() { if low == words[i] { return 200 - i } }
     for i in 0..words.len() { if std.text.contains(low, words[i]) { return 100 - i } }
     0
@@ -54,12 +71,12 @@ pub fn sales_in(columns: [Column]) -> Option<Sales> {
             let timed = one_of(c.kind, ["date", "time"])
             // Files often keep days as text.
             if timed || one_of(c.kind, ["text"]) || c.kind == "" {
-                let n = fits(c.name, ["ordered_at", "sold_at", "paid_at", "created_at", "order_date", "invoice_date", "sale_date", "date", "day", "created", "_at", "time"]) + (if timed { 20 } else { 0 })
+                let n = fits(c.name, ["ordered_at", "sold_at", "paid_at", "created_at", "order_date", "invoice_date", "sale_date", "date", "day", "created", "placed", "_at", "time"]) + (if timed { 20 } else { 0 })
                 if n > day_fit && (timed || n > 0) { day = c.to_owned(); day_fit = n }
             }
-            if one_of(c.kind, ["int", "num", "dec", "float", "double", "real", "money"]) || c.kind == "" {
+            if !std.text.contains(c.kind, "[]") && one_of(c.kind, ["int", "num", "dec", "float", "double", "real", "money"]) || c.kind == "" {
                 let n = fits(c.name, ["total", "amount", "revenue", "total_amount", "total_price", "grand_total", "price", "paid", "value", "sum"])
-                if n > amount_fit && !std.text.ends_with(std.text.lower(c.name), "_id") { amount = c.to_owned(); amount_fit = n }
+                if n > amount_fit && !std.text.ends_with(apart_words(c.name), "_id") { amount = c.to_owned(); amount_fit = n }
             }
             if one_of(c.kind, ["char", "text", "string", "enum", "user-defined"]) {
                 let n = fits(c.name, ["country", "category", "channel", "status", "region", "plan", "type", "city", "source", "product"])
@@ -79,36 +96,38 @@ pub fn sales_in(columns: [Column]) -> Option<Sales> {
     best
 }
 
-pub fn sales(kind: bloodql.db.Kind, s: Sales) -> str {
+/// `convex` is for times that are milliseconds. They stay numbers in the conditions, which an index can answer then.
+pub fn sales(kind: bloodql.db.Kind, s: Sales, convex: bool = false) -> str {
     let schema = if kind == .SqlServer { bloodql.catalog.sqlserver_schema(s.schema) } else { s.schema.clone() }
     let table = if schema == "" { bloodql.catalog.name_in(kind, s.table) } else { "${bloodql.catalog.name_in(kind, schema)}.${bloodql.catalog.name_in(kind, s.table)}" }
     let at = bloodql.catalog.name_in(kind, s.day)
     let cents = std.text.contains(std.text.lower(s.amount), "cents")
     let amount = "${bloodql.catalog.name_in(kind, s.amount)}${if cents { " / 100.0" } else { "" }}"
-    let day = match kind { .Sqlite | .MySql => "date($at)", .ClickHouse => "toDate($at)", .SqlServer => "cast($at as date)", _ => "date_trunc('day', $at)::date" }
-    let month = match kind { .Sqlite => "date($at, 'start of month')", .MySql => "date_format($at, '%Y-%m-01')", .ClickHouse => "toStartOfMonth($at)", .SqlServer => "datefromparts(year($at), month($at), 1)", _ => "date_trunc('month', $at)::date" }
+    let day = if convex { "date(moment($at))" } else { match kind { .Sqlite | .MySql => "date($at)", .ClickHouse => "toDate($at)", .SqlServer => "cast($at as date)", _ => "date_trunc('day', $at)::date" } }
+    let month = if convex { "date(moment($at), 'start of month')" } else { match kind { .Sqlite => "date($at, 'start of month')", .MySql => "date_format($at, '%Y-%m-01')", .ClickHouse => "toStartOfMonth($at)", .SqlServer => "datefromparts(year($at), month($at), 1)", _ => "date_trunc('month', $at)::date" } }
     let day_group = if kind == .SqlServer { day.clone() } else { "1" }
     let month_group = if kind == .SqlServer { month.clone() } else { "1" }
     let select = if kind == .SqlServer { "select top (8)" } else { "select" }
     let limit = if kind == .SqlServer { "" } else { " limit 8" }
     let out = "// The table and its columns were picked by their names. Change them here if others fit better.\nmetric sales sum($amount)\nmetric orders count(*)\n\n"
-    let newest = "(select max($at) from $table)"
-    out.push("number \"Last 30 days\" note \"up to the newest row\" {\n  sql {\n    select sum(case when $at > ${ago(kind, newest, 30)} then $amount end) as sales,\n      sum(case when $at <= ${ago(kind, newest, 30)} then $amount end) as earlier\n    from $table where $at > ${ago(kind, newest, 60)}\n  }\n}\n")
-    out.push("number \"Orders\" note \"last 30 days\" {\n  sql select {orders} as orders from $table where $at > ${ago(kind, newest, 30)}\n}\n")
-    out.push("number \"Average\" note \"last 30 days\" {\n  sql select avg($amount) as average from $table where $at > ${ago(kind, newest, 30)}\n}\n")
+    let newest = if convex { "(select $at from $table order by $at desc limit 1)" } else { "(select max($at) from $table)" }
+    out.push("number \"Last 30 days\" note \"up to the newest row\" {\n  sql {\n    select sum(case when $at > ${ago(kind, newest, 30, convex)} then $amount end) as sales,\n      sum(case when $at <= ${ago(kind, newest, 30, convex)} then $amount end) as earlier\n    from $table where $at > ${ago(kind, newest, 60, convex)}\n  }\n}\n")
+    out.push("number \"Orders\" note \"last 30 days\" {\n  sql select {orders} as orders from $table where $at > ${ago(kind, newest, 30, convex)}\n}\n")
+    out.push("number \"Average\" note \"last 30 days\" {\n  sql select avg($amount) as average from $table where $at > ${ago(kind, newest, 30, convex)}\n}\n")
     out.push("number \"All time\" {\n  sql select {sales} as sales from $table\n}\n\n")
-    out.push("line \"Each day\" width 12 {\n  sql select $day as day, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by $day_group order by 1\n}\n\n")
-    out.push("bar \"Each month\" width ${if s.label == "" { "12" } else { "6" }} {\n  sql select $month as month, {sales} as sales from $table where $at > ${ago(kind, newest, 365)} group by $month_group order by 1\n}\n")
+    out.push("line \"Each day\" width 12 {\n  sql select $day as day, {sales} as sales from $table where $at > ${ago(kind, newest, 90, convex)} group by $day_group order by 1\n}\n\n")
+    out.push("bar \"Each month\" width ${if s.label == "" { "12" } else { "6" }} {\n  sql select $month as month, {sales} as sales from $table where $at > ${ago(kind, newest, 365, convex)} group by $month_group order by 1\n}\n")
     if s.label != "" {
         let label = bloodql.catalog.name_in(kind, s.label)
         let label_group = if kind == .SqlServer { label.clone() } else { "1" }
-        out.push("bar \"By ${std.text.replace(std.text.replace(s.label, "_", " "), "\"", "")}\" width 6 {\n  sql $select $label as name, {sales} as sales from $table where $at > ${ago(kind, newest, 90)} group by $label_group order by 2 desc$limit\n}\n")
+        out.push("bar \"By ${std.text.replace(std.text.replace(s.label, "_", " "), "\"", "")}\" width 6 {\n  sql $select $label as name, {sales} as sales from $table where $at > ${ago(kind, newest, 90, convex)} group by $label_group order by 2 desc$limit\n}\n")
     }
-    out.push("table \"The largest\" width 12 {\n  sql $select * from $table where $at > ${ago(kind, newest, 30)} order by ${bloodql.catalog.name_in(kind, s.amount)} desc$limit\n}\n")
+    out.push("table \"The largest\" width 12 {\n  sql $select * from $table where $at > ${ago(kind, newest, 30, convex)} order by ${bloodql.catalog.name_in(kind, s.amount)} desc$limit\n}\n")
     out
 }
 
-priv fn ago(kind: bloodql.db.Kind, from: str, days: u64) -> str {
+priv fn ago(kind: bloodql.db.Kind, from: str, days: u64, convex: bool) -> str {
+    if convex { return "$from - $days * 86400000" }
     match kind {
         .Sqlite => "date($from, '-$days days')"
         .MySql | .ClickHouse => "$from - interval $days day"
@@ -324,19 +343,19 @@ table "Foreign key problems" width 12 height 170 {
 
 // What a component keeps is its own, so the numbers are about the tables of the project.
 const HEALTH_CONVEX: str = r##"number "Tables" {
-  sql select count(*) from _convex_tables where own and component = ''
+  sql select count(*) from _convex_tables where not system and component = ''
 }
 number "Documents" {
-  sql select coalesce(sum(documents), 0) from _convex_tables where own and component = ''
+  sql select coalesce(sum(documents), 0) from _convex_tables where not system and component = ''
 }
 number "Indexes" {
-  sql select count(*) from _convex_indexes i join _convex_tables t on t.name = i.tbl where t.own and t.component = ''
+  sql select count(*) from _convex_indexes i join _convex_tables t on t.name = i.tbl where not t.system and t.component = ''
 }
-chart "Largest tables" bar width 6 {
-  sql select name, documents from _convex_tables where own and component = '' order by documents desc limit 10
+bar "Largest tables" width 6 sideways yes {
+  sql select name, documents from _convex_tables where not system and component = '' order by documents desc limit 10
 }
 table "Without a schema" width 6 {
-  sql select name as "table", documents from _convex_tables where own and component = '' and not planned order by documents desc
+  sql select name as "table", documents from _convex_tables where not system and component = '' and not planned order by documents desc
 }
 "##
 
@@ -369,5 +388,11 @@ test "BOARD-32 the table with the sales is found by its names" {
         ("payments", "amount", "numeric"), ("payments", "paid_at", "timestamp")] { all.push(Column { table: t.clone(), name: n.clone(), kind: k.clone() }) }
     assert sales_in(all) == .Some(Sales { table: "orders", day: "created_at", amount: "total", label: "country" })
     assert sales_in([]) is .None
+    // Names in the other way to write them, and lists of numbers are no amount.
+    let camel: Vec<Column> = []
+    for (n, k) in [("_id", "id"), ("größeÄ", "string"), ("totalId", "number"), ("scores", "number[]"), ("totalAmount", "number"), ("orderStatus", "string"), ("paidAt", "time"), ("_creationTime", "time")] { camel.push(Column { table: "orders", name: n.clone(), kind: k.clone() }) }
+    assert sales_in(camel) == .Some(Sales { table: "orders", day: "paidAt", amount: "totalAmount", label: "orderStatus" })
+    let made = sales(.Sqlite, Sales { table: "orders", day: "paidAt", amount: "totalAmount" }, true)
+    assert std.text.contains(made, "order by \"paidAt\" desc limit 1) - 30 * 86400000") || std.text.contains(made, "order by paidAt desc limit 1) - 30 * 86400000")
     assert sales_in([Column { table: "logs", name: "line", kind: "text" }, Column { table: "logs", name: "at", kind: "timestamp" }]) is .None
 }

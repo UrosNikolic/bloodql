@@ -43,6 +43,7 @@ READS = [
     ("words", "CONVEX-17", []),
     ("cost", "CONVEX-33", []),
     ("agent", "CONVEX-16", []),
+    ("boards", "CONVEX-38", []),
 ]
 WRITES = [
     ("same", "CONVEX-07", []),

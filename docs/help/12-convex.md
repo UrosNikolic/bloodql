@@ -26,7 +26,7 @@ Tables, joins, groups and window functions are plain SQL in the dialect of SQLit
 
 - `city is unset()` finds documents without the field, and `set city = unset()` takes it away
 - `name match 'blue'` asks a search index
-- `moment(_creationTime)` shows milliseconds as a date and time
+- `moment(_creationTime)` shows milliseconds as a date and time, and `date(moment(_creationTime))` is its day
 - `address ->> 'zip'` reads inside an object
 - `int64(5)` and `json('[1, 2]')` write a value of exactly that kind
 

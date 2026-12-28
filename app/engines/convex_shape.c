@@ -447,6 +447,57 @@ static void give_words(Table *t) {
     }
 }
 
+// Where an id stands inside a field, and how a join gets to it.
+typedef struct { char label[200], before[160], after[160]; bool list, keys; } Spot;
+
+static void add_link(Convex *c, const Table *t, const Field *f, const Spot *at, const char *to_name, Buf *out) {
+    Table *to = named(c, t->path, to_name);
+    if (!to) return;
+    Buf joins = { 0 };
+    if (at->list) {
+        convex_sql(&joins, at->keys ? "{to} in (select key" : *at->after ? "{to} in (select value ->> '$%q'" : "{to} in (select value", at->after);
+        convex_sql(&joins, *at->before ? " from json_each({from}, '$%q'))" : " from json_each({from}))", at->before);
+    } else if (*at->before) convex_sql(&joins, "{to} = {from} ->> '$%q'", at->before);
+    buf_add(&joins, "", 1);
+    convex_sql(out, "INSERT OR IGNORE INTO _convex_links VALUES (%Q, %Q, %Q, %Q, %Q);\n", t->as, f->as, to->as, at->label, *joins.data ? joins.data : NULL);
+    free(joins.data);
+}
+
+// Finds the ids in a field at any depth. A list within a list has no join that a person would want to read, so it stops there.
+static void links_in(Convex *c, const Table *t, const Field *f, Json type, const Spot *at, int depth, Buf *out) {
+    static const char *const names[] = { "type", "value", "values", "keys", "tableName" };
+    Json v[5];
+    if (depth > 8 || !json_fields(&type, names, v, 5)) return;
+    if (json_is(v[0], "id")) {
+        char *to = json_string(v[4]);
+        if (to) add_link(c, t, f, at, to, out);
+        free(to);
+    } else if (json_is(v[0], "union") && json_into(&v[1], '[')) {
+        while (json_more(&v[1], ']')) links_in(c, t, f, json_next(&v[1]), at, depth + 1, out);
+    } else if ((json_is(v[0], "array") || json_is(v[0], "record")) && !at->list) {
+        Spot in = *at;
+        in.list = true;
+        if (strlen(in.label) + 3 > sizeof in.label) return;
+        strcat(in.label, "[]");
+        links_in(c, t, f, json_is(v[0], "array") ? v[1] : json_get(v[2], "fieldType"), &in, depth + 1, out);
+        in.keys = true;
+        if (json_is(v[0], "record")) links_in(c, t, f, v[3], &in, depth + 1, out);
+    } else if (json_is(v[0], "object") && !at->keys && json_into(&v[1], '{')) {
+        while (json_more(&v[1], '}')) {
+            char *name = json_string(json_next(&v[1]));
+            Json about = json_next(&v[1]);
+            Spot in = *at;
+            char *path = in.list ? in.after : in.before;
+            if (name && strlen(name) + 2 + strlen(path) <= sizeof in.before && strlen(name) + 2 + strlen(in.label) <= sizeof in.label) {
+                strcat(strcat(path, "."), name);
+                strcat(strcat(in.label, "."), name);
+                links_in(c, t, f, json_get(about, "fieldType"), &in, depth + 1, out);
+            }
+            free(name);
+        }
+    }
+}
+
 static void describe(Convex *c, Table *t, Buf *out) {
     static const char *const kinds[] = { "database", "search", "vector" };
     convex_sql(out, "CREATE TABLE \"%w\" (", t->as);
@@ -480,6 +531,8 @@ static void describe(Convex *c, Table *t, Buf *out) {
         convex_sql(out, "INSERT INTO _convex_fields VALUES (%Q, %Q, %Q, %d, %Q, %Q, %Q, %d, %d);\n", t->as, f->as, f->name, f->optional, f->type.p ? type.data : NULL, to ? to->as : NULL, f->word,
             *f->name != '_' && (f->optional || (f->holds & IS_NULL) || !t->checked), *f->name != '_' && ((f->holds & IS_NULL) || !t->checked));
         free(type.data);
+        Spot at = { 0 };
+        if (f->type.p && strlen(f->as) < sizeof at.label) { strcpy(at.label, f->as); links_in(c, t, f, f->type, &at, 0, out); }
     }
     Buf script = { 0 };
     convex_script(&script, t);
@@ -493,7 +546,7 @@ static void describe(Convex *c, Table *t, Buf *out) {
 static bool build(Convex *c, Result *r) {
     Buf all = { 0 };
     // The lists stand beside the tables, so nobody who asks what there is takes them for some. They never go to a file.
-    buf_say(&all, "PRAGMA temp_store = MEMORY;CREATE TEMP TABLE _convex_tables (name, component, own, planned, checked, documents, system, script, number);\nCREATE TEMP TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE TEMP VIEW _convex_every_field AS SELECT rowid AS place, * FROM _convex_fields;\nCREATE TEMP TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
+    buf_say(&all, "PRAGMA temp_store = MEMORY;CREATE TEMP TABLE _convex_tables (name, component, own, planned, checked, documents, system, script, number);\nCREATE TEMP TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE TEMP VIEW _convex_every_field AS SELECT rowid AS place, * FROM _convex_fields;\nCREATE TEMP TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nCREATE TEMP TABLE _convex_links (tbl, name, points, label, joins, UNIQUE (tbl, name, points, label));\nBEGIN;\n");
     for (uint32_t i = 0; i < c->count; i++) describe(c, c->tables[i], &all);
     buf_say(&all, "COMMIT;");
     buf_add(&all, "", 1);

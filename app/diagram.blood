@@ -78,19 +78,26 @@ pub struct Link { pub from: u64, pub field: u64, pub to: u64, pub target: u64, p
     /// Its place in the whole schema when this is a part of it.
     pub of: u64 = 0
     /// Only one of the two versions that are compared has it.
-    pub fresh: bool = false, pub gone: bool = false }
+    pub fresh: bool = false, pub gone: bool = false
+    /// Where the id is inside the column, counted from one in `deep`. Zero is the column itself.
+    pub how: u64 = 0 }
+
+/// An id inside a column, as in `items[].product`, and the condition of a join with `{from}` and `{to}` for both columns.
+@derive(Eq)
+pub struct Deep { pub label: str, pub joins: str }
 
 /// A type with a few values to choose from. The name is as columns write it, without quotes.
 @derive(Eq)
 pub struct Named { pub name: str, pub values: Vec<str> = [] }
 
-pub struct Diagram { pub nodes: Vec<Node> = [], pub links: Vec<Link> = [], pub named: Vec<Named> = [], pub groups: Vec<Group> = [], pub remarks: Vec<Remark> = []
+pub struct Diagram { pub nodes: Vec<Node> = [], pub links: Vec<Link> = [], pub named: Vec<Named> = [], pub groups: Vec<Group> = [], pub remarks: Vec<Remark> = [], pub deep: Vec<Deep> = []
     /// Defaults are missing, because somebody was changing a table and nobody wanted to wait.
     pub partial: bool = false
 }
 
 /// Lists every column of every table, with what it points at.
-pub fn statement(kind: bloodql.db.Kind, soon: bool = false) -> bloodql.db.Statement {
+pub fn statement(kind: bloodql.db.Kind, soon: bool = false, side: bloodql.catalog.Side = .Own) -> bloodql.db.Statement {
+    if side == .Convex { return bloodql.db.Statement.of(bloodql.catalog.CONVEX_DIAGRAM) }
     bloodql.db.Statement.of(match kind {
         .Sqlite => "select '', m.name, c.name, lower(c.type), c.\"notnull\" = 0 and c.pk = 0, c.pk > 0, exists (select 1 from pragma_index_list(m.name) i where i.\"unique\" and (select count(*) from pragma_index_info(i.name)) = 1 and (select x.name from pragma_index_info(i.name) x) = c.name), '', f.\"table\", coalesce(f.\"to\", (select p.name from pragma_table_info(coalesce(f.\"table\", '')) p where p.pk = f.seq + 1)), f.id, null, null, c.dflt_value, 0, f.on_delete, f.on_update from sqlite_schema m join pragma_table_info(m.name) c left join pragma_foreign_key_list(m.name) f on f.\"from\" = c.name where m.type in ('table', 'view') and m.name not like 'sqlite^_%' escape '^' and m.name not like '^_cf^_%' escape '^' order by m.name, c.cid"
         .MySql => bloodql.catalog.MYSQL_DIAGRAM
@@ -104,6 +111,7 @@ pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
     let out = Diagram {}
     // What each link points at, looked up once every table is known.
     let targets: Vec<(u64, u64, str, str, str, u64, Then, Then, u64)> = []
+    let hows: Vec<u64> = []
     let keys: std.Map<str, u64> = std.Map.new()
     let places: std.Map<str, u64> = std.Map.new()
     for r in 0..rows {
@@ -146,6 +154,7 @@ pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
                 keys.insert(move whole, key)
             }
             let ordinal = std.num.parse_u64(bloodql.db.cell(result, r, 18) ?? "0") catch { _ => 0 }
+            if bloodql.db.cell(result, r, 24) is .Some(joins) { out.deep.push(Deep { label: bloodql.db.cell(result, r, 23) ?? "", joins: move joins }); hows.push(out.deep.len()) } else { hows.push(0) }
             targets.push((n, k, bloodql.db.cell(result, r, 7) ?? "", table.clone(), bloodql.db.cell(result, r, 9) ?? "", key, then_of(bloodql.db.cell(result, r, 15) ?? ""), then_of(bloodql.db.cell(result, r, 16) ?? ""), ordinal))
         }
     }
@@ -154,9 +163,18 @@ pub fn read(result: u64, rows: u64) -> Diagram needs { bloodql.db.Engines } {
         let to = places.get("$schema\n$table") catch { _ => continue }
         let target = 0u64
         for k in 0..out.nodes[to].fields.len() { if out.nodes[to].fields[k].name == column { target = k } }
-        out.links.push(Link { from, field, to, target, key, deleted, changed, ordinal })
+        out.links.push(Link { from, field, to, target, key, deleted, changed, ordinal, how: hows[i] })
     }
     out
+}
+
+/// What the end of a link is called that holds the id, as in `customer` or `items[].product`.
+pub fn end_name(d: Diagram, l: Link) -> str { if l.how > 0 && l.how <= d.deep.len() { d.deep[l.how - 1].label.clone() } else { d.nodes[l.from].fields[l.field].name.clone() } }
+
+/// The condition of a join along this link, with both columns as they are written there.
+pub fn joins_on(d: Diagram, l: Link, from: str, to: str) -> str {
+    if l.how == 0 || l.how > d.deep.len() { return "$from = $to" }
+    std.text.replace(std.text.replace(d.deep[l.how - 1].joins, "{from}", from), "{to}", to)
 }
 
 /// Every column of the key that this link belongs to.
@@ -297,7 +315,7 @@ pub enum Columns { All, Keys, Names }
 /// The tables that are wanted, with the columns that are. `said` has what a person chose for single columns,
 /// under the schema, table and column with line breaks between.
 pub fn part(d: Diagram, wanted: [bool], how: Columns, said: std.Map<str, bool>) -> Diagram {
-    let out = Diagram {}
+    let out = Diagram { deep: d.deep.clone() }
     let places: Vec<u64> = []
     // Where each column went.
     let fields: Vec<Vec<u64>> = []
@@ -323,7 +341,7 @@ pub fn part(d: Diagram, wanted: [bool], how: Columns, said: std.Map<str, bool>) 
         if !wanted[l.from] || !wanted[l.to] { continue }
         let field = if l.field < fields[l.from].len() { fields[l.from][l.field] } else { NO_FIELD }
         let target = if l.target < fields[l.to].len() { fields[l.to][l.target] } else { NO_FIELD }
-        out.links.push(Link { from: places[l.from], field, to: places[l.to], target, key: l.key, sure: l.sure, deleted: l.deleted, changed: l.changed, of: i, fresh: l.fresh, gone: l.gone, ordinal: l.ordinal })
+        out.links.push(Link { from: places[l.from], field, to: places[l.to], target, key: l.key, sure: l.sure, deleted: l.deleted, changed: l.changed, of: i, fresh: l.fresh, gone: l.gone, ordinal: l.ordinal, how: l.how })
     }
     // Only the types that are still used.
     for one in d.named {
@@ -364,7 +382,7 @@ pub fn script(whole: Diagram, kind: bloodql.db.Kind, from: Option<bloodql.db.Kin
     }
     // What the names suggest is not in the database, so it is not in its SQL either.
     let real: Vec<Link> = []
-    for l in d.links { if l.sure == .Key { real.push(l) } }
+    for l in d.links { if l.sure == .Key && l.how == 0 { real.push(l) } }
     d.links = move real
     // The usual place has another name in every database. MySQL looks for tables next to the one that points at them,
     // so there it stays when there are others. SQLite has only one place, where two tables cannot be called the same.
@@ -910,4 +928,20 @@ test "MAP-11 the script of a part makes its tables in an order that works" {
     assert sql == "create table customers (\n  f0 int not null,\n  primary key (f0)\n);\n\ncreate table orders (\n  f0 int not null,\n  f1 int not null,\n  primary key (f0),\n  foreign key (f1) references customers (f0)\n);\n"
     d.links.push(Link { from: 1, field: 0, to: 0, target: 0 })
     assert std.text.contains(script(d, .Postgres), "alter table")
+}
+
+test "CONVEX-41 an id inside a column keeps its place and its join" {
+    let d = Diagram {}
+    for n in ["products", "orders"] { d.nodes.push(table(n, 3)) }
+    d.deep.push(Deep { label: "f1[].product", joins: "{to} in (select value ->> '$$.product' from json_each({from}))" })
+    d.links.push(Link { from: 1, field: 1, to: 0, target: 0, how: 1 })
+    d.links.push(Link { from: 1, field: 2, to: 0, target: 0 })
+    assert end_name(d, d.links[0]) == "f1[].product" && end_name(d, d.links[1]) == "f2"
+    assert joins_on(d, d.links[0], "o.f1", "p.f0") == "p.f0 in (select value ->> '$$.product' from json_each(o.f1))"
+    assert joins_on(d, d.links[1], "o.f2", "p.f0") == "o.f2 = p.f0"
+    // A part of the diagram knows it as well, and the SQL of a table does not.
+    let some = part(d, [true, true], .Keys, std.Map.new())
+    assert some.links.len() == 2 && some.links[0].how == 1 && some.deep.len() == 1
+    let sql = script(d, .Postgres)
+    assert std.text.contains(sql, "(f2) references") && !std.text.contains(sql, "(f1) references")
 }

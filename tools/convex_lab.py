@@ -81,7 +81,7 @@ SCHEMA = [
         [("by_customer", ["customer", "placed"]), ("by_status", ["status"]), ("by_status_placed", ["status", "placed"])], staged=[("by_total", ["total"])]),
     table("everything", thing(what=TEXT, nothing_=NULL, whole_=WHOLE, real_=NUMBER, yes_=YES, text_=TEXT, raw_=BYTES, list_=many(ANY), object_=thing(a=NUMBER, b_=many(WHOLE)), record_=pairs(TEXT, NUMBER), any_=ANY, whole_literal_=exactly(whole(7)), either_=one_of(TEXT, NUMBER, WHOLE), link_=ref("everything"))),
     # Two shapes in one table.
-    table("events", one_of(thing(kind=exactly("login"), who=ref("customers")), thing(kind=exactly("sale"), order=ref("orders"), amount=NUMBER)), [("by_kind", ["kind"])]),
+    table("events", one_of(thing(kind=exactly("login"), who=ref("customers")), thing(kind=exactly("sale"), order=ref("orders"), amount=NUMBER, items_=many(thing(product=ref("products"), amount=NUMBER)), about_=one_of(ref("customers"), ref("orders")), by_=thing(who=ref("customers")), seen_=pairs(ref("customers"), YES))), [("by_kind", ["kind"])]),
 ]
 
 # ---- the code

@@ -67,7 +67,17 @@ static void place(Result *r, const char *sql, long skipped) {
     const char *p = sql;
     for (; line > 1 && *p; p++) if (*p == '\n') line--;
     while (line == 1 && column > 1 && *p && *p != '\n') { int n = bytes_of((unsigned char)*p); column -= n == 1 ? 1 : n == 4 ? 12 : 6; while (n-- && *p) p++; }
-    if (line == 1) r->position = (uint32_t)(p - sql) + 1;
+    if (line != 1) return;
+    // For a name that nobody made, the engine of JavaScript only knows the statement it stands in.
+    char name[128];
+    if (sscanf(r->error, "ReferenceError: %127[A-Za-z0-9_$] is not defined", name) == 1) {
+        size_t n = strlen(name);
+        for (const char *at = p; (at = strstr(at, name)); at++) {
+            bool alone = (at == sql || !(isalnum((unsigned char)at[-1]) || strchr("_$.\"'`", at[-1]))) && !(isalnum((unsigned char)at[n]) || at[n] == '_' || at[n] == '$');
+            if (alone) { p = at; break; }
+        }
+    }
+    r->position = (uint32_t)(p - sql) + 1;
 }
 
 // Convex gives an empty list for a table that is not there, which looks like a table without rows.

@@ -145,7 +145,7 @@ static bool tell_functions(Convex *c, Result *r) {
     if (c->told_functions) return true;
     if (!functions(c, r)) return false;
     Buf all = { 0 };
-    buf_say(&all, "BEGIN;CREATE TABLE _convex_functions (name, component, type, visibility, takes, args, returns);\nCREATE TABLE _convex_arguments (function, name, type, optional);\n");
+    buf_say(&all, "BEGIN;CREATE TEMP TABLE _convex_functions (name, component, type, visibility, takes, args, returns);\nCREATE TEMP TABLE _convex_arguments (function, name, type, optional);\n");
     for (uint32_t i = 0; i < c->function_count; i++) {
         const Function *f = &c->functions[i];
         static const char *const names[] = { "type", "value" }, *const about[] = { "fieldType", "optional" };
@@ -280,8 +280,8 @@ static void one_cron(Buf *out, const char *path, Json job) {
 static bool tell_crons(Convex *c, bool runs, Result *r) {
     Buf all = { 0 };
     bool ok = true;
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_crons;BEGIN;CREATE TABLE _convex_crons (name, component, schedule, function, args, next_run, last_run, last_result, last_error, state, logs);\n");
-    if (runs) buf_say(&all, "DROP TABLE IF EXISTS _convex_cron_runs;CREATE TABLE _convex_cron_runs (cron, component, function, at, result, error, took, logs);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_crons;BEGIN;CREATE TEMP TABLE _convex_crons (name, component, schedule, function, args, next_run, last_run, last_result, last_error, state, logs);\n");
+    if (runs) buf_say(&all, "DROP TABLE IF EXISTS _convex_cron_runs;CREATE TEMP TABLE _convex_cron_runs (cron, component, function, at, result, error, took, logs);\n");
     for (uint32_t i = 0; ok && i <= c->place_count; i++) {
         const Place *p = i ? &c->places[i - 1] : NULL;
         Buf reply = { 0 }, args = { 0 };
@@ -314,7 +314,7 @@ static bool tell_waiting(Convex *c, Result *r) {
     enum { PAGE = 200, MOST = 1000 };
     Buf all = { 0 };
     bool ok = true;
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_waiting;BEGIN;CREATE TABLE _convex_waiting (id, component, function, args, at, state);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_waiting;BEGIN;CREATE TEMP TABLE _convex_waiting (id, component, function, args, at, state);\n");
     for (uint32_t i = 0; ok && i <= c->place_count; i++) {
         const Place *p = i ? &c->places[i - 1] : NULL;
         char *cursor = NULL;

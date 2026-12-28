@@ -492,7 +492,8 @@ static void describe(Convex *c, Table *t, Buf *out) {
 
 static bool build(Convex *c, Result *r) {
     Buf all = { 0 };
-    buf_say(&all, "CREATE TABLE _convex_tables (name, component, own, planned, checked, documents, system, script, number);\nCREATE TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE VIEW _convex_every_field AS SELECT rowid AS place, * FROM _convex_fields;\nCREATE TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
+    // The lists stand beside the tables, so nobody who asks what there is takes them for some. They never go to a file.
+    buf_say(&all, "PRAGMA temp_store = MEMORY;CREATE TEMP TABLE _convex_tables (name, component, own, planned, checked, documents, system, script, number);\nCREATE TEMP TABLE _convex_indexes (tbl, name, kind, fields, staged, dimensions);\nCREATE TEMP VIEW _convex_every_field AS SELECT rowid AS place, * FROM _convex_fields;\nCREATE TEMP TABLE _convex_fields (tbl, name, own, optional, type, links, word, empty, nulls);\nBEGIN;\n");
     for (uint32_t i = 0; i < c->count; i++) describe(c, c->tables[i], &all);
     buf_say(&all, "COMMIT;");
     buf_add(&all, "", 1);

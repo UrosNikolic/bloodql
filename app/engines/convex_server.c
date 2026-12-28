@@ -116,8 +116,8 @@ static bool tell_logs(Convex *c, Result *r) {
         double at = convex_number(json_get(whole, "newCursor"));
         if (at > c->log_cursor) c->log_cursor = at;
     }
-    buf_say(&all, "BEGIN;CREATE TABLE IF NOT EXISTS _convex_logs (at, ended, function, type, caller, result, took, cached, lines, error, read_documents, written_documents, read_bytes, written_bytes, returned_bytes, retried, request, run);\n"
-                  "CREATE INDEX IF NOT EXISTS _convex_logs_run ON _convex_logs (run);\n");
+    buf_say(&all, "BEGIN;CREATE TEMP TABLE IF NOT EXISTS _convex_logs (at, ended, function, type, caller, result, took, cached, lines, error, read_documents, written_documents, read_bytes, written_bytes, returned_bytes, retried, request, run);\n"
+                  "CREATE INDEX IF NOT EXISTS temp._convex_logs_run ON _convex_logs (run);\n");
     if (list.p && json_into(&list, '[')) while (json_more(&list, ']')) one_log(&all, json_next(&list));
     convex_say(&all, "DELETE FROM _convex_logs WHERE rowid <= (SELECT max(rowid) FROM _convex_logs) - %d;\n", MOST_LOGS);
     free(reply.data);
@@ -213,7 +213,7 @@ static bool tell_health(Convex *c, const char *sql, Result *r) {
     char word[24];
     for (size_t i = 0; i < n; i++) { snprintf(word, sizeof word, "'%s'", all_of[i].measure); if (strstr(sql, word)) named = true; }
     Buf all = { 0 };
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_health;BEGIN;CREATE TABLE _convex_health (measure, name, at, value);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_health;BEGIN;CREATE TEMP TABLE _convex_health (measure, name, at, value);\n");
     char *one = named_one(sql);
     bool told = one && tell_one(c, one, &all, &ok, r);
     free(one);
@@ -269,7 +269,7 @@ static bool tell_health(Convex *c, const char *sql, Result *r) {
 static bool tell_variables(Convex *c, Result *r) {
     Buf all = { 0 }, reply = { 0 };
     if (!convex_send(c, "/api/v1/environment_variables", NULL, true, &reply, r)) { free(reply.data); return false; }
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_variables;DROP TABLE IF EXISTS _convex_variable_names;BEGIN;CREATE TABLE _convex_variables (name, value, secret);CREATE TABLE _convex_variable_names (name, secret);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_variables;DROP TABLE IF EXISTS _convex_variable_names;BEGIN;CREATE TEMP TABLE _convex_variables (name, value, secret);CREATE TEMP TABLE _convex_variable_names (name, secret);\n");
     Json list = json_get((Json){ reply.data, reply.data + reply.len }, "items");
     if (json_into(&list, '[')) while (json_more(&list, ']')) {
         static const char *const names[] = { "name", "value", "secret" };
@@ -291,7 +291,7 @@ static bool tell_usage(Convex *c, Result *r) {
         { "actionComputeConvexGbHours", "Computing of actions" }, { "actionComputeNodeJsGbHours", "Computing of Node.js actions" }, { "actionComputeCpuGbHours", "Processor time of actions" }, { "searchQueryGb", "Search" }, { "aiGatewayCostDollars", "AI gateway" } };
     Buf all = { 0 }, reply = { 0 };
     if (!convex_send(c, "/api/v1/get_current_usage", NULL, true, &reply, r)) { free(reply.data); return false; }
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_usage;BEGIN;CREATE TABLE _convex_usage (measure, unit, today, this_month);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_usage;BEGIN;CREATE TEMP TABLE _convex_usage (measure, unit, today, this_month);\n");
     Json list = json_get((Json){ reply.data, reply.data + reply.len }, "metrics");
     if (json_into(&list, '{')) while (json_more(&list, '}')) {
         Json key = json_next(&list), one = json_next(&list), used = json_get(one, "usage");
@@ -314,7 +314,7 @@ static bool tell_deployment(Convex *c, Result *r) {
     Buf all = { 0 }, reply = { 0 };
     if (!convex_send(c, "/api/v1/deployment_info", NULL, true, &reply, r)) { free(reply.data); return false; }
     Json v = { reply.data, reply.data + reply.len };
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_deployment;BEGIN;CREATE TABLE _convex_deployment (name, value);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_deployment;BEGIN;CREATE TEMP TABLE _convex_deployment (name, value);\n");
     static const char *const shown[][2] = { { "projectName", "Project" }, { "deploymentType", "Kind" }, { "reference", "Deployment" }, { "kind", "Runs on" } };
     for (size_t i = 0; i < sizeof shown / sizeof *shown; i++) {
         char *text = json_string(json_get(v, shown[i][0]));
@@ -337,7 +337,7 @@ static bool tell_rights(Convex *c, Result *r) {
     Buf all = { 0 }, key = { 0 };
     if (!convex_send(c, "/api/check_admin_key", NULL, true, &key, r)) { free(key.data); return false; }
     Json list = json_get((Json){ key.data, key.data + key.len }, "allowedOps");
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_rights;BEGIN;CREATE TABLE _convex_rights (may);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_rights;BEGIN;CREATE TEMP TABLE _convex_rights (may);\n");
     if (json_into(&list, '[')) while (json_more(&list, ']')) { char *one = json_string(json_next(&list)); convex_sql(&all, "INSERT INTO _convex_rights VALUES (%Q);\n", one); free(one); }
     free(key.data);
     return filled(c, &all, r);
@@ -349,7 +349,7 @@ static bool tell_history(Convex *c, Result *r) {
     Buf all = { 0 };
     int64_t days = 90;
     char *cursor = NULL;
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_history;BEGIN;CREATE TABLE _convex_history (at, action, who, details, address, program);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_history;BEGIN;CREATE TEMP TABLE _convex_history (at, action, who, details, address, program);\n");
     bool ok = true;
     for (int page = 0; ok && page < 20; page++) {
         Buf path = { 0 }, reply = { 0 };
@@ -396,7 +396,7 @@ static bool tell_history(Convex *c, Result *r) {
 static bool tell_backups(Convex *c, Result *r) {
     Buf all = { 0 }, reply = { 0 };
     if (!convex_send(c, "/api/v1/backups?limit=100", NULL, true, &reply, r)) { free(reply.data); return false; }
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_backups;BEGIN;CREATE TABLE _convex_backups (id, state, made, done, until, bytes, files, progress);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_backups;BEGIN;CREATE TEMP TABLE _convex_backups (id, state, made, done, until, bytes, files, progress);\n");
     Json list = json_get((Json){ reply.data, reply.data + reply.len }, "backups");
     if (json_into(&list, '[')) while (json_more(&list, ']')) {
         static const char *const names[] = { "id", "state", "requestedTime", "completedTime", "expirationTime", "sizeBytes", "includeStorage", "progressMessage", "failedTime", "canceledTime", "status" };
@@ -423,7 +423,7 @@ static bool tell_schedule(Convex *c, Result *r) {
     static const char *const names[] = { "frequency", "dayOfWeek", "hourUtc", "minuteUtc", "expirationDeltaSecs", "includeStorage", "nextRun" };
     Buf all = { 0 }, reply = { 0 };
     if (!convex_send(c, "/api/v1/backups/schedule", NULL, true, &reply, r)) { free(reply.data); return false; }
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_backup_schedule;BEGIN;CREATE TABLE _convex_backup_schedule (every, at, days, files, next_run);\n");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_backup_schedule;BEGIN;CREATE TEMP TABLE _convex_backup_schedule (every, at, days, files, next_run);\n");
     Json one = { reply.data, reply.data + reply.len }, f[7];
     if (json_kind(one) == '{' && json_fields(&one, names, f, 7)) {
         char *day = there(f[1]) ? json_string(f[1]) : NULL;

@@ -226,14 +226,17 @@ static bool add_file(Convex *c, Json args, Buf *reply, Result *r) {
 }
 
 static bool save_backup(Convex *c, Json args, Buf *reply, Result *r) {
-    char *id = json_string(json_get(args, "id")), *to = id ? convex_path(args, "to", r) : NULL, address[200], name[140];
+    char *id = json_string(json_get(args, "id")), *to = id ? convex_path(args, "to", r) : NULL, address[200], name[140], *call = json_string(json_get(args, "name"));
     bool ok = id && strlen(id) < 100 && !id[strspn(id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")];
     if (!ok) service_fail(r, BQL_ERROR, "", "Say which backup, such as { id: \"…\", to: \"~/Downloads\" }. _convex_backups has their ids.");
     if (ok && to) {
         snprintf(address, sizeof address, "/api/v1/backups/%s/download", id);
-        snprintf(name, sizeof name, "convex-%s", id);
+        // A name may be anything but a way to another folder.
+        bool plain = call && *call && *call != '.' && strlen(call) < sizeof name && !strchr(call, '/');
+        snprintf(name, sizeof name, "%s%s", plain ? "" : "convex-", plain ? call : id);
         ok = save(c, address, to, name, "zip", NULL, reply, r);
     } else ok = false;
+    free(call);
     free(id);
     free(to);
     return ok;

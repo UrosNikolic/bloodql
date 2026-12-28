@@ -14,7 +14,7 @@ Double-click a value or press Enter on it, and type. Nothing reaches the databas
 
 ## Values of every kind
 
-Lists such as enums and foreign keys can be searched. JSON opens as a tree or as text, dates have a calendar, and binary values can be saved as a file. Empty and null are two different things and look different.
+Lists such as enums and foreign keys can be searched. A text of several lines and JSON open in a window of their own, where Edit changes them line by line. Dates have a calendar, and binary values can be saved as a file. Empty and null are two different things and look different.
 
 ## Somebody else was faster
 

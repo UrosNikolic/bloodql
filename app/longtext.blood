@@ -1,0 +1,522 @@
+/// A field for text of many lines, for values that do not fit into a cell. Nothing in the text is touched but what is typed.
+namespace bloodql
+
+const LONG_H: f32 = 20.0
+
+pub struct Long {
+    e: bloodql.editor.Editor
+    /// Where each line on screen starts and ends in the text.
+    lines: Vec<(u64, u64)> = []
+    /// How many letters fit side by side, and how tall the field is.
+    letters: u64 = 40
+    high: f32 = 100.0
+    at: f32 = 0.0
+    /// The space beside the text and above it.
+    beside: f32 = 10.0
+    above: f32 = 7.0
+    /// The pointer is down, and typing goes here.
+    holding: bool = false
+    typing: bool = false
+    paste: bool = false
+    /// How it began, to know whether anything changed.
+    first: str = ""
+    /// It was JSON on one line and is laid out only here, with a space behind its colons, and behind its commas.
+    squeezed: Option<(bool, bool)> = .None
+    /// Somebody wanted to leave while something had changed, and was told.
+    warned: bool = false
+    /// The window opened only for this, so it closes together with it.
+    alone: bool = false
+    /// Its lines end the way Windows ends them, and new ones do too.
+    returns: bool = false
+    /// It looks like JSON and has its colours.
+    json: bool = false
+}
+
+pub enum LongDo { Press { at: u64, keep: bool, clicks: u32 }, Let, Typed(str), Key { key: ui.KeyIn, mods: ui.Mods }, Typing(bool), Wheel(f32) }
+
+/// What a key asks of whoever has the field.
+pub enum LongAsk { Copy(str), Paste, Done, Leave }
+
+/// How many letters wide the character at `at` is. Those of Chinese, Japanese and Korean and most pictures take two.
+priv fn long_wide(text: str, at: u64) -> u64 { let b = text.byte(at); if b == '\t' { 4 } else if b >= 0xe3 && b <= 0xed || b >= 0xf0 { 2 } else { 1 } }
+
+/// Breaks the text at its line ends, and at spaces where a line is too long.
+fn long_lines(text: str, letters: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let room = std.num.max<u64>(letters, 8)
+    let from = 0u64
+    loop {
+        let end = bloodql.editor.line_end(text, from)
+        let start = from
+        loop {
+            let (at, n, gap) = (start, 0u64, 0u64)
+            while at < end {
+                let wide = long_wide(text, at)
+                if n + wide > room { break }
+                n += wide
+                let next = bloodql.editor.next(text, at)
+                if text.byte(at) == ' ' { gap = next }
+                at = next
+            }
+            if at >= end { out.push((start, end)); break }
+            if gap > start { at = gap }
+            out.push((start, at))
+            start = at
+        }
+        if end >= text.len() { break }
+        from = end + 1
+    }
+    out
+}
+
+fn long_of(text: str, letters: u64, high: f32) -> Long {
+    let l = Long { e: bloodql.editor.of(text), letters, high, first: text.clone(), returns: std.text.contains(text, "\r\n"), json: long_json(text) }
+    l.flow()
+    l
+}
+
+/// Whether a text begins like JSON does.
+priv fn long_json(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r' || text.byte(i) == '\t') { i += 1 }
+    i < text.len() && (text.byte(i) == '{' || text.byte(i) == '[')
+}
+
+/// A piece of a line as it is drawn. A tab is four letters wide.
+fn long_shown(move text: str) -> str { if std.text.contains(text, "\t") { std.text.replace(text, "\t", "    ") } else { text } }
+
+fn Long.changed(l: Long) -> bool { l.e.text != l.first }
+
+fn Long.flow(mut l: Long) { l.lines = long_lines(l.e.text, l.letters); l.hold() }
+
+fn Long.resize(mut l: Long, letters: u64, high: f32) {
+    if l.letters == letters && l.high == high { return }
+    let again = l.letters != letters
+    l.letters = letters
+    l.high = high
+    if again { l.flow() } else { l.hold() }
+}
+
+priv fn Long.tall(l: Long) -> f32 { l.lines.len().to_f32() * LONG_H + l.above * 2.0 }
+
+priv fn Long.hold(mut l: Long) {
+    l.at = std.num.max<f32>(std.num.min<f32>(l.at, l.tall() - l.high), 0.0)
+}
+
+/// Which line on screen the caret is in.
+fn Long.here(l: Long) -> u64 {
+    let (low, high) = (0u64, l.lines.len())
+    while high - low > 1 { let mid = (low + high) / 2; if l.lines[mid].0 <= l.e.caret { low = mid } else { high = mid } }
+    low
+}
+
+priv fn Long.show(mut l: Long) {
+    let y = l.here().to_f32() * LONG_H
+    if y < l.at { l.at = y }
+    if y + LONG_H + l.above * 2.0 > l.at + l.high { l.at = y + LONG_H + l.above * 2.0 - l.high }
+    l.hold()
+}
+
+/// How far into its line a place is, in letters.
+priv fn Long.column(l: Long, line: u64, at: u64) -> u64 {
+    let (i, n) = (l.lines[line].0, 0u64)
+    while i < at { n += long_wide(l.e.text, i); i = bloodql.editor.next(l.e.text, i) }
+    n
+}
+
+/// The place in a line under a letter, with `half` letters more than whole ones. The end of a broken line belongs to the next.
+priv fn Long.place(l: Long, line: u64, letters: f32) -> u64 {
+    let (from, to) = l.lines[std.num.min<u64>(line, l.lines.len() - 1)]
+    let (at, x) = (from, 0.0f32)
+    while at < to {
+        let wide = long_wide(l.e.text, at).to_f32()
+        if x + wide / 2.0 > letters { break }
+        x += wide
+        at = bloodql.editor.next(l.e.text, at)
+    }
+    if at == to && at > from && line + 1 < l.lines.len() && l.lines[line + 1].0 == to { at = bloodql.editor.prev(l.e.text, at) }
+    // Never between the two halves of a line end.
+    if at == to && at > from && at < l.e.text.len() && l.e.text.byte(at) == '\n' && l.e.text.byte(at - 1) == '\r' { at -= 1 }
+    at
+}
+
+/// Puts in what was pasted, with the line ends that the text has already.
+fn Long.insert(mut l: Long, text: str) {
+    let plain = without_returns(text)
+    l.e.insert(if l.returns { std.text.replace(plain, "\n", "\r\n") } else { plain })
+    l.warned = false
+    l.flow()
+    l.show()
+}
+
+/// Whether the caret stands between the two halves of a line end of Windows.
+priv fn Long.torn(l: Long) -> bool { let at = l.e.caret; at > 0 && at < l.e.text.len() && l.e.text.byte(at) == '\n' && l.e.text.byte(at - 1) == '\r' }
+
+/// Does what was typed or pressed. What the field cannot do by itself comes back.
+fn Long.take(mut l: Long, what: LongDo, enter_ends: bool) -> Option<LongAsk> {
+    let same = l.e.text.clone()
+    match what {
+        .Press { at, keep, clicks } => {
+            l.holding = true
+            l.e.put(at, keep)
+            if clicks == 2 { l.e.select_word() }
+            if clicks == 3 { l.e.put(bloodql.editor.line_start(l.e.text, at), false); l.e.put(bloodql.editor.line_end(l.e.text, at), true) }
+        }
+        .Let => { l.holding = false; return .None }
+        .Typing(on) => { l.typing = on; return .None }
+        .Wheel(by) => { l.at += by; l.hold(); return .None }
+        .Typed(text) => l.e.insert(text)
+        .Key { key, mods } => {
+            let mac = std.os.macos()
+            let word = if mac { mods.opt } else { mods.cmd || mods.ctrl }
+            let far = mac && mods.cmd
+            let here = l.here()
+            let (a, b) = l.lines[here]
+            match key {
+                .Enter => { if mods.cmd || (enter_ends && !mods.shift) { return .Some(.Done) }; if l.returns { l.e.insert("\r\n") } else { l.e.enter() } }
+                .Escape => return .Some(.Leave)
+                .Space => l.e.insert(" ")
+                .Backspace => {
+                    if l.e.caret == l.e.anchor && l.e.caret > 1 && !word && l.e.text.byte(l.e.caret - 1) == '\n' && l.e.text.byte(l.e.caret - 2) == '\r' { l.e.put(l.e.caret - 2, true) }
+                    l.e.backspace(word)
+                }
+                .Delete => {
+                    if l.e.caret == l.e.anchor && !word && l.e.caret + 1 < l.e.text.len() && l.e.text.byte(l.e.caret) == '\r' && l.e.text.byte(l.e.caret + 1) == '\n' { l.e.put(l.e.caret + 2, true) }
+                    l.e.delete(word)
+                }
+                .Left => { l.e.go(if far { .LineStart } else if word { .WordLeft } else { .Left }, mods.shift); if l.torn() { l.e.go(.Left, mods.shift) } }
+                .Right => { l.e.go(if far { .LineEnd } else if word { .WordRight } else { .Right }, mods.shift); if l.torn() { l.e.go(.Right, mods.shift) } }
+                .Home => l.e.put(if word { 0 } else { a }, mods.shift)
+                .End => l.e.put(if word { l.e.text.len() } else { l.place(here, 1.0e9) }, mods.shift)
+                .Up | .Down | .PageUp | .PageDown => {
+                    let by = if key == .Up || key == .Down { 1u64 } else { std.num.max<u64>((l.high / LONG_H).to_u64(), 2) - 1 }
+                    let x = l.column(here, l.e.caret).to_f32()
+                    if key == .Up || key == .PageUp {
+                        if here == 0 || far { l.e.put(0, mods.shift) } else { l.e.put(l.place(if here > by { here - by } else { 0 }, x), mods.shift) }
+                    } else if here + 1 >= l.lines.len() || far { l.e.put(l.e.text.len(), mods.shift) } else { l.e.put(l.place(std.num.min<u64>(here + by, l.lines.len() - 1), x), mods.shift) }
+                }
+                .Char { ch } => {
+                    if ch == 'a' { l.e.select_all(); return .None }
+                    if ch == 'v' { return .Some(.Paste) }
+                    if ch == 'z' { if mods.shift { l.e.again() } else { l.e.back() } }
+                    if ch == 'y' { l.e.again() }
+                    if (ch == 'c' || ch == 'x') && l.e.caret != l.e.anchor {
+                        let text = l.e.selected()
+                        if ch == 'x' { l.e.backspace(false); l.flow(); l.show() }
+                        return .Some(.Copy(move text))
+                    }
+                }
+                _ => return .None
+            }
+        }
+    }
+    if l.e.text != same { l.warned = false; l.flow() }
+    l.show()
+    .None
+}
+
+/// Keys the field has a use for. All others go on, so Tab reaches the buttons.
+priv fn long_takes(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Enter | .Escape | .Backspace | .Delete | .Home | .End | .Left | .Right | .Up | .Down | .PageUp | .PageDown => true
+        .Space => !mods.cmd && !mods.ctrl
+        .Char { ch } => mods.cmd && (ch == 'a' || ch == 'c' || ch == 'x' || ch == 'v' || ch == 'z' || ch == 'y')
+        _ => false
+    }
+}
+
+/// JSON without what laying it out added, with the spaces it had before.
+fn squeeze_json(text: str, colon: bool, comma: bool) -> str {
+    let out = ""
+    let (i, from) = (0u64, 0u64)
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            i += 1
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            i += 1
+            continue
+        }
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' { out.push(text[from..i]); i += 1; from = i; continue }
+        i += 1
+        if (b == ':' && colon) || (b == ',' && comma) { out.push(text[from..i]); out.push(" "); from = i }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Whether JSON on one line has a space behind its colons and commas.
+fn json_spaces(text: str) -> (bool, bool) {
+    let (colon, comma, i) = (false, false, 0u64)
+    while i + 1 < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            i += 1
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+        } else if text.byte(i + 1) == ' ' { if b == ':' { colon = true }; if b == ',' { comma = true } }
+        i += 1
+    }
+    (colon, comma)
+}
+
+/// The text to keep. JSON that was one line is one again, unless it no longer is JSON.
+fn Long.kept(l: Long) -> str {
+    if l.squeezed is .Some((colon, comma)) { if lay_json(l.e.text) is .Some(_) { return squeeze_json(l.e.text, colon, comma) } }
+    l.e.text.clone()
+}
+
+/// Draws the field, as wide as there is room.
+fn long_field(l: Long, name: str, hint: str, beat: u64, enclosed: bool, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let box = v.style(ui.Style { bg: .Some(if enclosed { t.frame } else { t.bg }), border: .Some(if !enclosed { t.bg } else if l.typing { t.edge } else { t.line }), border_w: if enclosed { 1.0 } else { 0.0 }, radius: if enclosed { 6.0 } else { 0.0 }, cursor: .Some(.Text), clip_children: true })
+    let ink_of = ink(mut v, 13.0, bloodql.theme.MONO, t.ink)
+    let dim = ink(mut v, 13.0, if enclosed { bloodql.theme.SANS } else { bloodql.theme.MONO }, t.dim)
+    let quote = ink(mut v, 13.0, bloodql.theme.MONO, t.quote)
+    let number = ink(mut v, 13.0, bloodql.theme.MONO, t.number)
+    let word = ink(mut v, 13.0, bloodql.theme.MONO, t.word)
+    let plain = ink(mut v, 13.0, bloodql.theme.MONO, t.dim)
+    let mark = v.style(ui.Style { bg: .Some(t.mark) })
+    let strength = match beat % 8 { 0 => 1.0f32, 1 | 7 => 0.75, 2 | 6 => 0.5, 3 | 5 => 0.25, _ => 0.0 }
+    let caret = v.style(ui.Style { bg: .Some(ui.Color { a: if l.typing { strength } else { 0.0 }, ..t.ink }) })
+    let bar = v.style(ui.Style { bg: .Some(t.edge), radius: 3.0 })
+    let e: view bloodql.editor.Editor = l.e
+    let here = l.here()
+    let first = (std.num.max<f32>(l.at - l.above, 0.0) / LONG_H).to_u64()
+    let end = std.num.min<u64>(first + (l.high / LONG_H).to_u64() + 2, l.lines.len())
+    v.stack("long", ui.Box { h: fixed(l.high), style: box }) { mut v =>
+        v.list("lines", ui.Box { h: .Fill }, ui.ListAt { first, end, anchor: first, top: l.above + first.to_f32() * LONG_H - l.at, sticky: .None, count: l.lines.len() }) { mut v => for n in first..end {
+            let (a, b) = l.lines[n]
+            // The first half of a line end of Windows is not shown.
+            let shown = if b > a && e.text.byte(b - 1) == '\r' { b - 1 } else { b }
+            v.col_at("at", n, ui.Box { h: fixed(LONG_H) }) { mut v => v.stack("line", ui.Box { h: fixed(LONG_H) }) { mut v =>
+                if e.text == "" && hint != "" { v.row("hint", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(l.beside, 0.0) }) { mut v => v.text("t", hint, dim) } }
+                let (from, to) = (std.num.max<u64>(e.from(), a), std.num.min<u64>(e.to(), shown))
+                if e.from() != e.to() && e.from() <= shown && e.to() > a { v.row("marked", ui.Box { h: .Fill }) { mut v =>
+                    v.spacer("before", fixed(l.beside + v.measure_text(long_shown(e.text[a..std.num.min<u64>(from, shown)].clone()), code_font())), fixed(1.0))
+                    let wide = if from < to { v.measure_text(long_shown(e.text[from..to].clone()), code_font()) } else { 0.0f32 }
+                    // The line end is marked too where it is part of it.
+                    v.rect("mark", ui.Box { w: fixed(wide + (if e.to() > b && b < e.text.len() && e.text.byte(b) == '\n' || shown < b { LETTER_W } else { 0.0 })), h: .Fill, style: mark })
+                } }
+                v.row("letters", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(l.beside, 0.0) }) { mut v =>
+                    let from = a
+                    let start = bloodql.editor.line_start(e.text, a)
+                    // A line without an end in sight is not taken apart for every picture.
+                    if l.json && shown > a && shown - start < 4000 {
+                        let i = start
+                        while i < shown && e.text.byte(i) == ' ' { i += 1 }
+                        let k = 0u64
+                        for (to, hue) in hues(e.text, Line { from: i, to: bloodql.editor.line_end(e.text, a), deep: 0, close: 0 }) {
+                            let stop = std.num.min<u64>(to, shown)
+                            if stop > from { v.row_at("part", k, ui.Box { w: .Hug }) { mut v => v.text("t", long_shown(e.text[from..stop].clone()), match hue { .Key => ink_of, .Text => quote, .Number => number, .Word => word, .Plain => plain }) }; from = stop }
+                            k += 1
+                        }
+                    }
+                    if from < shown { v.text("t", long_shown(e.text[from..shown].clone()), ink_of) }
+                }
+                if n == here { v.row("caret", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                    v.spacer("before", fixed(l.beside + v.measure_text(long_shown(e.text[a..std.num.min<u64>(e.caret, shown)].clone()), code_font())), fixed(1.0))
+                    v.rect("bar", ui.Box { w: fixed(1.0), h: fixed(17.0), style: caret })
+                } }
+            } }
+        } }
+        if l.tall() > l.high {
+            let long = std.num.max<f32>(l.high * l.high / l.tall(), 28.0)
+            v.row("thumb", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: l.at / (l.tall() - l.high) * (l.high - long), right: 3.0, bottom: 0.0 } }) { mut v => v.rect("bar", ui.Box { w: fixed(5.0), h: fixed(long), style: bar }) }
+        }
+    }
+    v.on_input { move i =>
+        let line = (std.num.max<f32>(i.y + l.at - l.above, 0.0) / LONG_H).to_u64()
+        let x = std.num.max<f32>(i.x - l.beside, 0.0) / LETTER_W
+        match i.kind {
+            .Down { button: .Left, clicks } => .Send(.Long(.Press { at: l.place(line, x), keep: i.mods.shift, clicks }))
+            .Move => if l.holding { .Send(.Long(.Press { at: l.place(line, x), keep: true, clicks: 1 })) } else { .Pass }
+            .Up { .. } => .Send(.Long(.Let))
+            .Wheel { dy, .. } => .Send(.Long(.Wheel(dy)))
+            .Text { text } => .Send(.Long(.Typed(text.clone())))
+            .Focus => .Send(.Long(.Typing(true)))
+            .Blur => .Send(.Long(.Typing(false)))
+            .Key { key, .. } => if long_takes(key, i.mods) { .Send(.Long(.Key { key, mods: i.mods })) } else { .Pass }
+            _ => .Pass
+        }
+    }
+    v.tab_stop()
+    if e.text.len() <= ALOUD { v.describe_text(name, e.text, e.caret, e.anchor) } else { v.named(name) }
+}
+
+// ---- Where it is used ----
+
+/// A text above this is changed with SQL, since every letter typed would have to wait.
+priv const LONG_MOST: u64 = 4_000_000
+
+fn change_long(mut s: State, how: |mut Long| -> ()) {
+    if s.long.take() is .Some(l) { let mine = move l; how(mut mine); s.long = .Some(move mine) }
+}
+
+/// Whether the field is on screen.
+fn long_here(s: State) -> bool { s.long is .Some(_) && (s.reading is .Some(_) || s.server.cloud.form is .Some(_)) }
+
+fn long_id(s: State) -> ui.Id {
+    if s.reading is .Some(_) { return ui.key("root").child("value-place").child("value-sheet").child("long") }
+    ui.key("root").child("app").child("main").child("content").child("server").child("both").child("details").child("setting").child("value").child("long")
+}
+
+/// How many letters fit side by side, and how tall it can be. In a form it grows with what is in it.
+fn long_room(s: State, lines: u64) -> (u64, f32) {
+    let (wide, high) = if s.reading is .Some(_) { (reading_w(s.win.w) - 2.0, page_h(s.win.h)) } else {
+        let (w, h) = server_room(s)
+        let side = advice_width(w)
+        ((if side > 0.0 { side } else { w }) - 38.0, std.num.max<f32>(std.num.min<f32>(std.num.max<u64>(lines, 1).to_f32() * LONG_H + 14.0, h - 260.0), LONG_H + 14.0))
+    }
+    (std.num.max<f32>((wide - (if s.reading is .Some(_) { 46.0 } else { 28.0 })) / LETTER_W, 8.0).to_u64(), high)
+}
+
+fn fit_long(mut s: State) {
+    if !long_here(s) { return }
+    let lines = match s.long { .Some(l) => l.lines.len(), .None => 0 }
+    let (letters, high) = long_room(s, lines)
+    change_long(mut s) { mut l => l.resize(letters, high) }
+    // Other lines need another height.
+    let now = match s.long { .Some(l) => l.lines.len(), .None => 0 }
+    if now != lines { let (letters, high) = long_room(s, now); change_long(mut s) { mut l => l.resize(letters, high) } }
+}
+
+/// Opens the chosen value for typing in its window.
+fn long_begin(mut s: State, alone: bool, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    let .Some(text) = may_type(mut s) else { return }
+    if text.len() > LONG_MOST { s.note = "This value is too big to type in. Change it with SQL."; return }
+    if s.reading is .None { read_value(mut s) }
+    let typed = typed_as(s, s.column, text)
+    let (letters, high) = long_room(s, 1)
+    let l = long_of(typed, letters, high)
+    // JSON of one line is laid out for typing, and is one line again when it is kept.
+    if !std.text.contains(typed, "\n") { if lay_json(typed) is .Some(laid) { if laid.lines.len() > 1 {
+        l = long_of(laid.whole(), letters, high)
+        l.squeezed = .Some(json_spaces(typed))
+    } } }
+    l.alone = alone
+    // The text stays where it was read.
+    l.beside = 32.0
+    l.above = 12.0
+    s.long = .Some(move l)
+    c.after(std.time.Duration { ns: 0 }, .LongFocus)
+}
+
+/// Keeps what was typed. What cannot be right is said, and typing goes on.
+fn long_keep(mut s: State) -> bool needs { bloodql.db.Engines } {
+    let .Some(l) = s.long else { return true }
+    if l.changed() {
+        s.draft = l.kept()
+        s.span = .None
+        s.span_said = ""
+        s.touched = true
+        s.editing = true
+        let good = commit(mut s)
+        s.editing = false
+        if !good { return false }
+    }
+    s.long = .None
+    s.reading = .None
+    true
+}
+
+/// Lays JSON out in lines, also what somebody types right now.
+fn long_neat(mut s: State) {
+    let .Some(l) = s.long else { return }
+    let .Some(laid) = lay_json(l.e.text) else { s.note = "This is not JSON yet, so it cannot be laid out."; return }
+    let text = laid.whole()
+    change_long(mut s) { mut l => if l.e.text != text { l.e.change(text, true); l.flow() } }
+}
+
+/// Whether leaving waits, because something was typed that would be gone. Asking again leaves.
+fn long_holds(mut s: State) -> bool {
+    let .Some(l) = s.long else { return false }
+    if !long_here(s) || !l.changed() || l.warned { return false }
+    change_long(mut s) { mut l => l.warned = true }
+    tell(mut s, "What you typed is not kept yet. Escape again drops it")
+    true
+}
+
+fn long_do(mut s: State, what: LongDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.Engines } {
+    let form = s.reading is .None
+    let asks = Option<LongAsk>.None
+    if s.long.take() is .Some(l) { let mine = move l; asks = mine.take(what, form); s.long = .Some(move mine) }
+    let now = std.time.Duration { ns: 0 }
+    match asks {
+        .Some(.Copy(text)) => s.copied = .Some(text.clone())
+        .Some(.Paste) => { change_long(mut s) { mut l => l.paste = true }; s.paste = true }
+        .Some(.Done) => c.after(now, if form { .Cloud(.Keep) } else { .ReadKeep })
+        .Some(.Leave) => c.after(now, if form { .Cloud(.Leave) } else { .Close })
+        .None => ()
+    }
+}
+
+// ---- Tests ----
+
+priv fn long_key(mut l: Long, key: ui.KeyIn, shift: bool) { let _ = l.take(.Key { key, mods: ui.Mods { shift } }, false) }
+
+test "VALUE-05 every letter of a long text is on one line, also of other alphabets" {
+    for text in ["", "short", "one\n\ntwo\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "a line that is much too long for so little room\r\nnext", "höher 日本語日本語日本語日本語 🙂🙂🙂🙂🙂🙂🙂"] {
+        let lines = long_lines(text, 12)
+        let back = ""
+        for i in 0..lines.len() {
+            let (a, b) = lines[i]
+            back.push(text[a..b])
+            if i + 1 < lines.len() && lines[i + 1].0 > b { back.push("\n") }
+            let (at, n) = (a, 0u64)
+            while at < b { n += long_wide(text, at); at = bloodql.editor.next(text, at) }
+            assert n <= 12
+        }
+        assert back == text
+    }
+}
+
+test "VALUE-05 typing, moving and taking back leave the other lines alone" {
+    let l = long_of("-----BEGIN-----\nabc\ndef\n-----END-----\n", 40, 60.0)
+    assert !l.changed()
+    long_key(mut l, .Down, false)
+    long_key(mut l, .End, false)
+    let _ = l.take(.Typed("X"), false)
+    assert l.e.text == "-----BEGIN-----\nabcX\ndef\n-----END-----\n" && l.changed()
+    long_key(mut l, .Enter, false)
+    assert l.e.text == "-----BEGIN-----\nabcX\n\ndef\n-----END-----\n"
+    let _ = l.take(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, false)
+    let _ = l.take(.Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, false)
+    assert l.e.text == l.first && !l.changed()
+    // Where Return ends it, Shift Return makes a new line.
+    assert l.take(.Key { key: .Enter, mods: ui.Mods {} }, true) is .Some(.Done)
+    assert l.take(.Key { key: .Enter, mods: ui.Mods { shift: true } }, true) is .None
+    assert l.take(.Key { key: .Enter, mods: ui.Mods { cmd: true } }, false) is .Some(.Done)
+}
+
+test "VALUE-05 the caret stays in sight, and both line ends of Windows stay together" {
+    let text = ""
+    for i in 0..200 { text.push("line $i\r\n") }
+    let l = long_of(text, 40, 100.0)
+    let _ = l.take(.Key { key: .Down, mods: ui.Mods {} }, false)
+    long_key(mut l, .End, false)
+    assert l.e.caret == l.lines[1].1 - 1
+    for _ in 0..30 { long_key(mut l, .Down, false) }
+    let y = l.here().to_f32() * LONG_H + l.above
+    assert l.here() == 31 && y >= l.at && y + LONG_H <= l.at + l.high
+    let _ = l.take(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }, false)
+    assert l.e.selected() == text
+    // A line end goes as one, and a new one is like the others.
+    l.e.put(8, false)
+    long_key(mut l, .Backspace, false)
+    assert std.text.starts_with(l.e.text, "line 0line 1\r\n")
+    long_key(mut l, .Enter, false)
+    assert l.e.text == text
+    l.e.put(6, false)
+    long_key(mut l, .Right, false)
+    assert l.e.caret == 8
+    long_key(mut l, .Left, false)
+    long_key(mut l, .Delete, false)
+    assert std.text.starts_with(l.e.text, "line 0line 1\r\n")
+}
+
+test "VALUE-05 JSON of one line is one line again, with the spaces it had" {
+    for text in ["{\"a\":1,\"b\":[1,2],\"c\":\"x: y, z \\\" \"}", "{\"a\": 1, \"b\": [1, 2], \"c\": \"x: y,  z\"}", "[]", "[{\"a\": null},{\"b\": true}]"] {
+        let (colon, comma) = json_spaces(text)
+        let .Some(laid) = lay_json(text) else { assert false; return }
+        assert squeeze_json(laid.whole(), colon, comma) == text
+    }
+}

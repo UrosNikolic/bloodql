@@ -36,6 +36,7 @@ OURS = {"customers", "orders", "products", "everything", "events", "loose", "bql
 READS = [
     ("against", "CONVEX-07 CONVEX-08", ["400", "1"]),
     ("missing", "CONVEX-09", []),
+    ("plain", "CONVEX-35", []),
     ("calls", "CONVEX-11", []),
     ("fill", "CONVEX-11", []),
     ("script", "CONVEX-10", []),

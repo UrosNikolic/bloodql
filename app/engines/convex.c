@@ -464,10 +464,38 @@ static bool one_of(Convex *c, Request *q, const Statement *st, Result *r) {
     return ok;
 }
 
+// SQLite's words for what is not there, in the words of somebody who works with Convex.
+static void say_plainly(Result *r) {
+    static const struct { const char *was, *now, *more; } all[] = {
+        { "no such column: ", "There is no field \"%s\" here.", "" },
+        { "no such table: ", "There is no table \"%s\".", "" },
+        { "no such function: ", "SQL has no function \"%s\".", "Functions of the project run with call, such as call shop:list({})." },
+    };
+    if (!r->error) return;
+    for (size_t i = 0; i < sizeof all / sizeof *all; i++) {
+        size_t n = strlen(all[i].was);
+        if (strncmp(r->error, all[i].was, n)) continue;
+        char name[400], text[1200];
+        const char *from = r->error + n, *end = strstr(from, "\" - should this be a string");
+        if (end && *from == '"') {
+            snprintf(name, sizeof name, "%.*s", (int)(end - from - 1), from + 1);
+            snprintf(text, sizeof text, "There is no field \"%s\" here. A text goes between single quotes, such as '%s'.", name, name);
+        } else {
+            snprintf(name, sizeof name, "%s", from);
+            snprintf(text, sizeof text, all[i].now, name);
+        }
+        free(r->error);
+        r->error = strdup(text);
+        if (*all[i].more && !r->hint) r->hint = strdup(all[i].more);
+        return;
+    }
+}
+
 static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
     c->read = 0;
     c->sifted = false;
     bool ok = one_of(c, q, st, r);
+    if (!ok) say_plainly(r);
     r->looked = c->read;
     r->sifted = c->sifted;
     return ok;

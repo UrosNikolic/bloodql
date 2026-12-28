@@ -25,7 +25,7 @@ A new command goes into the first table when it does something. The second table
 | `look_at_file` `import_file` | Bring Pasted PasteHere Pasting |
 | `copy_table` `copy_tables` | Trip |
 | `back_up` `list_backups` `restore_backup` | Backup |
-| `propose_change` | Cloud Begin Draft Done DropLeft DoneAside Null Unset AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make NewName Fire People House |
+| `propose_change` | Cloud Begin Draft Done ReadEdit ReadKeep Long DropLeft DoneAside DoneBefore Null Unset AddRow CopyAsNew RemoveRow FillDown Pick Review ReviewSql Save Shape ShapeNew IndexOn ShapeType ShapeOn ShapeRule KeepShape Gone TypeName Gently Sketch Make NewName Fire People House |
 | `get_diagram` | MapCopy MapSave MapOnly MapEverything MapReach MapAround MapColumns |
 | `settle_link` | SayLink |
 | `mark_diagram` | Scribe |
@@ -81,7 +81,7 @@ A new command goes into the first table when it does something. The second table
 
 | Why an agent needs none | Commands |
 | --- | --- |
-| It chooses, scrolls or drags what is on screen | Select Move ScrollTo Wheel Grab Cell SpanDown SpanMove SpanUp SpanStep SpanAll Side Resize Row Flip FoldShut InList Tip GoColumn Sidebar SheetWheel SendWheel ServerWheel ServerRows OfferWheel FilterKey MenuWheel ReadScroll ReadTo ReadStep ReadPart ReadFold ReadFoldAll ReadSearch ReadFind ReadNext ReadFocus ReadEdit Remarks AnswerFace PickAnswer NextAnswer ChartUse ChartBy ChartShow ChartOver ChartTo PlanStep PlanShow BoardWheel |
+| It chooses, scrolls or drags what is on screen | Select Move Beside ScrollTo Wheel Grab Cell SpanDown SpanMove SpanUp SpanStep SpanAll Side Resize Row Flip FoldShut InList Tip GoColumn Sidebar SheetWheel SendWheel ServerWheel ServerRows OfferWheel FilterKey MenuWheel ReadScroll ReadTo ReadStep ReadPart ReadFold ReadFoldAll ReadSearch ReadFind ReadNext ReadFocus ReadBack ReadNeat LongFocus Remarks AnswerFace PickAnswer NextAnswer ChartUse ChartBy ChartShow ChartOver ChartTo PlanStep PlanShow BoardWheel |
 | It opens, closes or sets out a page, a tab, a menu or a folder | Show Back Turn SettingsPage AgentSettings Agent AgentKind CopySetup ShowDesk CloseDesk CloseThis CloseOthers NextDesk Reopen Menu MenuPick MenuStep MenuType MenuEnter MenuClose Switcher Folder Mark MapMenu BoardMenu BoardCode CodeBoard BoardWall OtherBoards CompareClose CloseShape DraftClose MapJoinClose GoneOpen GoBack JobStep JobShow JobPath JobOver JobClose ServerFrom |
 | It moves about in the diagram | MapDown MapMove MapUp MapWheel MapZoom MapFit MapPick MapTidy Lay Draw MapStep MapLeave MapLasso MapTick MapTickAll MapField MapSmall |
 | It moves tiles or saved things by hand | ShelfHold ShelfDrag ShelfDrop ShelfLet BoardHold BoardDrag BoardLet BoardOver |

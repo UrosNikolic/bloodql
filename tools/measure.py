@@ -9705,6 +9705,141 @@ def cell_left(display, mouse, system, env):
             time.sleep(0.4)
             held("2")
             confirm("ROWS-10", "After Escape the way is free", h.sees("| first |", 3) and run.alive(), h.words()[-400:])
+            held("1")
+            h.sees("| three |")
+            h.press("Add row")
+            time.sleep(0.6)
+
+            def typed(*steps):
+                subprocess.run(["wtype", "-s", "150", *steps, "-s", "150"], env=display.env, check=True)
+                time.sleep(0.3)
+
+            tab, back = ("-k", "Tab"), ("-M", "shift", "-k", "Tab", "-m", "shift")
+            typed("41")
+            typed(*tab)
+            typed(*tab)
+            typed("77")
+            typed(*back)
+            typed("four")
+            typed(*tab)
+            words = h.words()
+            h.look("left-walk")
+            confirm("ROWS-11", "Tab and Shift Tab go from value to value in a new row", "| 41 |" in words and "| four |" in words and "| 77" in words and "Review 1 edit" in words, words[-500:])
+            typed(*tab)
+            typed("9")
+            words = h.words()
+            confirm("ROWS-11", "Behind the last value Tab leaves the table", run.alive() and "| 41 |" in words and "| 77" in words and "79" not in words, words[-500:])
+        h.end()
+    finally:
+        h.close()
+
+
+def long_values(display, mouse, system, env, engine):
+    """A text of several lines is changed in its window, and every line end that nobody touched is as it was."""
+    h = Hands(display, mouse, "window_long_test")
+
+    def keys(*steps):
+        subprocess.run(["wtype", "-s", "120", *steps, "-s", "120"], env=display.env, check=True)
+        time.sleep(0.25)
+
+    key = lambda name: keys("-k", name)
+    held = lambda name, mod="ctrl": keys("-M", mod, "-k", name, "-m", mod)
+    text = lambda t: ("E" if engine == "postgres" else "") + "'" + t.replace("\\", "\\\\").replace("'", "''").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + "'"
+    pem = "-----BEGIN KEY-----\nabc\n\tdef  \n-----END KEY-----\n"
+    line = '{"b":1,"a":[1,2],"t":"x: y, z"}'
+    own = '{\n   "deep": true\n}\n'
+    windows = "one\r\nz\u00fcrich \u65e5\u672c\r\nthree\r\n"
+    now = lambda column: h.sql(f"select {'encode(convert_to(' + column + ", 'UTF8'), 'hex')" if engine == "postgres" else f"hex({column})"} from {h.at('notes')} where id = 1").lower()
+    is_ = lambda column, want: now(column) == want.encode().hex()
+
+    def open_edit(column, by="Return"):
+        """From the first cell of the row to the one that is changed."""
+        mouse.click(340, 143)
+        time.sleep(0.2)
+        for _ in range(column):
+            key("Right")
+        key(by)
+        time.sleep(0.4)
+        key("Return")
+        time.sleep(0.5)
+
+    try:
+        h.start(engine)
+        h.sql(f"create table {h.at('notes')} (id int primary key, pem text, line text, own text, win text)")
+        h.sql(f"insert into {h.at('notes')} values (1, {text(pem)}, {text(line)}, {text(own)}, {text(windows)}), (2, 'two', '{{}}', '[]', 'w')")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| two |")
+            open_edit(1)
+            h.look("long-open")
+            confirm("VALUE-05", "Return opens a text of several lines and changes it in its window", "Done" in h.words() and "Cancel" in h.words(), h.words()[-400:])
+            held("Home")
+            key("Down")
+            key("End")
+            keys("XY")
+            key("Return")
+            keys("new")
+            held("z")
+            held("z")
+            held("z")
+            held("z")
+            held("z")
+            keys("Q")
+            h.look("long-typed")
+            key("Escape")
+            time.sleep(0.4)
+            warned = "not kept yet" in h.words() and "Done" in h.words()
+            h.look("long-warned")
+            confirm("VALUE-05", "Escape asks before what was typed is lost", warned, h.words()[-500:])
+            held("Return")
+            time.sleep(0.5)
+            confirm("VALUE-05", "Done keeps it as an edit", "Review 1 edit" in h.words() and "Cancel" not in h.words(), h.words()[-400:])
+            # JSON on one line is short enough for its cell, and Space gives it room.
+            open_edit(2, "space")
+            h.look("long-json")
+            for _ in range(2):
+                key("Down")
+            held("End")
+            key("Left")
+            key("BackSpace")
+            keys(',"n":5')
+            held("Return")
+            time.sleep(0.5)
+            open_edit(3)
+            held("Home")
+            key("Down")
+            key("End")
+            keys(",")
+            key("Return")
+            keys('"m": 2')
+            held("Return")
+            time.sleep(0.5)
+            open_edit(4)
+            held("Home")
+            key("Down")
+            key("End")
+            keys("!")
+            key("Return")
+            keys("new")
+            h.look("long-windows")
+            held("Return")
+            time.sleep(0.5)
+            open_edit(1)
+            key("Escape")
+            time.sleep(0.3)
+            key("Escape")
+            time.sleep(0.4)
+            confirm("VALUE-05", "Leaving without typing asks nothing and changes nothing", "not kept yet" not in h.words() and "Cancel" not in h.words(), h.words()[-400:])
+            h.press("Review")
+            time.sleep(0.6)
+            h.look("long-review")
+            h.press("Save")
+            h.until(lambda: "new" in bytes.fromhex(now("win")).decode())
+            time.sleep(0.4)
+            for column, want in (("pem", pem.replace("abc", "abcQ")), ("line", line[:-1] + ',"n":5}'), ("own", '{\n   "deep": true,\n   "m": 2\n}\n'), ("win", windows.replace("\u672c", "\u672c!\r\nnew"))):
+                confirm("VALUE-05", f"{engine} has exactly what was typed in {column}", is_(column, want), repr(bytes.fromhex(now(column)).decode()))
+            confirm("VALUE-05", "The app goes on", run.alive())
         h.end()
     finally:
         h.close()
@@ -12741,6 +12876,8 @@ def main():
         (None, save_lost),
         (None, save_conflict),
         (None, cell_left),
+        (None, long_values, False, "postgres"),
+        (None, long_values, False, "mysql"),
         (None, save_many),
         (None, server_away),
         (None, index_left),

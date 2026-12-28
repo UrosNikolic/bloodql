@@ -97,6 +97,17 @@ for what, many in (
     a = w(many, flags=WHOLE)
     ok(f"a group with {what} sends nothing", a.error and names() == had and S.tables() == before, a.error)
     print("     ", a.error)
+# While a statement is only looked at, what can never work says so, and the rest asks first.
+for sql, code, words in (
+    ("drop table customers", None, "convex/schema.ts"),
+    ("drop table _storage", None, "keeps this table"),
+    ("drop table bql_nowhere", None, "no table"),
+    ("create table orders", None, "already"),
+    ("create table bql_try", "8", "only reads"),
+    ("drop table loose", "8", "only reads"),
+):
+    a = w(sql, flags=1)
+    ok(f"{sql} is told before it runs", (a.code or None) == code and words in (a.error or "") and S.tables() == before, (a.code, a.error))
 n = len(allof(S, "orders"))
 a = w("update orders set status = 'paid' where status = 'new'")
 ok("many with one value", not a.error and a.affected > 10 and not doc("orders", status="new"), (a.error, a.affected))

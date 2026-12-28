@@ -49,7 +49,7 @@ WRITES = [
     ("same", "CONVEX-07", []),
     ("mixed", "CONVEX-07", []),
     ("nothing", "CONVEX-09", []),
-    ("write", "CONVEX-08 CONVEX-18", []),
+    ("write", "CONVEX-08 CONVEX-18 CONVEX-39", []),
     ("live", "CONVEX-20", []),
     ("bring", "CONVEX-21", []),
     ("stops", "CONVEX-22", []),

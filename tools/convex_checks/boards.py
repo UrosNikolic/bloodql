@@ -3,6 +3,7 @@
 import os, sys, tempfile
 from driver import *
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import arriving, files
 
 HOME = tempfile.mkdtemp(prefix="bloodql-", dir=os.environ.get("BLOODQL_FOLDER"))

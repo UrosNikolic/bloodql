@@ -267,23 +267,23 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
     if (looked && !convex_look(c, r)) { free(name); return true; }
     Table *t = convex_table(c, name);
     // Before anybody hears that there is nothing to do, a look at how it is now.
-    if (really && !looked && make == (t != NULL)) {
+    if ((really || c->reading) && !looked && (make == (t != NULL) || (t && t->planned))) {
         if (!convex_look(c, r)) { free(name); return true; }
         t = convex_table(c, name);
     }
     Buf args = { 0 }, reply = { 0 };
     Json value;
     char why[300];
-    if (c->reading) service_fail(r, BQL_ERROR, "8", "This connection only reads right now, so nothing was changed.");
-    else if (c->trial) service_fail(r, BQL_ERROR, "", make ? "Convex makes a table right away, so this cannot be tried first." : "Convex drops a table right away, so this cannot be tried first.");
+    // What can never work is said before anybody is asked whether it should run.
+    if (c->trial) service_fail(r, BQL_ERROR, "", make ? "Convex makes a table right away, so this cannot be tried first." : "Convex drops a table right away, so this cannot be tried first.");
     else if (c->together) service_fail(r, BQL_ERROR, "", make ? "Convex makes a table right away, so this cannot be held together with other changes. Run it by itself." : "Convex drops a table right away, so this cannot be held together with other changes. Run it by itself.");
     else if ((make && t) || (!make && !t)) {
         snprintf(why, sizeof why, make ? "There is a table %.200s already." : "There is no table %.200s.", name);
         if (!(*ok = quiet)) service_fail(r, BQL_ERROR, "", why);
     } else if (t && t->system) service_fail(r, BQL_ERROR, "", "Convex keeps this table itself, so it stays.");
-    else if (t && t->planned) {
-        service_fail(r, BQL_ERROR, "", "The schema of the project has this table. Take it out of convex/schema.ts and deploy that first.");
-    } else if (make) {
+    else if (t && t->planned) service_fail(r, BQL_ERROR, "", "The schema of the project has this table. Take it out of convex/schema.ts and deploy that first.");
+    else if (c->reading) service_fail(r, BQL_ERROR, "8", "This connection only reads right now, so nothing was changed.");
+    else if (make) {
         // Everything before the last stroke names a component.
         const char *cut = strrchr(name, '/'), *component = NULL;
         for (uint32_t i = 0; cut && i < c->count; i++) if (strlen(c->tables[i]->path) == (size_t)(cut - name) && !strncmp(c->tables[i]->path, name, (size_t)(cut - name))) component = c->tables[i]->component;

@@ -54,7 +54,7 @@ def main():
     count = {state: sum(1 for r in results if r["state"] == state) for state in ("pass", "gap", "FAIL")}
     words = {"pass": "passed", "gap": "known gap", "FAIL": "failed"}
     lines = [f"# BloodQL {version}, every check", "", f"{len({r['scenario'] for r in results})} scenarios with {len(results)} checks ran against commit {report['commit']}. {count['pass']} passed, {count['FAIL']} failed and {count['gap']} {'is a known gap' if count['gap'] == 1 else 'are known gaps'}.{also}", ""]
-    lines += ["The scenarios are in [tests/scenarios](../../tests/scenarios), with their steps. The databases are PostgreSQL 14 to 19, MySQL 8.0, 8.4 and 9, SQL Server 2019, 2022 and 2025, ClickHouse 24 and 26, SQLite and Cloudflare D1. What needs a clean Linux or a Mac runs [on GitHub](https://github.com/UrosNikolic/bloodql/actions) for every version."]
+    lines += ["The scenarios are in [tests/scenarios](../../tests/scenarios), with their steps. The databases are PostgreSQL 14 to 19, MySQL 8.0, 8.4 and 9, SQL Server 2019, 2022 and 2025, ClickHouse 24 and 26, SQLite, Cloudflare D1 and Convex, on this computer and in its cloud. What needs a clean Linux or a Mac runs [on GitHub](https://github.com/UrosNikolic/bloodql/actions) for every version."]
     measured = [r for r in results if "value" in r]
     lines += ["", "## Measured", "", "| What | Measured | Limit |", "| --- | --- | --- |"]
     lines += [f"| {plain(r['name'])} | {round(r['value'], 1):g} {r['unit']} | {r['limit']} {r['unit']} |" for r in measured]

@@ -13,7 +13,13 @@ def server():
 def clear(c, t, component=None):
     cur = None
     while True:
-        g = c.system("frontend/clearTablePage", {"tableName": t, "cursor": cur, "componentId": component}, "mutation")
+        try:
+            g = c.system("frontend/clearTablePage", {"tableName": t, "cursor": cur, "componentId": component}, "mutation")
+        except Exception as e:
+            # A table without a schema is gone after a backup without it was restored.
+            if "by_creation_time not found" in str(e):
+                return
+            raise
         if not g["hasMore"]:
             return
         cur = g["continueCursor"]

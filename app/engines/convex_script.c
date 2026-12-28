@@ -159,7 +159,10 @@ bool convex_scripted(Convex *c, Request *q, const Statement *st, Result *r, bool
             free(r->hint);
             r->hint = copy_text("This has to be plain JavaScript, so types of TypeScript have to go.");
             free(text);
-        } else place(r, st->sql, skipped);
+        } else {
+            place(r, st->sql, skipped);
+            if (!r->hint && r->error && strstr(r->error, "Default export is not a Convex function")) r->hint = copy_text("Write export default query({ handler: async (ctx) => { … } }), or only what stands inside.");
+        }
     }
     // The key was in there.
     if (body.data) memset(body.data, 0, body.len);

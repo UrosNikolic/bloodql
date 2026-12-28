@@ -72,6 +72,8 @@ if w == "cloud":
         f"call _convex:save_backup({{ id: '{b[0][0]}', to: '{T}/in' }})",
         lambda a: open(f"{T}/in/convex-{b[0][0]}.zip", "rb").read()[:2] == b"PK" and os.path.getsize(f"{T}/in/convex-{b[0][0]}.zip") == int(b[0][2]),
     )
+    go(f"call _convex:save_backup({{ id: '{b[0][0]}', to: '{T}/in', name: 'Shop 2026-12-28 01.36' }})", lambda a: os.path.exists(f"{T}/in/Shop 2026-12-28 01.36.zip"))
+    go(f"call _convex:save_backup({{ id: '{b[0][0]}', to: '{T}/in', name: '../out' }})", lambda a: not os.path.exists(f"{T}/out.zip"))
     go(f"call _convex:delete_backup({{ id: '{b[0][0]}' }})")
 go("call _convex:save_backup({ id: '../x', to: '%s' })" % T, no="Say which backup")
 go("call _convex:save_backup({ id: 'abc', to: '%s' })" % T, no=" ")

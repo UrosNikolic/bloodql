@@ -28,6 +28,10 @@ Choose SQLite, then Cloudflare D1, and fill in the account ID, the database ID a
 
 Tables, edits, queries, boards, the diagram, imports, copies and agents work as they do with a file. Changes that you save together all happen or none of them does. A transaction cannot stay open, so run everything from begin to commit at once. Backups, sizes and settings are in the dashboard of Cloudflare.
 
+## Convex
+
+Choose Convex and paste the Cloud URL of the deployment and its deploy key, both from its settings in the dashboard. Copy the whole address, because the region is part of it. A server of your own takes an address such as `http://127.0.0.1:3210` and its admin key. Work with Convex has the rest.
+
 ## Passwords
 
 They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects. On Linux it reaches the keyring through `secret-tool`, which Ubuntu and Debian leave out, and `sudo apt install libsecret-tools` brings it. A password can also come from a command, which fits 1Password, Bitwarden, Vault and AWS.

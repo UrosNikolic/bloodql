@@ -444,22 +444,44 @@ priv fn compare(mut s: Server, c: bloodql.connection.Connection, args: std.json.
     let other = find(s, text_of(args, "with"))?
     if other.agents == .Off { fail No { why: "Agents may not use ${other.name}. The person can allow it in BloodQL, under Agents." } }
     if other.kind != c.kind || other.is_convex() != c.is_convex() { fail No { why: "${c.name} is ${if c.is_service() { c.engine() } else { engine_name(c.kind) }} and ${other.name} is ${if other.is_service() { other.engine() } else { engine_name(other.kind) }}. Only two of the same kind can be compared." } }
+    if c.is_convex() {
+        if other.id == c.id { fail No { why: "These are the same deployment. Say which other one to match in with." } }
+        let mine = project(mut s, c)?
+        let model = project(mut s, other)?
+        return differences(c, bloodql.compare.projects(mine, model))
+    }
     let mine = side(mut s, c, text_of(args, "schema"))?
     let wanted = text_of(args, "with_schema")
     if other.id == c.id && (wanted == "" || wanted == mine.schema) { fail No { why: "These are the same schema. Say which other one to match in with_schema." } }
     let has = contents(mut s, other)?
     if wanted == "" { for one in has.schemas { if one == mine.schema { wanted = one.clone() } } }
     let model = side(mut s, other, wanted)?
-    let f = bloodql.compare.between(c.kind, mine, model)
-    if f.list.len() == 0 { return "Nothing differs." }
+    differences(c, bloodql.compare.between(c.kind, mine, model))
+}
+
+/// What the code of a Convex project says about its deployment.
+priv fn project(mut s: Server, c: bloodql.connection.Connection) -> bloodql.compare.Project needs { bloodql.db.Engines, std.sys.Clock } fails { No } {
+    let out = bloodql.compare.Project {}
+    for (name, sql) in bloodql.catalog.convex_project() {
+        let done = if name == "tables" { run(mut s, c, .Read, 100_000, [bloodql.db.Statement.ours(sql)])? } else { let .Some(one) = (try run(mut s, c, .Read, 100_000, [bloodql.db.Statement.ours(sql)])).ok() else { continue }; one }
+        out.read.push(name.clone())
+        for f in bloodql.catalog.facts(done.handle, done.rows) { out.pieces.push(f.clone()) }
+        bloodql.db.Engines.free(done.handle)
+    }
+    out
+}
+
+priv fn differences(c: bloodql.connection.Connection, f: bloodql.compare.Found) -> str {
+    let unseen = if f.left_out() == "" { "" } else { "\n${f.left_out()}\n" }
+    if f.list.len() == 0 { return "Nothing differs.$unseen" }
     let out = "${f.list.len()} ${if f.list.len() == 1 { "difference" } else { "differences" }}\n"
     for d in f.list {
         out.push("\n${match d.state { .Added => "Missing", .Gone => "Only here", .Changed => "Changed" }} ${d.kind} ${d.name}\n")
         for one in d.lines { out.push("  $one\n") }
         for one in d.by_hand { out.push("  By hand. $one\n") }
     }
+    if c.is_convex() { out.push("$unseen\nTables, indexes, functions and crons of Convex are made by the code of its project. Change it there and deploy it.\n"); return out }
     if f.work.len() == 0 { return out }
-    if c.is_convex() { out.push("\nTables and indexes of Convex are made by its project. Change convex/schema.ts there and deploy it.\n"); return out }
     if f.mode == .Rebuild {
         out.push("\nSQLite tables are made again or deleted for this, and the rows linked to them have to be kept safe. Ask the person to do it in BloodQL, under Schema and then Compare.\n")
     } else { out.push("\nThe SQL, in order. All of it has to run together.\n\n${f.script()}\n") }

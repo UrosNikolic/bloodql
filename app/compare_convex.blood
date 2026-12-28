@@ -1,0 +1,134 @@
+/// Two deployments of Convex held against each other. Their code makes them what they are, so nothing here can be run.
+namespace bloodql.compare
+
+/// What one side says. `read` names the lists that its deploy key could see.
+pub struct Project { pub pieces: Vec<bloodql.catalog.Fact> = [], pub read: Vec<str> = [] }
+
+/// A table, a function or a cron, from where to where its pieces are in the list.
+priv struct Whole { what: str, name: str, from: u64, to: u64 }
+
+priv fn wholes(p: Project) -> Vec<Whole> {
+    let out: Vec<Whole> = []
+    let i = 0u64
+    while i < p.pieces.len() {
+        let end = i + 1
+        while end < p.pieces.len() && p.pieces[end].section == p.pieces[i].section && p.pieces[end].name == p.pieces[i].name { end += 1 }
+        out.push(Whole { what: p.pieces[i].section.clone(), name: p.pieces[i].name.clone(), from: i, to: end })
+        i = end
+    }
+    out
+}
+
+/// One line of it, however it is laid out in the code.
+priv fn in_one_line(text: str) -> str {
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") { let bare = std.text.trim(line); if bare != "" { out.push(bare.clone()) } }
+    let all = std.text.join(out, " ")
+    bloodql.grid.start(std.text.replace(std.text.replace(all, ", })", " })"), ",)", ")"), 220)
+}
+
+priv fn piece_of(p: Project, w: Whole, kind: str, name: str) -> Option<u64> {
+    for i in w.from..w.to { if p.pieces[i].kind == kind && p.pieces[i].detail == name { return .Some(i) } }
+    .None
+}
+
+priv fn text_of_piece(p: Project, w: Whole, kind: str) -> str { if piece_of(p, w, kind, "") is .Some(i) { p.pieces[i].value.clone() } else { "" } }
+
+/// What a function is, since there are queries, mutations and actions. Everything else is called what it is.
+priv fn called_kind(p: Project, w: Whole) -> str { if w.what == "function" { text_of_piece(p, w, "kind") } else { w.what.clone() } }
+
+/// The lines about a thing that both have.
+priv fn whole_differs(mine: Project, old: Whole, model: Project, new: Whole) -> Vec<str> {
+    let out: Vec<str> = []
+    if old.what == "table" {
+        let (had, has) = (text_of_piece(mine, old, "schema") == "yes", text_of_piece(model, new, "schema") == "yes")
+        // Without a schema the fields are what the documents happen to have.
+        if had != has { out.push(if has { "Gets a schema" } else { "Loses its schema" }); return out }
+        if !has { return out }
+        if text_of_piece(mine, old, "checked") != text_of_piece(model, new, "checked") { out.push(if text_of_piece(model, new, "checked") == "yes" { "Its documents have to follow the schema" } else { "Its documents may differ from the schema" }) }
+    }
+    for i in new.from..new.to {
+        let n: view bloodql.catalog.Fact = model.pieces[i]
+        if n.kind == "schema" || n.kind == "checked" { continue }
+        let will = in_one_line(n.value)
+        let .Some(k) = piece_of(mine, old, n.kind, n.detail) else {
+            out.push(if n.kind == "index" { "New index ${n.detail} $will" } else { "New field ${n.detail}, $will" })
+            continue
+        }
+        let was = in_one_line(mine.pieces[k].value)
+        if mine.pieces[k].value == n.value || was == will && will.len() < 200 { continue }
+        out.push(match n.kind {
+            "field" => "${n.detail} becomes $will instead of $was"
+            "index" => "Index ${n.detail} becomes $will instead of $was"
+            "kind" => "Becomes a $will instead of a $was"
+            "who" => if will == "internal" { "Only other functions can call it" } else { "Everybody can call it" }
+            "takes" => "Takes $will instead of $was"
+            "returns" => "Returns $will instead of $was"
+            "runs" => "Runs $will instead of $was"
+            "calls" => "Calls $will instead of $was"
+            _ => "Passes $will instead of $was"
+        })
+    }
+    for i in old.from..old.to {
+        let o: view bloodql.catalog.Fact = mine.pieces[i]
+        if (o.kind == "field" || o.kind == "index") && piece_of(model, new, o.kind, o.detail) is .None { out.push("Without ${o.kind} ${o.detail}") }
+    }
+    out
+}
+
+/// What has to change in the code of the first to match the second.
+pub fn projects(mine: Project, model: Project) -> Found {
+    let out = Found {}
+    for one in bloodql.catalog.convex_project() { if !std.Vec.contains(mine.read, one.0) || !std.Vec.contains(model.read, one.0) { out.unseen.push(one.0.clone()) } }
+    let (a, b) = (wholes(mine), wholes(model))
+    let met: Vec<bool> = []
+    for one in a { met.push(std.Vec.contains(out.unseen, "${one.what}s")) }
+    for new in b {
+        if std.Vec.contains(out.unseen, "${new.what}s") { continue }
+        let found: Option<u64> = .None
+        for i in 0..a.len() { if a[i].what == new.what && a[i].name == new.name { found = .Some(i); break } }
+        let .Some(i) = found else { out.list.push(Difference { state: .Added, kind: called_kind(model, new), name: new.name.clone(), lines: alone(model, new) }); continue }
+        met[i] = true
+        let lines = whole_differs(mine, a[i], model, new)
+        if lines.len() > 0 { out.list.push(Difference { state: .Changed, kind: called_kind(model, new), name: new.name.clone(), lines }) }
+    }
+    for i in 0..a.len() { if !met[i] { out.list.push(Difference { state: .Gone, kind: called_kind(mine, a[i]), name: a[i].name.clone(), lines: alone(mine, a[i]) }) } }
+    out
+}
+
+/// A few words about a thing that only one side has.
+priv fn alone(p: Project, w: Whole) -> Vec<str> {
+    if w.what == "table" && text_of_piece(p, w, "schema") != "yes" { return ["It has no schema, so documents make it"] }
+    if w.what == "cron" { return ["${text_of_piece(p, w, "runs")}, ${text_of_piece(p, w, "calls")}"] }
+    []
+}
+
+/// What a deploy key kept from being compared.
+pub fn Found.left_out(f: Found) -> str { if f.unseen.len() == 0 { "" } else { "The ${std.text.join(f.unseen, " and ")} were left out, because a deploy key may not see them." } }
+
+priv fn a_project(rows: [(str, str, str, str, str)]) -> Project {
+    let out = Project { read: ["tables", "functions", "crons"] }
+    for (section, name, kind, detail, value) in rows { out.pieces.push(bloodql.catalog.Fact { section: section.clone(), name: name.clone(), kind: kind.clone(), detail: detail.clone(), value: value.clone(), note: "" }) }
+    out
+}
+
+test "COMPARE-11 two deployments of Convex differ in tables, functions and crons, each in words" {
+    let mine = a_project([("table", "customers", "schema", "", "yes"), ("table", "customers", "checked", "", "yes"), ("table", "customers", "field", "name", "v.string()"), ("table", "customers", "field", "old", "v.any()"), ("table", "customers", "index", "by_name", "(name)"),
+        ("table", "loose", "schema", "", "no"), ("table", "notes", "schema", "", "no"), ("function", "shop:list", "kind", "", "query"), ("function", "shop:list", "who", "", "public"), ("function", "shop:list", "takes", "", "v.object({\n  city: v.string(),\n})")])
+    let model = a_project([("table", "customers", "schema", "", "yes"), ("table", "customers", "checked", "", "no"), ("table", "customers", "field", "name", "v.optional(v.string())"), ("table", "customers", "field", "age", "v.int64()"), ("table", "customers", "index", "by_name", "(name, age)"),
+        ("table", "loose", "schema", "", "no"), ("table", "notes", "schema", "", "yes"), ("function", "shop:list", "kind", "", "query"), ("function", "shop:list", "who", "", "internal"), ("function", "shop:list", "takes", "", "v.object({ city: v.string() })"), ("cron", "nightly", "runs", "", "every day at 02:00 UTC"), ("cron", "nightly", "calls", "", "admin:clean")])
+    let f = projects(mine, model)
+    assert f.work.len() == 0 && f.left_out() == ""
+    assert f.list.len() == 4
+    assert f.list[0].name == "customers" && std.text.join(f.list[0].lines, "|") == "Its documents may differ from the schema|name becomes v.optional(v.string()) instead of v.string()|New field age, v.int64()|Index by_name becomes (name, age) instead of (name)|Without field old"
+    assert f.list[1].name == "notes" && std.text.join(f.list[1].lines, "|") == "Gets a schema"
+    // The same arguments in another layout are no difference.
+    assert f.list[2].kind == "query" && std.text.join(f.list[2].lines, "|") == "Only other functions can call it"
+    assert f.list[3].state == .Added && f.list[3].kind == "cron" && f.list[3].lines[0] == "every day at 02:00 UTC, admin:clean"
+    assert projects(mine, mine).list.len() == 0
+    let blind = a_project([])
+    blind.read = ["tables"]
+    let less = projects(mine, blind)
+    assert less.left_out() == "The functions and crons were left out, because a deploy key may not see them."
+    for one in less.list { assert one.state == .Gone && one.kind == "table" }
+}

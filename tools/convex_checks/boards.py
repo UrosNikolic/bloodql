@@ -1,6 +1,6 @@
 """The ready-made boards on a real deployment, made and drawn through the program itself, and times that date functions can read."""
 
-import os, tempfile
+import os, sys, tempfile
 from driver import *
 
 import arriving, files
@@ -35,9 +35,10 @@ with open(f"{HOME}/key", "w") as f:
     f.write(os.environ["BLOODQL_CONVEX_KEY"])
 os.chmod(f"{HOME}/key", 0o600)
 with open(f"{HOME}/config/connections.toml", "a") as f:
-    f.write(
-        f'[[connection]]\nid = "convex"\nname = "convex"\nengine = "convex"\nlabel = "local"\nagents = "read"\nhost = "{os.environ["BLOODQL_CONVEX"]}"\npassword_from = "cat {HOME}/key"\n'
-    )
+    for name in ("convex", "again"):
+        f.write(
+            f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "convex"\nlabel = "local"\nagents = "read"\nhost = "{os.environ["BLOODQL_CONVEX"]}"\npassword_from = "cat {HOME}/key"\n'
+        )
 agent = files.Agent(env)
 for about, words in (("health", ("Largest tables", "Without a schema")), ("sales", ("orders", "total", "86400000", "Each month"))):
     good, code = agent.tool("starter_board", connection="convex", about=about)
@@ -45,5 +46,9 @@ for about, words in (("health", ("Largest tables", "Without a schema")), ("sales
     got = agent.ask("tools/call", {"name": "render_board", "arguments": {"connection": "convex", "code": code}})
     said = " ".join(c.get("text", "") for c in got.get("result", {}).get("content", []))
     ok(f"the board about {about} is drawn without a mistake", "No mistakes" in said, got.get("error") or said)
+good, text = agent.tool("compare_schemas", connection="convex", **{"with": "again"})
+ok("a deployment does not differ from itself", good and text.startswith("Nothing differs."), text)
+for sql in ("tables", "functions", "crons"):
+    ok(f"the {sql} could be compared", f"{sql}" not in text, text)
 print("bad", bad)
 sys.exit(1 if bad else 0)

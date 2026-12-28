@@ -2,7 +2,7 @@
 
 **Steps.**
 
-1. Open a table of a Convex deployment. Beside its name stands how many rows it has, and `live`.
+1. Open a table of a Convex deployment. Beside its name stands how many rows it has, and `live`. So do `_storage` and `_scheduled_functions`.
 2. Change, add and delete documents of it somewhere else, such as in the dashboard of Convex or by a function.
 3. Scroll to the middle, pick a row, mark a block of cells, and let documents above it come and go.
 4. Begin to edit a cell, open a menu, or leave an edit unsaved, and let the same document change elsewhere.

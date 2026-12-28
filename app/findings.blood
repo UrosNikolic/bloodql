@@ -308,7 +308,7 @@ pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false) 
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
-    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p), .SqlServer => sqlserver_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
+    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p, sql), .SqlServer => sqlserver_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
     told_not_to(mut w, p)
     // The most first, and what weighs the same stays in order.
     let out: Vec<Finding> = []
@@ -596,13 +596,15 @@ priv fn expected_blocks(mut w: Work, p: Plan, sql: str) {
     }
 }
 
-priv fn clickhouse_findings(mut w: Work, p: Plan) {
+priv fn clickhouse_findings(mut w: Work, p: Plan, sql: str) {
     for i in 0..p.steps.len() {
         let s: view Step = p.steps[i]
         let part = part_of(p, i)
         if std.text.starts_with(s.name, "ReadFrom") {
-            let parts = std.text.split(alias_of(s), ".")
-            let .Some(on) = named_as(w.tables, parts[parts.len() - 1]) else { continue }
+            // The database stands before it, and the name of the table may have dots of its own.
+            let table = alias_of(s)
+            if (try std.text.find(table, ".")).ok() is .Some(at) { table = table[at + 1..table.len()].clone() }
+            let .Some(on) = named_as(w.tables, table) else { continue }
             // The condition is in the reading itself, or in the step above.
             let condition = note(s, "prewhere filter column")
             let kept = s.rows ?? 0.0
@@ -610,6 +612,8 @@ priv fn clickhouse_findings(mut w: Work, p: Plan) {
             if up is .Some(k) { let more = note(p.steps[k], "filter column"); if more != "" { condition = if condition == "" { more } else { "$condition AND $more" }; kept = p.steps[k].rows ?? kept } }
             let blocks = std.text.split(note(s, "granules"), "/")
             if condition == "" || blocks.len() < 2 { continue }
+            // The plan leaves the quotes out, so names with spaces are only found in the statement.
+            if w.tables.len() == 1 && index_for(clauses(condition, on.alias, on.table)).len() == 0 { let own = bloodql.check.condition(.ClickHouse, sql); if own != "" { condition = own } }
             let chosen = (try std.num.parse_f64(blocks[0])).ok() ?? 0.0
             let there = (try std.num.parse_f64(blocks[1])).ok() ?? 0.0
             blocks_for(mut w, i, on, condition, chosen, there, .Some(kept), std.f64.max(part, 0.3))
@@ -657,9 +661,14 @@ priv fn expected_findings(mut w: Work, p: Plan) {
         let scan = std.text.contains(s.name, "Seq Scan") || s.name == "Table scan"
         if !scan || (s.cost ?? 0.0) < 100.0 || s.share < 0.2 { continue }
         let .Some(t) = named_as(w.tables, alias_of(s)) else { continue }
-        let columns = index_for(clauses(filter_of(p, i), t.alias, t.table))
-        if columns.len() == 0 { continue }
         let kept = if s.name == "Table scan" { if parent_of(p, i) is .Some(k) { p.steps[k].guess ?? 0.0 } else { 0.0 } } else { s.guess ?? 0.0 }
-        w.out.push(Finding { step: i, title: if kept < 1.0 || kept > (s.guess ?? 0.0) * 0.9 && s.name == "Table scan" { "Would read all of ${t.table}" } else { "Would read all of ${t.table} to keep about ${rows_text(kept)}" }, why: "This is what the database expects. Measuring shows what really happens.", help: "An index on ${listed(columns)} may lead straight to them.", sql: make_index(w.kind, t.path, columns), part: s.share })
+        would_read(mut w, i, t, filter_of(p, i), if kept > (s.guess ?? 0.0) * 0.9 && s.name == "Table scan" { 0.0 } else { kept }, s.share)
     }
+}
+
+/// A table that would be read from start to end, when an index may help. `kept` is 0 when nobody can say.
+priv fn would_read(mut w: Work, i: u64, on: Named, condition: str, kept: f64, part: f64) {
+    let columns = index_for(clauses(condition, on.alias, on.table))
+    if columns.len() == 0 { return }
+    w.out.push(Finding { step: i, title: if kept < 1.0 { "Would read all of ${on.table}" } else { "Would read all of ${on.table} to keep about ${rows_text(kept)}" }, why: "This is what the database expects. Measuring shows what really happens.", help: "An index on ${listed(columns)} may lead straight to them.", sql: make_index(w.kind, on.path, columns), part })
 }

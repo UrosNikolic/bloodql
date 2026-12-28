@@ -404,6 +404,71 @@ Json convex_old(Convex *c, const char *id) {
 
 // ---- what SQLite wants, and what of it Convex can do
 
+// Whether documents come in the wanted order when they are read along this index, behind `fixed` fields that have one value.
+static bool runs_along(const Order *orders, uint32_t order_count, const Table *t, char *const *fields, uint32_t count, uint32_t fixed, bool *down) {
+    uint32_t at = fixed;
+    for (uint32_t i = 0; i < order_count; i++) {
+        const Field *f = &t->fields[orders[i].field];
+        if (i && orders[i].down != *down) return false;
+        *down = orders[i].down;
+        bool still = false;
+        for (uint32_t j = 0; j < fixed && !still; j++) still = !strcmp(fields[j], f->name);
+        if (still) continue;
+        // Behind its own fields every index has the time and then the id.
+        const char *next = at < count ? fields[at] : at == count && !(count == 1 && !strcmp(fields[0], "_creationTime")) && !(count == 1 && !strcmp(fields[0], "_id")) ? "_creationTime" : "_id";
+        if (strcmp(next, f->name) || !f->sure) return false;
+        // Not there and null are one for SQL and two for Convex, so what follows would be out of order.
+        if (f->optional && (f->holds & IS_NULL) && i + 1 < order_count) return false;
+        if (!strcmp(f->name, "_id")) return true;
+        at++;
+    }
+    return true;
+}
+
+// The index that finds the least, and among equals one that has the documents in order. `asked` has every field, with 1 for a
+// single value and 2 for a part of all values.
+typedef struct { const char *name; char *const *fields; uint32_t count, fixed; int score; bool sorted, down; } Way;
+
+static Way best_way(const Table *t, const uint8_t *asked, const Order *orders, uint32_t order_count) {
+    static char *const time_only[] = { "_creationTime" }, *const id_only[] = { "_id" };
+    Way best = { .fields = time_only, .count = 1, .score = -1 };
+    for (uint32_t i = 0; i < t->index_count + 2 && !t->system; i++) {
+        const Index *x = i < t->index_count ? &t->indexes[i] : NULL;
+        if (x && (x->kind != INDEX_PLAIN || x->staged || !x->count)) continue;
+        Way one = { x ? x->name : i == t->index_count ? "by_creation_time" : "by_id", x ? x->fields : i == t->index_count ? time_only : id_only, x ? x->count : 1, 0, 0, false, false };
+        for (; one.fixed < one.count; one.fixed++) {
+            uint8_t how = 0;
+            for (uint32_t j = 0; j < t->count; j++) if (asked[j] && !strcmp(t->fields[j].name, one.fields[one.fixed])) how |= asked[j];
+            if (how & 1) { one.score += 4; continue; }
+            if (how) one.score += 2;
+            break;
+        }
+        one.sorted = order_count && runs_along(orders, order_count, t, one.fields, one.count, one.fixed, &one.down);
+        one.score = one.score * 2 + one.sorted;
+        if (one.score > best.score || (one.score == best.score && i == t->index_count && !one.score)) best = one;
+    }
+    return best;
+}
+
+// What a plan says about this step, in the words that SQLite has for its own tables.
+static void say_way(Buf *out, const Table *t, const Way *w, const uint8_t *asked, const Field *searched) {
+    if (searched) {
+        for (uint32_t i = 0; i < t->index_count; i++) {
+            const Index *x = &t->indexes[i];
+            if (x->kind == INDEX_SEARCH && !x->staged && x->count && !strcmp(x->fields[0], searched->name)) { convex_say(out, "!USING SEARCH INDEX %s (%s MATCH ?)", x->name, searched->name); return; }
+        }
+        return;
+    }
+    if (w->score < 4) { if (w->sorted) convex_say(out, "USING INDEX %s", w->name); return; }
+    convex_say(out, strcmp(w->name, "by_id") ? "!USING INDEX %s (" : "!USING PRIMARY KEY (", w->name);
+    for (uint32_t i = 0; i < w->count && i <= w->fixed; i++) {
+        uint8_t how = 0;
+        for (uint32_t j = 0; j < t->count; j++) if (!strcmp(t->fields[j].name, w->fields[i])) how |= asked[j];
+        if (how) convex_say(out, "%s%s%s", i ? " AND " : "", w->fields[i], i < w->fixed ? "=?" : " in a range");
+    }
+    buf_say(out, ")");
+}
+
 static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
     Live *l = (Live *)v;
     const Table *t = l->t;
@@ -411,6 +476,10 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
     int args = 0, limit = -1, offset = -1;
     bool all = true, unique = false, searched = false;
     double rows = t->rows ? (double)t->rows : 1, cost = 50;
+    // What is asked of every field, for the words of a plan.
+    uint8_t *asked_of = calloc(t->count + 1u, 1);
+    const Field *looked_in = NULL;
+    if (!asked_of) abort();
     for (int i = 0; i < info->nConstraint; i++) {
         const struct sqlite3_index_constraint *k = &info->aConstraint[i];
         int op = k->op;
@@ -422,6 +491,7 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
         // Whether the field is there at all.
         if (op == SQLITE_INDEX_CONSTRAINT_MATCH && sqlite3_vtab_rhs_value(info, i, &asked) == SQLITE_OK && asked && sqlite3_value_type(asked) == SQLITE_INTEGER) {
             convex_say(&how, "u%d,%d ", k->iColumn, sqlite3_value_int(asked) != 0);
+            asked_of[k->iColumn] |= sqlite3_value_int(asked) ? 2 : 1;
             info->aConstraintUsage[i].argvIndex = ++args;
             info->aConstraintUsage[i].omit = 1;
             rows /= 4;
@@ -432,6 +502,7 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
             for (uint32_t j = 0; j < t->index_count && !there; j++) there = t->indexes[j].kind == INDEX_SEARCH && !t->indexes[j].staged && t->indexes[j].count && !strcmp(t->indexes[j].fields[0], f->name);
             if (!there) {
                 free(how.data);
+                free(asked_of);
                 sqlite3_free(v->zErrMsg);
                 v->zErrMsg = sqlite3_mprintf("There is no search index on \"%w\", so match cannot look in it. Use like instead.", f->as);
                 return SQLITE_ERROR;
@@ -439,6 +510,7 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
             // Convex looks for one text at a time, and match() itself sees to every further one.
             if (searched) { all = false; continue; }
             searched = true;
+            looked_in = f;
             rows = rows < 1000 ? rows : 1000;
         } else if (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_IS) {
             if (!strcmp(f->name, "_id")) rows = 1;
@@ -457,6 +529,8 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
         if (!strcmp(f->name, "_id") && !in && (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_IS)) unique = true;
         if (in && !strcmp(f->name, "_id")) rows = 5;
         convex_say(&how, "c%d,%d,%d ", k->iColumn, op, in);
+        if (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_IS) asked_of[k->iColumn] |= 1;
+        else if (op != SQLITE_INDEX_CONSTRAINT_NE && op != SQLITE_INDEX_CONSTRAINT_MATCH) asked_of[k->iColumn] |= 2;
         info->aConstraintUsage[i].argvIndex = ++args;
         info->aConstraintUsage[i].omit = 1;
     }
@@ -473,7 +547,18 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
     if (!(info->colUsed & ~(sqlite3_uint64)1) && !args && !ordered) buf_say(&how, "n ");
     buf_add(&how, "", 1);
     if (rows < 1) rows = 1;
-    info->idxStr = sqlite3_mprintf("%s", how.data);
+    Order *orders = calloc((size_t)info->nOrderBy + 1, sizeof *orders);
+    if (!orders) abort();
+    for (int i = 0; ordered && i < info->nOrderBy; i++) orders[i] = (Order){ (uint32_t)info->aOrderBy[i].iColumn, info->aOrderBy[i].desc };
+    Way way = best_way(t, asked_of, orders, ordered ? (uint32_t)info->nOrderBy : 0);
+    Buf words = { 0 };
+    say_way(&words, t, &way, asked_of, looked_in);
+    buf_add(&words, "", 1);
+    // The words are for people, and what follows the tab is for `live_filter`.
+    info->idxStr = sqlite3_mprintf("%s\t%s", words.data, how.data);
+    free(words.data);
+    free(orders);
+    free(asked_of);
     info->needToFreeIdxStr = 1;
     info->estimatedRows = (sqlite3_int64)rows;
     info->estimatedCost = cost + rows;
@@ -556,27 +641,6 @@ static void in_base64(Buf *out, const Buf *in) {
     out->len += (size_t)EVP_EncodeBlock((unsigned char *)out->data + out->len, (const unsigned char *)in->data, (int)in->len);
 }
 
-// Whether documents come in the wanted order when they are read along this index, behind `fixed` fields that have one value.
-static bool runs_along(const Cursor *u, const Table *t, char *const *fields, uint32_t count, uint32_t fixed, bool *down) {
-    uint32_t at = fixed;
-    for (uint32_t i = 0; i < u->order_count; i++) {
-        const Field *f = &t->fields[u->orders[i].field];
-        if (i && u->orders[i].down != *down) return false;
-        *down = u->orders[i].down;
-        bool still = false;
-        for (uint32_t j = 0; j < fixed && !still; j++) still = !strcmp(fields[j], f->name);
-        if (still) continue;
-        // Behind its own fields every index has the time and then the id.
-        const char *next = at < count ? fields[at] : at == count && !(count == 1 && !strcmp(fields[0], "_creationTime")) && !(count == 1 && !strcmp(fields[0], "_id")) ? "_creationTime" : "_id";
-        if (strcmp(next, f->name) || !f->sure) return false;
-        // Not there and null are one for SQL and two for Convex, so what follows would be out of order.
-        if (f->optional && (f->holds & IS_NULL) && i + 1 < u->order_count) return false;
-        if (!strcmp(f->name, "_id")) return true;
-        at++;
-    }
-    return true;
-}
-
 static void say_clause(Buf *out, bool *first, const char *field, const char *op, const Buf *value) {
     if (!*first) buf_say(out, ",");
     *first = false;
@@ -598,37 +662,17 @@ static bool plan(Cursor *u) {
         if (u->checks[i].op == SQLITE_INDEX_CONSTRAINT_MATCH) { search = &u->checks[i]; u->checks[i].sent = true; continue; }
         if (!t->system) good[i] = bound_of(&bounds[i], &u->checks[i], &t->fields[u->checks[i].field]);
     }
-    char *const time_only[] = { "_creationTime" }, *const id_only[] = { "_id" };
-    const char *best = NULL;
-    char *const *fields = time_only;
-    uint32_t count = 1, best_fixed = 0;
-    int best_score = -1;
-    bool sorted = false, down = false;
-    // An index that finds more comes first, and among equals one that puts them in order.
-    for (uint32_t i = 0; i < t->index_count + 2 && !search && !t->system; i++) {
-        const Index *x = i < t->index_count ? &t->indexes[i] : NULL;
-        if (x && (x->kind != INDEX_PLAIN || x->staged || !x->count)) continue;
-        char *const *names = x ? x->fields : i == t->index_count ? time_only : id_only;
-        uint32_t n = x ? x->count : 1, fixed = 0;
-        int score = 0;
-        for (; fixed < n; fixed++) {
-            bool eq = false, range = false;
-            for (uint32_t j = 0; j < u->check_count; j++) if (good[j] && !strcmp(t->fields[u->checks[j].field].name, names[fixed])) { if (bounds[j].eq) eq = true; else range = true; }
-            if (eq) { score += 4; continue; }
-            if (range) score += 2;
-            break;
-        }
-        bool way = false, fits = u->order_count && runs_along(u, t, names, n, fixed, &way);
-        score = score * 2 + fits;
-        if (score <= best_score && !(score == best_score && i == t->index_count && !score)) continue;
-        best_score = score;
-        best = x ? x->name : i == t->index_count ? "by_creation_time" : "by_id";
-        fields = names;
-        count = n;
-        best_fixed = fixed;
-        sorted = fits;
-        down = way;
-    }
+    uint8_t *asked = calloc(t->count + 1u, 1);
+    if (!asked) abort();
+    for (uint32_t j = 0; j < u->check_count; j++) if (good[j]) asked[u->checks[j].field] |= bounds[j].eq ? 1 : 2;
+    Way way = { .score = -1 };
+    if (!search) way = best_way(t, asked, u->orders, u->order_count);
+    free(asked);
+    const char *best = way.name;
+    char *const *fields = way.fields;
+    uint32_t count = way.count, best_fixed = way.fixed;
+    int best_score = way.score;
+    bool sorted = way.sorted, down = way.down;
     Buf said = { 0 };
     bool *used = calloc(u->check_count + 1u, sizeof *used);
     if (!used) abort();
@@ -707,7 +751,7 @@ static bool plan(Cursor *u) {
     Buf ask = { 0 };
     if (t->system) {
         // Files and jobs know neither filters nor indexes.
-        sorted = u->order_count && runs_along(u, t, time_only, 1, 0, &down);
+        sorted = u->order_count && runs_along(u->orders, u->order_count, t, (char *const[]){ "_creationTime" }, 1, 0, &down);
         const char *way = sorted && down ? "desc" : "asc";
         if (t->files) {
             buf_say(&ask, "{\"componentId\":");
@@ -1056,7 +1100,7 @@ static int live_filter(sqlite3_vtab_cursor *v, int number, const char *how, int 
     u->limit = UINT64_MAX;
     int at = 0;
     bool page = false;
-    for (const char *p = how; *p; p = strchr(p, ' ') + 1) {
+    for (const char *p = strchr(how, '\t') + 1; *p; p = strchr(p, ' ') + 1) {
         int field, op, in;
         if (*p == 'c' && sscanf(p, "c%d,%d,%d", &field, &op, &in) == 3) add_check(u, (uint32_t)field, op, args[at++], in);
         else if (*p == 'u' && sscanf(p, "u%d,%d", &field, &op) == 2) {

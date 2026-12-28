@@ -148,6 +148,17 @@ bool lite_one(Lite *db, Request *q, const Statement *st, Result *r) {
                         n = strlen(exact);
                     }
                 } else if (ways && kind == SQLITE_FLOAT) { text = real < 0 ? "-Infinity" : "Infinity"; n = strlen(text); }
+                const char *told = ways && kind == SQLITE_TEXT && sqlite3_stmt_isexplain(stmt->here) == 2 ? strstr(text, " VIRTUAL TABLE INDEX 0:") : NULL;
+                if (told) {
+                    // "SCAN o VIRTUAL TABLE INDEX 0:!USING INDEX by_status (status=?)" and then what only the engine reads.
+                    const char *from = told + 23, *over = strchr(from, '\t'), *name = strchr(text, ' ');
+                    bool found = *from == '!';
+                    int most = over ? (int)(over - from) - found : 0;
+                    char *line = sqlite3_mprintf("%s%.*s%s%.*s", found ? "SEARCH" : "SCAN", (int)(told - name), name, most ? " " : "", most, from + found);
+                    result_value(r, line, strlen(line), false);
+                    sqlite3_free(line);
+                    continue;
+                }
                 if (ways && kind == SQLITE_INTEGER && (ways[i] == 1 || mark == LITE_YES)) { text = lite_whole(stmt, i) ? "true" : "false"; n = strlen(text); }
                 bool plain = r->flow && !r->documents;
                 if (!plain && kind == SQLITE_INTEGER && mark == LITE_BIG) { snprintf(exact, sizeof exact, "%lldn", (long long)lite_whole(stmt, i)); text = exact; n = strlen(exact); }

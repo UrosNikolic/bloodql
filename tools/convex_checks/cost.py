@@ -27,6 +27,21 @@ look("select * from orders where note is null limit 3", None, 3, True)
 look("select count(*) from orders o join customers c on c._id = o.customer", None, all_of)
 look("select 1", 0)
 look("select name from _convex_functions", 0)
+# The plan says the same in words, and nothing that only the engine understands.
+for sql, words in (
+    ("select * from orders where status = 'paid'", ["SEARCH orders USING INDEX by_status (status=?)"]),
+    ("select * from orders where status = 'paid' and placed > 5 order by placed", ["SEARCH orders USING INDEX by_status_placed (status=? AND placed in a range)"]),
+    ("select * from orders where _id = 'x'", ["SEARCH orders USING PRIMARY KEY (_id=?)"]),
+    ("select * from customers where name match 'ann'", ["SEARCH customers USING SEARCH INDEX search_name (name MATCH ?)"]),
+    ("select * from customers order by city", ["SCAN customers USING INDEX by_city"]),
+    ("select * from orders where total > 5", ["SCAN orders"]),
+    ("select * from orders o join customers c on c._id = o.customer", ["SCAN o", "SEARCH c USING PRIMARY KEY (_id=?)"]),
+):
+    a = d.run("explain query plan " + sql, flags=1)
+    got = [row[3] for row in a.rows]
+    if got != words:
+        bad += 1
+        print("BAD the plan of", sql, "says", got, a.error)
 # The next statement begins at nothing.
 look("select * from orders where status = 'paid' limit 3", 200, 3)
 d.close()

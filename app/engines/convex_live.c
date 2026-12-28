@@ -167,7 +167,7 @@ static void changed(Ear *e, uint32_t i, uint64_t now) {
     bool news = one->known && one->was != now;
     one->known = true;
     one->was = now;
-    if (news) session_note(e->s, 'n', one->table->as);
+    if (news) session_signal(e->s, 'n', one->table->as);
 }
 
 static uint64_t sum_of(Json v) {
@@ -206,7 +206,7 @@ static bool listen_on(Ear *e, bool *heard, Result *r) {
                 }
                 if (json_is(g[0], "QueryUpdated")) {
                     // From here on somebody listens, which the window says.
-                    if (!*heard) session_note(e->s, 'd', "on");
+                    if (!*heard) session_signal(e->s, 'd', "on");
                     *heard = true;
                     changed(e, (uint32_t)i, sum_of(g[2]));
                 }
@@ -248,7 +248,7 @@ void convex_hear(Convex *c, Request *q, Result *r) {
         }
         result_drop(try);
         // The line ends when a computer sleeps or changes its network, and a server ends it too now and then.
-        if (heard) { wait = 1; if (ok) session_note(e.s, 'w', "off"); }
+        if (heard) { wait = 1; if (ok) session_signal(e.s, 'w', "off"); }
         for (int i = 0; ok && i < wait * 5 && !over(e.s); i++) usleep(200000);
         if (wait < LONGEST_WAIT) wait *= 2;
     }

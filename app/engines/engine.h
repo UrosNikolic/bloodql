@@ -208,6 +208,8 @@ char *keyring_read(const char *id);
 
 // Something a server said beside its answer. `level` is i for a remark, w for a warning and d for a detail.
 void session_note(Session *s, char level, const char *text);
+// The same for words of our own, which hold nothing personal and may not get lost.
+void session_signal(Session *s, char level, const char *text);
 // The number of the window that is at work.
 uint32_t window_at_work(void);
 /* Asks the window to look again, from any thread. */

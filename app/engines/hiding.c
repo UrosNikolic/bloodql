@@ -641,7 +641,14 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
     return why;
 }
 
+// Only Convex takes a call among those that speak like SQLite.
+static bool is_call(const char *sql, char engine) {
+    const char *p = over_space(sql, engine);
+    return engine == 's' && !strncasecmp(p, "call", 4) && !inner(p[4]);
+}
+
 const char *gives_away(const char *own, const char *sql, char engine) {
+    if (is_call(sql, engine)) return "Personal data is hidden here, and a function may give back any of it. Show the data first.";
     // MySQL runs what stands in these comments, or does not, depending on its version.
     if (engine == 'm' && (strstr(sql, "/*!") || strstr(sql, "/*M!"))) return SHOW_FIRST;
     const char *why = tells(own, sql, engine, false);

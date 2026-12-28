@@ -1106,17 +1106,19 @@ uint32_t bql_look(uint64_t ticket, const uint8_t *block, size_t len) {
 
 enum { MOST_SAID = 1 << 20 };
 
-void session_note(Session *s, char level, const char *text) {
+// Keeps one message for the window. `veiled` says that nobody can tell what is in it while personal data is hidden.
+static void keep_note(Session *s, char level, const char *text, bool veiled) {
     // Nobody can tell what a server puts into its own words.
     static const char *const hidden = "The server said something, which stays hidden together with personal data.";
     pthread_mutex_lock(&s->lock);
     bool first = false;
+    veiled = veiled && s->quiet;
     if (s->listens) {
         first = s->said.len == 0 && s->unsaid == 0;
-        if (s->quiet) text = hidden;
+        if (veiled) text = hidden;
         size_t n = strlen(text);
         while (n && (text[n - 1] == '\n' || text[n - 1] == ' ')) n--;
-        if (s->quiet && !first) {}
+        if (veiled && !first) {}
         else if (s->said.len + n + 3 > MOST_SAID) s->unsaid++;
         else {
             if (s->said.len + n + 3 > s->said.cap) {
@@ -1133,6 +1135,9 @@ void session_note(Session *s, char level, const char *text) {
     // The window reads all of it at once, so it is only told about the first.
     if (first) session_wake();
 }
+
+void session_note(Session *s, char level, const char *text) { keep_note(s, level, text, true); }
+void session_signal(Session *s, char level, const char *text) { keep_note(s, level, text, false); }
 
 // From now on what the server says is kept for `bql_said`.
 void bql_listen(uint64_t id, uint32_t on) {

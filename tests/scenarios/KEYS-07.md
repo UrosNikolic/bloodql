@@ -6,4 +6,4 @@
 
 **Why it exists.** On the Data screen both keys left the cell, kept what was typed so far and went to the last row.
 
-**Checked by.** By hand on 28 December 2026
+**Checked by.** `ends_of_a_field` in `tools/measure.py`

@@ -6,4 +6,4 @@
 
 **Why it exists.** After formatting, the first letters of every line were cut off.
 
-**Checked by.** By hand on 28 December 2026
+**Checked by.** `lines_come_back` in `tools/measure.py`, and the arrow keys by hand

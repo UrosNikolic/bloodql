@@ -1918,7 +1918,9 @@ def share_page(display, mouse, system, env):
         time.sleep(0.9)
         look("share-back")
         now = saved()
-        same = all(now.get(n, {}).get(k) == before[n].get(k) for n in before for k in ("engine", "label", "changes", "host", "port", "user", "encryption", "folder", "begins_with", "stop_after"))
+        # What a file loosens is asked for again on this computer.
+        asked = {n: {**one, "changes": {"allow": "ask"}.get(one["changes"], one["changes"])} for n, one in before.items()}
+        same = all(now.get(n, {}).get(k) == asked[n].get(k) for n in before for k in ("engine", "label", "changes", "host", "port", "user", "encryption", "folder", "begins_with", "stop_after"))
         confirm("CONN-30", "Both come back as they were, and agents may do nothing", set(now) == set(before) and same and all(one["agents"] == "off" for one in now.values()), now)
         confirm("CONN-30", "The app is still running", run.alive())
 
@@ -9991,6 +9993,81 @@ def long_values(display, mouse, system, env, engine):
         h.close()
 
 
+def ends_of_a_field(display, mouse, system, env):
+    """Home and End stay in what somebody types, and long lines are seen from their first letter again."""
+    h = Hands(display, mouse, "window_ends_test")
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "120", *args], env=display.env, check=True), time.sleep(0.3))
+    typed = lambda text: keys("--", text)
+    here = lambda: [n["key"] for n in h.tree() if n.get("focused")]
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 50) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| v1 |")
+            mouse.click(500, 143)
+            keys("-k", "F2")
+            keys("-k", "Home")
+            typed("a")
+            keys("-k", "End")
+            typed("z")
+            keys("-k", "Return")
+            changed = h.sees("| av1z, v, row 1 |", 4)
+            confirm("KEYS-07", "Home and End move inside the cell that is edited", changed and h.sees("Review 1 edit", 3) and h.sql("select v from notes where id = 1") == "v1", h.words()[-300:])
+            h.look("ends-cell")
+            keys("-M", "ctrl", "-k", "f", "-m", "ctrl")
+            typed("d < 4")
+            keys("-k", "Home")
+            typed("i")
+            keys("-k", "End")
+            typed("4")
+            keys("-k", "Return")
+            confirm("KEYS-07", "They move inside the filter too", h.sees(" of 43 |", 4), h.words()[-300:])
+            h.look("ends-filter")
+            confirm("KEYS-07", "The app goes on", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
+EDITOR_START = "366,104 44x24"
+
+
+def lines_come_back(display, mouse, system, env):
+    """After a long line went past the right edge, shorter lines are seen from their first letter again."""
+    h = Hands(display, mouse, "window_lines_test")
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "120", *args], env=display.env, check=True), time.sleep(0.4))
+    start = lambda: subprocess.run(["grim", "-t", "ppm", "-g", f"{EDITOR_START}", "-"], env=display.env, capture_output=True).stdout
+    try:
+        h.start("postgres")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("Tables", 5)
+            h.press("Queries")
+            time.sleep(0.8)
+            keys("-M", "ctrl", "-k", "n", "-m", "ctrl")
+            keys("--", "select")
+            keys("-k", "Escape")
+            first = start()
+            h.look("lines-first")
+            keys("--", " " + ", ".join(f"{n} as a_name_that_is_a_good_deal_longer_than_most_{n}" for n in range(1, 7)))
+            keys("-k", "Escape")
+            away = start()
+            h.look("lines-long")
+            keys("-M", "ctrl", "-M", "shift", "-k", "f", "-m", "shift", "-m", "ctrl")
+            time.sleep(0.5)
+            back = start()
+            h.look("lines-back")
+            confirm("CARET-02", "A formatted statement is seen from its first letters", first != away and first == back)
+            confirm("CARET-02", "The app goes on", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
 def keyboard_after_sheets(display, mouse, system, env):
     """The keyboard goes back to the rows when a sheet over them closes, however it closes."""
     h = Hands(display, mouse, "window_back_test")
@@ -10755,7 +10832,9 @@ def narrow_window(display, mouse, system, env):
                 h.sees("Longest running", 6)
                 time.sleep(1.0)
                 board = h.words()
-                seen[wide] = (re.search(r"1 to \d+ of 200 loaded", rows) is not None, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
+                # The narrow one may leave out how many are loaded, as a whole.
+                rest = r" of 200 loaded" if wide > 900 else r"( of 200 loaded)?"
+                seen[wide] = (re.search(r"\| 1 to \d+" + rest + r" \|", rows) is not None, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
         confirm("LOOK-04", "What a narrow window shows is whole, as in a wide one", seen[900][0] and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
     finally:
         display.resize(1440, 900)
@@ -13073,6 +13152,8 @@ def main():
         (None, long_values, False, ("mysql",)),
         (None, save_many),
         (None, keyboard_after_sheets),
+        (None, lines_come_back),
+        (None, ends_of_a_field),
         (None, server_away),
         (None, index_left),
         (None, disk_full),

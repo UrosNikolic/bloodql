@@ -168,12 +168,12 @@ def far_days(tell, clean, copy, ask):
 
 def bare_json(tell, clean, copy, ask):
     """JSON does not have to be an object. Alone, a text and a number look alike without their quotes."""
-    values = ['"just text"', '"12"', '""', '"null"', '"a \\"b\\" \\\\ c"', '" x "', "12", "true", "[1]", '{"a": "b"}', '"[1]"']
+    values = ['"just text"', '"12"', '""', '"null"', '"a \\"b\\" \\\\ c"', '" x "', "12", "true", "[1]", '{"a": "b"}', '"[1]"', "null", '{"a": null}', None]
     wrong = {}
     for b in KINDS:
         clean("postgres")
         clean(b)
-        tell("postgres", f"create table {T} (id int primary key, word jsonb); create table {T}_back (id int primary key, word jsonb); insert into {T} values " + ", ".join(f"({i}, '{v}')" for i, v in enumerate(values)))
+        tell("postgres", f"create table {T} (id int primary key, word jsonb); create table {T}_back (id int primary key, word jsonb); insert into {T} values " + ", ".join(f"({i}, '{v}')" if v else f"({i}, null)" for i, v in enumerate(values)))
         first, one = copy("postgres", T, b, f"{T}_there")
         second, two = copy(b, f"{T}_there", "postgres", f"{T}_back")
         bad = json.loads(ask("postgres", f"select a.word::text, b.word::text from {T} a left join {T}_back b using (id) where a.word is distinct from b.word"))["rows"]

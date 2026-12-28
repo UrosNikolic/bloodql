@@ -6,6 +6,7 @@ import fcntl
 import gzip
 import json
 import os
+import random
 import re
 import sqlite3
 import subprocess
@@ -119,6 +120,54 @@ def odd_table(agent, check):
     check("IMPORT-19", "A table with odd names and odd values comes back exactly, in every form", not wrong, (wrong, made[-300:]))
 
 
+def first_come(kinds, agents, home, tell, check):
+    """Only rows that clash with one before them, or break a rule, stay out. The server names some of them, and what it names may be another row."""
+    dice, rows = random.Random(20), []
+    for i in range(1, 30001):
+        # Long stretches without a misfit, stretches full of them, and single ones.
+        busy = 0.5 if 9000 < i < 9400 else 0.02 if i > 20000 else 0.0005
+        # Keys go up and down, so that the rows are not in the order of the table everywhere.
+        key, code, n = i if i % 5000 < 4000 else 100000 - i, 500000 + i * 7 % 30011, i % 90
+        if rows and dice.random() < busy:
+            old = dice.choice(rows[-300:])
+            what = dice.randrange(4)
+            key, code, n = old[0] if what in (0, 3) else key, old[1] if what in (1, 3) else code, -1 if what == 2 else n
+        rows.append((key, code, n, f"row {i}"))
+    keys, codes, stay, out = set(), set(), [], []
+    for line, (key, code, n, note) in enumerate(rows, 2):
+        if key in keys or code in codes or n < 0:
+            out.append(line)
+            continue
+        keys.add(key)
+        codes.add(code)
+        stay.append(note)
+    with open(f"{home}/first.csv", "w") as f:
+        f.write("id,code,n,note\n" + "".join(f"{a},{b},{c},{d}\n" for a, b, c, d in rows))
+    want = f"{len(stay)} {sum(int(note[4:]) for note in stay)}"
+
+    def one(kind):
+        table, wrong = f"{T}_first", {}
+        tell(kind, f"drop table if exists {table}; create table {table} (id int not null primary key, code int not null unique, n int not null check (n >= 0), note varchar(40) not null)")
+        began = time.time()
+        good, said = agents[kind].tool("import_file", connection=kind, file=f"{home}/first.csv", table=table, skip_bad_rows="yes", reason="A test")
+        took = time.time() - began
+        number = {"mysql": "cast(substr(note, 5) as signed)", "sqlite": "cast(substr(note, 5) as integer)"}.get(kind, "cast(substring(note, 5, 9) as int)")
+        got = agents[kind].tool("run_query", connection=kind, sql=f"select count(*) as many, sum({number}) as total from {table}")[1]
+        tell(kind, f"drop table {table}")
+        listed = [int(x) for x in re.findall(r"Line (\d+)", said)]
+        if not good or f"{len(out):,} did not fit" not in said or not listed or listed != out[: len(listed)] or want.split() != re.findall(r"\d+", got.split("total")[-1])[:2]:
+            wrong[kind] = (said[:300], got, want, out[:5])
+        # A server that starts each search from the beginning needs minutes for this.
+        if took > 30:
+            wrong[f"{kind} slow"] = took
+        return wrong
+
+    kinds = [k for k in kinds if k != "clickhouse"]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        wrong = {k: v for part in pool.map(one, kinds) for k, v in part.items()}
+    check("IMPORT-20", f"Of {len(rows):,} rows exactly the {len(out)} that clash or break a rule stay out", not wrong, wrong)
+
+
 def main():
     large = int(sys.argv[sys.argv.index("--large") + 1]) if "--large" in sys.argv else 0
     only = [k for k in KINDS if k in sys.argv] or list(KINDS)
@@ -188,6 +237,7 @@ def main():
                         wrong[f"nested {form}"] = (said, got)
                 clean("clickhouse")
             check("IMPORT-04", "What was exported comes back the same in every form and every database", not wrong, wrong)
+            first_come(only, agents, home, tell, check)
             if "postgres" in only:
                 odd_table(agents["postgres"], check)
 

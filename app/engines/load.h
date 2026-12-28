@@ -97,6 +97,13 @@ struct Load {
     size_t *key_at;
     uint32_t held, room;
     uint32_t from, many, done, window, sent;
+    // So many of the next rows are known to hold one that does not fit, and so many went in since the last such row.
+    uint32_t suspect, since;
+    // So many before it are thought to be good and go first, and the one after them goes alone when it is only a guess.
+    uint32_t sure;
+    bool alone;
+    // Which of the rows that were sent it may have been by the words of the server, or -1.
+    int64_t guess;
     int64_t fault;
     bool fatal, made, refused;
     // A row was refused because its key is there already.

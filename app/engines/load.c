@@ -507,20 +507,26 @@ static bool flush(Load *l) {
     uint32_t at = l->sent;
     if (!l->window) l->window = l->way->rows;
     while (at < l->held) {
-        if (l->gone[at]) { at++; continue; }
+        if (l->gone[at]) { at++; if (l->suspect) l->suspect--; if (l->sure) l->sure--; continue; }
         if (s->cancelled) { result_fail(l->r, BQL_CANCELLED, "Stopped."); return false; }
-        uint32_t end = at;
-        while (end < l->held && end - at < l->window && !l->gone[end]) end++;
+        // Half of the rows that hold a bad one, until it stands alone.
+        uint32_t end = at, most = l->sure ? l->sure : l->alone || l->suspect == 1 ? 1 : l->suspect ? l->suspect / 2 : l->window;
+        if (!l->sure) l->alone = false;
+        while (end < l->held && end - at < most && !l->gone[end]) end++;
         l->from = at;
         l->many = end - at;
         l->done = 0;
-        l->fault = -1;
+        l->fault = l->guess = -1;
         l->fatal = false;
         if (l->way->send(s, l, l->r)) {
             // It may have taken fewer than it was offered.
             l->in += l->many;
             at += l->many;
-            l->window = l->window < l->way->rows / 8 ? l->window * 8 : l->way->rows;
+            l->since += l->many;
+            bool sought = l->suspect || l->sure;
+            l->suspect -= l->many < l->suspect ? l->many : l->suspect;
+            l->sure -= l->many < l->sure ? l->many : l->sure;
+            if (!sought) l->window = l->window < l->way->rows / 4 ? l->window * 4 : l->way->rows;
             s->seen_rows = l->in;
             continue;
         }
@@ -528,10 +534,13 @@ static bool flush(Load *l) {
         l->in += l->done;
         at += l->done;
         l->many -= l->done;
+        l->since += l->done;
         if (l->fatal || s->cancelled || r->status != BQL_ERROR) return false;
         if (l->fault < 0 && l->many > 1) {
-            // Somewhere in here is a row that does not fit. The first half comes next.
-            l->window = l->many / 2;
+            // Somewhere in here is a row that does not fit.
+            l->suspect = l->many;
+            l->alone = l->guess >= 0 && l->guess < l->many;
+            l->sure = l->alone ? (uint32_t)l->guess : 0;
             result_forget(r);
             continue;
         }
@@ -539,6 +548,14 @@ static bool flush(Load *l) {
         if (which >= l->held) which = at;
         const char *column = NULL;
         if (r->hint && !strncmp(r->hint, "column ", 7)) for (uint32_t i = 0; i < l->count; i++) if (!strcmp(l->targets[i].plain, r->hint + 7)) column = l->targets[i].plain;
+        // The rows before it are good and were taken back with it, so they go alone, and only once more.
+        l->sure = which - at;
+        l->suspect = 0;
+        l->alone = false;
+        // Rows like this tend to come at the same distance, so the next block is about that long.
+        l->since += which - at;
+        l->window = l->since < 16 ? 16 : l->since < l->way->rows ? l->since : l->way->rows;
+        l->since = 0;
         bad_row(l, l->lines[which], l->tells >= 0 ? text_of(l->keys.data + l->key_at[which], l->key_at[which + 1] - l->key_at[which]) : NULL, column, NULL, 0, r->error ? r->error : "The server did not take this row.");
         l->clash |= is_clash(r);
         result_forget(r);

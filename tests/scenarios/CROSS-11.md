@@ -6,4 +6,6 @@
 
 **Why it exists.** `"just text"` arrived in SQLite and ClickHouse without its quotes, which is no JSON.
 
+A JSON `null` stays one, and a row without a value stays without one. The two used to become the same on the way.
+
 **Checked by.** `tools/crossing.py`

@@ -169,6 +169,26 @@ static bool id_fits(void *who, const char *id, const char *table) {
     return in->wishing && in->import && !t->rows && convex_import_wish(in->import, table, number);
 }
 
+// Such as "new", "paid" or "shipped". False when the schema allows more than single values.
+static bool listed(Buf *out, Json type) {
+    uint32_t count = 0;
+    if (!json_is(json_get(type, "type"), "union")) return false;
+    for (int turn = 0; turn < 2; turn++) {
+        Json all = json_get(type, "value");
+        uint32_t at = 0;
+        if (!json_into(&all, '[')) return false;
+        for (; json_more(&all, ']'); at++) {
+            Json one = json_next(&all), is = json_get(one, "type");
+            bool nothing = json_is(is, "null");
+            if (!nothing && !json_is(is, "literal")) return false;
+            if (!turn) { count++; continue; }
+            if (at) buf_say(out, at + 1 == count ? " or " : ", ");
+            if (nothing) buf_say(out, "null"); else convex_plain(out, json_get(one, "value"), one);
+        }
+    }
+    return count > 0;
+}
+
 // Whether the schema lets a value like this into the field, which starts at `from` in what is held.
 static const char *held_against(Load *l, uint32_t at, size_t from, char *why, size_t room) {
     Into *in = l->own;
@@ -191,10 +211,11 @@ static const char *held_against(Load *l, uint32_t at, size_t from, char *why, si
         return why;
     }
     Buf type = { 0 };
-    convex_type_text(&type, f->type, 0);
+    // A list of values is said as one, since nobody has to know how the schema writes it.
+    if (!listed(&type, f->type)) convex_type_text(&type, f->type, 0);
     buf_add(&type, "", 1);
     // A long one would only hide what is wrong.
-    if (type.len < 120) snprintf(why, room, "The schema only allows %s here.", type.data);
+    if (type.len < 120) snprintf(why, room, "The schema only allows %s.", type.data);
     else snprintf(why, room, "The schema does not allow this value here.");
     free(type.data);
     return why;

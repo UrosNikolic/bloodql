@@ -13,6 +13,9 @@ pub struct Cloud {
     /// Only what ran because of this request.
     request: str = ""
     charts: Option<Vec<bloodql.deployment.Chart>> = .None
+    /// The function whose health it is, or nothing for the whole deployment, and the one that the answer on its way is about.
+    only: str = ""
+    asked_only: str = ""
     scenes: Vec<Option<bloodql.board.Scene>> = []
     made: str = ""
     over: Option<(u64, u64)> = .None
@@ -31,7 +34,7 @@ pub struct Cloud {
     now: i64 = 0
 }
 
-enum CloudDo { Failed(bool), Request(str), Over(Option<(u64, u64)>), See(str), New, Change, Name(str), Value(str), Secret(bool), Keep, Stop, Remove, Backup, StopBackup, DeleteBackup, SaveBackup, SaveFile, CancelRun, CancelAll, Pause, Resume, Focus, Function(str) }
+enum CloudDo { Failed(bool), Request(str), Over(Option<(u64, u64)>), See(str), New, Change, Name(str), Value(str), Secret(bool), Keep, Stop, Remove, Backup, StopBackup, DeleteBackup, SaveBackup, SaveFile, CancelRun, CancelAll, Pause, Resume, Focus, Function(str), Health(str) }
 
 /// How often the logs are asked for, and the other pages that move by themselves.
 const LOGS_EVERY: i64 = 2000
@@ -59,7 +62,7 @@ fn ask_cloud(mut s: State) needs { bloodql.db.Engines } {
             if s.server.cloud.runs is .Some(all) { for one in all { after = std.f64.max(after, one.ended); break } }
             bloodql.deployment.ask_runs(after)
         }
-        .Health => bloodql.deployment.HEALTH.clone()
+        .Health => { s.server.cloud.asked_only = s.server.cloud.only.clone(); if s.server.cloud.only == "" { bloodql.deployment.HEALTH.clone() } else { bloodql.deployment.health_of(s.server.cloud.only) } }
         .Later => bloodql.deployment.CRONS.clone()
         .Variables => bloodql.deployment.VARIABLES.clone()
         .Copies => bloodql.deployment.BACKUPS.clone()
@@ -98,7 +101,11 @@ fn cloud_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines
             // Whoever reads further down stays with the same lines.
             if !first && s.server.at > 0 && s.server.order.len() > before { s.server.at += ((s.server.order.len() - before).to_f64() * ENTRY_H.to_f64() * 64.0).to_i64() }
         }
-        .Health => { s.server.cloud.charts = .Some(bloodql.deployment.read_charts(rows)); s.server.cloud.made = "" }
+        .Health => {
+            if s.server.cloud.asked_only != s.server.cloud.only { ask_cloud(mut s); return }
+            s.server.cloud.charts = .Some(if s.server.cloud.only == "" { bloodql.deployment.read_charts(rows) } else { bloodql.deployment.read_function(rows) })
+            s.server.cloud.made = ""
+        }
         .Later => {
             // The functions that wait are among the tables, and the crons are not, so there are two questions.
             if s.server.asked_more {
@@ -138,6 +145,8 @@ fn rank_cloud(mut s: State) {
     let out: Vec<u64> = []
     match s.server.page {
         .Logs => if s.server.cloud.runs is .Some(all) { out = bloodql.deployment.found_runs(all, s.server.find, s.server.cloud.failed, s.server.cloud.request) }
+        // Whoever types here looks for a function.
+        .Health => for i in 0..s.has.objects.len() { if is_measured(s, s.has.objects[i]) && std.text.contains(std.text.lower(s.has.objects[i].name), words) { out.push(i) } }
         .Later => if s.server.cloud.later is .Some(all) { for i in 0..all.len() { if std.text.contains(std.text.lower("${all[i].name} ${all[i].calls} ${all[i].args} ${all[i].state}"), words) { out.push(i) } } }
         .Variables => if s.server.cloud.variables is .Some(all) { for i in 0..all.len() { if std.text.contains(std.text.lower(all[i].name), words) { out.push(i) } } }
         .Copies => if s.server.cloud.backups is .Some(all) { for i in 0..all.len() { out.push(i) } }
@@ -158,7 +167,7 @@ fn cloud_words(s: State) -> str {
             if all.len() == 0 { return "" }
             "${how_many(all.len(), "run", "runs")}${if bad > 0 { ", and ${bloodql.data.grouped(bad)} of them failed" } else { "" }}"
         }
-        .Health => if s.server.cloud.charts is .None { "" } else { "The last hour" }
+        .Health => if s.server.find != "" { how_many(s.server.order.len(), "function", "functions") } else if s.server.cloud.only != "" { "${s.server.cloud.only} in the last hour" } else if s.server.cloud.charts is .None { "" } else { "The last hour" }
         .Later => {
             let .Some(all) = s.server.cloud.later else { return "" }
             let (jobs, waits) = (0u64, 0u64)
@@ -253,7 +262,14 @@ fn cloud_do(mut s: State, move what: CloudDo, mut c: ui.Cmds<Msg>) needs { blood
         .CancelAll => { if open_later(s) is .Some(one) { cloud_run(mut s, "call _convex:cancel_scheduled({ function: ?1 })", [.Some(one.calls.clone())], "Nothing of ${one.calls} waits any more") } }
         .Pause => cloud_run(mut s, "call _convex:pause()", move none, "The deployment is paused")
         .Resume => cloud_run(mut s, "call _convex:resume()", move none, "The deployment runs again")
-        .Function(name) => { s.server.find = name.clone(); s.server.at = 0; if s.server.page != .Logs { server_to(mut s, .Logs); s.server.find = move name }; rank_cloud(mut s) }
+        .Health(name) => {
+            s.server.cloud.only = move name
+            s.server.cloud.charts = .None
+            s.server.cloud.over = .None
+            show(mut s, .Server)
+            server_to(mut s, .Health)
+        }
+        .Function(name) => { show(mut s, .Server); s.server.find = name.clone(); s.server.at = 0; if s.server.page != .Logs { server_to(mut s, .Logs); s.server.find = move name }; rank_cloud(mut s) }
     }
 }
 
@@ -281,6 +297,9 @@ fn cloud_gate(s: State, what: CloudDo, msg: Msg) -> Gate {
 }
 
 // ---- charts
+
+/// Whether Convex measures it, which it does for everything that can be called.
+fn is_measured(s: State, o: bloodql.catalog.Object) -> bool { on_convex(s) && (o.kind == "query" || o.kind == "mutation" || o.kind == "action" || o.kind == "http action") }
 
 /// Draws the charts of the health page for the room there is.
 fn draw_health(mut s: State) {
@@ -362,10 +381,13 @@ priv fn health_chart(s: State, c: bloodql.deployment.Chart, k: u64, w: f32, t: b
                         _ => .Pass
                     }
                 }
-            } else { v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", "Nothing in the last hour", dim) } }
+            } else { v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", if c.measure == "cached" && s.server.cloud.only != "" && ever_ran(s) { "Nothing came from the cache" } else { "Nothing in the last hour" }, dim) } }
         }
     }
 }
+
+/// Whether the function that shows ran at all in the last hour.
+priv fn ever_ran(s: State) -> bool { if s.server.cloud.charts is .Some(all) { for one in all { if one.measure == "calls" { return !bloodql.deployment.is_flat(one) } } }; false }
 
 priv fn tip_under(s: State, k: u64, x: f64, y: f64) -> Option<(u64, u64)> {
     if k >= s.server.cloud.scenes.len() { return .None }
@@ -387,6 +409,13 @@ fn cloud_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             two_words(mut v, t, "failed", "All", "Failed", s.server.cloud.failed, .Cloud(.Failed(false)), .Cloud(.Failed(true)))
             search_box(s, t, mut v)
         }
+        .Health => {
+            if s.server.cloud.only != "" && s.server.find == "" {
+                button(mut v, t, "all", "All functions", false, .Cloud(.Health("")))
+                button(mut v, t, "logs", "Its logs", false, .Cloud(.Function(s.server.cloud.only.clone())))
+            }
+            search_box(s, t, mut v)
+        }
         .Later | .History => search_box(s, t, mut v)
         .Variables => { search_box(s, t, mut v); button(mut v, t, "new", "New variable", false, .Cloud(.New)) }
         .Copies => button(mut v, t, "new", "New backup", false, .Cloud(.Backup))
@@ -395,9 +424,9 @@ fn cloud_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
 }
 
 fn cloud_page(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
-    if s.server.page == .Health { health_page(s, t, mut v); return }
+    if s.server.page == .Health && s.server.find == "" { health_page(s, t, mut v); return }
     if s.server.page == .Deployment { deployment_page(s, w, t, mut v); return }
-    let here = match s.server.page { .Logs => s.server.cloud.runs is .Some(_), .Later => s.server.cloud.later is .Some(_), .Variables => s.server.cloud.variables is .Some(_), .Copies => s.server.cloud.backups is .Some(_), .Usage => s.server.cloud.used is .Some(_), _ => s.server.cloud.events is .Some(_) }
+    let here = match s.server.page { .Health => true, .Logs => s.server.cloud.runs is .Some(_), .Later => s.server.cloud.later is .Some(_), .Variables => s.server.cloud.variables is .Some(_), .Copies => s.server.cloud.backups is .Some(_), .Usage => s.server.cloud.used is .Some(_), _ => s.server.cloud.events is .Some(_) }
     if !here { waiting_rows(mut v, t); return }
     beside(s.server.open != "" || s.server.cloud.form is .Some(_), w, t, mut v, { mut v, w => cloud_list(s, w, h, t, mut v) }, { mut v, w => cloud_pane(s, w, t, mut v) })
 }
@@ -420,6 +449,10 @@ priv fn cloud_list(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.V
     let z: view bloodql.when.Zone = s.server.cloud.zone
     let now = s.server.cloud.now
     match s.server.page {
+        .Health => ledger(s, "Function", [Head { name: "Kind", wide: 110.0 }], n, w, h, t, mut v) { i =>
+            let o: view bloodql.catalog.Object = s.has.objects[s.server.order[i]]
+            Entry { name: o.name.clone(), cells: [o.kind.clone()], on: s.server.cloud.only == o.name, msg: .Cloud(.Health(o.name.clone())) }
+        }
         .Logs => if s.server.cloud.runs is .Some(all) {
             ledger(s, "Function", [Head { name: "Time", wide: 150.0 }, Head { name: "Took", wide: 76.0 }, Head { name: "Documents read", wide: 110.0 }], n, w, h, t, mut v) { i =>
                 let r: view bloodql.deployment.Run = all[s.server.order[i]]
@@ -506,6 +539,7 @@ priv fn run_pane(s: State, r: bloodql.deployment.Run, room: f32, narrow: bool, t
     v.row("do", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
         if s.server.cloud.request == "" && r.request != "" { button(mut v, t, "request", "Same request", false, .Cloud(.Request(r.request.clone()))) }
         button(mut v, t, "function", "Only this function", false, .Cloud(.Function(r.name.clone())))
+        for o in s.has.objects { if o.name == r.name && is_measured(s, o) { button(mut v, t, "health", "Its health", false, .Cloud(.Health(r.name.clone()))); break } }
         if r.error != "" || r.lines != "" { button(mut v, t, "copy", "Copy", false, .Put(if r.error == "" { r.lines.clone() } else if r.lines == "" { r.error.clone() } else { "${r.lines}\n${r.error}" })) }
     }
 }
@@ -524,6 +558,7 @@ priv fn later_pane(s: State, one: bloodql.deployment.Later, room: f32, narrow: b
     v.spacer("gap", fixed(1.0), fixed(12.0))
     v.row("do", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
         button(mut v, t, "logs", "Its logs", false, .Cloud(.Function(one.calls.clone())))
+        for o in s.has.objects { if o.name == one.calls && is_measured(s, o) { button(mut v, t, "health", "Its health", false, .Cloud(.Health(one.calls.clone()))); break } }
         if one.state == "pending" && !one.cron {
             button(mut v, t, "cancel", "Cancel", false, .Cloud(.CancelRun))
             button(mut v, t, "cancel-all", "Cancel all of this function", false, .Cloud(.CancelAll))

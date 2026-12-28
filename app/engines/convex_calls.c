@@ -355,6 +355,18 @@ const char *convex_function_id(Convex *c, const char *name, const char **compone
     return f ? f->id : NULL;
 }
 
+// The same, with the component by its path and the kind as Convex writes it in what it measures.
+const char *convex_function_kind(Convex *c, const char *name, const char **path, const char **kind, Result *r) {
+    static const char *const as[] = { "Query", "Mutation", "Action", "HttpAction" };
+    const Function *f = functions(c, r) ? found(c, name) : NULL;
+    // An HTTP action goes by its method and its address.
+    for (uint32_t i = 0; !f && i < c->function_count; i++) if (c->functions[i].kind == HTTP && !strcmp(c->functions[i].name, name)) f = &c->functions[i];
+    if (!f) return NULL;
+    *path = f->path;
+    *kind = as[f->kind];
+    return f->kind == HTTP ? f->name : f->id;
+}
+
 static bool no_function(Convex *c, const char *name, Result *r) {
     char *why = sqlite3_mprintf("There is no function \"%s\" in this deployment.", name), *hint = NULL;
     size_t n = strlen(name);

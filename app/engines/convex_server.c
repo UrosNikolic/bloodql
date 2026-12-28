@@ -2,6 +2,7 @@
 // table that can be read in SQL, and what can be done about them are functions that begin with `_convex:`.
 #include "convex.h"
 
+#include <ctype.h>
 #include <strings.h>
 #include <sys/time.h>
 
@@ -136,6 +137,69 @@ static void one_line(Buf *all, const char *measure, const char *name, Json list,
     }
 }
 
+// The last hour, in minutes, the way Convex wants to be asked.
+static void say_window(Buf *out) {
+    long long end = now_ms() / 1000;
+    convex_say(out, "window=%%7B%%22start%%22%%3A%%7B%%22secs_since_epoch%%22%%3A%lld%%2C%%22nanos_since_epoch%%22%%3A0%%7D%%2C%%22end%%22%%3A%%7B%%22secs_since_epoch%%22%%3A%lld%%2C%%22nanos_since_epoch%%22%%3A0%%7D%%2C%%22num_buckets%%22%%3A60%%7D",
+               end - 3600, end);
+}
+
+static void say_escaped(Buf *out, const char *text) {
+    for (const unsigned char *p = (const unsigned char *)text; *p; p++) if (isalnum(*p) || strchr("-_.~", *p)) buf_add(out, (const char *)p, 1); else convex_say(out, "%%%02X", *p);
+}
+
+// The name in `name = 'shop:list'`, for whoever asks about one function. Null when nobody does.
+static char *named_one(const char *sql) {
+    for (const char *p = sql; (p = strcasestr(p, "name")); p += 4) {
+        const char *at = p + 4;
+        while (isspace((unsigned char)*at)) at++;
+        if (*at++ != '=') continue;
+        while (isspace((unsigned char)*at)) at++;
+        if (*at++ != '\'') continue;
+        Buf name = { 0 };
+        for (; *at; at++) { if (*at == '\'' && *++at != '\'') break; buf_add(&name, at, 1); }
+        buf_add(&name, "", 1);
+        return name.data;
+    }
+    return NULL;
+}
+
+// What one function did. False without an error when no function has the name. Convex counts rows of a table as well, but
+// without those that queries read, which would mislead more than it says.
+static bool tell_one(Convex *c, const char *name, Buf *all, bool *ok, Result *r) {
+    static const struct { const char *measure, *path; double times; } all_of[] = {
+        { "calls", "udf_rate?metric=invocations&", 60 }, { "errors", "udf_rate?metric=errors&", 60 }, { "cached", "cache_hit_percentage?", 1 }, { "took", "latency_percentiles?percentiles=%5B50%2C95%2C99%5D&", 1000 },
+    };
+    const char *path = NULL, *kind = NULL, *id = convex_function_kind(c, name, &path, &kind, r);
+    if (r->status) { *ok = false; return true; }
+    if (!id) return false;
+    for (size_t i = 0; *ok && i < sizeof all_of / sizeof *all_of; i++) {
+        bool took = !strcmp(all_of[i].measure, "took");
+        // Only queries have a cache.
+        if (!strcmp(all_of[i].measure, "cached") && strcmp(kind, "Query")) continue;
+        Buf ask = { 0 }, reply = { 0 };
+        convex_say(&ask, "/api/app_metrics/%sudfType=%s&udfPath=", all_of[i].path, kind);
+        say_escaped(&ask, id);
+        if (path) { buf_say(&ask, "&componentPath="); say_escaped(&ask, path); }
+        buf_say(&ask, "&");
+        say_window(&ask);
+        buf_add(&ask, "", 1);
+        *ok = convex_send(c, ask.data, NULL, true, &reply, r);
+        Json v = { reply.data, reply.data + reply.len };
+        if (*ok && !took) one_line(all, all_of[i].measure, name, v, all_of[i].times);
+        else if (*ok && json_into(&v, '[')) while (json_more(&v, ']')) {
+            Json pair = json_next(&v);
+            char part[24];
+            if (!json_into(&pair, '[') || !json_more(&pair, ']')) break;
+            snprintf(part, sizeof part, "took%.0f", number_of(json_next(&pair)));
+            if (json_more(&pair, ']')) one_line(all, part, name, json_next(&pair), all_of[i].times);
+        }
+        free(ask.data);
+        free(reply.data);
+    }
+    return true;
+}
+
 static bool tell_health(Convex *c, const char *sql, Result *r) {
     // `whole` is one line, `top` has one for each of the functions that say the most, and `named` gives each its name.
     enum { WHOLE, TOP, NAMED, SERIES };
@@ -150,15 +214,18 @@ static bool tell_health(Convex *c, const char *sql, Result *r) {
     for (size_t i = 0; i < n; i++) { snprintf(word, sizeof word, "'%s'", all_of[i].measure); if (strstr(sql, word)) named = true; }
     Buf all = { 0 };
     buf_say(&all, "DROP TABLE IF EXISTS _convex_health;BEGIN;CREATE TABLE _convex_health (measure, name, at, value);\n");
-    int64_t end = now_ms() / 1000;
-    for (size_t i = 0; ok && i < n; i++) {
+    char *one = named_one(sql);
+    bool told = one && tell_one(c, one, &all, &ok, r);
+    free(one);
+    for (size_t i = 0; ok && !told && i < n; i++) {
         snprintf(word, sizeof word, "'%s'", all_of[i].measure);
         if (named && !strstr(sql, word)) continue;
-        char path[420];
-        snprintf(path, sizeof path, "/api/app_metrics/%s?%swindow=%%7B%%22start%%22%%3A%%7B%%22secs_since_epoch%%22%%3A%lld%%2C%%22nanos_since_epoch%%22%%3A0%%7D%%2C%%22end%%22%%3A%%7B%%22secs_since_epoch%%22%%3A%lld%%2C%%22nanos_since_epoch%%22%%3A0%%7D%%2C%%22num_buckets%%22%%3A60%%7D",
-                 all_of[i].path, all_of[i].shape == TOP ? "k=12&" : "", (long long)end - 3600, (long long)end);
-        Buf reply = { 0 };
-        ok = convex_send(c, path, NULL, true, &reply, r);
+        Buf reply = { 0 }, ask = { 0 };
+        convex_say(&ask, "/api/app_metrics/%s?%s", all_of[i].path, all_of[i].shape == TOP ? "k=12&" : "");
+        say_window(&ask);
+        buf_add(&ask, "", 1);
+        ok = convex_send(c, ask.data, NULL, true, &reply, r);
+        free(ask.data);
         Json v = { reply.data, reply.data + reply.len };
         if (!ok) ;
         else if (all_of[i].shape == WHOLE) one_line(&all, all_of[i].measure, "", v, 1);
@@ -172,6 +239,8 @@ static bool tell_health(Convex *c, const char *sql, Result *r) {
             if (all_of[i].shape == TOP && !strcmp(all_of[i].measure, "reruns") && strrchr(id, ':')) {
                 // Such as `shop.js:list:customers`, which is a function and the table that changed.
                 char *table = strrchr(id, ':');
+                // What Convex keeps for itself is nothing that anybody can change.
+                if (table[1] == '_' && strcmp(table, ":_storage") && strcmp(table, ":_scheduled_functions")) { free(id); continue; }
                 *table = 0;
                 char *function = convex_short_name(id, NULL);
                 Buf t = { 0 };

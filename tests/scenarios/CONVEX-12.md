@@ -4,4 +4,4 @@
 
 **Expected.** Every line of the logs is there once, with its function, who called it, how long it took and what it said. An empty log answers within a few seconds. A plan without history says so.
 
-**Checked by.** `tools/convex.py`
+**Checked by.** `tools/convex.py`, `app/deployment_tests.blood`

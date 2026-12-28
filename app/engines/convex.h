@@ -263,6 +263,7 @@ void convex_logs(Convex *c, const Buf *reply);
 // `shop.js:list` is `shop:list` for people, and has the path of its component before it.
 char *convex_short_name(const char *id, const char *path);
 // The name that Convex itself has for a function, or null, and the id of its component.
+const char *convex_function_kind(Convex *c, const char *name, const char **path, const char **kind, Result *r);
 const char *convex_function_id(Convex *c, const char *name, const char **component, Result *r);
 
 // ---- convex_server.c, the deployment itself

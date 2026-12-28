@@ -57,8 +57,8 @@ WRITES = [
     ("twin", "CONVEX-27", []),
 ]
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.
-APART = [("transfer", "CONVEX-19", [])]
-ALONE = [("server", "CONVEX-12 CONVEX-13 CONVEX-14 CONVEX-15", [])]
+APART = [("transfer", "CONVEX-19", []), ("told", "CONVEX-12 CONVEX-28", [])]
+ALONE = [("server", "CONVEX-13 CONVEX-14 CONVEX-15", [])]
 
 
 def library(folder):

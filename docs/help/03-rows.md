@@ -4,7 +4,8 @@ Click a table and its rows are there. Scroll as far as you like, even through mi
 
 - `{go_row}` goes to a row by its number
 - `{first_rows}` and `{last_rows}` go to both ends
-- `{row}` shows the whole row beside the table
+- `{row}` shows the whole row beside the table, and Escape closes it
+- `{filter}` goes to the filter
 - `{follow}` opens the row a foreign key points to, and `{back}` goes back
 
 ## Filter and sort

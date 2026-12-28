@@ -58,10 +58,15 @@ pub fn ops(which: Sense) -> Vec<Op> {
 pub fn ops_of(kind: bloodql.db.Kind, c: Column) -> Vec<Op> {
     let out = ops(sense(kind, c))
     // A search index looks for words, which is quick however many documents there are.
+    // A number that shows as a time is asked about like one.
+    if out.len() > 0 && manner(kind, c) == .Moment && sense(kind, c) == .Number { let _ = (try out.insert(8, .Last)).ok() }
     if c.finds { let all: Vec<Op> = [.Finds]; for one in out { all.push(one) }; out = move all }
     if c.gaps { out.push(.Missing); out.push(.There) }
     out
 }
+
+/// How a column is spoken about. A number that shows as a time has days, and is before or after.
+pub fn manner(kind: bloodql.db.Kind, c: Column) -> Sense { if c.look.shape == .Time { .Moment } else { sense(kind, c) } }
 
 /// The words between the column and the value.
 pub fn op_name(op: Op, which: Sense) -> str {
@@ -101,7 +106,7 @@ pub fn words(kind: bloodql.db.Kind, columns: [Column], groups: [Vec<Cond>]) -> s
             let d: view Cond = g[i]
             if out != "" { out.push(if i == 0 { " or " } else { " and " }) }
             let which = Sense.Other
-            for c in columns { if c.name == d.column { which = sense(kind, c) } }
+            for c in columns { if c.name == d.column { which = manner(kind, c) } }
             out.push("${d.column} ${op_name(d.op, which)}${if takes(d.op) == 0 { "" } else { " ${d.value}" }}${if takes(d.op) == 2 { " and ${d.to}" } else { "" }}")
         }
     }
@@ -213,6 +218,39 @@ priv fn span(t: str) -> Option<(str, str)> {
     if unit == "" { .Some((low[0..i].clone(), "day")) } else { .None }
 }
 
+/// A moment before now as a number, for a column that keeps its times that way.
+priv fn ago(kind: bloodql.db.Kind, n: str, unit: str, per: i64) -> str {
+    let times = if per > 1 { " * $per" } else { "" }
+    match kind {
+        .MySql => "unix_timestamp(now() - interval $n $unit)$times"
+        .ClickHouse => "toUnixTimestamp(now() - interval $n $unit)$times"
+        .Sqlite => if unit == "week" { "unixepoch('now', '-${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7} days')$times" } else { "unixepoch('now', '-$n ${unit}s')$times" }
+        .SqlServer => "datediff_big(second, '19700101', dateadd($unit, -$n, sysutcdatetime()))$times"
+        // A decimal number would keep the database from using an index on the column.
+        _ => "(extract(epoch from now() - interval '$n ${unit}s')$times)::bigint"
+    }
+}
+
+/// Reads back what `ago` wrote, by writing it again with every number that is there.
+priv fn Reader.back(mut r: Reader, per: i64) -> Option<str> {
+    for i in r.i..std.num.min<u64>(r.toks.len(), r.i + 24) {
+        let text = match r.toks[i] { .Num { s } | .Text { s } => s.clone(), _ => continue }
+        let from = if std.text.starts_with(text, "-") { 1u64 } else { 0u64 }
+        let to = from
+        while to < text.len() && is_digit(text.byte(to)) { to += 1 }
+        if to == from || to - from > 6 { continue }
+        let n = text[from..to].clone()
+        for unit in ["minute", "hour", "day", "week", "month", "year"] {
+            let .Some(want) = toks(r.kind, ago(r.kind, n, unit, per)) else { continue }
+            if unit == "week" && r.kind == .Sqlite || r.i + want.len() > r.toks.len() { continue }
+            let same = true
+            for k in 0..want.len() { if want[k] != r.toks[r.i + k] { same = false; break } }
+            if same { r.i += want.len(); return .Some("$n ${unit}s") }
+        }
+    }
+    .None
+}
+
 /// Whether a value is written another way than it is stored.
 priv fn dressed(c: Column) -> bool { c.look.shape == .Uuid || c.look.shape == .Money || c.look.shape == .Time || c.look.shape == .Words }
 
@@ -288,6 +326,7 @@ priv fn one_sql(kind: bloodql.db.Kind, c: Column, d: Cond, group: u64, at: u64) 
     let inside = d.op == .Contains || d.op == .Lacks || d.op == .Starts || d.op == .Ends
     if d.op == .Last {
         let .Some((n, unit)) = span(a) else { fail Wrong { group, at, why: "Write a time such as 7 days or 12 hours" } }
+        if which == .Number { return "$name >= ${ago(kind, n, unit, c.look.per)}" }
         return match kind {
             .MySql | .ClickHouse => "$name >= now() - interval $n $unit"
             .Sqlite => if unit == "week" { "$name >= datetime('now', '-${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7} days')" } else { "$name >= datetime('now', '-$n ${unit}s')" }
@@ -444,7 +483,7 @@ priv fn toks(kind: bloodql.db.Kind, t: str) -> Option<Vec<Tok>> {
         }
         let two = if i + 1 < t.len() { t[i..i + 2].clone() } else { "" }
         if among(two, ["<=", ">=", "<>", "!=", "::"]) { out.push(.Sign { s: move two }); i += 2; continue }
-        if b == '=' || b == '<' || b == '>' || b == '(' || b == ')' || b == ',' || b == '-' { out.push(.Sign { s: t[i..i + 1].clone() }); i += 1; continue }
+        if b == '=' || b == '<' || b == '>' || b == '(' || b == ')' || b == ',' || b == '-' || b == '*' { out.push(.Sign { s: t[i..i + 1].clone() }); i += 1; continue }
         return .None
     }
     .Some(out)
@@ -602,6 +641,7 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
         }
         return if r.word("true") { .Some(Cond { column: name, op: .True }) } else if r.word("false") { .Some(Cond { column: name, op: .False }) } else { .None }
     }
+    if op == .AtLeast && which == .Number && c.look.shape == .Time { if r.back(c.look.per) is .Some(text) { return .Some(Cond { column: name, op: .Last, value: text }) } }
     if op == .AtLeast && (which == .Day || which == .Moment) {
         if r.kind == .SqlServer && r.run(["dateadd", "("]) {
             if r.i >= r.toks.len() { return .None }
@@ -789,6 +829,21 @@ test "FILTER-20 a day typed beside a number that shows as a time is found" {
         let (got, wrong) = sent(.Sqlite, columns, text)
         assert "$got $wrong" == "$want "
     }
+}
+
+// scenario: FILTER-22
+test "FILTER-22 a number that shows as a time can be asked for the last days" {
+    let columns = [Column { name: "made", kind: "bigint", look: bloodql.formats.Format { shape: .Time, per: 1_000 } }, Column { name: "seen", kind: "bigint", look: bloodql.formats.Format { shape: .Time, per: 1 } }]
+    for kind in [bloodql.db.Kind.Postgres, bloodql.db.Kind.MySql, bloodql.db.Kind.Sqlite, bloodql.db.Kind.ClickHouse, bloodql.db.Kind.SqlServer] {
+        let groups: Vec<Vec<Cond>> = [[Cond { column: "made", op: .Last, value: "7 days" }, Cond { column: "seen", op: .Last, value: "12 hours" }]]
+        let text = sql(kind, columns, groups) catch { e => "${e.why}" }
+        assert sent(kind, columns, text).0 == text
+        let .Some(back) = read(kind, columns, text) else { assert text == "it can be read"; return }
+        assert back == groups
+        assert words(kind, columns, groups) == "made is in the last 7 days and seen is in the last 12 hours"
+    }
+    assert (sql(.Sqlite, columns, [[Cond { column: "made", op: .Last, value: "2 weeks" }]]) catch { _ => "" }) == "made >= unixepoch('now', '-14 days') * 1000"
+    assert ops_of(.Sqlite, Column { name: "made", kind: "number", look: columns[0].look.clone() })[8] == .Last
 }
 
 // scenario: FILTER-21

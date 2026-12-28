@@ -1,5 +1,7 @@
 """Fields that hold several types: what is written, how it is shown, and that it stays the same when it is saved again."""
 
+import json
+import re
 import sys
 from driver import *
 
@@ -69,6 +71,29 @@ for put, want in [
 r = d.run("update loose set n = ? where _id = ?", (old, id), flags=0)
 print("put back", old, d.run("select n from loose where _id = ?", (id,)).rows)
 
+print("-- a filter by each value, written the way app/menu.blood does")
+for column in ("any", "either"):
+    seen = d.run(f'select _id, "{column}" from everything where "{column}" is not null').rows
+    for id, value in seen:
+        said, left = "'" + value.replace("'", "''") + "'", f'"{column}"'
+        if "\0" in value:
+            said = f"cast(x'{value.encode().hex()}' as text)"
+        word = json.loads(value) if value[:1] == '"' else None
+        bare = value[:-1] if value.endswith("n") else value
+        if re.fullmatch(r"[-+]?\d+", bare):
+            said = bare
+        elif word is not None and word not in ("true", "false") and word[:1] not in ("[", "{"):
+            said = "'" + word.replace("'", "''") + "'"
+        elif word is not None or value in ("true", "false"):
+            left = f'shown("{column}")'
+        elif value in ("Infinity", "-Infinity", "NaN"):
+            left = f'shown("{column}")'
+        elif (column == "any" and value.startswith("x'")) or re.fullmatch(r"-?\d[\d.]*(e[-+]?\d+)?", value):
+            said = value
+        r = d.run(f'select _id from everything where {left} = {said}')
+        if [id] not in [list(one) for one in r.rows]:
+            bad += 1
+            print("BAD", column, value, left, said, r.error or len(r.rows))
 print("bad", bad)
 d.close()
 sys.exit(1 if bad else 0)

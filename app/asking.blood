@@ -49,6 +49,18 @@ pub fn Model.base(m: Model) -> str {
 
 priv fn gemini_id(name: str) -> str { if std.text.starts_with(name, "models/") { name[7..name.len()].clone() } else { name.clone() } }
 
+/// A name as a part of an address, where a slash or a question mark would lead somewhere else.
+priv fn in_address(name: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-' { out.push(name[i..i + 1]) }
+        else { let (high, low) = ((b / 16).to_u64(), (b % 16).to_u64()); out.push("%"); out.push(hex[high..high + 1]); out.push(hex[low..low + 1]) }
+    }
+    out
+}
+
 priv fn trimmed_end(text: str) -> str { let t = std.text.trim(text); let n = t.len(); while n > 0 && t.byte(n - 1) == '/' { n -= 1 }; t[0..n].clone() }
 
 /// The server without anything around it, for people and for the name of its key.
@@ -85,7 +97,7 @@ pub fn Model.headers(m: Model) -> str {
 pub fn Model.chat(m: Model) -> str {
     match m.maker {
         .Anthropic => "${m.base()}/messages"
-        .Gemini => "${m.base()}/models/${gemini_id(m.name)}:streamGenerateContent?alt=sse"
+        .Gemini => "${m.base()}/models/${in_address(gemini_id(m.name))}:streamGenerateContent?alt=sse"
         _ => "${m.base()}/chat/completions"
     }
 }
@@ -261,8 +273,9 @@ priv fn goes_back(t: Turn) -> bool {
     if t.asks { return true }
     if t.bits.len() == 0 { return false }
     match t.stop {
-        "refusal" | "schema_enforcement_failed" | "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => false
-        _ => true
+        "refusal" | "schema_enforcement_failed" => false
+        // Of what Gemini says, only these two are answers.
+        stop => t.maker != .Gemini || stop == "STOP" || stop == "MAX_TOKENS" || stop == "stopped" || stop == ""
     }
 }
 
@@ -320,7 +333,9 @@ priv fn gemini_thinking(m: Model) -> str {
         return ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingBudget\":$budget}}"
     }
     if std.text.starts_with(id, "gemini-1.") || std.text.starts_with(id, "gemini-2.0") || std.text.starts_with(id, "gemma") { return "" }
-    ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":${q(m.effort)}}}"
+    // This one knows no level in the middle.
+    let level = if m.effort == "medium" && std.text.starts_with(id, "gemini-3-pro") { "high" } else { m.effort.clone() }
+    ",\"generationConfig\":{\"thinkingConfig\":{\"thinkingLevel\":${q(level)}}}"
 }
 
 priv fn gemini(t: Talk, m: Model, n: u64) -> str {
@@ -392,7 +407,31 @@ pub fn Turn.said(t: Turn) -> str {
 }
 
 /// A part of an answer that is still arriving.
-struct Part { at: u64, kind: str, start: str, id: str = "", name: str = "", text: str = "", sign: str = "", over: bool = false }
+struct Part { at: u64, kind: str, start: str, id: str = "", name: str = "", text: str = "", sign: str = "", over: bool = false, closed: u64 = 0 }
+
+/// A piece of what Gemini says or thinks, in its own words.
+priv fn gemini_piece(kind: str, text: str, sign: str) -> str {
+    "{${if kind == "thinking" { "\"thought\":true," } else { "" }}\"text\":${q(text)}${if sign == "" { "" } else { ",\"thoughtSignature\":${q(sign)}" }}}"
+}
+
+/// Adds a piece to the end of what is said. Gemini wants a signed piece back by itself, so `start` keeps the pieces up to
+/// `closed` the way they came, while `text` is the whole for people.
+priv fn Part.add(mut p: Part, text: str, sign: str) {
+    if sign != "" {
+        let open = p.text[p.closed..p.text.len()].clone()
+        if open != "" { p.start.push("${if p.start == "" { "" } else { "," }}${gemini_piece(p.kind, open, "")}") }
+        p.start.push("${if p.start == "" { "" } else { "," }}${gemini_piece(p.kind, text, sign)}")
+    }
+    p.text.push(text)
+    if sign != "" { p.closed = p.text.len() }
+}
+
+/// All pieces of it, to send back.
+priv fn Part.pieces(p: Part) -> str {
+    let open = p.text[p.closed..p.text.len()].clone()
+    if open == "" { return p.start.clone() }
+    "${if p.start == "" { "" } else { "${p.start}," }}${gemini_piece(p.kind, open, "")}"
+}
 
 /// An answer while it arrives.
 pub struct Hearing {
@@ -454,33 +493,14 @@ priv fn hear_gemini(mut h: Hearing, e: std.json.Value) {
             let fc = p.get("functionCall") catch { _ => continue }
             let args = match fc.get("args") catch { _ => std.json.Value.Null } { .Null => "{}", more => more.encode() }
             h.parts.push(Part { at: h.parts.len(), kind: "tool_use", start: p.encode(), id: word(fc, "id"), name: word(fc, "name"), text: move args, sign: move sign })
-        } else if flag(p, "thought") {
-            let text = word(p, "text")
-            let last = h.parts.len()
-            if last > 0 && h.parts[last - 1].kind == "thinking" && h.parts[last - 1].sign == "" {
-                h.parts[last - 1].text.push(text)
-                if sign != "" { h.parts[last - 1].sign = move sign }
-            } else {
-                h.parts.push(Part { at: last, kind: "thinking", start: "", text: move text, sign: move sign })
-            }
         } else if has(p, "text") {
             let text = word(p, "text")
-            if text == "" && sign != "" {
-                let last = h.parts.len()
-                if last > 0 && (h.parts[last - 1].kind == "text" || h.parts[last - 1].kind == "thinking") && h.parts[last - 1].sign == "" {
-                    h.parts[last - 1].sign = move sign
-                } else {
-                    h.parts.push(Part { at: last, kind: "other", start: p.encode() })
-                }
-            } else if text != "" {
-                let last = h.parts.len()
-                if last > 0 && h.parts[last - 1].kind == "text" && h.parts[last - 1].sign == "" {
-                    h.parts[last - 1].text.push(text)
-                    if sign != "" { h.parts[last - 1].sign = move sign }
-                } else {
-                    h.parts.push(Part { at: last, kind: "text", start: "", text: move text, sign: move sign })
-                }
-            }
+            if text == "" && sign == "" { continue }
+            let kind = if flag(p, "thought") { "thinking" } else { "text" }
+            let last = h.parts.len()
+            // A signature with nothing beside it belongs to what came before.
+            if last > 0 && (h.parts[last - 1].kind == kind || (text == "" && h.parts[last - 1].kind == "thinking")) { h.parts[last - 1].add(text, sign) }
+            else { let one = Part { at: last, kind: move kind, start: "" }; one.add(text, sign); h.parts.push(move one) }
         } else if sign != "" || p.is_object() {
             h.parts.push(Part { at: h.parts.len(), kind: "other", start: p.encode() })
         }
@@ -567,10 +587,10 @@ pub fn Hearing.turn(h: Hearing, whole: bool) -> Turn {
         match p.kind {
             "text" => {
                 let has_text = std.text.trim(p.text) != ""
-                if has_text || (h.maker == .Gemini && p.sign != "") {
+                if has_text || p.closed > 0 || p.start != "" {
                     let raw = match h.maker {
                         .Anthropic => "{\"type\":\"text\",\"text\":${q(p.text)}}"
-                        .Gemini => "{\"text\":${q(p.text)}${if p.sign == "" { "" } else { ",\"thoughtSignature\":${q(p.sign)}" }}}"
+                        .Gemini => p.pieces()
                         _ => ""
                     }
                     out.bits.push(Bit { raw: move raw, text: if has_text { p.text.clone() } else { "" } })
@@ -587,7 +607,7 @@ pub fn Hearing.turn(h: Hearing, whole: bool) -> Turn {
             }
             "thinking" => {
                 if ready && h.maker == .Anthropic { out.bits.push(Bit { raw: "{\"type\":\"thinking\",\"thinking\":${q(p.text)},\"signature\":${q(p.sign)}}" }) }
-                else if ready && h.maker == .Gemini { out.bits.push(Bit { raw: "{\"thought\":true,\"text\":${q(p.text)}${if p.sign == "" { "" } else { ",\"thoughtSignature\":${q(p.sign)}" }}}" }) }
+                else if ready && h.maker == .Gemini { out.bits.push(Bit { raw: p.pieces() }) }
             }
             _ => { if ready && (h.maker == .Anthropic || h.maker == .Gemini) { out.bits.push(Bit { raw: p.start.clone() }) } }
         }
@@ -612,10 +632,12 @@ pub fn Turn.waits(t: Turn) -> bool {
 /// Why an answer ended before it was done, or nothing.
 pub fn stop_text(stop: str, model: str) -> str {
     match stop {
-        "max_tokens" | "length" | "MAX_TOKENS" => "The answer was cut off because it got too long."
-        "refusal" | "content_filter" | "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => "${if model == "" { "The model" } else { model.clone() }} declined to answer this."
-        "schema_enforcement_failed" | "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => "The answer came out broken. Ask again."
+        "max_tokens" | "length" | "MAX_TOKENS" | "CONTINUATION" => "The answer was cut off because it got too long."
+        "refusal" | "content_filter" | "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "ESCALATION" => "${if model == "" { "The model" } else { model.clone() }} declined to answer this."
+        "schema_enforcement_failed" | "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "TOO_MANY_TOOL_CALLS" | "MALFORMED_RESPONSE" | "MISSING_THOUGHT_SIGNATURE" | "OTHER" => "The answer came out broken. Ask again."
         "model_context_window_exceeded" => "This conversation is too long for the model. Start a new one."
+        "LANGUAGE" => "The model does not know this language. Choose another model."
+        "PUP_LIMITED_DISABLED" => "Google has limited this account. Its messages say why."
         "stopped" => "Stopped."
         _ => ""
     }

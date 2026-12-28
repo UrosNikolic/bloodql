@@ -35,7 +35,7 @@ for sql, words in (
     ("select * from customers where name match 'ann'", ["SEARCH customers USING SEARCH INDEX search_name (name MATCH ?)"]),
     ("select * from customers order by city", ["SCAN customers USING INDEX by_city"]),
     ("select * from orders where total > 5", ["SCAN orders"]),
-    ("select * from orders o join customers c on c._id = o.customer", ["SCAN o", "SEARCH c USING PRIMARY KEY (_id=?)"]),
+    ("select * from orders o join customers c on c._id = o.customer", ["SCAN c", "SEARCH o USING INDEX by_customer (customer=?)"]),
 ):
     a = d.run("explain query plan " + sql, flags=1)
     got = [row[3] for row in a.rows]

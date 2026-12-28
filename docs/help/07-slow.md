@@ -8,6 +8,8 @@ You get the reason in plain words first, such as rows that are read only to be t
 
 On PostgreSQL, Try it builds the missing index, runs the query again, shows the new time and undoes the index right after. It is never offered on a production connection.
 
+SQL Server names the index it misses before the query has run at all.
+
 ## Compare
 
 Measure twice and both plans stand side by side, so you see what a change did.

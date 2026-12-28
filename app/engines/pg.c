@@ -284,7 +284,7 @@ static bool simple(Session *s, Result *r, const char *sql) {
 static bool one(Session *s, Request *q, const Statement *st, Result *r) {
     PGconn *c = s->conn;
     const char *plain = PQparameterStatus(c, "standard_conforming_strings");
-    const char *no = q->flags & BQL_READ_ONLY ? reaches_out(st->sql, 'p', plain && !strcmp(plain, "off"), false) : NULL;
+    const char *no = q->flags & BQL_READ_ONLY ? reaches_out(st->sql, 'p', plain && !strcmp(plain, "off"), false, s->agent) : NULL;
     if (no) {
         result_fail(r, BQL_ERROR, no);
         free(r->code);
@@ -455,7 +455,8 @@ static void attempt(Session *s, Request *q, Result *r) {
     if (PQstatus(c) != CONNECTION_OK) return;
     PGTransactionStatusType state = PQtransactionStatus(c);
     if (wrapped && state != PQTRANS_IDLE) {
-        bool keep = ok && state == PQTRANS_INTRANS && !(q->flags & BQL_TRIAL);
+        // What an agent set, such as a search path or a role, ends with its question.
+        bool keep = ok && state == PQTRANS_INTRANS && !(q->flags & BQL_TRIAL) && !(read && s->agent && !s->starting);
         if (keep && !read) s->stage = 2;
         if (!simple(s, ok ? r : NULL, keep ? "COMMIT" : "ROLLBACK")) r->failed_at = i;
     }

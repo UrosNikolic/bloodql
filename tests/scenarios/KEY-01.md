@@ -1,6 +1,6 @@
 # KEY-01 End goes to the last row
 
-**Steps.** Press End.
+**Steps.** Press End. Drag the scrollbar and press End once more.
 
 **Expected.** The last row that is loaded is selected and on screen, and the next ones come.
 

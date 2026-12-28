@@ -26,6 +26,9 @@ priv struct Seen {
     whole: bool = true
     /// The words of tables, as the schema, the name, and where they are.
     tables: Vec<(Option<u64>, u64)> = []
+    /// Functions that are read like a table, and the names that stand for a query or for one of those.
+    calls: Vec<u64> = []
+    stand_ins: Vec<u64> = []
 }
 
 priv fn low(s: Seen, i: u64) -> str { if i < s.all.len() { std.text.lower(s.all[i].text) } else { "" } }
@@ -39,11 +42,14 @@ priv const NOT_ALIAS: str = " final sample prewhere settings format global asof 
 // Words that stand alone and are no column.
 priv const PLAIN: str = " current_date current_time current_timestamp current_user current_role current_schema current_catalog session_user system_user user localtime localtimestamp unbounded preceding following current row rows range groups year month day hour minute second week quarter microsecond microseconds millisecond milliseconds epoch dow doy isodow isoyear century decade millennium julian timezone interval zone time at both leading trailing nothing do conflict duplicate locked nowait skip ties only within group ordinality separator binary signed unsigned char precision ctid xmin xmax cmin cmax tableoid oid rowid _rowid_ unknown default ignore respect exclude others mode share boolean language expansion level read write temp temporary overriding generated always identity utc_date utc_time utc_timestamp array value escape of collate isnull notnull operator normalized variadic dual sql_calc_found_rows sql_no_cache sql_small_result sql_big_result sql_buffer_result high_priority low_priority quick delayed regexp rlike match against div mod xor outfile dumpfile "
 
-priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Option<Seen> {
-    let s = Seen { all: bloodql.complete.words(sql, kind) }
+priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Option<Seen> { read_from(bloodql.complete.words(sql, kind), 0, kind, d) }
+
+/// Reads the statement that starts at the word `begin`.
+priv fn read_from(move all: Vec<bloodql.complete.Word>, begin: u64, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Option<Seen> {
+    let s = Seen { all: move all }
     let n = s.all.len()
-    let start = 0u64
-    if low(s, 0) == "explain" { while start < n && !one_of(low(s, start), " select with insert update delete replace ") { start += 1 } }
+    let start = begin
+    if low(s, start) == "explain" { while start < n && !one_of(low(s, start), " select with insert update delete replace ") { start += 1 } }
     if !one_of(low(s, start), " select with insert update delete replace ") { return .None }
     let open: Vec<str> = []
     for i in 0..n {
@@ -52,10 +58,13 @@ priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Opt
         if at(s, i, "(") { open.push(if i > 0 { low(s, i - 1) } else { "" }) }
         if at(s, i, ")") && open.len() > 0 { open.truncate(open.len() - 1) }
         // Names from `with`, and those after a bracket or `as`. A few too many do no harm.
-        if named(s, i) && i > 0 {
+        if i > 0 && named(s, i) && (s.all[i - 1].part == .Keyword || at(s, i - 1, ")") || at(s, i - 1, ",")) {
             let before = low(s, i - 1)
             let after = low(s, i + 1)
-            if before == "as" || before == ")" || ((before == "with" || before == "recursive" || before == "window" || before == ",") && (after == "as" || after == "(")) { s.own.push(bloodql.complete.bare(s.all[i].text, kind)) }
+            if before == "as" || before == ")" || ((before == "with" || before == "recursive" || before == "window" || before == ",") && (after == "as" || after == "(")) {
+                s.own.push(bloodql.complete.bare(s.all[i].text, kind))
+                if before == "with" || before == "recursive" || (before == "," && at(s, i + 2, "(")) { s.stand_ins.push(i) }
+            }
         }
     }
     let i = start
@@ -63,6 +72,8 @@ priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Opt
     let deep = 0i64
     let list_deep = 0i64
     while i < n {
+        // Most words are names and values, which start nothing.
+        if s.all[i].part != .Keyword && !at(s, i, "(") && !at(s, i, ")") && !at(s, i, ",") { i += 1; continue }
         let w = low(s, i)
         let before = if i > 0 { low(s, i - 1) } else { "" }
         if w == "(" { deep += 1 }
@@ -85,6 +96,7 @@ priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Opt
         i += 1
         while i < n && one_of(low(s, i), " only lateral table low_priority ignore quick ") { i += 1 }
         if i < n && low(s, i) == "or" && w == "update" { i += 2 }
+        if at(s, i, "(") { stand_in(mut s, i, kind) }
         if !named(s, i) || low(s, i) == "function" { s.whole = false; continue }
         let first = i
         let last = i
@@ -95,12 +107,9 @@ priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Opt
         let is_call = at(s, i, "(") && w != "into"
         if is_call {
             s.whole = false
-            let inside = 1i64
+            for k in first..last + 1 { s.calls.push(k) }
             // What stands in the brackets is read like everything else.
-            let k = i + 1
-            while k < n && inside > 0 { if at(s, k, "(") { inside += 1 }; if at(s, k, ")") { inside -= 1 }; k += 1 }
-            if low(s, k) == "as" { k += 1 }
-            if named(s, k) && !one_of(low(s, k), NOT_ALIAS) { s.own.push(bloodql.complete.bare(s.all[k].text, kind)); s.used[k] = true }
+            stand_in(mut s, i, kind)
             continue
         }
         let alias = ""
@@ -119,6 +128,50 @@ priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Opt
         s.tables.push((if last > first { .Some(last - 2) } else { .None }, last))
     }
     .Some(move s)
+}
+
+/// Takes the name behind the brackets that open at `i`, which a function or a query in them has.
+priv fn stand_in(mut s: Seen, i: u64, kind: bloodql.db.Kind) {
+    let deep = 1i64
+    let k = i + 1
+    while k < s.all.len() && deep > 0 { if at(s, k, "(") { deep += 1 }; if at(s, k, ")") { deep -= 1 }; k += 1 }
+    if low(s, k) == "as" { k += 1 }
+    if !named(s, k) || one_of(low(s, k), NOT_ALIAS) { return }
+    s.own.push(bloodql.complete.bare(s.all[k].text, kind))
+    s.used[k] = true
+    s.stand_ins.push(k)
+}
+
+priv fn word_at(all: [bloodql.complete.Word], i: u64) -> str { if i < all.len { std.text.lower(all[i].text) } else { "" } }
+
+/// Where the words start that name a table in a statement, or stand for one, in order.
+pub fn table_words(kind: bloodql.db.Kind, sql: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if sql.len() > LONGEST { return move out }
+    let all = bloodql.complete.words(sql, kind)
+    // What makes or changes a table says so first, and may have a query behind it.
+    let i = 0u64
+    while i < all.len() {
+        let w = word_at(all, i)
+        if one_of(w, " select with insert update delete replace ") && !(i > 0 && one_of(word_at(all, i - 1), " on or for before after of key grant revoke create , ")) { break }
+        i += 1
+        if !one_of(w, " table view references truncate ") { continue }
+        while one_of(word_at(all, i), " if not exists only ") { i += 1 }
+        while i < all.len() && bloodql.complete.is_name(all[i]) { out.push(all[i].from); if i + 1 < all.len() && all[i + 1].text == "." { i += 2 } else { break } }
+    }
+    if i >= all.len() { return move out }
+    let .Some(s) = read_from(move all, i, kind, bloodql.diagram.Diagram {}) else { return move out }
+    let names: std.Map<str, bool> = std.Map.new()
+    for one in s.sources { names.insert(std.text.lower(if one.alias != "" { one.alias } else { one.table }), true) }
+    for k in s.stand_ins { names.insert(std.text.lower(bloodql.complete.bare(s.all[k].text, kind)), true); s.used[k] = true }
+    let calls = 0u64
+    for k in i..s.all.len() {
+        while calls < s.calls.len() && s.calls[calls] < k { calls += 1 }
+        if calls < s.calls.len() && s.calls[calls] == k { continue }
+        // A name in front of a point is one of those too.
+        if (s.used[k] && named(s, k)) || (at(s, k + 1, ".") && named(s, k) && names.contains(std.text.lower(bloodql.complete.bare(s.all[k].text, kind)))) { out.push(s.all[k].from) }
+    }
+    out
 }
 
 /// Every table that a statement reads, as its other name, its schema and its name.
@@ -364,4 +417,53 @@ pub fn counted(sql: str, kind: bloodql.db.Kind, most: u64) -> str {
     let source = sql[all[from].from..all[after - 1].to].clone()
     if kind == .SqlServer { return "select count(*) from (select top (${most + 1}) 1 as one from $source$tail) as counted" }
     "select count(*) from (select 1 as one from $source$tail${if limited { "" } else { " limit ${most + 1}" }}) as counted"
+}
+
+/// The words of a text that name a table or stand for one.
+priv fn tables_in(sql: str, kind: bloodql.db.Kind) -> str {
+    let out: Vec<str> = []
+    for at in table_words(kind, sql) { let p = bloodql.editor.piece(sql, at, kind); out.push(sql[p.from..p.to].clone()) }
+    std.text.join(out, " ")
+}
+
+test "EDIT-22 tables and the names that stand for them have a colour of their own" {
+    for (sql, found) in [
+        ("select o.total from orders o join public.customers as c on c.id = o.customer_id", "o orders o public customers c c o")
+        ("select * from orders, customers c, public.items where c.id = 1", "orders customers c public items c")
+        ("select orders.* from orders where total > 1", "orders orders")
+        ("insert into orders (id) values (1.5)", "orders")
+        ("insert into orders(id) select id from old_orders", "orders old_orders")
+        ("update orders set total = count(id) where note = 'from here'", "orders")
+        ("delete from orders where id = 1", "orders")
+        ("select x.n from (select 1 as n) x join lateral (select x.n) y on y.n = x.n", "x x x y y x")
+        ("with late as (select * from orders), more as (select 1) select late.id from late", "late orders more late late")
+        ("explain analyze select * from orders", "orders")
+        ("create table if not exists shop.orders (id int references customers (id) on update no action)", "shop orders customers")
+        ("create view totals as select sum(o.total) from orders o", "totals o orders o")
+        ("alter table orders add column note text", "orders")
+        ("drop table orders", "orders")
+        ("truncate table orders", "orders")
+        ("select * from \"Odd Name\" n where n.id = 1", "\"Odd Name\" n n")
+    ] { assert "$sql | ${tables_in(sql, .Postgres)}" == "$sql | $found" }
+}
+
+test "EDIT-22 a word that only looks like a table stays plain" {
+    for (sql, found) in [
+        ("select extract(year from at), trim(both from name), substring(name from 2) from orders", "orders")
+        ("select 1 where at is distinct from made_at and a is not distinct from b", "")
+        ("select total -- the one from\n, paid from orders", "orders")
+        ("select g.n from generate_series(1, 3) g", "g g")
+        ("select * from orders for update skip locked", "orders")
+        ("select data.kind, t.id from orders t", "t orders t")
+        ("select 'from a' as b", "")
+        ("grant select, update on orders to bob", "")
+        ("create trigger t after insert or update of total on orders execute function f()", "")
+        ("select * from", "")
+        ("from", "")
+        ("", "")
+    ] { assert "$sql | ${tables_in(sql, .Postgres)}" == "$sql | $found" }
+    assert tables_in("select o.id from `my shop`.`orders` o", .MySql) == "o `my shop` `orders` o"
+    assert tables_in("select o.id from [my shop].[Order Items] o", .SqlServer) == "o [my shop] [Order Items] o"
+    assert tables_in("select x from orders final array join parts where 1", .ClickHouse) == "orders"
+    assert table_words(.Postgres, "select * from ${std.text.repeat("a", LONGEST)}").len() == 0
 }

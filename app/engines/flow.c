@@ -488,6 +488,12 @@ static void document_cell(Buf *o, const Cell *c) {
     }
 }
 
+static bool is_json_null(const char *p, size_t n) {
+    while (n && isspace((unsigned char)*p)) { p++; n--; }
+    while (n && isspace((unsigned char)p[n - 1])) n--;
+    return n == 4 && !memcmp(p, "null", 4);
+}
+
 static void json_cell(Buf *o, const Cell *c, int kind, const char *type) {
     if (c->null) buf_say(o, "null");
     else if (kind == KIND_NESTED && c->len && json_list(o, c->data, c->len, type)) return;
@@ -546,7 +552,11 @@ static bool json_row(Flow *f, const Result *r) {
             // Another database would not know the ways of Convex, but what is a number, a list or a text stays one.
             for (size_t k = 0; k < c->len; k++) buf_add(&f->out, c->data[k] == '\n' || c->data[k] == '\r' ? " " : c->data + k, 1);
         } else if (c->is && !c->null) json_text(&f->out, c->data, c->len);
-        else json_cell(&f->out, &f->cells[i], f->kinds[i], f->types[i]);
+        else {
+            json_cell(&f->out, c, f->kinds[i], f->types[i]);
+            // On the way to another database a null that is JSON itself has a space behind it, and one that means no value has none.
+            if (cross && !c->null && f->kinds[i] == KIND_JSON && is_json_null(c->data, c->len)) buf_say(&f->out, " ");
+        }
     }
     if (first) buf_say(&f->out, "{");
     buf_say(&f->out, f->which == FORM_JSON ? "}" : "}\n");

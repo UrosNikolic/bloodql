@@ -6,7 +6,7 @@ Open Agents, choose yours and press Add it for me. You see the lines first, and 
 
 A new connection is closed to agents. You decide for each one whether they stay out, only read, or may change things after asking.
 
-When an agent wants to change something, you see the SQL and how many rows it touches, and it waits for your yes.
+When an agent wants to change something, you see the SQL and how many rows it touches, and it waits for your yes. The change then runs in a session of its own, so nothing the agent did before can lead it to another table.
 
 ## What to ask for
 
@@ -24,4 +24,6 @@ Agents can do what you can do in the window. Everything they did is listed under
 
 ## Hidden data
 
-What is hidden from the screen as personal is hidden from agents too.
+What is hidden from the screen as personal is hidden from agents too. BloodQL goes by the name of the column and by what the value looks like, so a query that takes a value apart can still show pieces of it. For data that nobody may see, give the agent a connection with a user of its own that cannot read those columns.
+
+The columns of a file you want imported can be read by an agent without asking, and its values can not.

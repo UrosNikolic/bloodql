@@ -1,0 +1,933 @@
+Emoji are drawn, and in their own colours.
+
+Fonts with pictures were left out, so an emoji showed as an empty box, and one that is joined from
+several signs as several boxes. Such a font is now asked for whatever is a picture, a second sheet
+beside the letters holds the pictures, and it takes no memory before the first one is needed.
+Signs that belong together always take one font. Drawing and measuring ask the same function which.
+
+--- a/pkg/ui/linux/shaders.wgsl.inc
++++ b/pkg/ui/linux/shaders.wgsl.inc
+@@ -77,6 +77,7 @@
+ @group(0) @binding(5) var<storage, read> images: array<ImageInst>;
+ @group(0) @binding(6) var atlas: texture_2d<f32>;
+ @group(0) @binding(7) var atlas_samp: sampler;
++@group(0) @binding(9) var pics: texture_2d<f32>;
+ @group(1) @binding(0) var image_tex: texture_2d<f32>;
+ @group(1) @binding(1) var image_samp: sampler;
+ 
+@@ -426,6 +427,8 @@
+     // How far right of and below the pixel grid the glyph sits, 0..1 pixels: zero for text at rest.
+     @location(5) @interpolate(flat) frac: vec2<f32>,
+     @location(6) @interpolate(flat) size: vec2<f32>,
++    // 1 when it brings its own colours, such as an emoji.
++    @location(7) @interpolate(flat) pic: u32,
+ }
+ 
+ // Corner vid of the two triangles (0,0) (1,0) (0,1) and (1,0) (1,1) (0,1) covering a unit square.
+@@ -449,7 +452,9 @@
+     out.cell = o * sz + o * grow;
+     out.pt = (px0 + out.cell) / max(u.scale, 1e-4);
+     out.pos = to_ndc(out.pt);
+-    out.uv = unpack2x16float(g.uv_pos) + o * uvs + o * grow * (uvs / max(sz, vec2<f32>(1.0)));
++    let at = unpack2x16float(g.uv_pos);
++    out.pic = select(0u, 1u, at.x < 0.0);
++    out.uv = abs(at) + o * uvs + o * grow * (uvs / max(sz, vec2<f32>(1.0)));
+     out.color = f16x4(g.color);
+     out.clip_ix = g.clip_ix;
+     out.frac = frac;
+@@ -502,6 +507,18 @@
+             coverage_scale = coverage_scale * clamp(edge * (64.0 / f32(feather)), 0.0, 1.0);
+         }
+     }
++    if (in.pic == 1u) {
++        // A picture in motion sits between pixels like a letter does, so it is mixed the same way.
++        let sheet = vec2<f32>(1024.0, 2048.0);
++        let px = vec2<i32>(floor(in.uv * sheet));
++        let here = step(in.cell, in.size);
++        let back = step(vec2<f32>(1.0), in.cell);
++        let c00 = textureLoad(pics, px, 0) * here.x * here.y;
++        let c10 = textureLoad(pics, px - vec2<i32>(1, 0), 0) * back.x * here.y;
++        let c01 = textureLoad(pics, px - vec2<i32>(0, 1), 0) * here.x * back.y;
++        let c11 = textureLoad(pics, px - vec2<i32>(1, 1), 0) * back.x * back.y;
++        return mix(mix(c00, c10, in.frac.x), mix(c01, c11, in.frac.x), in.frac.y) * in.color.a * coverage_scale;
++    }
+     // The atlas starts low and grows downwards, and uv is made for its full height.
+     let uv = in.uv * vec2<f32>(1.0, 2048.0 / f32(textureDimensions(atlas).y));
+     var cov = textureSampleLevel(atlas, atlas_samp, uv, 0.0).r;
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -24,6 +24,8 @@
+ #include FT_TRUETYPE_TABLES_H
+ #include <hb.h>
+ #include <hb-ft.h>
++#include <hb-ot.h>
++#include "text_pick_linux.h"
+ 
+ #define FONT_CACHE   96u
+ // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
+@@ -52,6 +54,8 @@
+     float      descent_px;
+     float      line_px;
+     float      cap_px;
++    // A font of pictures has them in one size, and this makes that the size asked for. 0 is letters.
++    float      zoom;
+     uint64_t   last_use;
+     bool       used;
+ } SizedFont;
+@@ -61,6 +65,8 @@
+     uint16_t x, y, w, h;
+     int16_t  bx, by;
+     bool     used;
++    // In the sheet of pictures instead of the atlas.
++    bool     pic;
+ } GlyphEntry;
+ 
+ // One shaped glyph: its id in its face (see slot), its advance and offsets in pixels.
+@@ -84,6 +90,10 @@
+     uint8_t     *atlas;
+     uint32_t     shelf_x, shelf_y, shelf_h;
+     uint32_t     dirty_y0, dirty_y1;
++    // Glyphs that bring their own colours, such as emoji, linear and premultiplied. Made for the first one.
++    uint8_t     *pics;
++    uint32_t     pic_x, pic_y, pic_h;
++    uint32_t     pic_y0, pic_y1;
+     // Set when a glyph did not fit: the next frame starts the atlas over before it shapes.
+     bool         atlas_full;
+     hb_buffer_t *buf;
+@@ -92,67 +102,171 @@
+     Shaped       shaped[SHAPE_CAP];
+ };
+ 
+-typedef struct { char path[PATH_CAP]; int index; FcCharSet *has; } ExtraFace;
++typedef struct { char path[PATH_CAP]; int index; FcCharSet *has; bool pics; } ExtraFace;
+ static pthread_mutex_t g_extra_mu = PTHREAD_MUTEX_INITIALIZER;
+ static ExtraFace       g_extra[UI_EXTRA_FACES];
+ static uint32_t        g_extra_count;
+ // What was answered before, by letter. Asking Fontconfig takes milliseconds.
+ static struct { uint32_t cp; uint8_t face; bool used; } g_extra_seen[1024];
+ 
+-uint32_t ui_linux_extra_face(uint32_t cp, const char **path, int *index) {
+-    if (cp < 0x80u) return 0;
+-    pthread_mutex_lock(&g_extra_mu);
+-    uint32_t at = (cp ^ (cp >> 10)) & 1023u, got = 0;
+-    if (g_extra_seen[at].used && g_extra_seen[at].cp == cp) {
+-        got = g_extra_seen[at].face;
+-    } else {
+-        for (uint32_t i = 0; i < g_extra_count && !got; i++) if (FcCharSetHasChar(g_extra[i].has, cp)) got = i + 1u;
+-        FcCharSet *want = got || g_extra_count == UI_EXTRA_FACES ? NULL : FcCharSetCreate();
+-        FcPattern *pat = want ? FcPatternCreate() : NULL;
+-        if (pat) {
+-            FcCharSetAddChar(want, cp);
+-            FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)"sans-serif");
+-            FcPatternAddCharSet(pat, FC_CHARSET, want);
+-            FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
+-            // Pictures in colour cannot be drawn here, so a font with outlines goes first.
++// Whether FreeType can draw 'cp' of this file in colour. It cannot for every kind of colour font.
++static bool draws_in_colour(const char *path, int index, uint32_t cp) {
++    FT_Library lib = NULL;
++    FT_Face face = NULL;
++    bool ok = false;
++    if (FT_Init_FreeType(&lib) != 0) return false;
++    if (FT_New_Face(lib, path, index, &face) == 0) {
++        FT_Error err = face->num_fixed_sizes > 0 ? FT_Select_Size(face, 0) : FT_Set_Pixel_Sizes(face, 0, 32);
++        if (!err) err = FT_Load_Glyph(face, FT_Get_Char_Index(face, cp), FT_LOAD_COLOR);
++        if (!err && face->glyph->format != FT_GLYPH_FORMAT_BITMAP) err = FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL);
++        ok = !err && face->glyph->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA && face->glyph->bitmap.width > 0;
++        FT_Done_Face(face);
++    }
++    FT_Done_FreeType(lib);
++    return ok;
++}
++
++// The best font of this computer for 'cp' becomes the next extra face. Answers its number, or 0.
++static uint32_t find_extra_face(uint32_t cp, bool pics) {
++    if (g_extra_count == UI_EXTRA_FACES) return 0;
++    FcCharSet *want = FcCharSetCreate();
++    FcPattern *pat = want ? FcPatternCreate() : NULL;
++    uint32_t got = 0;
++    if (pat) {
++        FcCharSetAddChar(want, cp);
++        FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)(pics ? "emoji" : "sans-serif"));
++        FcPatternAddCharSet(pat, FC_CHARSET, want);
++        FcPatternAddInteger(pat, FC_WEIGHT, FC_WEIGHT_REGULAR);
++        FcPatternAddBool(pat, FC_COLOR, pics ? FcTrue : FcFalse);
++        if (!pics) {
+             FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+             FcPatternAddBool(pat, FC_OUTLINE, FcTrue);
+-            FcPatternAddBool(pat, FC_COLOR, FcFalse);
+-            FcConfigSubstitute(NULL, pat, FcMatchPattern);
+-            FcDefaultSubstitute(pat);
+-            FcResult res = FcResultNoMatch;
+-            FcPattern *m = FcFontMatch(NULL, pat, &res);
+-            FcCharSet *has = NULL;
+-            FcChar8 *file = NULL;
+-            FcBool colour = FcFalse;
+-            if (m && FcPatternGetCharSet(m, FC_CHARSET, 0, &has) == FcResultMatch && FcCharSetHasChar(has, cp) &&
+-                FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && strlen((const char *)file) < PATH_CAP) {
+-                FcPatternGetBool(m, FC_COLOR, 0, &colour);
+-                ExtraFace *e = &g_extra[g_extra_count];
+-                e->index = 0;
+-                FcPatternGetInteger(m, FC_INDEX, 0, &e->index);
+-                if (!colour) {
+-                    strcpy(e->path, (const char *)file);
+-                    e->has = FcCharSetCopy(has);
+-                    got = ++g_extra_count;
+-                }
++        }
++        FcConfigSubstitute(NULL, pat, FcMatchPattern);
++        FcDefaultSubstitute(pat);
++        FcResult res = FcResultNoMatch;
++        FcPattern *m = FcFontMatch(NULL, pat, &res);
++        FcCharSet *has = NULL;
++        FcChar8 *file = NULL;
++        FcBool colour = FcFalse;
++        if (m && FcPatternGetCharSet(m, FC_CHARSET, 0, &has) == FcResultMatch && FcCharSetHasChar(has, cp) &&
++            FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch && strlen((const char *)file) < PATH_CAP) {
++            FcPatternGetBool(m, FC_COLOR, 0, &colour);
++            ExtraFace *e = &g_extra[g_extra_count];
++            e->index = 0;
++            FcPatternGetInteger(m, FC_INDEX, 0, &e->index);
++            if (pics ? draws_in_colour((const char *)file, e->index, cp) : !colour) {
++                strcpy(e->path, (const char *)file);
++                e->has = FcCharSetCopy(has);
++                e->pics = pics;
++                got = ++g_extra_count;
+             }
+-            if (m) FcPatternDestroy(m);
+-            FcPatternDestroy(pat);
+         }
+-        if (want) FcCharSetDestroy(want);
+-        g_extra_seen[at].cp = cp;
++        if (m) FcPatternDestroy(m);
++        FcPatternDestroy(pat);
++    }
++    if (want) FcCharSetDestroy(want);
++    return got;
++}
++
++// Which extra font has 'cp', from 1, or 0 when none on this computer does. Safe from any thread.
++static uint32_t extra_face(uint32_t cp, bool pics) {
++    if (cp < 0x80u && !pics) return 0;
++    pthread_mutex_lock(&g_extra_mu);
++    uint32_t key = cp | (pics ? 1u << 31 : 0u);
++    uint32_t at = (cp ^ (cp >> 10)) & 1023u, got = 0;
++    if (g_extra_seen[at].used && g_extra_seen[at].cp == key) {
++        got = g_extra_seen[at].face;
++    } else {
++        for (uint32_t i = 0; i < g_extra_count && !got; i++) if (g_extra[i].pics == pics && FcCharSetHasChar(g_extra[i].has, cp)) got = i + 1u;
++        if (!got) got = find_extra_face(cp, pics);
++        g_extra_seen[at].cp = key;
+         g_extra_seen[at].face = (uint8_t)got;
+         g_extra_seen[at].used = true;
+     }
+-    if (got) {
+-        *path = g_extra[got - 1u].path;
+-        *index = g_extra[got - 1u].index;
+-    }
+     pthread_mutex_unlock(&g_extra_mu);
+     return got;
+ }
+ 
++bool ui_linux_extra_file(uint32_t extra, const char **path, int *index) {
++    if (extra == 0u || extra > UI_EXTRA_FACES) return false;
++    // A filled one never changes again, so it can be read without the lock.
++    *path = g_extra[extra - 1u].path;
++    *index = g_extra[extra - 1u].index;
++    return true;
++}
++
++// Letters that change the one before them, or join two, and have no shape of their own.
++static bool joins(uint32_t cp) {
++    return (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0x200Bu && cp <= 0x200Fu) || cp == 0x2060u || cp == 0xFEFFu;
++}
++
++// Signs that are pictures unless the text says otherwise, as Unicode lists them.
++static bool is_picture(uint32_t cp) {
++    static const uint16_t some[][2] = {
++        { 0x231A, 0x231B }, { 0x23E9, 0x23EC }, { 0x23F0, 0x23F0 }, { 0x23F3, 0x23F3 }, { 0x25FD, 0x25FE }, { 0x2614, 0x2615 },
++        { 0x2648, 0x2653 }, { 0x267F, 0x267F }, { 0x2693, 0x2693 }, { 0x26A1, 0x26A1 }, { 0x26AA, 0x26AB }, { 0x26BD, 0x26BE },
++        { 0x26C4, 0x26C5 }, { 0x26CE, 0x26CE }, { 0x26D4, 0x26D4 }, { 0x26EA, 0x26EA }, { 0x26F2, 0x26F3 }, { 0x26F5, 0x26F5 },
++        { 0x26FA, 0x26FA }, { 0x26FD, 0x26FD }, { 0x2705, 0x2705 }, { 0x270A, 0x270B }, { 0x2728, 0x2728 }, { 0x274C, 0x274C },
++        { 0x274E, 0x274E }, { 0x2753, 0x2755 }, { 0x2757, 0x2757 }, { 0x2795, 0x2797 }, { 0x27B0, 0x27B0 }, { 0x27BF, 0x27BF },
++        { 0x2B1B, 0x2B1C }, { 0x2B50, 0x2B50 }, { 0x2B55, 0x2B55 },
++    };
++    if (cp >= 0x1F000u) return cp <= 0x1FAFFu;
++    if (cp < 0x231Au) return false;
++    for (size_t i = 0; i < sizeof(some) / sizeof(some[0]); i++) if (cp >= some[i][0] && cp <= some[i][1]) return true;
++    return false;
++}
++
++uint32_t ui_linux_slot_for(void *own, void *fallback, const uint8_t *s, uint32_t len, uint32_t lo, uint32_t hi) {
++    uint32_t first = 0u, lacks = 0u;
++    bool pics = false, letters = false;
++    for (uint32_t at = lo; at < hi; at++) {
++        if (at > lo && (s[at] & 0xC0u) == 0x80u) continue;
++        uint32_t cp = ui_utf8_scalar_at(s, len, at);
++        if (cp == 0xFE0Fu) pics = true;
++        if (cp == 0xFE0Eu) letters = true;
++        if (joins(cp)) continue;
++        if (!first) { first = cp; pics = pics || is_picture(cp); }
++        if (!lacks && own && !FT_Get_Char_Index((FT_Face)own, cp)) lacks = cp;
++    }
++    if (pics && !letters && first) {
++        uint32_t extra = extra_face(first, true);
++        if (extra) return UI_FACE_SLOTS + extra;
++    }
++    if (!lacks) return 0u;
++    if (fallback && FT_Get_Char_Index((FT_Face)fallback, lacks)) return UI_FACE_SLOTS;
++    uint32_t extra = extra_face(lacks, false);
++    return extra ? UI_FACE_SLOTS + extra : 0u;
++}
++
++hb_font_t *ui_linux_picture_font(void *ft_face, uint32_t px_q4, float *zoom) {
++    FT_Face face = (FT_Face)ft_face;
++    *zoom = 1.0f;
++    if (face->num_fixed_sizes > 0) {
++        // The smallest that is large enough, since making one smaller looks better than larger.
++        int best = 0;
++        for (int i = 1; i < face->num_fixed_sizes; i++) {
++            FT_Pos have = face->available_sizes[best].y_ppem, next = face->available_sizes[i].y_ppem, want = (FT_Pos)(px_q4 * 16u);
++            if (have < want ? next > have : next >= want && next < have) best = i;
++        }
++        if (FT_Select_Size(face, best) != 0 || face->available_sizes[best].y_ppem <= 0) return NULL;
++        *zoom = (float)px_q4 * 16.0f / (float)face->available_sizes[best].y_ppem;
++    } else if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
++        return NULL;
++    }
++    // HarfBuzz reads the font itself here, since FreeType only knows the widths of its one size.
++    hb_face_t *hf = hb_ft_face_create_referenced(face);
++    hb_font_t *hb = hb_font_create(hf);
++    hb_face_destroy(hf);
++    hb_font_set_scale(hb, (int)(px_q4 * 16u), (int)(px_q4 * 16u));
++    hb_ot_font_set_funcs(hb);
++    return hb;
++}
++
++bool ui_linux_extra_is_pictures(uint32_t extra) {
++    return extra != 0u && extra <= UI_EXTRA_FACES && g_extra[extra - 1u].pics;
++}
++
+ static float srgb_to_lin(uint8_t c) {
+     float s = (float)c / 255.0f;
+     return s <= 0.04045f ? s / 12.92f : powf((s + 0.055f) / 1.055f, 2.4f);
+@@ -210,6 +324,9 @@
+     memset(t->atlas, 0, (size_t)used * UI_ATLAS_DIM);
+     t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
+     t->dirty_y0 = used ? 0 : UI_ATLAS_DIM; t->dirty_y1 = used;
++    // A picture fills its whole place, so what was there before needs no clearing.
++    t->pic_x = 1; t->pic_y = 1; t->pic_h = 0;
++    t->pic_y0 = UI_PICS_ROWS; t->pic_y1 = 0;
+     t->atlas_full = false;
+ }
+ 
+@@ -271,6 +388,7 @@
+     if (t->part) hb_buffer_destroy(t->part);
+     if (t->ft) FT_Done_FreeType(t->ft);
+     free(t->atlas);
++    free(t->pics);
+     free(t);
+ }
+ 
+@@ -362,11 +480,13 @@
+     if (f->used) drop_font(f);
+     FT_Face face = NULL;
+     if (FT_New_Face(t->ft, ff->path, ff->index, &face) != 0) return NULL;
+-    if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
+-        FT_Done_Face(face);
+-        return NULL;
++    float zoom = 0.0f;
++    hb_font_t *hb = NULL;
++    if (slot > FALLBACK_SLOT && ui_linux_extra_is_pictures(slot - FALLBACK_SLOT)) {
++        hb = ui_linux_picture_font(face, px_q4, &zoom);
++    } else if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) == 0) {
++        hb = hb_ft_font_create_referenced(face);
+     }
+-    hb_font_t *hb = hb_ft_font_create_referenced(face);
+     if (!hb) {
+         FT_Done_Face(face);
+         return NULL;
+@@ -393,11 +513,63 @@
+         }
+     }
+     f->cap_px = cap_px > 0.0f ? cap_px : 0.0f;
++    f->zoom = zoom;
+     f->last_use = ++t->clock;
+     f->used = true;
+     return f;
+ }
+ 
++// Puts the picture FreeType just loaded into the sheet of pictures, in the size it is drawn in. Each
++// pixel is the average of all it covers. False when the sheet is full.
++static bool place_picture(UiText *t, const FT_Bitmap *bm, float zoom, int left, int top, GlyphEntry *e) {
++    uint32_t w = (uint32_t)fmaxf(1.0f, roundf((float)bm->width * zoom)), h = (uint32_t)fmaxf(1.0f, roundf((float)bm->rows * zoom));
++    if (w > GLYPH_MAX_PX || h > GLYPH_MAX_PX) return true;
++    if (!t->pics) t->pics = calloc((size_t)UI_PICS_WIDTH * UI_PICS_ROWS, 4);
++    if (!t->pics) return true;
++    if (t->pic_x + w + 1u >= UI_PICS_WIDTH) {
++        t->pic_x = 1u;
++        t->pic_y += t->pic_h + 1u;
++        t->pic_h = 0u;
++    }
++    if (t->pic_y + h + 1u >= UI_PICS_ROWS) return false;
++    size_t stride = bm->pitch >= 0 ? (size_t)bm->pitch : (size_t)(-(ptrdiff_t)bm->pitch);
++    float sx = (float)bm->width / (float)w, sy = (float)bm->rows / (float)h;
++    for (uint32_t y = 0; y < h; y++) {
++        float y0 = (float)y * sy, y1 = fminf(y0 + sy, (float)bm->rows);
++        uint8_t *out = t->pics + ((size_t)(t->pic_y + y) * UI_PICS_WIDTH + t->pic_x) * 4u;
++        for (uint32_t x = 0; x < w; x++) {
++            float x0 = (float)x * sx, x1 = fminf(x0 + sx, (float)bm->width);
++            float sum[4] = { 0 }, all = 0.0f;
++            for (uint32_t v = (uint32_t)y0; v < bm->rows && (float)v < y1; v++) {
++                const uint8_t *row = bm->buffer + (size_t)(bm->pitch >= 0 ? v : bm->rows - 1u - v) * stride;
++                float part = fminf((float)v + 1.0f, y1) - fmaxf((float)v, y0);
++                for (uint32_t u = (uint32_t)x0; u < bm->width && (float)u < x1; u++) {
++                    float share = part * (fminf((float)u + 1.0f, x1) - fmaxf((float)u, x0));
++                    const uint8_t *px = row + (size_t)u * 4u;
++                    all += share;
++                    if (px[3] == 0) continue;
++                    float a = (float)px[3] / 255.0f;
++                    for (int c = 0; c < 3; c++) sum[c] += share * a * srgb_to_lin((uint8_t)fminf(255.0f, (float)px[2 - c] / a + 0.5f));
++                    sum[3] += share * a;
++                }
++            }
++            for (int c = 0; c < 4; c++) {
++                float l = all > 0.0f ? sum[c] / all : 0.0f;
++                // The GPU turns the colours back into light when it reads them. Opacity stays as it is.
++                if (c < 3) l = l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1.0f / 2.4f) - 0.055f;
++                out[x * 4u + (uint32_t)c] = (uint8_t)(fminf(fmaxf(l, 0.0f), 1.0f) * 255.0f + 0.5f);
++            }
++        }
++    }
++    e->x = (uint16_t)t->pic_x; e->y = (uint16_t)t->pic_y; e->w = (uint16_t)w; e->h = (uint16_t)h;
++    e->bx = (int16_t)roundf((float)left * zoom); e->by = (int16_t)roundf((float)top * zoom);
++    if (t->pic_y < t->pic_y0) t->pic_y0 = t->pic_y;
++    if (t->pic_y + h > t->pic_y1) t->pic_y1 = t->pic_y + h;
++    t->pic_x += w + 1u;
++    if (h > t->pic_h) t->pic_h = h;
++    return true;
++}
++
+ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t subbin) {
+     // slot and size 25 bits | glyph 24 | subpixel bin 2.
+     uint64_t key = ((uint64_t)f->key << 26) | ((uint64_t)(gid & 0xFFFFFFu) << 2) | (uint64_t)(subbin & 3u);
+@@ -412,6 +584,20 @@
+     if (ix == GLYPH_CAP) { t->atlas_full = true; return NULL; }
+     GlyphEntry *e = &t->glyphs[ix];
+ 
++    if (f->zoom > 0.0f) {
++        GlyphEntry pic = { .key = key, .used = true, .pic = true };
++        FT_GlyphSlot g = f->ft->glyph;
++        FT_Error no = FT_Load_Glyph(f->ft, gid, FT_LOAD_COLOR);
++        if (!no && g->format != FT_GLYPH_FORMAT_BITMAP) no = FT_Render_Glyph(g, FT_RENDER_MODE_NORMAL);
++        if (!no && g->bitmap.pixel_mode == FT_PIXEL_MODE_BGRA && g->bitmap.buffer && g->bitmap.width > 0 && g->bitmap.rows > 0 &&
++            !place_picture(t, &g->bitmap, f->zoom, g->bitmap_left, g->bitmap_top, &pic)) {
++            t->atlas_full = true;
++            return NULL;
++        }
++        *e = pic;
++        return e;
++    }
++
+     FT_Vector delta = { (FT_Pos)(subbin * 16u), 0 };
+     FT_Set_Transform(f->ft, NULL, &delta);
+     FT_Error err = FT_Load_Glyph(f->ft, gid, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT);
+@@ -456,14 +642,21 @@
+     return e;
+ }
+ 
+-// The slot of a font that has the letter at 'at', or 0 when none does.
+-static uint16_t slot_for(SizedFont *fb, const uint8_t *s, uint32_t len, uint32_t at) {
+-    uint32_t cp = ui_utf8_scalar_at(s, len, at);
+-    if (fb && FT_Get_Char_Index(fb->ft, cp)) return (uint16_t)FALLBACK_SLOT;
+-    const char *path = NULL;
+-    int index = 0;
+-    uint32_t extra = ui_linux_extra_face(cp, &path, &index);
+-    return extra ? (uint16_t)(FALLBACK_SLOT + extra) : 0u;
++uint32_t ui_linux_cluster(const hb_glyph_info_t *info, uint32_t count, uint32_t i, bool back, uint32_t len, uint32_t *lo, uint32_t *hi) {
++    uint32_t j = i + 1u;
++    while (j < count && info[j].cluster == info[i].cluster) j++;
++    *lo = info[i].cluster;
++    *hi = back ? (i > 0u ? info[i - 1u].cluster : len) : (j < count ? info[j].cluster : len);
++    if (*hi <= *lo) *hi = len;
++    return j;
++}
++
++uint32_t ui_linux_cluster_slot(const hb_glyph_info_t *info, uint32_t i, uint32_t j, void *own, void *fallback, const uint8_t *s, uint32_t len, uint32_t lo, uint32_t hi) {
++    // Nearly every letter ends here. Only what the font lacks, or what may be a picture, is looked at.
++    bool look = hi - lo > 1u && s[lo] >= 0xE2u;
++    for (uint32_t k = i; k < j && !look; k++) look = info[k].codepoint == 0u;
++    for (uint32_t at = lo; at + 2u < hi && !look; at++) look = s[at] == 0xEFu && s[at + 1u] == 0xB8u;
++    return look ? ui_linux_slot_for(own, fallback, s, len, lo, hi) : 0u;
+ }
+ 
+ // Shapes 'len' bytes into t->shaped. Neighbours that 'f' lacks are shaped together in a font that
+@@ -483,24 +676,29 @@
+     uint32_t n = 0;
+     float w = 0.0f;
+     for (uint32_t i = 0; i < count && n < SHAPE_CAP;) {
+-        uint16_t slot = info[i].codepoint == 0u ? slot_for(fb, s, len, info[i].cluster) : 0u;
++        // Letters that belong together, such as the parts of one emoji, take one font.
++        uint32_t lo, hi, j = ui_linux_cluster(info, count, i, back, len, &lo, &hi);
++        uint16_t slot = (uint16_t)ui_linux_cluster_slot(info, i, j, f->ft, fb ? fb->ft : NULL, s, len, lo, hi);
+         SizedFont *other = slot == 0u ? NULL : (slot == FALLBACK_SLOT ? fb : get_font(t, slot, size_milli));
+         if (!other) {
+-            Shaped g = {
+-                .gid = info[i].codepoint, .cluster = info[i].cluster,
+-                .adv = (float)pos[i].x_advance / 64.0f,
+-                .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
+-            };
+-            t->shaped[n++] = g;
+-            w += g.adv;
+-            i++;
++            for (; i < j && n < SHAPE_CAP; i++) {
++                Shaped g = {
++                    .gid = info[i].codepoint, .cluster = info[i].cluster,
++                    .adv = (float)pos[i].x_advance / 64.0f,
++                    .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
++                };
++                t->shaped[n++] = g;
++                w += g.adv;
++            }
++            i = j;
+             continue;
+         }
+-        uint32_t j = i + 1u;
+-        while (j < count && info[j].codepoint == 0u && slot_for(fb, s, len, info[j].cluster) == slot) j++;
+-        uint32_t lo = back ? info[j - 1u].cluster : info[i].cluster;
+-        uint32_t hi = back ? (i > 0u ? info[i - 1u].cluster : len) : (j < count ? info[j].cluster : len);
+-        if (hi <= lo) hi = len;
++        while (j < count) {
++            uint32_t l2, h2, k = ui_linux_cluster(info, count, j, back, len, &l2, &h2);
++            if (ui_linux_cluster_slot(info, j, k, f->ft, fb ? fb->ft : NULL, s, len, l2, h2) != slot) break;
++            if (back) lo = l2; else hi = h2;
++            j = k;
++        }
+         hb_buffer_clear_contents(t->part);
+         hb_buffer_add_utf8(t->part, (const char *)s + lo, (int)(hi - lo), 0, (int)(hi - lo));
+         hb_buffer_guess_segment_properties(t->part);
+@@ -537,11 +735,12 @@
+ 
+ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
+     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
+-    float fl = floorf(gx);
+-    uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
++    // A picture has no quarter-pixel copies. It goes to the nearest whole pixel.
++    float fl = f->zoom > 0.0f ? roundf(gx) : floorf(gx);
++    uint32_t subbin = f->zoom > 0.0f ? 0u : (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
+     const GlyphEntry *e = raster(t, f, gid, subbin);
+     if (!e || e->w == 0 || e->h == 0) return;
+-    float inv = 1.0f / (float)UI_ATLAS_DIM;
++    float inv = 1.0f / (float)(e->pic ? UI_PICS_WIDTH : UI_ATLAS_DIM), down = 1.0f / (float)(e->pic ? UI_PICS_ROWS : UI_ATLAS_DIM);
+     GlyphInst *g = &em->out[em->n++];
+     // At rest a glyph is the raster of its quarter-pixel bin on a whole pixel, and its baseline is
+     // on a whole pixel. A run in motion is that same raster moved by its shift, between pixels
+@@ -556,8 +755,10 @@
+     }
+     g->color = em->color;
+     g->size = (blood_f16x2){ (_Float16)e->w, (_Float16)e->h };
+-    g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
+-    g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
++    // A place left of zero tells the shader that it is in the sheet of pictures.
++    float u = (float)e->x * inv;
++    g->uv_pos = (blood_f16x2){ (_Float16)(e->pic ? -u : u), (_Float16)((float)e->y * down) };
++    g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * down) };
+     g->clip_ix = em->clip_ix;
+ }
+ 
+@@ -768,6 +969,15 @@
+     return t ? t->atlas : NULL;
+ }
+ 
++const uint8_t *ui_text_take_pics(UiText *t, uint32_t *y0, uint32_t *y1) {
++    if (!t || !t->pics || t->pic_y1 <= t->pic_y0) return NULL;
++    *y0 = t->pic_y0;
++    *y1 = t->pic_y1;
++    t->pic_y0 = UI_PICS_ROWS;
++    t->pic_y1 = 0;
++    return t->pics;
++}
++
+ // Matches ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood for finite sizes; invalid/non-finite sizes return 0.
+ static uint16_t ft_size_milli(float size_pt) {
+     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
+@@ -872,6 +1082,12 @@
+     errno = ENOSYS;
+     return NULL;
+ }
++
++const uint8_t *ui_text_take_pics(UiText *t, uint32_t *y0, uint32_t *y1) {
++    (void)t; (void)y0; (void)y1;
++    errno = ENOSYS;
++    return NULL;
++}
+ 
+ bool ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]) {
+     (void)t; (void)size_pt; (void)face; (void)out;
+--- /dev/null
++++ b/pkg/ui/linux/text_pick_linux.h
+@@ -0,0 +1,14 @@
++// Which font each group of letters takes, shared by drawing (text_linux.c) and measuring (wgpu_linux.c).
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <hb.h>
++
++// The glyphs [i, answer) of one cluster, and through lo and hi the bytes it is made from.
++uint32_t ui_linux_cluster(const hb_glyph_info_t *info, uint32_t count, uint32_t i, bool back, uint32_t len, uint32_t *lo, uint32_t *hi);
++// The slot, as ui_linux_slot_for answers it, for the cluster with the glyphs [i, j) and the bytes [lo, hi).
++uint32_t ui_linux_cluster_slot(const hb_glyph_info_t *info, uint32_t i, uint32_t j, void *own, void *fallback, const uint8_t *s, uint32_t len, uint32_t lo, uint32_t hi);
++// A HarfBuzz font of this many quarter pixels for a font of pictures, which often has one size only.
++// zoom makes that size the one asked for.
++hb_font_t *ui_linux_picture_font(void *ft_face, uint32_t px_q4, float *zoom);
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -118,8 +118,13 @@
+ #define UI_FACE_SLOTS   256u
+ // Fonts found for letters that neither a run's own face nor the fallback face has.
+ #define UI_EXTRA_FACES  15u
+-// Which extra font has 'cp', from 1, or 0 when no font on this computer does. Safe from any thread.
+-uint32_t ui_linux_extra_face(uint32_t cp, const char **path, int *index);
++// The file of an extra font, counted from 1. Safe from any thread.
++bool ui_linux_extra_file(uint32_t extra, const char **path, int *index);
++// Whether an extra font draws pictures in colour, such as emoji, instead of letters.
++bool ui_linux_extra_is_pictures(uint32_t extra);
++// The font for the letters s[lo, hi) that belong together: 0 the run's own, UI_FACE_SLOTS the
++// fallback, and above that an extra one. Drawing and measuring both ask here, so they agree.
++uint32_t ui_linux_slot_for(void *own, void *fallback, const uint8_t *s, uint32_t len, uint32_t lo, uint32_t hi);
+ // TextRun.align: bits 0..1 horizontal align (0..2), bit 2 trim cap, bit 3 banded (clip lane 1
+ // holds draw band), bits 4..5 backdrop polarity, bit 6 clip-indexed, bit 7 overlay.
+ #ifndef UI_RUN_ON_LIGHT
+@@ -132,6 +137,9 @@
+ // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
+ #define UI_FLAG_OVERLAY 4u
+ #define UI_ATLAS_DIM    2048u
++// The sheet of pictures, four bytes a pixel. Only the rows in use take memory.
++#define UI_PICS_WIDTH   1024u
++#define UI_PICS_ROWS    2048u
+ #define UI_NO_CLIP      0xFFFFFFFFu
+ 
+ // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
+@@ -186,6 +194,8 @@
+ // The atlas rows written since the last call, [*y0, *y1); false when there are none.
+ bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
+ const uint8_t *ui_text_atlas(const UiText *t);
++// The sheet of pictures and its rows written since the last call, or NULL when there are none.
++const uint8_t *ui_text_take_pics(UiText *t, uint32_t *y0, uint32_t *y1);
+ float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
+ // out[0..4] = ascent, descent (positive), leading, cap height in points.
+ bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -42,6 +42,7 @@
+ #include "../ui_clips.h"
+ 
+ #define ATLAS_FIRST_ROWS 512u
++#define PICS_FIRST_ROWS 128u
+ #define MAX_QUADS       4096u
+ #define MAX_TRIS        4096u
+ #define MAX_STROKES     4096u
+@@ -65,6 +66,8 @@
+ static void ui_measure_warm(const UiText *t);
+ #endif
+ 
++typedef struct { WGPUTexture tex; WGPUTextureView view; } Sheet;
++
+ struct UiGpu {
+     // Fonts are looked up beside the graphics setup, because neither needs the other.
+     pthread_t           font_thread;
+@@ -95,9 +98,9 @@
+     TriInst            *tris;
+     WGPUBuffer          stroke_buf;
+     WGPUBuffer          image_buf;
+-    WGPUTexture         atlas_tex;
+-    WGPUTextureView     atlas_view;
+-    uint32_t            atlas_h; // Rows of the atlas the GPU holds. It doubles when letters need more.
++    // The rows the GPU holds of each. They double when more are needed.
++    Sheet               atlas, pics;
++    uint32_t            atlas_h, pics_h;
+     WGPUSampler         nearest;
+     WGPUSampler         linear;
+     WGPUBindGroup       frame_bg;
+@@ -363,8 +366,8 @@
+     g->shader = wgpuDeviceCreateShaderModule(g->device, &smd);
+     if (!g->shader) return false;
+ 
+-    // Group 0, every pipeline: uniforms, the six instance and clip buffers, the glyph atlas.
+-    WGPUBindGroupLayoutEntry fe[9];
++    // Group 0, every pipeline: uniforms, the six instance and clip buffers, the glyph atlas and the sheet of pictures.
++    WGPUBindGroupLayoutEntry fe[10];
+     memset(fe, 0, sizeof(fe));
+     for (uint32_t b = 0; b < 6; b++) {
+         fe[b].binding = b;
+@@ -376,7 +379,8 @@
+     fe[7].binding = 7; fe[7].visibility = WGPUShaderStage_Fragment; fe[7].sampler.type = WGPUSamplerBindingType_Filtering;
+     WGPUBindGroupLayoutDescriptor fd = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+     fe[8] = fe[1]; fe[8].binding = 8;
+-    fd.entryCount = 9; fd.entries = fe;
++    fe[9] = fe[6]; fe[9].binding = 9;
++    fd.entryCount = 10; fd.entries = fe;
+     g->frame_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &fd);
+ 
+     // Group 1, images only: the image's texture and a linear sampler.
+@@ -406,17 +410,29 @@
+     return g->tri_pso && g->quad_pso && g->glyph_pso && g->stroke_pso;
+ }
+ 
+-// A glyph atlas of this many rows, and the bind group that shows it to every pipeline. The one
+-// before stays alive for as long as a submitted frame still reads it. When there is no memory for
+-// it, everything stays as it was.
+-static bool make_atlas(UiGpu *g, uint32_t rows) {
+-    WGPUTextureDescriptor ad = WGPU_TEXTURE_DESCRIPTOR_INIT;
+-    ad.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+-    ad.size = (WGPUExtent3D){ UI_ATLAS_DIM, rows, 1 };
+-    ad.format = WGPUTextureFormat_R8Unorm;
+-    WGPUTexture tex = wgpuDeviceCreateTexture(g->device, &ad);
+-    WGPUTextureView view = tex ? wgpuTextureCreateView(tex, NULL) : NULL;
+-    WGPUBindGroupEntry be[9];
++static Sheet make_sheet(UiGpu *g, WGPUTextureFormat format, uint32_t width, uint32_t rows) {
++    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
++    td.size = (WGPUExtent3D){ width, rows, 1 };
++    td.format = format;
++    Sheet s = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
++    s.view = s.tex ? wgpuTextureCreateView(s.tex, NULL) : NULL;
++    return s;
++}
++
++static void drop_sheet(Sheet s) {
++    if (s.view) wgpuTextureViewRelease(s.view);
++    if (s.tex) wgpuTextureRelease(s.tex);
++}
++
++// The atlas and the sheet of pictures with this many rows, and the bind group that shows both to
++// every pipeline. One that keeps its rows is kept. An old one stays alive for as long as a submitted
++// frame still reads it. When there is no memory for a new one, everything stays as it was.
++static bool make_sheets(UiGpu *g, uint32_t rows, uint32_t pic_rows) {
++    bool new_atlas = rows != g->atlas_h, new_pics = pic_rows != g->pics_h;
++    Sheet atlas = new_atlas ? make_sheet(g, WGPUTextureFormat_R8Unorm, UI_ATLAS_DIM, rows) : g->atlas;
++    Sheet pics = new_pics ? make_sheet(g, WGPUTextureFormat_RGBA8UnormSrgb, pic_rows > 1u ? UI_PICS_WIDTH : 1u, pic_rows) : g->pics;
++    WGPUBindGroupEntry be[10];
+     memset(be, 0, sizeof(be));
+     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
+     for (uint32_t b = 0; b < 6; b++) {
+@@ -424,24 +440,39 @@
+         be[b].buffer = bufs[b];
+         be[b].size = wgpuBufferGetSize(bufs[b]);
+     }
+-    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
+-    be[6].binding = 6; be[6].textureView = view;
++    be[6].binding = 6; be[6].textureView = atlas.view;
+     be[7].binding = 7; be[7].sampler = g->nearest;
++    be[8].binding = 8; be[8].buffer = g->tri_buf; be[8].size = wgpuBufferGetSize(g->tri_buf);
++    be[9].binding = 9; be[9].textureView = pics.view;
+     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+-    bgd.layout = g->frame_bgl; bgd.entryCount = 9; bgd.entries = be;
+-    WGPUBindGroup bg = view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
++    bgd.layout = g->frame_bgl; bgd.entryCount = 10; bgd.entries = be;
++    WGPUBindGroup bg = atlas.view && pics.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
+     if (!bg) {
+-        if (view) wgpuTextureViewRelease(view);
+-        if (tex) wgpuTextureRelease(tex);
++        if (new_atlas) drop_sheet(atlas);
++        if (new_pics) drop_sheet(pics);
+         return false;
+     }
+     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
+-    if (g->atlas_view) wgpuTextureViewRelease(g->atlas_view);
+-    if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
+-    g->atlas_tex = tex; g->atlas_view = view; g->frame_bg = bg; g->atlas_h = rows;
++    if (new_atlas) drop_sheet(g->atlas);
++    if (new_pics) drop_sheet(g->pics);
++    g->atlas = atlas; g->pics = pics; g->frame_bg = bg; g->atlas_h = rows; g->pics_h = pic_rows;
+     return true;
+ }
+ 
++// Sends the rows [y0, y1) of a sheet to the GPU.
++static void send_rows(UiGpu *g, WGPUTexture tex, const uint8_t *all, uint32_t width, uint32_t bytes, uint32_t y0, uint32_t y1) {
++    if (y1 <= y0) return;
++    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
++    dst.texture = tex;
++    dst.origin = (WGPUOrigin3D){ 0, y0, 0 };
++    WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
++    lay.bytesPerRow = width * bytes;
++    lay.rowsPerImage = y1 - y0;
++    WGPUExtent3D ext = { width, y1 - y0, 1 };
++    size_t row = (size_t)width * bytes;
++    wgpuQueueWriteTexture(g->queue, &dst, all + (size_t)y0 * row, (size_t)(y1 - y0) * row, &lay, &ext);
++}
++
+ static bool make_resources(UiGpu *g) {
+     g->uni_buf = make_buffer(g, WGPUBufferUsage_Uniform, sizeof(FrameUniforms));
+     g->quad_buf = make_buffer(g, WGPUBufferUsage_Storage, (uint64_t)MAX_QUADS * sizeof(QuadInst));
+@@ -461,7 +492,8 @@
+     g->linear = wgpuDeviceCreateSampler(g->device, &sd);
+     if (!g->nearest || !g->linear) return false;
+ 
+-    if (!make_atlas(g, ATLAS_FIRST_ROWS)) return false;
++    // No picture was needed yet, so that sheet is a single pixel.
++    if (!make_sheets(g, ATLAS_FIRST_ROWS, 1u)) return false;
+ 
+     g->quads = calloc(MAX_QUADS, sizeof(QuadInst));
+     g->glyphs = calloc(MAX_GLYPHS, sizeof(GlyphInst));
+@@ -1045,25 +1077,22 @@
+         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
+         return 0;
+     }
+-    uint32_t dy0 = 0, dy1 = 0;
+-    if (ui_text_take_dirty(g->text, &dy0, &dy1)) {
+-        uint32_t rows = g->atlas_h;
+-        while (rows < dy1 && rows < UI_ATLAS_DIM) rows *= 2u;
+-        // A new texture is empty, so it gets every row that is used.
+-        if (rows != g->atlas_h && make_atlas(g, rows)) dy0 = 0;
+-        if (dy1 > g->atlas_h) dy1 = g->atlas_h;
+-        if (dy0 > dy1) dy0 = dy1;
+-    }
+-    if (dy1 > dy0) {
+-        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+-        dst.texture = g->atlas_tex;
+-        dst.origin = (WGPUOrigin3D){ 0, dy0, 0 };
+-        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+-        lay.bytesPerRow = UI_ATLAS_DIM;
+-        lay.rowsPerImage = dy1 - dy0;
+-        WGPUExtent3D ext = { UI_ATLAS_DIM, dy1 - dy0, 1 };
+-        wgpuQueueWriteTexture(g->queue, &dst, ui_text_atlas(g->text) + (size_t)dy0 * UI_ATLAS_DIM, (size_t)(dy1 - dy0) * UI_ATLAS_DIM, &lay, &ext);
++    uint32_t dy0 = 0, dy1 = 0, py0 = 0, py1 = 0;
++    ui_text_take_dirty(g->text, &dy0, &dy1);
++    const uint8_t *pics = ui_text_take_pics(g->text, &py0, &py1);
++    uint32_t rows = g->atlas_h, pic_rows = pics && g->pics_h < PICS_FIRST_ROWS ? PICS_FIRST_ROWS : g->pics_h;
++    while (rows < dy1 && rows < UI_ATLAS_DIM) rows *= 2u;
++    while (pic_rows < py1 && pic_rows < UI_PICS_ROWS) pic_rows *= 2u;
++    if (rows != g->atlas_h || pic_rows != g->pics_h) {
++        bool more = rows != g->atlas_h, more_pics = pic_rows != g->pics_h;
++        // A new sheet is empty, so it gets every row that is used.
++        if (make_sheets(g, rows, pic_rows)) {
++            if (more) dy0 = 0;
++            if (more_pics) py0 = 0;
++        }
+     }
++    send_rows(g, g->atlas.tex, ui_text_atlas(g->text), UI_ATLAS_DIM, 1u, dy0, dy1 < g->atlas_h ? dy1 : g->atlas_h);
++    if (pics && g->pics_h > 1u) send_rows(g, g->pics.tex, pics, UI_PICS_WIDTH, 4u, py0, py1 < g->pics_h ? py1 : g->pics_h);
+     FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
+     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
+     if (qn) wgpuQueueWriteBuffer(g->queue, g->quad_buf, 0, g->quads, (size_t)qn * sizeof(QuadInst));
+@@ -1517,8 +1546,8 @@
+     if (g->frame_bg) wgpuBindGroupRelease(g->frame_bg);
+     if (g->linear) wgpuSamplerRelease(g->linear);
+     if (g->nearest) wgpuSamplerRelease(g->nearest);
+-    if (g->atlas_view) wgpuTextureViewRelease(g->atlas_view);
+-    if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
++    drop_sheet(g->atlas);
++    drop_sheet(g->pics);
+     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
+     for (int i = 0; i < 6; i++) if (bufs[i]) wgpuBufferRelease(bufs[i]);
+     WGPURenderPipeline psos[5] = { g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso };
+@@ -1669,6 +1698,7 @@
+ #include FT_FREETYPE_H
+ #include <hb.h>
+ #include <hb-ft.h>
++#include "text_pick_linux.h"
+ 
+ #define MEASURE_PATH_CAP  1024u
+ #define MEASURE_FONT_CAP  64u
+@@ -1679,6 +1709,8 @@
+     uint64_t path_hash;
+     int      face_ix;
+     bool     set;
++    // Draws pictures in colour, such as emoji.
++    bool     pics;
+ } MeasureFaceFile;
+ 
+ typedef struct {
+@@ -1865,7 +1897,9 @@
+     }
+     FT_Face ft_face = NULL;
+     if (FT_New_Face(g_measure.ft, ff->path, ff->face_ix, &ft_face) != 0) return NULL;
+-    if (FT_Set_Char_Size(ft_face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
++    float zoom = 0.0f;
++    hb_font_t *hb = ff->pics ? ui_linux_picture_font(ft_face, px_q4, &zoom) : NULL;
++    if (!hb && FT_Set_Char_Size(ft_face, 0, (FT_F26Dot6)(px_q4 * 16u), 72, 72) != 0) {
+         bool selected = false;
+         if (ft_face->num_fixed_sizes > 0 && ft_face->available_sizes) {
+             int best = 0;
+@@ -1882,7 +1916,7 @@
+             return NULL;
+         }
+     }
+-    hb_font_t *hb = hb_ft_font_create_referenced(ft_face);
++    if (!hb) hb = hb_ft_font_create_referenced(ft_face);
+     if (!hb) {
+         FT_Done_Face(ft_face);
+         return NULL;
+@@ -1898,24 +1932,19 @@
+     return slot;
+ }
+ 
+-// The font a letter comes from when the run's own face lacks it, found the way text_linux.c finds it.
+-static MeasureSizedFont *ui_measure_other_locked(MeasureSizedFont *fb, uint32_t px_q4, uint32_t cp, uint32_t *slot) {
+-    *slot = 0u;
+-    if (fb && fb->used && FT_Get_Char_Index(fb->ft, cp)) {
+-        *slot = UI_FACE_SLOTS;
+-        return fb;
+-    }
++// The font of a slot that is not the run's own, or NULL.
++static MeasureSizedFont *ui_measure_slot_locked(MeasureSizedFont *fb, uint32_t px_q4, uint32_t slot) {
++    if (slot <= UI_FACE_SLOTS) return slot == UI_FACE_SLOTS && fb && fb->used ? fb : NULL;
+     const char *path = NULL;
+     int index = 0;
+-    uint32_t extra = ui_linux_extra_face(cp, &path, &index);
+-    if (!extra) return NULL;
++    if (!ui_linux_extra_file(slot - UI_FACE_SLOTS, &path, &index)) return NULL;
+     MeasureFaceFile ff = { 0 };
+     int nw = snprintf(ff.path, sizeof(ff.path), "%s", path);
+     if (nw <= 0 || (size_t)nw >= sizeof(ff.path)) return NULL;
+     ff.path_hash = ui_measure_fnv1a((const uint8_t *)ff.path, (size_t)nw);
+     ff.face_ix = index;
+     ff.set = true;
+-    *slot = UI_FACE_SLOTS + extra;
++    ff.pics = ui_linux_extra_is_pictures(slot - UI_FACE_SLOTS);
+     return ui_measure_get_sized_locked(&ff, px_q4);
+ }
+ 
+@@ -2073,29 +2102,22 @@
+     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
+     double w_px = 0.0;
+     bool back = HB_DIRECTION_IS_BACKWARD(hb_buffer_get_direction(g_measure.buf));
+-    for (unsigned int i = 0; i < count;) {
+-        uint32_t slot = 0u;
+-        MeasureSizedFont *other = info[i].codepoint != 0u ? NULL
+-            : ui_measure_other_locked(fb, px_q4, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster), &slot);
++    uint32_t len = (uint32_t)text_len;
++    for (uint32_t i = 0; i < count;) {
++        uint32_t lo, hi, j = ui_linux_cluster(info, count, i, back, len, &lo, &hi);
++        uint32_t slot = ui_linux_cluster_slot(info, i, j, f->ft, fb && fb->used ? fb->ft : NULL, text, len, lo, hi);
++        MeasureSizedFont *other = ui_measure_slot_locked(fb, px_q4, slot);
+         if (!other) {
+-            w_px += (double)pos[i].x_advance / 64.0;
+-            i++;
++            for (; i < j; i++) w_px += (double)pos[i].x_advance / 64.0;
+             continue;
+         }
+-        unsigned int j = i + 1u;
+-        while (j < count && info[j].codepoint == 0u) {
+-            uint32_t next = 0u;
+-            other = ui_measure_other_locked(fb, px_q4, ui_utf8_scalar_at(text, (uint32_t)text_len, info[j].cluster), &next);
+-            if (next != slot) break;
+-            j++;
+-        }
+-        // Looking at the next letter may have moved on to another font.
+-        other = ui_measure_other_locked(fb, px_q4, ui_utf8_scalar_at(text, (uint32_t)text_len, info[i].cluster), &slot);
+-        uint32_t lo = back ? info[j - 1u].cluster : info[i].cluster;
+-        uint32_t hi = back ? (i > 0u ? info[i - 1u].cluster : (uint32_t)text_len) : (j < count ? info[j].cluster : (uint32_t)text_len);
+-        if (hi <= lo) hi = (uint32_t)text_len;
++        while (j < count) {
++            uint32_t l2, h2, k = ui_linux_cluster(info, count, j, back, len, &l2, &h2);
++            if (ui_linux_cluster_slot(info, j, k, f->ft, fb && fb->used ? fb->ft : NULL, text, len, l2, h2) != slot) break;
++            if (back) lo = l2; else hi = h2;
++            j = k;
++        }
+         i = j;
+-        if (!other) continue;
+         hb_buffer_clear_contents(g_measure.part);
+         hb_buffer_add_utf8(g_measure.part, (const char *)text + lo, (int)(hi - lo), 0, (int)(hi - lo));
+         hb_buffer_guess_segment_properties(g_measure.part);

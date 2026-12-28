@@ -33,7 +33,7 @@ int main(void) {
     while (getdelim(&line, &room, 0, stdin) > 2) {
         char engine = line[0];
         const char *sql = line + 2;
-        const char *why = line[1] == 'h' ? gives_away("+badge\n-street\n", sql, engine) : line[1] == 'p' ? tsql_refuses(sql, true, false) : reaches_out(sql, engine, engine == 'm' || engine == 'c', engine == 'm');
+        const char *why = line[1] == 'h' ? gives_away("+badge\n-street\n", sql, engine) : line[1] == 'p' ? tsql_refuses(sql, true, false) : reaches_out(sql, engine, engine == 'm' || engine == 'c', engine == 'm', false);
         putchar(why ? 'R' : '.');
     }
     free(line);

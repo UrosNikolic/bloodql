@@ -48,7 +48,7 @@ A new command goes into the first table when it does something. The second table
 | `remove_schedule` | PlanGone |
 | `costly_queries` | ServerPage ServerBy ServerFind ServerLoad ServerOpen ServerCopy ServerAgain ServerSpan |
 | `get_sizes` | ServerRank ServerTable ServerPlaces |
-| `maintain` | Care ServerCare ServerWhole |
+| `maintain` | Care Refill ServerCare ServerWhole |
 | `get_users` | ServerPerson |
 | `get_server_settings` | ServerWords ServerEvery |
 | `get_notifications` | Hear |

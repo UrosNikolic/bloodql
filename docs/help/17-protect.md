@@ -8,6 +8,10 @@ The lock beside the name of a connection has three levels.
 
 Every part can be set by itself under All protection settings.
 
+## Passwords in statements
+
+A statement that sets a password, such as `alter user ana password …`, goes into the history without it.
+
 ## Production
 
 Give a connection the label production and it is red everywhere, also when the sidebar is hidden.

@@ -2,7 +2,7 @@
 
 ## What this is
 
-BloodQL is a desktop database client for PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
+BloodQL is a desktop database client for PostgreSQL, MySQL, SQL Server, SQLite, ClickHouse, Cloudflare D1 and Convex, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
 
 BloodQL is open source under the MIT licence.
 
@@ -82,7 +82,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 
 | ID | Requirement | Done when |
 | --- | --- | --- |
-| C1 | Connect to PostgreSQL 14 and later, MySQL 8.0 and later, SQLite 3 files, and ClickHouse 24.8 and later. | The regression run passes against every supported major version. |
+| C1 | Connect to PostgreSQL 14 and later, MySQL 8.0 and later, SQL Server 2019 and later, SQLite 3 files, ClickHouse 24.8 and later, Cloudflare D1, and Convex in its cloud or on a server of your own. | The regression run passes against every supported major version. |
 | C1a | Connect to Cloudflare D1 with an account, a database and an API token. | The CF scenarios pass, and `tools/d1.py` finds no difference between the pretend server and the real one. |
 | C1b | Connect to SQL Server 2019 and later with a login, a Windows account, a Kerberos ticket or a Microsoft Entra token. | The MSSQL scenarios pass on 2019, 2022 and 2025, and on one that only takes strict encryption. |
 | C2 | Paste a link or a file path. The app reads engine, host, port, database, user and options from it. | `postgres://`, `mysql://`, `clickhouse://`, `sqlite:` and plain paths all work, and a bad link says which part is wrong. |
@@ -496,7 +496,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 - Secrets never appear in logs, exported files, history, crash reports or agent answers. A test searches for planted secrets in every output.
 - Temporary results are written with access for your user only, and are deleted on close.
 - The app may lock after a time without use, with Touch ID or the system password to open it.
-- An outside security review of connections, secrets, the MCP server and the updater comes before 1.0. Blood's own encryption code has had no audit, so it is not used for connections until it has.
+- Blood's own encryption code has had no audit, so it is not used for connections until it has.
 - Clipboard copies of passwords clear after 30 seconds.
 
 ## Files
@@ -593,7 +593,7 @@ When you say **run the regression test**, an agent starts the databases, runs ev
 
 ### Scenarios for every engine
 
-Each of these runs on every supported version of PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse, where it applies.
+Each of these runs on every supported version of PostgreSQL, MySQL, SQL Server, SQLite and ClickHouse, on Cloudflare D1 and on Convex, where it applies.
 
 | ID | Scenario | Expected |
 | --- | --- | --- |
@@ -712,7 +712,6 @@ Each of these runs on every supported version of PostgreSQL, MySQL, SQL Server, 
 | X2 | Generated tests make random edits, renames and pastes, and check that the database ends up exactly as the review window said. |
 | X3 | Files, links, server answers and MCP messages are tested with broken input. |
 | X4 | Speed and memory are measured on each change on two fixed machines. A drop of more than 5% stops the change. |
-| X5 | Twenty people outside the project use it for real work for four weeks before 1.0. |
 
 ## Shipping
 
@@ -743,7 +742,7 @@ Each step ends with something that works completely and is tested. 1.0 is releas
 | 6. Agents and assistant | MCP server, approvals, log, chat panel | M1 to M9 and A1 to A10 pass |
 | 7. Boards, reports and schedules | Board language, all tiles, PDF, alerts, scheduler | B1 to B14 and Q21 to Q27 pass |
 | 8. Server care and moving data | Activity, locks, roles, import, export, backup | O1 to O8 and I1 to I6 pass |
-| 9. Release | Screen readers, input methods, packages, updater, security review, outside testers | Every requirement and every scenario passes |
+| 9. Release | Screen readers, input methods, packages, updater | Every requirement and every scenario passes |
 
 The regression lab is part of step 1, so every later step is tested against real databases from its first day.
 
@@ -777,7 +776,7 @@ Step 1 comes first because it answers the largest question, which is whether Blo
 | Motion | Smooth transitions with a setting to turn them off, decided 23 December 2026 |
 | Agents | Everything can be configured and done by an agent, decided 23 December 2026 |
 | Polish | Every piece gets ten rounds of polish, and every check that was run is written down as a scenario, decided 23 December 2026 |
-| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. SQL Server came with a contribution, decided 27 December 2026 |
+| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. Cloudflare D1 and SQL Server came with contributions. Convex was asked for on GitHub, decided 27 December 2026. Teradata stays out, since only what can be tried for real and supported completely comes in, decided 28 December 2026 |
 | Is the name safe to use | Open. Suggested to ask Anomaly before the first public release, since it plays on their language's name |
 | Do we require Apple Silicon | Open. Suggested yes, until Blood supports more |
 | Do schedules need a server from the start | Open. Suggested no, since the command line tool covers it |

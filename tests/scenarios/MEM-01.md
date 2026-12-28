@@ -2,7 +2,7 @@
 
 **Steps.** Open the app with one row and read its memory, graphics included.
 
-**Expected.** 60 MB or less (S3). Today it is about 99 MB, so until that is solved the check fails above 110 MB.
+**Expected.** 60 MB or less (S3). It is about 74 MB, so until the rest is found the check fails above 80 MB. Three pictures as large as the window are 18 MB of that.
 
 **Why it exists.** Low memory is the reason to build this in Blood.
 

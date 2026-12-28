@@ -43,7 +43,11 @@ with space as (
     union all select '', 25, 'Roles', '', 'role', rolname, case when rolsuper then 'superuser' when not rolcanlogin then 'group' else '' end, null, oid from pg_catalog.pg_roles where rolname !~ '^pg_'
     union all select '', 26, 'Tablespaces', '', 'tablespace', spcname, '', null, oid from pg_catalog.pg_tablespace where spcname !~ '^pg_'
 )
-select space, section, form, kind, name, detail, rows, id::text from everything order by space = '', space <> 'public', space, rank, name, detail
+select space, section, form, kind, name, detail, rows, id::text, null, null,
+    case when kind = 'materialized view' then (select case when c.relispopulated then 'filled' else 'empty' end || case when exists (select 1 from pg_catalog.pg_index x
+        where x.indrelid = c.oid and x.indisunique and x.indisvalid and x.indimmediate and x.indpred is null and x.indexprs is null) then ' live' else '' end
+        from pg_catalog.pg_class c where c.oid = everything.id) end
+from everything order by space = '', space <> 'public', space, rank, name, detail
 "#
 
 /// A table, view or anything else with columns.
@@ -58,9 +62,12 @@ with t as (
 ), con as (
     select k.oid, k.conname, k.contype, k.convalidated, k.conindid, pg_catalog.pg_get_constraintdef(k.oid) as def from t join pg_catalog.pg_constraint k on k.conrelid = t.oid where k.contype in ('p', 'u', 'f', 'c', 'x')
 ), idx as (
-    select i.oid, i.relname, m.amname, x.indisunique, x.indpred is not null as partial, x.indisvalid, pg_catalog.pg_get_indexdef(i.oid) as def, pg_catalog.pg_stat_get_numscans(i.oid) as scans,
+    select i.oid, i.relname, m.amname, x.indisunique, x.indpred is not null as partial, x.indisvalid, pg_catalog.pg_get_indexdef(i.oid) as def, whole.scans, whole.size,
         exists (select 1 from pg_catalog.pg_constraint k where k.conindid = i.oid and k.contype in ('p', 'u', 'x')) as owned
     from t join pg_catalog.pg_index x on x.indrelid = t.oid join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_am m on m.oid = i.relam
+        -- An index over partitions holds nothing itself, so its parts count.
+        cross join lateral (select sum(pg_catalog.pg_stat_get_numscans(p.oid))::bigint as scans, sum(pg_catalog.pg_relation_size(p.oid))::bigint as size
+            from (select i.oid where i.relkind = 'i' union all select b.relid::oid from pg_catalog.pg_partition_tree(case when i.relkind = 'I' then i.oid end) b where b.isleaf) p(oid)) whole
 ), trg as (
     select g.tgname, g.tgenabled, pg_catalog.pg_get_triggerdef(g.oid) as def from t join pg_catalog.pg_trigger g on g.tgrelid = t.oid and not g.tgisinternal
 ), rul as (
@@ -123,7 +130,7 @@ with t as (
     union all
     select 2, row_number() over (order by position(contype::text in 'pufxc'), conname), 'Keys and rules', conname, case contype when 'p' then 'primary key' when 'u' then 'unique' when 'f' then 'foreign key' when 'c' then 'check' else 'exclusion' end, case when not convalidated then 'not checked yet' end, def, pg_catalog.obj_description(oid, 'pg_constraint') from con
     union all
-    select 3, row_number() over (order by relname), 'Indexes', relname, amname, concat_ws(', ', case when indisunique then 'unique' end, case when partial then 'partial' end, case when not indisvalid then 'broken' end, pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(oid)), case scans when 0 then 'never used' when 1 then 'used once' else 'used ' || scans || ' times' end), def, pg_catalog.obj_description(oid, 'pg_class') from idx
+    select 3, row_number() over (order by relname), 'Indexes', relname, amname, concat_ws(', ', case when indisunique then 'unique' end, case when partial then 'partial' end, case when not indisvalid then 'broken' end, pg_catalog.pg_size_pretty(coalesce(size, 0)), case coalesce(scans, 0) when 0 then 'never used' when 1 then 'used once' else 'used ' || scans || ' times' end), def, pg_catalog.obj_description(oid, 'pg_class') from idx
     union all
     select 3, 100000 + row_number() over (order by at, name), 'Suggestions', name, kind, wants, words, null from advice
     union all

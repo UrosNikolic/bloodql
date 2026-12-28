@@ -305,7 +305,11 @@ static bool json_one(Text *t, const char *p, const char *end) {
             }
             const char *stop = json_over(p, end, 0);
             const char *from = blank(p, end);
-            if (at != UINT32_MAX) json_cell(t, at, from, stop);
+            if (at != UINT32_MAX) {
+                json_cell(t, at, from, stop);
+                // Between two databases this is a value of JSON, as `json_row` writes it.
+                if (s->cells[at].null && stop < end && *stop == ' ' && is_cross(s->path)) s->cells[at].null = false;
+            }
             n = at == UINT32_MAX ? n + 1 : at + 1;
             p = blank(stop, end);
             if (p < end && *p == ',') p = blank(p + 1, end);

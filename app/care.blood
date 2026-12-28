@@ -13,8 +13,25 @@ pub struct Care {
     pub heavy: bool = false
 }
 
+/// Runs the query of a materialized view again. Without a unique index the server lets nobody read it meanwhile.
+priv fn refresh(path: str, fill: bloodql.catalog.Fill) -> Care {
+    Care {
+        key: "refresh", name: "Refresh"
+        about: if fill.empty { "Runs the query of the view and keeps the rows. Until then the view cannot be read." } else { "Runs the query of the view again and keeps the new rows instead of the old ones." }
+        locks: if fill.empty { "Nobody has to wait, since nobody can read it yet." } else if fill.live { "Everybody can read it meanwhile." } else { "Nobody can read it until it is done. With a unique index on it everybody could." }
+        sql: "refresh materialized view ${if fill.live && !fill.empty { "concurrently " } else { "" }}$path"
+        heavy: !fill.live && !fill.empty
+    }
+}
+
 /// What can be done with one table, by its quoted path, or with the whole database when it is empty.
-pub fn list(kind: bloodql.db.Kind, path: str) -> Vec<Care> {
+pub fn list(kind: bloodql.db.Kind, path: str, fill: Option<bloodql.catalog.Fill> = .None) -> Vec<Care> {
+    if fill is .Some(how) {
+        // It holds no rows to look after before it is filled.
+        let out: Vec<Care> = [refresh(path, how)]
+        if !how.empty { for w in list(kind, path) { out.push(w.clone()) } }
+        return out
+    }
     let one = path != ""
     let on = if one { " $path" } else { "" }
     match (kind, one) {
@@ -116,7 +133,7 @@ pub fn list(kind: bloodql.db.Kind, path: str) -> Vec<Care> {
     }
 }
 
-pub fn find(kind: bloodql.db.Kind, path: str, key: str) -> Option<Care> { for one in list(kind, path) { if one.key == key { return .Some(one.clone()) } }; .None }
+pub fn find(kind: bloodql.db.Kind, path: str, key: str, fill: Option<bloodql.catalog.Fill> = .None) -> Option<Care> { for one in list(kind, path, fill) { if one.key == key { return .Some(one.clone()) } }; .None }
 
 /// What came back, in a sentence, and whether it is bad. MySQL and SQLite answer with rows and never with a failure.
 pub fn outcome(kind: bloodql.db.Kind, key: str, rows: [Vec<Option<str>>]) -> (str, bool) {
@@ -146,6 +163,17 @@ pub fn outcome(kind: bloodql.db.Kind, key: str, rows: [Vec<Option<str>>]) -> (st
 }
 
 priv fn told(a: str, b: str) -> Vec<Option<str>> { [.Some("shop.orders"), .Some("optimize"), .Some(a.clone()), .Some(b.clone())] }
+
+priv fn of(empty: bool, live: bool) -> Vec<Care> { list(.Postgres, "\"public\".\"totals\"", .Some(bloodql.catalog.Fill { empty, live })) }
+
+test "CARE-02 a materialized view is filled, and refreshed without keeping others out where that is possible" {
+    let path = "\"public\".\"totals\""
+    assert of(true, true).len() == 1 && !of(true, false)[0].heavy
+    assert of(true, true)[0].sql == "refresh materialized view $path"
+    assert of(false, true)[0].sql == "refresh materialized view concurrently $path" && !of(false, true)[0].heavy
+    assert of(false, false)[0].sql == "refresh materialized view $path" && of(false, false)[0].heavy
+    assert of(false, false).len() == list(.Postgres, path).len() + 1 && find(.Postgres, path, "refresh") is .None
+}
 
 test "CARE-01 every action says what it does, what it locks, and what came of it" {
     for kind in [bloodql.db.Kind.Postgres, .MySql, .ClickHouse, .Sqlite, .SqlServer] {

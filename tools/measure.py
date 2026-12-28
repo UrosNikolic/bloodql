@@ -77,6 +77,8 @@ class Display:
     def __init__(self, folder):
         self.folder = folder
         self.size = (WIDTH, HEIGHT)
+        # What was started for this screen and would stay behind without it.
+        self.readers = []
         config = os.path.join(folder, "sway.conf")
         with open(config, "w") as f:
             f.write(f"output HEADLESS-1 mode --custom {WIDTH}x{HEIGHT}@{HERTZ}Hz\n")
@@ -160,6 +162,8 @@ class Display:
         return subprocess.Popen(command, env=self.env)
 
     def close(self):
+        for one in self.readers:
+            one.close()
         self.process.terminate()
         self.process.wait()
         self.log.close()
@@ -1700,6 +1704,8 @@ def row_editing(display, mouse, system, env):
         write("GIFT")
         press("Return", "Down", "Down", "Delete")
         control("n")
+        # The new row starts at the customer, behind the id that the database gives, and the coupon is four further.
+        press("Right", "Right", "Right", "Right")
         write("NEW")
         press("Return")
         save(4)
@@ -1769,21 +1775,21 @@ def connection_form(display, mouse, system, env):
         write("postgres://postgres:wrong@127.0.0.1:56419/shop?sslmode=require")
         click(490, 517)
         before = picture("form")
-        click(503, 638, 1.2)
+        click(503, 658, 1.2)
         refused = picture("form-refused")
         confirm("FORM-03", "A failed test says why and saves nothing", refused.area(*sheet) != before.area(*sheet) and file() == "")
         # The sheet grew by one line, so everything above moved up by half of it.
-        click(860, 527)
+        click(860, 547)
         control("a")
         write("lab-only")
         picture("form-typed")
-        click(503, 638, 1.2)
+        click(503, 658, 1.2)
         picture("form-works")
-        click(585, 297)
+        click(585, 317)
         picture("form-encryption")
-        click(518, 297)
+        click(518, 317)
         picture("form-ssh")
-        click(800, 297)
+        click(800, 317)
         picture("form-safety")
         display.keys("Return")
         time.sleep(1.2)
@@ -4340,11 +4346,11 @@ def an_agent_at_work(display, mouse, system, env):
             waits, said = agent.later("add_connection", link=link, reason="You asked for the shop database.", name="Shop", label="local")
             time.sleep(1)
             picture("agent-connection")
-            mouse.click(870, 543)
+            mouse.click(870, 563)
             time.sleep(0.3)
             subprocess.run(["wtype", "-s", "150", "--", lab.PASSWORD], env=display.env, check=True)
             time.sleep(0.3)
-            click(942, 638, 1.5)
+            click(942, 658, 1.5)
             waits.join(3)
             confirm("AGENT-01", "A connection an agent prepared is saved once a person adds the password", bool(said) and said[0] and '"Shop"' in agent.call("list_connections")[1])
             confirm("AGENT-02", "A new connection is closed to agents", not agent.call("run_query", connection="Shop", sql="select 1")[0])
@@ -8229,6 +8235,7 @@ class Hands:
         with open(os.path.join(self.home, "settings.toml"), "w") as f:
             f.write('updates = "off"\n')
         self.ear = reader.Reader(display)
+        display.readers.append(self.ear)
 
     def close(self):
         self.ear.close()
@@ -8575,11 +8582,15 @@ def formatting(display, mouse, system, env, engine="postgres"):
             time.sleep(0.5)
             h.look("format-review")
             review = h.words()
+            h.press("Show SQL")
+            time.sleep(0.4)
+            h.look("format-sent")
+            sent = h.words()
             h.press("Save", True)
             sql = lambda what, where: h.sql(f"select {what} from {table} where {where}").strip()
             saved = h.until(lambda: sql(as_hex, "id = 6") == other.replace("-", ""), 6)
             row = [sql("total_minor", "id = 3"), sql("paid_at", "id = 5"), sql("status", "id = 3"), sql("count(*)", f"owner_uuid = {given(ours.replace('-', ''))}")]
-            confirm("FORMAT-11", f"The review shows what is stored, and exactly that is in the database ({engine})", saved and "125050" in review and row == ["125050", "1803859199", "2", "29"], str((saved, row, review[-500:])))
+            confirm("FORMAT-11", f"The review reads like the cells, its SQL has what is stored, and exactly that is in the database ({engine})", saved and "1,250.50" in review and "125050" not in review and "125050" in sent and row == ["125050", "1803859199", "2", "29"], str((saved, row, review[-500:])))
             # Only the rows of one UUID, and the filter still says it the way it is read.
             at(other, RIGHT)
             write("Only rows", "Return")
@@ -9048,7 +9059,8 @@ def ways_out(display, mouse, system, env):
 
     try:
         h.start("postgres")
-        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 300) g")
+        # A second schema gives Copy tables somewhere to go with this one connection.
+        h.sql("create table notes (id int primary key, v text); insert into notes select g, 'note ' || g from generate_series(1, 300) g; create schema archive")
         stuck, corners, twice = [], {}, set()
 
         def twins(where):
@@ -9201,7 +9213,7 @@ def place_kept(display, mouse, system, env):
                 h.press("Review")
                 time.sleep(0.5)
                 h.look("place-review")
-                order = [int(n) for n in re.findall(r"notes, id (\d+)", h.words())]
+                order = [int(n) for n in re.findall(r"\| id (\d+) \|", h.words())]
                 confirm("EDIT-15", f"The review has the rows in their order on {engine}", len(order) >= 3 and order == sorted(order), order)
                 h.press("Save", True)
                 h.sees("Saved 3 changes")
@@ -12970,8 +12982,8 @@ def main():
         (None, save_lost),
         (None, save_conflict),
         (None, cell_left),
-        (None, long_values, False, "postgres"),
-        (None, long_values, False, "mysql"),
+        (None, long_values, False, ("postgres",)),
+        (None, long_values, False, ("mysql",)),
         (None, save_many),
         (None, server_away),
         (None, index_left),

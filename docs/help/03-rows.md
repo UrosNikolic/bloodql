@@ -28,7 +28,7 @@ Drag the edge of a column to make it wider. Drag its name to move it, keep the f
 
 A UUID kept in bytes shows as a UUID by itself, and the shapes of MySQL and PostGIS show as text, with the longitude first as in GeoJSON. For the rest, right-click the name of a column and choose Show as. Cents become `1,250.50 EUR`, a number of seconds becomes a time in UTC, and a number of bytes becomes `1.5 MB`. The database stays as it is.
 
-You type, filter and copy these values the same way. The review before saving shows what will be stored.
+You type, filter and copy these values the same way. The review before saving reads the same way, and Show SQL has what will be stored.
 
 For a format of your own choose Make your own in the same menu, or ask your agent. It is a small file, and the table follows as soon as you save it. This one gives a word to every status, and you pick from them when you edit.
 

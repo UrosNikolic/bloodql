@@ -230,7 +230,7 @@ def main():
         with open(f"{home}/judge.c", "w") as f:
             f.write(JUDGE)
         subprocess.run(["clang", "-std=gnu17", "-g", "-O1", "-D_GNU_SOURCE", "-w", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", f"-I{ENGINES}",
-                        f"{home}/judge.c", f"{ENGINES}/hiding.c", f"{ENGINES}/reading.c", "-o", f"{home}/judge"], check=True)
+                        f"{home}/judge.c", f"{ENGINES}/hiding.c", f"{ENGINES}/reading.c", f"{ENGINES}/convex_id.c", "-o", f"{home}/judge"], check=True)
         with open(f"{ROOT}/tests/hidden.txt", encoding="utf-8") as f:
             lines = f.read().split("\n")
         wrong, engines, looks, known, want = [], "", "", [], []

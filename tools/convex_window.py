@@ -159,8 +159,13 @@ def new_documents(lab):
         told("CONVEX-37", "Convex has it", sum(d["name"] == "Windowfirst" for d in everything(lab, "customers")) == 1)
 
         # Sorted by the name, going up. The new one is somewhere behind.
-        w.click("name", 1)
+        # The sidebar may show a field of this name as well, so it is the one above the rows.
+        x, y, wide, high = next(n["box"] for n in h.tree() if n["name"].startswith("name") and n["box"] and n["box"][0] > 310 and 100 < n["box"][1] < 140)
+        h.mouse.click(int(x + 20), int(y + high / 2))
         h.until(lambda: not w.cell("Windowfirst"), SLOW)
+        # The sorted rows may still be on their way, and would begin at their top.
+        h.until(lambda: "1 to " in h.words().split("Last page")[-1] and "Loading" not in h.words(), SLOW)
+        time.sleep(0.5)
         w.keys("-k", "Next")
         add("Windowsecond")
         h.press("Save", True)
@@ -238,6 +243,7 @@ def only_reading(lab):
     if not reader:
         print("without a key that only reads, CONVEX-43 is left out")
         return
+    lab.send("PATCH", "/api/v1/environment_variables", {"changes": [{"name": "WINDOW_SHOP", "value": "Roastery"}]})
     seen = {}
     for who, key in (("reads", reader), ("full", KEY)):
         with window(key=key) as w:
@@ -251,7 +257,7 @@ def only_reading(lab):
                 time.sleep(1.2)
                 got += w.has(*names)
                 h.look(f"{who}-{page}")
-                if page == "Variables" and w.click("SHOP_NAME, "):
+                if page == "Variables" and h.sees("WINDOW_SHOP", SLOW) and w.click("WINDOW_SHOP, "):
                     time.sleep(0.5)
                     got += w.has("Change", "Remove", "Show", "Copy")
                     h.look(f"{who}-variable")
@@ -431,7 +437,7 @@ def main():
             with ThreadPoolExecutor(4) as pool:
                 done += [r for all in pool.map(run, [name for name in some if name in only]) for r in all]
     finally:
-        convex_lab.Convex(URL, KEY).send("PATCH", "/api/v1/environment_variables", {"changes": [{"name": "WINDOW_KEY", "value": None}]})
+        convex_lab.Convex(URL, KEY).send("PATCH", "/api/v1/environment_variables", {"changes": [{"name": name, "value": None} for name in ("WINDOW_KEY", "WINDOW_SHOP")]})
     return 0 if done and all(r["state"] == "pass" for r in done) else 1
 
 

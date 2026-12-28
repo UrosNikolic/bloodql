@@ -1,6 +1,7 @@
 // Rows from a file into Convex. Every row becomes a document, and what a field may hold comes from the schema of the
 // project. All of them are held against it before the first one leaves, since Convex cannot take any back.
 #include "convex.h"
+#include "convex_id.h"
 #include "convex_import.h"
 #include "load.h"
 #include "cross.h"

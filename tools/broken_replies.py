@@ -126,12 +126,17 @@ def main():
                 with open(os.path.join(first, str(i)), "wb") as f:
                     f.write(base64.b64decode(one))
             for i in range(many):
-                jobs.append((name, subprocess.Popen(["nice", os.path.join(folder, name), f"-max_total_time={seconds}", f"-max_len={longest if i or name != 'shapes' else 40000}", "-timeout=5", "-rss_limit_mb=2500",
+                # A file for each, since one that nobody reads from stops when its pipe is full.
+                log = os.path.join(folder, f"{name}-{i}.txt")
+                with open(log, "w") as said:
+                    jobs.append((name, log, subprocess.Popen(["nice", os.path.join(folder, name), f"-max_total_time={seconds}", f"-max_len={longest if i or name != 'shapes' else 40000}", "-timeout=5", "-rss_limit_mb=2500",
                                                      "-malloc_limit_mb=1200", f"-seed={i + 1}", "-print_final_stats=1", f"-artifact_prefix={folder}/broke-", found, first],
-                                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")))
+                                                    stdout=said, stderr=subprocess.STDOUT)))
         good, runs = True, {}
-        for name, job in jobs:
-            said, _ = job.communicate()
+        for name, log, job in jobs:
+            job.wait()
+            with open(log, errors="replace") as f:
+                said = f.read()
             count = re.search(r"stat::number_of_executed_units:\s*(\d+)", said)
             runs[name] = runs.get(name, 0) + (int(count.group(1)) if count else 0)
             if job.returncode:

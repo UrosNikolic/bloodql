@@ -224,6 +224,21 @@ def letters_at_every_size():
     return [("SIZE-02", name, ran.returncode == 0, ran.stdout + ran.stderr)]
 
 
+def changed_files():
+    """What an agent asks and what somebody saves is noticed, also when other programs have every watcher that Linux gives."""
+    if sys.platform != "linux":
+        return []
+    name, program = "Changed files are noticed when the system has no watcher left", os.path.join(ROOT, "build", "watchers")
+    made = run("cc", "-std=gnu17", "-D_GNU_SOURCE", "-w", "tools/watchers.c", "-o", program, "-lpthread")
+    if made.returncode:
+        return [("AGENT-27", name, False, made.stderr[-600:])]
+    ran = []
+    for left in ("first", "later"):
+        with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
+            ran.append(run(program, folder, left))
+    return [("AGENT-27", name, all(one.returncode == 0 for one in ran), "".join(one.stdout + one.stderr for one in ran))]
+
+
 def sqlserver_checks():
     """The tests of SQL Server against every version of it in the lab, one version beside the other. What fails on one has failed."""
     import lab
@@ -360,6 +375,7 @@ def main():
     setup += agents_can_too()
     setup += ending_with_threads()
     setup += letters_at_every_size()
+    setup += changed_files()
     setup += speed_checks()
     setup += schedule_checks()
     # After the program is built again, because some of it asks the program.

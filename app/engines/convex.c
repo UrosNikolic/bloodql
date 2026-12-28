@@ -468,7 +468,7 @@ static void convex_run(Session *s, Request *q, Result *r) {
     if (c->marks) {
         // The other side can only tell from the names which of its tables the ids of these documents mean.
         Buf names = { 0 };
-        for (uint32_t i = 0; i < c->count; i++) if (c->tables[i]->number) convex_say(&names, "\n%u %s\n", c->tables[i]->number, c->tables[i]->as);
+        for (uint32_t i = 0; i < c->count; i++) if (c->tables[i]->number && !c->tables[i]->system) convex_say(&names, "\n%u %s\n", c->tables[i]->number, c->tables[i]->as);
         buf_add(&names, "", 1);
         cross_tell(r->flow->path, names.data);
     }

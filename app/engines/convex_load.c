@@ -314,19 +314,20 @@ static bool take_away(Session *s, Load *l, bool sure) {
     if (!s->closing) s->cancelled = false;
     pthread_mutex_unlock(&s->lock);
     char *name = plain_name(l->table);
-    for (int i = 0; i < 4; i++) {
+    // How many looks in a row found nothing. A busy server takes a while to do what it was asked before the stop.
+    int calm = 0;
+    for (int i = 0; i < 12 && calm < 4; i++) {
         Result *undo = result_new();
         bool ok = convex_look(c, undo);
         const Table *t = ok ? convex_table(c, name) : NULL;
         gone = ok && !t;
         // Without an answer to go by, only an empty one can be ours.
-        if (t && !sure && t->rows) i = 4;
+        if (t && !sure && t->rows) i = 12;
         else if (t && convex_table_made(c, l->undo, undo, &ok) && ok) sure = gone = true;
+        calm = gone && !t ? calm + 1 : 0;
         result_drop(undo);
         if (!was && gone) break;
-        if (i < 3) nanosleep(&(struct timespec){ .tv_nsec = 150000000 }, NULL);
-        // Twice in a row without it is enough.
-        if (gone && i > 0) break;
+        if (calm < 4 && i < 11) nanosleep(&(struct timespec){ .tv_nsec = 120000000 }, NULL);
     }
     free(name);
     c->looked = 0;

@@ -263,8 +263,14 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
     char *name = name_at(&p);
     if (*over_blank(p) == '.') { p = over_blank(p) + 1; free(name); name = name_at(&p); }
     // Somebody else may have made or dropped it since, and a stop may have come before anybody knew.
-    if (convex_stale(c) && !c->reading && !c->trial && !c->together && !convex_look(c, r)) { free(name); return true; }
+    bool really = !c->reading && !c->trial && !c->together, looked = really && convex_stale(c);
+    if (looked && !convex_look(c, r)) { free(name); return true; }
     Table *t = convex_table(c, name);
+    // Before anybody hears that there is nothing to do, a look at how it is now.
+    if (really && !looked && make == (t != NULL)) {
+        if (!convex_look(c, r)) { free(name); return true; }
+        t = convex_table(c, name);
+    }
     Buf args = { 0 }, reply = { 0 };
     Json value;
     char why[300];

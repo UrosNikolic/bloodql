@@ -35,6 +35,8 @@ print("   waiting", d.run("select count(*) from _scheduled_functions where state
 go("call _convex:cancel_scheduled({ function: 'shop:rename' })")
 print("   waiting", d.run("select state ->> 'kind', count(*) from _scheduled_functions group by 1").rows)
 # A component schedules on its own, and what waits there is cancelled with the name of the component.
+for left in d.run("select id from _convex_waiting where component = 'counter' and args like '%inside%'", (), READ).rows:
+    go("call _convex:cancel_run({ id: ?1, component: 'counter' })", left)
 go("call counter/index:soon({ ms: 600000, name: 'inside' })")
 go(
     "select component, function, args, state from _convex_waiting where args like '%inside\"}' and args not like '%from%'",

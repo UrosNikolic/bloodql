@@ -487,6 +487,7 @@ static void describe(Convex *c, Table *t, Buf *out) {
     // How many scheduled functions there are is not told without reading them.
     convex_sql(out, t->files ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 1, NULL, NULL);\n" : t->system ? "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, 0, 0, NULL, 1, NULL, NULL);\n" : "INSERT INTO _convex_tables VALUES (%Q, %Q, %Q, %d, %d, %lld, 0, %Q, nullif(%d, 0));\n", t->as, t->path, t->name, t->planned, t->checked, (long long)t->rows, script.data, t->number);
     free(script.data);
+    if (t->system && t->number) convex_sql(out, "UPDATE _convex_tables SET number = %u WHERE name = %Q;\n", t->number, t->as);
 }
 
 static bool build(Convex *c, Result *r) {
@@ -597,7 +598,20 @@ static Table *add_system(Convex *c, const char *component, const char *path, con
     return t;
 }
 
+// The server has other names for the tables it keeps itself, and only the number in front of an id is the same.
+static uint32_t system_number(Json mapping, const char *name) {
+    const char *own = !strcmp(name, "_storage") ? "_file_storage" : "_scheduled_jobs";
+    uint32_t found = 0;
+    if (json_into(&mapping, '{')) while (json_more(&mapping, '}')) {
+        char *number = json_string(json_next(&mapping));
+        if (json_is(json_next(&mapping), own) && number) found = (uint32_t)strtoul(number, NULL, 10);
+        free(number);
+    }
+    return found;
+}
+
 static void take_names(Convex *c, const char *component, const char *path, Json mapping) {
+    Json all = mapping;
     if (!json_into(&mapping, '{')) return;
     while (json_more(&mapping, '}')) {
         char *number = json_string(json_next(&mapping)), *name = json_string(json_next(&mapping));
@@ -606,7 +620,7 @@ static void take_names(Convex *c, const char *component, const char *path, Json 
         free(number);
         free(name);
     }
-    if (!component) { add_system(c, component, path, "_storage"); add_system(c, component, path, "_scheduled_functions"); }
+    if (!component) for (int i = 0; i < 2; i++) { const char *name = i ? "_scheduled_functions" : "_storage"; add_system(c, component, path, name)->number = system_number(all, name); }
 }
 
 static void take_more_names(Convex *c, Json value) {
@@ -729,7 +743,7 @@ static bool look(Convex *c, Result *r) {
                     take_schema(c, id, path, h[1]);
                     // Most components keep no files, and an empty list of them would only be in the way.
                     uint64_t files = h[2].p ? (uint64_t)strtod(h[2].p, NULL) : 0;
-                    if (files) add_system(c, id, path, "_storage")->rows = files;
+                    if (files) { Table *t = add_system(c, id, path, "_storage"); t->rows = files; t->number = system_number(h[0], "_storage"); }
                 }
                 c->places = more(c->places, c->place_count, sizeof *c->places);
                 c->places[c->place_count++] = (Place){ path, id };

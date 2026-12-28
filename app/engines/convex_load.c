@@ -360,9 +360,7 @@ static bool convex_load_begin(Session *s, Load *l, Result *r) {
     for (int i = 0; i < LINES; i++) in->lines[i].patience = 90;
     in->component = t->component ? copy_text(t->component) : NULL;
     // The cloud works on several at the same time. A server on one computer is only slowed down by that.
-    const char *host = c->service.address.host, *cloud = ".convex.cloud";
-    size_t n = strlen(host), m = strlen(cloud);
-    in->count = n > m && !strcasecmp(host + n - m, cloud) ? LINES : 2;
+    in->count = convex_in_cloud(c) ? LINES : 2;
     return true;
 }
 

@@ -277,6 +277,12 @@ static void convex_close(Session *s) {
     free(c);
 }
 
+bool convex_in_cloud(const Convex *c) {
+    const char *host = c->service.address.host, *cloud = ".convex.cloud";
+    size_t n = strlen(host), m = strlen(cloud);
+    return n > m && !strcasecmp(host + n - m, cloud);
+}
+
 static void convex_cancel(Session *s) { if (s->conn) service_cancel(s->conn); }
 static void convex_cut(Session *s) { if (s->conn) service_cut(s->conn); }
 

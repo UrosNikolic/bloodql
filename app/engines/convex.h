@@ -156,6 +156,8 @@ bool convex_ask(Convex *c, Asks *a, const char *kind, bool read, Buf *reply, Jso
 // The same for a single one.
 bool convex_call(Convex *c, const char *kind, const char *path, const char *component, const char *args, bool read, Buf *reply, Json *value, Result *r);
 // Any other address. Without a body it is only asked for.
+/// Whether Convex itself runs the deployment, and not a server of somebody's own.
+bool convex_in_cloud(const Convex *c);
 bool convex_send(Convex *c, const char *path, const char *body, bool read, Buf *reply, Result *r);
 // Writes a text of ours as JSON, or null for none.
 void convex_text(Buf *out, const char *text);

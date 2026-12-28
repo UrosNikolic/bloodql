@@ -366,7 +366,7 @@ static bool tell_history(Convex *c, Result *r) {
             long most = last ? strtol(last + 13, NULL, 10) : -1;
             free(reply.data);
             if (page == 0 && most > 0 && most < days) { days = most; free(r->error); r->error = NULL; r->status = 0; free(r->hint); r->hint = NULL; ok = true; continue; }
-            if (most == 0 || (r->error && strstr(r->error, "not available on your current plan"))) { free(r->hint); r->hint = NULL; service_fail(r, BQL_ERROR, "plan", "The plan of this project keeps no history. Convex has it for paid plans."); }
+            if (most == 0 || (r->error && strstr(r->error, "not available on your current plan"))) { free(r->hint); r->hint = NULL; service_fail(r, BQL_ERROR, convex_in_cloud(c) ? "plan" : "alone", convex_in_cloud(c) ? "The plan of this project keeps no history. Convex has it for paid plans." : "Convex keeps a history of changes only in its cloud."); }
             free(all.data);
             return false;
         }

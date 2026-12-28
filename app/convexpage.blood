@@ -21,6 +21,9 @@ pub struct Cloud {
     over: Option<(u64, u64)> = .None
     later: Option<Vec<bloodql.deployment.Later>> = .None
     crons: Vec<bloodql.deployment.Later> = []
+    planned: Vec<bloodql.deployment.Later> = []
+    /// The answer on its way is about what components scheduled.
+    inner: bool = false
     variables: Option<Vec<bloodql.deployment.Variable>> = .None
     /// The one whose value shows.
     seen: str = ""
@@ -56,6 +59,9 @@ fn cloud_every(s: State) -> Option<i64> {
 
 fn ask_cloud(mut s: State) needs { bloodql.db.Engines } {
     let page = s.server.page
+    // Whatever was half told before starts over.
+    s.server.asked_more = false
+    s.server.cloud.inner = false
     let sql: str = match page {
         .Logs => {
             let after = 0.0f64
@@ -112,10 +118,21 @@ fn cloud_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines
                 s.server.asked_more = false
                 let all: Vec<bloodql.deployment.Later> = []
                 for one in s.server.cloud.crons { all.push(one.clone()) }
+                // Components schedule on their own, and only some projects have any, so that is a third question.
                 for row in rows { all.push(bloodql.deployment.read_planned(row)) }
+                if s.server.cloud.inner { s.server.cloud.inner = false; for one in s.server.cloud.planned { all.push(one.clone()) }; s.server.cloud.planned = [] } else if has_components(s) {
+                    s.server.cloud.inner = true
+                    s.server.cloud.planned = []
+                    for row in rows { s.server.cloud.planned.push(bloodql.deployment.read_planned(row)) }
+                    s.server.asked_more = true
+                    s.server.ticket = ask_beside(mut s, bloodql.db.Statement.ours(bloodql.deployment.WAITING), 5000)
+                    s.server.asked = .Cloud
+                    return
+                }
                 s.server.cloud.later = .Some(move all)
                 rank_cloud(mut s)
             } else {
+                s.server.cloud.inner = false
                 s.server.cloud.crons = []
                 for row in rows { s.server.cloud.crons.push(bloodql.deployment.read_cron(row)) }
                 s.server.asked_more = true
@@ -258,7 +275,7 @@ fn cloud_do(mut s: State, move what: CloudDo, mut c: ui.Cmds<Msg>) needs { blood
         .DeleteBackup => { cloud_run(mut s, "call _convex:delete_backup({ id: ?1 })", [.Some(s.server.open.clone())], "Deleted the backup"); s.server.open = "" }
         .SaveBackup => { if open_copy(s) is .Some(b) { if whole_shown(s) { fetch_parcel(mut s, .Copy, b.id, b.bytes) } else { tell(mut s, "Personal data is hidden, and a backup has all of it. Show it first") } } }
         .SaveFile => { let id = file_here(s); fetch_parcel(mut s, .Out, id, if in_storage(s) { file_size(s) } else { .None }) }
-        .CancelRun => cloud_run(mut s, "call _convex:cancel_run({ id: ?1 })", [.Some(s.server.open.clone())], "It will not run")
+        .CancelRun => { if open_later(s) is .Some(one) { cloud_run(mut s, "call _convex:cancel_run({ id: ?1, component: ?2 })", [.Some(one.id.clone()), .Some(one.component.clone())], "It will not run") } }
         .CancelAll => { if open_later(s) is .Some(one) { cloud_run(mut s, "call _convex:cancel_scheduled({ function: ?1 })", [.Some(one.calls.clone())], "Nothing of ${one.calls} waits any more") } }
         .Pause => cloud_run(mut s, "call _convex:pause()", move none, "The deployment is paused")
         .Resume => cloud_run(mut s, "call _convex:resume()", move none, "The deployment runs again")
@@ -316,6 +333,8 @@ fn draw_health(mut s: State) {
 }
 
 priv fn chart_w(s: State) -> f32 { let w = server_room(s).0 - 36.0; if w > 760.0 { (w - 28.0) / 2.0 } else { w } }
+
+priv fn has_components(s: State) -> bool { for o in s.has.objects { if (o.kind == "query" || o.kind == "mutation" || o.kind == "action" || o.kind == "table") && std.text.contains(o.name, "/") { return true } }; false }
 
 priv fn clock_words(at_ms: i64, z: bloodql.when.Zone) -> str { let text = bloodql.when.shown(at_ms / 1000, z); text[text.len() - 5..text.len()].clone() }
 
@@ -555,14 +574,27 @@ priv fn later_pane(s: State, one: bloodql.deployment.Later, room: f32, narrow: b
     pane_facts(mut v, t, facts)
     block(mut v, t, "args", "Arguments", one.args.clone(), false)
     block(mut v, t, "error", "Error", one.error, true)
+    if one.runs.len() > 0 {
+        v.spacer("gap-runs", fixed(1.0), fixed(12.0))
+        v.text("runs-title", "Last runs", ink(mut v, 12.5, bloodql.theme.SANS, t.dim))
+        v.spacer("gap2-runs", fixed(1.0), fixed(2.0))
+        v.col("runs", ui.Box { h: .Hug }) { mut v =>
+            let list: Vec<(str, str)> = []
+            for r in one.runs { list.push((run_time(r.at, now, z), if r.state == "failed" && r.error != "" { bloodql.grid.start(r.error, 80) } else if r.took is .Some(x) { "${bloodql.deployment.state_words(r.state)} in ${ms_text(x)}" } else { bloodql.deployment.state_words(r.state) })) }
+            pane_facts(mut v, t, list)
+        }
+    }
     v.spacer("gap", fixed(1.0), fixed(12.0))
     v.row("do", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
         button(mut v, t, "logs", "Its logs", false, .Cloud(.Function(one.calls.clone())))
         for o in s.has.objects { if o.name == one.calls && is_measured(s, o) { button(mut v, t, "health", "Its health", false, .Cloud(.Health(one.calls.clone()))); break } }
         if one.state == "pending" && !one.cron {
             button(mut v, t, "cancel", "Cancel", false, .Cloud(.CancelRun))
-            button(mut v, t, "cancel-all", "Cancel all of this function", false, .Cloud(.CancelAll))
         }
+    }
+    if one.state == "pending" && !one.cron {
+        v.spacer("gap-all", fixed(1.0), fixed(8.0))
+        v.row("all", ui.Box { h: fixed(34.0), align: .Center }) { mut v => button(mut v, t, "cancel-all", "Cancel all of this function", false, .Cloud(.CancelAll)) }
     }
 }
 

@@ -83,6 +83,19 @@ static bool refused(Convex *c, Json message, Json data, Result *r) {
     plainly(why);
     if (!strcmp(why, "Server Error")) { free(why); why = copy_text("The function failed. Convex hides the reason on a production deployment, and its logs have it."); }
     if (against_schema(why, r)) { free(why); return false; }
+    char *lacks = strstr(why, "You do not have permission to perform this operation (");
+    if (lacks) {
+        lacks = strchr(lacks, '(') + 1;
+        lacks[strcspn(lacks, ")")] = 0;
+        Buf say = { 0 };
+        convex_say(&say, "The deploy key may not do this. It lacks %s.", lacks);
+        buf_add(&say, "", 1);
+        service_fail(r, BQL_ERROR, "42501", say.data);
+        if (!r->hint) r->hint = copy_text("What a deploy key may do is set in the dashboard of Convex.");
+        free(say.data);
+        free(why);
+        return false;
+    }
     char *more = strstr(why, "\n\n");
     if (more) *more = 0;
     service_fail(r, BQL_ERROR, "", why);

@@ -34,6 +34,26 @@ go("call shop:later({ ms: 600000, name: 'y' })")
 print("   waiting", d.run("select count(*) from _scheduled_functions where state ->> 'kind' = 'pending'").rows)
 go("call _convex:cancel_scheduled({ function: 'shop:rename' })")
 print("   waiting", d.run("select state ->> 'kind', count(*) from _scheduled_functions group by 1").rows)
+# A component schedules on its own, and what waits there is cancelled with the name of the component.
+go("call counter/index:soon({ ms: 600000, name: 'inside' })")
+go(
+    "select component, function, args, state from _convex_waiting where args like '%inside\"}' and args not like '%from%'",
+    flags=READ,
+    want=[["counter", "counter/index:add", '{"name":"inside"}', "pending"]],
+)
+one = d.run("select id from _convex_waiting where component = 'counter' and args like '%inside\"}' order by at desc", (), READ).rows[0][0]
+go("call _convex:cancel_run({ id: ?1, component: 'nowhere' })", (one,), error="no component")
+go("call _convex:cancel_run({ id: ?1, component: ?2 })", (one, "counter"))
+go("select count(*) from _convex_waiting where id = ?1", (one,), flags=READ, want=[["0"]])
+runs = go(
+    "select r.cron, r.function, r.result, r.took >= 0, r.at <= c.last_run from _convex_cron_runs r join _convex_crons c on c.name = r.cron and c.component = r.component"
+)
+bad += any(row[1:] != ["admin/clean", "success", "1", "1"] for row in runs.rows)
+go(
+    "select count(*) from _convex_crons c where last_run is not null and not exists (select 1 from _convex_cron_runs r where r.cron = c.name and r.at = c.last_run)",
+    flags=READ,
+    want=[["0"]],
+)
 a = go("call _convex:make_backup({ files: false })", error="only in its cloud" if w == "local" else None)
 for i in range(1 if w == "local" else 60):
     a = d.run("select id, state, bytes, files, made, done, until, progress from _convex_backups order by made desc")

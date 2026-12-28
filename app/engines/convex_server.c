@@ -311,11 +311,10 @@ static bool tell_usage(Convex *c, Result *r) {
 }
 
 static bool tell_deployment(Convex *c, Result *r) {
-    Buf all = { 0 }, reply = { 0 }, key = { 0 };
-    bool ok = convex_send(c, "/api/v1/deployment_info", NULL, true, &reply, r) && convex_send(c, "/api/check_admin_key", NULL, true, &key, r);
-    if (!ok) { free(reply.data); free(key.data); return false; }
-    Json v = { reply.data, reply.data + reply.len }, may = { key.data, key.data + key.len };
-    buf_say(&all, "DROP TABLE IF EXISTS _convex_deployment;DROP TABLE IF EXISTS _convex_rights;BEGIN;CREATE TABLE _convex_deployment (name, value);CREATE TABLE _convex_rights (may);\n");
+    Buf all = { 0 }, reply = { 0 };
+    if (!convex_send(c, "/api/v1/deployment_info", NULL, true, &reply, r)) { free(reply.data); return false; }
+    Json v = { reply.data, reply.data + reply.len };
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_deployment;BEGIN;CREATE TABLE _convex_deployment (name, value);\n");
     static const char *const shown[][2] = { { "projectName", "Project" }, { "deploymentType", "Kind" }, { "reference", "Deployment" }, { "kind", "Runs on" } };
     for (size_t i = 0; i < sizeof shown / sizeof *shown; i++) {
         char *text = json_string(json_get(v, shown[i][0]));
@@ -325,15 +324,22 @@ static bool tell_deployment(Convex *c, Result *r) {
     if (*c->version) convex_sql(&all, "INSERT INTO _convex_deployment VALUES ('Version of Convex', %Q);\n", c->version);
     Buf state = { 0 };
     Json now;
-    ok = convex_call(c, "query", "_system/frontend/deploymentState:deploymentState", NULL, "{}", true, &state, &now, r);
+    bool ok = convex_call(c, "query", "_system/frontend/deploymentState:deploymentState", NULL, "{}", true, &state, &now, r);
     if (ok) { char *word = json_string(json_get(now, "state")); convex_sql(&all, "INSERT INTO _convex_deployment VALUES ('State', %Q);\n", word); free(word); }
     free(state.data);
-    if (json_kind(json_get(may, "isReadOnly")) == 't') buf_say(&all, "INSERT INTO _convex_deployment VALUES ('Key', 'only reads');\n");
-    Json list = json_get(may, "allowedOps");
-    if (json_into(&list, '[')) while (json_more(&list, ']')) { char *one = json_string(json_next(&list)); convex_sql(&all, "INSERT INTO _convex_rights VALUES (%Q);\n", one); free(one); }
     free(reply.data);
-    free(key.data);
     if (!ok) { free(all.data); return false; }
+    return filled(c, &all, r);
+}
+
+// What the deploy key may do. A server of your own names nothing for a key that may do everything.
+static bool tell_rights(Convex *c, Result *r) {
+    Buf all = { 0 }, key = { 0 };
+    if (!convex_send(c, "/api/check_admin_key", NULL, true, &key, r)) { free(key.data); return false; }
+    Json list = json_get((Json){ key.data, key.data + key.len }, "allowedOps");
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_rights;BEGIN;CREATE TABLE _convex_rights (may);\n");
+    if (json_into(&list, '[')) while (json_more(&list, ']')) { char *one = json_string(json_next(&list)); convex_sql(&all, "INSERT INTO _convex_rights VALUES (%Q);\n", one); free(one); }
+    free(key.data);
     return filled(c, &all, r);
 }
 
@@ -417,7 +423,8 @@ bool convex_server_lists(Convex *c, const char *sql, Result *r) {
     if (strcasestr(sql, "_convex_health") && !tell_health(c, sql, r)) return false;
     if (strcasestr(sql, "_convex_variable") && !tell_variables(c, r)) return false;
     if (strcasestr(sql, "_convex_usage") && !tell_usage(c, r)) return false;
-    if ((strcasestr(sql, "_convex_deployment") || strcasestr(sql, "_convex_rights")) && !tell_deployment(c, r)) return false;
+    if (strcasestr(sql, "_convex_deployment") && !tell_deployment(c, r)) return false;
+    if (strcasestr(sql, "_convex_rights") && !tell_rights(c, r)) return false;
     if (strcasestr(sql, "_convex_history") && !tell_history(c, r)) return false;
     return !strcasestr(sql, "_convex_backups") || tell_backups(c, r);
 }
@@ -498,10 +505,17 @@ bool convex_command(Convex *c, const char *name, const char *typed, Buf *reply, 
             Buf body = { 0 };
             buf_say(&body, "{\"id\":");
             convex_text(&body, id);
+            char *of = json_string(json_get(args, "component"));
+            if (of && *of) {
+                const Place *p = NULL;
+                for (uint32_t i = 0; i < c->place_count; i++) if (!strcmp(c->places[i].path, of)) p = &c->places[i];
+                if (p) { buf_say(&body, ",\"componentId\":"); convex_text(&body, p->id); } else *ok = service_fail(r, BQL_ERROR, "", "This deployment has no component with this name.");
+            }
             buf_say(&body, "}");
             buf_add(&body, "", 1);
-            *ok = act(c, "POST ", "/api/cancel_job", body.data, reply, r);
+            *ok = *ok && act(c, "POST ", "/api/cancel_job", body.data, reply, r);
             free(body.data);
+            free(of);
             free(id);
         }
     } else if (!strcmp(name, "cancel_scheduled")) {

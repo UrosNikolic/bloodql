@@ -100,6 +100,8 @@ fn enter(mut s: State, c: bloodql.connection.Connection, password: str) needs { 
     let secret = if password == "" { known_password(s, c.id) } else { password.clone() }
     s.session = c.open(secret)
     s.current = .Some(c.clone())
+    s.barred = false
+    s.wants_rights = 0
     if c.certificate != "" {
         let soon = ends_soon(c, bloodql.db.Engines.certificate_ends(c.certificate), std.sys.Clock.wall().ns / 1_000_000_000)
         if soon != "" { tell(mut s, soon) }
@@ -123,6 +125,12 @@ fn on_service(s: State) -> bool { match s.current { .Some(c) => c.is_service(), 
 
 fn kind_of(s: State) -> bloodql.db.Kind { match s.current { .Some(c) => c.kind, .None => .Postgres } }
 
+/// A deploy key that only reads makes the open connection one that only reads. What is saved about it stays as it was.
+fn hold_reader(mut s: State) {
+    if !s.barred { return }
+    if s.current.clone() is .Some(c) { if c.access != .ReadOnly { c.access = .ReadOnly; s.current = .Some(move c) } }
+}
+
 fn list_tables(mut s: State) needs { bloodql.db.Engines } {
     s.problem = ""
     // Every journey to the cloud takes long, so the columns of all tables come along, and before the list that opens one.
@@ -133,6 +141,7 @@ fn list_tables(mut s: State) needs { bloodql.db.Engines } {
     for sql in bloodql.catalog.guarded_sql(kind_of(s), side_of(s)) { let _ = ask(mut s, bloodql.db.Statement.ours(sql), 10_000) }
     let work = bloodql.db.Statement.ours(bloodql.catalog.contents_sql(kind_of(s), side_of(s)))
     s.wants_tables = ask(mut s, move work, 50_000)
+    if on_convex(s) { s.wants_rights = ask(mut s, bloodql.db.Statement.ours(bloodql.deployment.READER), 1) }
 }
 
 /// The table that was open before a reload, or the first one.
@@ -282,6 +291,10 @@ fn collect(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, 
             bloodql.db.Engines.free(done.handle)
         } else if ticket >= s.guarded_from && ticket < s.wants_tables {
             if done.status == .Ok { for o in bloodql.catalog.contents(done.handle, done.rows).objects { s.guarded.push(o.clone()) } }
+            bloodql.db.Engines.free(done.handle)
+        } else if ticket == s.wants_rights && ticket != 0 {
+            s.wants_rights = 0
+            if done.status == .Ok { s.barred = done.rows > 0; hold_reader(mut s) }
             bloodql.db.Engines.free(done.handle)
         } else if ticket == s.counts.ticket {
             count_came(mut s, done)

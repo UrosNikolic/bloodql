@@ -224,46 +224,78 @@ static void time_text(Buf *out, Json ns) {
     free(plain.data);
 }
 
+// How a run of a cron ended, in one word, and what went wrong.
+static const char *ending(Json status, Buf *error) {
+    Json type = json_get(status, "type"), e = json_get(status, "error");
+    if (json_kind(e) == '"') { char *text = json_string(e); buf_say(error, text ? text : ""); free(text); }
+    else if (json_is(type, "err") && e.p) buf_add(error, e.p, (size_t)(e.end - e.p));
+    buf_add(error, "", 1);
+    return json_is(type, "success") ? "success" : json_is(type, "canceled") ? "canceled" : "failed";
+}
+
+// Convex keeps the last few runs of each cron.
+static void one_cron_run(Buf *out, const char *path, Json run) {
+    static const char *const names[] = { "name", "udfPath", "ts", "status", "executionTime", "logLines" };
+    Json f[6];
+    if (!json_fields(&run, names, f, 6)) return;
+    char *name = json_string(f[0]), *id = json_string(f[1]), *function = id ? convex_short_name(id, path) : NULL;
+    Json said = json_get(f[5], "logLines");
+    Buf at = { 0 }, error = { 0 }, took = { 0 };
+    time_text(&at, f[2]);
+    buf_add(&at, "", 1);
+    const char *how = ending(f[3], &error);
+    if (f[4].p && json_kind(f[4]) != 'n') { buf_add(&took, f[4].p, (size_t)(f[4].end - f[4].p)); buf_say(&took, " * 1000"); } else buf_say(&took, "NULL");
+    buf_add(&took, "", 1);
+    char *lines = json_kind(said) == '[' && said.end - said.p > 2 ? copy_bytes((const uint8_t *)said.p, (size_t)(said.end - said.p)) : NULL;
+    convex_sql(out, "INSERT INTO _convex_cron_runs VALUES (%Q, %Q, %Q, %s, %Q, %Q, %s, %Q);\n", name, path ? path : "", function, at.data, how, *error.data ? error.data : NULL, took.data, lines);
+    free(at.data); free(error.data); free(took.data); free(lines); free(name); free(id); free(function);
+}
+
 static void one_cron(Buf *out, const char *path, Json job) {
     static const char *const names[] = { "name", "cronSpec", "lastRun", "nextRun" };
     Json f[4];
     if (!json_fields(&job, names, f, 4)) return;
     char *name = json_string(f[0]), *what = json_string(json_get(f[1], "udfPath")), *made = what ? convex_short_name(what, path) : NULL;
-    Json status = json_get(f[2], "status"), type = json_get(status, "type"), said = json_get(json_get(f[2], "logLines"), "logLines");
+    Json said = json_get(json_get(f[2], "logLines"), "logLines");
     Buf when = { 0 }, args = { 0 }, next = { 0 }, last = { 0 }, error = { 0 };
     schedule_text(&when, json_get(f[1], "cronSchedule"));
     // The arguments are bytes that hold a list with a single object.
     convex_unpack(&args, json_get(f[1], "udfArgs"));
     if (args.len > 2 && *args.data == '[') { memmove(args.data, args.data + 1, args.len - 2); args.len -= 2; }
-    if (json_kind(json_get(status, "error")) == '"') { char *text = json_string(json_get(status, "error")); buf_say(&error, text ? text : ""); free(text); }
-    else if (json_is(type, "err")) { Json e = json_get(status, "error"); buf_add(&error, e.p, (size_t)(e.end - e.p)); }
+    const char *how = ending(json_get(f[2], "status"), &error);
     time_text(&next, json_get(f[3], "nextTs"));
     time_text(&last, json_get(f[2], "ts"));
-    Buf *const all[] = { &when, &args, &next, &last, &error };
+    Buf *const all[] = { &when, &args, &next, &last };
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) buf_add(all[i], "", 1);
     bool logs = json_kind(said) == '[' && said.end - said.p > 2;
     char *lines = logs ? copy_bytes((const uint8_t *)said.p, (size_t)(said.end - said.p)) : NULL;
     convex_sql(out, "INSERT INTO _convex_crons VALUES (%Q, %Q, %Q, %Q, %Q, %s, %s, %Q, %Q, %Q, %Q);\n", name, path ? path : "", when.data, made, args.data, next.data, last.data,
-               !f[2].p || json_kind(f[2]) == 'n' ? NULL : json_is(type, "success") ? "success" : json_is(type, "canceled") ? "canceled" : "failed", *error.data ? error.data : NULL,
+               !f[2].p || json_kind(f[2]) == 'n' ? NULL : how, *error.data ? error.data : NULL,
                json_is(json_get(json_get(f[3], "state"), "type"), "inProgress") ? "running" : "waiting", lines);
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) free(all[i]->data);
-    free(lines); free(name); free(what); free(made);
+    free(error.data); free(lines); free(name); free(what); free(made);
 }
 
-static bool tell_crons(Convex *c, Result *r) {
+// The runs that Convex remembers come along when somebody asks for them.
+static bool tell_crons(Convex *c, bool runs, Result *r) {
     Buf all = { 0 };
     bool ok = true;
     buf_say(&all, "DROP TABLE IF EXISTS _convex_crons;BEGIN;CREATE TABLE _convex_crons (name, component, schedule, function, args, next_run, last_run, last_result, last_error, state, logs);\n");
+    if (runs) buf_say(&all, "DROP TABLE IF EXISTS _convex_cron_runs;CREATE TABLE _convex_cron_runs (cron, component, function, at, result, error, took, logs);\n");
     for (uint32_t i = 0; ok && i <= c->place_count; i++) {
         const Place *p = i ? &c->places[i - 1] : NULL;
         Buf reply = { 0 }, args = { 0 };
-        Json value;
+        Json value[2] = { 0 };
+        Asks asks = { 0 };
         buf_say(&args, "{\"componentId\":");
         convex_text(&args, p ? p->id : NULL);
         buf_say(&args, "}");
         buf_add(&args, "", 1);
-        ok = convex_call(c, "query", "_system/frontend/listCronJobs", NULL, args.data, true, &reply, &value, r);
-        if (ok && json_into(&value, '[')) while (json_more(&value, ']')) one_cron(&all, p ? p->path : NULL, json_next(&value));
+        convex_add(&asks, "_system/frontend/listCronJobs", NULL, args.data);
+        if (runs) convex_add(&asks, "_system/frontend/listCronJobRuns", NULL, args.data);
+        ok = convex_ask(c, &asks, "query", true, &reply, value, r);
+        if (ok && json_into(&value[0], '[')) while (json_more(&value[0], ']')) one_cron(&all, p ? p->path : NULL, json_next(&value[0]));
+        if (ok && runs && json_into(&value[1], '[')) while (json_more(&value[1], ']')) one_cron_run(&all, p ? p->path : NULL, json_next(&value[1]));
         free(args.data);
         free(reply.data);
     }
@@ -274,9 +306,80 @@ static bool tell_crons(Convex *c, Result *r) {
     return ok;
 }
 
+static bool there(Json v) { return v.p && json_kind(v) != 'n'; }
+
+// What still waits to run, or runs, in the app and in its components. The table `_scheduled_functions` only has what the
+// app itself scheduled.
+static bool tell_waiting(Convex *c, Result *r) {
+    enum { PAGE = 200, MOST = 1000 };
+    Buf all = { 0 };
+    bool ok = true;
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_waiting;BEGIN;CREATE TABLE _convex_waiting (id, component, function, args, at, state);\n");
+    for (uint32_t i = 0; ok && i <= c->place_count; i++) {
+        const Place *p = i ? &c->places[i - 1] : NULL;
+        char *cursor = NULL;
+        uint32_t seen = 0;
+        for (bool over = false; ok && !over;) {
+            static const char *const names[] = { "_id", "argsId", "nextTs", "state", "udfArgs", "udfPath" };
+            Buf reply = { 0 }, said = { 0 }, args = { 0 };
+            Json value = { 0 }, f[PAGE][6], given[PAGE] = { 0 };
+            uint32_t n = 0, asked = 0;
+            Asks asks = { 0 };
+            buf_say(&args, "{\"componentId\":");
+            convex_text(&args, p ? p->id : NULL);
+            convex_say(&args, ",\"paginationOpts\":{\"numItems\":%d,\"cursor\":", PAGE);
+            convex_text(&args, cursor);
+            buf_say(&args, "}}");
+            buf_add(&args, "", 1);
+            ok = convex_call(c, "query", "_system/frontend/paginatedScheduledJobs", NULL, args.data, true, &reply, &value, r);
+            free(args.data);
+            free(cursor);
+            cursor = ok ? json_string(json_get(value, "continueCursor")) : NULL;
+            over = !cursor || json_kind(json_get(value, "isDone")) != 'f';
+            Json page = json_get(value, "page");
+            if (ok && json_into(&page, '[')) while (n < PAGE && json_more(&page, ']')) { Json one = json_next(&page); if (json_fields(&one, names, f[n], 6)) n++; }
+            // The arguments are kept apart, except for old jobs.
+            for (uint32_t k = 0; ok && k < n; k++) if (there(f[k][1])) {
+                Buf one = { 0 };
+                buf_say(&one, "{\"componentId\":");
+                convex_text(&one, p ? p->id : NULL);
+                convex_say(&one, ",\"argsId\":%.*s}", (int)(f[k][1].end - f[k][1].p), f[k][1].p);
+                buf_add(&one, "", 1);
+                convex_add(&asks, "_system/frontend/scheduler:getArgs", NULL, one.data);
+                asked++;
+                free(one.data);
+            }
+            if (ok && asked) ok = convex_ask(c, &asks, "query", true, &said, given, r);
+            for (uint32_t k = 0, g = 0; ok && k < n; k++) {
+                Json type = json_get(f[k][3], "type"), packed = there(f[k][1]) ? json_get(given[g++], "args") : f[k][4];
+                char *id = json_string(f[k][0]), *path = json_string(f[k][5]), *function = path ? convex_short_name(path, p ? p->path : NULL) : NULL;
+                Buf at = { 0 }, plain = { 0 };
+                time_text(&at, f[k][2]);
+                buf_add(&at, "", 1);
+                if (there(packed)) convex_unpack(&plain, packed);
+                if (plain.len > 2 && *plain.data == '[') { memmove(plain.data, plain.data + 1, plain.len - 2); plain.len -= 2; }
+                buf_add(&plain, "", 1);
+                convex_sql(&all, "INSERT INTO _convex_waiting VALUES (%Q, %Q, %Q, %Q, %s, %Q);\n", id, p ? p->path : "", function, plain.data, at.data, json_is(type, "inProgress") ? "inProgress" : "pending");
+                free(at.data); free(plain.data); free(id); free(path); free(function);
+            }
+            free(reply.data);
+            free(said.data);
+            if ((seen += n) >= MOST) over = true;
+        }
+        free(cursor);
+    }
+    buf_say(&all, "COMMIT;");
+    buf_add(&all, "", 1);
+    ok = ok && (sqlite3_exec(c->shape.here, all.data, NULL, NULL, NULL) == SQLITE_OK || service_fail(r, BQL_ERROR, "", sqlite3_errmsg(c->shape.here)));
+    free(all.data);
+    return ok;
+}
+
 bool convex_lists(Convex *c, const char *sql, Result *r) {
     if ((strcasestr(sql, "_convex_functions") || strcasestr(sql, "_convex_arguments")) && !tell_functions(c, r)) return false;
-    if (strcasestr(sql, "_convex_crons") && !tell_crons(c, r)) return false;
+    bool runs = strcasestr(sql, "_convex_cron_runs");
+    if ((runs || strcasestr(sql, "_convex_crons")) && !tell_crons(c, runs, r)) return false;
+    if (strcasestr(sql, "_convex_waiting") && !tell_waiting(c, r)) return false;
     return convex_server_lists(c, sql, r);
 }
 

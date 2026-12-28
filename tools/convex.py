@@ -24,7 +24,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import convex_lab
+import convex_lab, convex_reader
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = os.path.join(os.path.dirname(HERE), "app")
@@ -57,8 +57,8 @@ WRITES = [
     ("twin", "CONVEX-27", []),
 ]
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.
-APART = [("transfer", "CONVEX-19", []), ("told", "CONVEX-12 CONVEX-28", [])]
-ALONE = [("server", "CONVEX-13 CONVEX-14 CONVEX-15", [])]
+APART = [("transfer", "CONVEX-19", []), ("told", "CONVEX-12 CONVEX-28", []), ("reader", "CONVEX-30", [])]
+ALONE = [("server", "CONVEX-13 CONVEX-14 CONVEX-15 CONVEX-29", [])]
 
 
 def library(folder):
@@ -122,6 +122,10 @@ def main():
     pick = lambda all: [one for one in all if not only or one[0] in only]
     with tempfile.TemporaryDirectory(prefix="bloodql-convex", dir=os.environ.get("BLOODQL_SCRATCH")) as folder:
         env = {**os.environ, "BLOODQL_CONVEX": url, "BLOODQL_CONVEX_KEY": key, "BLOODQL_ENGINES": library(folder), "BLOODQL_FOLDER": folder}
+        # A server of our own keeps its secret beside its key, and that makes a key that only reads.
+        home = os.path.dirname(os.environ.get("BLOODQL_CONVEX_KEY_FILE", ""))
+        if home and os.path.exists(os.path.join(home, "secret.txt")):
+            env["BLOODQL_CONVEX_READER"] = convex_reader.reader_key(*(open(os.path.join(home, f)).read().strip() for f in ("instance_name.txt", "secret.txt")))
         lab.push(*convex_lab.project())
         subprocess.run([sys.executable, os.path.join(CHECKS, "seed.py")], env=env, check=True)
         with ThreadPoolExecutor(4) as pool:

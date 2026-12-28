@@ -212,7 +212,7 @@ fn chart_words(c: Chart) -> str {
     for one in c.lines { let k = one.values.len(); while k > 0 { k -= 1; if one.values[k] is .Some(n) { last += n; break } } }
     match c.measure {
         "calls" => "${bloodql.data.grouped((total + 0.5).to_u64())} in the last hour"
-        "reruns" => "${bloodql.data.grouped(total.to_u64())} in the last hour"
+        "reruns" => if total < 0.5 { "none" } else { "${bloodql.data.grouped((total + 0.5).to_u64())} in the last hour" }
         "errors" => if total < 0.5 { "none" } else { "${bloodql.data.grouped((total + 0.5).to_u64())} in the last hour" }
         "took" => if seen == 0 { "" } else { "up to ${bloodql.board.digits(most, 0)} ms" }
         "cached" => ""
@@ -229,6 +229,10 @@ pub fn is_flat(c: Chart) -> bool { for one in c.lines { if sum(one) != 0.0 { ret
 
 // ---- what runs later
 
+/// One time that a cron job ran.
+@derive(Eq)
+pub struct Past { pub at: i64 = 0, pub state: str = "", pub took: Option<f64> = .None, pub error: str = "" }
+
 @derive(Eq)
 pub struct Later {
     pub id: str = ""
@@ -242,9 +246,15 @@ pub struct Later {
     pub error: str = ""
     pub cron: bool = false
     pub calls: str = ""
+    /// The component that scheduled it, or nothing for the app itself.
+    pub component: str = ""
+    pub runs: Vec<Past> = []
 }
 
-pub const CRONS: str = "select name, schedule, function, args, next_run, last_run, last_result, last_error, state from _convex_crons order by next_run"
+/// Its last runs come along in one text, a line for each and a tab between what is known of it.
+pub const CRONS: str = "select name, schedule, function, args, next_run, last_run, last_result, last_error, state, (select group_concat(line, char(10)) from (select r.at || char(9) || r.result || char(9) || coalesce(r.took, '') || char(9) || coalesce(replace(replace(substr(r.error, 1, 200), char(10), ' '), char(9), ' '), '') as line from _convex_cron_runs r where r.cron = c.name and r.component = c.component order by r.at desc)) from _convex_crons c order by next_run"
+/// What waits inside components, which `_scheduled_functions` does not have.
+pub const WAITING: str = "select id, function, args, at, null, state, null, component from _convex_waiting where component <> '' order by at"
 pub const PLANNED: str = "select _id, name, json(args), scheduledTime, completedTime, state ->> 'kind', state ->> 'error' from _scheduled_functions order by scheduledTime desc limit 1000"
 
 /// `every day at 07:30 UTC` begins large, and a rule of cron is said in words where there are some.
@@ -255,15 +265,25 @@ fn every_words(text: str) -> str {
 }
 
 pub fn read_cron(row: [Option<str>]) -> Later {
-    Later { id: "cron ${text_at(row, 0)}", name: text_at(row, 0), every: every_words(text_at(row, 1)), calls: text_at(row, 2), args: one_argument(text_at(row, 3)), at: moment(text_at(row, 4)), over: moment(text_at(row, 5)), state: text_at(row, 6), error: text_at(row, 7), cron: true }
+    Later { id: "cron ${text_at(row, 0)}", name: text_at(row, 0), every: every_words(text_at(row, 1)), calls: text_at(row, 2), args: one_argument(text_at(row, 3)), at: moment(text_at(row, 4)), over: moment(text_at(row, 5)), state: text_at(row, 6), error: text_at(row, 7), cron: true, runs: read_past(text_at(row, 9)) }
 }
 
 /// Convex keeps the arguments as a list with one object in it.
-fn one_argument(text: str) -> str { if std.text.starts_with(text, "[") && std.text.ends_with(text, "]") { let inner = text[1..text.len() - 1].clone(); if inner == "{}" { "" } else { inner } } else { text.clone() } }
+fn one_argument(text: str) -> str { if text == "{}" { "" } else if std.text.starts_with(text, "[") && std.text.ends_with(text, "]") { let inner = text[1..text.len() - 1].clone(); if inner == "{}" { "" } else { inner } } else { text.clone() } }
 
 pub fn read_planned(row: [Option<str>]) -> Later {
     let name = std.text.replace(text_at(row, 1), ".js:", ":").clone()
-    Later { id: text_at(row, 0), calls: name.clone(), name: move name, args: one_argument(text_at(row, 2)), at: moment(text_at(row, 3)), over: moment(text_at(row, 4)), state: text_at(row, 5), error: text_at(row, 6) }
+    Later { id: text_at(row, 0), calls: name.clone(), name: move name, args: one_argument(text_at(row, 2)), at: moment(text_at(row, 3)), over: moment(text_at(row, 4)), state: text_at(row, 5), error: text_at(row, 6), component: text_at(row, 7) }
+}
+
+fn read_past(text: str) -> Vec<Past> {
+    let out: Vec<Past> = []
+    for line in std.text.split(text, "\n") {
+        let parts = std.text.split(line, "\t")
+        if parts.len() < 4 { continue }
+        out.push(Past { at: moment(parts[0]), state: parts[1].clone(), took: decimal(parts[2]), error: parts[3].clone() })
+    }
+    out
 }
 
 /// How it stands with one that was scheduled.
@@ -346,6 +366,9 @@ pub fn action_words(action: str) -> str {
 }
 
 /// What there is to know about the deployment, and what its key may do. The two are told apart by the first column.
+/// One row when the deploy key may only read. A key without any rights listed may do everything.
+pub const READER: str = "select 1 from (select count(*) as n, sum(may in ('WriteData', 'All')) as writes from _convex_rights) where n > 0 and writes = 0"
+
 pub const ABOUT: str = "select 'is', name, value from _convex_deployment union all select 'may', may, null from _convex_rights"
 
 /// The rights of a key in the words of the pages here, with those that it lacks.

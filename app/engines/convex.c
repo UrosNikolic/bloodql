@@ -537,8 +537,12 @@ static void convex_run(Session *s, Request *q, Result *r) {
     r->documents = true;
     c->reading = read;
     c->trial = trial;
-    // A table is made by itself, so there is nothing that could be held together with it.
-    if (whole && q->statements == 1 && !trial) whole = false;
+    bool counted = false;
+    for (uint32_t i = 0; i < q->statements; i++) counted |= q->list[i].expected >= 0;
+    // A table is made by itself, so there is nothing that could be held together with it. A change that has to touch a
+    // number of documents is held back until they are counted, because what was sent cannot be taken back.
+    if (counted && !read) whole = true;
+    else if (q->statements == 1 && !trial) whole = false;
     bool ok = !whole || sqlite3_exec(c->rows.here, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
     c->together = whole;
     uint32_t i = 0;

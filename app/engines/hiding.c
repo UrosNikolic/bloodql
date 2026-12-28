@@ -1,4 +1,5 @@
 #include "hiding.h"
+#include "convex_import.h"
 #include "reading.h"
 
 #include <ctype.h>
@@ -198,7 +199,8 @@ bool personal_value(const char *p, size_t n, bool text) {
         if (isdigit((unsigned char)p[i])) digits[d++] = p[i];
         else if (!strchr(" -().+/", p[i]) || !p[i] || (p[i] == '+' && i)) { plain = false; break; }
     }
-    if (!plain) return is_iban(p, n);
+    // One id of Convex in a few hundred would pass for the number of a bank account.
+    if (!plain) return is_iban(p, n) && !convex_is_id(p, n);
     if (p[0] == '+') return d >= 8 && d <= 15;
     if (p[0] == '(') return d >= 9 && d <= 11;
     if (n == 11 && p[3] == '-' && p[6] == '-' && d == 9) return true;

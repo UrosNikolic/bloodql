@@ -578,10 +578,13 @@ priv fn propose(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
         if rows is .None && (first == "update" || first == "delete" || first == "insert" || first == "replace" || first == "merge") { fail No { why: "Say how many rows this changes. Count them first with run_query." } }
         // ClickHouse cannot hold a change to a number of rows, so the person is not promised that.
         if c.kind == .ClickHouse { rows = .None }
+        // What Convex does by itself, such as a function or a new table, has no documents to count before it is sent.
+        if c.is_convex() && (first == "call" || first == "create" || first == "drop") { rows = .None }
         r.changes.push(bloodql.requests.Change { sql: sql.clone(), rows })
         work.push(bloodql.db.Statement { sql, expected: rows })
     }
     if work.len() == 0 { fail No { why: "Say what to change." } }
+    if c.is_convex() { if doomed(mut s, c, work[0].sql) is .Some(why) { fail No { why: why.clone() } } }
     let lone = false
     for one in work { if c.kind == .Postgres && stands_alone(one.sql) { lone = true } }
     if lone && work.len() > 1 { fail No { why: "One of these cannot run together with anything else on PostgreSQL, such as create database, vacuum or anything concurrently. Propose it on its own." } }
@@ -593,6 +596,18 @@ priv fn propose(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
     noted(mut s, c, all, done.micros, n, true, n > 0)
     bloodql.db.Engines.free(done.handle)
     "Done. The person allowed it${if n > 0 { ", and the last statement changed $n ${if n == 1 { "row" } else { "rows" }}" } else { "" }}."
+}
+
+/// Why a change can never work, so nobody is asked about it. Reading refuses every change with a code of its own, and what
+/// is wrong with it comes before that.
+priv fn doomed(mut s: Server, c: bloodql.connection.Connection, sql: str) -> Option<str> needs { bloodql.db.Engines, std.sys.Clock } {
+    let session = session_of(mut s, c)
+    s.ticket += 1
+    if !bloodql.db.run(session, s.ticket, .Read, 1, [bloodql.db.Statement.of(sql)]) { return .None }
+    let done = bloodql.db.wait_for(session, s.ticket, PATIENCE)
+    let why: Option<str> = if done.status == .Error && done.failure.code != "8" { .Some(done.failure.message.clone()) } else { .None }
+    bloodql.db.Engines.free(done.handle)
+    why
 }
 
 /// Whether PostgreSQL refuses to run this inside of a transaction.
@@ -789,6 +804,7 @@ priv fn schedule(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.
 }
 
 priv fn schedule_backup(mut s: Server, args: std.json.Value, c: bloodql.connection.Connection, backup: str) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
+    if bloodql.powers.agent_lacks(c, .Backups) is .Some(why) { fail No { why } }
     if backup != "structure" {
         if c.copies == .Never { fail No { why: "${c.name} never lets rows be copied or exported, so it cannot be backed up." } }
         if c.hides { fail No { why: "${c.name} hides personal data, so only the person can schedule its backups." } }
@@ -924,7 +940,7 @@ priv fn starter(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.E
                 counted = done.rows > 0
                 bloodql.db.Engines.free(done.handle)
             }
-            let .Some(text) = bloodql.starters.slow(c.kind, counted) else { fail No { why: bloodql.powers.lacks(c, .Costs) ?? "SQLite keeps no list of the queries it ran." } }
+            let .Some(text) = bloodql.starters.slow(c.kind, counted) else { fail No { why: bloodql.powers.agent_lacks(c, .Costs) ?? "SQLite keeps no list of the queries it ran." } }
             text
         }
         "sales" => {
@@ -1143,7 +1159,7 @@ priv fn activity(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.
 
 priv fn call(mut s: Server, name: str, args: std.json.Value) -> str needs { bloodql.db.Engines, bloodql.picture.Pictures, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
     for t in tools() { if t.name == name { for i in 0..t.needs { if t.takes[i].0 != "changes" && text_of(args, t.takes[i].0) == "" { fail No { why: "${t.takes[i].0} is missing." } } } } }
-    if bloodql.powers.of_tool(name) is .Some(what) { if bloodql.powers.lacks(readable(s, args)?, what) is .Some(why) { fail No { why } } }
+    if bloodql.powers.of_tool(name) is .Some(what) { if bloodql.powers.agent_lacks(readable(s, args)?, what) is .Some(why) { fail No { why } } }
     match name {
         "list_connections" => {
             let out = "["

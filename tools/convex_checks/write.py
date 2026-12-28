@@ -1,6 +1,6 @@
 """Changes through the engine, and what Convex has afterwards."""
 
-import sys
+import json, sys
 from seed import *
 from driver import *
 
@@ -43,6 +43,21 @@ i = x["_id"]
 a = w("update customers set points = ?, vip = ?, city = null where _id = ?", ("-3", "false", i), expected=1)
 x = doc("customers", _id=i)
 ok("update from texts", not a.error and x["points"] == whole(-3) and x["vip"] is False and "city" not in x, (a.error, x))
+for flags in (0, 2):
+    # Everything is sent at once, so the documents have to be counted before that.
+    for what, sql in (
+        ("more", "update customers set points = 77 where email like 'c1%'"),
+        ("none", "update customers set points = 77 where _id = 'nobody'"),
+        ("deleted", "delete from customers where email like 'c1%'"),
+        ("added", "insert into customers (name, email, vip) values ('x', 'extra@x', 0), ('y', 'extra@y', 0)"),
+    ):
+        before = sorted(json.dumps(v, sort_keys=True) for v in allof(S, "customers"))
+        a = w(sql, expected=1, flags=flags)
+        ok(
+            f"another number than expected changes nothing, {what}",
+            a.code == "conflict" and "nothing was changed" in a.error and before == sorted(json.dumps(v, sort_keys=True) for v in allof(S, "customers")),
+            (a.code, a.error),
+        )
 a = w("update customers set address = unset() where _id = ?", (i,))
 x = doc("customers", _id=i)
 ok("unset", not a.error and "address" not in x, (a.error, x))

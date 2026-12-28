@@ -49,7 +49,7 @@ WRITES = [
     ("same", "CONVEX-07", []),
     ("mixed", "CONVEX-07", []),
     ("nothing", "CONVEX-09", []),
-    ("write", "CONVEX-08 CONVEX-18 CONVEX-39", []),
+    ("write", "CONVEX-08 CONVEX-18 CONVEX-39 CONVEX-46", []),
     ("live", "CONVEX-20", []),
     ("links", "CONVEX-41", []),
     ("bring", "CONVEX-21", []),
@@ -58,6 +58,7 @@ WRITES = [
     ("busy", "CONVEX-24", []),
     ("cross", "CONVEX-25", []),
     ("ids", "CONVEX-26", []),
+    ("asks", "CONVEX-44", []),
     ("twin", "CONVEX-27", []),
 ]
 # This one touches no table of the others, and the last one pauses a server of our own, so nothing goes on beside it.

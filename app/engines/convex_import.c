@@ -28,7 +28,8 @@ struct Import {
     bool begun, over;
 };
 
-uint32_t convex_id_number(const char *id, size_t n) {
+// Takes an id apart. `sure` also adds up its bytes, which are followed by two that say the sum.
+static uint32_t number_in(const char *id, size_t n, bool sure) {
     static const char letters[] = "0123456789abcdefghjkmnpqrstvwxyz";
     uint8_t bytes[40];
     size_t count = 0;
@@ -44,8 +45,18 @@ uint32_t convex_id_number(const char *id, size_t n) {
     uint64_t number = 0;
     size_t at = 0;
     do number |= (uint64_t)(bytes[at] & 127) << (7 * at); while (at < 4 && bytes[at++] & 128);
-    return bits || count != at + 18 || number > UINT32_MAX ? 0 : (uint32_t)number;
+    if (bits || count != at + 18 || number > UINT32_MAX) return 0;
+    if (sure) {
+        uint8_t low = 0, high = 0;
+        for (size_t i = 0; i < count - 2; i++) { low = (uint8_t)(low + bytes[i]); high = (uint8_t)(high + low); }
+        if (bytes[count - 2] != low || bytes[count - 1] != high) return 0;
+    }
+    return (uint32_t)number;
 }
+
+uint32_t convex_id_number(const char *id, size_t n) { return number_in(id, n, false); }
+
+bool convex_is_id(const char *id, size_t n) { return number_in(id, n, true) != 0; }
 
 Import *convex_import_new(Convex *c, const char *table) {
     Import *i = calloc(1, sizeof *i);

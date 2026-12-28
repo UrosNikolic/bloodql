@@ -190,6 +190,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **[SQL Server](docs/SETUP.md#sql-server)** with no driver to install. Sign in with a login, a Windows account, Kerberos or Microsoft Entra, see which index a slow query wants, and pull in a million rows in about two seconds
 - **[Convex](docs/SETUP.md#convex)** with real SQL and joins on your documents. Rows change live while your app writes, `ctx.db` queries and your own functions run right in the editor, and logs, cron jobs, files, variables and backups are all in the same window
 - **Cloudflare D1** like any other database. Ids of any size are exact, and edits you save together all go in or none does
+- **DuckDB files** that end in `.duckdb`, to read, query and edit, with the `libduckdb` your computer has (`brew install duckdb`)
 - **SQLite files on another computer** over SSH. All it needs there is Python 3, and 50,000 rows went in in 0.8 seconds over a line of 80 ms
 - **Values you can read**. UUIDs kept in bytes show as UUIDs, cents as money, numbers as dates, and a status by its name. You edit and filter them the same way, and the database keeps its own form
 - **Your old connections** pulled over from DBeaver, DataGrip, DBX, pgAdmin and TablePlus

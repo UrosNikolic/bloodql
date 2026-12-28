@@ -201,7 +201,7 @@ struct Session {
     uint64_t unsaid;
 };
 
-extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine;
+extern const Engine pg_engine, sqlite_engine, d1_engine, keyring_engine, convex_engine, mysql_engine, clickhouse_engine, sqlserver_engine, timer_engine, hook_engine, mail_engine, door_engine, mind_engine, renew_engine, duck_engine;
 
 // Returns a copy the caller frees, or null.
 char *keyring_read(const char *id);

@@ -28,9 +28,10 @@ pub struct Object {
     pub planned: bool = false
 }
 
-/// Who keeps a database that speaks like SQLite: a file of its own, or one of the services.
+/// Who keeps a database that speaks like SQLite: a file of its own, or one of the services. DuckDB goes the same way
+/// with questions of its own.
 @derive(Copy, Eq, Show)
-pub enum Side { Own, D1, Convex }
+pub enum Side { Own, D1, Convex, Duck }
 
 /// Everything in a database, in the order it is shown. Schemas are listed even when they are empty.
 pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = [] }
@@ -92,6 +93,7 @@ pub fn Object.path(t: Object, kind: bloodql.db.Kind) -> str {
 /// for a view, the kind, the name, the detail, the number of rows and the id.
 pub fn contents_sql(kind: bloodql.db.Kind, side: Side = .Own) -> str {
     if side == .Convex { return CONVEX_OBJECTS.clone() }
+    if side == .Duck { return DUCK_OBJECTS.clone() }
     match kind {
         .Sqlite => SQLITE_OBJECTS.clone()
         .MySql => MYSQL_OBJECTS.clone()
@@ -144,6 +146,7 @@ pub fn inside_statement(kind: bloodql.db.Kind, o: Object, side: Side) -> bloodql
 
 priv fn inside_sql(kind: bloodql.db.Kind, o: Object, side: Side) -> bloodql.db.Statement {
     if side == .Convex { return convex_inside(o) }
+    if side == .Duck { return bloodql.db.Statement { sql: DUCK_INSIDE.clone(), values: [.Some(o.name.clone()), .Some(o.schema.clone())] } }
     match kind {
         .Sqlite => bloodql.db.Statement { sql: "$SQLITE_INSIDE${if side == .D1 { "" } else { SQLITE_FILE.clone() }}$SQLITE_SCRIPT", values: [.Some(o.name.clone()), .Some(o.kind.clone())] }
         .MySql => mysql_inside(o)
@@ -404,7 +407,7 @@ pub fn whole_fields_statement(kind: bloodql.db.Kind, t: Object, side: Side) -> b
 }
 
 pub fn fields_statement(kind: bloodql.db.Kind, t: Object, soon: bool = false, side: Side = .Own) -> bloodql.db.Statement {
-    let one = if side == .Convex { bloodql.db.Statement { sql: "$CONVEX_FIELDS and f.tbl = ?1 order by f.rowid", values: [.Some(t.name.clone())] } } else if kind == .SqlServer && soon { sqlserver_fields(t, true) } else { fields_sql(kind, t) }
+    let one = if side == .Duck { bloodql.db.Statement { sql: "select ${duck_field()} from duckdb_columns() c where c.database_name = current_database() and c.schema_name = coalesce(nullif(?2, ''), 'main') and c.table_name = ?1 order by c.column_index", values: [.Some(t.name.clone()), .Some(t.schema.clone())] } } else if side == .Convex { bloodql.db.Statement { sql: "$CONVEX_FIELDS and f.tbl = ?1 order by f.rowid", values: [.Some(t.name.clone())] } } else if kind == .SqlServer && soon { sqlserver_fields(t, true) } else { fields_sql(kind, t) }
     one.ours = true
     one
 }
@@ -429,6 +432,7 @@ priv fn sqlite_field(of: str) -> str {
 
 /// The columns of all tables of a SQLite database, with the name of the table behind each. With very many tables nothing comes.
 pub fn every_field_statement(side: Side = .D1) -> bloodql.db.Statement {
+    if side == .Duck { return bloodql.db.Statement.ours("select ${duck_field()}, c.table_name from duckdb_columns() c where c.database_name = current_database() and c.schema_name = 'main' and not c.internal and c.table_name in (select table_name from duckdb_tables()) and (select count(*) from duckdb_tables()) <= 300 order by c.table_name, c.column_index") }
     if side == .Convex { return bloodql.db.Statement.ours("$CONVEX_FIELDS and (select count(*) from _convex_tables) <= 300 order by f.rowid") }
     bloodql.db.Statement.ours("select ${sqlite_field("t.name")}, t.name from pragma_table_list t, pragma_table_info(t.name) c where t.schema = 'main' and t.type = 'table' and t.name not like 'sqlite^_%' escape '^' and t.name not like '^_cf^_%' escape '^' and (select count(*) from sqlite_schema where type = 'table') <= 300 order by t.name, c.cid")
 }
@@ -507,6 +511,40 @@ pub fn fields(result: u64, rows: u64) -> Vec<Field> needs { bloodql.db.Engines }
         })
     }
     out
+}
+
+// The schema `main` needs no name, as with SQLite.
+const DUCK_OBJECTS: str = r#"
+select * from (
+    select case when schema_name = 'main' then '' else schema_name end as s, case form when 't' then 'Tables' else 'Views' end as section, form, case form when 't' then 'table' else 'view' end as kind, name, '' as detail, rows, name as id
+    from (select schema_name, table_name as name, 't' as form, estimated_size as rows from duckdb_tables() where database_name = current_database() and not internal
+        union all select schema_name, view_name, 'v', null from duckdb_views() where database_name = current_database() and not internal)
+    union all
+    select '', '', '', 'schema', schema_name, '', null, '' from duckdb_schemas() where database_name = current_database() and not internal and schema_name <> 'main'
+)
+order by kind <> 'schema', s = '', s, form, lower(name)
+"#
+
+const DUCK_INSIDE: str = r#"
+with here as (select coalesce(nullif($2, ''), 'main') as schema, $1 as name)
+select section, name, kind, detail, value, note from (
+    select 1 as rank, c.column_index as pos, 'Columns' as section, c.column_name as name, lower(c.data_type) as kind, case when c.is_nullable then '' else 'required' end as detail, c.column_default as value, null as note
+        from duckdb_columns() c, here h where c.database_name = current_database() and c.schema_name = h.schema and c.table_name = h.name
+    union all
+    select 2, k.constraint_index, 'Keys and rules', '', lower(k.constraint_type), '', k.constraint_text, null
+        from duckdb_constraints() k, here h where k.database_name = current_database() and k.schema_name = h.schema and k.table_name = h.name and k.constraint_type <> 'NOT NULL'
+    union all
+    select 3, i.index_oid, 'Indexes', i.index_name, '', case when i.is_unique then 'unique' else '' end, i.sql, null
+        from duckdb_indexes() i, here h where i.database_name = current_database() and i.schema_name = h.schema and i.table_name = h.name
+    union all
+    select 7, 0, 'Definition', '', '', '', d.sql, null from (select schema_name, table_name as name, sql from duckdb_tables() where database_name = current_database()
+        union all select schema_name, view_name, sql from duckdb_views() where database_name = current_database()) d, here h where d.schema_name = h.schema and d.name = h.name
+) order by rank, pos
+"#
+
+// The same columns in the same order as `sqlite_field`, with links left out.
+priv fn duck_field() -> str {
+    "c.column_name, lower(c.data_type), c.is_nullable, exists (select 1 from duckdb_constraints() k where k.database_name = c.database_name and k.schema_name = c.schema_name and k.table_name = c.table_name and k.constraint_type = 'PRIMARY KEY' and list_contains(k.constraint_column_names, c.column_name)), null, '', '', '', null, null, case when c.column_default is not null then 'd' else '' end"
 }
 
 const SQLITE_OBJECTS: str = r#"

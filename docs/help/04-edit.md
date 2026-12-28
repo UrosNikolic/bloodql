@@ -1,6 +1,6 @@
 # Change rows
 
-Double-click a value or press Enter on it, and type. Nothing reaches the database yet. What you changed is marked, and waits.
+Double-click a value, or press Enter or F2 on it, and type. Nothing reaches the database yet. What you changed is marked, and waits.
 
 - `{add_row}` adds a row
 - `{copy_row}` duplicates the row

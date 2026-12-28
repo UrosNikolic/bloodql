@@ -118,6 +118,9 @@ typedef struct Convex {
     char version[32];
     // How far the logs were read.
     double log_cursor;
+    // How many documents the statement read so far, and whether a filter went without an index.
+    uint64_t read;
+    bool sifted;
     // How many seconds a busy Convex is asked again, or zero for the usual few.
     int patience;
     // Only reading is allowed right now.

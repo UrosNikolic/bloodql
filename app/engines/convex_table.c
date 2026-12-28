@@ -358,6 +358,7 @@ static bool next_doc(Cursor *u) {
                 continue;
             }
             u->doc = json_next(&u->left);
+            if (!table_of(u)->system) convex_of(u)->read++;
             if (json_kind(u->doc) != '{') { service_fail(fresh_why(convex_of(u)), BQL_LOST, "", "Convex sent an incomplete answer. Try again."); return false; }
         }
         if (!passes(u)) continue;
@@ -694,6 +695,7 @@ static bool plan(Cursor *u) {
     for (uint32_t i = 0; i < u->check_count; i++) {
         if (!good[i]) continue;
         const char *name = t->fields[u->checks[i].field].name;
+        if (!used[i] && !search && best_score <= 0 && !t->system) convex_of(u)->sifted = true;
         if (!used[i] && bounds[i].eq) say_clause(&said, &first, name, "eq", &bounds[i].low);
         else if (!used[i]) {
             if (bounds[i].low_op) say_clause(&said, &first, name, bounds[i].low_op, &bounds[i].low);

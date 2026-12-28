@@ -452,7 +452,7 @@ static bool one_as(Convex *c, Request *q, const Statement *st, Result *r) {
     return false;
 }
 
-static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
+static bool one_of(Convex *c, Request *q, const Statement *st, Result *r) {
     char *sql = NULL;
     const char *wrong;
     Statement as = *st;
@@ -461,6 +461,15 @@ static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
     if (sql) as.sql = sql;
     bool ok = one_as(c, q, &as, r);
     free(sql);
+    return ok;
+}
+
+static bool one(Convex *c, Request *q, const Statement *st, Result *r) {
+    c->read = 0;
+    c->sifted = false;
+    bool ok = one_of(c, q, st, r);
+    r->looked = c->read;
+    r->sifted = c->sifted;
     return ok;
 }
 

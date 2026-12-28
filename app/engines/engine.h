@@ -68,6 +68,9 @@ typedef struct Result {
     uint8_t blurs;
     // How many bytes a file got.
     uint64_t written;
+    // How many documents of Convex came for this answer, and whether Convex had to look through a table without an index.
+    uint64_t looked;
+    bool sifted;
     // Personal data is taken out, with these names of a person's own, and which columns are hidden as a whole.
     const char *hides;
     uint8_t *veiled;

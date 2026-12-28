@@ -1499,6 +1499,8 @@ uint64_t bql_number(uint64_t handle, uint32_t what) {
     case 11: return r->more;
     case 12: return r->open;
     case 13: return r->written;
+    case 15: return r->looked;
+    case 16: return r->sifted;
     case 14: return r->part;
     case 10: return r->text.cap + r->marks_cap * sizeof *r->marks;
     default: return 0;

@@ -135,6 +135,7 @@ class Db:
         a = Answer()
         n = lambda w: L.bql_number(h, w)
         a.status, a.affected, a.ms, a.more_rows, a.failed_at, a.more = n(2), n(5), n(6) / 1000, bool(n(7)), n(8), n(11)
+        a.looked, a.sifted = n(15), bool(n(16))
         a.error, a.code, a.hint = (text(L.bql_text, h, i) or None for i in range(3))
         c = n(3)
         a.names = [text(L.bql_column_text, h, i, 0) for i in range(c)]
@@ -158,7 +159,7 @@ def show(a, most=12, wide=30):
     print("  " + " | ".join(f"{n}:{t}" for n, t in zip(a.names, a.types)))
     for r in a.rows[:most]:
         print("  " + " | ".join("∅" if v is None else v[:wide] for v in r))
-    print(f"  {len(a.rows)} rows{'+' if a.more_rows else ''}, {a.affected} affected, {a.ms:.1f} ms")
+    print(f"  {len(a.rows)} rows{'+' if a.more_rows else ''}, {a.affected} affected, {a.ms:.1f} ms, {a.looked} read{", without an index" if a.sifted else ""}")
 
 
 if __name__ == "__main__":

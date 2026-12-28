@@ -40,6 +40,7 @@ READS = [
     ("fill", "CONVEX-11", []),
     ("script", "CONVEX-10", []),
     ("words", "CONVEX-17", []),
+    ("cost", "CONVEX-33", []),
     ("agent", "CONVEX-16", []),
 ]
 WRITES = [

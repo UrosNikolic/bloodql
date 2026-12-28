@@ -9691,7 +9691,7 @@ def cell_left(display, mouse, system, env):
             h.press("Review")
             time.sleep(0.6)
             words = h.words()
-            confirm("ROWS-10", "The review names the row it was typed in", back and "notes, id 1" in words and "others" not in words.split("Save 1 edit?")[-1], words[-500:])
+            confirm("ROWS-10", "The review names the row it was typed in", back and "| id 1 |" in words and "notes |" in words.split("Save 1 edit?")[-1] and "others" not in words.split("Save 1 edit?")[-1], words[-500:])
             h.press("Undo all")
             time.sleep(0.6)
             cell = next(((n["x"] + 20, n["y"] + 8) for n in h.tree() if n["name"] == "2" and n.get("x", 0) > 560), None)

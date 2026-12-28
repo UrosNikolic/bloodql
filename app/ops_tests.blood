@@ -305,3 +305,39 @@ test "PLACES-01 a database is made, renamed and deleted on every server" {
         }
     }
 }
+
+@tag("lab")
+test "CARE-02 a materialized view is filled and then refreshed" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers("fill_test") {
+            if l.kind != .Postgres { continue }
+            let s = begin(l)
+            let _ = good(s, "create table sold (kind text, n int)")
+            let _ = good(s, "insert into sold values ('a', 1), ('b', 2)")
+            for name in ["plain", "Quick one"] { let _ = good(s, "create materialized view \"$name\" as select kind, sum(n) as n from sold group by kind with no data") }
+            let _ = good(s, "create unique index on \"Quick one\" (kind)")
+            let _ = good(s, "create unique index on plain (kind) where n > 0")
+            for round in 0..2 {
+                assert bloodql.db.run(s, 7, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.Postgres))])
+                let r = bloodql.db.wait_for(s, 7, 30_000)
+                assert r.status == .Ok
+                let all = bloodql.catalog.contents(r.handle, r.rows)
+                bloodql.db.Engines.free(r.handle)
+                let seen = 0u64
+                for o in all.objects {
+                    if o.form == .Table { assert o.fill is .None }
+                    let .Some(how) = o.fill else { continue }
+                    seen += 1
+                    // An index over some of the rows is not enough for the server.
+                    assert how.empty == (round == 0) && how.live == (o.name == "Quick one")
+                    let .Some(one) = bloodql.care.find(.Postgres, o.path(.Postgres), "refresh", o.fill) else { assert false; return }
+                    let _ = good(s, one.sql)
+                    assert good(s, "select sum(n)::text from ${o.path(.Postgres)}")[0][0] == .Some("${3 + round * 4}")
+                }
+                assert seen == 2
+                let _ = good(s, "insert into sold values ('c', 4)")
+            }
+            end(l, s)
+        }
+    }
+}

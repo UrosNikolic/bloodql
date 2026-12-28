@@ -38,6 +38,19 @@ Costliest statements and Running now need `VIEW SERVER STATE`. Without it BloodQ
 
 BloodQL reads text in every collation SQL Server has, also the old ones such as Cyrillic, Greek or Japanese in `char` and `varchar`.
 
+## Convex
+
+Open your project in the Convex dashboard, go to the settings of the deployment, and copy two things. The Cloud URL, such as `https://happy-otter-123.eu-west-1.convex.cloud`, and a deploy key.
+
+1. Choose Add a database, then Set up by hand, then Convex
+2. Paste the Cloud URL and the key
+
+A production key marks the connection as production by itself. A key that can only read makes the whole connection read only. For a server of your own, take its address and its admin key.
+
+You can also choose From another app and type the folder of your project. BloodQL reads the deployment from its `.env.local`.
+
+The [Convex page of the help](help/12-convex.md) shows the rest, from filters on an index to calling a function as one of your users.
+
 ## Your old connections
 
 The start page pulls over the connections you have in TablePlus, DBeaver, DataGrip, DBX or pgAdmin.

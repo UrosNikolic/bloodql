@@ -186,7 +186,10 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
         if node is .Some(i) {
             for f in d.nodes[i].fields { add(mut found, typed, 0, Item { name: f.name.clone(), text: written(kind, f.name), about: f.kind.clone() }) }
         }
-        return sorted(move found, start + from)
+        let out = sorted(move found, start + from)
+        // `from audit.changes` gets its name too, and `delete from` stays bare.
+        if n > 2 && is_word(before[n - 3], " from join ") && !(n > 3 && is_word(before[n - 4], " delete ")) && !named_already(all, here) { give_aliases(kind, mut out, read, typed) }
+        return move out
     }
     if typed == "" && !asked { return move empty }
 
@@ -219,7 +222,9 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
             }
         }
         if typed != "" { for w in ["select", "lateral", "only"] { add(mut found, typed, 5, Item { name: w.clone(), text: w.clone(), sort: .Keyword }) } }
-        return sorted(move found, start + from)
+        let out = sorted(move found, start + from)
+        if (place == "from" || place == "join") && !(n > 1 && is_word(before[n - 2], " delete ")) && !named_already(all, here) { give_aliases(kind, mut out, read, typed) }
+        return move out
     }
     if place == "on" && just_after { joins(kind, d, read, all, typed, mut found) }
     let several = read.len() > 1
@@ -255,6 +260,51 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
     if out.items.len() == 1 && std.text.lower(out.items[0].text) == typed { return move empty }
     if !asked && out.items.len() > 0 && out.items[0].sort == .Keyword && out.items[0].name == typed { for one in own { if one.name == typed { return move out } }; return move empty }
     out
+}
+
+/// Whether a name of its own, or `as`, already follows the word at the caret.
+priv fn named_already(all: [Word], here: u64) -> bool {
+    for w in all { if w.from >= here { return w.text == "." || is_word(w, " as ") || (is_name(w) && w.part != .Keyword) } }
+    false
+}
+
+/// Writes a name of its own behind every table, so `orders` comes as `orders o`.
+priv fn give_aliases(kind: bloodql.db.Kind, mut offer: Offer, read: [Source], typed: str) {
+    let taken: Vec<str> = []
+    // The word being typed is not a table of the statement yet.
+    for s in read { if s.alias != "" { taken.push(std.text.lower(s.alias)) } else if std.text.lower(s.table) != typed { taken.push(std.text.lower(s.table)) } }
+    for i in 0..offer.items.len() {
+        if offer.items[i].sort != .Table && offer.items[i].sort != .View { continue }
+        offer.items[i].text = "${offer.items[i].text} ${alias_of(kind, offer.items[i].name, taken)}"
+    }
+}
+
+/// The first letters of the parts of a name (`access_control` is `ac`, `orderItems` is `oi`), numbered when taken.
+priv fn alias_of(kind: bloodql.db.Kind, table: str, taken: [str]) -> str {
+    let first = ""
+    let last: u8 = 0
+    for i in 0..table.len() {
+        let b = table.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let hump = b >= 'A' && b <= 'Z' && last >= 'a' && last <= 'z'
+        if letter && (i == 0 || hump || !is_letter_or_digit(last)) { first.push(std.text.lower(table[i..i + 1].clone())) }
+        last = b
+    }
+    if first == "" { first = "t" }
+    let name = first.clone()
+    let n: u64 = 2
+    while is_taken(taken, name) || bloodql.editor.is_keyword(name, kind) || name == "if" || name == "no" || name == "of" {
+        name = "$first$n"
+        n += 1
+    }
+    name
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+
+priv fn is_taken(taken: [str], name: str) -> bool {
+    for t in taken { if t == name { return true } }
+    false
 }
 
 /// The statement the caret is in. It reaches to the semicolon after it, or the end.
@@ -521,29 +571,40 @@ priv fn offered(marked: str, asked: bool, most: u64) -> str {
 }
 
 test "COMPLETE-01 tables come after from and columns after select" {
-    assert offered("select * from |", true, 9) == "coupons, customers, orders, audit.changes, public, audit"
-    assert offered("select * from cu|", false, 3) == "customers"
+    assert offered("select * from |", true, 9) == "coupons c, customers c, orders o, audit.changes c, public, audit"
+    assert offered("select * from cu|", false, 3) == "customers c"
     assert offered("select na| from customers", false, 1) == "name"
     assert offered("select id, | from customers", true, 3) == "id, name, created_at"
     assert offered("select * from customers where cr|", false, 1) == "created_at"
     assert offered("select * from customers c where c.|", false, 9) == "id, name, created_at"
     assert offered("select * from customers c where c.n|", false, 9) == "name"
     assert offered("select o.| from customers c join orders o on true", false, 9) == "id, customer_id, total, \"Odd Name\""
-    assert offered("select * from audit.|", false, 9) == "changes"
+    assert offered("select * from audit.|", false, 9) == "changes c"
     assert offered("select * from audit.changes where w|", false, 1) == "who"
     assert offered("insert into or|", false, 1) == "orders"
     assert offered("update customers set na|", false, 1) == "name"
-    assert offered("select * from customers, or|", false, 1) == "orders"
-    assert offered("with late as (select 1) select * from la|", false, 1) == "late"
+    assert offered("select * from customers, or|", false, 1) == "orders o"
+    assert offered("with late as (select 1) select * from la|", false, 1) == "late l"
 }
 
 test "COMPLETE-02 a join offers its linked tables first and writes its condition" {
-    assert offered("select * from customers c join |", true, 2) == "orders, coupons"
+    assert offered("select * from customers c join |", true, 2) == "orders o, coupons c2"
     assert offered("select * from customers c join orders o on |", true, 1) == "o.customer_id = c.id"
     assert offered("select * from orders join customers on |", true, 1) == "orders.customer_id = customers.id"
     assert offered("select * from customers c join orders o on o.|", false, 2) == "id, customer_id"
     // A column both tables have is written with its table.
     assert offered("select i| from customers c join orders o on true", false, 2) == "c.id, o.id"
+}
+
+test "COMPLETE-14 a table after from or join comes with a name of its own" {
+    assert offered("select * from cu|", false, 1) == "customers c"
+    assert offered("select * from audit.ch|", false, 1) == "changes c"
+    assert offered("select * from customers c join cu|", false, 1) == "customers c2"
+    assert offered("select * from cu| c", false, 1) == "customers"
+    assert offered("select * from cu| as c", false, 1) == "customers"
+    assert offered("select * from cu| where id = 1", false, 1) == "customers c"
+    assert offered("insert into or|", false, 1) == "orders"
+    assert offered("delete from or|", false, 1) == "orders"
 }
 
 test "COMPLETE-03 nothing is offered inside texts and comments, or when nothing was typed" {
@@ -566,7 +627,7 @@ test "COMPLETE-05 a large database answers in a moment" {
         has.objects.push(bloodql.catalog.Object { schema: "public", name: "table_$i", kind: "table" })
     }
     let o = at(.Postgres, "select * from table_49", 22, d, has, false, [])
-    assert o.items.len() == MOST && o.items[0].text == "table_49"
+    assert o.items.len() == MOST && o.items[0].text == "table_49 t"
 }
 
 test "SNIP-03 a snippet is offered by its short word, and never where only a column can stand" {

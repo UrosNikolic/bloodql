@@ -721,6 +721,83 @@ pub fn with(kind: bloodql.db.Kind, columns: [Column], before: str, one: str) -> 
     sql(kind, columns, [move g]) catch { _ => long }
 }
 
+/// A filter somebody typed, the way the database gets it, and what is wrong with it if it never ends.
+/// A day beside a number that shows as a time becomes that number. Otherwise it would be compared with a text, and nothing is ever found.
+pub fn sent(kind: bloodql.db.Kind, columns: [Column], t: str) -> (str, str) {
+    let slash = kind == .MySql || kind == .ClickHouse
+    let out = ""
+    let kept = 0u64
+    let i = 0u64
+    let deep = 0u64
+    let extra = false
+    // The column that a value would be compared with right now.
+    let on: Option<u64> = .None
+    while i < t.len() {
+        let b = t.byte(i)
+        let two = if i + 1 < t.len() { t.byte(i + 1) } else { 0u8 }
+        // Behind a comment nothing is certain.
+        if b == '-' && two == '-' || b == '/' && two == '*' || b == '#' && kind == .MySql { deep = 0; extra = false; break }
+        let from = i
+        if b == '\'' || b == '"' || b == '`' || b == '[' && kind == .SqlServer {
+            let close = if b == '[' { ']' } else { b }
+            i += 1
+            loop {
+                if i >= t.len() { return (t.clone(), if b == '\'' { "A text is not closed. Its ' is missing." } else { "A name is not closed. Its ${if b == '[' { "]" } else if b == '`' { "`" } else { "\"" }} is missing." }) }
+                let c = t.byte(i)
+                if c == '\\' && slash { i += 2; continue }
+                if c == close { if i + 1 < t.len() && t.byte(i + 1) == close { i += 2; continue }; i += 1; break }
+                i += 1
+            }
+            let inner = t[from + 1..i - 1].clone()
+            if b != '\'' { on = numbered_time(kind, columns, inner); continue }
+            if on is .Some(k) { if is_time(inner) {
+                let number = stored(kind, columns[k], inner) catch { _ => "" }
+                if is_number(number) { out.push(t[kept..from]); out.push(number); kept = i }
+            } }
+            continue
+        }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80 {
+            while i < t.len() && ((t.byte(i) >= 'a' && t.byte(i) <= 'z') || (t.byte(i) >= 'A' && t.byte(i) <= 'Z') || t.byte(i) == '_' || t.byte(i) >= 0x80 || is_digit(t.byte(i))) { i += 1 }
+            let word = t[from..i].clone()
+            if !among(std.text.lower(word), ["between", "and", "not", "in"]) { on = numbered_time(kind, columns, word) }
+            continue
+        }
+        i += 1
+        if b == '(' { deep += 1 } else if b == ')' { if deep == 0 { extra = true } else { deep -= 1 }; on = .None }
+        else if b != ' ' && b != '\n' && b != '\t' && b != '\r' && b != ',' && b != '=' && b != '<' && b != '>' && b != '!' && b != '.' && !is_digit(b) { on = .None }
+    }
+    out.push(t[kept..t.len()])
+    (out, if extra { "There is a ) without its (." } else if deep > 0 { "A bracket is not closed. Its ) is missing." } else { "" })
+}
+
+/// The column of this name, when it keeps a time as a number.
+priv fn numbered_time(kind: bloodql.db.Kind, columns: [Column], name: str) -> Option<u64> {
+    for k in 0..columns.len { if std.text.lower(columns[k].name) == std.text.lower(name) { return if columns[k].look.shape == .Time && sense(kind, columns[k]) == .Number { .Some(k) } else { .None } } }
+    .None
+}
+
+// scenario: FILTER-20
+test "FILTER-20 a day typed beside a number that shows as a time is found" {
+    let time = bloodql.formats.Format { shape: .Time, per: 1_000 }
+    let columns = [Column { name: "createdAt", kind: "number", look: time.clone() }, Column { name: "title", kind: "string" }, Column { name: "seats", kind: "number" }]
+    for (text, want) in [
+        ("createdAt > '2026-12-28'", "createdAt > 1798416000000"), ("\"createdAt\">='2026-12-28 12:00' and title = '2026-12-28'", "\"createdAt\">=1798459200000 and title = '2026-12-28'"),
+        ("createdAt between '2026-12-28' and '2026-12-29'", "createdAt between 1798416000000 and 1798502400000"), ("createdAt in ('2026-12-28', 5, '2026-12-29')", "createdAt in (1798416000000, 5, 1798502400000)"),
+        ("moment(createdAt) > '2026-12-28'", "moment(createdAt) > '2026-12-28'"), ("createdAt > 5 and seats > '2026-12-28'", "createdAt > 5 and seats > '2026-12-28'"),
+        ("createdAt > 'soon'", "createdAt > 'soon'"), ("createdAt > 5 -- '2026-12-28", "createdAt > 5 -- '2026-12-28"), ("title = 'it''s (' and createdAt < '2026-12-28'", "title = 'it''s (' and createdAt < 1798416000000")
+    ] {
+        let (got, wrong) = sent(.Sqlite, columns, text)
+        assert "$got $wrong" == "$want "
+    }
+}
+
+// scenario: FILTER-21
+test "FILTER-21 a filter that never ends says what is missing" {
+    for (text, want) in [("title = 'a", "A text is not closed. Its ' is missing."), ("\"title = 'a'", "A name is not closed. Its \" is missing."), ("(seats > 5", "A bracket is not closed. Its ) is missing."), ("seats > 5)", "There is a ) without its (."), ("seats > (5) -- (", "")] {
+        assert "$text ${sent(.Sqlite, [], text).1}" == "$text $want"
+    }
+}
+
 // scenario: FILTER-16
 test "FILTER-16 a filter asks whether a field of a document is missing" {
     let columns = [Column { name: "city", kind: "string", gaps: true }, Column { name: "name", kind: "string" }]

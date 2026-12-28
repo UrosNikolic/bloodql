@@ -127,6 +127,8 @@ typedef struct Convex {
     bool sifted;
     // How many seconds a busy Convex is asked again, or zero for the usual few.
     int patience;
+    // It was said once that a value can never fit its field.
+    bool misfit;
     // Only reading is allowed right now.
     bool reading;
     // The rows go into another Convex, so an int64 inside of a list says that it is one, whatever the schema tells here.

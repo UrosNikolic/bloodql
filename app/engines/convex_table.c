@@ -573,6 +573,20 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
     return info->idxStr ? SQLITE_OK : SQLITE_NOMEM;
 }
 
+// A number never fits a text, however alike they look. Without a word, that is a question that quietly finds nothing.
+static void say_misfit(Convex *c, const Field *f, int op, const Key *k) {
+    const char *sign = op == SQLITE_INDEX_CONSTRAINT_EQ ? "=" : op == SQLITE_INDEX_CONSTRAINT_GT ? ">" : op == SQLITE_INDEX_CONSTRAINT_GE ? ">=" : op == SQLITE_INDEX_CONSTRAINT_LT ? "<" : op == SQLITE_INDEX_CONSTRAINT_LE ? "<=" : op == SQLITE_INDEX_CONSTRAINT_NE ? "<>" : NULL;
+    uint32_t kind = f->holds & ~(uint32_t)IS_NULL;
+    if (c->misfit || !sign || !(kind == IS_REAL || kind == IS_WHOLE) || k->rank != 2) return;
+    char out[480];
+    size_t len = k->len;
+    if (len > 60) for (len = 60; len && ((unsigned char)k->text[len] & 0xc0) == 0x80;) len--;
+    if (len >= 10 && k->text[4] == '-' && k->text[7] == '-') snprintf(out, sizeof out, "%.120s holds numbers, and '%.*s' is a text. For a date, write moment(%.120s) %s '%.*s'.", f->as, (int)len, k->text, f->as, sign, (int)len, k->text);
+    else snprintf(out, sizeof out, "%.120s holds numbers, so it cannot be compared with the text '%.*s'.", f->as, (int)len, k->text);
+    c->misfit = true;
+    session_note(c->session, 'w', out);
+}
+
 static void add_check(Cursor *u, uint32_t field, int op, sqlite3_value *v, bool in) {
     u->checks = realloc(u->checks, (u->check_count + 1) * sizeof *u->checks);
     if (!u->checks) abort();
@@ -583,7 +597,8 @@ static void add_check(Cursor *u, uint32_t field, int op, sqlite3_value *v, bool 
     for (int rc = in ? sqlite3_vtab_in_first(v, &one) : SQLITE_OK; rc == SQLITE_OK && one; rc = in ? sqlite3_vtab_in_next(v, &one) : SQLITE_DONE) {
         k->keys = realloc(k->keys, (k->count + 1) * sizeof *k->keys);
         if (!k->keys) abort();
-        k->keys[k->count++] = key_from(one, f);
+        k->keys[k->count] = key_from(one, f);
+        say_misfit(convex_of(u), f, op, &k->keys[k->count++]);
     }
 }
 

@@ -543,6 +543,7 @@ static void convex_run(Session *s, Request *q, Result *r) {
     }
     if (q->flags & BQL_HEAR) { convex_hear(c, q, r); return; }
     r->documents = true;
+    c->misfit = false;
     c->reading = read;
     c->trial = trial;
     bool counted = false;

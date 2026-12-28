@@ -195,6 +195,19 @@ for after in (0.005, 0.02, 0.04, 0.06, 0.09, 0.13, 0.18, 0.25, 0.4):
     time.sleep(0.3)
     left += [(after, a.status, why(a)) for _ in d.run("select name from _convex_tables where name = 'bql_made'").rows]
     gone("bql_made")
+# While the connection of an import is still being made, up to its very end.
+few = file("few.csv", "n,name,city,score\n1,a,b,2\n")
+one = Db()
+t = time.time()
+one.run("select 1")
+t = time.time() - t
+one.close()
+for i in range(60 if WHERE == "local" else 25):
+    one = Db()
+    threading.Timer(t * (0.5 + i % 25 / 30), lambda x=one: L.bql_cancel(x.id, x.n)).start()
+    one.bring(few, "bql_made", cols, new=True, most=60)
+    one.close()
+gone("bql_made")
 ok("stopped at any moment, the new table is gone", early > 4 and not left, (early, left))
 gone("bql_made")
 d.close()

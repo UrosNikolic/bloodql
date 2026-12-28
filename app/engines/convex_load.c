@@ -344,7 +344,11 @@ static bool convex_load_begin(Session *s, Load *l, Result *r) {
     c->reading = c->trial = c->together = false;
     if (*l->before) {
         bool ok = false;
-        if (!convex_table_made(c, l->before, r, &ok) || !ok) {
+        // A stop waits for the answer. A busy server could still make the table after nobody looks for it anymore.
+        service_hold(s, &c->service, true);
+        bool asked = convex_table_made(c, l->before, r, &ok);
+        service_hold(s, &c->service, false);
+        if (!asked || !ok) {
             if (r->status != BQL_ERROR && *l->undo) take_away(s, l, false);
             return false;
         }

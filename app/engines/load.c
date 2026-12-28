@@ -794,6 +794,8 @@ static bool load_once(Session *s, Request *q, Result *r) {
     if (!ok) { result_fail(r, said->status, said->error); r->code = copy_text(said->code); }
     result_drop(said);
     if (!ok) return true;
+    // A stop right behind a good answer closes the line of a service.
+    if (!s->conn) { result_fail(r, BQL_CANCELLED, "Stopped."); return true; }
 
     Load *l = calloc(1, sizeof *l);
     if (!l) abort();

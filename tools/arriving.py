@@ -40,6 +40,8 @@ class Person(threading.Thread):
         self.start()
 
     def run(self):
+        # The agent takes its request and the answer away one after the other, and nobody is asked twice.
+        done = set()
         while True:
             time.sleep(0.02)
             try:
@@ -48,7 +50,7 @@ class Person(threading.Thread):
                 # The test is over, and its folder is gone.
                 return
             for name in names:
-                if not name.endswith(".toml"):
+                if not name.endswith(".toml") or name in done:
                     continue
                 path = f"{self.folder}/requests/{name[:-5]}"
                 try:
@@ -58,6 +60,7 @@ class Person(threading.Thread):
                     continue
                 if os.path.exists(f"{path}.answer"):
                     continue
+                done.add(name)
                 self.seen.append(r)
                 if self.meanwhile:
                     self.meanwhile()

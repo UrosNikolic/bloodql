@@ -68,6 +68,15 @@ go("call _convex:delete_backup({ id: '../x' })", error="no id")
 if a.rows:
     go("call _convex:delete_backup({ id: ?1 })", (a.rows[0][0],))
     print("  ", d.run("select id, state from _convex_backups").rows)
+# A run that came from the cache stands at the time when somebody asked, and not when it was worked out.
+for _ in range(3):
+    go("call shop:list({ city: 'Oslo' })")
+    time.sleep(1.2)
+a = d.run("select at, cached from _convex_logs where function = 'shop:list' order by rowid desc limit 3")
+times = [int(row[0]) for row in a.rows]
+if len(times) < 3 or any(later - earlier < 900 for later, earlier in zip(times, times[1:])) or not any(int(row[1]) for row in a.rows):
+    bad += 1
+    print("BAD runs from the cache stand at another time", a.rows, a.error)
 if w == "local":
     go("call _convex:pause()")
     a = d.run("select count(*) from customers")

@@ -84,7 +84,8 @@ static void one_log(Buf *all, Json e) {
     // One that still runs is told again when it is over.
     if (!going) convex_sql(all, "DELETE FROM _convex_logs WHERE run = %Q AND result = 'running';\n", run);
     convex_sql(all, "INSERT INTO _convex_logs SELECT ");
-    say_number(&numbers, there(f[14]) ? f[14] : f[5], 1000);
+    // What came from the cache tells when it was worked out first, and not when somebody asked.
+    say_number(&numbers, there(f[14]) && json_kind(f[6]) != 't' ? f[14] : f[5], 1000);
     convex_say(all, "cast(round(%.*s) as integer)", (int)numbers.len, numbers.data);
     buf_say(all, ", ");
     say_number(all, f[5], 1000);

@@ -96,6 +96,7 @@ static bool refused(Convex *c, Json message, Json data, Result *r) {
     if (strlen(c->session->password) >= 4 && strstr(why, c->session->password)) { free(why); return service_fail(r, BQL_ERROR, "", "Convex refused this."); }
     plainly(why);
     if (!strcmp(why, "Server Error")) { free(why); why = copy_text("The function failed. Convex hides the reason on a production deployment, and its logs have it."); }
+    if (!strncmp(why, "Cannot run functions while this deployment is paused", 52)) { free(why); return service_fail(r, BQL_ERROR, "paused", "This deployment is paused, so no function runs. Resume it on the Server page, under Deployment."); }
     if (convex_against_schema(why, r)) { free(why); return false; }
     if (not_allowed(why, r)) { free(why); return false; }
     char *more = strstr(why, "\n\n");
@@ -129,7 +130,7 @@ static bool turned_away(Convex *c, const Buf *reply, Result *r) {
         free(why);
         return false;
     }
-    if (json_is(f[0], "BadDeploymentState") || json_is(f[0], "DeploymentPaused")) return service_fail(r, BQL_LOST, "", "This deployment is paused. Resume it in the dashboard of Convex.");
+    if (json_is(f[0], "BadDeploymentState") || json_is(f[0], "DeploymentPaused")) return service_fail(r, BQL_LOST, "", "Convex has stopped this deployment. Its dashboard says why.");
     if (f[1].p) return refused(c, f[1], (Json){ 0 }, r);
     char why[100];
     snprintf(why, sizeof why, "Convex answered HTTP %d. Check the address.", code);

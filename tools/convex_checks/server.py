@@ -74,6 +74,9 @@ if w == "local":
     print("   paused:", a.error or a.rows, a.hint)
     a = d.run("call shop:hello({ name: 'x' })")
     print("   paused:", a.error or a.rows, a.hint)
+    if a.code != "paused" or "Resume it on the Server page" not in a.error:
+        bad += 1
+        print("BAD a paused deployment does not say how to go on")
     go("call _convex:resume()")
     go("call shop:hello({ name: 'x' })", want=[["Hello x"]])
 print("bad", bad)

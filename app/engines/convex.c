@@ -486,6 +486,7 @@ static void say_plainly(Result *r) {
         { "no such column: ", "There is no field \"%s\" here.", "" },
         { "no such table: ", "There is no table \"%s\".", "" },
         { "no such function: ", "SQL has no function \"%s\".", "Functions of the project run with call, such as call shop:list({})." },
+        { "incomplete input", "The statement ends too early.%s", "" },
     };
     if (!r->error) return;
     for (size_t i = 0; i < sizeof all / sizeof *all; i++) {

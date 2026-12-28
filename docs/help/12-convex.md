@@ -20,6 +20,8 @@ Remove the field in the menu of a cell takes it out of the document. The schema 
 
 An id is a link. Click the arrow in its cell, also inside a list or an object, and `{back}` goes back. It works without a schema too.
 
+The diagram draws a line for every id in your schema, also for one inside a list such as `items[].product`. A join in a query offers the right condition for each of them.
+
 ## Filters and SQL
 
 Tables, joins, groups and window functions are plain SQL in the dialect of SQLite. Filters on an indexed field read only what they need. These words are there for Convex.

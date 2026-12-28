@@ -87,13 +87,16 @@ def fill(c, n=400):
         O.append(d)
     c.add("orders", O)
     oi = [d["_id"] for d in allof(c, "orders")]
-    c.add(
-        "events",
-        [
-            {"kind": "login", "who": r.choice(ci)} if r.random() < 0.5 else {"kind": "sale", "order": r.choice(oi), "amount": float(r.randint(1, 9))}
-            for _ in range(60)
-        ],
-    )
+    E = [{"kind": "login", "who": r.choice(ci)} if r.random() < 0.5 else {"kind": "sale", "order": r.choice(oi), "amount": float(r.randint(1, 9))} for _ in range(60)]
+    # Ids inside lists and objects, chosen apart so that everything else stays as it was.
+    more = random.Random(41)
+    for d in E:
+        if d["kind"] == "sale" and more.random() < 0.7:
+            d["items"] = [{"product": x, "amount": float(more.randint(1, 5))} for x in more.sample(pi, more.randint(0, 3))]
+            d["about"] = more.choice([ci, oi])[more.randint(0, 99)]
+            d["by"] = {"who": more.choice(ci)}
+            d["seen"] = {x: more.random() < 0.5 for x in more.sample(ci, more.randint(0, 2))}
+    c.add("events", E)
     odd = [float("nan"), float("inf"), float("-inf"), -0.0]
     E = [{"what": "empty"}, {"what": "null", "nothing": None, "any": None}] + [{"what": f"odd {i}", "real": real(x), "any": real(x)} for i, x in enumerate(odd)]
     E += [{"what": "real", "real": x, "any": x, "either": x} for x in (0.0, 5.0, 7.5, 1e300, 5e-324, 0.1 + 0.2, 123456789.125)]

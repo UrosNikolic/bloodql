@@ -35,7 +35,7 @@ orders = [r[0] for r in d.run("select _id from orders limit 3").rows]
 for n in range(3):
     items = [{"product": g, "amount": float(k)} for k, g in enumerate(goods[: n + 1])] + ([{"product": goods[0], "amount": 9.0}] if n == 2 else [])
     values = [orders[n], json.dumps(items), people[n] if n else orders[0], json.dumps({"who": people[n + 1]}), json.dumps({p: True for p in people[: n + 1]})]
-    a = d.run('insert into events (kind, "order", amount, items, about, "by", seen) values (\'sale\', ?1, 1, ?2, ?3, ?4, ?5)', values, 0)
+    a = d.run('insert into events (kind, "order", amount, items, about, "by", seen) values (\'sale\', ?1, -41, ?2, ?3, ?4, ?5)', values, 0)
     ok(f"event {n} is added", not a.error, a.error)
 
 known = d.run("select tbl, name, points, label, joins from _convex_links order by rowid").rows
@@ -76,6 +76,6 @@ for table, name, points, label, joins in known:
         (a.error, len(a.rows), on),
     )
 
-d.run("delete from events where items is not unset()", [], 0)
-ok("nothing is left behind", d.run("select count(*) from events where items is not unset()").rows[0][0] == "0")
+d.run("delete from events where amount = -41", [], 0)
+ok("nothing is left behind", d.run("select count(*) from events where amount = -41").rows[0][0] == "0")
 print("bad", bad)

@@ -29,6 +29,10 @@ pub struct Cloud {
     seen: str = ""
     form: Option<Setting> = .None
     backups: Option<Vec<bloodql.deployment.Backup>> = .None
+    /// How Convex makes backups by itself, and the same while it is being changed.
+    timetable: Option<bloodql.deployment.Timetable> = .None
+    timing: Option<bloodql.deployment.Timetable> = .None
+    timing_problem: str = ""
     used: Option<Vec<bloodql.deployment.Used>> = .None
     events: Option<Vec<bloodql.deployment.Event>> = .None
     about: Option<Vec<(str, str)>> = .None
@@ -37,7 +41,7 @@ pub struct Cloud {
     now: i64 = 0
 }
 
-enum CloudDo { Failed(bool), Request(str), Over(Option<(u64, u64)>), See(str), New, Change, Name(str), Value(str), Secret(bool), Keep, Stop, Remove, Backup, StopBackup, DeleteBackup, SaveBackup, SaveFile, CancelRun, CancelAll, Pause, Resume, Focus, Function(str), Health(str) }
+enum CloudDo { Failed(bool), Request(str), Over(Option<(u64, u64)>), See(str), New, Change, Name(str), Value(str), Secret(bool), Keep, Stop, Remove, Backup, StopBackup, DeleteBackup, SaveBackup, SaveFile, CancelRun, CancelAll, Pause, Resume, Focus, Function(str), Health(str), RestoreBackup, RestoreFile, RestoreAsk, Restore, Plan, PlanDay(u64), PlanAt(str), PlanDays(u64), PlanFiles(bool), PlanKeep, PlanOff, PlanStop }
 
 /// How often the logs are asked for, and the other pages that move by themselves.
 const LOGS_EVERY: i64 = 2000
@@ -141,7 +145,18 @@ fn cloud_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines
             }
         }
         .Variables => { let all: Vec<bloodql.deployment.Variable> = []; for row in rows { all.push(bloodql.deployment.read_variable(row)) }; s.server.cloud.variables = .Some(move all); rank_cloud(mut s) }
-        .Copies => { let all: Vec<bloodql.deployment.Backup> = []; for row in rows { all.push(bloodql.deployment.read_backup(row)) }; s.server.cloud.backups = .Some(move all); rank_cloud(mut s) }
+        .Copies => if s.server.asked_more {
+            s.server.asked_more = false
+            s.server.cloud.timetable = if rows.len > 0 { .Some(bloodql.deployment.read_timetable(rows[0])) } else { .None }
+        } else {
+            let all: Vec<bloodql.deployment.Backup> = []
+            for row in rows { all.push(bloodql.deployment.read_backup(row)) }
+            s.server.cloud.backups = .Some(move all)
+            rank_cloud(mut s)
+            s.server.asked_more = true
+            s.server.ticket = ask_beside(mut s, bloodql.db.Statement.ours(bloodql.deployment.TIMETABLE), 5)
+            s.server.asked = .Cloud
+        }
         .Usage => { let all: Vec<bloodql.deployment.Used> = []; for row in rows { all.push(bloodql.deployment.read_used(row)) }; s.server.cloud.used = .Some(move all); rank_cloud(mut s) }
         .History => { let all: Vec<bloodql.deployment.Event> = []; for row in rows { all.push(bloodql.deployment.read_event(row)) }; s.server.cloud.events = .Some(move all); rank_cloud(mut s) }
         _ => {
@@ -224,6 +239,7 @@ fn cloud_told(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines
     }
     let said = s.server.told.clone()
     if s.server.cloud.form is .Some(f) { s.server.open = std.text.trim(f.name).clone(); s.server.cloud.form = .None }
+    s.server.cloud.timing = .None
     tell(mut s, said)
     ask_cloud(mut s)
 }
@@ -277,6 +293,29 @@ fn cloud_do(mut s: State, move what: CloudDo, mut c: ui.Cmds<Msg>) needs { blood
         .SaveFile => { let id = file_here(s); fetch_parcel(mut s, .Out, id, if in_storage(s) { file_size(s) } else { .None }) }
         .CancelRun => { if open_later(s) is .Some(one) { cloud_run(mut s, "call _convex:cancel_run({ id: ?1, component: ?2 })", [.Some(one.id.clone()), .Some(one.component.clone())], "It will not run") } }
         .CancelAll => { if open_later(s) is .Some(one) { cloud_run(mut s, "call _convex:cancel_scheduled({ function: ?1 })", [.Some(one.calls.clone())], "Nothing of ${one.calls} waits any more") } }
+        .RestoreBackup => { if cloud_locked(s) is .Some(why) { tell(mut s, why); return }; if open_copy(s) is .Some(b) { let _ = read_backup(mut s, b.id, "", time_words(b.made, s.server.cloud.now, s.server.cloud.zone)) } }
+        .RestoreFile => { if cloud_locked(s) is .Some(why) { tell(mut s, why); return }; keep_open(mut s, true) }
+        .RestoreAsk => { ask_restore(mut s); if s.proof is .Some(_) { c.after(std.time.Duration { ns: 0 }, .FocusProof) } }
+        .Restore => restore_now(mut s)
+        .Plan => {
+            if cloud_locked(s) is .Some(why) { tell(mut s, why); return }
+            s.server.open = ""
+            s.server.cloud.timing_problem = ""
+            s.server.cloud.timing = .Some(s.server.cloud.timetable.clone() ?? bloodql.deployment.Timetable {})
+        }
+        .PlanDay(day) => if s.server.cloud.timing.clone() is .Some(p) { p.day = day; s.server.cloud.timing = .Some(move p) }
+        .PlanAt(text) => if s.server.cloud.timing.clone() is .Some(p) { p.at = move text; s.server.cloud.timing_problem = ""; s.server.cloud.timing = .Some(move p) }
+        .PlanDays(days) => if s.server.cloud.timing.clone() is .Some(p) { p.days = days; s.server.cloud.timing = .Some(move p) }
+        .PlanFiles(on) => if s.server.cloud.timing.clone() is .Some(p) { p.files = on; s.server.cloud.timing = .Some(move p) }
+        .PlanStop => s.server.cloud.timing = .None
+        .PlanKeep => {
+            let .Some(p) = s.server.cloud.timing.clone() else { return }
+            let at = bloodql.deployment.clock(p.at)
+            if at == "" { s.server.cloud.timing_problem = "Write a time such as 03:30"; return }
+            let every = if p.day == 0 { "day" } else { std.text.lower(bloodql.deployment.DAYS[p.day]) }
+            cloud_run(mut s, "call _convex:schedule_backups({ every: ?1, at: ?2, days: ${p.days}, files: ${p.files} })", [.Some(every), .Some(at)], "Convex makes a backup ${if p.day == 0 { "every day" } else { "every ${bloodql.deployment.DAYS[p.day]}" }}")
+        }
+        .PlanOff => cloud_run(mut s, "call _convex:unschedule_backups()", move none, "Convex makes no more backups by itself")
         .Pause => cloud_run(mut s, "call _convex:pause()", move none, "The deployment is paused")
         .Resume => cloud_run(mut s, "call _convex:resume()", move none, "The deployment runs again")
         .Health(name) => {
@@ -293,7 +332,7 @@ fn cloud_do(mut s: State, move what: CloudDo, mut c: ui.Cmds<Msg>) needs { blood
 /// What is asked before something changes the deployment.
 fn cloud_gate(s: State, what: CloudDo, msg: Msg) -> Gate {
     let .Some(c) = s.current else { return .Pass }
-    let changes = match what { .Keep | .Remove | .Backup | .StopBackup | .DeleteBackup | .CancelRun | .CancelAll | .Pause | .Resume => true, _ => false }
+    let changes = match what { .Keep | .Remove | .Backup | .StopBackup | .DeleteBackup | .CancelRun | .CancelAll | .Pause | .Resume | .PlanKeep | .PlanOff => true, _ => false }
     if !changes { return .Pass }
     if cloud_locked(s) is .Some(why) { return .Refuse { why } }
     let strict = c.access == .Name
@@ -301,6 +340,7 @@ fn cloud_gate(s: State, what: CloudDo, msg: Msg) -> Gate {
     match what {
         .Remove => .Ask { proof: Proof { title: "Remove ${s.server.open}?", about: "Functions that read this variable find nothing from then on. Its value is gone.", button: "Remove", name, then: msg.clone() } }
         .DeleteBackup => .Ask { proof: Proof { title: "Delete this backup?", about: "Convex deletes it for good.", button: "Delete", name, then: msg.clone() } }
+        .PlanOff => .Ask { proof: Proof { title: "Turn off the schedule?", about: "Convex makes no more backups by itself. Those that are there stay until their time is over.", button: "Turn off", name, then: msg.clone() } }
         .Pause => .Ask { proof: Proof { title: "Pause ${c.name}?", about: "No function runs until it is resumed. Apps that use it stop working, and cron jobs are skipped.", button: "Pause", name, then: msg.clone() } }
         .CancelAll => .Ask { proof: Proof { title: "Cancel everything that waits?", about: "Every run of this function that is scheduled is cancelled. That cannot be undone.", button: "Cancel them", name, then: msg.clone() } }
         .CancelRun => .Ask { proof: Proof { title: "Cancel this run?", about: "It will not run. That cannot be undone.", button: "Cancel it", name, then: msg.clone() } }
@@ -437,7 +477,7 @@ fn cloud_tools(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
         }
         .Later | .History => search_box(s, t, mut v)
         .Variables => { search_box(s, t, mut v); button(mut v, t, "new", "New variable", false, .Cloud(.New)) }
-        .Copies => button(mut v, t, "new", "New backup", false, .Cloud(.Backup))
+        .Copies => { button(mut v, t, "plan", "Schedule", false, .Cloud(.Plan)); button(mut v, t, "file", "Restore a file", false, .Cloud(.RestoreFile)); button(mut v, t, "new", "New backup", false, .Cloud(.Backup)) }
         _ => ()
     }
 }
@@ -447,7 +487,7 @@ fn cloud_page(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<M
     if s.server.page == .Deployment { deployment_page(s, w, t, mut v); return }
     let here = match s.server.page { .Health => true, .Logs => s.server.cloud.runs is .Some(_), .Later => s.server.cloud.later is .Some(_), .Variables => s.server.cloud.variables is .Some(_), .Copies => s.server.cloud.backups is .Some(_), .Usage => s.server.cloud.used is .Some(_), _ => s.server.cloud.events is .Some(_) }
     if !here { waiting_rows(mut v, t); return }
-    beside(s.server.open != "" || s.server.cloud.form is .Some(_), w, t, mut v, { mut v, w => cloud_list(s, w, h, t, mut v) }, { mut v, w => cloud_pane(s, w, t, mut v) })
+    beside(s.server.open != "" || s.server.cloud.form is .Some(_) || s.server.cloud.timing is .Some(_), w, t, mut v, { mut v, w => cloud_list(s, w, h, t, mut v) }, { mut v, w => cloud_pane(s, w, t, mut v) })
 }
 
 priv fn none_words(s: State) -> str {
@@ -521,6 +561,7 @@ priv fn run_time(at_ms: i64, now_ms: i64, z: bloodql.when.Zone) -> str {
 priv fn cloud_pane(s: State, w: f32, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let narrow = advice_width(server_room(s).0) == 0.0
     if s.server.cloud.form is .Some(f) { setting_form(f, narrow, t, mut v); return }
+    if s.server.cloud.timing is .Some(p) { if s.server.page == .Copies { timing_form(s, p, narrow, t, mut v); return } }
     let room = w - 36.0
     v.scroll("one", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 18.0 } }) { mut v =>
         match s.server.page {
@@ -647,8 +688,45 @@ priv fn backup_pane(s: State, b: bloodql.deployment.Backup, room: f32, narrow: b
     v.spacer("gap", fixed(1.0), fixed(12.0))
     v.row("do", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
         if b.state == "waiting" || b.state == "running" { button(mut v, t, "stop", "Stop", false, .Cloud(.StopBackup)) } else {
-            if b.state == "ready" { button(mut v, t, "save", "Download", false, .Cloud(.SaveBackup)) }
+            if b.state == "ready" { button(mut v, t, "back", "Restore", false, .Cloud(.RestoreBackup)); button(mut v, t, "save", "Download", false, .Cloud(.SaveBackup)) }
             button(mut v, t, "delete", "Delete", false, .Cloud(.DeleteBackup))
+        }
+    }
+}
+
+priv fn timing_form(s: State, p: bloodql.deployment.Timetable, narrow: bool, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
+    let red = ink(mut v, 13.0, bloodql.theme.SANS, t.red)
+    let dim = ink(mut v, 12.5, bloodql.theme.SANS, t.dim)
+    let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
+    let there = s.server.cloud.timetable is .Some(_)
+    let gap = ui.Box { h: .Hug, gap: 6.0 }
+    v.scroll("timing", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 18.0 } }) { mut v =>
+        pane_top(mut v, t, "Backups on a schedule", narrow, .Cloud(.PlanStop))
+        if s.server.cloud.timetable is .Some(now) { if now.next > 0 { pane_facts(mut v, t, [("Next one", time_words(now.next, s.server.cloud.now, s.server.cloud.zone))]); v.spacer("gap0", fixed(1.0), fixed(10.0)) } }
+        v.col("fields", ui.Box { h: .Hug, gap: 14.0 }) { mut v =>
+            v.col("often", gap) { mut v =>
+                v.text("name", "How often", dim)
+                two_words(mut v, t, "how", "Every day", "Once a week", p.day > 0, .Cloud(.PlanDay(0)), .Cloud(.PlanDay(if p.day > 0 { p.day } else { 1 })))
+                if p.day > 0 { some_words(mut v, t, "day", ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"], p.day - 1) { i => .Cloud(.PlanDay(i + 1)) } }
+            }
+            v.col("time", gap) { mut v =>
+                v.text("name", "Time in UTC", dim)
+                v.row("at", ui.Box { w: fixed(110.0), h: fixed(34.0), align: .Center, style: box }) { mut v =>
+                    v.field("text", "03:00", p.at, ui.FieldSpec { h: fixed(32.0), style: typed }) { move text => .Cloud(.PlanAt(move text)) }
+                    v.named("Time in UTC")
+                    v.on_key(.Enter, ui.Mods {}, .Cloud(.PlanKeep))
+                    v.on_key(.Escape, ui.Mods {}, .Cloud(.PlanStop))
+                }
+            }
+            v.col("kept", gap) { mut v => v.text("name", "Kept for", dim); some_words(mut v, t, "days", ["7 days", "14 days", "30 days"], if p.days > 14 { 2 } else if p.days > 7 { 1 } else { 0 }) { i => .Cloud(.PlanDays(if i == 0 { 7 } else if i == 1 { 14 } else { 30 })) } }
+            v.col("with", gap) { mut v => v.text("name", "Files of the project", dim); two_words(mut v, t, "files", "In it", "Left out", !p.files, .Cloud(.PlanFiles(true)), .Cloud(.PlanFiles(false))) }
+            if s.server.cloud.timing_problem != "" { v.text_box("problem", s.server.cloud.timing_problem, .Fill, .Hug, red) }
+            v.row("do", ui.Box { h: fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                button(mut v, t, "go", if there { "Change" } else { "Turn on" }, true, .Cloud(.PlanKeep))
+                if there { button(mut v, t, "off", "Turn off", false, .Cloud(.PlanOff)) }
+                button(mut v, t, "stop", "Cancel", false, .Cloud(.PlanStop))
+            }
         }
     }
 }

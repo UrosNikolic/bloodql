@@ -159,6 +159,9 @@ void convex_text(Buf *out, const char *text);
 // Prints behind what is there.
 void convex_say(Buf *out, const char *how, ...) __attribute__((format(printf, 2, 3)));
 
+// Whether the schema of the project is why, and then `r` says so in fewer words.
+bool convex_against_schema(const char *why, Result *r);
+
 // ---- convex_values.c, values in both worlds
 
 // What a value is, as one of the above.
@@ -274,6 +277,12 @@ bool convex_server_lists(Convex *c, const char *sql, Result *r);
 bool convex_command(Convex *c, const char *name, const char *args, Buf *reply, Result *r, bool *ok);
 // Those of them that read or write a file on this computer.
 bool convex_file_command(Convex *c, const char *name, Json args, Buf *reply, Result *r, bool *ok);
+// A path from the text of a statement, or null and why. The caller frees it.
+char *convex_path(Json args, const char *name, Result *r);
+// A number of JSON, or 0 for anything else.
+double convex_number(Json v);
+// Backups that are put back, and those that Convex makes by itself.
+bool convex_restore_command(Convex *c, const char *name, Json args, Buf *reply, Result *r, bool *ok);
 void convex_functions_free(Convex *c);
 
 // ---- convex_live.c, hearing of changes

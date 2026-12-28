@@ -14,7 +14,7 @@ static int64_t now_ms(void) {
     return (int64_t)t.tv_sec * 1000 + t.tv_usec / 1000;
 }
 
-static double number_of(Json v) {
+double convex_number(Json v) {
     if (!v.p || (*v.p != '-' && !(*v.p >= '0' && *v.p <= '9'))) return 0;
     char text[64];
     size_t n = (size_t)(v.end - v.p);
@@ -27,7 +27,7 @@ static double number_of(Json v) {
 static bool there(Json v) { return v.p && json_kind(v) != 'n'; }
 
 // A number as SQL, or NULL where there is none.
-static void say_number(Buf *out, Json v, double times) { if (there(v)) convex_say(out, "%.17g", number_of(v) * times); else buf_say(out, "NULL"); }
+static void say_number(Buf *out, Json v, double times) { if (there(v)) convex_say(out, "%.17g", convex_number(v) * times); else buf_say(out, "NULL"); }
 
 static bool filled(Convex *c, Buf *all, Result *r) {
     buf_say(all, "COMMIT;");
@@ -113,7 +113,7 @@ static bool tell_logs(Convex *c, Result *r) {
     if (reply.len) {
         Json whole = { reply.data, reply.data + reply.len };
         list = json_get(whole, "entries");
-        double at = number_of(json_get(whole, "newCursor"));
+        double at = convex_number(json_get(whole, "newCursor"));
         if (at > c->log_cursor) c->log_cursor = at;
     }
     buf_say(&all, "BEGIN;CREATE TABLE IF NOT EXISTS _convex_logs (at, ended, function, type, caller, result, took, cached, lines, error, read_documents, written_documents, read_bytes, written_bytes, returned_bytes, retried, request, run);\n"
@@ -131,7 +131,7 @@ static void one_line(Buf *all, const char *measure, const char *name, Json list,
         Json pair = json_next(&list), at = { 0 }, value = { 0 };
         if (json_into(&pair, '[')) { if (json_more(&pair, ']')) at = json_next(&pair); if (json_more(&pair, ']')) value = json_next(&pair); }
         convex_sql(all, "INSERT INTO _convex_health VALUES (%Q, %Q, ", measure, name);
-        convex_say(all, "%.0f, ", number_of(json_get(at, "secs_since_epoch")) * 1000);
+        convex_say(all, "%.0f, ", convex_number(json_get(at, "secs_since_epoch")) * 1000);
         say_number(all, value, times);
         buf_say(all, ");\n");
     }
@@ -191,7 +191,7 @@ static bool tell_one(Convex *c, const char *name, Buf *all, bool *ok, Result *r)
             Json pair = json_next(&v);
             char part[24];
             if (!json_into(&pair, '[') || !json_more(&pair, ']')) break;
-            snprintf(part, sizeof part, "took%.0f", number_of(json_next(&pair)));
+            snprintf(part, sizeof part, "took%.0f", convex_number(json_next(&pair)));
             if (json_more(&pair, ']')) one_line(all, part, name, json_next(&pair), all_of[i].times);
         }
         free(ask.data);
@@ -379,7 +379,7 @@ static bool tell_history(Convex *c, Result *r) {
             if (!who) who = json_string(json_get(f[0], "name"));
             if (!who) who = json_string(json_get(f[0], "kind"));
             char *details = there(f[3]) ? copy_bytes((const uint8_t *)f[3].p, (size_t)(f[3].end - f[3].p)) : NULL;
-            convex_sql(&all, "INSERT INTO _convex_history VALUES (%lld, %Q, %Q, %Q, %Q, %Q);\n", (long long)number_of(f[2]), action, who, details, ip, agent);
+            convex_sql(&all, "INSERT INTO _convex_history VALUES (%lld, %Q, %Q, %Q, %Q, %Q);\n", (long long)convex_number(f[2]), action, who, details, ip, agent);
             free(who); free(action); free(ip); free(agent); free(details);
         }
         if (there(next)) cursor = json_string(next);
@@ -418,6 +418,24 @@ static bool tell_backups(Convex *c, Result *r) {
     return filled(c, &all, r);
 }
 
+// The one plan by which Convex makes backups by itself, or no row.
+static bool tell_schedule(Convex *c, Result *r) {
+    static const char *const names[] = { "frequency", "dayOfWeek", "hourUtc", "minuteUtc", "expirationDeltaSecs", "includeStorage", "nextRun" };
+    Buf all = { 0 }, reply = { 0 };
+    if (!convex_send(c, "/api/v1/backups/schedule", NULL, true, &reply, r)) { free(reply.data); return false; }
+    buf_say(&all, "DROP TABLE IF EXISTS _convex_backup_schedule;BEGIN;CREATE TABLE _convex_backup_schedule (every, at, days, files, next_run);\n");
+    Json one = { reply.data, reply.data + reply.len }, f[7];
+    if (json_kind(one) == '{' && json_fields(&one, names, f, 7)) {
+        char *day = there(f[1]) ? json_string(f[1]) : NULL;
+        convex_sql(&all, "INSERT INTO _convex_backup_schedule VALUES (%Q, '%02d:%02d', %lld, %d, ", day ? day : "day", (int)convex_number(f[2]), (int)convex_number(f[3]), (long long)convex_number(f[4]) / 86400, json_kind(f[5]) == 't');
+        say_number(&all, f[6], 1);
+        buf_say(&all, ");\n");
+        free(day);
+    }
+    free(reply.data);
+    return filled(c, &all, r);
+}
+
 bool convex_server_lists(Convex *c, const char *sql, Result *r) {
     if (strcasestr(sql, "_convex_logs") && !tell_logs(c, r)) return false;
     if (strcasestr(sql, "_convex_health") && !tell_health(c, sql, r)) return false;
@@ -426,6 +444,7 @@ bool convex_server_lists(Convex *c, const char *sql, Result *r) {
     if (strcasestr(sql, "_convex_deployment") && !tell_deployment(c, r)) return false;
     if (strcasestr(sql, "_convex_rights") && !tell_rights(c, r)) return false;
     if (strcasestr(sql, "_convex_history") && !tell_history(c, r)) return false;
+    if (strcasestr(sql, "_convex_backup_schedule") && !tell_schedule(c, r)) return false;
     return !strcasestr(sql, "_convex_backups") || tell_backups(c, r);
 }
 
@@ -490,7 +509,7 @@ bool convex_command(Convex *c, const char *name, const char *typed, Buf *reply, 
     if (strncmp(name, "_convex:", 8)) return false;
     name += 8;
     Json args = { typed, typed + strlen(typed) };
-    if (convex_file_command(c, name, args, reply, r, ok)) return true;
+    if (convex_file_command(c, name, args, reply, r, ok) || convex_restore_command(c, name, args, reply, r, ok)) return true;
     if (!strcmp(name, "set_variable")) *ok = set_variable(c, args, false, reply, r);
     else if (!strcmp(name, "remove_variable")) *ok = set_variable(c, args, true, reply, r);
     else if (!strcmp(name, "pause")) *ok = act(c, "POST ", "/api/v1/pause_deployment", "{}", reply, r);
@@ -534,6 +553,6 @@ bool convex_command(Convex *c, const char *name, const char *typed, Buf *reply, 
             free(body.data);
         } else if (of && !r->error) service_fail(r, BQL_ERROR, "", "There is no function with this name.");
         free(of);
-    } else *ok = service_fail(r, BQL_ERROR, "", "BloodQL knows _convex:set_variable, remove_variable, pause, resume, make_backup, stop_backup, delete_backup, save_backup, save_file, add_file, cancel_run and cancel_scheduled.");
+    } else *ok = service_fail(r, BQL_ERROR, "", "BloodQL knows _convex:set_variable, remove_variable, pause, resume, make_backup, stop_backup, delete_backup, save_backup, read_backup, restore_backup, forget_restore, schedule_backups, unschedule_backups, save_file, add_file, cancel_run and cancel_scheduled.");
     return true;
 }

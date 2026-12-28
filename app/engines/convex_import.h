@@ -22,3 +22,9 @@ bool convex_import_wish(Import *i, const char *table, uint32_t number);
 bool convex_import_rows(Import *i, const Load *l, Result *r);
 // Shows all of it, or throws it away.
 bool convex_import_end(Import *i, bool keep, Result *r);
+// One request about the import `id`, or about a new one. All of them can be asked again, and an import can wait for its turn.
+bool convex_import_ask(Convex *c, const char *id, const char *method, const char *what, const char *body, Buf *reply, Result *r);
+// Tells Convex to forget an import, also when the person stopped everything. True when it was too late for that.
+bool convex_import_forget(Convex *c, const char *id);
+// Says why an import failed, in words that fit here.
+bool convex_import_failed(Json error, Result *r);

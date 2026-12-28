@@ -66,7 +66,7 @@ static void half(const char *path, bool there) {
 }
 
 // A path from the text of a statement. `~/` is the home of this person.
-static char *path_of(Json args, const char *name, Result *r) {
+char *convex_path(Json args, const char *name, Result *r) {
     char *path = json_string(json_get(args, name));
     if (path && !strncmp(path, "~/", 2) && getenv("HOME")) {
         Buf b = { 0 };
@@ -160,7 +160,7 @@ static const char *inside(const char *url) {
 
 static bool save_file(Convex *c, Json args, Buf *reply, Result *r) {
     static const char *const names[] = { "url", "sha256", "contentType" };
-    char *id = json_string(json_get(args, "id")), *to = id ? path_of(args, "to", r) : NULL;
+    char *id = json_string(json_get(args, "id")), *to = id ? convex_path(args, "to", r) : NULL;
     if (!id) return service_fail(r, BQL_ERROR, "", "Say which file, such as { id: \"…\", to: \"~/Downloads\" }. The table _storage has their ids.");
     if (!to) { free(id); return false; }
     Buf ask = { 0 };
@@ -184,7 +184,7 @@ static bool save_file(Convex *c, Json args, Buf *reply, Result *r) {
 }
 
 static bool add_file(Convex *c, Json args, Buf *reply, Result *r) {
-    char *path = path_of(args, "from", r), *type = json_string(json_get(args, "type"));
+    char *path = convex_path(args, "from", r), *type = json_string(json_get(args, "type"));
     if (!path) { free(type); return false; }
     struct stat is;
     FILE *from = fopen(path, "rbe");
@@ -226,7 +226,7 @@ static bool add_file(Convex *c, Json args, Buf *reply, Result *r) {
 }
 
 static bool save_backup(Convex *c, Json args, Buf *reply, Result *r) {
-    char *id = json_string(json_get(args, "id")), *to = id ? path_of(args, "to", r) : NULL, address[200], name[140];
+    char *id = json_string(json_get(args, "id")), *to = id ? convex_path(args, "to", r) : NULL, address[200], name[140];
     bool ok = id && strlen(id) < 100 && !id[strspn(id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")];
     if (!ok) service_fail(r, BQL_ERROR, "", "Say which backup, such as { id: \"…\", to: \"~/Downloads\" }. _convex_backups has their ids.");
     if (ok && to) {

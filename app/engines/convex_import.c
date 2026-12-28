@@ -114,12 +114,10 @@ bool convex_import_wish(Import *i, const char *table, uint32_t number) {
     return true;
 }
 
-static bool ask(Import *i, const char *method, const char *what, const char *body, Buf *reply, Result *r) {
+bool convex_import_ask(Convex *c, const char *id, const char *method, const char *what, const char *body, Buf *reply, Result *r) {
     char path[200];
-    snprintf(path, sizeof path, "/api/v1/imports%s%s%s", i->id ? "/" : "", i->id ? i->id : "", what);
-    Convex *c = i->c;
+    snprintf(path, sizeof path, "/api/v1/imports%s%s%s", id ? "/" : "", id ? id : "", what);
     int was = c->patience;
-    // All of these can be asked again, and an import can wait for its turn.
     c->patience = 90;
     c->service.web.method = method;
     bool ok = convex_send(c, path, body, false, reply, r);
@@ -127,6 +125,8 @@ static bool ask(Import *i, const char *method, const char *what, const char *bod
     c->patience = was;
     return ok;
 }
+
+static bool ask(Import *i, const char *method, const char *what, const char *body, Buf *reply, Result *r) { return convex_import_ask(i->c, i->id, method, what, body, reply, r); }
 
 static bool send_part(Import *i, Result *r) {
     Web *web = &i->c->service.web;
@@ -248,19 +248,19 @@ static bool harmless(Json tables) {
     return true;
 }
 
-static bool failed(Json error, Result *r) {
+bool convex_import_failed(Json error, Result *r) {
     char *text = json_string(json_get(error, "message"));
     static const char head[] = "Hit an error while importing:\n";
     const char *say = text && !strncmp(text, head, sizeof head - 1) ? text + sizeof head - 1 : text;
     if (say && strstr(say, "have duplicate _id fields")) say = "Two documents have the same _id, so none of them went in.";
-    service_fail(r, BQL_ERROR, "", say && *say ? say : "Convex did not finish the import, so none of the documents are in.");
+    if (say && !strcmp(say, "Import canceled")) say = "This was cancelled, so nothing was changed.";
+    if (!say || !convex_against_schema(say, r)) service_fail(r, BQL_ERROR, "", say && *say ? say : "Convex did not finish the import, so none of the documents are in.");
     free(text);
     return false;
 }
 
-// Tells Convex to forget the import, also when the person stopped everything. True when it was too late for that.
-static bool give_up(Import *i) {
-    Session *s = i->c->session;
+bool convex_import_forget(Convex *c, const char *id) {
+    Session *s = c->session;
     pthread_mutex_lock(&s->lock);
     bool was = s->cancelled, done = false, gone = false;
     if (!s->closing) s->cancelled = false;
@@ -268,9 +268,9 @@ static bool give_up(Import *i) {
     Buf reply = { 0 };
     for (int k = 0; !gone && !done && k < 100; k++) {
         Result *own = result_new();
-        if (!k) ask(i, "POST ", "/cancel", "{}", &reply, own);
+        if (!k) convex_import_ask(c, id, "POST ", "/cancel", "{}", &reply, own);
         result_forget(own);
-        if (!ask(i, "GET ", "", NULL, &reply, own)) k += 10;
+        if (!convex_import_ask(c, id, "GET ", "", NULL, &reply, own)) k += 10;
         else {
             Json state = json_get((Json){ reply.data, reply.data + reply.len }, "state");
             done = json_is(state, "completed");
@@ -304,7 +304,7 @@ static bool finish(Import *i, Result *r) {
         all = (Json){ reply.data, reply.data + reply.len };
         json_fields(&all, names, f, 3);
         if (json_is(f[0], "completed")) { i->over = true; break; }
-        if (json_is(f[0], "failed")) { i->over = true; ok = failed(f[2], r); break; }
+        if (json_is(f[0], "failed")) { i->over = true; ok = convex_import_failed(f[2], r); break; }
         if (json_is(f[0], "awaiting_confirmation") && !agreed) {
             if (!harmless(json_get(f[1], "tables"))) { ok = service_fail(r, BQL_ERROR, "", "Somebody put documents into the table meanwhile. Ids can only be kept in an empty one, so nothing was changed."); break; }
             if (!(ok = ask(i, "POST ", "/confirm", "{}", &reply, r))) break;
@@ -323,7 +323,7 @@ bool convex_import_end(Import *i, bool keep, Result *r) {
     // Without any documents there is nothing to bring.
     if (!i->begun) return keep;
     bool ok = keep && finish(i, r);
-    if (!ok && !i->over && give_up(i)) {
+    if (!ok && !i->over && convex_import_forget(i->c, i->id)) {
         // All of it was in before Convex heard that it should stop.
         result_forget(r);
         ok = true;

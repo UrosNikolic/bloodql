@@ -55,7 +55,7 @@ static char *line_of(const char *why, const char *name, const char *until) {
 }
 
 // The schema of a project refuses a document in a few long sentences. This says the same about the field that is meant.
-static bool against_schema(const char *why, Result *r) {
+bool convex_against_schema(const char *why, Result *r) {
     if (!strstr(why, "does not match the schema")) return false;
     char *path = line_of(why, "\nPath: .", "\n"), *value = line_of(why, "\nValue: ", "\nValidator: "), *takes = line_of(why, "\nValidator: ", NULL);
     char *lacks = line_of(why, "missing the required field `", "`"), *extra = line_of(why, "contains extra field `", "`");
@@ -82,7 +82,7 @@ static bool refused(Convex *c, Json message, Json data, Result *r) {
     if (strlen(c->session->password) >= 4 && strstr(why, c->session->password)) { free(why); return service_fail(r, BQL_ERROR, "", "Convex refused this."); }
     plainly(why);
     if (!strcmp(why, "Server Error")) { free(why); why = copy_text("The function failed. Convex hides the reason on a production deployment, and its logs have it."); }
-    if (against_schema(why, r)) { free(why); return false; }
+    if (convex_against_schema(why, r)) { free(why); return false; }
     char *lacks = strstr(why, "You do not have permission to perform this operation (");
     if (lacks) {
         lacks = strchr(lacks, '(') + 1;

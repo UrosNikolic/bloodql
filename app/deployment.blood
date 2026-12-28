@@ -322,6 +322,34 @@ pub fn read_backup(row: [Option<str>]) -> Backup {
     Backup { id: text_at(row, 0), state: text_at(row, 1), made: moment(text_at(row, 2)), done: moment(text_at(row, 3)), until: moment(text_at(row, 4)), bytes: if text_at(row, 5) == "" { .None } else { .Some(whole(text_at(row, 5))) }, files: text_at(row, 6) == "1", progress: text_at(row, 7) }
 }
 
+/// How Convex makes backups by itself. `day` is 0 for every day, and 1 to 7 for Monday to Sunday.
+@derive(Eq)
+pub struct Timetable { pub day: u64 = 0, pub at: str = "03:00", pub days: u64 = 7, pub files: bool = true, pub next: i64 = 0 }
+
+pub const TIMETABLE: str = "select every, at, days, files, next_run from _convex_backup_schedule"
+pub const DAYS: [str; 8] = ["Every day", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+pub fn read_timetable(row: [Option<str>]) -> Timetable {
+    let day = 0u64
+    for i in 1..8 { if std.text.lower(DAYS[i]) == text_at(row, 0) { day = i } }
+    Timetable { day, at: text_at(row, 1), days: std.num.parse_u64(text_at(row, 2)) catch { _ => 7u64 }, files: text_at(row, 3) == "1", next: moment(text_at(row, 4)) }
+}
+
+/// A time as a person types it, such as `3:30` or `0330`, the way Convex wants it, or nothing.
+pub fn clock(text: str) -> str {
+    let digits: Vec<u64> = []
+    let cut: Option<u64> = .None
+    let typed = std.text.trim(text)
+    for i in 0..typed.len() { let b = typed.byte(i); if b >= '0' && b <= '9' { digits.push(b.to_u64() - 48) } else if (b == ':' || b == '.') && cut is .None { cut = .Some(digits.len()) } else { return "" } }
+    let front = cut ?? if digits.len() > 2 { digits.len() - 2 } else { digits.len() }
+    if front == 0 || front > 2 || digits.len() > 4 || (digits.len() != front && digits.len() - front != 2) || (cut is .Some(_) && digits.len() == front) { return "" }
+    let hour = 0u64
+    let minute = 0u64
+    for i in 0..digits.len() { if i < front { hour = hour * 10 + digits[i] } else { minute = minute * 10 + digits[i] } }
+    if hour > 23 || minute > 59 { return "" }
+    "${if hour < 10 { "0" } else { "" }}$hour:${if minute < 10 { "0" } else { "" }}$minute"
+}
+
 pub fn backup_words(state: str) -> str { match state { "waiting" => "Waits", "running" => "Running", "ready" => "Ready", "failed" => "Failed", "canceled" => "Cancelled", _ => state.clone() } }
 
 @derive(Eq)
@@ -464,3 +492,29 @@ pub fn number_of_id(text: view str) -> u64 {
     for i in 0..at + 16 { one = (one + bytes[i]) & 255; two = (two + one) & 255 }
     if bytes[at + 16] == one && bytes[at + 17] == two { number } else { 0 }
 }
+
+/// What putting a backup back does to one table. `after` is how many documents it has then.
+@derive(Eq)
+pub struct Swap { pub table: str, pub now: u64, pub after: u64 }
+
+/// The plan of Convex for a backup, without the tables that are empty and stay so. The largest loss comes first.
+pub fn read_swaps(text: str) -> Vec<Swap> {
+    let out: Vec<Swap> = []
+    let out_at = 0u64
+    let v = std.json.Value.parse(text) catch { _ => return out }
+    loop {
+        let one = v.at(out_at) catch { _ => break }
+        out_at += 1
+        let (now, add, less) = (swap_count(one, "existingDocuments"), swap_count(one, "documentsToAdd"), swap_count(one, "documentsToDelete"))
+        let after = now + add - std.num.min<u64>(less, now + add)
+        if now == 0 && after == 0 { continue }
+        let part = swap_word(one, "componentPath")
+        let table = swap_word(one, "tableName")
+        out.push(Swap { table: if part == "" { table } else { "$part/$table" }, now, after })
+    }
+    std.sort.sort_by_key(mut out) { x => (if x.after < x.now { 0u64 } else if x.after > x.now { 1u64 } else { 2u64 }, x.table.clone()) }
+    out
+}
+
+priv fn swap_word(one: std.json.Value, name: str) -> str { match one.get(name) catch { _ => return "" } { .Str { value } => value.clone(), .Number { value } => value.text.clone(), _ => "" } }
+priv fn swap_count(one: std.json.Value, name: str) -> u64 { std.num.parse_u64(swap_word(one, name)) catch { _ => 0u64 } }

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 
 // A page is small at first, so that the first rows are there at once, and then as large as Convex gives.
-enum { FIRST = 100, MOST = 8000, OFTEN = 4, SEVERAL = 50 };
+enum { FIRST = 100, MOST = 8000, PER_ASK = 500, SEVERAL = 50 };
 // How much of a table is kept while a statement asks for it again and again.
 static const size_t HOLD = (size_t)256 << 20;
 
@@ -469,6 +469,13 @@ static void say_way(Buf *out, const Table *t, const Way *w, const uint8_t *asked
     buf_say(out, ")");
 }
 
+// Whether an index begins with the field, so that Convex finds a value of it without reading everything.
+static bool leads(const Table *t, const Field *f) {
+    if (!strcmp(f->name, "_id")) return true;
+    for (uint32_t j = 0; j < t->index_count; j++) if (t->indexes[j].kind == INDEX_PLAIN && !t->indexes[j].staged && t->indexes[j].count && !strcmp(t->indexes[j].fields[0], f->name)) return true;
+    return false;
+}
+
 static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
     Live *l = (Live *)v;
     const Table *t = l->t;
@@ -515,8 +522,7 @@ static int live_best(sqlite3_vtab *v, sqlite3_index_info *info) {
         } else if (op == SQLITE_INDEX_CONSTRAINT_EQ || op == SQLITE_INDEX_CONSTRAINT_IS) {
             if (!strcmp(f->name, "_id")) rows = 1;
             else {
-                bool led = false;
-                for (uint32_t j = 0; j < t->index_count && !led; j++) led = t->indexes[j].kind == INDEX_PLAIN && !t->indexes[j].staged && t->indexes[j].count && !strcmp(t->indexes[j].fields[0], f->name);
+                bool led = leads(t, f);
                 rows /= led ? 50 : 10;
                 if (!led) cost += (double)t->rows / 20;
             }
@@ -908,7 +914,13 @@ static bool hold(Cursor *u) {
     Table *t = table_of(u);
     if (t->held && !t->held->ready) return false;
     if (!t->held) {
-        if (++t->asked <= OFTEN || t->rows > 200000) return false;
+        // One question takes about as long as reading some hundred documents. So asking goes on until it has cost
+        // about as much as the whole table does, and neither a small nor a large one is read the slow way for long.
+        // Without an index every question reads all of it anyway.
+        bool found = false;
+        for (uint32_t i = 0; i < u->check_count && !found; i++) found = u->checks[i].op == SQLITE_INDEX_CONSTRAINT_MATCH || leads(t, &t->fields[u->checks[i].field]);
+        uint64_t enough = !found ? 1 : t->rows ? 1 + t->rows / PER_ASK : 4;
+        if (++t->asked <= enough || t->rows > 200000) return false;
         Cursor all = { .base = { u->base.pVtab }, .cells = calloc(t->count + 1u, sizeof(Json)), .size = MOST, .limit = UINT64_MAX };
         if (!all.cells) abort();
         plan(&all);

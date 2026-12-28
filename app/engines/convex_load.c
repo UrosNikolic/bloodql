@@ -392,12 +392,9 @@ static void *send_batch(void *arg) {
     return NULL;
 }
 
-static void line_ready(Session *s, const Convex *c, Convex *line) {
+static void line_ready(const Convex *c, Convex *line) {
     if (line->session) return;
-    line->session = s;
-    line->service.about = c->service.about;
-    line->service.address = c->service.address;
-    line->service.web.wire.fd = -1;
+    convex_line(c, line);
     // Whether a request that left was done has to be known, also when the person stops.
     line->service.held = true;
 }
@@ -413,7 +410,7 @@ static bool convex_load_send(Session *s, Load *l, Result *r) {
         uint32_t n = 0;
         size_t from = l->starts[l->from + at];
         while (at + n < l->many && n < TOGETHER && (!n || l->starts[l->from + at + n + 1] - from <= HEAVY)) n++;
-        line_ready(s, s->conn, &in->lines[count]);
+        line_ready(s->conn, &in->lines[count]);
         all[count] = (Batch){ .l = l, .line = &in->lines[count], .from = l->from + at, .many = n, .r = result_new() };
         at += n;
         count++;

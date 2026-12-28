@@ -105,7 +105,7 @@ static bool tell_logs(Convex *c, Result *r) {
     // Convex waits up to a minute for something new. The last line that was seen comes again, so the answer is there at once.
     snprintf(path, sizeof path, "/api/stream_function_logs?cursor=%.3f", c->log_cursor > 2 ? c->log_cursor - 1 : 0);
     // Without a single line it still waits, and that means that there is none.
-    c->service.brief = 3;
+    c->service.brief = convex_in_cloud(c) ? 3 : 1;
     bool ok = convex_send(c, path, NULL, true, &reply, r);
     c->service.brief = 0;
     if (!ok && !c->service.web.code && !service_stopped(c->session)) { free(r->error); r->error = NULL; r->status = 0; reply.len = 0; ok = true; }

@@ -284,6 +284,14 @@ bool convex_in_cloud(const Convex *c) {
     return n > m && !strcasecmp(host + n - m, cloud);
 }
 
+void convex_line(const Convex *c, Convex *line) {
+    if (line->session) return;
+    line->session = c->session;
+    line->service.about = c->service.about;
+    line->service.address = c->service.address;
+    line->service.web.wire.fd = -1;
+}
+
 static void convex_cancel(Session *s) { if (s->conn) service_cancel(s->conn); }
 static void convex_cut(Session *s) { if (s->conn) service_cut(s->conn); }
 

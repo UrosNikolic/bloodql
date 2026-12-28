@@ -65,6 +65,10 @@ typedef struct Table {
     // All of its documents, for a statement that asks for them again and again, and how often it did.
     struct Held *held;
     uint32_t asked;
+    // When its documents were last looked at for their fields.
+    int64_t sampled;
+    // Every one of them was among those.
+    bool all_seen;
 } Table;
 
 enum { CHANGE_ADD, CHANGE_PATCH, CHANGE_DELETE };
@@ -127,6 +131,8 @@ typedef struct Convex {
     bool reading;
     // The rows go into another Convex, so an int64 inside of a list says that it is one, whatever the schema tells here.
     bool marks;
+    // A table is made or dropped right now, which changes no documents of the others.
+    bool naming;
     // Changes are only tried, so none of them may leave this computer.
     bool trial;
     // Several statements belong together, so nothing may be sent before the last of them.
@@ -155,6 +161,8 @@ void convex_add(Asks *a, const char *path, const char *component, const char *ar
 bool convex_ask(Convex *c, Asks *a, const char *kind, bool read, Buf *reply, Json *values, Result *r);
 // The same for a single one.
 bool convex_call(Convex *c, const char *kind, const char *path, const char *component, const char *args, bool read, Buf *reply, Json *value, Result *r);
+// One more connection to the same deployment, for asking several things at once. `service_disconnect` ends it.
+void convex_line(const Convex *c, Convex *line);
 // Any other address. Without a body it is only asked for.
 /// Whether Convex itself runs the deployment, and not a server of somebody's own.
 bool convex_in_cloud(const Convex *c);

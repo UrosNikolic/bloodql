@@ -274,6 +274,7 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
     Buf args = { 0 }, reply = { 0 };
     Json value;
     char why[300];
+    c->naming = true;
     // What can never work is said before anybody is asked whether it should run.
     if (c->trial) service_fail(r, BQL_ERROR, "", make ? "Convex makes a table right away, so this cannot be tried first." : "Convex drops a table right away, so this cannot be tried first.");
     else if (c->together) service_fail(r, BQL_ERROR, "", make ? "Convex makes a table right away, so this cannot be held together with other changes. Run it by itself." : "Convex drops a table right away, so this cannot be held together with other changes. Run it by itself.");
@@ -304,6 +305,7 @@ bool convex_table_made(Convex *c, const char *sql, Result *r, bool *ok) {
         *ok = convex_send(c, "/api/delete_tables", args.data, false, &reply, r);
         if (*ok) convex_unlearn(c, t->as);
     }
+    c->naming = false;
     if (args.len) c->looked = 0;
     free(name);
     free(args.data);

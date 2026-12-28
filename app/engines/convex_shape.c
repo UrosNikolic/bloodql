@@ -6,7 +6,7 @@
 #include <time.h>
 
 // How many documents show what a table without a schema has, from its newest end and from its oldest.
-enum { SAMPLE = 50, TOGETHER = 60 };
+enum { SAMPLE = 50, TOGETHER = 60, SIDES = 4, MANY = 40, LASTS = 60000 };
 
 static void *more(void *old, uint32_t count, size_t each) {
     // Doubles whenever the number is a power of two.
@@ -219,6 +219,7 @@ static void take_document(Table *t, Json doc, bool first, uint32_t *seen) {
 
 static void take_page(Table *t, Json value) {
     Json page = json_get(value, "page");
+    t->all_seen = json_kind(json_get(value, "isDone")) == 't';
     uint32_t seen[1024] = { 0 }, all = 0;
     bool first = t->count <= 2;
     if (!json_into(&page, '[')) return;
@@ -251,7 +252,7 @@ static void share(Convex *c, const char *table, const char *name, size_t len, ui
 }
 
 // When a session of this program last changed something in a deployment, so that the others look again.
-static struct { char *place; int64_t at; } *touched;
+static struct { char *place; int64_t at, data; } *touched;
 static uint32_t touched_count;
 
 void convex_touch(const Convex *c) {
@@ -265,7 +266,20 @@ void convex_touch(const Convex *c) {
         touched[touched_count++].place = copy_text(place);
     }
     touched[i].at = convex_now();
+    // Making or dropping a table leaves the documents of all others as they are.
+    if (!c->naming) touched[i].data = touched[i].at;
     pthread_mutex_unlock(&sharing);
+}
+
+// When a session of this program last changed documents of the deployment.
+static int64_t written_at(const Convex *c) {
+    char place[600];
+    int64_t at = 0;
+    place_of(c, place, sizeof place);
+    pthread_mutex_lock(&sharing);
+    for (uint32_t i = 0; i < touched_count; i++) if (!strcmp(touched[i].place, place)) at = touched[i].data;
+    pthread_mutex_unlock(&sharing);
+    return at;
 }
 
 bool convex_stale(const Convex *c) {
@@ -320,6 +334,8 @@ static void take_one(Convex *c, const News *n) {
     Table *t = convex_table(c, n->table);
     // Another table may have the name of one that was dropped, and nothing of an empty one is known.
     if (!t || t->checked || (!t->rows && !n->wished)) return;
+    // A field that no document has anymore is over once all of them were seen.
+    if (t->all_seen && !n->wished) return;
     uint32_t had = t->count;
     Field *f = add_field(t, n->name, strlen(n->name));
     f->holds |= n->holds;
@@ -703,41 +719,106 @@ static void take_more_names(Convex *c, Json value) {
     }
 }
 
-// The size of every table, and some documents of those that no schema describes.
-static bool sample(Convex *c, Buf *reply, Result *r) {
-    typedef struct { Table *t; bool page; } Wanted;
-    Wanted *all = NULL;
-    uint32_t count = 0;
-    for (uint32_t i = 0; i < c->count; i++) for (int k = 0; k < (c->tables[i]->system ? 0 : c->tables[i]->checked ? 1 : 3); k++) {
-        all = more(all, count, sizeof *all);
-        all[count++] = (Wanted){ c->tables[i], k > 0 };
-    }
+// One question about a table: how many documents it has, or some of them from one of its ends.
+typedef struct { Table *t; bool page, second, silent; } Wanted;
+typedef struct { Convex *line; const Wanted *all; uint32_t count; Json values[TOGETHER]; Buf reply; Result *r; bool ok; } Part;
+
+static void *ask_part(void *arg) {
     static const char *const ends[] = { "eyJjbGF1c2VzIjpbXSwib3JkZXIiOiJkZXNjIn0=", "eyJjbGF1c2VzIjpbXSwib3JkZXIiOiJhc2MifQ==" };
-    bool ok = true;
+    Part *p = arg;
+    Asks asks = { 0 };
     Buf args = { 0 };
-    for (uint32_t from = 0, n; ok && from < count; from += n) {
-        Json values[TOGETHER];
-        Asks asks = { 0 };
-        n = count - from < TOGETHER ? count - from : TOGETHER;
-        for (uint32_t i = 0; i < n; i++) {
-            const Wanted *w = &all[from + i];
-            bool second = w->page && i && all[from + i - 1].page && all[from + i - 1].t == w->t;
-            args.len = 0;
-            convex_say(&args, w->page ? "{\"table\":\"%s\",\"componentId\":" : "{\"tableName\":\"%s\",\"componentId\":", w->t->name);
-            convex_text(&args, w->t->component);
-            if (w->page) convex_say(&args, ",\"filters\":\"%s\",\"paginationOpts\":{\"numItems\":%d,\"cursor\":null}", ends[second], SAMPLE);
-            buf_say(&args, "}");
-            buf_add(&args, "", 1);
-            convex_add(&asks, w->page ? "_system/frontend/paginatedTableDocuments" : "_system/frontend/tableSize", NULL, args.data);
+    for (uint32_t i = 0; i < p->count; i++) {
+        const Wanted *w = &p->all[i];
+        args.len = 0;
+        convex_say(&args, w->page ? "{\"table\":\"%s\",\"componentId\":" : "{\"tableName\":\"%s\",\"componentId\":", w->t->name);
+        convex_text(&args, w->t->component);
+        if (w->page) convex_say(&args, ",\"filters\":\"%s\",\"paginationOpts\":{\"numItems\":%d,\"cursor\":null}", ends[w->second], SAMPLE);
+        buf_say(&args, "}");
+        buf_add(&args, "", 1);
+        convex_add(&asks, w->page ? "_system/frontend/paginatedTableDocuments" : "_system/frontend/tableSize", NULL, args.data);
+    }
+    p->ok = convex_ask(p->line, &asks, "query", true, &p->reply, p->values, p->r);
+    free(args.data);
+    return NULL;
+}
+
+// Asks all of it, over several connections when there is much, and takes the answers in the order of the questions.
+static bool ask_all(Convex *c, Wanted *all, uint32_t count, Result *r) {
+    Convex *lines = count > TOGETHER ? calloc(SIDES, sizeof *lines) : NULL;
+    if (count > TOGETHER && !lines) abort();
+    bool ok = true;
+    for (uint32_t from = 0; ok && from < count;) {
+        Part parts[SIDES] = { 0 };
+        pthread_t threads[SIDES];
+        bool runs[SIDES] = { 0 };
+        uint32_t sides = 0;
+        for (; sides < SIDES && from < count; sides++) {
+            Part *p = &parts[sides];
+            *p = (Part){ .line = c, .all = &all[from], .count = count - from < TOGETHER ? count - from : TOGETHER, .r = sides ? result_new() : r };
+            if (sides) { convex_line(c, &lines[sides]); p->line = &lines[sides]; }
+            from += p->count;
         }
-        ok = convex_ask(c, &asks, "query", true, reply, values, r);
-        for (uint32_t i = 0; ok && i < n; i++) {
-            Table *t = all[from + i].t;
-            if (all[from + i].page) take_page(t, values[i]);
-            else if (values[i].p) t->rows = (uint64_t)strtod(values[i].p, NULL);
+        for (uint32_t i = 1; i < sides; i++) runs[i] = !pthread_create(&threads[i], NULL, ask_part, &parts[i]);
+        ask_part(&parts[0]);
+        for (uint32_t i = 1; i < sides; i++) if (runs[i]) pthread_join(threads[i], NULL); else ask_part(&parts[i]);
+        for (uint32_t i = 0; i < sides; i++) {
+            Part *p = &parts[i];
+            if (ok && !p->ok) { ok = false; if (i) service_fail(r, p->r->status, p->r->code ? p->r->code : "", p->r->error ? p->r->error : "Convex did not answer."); }
+            for (uint32_t k = 0; ok && k < p->count; k++) {
+                Wanted *w = &all[(size_t)(p->all - all) + k];
+                if (w->page) take_page(w->t, p->values[k]);
+                else if (p->values[k].p) w->t->rows = (uint64_t)strtod(p->values[k].p, NULL);
+                else w->silent = true;
+            }
+            free(p->reply.data);
+            if (i) result_drop(p->r);
         }
     }
-    free(args.data);
+    for (uint32_t i = 1; lines && i < SIDES; i++) if (lines[i].session) service_disconnect(c->session, &lines[i].service);
+    free(lines);
+    return ok;
+}
+
+// What the documents of a table showed a moment ago, when it is still the same table and nobody here wrote anything since.
+static bool take_known(Table *t, Convex *was, int64_t written) {
+    const Table *o = convex_table(was, t->as);
+    if (!o || !o->sampled || o->sampled <= written || convex_now() - o->sampled > LASTS || o->number != t->number || o->checked) return false;
+    for (uint32_t i = 0; i < o->count; i++) {
+        Field *f = add_field(t, o->fields[i].name, strlen(o->fields[i].name));
+        f->holds |= o->fields[i].holds;
+        f->optional = f->optional || o->fields[i].optional;
+    }
+    t->sampled = o->sampled;
+    return true;
+}
+
+// The size of every table, and some documents of those that no schema describes.
+static bool sample(Convex *c, Convex *was, Result *r) {
+    Wanted *all = NULL;
+    uint32_t count = 0, loose = 0, sizes;
+    int64_t written = written_at(c), now = convex_now();
+    for (uint32_t i = 0; i < c->count; i++) loose += !c->tables[i]->system && !c->tables[i]->checked;
+    bool many = loose > MANY;
+    for (uint32_t i = 0; i < c->count; i++) for (int k = 0; k < (c->tables[i]->system ? 0 : c->tables[i]->checked || many ? 1 : 3); k++) {
+        all = more(all, count, sizeof *all);
+        all[count++] = (Wanted){ .t = c->tables[i], .page = k > 0, .second = k > 1 };
+    }
+    bool ok = ask_all(c, all, count, r);
+    // In a project with hundreds of tables most are empty or were just looked at, so only the others are asked for documents.
+    sizes = count;
+    count = 0;
+    for (uint32_t i = 0; ok && many && i < sizes; i++) {
+        Wanted one = all[i];
+        if (one.t->checked || (!one.t->rows && !one.silent) || take_known(one.t, was, written)) continue;
+        // Two take the place of at most one that is done, so there may be more of them than before.
+        for (int k = 0; k < 2; k++) {
+            all = more(all, sizes + count, sizeof *all);
+            all[sizes + count++] = (Wanted){ .t = one.t, .page = true, .second = k > 0 };
+        }
+        one.t->sampled = now;
+    }
+    ok = ok && ask_all(c, all + sizes, count, r);
     free(all);
     return ok;
 }
@@ -758,20 +839,20 @@ static void hand_over(Convex *to, Convex *from) {
     from->log_cursor = 0;
 }
 
-static bool look(Convex *c, Result *r);
+static bool look(Convex *c, Convex *was, Result *r);
 
 bool convex_look(Convex *c, Result *r) {
     // What was known stays until there is something newer, since somebody may stop this and go on with the old.
     Convex was = { 0 };
     hand_over(&was, c);
-    bool ok = look(c, r);
+    bool ok = look(c, &was, r);
     if (ok) { convex_forget(&was); return true; }
     convex_forget(c);
     hand_over(c, &was);
     return false;
 }
 
-static bool look(Convex *c, Result *r) {
+static bool look(Convex *c, Convex *was, Result *r) {
     Buf reply = { 0 }, second = { 0 }, args = { 0 };
     Json f[6] = { 0 };
     Asks asks = { 0 };
@@ -824,7 +905,7 @@ static bool look(Convex *c, Result *r) {
             free(path);
         }
     }
-    ok = ok && sample(c, &reply, r);
+    ok = ok && sample(c, was, r);
     if (ok) take_news(c);
     for (uint32_t i = 0; ok && i < c->count; i++) { settle(c->tables[i], true); give_words(c->tables[i]); }
     ok = ok && build(c, r);

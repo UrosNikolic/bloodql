@@ -12,7 +12,10 @@ pub enum Order { Plain, Swapped, Little }
 /// One format. `digits` says how many of the last digits of money are cents, and `per` how many parts a second has.
 /// The currency is a word such as EUR, or the column of the same row that says it. `words` has a word for a stored value, such as New for 1.
 @derive(Eq)
-pub struct Format { pub shape: Shape = .Stored, pub order: Order = .Plain, pub digits: u64 = 0, pub per: i64 = 1, pub currency: str = "", pub beside: str = "", pub words: Vec<(str, str)> = [] }
+pub struct Format { pub shape: Shape = .Stored, pub order: Order = .Plain, pub digits: u64 = 0, pub per: i64 = 1, pub currency: str = "", pub beside: str = "", pub words: Vec<(str, str)> = []
+    /// Whether it was only guessed from a name, so a value that does not look like it stays as it is.
+    pub guessed: bool = false
+}
 
 /// The bytes a database wrote as `\x01`, `0x01` or `x'01'`. PostGIS writes them without anything in front.
 pub fn bytes_of(text: str) -> Option<Vec<u8>> {
@@ -223,7 +226,7 @@ pub fn Format.shown(f: Format, text: str, currency: str) -> Option<str> {
         .Stored | .Json => .None
         .Uuid => uuid_shown(f.order, text)
         .Money => money_shown(f, text, currency)
-        .Time => time_shown(f.per, text)
+        .Time => if f.guessed && unit_of(text[0..std.text.find(text, ".") catch { _ => text.len() }]) != .Some(f.per) { .None } else { time_shown(f.per, text) }
         .Size => size_shown(text)
         .Place => bloodql.geo.shown(text)
         .Words => { for (value, word) in f.words { if value == text { return .Some(word.clone()) } }; .None }
@@ -325,10 +328,20 @@ pub fn read(text: str) -> Option<Format> {
     .Some(f)
 }
 
+/// Whether a name says that it is about a moment, such as `createdAt`, `paid_at` or `startTime`.
+priv fn is_moment(name: str) -> bool {
+    let low = std.text.lower(name)
+    for one in ["at", "time", "date", "timestamp"] { if low == one || std.text.ends_with(low, "_$one") { return true } }
+    for one in ["At", "Time", "Date", "Timestamp"] { if std.text.ends_with(name, one) && name.len() > one.len() { return true } }
+    false
+}
+
 /// The format of a column whose type or name already says it. Everything else shows as stored until somebody chooses.
 pub fn usual(kind: bloodql.db.Kind, name: str, column: str) -> Format {
     // Convex writes these itself, always as milliseconds.
     if kind == .Sqlite && column == "number" && (name == "_creationTime" || name == "scheduledTime" || name == "completedTime") { return Format { shape: .Time, per: 1_000 } }
+    // Convex has no type for a time. Everybody keeps `Date.now()` as a number under such a name.
+    if kind == .Sqlite && (column == "number" || column == "int64") && is_moment(name) { return Format { shape: .Time, per: 1_000, guessed: true } }
     let t = std.text.lower(column)
     let base = bloodql.edits.plain_name(t)
     let n = std.text.lower(name)
@@ -422,4 +435,18 @@ test "FORMAT-13 a time with parts of a millisecond keeps all of them both ways" 
     assert (f.read_for(.Postgres, "bigint", "2026-12-27 19:22:47.5562075", "") catch { e => e.why.clone() }) == "This column keeps 3 digits after the second."
     for odd in ["-5.5", "5.", ".5", "1.2.3", "1e+300", "NaN", "Infinity"] { assert f.shown(odd, "") is .None }
     assert usual(.Sqlite, "_creationTime", "number").shape == .Time && usual(.Sqlite, "_creationTime", "INTEGER").shape == .Stored && usual(.Postgres, "_creationTime", "number").shape == .Stored
+}
+
+// scenario: FORMAT-14
+test "FORMAT-14 a number of Convex under the name of a moment shows as one when it looks like one" {
+    for name in ["createdAt", "updated_at", "startTime", "end_time", "dueDate", "birth_date", "at", "timestamp", "eventTimestamp"] { assert "$name ${usual(.Sqlite, name, "number").shown("1700375210047", "") ?? "stays"}" == "$name 2023-11-19 06:26:50.047" }
+    for name in ["cat", "format", "seat", "update", "flat", "runtime", "At", "total", "candidate", "atoms"] { assert "$name ${usual(.Sqlite, name, "number").shown("1700375210047", "") ?? "stays"}" == "$name stays" || name == "At" }
+    let f = usual(.Sqlite, "responseTime", "int64")
+    // Seconds, a short time in milliseconds, nothing, and no number at all.
+    for text in ["1700375210", "230", "0", "", "-5", "NaN", "soon", "1e300", "99999999999999999"] { assert "$text ${f.shown(text, "") ?? "stays"}" == "$text stays" }
+    assert f.shown("1700375210047.25", "") == .Some("2023-11-19 06:26:50.04725")
+    // It is written back as it was, and a plain number may be typed.
+    for (typed, stored) in [("2023-11-19 06:26:50.047", "1700375210047"), ("2023-11-19", "1700352000000"), ("230", "230")] { assert (f.read_for(.Sqlite, "int64", typed, "") catch { e => e.why.clone() }) == stored }
+    // Other databases have types for it.
+    assert usual(.Postgres, "createdAt", "bigint").shape == .Stored && usual(.Sqlite, "createdAt", "INTEGER").shape == .Stored && usual(.MySql, "created_at", "int64").shape == .Stored
 }

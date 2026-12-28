@@ -41,7 +41,7 @@ READS = [
     ("fill", "CONVEX-11", []),
     ("script", "CONVEX-10", []),
     ("words", "CONVEX-17", []),
-    ("cost", "CONVEX-33", []),
+    ("cost", "CONVEX-33 CONVEX-47", []),
     ("agent", "CONVEX-16", []),
     ("boards", "CONVEX-38", []),
 ]
@@ -55,6 +55,7 @@ WRITES = [
     ("bring", "CONVEX-21", []),
     ("stops", "CONVEX-22", []),
     ("saved", "CONVEX-23", []),
+    ("crowd", "CONVEX-48", []),
     ("busy", "CONVEX-24", []),
     ("cross", "CONVEX-25", []),
     ("ids", "CONVEX-26", []),

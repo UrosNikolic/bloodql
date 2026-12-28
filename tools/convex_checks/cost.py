@@ -1,6 +1,7 @@
 """How much a statement reads is counted, and a filter without an index says so."""
 
 import sys
+import time
 from driver import *
 
 d = Db()
@@ -42,6 +43,26 @@ for sql, words in (
     if got != words:
         bad += 1
         print("BAD the plan of", sql, "says", got, a.error)
+# A query that keeps asking for parts of a table stops asking once the whole of it costs no more (CONVEX-47).
+if WHERE == "local":
+    d.run("drop table if exists bql_steps", flags=0)
+    d.run("create table bql_steps", flags=0)
+    d.run("insert into bql_steps (n) with recursive k(n) as (select 1 union all select n + 1 from k where n < 20000) select n from k", flags=0)
+    for sql, most, seconds in (
+        # Nothing finds `n`, so the first question scans it, the second one keeps all of it, and there is no third.
+        ("select count(*) from orders o join bql_steps b on b.n = o.total", all_of * 2 + 40200, 8),
+        # Thirty ids are asked for one by one, and 20,000 documents stay where they are.
+        ("select count(*) from (select _id from bql_steps limit 30) a join bql_steps b on b._id = a._id", 500, 3),
+        # Three thousand are not.
+        ("select count(*) from (select _id from bql_steps limit 3000) a join bql_steps b on b._id = a._id", 24000, 6),
+    ):
+        began = time.monotonic()
+        a = d.run(sql)
+        took = time.monotonic() - began
+        good = not a.error and a.looked <= most and took < seconds
+        bad += not good
+        print("ok " if good else "BAD", sql, "" if good else (a.error, a.looked, took))
+    d.run("drop table bql_steps", flags=0)
 # The next statement begins at nothing.
 look("select * from orders where status = 'paid' limit 3", 200, 3)
 d.close()

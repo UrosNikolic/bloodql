@@ -139,6 +139,20 @@ ok("one that is off is not read", not good, text)
 good, text, asked = tool("run_query", connection="open", sql=f"delete from {T}")
 ok("a query changes nothing", not good and not asked and now(f"select count(*) from {T}") == [["2"]], text)
 
+# ---- boards and schedules only read
+for what, sql in (("a delete", f"delete from {T}"), ("a function", "call shop:rename({})"), ("a pause", "call _convex:pause()")):
+    code = f'table "x" {{ sql = "{sql}" }}'
+    got = agent.ask("tools/call", {"name": "render_board", "arguments": {"connection": "open", "code": code}})
+    said = json.dumps(got)
+    ok(f"a board does not run {what}", "No mistakes" not in said, said)
+    good, text, asked = tool("create_schedule", connection="open", cron="0 9 * * *", query=sql, reason="r")
+    ok(f"a schedule does not take {what}", not good, (text, asked))
+ok(
+    "nothing of it happened",
+    now(f"select count(*) from {T}") == [["2"]] and now("select state from _convex_deployment") != [["paused"]],
+    now("select * from _convex_deployment"),
+)
+
 # ---- another address
 good, text, asked = tool("update_connection", connection="open", reason="r", host="https://happy-otter-123.eu-west-1.convex.cloud")
 said = asked[0]["prepared"] if asked else ""

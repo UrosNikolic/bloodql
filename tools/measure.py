@@ -9031,6 +9031,64 @@ def filter_walk(display, mouse, servers):
         h.close()
 
 
+def short_names(display, mouse, system, env):
+    """A suggested table comes with a short name, Enter behind a whole name only ends the line, and a table has a colour of its own."""
+    home = display.env["BLOODQL_HOME"]
+    os.makedirs(f"{home}/queries", exist_ok=True)
+    path = os.path.join(home, "shop.db")
+    with sqlite3.connect(path) as db:
+        db.executescript("create table orders (id integer primary key, customer_id integer, total real); create table customers (id integer primary key, name text)")
+
+    def write(text, *more):
+        subprocess.run(["wtype", "-s", "150", "-d", "30", "--", text], env=display.env, check=True)
+        for key in more:
+            time.sleep(0.35)
+            display.keys(key)
+        time.sleep(0.3)
+
+    def told(more, does):
+        with open(f"{home}/connections.toml", "w") as f:
+            f.write(f'[[connection]]\nid = "a"\nname = "shop"\nengine = "sqlite"\nlabel = "local"\nchanges = "never"\nfile = "{path}"\n')
+        with open(f"{home}/settings.toml", "w") as f:
+            f.write(more)
+        with open(f"{home}/queries/Query 1.sql", "w") as f:
+            f.write("")
+        with Run(display, "--empty") as run:
+            time.sleep(1)
+            mouse.click(*FIRST_SAVED)
+            time.sleep(1)
+            subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "2", "-m", "ctrl"], env=display.env, check=True)
+            time.sleep(0.5)
+            mouse.click(130, 153)
+            time.sleep(0.5)
+            mouse.click(600, 113)
+            time.sleep(0.3)
+            does()
+            time.sleep(1)
+            if os.environ.get("BLOODQL_PICTURES"):
+                subprocess.run(["grim", os.path.join(os.environ["BLOODQL_PICTURES"], f"short-names{len(more)}.png")], env=display.env)
+            confirm("RUN-01", "The app is still running after its suggestions", run.alive())
+        with open(f"{home}/queries/Query 1.sql") as f:
+            return f.read()
+
+    def both():
+        write("select * from or", "Tab")
+        write(" join cu", "Tab")
+        write(" on true")
+
+    text = told("", both)
+    confirm("COMPLETE-14", "Tab writes a table with its short name", text == "select * from orders o join customers c on true", text)
+
+    def whole():
+        write("select * from orders", "Return")
+        write("where total > 1")
+
+    text = told("", whole)
+    confirm("COMPLETE-14", "Enter behind a whole name starts a new line", text == "select * from orders\nwhere total > 1", text)
+    text = told("alias = false\n", both)
+    confirm("COMPLETE-14", "Switched off, a table comes as it is", text == "select * from orders join customers on true", text)
+
+
 def footer_fits(display, mouse, system, env):
     """The words under the rows never run into the buttons beside them, and say how many rows there are wherever that fits."""
     h = Hands(display, mouse, "")
@@ -13325,6 +13383,7 @@ def main():
         (None, ways_out),
         (None, own_vim_keys),
         (None, filter_offers),
+        (None, short_names),
         (None, small_kindnesses),
         (None, formatting),
         (None, formatting, False, ("mysql",)),

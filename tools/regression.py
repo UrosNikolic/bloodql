@@ -195,6 +195,13 @@ def agents_can_too():
     return [("AGENT-19", "Whatever the window can do, an agent can do or the page says why not", ran.returncode == 0, ran.stdout + ran.stderr)]
 
 
+def short_names():
+    """The other names that suggested tables get, on every kind of database."""
+    ran = run(sys.executable, "tools/aliases.py")
+    told = re.findall(r"^(pass|FAIL)  (COMPLETE-14)  ([^,.\n]+)", ran.stdout, re.M)
+    return [(name, title, state == "pass", ran.stdout + ran.stderr) for state, name, title in told] or [("COMPLETE-14", "tools/aliases.py ran to its end", False, ran.stdout + ran.stderr)]
+
+
 def ending_with_threads():
     """Ends a small program, with the same library and the app's own `ending.c`, while its threads end too."""
     import concurrent.futures, random
@@ -387,6 +394,7 @@ def main():
     setup += misplaced_handlers()
     setup += clashing_names()
     setup += agents_can_too()
+    setup += short_names()
     setup += ending_with_threads()
     setup += letters_at_every_size()
     setup += lines_both_ways()

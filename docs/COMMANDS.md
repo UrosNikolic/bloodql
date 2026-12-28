@@ -69,6 +69,7 @@ A new command goes into the first table when it does something. The second table
 | setting `side_wide` `aside_wide` | Panel |
 | setting `go_on` | GoOn |
 | setting `suggest` | Suggest |
+| setting `alias` | Alias |
 | setting `check` | Check |
 | setting `live` | Pulse |
 | setting `sql_case` `sql_wide` `sql_indent` `sql_comma` | TidySet Tidy |

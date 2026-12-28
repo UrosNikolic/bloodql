@@ -11,7 +11,12 @@ pub struct Item {
     pub text: str
     pub about: str = ""
     pub sort: Sort = .Column
+    /// The short name that a table gets when it is written.
+    pub alias: str = ""
 }
+
+/// What stands beside the name of a query in `with`.
+priv const GIVEN: str = "with"
 
 /// The words before the caret that an item replaces, and the items, best first.
 pub struct Offer { pub from: u64 = 0, pub items: Vec<Item> = [] }
@@ -70,7 +75,7 @@ priv fn sources(all: [Word], d: bloodql.diagram.Diagram, kind: bloodql.db.Kind) 
     // In a from list a comma brings the next table.
     let listing = false
     while i < all.len {
-        let starts = is_word(all[i], " from join into update ")
+        let starts = is_word(all[i], " from join into update ") && !(is_word(all[i], " from ") && !reads(all, i))
         if starts { listing = is_word(all[i], " from ") }
         let more = listing && all[i].text == ","
         if !starts && !more {
@@ -145,7 +150,8 @@ const WORDS: str = "select from where join left inner on group by order having l
 const SQL_SERVER_WORDS: str = "select top from where join left inner cross outer apply on group by order having offset fetch next rows only as and or not in is null like between exists distinct union all with case when then else end asc desc insert into values update set delete merge output create table view index drop alter exec"
 
 /// Everything that fits at the caret. `asked` is when somebody pressed the keys for it, which also offers things when nothing was typed yet.
-pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagram, has: bloodql.catalog.Contents, asked: bool, own: [Item]) -> Offer {
+/// With `aliases` a table comes with a short name of its own.
+pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagram, has: bloodql.catalog.Contents, asked: bool, own: [Item], aliases: bool = true) -> Offer {
     let empty = Offer { from: caret }
     // Only the statement around the caret counts, and what is typed after it as well.
     let (start, stop) = around(text, caret, kind)
@@ -187,8 +193,7 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
             for f in d.nodes[i].fields { add(mut found, typed, 0, Item { name: f.name.clone(), text: written(kind, f.name), about: f.kind.clone() }) }
         }
         let out = sorted(move found, start + from)
-        // `from audit.changes` gets its name too, and `delete from` stays bare.
-        if n > 2 && is_word(before[n - 3], " from join ") && !(n > 3 && is_word(before[n - 4], " delete ")) && !named_already(all, here) { give_aliases(kind, mut out, read, typed) }
+        if aliases { give_aliases(kind, mut out, all, n, here) }
         return move out
     }
     if typed == "" && !asked { return move empty }
@@ -201,7 +206,11 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
         if w.text == ")" { deep += 1; continue }
         if w.text == "(" { if deep > 0 { deep -= 1 }; continue }
         if deep > 0 { continue }
-        if is_word(w, " from join into update table on select where by having set and or using limit offset values returning view as when then else case ") { place = std.text.lower(w.text); break }
+        if is_word(w, " from join into update table on select where by having set and or using limit offset values returning view as when then else case ") {
+            // A `from` without a table has columns behind it.
+            if !is_word(w, " from ") || reads(before, n - 1 - back) { place = std.text.lower(w.text) }
+            break
+        }
     }
     let just_after = n > 0 && std.text.lower(before[n - 1].text) == place
     let comma = n > 0 && before[n - 1].text == ","
@@ -218,12 +227,12 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
         for i in 0..all.len() {
             // Names given in `with`.
             if i + 1 < all.len() && is_name(all[i]) && is_word(all[i + 1], " as ") && i > 0 && (is_word(all[i - 1], " with recursive ") || (all[i - 1].text == "," && i + 2 < all.len() && all[i + 2].text == "(")) {
-                add(mut found, typed, 0, Item { name: bare(all[i].text, kind), text: all[i].text.clone(), about: "with", sort: .Table })
+                add(mut found, typed, 0, Item { name: bare(all[i].text, kind), text: all[i].text.clone(), about: GIVEN.clone(), sort: .Table })
             }
         }
         if typed != "" { for w in ["select", "lateral", "only"] { add(mut found, typed, 5, Item { name: w.clone(), text: w.clone(), sort: .Keyword }) } }
         let out = sorted(move found, start + from)
-        if (place == "from" || place == "join") && !(n > 1 && is_word(before[n - 2], " delete ")) && !named_already(all, here) { give_aliases(kind, mut out, read, typed) }
+        if aliases { give_aliases(kind, mut out, all, n, here) }
         return move out
     }
     if place == "on" && just_after { joins(kind, d, read, all, typed, mut found) }
@@ -262,49 +271,92 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
     out
 }
 
-/// Whether a name of its own, or `as`, already follows the word at the caret.
-priv fn named_already(all: [Word], here: u64) -> bool {
-    for w in all { if w.from >= here { return w.text == "." || is_word(w, " as ") || (is_name(w) && w.part != .Keyword) } }
+/// Functions that have a `from` of their own between their brackets.
+pub const FROM_INSIDE: str = " extract substring trim overlay position "
+
+/// Whether the `from` at `i` has a table behind it. The ones in `extract(year from at)` and in `is distinct from` do not.
+priv fn reads(all: [Word], i: u64) -> bool {
+    if i >= 2 && is_word(all[i - 1], " distinct ") && is_word(all[i - 2], " is not ") { return false }
+    let deep = 0i64
+    // Such a function is short, so there is no need to look far.
+    for back in 1..std.num.min<u64>(i, 200) + 1 {
+        let w: view Word = all[i - back]
+        if w.text == ")" { deep += 1 } else if w.text == "(" { if deep == 0 { return back == i || !is_word(all[i - back - 1], FROM_INSIDE) }; deep -= 1 } else if deep == 0 && is_word(w, " select ") { return true }
+    }
+    true
+}
+
+// What can stand right behind a table and its other name, in every database that has the word at all.
+priv const AFTER_TABLE: str = " , ) ; where join inner left right full cross outer natural on using group order having limit offset union except intersect window set global any all asof semi anti array final prewhere straight_join "
+// Statements with a `from` that takes nothing but the name.
+priv const ONLY_NAMES: str = " grant revoke show describe desc copy fetch truncate "
+// Short words that some database keeps for itself, so that they cannot be the other name of a table.
+priv const KEPT: str = " add array blob both break bulk char close cube dec deny disk div do dual dump each empty exit file float get goto if inout int int1 int2 int3 int4 int8 io key keys kill lag lead lines load long match mod no ntile of off open out over plan proc purge raise range rank read reads real row rule sql some ssl to top tran undo usage use user while write xor "
+
+/// Whether the name that is written behind the first `n` words is a table that can have another name right behind it.
+priv fn may_be_named(all: [Word], n: u64, here: u64) -> bool {
+    // The rest of a word behind the caret stays, and so does a name that is there already.
+    let next = if n < all.len && all[n].from < here { if all[n].to > here { return false }; n + 1 } else { n }
+    if next < all.len && !(all[next].part != .Name && std.text.contains(AFTER_TABLE, " ${std.text.lower(all[next].text)} ")) { return false }
+    let i = n
+    while i >= 2 && all[i - 1].text == "." { i -= 2 }
+    if i == 0 { return false }
+    if is_word(all[0], ONLY_NAMES) { return false }
+    if is_word(all[i - 1], " join ") { return i < 2 || !is_word(all[i - 2], " array ") }
+    if all[i - 1].text != "," && !is_word(all[i - 1], " from ") { return false }
+    // Rows to delete are named by their table.
+    let deep = 0i64
+    let k = i - 1
+    while k > 0 {
+        k -= 1
+        if all[k].text == ")" { deep += 1; continue }
+        if all[k].text == "(" { if deep == 0 { return false }; deep -= 1; continue }
+        if deep == 0 && is_word(all[k], " select update delete ") { return !is_word(all[k], " delete ") }
+    }
     false
 }
 
-/// Writes a name of its own behind every table, so `orders` comes as `orders o`.
-priv fn give_aliases(kind: bloodql.db.Kind, mut offer: Offer, read: [Source], typed: str) {
-    let taken: Vec<str> = []
-    // The word being typed is not a table of the statement yet.
-    for s in read { if s.alias != "" { taken.push(std.text.lower(s.alias)) } else if std.text.lower(s.table) != typed { taken.push(std.text.lower(s.table)) } }
+/// Gives the tables on offer a short name of their own, so `orders` is written as `orders o`. `n` words stand before the one at the caret.
+priv fn give_aliases(kind: bloodql.db.Kind, mut offer: Offer, all: [Word], n: u64, here: u64) {
+    if !may_be_named(all, n, here) { return }
+    // Every other name in the statement is taken. One in front of a point still looks for its table.
+    let taken: std.Map<str, bool> = std.Map.new()
+    let sought: std.Map<str, bool> = std.Map.new()
+    for i in 0..all.len {
+        if !is_name(all[i]) || (i == n && all[i].from < here) { continue }
+        let name = std.text.lower(bare(all[i].text, kind))
+        if i + 1 < all.len && all[i + 1].text == "." { if i == 0 || all[i - 1].text != "." { sought.insert(move name, true) } } else { taken.insert(move name, true) }
+    }
     for i in 0..offer.items.len() {
-        if offer.items[i].sort != .Table && offer.items[i].sort != .View { continue }
-        offer.items[i].text = "${offer.items[i].text} ${alias_of(kind, offer.items[i].name, taken)}"
+        let one: view Item = offer.items[i]
+        // Whoever wrote a query in `with` gave it the name it should have.
+        if (one.sort != .Table && one.sort != .View) || one.about == GIVEN { continue }
+        let table = std.text.lower(one.name)
+        // A column that is written with the whole name would lose its table.
+        if sought.contains(table) && !taken.contains(table) { continue }
+        let short = alias_of(kind, one.name, taken)
+        if short != table { offer.items[i].alias = move short }
     }
 }
 
-/// The first letters of the parts of a name (`access_control` is `ac`, `orderItems` is `oi`), numbered when taken.
-priv fn alias_of(kind: bloodql.db.Kind, table: str, taken: [str]) -> str {
+/// Nobody wants to read more letters than this for one table.
+priv const LONGEST_ALIAS: u64 = 5
+
+/// The first letters of the parts of a name, with a number when that is taken. `access_control` is `ac` and `orderItems` is `oi`.
+priv fn alias_of(kind: bloodql.db.Kind, table: str, taken: std.Map<str, bool>) -> str {
     let first = ""
-    let last: u8 = 0
+    let last = 0u8
     for i in 0..table.len() {
         let b = table.byte(i)
-        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-        let hump = b >= 'A' && b <= 'Z' && last >= 'a' && last <= 'z'
-        if letter && (i == 0 || hump || !is_letter_or_digit(last)) { first.push(std.text.lower(table[i..i + 1].clone())) }
+        let big = b >= 'A' && b <= 'Z'
+        if first.len() < LONGEST_ALIAS && (big || (b >= 'a' && b <= 'z')) && (!bloodql.editor.is_word(last) || last == '_' || (big && last >= 'a' && last <= 'z')) { first.push(std.text.lower(table[i..i + 1])) }
         last = b
     }
     if first == "" { first = "t" }
     let name = first.clone()
-    let n: u64 = 2
-    while is_taken(taken, name) || bloodql.editor.is_keyword(name, kind) || name == "if" || name == "no" || name == "of" {
-        name = "$first$n"
-        n += 1
-    }
+    let n = 2u64
+    while taken.contains(name) || bloodql.editor.is_keyword(name, kind) || std.text.contains(KEPT, " $name ") { name = "$first$n"; n += 1 }
     name
-}
-
-priv fn is_letter_or_digit(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
-
-priv fn is_taken(taken: [str], name: str) -> bool {
-    for t in taken { if t == name { return true } }
-    false
 }
 
 /// The statement the caret is in. It reaches to the semicolon after it, or the end.
@@ -566,7 +618,7 @@ priv fn offered(marked: str, asked: bool, most: u64) -> str {
     let text = "${marked[0..caret]}${if caret < marked.len() { marked[caret + 1..marked.len()] } else { "" }}"
     let o = at(.Postgres, text, caret, d, has, asked, [])
     let names: Vec<str> = []
-    for i in 0..o.items.len() { if i < most { names.push(o.items[i].text.clone()) } }
+    for i in 0..o.items.len() { if i < most { names.push(if o.items[i].alias != "" { "${o.items[i].text} ${o.items[i].alias}" } else { o.items[i].text.clone() }) } }
     std.text.join(names, ", ")
 }
 
@@ -584,7 +636,7 @@ test "COMPLETE-01 tables come after from and columns after select" {
     assert offered("insert into or|", false, 1) == "orders"
     assert offered("update customers set na|", false, 1) == "name"
     assert offered("select * from customers, or|", false, 1) == "orders o"
-    assert offered("with late as (select 1) select * from la|", false, 1) == "late l"
+    assert offered("with late as (select 1) select * from la|", false, 1) == "late"
 }
 
 test "COMPLETE-02 a join offers its linked tables first and writes its condition" {
@@ -596,15 +648,82 @@ test "COMPLETE-02 a join offers its linked tables first and writes its condition
     assert offered("select i| from customers c join orders o on true", false, 2) == "c.id, o.id"
 }
 
-test "COMPLETE-14 a table after from or join comes with a name of its own" {
-    assert offered("select * from cu|", false, 1) == "customers c"
-    assert offered("select * from audit.ch|", false, 1) == "changes c"
-    assert offered("select * from customers c join cu|", false, 1) == "customers c2"
-    assert offered("select * from cu| c", false, 1) == "customers"
-    assert offered("select * from cu| as c", false, 1) == "customers"
-    assert offered("select * from cu| where id = 1", false, 1) == "customers c"
-    assert offered("insert into or|", false, 1) == "orders"
-    assert offered("delete from or|", false, 1) == "orders"
+test "COMPLETE-14 a table after from or join comes with a short name" {
+    for (marked, first) in [
+        ("select * from cu|", "customers c")
+        ("select * from audit.ch|", "changes c")
+        ("select * from customers c join cu|", "customers c2")
+        ("select * from customers join cu| on customers.id = 1", "customers c")
+        ("select * from orders o where exists (select 1 from or| where total > 1)", "orders o2")
+        ("select * from (select 1) c, cu|", "customers c2")
+        ("select o.id from or|", "orders o")
+        ("select * from cu| where id = 1", "customers c")
+        ("select * from cu|\njoin orders o on true", "customers c")
+        ("select * from customers c left join or| on true", "orders o")
+        ("update customers set name = 'a' from or|", "orders o")
+        ("insert into coupons select * from or|", "orders o")
+        ("select * from (select * from or|) x", "orders o")
+    ] { assert "$marked ${offered(marked, false, 1)}" == "$marked $first" }
+}
+
+test "COMPLETE-14 a table stays as it is where a short name would be wrong" {
+    for (marked, first) in [
+        // It has one already.
+        ("select * from cu| c", "customers")
+        ("select * from cu| as c", "customers")
+        ("select * from cu| \"My c\"", "customers")
+        // The query calls it by its whole name.
+        ("select orders.id from or|", "orders")
+        ("select * from customers c join or| on orders.customer_id = c.id", "orders")
+        // Nothing else fits there.
+        ("insert into or|", "orders")
+        ("update or|", "orders")
+        ("delete from or|", "orders")
+        ("delete from public.or|", "orders")
+        ("with a as (select 1) delete from or|", "orders")
+        ("revoke select on customers from or|", "orders")
+        ("show columns from or|", "orders")
+        ("select * from or| partition (p0)", "orders")
+        ("with late as (select 1) select * from la|", "late")
+        // The rest of the word is still behind the caret.
+        ("select * from or|ders", "orders")
+    ] { assert "$marked ${offered(marked, false, 1)}" == "$marked $first" }
+    let (d, has) = shop()
+    assert at(.Postgres, "select * from or", 16, d, has, false, [], false).items[0].alias == ""
+}
+
+test "COMPLETE-14 a short name is made from the first letters and is never a word of the database" {
+    let none: std.Map<str, bool> = std.Map.new()
+    for (table, short) in [("orders", "o"), ("order_items", "oi"), ("orderItems", "oi"), ("OrderItems", "oi"), ("ORDERS", "o"), ("order2_lines", "ol"), ("Odd Name", "on2"), ("access_settings", "as2"), ("data_objects", "do2"), ("_hidden", "h"), ("123", "t"), ("заказы", "t"), ("t", "t"), ("a_b_c_d_e_f_g", "abcde"), ("user_name_data_origins", "undo2")] { assert "$table ${alias_of(.Postgres, table, none)}" == "$table $short" }
+    let taken: std.Map<str, bool> = std.Map.new()
+    for one in ["o", "o2"] { taken.insert(one.clone(), true) }
+    assert alias_of(.Postgres, "orders", taken) == "o3"
+}
+
+test "COMPLETE-14 a query that is cut off anywhere, in any database, is read without a mistake" {
+    let (d, has) = shop()
+    let sql = "with a (x) as (select 1), \"b\"\"c\" as (delete from only public.orders o returning *) select extract(year from o.at), [q r], `s`.t, $$$$x$$$$, 'é' from (a join lateral f(1, (2)) g on ((true)), \"Odd Name\" as n (y)), late..z where a is not distinct from b -- from\n/* ( */ ; create view if not exists v. as update or replace t, ) ) from , ( from"
+    for kind in [bloodql.db.Kind.Postgres, .MySql, .Sqlite, .ClickHouse, .SqlServer] {
+        for i in 0..sql.len() + 1 {
+            if i < sql.len() && sql.byte(i) & 0xc0 == 0x80 { continue }
+            for text in [sql[0..i].clone(), sql[i..sql.len()].clone()] {
+                for at in bloodql.check.table_words(kind, text) { assert at < text.len() }
+                let _ = at(kind, text, text.len(), d, has, true, [])
+                let _ = at(kind, text, 0, d, has, true, [])
+            }
+            let _ = at(kind, sql, i, d, has, true, [])
+        }
+    }
+}
+
+test "COMPLETE-15 a from without a table has columns behind it" {
+    for (marked, first) in [
+        ("select extract(year from cr|) from customers", "created_at")
+        ("select trim(both from na|) from customers", "name")
+        ("select id from customers where name is distinct from na|", "name")
+        ("select id from customers where name is not distinct from na|", "name")
+        ("select n| from customers where extract(year from created_at) = 1", "name")
+    ] { assert "$marked ${offered(marked, false, 1)}" == "$marked $first" }
 }
 
 test "COMPLETE-03 nothing is offered inside texts and comments, or when nothing was typed" {
@@ -627,7 +746,7 @@ test "COMPLETE-05 a large database answers in a moment" {
         has.objects.push(bloodql.catalog.Object { schema: "public", name: "table_$i", kind: "table" })
     }
     let o = at(.Postgres, "select * from table_49", 22, d, has, false, [])
-    assert o.items.len() == MOST && o.items[0].text == "table_49 t"
+    assert o.items.len() == MOST && o.items[0].text == "table_49" && o.items[0].alias == "t"
 }
 
 test "SNIP-03 a snippet is offered by its short word, and never where only a column can stand" {

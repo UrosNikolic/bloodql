@@ -10,7 +10,7 @@
 
 ## Names
 
-Tables and columns are suggested while you type, and joins come with their conditions. A name that does not exist gets a line under it. `{next_spot}` goes to the next one and `{fix}` corrects it.
+Tables and columns are suggested while you type, and joins come with their conditions. A table comes with an alias, so `orders` is written as `orders o`. Settings turns that off under Queries. A name that does not exist gets a line under it. `{next_spot}` goes to the next one and `{fix}` corrects it.
 
 ## Results
 

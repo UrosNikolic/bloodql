@@ -224,6 +224,20 @@ def letters_at_every_size():
     return [("SIZE-02", name, ran.returncode == 0, ran.stdout + ran.stderr)]
 
 
+def lines_both_ways():
+    """Reads off where the letters of Hebrew and mixed lines stand, with the drawing of the ui library."""
+    if sys.platform != "linux":
+        return []
+    name, program = "Hebrew, Arabic and what stands between them is drawn the way it is read", os.path.join(ROOT, "build", "ways")
+    needs = ["harfbuzz", "freetype2", "fontconfig"]
+    flags = run("pkg-config", "--cflags", *needs).stdout.split(), run("pkg-config", "--libs", *needs).stdout.split()
+    made = run("cc", "-O1", "-w", *flags[0], "tools/ways.c", "-o", program, *flags[1], "-lm", "-lpthread")
+    if made.returncode:
+        return [("TEXT-06", name, False, made.stderr[-600:])]
+    ran = run(program, "assets/fonts")
+    return [("TEXT-06", name, ran.returncode == 0, ran.stdout + ran.stderr)]
+
+
 def changed_files():
     """What an agent asks and what somebody saves is noticed, also when other programs have every watcher that Linux gives."""
     if sys.platform != "linux":
@@ -375,6 +389,7 @@ def main():
     setup += agents_can_too()
     setup += ending_with_threads()
     setup += letters_at_every_size()
+    setup += lines_both_ways()
     setup += changed_files()
     setup += speed_checks()
     setup += schedule_checks()

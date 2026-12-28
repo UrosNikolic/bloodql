@@ -464,7 +464,8 @@ bool snappy_unpack(const uint8_t *data, size_t n, Buf *out, size_t most) {
         size |= (uint64_t)(*data & 127) << shift;
         if (*data++ < 128) break;
     }
-    if (size > most) return false;
+    // Three bytes give 64 at the most, so whoever claims more is wrong.
+    if (size > most || size / 32 > n) return false;
     size_t base = out->len, stop = base + (size_t)size;
     buf_room(out, (size_t)size + 1);
     while (data < end) {

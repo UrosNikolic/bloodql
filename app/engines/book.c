@@ -111,6 +111,9 @@ static void unhidden(Buf *b, size_t from) {
 static bool xml_take(void *arg, const uint8_t *data, size_t n) {
     Book *b = arg;
     buf_add(&b->text, data, n);
+    // Reading a number or a name goes on until something ends it.
+    buf_room(&b->text, 1);
+    b->text.data[b->text.len] = 0;
     char *p = b->text.data, *end = p + b->text.len;
     while (p < end && !b->s->stopped && !b->s->problem) {
         if (*p != '<') {
@@ -231,7 +234,7 @@ static void texts_shut(void *arg, const char *name) {
     Book *b = arg;
     if (!strcmp(name, "t")) b->in_value = false;
     else if (!strcmp(name, "rPh")) b->in = 0;
-    else if (!strcmp(name, "si")) { unhidden(&b->texts, b->starts[b->many - 1]); if (b->texts.len > MOST_TEXT) source_fail(b->s, "This workbook has more than 1 GB of text."); }
+    else if (!strcmp(name, "si") && b->many) { unhidden(&b->texts, b->starts[b->many - 1]); if (b->texts.len > MOST_TEXT) source_fail(b->s, "This workbook has more than 1 GB of text."); }
 }
 
 // Whether a way to show numbers shows a date. Letters in quotes and brackets mean something else.
@@ -281,7 +284,7 @@ static void pages_open(void *arg, const char *name, const char *tag, const char 
     if (n) plain_letters(&title, v, n);
     buf_add(&title, "", 1);
     n = attribute(tag, end, "r:id", &v);
-    if (!n) for (const char *p = tag; p < end; p++) if (!strncmp(p, ":id=\"", 5)) { v = p + 5; n = strcspn(v, "\""); }
+    if (!n) for (const char *p = tag; p + 5 <= end; p++) if (!memcmp(p, ":id=\"", 5)) { v = p + 5; const char *shut = memchr(v, '"', (size_t)(end - v > 0 ? end - v : 0)); n = shut ? (size_t)(shut - v) : 0; break; }
     Page one = { title.data, strndup(n ? v : "", n) };
     buf_add(&b->said_text, &one, sizeof one);
 }
@@ -368,7 +371,13 @@ static void sheet_shut(void *arg, const char *name) {
     Source *s = b->s;
     if (!strcmp(name, "v") || !strcmp(name, "t")) b->in_value = false;
     else if (!strcmp(name, "rPh") || !strcmp(name, "f")) b->in = 0;
-    else if (!strcmp(name, "row")) row_done(b);
+    else if (!strcmp(name, "row")) {
+        row_done(b);
+        // Its texts live in memory that the next cell can move, also when no new row begins for that cell.
+        b->any = false;
+        s->count = 0;
+        b->plain.len = 0;
+    }
     else if (!strcmp(name, "c")) {
         uint32_t at = b->column++;
         const char *v = b->said_text.data;

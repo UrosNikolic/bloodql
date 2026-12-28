@@ -12,6 +12,10 @@ The review says what a change costs. You see which lock is taken, whether the wh
 
 Views, functions, procedures, sequences, enums, extensions, roles and more are listed below the tables. Open one to read its SQL, change it, and save it through the same review.
 
+## Materialized views
+
+Refresh in the menu of a materialized view brings it up to date. One that was never filled has Fill it instead. Where the view has a unique index, people can go on reading while it refreshes.
+
 ## Rename and drop
 
 Both are in the menu of each thing, where the database allows them. Dropping or emptying a table on production asks for its name.

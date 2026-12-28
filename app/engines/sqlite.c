@@ -273,6 +273,8 @@ static void attempt(Session *s, Request *q, Result *r) {
         // case the one before turned it off.
         if (read) lite_tell(db, "PRAGMA query_only = ON");
         const Statement *st = &q->list[i];
+        const char *no = read && !s->starting ? pragma_refuses(st->sql, s->agent) : NULL;
+        if (no) { result_fail(r, BQL_ERROR, no); free(r->code); r->code = copy_text("reading"); ok = false; break; }
         // A statement that fails undoes itself here, and stopping one ends the whole transaction.
         bool ours = hand && lite_autocommit(db) && !controls(st->sql, 's');
         if (ours) lite_exec(db, "BEGIN");

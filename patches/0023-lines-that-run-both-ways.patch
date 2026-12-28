@@ -1,0 +1,576 @@
+A line that runs both ways is drawn the way it is read.
+
+One direction was guessed for a whole line from its first letter, so behind a Hebrew or an Arabic word
+every number and every name in Latin letters stood backwards. A line is now cut into stretches by the
+rules of Unicode, the same that already place the caret, and each is shaped in its own direction.
+Drawing and measuring share the rules. A line that is too long loses what is read last, and a paragraph
+wraps in the order it is read. A line without such letters takes the same way through as before.
+
+--- a/pkg/ui/linux/text_linux.c
++++ b/pkg/ui/linux/text_linux.c
+@@ -26,6 +26,7 @@
+ #include <hb-ft.h>
+ #include <hb-ot.h>
+ #include "text_pick_linux.h"
++#include "way_linux.h"
+ 
+ #define FONT_CACHE   96u
+ // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
+@@ -100,6 +101,11 @@
+     // For the parts of a run that need another font.
+     hb_buffer_t *part;
+     Shaped       shaped[SHAPE_CAP];
++    // The line shaped last, when parts of it run from right to left: its stretches in the order of the bytes, the glyphs
++    // of each, and the way of the line. None for a line that only runs from left to right.
++    UiStretch    ways[UI_STRETCHES];
++    uint32_t     way_from[UI_STRETCHES], way_to[UI_STRETCHES];
++    uint32_t     way_count, way;
+ };
+ 
+ typedef struct { char path[PATH_CAP]; int index; FcCharSet *has; bool pics; } ExtraFace;
+@@ -659,21 +665,22 @@
+     return look ? ui_linux_slot_for(own, fallback, s, len, lo, hi) : 0u;
+ }
+ 
+-// Shapes 'len' bytes into t->shaped. Neighbours that 'f' lacks are shaped together in a font that
+-// has them, so letters that join or stack still do. Answers the glyph count and, through width_px,
+-// their whole advance.
+-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, uint16_t size_milli, const uint8_t *s, uint32_t len, float *width_px) {
++// Shapes the bytes [from, end) of 's' behind the 'n' glyphs in t->shaped, in the direction 'dir' or in the one of their first
++// letter. Neighbours that 'f' lacks are shaped together in a font that has them, so letters that join or stack still do.
++// Answers the glyph count and adds their whole advance to width_px.
++static uint32_t shape_stretch(UiText *t, SizedFont *f, SizedFont *fb, uint16_t size_milli, const uint8_t *s, uint32_t from, uint32_t end, hb_direction_t dir, uint32_t n, float *width_px) {
+     hb_buffer_clear_contents(t->buf);
+     // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
+-    int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
+-    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
++    int hb_len = end > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)end;
++    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, from, hb_len - (int)from);
++    hb_buffer_set_direction(t->buf, dir);
+     hb_buffer_guess_segment_properties(t->buf);
+     hb_shape(f->hb, t->buf, NULL, 0);
+     unsigned int count = 0;
+     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
+     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
+     bool back = HB_DIRECTION_IS_BACKWARD(hb_buffer_get_direction(t->buf));
+-    uint32_t n = 0;
++    uint32_t len = end;
+     float w = 0.0f;
+     for (uint32_t i = 0; i < count && n < SHAPE_CAP;) {
+         // Letters that belong together, such as the parts of one emoji, take one font.
+@@ -701,6 +708,7 @@
+         }
+         hb_buffer_clear_contents(t->part);
+         hb_buffer_add_utf8(t->part, (const char *)s + lo, (int)(hi - lo), 0, (int)(hi - lo));
++        hb_buffer_set_direction(t->part, dir);
+         hb_buffer_guess_segment_properties(t->part);
+         hb_shape(other->hb, t->part, NULL, 0);
+         unsigned int more = 0;
+@@ -718,10 +726,47 @@
+         }
+         i = j;
+     }
+-    *width_px = w;
++    *width_px += w;
++    return n;
++}
++
++// Shapes 'len' bytes into t->shaped, from left to right as they stand on the screen. 'base' is the way of the line.
++static uint32_t shape_way(UiText *t, SizedFont *f, SizedFont *fb, uint16_t size_milli, const uint8_t *s, uint32_t len, uint32_t base, float *width_px) {
++    *width_px = 0.0f;
++    t->way_count = ui_ways(s, len, base, t->ways, &t->way);
++    if (t->way_count == 0u) return shape_stretch(t, f, fb, size_milli, s, 0u, len, HB_DIRECTION_INVALID, 0u, width_px);
++    uint32_t order[UI_STRETCHES], n = 0u;
++    ui_way_order(t->ways, t->way_count, order);
++    for (uint32_t i = 0; i < t->way_count; i++) {
++        uint32_t k = order[i];
++        t->way_from[k] = n;
++        n = shape_stretch(t, f, fb, size_milli, s, t->ways[k].lo, t->ways[k].hi, (t->ways[k].level & 1u) != 0u ? HB_DIRECTION_RTL : HB_DIRECTION_LTR, n, width_px);
++        t->way_to[k] = n;
++    }
+     return n;
+ }
+ 
++static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, uint16_t size_milli, const uint8_t *s, uint32_t len, float *width_px) {
++    return shape_way(t, f, fb, size_milli, s, len, UI_WAY_OWN, width_px);
++}
++
++// How many bytes of the line shaped last, which holds stretches, fit in 'room'. They are counted in the order they are read.
++// 'space' gets the place of the last space among them, or UINT32_MAX.
++static uint32_t way_fits(const UiText *t, const uint8_t *s, uint32_t len, float room, uint32_t *space) {
++    float w = 0.0f;
++    *space = UINT32_MAX;
++    for (uint32_t k = 0; k < t->way_count; k++) {
++        uint32_t many = t->way_to[k] - t->way_from[k];
++        for (uint32_t i = 0; i < many; i++) {
++            const Shaped *g = &t->shaped[(t->ways[k].level & 1u) != 0u ? t->way_to[k] - 1u - i : t->way_from[k] + i];
++            if (w + g->adv > room) return g->cluster;
++            if (s[g->cluster] == ' ') *space = g->cluster;
++            w += g->adv;
++        }
++    }
++    return len;
++}
++
+ typedef struct {
+     blood_f16x4 color;
+     uint16_t    size_milli;
+@@ -780,15 +825,26 @@
+     uint32_t n = shape(t, f, fb, tr->size_milli, s, len, &tw);
+     uint32_t keep = n;
+     uint32_t ell = 0;
++    float before = 0.0f, behind = 0.0f;
+     if (tw > (tr->rect[2] + 1.0f) * sc && tr->rect[2] > 20.0f) {
+         // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
+         float ell_adv = 0.0f;
+         ell = FT_Get_Char_Index(f->ft, 0x2026u);
+         if (ell && FT_Load_Glyph(f->ft, ell, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) ell_adv = (float)f->ft->glyph->advance.x / 64.0f;
+-        float w = 0.0f;
+-        keep = 0;
+-        while (keep < n && w + t->shaped[keep].adv <= box_w - ell_adv) w += t->shaped[keep++].adv;
+-        tw = w + ell_adv;
++        if (t->way_count > 0u) {
++            // What is read last goes, wherever it stands, and the ellipsis stands where the line ends.
++            uint32_t space, base = t->way, cut = way_fits(t, s, len, box_w - ell_adv, &space);
++            n = shape_way(t, f, fb, tr->size_milli, s, cut, base, &tw);
++            keep = n;
++            before = base == 1u ? ell_adv : 0.0f;
++            behind = ell_adv;
++            tw += ell_adv;
++        } else {
++            float w = 0.0f;
++            keep = 0;
++            while (keep < n && w + t->shaped[keep].adv <= box_w - ell_adv) w += t->shaped[keep++].adv;
++            tw = w + ell_adv;
++        }
+     }
+     float ox = box_x;
+     uint8_t al = tr->align & 0x03u;
+@@ -797,8 +853,10 @@
+     float base = ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f)
+         ? (tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f)
+         : (tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f);
+-    emit_range(t, em, f, fb, 0, keep, ox, base);
+-    if (keep < n && ell) {
++    emit_range(t, em, f, fb, 0, keep, ox + before, base);
++    if (behind > 0.0f) {
++        emit_glyph(t, em, f, ell, before > 0.0f ? ox : ox + tw - behind, base, 0.0f);
++    } else if (keep < n && ell) {
+         float pen = ox;
+         for (uint32_t i = 0; i < keep; i++) pen += t->shaped[i].adv;
+         emit_glyph(t, em, f, ell, pen, base, 0.0f);
+@@ -819,6 +877,40 @@
+         while (p1 < len && s[p1] != '\n') p1++;
+         float pw = 0.0f;
+         uint32_t n = p1 > p0 ? shape(t, f, fb, tr->size_milli, s + p0, p1 - p0, &pw) : 0;
++        if (t->way_count > 0u) {
++            // What is read first goes on the first line, so the lines are cut in the order of the bytes.
++            const uint8_t *p = s + p0;
++            uint32_t all = p1 - p0, at = 0u, way = t->way;
++            while (at < all) {
++                if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
++                // No line holds more than this, and a long paragraph is not shaped again for each of its lines.
++                uint32_t look = all - at > 2048u ? 2048u : all - at, space;
++                while (look < all - at && (p[at + look] & 0xC0u) == 0x80u) look--;
++                n = shape_way(t, f, fb, tr->size_milli, p + at, look, way, &pw);
++                uint32_t cut = look, next = look;
++                if (pw > box_w) {
++                    if (t->way_count == 0u) {
++                        t->ways[0] = (UiStretch){ 0u, look, 0u };
++                        t->way_from[0] = 0u;
++                        t->way_to[0] = n;
++                        t->way_count = 1u;
++                    }
++                    cut = next = way_fits(t, p + at, look, box_w, &space);
++                    if (cut < look && p[at + cut] == ' ') next = cut + 1u;
++                    else if (cut < look && space != UINT32_MAX && space > 0u) { cut = space; next = space + 1u; }
++                    if (cut == 0u) for (cut = 1u; cut < look && (p[at + cut] & 0xC0u) == 0x80u; cut++) {}
++                    if (next < cut) next = cut;
++                    n = shape_way(t, f, fb, tr->size_milli, p + at, cut, way, &pw);
++                }
++                emit_range(t, em, f, fb, 0u, n, way == 1u && pw < box_w ? box_x + box_w - pw : box_x, base);
++                lines++;
++                base += pitch;
++                at += next;
++            }
++            if (p1 >= len) break;
++            p0 = p1 + 1;
++            continue;
++        }
+         uint32_t start = 0;
+         do {
+             if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+--- /dev/null
++++ b/pkg/ui/linux/way_linux.h
+@@ -0,0 +1,270 @@
++// Which way each part of a line runs, by the rules of Unicode (UAX #9). The same steps as bidi_offsets in
++// pkg/ui/field/offsets.blood, which places the caret, so the two agree. Shared by text_linux.c and wgpu_linux.c.
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#define UI_STRETCHES 128u
++// Letters looked at in one line. What follows them runs the way of the line.
++#define UI_WAY_LETTERS 4096u
++// The line takes the way of its first letter that has one.
++#define UI_WAY_OWN 2u
++
++// The bytes [lo, hi) with one level. Odd levels run from right to left.
++typedef struct { uint32_t lo, hi; uint8_t level; } UiStretch;
++
++enum { WAY_L, WAY_R, WAY_AL, WAY_EN, WAY_AN, WAY_ES, WAY_ET, WAY_CS, WAY_NSM, WAY_WS, WAY_ON, WAY_BN };
++
++// ui.tokens.bidi_class
++static uint8_t ui_way_class(uint32_t cp) {
++    if (cp < 0x80u) {
++        if ((cp >= 0x41u && cp <= 0x5Au) || (cp >= 0x61u && cp <= 0x7Au)) { return WAY_L; }
++        if (cp >= 0x30u && cp <= 0x39u) { return WAY_EN; }
++        if (cp == 0x20u || cp == 0x09u || cp == 0x0Cu) { return WAY_WS; }
++        if (cp == 0x2Bu || cp == 0x2Du) { return WAY_ES; }
++        if (cp == 0x23u || cp == 0x24u || cp == 0x25u) { return WAY_ET; }
++        if (cp == 0x2Cu || cp == 0x2Eu || cp == 0x2Fu || cp == 0x3Au) { return WAY_CS; }
++        if (cp <= 0x08u || (cp >= 0x0Eu && cp <= 0x1Bu) || cp == 0x7Fu) { return WAY_BN; }
++        return WAY_ON;
++    }
++    // Latin-1 Supplement.
++    if (cp <= 0x00FFu) {
++        if (cp == 0x00A0u) { return WAY_CS; }
++        if (cp == 0x00ADu || cp <= 0x0084u || (cp >= 0x0086u && cp <= 0x009Fu)) { return WAY_BN; }
++        if (cp >= 0x00A2u && cp <= 0x00A5u) { return WAY_ET; }
++        if (cp == 0x00B0u || cp == 0x00B1u) { return WAY_ET; }
++        if (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u) { return WAY_EN; }
++        if (cp == 0x00AAu || cp == 0x00B5u || cp == 0x00BAu || (cp >= 0x00C0u && cp != 0x00D7u && cp != 0x00F7u)) {
++            return WAY_L;
++        }
++        return WAY_ON;
++    }
++    // Combining Diacritical Marks.
++    if (cp >= 0x0300u && cp <= 0x036Fu) { return WAY_NSM; }
++    // Hebrew.
++    if (cp >= 0x0590u && cp <= 0x05FFu) {
++        if ((cp >= 0x0591u && cp <= 0x05BDu) || cp == 0x05BFu || cp == 0x05C1u || cp == 0x05C2u
++            || cp == 0x05C4u || cp == 0x05C5u || cp == 0x05C7u) {
++            return WAY_NSM;
++        }
++        return WAY_R;
++    }
++    // Arabic.
++    if (cp >= 0x0600u && cp <= 0x06FFu) {
++        if (cp <= 0x0605u || (cp >= 0x0660u && cp <= 0x0669u) || cp == 0x066Bu || cp == 0x066Cu || cp == 0x06DDu) {
++            return WAY_AN;
++        }
++        if (cp >= 0x06F0u && cp <= 0x06F9u) { return WAY_EN; }
++        if (cp == 0x0609u || cp == 0x060Au || cp == 0x066Au) { return WAY_ET; }
++        if (cp == 0x060Cu) { return WAY_CS; }
++        if ((cp >= 0x0610u && cp <= 0x061Au) || (cp >= 0x064Bu && cp <= 0x065Fu) || cp == 0x0670u
++            || (cp >= 0x06D6u && cp <= 0x06DCu) || (cp >= 0x06DFu && cp <= 0x06E4u)
++            || cp == 0x06E7u || cp == 0x06E8u || (cp >= 0x06EAu && cp <= 0x06EDu)) {
++            return WAY_NSM;
++        }
++        if (cp == 0x0606u || cp == 0x0607u || cp == 0x060Eu || cp == 0x060Fu || cp == 0x06DEu || cp == 0x06E9u) {
++            return WAY_ON;
++        }
++        return WAY_AL;
++    }
++    // Syriac, Arabic Supplement, Thaana, NKo, Samaritan, Mandaic, Arabic Extended-A/B.
++    if (cp >= 0x0700u && cp <= 0x08FFu) {
++        if (cp == 0x0711u || (cp >= 0x0730u && cp <= 0x074Au)
++            || (cp >= 0x07A6u && cp <= 0x07B0u) || (cp >= 0x07EBu && cp <= 0x07F3u)
++            || cp == 0x07FDu || (cp >= 0x0816u && cp <= 0x0819u) || (cp >= 0x081Bu && cp <= 0x0823u)
++            || (cp >= 0x0825u && cp <= 0x0827u) || (cp >= 0x0829u && cp <= 0x082Du)
++            || (cp >= 0x0859u && cp <= 0x085Bu) || (cp >= 0x0898u && cp <= 0x089Fu)
++            || (cp >= 0x08CAu && cp <= 0x08E1u) || cp >= 0x08E3u) {
++            return WAY_NSM;
++        }
++        if (cp >= 0x07F6u && cp <= 0x07F9u) { return WAY_ON; }
++        if (cp == 0x0890u || cp == 0x0891u || cp == 0x08E2u) { return WAY_AN; }
++        if (cp <= 0x07BFu || cp >= 0x0860u) { return WAY_AL; }
++        return WAY_R;
++    }
++    // General Punctuation, spaces, bidi marks, super/subscripts, currency.
++    if (cp >= 0x2000u && cp <= 0x20CFu) {
++        if (cp <= 0x200Au || cp == 0x2028u || cp == 0x205Fu) { return WAY_WS; }
++        if (cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0x2060u
++            || (cp >= 0x202Au && cp <= 0x202Eu)) {
++            return WAY_BN;
++        }
++        if (cp == 0x200Eu) { return WAY_L; }
++        if (cp == 0x200Fu) { return WAY_R; }
++        if (cp >= 0x2066u && cp <= 0x2069u) { return WAY_ON; }
++        if (cp == 0x202Fu || cp == 0x2044u) { return WAY_CS; }
++        if (cp == 0x2030u || cp == 0x2031u || (cp >= 0x20A0u && cp <= 0x20CFu)) { return WAY_ET; }
++        if (cp == 0x207Au || cp == 0x207Bu || cp == 0x208Au || cp == 0x208Bu) { return WAY_ES; }
++        if (cp == 0x2070u || (cp >= 0x2074u && cp <= 0x2079u) || (cp >= 0x2080u && cp <= 0x2089u)) { return WAY_EN; }
++        return WAY_ON;
++    }
++    if (cp == 0x2212u) { return WAY_ES; }
++    if (cp == 0x3000u) { return WAY_WS; }
++    if (cp >= 0x20D0u && cp <= 0x20FFu) { return WAY_NSM; }
++    // Hebrew and Arabic presentation forms.
++    if (cp >= 0xFB1Du && cp <= 0xFDFFu) {
++        if (cp == 0xFB1Eu) { return WAY_NSM; }
++        if (cp == 0xFB29u) { return WAY_ES; }
++        if (cp == 0xFD3Eu || cp == 0xFD3Fu || (cp >= 0xFBC0u && cp <= 0xFBC2u)) { return WAY_ON; }
++        if (cp <= 0xFB4Fu) { return WAY_R; }
++        return WAY_AL;
++    }
++    if (cp >= 0xFE70u && cp <= 0xFEFEu) { return WAY_AL; }
++    if (cp == 0xFEFFu) { return WAY_BN; }
++    if (cp >= 0xFE00u && cp <= 0xFE0Fu) { return WAY_NSM; }
++    // Supplementary right-to-left scripts.
++    if ((cp >= 0x10800u && cp <= 0x10FFFu) || (cp >= 0x1E800u && cp <= 0x1EFFFu)) {
++        if (cp >= 0x1EE00u && cp <= 0x1EEFFu) { return WAY_AL; }
++        return WAY_R;
++    }
++    // Common neutral punctuation, symbols and emoji.
++    if ((cp >= 0x2100u && cp <= 0x2BFFu) || (cp >= 0x3001u && cp <= 0x303Fu)
++        || (cp >= 0xFE10u && cp <= 0xFE6Fu) || (cp >= 0xFF01u && cp <= 0xFF0Fu)
++        || (cp >= 0xFF1Au && cp <= 0xFF20u) || (cp >= 0xFF3Bu && cp <= 0xFF40u)
++        || (cp >= 0xFF5Bu && cp <= 0xFF65u) || cp == 0xFFFDu || (cp >= 0x1F000u && cp <= 0x1FAFFu)) {
++        return WAY_ON;
++    }
++    return WAY_L;
++}
++
++static uint32_t ui_way_letter(const uint8_t *s, uint32_t len, uint32_t *at) {
++    uint32_t i = *at, b = s[i++], more = b >= 0xF0u ? 3u : b >= 0xE0u ? 2u : b >= 0xC0u ? 1u : 0u;
++    uint32_t cp = more == 3u ? b & 0x07u : more == 2u ? b & 0x0Fu : more == 1u ? b & 0x1Fu : b;
++    for (; more > 0u && i < len && (s[i] & 0xC0u) == 0x80u; more--) cp = cp << 6 | (s[i++] & 0x3Fu);
++    *at = i;
++    return more > 0u ? 0xFFFDu : cp;
++}
++
++// Whether anything may run from right to left. Nearly every text ends here, so it only looks at bytes.
++static bool ui_way_mixed(const uint8_t *s, uint32_t len) {
++    for (uint32_t i = 0; i < len; i++) {
++        uint8_t b = s[i];
++        if (b < 0xD6u) continue;
++        uint8_t next = i + 1u < len ? s[i + 1u] : 0u;
++        if (b <= 0xDFu || (b == 0xE0u && next < 0xA4u) || (b == 0xEFu && next >= 0xACu && next <= 0xBBu)) return true;
++        if (b == 0xE2u && next == 0x80u && i + 2u < len && s[i + 2u] == 0x8Fu) return true;
++        if (b == 0xF0u && ((next == 0x90u && i + 2u < len && s[i + 2u] >= 0xA0u) || next == 0x9Eu)) return true;
++    }
++    return false;
++}
++
++static bool ui_way_side(uint8_t c) { return c == WAY_L; }
++
++// Cuts a line into stretches, in the order of its bytes. Answers 0 when all of it runs from left to right. base is the way of
++// the line, 0 or 1, or UI_WAY_OWN, and comes back through way.
++static uint32_t ui_ways(const uint8_t *s, uint32_t len, uint32_t base, UiStretch *out, uint32_t *way) {
++    *way = base == 1u ? 1u : 0u;
++    if (len == 0u || !ui_way_mixed(s, len)) {
++        if (base != 1u || len == 0u) return 0u;
++    }
++    uint8_t first[UI_WAY_LETTERS], c[UI_WAY_LETTERS], level[UI_WAY_LETTERS];
++    uint32_t from[UI_WAY_LETTERS + 1u];
++    uint32_t n = 0u, at = 0u;
++    uint32_t strong = 0u;
++    bool other = false;
++    while (at < len && n < UI_WAY_LETTERS) {
++        from[n] = at;
++        uint8_t k = ui_way_class(ui_way_letter(s, len, &at));
++        if (k == WAY_R || k == WAY_AL) { other = true; if (strong == 0u) strong = 2u; }
++        else if (k == WAY_AN) other = true;
++        else if (k == WAY_L && strong == 0u) strong = 1u;
++        first[n] = c[n] = k;
++        n++;
++    }
++    from[n] = at;
++    if (base == UI_WAY_OWN) base = strong == 2u ? 1u : 0u;
++    *way = base;
++    if (!other && base == 0u) return 0u;
++
++    const uint8_t edge = base == 1u ? WAY_R : WAY_L;
++    // W1 to W3
++    uint8_t prev = edge;
++    for (uint32_t i = 0; i < n; i++) {
++        if (c[i] == WAY_NSM) c[i] = prev;
++        else if (c[i] != WAY_BN) prev = c[i];
++    }
++    uint8_t last = edge;
++    for (uint32_t i = 0; i < n; i++) {
++        if (c[i] == WAY_L || c[i] == WAY_R || c[i] == WAY_AL) last = c[i];
++        else if (c[i] == WAY_EN && last == WAY_AL) c[i] = WAY_AN;
++    }
++    for (uint32_t i = 0; i < n; i++) if (c[i] == WAY_AL) c[i] = WAY_R;
++    // W4
++    prev = edge;
++    for (uint32_t i = 0; i < n; i++) {
++        if (c[i] == WAY_BN) continue;
++        if (c[i] == WAY_ES || c[i] == WAY_CS) {
++            uint32_t j = i + 1u;
++            while (j < n && c[j] == WAY_BN) j++;
++            uint8_t next = j < n ? c[j] : edge;
++            if (prev == WAY_EN && next == WAY_EN) c[i] = WAY_EN;
++            else if (c[i] == WAY_CS && prev == WAY_AN && next == WAY_AN) c[i] = WAY_AN;
++        }
++        prev = c[i];
++    }
++    // W5 and W6
++    prev = edge;
++    for (uint32_t i = 0; i < n;) {
++        if (c[i] == WAY_BN) { i++; continue; }
++        if (c[i] != WAY_ET) { prev = c[i++]; continue; }
++        uint32_t j = i + 1u;
++        while (j < n && (c[j] == WAY_ET || c[j] == WAY_BN)) j++;
++        bool number = prev == WAY_EN || (j < n && c[j] == WAY_EN);
++        if (number) for (uint32_t k = i; k < j; k++) if (c[k] == WAY_ET) c[k] = WAY_EN;
++        prev = number ? WAY_EN : WAY_ET;
++        i = j;
++    }
++    for (uint32_t i = 0; i < n; i++) if (c[i] == WAY_ES || c[i] == WAY_ET || c[i] == WAY_CS) c[i] = WAY_ON;
++    // W7
++    last = edge;
++    for (uint32_t i = 0; i < n; i++) {
++        if (c[i] == WAY_L || c[i] == WAY_R) last = c[i];
++        else if (c[i] == WAY_EN && last == WAY_L) c[i] = WAY_L;
++    }
++    // N1 and N2
++    uint8_t left = edge;
++    for (uint32_t i = 0; i < n;) {
++        if (c[i] != WAY_WS && c[i] != WAY_ON && c[i] != WAY_BN) { left = ui_way_side(c[i++]) ? WAY_L : WAY_R; continue; }
++        uint32_t j = i + 1u;
++        while (j < n && (c[j] == WAY_WS || c[j] == WAY_ON || c[j] == WAY_BN)) j++;
++        uint8_t right = j < n ? (ui_way_side(c[j]) ? WAY_L : WAY_R) : edge;
++        for (uint32_t k = i; k < j; k++) c[k] = left == right ? left : edge;
++        i = j;
++    }
++    // I1, I2 and L1
++    for (uint32_t i = 0; i < n; i++) {
++        if (base == 0u) level[i] = c[i] == WAY_R ? 1u : (c[i] == WAY_EN || c[i] == WAY_AN) ? 2u : 0u;
++        else level[i] = c[i] == WAY_R ? 1u : 2u;
++    }
++    for (uint32_t i = n; i > 0u && (first[i - 1u] == WAY_WS || first[i - 1u] == WAY_BN); i--) level[i - 1u] = (uint8_t)base;
++
++    uint32_t count = 0u;
++    for (uint32_t i = 0; i < n;) {
++        uint32_t j = i + 1u;
++        while (j < n && level[j] == level[i]) j++;
++        if (count + 1u == UI_STRETCHES) { out[count++] = (UiStretch){ from[i], len, (uint8_t)base }; return count; }
++        out[count++] = (UiStretch){ from[i], from[j], level[i] };
++        i = j;
++    }
++    if (at < len) {
++        if (out[count - 1u].level == base) out[count - 1u].hi = len;
++        else out[count++] = (UiStretch){ at, len, (uint8_t)base };
++    }
++    return count;
++}
++
++// L2: the stretches from left to right as they stand on the screen.
++static inline void ui_way_order(const UiStretch *list, uint32_t count, uint32_t *order) {
++    for (uint32_t i = 0; i < count; i++) order[i] = i;
++    for (uint8_t level = 2u; level > 0u; level--) {
++        for (uint32_t a = 0; a < count;) {
++            if (list[order[a]].level < level) { a++; continue; }
++            uint32_t b = a + 1u;
++            while (b < count && list[order[b]].level >= level) b++;
++            for (uint32_t x = a, y = b - 1u; x < y; x++, y--) { uint32_t o = order[x]; order[x] = order[y]; order[y] = o; }
++            a = b;
++        }
++    }
++}
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -1699,6 +1699,7 @@
+ #include <hb.h>
+ #include <hb-ft.h>
+ #include "text_pick_linux.h"
++#include "way_linux.h"
+ 
+ #define MEASURE_PATH_CAP  1024u
+ #define MEASURE_FONT_CAP  64u
+@@ -2008,6 +2009,45 @@
+ }
+ #endif
+ 
++// The width in pixels of the bytes [from, len) of 'text', in the direction 'dir' or in the one of their first letter.
++static double ui_measure_stretch_locked(MeasureSizedFont *f, MeasureSizedFont *fb, uint32_t px_q4, const uint8_t *text, uint32_t from, uint32_t len, hb_direction_t dir) {
++    hb_buffer_clear_contents(g_measure.buf);
++    hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)len, from, (int)(len - from));
++    hb_buffer_set_direction(g_measure.buf, dir);
++    hb_buffer_guess_segment_properties(g_measure.buf);
++    hb_shape(f->hb, g_measure.buf, NULL, 0);
++    unsigned int count = 0;
++    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
++    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
++    double w_px = 0.0;
++    bool back = HB_DIRECTION_IS_BACKWARD(hb_buffer_get_direction(g_measure.buf));
++    for (uint32_t i = 0; i < count;) {
++        uint32_t lo, hi, j = ui_linux_cluster(info, count, i, back, len, &lo, &hi);
++        uint32_t slot = ui_linux_cluster_slot(info, i, j, f->ft, fb && fb->used ? fb->ft : NULL, text, len, lo, hi);
++        MeasureSizedFont *other = ui_measure_slot_locked(fb, px_q4, slot);
++        if (!other) {
++            for (; i < j; i++) w_px += (double)pos[i].x_advance / 64.0;
++            continue;
++        }
++        while (j < count) {
++            uint32_t l2, h2, k = ui_linux_cluster(info, count, j, back, len, &l2, &h2);
++            if (ui_linux_cluster_slot(info, j, k, f->ft, fb && fb->used ? fb->ft : NULL, text, len, l2, h2) != slot) break;
++            if (back) lo = l2; else hi = h2;
++            j = k;
++        }
++        i = j;
++        hb_buffer_clear_contents(g_measure.part);
++        hb_buffer_add_utf8(g_measure.part, (const char *)text + lo, (int)(hi - lo), 0, (int)(hi - lo));
++        hb_buffer_set_direction(g_measure.part, dir);
++        hb_buffer_guess_segment_properties(g_measure.part);
++        hb_shape(other->hb, g_measure.part, NULL, 0);
++        unsigned int more = 0;
++        const hb_glyph_position_t *pp = hb_buffer_get_glyph_positions(g_measure.part, &more);
++        for (unsigned int k = 0; k < more; k++) w_px += (double)pp[k].x_advance / 64.0;
++    }
++    return w_px;
++}
++
+ // Single-pass non-rasterizing HarfBuzz width measurement: never calls ui_text_shape or
+ // ui_text_begin_frame, so it never writes to or wipes the live glyph atlas.
+ float ui_text_measure(
+@@ -2093,38 +2133,13 @@
+     }
+     if (fb == f) fb = NULL;
+ 
+-    hb_buffer_clear_contents(g_measure.buf);
+-    hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
+-    hb_buffer_guess_segment_properties(g_measure.buf);
+-    hb_shape(f->hb, g_measure.buf, NULL, 0);
+-    unsigned int count = 0;
+-    const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
+-    const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);
++    // The stretches of a line that runs both ways are shaped one by one, as text_linux.c draws them.
++    UiStretch ways[UI_STRETCHES];
++    uint32_t way, stretches = ui_ways(text, (uint32_t)text_len, UI_WAY_OWN, ways, &way);
+     double w_px = 0.0;
+-    bool back = HB_DIRECTION_IS_BACKWARD(hb_buffer_get_direction(g_measure.buf));
+-    uint32_t len = (uint32_t)text_len;
+-    for (uint32_t i = 0; i < count;) {
+-        uint32_t lo, hi, j = ui_linux_cluster(info, count, i, back, len, &lo, &hi);
+-        uint32_t slot = ui_linux_cluster_slot(info, i, j, f->ft, fb && fb->used ? fb->ft : NULL, text, len, lo, hi);
+-        MeasureSizedFont *other = ui_measure_slot_locked(fb, px_q4, slot);
+-        if (!other) {
+-            for (; i < j; i++) w_px += (double)pos[i].x_advance / 64.0;
+-            continue;
+-        }
+-        while (j < count) {
+-            uint32_t l2, h2, k = ui_linux_cluster(info, count, j, back, len, &l2, &h2);
+-            if (ui_linux_cluster_slot(info, j, k, f->ft, fb && fb->used ? fb->ft : NULL, text, len, l2, h2) != slot) break;
+-            if (back) lo = l2; else hi = h2;
+-            j = k;
+-        }
+-        i = j;
+-        hb_buffer_clear_contents(g_measure.part);
+-        hb_buffer_add_utf8(g_measure.part, (const char *)text + lo, (int)(hi - lo), 0, (int)(hi - lo));
+-        hb_buffer_guess_segment_properties(g_measure.part);
+-        hb_shape(other->hb, g_measure.part, NULL, 0);
+-        unsigned int more = 0;
+-        const hb_glyph_position_t *pp = hb_buffer_get_glyph_positions(g_measure.part, &more);
+-        for (unsigned int k = 0; k < more; k++) w_px += (double)pp[k].x_advance / 64.0;
++    if (stretches == 0u) w_px = ui_measure_stretch_locked(f, fb, px_q4, text, 0u, (uint32_t)text_len, HB_DIRECTION_INVALID);
++    for (uint32_t i = 0; i < stretches; i++) {
++        w_px += ui_measure_stretch_locked(f, fb, px_q4, text, ways[i].lo, ways[i].hi, (ways[i].level & 1u) != 0u ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+     }
+     float out_pt = w_px > 0.0 ? (float)(w_px / (double)sc) : 0.0f;
+     if (cacheable) {

@@ -10,7 +10,7 @@ Export below the rows writes what you see, with its filter, to CSV, TSV, JSON, E
 
 ## Copy to another database
 
-Copy to a database in the menu of a table takes it to any other connection, also from one kind of database to another. The types are translated, and you see the new table first.
+Copy to a database in the menu of a table takes it to any other connection, also from one kind of database to another. The types are translated, and you see the new table first. Rows that the other database cannot keep are listed with their key, and you decide whether the rest goes in without them.
 
 ## Backups
 

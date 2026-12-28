@@ -38,7 +38,7 @@ They stay in the keyring of your computer and are never written to a file. If th
 
 ## Certificates
 
-The Certificates page says how strict to be. The strictest choice checks who the server is, and a connection that is refused says why.
+The Certificates page says how strict to be. Required keeps others from reading along, and does not check who the server is. The strictest choice checks that too, so take it for a server that you reach over the internet. A connection that is refused says why.
 
 ## For every session
 

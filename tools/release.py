@@ -59,6 +59,22 @@ def signed(what, key):
     return mark.hex().encode() + b"\n" + text
 
 
+def believed(data, key):
+    """What such a signed list says, or nothing when this key did not sign it."""
+    mark, _, text = data.partition(b"\n")
+    with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
+        path, sign = os.path.join(folder, "list"), os.path.join(folder, "mark")
+        with open(path, "wb") as f:
+            f.write(text)
+        try:
+            with open(sign, "wb") as f:
+                f.write(bytes.fromhex(mark.decode()))
+        except ValueError:
+            return None
+        done = subprocess.run([openssl(), "pkeyutl", "-verify", "-inkey", key, "-rawin", "-in", path, "-sigfile", sign], capture_output=True)
+    return json.loads(text) if done.returncode == 0 else None
+
+
 def public_of(key):
     """The public half, as the app has it."""
     return subprocess.run([openssl(), "pkey", "-in", key, "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout[-32:].hex()
@@ -180,10 +196,20 @@ def main():
     today = datetime.date.today().isoformat()
     if said.what == "back":
         old = bucket.get(f"{said.version}/list.json") if said.version else None
-        now = bucket.get("latest.json")
+        now = bucket.get("stable.signed")
         if not old or not now:
             stop("Say which version to bring back, such as bin/release back 1.2.0")
-        what, bad = json.loads(old), json.loads(now)
+        # Whoever can write to the bucket could have changed these, and signing them again would make people take it.
+        mark = bucket.get(f"{said.version}/list.signed")
+        what, bad = believed(mark, said.key) if mark else json.loads(old), believed(now, said.key)
+        if not what or not bad or what["version"] != said.version:
+            stop(f"The list of {said.version} or the one of now is not the one that was signed. Nothing was changed.")
+        if not mark:
+            # Versions up to 0.9.20 have no signed list of their own, so GitHub has to know every file.
+            with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
+                real = described(said.version, what["date"], what["notes"], built(said.version, folder))
+            if (real["files"], real["packages"]) != (what["files"], what["packages"]):
+                stop(f"The files of {said.version} are not the ones that GitHub built. Nothing was changed.")
         what["replaces"] = sorted({bad["version"], *bad.get("replaces", [])} - {what["version"]})
         what["date"] = today
         announce(bucket, what, "stable", said.key)
@@ -206,6 +232,10 @@ def main():
             with open(path, "w") as f:
                 json.dump(what, f, ensure_ascii=False)
             bucket.put(f"{version}/list.json", path)
+            path = os.path.join(other, "list.signed")
+            with open(path, "wb") as f:
+                f.write(signed(what, said.key))
+            bucket.put(f"{version}/list.signed", path)
     announce(bucket, what, "preview" if "-" in version else "stable", said.key)
     print(f"{version} is out.")
 

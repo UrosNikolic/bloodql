@@ -2,7 +2,7 @@
 namespace bloodql
 
 /// One action on a table that goes on in the background.
-pub struct Caring { pub kind: bloodql.db.Kind, pub care: bloodql.care.Care, pub about: str, pub said: str = "", pub bad: bool = false }
+pub struct Caring { pub kind: bloodql.db.Kind, pub care: bloodql.care.Care, pub about: str, pub schema: str = "", pub on: str = "", pub said: str = "", pub bad: bool = false }
 
 fn ask_space(mut s: State) needs { bloodql.db.Engines } {
     let work: Vec<bloodql.db.Statement> = []
@@ -96,26 +96,53 @@ fn care_path(kind: bloodql.db.Kind, r: bloodql.space.Room) -> str { if r.schema 
 /// What is meant by the key of an action, for the table that is open or for the whole database.
 fn care_meant(s: State, key: str, whole: bool) -> Option<Caring> {
     let kind = kind_of(s)
-    let (path, about) = if whole { ("", "") } else { match room_open(s) { .Some(r) => (care_path(kind, r), r.name.clone()), .None => return .None } }
-    let .Some(one) = bloodql.care.find(kind, path, key) else { return .None }
+    let (path, about, schema) = if whole { ("", "", "") } else { match room_open(s) { .Some(r) => (care_path(kind, r), r.name.clone(), r.schema.clone()), .None => return .None } }
+    let .Some(one) = bloodql.care.find(kind, path, key, if whole { .None } else { fill_of(s, schema, about) }) else { return .None }
     let place = if about == "" { match s.current { .Some(c) => c.name.clone(), .None => "" } } else { about }
-    .Some(Caring { kind, care: move one, about: move place })
+    .Some(Caring { kind, care: move one, about: move place, schema: move schema, on: connection_id(s) })
 }
 
+/// Whether a table is a materialized view that can be refreshed, and how.
+fn fill_of(s: State, schema: str, name: str) -> Option<bloodql.catalog.Fill> {
+    for o in s.has.objects { if o.fill is .Some(how) { if o.name == name && o.schema == schema { return .Some(how) } } }
+    .None
+}
+
+/// The same for one that was chosen in a list, or that could not be read.
+fn refill_meant(s: State, i: u64) -> Option<Caring> {
+    if i >= s.has.objects.len() { return .None }
+    let o = s.has.objects[i].clone()
+    let .Some(one) = bloodql.care.find(kind_of(s), o.path(kind_of(s)), "refresh", o.fill) else { return .None }
+    .Some(Caring { kind: kind_of(s), care: move one, about: o.name.clone(), schema: o.schema.clone(), on: connection_id(s) })
+}
+
+/// The new rows are there, so a window that shows the view reads it again.
+priv fn refilled(mut s: State, w: Caring) {
+    if w.care.key != "refresh" || w.on != connection_id(s) || s.session == 0 { return }
+    for i in 0..s.has.objects.len() {
+        if s.has.objects[i].name != w.about || s.has.objects[i].schema != w.schema { continue }
+        if s.has.objects[i].fill is .Some(old) { s.has.objects[i].fill = .Some(bloodql.catalog.Fill { empty: false, live: old.live }) }
+        if s.screen == .Data && s.table == .Some(i) { s.comeback.due = true; s.comeback.back = true }
+    }
+}
+
+/// Whether the name of an action needs the name of what it is done to, since it can be chosen away from its page.
+priv fn key_names(w: Caring) -> bool { w.care.key == "refresh" }
+
 /// Whether an action asks before it begins. What stops others from working always does, and so does everything on Production.
-fn care_gate(s: State, key: str, whole: bool, msg: Msg) -> Gate {
+fn care_gate(s: State, meant: Option<Caring>, msg: Msg) -> Gate {
     let .Some(c) = s.current else { return .Pass }
-    let .Some(w) = care_meant(s, key, whole) else { return .Pass }
+    let .Some(w) = meant else { return .Pass }
     if c.access == .ReadOnly { return .Refuse { why: "${read_only(c)}, so nothing can be done to its tables from here" } }
     let strict = c.access == .Name
     if !w.care.heavy && !strict && c.label != .Production { return .Pass }
     let where_to = if c.label == .Production { " ${c.name} is a production database." } else { "" }
-    .Ask { proof: Proof { title: "${w.care.name}?", about: "${w.care.about} ${w.care.locks}$where_to", button: w.care.name.clone(), name: if strict { c.name.clone() } else { "" }, then: msg.clone() } }
+    .Ask { proof: Proof { title: "${w.care.name}${if key_names(w) { " ${bloodql.grid.start(w.about, 40)}" } else { "" }}?", about: "${w.care.about} ${w.care.locks}$where_to", button: w.care.name.clone(), name: if strict { c.name.clone() } else { "" }, then: msg.clone() } }
 }
 
 /// Begins an action in a session of its own, since it can take minutes.
-fn begin_care(mut s: State, key: str, whole: bool) needs { bloodql.db.Engines, std.sys.Clock } {
-    let .Some(w) = care_meant(s, key, whole) else { return }
+fn begin_care(mut s: State, move meant: Option<Caring>) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(w) = meant else { return }
     let .Some(c) = s.current else { return }
     for j in s.jobs { if j.state == .Going { if j.care is .Some(old) { if old.care.sql == w.care.sql { tell(mut s, "This is going on already"); return } } } }
     // The sample shop is only in the memory of its one session.
@@ -145,7 +172,7 @@ fn cared(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.Engi
         w.said = said
         w.bad = bad
         s.jobs[i].state = if bad { .Failed } else { .Done }
-        if bad { s.jobs[i].note = w.said.clone() }
+        if bad { s.jobs[i].note = w.said.clone() } else { refilled(mut s, w) }
     } else {
         s.jobs[i].state = .Failed
         // PostgreSQL leaves what was built so far, and only a drop takes it away.
@@ -307,7 +334,7 @@ fn care_list(s: State, whole: bool, path: str, room: f32, t: bloodql.theme.Theme
     let strong = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
     let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
     let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
-    let all = bloodql.care.list(kind_of(s), path)
+    let all = bloodql.care.list(kind_of(s), path, if whole { .None } else { match room_open(s) { .Some(r) => fill_of(s, r.schema, r.name), .None => .None } })
     for i in 0..all.len() {
         let one: view bloodql.care.Care = all[i]
         v.col_at("care", i, ui.Box { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 14.0 } }) { mut v =>

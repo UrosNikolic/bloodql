@@ -885,6 +885,46 @@ def saved_queries(display, mouse, system, env):
         confirm("RUN-01", "The app is still running after using saved queries", run.alive())
 
 
+def emoji(display, mouse, system, env):
+    """Pictures inside text. They bring their own colours, and one made of several signs is still one."""
+    if sys.platform != "linux" or "color=True" not in subprocess.run(["fc-match", "-f", "color=%{color}", "emoji"], capture_output=True, text=True).stdout:
+        print("skip  TEXT-05    This computer has no font with emoji")
+        return
+    path = os.path.join(display.folder, "pictures.db")
+    with sqlite3.connect(path) as shop:
+        shop.execute("create table said (what text)")
+        shop.executemany("insert into said values (?)", [("The first row is the chosen one",), ("\U0001f600",), ("\U0001f468\u200d\U0001f469\u200d\U0001f467",), ("\U0001f1e9\U0001f1ea",), ("\U0001f44d\U0001f3fd",), ("\u2764",), ("\u2764\ufe0f",), ("ab \U0001f525",)])
+    with Run(display, "--empty", env=env) as run:
+        time.sleep(1)
+        mouse.click(180, 68)
+        time.sleep(0.5)
+        subprocess.run(["wtype", "-s", "150", "--", path], env=display.env, check=True)
+        time.sleep(0.3)
+        display.keys("Return")
+        time.sleep(1.2)
+        mouse.click(1000, 600)
+        time.sleep(0.4)
+        seen = display.picture()
+
+        def drawn(row):
+            """The columns that hold anything, and how many pixels are red or yellow."""
+            y0 = 163 + row * 32
+            around = seen.at(420, y0 + 10)
+            wide, warm = [], 0
+            for x in range(328, 420):
+                column = [seen.at(x, y0 + dy) for dy in range(22)]
+                if any(sum(abs(a - b) for a, b in zip(c[:3], around[:3])) > 60 for c in column):
+                    wide.append(x)
+                warm += sum(max(c[:3]) - min(c[:3]) > 90 for c in column)
+            return (wide[-1] - wide[0] + 1 if wide else 0), warm
+
+        rows = [drawn(i) for i in range(7)]
+        confirm("TEXT-05", "An emoji has its colours", rows[0][1] > 60 and rows[2][1] > 60 and rows[6][1] > 40, rows)
+        confirm("TEXT-05", "One made of several signs is drawn as one", all(abs(rows[i][0] - rows[0][0]) <= 4 for i in (1, 2, 3)), rows)
+        confirm("TEXT-05", "A heart is a letter until the text asks for the picture", rows[4][1] == 0 and rows[5][1] > 60, rows)
+        confirm("TEXT-05", "The app is still there", run.alive())
+
+
 def objects_and_structure(display, mouse, system, env):
     """Everything a database holds, and what is inside each thing."""
     path = os.path.join(display.folder, "things.db")
@@ -1878,7 +1918,9 @@ def share_page(display, mouse, system, env):
         time.sleep(0.9)
         look("share-back")
         now = saved()
-        same = all(now.get(n, {}).get(k) == before[n].get(k) for n in before for k in ("engine", "label", "changes", "host", "port", "user", "encryption", "folder", "begins_with", "stop_after"))
+        # What a file loosens is asked for again on this computer.
+        asked = {n: {**one, "changes": {"allow": "ask"}.get(one["changes"], one["changes"])} for n, one in before.items()}
+        same = all(now.get(n, {}).get(k) == asked[n].get(k) for n in before for k in ("engine", "label", "changes", "host", "port", "user", "encryption", "folder", "begins_with", "stop_after"))
         confirm("CONN-30", "Both come back as they were, and agents may do nothing", set(now) == set(before) and same and all(one["agents"] == "off" for one in now.values()), now)
         confirm("CONN-30", "The app is still running", run.alive())
 
@@ -9613,6 +9655,8 @@ class Line:
         import socket, threading
 
         self.port, self.word, self.lets_through, self.down, self.broke = port, None, False, 0.0, 0
+        # So many seconds every answer takes longer.
+        self.slow = 0.0
         self.ear = socket.socket()
         self.ear.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.ear.bind(("127.0.0.1", 0))
@@ -9656,6 +9700,8 @@ class Line:
                         time.sleep(0.6)
                     self.broke += 1
                     break
+                if a == "far" and self.slow:
+                    time.sleep(self.slow)
                 pair[b].sendall(data)
         except OSError:
             pass
@@ -9947,6 +9993,245 @@ def long_values(display, mouse, system, env, engine):
                 confirm("VALUE-05", f"{engine} has exactly what was typed in {column}", is_(column, want), repr(bytes.fromhex(now(column)).decode()))
             confirm("VALUE-05", "The app goes on", run.alive())
         h.end()
+    finally:
+        h.close()
+
+
+def ends_of_a_field(display, mouse, system, env):
+    """Home and End stay in what somebody types, and long lines are seen from their first letter again."""
+    h = Hands(display, mouse, "window_ends_test")
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "120", *args], env=display.env, check=True), time.sleep(0.3))
+    typed = lambda text: keys("--", text)
+    here = lambda: [n["key"] for n in h.tree() if n.get("focused")]
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 50) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| v1 |")
+            mouse.click(500, 143)
+            keys("-k", "F2")
+            keys("-k", "Home")
+            typed("a")
+            keys("-k", "End")
+            typed("z")
+            keys("-k", "Return")
+            changed = h.sees("| av1z, v, row 1 |", 4)
+            confirm("KEYS-07", "Home and End move inside the cell that is edited", changed and h.sees("Review 1 edit", 3) and h.sql("select v from notes where id = 1") == "v1", h.words()[-300:])
+            h.look("ends-cell")
+            keys("-M", "ctrl", "-k", "f", "-m", "ctrl")
+            typed("d < 4")
+            keys("-k", "Home")
+            typed("i")
+            keys("-k", "End")
+            typed("4")
+            keys("-k", "Return")
+            confirm("KEYS-07", "They move inside the filter too", h.sees(" of 43 |", 4), h.words()[-300:])
+            h.look("ends-filter")
+            confirm("KEYS-07", "The app goes on", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
+def slow_disk(display, mouse, system, env):
+    """A disk where every flush takes most of a second. The window goes on as if nothing was."""
+    h = Hands(display, mouse, "window_disk_test")
+    slow, log = os.path.join(display.folder, "slow_disk.so"), os.path.join(display.folder, "flushes.txt")
+    subprocess.run(["cc", "-shared", "-fPIC", "-o", slow, os.path.join(ROOT, "tools", "slow_disk.c"), "-ldl"], check=True)
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "120", *args], env=display.env, check=True), time.sleep(0.3))
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 50) g")
+        with Run(display, "--empty", env={**display.env, "LD_PRELOAD": slow, "SLOW_MS": "800", "SLOW_LOG": log}) as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("| v1 |")
+            keys("-M", "ctrl", "-k", "2", "-m", "ctrl")
+            keys("--", "select 40 + 2 as sum")
+            keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+            ran = h.sees("| 42", 4)
+            h.look("slow-disk-query")
+            keys("-M", "ctrl", "-k", "1", "-m", "ctrl")
+            h.type_at(500, 143, "mine")
+            edited = h.sees("Review 1 edit", 4)
+            keys("-M", "ctrl", "-k", "k", "-m", "ctrl")
+            keys("--", "notes")
+            keys("-k", "Return")
+            h.look("slow-disk")
+            time.sleep(1)
+            with open(log) as f:
+                waits = sorted({os.path.basename(line.split(" ", 1)[1].strip()) for line in f if line.startswith("window ")})
+            confirm("SAVED-14", "A query runs and a value is edited", ran and edited and run.alive(), (ran, edited, h.words()[-300:]))
+            confirm("SAVED-14", "The window waits for no file", waits == [], waits)
+        with open(os.path.join(h.home, "waiting.json")) as f:
+            confirm("SAVED-14", "What waits for review is in its file", "mine" in f.read())
+        h.end()
+    finally:
+        h.close()
+
+
+def pressed_once(display, mouse, system, env):
+    """The app is held still right after a key goes down, and the key is let go meanwhile."""
+    import signal
+
+    h = Hands(display, mouse, "window_once_test")
+
+    def count():
+        n, todo = 0, [json.loads(subprocess.run(["swaymsg", "-t", "get_tree"], env=display.env, capture_output=True, text=True).stdout)]
+        while todo:
+            one = todo.pop()
+            n += bool(one.get("pid"))
+            todo += one.get("nodes", []) + one.get("floating_nodes", [])
+        return n
+
+    path = os.path.join(display.folder, "once.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+    seen = []
+    try:
+        # It only went wrong while the first picture of the new window was made, so several moments are tried.
+        for ms in (5, 10, 15, 25):
+            with Run(display, "--empty") as run:
+                h.sees("Hands", 10)
+                h.press("Hands")
+                h.sees("notes")
+                time.sleep(0.5)
+                hand = subprocess.Popen(["wtype", "-s", "300", "-M", "ctrl", "-M", "shift", "-P", "n", "-s", "250", "-p", "n", "-m", "shift", "-m", "ctrl"], env=display.env)
+                time.sleep(0.3 + ms / 1000)
+                run.process.send_signal(signal.SIGSTOP)
+                time.sleep(1)
+                run.process.send_signal(signal.SIGCONT)
+                hand.wait()
+                time.sleep(1.2)
+                seen.append(count())
+            for file in ("windows.tsv",):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(os.path.join(h.home, file))
+        confirm("KEYS-09", "One press of Ctrl Shift N opens one window while the app is busy", seen == [2] * 4, seen)
+    finally:
+        h.close()
+
+
+def page_is_kept(display, mouse, system, env):
+    """Somebody chooses a table and goes to Queries while the database still opens. The table was made anew since last time."""
+    h = Hands(display, mouse, "window_page_test")
+    line = Line(h.SERVERS["postgres"][1])
+    try:
+        h.start("postgres", line.own)
+        make = "create table notes (id int primary key, v varchar(40)); insert into notes values (1, 'one')"
+        h.sql(make)
+        with Run(display, "--empty"):
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("| one |")
+            time.sleep(0.5)
+        h.sql("drop table notes; " + make)
+        line.slow = 0.25
+        with Run(display, "--empty") as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("notes")
+            # The list of last time is there at once, and a table can be chosen from it.
+            mouse.click(140, 213)
+            time.sleep(0.2)
+            h.look("page-chosen")
+            subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "2", "-m", "ctrl"], env=display.env, check=True)
+            there = h.sees("Search queries and history", 3)
+            time.sleep(9)
+            h.look("page-kept")
+            confirm("CONN-35", "The page somebody went to stays while the database opens", there and "Search queries and history" in h.words(), h.words()[-300:])
+            line.slow = 0.0
+            subprocess.run(["wtype", "-s", "100", "-M", "ctrl", "-k", "1", "-m", "ctrl"], env=display.env, check=True)
+            confirm("CONN-35", "Back on Data the table of last time opens", h.sees("| one |", 6) and run.alive(), h.words()[-300:])
+        h.end()
+    finally:
+        line.close()
+        h.close()
+
+
+EDITOR_START = "366,104 44x24"
+
+
+def lines_come_back(display, mouse, system, env):
+    """After a long line went past the right edge, shorter lines are seen from their first letter again."""
+    h = Hands(display, mouse, "window_lines_test")
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "120", *args], env=display.env, check=True), time.sleep(0.4))
+    start = lambda: subprocess.run(["grim", "-t", "ppm", "-g", f"{EDITOR_START}", "-"], env=display.env, capture_output=True).stdout
+    try:
+        h.start("postgres")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("Tables", 5)
+            h.press("Queries")
+            time.sleep(0.8)
+            keys("-M", "ctrl", "-k", "n", "-m", "ctrl")
+            keys("--", "select")
+            keys("-k", "Escape")
+            first = start()
+            h.look("lines-first")
+            keys("--", " " + ", ".join(f"{n} as a_name_that_is_a_good_deal_longer_than_most_{n}" for n in range(1, 7)))
+            keys("-k", "Escape")
+            away = start()
+            h.look("lines-long")
+            keys("-M", "ctrl", "-M", "shift", "-k", "f", "-m", "shift", "-m", "ctrl")
+            time.sleep(0.5)
+            back = start()
+            h.look("lines-back")
+            confirm("CARET-02", "A formatted statement is seen from its first letters", first != away and first == back)
+            confirm("CARET-02", "The app goes on", run.alive())
+        h.end()
+    finally:
+        h.close()
+
+
+def keyboard_after_sheets(display, mouse, system, env):
+    """The keyboard goes back to the rows when a sheet over them closes, however it closes."""
+    h = Hands(display, mouse, "window_back_test")
+    keys = lambda *args: (subprocess.run(["wtype", "-s", "150", *args], env=display.env, check=True), time.sleep(0.4))
+    review = lambda: (keys("-M", "ctrl", "-k", "s", "-m", "ctrl"), h.sees("Save 1 edit?", 5))
+    try:
+        h.start("postgres")
+        h.sql("create table notes (id int primary key, v varchar(40))")
+        h.sql("insert into notes select g, 'v' || g from generate_series(1, 20) g")
+        with Run(display, "--empty") as run:
+            time.sleep(1.2)
+            h.press("Hands")
+            h.sees("| v1 |")
+
+            def marks(what):
+                """Delete marks a row, and once more takes the mark away."""
+                keys("-k", "Delete")
+                good = h.sees("Review 1 edit", 3)
+                keys("-k", "Delete")
+                h.until(lambda: "Review 1 edit" not in h.words(), 3)
+                confirm("KEYS-08", f"Delete works after {what}", good, h.words()[-300:])
+
+            h.type_at(500, 143, "new1")
+            review()
+            h.press("Save", True)
+            h.until(lambda: h.sql("select v from notes where id = 1") == "new1", 5)
+            h.sees("Saved 1 change", 5)
+            marks("a save with the mouse")
+            h.type_at(500, 143, "new2")
+            review()
+            keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+            h.until(lambda: h.sql("select v from notes where id = 1") == "new2", 5)
+            time.sleep(0.6)
+            marks("a save with the keyboard")
+            h.type_at(500, 143, "new3")
+            review()
+            h.press("Undo all", True)
+            marks("undoing everything")
+            keys("-M", "ctrl", "-k", "comma", "-m", "ctrl")
+            keys("-k", "Escape")
+            marks("the settings")
+            confirm("KEYS-08", "The app is still there", run.alive())
     finally:
         h.close()
 
@@ -10669,7 +10954,9 @@ def narrow_window(display, mouse, system, env):
                 h.sees("Longest running", 6)
                 time.sleep(1.0)
                 board = h.words()
-                seen[wide] = (re.search(r"1 to \d+ of 200 loaded", rows) is not None, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
+                # The narrow one may leave out how many are loaded, as a whole.
+                rest = r" of 200 loaded" if wide > 900 else r"( of 200 loaded)?"
+                seen[wide] = (re.search(r"\| 1 to \d+" + rest + r" \|", rows) is not None, len(names), " table" in space, not re.search(r"Longest running[^a-zA-Z]*[-\u2212]", board), run.alive())
         confirm("LOOK-04", "What a narrow window shows is whole, as in a wide one", seen[900][0] and seen[1440][0] and all(s[1] >= 6 and s[3] and s[4] for s in seen.values()), seen)
     finally:
         display.resize(1440, 900)
@@ -12859,7 +13146,7 @@ def main():
                     idle.append(run.memory())
             own, graphics = sorted(idle, key=sum)[1]
             print(f"      idle memory is {own} MB plus {graphics} MB of graphics memory in the middle of {idle}")
-            check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=102)
+            check("MEM-01", "Idle memory, graphics included", own + graphics, 60, "MB", for_now=80)
 
             with Run(display, "--rows", "1000000", "--auto-scroll") as run:
                 seen = 30
@@ -12915,6 +13202,7 @@ def main():
         (None, a_bad_line),
         (None, opening_a_plan),
         (None, objects_and_structure),
+        (None, emoji),
         (None, row_editing),
         (None, connection_form),
         (None, session_page),
@@ -12985,6 +13273,9 @@ def main():
         (None, long_values, False, ("postgres",)),
         (None, long_values, False, ("mysql",)),
         (None, save_many),
+        (None, keyboard_after_sheets),
+        (None, lines_come_back),
+        (None, ends_of_a_field),
         (None, server_away),
         (None, index_left),
         (None, disk_full),
@@ -13002,6 +13293,9 @@ def main():
         (None, file_cut),
         (None, file_huge),
         (None, long_script),
+        (None, slow_disk),
+        (None, pressed_once),
+        (None, page_is_kept),
         (None, comparing_in_the_diagram),
         (None, by_ear),
         (None, own_theme),

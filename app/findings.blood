@@ -38,13 +38,23 @@ priv fn peeled(text: str) -> str {
     }
 }
 
+/// Where a name in quotes ends that begins at `from`, or the end. SQL Server writes names in square brackets.
+priv fn quote_end(text: str, from: u64) -> u64 {
+    let c = if text.byte(from) == '[' { ']' } else { text.byte(from) }
+    let i = from + 1
+    while i < text.len() && text.byte(i) != c { i += 1 }
+    i
+}
+
+priv fn opens_quote(c: u8) -> bool { c == '\'' || c == '"' || c == '`' || c == '[' }
+
 /// Where the bracket that opens at `from` closes, or the end.
 priv fn closes(text: str, from: u64) -> u64 {
     let deep = 0i64
     let i = from
     while i < text.len() {
         let c = text.byte(i)
-        if c == '\'' || c == '"' || c == '`' { i += 1; while i < text.len() && text.byte(i) != c { i += 1 } }
+        if opens_quote(c) { i = quote_end(text, i) }
         if i < text.len() { if text.byte(i) == '(' { deep += 1 }; if text.byte(i) == ')' { deep -= 1; if deep == 0 { return i } } }
         i += 1
     }
@@ -59,7 +69,7 @@ priv fn outside(text: str, word: str) -> Vec<u64> {
     while i < small.len() {
         let c = small.byte(i)
         if c == '(' { i = closes(text, i) + 1; continue }
-        if c == '\'' || c == '"' || c == '`' { i += 1; while i < small.len() && small.byte(i) != c { i += 1 }; i += 1; continue }
+        if opens_quote(c) { i = quote_end(text, i) + 1; continue }
         if i + word.len() <= small.len() {
             let same = true
             for k in 0..word.len() { if small.byte(i + k) != word.byte(k) { same = false; break } }
@@ -78,24 +88,56 @@ priv fn uncast(text: str) -> str {
     peeled(t[0..at[0]])
 }
 
+/// The parts between a sign, but not where it stands inside of brackets, texts or names.
+priv fn pieces(text: str, sign: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    for at in outside(text, sign) { out.push(text[from..at].clone()); from = at + sign.len() }
+    out.push(text[from..text.len()].clone())
+    out
+}
+
+priv fn in_name(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80 || c >= '0' && c <= '9' }
+
+/// Whether this is a name, with those of its table and schema or without. In quotes anything may be in it.
 priv fn is_plain(text: str) -> bool {
-    if text == "" { return false }
-    for i in 0..text.len() {
+    if text == "" || text.byte(0) >= '0' && text.byte(0) <= '9' { return false }
+    let i = 0u64
+    while i < text.len() {
         let c = text.byte(i)
-        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '.' || c == '"' || c == '`' || c >= 0x80 || (i > 0 && c >= '0' && c <= '9')) { return false }
+        if (c == '"' || c == '`' || c == '[') && (i == 0 || text.byte(i - 1) == '.' || text.byte(i - 1) == c) { i = quote_end(text, i); if i >= text.len() { return false } } else if !in_name(c) && c != '.' { return false }
+        i += 1
     }
     true
 }
 
+/// A name without its quotes.
+priv fn unquoted(text: str) -> str {
+    let n = text.len()
+    if n < 2 || text.byte(0) == '\'' || !opens_quote(text.byte(0)) { return text.clone() }
+    let last = text[n - 1..n].clone()
+    std.text.replace(text[1..n - 1].clone(), "$last$last", last)
+}
+
+/// The same name for every engine, in double quotes only where it would not be one without them.
+priv fn one_name(text: str) -> str {
+    let name = unquoted(text)
+    for i in 0..name.len() { if !in_name(name.byte(i)) { return "\"${std.text.replace(name, "\"", "\"\"")}\"" } }
+    name
+}
+
+/// A column from here the way the engine wants it.
+priv fn column_in(kind: bloodql.db.Kind, name: str) -> str { bloodql.complete.written(kind, unquoted(name)) }
+
 /// An expression without the name of the table in front of its columns.
 priv fn unowned(text: str, alias: str, table: str) -> str {
     let out = text.clone()
-    for name in [alias.clone(), table.clone()] {
+    for name in [alias.clone(), table.clone(), "\"$alias\"", "\"$table\"", "`$alias`", "`$table`"] {
         let owner = "$name."
         while (try std.text.find(out, owner)).ok() is .Some(at) {
             // A schema in front of the table goes with it.
             let from = at
-            if from > 0 && out.byte(from - 1) == '.' { from -= 1; while from > 0 && is_plain(out[from - 1..from]) && out.byte(from - 1) != '.' { from -= 1 } } else if from > 0 && is_plain(out[from - 1..from]) { break }
+            if from > 0 && out.byte(from - 1) == '.' { from -= 1; while from > 0 && (in_name(out.byte(from - 1)) || out.byte(from - 1) == '"' || out.byte(from - 1) == '`') { from -= 1 } } else if from > 0 && in_name(out.byte(from - 1)) { break }
             out = "${out[0..from]}${out[at + owner.len()..out.len()]}"
         }
     }
@@ -105,10 +147,10 @@ priv fn unowned(text: str, alias: str, table: str) -> str {
 /// The column of this table that a side names, without the name of the table.
 priv fn own_column(text: str, alias: str, table: str) -> str {
     if !is_plain(text) { return "" }
-    let parts = std.text.split(text, ".")
-    let name = bloodql.complete.bare(parts[parts.len() - 1])
+    let parts = pieces(text, ".")
+    let name = one_name(parts[parts.len() - 1])
     if parts.len() == 1 { let w = std.text.lower(name); return if w == "null" || w == "true" || w == "false" { "" } else { name } }
-    let owner = bloodql.complete.bare(parts[parts.len() - 2])
+    let owner = unquoted(parts[parts.len() - 2])
     if bloodql.complete.same(owner, alias) || bloodql.complete.same(owner, table) { name } else { "" }
 }
 
@@ -175,12 +217,12 @@ priv fn letters_of(text: str) -> str {
 
 /// The statement that makes an index, in the words of the engine.
 pub fn make_index(kind: bloodql.db.Kind, path: str, columns: [str]) -> str {
-    let parts = std.text.split(path, ".")
-    let name = letters_of(bloodql.complete.bare(parts[parts.len() - 1]))
+    let parts = pieces(path, ".")
+    let name = letters_of(unquoted(parts[parts.len() - 1]))
     let inside: Vec<str> = []
     for c in columns {
         name.push("_${letters_of(c)}")
-        inside.push(if is_plain(c) || kind == .SqlServer { bloodql.complete.written(kind, c) } else if kind == .Postgres || kind == .MySql { "($c)" } else { c.clone() })
+        inside.push(if is_plain(c) || kind == .SqlServer { column_in(kind, c) } else if kind == .Postgres || kind == .MySql { "($c)" } else { c.clone() })
     }
     if name.len() > 60 { name = name[0..60].clone() }
     "create index ${if kind == .Postgres { "concurrently " } else { "" }}$name on $path (${std.text.join(inside, ", ")})"
@@ -249,12 +291,11 @@ priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> 
 pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
     let out = s.clone()
     let about = s.about.clone()
-    let words = std.text.split(about, " ")
-    let first = words[0].clone()
+    let first = s.place()
     // Postgres says both, the table and the other name.
     if first == "" || kind == .Postgres { return out }
     for (alias, _schema, table) in bloodql.check.tables(kind, sql) {
-        if alias != "" && bloodql.complete.same(alias, first) { out.about = "$table${about[first.len()..about.len()]}" }
+        if alias != "" && bloodql.complete.same(alias, first) && std.text.starts_with(about, first) { out.about = "$table${about[first.len()..about.len()]}" }
     }
     out
 }
@@ -267,7 +308,7 @@ pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false) 
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
-    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p), .SqlServer => sqlserver_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
+    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p, sql), .SqlServer => sqlserver_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
     told_not_to(mut w, p)
     // The most first, and what weighs the same stays in order.
     let out: Vec<Finding> = []
@@ -317,9 +358,9 @@ priv fn wasted(mut w: Work, p: Plan, i: u64, on: Named, condition: str, used: st
     if columns.len() > 0 && !(columns.len() == before.len() && used != "") {
         w.out.push(Finding { step: i, title, why, help: "An index on ${listed(columns)} leads straight to them.", sql: make_index(w.kind, on.path, columns), part })
     } else if inside != "" && w.kind == .Postgres && is_plain(inside) {
-        w.out.push(Finding { step: i, title, why, help: "A trigram index finds text anywhere in a column.", sql: "create extension if not exists pg_trgm;\ncreate index concurrently ${letters_of(on.table)}_${letters_of(inside)}_words on ${on.path} using gin (${bloodql.complete.written(w.kind, inside)} gin_trgm_ops)", part })
+        w.out.push(Finding { step: i, title, why, help: "A trigram index finds text anywhere in a column.", sql: "create extension if not exists pg_trgm;\ncreate index concurrently ${letters_of(on.table)}_${letters_of(inside)}_words on ${on.path} using gin (${column_in(w.kind, inside)} gin_trgm_ops)", part })
     } else if inside != "" && w.kind == .MySql && is_plain(inside) {
-        w.out.push(Finding { step: i, title, why, help: "A full text index finds whole words. The statement then has to ask with match and against.", sql: "create fulltext index ${letters_of(on.table)}_${letters_of(inside)}_words on ${on.path} (${bloodql.complete.written(w.kind, inside)})", part })
+        w.out.push(Finding { step: i, title, why, help: "A full text index finds whole words. The statement then has to ask with match and against.", sql: "create fulltext index ${letters_of(on.table)}_${letters_of(inside)}_words on ${on.path} (${column_in(w.kind, inside)})", part })
     } else { w.out.push(Finding { step: i, title, why, part }) }
 }
 
@@ -338,8 +379,8 @@ priv fn sorted_for_few(mut w: Work, p: Plan, i: u64, keys: str, given: f64, want
     let same: Vec<Clause> = clauses(filter_of(p, from), on.alias, on.table)
     for c in same { if c.how == .Same && c.column != "" { columns.push(c.column.clone()) } }
     let ways: Vec<str> = []
-    for key in std.text.split(keys, ",") {
-        let words = std.text.split(std.text.trim(key), " ")
+    for key in pieces(keys, ",") {
+        let words = pieces(std.text.trim(key), " ")
         let name = own_column(words[0], on.alias, on.table)
         if name == "" { return }
         if !has_text(columns, name) { columns.push(name.clone()); ways.push(if words.len() > 1 && std.text.lower(words[1]) == "desc" { "desc" } else { "asc" }) }
@@ -351,20 +392,14 @@ priv fn sorted_for_few(mut w: Work, p: Plan, i: u64, keys: str, given: f64, want
     let sql = make_index(w.kind, on.path, columns)
     if mixed {
         let inside: Vec<str> = []
-        for m in 0..columns.len() { let first = columns.len() - ways.len(); inside.push("${bloodql.complete.written(w.kind, columns[m])}${if m >= first && ways[m - first] == "desc" { " desc" } else { "" }}") }
+        for m in 0..columns.len() { let first = columns.len() - ways.len(); inside.push("${column_in(w.kind, columns[m])}${if m >= first && ways[m - first] == "desc" { " desc" } else { "" }}") }
         if (try std.text.find(sql, " (")).ok() is .Some(at) { sql = "${sql[0..at]} (${std.text.join(inside, ", ")})" }
     }
     w.out.push(Finding { step: i, title: "Sorts ${rows_text(given)} to give the first ${many(wanted)}", why: "The order is not known before every row is read.", help: "An index on ${listed(columns)} has them in this order already, so reading stops after the first ones.", sql, part })
 }
 
 /// The name a table goes by in a step.
-priv fn alias_of(s: Step) -> str {
-    let text = s.about.clone()
-    if (try std.text.find(text, " using ")).ok() is .Some(at) { text = text[0..at].clone() }
-    if (try std.text.find(text, ", ")).ok() is .Some(at) { text = text[0..at].clone() }
-    let parts = std.text.split(std.text.trim(text), " ")
-    parts[parts.len() - 1].clone()
-}
+priv fn alias_of(s: Step) -> str { if s.alias != "" { s.alias.clone() } else { s.place() } }
 
 /// The condition a step checks, which MySQL keeps in a step above.
 priv fn filter_of(p: Plan, i: u64) -> str {
@@ -399,7 +434,7 @@ priv fn misjudged(mut w: Work, p: Plan) {
     for c in clauses(filter_of(p, i), on.alias, on.table) { if c.how == .Same && c.column != "" && !has_text(same, c.column) { same.push(c.column.clone()) } }
     let together = w.kind == .Postgres && same.len() > 1
     let sql = match w.kind { .Postgres => "analyze ${on.path}", .MySql => "analyze table ${on.path}", .SqlServer => "update statistics ${on.path}", _ => "" }
-    if together { let quoted: Vec<str> = []; for c in same { quoted.push(bloodql.complete.written(w.kind, c)) }; let name = letters_of(on.table); for c in same { name.push("_${letters_of(c)}") }; let at = std.text.split(on.path, "."); if at.len() > 1 { name = "${at[0]}.$name" }
+    if together { let quoted: Vec<str> = []; for c in same { quoted.push(column_in(w.kind, c)) }; let name = letters_of(on.table); for c in same { name.push("_${letters_of(c)}") }; let at = pieces(on.path, "."); if at.len() > 1 { name = "${at[0]}.$name" }
         // With the usual number of values it only knows the most common ones, and guesses the others like before.
         sql = "create statistics ${name}_together on ${std.text.join(quoted, ", ")} from ${on.path};\nalter statistics ${name}_together set statistics 1000;\n$sql" }
     w.out.push(Finding { step: i, title: "Expected ${rows_text(s.guess ?? 0.0)} from ${on.table} and got ${many(s.rows ?? 0.0)}", why: "The database chose how to run this for another number of rows, so a different plan may be faster.", help: if together { "It takes ${listed(same)} for unrelated. Statistics on them together correct that." } else { "Fresh statistics help it choose." }, sql, part: std.f64.min(part_of(p, i), 0.3) })
@@ -419,7 +454,7 @@ priv fn read_for_few(mut w: Work, p: Plan, i: u64, condition: str) {
         let .Some(on) = named_as(w.tables, alias_of(s)) else { continue }
         let column = ""
         let bare = unwrapped(condition)
-        for half in std.text.split(bare, " = ") { let parts = std.text.split(half, "."); if parts.len() == 2 { if bloodql.complete.same(parts[0], on.alias) || bloodql.complete.same(parts[0], on.table) { column = parts[1].clone() } } }
+        for half in pieces(bare, " = ") { if pieces(half, ".").len() == 2 { let name = own_column(half, on.alias, on.table); if name != "" { column = name } } }
         if column == "" || !is_plain(column) { continue }
         let title = "Reads all ${rows_text(many_rows)} of ${on.table} for ${many(few)} matches"
         let part = p.steps[at].share + if at == one { 0.0 } else { p.steps[one].share }
@@ -539,7 +574,7 @@ priv fn blocks_for(mut w: Work, i: u64, on: Named, condition: str, chosen: f64, 
     if columns.len() == 0 { if kept is .Some(_) { w.out.push(Finding { step: i, title, why: "The order of the table does not help with this condition, so every block is looked at.", part }) }; return }
     let name = letters_of(on.table)
     let order: Vec<str> = []
-    for c in columns { name.push("_${letters_of(c)}"); order.push(if is_plain(c) { bloodql.complete.written(.ClickHouse, c) } else { c.clone() }) }
+    for c in columns { name.push("_${letters_of(c)}"); order.push(if is_plain(c) { column_in(.ClickHouse, c) } else { c.clone() }) }
     w.out.push(Finding { step: i, title, why: "The table is sorted by something else, so rows with this ${listed(columns)} are spread over all of it.", help: "A projection keeps a second copy sorted by ${listed(columns)}, and ClickHouse takes it by itself. It needs about as much space again.", sql: "alter table ${on.path} add projection $name (select * order by ${std.text.join(order, ", ")});\nalter table ${on.path} materialize projection $name", part })
 }
 
@@ -561,13 +596,15 @@ priv fn expected_blocks(mut w: Work, p: Plan, sql: str) {
     }
 }
 
-priv fn clickhouse_findings(mut w: Work, p: Plan) {
+priv fn clickhouse_findings(mut w: Work, p: Plan, sql: str) {
     for i in 0..p.steps.len() {
         let s: view Step = p.steps[i]
         let part = part_of(p, i)
         if std.text.starts_with(s.name, "ReadFrom") {
-            let parts = std.text.split(alias_of(s), ".")
-            let .Some(on) = named_as(w.tables, parts[parts.len() - 1]) else { continue }
+            // The database stands before it, and the name of the table may have dots of its own.
+            let table = alias_of(s)
+            if (try std.text.find(table, ".")).ok() is .Some(at) { table = table[at + 1..table.len()].clone() }
+            let .Some(on) = named_as(w.tables, table) else { continue }
             // The condition is in the reading itself, or in the step above.
             let condition = note(s, "prewhere filter column")
             let kept = s.rows ?? 0.0
@@ -575,6 +612,8 @@ priv fn clickhouse_findings(mut w: Work, p: Plan) {
             if up is .Some(k) { let more = note(p.steps[k], "filter column"); if more != "" { condition = if condition == "" { more } else { "$condition AND $more" }; kept = p.steps[k].rows ?? kept } }
             let blocks = std.text.split(note(s, "granules"), "/")
             if condition == "" || blocks.len() < 2 { continue }
+            // The plan leaves the quotes out, so names with spaces are only found in the statement.
+            if w.tables.len() == 1 && index_for(clauses(condition, on.alias, on.table)).len() == 0 { let own = bloodql.check.condition(.ClickHouse, sql); if own != "" { condition = own } }
             let chosen = (try std.num.parse_f64(blocks[0])).ok() ?? 0.0
             let there = (try std.num.parse_f64(blocks[1])).ok() ?? 0.0
             blocks_for(mut w, i, on, condition, chosen, there, .Some(kept), std.f64.max(part, 0.3))
@@ -598,14 +637,14 @@ priv fn sqlite_findings(mut w: Work, p: Plan, sql: str) {
     for i in 0..p.steps.len() {
         let s: view Step = p.steps[i]
         if s.name != "Scan" { continue }
-        let first = std.text.split(s.about, " ")[0].clone()
+        let first = s.place()
         let .Some(t) = named_as(w.tables, first) else { continue }
         let columns = index_for(clauses(bloodql.check.condition(.Sqlite, sql), t.alias, if w.tables.len() == 1 { t.table } else { t.alias }))
         // In a statement with several tables only names with their table are sure.
         if columns.len() == 0 { continue }
         if w.convex {
             // An index there is on fields as they are, and one in use only for the order says so.
-            let plain = std.text.split(s.about, " ").len() == 1
+            let plain = s.about == first
             for one in columns { if !is_plain(one) { plain = false } }
             if !plain { continue }
             w.out.push(Finding { step: i, title: "Reads every document of ${t.table}", why: "No index leads to the ones that the condition asks for.", help: "This behind ${t.table} in convex/schema.ts leads straight to them.", sql: schema_index(columns), part: 0.5 })
@@ -622,9 +661,14 @@ priv fn expected_findings(mut w: Work, p: Plan) {
         let scan = std.text.contains(s.name, "Seq Scan") || s.name == "Table scan"
         if !scan || (s.cost ?? 0.0) < 100.0 || s.share < 0.2 { continue }
         let .Some(t) = named_as(w.tables, alias_of(s)) else { continue }
-        let columns = index_for(clauses(filter_of(p, i), t.alias, t.table))
-        if columns.len() == 0 { continue }
         let kept = if s.name == "Table scan" { if parent_of(p, i) is .Some(k) { p.steps[k].guess ?? 0.0 } else { 0.0 } } else { s.guess ?? 0.0 }
-        w.out.push(Finding { step: i, title: if kept < 1.0 || kept > (s.guess ?? 0.0) * 0.9 && s.name == "Table scan" { "Would read all of ${t.table}" } else { "Would read all of ${t.table} to keep about ${rows_text(kept)}" }, why: "This is what the database expects. Measuring shows what really happens.", help: "An index on ${listed(columns)} may lead straight to them.", sql: make_index(w.kind, t.path, columns), part: s.share })
+        would_read(mut w, i, t, filter_of(p, i), if kept > (s.guess ?? 0.0) * 0.9 && s.name == "Table scan" { 0.0 } else { kept }, s.share)
     }
+}
+
+/// A table that would be read from start to end, when an index may help. `kept` is 0 when nobody can say.
+priv fn would_read(mut w: Work, i: u64, on: Named, condition: str, kept: f64, part: f64) {
+    let columns = index_for(clauses(condition, on.alias, on.table))
+    if columns.len() == 0 { return }
+    w.out.push(Finding { step: i, title: if kept < 1.0 { "Would read all of ${on.table}" } else { "Would read all of ${on.table} to keep about ${rows_text(kept)}" }, why: "This is what the database expects. Measuring shows what really happens.", help: "An index on ${listed(columns)} may lead straight to them.", sql: make_index(w.kind, on.path, columns), part })
 }

@@ -63,7 +63,7 @@ typedef struct Loader {
 // How a value goes to `put`.
 enum { LOAD_NULL, LOAD_TEXT, LOAD_BYTES, LOAD_NUMBER, LOAD_LIST };
 
-typedef struct { uint64_t line; uint32_t order; const char *column; char *value, *problem; } Bad;
+typedef struct { uint64_t line; uint32_t order; const char *column; char *value, *problem, *key; } Bad;
 
 struct Load {
     const Loader *way;
@@ -91,8 +91,19 @@ struct Load {
     size_t *starts;
     uint64_t *lines;
     uint8_t *gone;
+    // Which value of a row somebody finds it by, or -1, and that value of every row that is held.
+    int64_t tells;
+    Buf keys;
+    size_t *key_at;
     uint32_t held, room;
     uint32_t from, many, done, window, sent;
+    // So many of the next rows are known to hold one that does not fit, and so many went in since the last such row.
+    uint32_t suspect, since;
+    // So many before it are thought to be good and go first, and the one after them goes alone when it is only a guess.
+    uint32_t sure;
+    bool alone;
+    // Which of the rows that were sent it may have been by the words of the server, or -1.
+    int64_t guess;
     int64_t fault;
     bool fatal, made, refused;
     // A row was refused because its key is there already.

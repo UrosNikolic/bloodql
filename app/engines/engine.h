@@ -238,7 +238,9 @@ void result_piece(Session *s, Request *q, Result *r, uint32_t i);
 void result_more(Session *s, Request *q, Result *r, uint32_t i);
 
 // Why a statement may not run where only reading is allowed, or NULL. In `reading.c`.
-const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double);
+const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double, bool agent);
+// The same for the settings of SQLite. A person may set what ends with the session, and an agent nothing.
+const char *pragma_refuses(const char *sql, bool agent);
 // Whether a statement opens, ends or marks a transaction itself. In `reading.c`.
 bool controls(const char *sql, char engine);
 // The answer when a connection went away with a transaction that was not committed.

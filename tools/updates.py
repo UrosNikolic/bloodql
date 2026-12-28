@@ -440,6 +440,63 @@ def early_one(c, check):
     check("RENEW-23", "It closes like always", c.quit(run))
 
 
+class Shelf(dict):
+    """Stands in for the bucket."""
+
+    def put(self, name, path):
+        with open(path, "rb") as f:
+            self[name] = f.read()
+
+
+def brought_back(base):
+    """An older version comes back only when its list and files are still the ones that were signed."""
+    shelf, argv = Shelf(), sys.argv
+    old, new = f"{base.folder}/old", f"{base.folder}/newer"
+    for folder in (old, new):
+        os.makedirs(folder)
+        for name in {**release.FILES, **release.PACKAGES}:
+            with open(f"{folder}/{name}", "w") as f:
+                f.write(f"{folder} {name}")
+    kept = {name: getattr(release, name) for name in ("Bucket", "version_here", "notes_of", "built")}
+    release.Bucket = lambda local: shelf
+    release.notes_of = lambda version: ["Something"]
+    release.built = lambda version, folder: old
+
+    def ran(*words):
+        sys.argv = ["release", *words, "--local", "x", "--key", base.key]
+        try:
+            release.main()
+            return ""
+        except SystemExit as why:
+            return str(why)
+
+    try:
+        for version, folder in (("1.1.0", old), ("1.2.0", new)):
+            release.version_here = lambda version=version: (version, "")
+            ran("publish", "--files", folder)
+        good = dict(shelf)
+        said = ran("back", "1.1.0")
+        now = release.believed(shelf["stable.signed"], base.key)
+        check("RENEW-26", "an older version comes back", not said and now["version"] == "1.1.0" and now["replaces"] == ["1.2.0"], said)
+        swapped = good["1.1.0/list.json"].replace(b'"size": ', b'"size": 9')
+        for title, name, data in (("a changed list is not signed again", "1.1.0/list.signed", good["1.1.0/list.signed"].replace(b'"size":', b'"size":9')),
+                                  ("the list of another version is not taken", "1.1.0/list.signed", good["1.2.0/list.signed"]),
+                                  ("a newest list that nobody signed is not taken", "stable.signed", b"00\n{}")):
+            shelf.clear()
+            shelf.update({**good, name: data})
+            check("RENEW-26", title, "Nothing was changed" in ran("back", "1.1.0") and shelf["preview.signed"] == good["preview.signed"])
+        # Versions from before had no signed list of their own.
+        for title, data, fine in (("an old version with the files of GitHub comes back", good["1.1.0/list.json"], True), ("one with other files does not", swapped, False)):
+            shelf.clear()
+            shelf.update({**good, "1.1.0/list.json": data})
+            del shelf["1.1.0/list.signed"]
+            check("RENEW-26", title, (ran("back", "1.1.0") == "") == fine)
+    finally:
+        sys.argv = argv
+        for name, one in kept.items():
+            setattr(release, name, one)
+
+
 def main():
     names = sys.argv[1:]
     cases = [goes_well, left_alone, cut_off, wrong_key, changed_list, changed_file, short_file, does_not_run, older, called_back, off, counted, only_told, own_files, locked_folder, from_source, package_file, managed, server_away, two_windows, early_one]
@@ -472,6 +529,8 @@ def main():
             finally:
                 c.close()
 
+        if not names or "brought_back" in names:
+            brought_back(base)
         with concurrent.futures.ThreadPoolExecutor(6) as pool:
             list(pool.map(one, [k for k in range(len(cases)) if not names or cases[k].__name__ in names]))
     return 1 if failed else 0

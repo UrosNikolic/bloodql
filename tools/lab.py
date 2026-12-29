@@ -265,6 +265,12 @@ def use_certificate(name, which):
         return
     if is_sqlserver(name):
         # It reads the certificate only when it starts.
+        if running(name):
+            # What big tests wrote is put in its place first. Otherwise every start does it all again, which took twenty seconds.
+            try:
+                sqlserver(name, "-Q", "exec sp_msforeachdb 'if ''?'' <> ''tempdb'' and databasepropertyex(''?'', ''status'') = ''online'' begin use [?]; checkpoint end'", database="master")
+            except (Refused, subprocess.CalledProcessError):
+                pass  # The one with strict encryption lets nobody in while its certificate is a bad one.
         for kind in ("crt", "key"):
             with tempfile.NamedTemporaryFile("w") as copy:
                 with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:

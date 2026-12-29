@@ -228,7 +228,8 @@ def letters_at_every_size():
     if made.returncode:
         return [("SIZE-02", name, False, made.stderr[-600:])]
     ran = run(program, "assets/fonts")
-    return [("SIZE-02", name, ran.returncode == 0, ran.stdout + ran.stderr)]
+    return [("SIZE-02", name, ran.returncode in (0, 4), ran.stdout + ran.stderr),
+            ("TEXT-07", "A backtick stands beside its letter, and a real accent on it", ran.returncode in (0, 1), ran.stdout + ran.stderr)]
 
 
 def lines_both_ways():

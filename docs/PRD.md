@@ -82,7 +82,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 
 | ID | Requirement | Done when |
 | --- | --- | --- |
-| C1 | Connect to PostgreSQL 14 and later, MySQL 8.0 and later, SQL Server 2019 and later, SQLite 3 files, ClickHouse 24.8 and later, Cloudflare D1, Convex in its cloud or on a server of your own, and Trino 484. | The regression run passes against every supported major version. |
+| C1 | Connect to PostgreSQL 9.4 and later, MySQL 8.0 and later, SQL Server 2019 and later, SQLite 3 files, ClickHouse 24.8 and later, Cloudflare D1, Convex in its cloud or on a server of your own, and Trino 484. | The regression run passes against every supported major version. |
 | C1a | Connect to Cloudflare D1 with an account, a database and an API token. | The CF scenarios pass, and `tools/d1.py` finds no difference between the pretend server and the real one. |
 | C1b | Connect to SQL Server 2019 and later with a login, a Windows account, a Kerberos ticket or a Microsoft Entra token. | The MSSQL scenarios pass on 2019, 2022 and 2025, and on one that only takes strict encryption. |
 | C2 | Paste a link or a file path. The app reads engine, host, port, database, user and options from it. | `postgres://`, `mysql://`, `clickhouse://`, `sqlite:` and plain paths all work, and a bad link says which part is wrong. |

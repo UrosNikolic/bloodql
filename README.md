@@ -187,6 +187,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **Hands on the keyboard** the whole way, diagram included, and a screen reader on Linux can read all of it
 - **Encrypted columns** read through any SQL function, with the key in your keyring
 - **SSH and jump hosts** from the OpenSSH settings you already have, or typed into the connection
+- **PostgreSQL 9.4 to 19**, so the server from 2014 opens like the one you set up this morning
 - **[SQL Server](docs/SETUP.md#sql-server)** with no driver to install. Sign in with a login, a Windows account, Kerberos or Microsoft Entra, see which index a slow query wants, and pull in a million rows in about two seconds
 - **[Convex](docs/SETUP.md#convex)** with real SQL and joins on your documents. Rows change live while your app writes, `ctx.db` queries and your own functions run right in the editor, and logs, cron jobs, files, variables and backups are all in the same window
 - **[Trino](docs/SETUP.md#trino)** with every catalog in one window. Join a lake with PostgreSQL in one query, edit Iceberg rows in the grid, tidy up small files with a press, and sign in through your company's own page

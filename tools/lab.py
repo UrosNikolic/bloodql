@@ -382,6 +382,26 @@ def wait_until_ready(name):
     raise Refused(f"{name} did not start. See docker logs {full}")
 
 
+# The PostgreSQL that other tools try things on. BLOODQL_LAB_PG=pg94 runs any of them on another one.
+PG = os.environ.get("BLOODQL_LAB_PG", "pg19")
+PG_PORT = (56500 if PG in ("pg94", "pg95", "pg96", "pg10", "pg11", "pg12", "pg13") else 56400) + int(PG[3:] if PG in ("pg94", "pg95", "pg96") else PG[2:])
+
+
+def words(sql, name=PG):
+    """SQL written for a new PostgreSQL, in the words an older one knows."""
+    version = 9 if name in ("pg94", "pg95", "pg96") else int(name[2:])
+    if version < 10:
+        sql = re.sub(r"bigint generated (always|by default) as identity", "bigserial", sql)
+    if name == "pg94":
+        sql = re.sub(r"jsonb_build_object(\([^()]*\))", r"json_build_object\1::jsonb", sql)
+    if version < 12:
+        sql = re.sub(r"(bigint|numeric) generated always as \(\w+ \* 2\) stored", r"\1 default 0", sql)
+    if version < 13:
+        # Nobody can be in a database that goes, and the server only sends them away itself since 13.
+        sql = re.sub(r"(drop database (?:if exists )?\"?(\w+)\"?) with \(force\)", r"select pg_terminate_backend(pid) from pg_stat_activity where datname = '\2';\n\1", sql)
+    return sql
+
+
 def script_for(name, file):
     """A script for Postgres without the lines that end in `-- since 12` or `-- before 12` and are for another server."""
     server = int(psql(name, "-qAtc", "show server_version_num").stdout)

@@ -79,7 +79,7 @@ def settle(home):
         f.write(f"#!/bin/sh\nprintf %s {lab.PASSWORD}\n")
     os.chmod(f"{home}/bin/secret-tool", 0o755)
     with open(f"{home}/config/connections.toml", "w") as f:
-        for kind, port, user in (("postgres", 56419, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
+        for kind, port, user in (("postgres", lab.PG_PORT, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
             f.write(f'[[connection]]\nid = "{kind}"\nname = "{kind}"\nengine = "{kind}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{"default" if kind == "clickhouse" else "shop"}"\nuser = "{user}"\nencryption = "off"\n')
         f.write(f'[[connection]]\nid = "sqlite"\nname = "sqlite"\nengine = "sqlite"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nfile = "{home}/lab.db"\n')
         f.write(f'[[connection]]\nid = "sqlserver"\nname = "sqlserver"\nengine = "sqlserver"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\n{files.SQLSERVER}')
@@ -344,7 +344,9 @@ def main():
                     f.write("n,twice,Town\n1,9,Bor\n2,9,Ruma\n")
                 good, said = agent.tool("import_file", connection=kind, file=f"{home}/some.csv", table=f"{T}_new", columns="n = n\nTown = city", reason="A test")
                 got = agent.tool("run_query", connection=kind, sql=f"select n, twice, city from {T}_new order by n")[1].replace('"', "")
-                if not good or "[[1,2,Bor],[2,4,Ruma]]" not in got:
+                # Before version 12 nothing works itself out there.
+                want = "[[1,0,Bor],[2,0,Ruma]]" if kind == "postgres" and "default 0" in lab.words("bigint generated always as (n * 2) stored") else "[[1,2,Bor],[2,4,Ruma]]"
+                if not good or want not in got:
                     wrong[f"{kind} worked out"] = (said, got)
                 clean(kind)
             n += len(only)

@@ -20,14 +20,17 @@ OWNER = "backing_owner"
 
 def newest():
     """The newest PostgreSQL of the lab that the pg_dump of this computer can read."""
+    if lab.PG != "pg19":
+        return lab.PG
     have = int(re.search(r"(\d+)", subprocess.run(["pg_dump", "--version"], capture_output=True, text=True).stdout).group(1))
-    return max(n for n in (14, 15, 16, 17, 18, 19) if n <= have)
+    return f"pg{max(n for n in (14, 15, 16, 17, 18, 19) if n <= have)}"
 
 
 def sql(name, text, database=""):
     """Sends SQL to a server of the lab through its own client."""
     if name.startswith("pg"):
         ask = ["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database or "postgres"]
+        text = lab.words(text, name)
     elif name.startswith("my"):
         ask = ["mysql", "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", *([database] if database else [])]
     else:
@@ -103,7 +106,7 @@ def settle(home, pg):
     # Few computers have the MySQL client, so its program comes out of the lab's own server.
     subprocess.run(["docker", "cp", "-q", f"{lab.ours('my9')}:/usr/bin/mysqldump", tools], check=True, capture_output=True)
     with open(f"{home}/config/connections.toml", "w") as f:
-        for name, engine, port, user, base in (("pg", "postgres", 56400 + int(pg[2:]), "postgres", D), ("pg19", "postgres", 56419, "postgres", "shop"), ("my", "mysql", 56490, "root", D), ("ch", "clickhouse", 56426, "default", D)):
+        for name, engine, port, user, base in (("pg", "postgres", 56400 + int(pg[2:]) if lab.PG == "pg19" else lab.PG_PORT, "postgres", D), ("pg19", "postgres", 56419, "postgres", "shop"), ("my", "mysql", 56490, "root", D), ("ch", "clickhouse", 56426, "default", D)):
             f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "{engine}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{base}"\nuser = "{user}"\nencryption = "off"\n')
         for name, changes in (("lite", "ask"), ("shut", "never")):
             f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "sqlite"\nlabel = "local"\nchanges = "{changes}"\nagents = "ask"\nfile = "{home}/lab.db"\n')
@@ -113,7 +116,7 @@ def settle(home, pg):
 
 
 def main():
-    pg = f"pg{newest()}"
+    pg = newest()
     with tempfile.TemporaryDirectory(prefix="bloodql-") as home:
         env = settle(home, pg)
         person = arriving.Person(f"{home}/config")
@@ -232,7 +235,7 @@ def refusals(pg, ask, saved, check, person, home):
     plain = glob.glob(f"{home}/**/Of sql*.sql", recursive=True)[0]
     before = left(pg, "pg")
     old, why = ask("back_up", "pg19")
-    fits = int(pg[2:]) >= 19 or (not old and "older than the server" in why)
+    fits = pg == "pg19" or (not old and "older than the server" in why)
     wrong = [ask("restore_backup", "lite", backup=archive), ask("restore_backup", "shut", backup=archive), ask("restore_backup", "pg", backup="/none.dump"), ask("back_up", "pg", what="half"), ask("back_up", "my", database="none"), ask("back_up", "lite", what="structure")]
     words = ("PostgreSQL", "never change", "no file", "one of everything", "no database called none", "cannot save that alone")
     quiet = len(person.seen) == asked

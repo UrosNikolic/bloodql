@@ -42,10 +42,11 @@ def server(name, sql):
             raise RuntimeError(f"{name}: {(done.stdout + done.stderr)[-600:]}")
         return done.stdout
     asks = {
-        "postgres": ["pg19", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "shop"],
+        "postgres": [lab.PG, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "shop"],
         "mysql": ["my9", "mysql", "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", "shop"],
         "clickhouse": ["ch26", "clickhouse", "client", "--password", lab.PASSWORD, "--multiquery"],
     }[name]
+    sql = lab.words(sql) if name == "postgres" else sql
     done = subprocess.run(["docker", "exec", "-i", lab.ours(asks[0]), *asks[1:]], input=sql, capture_output=True, text=True)
     errors = "\n".join(line for line in done.stderr.splitlines() if "Using a password" not in line)
     if done.returncode != 0:
@@ -133,7 +134,7 @@ def main():
             f.write(f"#!/bin/sh\nprintf %s {lab.PASSWORD}\n")
         os.chmod(f"{home}/bin/secret-tool", 0o755)
         with open(f"{home}/config/connections.toml", "w") as f:
-            for kind, port, user in (("postgres", 56419, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
+            for kind, port, user in (("postgres", lab.PG_PORT, "postgres"), ("mysql", 56490, "root"), ("clickhouse", 56426, "default")):
                 f.write(f'[[connection]]\nid = "{kind}"\nname = "{kind}"\nengine = "{kind}"\nlabel = "local"\nchanges = "allow"\nagents = "read"\nhost = "127.0.0.1"\nport = "{port}"\ndatabase = "{"default" if kind == "clickhouse" else "shop"}"\nuser = "{user}"\nencryption = "off"\n')
             f.write(f'[[connection]]\nid = "sqlite"\nname = "sqlite"\nengine = "sqlite"\nlabel = "local"\nchanges = "allow"\nagents = "read"\nfile = "{home}/lab.db"\n')
             f.write(f'[[connection]]\nid = "sqlserver"\nname = "sqlserver"\nengine = "sqlserver"\nlabel = "local"\nchanges = "allow"\nagents = "read"\n{SQLSERVER}')

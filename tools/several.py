@@ -108,10 +108,11 @@ alter table hard.hens add foreign key (best) references hard.eggs(id);
 def server(kind, sql, database):
     """Like the one in files.py, in a database of its own."""
     asks = {
-        "postgres": ["pg19", "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database],
+        "postgres": [lab.PG, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database],
         "mysql": ["my9", "mysql", "-N", "-uroot", f"-p{lab.PASSWORD}", "--default-character-set=utf8mb4", *([database] if database else [])],
         "clickhouse": ["ch26", "clickhouse", "client", "--password", lab.PASSWORD, "--multiquery", *(["-d", database] if database else [])],
     }[kind]
+    sql = lab.words(sql) if kind == "postgres" else sql
     done = subprocess.run(["docker", "exec", "-i", lab.ours(asks[0]), *asks[1:]], input=sql, capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"{kind}: {done.stderr[-600:]}")
@@ -155,7 +156,7 @@ def main():
         with open(f"{home}/config/connections.toml", "w") as f:
             for name in names:
                 kind = name.split()[0]
-                port, user = {"postgres": (56419, "postgres"), "mysql": (56490, "root"), "clickhouse": (56426, "default"), "sqlite": (0, "")}[kind]
+                port, user = {"postgres": (lab.PG_PORT, "postgres"), "mysql": (56490, "root"), "clickhouse": (56426, "default"), "sqlite": (0, "")}[kind]
                 f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "{kind}"\nlabel = "local"\nchanges = "ask"\nagents = "ask"\n')
                 f.write(f'file = "{home}/{place(name)}.db"\n\n' if kind == "sqlite" else f'host = "127.0.0.1"\nport = "{port}"\ndatabase = "{place(name)}"\nuser = "{user}"\nencryption = "off"\n\n')
 
@@ -204,6 +205,13 @@ def main():
             if a == b and a in ("postgres", "mysql"):
                 tell(target, "insert into customers (email) values ('new@x.io')")
                 tell(target, "delete from customers where id = 5")
+            if title == "postgres to postgres":
+                # A serial column goes on counting and still owns its counter, and one that nobody owns stands where it stood.
+                tell(target, "insert into staff (name) values ('new')")
+                after = [tell(target, "select max(id) from staff"), tell(target, "select nextval('tickets')"), tell(target, "select pg_get_serial_sequence('staff', 'id')")]
+                tell(target, "delete from staff where id = 31")
+                if after != ["31", str(int(tell(source, "select last_value from tickets")) + 1), "public.staff_id_seq"]:
+                    wrong[f"{title} counters"] = after
                 if tell(source, "select count(*) from orders where customer = 5") == "0" or tell(target, "select count(*) from orders where customer = 5") != "0":
                     wrong[f"{title} cascade"] = "not"
             return wrong
@@ -235,6 +243,9 @@ def main():
             if good or server("mysql", "show tables", place("mysql to1")) != "":
                 wrong["no"] = said
             files.check("MOVE-04", "Tables that are there are filled the way somebody says, and nothing happens without a yes", not wrong, wrong)
+            if lab.PG in ("pg94", "pg95", "pg96", "pg10"):
+                # A table in parts has no key of its own there, or there is no such table at all.
+                return 1 if files.failed else 0
             # Tables in parts, and two that point at each other, from a schema into another one of a different name.
             person.says, wrong = True, {}
             tell("postgres to2", HARD)

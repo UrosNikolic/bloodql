@@ -719,21 +719,30 @@ priv fn sequence_head(script: str) -> str {
     if to > from { script[from..to].clone() } else { "" }
 }
 
-/// Whether a sequence only counts for a numbered column, and comes and goes with it.
-priv fn counter(t: Thing, side: Side) -> bool {
-    if t.object.kind != "sequence" { return false }
+/// The table and the column a sequence counts for, when it goes with them.
+priv fn counted_by(t: Thing, side: Side) -> Option<(u64, bloodql.catalog.Fact)> {
+    if t.object.kind != "sequence" { return .None }
     let user = ""
     for f in t.facts { if f.name == "Used by" { user = bare(f.value, side.schema) } }
-    if user == "" { return false }
-    for other in side.things {
+    if user == "" { return .None }
+    for i in 0..side.things.len() {
+        let other: view Thing = side.things[i]
         if !like_table(other.object) { continue }
         // Cheap to rule out, because there can be thousands of both.
         if !std.text.starts_with(user, if user.byte(0) == '"' { "\"" } else { other.object.name.clone() }) { continue }
-        for f in columns(other) {
-            if std.text.contains(f.detail, "numbered") && (user == "${other.object.name}.${f.name}" || user == "${bloodql.catalog.quoted(other.object.name)}.${bloodql.catalog.quoted(f.name)}") { return true }
-        }
+        for f in columns(other) { if user == "${other.object.name}.${f.name}" || user == "${bloodql.catalog.quoted(other.object.name)}.${f.name}" { return .Some((i, f.clone())) } }
     }
-    false
+    .None
+}
+
+/// Whether a sequence only counts for a numbered column, and comes and goes with it.
+priv fn counter(t: Thing, side: Side) -> bool { if counted_by(t, side) is .Some((_, f)) { std.text.contains(f.detail, "numbered") } else { false } }
+
+/// Gives a sequence back to the serial column it counts for, and names the table.
+priv fn given_back(t: Thing, side: Side, to: str) -> Option<(str, str)> {
+    let .Some((i, f)) = counted_by(t, side) else { return .None }
+    let table = side.things[i].object.name.clone()
+    .Some((table.clone(), "alter sequence ${path(.Postgres, to, t.object.name)} owned by ${path(.Postgres, to, table)}.${bloodql.catalog.quoted(f.name)}"))
 }
 
 /// Whether a view only gained columns at its end, which is all that Postgres takes without making it again.
@@ -896,6 +905,8 @@ pub struct Afresh {
     pub links: Vec<(str, str)> = []
     pub last: Vec<(str, str)> = []
     pub views: Vec<(str, str)> = []
+    /// What gives a sequence back to its serial column. Only then does the table know its counter.
+    pub owned: Vec<(str, str)> = []
 }
 
 /// `tables` says which tables come along. The rest only comes when one of them needs it, or with `all`.
@@ -918,7 +929,10 @@ pub fn afresh(kind: bloodql.db.Kind, model: Side, to: str, tables: [str], all: b
             base.push(Made { name: name.clone(), uses: script.clone(), text: unlinked(kind, script) })
             for p in parts(kind, script) { if is_link(p.text) && kind != .Sqlite && t.object.kind != "partition" { out.links.push((name.clone(), "alter table $table add ${p.text}")) } }
             for one in tail(kind, script) { out.last.push((name.clone(), one.clone())) }
-        } else if after_tables(kind, t.object, model) { if all { views.push(as_is(name, script)) } } else { kinds.push(as_is(name, script)) }
+        } else if after_tables(kind, t.object, model) { if all { views.push(as_is(name, script)) } } else {
+            kinds.push(as_is(name, script))
+            if kind == .Postgres { if given_back(t, model, to) is .Some((table, sql)) { if std.Vec.contains(tables.to_vec(), table) { out.owned.push((table.clone(), sql.clone())) } } }
+        }
     }
     // A type may need another one, so this goes on until nothing new is needed.
     let needed: Vec<bool> = []
@@ -982,7 +996,10 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side, server: u64 = 0) 
                 for one in tail(kind, script) {
                     if kind == .SqlServer { steps.indexes.push(one.clone()) } else { steps.last.push(one.clone()) }
                 }
-            } else if after_tables(kind, t.object, model) { steps.views.push(as_is(t.object.name, script)) } else { steps.kinds.push(script) }
+            } else if after_tables(kind, t.object, model) { steps.views.push(as_is(t.object.name, script)) } else {
+                steps.kinds.push(script)
+                if kind == .Postgres { if given_back(t, model, to) is .Some((_, sql)) { steps.last.push(sql.clone()) } }
+            }
             out.list.push(Difference { state: .Added, kind: t.object.kind.clone(), name: called(t.object) })
             continue
         }

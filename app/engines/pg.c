@@ -576,7 +576,7 @@ static void pg_put_words(const Load *l, Buf *out) {
     }
     free(set.data);
     load_names(l, out, ", put AS (INSERT INTO ");
-    buf_say(out, " OVERRIDING SYSTEM VALUE SELECT ");
+    buf_say(out, PQserverVersion(l->s->conn) < 100000 ? " SELECT " : " OVERRIDING SYSTEM VALUE SELECT ");
     load_each(l, out, EVERY, ", ", "@");
     // Every part of this sees the table as it was before.
     buf_say(out, " FROM once bloodql_a WHERE NOT EXISTS (SELECT 1 FROM ");

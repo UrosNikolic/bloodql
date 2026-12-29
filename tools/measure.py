@@ -641,7 +641,7 @@ def talking(display, mouse, system, env):
         time.sleep(0.7)
         return model.got[before:]
 
-    server = f"pg{backups.newest()}"
+    server = backups.newest()
 
     def psql(sql, database="postgres"):
         return lab.psql(server, "-Atqc", sql, database=database).stdout.strip()
@@ -5723,7 +5723,7 @@ def backing(display, mouse, system, env):
         key("Return")
         time.sleep(0.6)
 
-    server = f"pg{backups.newest()}"
+    server = backups.newest()
 
     def psql(sql, database="postgres"):
         return lab.psql(server, "-Atqc", sql, database=database).stdout.strip()

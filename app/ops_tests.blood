@@ -5,7 +5,7 @@ struct Lab { kind: bloodql.db.Kind, engine: u32, link: str, password: str, datab
 
 priv fn servers(database: str) -> Vec<Lab> {
     let out: Vec<Lab> = []
-    for port in ["56414", "56419"] { out.push(Lab { kind: .Postgres, engine: 0, link: "postgres://postgres:lab-only@127.0.0.1:$port/$database", password: "", database: database.clone() }) }
+    for port in ["56504", "56505", "56506", "56510", "56511", "56512", "56513", "56414", "56419"] { out.push(Lab { kind: .Postgres, engine: 0, link: "postgres://postgres:lab-only@127.0.0.1:$port/$database", password: "", database: database.clone() }) }
     for port in ["56480", "56484", "56490"] { out.push(Lab { kind: .MySql, engine: 3, link: "host='127.0.0.1' port='$port' dbname='$database' user='root' sslmode='disable'", password: "lab-only", database: database.clone() }) }
     for port in ["56424", "56426"] { out.push(Lab { kind: .ClickHouse, engine: 4, link: "host='127.0.0.1' port='$port' dbname='$database' user='default' sslmode='disable'", password: "lab-only", database: database.clone() }) }
     out
@@ -18,7 +18,7 @@ priv fn as_user(l: Lab, name: str, password: str) -> (str, str) {
 }
 
 priv fn told(session: u64, sql: str) -> (str, Vec<Vec<Option<str>>>) needs { bloodql.db.Engines, std.sys.Clock } {
-    assert bloodql.db.run(session, 3, .Plain, 10_000, [bloodql.db.Statement.of(sql)])
+    assert bloodql.db.run(session, 3, .Plain, 10_000, [if std.text.contains(sql, "{{") { bloodql.db.Statement.ours(sql) } else { bloodql.db.Statement.of(sql) }])
     let r = bloodql.db.wait_for(session, 3, 60_000)
     let rows: Vec<Vec<Option<str>>> = []
     for k in 0..r.rows { let row: Vec<Option<str>> = []; for i in 0..r.columns.len() { row.push(bloodql.db.cell(r.handle, k, i)) }; rows.push(move row) }
@@ -113,7 +113,7 @@ test "SPACE-01 sizes, dead rows and care on every server" {
             } else if kind == .MySql { let _ = good(s, "delete from big where id > 5000") }
             let path = "${bloodql.catalog.name_in(kind, big.schema)}.${bloodql.catalog.name_in(kind, "big")}"
             if kind == .ClickHouse { let _ = good(s, "system start merges big") }
-            for one in bloodql.care.list(kind, path) {
+            for one in bloodql.care.list(kind, path, .None, if kind == .Postgres { bloodql.lab_server(l.link) } else { 0 }) {
                 let (said, bad) = bloodql.care.outcome(kind, one.key, good(s, one.sql))
                 if bad { std.sys.Stdio.eprintln("${one.key} $said") }
                 assert !bad
@@ -136,12 +136,13 @@ test "PEOPLE-01 rights are told as they are and changed on every server" {
             let s = begin(l)
             let kind = l.kind
             let schema = if kind == .Postgres { "public" } else { "people_test" }
+            let server = if kind == .Postgres { bloodql.lab_server(l.link) } else { 0 }
             for t in ["orders", "notes"] { let _ = good(s, "create table $t (id ${if kind == .ClickHouse { "Int64) engine = MergeTree order by id" } else { "int primary key)" }}") }
             let _ = good(s, "insert into orders values (1)")
             let (anna, staff) = if kind == .MySql { ("ops \"anna\"@%", "ops_staff@%") } else { ("ops \"anna\"", "ops_staff") }
             for who in [anna.clone(), staff.clone()] { let _ = told(s, "drop ${if kind == .Postgres || who == staff { "role" } else { "user" }} ${bloodql.people.called(kind, who)}") }
             for sql in bloodql.people.create(kind, staff, "") { let _ = good(s, sql) }
-            let secret = bloodql.people.sealed(kind, "it's \\ hers")
+            let secret = bloodql.people.sealed(kind, "it's \\ hers", anna, server)
             assert kind == .MySql || !std.text.contains(secret, "hers")
             for sql in bloodql.people.create(kind, anna, secret) { let _ = good(s, sql) }
             let _ = good(s, bloodql.people.join(kind, anna, staff, true))
@@ -189,7 +190,7 @@ test "DIALS-01 every server tells its settings, and what is changed is told as c
             let s = bloodql.db.Engines.open(l.engine, link, l.password, "", "", "")
             defer bloodql.db.Engines.close(s)
             let all = bloodql.dials.read(l.kind, only_read(s, [bloodql.db.Statement.ours(bloodql.dials.ask(l.kind))]))
-            assert all.len() > 300
+            assert all.len() > 230
             let (told_of, changed) = (0u64, 0u64)
             for d in all {
                 if d.about != "" { told_of += 1 }
@@ -350,7 +351,7 @@ test "ROWS-15 a new row says what each cell will hold" {
             if !pg && l.kind != .MySql { continue }
             let s = begin(l)
             if pg { let _ = good(s, "create domain mood as text default 'calm'") }
-            let _ = good(s, "create table t (id ${if pg { "serial" } else { "int auto_increment" }} primary key, a int not null, b int, c int not null default 7, d int generated always as (a * 2) stored${if pg { ", e mood not null" } else { "" }})")
+            let _ = good(s, "create table t (id ${if pg { "serial" } else { "int auto_increment" }} primary key, a int not null, b int, c int not null default 7, d int ${if pg { "{{12 generated always as (a * 2) stored {{else}} default 2}}" } else { "generated always as (a * 2) stored" }}${if pg { ", e mood not null" } else { "" }})")
             let work = bloodql.catalog.fields_statement(l.kind, bloodql.catalog.Object { schema: if pg { "public" } else { "new_test" }, name: "t", form: .Table, kind: "table" })
             assert bloodql.db.run(s, 7, .Read, 1000, [move work])
             let r = bloodql.db.wait_for(s, 7, 30_000)
@@ -358,7 +359,7 @@ test "ROWS-15 a new row says what each cell will hold" {
             let words: Vec<str> = []
             for f in bloodql.catalog.fields(r.handle, r.rows) { words.push("${f.name} ${bloodql.new_word(f)}") }
             bloodql.db.Engines.free(r.handle)
-            assert std.text.join(words, ", ") == "id default, a needed, b null, c default, d computed${if pg { ", e default" } else { "" }}"
+            assert std.text.join(words, ", ") == "id default, a needed, b null, c default, d ${if pg && bloodql.catalog.older(bloodql.lab_server(l.link), 120_000) { "default" } else { "computed" }}${if pg { ", e default" } else { "" }}"
             // What it promises is what the database does.
             let _ = good(s, "insert into t (a) values (1)")
             assert good(s, "select b, c, d from t") == [[.None, .Some("7"), .Some("2")]]
@@ -409,7 +410,7 @@ test "ROWS-16 a unique index that is always filled stands in for a missing key" 
                 ("empty_ones", "a int unique, b int not null", "", ""),
                 ("plain", "a int not null, b int", "create index plain_a on plain (a)", ""),
                 ("partly", "a int not null, b int", if l.kind == .Postgres { "create unique index partly_a on partly (a) where b > 0" } else { "" }, ""),
-                ("beside", "a int not null, b int not null", if l.kind == .Postgres { "create unique index beside_a on beside (a) include (b)" } else { "create unique index beside_a on beside (a)" }, "a"),
+                ("beside", "a int not null, b int not null", if l.kind == .Postgres { "create unique index beside_a on beside (a){{11  include (b)}}" } else { "create unique index beside_a on beside (a)" }, "a"),
             ] {
                 let _ = good(s, "create table $name ($sql)")
                 if more != "" { let _ = good(s, more) }

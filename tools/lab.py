@@ -16,6 +16,7 @@ import concurrent.futures
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -34,6 +35,13 @@ ORDERS = 10_000
 
 # Fixed versions, so a failure is never caused by a server that changed by itself.
 SERVERS = {
+    "pg94": (56504, "postgres:9.4.26-alpine@sha256:59208fe6e5a2d2868fcc935b4a034192b5bf868e144e4a117826f3782282bd8e"),
+    "pg95": (56505, "postgres:9.5-alpine@sha256:b1d91bceef1fbbd64ea5d8afc3d257fbc4ffe23c5b3425ccc72b52f9c500fbb6"),
+    "pg96": (56506, "postgres:9.6-alpine@sha256:8342bcb43446694428ec6594e72e4299692854f0fc3aca090b0ab46f4c7f32a1"),
+    "pg10": (56510, "postgres:10-alpine@sha256:63cfb6eac6b362c7c994f22c3804c61b31898cf0cb52f8e7e86bd99a244f4366"),
+    "pg11": (56511, "postgres:11-alpine@sha256:ea50b9fd617b66c9135816a4536cf6e0697d4eea7014a7194479c95f6edd5ef9"),
+    "pg12": (56512, "postgres:12-alpine@sha256:7c8f4870583184ebadf7f17a6513620aac5f365a7938dc6a6911c1d5df2f481a"),
+    "pg13": (56513, "postgres:13-alpine@sha256:fb9065b6e3e213bdc07edd372a5b2a26245840b7fb65d1fd8b6700106d51805c"),
     "pg14": (56414, "postgres:14-alpine@sha256:e7d9e6aac7fe3232f7661da103aebc0ce38b04105b46af5e9edd5ef6bc343f20"),
     "pg15": (56415, "postgres:15-alpine@sha256:9b8a3e9df409af98166c2faa940273f65a7a09fe4d5639c12027106aaaf3f8c1"),
     "pg16": (56416, "postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"),
@@ -324,6 +332,10 @@ def use_certificate(name, which):
     for setting in ("ssl_cert_file = '/var/lib/postgresql/lab.crt'", "ssl_key_file = '/var/lib/postgresql/lab.key'", "ssl = on"):
         docker("exec", full, "psql", "-X", "-U", "postgres", "-qc", f"alter system set {setting}")
     docker("exec", full, "psql", "-X", "-U", "postgres", "-qAtc", "select pg_reload_conf()")
+    if name in ("pg94", "pg95", "pg96"):
+        # Before version 10 a server only takes a certificate when it starts.
+        docker("restart", "-t", "20", full)
+        wait_until_ready(name)
 
 
 def wait_until_ready(name):
@@ -370,6 +382,20 @@ def wait_until_ready(name):
     raise Refused(f"{name} did not start. See docker logs {full}")
 
 
+def script_for(name, file):
+    """A script for Postgres without the lines that end in `-- since 12` or `-- before 12` and are for another server."""
+    server = int(psql(name, "-qAtc", "show server_version_num").stdout)
+    with open(os.path.join(ROOT, "lab", file)) as f:
+        lines = f.readlines()
+    kept = []
+    for line in lines:
+        mark = re.search(r"-- (since|before) (\d+)(?:\.(\d+))?$", line.rstrip())
+        # 9.5 calls itself 90500, and 12 calls itself 120000.
+        if not mark or (server >= int(mark[2]) * 10_000 + int(mark[3] or 0) * 100) == (mark[1] == "since"):
+            kept.append(line)
+    return "".join(kept)
+
+
 def add_objects(name):
     """A second database with one of every kind of thing in it. Made once, then only read."""
     if is_trino(name):
@@ -401,8 +427,7 @@ def add_objects(name):
     if psql(name, "-qAtc", "select 1 from pg_database where datname = 'objects'").stdout.strip():
         return
     psql(name, "-qc", "create database objects")
-    with open(os.path.join(ROOT, "lab", "objects.sql")) as f:
-        psql(name, "-q", "-f", "-", database="objects", input=f.read())
+    psql(name, "-q", "-f", "-", database="objects", input=script_for(name, "objects.sql"))
 
 
 def up(name):
@@ -470,8 +495,7 @@ def up(name):
            "-c", "fsync=off", "-c", "shared_preload_libraries=pg_stat_statements")
     wait_until_ready(name)
     use_certificate(name, "good")
-    with open(os.path.join(ROOT, "lab", "shop.sql")) as f:
-        psql(name, "-q", "-v", f"orders={ORDERS}", "-f", "-", input=f.read())
+    psql(name, "-q", "-v", f"orders={ORDERS}", "-f", "-", input=script_for(name, "shop.sql"))
     add_objects(name)
     return f"{name} is up at {link(name)}"
 

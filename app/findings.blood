@@ -285,7 +285,7 @@ priv fn told_not_to(mut w: Work, p: Plan) {
     w.out.push(Finding { whole: true, step: 0, title: "Postgres is told to avoid ${listed(ways)}", why: "${listed(names)} ${if one { "is" } else { "are" }} off, so another way is taken even where this is faster.", help: "Turn ${if one { "it" } else { "them" }} on for this session and measure again.", sql: std.text.join(fix, ";\n"), part: if instead { 1.0 } else { 0.2 } })
 }
 
-priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [], convex: bool = false }
+priv struct Work { kind: bloodql.db.Kind, tables: Vec<Named>, out: Vec<Finding> = [], convex: bool = false, server: u64 = 0 }
 
 /// The step with the name of its table where the statement gave it another one.
 pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
@@ -302,8 +302,8 @@ pub fn named_step(kind: bloodql.db.Kind, s: Step, sql: str) -> Step {
 
 /// Everything worth saying about a plan, with the most expensive first.
 /// `convex` says that the tables are Convex's, where an index is a line in convex/schema.ts.
-pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false) -> Vec<Finding> {
-    let w = Work { kind, tables: [], convex }
+pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false, server: u64 = 0) -> Vec<Finding> {
+    let w = Work { kind, tables: [], convex, server }
     for (alias, schema, table) in bloodql.check.tables(kind, sql) {
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
@@ -432,12 +432,14 @@ priv fn misjudged(mut w: Work, p: Plan) {
     while parent_of(p, up) is .Some(k) { if std.text.starts_with(p.steps[k].name, "Limit") && (s.rows ?? 0.0) < (s.guess ?? 0.0) { return }; up = k }
     let same: Vec<str> = []
     for c in clauses(filter_of(p, i), on.alias, on.table) { if c.how == .Same && c.column != "" && !has_text(same, c.column) { same.push(c.column.clone()) } }
-    let together = w.kind == .Postgres && same.len() > 1
+    let together = w.kind == .Postgres && same.len() > 1 && !bloodql.catalog.older(w.server, 100_000)
     let sql = match w.kind { .Postgres => "analyze ${on.path}", .MySql => "analyze table ${on.path}", .SqlServer => "update statistics ${on.path}", _ => "" }
-    if together { let quoted: Vec<str> = []; for c in same { quoted.push(column_in(w.kind, c)) }; let name = letters_of(on.table); for c in same { name.push("_${letters_of(c)}") }; let at = pieces(on.path, "."); if at.len() > 1 { name = "${at[0]}.$name" }
+    if together { let (quoted, wide): (Vec<str>, Vec<str>) = ([], []); for c in same { quoted.push(column_in(w.kind, c)); wide.push("alter column ${column_in(w.kind, c)} set statistics 1000") }; let name = letters_of(on.table); for c in same { name.push("_${letters_of(c)}") }; let at = pieces(on.path, "."); if at.len() > 1 { name = "${at[0]}.$name" }
         // With the usual number of values it only knows the most common ones, and guesses the others like before.
-        sql = "create statistics ${name}_together on ${std.text.join(quoted, ", ")} from ${on.path};\nalter statistics ${name}_together set statistics 1000;\n$sql" }
-    w.out.push(Finding { step: i, title: "Expected ${rows_text(s.guess ?? 0.0)} from ${on.table} and got ${many(s.rows ?? 0.0)}", why: "The database chose how to run this for another number of rows, so a different plan may be faster.", help: if together { "It takes ${listed(same)} for unrelated. Statistics on them together correct that." } else { "Fresh statistics help it choose." }, sql, part: std.f64.min(part_of(p, i), 0.3) })
+        sql = "create statistics ${name}_together on ${std.text.join(quoted, ", ")} from ${on.path};\n${if bloodql.catalog.older(w.server, 130_000) { "alter table ${on.path} ${std.text.join(wide, ", ")}" } else { "alter statistics ${name}_together set statistics 1000" }};\n$sql" }
+    let alone = w.kind == .Postgres && same.len() > 1 && !together
+    if alone { sql = "" }
+    w.out.push(Finding { step: i, title: "Expected ${rows_text(s.guess ?? 0.0)} from ${on.table} and got ${many(s.rows ?? 0.0)}", why: "The database chose how to run this for another number of rows, so a different plan may be faster.", help: if together { "It takes ${listed(same)} for unrelated. Statistics on them together correct that." } else if alone { "It takes ${listed(same)} for unrelated. PostgreSQL 10 and later can count them together." } else { "Fresh statistics help it choose." }, sql, part: std.f64.min(part_of(p, i), 0.3) })
 }
 
 /// A whole table read into memory because of a few rows on the other side, which its index would find faster.

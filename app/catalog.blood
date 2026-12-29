@@ -43,7 +43,15 @@ pub enum Side { Own, D1, Convex }
 pub struct Contents { pub schemas: Vec<str> = [], pub objects: Vec<Object> = []
     /// What keeps the tables behind Trino, such as `iceberg` or `hive`, when the server says so.
     pub store: str = ""
+    /// The version of PostgreSQL as it says it itself, 90426 or 180002, or 0 before it is known.
+    pub server: u64 = 0
 }
+
+/// Whether SQL for this server has to do without what came with `since`. A server that said nothing yet is a new one.
+pub fn older(server: u64, since: u64) -> bool { server > 0 && server < since }
+
+/// A column that counts by itself, as PostgreSQL before 10 writes it. Its type says so there.
+pub fn serial(type_: str) -> str { match std.text.lower(type_) { "smallint" | "int2" => "smallserial", "bigint" | "int8" => "bigserial", _ => "serial" } }
 
 @derive(Eq)
 pub struct Field { pub name: str, pub kind: str, pub nullable: bool, pub primary: bool, pub link: str
@@ -138,6 +146,7 @@ pub fn contents(result: u64, rows: u64) -> Contents needs { bloodql.db.Engines }
             continue
         }
         if kind == "catalog" { out.store = move name; continue }
+        if kind == "server" { out.server = std.num.parse_u64(name) catch { _ => 0u64 }; continue }
         let estimate: Option<u64> = match bloodql.db.cell(result, r, 6) {
             .Some(n) => .Some(std.num.parse_u64(n) catch { _ => 0u64 })
             .None => .None
@@ -186,9 +195,13 @@ pub fn kept_statements(kind: bloodql.db.Kind, o: Object) -> Option<(str, str)> {
 }
 
 /// Another question for the script, or for what the first one cannot hold.
-pub fn script_statement(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> { let .Some(one) = script_sql(kind, o) else { return .None }; let own = one.clone(); own.ours = true; .Some(move own) }
+pub fn script_statement(kind: bloodql.db.Kind, o: Object, server: u64 = 0) -> Option<bloodql.db.Statement> { let .Some(one) = script_sql(kind, o, server) else { return .None }; let own = one.clone(); own.ours = true; .Some(move own) }
 
-priv fn script_sql(kind: bloodql.db.Kind, o: Object) -> Option<bloodql.db.Statement> {
+priv fn script_sql(kind: bloodql.db.Kind, o: Object, server: u64) -> Option<bloodql.db.Statement> {
+    // Before version 10 a sequence is a table with one row, and only that knows where it stands.
+    if kind == .Postgres && o.kind == "sequence" && older(server, 100_000) {
+        return .Some(bloodql.db.Statement { sql: "select 'Storage' as section, 'Last value', '', '', case when is_called then last_value::text else 'not used yet' end, null from ${o.path(kind)} union all select 'Definition', '', '', '', ' cache ' || cache_value, null from ${o.path(kind)}" })
+    }
     if kind == .MySql { return .Some(bloodql.db.Statement { sql: mysql_script(o) }) }
     if kind == .ClickHouse { return clickhouse_more(o) }
     if kind == .Trino { return trino_more(o) }
@@ -227,7 +240,10 @@ pub fn add_script(mut list: Vec<Fact>, done: bloodql.db.Outcome) needs { bloodql
     if done.columns.len() == 6 && done.columns[0].name == "section" {
         let more = facts(done.handle, done.rows)
         if more.len() > 0 && more[0].section == "Suggestions" { add_suggestions(mut list, more); return }
-        for f in list { if f.section == "Definition" { more.push(f.clone()) } }
+        // What the script could not say yet goes at its end.
+        let rest = ""
+        for i in 0..more.len() { if more[i].section == "Definition" { rest = more[i].value.clone(); more.truncate(i); break } }
+        for f in list { if f.section == "Definition" { let whole = f.clone(); if rest != "" && std.text.ends_with(whole.value, ";") { whole.value = "${whole.value[0..whole.value.len() - 1]}$rest;" }; more.push(move whole) } }
         let kept: Vec<Fact> = []
         for f in list { if f.section != "Definition" { kept.push(f.clone()) } }
         for f in more { kept.push(f.clone()) }
@@ -442,7 +458,7 @@ priv fn fields_sql(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement {
         .SqlServer => sqlserver_fields(t)
         .Trino => bloodql.db.Statement { sql: TRINO_FIELDS.clone(), values: trino_values(t) }
         _ => bloodql.db.Statement {
-            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case when a.attgenerated <> '' then 'g' when a.atthasdef or a.attidentity <> '' or (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end, null, null, l.pairs, coalesce(a.attnum = any(u.cols), false) from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname, case when pg_catalog.cardinality(k.conkey) > 1 then (select pg_catalog.string_agg(x.attname || chr(31) || y.attname, chr(30) order by o.at) from unnest(k.conkey, k.confkey) with ordinality o(mine, theirs, at) join pg_catalog.pg_attribute x on x.attrelid = k.conrelid and x.attnum = o.mine join pg_catalog.pg_attribute y on y.attrelid = k.confrelid and y.attnum = o.theirs) end as pairs from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[pg_catalog.array_position(k.conkey, a.attnum)] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true left join lateral (select array(select k.number from unnest(x.indkey::int2[]) with ordinality k(number, at) where k.at <= coalesce((pg_catalog.to_jsonb(x) ->> 'indnkeyatts')::int, x.indnatts)) as cols from pg_catalog.pg_index x where x.indrelid = c.oid and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and not exists (select 1 from pg_catalog.pg_index p where p.indrelid = c.oid and p.indisprimary) and not exists (select 1 from pg_catalog.pg_attribute q where q.attrelid = c.oid and q.attnum = any(x.indkey) and not q.attnotnull) order by x.indnatts, x.indexrelid limit 1) u on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
+            sql: "select a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), not a.attnotnull, exists (select 1 from pg_catalog.pg_index i where i.indrelid = a.attrelid and i.indisprimary and a.attnum = any(i.indkey)), l.relname, '', '', l.nspname, l.attname, a.attnum, case {{12 when a.attgenerated <> '' then 'g' }}when a.atthasdef or {{10 a.attidentity <> '' or }} (select y.typdefault is not null from pg_catalog.pg_type y where y.oid = a.atttypid) then 'd' else '' end, null, null, l.pairs, coalesce(a.attnum = any(u.cols), false) from pg_catalog.pg_attribute a join pg_catalog.pg_class c on c.oid = a.attrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace left join lateral (select f.relname, m.nspname, b.attname, case when pg_catalog.cardinality(k.conkey) > 1 then (select pg_catalog.string_agg(x.attname || chr(31) || y.attname, chr(30) order by o.at) from unnest(k.conkey, k.confkey) with ordinality o(mine, theirs, at) join pg_catalog.pg_attribute x on x.attrelid = k.conrelid and x.attnum = o.mine join pg_catalog.pg_attribute y on y.attrelid = k.confrelid and y.attnum = o.theirs) end as pairs from pg_catalog.pg_constraint k join pg_catalog.pg_class f on f.oid = k.confrelid join pg_catalog.pg_namespace m on m.oid = f.relnamespace join pg_catalog.pg_attribute b on b.attrelid = f.oid and b.attnum = k.confkey[{{9.5 array_position(k.conkey, a.attnum) {{else}} (select i from generate_subscripts(k.conkey, 1) i where k.conkey[i] = a.attnum limit 1)}}] where k.conrelid = a.attrelid and a.attnum = any(k.conkey) and k.contype = 'f' order by pg_catalog.cardinality(k.conkey), k.oid limit 1) l on true left join lateral (select array(select k.number from unnest(x.indkey::int2[]) with ordinality k(number, at) where k.at <= {{11 x.indnkeyatts {{else}} x.indnatts}}) as cols from pg_catalog.pg_index x where x.indrelid = c.oid and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and not exists (select 1 from pg_catalog.pg_index p where p.indrelid = c.oid and p.indisprimary) and not exists (select 1 from pg_catalog.pg_attribute q where q.attrelid = c.oid and q.attnum = any(x.indkey) and not q.attnotnull) order by x.indnatts, x.indexrelid limit 1) u on true where n.nspname = $$1 and c.relname = $$2 and a.attnum > 0 and not a.attisdropped order by a.attnum"
             values: [.Some(t.schema.clone()), .Some(t.name.clone())]
         }
     }
@@ -497,7 +513,7 @@ pub fn keys_statement(kind: bloodql.db.Kind, t: Object) -> bloodql.db.Statement 
         .ClickHouse => bloodql.db.Statement.of("select '', '' where 1 = 0")
         .SqlServer => sqlserver_keys(t)
         _ => bloodql.db.Statement {
-            sql: "select i.relname, a.attname from pg_catalog.pg_index x join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_class c on c.oid = x.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(x.indkey::int2[]) with ordinality k(number, at) join pg_catalog.pg_attribute a on a.attrelid = x.indrelid and a.attnum = k.number where n.nspname = $$1 and c.relname = $$2 and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and k.at <= x.indnkeyatts order by not x.indisprimary, i.relname, k.at"
+            sql: "select i.relname, a.attname from pg_catalog.pg_index x join pg_catalog.pg_class i on i.oid = x.indexrelid join pg_catalog.pg_class c on c.oid = x.indrelid join pg_catalog.pg_namespace n on n.oid = c.relnamespace cross join lateral unnest(x.indkey::int2[]) with ordinality k(number, at) join pg_catalog.pg_attribute a on a.attrelid = x.indrelid and a.attnum = k.number where n.nspname = $$1 and c.relname = $$2 and x.indisunique and x.indisvalid and x.indpred is null and x.indexprs is null and k.at <= {{11 x.indnkeyatts {{else}} x.indnatts}} order by not x.indisprimary, i.relname, k.at"
             values: move both
         }
     }

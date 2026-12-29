@@ -1,5 +1,5 @@
 -- The lab's made-up shop. The same size always gives exactly the same rows, on every version.
--- Runs with psql -v orders=10000.
+-- Runs with psql -v orders=10000. What a line ends in says which servers it is for, as in objects.sql.
 \set ON_ERROR_STOP on
 set time zone 'UTC';
 begin;
@@ -66,7 +66,8 @@ insert into every_type values
      '(1.5,-2)', to_tsvector('simple', 'fast database client'), '<a>1</a>', 'shipped'),
     (3, false, -32768, -9223372036854775808, 'NaN', '-Infinity', 'NaN', '', '', '', '', '-infinity', '00:00',
      '00:00+00', 'infinity', '0001-01-01 00:00:00+00', '-1 days', '00000000-0000-0000-0000-000000000000', 'null',
-     'null', '127.0.0.1', '0.0.0.0/0', '00:00:00:00:00:00', '', '{}', '{}', 'empty', '(0,0)', '', '', 'pending');
+     'null', '127.0.0.1', '0.0.0.0/0', '00:00:00:00:00:00', '', '{}', '{}', 'empty', '(0,0)', '', '', 'pending'); -- since 9.5
+     'null', '127.0.0.1', '0.0.0.0/0', '00:00:00:00:00:00', '', '{}', '{}', 'empty', '(0,0)', '', null, 'pending'); -- before 9.5
 
 create role reader login password 'lab-reader';
 grant select on all tables in schema public to reader;

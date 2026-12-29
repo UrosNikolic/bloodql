@@ -312,7 +312,7 @@ static bool turns_off_unknown(Run *u, const char *sql) {
     for (p += n; *p == ' ' || *p == '='; p++) {}
     if (!n || (strcmp(p, "0") && strcasecmp(p, "off") && strcasecmp(p, "false"))) return false;
     char ask[160];
-    snprintf(ask, sizeof ask, "select 1 where current_setting('%s', true) is null", name);
+    snprintf(ask, sizeof ask, "select 1 where not exists (select 1 from pg_catalog.pg_settings where name = lower('%s'))", name);
     Statement st = { .sql = ask, .expected = -1 };
     Request q = { .max_rows = 1 };
     Result *r = result_new();

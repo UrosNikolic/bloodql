@@ -101,12 +101,12 @@ pub fn costliest(kind: bloodql.db.Kind, schema: str, version: u64, back: u64, mo
     match kind {
         .Postgres => {
             let at = bloodql.catalog.name_in(.Postgres, schema)
-            // The names changed in version 13, and since 14 the server says when it began to count.
-            let (total, slowest) = if version >= 130_000 { ("total_exec_time", "max_exec_time") } else { ("total_time", "max_time") }
+            // The names changed in version 13, and since 14 the server says when it began to count. Before 9.5 nobody kept the slowest.
+            let (total, slowest) = if version >= 130_000 { ("total_exec_time", "max(s.max_exec_time)") } else { ("total_time", if version >= 90_500 { "max(s.max_time)" } else { "null" }) }
             let since = if version >= 140_000 { "(select extract(epoch from now() - stats_reset)::float8 from $at.pg_stat_statements_info)" } else { "null" }
             let page = "current_setting('block_size')::int8"
 // The same words count apart for every user and for a table that was made anew. Here they are one.
-            "select md5(s.query), s.query, sum(s.calls), sum(s.$total), max(s.$slowest), sum(s.rows), null, sum(s.shared_blks_hit + s.shared_blks_read) * $page, sum(s.shared_blks_read) * $page, string_agg(distinct r.rolname, ', '), sum(sum(s.$total)) over (), $since from $at.pg_stat_statements s left join pg_roles r on r.oid = s.userid where s.dbid = (select oid from pg_database where datname = current_database()) and s.query not like '%pg_stat_statements%' group by s.query order by sum(s.$total) desc limit $most"
+            "select md5(s.query), s.query, sum(s.calls), sum(s.$total), $slowest, sum(s.rows), null, sum(s.shared_blks_hit + s.shared_blks_read) * $page, sum(s.shared_blks_read) * $page, string_agg(distinct r.rolname, ', '), sum(sum(s.$total)) over (), $since from $at.pg_stat_statements s left join pg_roles r on r.oid = s.userid where s.dbid = (select oid from pg_database where datname = current_database()) and s.query not like '%pg_stat_statements%' group by s.query order by sum(s.$total) desc limit $most"
         }
         .SqlServer => "select top ($most) concat(convert(varchar(130), q.sql_handle, 2), '-', q.statement_start_offset, '-', q.statement_end_offset),
     substring(t.text, q.statement_start_offset / 2 + 1, (case q.statement_end_offset when -1 then datalength(t.text) else q.statement_end_offset end - q.statement_start_offset) / 2 + 1),
@@ -175,6 +175,9 @@ priv fn housekeeping(sql: str) -> bool {
     for one in ["set", "begin", "commit", "rollback", "start", "savepoint", "release", "deallocate", "reset", "show", "discard", "use"] { if word[0..to] == one { return true } }
     word == "select $$1" || word == "select 1"
 }
+
+/// How long the slowest run took. PostgreSQL 9.4 never kept that.
+pub fn slowest_text(l: Load) -> str { if l.slowest == 0.0 && l.total > 0.0 { "Not kept" } else { bloodql.ms_text(l.slowest) } }
 
 /// What happened since an earlier look. The slowest run of the time between is not known, so it stays the slowest of all.
 pub fn since(now: Loads, then: Loads) -> Loads {
@@ -257,13 +260,16 @@ pub fn size(bytes: f64) -> str {
 }
 
 /// The statement with names where PostgreSQL put numbers, so it can be opened and filled in.
-pub fn to_fill(kind: bloodql.db.Kind, sql: str) -> str {
+pub fn to_fill(kind: bloodql.db.Kind, sql: str, server: u64 = 0) -> str {
     if kind != .Postgres { return sql.clone() }
+    let marks = bloodql.catalog.older(server, 100_000)
+    let n = 0u64
     let out = ""
     let i = 0u64
     while i < sql.len() {
         let p = bloodql.editor.piece(sql, i, kind)
         let from = i
+        if marks && p.part != .Text && p.part != .Comment && left_out(sql, i) { n += 1; out.push(":value_$n"); i += 1; continue }
         if sql.byte(from) == '$' && from + 1 < sql.len() && sql.byte(from + 1) >= '0' && sql.byte(from + 1) <= '9' {
             let to = from + 1
             while to < sql.len() && sql.byte(to) >= '0' && sql.byte(to) <= '9' { to += 1 }
@@ -279,9 +285,18 @@ pub fn to_fill(kind: bloodql.db.Kind, sql: str) -> str {
     out
 }
 
+/// Before version 10 a value that was left out is a question mark. The operator of that name always has something after it.
+priv fn left_out(sql: str, at: u64) -> bool {
+    if sql.byte(at) != '?' { return false }
+    let next = at + 1
+    while next < sql.len() && (sql.byte(next) == ' ' || sql.byte(next) == '\n') { next += 1 }
+    next >= sql.len() || sql.byte(next) != '?' && sql.byte(at + 1) != '|' && sql.byte(at + 1) != '&'
+}
+
 /// How many values the statement waits for.
-priv fn holes(sql: str) -> u64 {
+priv fn holes(sql: str, server: u64) -> u64 {
     let most = 0u64
+    if bloodql.catalog.older(server, 100_000) { for i in 0..sql.len() { if left_out(sql, i) { most += 1 } }; return most }
     for i in 0..sql.len() { if sql.byte(i) == '$' { let to = i + 1; while to < sql.len() && sql.byte(to) >= '0' && sql.byte(to) <= '9' { to += 1 }; if to > i + 1 { most = std.num.max<u64>(most, (try std.num.parse_u64(sql[i + 1..to])).ok() ?? 0) } } }
     most
 }
@@ -302,14 +317,21 @@ pub fn reads(sql: str) -> bool {
     false
 }
 
+/// Why there is no advice about a recorded statement, or nothing when there can be some.
+pub fn unplanned(kind: bloodql.db.Kind, sql: str, server: u64) -> str {
+    if kind == .Postgres && bloodql.catalog.older(server, 120_000) && reads(sql) && holes(sql, server) > 0 { "This server cannot plan a statement whose values were left out, so there is no advice about it. PostgreSQL 12 and later can." } else { "" }
+}
+
 /// The statements that ask for the plan of a recorded one. Nothing of it runs, and the values are not needed.
-pub fn plan_steps(kind: bloodql.db.Kind, sql: str, id: str = "") -> Vec<str> {
+pub fn plan_steps(kind: bloodql.db.Kind, sql: str, id: str = "", server: u64 = 0) -> Vec<str> {
     if kind == .SqlServer { return kept_plan(id) }
     if !reads(sql) { return [] }
     match kind {
         .Postgres => {
-            let n = holes(sql)
+            let n = holes(sql, server)
             if n == 0 { return ["explain (format json) $sql"] }
+            // Before version 12 it can only plan for given values, and those are not known.
+            if bloodql.catalog.older(server, 120_000) { return [] }
             let nulls: Vec<str> = []
             for _i in 0..n { nulls.push("null") }
             // Each step has a transaction of its own that can only read, so the setting is for the connection.
@@ -364,10 +386,15 @@ pub fn in_place(before: [Busy], now: [Busy], at: i64) -> Vec<Busy> {
     out
 }
 
+/// Every kind of lock with its level, and the level from which another one is in its way.
+priv const LEVELS: str = "(values ('AccessShareLock', 1, 8), ('RowShareLock', 2, 7), ('RowExclusiveLock', 3, 5), ('ShareUpdateExclusiveLock', 4, 4), ('ShareLock', 5, 3), ('ShareRowExclusiveLock', 6, 3), ('ExclusiveLock', 7, 2), ('AccessExclusiveLock', 8, 1))"
+/// Who holds what a session waits for, on servers before 9.6. Two locks of level 5 do not mind each other.
+pub const HOLDERS: str = "(select string_agg(distinct h.pid::text, ',') from pg_locks w join pg_locks h on h.granted and h.pid <> w.pid and h.locktype = w.locktype and h.database is not distinct from w.database and h.relation is not distinct from w.relation and h.page is not distinct from w.page and h.tuple is not distinct from w.tuple and h.virtualxid is not distinct from w.virtualxid and h.transactionid is not distinct from w.transactionid and h.classid is not distinct from w.classid and h.objid is not distinct from w.objid and h.objsubid is not distinct from w.objsubid join $LEVELS lw(mode, level, least) on lw.mode = w.mode join $LEVELS lh(mode, level, least) on lh.mode = h.mode where w.pid = a.pid and not w.granted and lh.level >= lw.least and not (lw.level = 5 and lh.level = 5))"
+
 /// Everything that is busy or holds something, but not this connection itself.
 pub fn running(kind: bloodql.db.Kind) -> str {
     match kind {
-        .Postgres => "select a.pid::text, a.query, a.usename, a.application_name, coalesce(host(a.client_addr), 'this computer'), a.state, case when a.wait_event_type in ('Lock', 'LWLock', 'IO') then a.wait_event_type || ' ' || a.wait_event else '' end, (extract(epoch from clock_timestamp() - case when a.state = 'active' then a.query_start else a.state_change end) * 1000)::float8, (extract(epoch from clock_timestamp() - a.xact_start) * 1000)::float8, array_to_string(pg_blocking_pids(a.pid), ','), (select string_agg(distinct c.relname, ', ') from pg_locks l join pg_class c on c.oid = l.relation where l.pid = a.pid and l.granted and l.locktype = 'relation' and l.database = (select oid from pg_database where datname = current_database()) and c.relkind in ('r', 'p', 'm') and l.mode not in ('AccessShareLock', 'RowShareLock')) from pg_stat_activity a where a.pid <> pg_backend_pid() and a.datname = current_database() and a.state <> 'idle' and a.backend_type = 'client backend' order by a.query_start"
+        .Postgres => "{{9.4 select a.pid::text, a.query, a.usename, a.application_name, coalesce(host(a.client_addr), 'this computer'), a.state, {{9.6 case when a.wait_event_type in ('Lock', 'LWLock', 'IO') then a.wait_event_type || ' ' || a.wait_event else '' end {{else}} case when a.waiting then 'Lock' else '' end}}, (extract(epoch from clock_timestamp() - case when a.state = 'active' then a.query_start else a.state_change end) * 1000)::float8, (extract(epoch from clock_timestamp() - a.xact_start) * 1000)::float8, {{9.6 array_to_string(pg_blocking_pids(a.pid), ',') {{else}} $HOLDERS}}, (select string_agg(distinct c.relname, ', ') from pg_locks l join pg_class c on c.oid = l.relation where l.pid = a.pid and l.granted and l.locktype = 'relation' and l.database = (select oid from pg_database where datname = current_database()) and c.relkind in ('r', 'p', 'm') and l.mode not in ('AccessShareLock', 'RowShareLock')) from pg_stat_activity a where a.pid <> pg_backend_pid() and a.datname = current_database() and a.state <> 'idle'{{10  and a.backend_type = 'client backend'}} order by a.query_start}}"
         // A session that does nothing and still has a transaction open is mostly who everybody waits for, and it has no request.
         // The names come from the lists and not from `object_name`, which waits for the very lock this is about.
         .SqlServer => "with held as (

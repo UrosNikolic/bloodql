@@ -8,7 +8,7 @@ priv fn tell_all(session: u64, mode: bloodql.db.Mode, sql: str) -> str needs { b
 }
 
 priv fn table(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.db.Engines, std.sys.Clock, std.sys.Stdio } {
-    assert bloodql.db.run(session, 3, .Read, EVERYTHING, [bloodql.db.Statement.of(sql)])
+    assert bloodql.db.run(session, 3, .Read, EVERYTHING, [bloodql.db.Statement.looks(sql)])
     // Only its own answer, since one of another server may still come in late.
     let r = bloodql.db.wait_for(session, 3, 30_000)
     if r.failure.message != "" { std.sys.Stdio.eprintln("$sql ${r.failure.message}") }
@@ -21,8 +21,8 @@ priv fn table(session: u64, sql: str) -> Vec<Vec<Option<str>>> needs { bloodql.d
 
 priv fn found(all: Loads, words: str) -> Option<Load> { for one in all.list { if std.text.contains(std.text.lower(one.sql), words) { return .Some(one.clone()) } }; .None }
 
-priv const LAB: [(bloodql.db.Kind, u32, str, str); 6] = [
-    (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
+priv const LAB: [(bloodql.db.Kind, u32, str, str); 10] = [
+    (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56504/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56506/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56510/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56512/shop", ""), (.Postgres, 0, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
     (.MySql, 3, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"), (.MySql, 3, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"),
     (.ClickHouse, 4, "host='127.0.0.1' port='56424' dbname='shop' user='default' sslmode='disable'", "lab-only"), (.ClickHouse, 4, "host='127.0.0.1' port='56426' dbname='shop' user='default' sslmode='disable'", "lab-only"),
 ]
@@ -51,11 +51,13 @@ test "SERVER-01 the costliest statements are counted right on every server" {
             let .Some(one) = (if kind == .Postgres { found(fresh, "from orders where customer_id") } else { found(fresh, "4171") }) else { assert "$link has it" == ""; return }
             assert "$link ${one.calls.to_u64()}" == "$link 7"
             assert one.total > 0.0 || kind == .ClickHouse
-            assert one.slowest <= now.all && now.all > 0.0 && one.rows > 0.0
+            assert one.slowest <= now.all && (one.slowest > 0.0 || kind != .Postgres || std.text.contains(link, "56504")) && now.all > 0.0 && one.rows > 0.0
             if kind != .Postgres { assert (one.looked ?? 0.0) >= one.rows } else { assert (one.bytes ?? 0.0) >= 8192.0 }
-            assert (now.over ?? 0.0) > 0.0
+            assert (now.over ?? 0.0) > 0.0 || kind == .Postgres && bloodql.lab_server(link) < 140_000
             // It can be planned as it was recorded, though PostgreSQL has no values any more.
-            let steps = plan_steps(kind, one.sql)
+            let server = if kind == .Postgres { bloodql.lab_server(link) } else { 0 }
+            let steps = plan_steps(kind, one.sql, "", server)
+            if bloodql.catalog.older(server, 120_000) { assert steps.len() == 0 && unplanned(kind, one.sql, server) != ""; continue }
             let work: Vec<bloodql.db.Statement> = []
             for sql in steps { work.push(bloodql.db.Statement.of(sql)) }
             assert bloodql.db.run(s, 3, .Read, 0, work)
@@ -144,6 +146,9 @@ test "SERVER-03 remarks, sums and sessions in a ring" {
     assert std.text.contains(std.text.join(remarks(sum.list[0], sum.all), " "), "It looks at 50,000 rows every time to give 1 row.")
     assert to_fill(.Postgres, "select * from a where b = $$1 and c > $$12 and d = '$$1'") == "select * from a where b = :value_1 and c > :value_12 and d = '$$1'"
     assert to_fill(.MySql, "select 1") == "select 1"
+    // Older servers leave question marks behind, and one of them can be an operator.
+    assert to_fill(.Postgres, "select * from a where b = ? and tags ? ? and c in (?, ?) limit ? -- ?", 90_426) == "select * from a where b = :value_1 and tags ? :value_2 and c in (:value_3, :value_4) limit :value_5 -- ?"
+    assert to_fill(.Postgres, "select tags ? 'a'", 140_000) == "select tags ? 'a'"
     let ring = [Busy { id: "1", sql: "", behind: ["2"] }, Busy { id: "2", sql: "", behind: ["1"] }, Busy { id: "3", sql: "" }]
     assert chains(ring) == [(2, 0), (0, 0), (1, 1)]
     // The first one ended and a new one came. The rest stays where it was.

@@ -11,12 +11,12 @@
 
 // Names that end in a star stand for everything that begins like them.
 static const char *const POSTGRES[] = { "lo_*", "dblink*", "pg_read_*", "pg_ls_*", "pg_stat_file", "pg_file_*", "query_to_xml*",
-    "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_promote", "pg_switch_wal",
-    "pg_create_*", "pg_drop_*", "pg_backup_*", "pg_logical_emit_message", "http*",
+    "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_promote", "pg_switch_wal", "pg_switch_xlog",
+    "pg_create_*", "pg_drop_*", "pg_backup_*", "pg_start_backup", "pg_stop_backup", "pg_logical_emit_message", "http*",
     // These run a text as SQL, so what it says is never looked at here.
     "ts_stat", "ts_rewrite", "crosstab*", "connectby*", "xpath_table", "table_to_xml*", "schema_to_xml*", "database_to_xml*", "cursor_to_xml*",
     // These do something for everybody, inside a read only transaction as well.
-    "pg_notify", "pg_logical_slot_get_*", "pg_replication_origin_*", "pg_replication_slot_advance", "pg_stat_reset*", "pg_wal_replay_*",
+    "pg_notify", "pg_logical_slot_get_*", "pg_replication_origin_*", "pg_replication_slot_advance", "pg_stat_reset*", "pg_wal_replay_*", "pg_xlog_replay_*",
     "pg_log_*", "pg_sync_*", "pg_import_*", "pg_restore_*", "pg_clear_*", "pg_set_*", "brin_summarize_*", "brin_desummarize_*", "gin_clean_pending_list", NULL };
 static const char *const CLICKHOUSE[] = { "url*", "file", "filecluster", "remote", "remotesecure", "s3*", "gcs*", "azureblob*", "hdfs*",
     "executable", "mysql", "postgresql", "odbc", "jdbc", "mongodb", "redis", "sqlite", "arrowflight", "ytsaurus", "prometheus*",

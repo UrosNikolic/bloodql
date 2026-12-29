@@ -1,19 +1,20 @@
-/// What ssh wants to know on the way to a database, such as a password, a code from a phone or whether to trust a server.
+/// What stands between a person and a database, such as a password for ssh, a code from a phone, whether to trust a server or
+/// a page in the browser.
 namespace bloodql
 
 pub enum SignDo { Typed(str), Go, Stop }
 
 @derive(Eq)
-pub enum SignKind { Secret, Code, Choice }
+pub enum SignKind { Secret, Code, Choice, Page }
 
-pub struct Sign { id: u64, kind: SignKind, again: bool, server: str, words: str, typed: str = "" }
+pub struct Sign { id: u64, kind: SignKind, again: bool, server: str, words: str, typed: str = "", opened: bool = false }
 
 /// The question as the engine tells it, five lines or more.
 fn sign_of(text: str) -> Option<Sign> {
     let lines = std.text.split(text, "\n")
     if lines.len() < 5 { return .None }
     let id = std.num.parse_u64(lines[0]) catch { _ => return .None }
-    let kind: SignKind = match lines[1] { "choice" => .Choice, "secret" => .Secret, _ => .Code }
+    let kind: SignKind = match lines[1] { "choice" => .Choice, "secret" => .Secret, "page" => .Page, _ => .Code }
     let rest: Vec<str> = []
     for i in 4..lines.len() { rest.push(lines[i].clone()) }
     .Some(Sign { id, kind, again: lines[2] == "again", server: lines[3].clone(), words: std.text.trim(std.text.join(rest, "\n")).clone() })
@@ -24,6 +25,8 @@ test "SSH-04 a question of ssh is read with all its lines" {
     assert a.id == 7 && a.kind == .Choice && !a.again && a.server == "ana@hop" && std.text.ends_with(a.words, "(yes/no)?")
     let .Some(b) = sign_of("8\ncode\nagain\nhop\nVerification code: ") else { assert false; return }
     assert b.kind == .Code && b.again && b.words == "Verification code:"
+    let .Some(c) = sign_of("9\npage\n\ntrino.example.com\nhttps://trino.example.com/oauth2/token/initiate/ab?x=1") else { assert false; return }
+    assert c.kind == .Page && c.words == "https://trino.example.com/oauth2/token/initiate/ab?x=1"
     assert sign_of("") is .None
 }
 
@@ -36,12 +39,19 @@ priv fn fingerprint(words: str) -> str {
 /// Shows the question that waits, or takes it away once nobody asks any more. Returns whether a new one came.
 fn sign_look(mut s: State) -> bool needs { bloodql.db.Engines } {
     let now = sign_of(bloodql.db.question())
-    let before = match s.sign { .Some(q) => q.id, .None => 0 }
     let same = match now { .Some(q) => match s.sign { .Some(old) => old.id == q.id && old.words == q.words && old.again == q.again, .None => false }, .None => s.sign is .None }
     if same { return false }
     let came = now is .Some(_)
+    // Somebody who just clicked expects the page. Out of nowhere it would only be in the way, so then the card asks first.
+    if now is .Some(q) {
+        if q.kind == .Page && s.now - s.touched_at < 15_000_000_000 {
+            bloodql.db.Engines.visit(q.words)
+            let shown = q.clone()
+            shown.opened = true
+            now = .Some(move shown)
+        }
+    }
     s.sign = move now
-    let _ = before
     came
 }
 
@@ -51,6 +61,8 @@ fn sign_do(mut s: State, what: SignDo, mut c: ui.Cmds<Msg>) needs { bloodql.db.E
     match what {
         .Typed(text) => { q.typed = if q.kind == .Secret { unmask(q.typed, text) } else { text.clone() }; s.sign = .Some(move q); return }
         .Go => {
+            // The server says when it is done, so the card stays until then.
+            if q.kind == .Page { bloodql.db.Engines.visit(q.words); q.opened = true; s.sign = .Some(move q); tell(mut s, "Opened in your browser"); return }
             if q.kind != .Choice && q.typed == "" { return }
             bloodql.db.Engines.answer(q.id, 1, if q.kind == .Choice { "yes" } else { q.typed })
         }
@@ -71,16 +83,19 @@ fn sign_sheet(q: Sign, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let box = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.edge), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
     let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(t.ink), caret_ink: .Some(t.ink), font: ui.Font.sized(13.0, bloodql.theme.MONO) })
     let choice = q.kind == .Choice
+    let page = q.kind == .Page
     v.stack("sign-shade", ui.Box { h: .Fill, style: shade }) { mut v => v.on_click(.Nothing); v.pointer_only() }
     v.col("sign-place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: float }) { mut v =>
         v.col("sign", ui.Box { w: fixed(440.0), h: .Hug, style: panel }) { mut v =>
             dialog(mut v)
             v.col("words", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets { left: 24.0, top: 22.0, right: 24.0, bottom: 20.0 } }) { mut v =>
-                v.text_box("title", if choice { "Trust this SSH server?" } else { "Sign in to the SSH server" }, .Fill, .Hug, title)
+                v.text_box("title", if choice { "Trust this SSH server?" } else if page { "Finish signing in" } else { "Sign in to the SSH server" }, .Fill, .Hug, title)
                 if choice {
                     v.text_box("about", "This is the first time you connect to ${q.server}. Compare its fingerprint with the one you were given.", .Fill, .Hug, mid)
                     let print = fingerprint(q.words)
                     if print != "" { v.text_box("print", print, .Fill, .Hug, mono) }
+                } else if page {
+                    v.text_box("about", "${q.server} signs people in on a page in your browser. This closes by itself once you are done there.", .Fill, .Hug, mid)
                 } else {
                     // The words come from the server or from ssh, so they are shown as they are.
                     v.text_box("about", q.words, .Fill, .Hug, mid)
@@ -97,7 +112,7 @@ fn sign_sheet(q: Sign, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
             rule(mut v, "line", t.line)
             v.row("foot", ui.Box { h: fixed(62.0), align: .Center, justify: .End, gap: 8.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
                 button(mut v, t, "stay", "Cancel", false, .Sign(.Stop))
-                button(mut v, t, "go", if choice { "Trust and connect" } else { "Sign in" }, true, .Sign(.Go))
+                button(mut v, t, "go", if choice { "Trust and connect" } else if page { if q.opened { "Open it again" } else { "Open the page" } } else { "Sign in" }, true, .Sign(.Go))
             }
         }
     }

@@ -24,7 +24,7 @@ typedef struct {
 struct Flow {
     const Form *form;
     uint32_t which;
-    // Which SQL is written, as 'p', 's', 'm', 't' or 'c', and the table as it is written there.
+    // Which SQL is written, as 'p', 's', 'm', 't', 'c' or 'r', and the table as it is written there.
     char engine;
     char *path, *part, *name;
     int fd;
@@ -50,6 +50,8 @@ struct Flow {
     bool exact;
     char *head;
     uint64_t rows;
+    // How much the statement has that is being written.
+    size_t said;
     // Why nothing more can be written, and something worth knowing about what was.
     char *problem, *note;
     void *own;

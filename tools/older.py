@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import urllib.error
 import urllib.request
 
 import measure
@@ -61,6 +62,19 @@ def package(version):
             t.extractall(folder, filter="data")
     assert updates.version_of(f"{folder}/BloodQL") == version
     return f"{folder}/BloodQL"
+
+
+def waits(version):
+    """Whether nobody can get this version yet."""
+    if os.path.exists(f"{KEPT}/{version}/BloodQL/bloodql"):
+        return False
+    try:
+        package(version)
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return True
+        raise
+    return False
 
 
 class Folder:
@@ -180,6 +194,9 @@ def main():
     list_of = sys.argv[1:] or sorted((t[1:] for t in tags if "-" not in t), key=lambda v: [int(x) for x in v.split(".")])
     if not list_of:
         updates.check("APP-08", "There are older versions to try", False)
+    # The newest tag comes before its files do. Every other version has to be there.
+    if not sys.argv[1:] and list_of and waits(list_of[-1]):
+        print(f"{list_of.pop()} is not published yet")
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         for said in pool.map(there_and_back, list_of):
             for one in said:

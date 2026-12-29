@@ -11,8 +11,12 @@
 SQL Server is ms19, ms22, ms25 and ms25s, which takes nothing but strict encryption. Starting one accepts Microsoft's terms for the Developer edition, so it has to be named.
 """
 
+import base64
 import concurrent.futures
+import hashlib
+import hmac
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -46,7 +50,11 @@ SERVERS = {
     "ms25": (56625, "mcr.microsoft.com/mssql/server@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901"),
     # The same once more, which hangs up on whoever does not speak TDS 8, the strict encryption.
     "ms25s": (56635, "mcr.microsoft.com/mssql/server@sha256:8b39805405ae65bd6342cc9e848ee8fe33f7af819b85899654610c368ebfb901"),
+    # Its HTTPS, where everybody shows who they are, is twenty above that.
+    "tr484": (56584, "trinodb/trino:484@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"),
 }
+# What the pretend company behind the sign-in of Trino runs on.
+COMPANY = "python:3-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd"
 
 
 class Refused(Exception):
@@ -94,6 +102,10 @@ def is_sqlserver(name):
     return name.startswith("ms")
 
 
+def is_trino(name):
+    return name.startswith("tr")
+
+
 def link(name, database="shop", user=None, password=None):
     container(name)
     if is_sqlserver(name):
@@ -103,6 +115,8 @@ def link(name, database="shop", user=None, password=None):
         return f"mysql://{user or 'root'}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
     if is_clickhouse(name):
         return f"clickhouse://{user or 'default'}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
+    if is_trino(name):
+        return f"trino://{user or 'reader'}@127.0.0.1:{SERVERS[name][0]}/{database}"
     user = user or "postgres"
     return f"postgres://{user}:{password}@127.0.0.1:{SERVERS[name][0]}/{database}"
 
@@ -139,6 +153,52 @@ def sqlserver(name, *arguments, database="shop", **options):
     trust = ["-Ns", "-J", "/var/opt/mssql/lab.crt"] if name == "ms25s" else ["-C"]
     return docker("exec", "-i", "-e", f"SQLCMDPASSWORD={STRONG}", full, "/opt/mssql-tools18/bin/sqlcmd", "-b", "-I", *trust, "-S", "127.0.0.1", "-U", "sa", "-d", database,
                   "-h", "-1", "-W", "-f", "65001", *arguments, **options)
+
+
+def trino_key(full):
+    """Gives a new server a key of its own that tokens are signed with."""
+    with tempfile.NamedTemporaryFile("wb") as copy:
+        copy.write(base64.b64encode(secrets.token_bytes(48)))
+        copy.flush()
+        os.chmod(copy.name, 0o644)
+        docker("cp", copy.name, f"{full}:/etc/trino/jwt.key")
+
+
+def trino_company(name):
+    """Starts the pretend company whose sign-in this server asks, and writes the settings with the address it has now."""
+    full, company = container(name), container(name) + "-company"
+    with open(os.path.join(ROOT, "lab", "trino", "signs.py")) as f:
+        script = f.read()
+    if docker("inspect", company, check=False).returncode:
+        docker("run", "-d", "--name", company, "--label", f"{LABEL}={name}-company", "-p", "127.0.0.1:56644:8000", COMPANY, "python3", "-c", script)
+    docker("start", company)
+    address = docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", company).stdout.strip()
+    with open(os.path.join(ROOT, "lab", "trino", "config.properties")) as f:
+        settings = f.read().replace("COMPANY", address)
+    with tempfile.NamedTemporaryFile("w") as copy:
+        copy.write(settings)
+        copy.flush()
+        os.chmod(copy.name, 0o644)
+        docker("cp", copy.name, f"{full}:/etc/trino/config.properties")
+        docker("cp", os.path.join(CERTIFICATES, "ca.crt"), f"{full}:/etc/trino/clients.pem")
+
+
+def trino_token(full):
+    """Writes a token for the reader. Every checkout of BloodQL has its own copy, for the one server they share."""
+    key = base64.b64decode(docker("exec", full, "cat", "/etc/trino/jwt.key").stdout)
+    plain = lambda data: base64.urlsafe_b64encode(data).rstrip(b"=")
+    said = plain(b'{"alg":"HS256","typ":"JWT"}') + b"." + plain(b'{"sub":"reader"}')
+    os.makedirs(os.path.join(ROOT, "build", "lab"), exist_ok=True)
+    with open(os.path.join(ROOT, "build", "lab", "trino.token"), "wb") as f:
+        f.write(said + b"." + plain(hmac.new(key, said, hashlib.sha256).digest()))
+
+
+def trino(name, *arguments, database="shop", **options):
+    full = ours(name)
+    if not full:
+        raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
+    interactive = ["-i"] if "input" in options else []
+    return docker("exec", *interactive, full, "trino", "--server", "http://127.0.0.1:8080", "--user", "reader", "--catalog", database, *arguments, **options)
 
 
 def openssl(*arguments):
@@ -228,6 +288,19 @@ def use_certificate(name, which):
             while time.time() < until and "Recovery is complete" not in log(full, begun):
                 time.sleep(0.2)
         return
+    if is_trino(name):
+        # One file with both in it, which it looks at again every minute. A restart takes it at once.
+        with tempfile.NamedTemporaryFile("w") as copy:
+            for kind in ("key", "crt"):
+                with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
+                    copy.write(f.read())
+            copy.flush()
+            os.chmod(copy.name, 0o644)
+            docker("cp", copy.name, f"{full}:/etc/trino/server.pem")
+        if running(name):
+            docker("restart", "-t", "5", full)
+            wait_until_ready(name)
+        return
     if is_mysql(name):
         for kind in ("crt", "key"):
             with open(os.path.join(CERTIFICATES, f"{which}.{kind}")) as f:
@@ -272,6 +345,12 @@ def wait_until_ready(name):
                 return
             time.sleep(0.2)
         raise Refused(f"{name} did not start. See docker logs {full}")
+    if is_trino(name):
+        for _ in range(600):
+            if trino(name, "--execute", "select 1", database="tpch", check=False).returncode == 0:
+                return
+            time.sleep(0.2)
+        raise Refused(f"{name} did not start. See docker logs {full}")
     if is_mysql(name):
         for _ in range(900):
             if docker("exec", "-e", f"MYSQL_PWD={PASSWORD}", full, "mysql", "-h127.0.0.1", "-uroot", "-e", "select 1", check=False).returncode == 0:
@@ -287,6 +366,8 @@ def wait_until_ready(name):
 
 def add_objects(name):
     """A second database with one of every kind of thing in it. Made once, then only read."""
+    if is_trino(name):
+        return
     if is_clickhouse(name):
         if clickhouse(name, "--query", "exists database objects", database="default").stdout.strip() != "1":
             with open(os.path.join(ROOT, "lab", "objects.clickhouse.sql")) as f:
@@ -321,6 +402,8 @@ def add_objects(name):
 def up(name):
     if running(name):
         add_objects(name)
+        if is_trino(name):
+            trino_token(container(name))
         return f"{name} is already up"
     full = ours(name)
     if full:
@@ -348,6 +431,20 @@ def up(name):
         docker("start", container(name))
         wait_until_ready(name)
         add_objects(name)
+        return f"{name} is up at {link(name)}"
+    if is_trino(name):
+        # Its catalog called shop is the shop of pg19, so that one has to be there.
+        if not running("pg19"):
+            up("pg19")
+        docker("create", "--name", container(name), "--label", f"{LABEL}={name}", "-p", f"127.0.0.1:{port}:8080", "-p", f"127.0.0.1:{port + 20}:8443",
+               "--memory", "4g", "--cpus", "4", "--link", container("pg19"), image)
+        docker("cp", os.path.join(ROOT, "lab", "trino") + "/.", f"{container(name)}:/etc/trino")
+        trino_key(container(name))
+        trino_company(name)
+        use_certificate(name, "good")
+        docker("start", container(name))
+        wait_until_ready(name)
+        trino_token(container(name))
         return f"{name} is up at {link(name)}"
     if is_mysql(name):
         old = ["--mysql-native-password=ON"] if name == "my84" else []
@@ -378,6 +475,8 @@ def down(name):
     if not full:
         return f"{name} was not running"
     docker("rm", "-f", "-v", full)
+    if is_trino(name):
+        docker("rm", "-f", "-v", full + "-company", check=False)
     return f"{name} is gone"
 
 
@@ -414,6 +513,8 @@ def fix(name):
     if not full:
         raise Refused(f"{name} is not running. Start it with bin/lab up {name}")
     docker("unpause", full, check=False)
+    if is_trino(name):
+        trino_company(name)
     docker("start", full)
     wait_until_ready(name)
     if "netem" in network(name, "qdisc show dev eth0").stdout:

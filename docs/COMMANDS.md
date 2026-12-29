@@ -100,7 +100,7 @@ A new command goes into the first table when it does something. The second table
 
 | Why | Commands |
 | --- | --- |
-| Passwords and codes are typed by a person, and a test message goes out with them | Answer AnswerUser Unlock Sign DoorTyped DoorGo ProofTyped ProofGo ProofStop PlanTry |
+| Passwords and codes are typed by a person, and a test message goes out with them | Answer AnswerUser Unlock Sign SignOut DoorTyped DoorGo ProofTyped ProofGo ProofStop PlanTry |
 | It says yes or no to an agent | Decide |
 | It shows or hides on screen what agents never see | Stored Reveal LogCopy LogShow Conceal LockNow |
 | A value of a connection can be a key, so a person gives it | HideValue |

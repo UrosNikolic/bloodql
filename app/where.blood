@@ -32,6 +32,7 @@ pub fn sense(kind: bloodql.db.Kind, c: Column) -> Sense {
         if base == "money" || base == "smallmoney" { return .Number }
         if base == "ntext" { return .Text }
     }
+    if kind == .Trino && (std.text.starts_with(base, "interval") || among(base, ["hyperloglog", "p4hyperloglog", "setdigest", "qdigest", "tdigest", "geometry", "sphericalgeography", "kdbtree", "bingtile", "color"])) { return .Sealed }
     if std.text.ends_with(k, "[]") { return .Other }
     if base == "boolean" || base == "bool" { return .Truth }
     if base == "date" || base == "date32" { return .Day }
@@ -221,6 +222,9 @@ priv fn span(t: str) -> Option<(str, str)> {
 /// A span as people say it, so one of them is 1 day and not 1 days.
 priv fn one_of(text: str) -> str { if std.text.starts_with(text, "1 ") && std.text.ends_with(text, "s") { text[0..text.len() - 1].clone() } else { text.clone() } }
 
+/// Trino has no weeks.
+priv fn trino_span(n: str, unit: str) -> (str, str) { if unit == "week" { ("${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7}", "day") } else { (n.clone(), unit.clone()) } }
+
 /// A moment before now as a number, for a column that keeps its times that way.
 priv fn ago(kind: bloodql.db.Kind, n: str, unit: str, per: i64) -> str {
     let times = if per > 1 { " * $per" } else { "" }
@@ -229,6 +233,7 @@ priv fn ago(kind: bloodql.db.Kind, n: str, unit: str, per: i64) -> str {
         .ClickHouse => "toUnixTimestamp(now() - interval $n $unit)$times"
         .Sqlite => if unit == "week" { "unixepoch('now', '-${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7} days')$times" } else { "unixepoch('now', '-$n ${unit}s')$times" }
         .SqlServer => "datediff_big(second, '19700101', dateadd($unit, -$n, sysutcdatetime()))$times"
+        .Trino => { let (m, u) = trino_span(n, unit); "cast(to_unixtime(now() - interval '$m' $u) as bigint)$times" }
         // A decimal number would keep the database from using an index on the column.
         _ => "(extract(epoch from now() - interval '$n ${unit}s')$times)::bigint"
     }
@@ -245,7 +250,7 @@ priv fn Reader.back(mut r: Reader, per: i64) -> Option<str> {
         let n = text[from..to].clone()
         for unit in ["minute", "hour", "day", "week", "month", "year"] {
             let .Some(want) = toks(r.kind, ago(r.kind, n, unit, per)) else { continue }
-            if unit == "week" && r.kind == .Sqlite || r.i + want.len() > r.toks.len() { continue }
+            if unit == "week" && (r.kind == .Sqlite || r.kind == .Trino) || r.i + want.len() > r.toks.len() { continue }
             let same = true
             for k in 0..want.len() { if want[k] != r.toks[r.i + k] { same = false; break } }
             if same { r.i += want.len(); return .Some("$n ${unit}s") }
@@ -283,12 +288,16 @@ priv fn value_of(kind: bloodql.db.Kind, c: Column, t: str) -> str {
         let time = if t.byte(10) == ' ' { "${t[0..10]}T${t[11..t.len()]}" } else { t.clone() }
         return bloodql.edits.literal(kind, .Some(time))
     }
+    // A text is never compared with anything else there, so the value says what it is.
+    if kind == .Trino && (which == .Day || which == .Moment) { return if which == .Day || t.len() == 10 { "date $value" } else { "timestamp ${std.text.replace(value, "T", " ")}" } }
+    if kind == .Trino && which == .Other { return bloodql.edits.literal_for(kind, c.kind, .Some(t.clone())) }
     value
 }
 
 /// The column as text, for looking inside a value.
 priv fn as_text(kind: bloodql.db.Kind, c: Column, name: str) -> str {
     if kind == .SqlServer { return "cast($name as nvarchar(max))" }
+    if kind == .Trino && sense(kind, c) != .Text { return bloodql.edits.trino_text(name, c.kind) }
     if sense(kind, c) == .Text || kind == .MySql || kind == .Sqlite { return name.clone() }
     if kind == .ClickHouse { "toString($name)" } else { "$name::text" }
 }
@@ -296,7 +305,7 @@ priv fn as_text(kind: bloodql.db.Kind, c: Column, name: str) -> str {
 priv fn like(kind: bloodql.db.Kind, before: str, t: str, after: str) -> str {
     let safe = std.text.replace(std.text.replace(std.text.replace(t, "\\", "\\\\"), "%", "\\%"), "_", "\\_")
     if kind == .SqlServer { safe = std.text.replace(safe, "[", "\\[") }
-    "${bloodql.edits.literal(kind, .Some("$before$safe$after"))}${if (kind == .Sqlite || kind == .SqlServer) && safe != t { " escape '\\'" } else { "" }}"
+    "${bloodql.edits.literal(kind, .Some("$before$safe$after"))}${if (kind == .Sqlite || kind == .SqlServer || kind == .Trino) && safe != t { " escape '\\'" } else { "" }}"
 }
 
 /// Two quotes stand for a value that is there and empty.
@@ -334,6 +343,7 @@ priv fn one_sql(kind: bloodql.db.Kind, c: Column, d: Cond, group: u64, at: u64) 
             .MySql | .ClickHouse => "$name >= now() - interval $n $unit"
             .Sqlite => if unit == "week" { "$name >= datetime('now', '-${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7} days')" } else { "$name >= datetime('now', '-$n ${unit}s')" }
             .SqlServer => "$name >= dateadd($unit, -$n, ${if std.text.starts_with(std.text.lower(c.kind), "datetimeoffset") { "sysdatetimeoffset()" } else { "sysdatetime()" }})"
+            .Trino => { let (m, u) = trino_span(n, unit); "$name >= now() - interval '$m' $u" }
             _ => "$name >= now() - interval '$n ${unit}s'"
         }
     }
@@ -383,6 +393,13 @@ priv fn one_sql(kind: bloodql.db.Kind, c: Column, d: Cond, group: u64, at: u64) 
         let text = as_text(kind, c, name)
         let word = if kind == .MySql || kind == .Sqlite || kind == .SqlServer { "like" } else { "ilike" }
         let t = values[0].clone()
+        if kind == .Trino {
+            // It only knows letters as they are, so both sides are made small.
+            let (before, after) = match d.op { .Starts => ("", "%"), .Ends => ("%", ""), _ => ("%", "%") }
+            let pattern = like(kind, before, t, after)
+            let close = if std.text.ends_with(pattern, " escape '\\'") { pattern.len() - 11 } else { pattern.len() }
+            return "lower($text) ${if d.op == .Lacks { "not " } else { "" }}like lower(${pattern[0..close]})${pattern[close..pattern.len()]}"
+        }
         return match d.op {
             .Lacks => "$text not $word ${like(kind, "%", t, "%")}"
             .Starts => "$text $word ${like(kind, "", t, "%")}"
@@ -539,6 +556,7 @@ priv fn Reader.value(mut r: Reader, c: Column) -> Option<str> {
 
 priv fn Reader.raw(mut r: Reader, c: Column) -> Option<str> {
     if r.i >= r.toks.len() { return .None }
+    if r.kind == .Trino { let which = sense(r.kind, c); if which == .Day || which == .Moment || which == .Other { return r.trino_value(c) } }
     let date = r.kind == .SqlServer && r.run(["convert", "(", "date", ","])
     if r.i >= r.toks.len() { return .None }
     let number = sense(r.kind, c) == .Number
@@ -583,12 +601,37 @@ priv fn unlike(pattern: str, kind: bloodql.db.Kind) -> Option<(Op, str)> {
     if start && end { .Some((.Contains, out)) } else if end { .Some((.Starts, out)) } else if start { .Some((.Ends, out)) } else { .None }
 }
 
+/// A value of Trino that says what it is, such as `date '2026-12-31'` or `cast('10.0.0.1' as ipaddress)`.
+priv fn Reader.trino_value(mut r: Reader, c: Column) -> Option<str> {
+    let which = sense(r.kind, c)
+    if which == .Day || which == .Moment { if !r.word("date") && !r.word("timestamp") { return .None } }
+    let at = r.i
+    // The text stands somewhere within what makes a value of the type out of it.
+    if which == .Other { while at < r.toks.len() && !(r.toks[at] is .Text { .. }) { at += 1 } }
+    if at >= r.toks.len() { return .None }
+    let .Text { s } = r.toks[at] else { return .None }
+    let got = s.clone()
+    if which != .Other { r.i += 1; return .Some(got) }
+    // Whatever would be written another way stays the way somebody wrote it.
+    let .Some(want) = toks(r.kind, value_of(r.kind, c, got)) else { return .None }
+    if r.i + want.len() > r.toks.len() { return .None }
+    for k in 0..want.len() { if want[k] != r.toks[r.i + k] { return .None } }
+    r.i += want.len()
+    .Some(got)
+}
+
 priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
+    let lowered = r.kind == .Trino && r.run(["lower", "("])
+    let trino_from = r.i
+    let trino_json = lowered && r.run(["json_format", "("])
+    let trino_cast = lowered && r.run(["cast", "("])
     let wrapped = r.run(["toString", "("]) || r.run(["tostring", "("])
     let cast_sql_server = r.kind == .SqlServer && r.run(["cast", "("])
     let c = r.column()?
     if wrapped && !r.sign(")") { return .None }
     if cast_sql_server && !r.run(["as", "nvarchar", "(", "max", ")", ")"]) { return .None }
+    if trino_cast && (!r.word("as") || !r.word(if trino_json { "json" } else { "varchar" }) || !r.sign(")")) || trino_json && !r.sign(")") || lowered && !r.sign(")") { return .None }
+    if lowered { let .Some(want) = toks(r.kind, as_text(r.kind, c, bloodql.catalog.easy_name(r.kind, c.name))) else { return .None }; if want.len() + 1 != r.i - trino_from { return .None } }
     let cast = r.run(["::", "text"])
     let which = sense(r.kind, c)
     let name = c.name.clone()
@@ -603,6 +646,7 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
     if c.finds && r.word("match") { return .Some(Cond { column: name, op: .Finds, value: r.value(c)? }) }
     let no = r.word("not")
     let small = r.word("like")
+    if lowered != (small && r.kind == .Trino) || lowered && !r.run(["lower", "("]) { return .None }
     if small || r.word("ilike") {
         // Postgres and ClickHouse keep capitals apart here, which the choices do not.
         if small && (r.kind == .Postgres || r.kind == .ClickHouse) { return .None }
@@ -610,9 +654,10 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
         let .Text { s } = r.toks[r.i] else { return .None }
         let pattern = s.clone()
         r.i += 1
+        if lowered && !r.sign(")") { return .None }
         let marked = false
         if r.word("escape") { if r.i >= r.toks.len() { return .None }; if r.toks[r.i] is .Text { s: mark } { if mark != "\\" { return .None } } else { return .None }; r.i += 1; marked = true }
-        if (r.kind == .Sqlite || r.kind == .SqlServer) && !marked && std.text.contains(pattern, "\\") { return .None }
+        if (r.kind == .Sqlite || r.kind == .SqlServer || r.kind == .Trino) && !marked && std.text.contains(pattern, "\\") { return .None }
         if r.kind == .SqlServer && !marked && std.text.contains(pattern, "[") { return .None }
         let (op, value) = unlike(pattern, r.kind)?
         if no && op != .Contains { return .None }
@@ -661,6 +706,16 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
         }
         if r.run(["now", "(", ")", "-", "interval"]) {
             if r.i >= r.toks.len() { return .None }
+            if r.kind == .Trino {
+                let .Text { s: n } = r.toks[r.i] else { return .None }
+                r.i += 1
+                if r.i >= r.toks.len() { return .None }
+                let .Word { s: unit } = r.toks[r.i] else { return .None }
+                r.i += 1
+                let text = "$n ${std.text.lower(unit)}s"
+                let _ = span(text)?
+                return .Some(Cond { column: name, op: .Last, value: one_of(text) })
+            }
             let text = match r.toks[r.i] { .Text { s } => s.clone(), .Num { s } => { let n = s.clone(); r.i += 1; if r.i >= r.toks.len() { return .None }; match r.toks[r.i] { .Word { s: unit } => "$n ${std.text.lower(unit)}s", _ => return .None } }, _ => return .None }
             r.i += 1
             let _ = span(text)?
@@ -837,7 +892,7 @@ test "FILTER-20 a day typed beside a number that shows as a time is found" {
 // scenario: FILTER-22
 test "FILTER-22 a number that shows as a time can be asked for the last days" {
     let columns = [Column { name: "made", kind: "bigint", look: bloodql.formats.Format { shape: .Time, per: 1_000 } }, Column { name: "seen", kind: "bigint", look: bloodql.formats.Format { shape: .Time, per: 1 } }]
-    for kind in [bloodql.db.Kind.Postgres, bloodql.db.Kind.MySql, bloodql.db.Kind.Sqlite, bloodql.db.Kind.ClickHouse, bloodql.db.Kind.SqlServer] {
+    for kind in [bloodql.db.Kind.Postgres, bloodql.db.Kind.MySql, bloodql.db.Kind.Sqlite, bloodql.db.Kind.ClickHouse, bloodql.db.Kind.SqlServer, bloodql.db.Kind.Trino] {
         let groups: Vec<Vec<Cond>> = [[Cond { column: "made", op: .Last, value: "7 days" }, Cond { column: "seen", op: .Last, value: "12 hours" }]]
         let text = sql(kind, columns, groups) catch { e => "${e.why}" }
         assert sent(kind, columns, text).0 == text

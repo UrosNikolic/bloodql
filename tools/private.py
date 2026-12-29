@@ -166,6 +166,20 @@ def ways(home):
     sys.exit(ran.returncode)
 
 
+def browser(home):
+    """Runs the tests of signing in on a page. The browser goes there by itself, and first tells the company how to let it in."""
+    client_key(home)
+    os.mkdir(f"{home}/bin")
+    with open(f"{home}/bin/xdg-open", "w") as f:
+        f.write(f"""#!/bin/sh
+echo "$1" >> {home}/opened
+[ -e {home}/next ] && curl -s "http://127.0.0.1:56644/next?$(cat {home}/next)" && rm {home}/next
+exec curl -s -L -c /dev/null --cacert {ROOT}/build/lab/certificates/ca.crt -o {home}/page "$1"
+""")
+    os.chmod(f"{home}/bin/xdg-open", 0o700)
+    sys.exit(with_keyring(home, "app/browser_tests.blood").returncode)
+
+
 def far(home):
     """Runs the tests of a SQLite file on another computer. The line breaks whenever there is a file called `break`."""
     make = {
@@ -310,6 +324,8 @@ def main():
             ways(home)
         if sys.argv[1:] == ["trust"]:
             trust(home)
+        if sys.argv[1:] == ["browser"]:
+            browser(home)
         if sys.argv[1:] == ["far"]:
             far(home)
         os.environ["BLOODQL_LAB_SIX"] = far_doors(home)

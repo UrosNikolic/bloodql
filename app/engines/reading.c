@@ -21,6 +21,8 @@ static const char *const POSTGRES[] = { "lo_*", "dblink*", "pg_read_*", "pg_ls_*
 static const char *const CLICKHOUSE[] = { "url*", "file", "filecluster", "remote", "remotesecure", "s3*", "gcs*", "azureblob*", "hdfs*",
     "executable", "mysql", "postgresql", "odbc", "jdbc", "mongodb", "redis", "sqlite", "arrowflight", "ytsaurus", "prometheus*",
     "iceberg*", "deltalake*", "hudi*", "paimon*", "catboostevaluate", NULL };
+// These hand SQL over to the database behind a catalog, where Trino no longer watches over it.
+static const char *const TRINO[] = { "query", "raw_query", "procedure", "execute", NULL };
 static const char *const MYSQL[] = { "load_file", "sys_exec", "sys_eval", NULL };
 // A lock would stay in the session of an agent after its answer, and make others wait.
 static const char *const AGENTS[] = { "pg_advisory_*", "pg_try_advisory_*", "get_lock", NULL };
@@ -73,11 +75,11 @@ const char *over_space(const char *p, char engine) {
             while (isdigit((unsigned char)*p)) p++;
         } else if (engine == 'm' && p[0] == '*' && p[1] == '/') p += 2;
         else if (p[0] == '/' && p[1] == '*') {
-            // Comments inside comments count, except in MySQL and SQLite.
+            // Comments inside comments count, except in MySQL, SQLite and Trino.
             int deep = 1;
             for (p += 2; *p && deep; ) {
                 if (p[0] == '*' && p[1] == '/') { deep--; p += 2; }
-                else if (engine != 'm' && engine != 's' && p[0] == '/' && p[1] == '*') { deep++; p += 2; }
+                else if (engine != 'm' && engine != 's' && engine != 'r' && p[0] == '/' && p[1] == '*') { deep++; p += 2; }
                 else p++;
             }
         } else return p;
@@ -300,7 +302,7 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
 const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double, bool agent) {
     if (engine == 't') return tsql_refuses(sql, false, false);
     static const char *const no = "Only reading is allowed here, and this can change something or reach files, programs or other servers.";
-    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : CLICKHOUSE;
+    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : engine == 'r' ? TRINO : CLICKHOUSE;
     if (engine == 'm' && two_ways(sql)) return no;
     bool first = true;
     for (const char *p = over_space(sql, engine); *p; p = over_space(p, engine)) {

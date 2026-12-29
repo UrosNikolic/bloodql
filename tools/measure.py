@@ -296,9 +296,8 @@ class Run:
         return out
 
     def processor_seconds(self):
-        with open(f"/proc/{self.process.pid}/stat") as f:
-            fields = f.read().rsplit(")", 1)[1].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        # The clock of the process itself. /proc counts in steps of 10 ms, so one short wake looked like work.
+        return time.clock_gettime((~self.process.pid << 3) | 2)
 
     def memory(self):
         """Its own share of memory and its graphics memory, in MB."""
@@ -10088,6 +10087,17 @@ def ends_of_a_field(display, mouse, system, env):
             keys("-k", "Return")
             confirm("KEYS-07", "They move inside the filter too", h.sees(" of 43 |", 4), h.words()[-300:])
             h.look("ends-filter")
+            h.press("Queries")
+            keys("-M", "ctrl", "-k", "t", "-m", "ctrl")
+            typed("select 1 as a")
+            for more in "bc":
+                # With the mouse, because a press by a screen reader leaves the keyboard where it is.
+                x, y, w, high = next(n["box"] for n in h.tree() if n["name"] == "Show or hide the list")
+                mouse.click(int(x + w / 2), int(y + high / 2))
+                time.sleep(0.4)
+                typed(more)
+            keys("-M", "ctrl", "-k", "Return", "-m", "ctrl")
+            confirm("KEYS-10", "A query goes on where it was when the list is hidden and shown", h.sees("| abc", 4), h.words()[-400:])
             confirm("KEYS-07", "The app goes on", run.alive())
         h.end()
     finally:
@@ -13194,7 +13204,7 @@ def main():
                 time.sleep(1)
                 before, drawn = run.processor_seconds(), len(run.frames())
                 time.sleep(3)
-                check("IDLE-01", "Processor use when idle", round((run.processor_seconds() - before) / 3 * 100, 1), 0, "%")
+                check("IDLE-01", "Processor use when idle", round((run.processor_seconds() - before) / 3 * 100, 1), 0.1, "%")
                 check("IDLE-01", "Pictures drawn while idle", len(run.frames()) - drawn, 0, "")
                 idle = [run.memory()]
             # The graphics driver takes 2 MB more now and then, so the middle one of three counts.

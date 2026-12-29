@@ -75,6 +75,12 @@ priv fn holds(kind: bloodql.db.Kind, type_: str) -> Holds {
         if t == "smalldatetime" { return .Stamp }
         if t == "tinyint" { return .Whole(8, true) }
     }
+    if kind == .Trino {
+        // A list has the type of what is in it, and what has names inside is JSON everywhere else.
+        if std.text.starts_with(t, "array(") { return .List(inside(std.text.trim(type_))) }
+        if any_of(t, ["map(", "row("]) { return .Json }
+        if t == "number" { return .Exact(0, 0) }
+    }
     let below = std.text.contains(t, "unsigned")
     if any_of(t, ["bigint", "int8", "bigserial", "serial8"]) { return .Whole(64, below) }
     if any_of(t, ["smallint", "int2", "smallserial", "year"]) { return .Whole(16, below) }
@@ -160,6 +166,23 @@ priv fn name_of(h: Holds, from: bloodql.db.Kind, to: bloodql.db.Kind, key: bool)
             .Bytes => if key { "varbinary(900)" } else { "varbinary(max)" }
             .Text(n) => if key && (n == 0 || n > 450) { "nvarchar(450)" } else if n == 0 || n > 4000 { "nvarchar(max)" } else { "nvarchar($n)" }
             _ => if key { "nvarchar(450)" } else { "nvarchar(max)" }
+        }
+        .Trino => match h {
+            // Whole numbers of Trino always have ones below zero.
+            .Whole(bits, less) => if bits < 8 || bits == 8 && !less { "tinyint" } else if bits < 16 || bits == 16 && !less { "smallint" } else if bits < 32 || bits == 32 && !less { "integer" } else if bits < 64 || !less { "bigint" } else { "decimal(20, 0)" }
+            .Exact(all, after) => if all == 0 || all > 38 { "varchar" } else { "decimal($all, $after)" }
+            .Small => "real"
+            .Real => "double"
+            .Truth => "boolean"
+            .Day => "date"
+            .Stamp => "timestamp(6)"
+            .Moment => "timestamp(6) with time zone"
+            .Time => "time(6)"
+            .Bytes => "varbinary"
+            .Uuid => "uuid"
+            // Hardly any catalog has a type for JSON, or keeps a length.
+            .List(of) => { let one = holds(from, of); match one { .Json => "varchar", _ => "array(${name_of(one, from, to, false)})" } }
+            _ => "varchar"
         }
         .MySql => match h {
             .Whole(bits, less) => "${if bits == 8 { "tinyint" } else if bits == 16 { "smallint" } else if bits == 24 { "mediumint" } else if bits == 32 { "int" } else { "bigint" }}${if less { " unsigned" } else { "" }}"
@@ -370,7 +393,7 @@ pub fn create(to: bloodql.db.Kind, table: bloodql.intake.Table, goes: [bloodql.i
         out.push("    $name $kind${if to != .ClickHouse && (g.needs || is_key) { " not null" } else { "" }}")
         if is_key { by.push(move name) }
     }
-    if by.len() > 0 && to != .ClickHouse { out.push(",\n    primary key (${joined(by)})") }
+    if by.len() > 0 && to != .ClickHouse && to != .Trino { out.push(",\n    primary key (${joined(by)})") }
     out.push("\n)")
     if to == .ClickHouse { out.push(" engine = MergeTree order by ${if by.len() == 0 { "tuple()" } else { "(${joined(by)})" }}") }
     out
@@ -385,6 +408,8 @@ priv fn asked(c: Copy) -> str {
         let name = bloodql.catalog.name_in(c.ends.from, f.name)
         // Convex keeps a time as a number, and no other database reads one as a date.
         let time = if c.ends.from_side == .Convex && c.ends.to_side != .Convex && std.text.starts_with(f.kind, "number") { holds(c.ends.to, if c.ends.to == .ClickHouse { bare(g.kind) } else { g.kind.clone() }) } else { Holds.Other }
+        // Trino names the zone of a moment, such as Europe/Berlin, which others do not know.
+        if c.ends.from == .Trino { if holds(.Trino, f.kind) == .Moment { names.push("$name at time zone 'UTC' as $name"); continue } }
         names.push(match time { .Stamp | .Moment => "moment($name) as $name", .Day => "substr(moment($name), 1, 10) as $name", _ => name.clone() })
     }
     "select ${joined(names)} from ${bloodql.intake.path(c.ends.from, c.source)}"

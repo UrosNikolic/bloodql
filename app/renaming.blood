@@ -18,7 +18,7 @@ struct UseOf {
 @derive(Eq)
 struct Sought { table: str, column: str = "" }
 
-struct Uses { ticket: u64 = 0, wants: Vec<Sought> = [], found: Vec<UseOf> = [], problem: str = "" }
+struct Uses { ticket: u64 = 0, wants: Vec<Sought> = [], found: Vec<UseOf> = [], problem: str = "", short: bool = false }
 
 struct Renaming {
     connection: str
@@ -45,6 +45,7 @@ priv fn name_noun(kind: bloodql.db.Kind, what: str) -> str {
         }
         .MySql => match what { "view" | "event" => what.clone(), _ => "" }
         .ClickHouse => match what { "view" | "materialized view" => "table", "dictionary" => "dictionary", _ => "" }
+        .Trino => match what { "view" | "materialized view" => what.clone(), _ => "" }
         .SqlServer => match what { "view" | "function" | "procedure" | "trigger" | "sequence" | "synonym" => what.clone(), "alias type" | "table type" => "type", _ => "" }
         _ => ""
     }
@@ -56,7 +57,7 @@ fn can_rename(kind: bloodql.db.Kind, o: bloodql.catalog.Object) -> bool { o.kind
 fn can_rename_part(kind: bloodql.db.Kind, what: NameWhat, o: bloodql.catalog.Object) -> bool {
     match what {
         .Object => can_rename(kind, o)
-        .Schema => kind == .Postgres || kind == .ClickHouse
+        .Schema => kind == .Postgres || kind == .ClickHouse || kind == .Trino
         .Index => kind == .Postgres || (kind == .MySql || kind == .SqlServer) && o.kind == "table"
         .Rule | .Trigger => kind == .Postgres || kind == .SqlServer && o.kind == "table"
         .Value => kind == .Postgres && o.kind == "enum"
@@ -93,6 +94,8 @@ fn rename_sql(kind: bloodql.db.Kind, r: Renaming) -> str {
             match kind {
                 .MySql => if noun == "event" { "alter event $owner rename to $place$new" } else { "rename table $owner to $place$new" }
                 .ClickHouse => "rename $noun $owner to $place$new"
+                // Without its schema it would move to the one that is open.
+                .Trino => "alter $noun $owner rename to $place$new"
                 _ => "alter $noun $owner${if std.text.starts_with(r.of.detail, "(") { r.of.detail.clone() } else { "" }} rename to $new"
             }
         }
@@ -160,8 +163,9 @@ fn row_uses(kind: bloodql.db.Kind, what: str, text: str, all: [Sought]) -> bool 
     false
 }
 
-/// Asks for the text of everything that mentions one of these names. Each row is a kind, a name and the text.
-fn uses_sql(kind: bloodql.db.Kind, all: [Sought]) -> str {
+/// Asks for the text of everything that mentions one of these names. Each row is a kind, a name and the text. `short` leaves out
+/// the materialized views of Trino, whose list is not for every user.
+fn uses_sql(kind: bloodql.db.Kind, all: [Sought], short: bool = false) -> str {
     let where_text = ""
     for one in all {
         let word = bloodql.edits.literal(kind, .Some(std.text.lower(one.table)))
@@ -170,6 +174,7 @@ fn uses_sql(kind: bloodql.db.Kind, all: [Sought]) -> str {
             .Postgres => "pg_catalog.strpos(lower(body), $word) > 0"
             .MySql => "locate($word, lower(convert(body using utf8mb4))) > 0"
             .ClickHouse => "position(lower(body), $word) > 0"
+            .Trino => "strpos(lower(body), $word) > 0"
             .SqlServer => "charindex($word, lower(body)) > 0"
             _ => "instr(lower(body), $word) > 0"
         })
@@ -184,6 +189,7 @@ fn uses_sql(kind: bloodql.db.Kind, all: [Sought]) -> str {
             union all select N'rule', concat(object_schema_name(k.parent_object_id), N'.', object_name(k.parent_object_id), N'.', k.name), concat(object_name(k.parent_object_id), nchar(10), k.definition) collate database_default from sys.check_constraints k
             union all select N'computed column', concat(object_schema_name(c.object_id), N'.', object_name(c.object_id), N'.', c.name), concat(object_name(c.object_id), nchar(10), c.definition) collate database_default from sys.computed_columns c
             union all select N'synonym', concat(schema_name(y.schema_id), N'.', y.name), y.base_object_name collate database_default from sys.synonyms y"
+        .Trino => "select 'view' as kind, concat(table_schema, '.', table_name) as name, view_definition as body from information_schema.views where table_schema <> 'information_schema'${if short { "" } else { " union all select 'materialized view', concat(schema_name, '.', name), definition from system.metadata.materialized_views where catalog_name = current_catalog" }}"
         _ => "select type as kind, name, sql as body from sqlite_master where type in ('view', 'trigger') and name not like '^_cf^_%' escape '^' and tbl_name not like '^_cf^_%' escape '^'"
     }
     if kind == .SqlServer { "select top (500) kind, name, body from ($from) as used where $where_text order by 1, 2" } else { "select kind, name, body from ($from) as used where $where_text order by 1, 2 limit 500" }
@@ -220,6 +226,13 @@ fn look_for_uses(mut s: State, move wants: Vec<Sought>) needs { bloodql.db.Engin
 fn uses_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.Engines } {
     if done.ticket == 0 || done.ticket != s.uses.ticket { return false }
     s.uses.ticket = 0
+    if done.status == .Error && kind_of(s) == .Trino && !s.uses.short {
+        s.uses.short = true
+        s.tickets += 1
+        let sql = uses_sql(.Trino, s.uses.wants, true)
+        if bloodql.db.run(s.session, s.tickets, .Plain, 500, [bloodql.db.Statement.of(sql)]) { s.uses.ticket = s.tickets; return true }
+    }
+    if s.uses.short && done.status == .Ok { s.uses.problem = "This user may not see which materialized views use it" }
     if done.status != .Ok { s.uses.problem = "The views and functions could not be read. ${sentence(done.failure.message)}"; return true }
     // What is renamed mentions itself.
     let own = match s.renaming { .Some(r) => if r.what == .Object { "${r.of.schema}.${r.of.name}" } else { "" }, .None => "" }

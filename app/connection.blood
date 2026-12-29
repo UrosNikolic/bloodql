@@ -55,6 +55,12 @@ pub enum Tls { Off, Required, CheckCertificate, Full }
 
 pub fn Tls.name(t: Tls) -> str { match t { .Off => "Off", .Required => "Required", .CheckCertificate => "Check certificate", .Full => "Full check" } }
 
+/// A password, a token that is kept in its place, or a page in the browser where a company has its own sign-in.
+@derive(Copy, Eq, Show)
+pub enum SignWith { Password, Token, Browser }
+
+pub fn SignWith.word(s: SignWith) -> str { match s { .Password => "password", .Token => "token", .Browser => "browser" } }
+
 @derive(Eq)
 pub struct Connection {
     pub id: str = ""
@@ -85,6 +91,8 @@ pub struct Connection {
     pub account: str = ""
     /// Its rows are documents of Convex, and the host is the address of the deployment.
     pub convex: bool = false
+    /// How a person shows who they are. Only Trino knows more than a password.
+    pub sign: SignWith = .Password
     pub host: str = ""
     pub port: str = ""
     pub database: str = ""
@@ -206,6 +214,7 @@ pub fn Connection.first_port(c: Connection) -> str {
         .MySql => "3306"
         .SqlServer => "1433"
         .ClickHouse => if c.tls == .Off { "8123" } else { "8443" }
+        .Trino => if c.tls == .Off { "8080" } else { "8443" }
         _ => "5432"
     }
 }
@@ -237,6 +246,7 @@ pub fn Connection.target(c: Connection) -> str {
     // Without a file of its own, a full check uses the certificates this computer trusts.
     if c.ca != "" { push_pair(mut out, "sslrootcert", c.ca) } else if c.tls == .Full { push_pair(mut out, "sslrootcert", "system") }
     if c.kind == .SqlServer { push_pair(mut out, "servercert", c.server_certificate) }
+    if c.kind == .Trino && c.sign != .Password { push_pair(mut out, "options", c.sign.word()) }
     push_pair(mut out, "sslcert", c.certificate)
     push_pair(mut out, "sslkey", c.key)
     out
@@ -273,6 +283,10 @@ pub fn Connection.problem(c: Connection) -> Option<str> {
     }
     if c.kind == .SqlServer {
         if c.tls == .Off { return .Some("SQL Server needs encryption. Choose Full check or supply the server certificate.") }
+    }
+    if c.kind == .Trino {
+        if c.user == "" && c.sign == .Password { return .Some("Trino needs a user, also where nobody has a password.") }
+        if c.sign != .Password && c.tls == .Off && !is_local(c.host) { return .Some("${if c.sign == .Token { "A token is" } else { "What the browser gives back is" }} only sent over an encrypted connection. Choose one under Encryption.") }
     }
     if c.tls == .CheckCertificate && c.ca == "" { return .Some("Checking the certificate needs a CA file. Full check can use the ones this computer trusts.") }
     if c.proxy != "" && !bloodql.db.is_proxy(c.proxy) { return .Some("The proxy is written as socks5://host:1080 or http://host:3128.") }
@@ -329,7 +343,7 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         if key_label(key) is .Some(l) { if l == .Staging && one.label == .Production { one.label = .Staging; one.access = .Ask; one.copies = .Open } }
         return .Some((move one, key.clone()))
     }
-    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "sqlserver" || kind == "mssql" { .SqlServer } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
+    let engine: bloodql.db.Kind = if kind == "postgres" || kind == "postgresql" { .Postgres } else if kind == "mysql" { .MySql } else if kind == "sqlserver" || kind == "mssql" { .SqlServer } else if kind == "trino" { .Trino } else if kind == "clickhouse" || kind == "clickhouses" { .ClickHouse } else if (kind == "https" || kind == "http") && (std.text.contains(text, ".clickhouse.cloud") || std.text.contains(text, ":8443") || std.text.contains(text, ":8123")) { .ClickHouse } else { return .None }
 
     let rest: view str = text[scheme + 3..text.len()]
     // The Java driver puts its options behind semicolons, which are never part of a host or a database.
@@ -364,6 +378,12 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         if c.port == "8443" || c.port == "9440" { c.tls = .Required } else if c.port == "8123" || c.port == "9000" { c.tls = .Off }
     }
 
+    if engine == .Trino {
+        // Without a word about it, the port tells, as Trino answers on 8080 until somebody gives it a certificate.
+        if c.port == "8443" || c.port == "443" { c.tls = .Required } else if c.port == "8080" || c.port == "80" { c.tls = .Off }
+        if std.text.ends_with(c.database, "/") { c.database = c.database[0..c.database.len() - 1].clone() }
+    }
+
     let i = question + 1
     while i < rest.len() {
         let end = std.text.find_from(rest, "&", i) catch { _ => rest.len() }
@@ -371,7 +391,17 @@ pub fn from_link(link: str) -> Option<(Connection, str)> {
         let equals = std.text.find(pair, "=") catch { _ => pair.len() }
         let name: view str = pair[0..equals]
         let value = if equals < pair.len() { decode(pair[equals + 1..pair.len()]) } else { "" }
-        if name == "secure" || name == "ssl" {
+        if engine == .Trino && name == "SSL" {
+            // The driver of Trino checks the whole certificate unless SSLVerification says less.
+            if value != "true" { c.tls = .Off } else if !std.text.contains(rest, "SSLVerification=") { c.tls = .Full }
+        } else if engine == .Trino && name == "SSLVerification" {
+            c.tls = if value == "NONE" { .Required } else if value == "CA" { .CheckCertificate } else { .Full }
+        } else if engine == .Trino && name == "accessToken" {
+            c.sign = .Token
+            password = move value
+        } else if engine == .Trino && name == "externalAuthentication" {
+            if value == "true" { c.sign = .Browser }
+        } else if name == "secure" || name == "ssl" {
             if engine == .ClickHouse { c.tls = if value == "true" || value == "1" { .Required } else { .Off } }
         } else if name == "ssh" {
             c.ssh = move value
@@ -415,20 +445,23 @@ pub fn Connection.link(c: Connection) -> str {
         for part in std.text.split(c.file, "/") { if part != "" { far.push("/"); if part == "~" { far.push("~") } else { std.enc.push_percent(mut far, part, .Component) } } }
         return far
     }
-    let out = match c.kind { .MySql => "mysql://", .SqlServer => "sqlserver://", .ClickHouse => "clickhouse://", _ => "postgres://" }
+    let out = match c.kind { .MySql => "mysql://", .SqlServer => "sqlserver://", .ClickHouse => "clickhouse://", .Trino => "trino://", _ => "postgres://" }
     if c.user != "" { std.enc.push_percent(mut out, c.user, .Component); out.push("@") }
     let host = if c.host == "" { "localhost" } else { c.host.clone() }
     if std.text.starts_with(host, "/") || std.text.contains(host, "\\") { std.enc.push_percent(mut out, host, .Component) } else if std.text.contains(host, ":") { out.push("[$host]") } else { out.push(host) }
     if c.port != "" { out.push(":${c.port}") }
-    if c.database != "" { out.push("/"); std.enc.push_percent(mut out, c.database, .Component) }
+    // Trino has a catalog and a schema there, with a slash between them.
+    if c.database != "" { for part in std.text.splitn(c.database, "/", if c.kind == .Trino { 2 } else { 1 }) { out.push("/"); std.enc.push_percent(mut out, part, .Component) } }
     let more: Vec<str> = []
     let local = is_local(c.host)
     match c.kind {
         .SqlServer => if c.tls != .Full { more.push("sslmode=${match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" }}") }
         .ClickHouse => if c.tls == .Off { if !local { more.push("secure=false") } } else { more.push("secure=true") }
+        .Trino => if c.tls == .Off { if !local && c.port != "8080" { more.push("SSL=false") } } else { more.push("SSL=true"); if c.tls != .Full { more.push("SSLVerification=${if c.tls == .Required { "NONE" } else { "CA" }}") } }
         .MySql => if c.tls != (if local { Tls.Off } else { Tls.Required }) { more.push("ssl-mode=${match c.tls { .Off => "disabled", .Required => "required", .CheckCertificate => "verify_ca", .Full => "verify_identity" }}") }
         _ => if c.tls != (if local { Tls.Off } else { Tls.Required }) { more.push("sslmode=${match c.tls { .Off => "disable", .Required => "require", .CheckCertificate => "verify-ca", .Full => "verify-full" }}") }
     }
+    if c.sign == .Browser { more.push("externalAuthentication=true") }
     if c.ssh != "" { let way = "ssh="; std.enc.push_percent(mut way, c.ssh, .Component); more.push(move way) }
     if c.ssh != "" && c.ssh_jump != "" { let way = "ssh_jump="; std.enc.push_percent(mut way, c.ssh_jump, .Component); more.push(move way) }
     for i in 0..more.len() { out.push(if i == 0 { "?" } else { "&" }); out.push(more[i]) }
@@ -480,7 +513,7 @@ pub fn write_all(list: [Connection]) -> str {
         out.push("\n[[connection]]\n")
         push_line(mut out, "id", c.id)
         push_line(mut out, "name", c.name)
-        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", _ => "postgres" })
+        push_line(mut out, "engine", match c.kind { .Sqlite => if c.is_convex() { "convex" } else { "sqlite" }, .MySql => "mysql", .ClickHouse => "clickhouse", .SqlServer => "sqlserver", .Trino => "trino", _ => "postgres" })
         push_line(mut out, "label", match c.label { .Local => "local", .Staging => "staging", .Production => "production" })
         if c.tint != .Plain { push_line(mut out, "color", std.text.lower(c.tint.name())) }
         push_line(mut out, "folder", c.folder)
@@ -501,6 +534,7 @@ pub fn write_all(list: [Connection]) -> str {
         push_line(mut out, "database", c.database)
         push_line(mut out, "user", c.user)
         if !c.is_file() { push_line(mut out, "encryption", match c.tls { .Off => "off", .Required => "required", .CheckCertificate => "check-certificate", .Full => "full" }) }
+        if c.sign != .Password { push_line(mut out, "sign_in", c.sign.word()) }
         push_line(mut out, "ca", c.ca)
         if c.kind == .SqlServer { push_line(mut out, "server_certificate", c.server_certificate) }
         push_line(mut out, "certificate", c.certificate)
@@ -547,7 +581,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         let one = Connection {
             id: item.get_str("id") ?? ""
             name: written(item, "name")
-            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, _ => .Postgres }
+            kind: match item.get_str("engine") ?? "" { "sqlite" | "convex" => .Sqlite, "mysql" => .MySql, "clickhouse" => .ClickHouse, "sqlserver" | "mssql" => .SqlServer, "trino" => .Trino, _ => .Postgres }
             tint: tint_of(item.get_str("color") ?? "") ?? .Plain
             folder: std.text.trim(item.get_str("folder") ?? "").clone()
             theme: { let id = item.get_str("theme") ?? ""; if bloodql.theme.known(id) { id.clone() } else { "" } }
@@ -566,6 +600,7 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
             kept_from: names_in(item, "assistant_hides")
             account: written(item, "account")
             convex: (item.get_str("engine") ?? "") == "convex"
+            sign: match item.get_str("sign_in") ?? "" { "token" => .Token, "browser" => .Browser, _ => .Password }
             host: item.get_str("host") ?? ""
             port: written(item, "port")
             database: written(item, "database")
@@ -600,6 +635,28 @@ pub fn read_all(text: str) -> Vec<Connection> fails { toml.Error } {
         out.push(move one)
     }
     out
+}
+
+/// The schema a table goes to when nobody names one, out of those that are there.
+pub fn usual_schema(c: Connection, all: [str]) -> str {
+    if all.len == 0 { return "" }
+    let wanted = match c.kind {
+        .Postgres => "public"
+        .SqlServer => "dbo"
+        // It stands behind the catalog, as in `lake/sales`.
+        .Trino => { let parts = std.text.splitn(c.database, "/", 2); if parts.len() == 2 && parts[1] != "" { std.text.lower(parts[1]) } else { "default" } }
+        _ => c.database.clone()
+    }
+    for one in all { if one == wanted { return one.clone() } }
+    all[0].clone()
+}
+
+test "CONN-36 a table goes to the usual schema when nobody names one" {
+    let all: [str] = ["archive", "dbo", "default", "public", "sales"]
+    for (kind, database, goes) in [(bloodql.db.Kind.Postgres, "shop", "public"), (.SqlServer, "shop", "dbo"), (.MySql, "sales", "sales"), (.ClickHouse, "sales", "sales"), (.Trino, "lake/Sales", "sales"), (.Trino, "lake", "default"), (.Trino, "lake/gone", "archive"), (.MySql, "", "archive")] {
+        assert usual_schema(Connection { name: "c", kind, database: database.clone() }, all) == goes
+    }
+    assert usual_schema(Connection { name: "c" }, []) == ""
 }
 
 test "GUARD-01 three levels, and a mix of them" {
@@ -689,6 +746,42 @@ test "LINK-06 a copied link leads to the same place, and holds no secret" {
         assert password == "" && back.kind == c.kind && back.place() == c.place() && back.user == c.user && back.ssh == c.ssh && back.ssh_jump == c.ssh_jump && back.ssh_agent == "" && back.tls == c.tls
         assert !std.text.contains(link, "ca.pem") && !std.text.contains(link, "id_") && !std.text.contains(link, "/home/")
     }
+}
+
+test "TRINO-04 a link of Trino fills in everything, and a copied one leads back" {
+    for (link, place, tls, sign, secret) in [
+        ("trino://ana@db.example.com:8443/hive/sales", "db.example.com/hive/sales", Tls.Required, SignWith.Password, ""),
+        ("trino://ana:p%40ss@db.example.com:443/hive", "db.example.com:443/hive", .Required, .Password, "p@ss"),
+        ("trino://ana@db.example.com:8080/hive/", "db.example.com/hive", .Off, .Password, ""),
+        ("trino://ana@localhost:8080", "localhost", .Off, .Password, ""),
+        ("jdbc:trino://db.example.com:443/hive/sales?user=ana&password=x&SSL=true", "db.example.com:443/hive/sales", .Full, .Password, "x"),
+        ("jdbc:trino://db.example.com:8443/a%2Fb?user=ana&SSL=true&SSLVerification=NONE", "db.example.com/a/b", .Required, .Password, ""),
+        ("jdbc:trino://db.example.com/hive?SSLVerification=CA&SSL=true&user=ana&accessToken=ey.a.b", "db.example.com/hive", .CheckCertificate, .Token, "ey.a.b"),
+        ("jdbc:trino://db.example.com:443/hive?SSL=true&externalAuthentication=true&user=ana", "db.example.com:443/hive", .Full, .Browser, ""),
+    ] {
+        let .Some((c, password)) = from_link(link) else { assert link == ""; return }
+        assert "$link ${c.place()} ${c.sign.word()} $password" == "$link $place ${sign.word()} $secret"
+        assert c.kind == .Trino && c.tls == tls && c.user == "ana"
+        assert std.text.contains(c.target(), "options='${sign.word()}'") == (sign != .Password)
+        // What is copied has no secret in it, and opens the same place the same way.
+        let copy = c.link()
+        let .Some((back, nothing)) = from_link(copy) else { assert copy == ""; return }
+        assert nothing == "" && back.place() == c.place() && back.tls == c.tls && back.user == c.user && back.first_port() == c.first_port() && (back.sign == .Browser) == (sign == .Browser)
+        let kept = read_all(write_all([c.clone()])) catch { _ => [] }
+        assert kept.len() == 1 && kept[0].kind == .Trino && kept[0].sign == sign && kept[0].database == c.database && kept[0].tls == c.tls
+    }
+    // A password or a token never goes over an open line to another computer, and everybody has a name there.
+    let c = Connection { kind: .Trino, host: "db.example.com", tls: .Off, sign: .Token }
+    assert c.problem() is .Some(_)
+    c.tls = .Full
+    assert c.problem() is .None
+    c.sign = .Browser
+    assert c.problem() is .None
+    c.tls = .Off
+    assert c.problem() is .Some(_)
+    c.sign = .Password
+    c.tls = .Full
+    assert c.problem() is .Some(_)
 }
 
 test "LINK-02 odd links still work" {

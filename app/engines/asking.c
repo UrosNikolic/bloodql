@@ -40,6 +40,10 @@ struct Asking {
     char last[MOST_ASKED + 1];
     // More than one server may ask, so what was typed belongs to none for sure.
     bool several;
+    // It waits for a page in the browser, whose address is what is asked. `stop` ends the waiting when the person gives up.
+    bool page;
+    void (*stop)(void *stops);
+    void *stops;
 };
 
 typedef struct Known { struct Known *next; char *name, *text; } Known;
@@ -166,6 +170,27 @@ Asking *asking_open(uint32_t window, const char *server, const char *name, const
     return a;
 }
 
+Asking *asking_page(uint32_t for_window, const char *server, const char *url, void (*stop)(void *stops), void *stops) {
+    Asking *a = calloc(1, sizeof *a);
+    if (!a) abort();
+    a->window = for_window;
+    a->door = a->line = -1;
+    a->server = copy_text(server);
+    a->page = true;
+    a->stop = stop;
+    a->stops = stops;
+    snprintf(a->prompt, sizeof a->prompt, "%s", url);
+    pthread_mutex_lock(&lock);
+    a->id = next_id++;
+    a->open = window;
+    a->unanswered = !window;
+    a->next = all;
+    all = a;
+    pthread_mutex_unlock(&lock);
+    if (a->open) session_wake();
+    return a;
+}
+
 char *const *asking_env(Asking *a) { return a->env; }
 
 static bool has(const char *text, const char *word) {
@@ -251,7 +276,12 @@ bool asking_step(Asking *a) {
 }
 
 bool asking_unanswered(const Asking *a) { return a->unanswered; }
-bool asking_refused(const Asking *a) { return a->refused; }
+bool asking_refused(const Asking *a) {
+    pthread_mutex_lock(&lock);
+    bool yes = a->refused;
+    pthread_mutex_unlock(&lock);
+    return yes;
+}
 
 static void *keep(void *arg) {
     char **both = arg;
@@ -296,7 +326,7 @@ void asking_close(Asking *a) {
     if (a->door >= 0) close(a->door);
     if (a->path[0]) unlink(a->path);
     if (a->folder[0]) rmdir(a->folder);
-    for (size_t i = 0; a->env[i]; i++) free(a->env[i]);
+    for (size_t i = 0; a->env && a->env[i]; i++) free(a->env[i]);
     free(a->env);
     free(a->server);
     free(a->name);
@@ -314,7 +344,7 @@ void bql_shows_questions(void) {
     pthread_mutex_unlock(&lock);
 }
 
-// The question of this window that waits longest, as its number, what kind it is (secret, code or choice), whether the last answer was
+// The question of this window that waits longest, as its number, what kind it is (secret, code, choice or page), whether the last answer was
 // wrong, the server and then the question itself, each on a line. Returns how long that is, and 0 when nothing waits.
 int64_t bql_question(uint8_t *out, size_t cap) {
     uint32_t mine = window_at_work();
@@ -324,7 +354,7 @@ int64_t bql_question(uint8_t *out, size_t cap) {
     Asking *first = NULL;
     for (Asking *a = all; a; a = a->next) if (a->window == mine && a->open && !a->answered && (!first || a->id < first->id)) first = a;
     if (first) {
-        const char *kind = is_choice(first->prompt) ? "choice" : lasts(first->prompt) ? "secret" : "code";
+        const char *kind = first->page ? "page" : is_choice(first->prompt) ? "choice" : lasts(first->prompt) ? "secret" : "code";
         n = snprintf(text, sizeof text, "%llu\n%s\n%s\n%.900s\n%s", (unsigned long long)first->id, kind, first->again ? "again" : "", first->server, first->prompt);
     }
     pthread_mutex_unlock(&lock);
@@ -339,6 +369,14 @@ void bql_answer(uint64_t id, uint32_t ok, const uint8_t *text, size_t len) {
     pthread_mutex_lock(&lock);
     for (Asking *a = all; a; a = a->next) {
         if (a->id != id || !a->open || a->answered) continue;
+        if (a->page) {
+            // Only giving up is an answer to a page.
+            if (ok) continue;
+            a->refused = true;
+            a->open = false;
+            a->stop(a->stops);
+            continue;
+        }
         if (len > MOST_ANSWERED) len = MOST_ANSWERED;
         a->answer = NULL;
         if (ok) {

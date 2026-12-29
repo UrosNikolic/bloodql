@@ -30,38 +30,64 @@ priv fn grown_since(mut s: State, mut all: bloodql.space.Space) -> Option<i64> n
     days
 }
 
+/// Whether the page only has the list of databases, as in a catalog of Trino that does not tell how large its tables are.
+fn only_places(s: State) -> bool { kind_of(s) == .Trino && lacks(s, .Sizes) is .Some(_) }
+
+fn shows_places(s: State) -> bool { s.server.places || only_places(s) }
+
 fn space_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Clock } {
     let all = bloodql.space.read(kind_of(s), rows)
-    s.server.grown = grown_since(mut s, mut all)
+    let late = kind_of(s) == .Trino
+    // The short list does not say which catalog this connection is in.
+    if late && rows.len > 0 && rows[0].len() == 1 { if s.current is .Some(c) { let mine = std.text.split(c.database, "/")[0].clone(); for i in 0..all.places.len() { all.places[i].here = all.places[i].name == mine } } }
+    if !late { s.server.grown = grown_since(mut s, mut all) }
     // The rest is asked on its own, and what it said before stays until then.
     s.server.plain = all.clone()
     all.and(s.server.beside)
     s.server.space = .Some(move all)
+    s.server.asking = bloodql.space.more(kind_of(s), s.has)
     s.server.more = 0
     s.server.coming = bloodql.space.Space {}
     rank_space(mut s)
-    if s.server.places { house_seen(mut s); ask_copies(mut s); return }
-    if s.server.open != "" { if room_open(s) is .None { s.server.open = "" } else { ask_pieces(mut s); return } }
+    if shows_places(s) { house_seen(mut s); ask_copies(mut s); return }
+    // Tables that come later are looked at once they are all there.
+    if s.server.open != "" && !late { if room_open(s) is .None { s.server.open = "" } else { ask_pieces(mut s); return } }
     ask_copies(mut s)
 }
 
 /// The next question that not every user gets an answer to.
 fn ask_copies(mut s: State) needs { bloodql.db.Engines } {
-    let list = bloodql.space.more(kind_of(s))
-    if s.server.more >= list.len() { return }
-    s.server.ticket = ask_beside(mut s, bloodql.db.Statement.ours(list[s.server.more]), 2000)
+    if s.server.more >= s.server.asking.len() { return }
+    s.server.ticket = ask_beside(mut s, bloodql.db.Statement.ours(s.server.asking[s.server.more]), 2000)
     s.server.asked = .Copies
 }
 
-fn copies_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines } {
+/// Nothing is said about a question that was refused, but what was asked together can still be asked one by one.
+fn copies_refused(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Clock } {
+    for one in bloodql.space.apart(s.server.asking[s.server.more]) { s.server.asking.push(one.clone()) }
+    copies_came(mut s, [])
+}
+
+fn copies_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Clock } {
     if s.server.space is .None { return }
     s.server.coming.and(bloodql.space.read(kind_of(s), rows))
     s.server.more += 1
-    if s.server.more < bloodql.space.more(kind_of(s)).len() { ask_copies(mut s); return }
-    let all = s.server.plain.clone()
+    let done = s.server.more >= s.server.asking.len()
+    // The first time, tables show as they come. Later the old ones stay until all the new ones are there.
+    if done || s.server.coming.tables.len() > 0 && s.server.beside.tables.len() == 0 {
+        if done && s.server.coming.tables.len() > 0 {
+            let fresh = s.server.coming.clone()
+            s.server.grown = grown_since(mut s, mut fresh)
+            s.server.coming = move fresh
+        }
+        let all = s.server.plain.clone()
+        all.and(s.server.coming)
+        s.server.space = .Some(move all)
+        rank_space(mut s)
+    }
+    if !done { ask_copies(mut s); return }
     s.server.beside = s.server.coming.clone()
-    all.and(s.server.beside)
-    s.server.space = .Some(move all)
+    if kind_of(s) == .Trino && !shows_places(s) && s.server.open != "" { if room_open(s) is .None { s.server.open = "" } else if s.server.pieces is .None { ask_pieces(mut s) } }
 }
 
 fn rank_space(mut s: State) {
@@ -86,7 +112,8 @@ priv fn ask_pieces(mut s: State) needs { bloodql.db.Engines } {
     let .Some(r) = room_open(s) else { return }
     let kind = kind_of(s)
     if s.server.ticket != 0 { bloodql.db.Engines.cancel(watch_session(mut s), s.server.ticket) }
-    s.server.ticket = ask_beside(mut s, bloodql.db.Statement { sql: bloodql.space.pieces(kind, !s.server.unseen), values: [.Some(r.schema.clone()), .Some(r.name.clone())], ours: true }, 2000)
+    let work = if kind == .Trino { bloodql.db.Statement.ours(bloodql.space.trino_pieces(r.schema, r.name)) } else { bloodql.db.Statement { sql: bloodql.space.pieces(kind, !s.server.unseen), values: [.Some(r.schema.clone()), .Some(r.name.clone())], ours: true } }
+    s.server.ticket = ask_beside(mut s, move work, 2000)
     s.server.asked = .Pieces
 }
 
@@ -193,7 +220,7 @@ fn care_words(j: Job, w: Caring) -> str {
 
 fn space_words(s: State) -> str {
     let .Some(all) = s.server.space else { return "" }
-    if s.server.places { return how_many(all.places.len(), "database", "databases") }
+    if shows_places(s) { return if kind_of(s) == .Trino { how_many(all.places.len(), "catalog", "catalogs") } else { how_many(all.places.len(), "database", "databases") } }
     if all.file is .Some((bytes, empty)) { return "${size_text(bytes)}${if empty > bytes / 100 { ", ${size_text(empty)} of it empty" } else { "" }}" }
     let n = all.tables.len()
     if n == 0 { return "" }
@@ -206,12 +233,15 @@ fn space_words(s: State) -> str {
 
 priv fn days_ago(d: i64) -> str { if d <= 1 { "yesterday" } else { "$d days ago" } }
 
-priv fn loose_name(kind: bloodql.db.Kind) -> str { match kind { .Postgres => "Dead rows", .MySql => "Empty room", .ClickHouse => "Parts", _ => "" } }
+priv fn loose_name(kind: bloodql.db.Kind) -> str { match kind { .Postgres => "Dead rows", .MySql => "Empty room", .ClickHouse => "Parts", .Trino => "Files", _ => "" } }
+
+/// Trino joins files below 100 MB. Many that are far smaller than that slow every query down.
+priv const SMALL_FILE: u64 = 16_000_000
 
 /// So much that somebody should look at it. PostgreSQL cleans up by itself from a fifth of the rows on.
 priv fn is_loose(kind: bloodql.db.Kind, r: bloodql.space.Room) -> bool {
     let n = r.loose ?? 0
-    match kind { .Postgres => n > 10_000 && n > (r.rows ?? 0) / 4, .MySql => n > 100_000_000 && n > r.all() / 2, .ClickHouse => n > 1000, _ => false }
+    match kind { .Postgres => n > 10_000 && n > (r.rows ?? 0) / 4, .MySql => n > 100_000_000 && n > r.all() / 2, .ClickHouse => n > 1000, .Trino => n > 100 && r.all() / n < SMALL_FILE, _ => false }
 }
 
 priv fn grew_text(g: Option<i64>) -> str { match g { .None => "", .Some(n) => if n == 0 { "0" } else { "${if n > 0 { "+" } else { "−" }}${size_text(n.unsigned_abs())}" } } }
@@ -236,7 +266,8 @@ fn space_table(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<
         rule(mut v, "words-line", t.line)
     }
     let room = h - used
-    if s.server.places { houses_table(s, all, w, room, t, mut v); return }
+    if shows_places(s) { houses_table(s, all, w, room, t, mut v); return }
+    if all.tables.len() == 0 && s.server.more < s.server.asking.len() { waiting_rows(mut v, t); return }
     if all.tables.len() == 0 {
         let large = if all.file is .Some((bytes, _e)) { bytes > 4_000_000_000 } else { false }
         nothing_here(mut v, t, if large { "The file is too large to measure" } else { "There are no tables yet" }, if large { "Every page of it would have to be read for the size of its tables." } else { "The size of each one shows here." }, "")
@@ -255,7 +286,7 @@ priv fn room_list(s: State, all: bloodql.space.Space, w: f32, h: f32, t: bloodql
     let heads: Vec<Head> = []
     let by = s.server.rank
     heads.push(Head { name: "Size", wide: 150.0, on: by == .Size, msg: .Some(.ServerRank(.Size)) })
-    heads.push(Head { name: "Indexes", wide: 76.0, on: by == .Indexes, msg: .Some(.ServerRank(.Indexes)) })
+    if kind != .Trino { heads.push(Head { name: "Indexes", wide: 76.0, on: by == .Indexes, msg: .Some(.ServerRank(.Indexes)) }) }
     if kind != .Sqlite {
         heads.push(Head { name: "Rows", wide: 100.0, on: by == .Rows, msg: .Some(.ServerRank(.Rows)) })
         heads.push(Head { name: loose_name(kind), wide: 90.0, on: by == .Loose, msg: .Some(.ServerRank(.Loose)) })
@@ -263,7 +294,8 @@ priv fn room_list(s: State, all: bloodql.space.Space, w: f32, h: f32, t: bloodql
     if s.server.grown is .Some(d) { heads.push(Head { name: if d <= 1 { "Since yesterday" } else { "In $d days" }, wide: 100.0, on: by == .Grew, msg: .Some(.ServerRank(.Grew)) }) }
     ledger(s, "Table", heads, n, w, h, t, mut v) { i =>
         let r: view bloodql.space.Room = all.tables[s.server.order[i]]
-        let cells: Vec<str> = [size_text(r.all()), if r.indexes == 0 { "" } else { size_text(r.indexes) }]
+        let cells: Vec<str> = [size_text(r.all())]
+        if kind != .Trino { cells.push(if r.indexes == 0 { "" } else { size_text(r.indexes) }) }
         if kind != .Sqlite {
             cells.push(match r.rows { .Some(n) => bloodql.data.grouped(n), .None => "" })
             cells.push(match r.loose { .Some(n) => if kind == .MySql { if n == 0 { "0" } else { size_text(n) } } else { bloodql.data.grouped(n) }, .None => "" })
@@ -287,10 +319,14 @@ priv fn room_pane(s: State, r: bloodql.space.Room, w: f32, t: bloodql.theme.Them
     let number = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
     v.scroll("room", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
         pane_top(mut v, t, r.key(), advice_width(server_room(s).0) == 0.0, .ServerTable(r.key()))
-        let facts: Vec<(str, str)> = [("Rows and their values", size_text(r.data)), ("Indexes", size_text(r.indexes))]
+        let facts: Vec<(str, str)> = if kind == .Trino { [("Size", size_text(r.data))] } else { [("Rows and their values", size_text(r.data)), ("Indexes", size_text(r.indexes))] }
         if r.rows is .Some(n) { facts.push(("Rows, about", bloodql.data.grouped(n))) }
         if r.loose is .Some(n) { facts.push((loose_name(kind), if kind == .MySql { size_text(n) } else { bloodql.data.grouped(n) })) }
-        if r.parts > 1 { facts.push(("Partitions", bloodql.data.grouped(r.parts))) }
+        if kind == .Trino {
+            if r.loose is .Some(n) { if n > 1 { facts.push(("One file, on average", size_text(r.data / n))) } }
+            if r.parts > 0 { facts.push(("Deleted rows still in the files", bloodql.data.grouped(r.parts))) }
+            if r.counted is .Some(x) { facts.push(("Last change", bloodql.space.ago(x))) }
+        } else if r.parts > 1 { facts.push(("Partitions", bloodql.data.grouped(r.parts))) }
         if kind == .Postgres {
             facts.push(("Vacuumed", match r.cleaned { .Some(x) => bloodql.space.ago(x), .None => "never" }))
             facts.push(("Analyzed", match r.counted { .Some(x) => bloodql.space.ago(x), .None => "never" }))
@@ -300,7 +336,7 @@ priv fn room_pane(s: State, r: bloodql.space.Room, w: f32, t: bloodql.theme.Them
         pane_facts(mut v, t, facts)
         v.row("open", ui.Box { h: fixed(52.0), align: .Center }) { mut v => button(mut v, t, "rows", "Open the rows", false, .ServerRows(r.key())) }
         if s.server.pieces is .Some(pieces) { if weighs(pieces) {
-            v.text("pieces", if kind == .ClickHouse { "Columns" } else { "Indexes" }, strong)
+            v.text("pieces", if kind == .ClickHouse { "Columns" } else if kind == .Trino { "Partitions" } else { "Indexes" }, strong)
             v.spacer("pieces-gap", fixed(1.0), fixed(4.0))
             for i in 0..std.num.min<u64>(pieces.len(), 40) {
                 let p: view bloodql.space.Piece = pieces[i]
@@ -312,7 +348,7 @@ priv fn room_pane(s: State, r: bloodql.space.Room, w: f32, t: bloodql.theme.Them
                     v.text("size", size_text(p.bytes), number)
                 }
             }
-            if pieces.len() > 40 { v.text("rest", "and ${pieces.len() - 40} more", dim) }
+            if pieces.len() > 40 { v.text("rest", "and ${bloodql.data.grouped(pieces.len() - 40)} more", dim) }
             v.spacer("pieces-end", fixed(1.0), fixed(14.0))
         } }
         care_list(s, false, care_path(kind, r), room, t, mut v)

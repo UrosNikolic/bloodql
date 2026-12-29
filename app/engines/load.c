@@ -76,8 +76,8 @@ static void hex(Buf *o, const char *p, size_t n) {
 static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
     Buf *o = &l->rows;
     if (l->way->put) { l->way->put(l, at, as, p, n); return; }
-    if (l->engine == 's') {
-        // SQLite gets the values themselves, so they are only kept until then.
+    if (l->engine == 's' || l->engine == 'r') {
+        // SQLite gets the values themselves, and Trino one column after the other, so they are only kept until then.
         uint8_t head[9] = { (uint8_t)as };
         uint64_t len = n;
         memcpy(head + 1, &len, 8);
@@ -110,6 +110,8 @@ static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
     else escaped(o, p, n);
     if (at + 1 == l->count) buf_add(o, "\n", 1);
 }
+
+void load_put(Load *l, uint32_t at, int as, const char *p, size_t n) { put(l, at, as, p, n); }
 
 typedef struct { const char *p; size_t n; } Part;
 
@@ -307,7 +309,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             if (!k && t->kind != KIND_WHOLE) {
                 static const char *const words[] = { "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity" };
                 for (int i = 0; i < 7; i++) if (strlen(words[i]) == n && !strncasecmp(words[i], p, n)) {
-                    if (l->engine == 'm' || l->engine == 't' || (l->engine == 'c' && t->kind == KIND_EXACT) || (l->engine == 's' && (i == 0 || l->s->engine->lasting))) return "This database cannot keep a number like this.";
+                    if (l->engine == 'm' || l->engine == 't' || ((l->engine == 'c' || l->engine == 'r') && t->kind == KIND_EXACT) || (l->engine == 's' && (i == 0 || l->s->engine->lasting))) return "This database cannot keep a number like this.";
                     if (l->engine == 's') { put(l, at, AS_NUMBER, words[i][0] == '-' ? "-9e999" : "9e999", words[i][0] == '-' ? 6 : 5); return NULL; }
                     const char *as = i == 0 ? l->engine == 'c' ? "nan" : "NaN" : words[i][0] == '-' ? l->engine == 'c' ? "-inf" : "-Infinity" : l->engine == 'c' ? "inf" : "Infinity";
                     put(l, at, AS_NUMBER, as, strlen(as));
@@ -491,7 +493,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
 // ---- sending
 
 // Where rows cannot be taken back, the first one that the server refuses ends it.
-static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo; }
+static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo && (!l->way->waits || l->direct); }
 static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
 
 // Whether a server refused a row because its key is there already. Each has a code of its own for that.
@@ -641,6 +643,7 @@ uint32_t load_each(const Load *l, Buf *out, int which, const char *between, cons
 }
 
 void load_waiting(const Load *l, Buf *out) {
+    if (l->waiting) { buf_say(out, l->waiting); return; }
     if (l->engine == 'p') buf_say(out, "pg_temp.");
     if (l->engine == 's') buf_say(out, "temp.");
     if (l->engine == 't') buf_say(out, "#");
@@ -914,6 +917,7 @@ static bool load_once(Session *s, Request *q, Result *r) {
     }
     if (fine && l->way->begin(s, l, r)) {
         bool read = read_all(l);
+        l->last = true;
         bool whole = read && !l->narrow && !too_many(l) && r->status == BQL_OK && flush(l) && r->status == BQL_OK && !s->cancelled;
         bool keep = whole && (l->skip || !l->bad_rows);
         if (l->there == THERE_COUNT) { fine = keep && count_waiting(l); keep = false; }

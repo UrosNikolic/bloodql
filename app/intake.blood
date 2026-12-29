@@ -109,7 +109,7 @@ pub fn parts_text(kind: bloodql.db.Kind, n: u64) -> str {
 }
 
 /// The letter that stands for an engine when statements are told apart.
-priv fn letter(kind: bloodql.db.Kind) -> str { match kind { .Sqlite => "s", .MySql => "m", .ClickHouse => "c", .SqlServer => "t", _ => "p" } }
+priv fn letter(kind: bloodql.db.Kind) -> str { match kind { .Sqlite => "s", .MySql => "m", .ClickHouse => "c", .SqlServer => "t", .Trino => "r", _ => "p" } }
 
 /// Reads the start of a file. The answer comes with session 0.
 pub fn look(ticket: u64, how: How, kind: bloodql.db.Kind) -> bool needs { bloodql.db.Engines } {
@@ -254,17 +254,18 @@ pub fn type_for(kind: bloodql.db.Kind, f: Found, all: bool) -> str {
                 .ClickHouse => "Decimal(${std.num.min<u64>(std.num.max<u64>(digits + 6, 18), 76)}, $scale)"
                 // SQLite would round what has more digits.
                 .Sqlite => if digits > 15 { "text" } else { "numeric" }
+                .Trino => if digits > 38 || scale > 38 { "varchar" } else { "decimal(${std.num.min<u64>(std.num.max<u64>(digits + 6, 18), 38)}, $scale)" }
                 _ => "numeric"
             }
         }
-        "real" => match kind { .SqlServer => "float", .MySql => "double", .ClickHouse => "Float64", .Sqlite => "real", _ => "double precision" }
+        "real" => match kind { .SqlServer => "float", .MySql => "double", .ClickHouse => "Float64", .Sqlite => "real", .Trino => "double", _ => "double precision" }
         "bool" => if kind == .SqlServer { "bit" } else if kind == .ClickHouse { "Bool" } else { "boolean" }
         "date" => if kind == .ClickHouse { "Date32" } else { "date" }
-        "stamp" => match kind { .SqlServer => "datetime2(7)", .MySql => "datetime(6)", .ClickHouse => "DateTime64(6)", .Sqlite => "datetime", _ => "timestamp" }
-        "moment" => match kind { .SqlServer => "datetimeoffset(7)", .MySql => "datetime(6)", .ClickHouse => "DateTime64(6, 'UTC')", .Sqlite => "datetime", _ => "timestamptz" }
+        "stamp" => match kind { .SqlServer => "datetime2(7)", .MySql => "datetime(6)", .ClickHouse => "DateTime64(6)", .Sqlite => "datetime", .Trino => "timestamp(6)", _ => "timestamp" }
+        "moment" => match kind { .SqlServer => "datetimeoffset(7)", .MySql => "datetime(6)", .ClickHouse => "DateTime64(6, 'UTC')", .Sqlite => "datetime", .Trino => "timestamp(6) with time zone", _ => "timestamptz" }
         "uuid" => match kind { .SqlServer => "uniqueidentifier", .MySql => "char(36)", .ClickHouse => "UUID", .Sqlite => "text", _ => "uuid" }
-        "list" | "json" => match kind { .SqlServer => "nvarchar(max)", .MySql => "json", .ClickHouse => "String", .Sqlite => "text", _ => "jsonb" }
-        _ => match kind { .SqlServer => sqlserver_text(f.longest, all), .ClickHouse => "String", .MySql => if !all || f.longest > 16_000 { "longtext" } else { "text" }, _ => "text" }
+        "list" | "json" => match kind { .SqlServer => "nvarchar(max)", .MySql => "json", .ClickHouse => "String", .Sqlite => "text", .Trino => "varchar", _ => "jsonb" }
+        _ => match kind { .SqlServer => sqlserver_text(f.longest, all), .ClickHouse => "String", .MySql => if !all || f.longest > 16_000 { "longtext" } else { "text" }, .Trino => "varchar", _ => "text" }
     }
 }
 
@@ -282,6 +283,34 @@ pub fn types_of(kind: bloodql.db.Kind, l: Look) -> Vec<str> {
 /// The same for a column of this file, wherever it goes.
 pub fn type_in(kind: bloodql.db.Kind, l: Look, f: Found) -> str { if l.convex { convex_type(l, f) } else { type_for(kind, f, l.all) } }
 
+/// What a type becomes in a catalog of Trino that does not have it. `TRINO-15` asks each of them.
+pub fn trino_type(store: str, type_: str) -> str {
+    let texts = type_ == "json" || type_ == "uuid" && store != "iceberg" || type_ == "time(6)" && store != "iceberg"
+    match store {
+        "iceberg" | "hive" | "delta_lake" => if texts { return "varchar" }
+        "memory" | "" => return type_.clone()
+        // Databases behind Trino take no lists unless somebody set that up.
+        _ => return if std.text.starts_with(type_, "array(") { "varchar" } else { type_.clone() }
+    }
+    if store == "hive" && std.text.starts_with(type_, "timestamp(") { return "timestamp(3)" }
+    if store == "delta_lake" && type_ == "timestamp(6) with time zone" { return "timestamp(3) with time zone" }
+    type_.clone()
+}
+
+/// The same for every column of a new table.
+pub fn trino_goes(store: str, move goes: Vec<Goes>) -> Vec<Goes> {
+    if store == "" { return goes }
+    for i in 0..goes.len() { let was = goes[i].kind.clone(); goes[i].kind = trino_type(store, was) }
+    goes
+}
+
+/// The types for a new column there.
+pub fn types_at(kind: bloodql.db.Kind, store: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in types(kind) { let fits = trino_type(store, one); if !std.Vec.contains(out, fits) { out.push(move fits) } }
+    out
+}
+
 /// The types a person can choose from. An agent can write any other.
 pub fn types(kind: bloodql.db.Kind) -> Vec<str> {
     match kind {
@@ -289,6 +318,7 @@ pub fn types(kind: bloodql.db.Kind) -> Vec<str> {
         .MySql => ["text", "varchar(255)", "bigint", "int", "decimal(18, 2)", "double", "boolean", "date", "datetime(6)", "time(6)", "char(36)", "json", "longtext"]
         .ClickHouse => ["String", "LowCardinality(String)", "Int64", "Int32", "UInt64", "Decimal(18, 2)", "Float64", "Bool", "Date32", "DateTime64(6)", "DateTime64(6, 'UTC')", "UUID"]
         .Sqlite => ["text", "integer", "real", "numeric", "boolean", "date", "datetime", "blob"]
+        .Trino => ["varchar", "bigint", "integer", "decimal(18, 2)", "double", "boolean", "date", "timestamp(6)", "timestamp(6) with time zone", "time(6)", "uuid", "json", "varbinary"]
         _ => ["text", "bigint", "integer", "numeric", "double precision", "boolean", "date", "timestamp", "timestamptz", "time", "uuid", "jsonb", "bytea"]
     }
 }
@@ -373,7 +403,7 @@ pub fn create(kind: bloodql.db.Kind, l: Look, table: Table, goes: [Goes], key: O
         // ClickHouse keeps nulls apart and slowly, so only columns that need them can hold them.
         let kind_text = if kind == .ClickHouse && !is_key && (l.columns[g.from].nulls > 0 || !l.all) && !std.text.starts_with(g.kind, "Nullable(") { if g.kind == "LowCardinality(String)" { "LowCardinality(Nullable(String))" } else { "Nullable(${g.kind})" } } else { g.kind.clone() }
         out.push("    $name $kind_text")
-        if is_key { by = name.clone(); if kind != .ClickHouse { out.push(" primary key") } }
+        if is_key { by = name.clone(); if kind != .ClickHouse && kind != .Trino { out.push(" primary key") } }
     }
     out.push("\n)")
     if kind == .ClickHouse { out.push(" engine = MergeTree order by ${if by == "" { "tuple()" } else { by }}") }

@@ -103,8 +103,8 @@ pub fn sales(kind: bloodql.db.Kind, s: Sales, convex: bool = false) -> str {
     let at = bloodql.catalog.name_in(kind, s.day)
     let cents = std.text.contains(std.text.lower(s.amount), "cents")
     let amount = "${bloodql.catalog.name_in(kind, s.amount)}${if cents { " / 100.0" } else { "" }}"
-    let day = if convex { "date(moment($at))" } else { match kind { .Sqlite | .MySql => "date($at)", .ClickHouse => "toDate($at)", .SqlServer => "cast($at as date)", _ => "date_trunc('day', $at)::date" } }
-    let month = if convex { "date(moment($at), 'start of month')" } else { match kind { .Sqlite => "date($at, 'start of month')", .MySql => "date_format($at, '%Y-%m-01')", .ClickHouse => "toStartOfMonth($at)", .SqlServer => "datefromparts(year($at), month($at), 1)", _ => "date_trunc('month', $at)::date" } }
+    let day = if convex { "date(moment($at))" } else { match kind { .Sqlite | .MySql => "date($at)", .ClickHouse => "toDate($at)", .SqlServer | .Trino => "cast($at as date)", _ => "date_trunc('day', $at)::date" } }
+    let month = if convex { "date(moment($at), 'start of month')" } else { match kind { .Sqlite => "date($at, 'start of month')", .MySql => "date_format($at, '%Y-%m-01')", .ClickHouse => "toStartOfMonth($at)", .SqlServer => "datefromparts(year($at), month($at), 1)", .Trino => "cast(date_trunc('month', $at) as date)", _ => "date_trunc('month', $at)::date" } }
     let day_group = if kind == .SqlServer { day.clone() } else { "1" }
     let month_group = if kind == .SqlServer { month.clone() } else { "1" }
     let select = if kind == .SqlServer { "select top (8)" } else { "select" }
@@ -132,6 +132,7 @@ priv fn ago(kind: bloodql.db.Kind, from: str, days: u64, convex: bool) -> str {
         .Sqlite => "date($from, '-$days days')"
         .MySql | .ClickHouse => "$from - interval $days day"
         .SqlServer => "dateadd(day, -$days, $from)"
+        .Trino => "$from - interval '$days' day"
         _ => "$from - interval '$days days'"
     }
 }
@@ -139,7 +140,7 @@ priv fn ago(kind: bloodql.db.Kind, from: str, days: u64, convex: bool) -> str {
 pub fn health(c: bloodql.connection.Connection) -> str {
     if c.is_d1() { return HEALTH_D1.clone() }
     if c.is_convex() { return HEALTH_CONVEX.clone() }
-    match c.kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => HEALTH_MYSQL.clone(), .ClickHouse => HEALTH_CLICKHOUSE.clone(), .SqlServer => HEALTH_SQL_SERVER.clone(), _ => HEALTH_POSTGRES.clone() }
+    match c.kind { .Sqlite => HEALTH_SQLITE.clone(), .MySql => HEALTH_MYSQL.clone(), .ClickHouse => HEALTH_CLICKHOUSE.clone(), .SqlServer => HEALTH_SQL_SERVER.clone(), .Trino => HEALTH_TRINO.clone(), _ => HEALTH_POSTGRES.clone() }
 }
 
 /// Nothing for SQLite, which keeps no list of what it ran. Postgres only has one with an extension.
@@ -148,9 +149,62 @@ pub fn slow(kind: bloodql.db.Kind, counted: bool) -> Option<str> {
         .Sqlite | .SqlServer => .None
         .MySql => .Some(SLOW_MYSQL.clone())
         .ClickHouse => .Some(SLOW_CLICKHOUSE.clone())
+        .Trino => .Some(SLOW_TRINO.clone())
         _ => .Some(if counted { "$SLOW_POSTGRES$NOW_POSTGRES" } else { "words \"Run create extension pg_stat_statements to see which queries take the most time.\" size 14 height 48\n\n$NOW_POSTGRES" })
     }
 }
+
+// Trino keeps its latest queries in memory, and shows a user only those it may see.
+const HEALTH_TRINO: str = r##"board "Database health" refresh 30
+
+number "Computers at work" {
+  sql select count(*) from system.runtime.nodes where state = 'active'
+}
+number "Queries running" {
+  sql select count(*) from system.runtime.queries where state not in ('FINISHED', 'FAILED', 'QUEUED')
+}
+number "Queries waiting" good down {
+  sql select count(*) from system.runtime.queries where state = 'QUEUED'
+}
+number "Failed in the last hour" good down {
+  sql select count(*) from system.runtime.queries where state = 'FAILED' and created > now() - interval '1' hour
+}
+
+line "Queries each minute" width 12 {
+  sql select date_trunc('minute', created) as minute, count(*) as queries from system.runtime.queries where created > now() - interval '1' hour group by 1 order by 1
+}
+bar "Queries of each person" width 6 height 300 sideways yes {
+  sql select "user", count(*) as queries from system.runtime.queries group by 1 order by 2 desc limit 8
+}
+bar "What went wrong" width 6 height 300 sideways yes {
+  sql select lower(replace(error_code, '_', ' ')) as error, count(*) as times from system.runtime.queries where error_code is not null group by 1 order by 2 desc limit 8
+}
+
+table "Computers" {
+  sql select node_id as computer, node_version as version, coordinator, state from system.runtime.nodes order by coordinator desc, node_id limit 50
+}
+"##
+
+const SLOW_TRINO: str = r##"number "Queries the server remembers" {
+  sql select count(*) from system.runtime.queries
+}
+number "Average" format ms {
+  sql select avg(date_diff('millisecond', created, "end")) from system.runtime.queries where state = 'FINISHED'
+}
+number "Average time in line" format ms good down {
+  sql select avg(queued_time_ms) from system.runtime.queries
+}
+
+table "Most time in total" width 12 height 320 {
+  sql select substr(regexp_replace(query, '\s+', ' '), 1, 160) as query, count(*) as calls, round(avg(date_diff('millisecond', created, "end"))) as average_ms, sum(date_diff('millisecond', created, "end")) as total_ms from system.runtime.queries where state = 'FINISHED' and upper(substr(ltrim(query), 1, 5)) not in ('START', 'COMMI', 'ROLLB') group by 1 order by 4 desc limit 12
+}
+table "Most data read" width 12 height 320 {
+  sql select substr(regexp_replace(max(q.query), '\s+', ' '), 1, 160) as query, sum(t.physical_input_bytes) as bytes_read, sum(t.processed_input_rows) as rows_read, sum(t.split_cpu_time_ms) as cpu_ms from system.runtime.tasks t join system.runtime.queries q on q.query_id = t.query_id group by t.query_id order by 2 desc limit 12
+}
+table "Running now" width 12 height 200 {
+  sql select "user", date_diff('second', created, now()) as seconds, lower(state) as state, substr(query, 1, 160) as query from system.runtime.queries where state not in ('FINISHED', 'FAILED') and query not like '%system.runtime.queries%' order by 2 desc limit 6
+}
+"##
 
 const HEALTH_SQL_SERVER: str = r##"board "Database health" refresh 30
 

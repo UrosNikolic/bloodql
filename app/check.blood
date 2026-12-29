@@ -42,10 +42,10 @@ priv const NOT_ALIAS: str = " final sample prewhere settings format global asof 
 // Words that stand alone and are no column.
 priv const PLAIN: str = " current_date current_time current_timestamp current_user current_role current_schema current_catalog session_user system_user user localtime localtimestamp unbounded preceding following current row rows range groups year month day hour minute second week quarter microsecond microseconds millisecond milliseconds epoch dow doy isodow isoyear century decade millennium julian timezone interval zone time at both leading trailing nothing do conflict duplicate locked nowait skip ties only within group ordinality separator binary signed unsigned char precision ctid xmin xmax cmin cmax tableoid oid rowid _rowid_ unknown default ignore respect exclude others mode share boolean language expansion level read write temp temporary overriding generated always identity utc_date utc_time utc_timestamp array value escape of collate isnull notnull operator normalized variadic dual sql_calc_found_rows sql_no_cache sql_small_result sql_big_result sql_buffer_result high_priority low_priority quick delayed regexp rlike match against div mod xor outfile dumpfile "
 
-priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Option<Seen> { read_from(bloodql.complete.words(sql, kind), 0, kind, d) }
+priv fn read(sql: str, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram, a: bloodql.complete.Abroad = bloodql.complete.Abroad {}) -> Option<Seen> { read_from(bloodql.complete.words(sql, kind), 0, kind, d, a) }
 
 /// Reads the statement that starts at the word `begin`.
-priv fn read_from(move all: Vec<bloodql.complete.Word>, begin: u64, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram) -> Option<Seen> {
+priv fn read_from(move all: Vec<bloodql.complete.Word>, begin: u64, kind: bloodql.db.Kind, d: bloodql.diagram.Diagram, a: bloodql.complete.Abroad = bloodql.complete.Abroad {}) -> Option<Seen> {
     let s = Seen { all: move all }
     let n = s.all.len()
     let start = begin
@@ -116,11 +116,12 @@ priv fn read_from(move all: Vec<bloodql.complete.Word>, begin: u64, kind: bloodq
         if low(s, i) == "as" { i += 1 }
         if named(s, i) && !one_of(low(s, i), NOT_ALIAS) && w != "into" { alias = bloodql.complete.bare(s.all[i].text, kind); s.used[i] = true; i += 1 }
         let schema = if last > first { bloodql.complete.bare(s.all[last - 2].text, kind) } else { "" }
+        let catalog = if last > first + 2 { bloodql.complete.bare(s.all[last - 4].text, kind) } else { "" }
         let table = bloodql.complete.bare(s.all[last].text, kind)
         // A list of names after the alias gives the columns other names.
         let renamed = alias != "" && at(s, i, "(")
-        let node = if renamed || (schema == "" && has_name(s.own, table)) { Option<u64>.None } else { bloodql.complete.node_of(d, schema, table) }
-        if node is .Some(k) { if d.nodes[k].fields.len() == 0 { node = .None } }
+        let node = if renamed || (schema == "" && has_name(s.own, table)) { Option<u64>.None } else { bloodql.complete.table_at(d, a, catalog, schema, table) }
+        if node is .Some(k) { if bloodql.complete.node_at(d, a, k).fields.len() == 0 { node = .None } }
         // The same name in two schemas could be either of them.
         if schema == "" { if node is .Some(k) { for m in k + 1..d.nodes.len() { if bloodql.complete.same(d.nodes[m].name, table) { node = .None; break } } } }
         if node is .None { s.whole = false }
@@ -196,7 +197,7 @@ pub fn condition(kind: bloodql.db.Kind, sql: str) -> str {
     match from { .Some(at) => std.text.trim(sql[at..sql.len()]).clone(), .None => "" }
 }
 
-priv fn inside_engine(schema: str) -> bool {
+pub fn inside_engine(schema: str) -> bool {
     let w = std.text.lower(schema)
     one_of(w, " pg_catalog pg_toast information_schema system mysql performance_schema sys temp main pg_temp ") || std.text.starts_with(w, "pg_temp")
 }
@@ -236,8 +237,8 @@ priv fn spot(s: Seen, i: u64, move said: str, g: Guess, kind: bloodql.db.Kind) -
     Spot { from: s.all[i].from, to: s.all[i].to, said: move text, fix: if g.name != "" { bloodql.complete.written(kind, g.name) } else { "" } }
 }
 
-priv fn column_of(d: bloodql.diagram.Diagram, node: u64, name: str, kind: bloodql.db.Kind) -> bool {
-    for f in d.nodes[node].fields {
+priv fn column_of(node: bloodql.diagram.Node, name: str, kind: bloodql.db.Kind) -> bool {
+    for f in node.fields {
         if bloodql.complete.same(f.name, name) { return true }
         // Parts of a nested column are columns of their own.
         if kind == .ClickHouse && std.text.starts_with(f.name, "$name.") { return true }
@@ -247,15 +248,36 @@ priv fn column_of(d: bloodql.diagram.Diagram, node: u64, name: str, kind: bloodq
         .Postgres => one_of(w, " ctid xmin xmax cmin cmax tableoid oid ")
         .Sqlite => one_of(w, " rowid _rowid_ oid ")
         .ClickHouse => name.byte(0) == '_'
+        // Where a row is stored, such as `"$path"`.
+        .Trino => name.byte(0) == '$'
         _ => false
     }
 }
 
+/// What is wrong with a table of another catalog, which the word at `i` names. `k` is where its schema stands.
+priv fn abroad(s: Seen, k: u64, i: u64, catalog: str, schema: str, table: str, text: str, a: bloodql.complete.Abroad, kind: bloodql.db.Kind) -> Option<Spot> {
+    let g = Guess {}
+    if !has_name(a.catalogs, catalog) {
+        for one in a.catalogs { consider(mut g, catalog, one) }
+        return .Some(spot(s, k - 2, "There is no catalog $catalog.", g, kind))
+    }
+    let schemas = a.schemas_of(catalog)
+    if schemas.len() == 0 || made(text, schema) || made(text, table) || std.text.contains(table, "$$") { return .None }
+    if !has_name(schemas, schema) {
+        for one in schemas { consider(mut g, schema, one) }
+        return .Some(spot(s, k, "$catalog has no schema $schema.", g, kind))
+    }
+    let .Some(p) = a.place(catalog, schema) else { return .None }
+    for n in a.places[p].nodes { if bloodql.complete.same(n.name, table) { return .None } }
+    for n in a.places[p].nodes { consider(mut g, table, n.name) }
+    .Some(spot(s, i, "$catalog.$schema has no table $table.", g, kind))
+}
+
 /// The names in one statement that the database does not have. `text` is everything around it, which may make tables itself.
-pub fn names(kind: bloodql.db.Kind, sql: str, text: str, d: bloodql.diagram.Diagram, has: bloodql.catalog.Contents) -> Vec<Spot> {
+pub fn names(kind: bloodql.db.Kind, sql: str, text: str, d: bloodql.diagram.Diagram, has: bloodql.catalog.Contents, a: bloodql.complete.Abroad = bloodql.complete.Abroad {}) -> Vec<Spot> {
     let out: Vec<Spot> = []
     if sql.len() > LONGEST || has.objects.len() == 0 { return move out }
-    let .Some(s) = read(sql, kind, d) else { return move out }
+    let .Some(s) = read(sql, kind, d, a) else { return move out }
     let n = s.all.len()
     for (schema_at, i) in s.tables {
         if out.len() >= MOST { return move out }
@@ -263,10 +285,15 @@ pub fn names(kind: bloodql.db.Kind, sql: str, text: str, d: bloodql.diagram.Diag
         let schema = ""
         if schema_at is .Some(k) {
             schema = bloodql.complete.bare(s.all[k].text, kind)
-            // One more name before the schema is another database.
-            if inside_engine(schema) || (k >= 1 && at(s, k - 1, ".")) { continue }
+            // One more name before the schema is another database, or a catalog of Trino.
+            if k >= 1 && at(s, k - 1, ".") {
+                if kind != .Trino || a.catalogs.len() == 0 || k < 2 || !named(s, k - 2) || (k >= 3 && at(s, k - 3, ".")) { continue }
+                let catalog = bloodql.complete.bare(s.all[k - 2].text, kind)
+                if !bloodql.complete.same(catalog, a.own) { if abroad(s, k, i, catalog, schema, table, text, a, kind) is .Some(one) { out.push(one) }; continue }
+            }
+            if inside_engine(schema) { continue }
             if !has_name(has.schemas, schema) {
-                if kind == .Postgres && !made(text, schema) {
+                if (kind == .Postgres || kind == .Trino) && !made(text, schema) {
                     let g = Guess {}
                     for one in has.schemas { consider(mut g, schema, one) }
                     out.push(spot(s, k, "There is no schema $schema.", g, kind))
@@ -276,7 +303,8 @@ pub fn names(kind: bloodql.db.Kind, sql: str, text: str, d: bloodql.diagram.Diag
         } else if has_name(s.own, table) || one_of(std.text.lower(table), " dual ") || std.text.starts_with(std.text.lower(table), "pg_") || std.text.starts_with(std.text.lower(table), "sqlite_") { continue }
         let there = bloodql.complete.node_of(d, schema, table) is .Some(_)
         if !there { for o in has.objects { if bloodql.complete.same(o.name, table) && (schema == "" || bloodql.complete.same(o.schema, schema)) { there = true; break } } }
-        if there || made(text, table) { continue }
+        // Trino keeps the history of a table in tables that nothing lists, such as orders$snapshots.
+        if there || made(text, table) || (kind == .Trino && std.text.contains(table, "$$")) { continue }
         let g = Guess {}
         for o in has.objects { if o.form != .Other && (schema == "" || bloodql.complete.same(o.schema, schema)) { consider(mut g, table, o.name) } }
         out.push(spot(s, i, if schema == "" { "There is no table $table." } else { "$schema has no table $table." }, g, kind))
@@ -303,7 +331,7 @@ pub fn names(kind: bloodql.db.Kind, sql: str, text: str, d: bloodql.diagram.Diag
                 if !bloodql.complete.same(if one.alias != "" { one.alias } else { one.table }, owner) { continue }
                 mine += 1
                 if one.node is .Some(k) {
-                    if column_of(d, k, column, kind) { fine = true } else { for f in d.nodes[k].fields { consider(mut g, column, f.name) } }
+                    if column_of(bloodql.complete.node_at(d, a, k), column, kind) { fine = true } else { for f in bloodql.complete.node_at(d, a, k).fields { consider(mut g, column, f.name) } }
                 } else { fine = true }
             }
             if mine > 0 {
@@ -332,7 +360,7 @@ pub fn names(kind: bloodql.db.Kind, sql: str, text: str, d: bloodql.diagram.Diag
         let g = Guess {}
         for one in s.sources {
             if bloodql.complete.same(one.alias, owner) || bloodql.complete.same(one.table, owner) { fine = true }
-            if one.node is .Some(k) { if column_of(d, k, owner, kind) { fine = true } else { for f in d.nodes[k].fields { consider(mut g, owner, f.name) } } }
+            if one.node is .Some(k) { if column_of(bloodql.complete.node_at(d, a, k), owner, kind) { fine = true } else { for f in bloodql.complete.node_at(d, a, k).fields { consider(mut g, owner, f.name) } } }
         }
         if !fine { for k in 1..n { if k != i && !s.used[k] && gives(s, k) && bloodql.complete.same(bloodql.complete.bare(s.all[k].text, kind), owner) { fine = true; break } } }
         if !fine { out.push(spot(s, i, if s.sources.len() == 1 { "${s.sources[0].table} has no column $owner." } else { "No table here has a column $owner." }, g, kind)) }

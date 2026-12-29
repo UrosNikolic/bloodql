@@ -1,0 +1,190 @@
+/// The rows inside of a value of Trino. They are shown with the names of their fields, and go back as a list in the order of
+/// the type, since Trino forgets a value without a word when it does not know its name or the name has a capital letter.
+namespace bloodql.nested
+
+/// What stands between the brackets, taken apart at its commas.
+priv fn inside(kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open = std.text.find(kind, "(") catch { _ => return out }
+    if !std.text.ends_with(kind, ")") { return out }
+    let (quoted, from) = (false, open + 1)
+    let deep: i64 = 0
+    for i in open + 1..kind.len() - 1 {
+        let c = kind.byte(i)
+        if c == '"' { quoted = !quoted } else if quoted { continue } else if c == '(' { deep += 1 } else if c == ')' { deep -= 1 } else if c == ',' && deep == 0 { out.push(std.text.trim(kind[from..i])); from = i + 1 }
+    }
+    out.push(std.text.trim(kind[from..kind.len() - 1]))
+    out
+}
+
+/// A field as its name without quotes and its type. A type of several words has no name in front.
+priv fn field(part: str) -> Option<(str, str)> {
+    if std.text.starts_with(part, "\"") {
+        let i = 1
+        while i < part.len() { if part.byte(i) == '"' { if i + 1 < part.len() && part.byte(i + 1) == '"' { i += 1 } else { break } }; i += 1 }
+        if i + 2 > part.len() { return .None }
+        return .Some((std.text.replace(part[1..i].clone(), "\"\"", "\""), std.text.trim(part[i + 1..part.len()]).clone()))
+    }
+    let end = std.text.find(part, " ") catch { _ => return .None }
+    let (name, rest) = (part[0..end].clone(), std.text.trim(part[end + 1..part.len()]))
+    let low = std.text.lower(name)
+    if std.text.contains(name, "(") || std.text.starts_with(rest, "with ") || std.text.starts_with(rest, "without ") || low == "double" && std.text.starts_with(rest, "precision") { return .None }
+    if low == "interval" { for unit in ["day", "year", "month", "hour", "minute", "second"] { if std.text.starts_with(rest, unit) { return .None } } }
+    .Some((name, rest))
+}
+
+/// The fields of a row, or nothing when their names do not tell them apart.
+priv fn fields(kind: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in inside(kind) {
+        let .Some(f) = field(part) else { return [] }
+        for (name, _) in out { if name == f.0 { return [] } }
+        out.push(move f)
+    }
+    out
+}
+
+priv fn is_kind(kind: str, name: str) -> bool { std.text.starts_with(std.text.lower(kind), "$name(") }
+
+/// The type as a person writes it, with quotes only around the names that need them.
+pub fn easy(kind: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < kind.len() {
+        if kind.byte(i) != '"' { out.push(kind[i..i + 1]); i += 1; continue }
+        let end = i + 1
+        let simple = true
+        while end < kind.len() {
+            let c = kind.byte(end)
+            if c == '"' && !(end + 1 < kind.len() && kind.byte(end + 1) == '"') { break }
+            if c == '"' { end += 1 }
+            if !(c >= 'a' && c <= 'z' || c == '_' || c >= '0' && c <= '9' && end > i + 1) { simple = false }
+            end += 1
+        }
+        if end >= kind.len() || end == i + 1 { return kind.clone() }
+        out.push(if simple { kind[i + 1..end] } else { kind[i..end + 1] })
+        i = end + 1
+    }
+    out
+}
+
+test "TRINO-35 a type of Trino is shown with quotes only where a name needs them" {
+    for (kind, want) in [
+        ("array(row(\"product\" varchar, \"amount\" integer))", "array(row(product varchar, amount integer))")
+        ("row(\"B c\" bigint, \"Zed\" date, \"ok_2\" real)", "row(\"B c\" bigint, \"Zed\" date, ok_2 real)")
+        ("row(\"a\"\"b\" date, \"2x\" date)", "row(\"a\"\"b\" date, \"2x\" date)")
+        ("decimal(10,2)", "decimal(10,2)")
+    ] { assert easy(kind) == want }
+}
+
+/// The type with every name in quotes. An answer writes `Zed` without them, which would mean `zed` in a statement.
+pub fn exact(kind: str) -> str {
+    let parts: Vec<str> = []
+    if is_kind(kind, "row") {
+        for part in inside(kind) { parts.push(match field(part) { .Some((name, rest)) => "\"${std.text.replace(name, "\"", "\"\"")}\" ${exact(rest)}", .None => exact(part) }) }
+        return "row(${std.text.join(parts, ", ")})"
+    }
+    for name in ["array", "map"] {
+        if is_kind(kind, name) { for part in inside(kind) { parts.push(exact(part)) }; return "$name(${std.text.join(parts, ", ")})" }
+    }
+    kind.clone()
+}
+
+/// Whether a value inside needs more than a cast. Bytes would keep the letters that stand for them, and JSON would be a text.
+priv fn special(kind: str) -> bool {
+    if kind == "json" || kind == "varbinary" { return true }
+    if is_kind(kind, "row") { for part in inside(kind) { if special(match field(part) { .Some((_, rest)) => rest, .None => part.clone() }) { return true } }; return false }
+    if is_kind(kind, "array") || is_kind(kind, "map") { for part in inside(kind) { if special(part) { return true } } }
+    false
+}
+
+/// The same type with texts where JSON has no such value.
+priv fn loose(kind: str) -> str {
+    let parts: Vec<str> = []
+    if is_kind(kind, "row") {
+        for part in inside(kind) { parts.push(match field(part) { .Some((name, rest)) => "\"${std.text.replace(name, "\"", "\"\"")}\" ${loose(rest)}", .None => loose(part) }) }
+        return "row(${std.text.join(parts, ", ")})"
+    }
+    for name in ["array", "map"] {
+        if is_kind(kind, name) { for part in inside(kind) { parts.push(loose(part)) }; return "$name(${std.text.join(parts, ", ")})" }
+    }
+    for same in ["boolean", "tinyint", "smallint", "integer", "bigint", "real", "double", "decimal"] { if std.text.starts_with(kind, same) { return kind.clone() } }
+    "varchar"
+}
+
+priv fn turned(from: str, kind: str, deep: u64) -> str {
+    if !special(kind) { return "cast($from as ${exact(kind)})" }
+    if kind == "json" { return "json_parse($from)" }
+    if kind == "varbinary" { return "from_base64($from)" }
+    let of = inside(kind)
+    if is_kind(kind, "row") {
+        let parts: Vec<str> = []
+        for i in 0..of.len() { parts.push(turned("$from[${i + 1}]", match field(of[i]) { .Some((_, rest)) => rest, .None => of[i].clone() }, deep)) }
+        return "if($from is null, null, cast(row(${std.text.join(parts, ", ")}) as ${exact(kind)}))"
+    }
+    // The keys of a map are texts so far, and become what they are at the end.
+    if is_kind(kind, "map") { return "cast(transform_values($from, (k$deep, v$deep) -> ${turned("v$deep", of[1], deep + 1)}) as ${exact(kind)})" }
+    "transform($from, v$deep -> ${turned("v$deep", of[0], deep + 1)})"
+}
+
+/// The SQL that makes a value of this type out of JSON. A cast alone knows no days, no bytes and no JSON inside of it.
+pub fn from_json(json: str, kind: str) -> str {
+    let (all, plain) = (exact(kind), loose(kind))
+    // A value that is needed several times is written once.
+    if special(kind) { return "transform(array[cast($json as $plain)], v0 -> ${turned("v0", kind, 1)})[1]" }
+    if plain == all { "cast($json as $all)" } else { "cast(cast($json as $plain) as $all)" }
+}
+
+/// The value with every row as a list. A field that the type does not have makes the list too long, so Trino refuses it.
+pub fn placed(kind: str, text: str) -> str {
+    if !std.text.contains(std.text.lower(kind), "row(") { return text.clone() }
+    (try open(kind, text)).ok() ?? text.clone()
+}
+
+priv fn open(kind: str, text: str) -> str fails { std.json.Bad } {
+    let v = std.json.Cursor.new(std.bytes.of_str(text))
+    walk(kind, mut v)?
+}
+
+priv fn walk(kind: str, mut v: std.json.Cursor) -> str fails { std.json.Bad } {
+    let what = v.kind()?
+    let parts: Vec<str> = []
+    if what == .Array && is_kind(kind, "array") {
+        let of = inside(kind)
+        while v.next_elem()? is .Some(one) { parts.push(walk(of[0], mut one)?) }
+        return "[${std.text.join(parts, ",")}]"
+    }
+    if what == .Object && is_kind(kind, "map") {
+        let of = inside(kind)
+        while v.next_field()? is .Some(one) { parts.push("${std.json.encode(one.key_str()?)}:${walk(of[1], mut one.value)?}") }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    let all = if what == .Object && is_kind(kind, "row") { fields(kind) } else { [] }
+    if all.len() == 0 { return std.text.from_utf8_lossy(v.raw()?) }
+    for _ in all { parts.push("null") }
+    while v.next_field()? is .Some(one) {
+        let name = one.key_str()?
+        let known = false
+        for i in 0..all.len() { if all[i].0 == name { parts[i] = walk(all[i].1, mut one.value)?; known = true } }
+        if !known { parts.push("null") }
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+test "TRINO-21 a row inside of a value goes back in the order of its type" {
+    let kind = "array(row(sku varchar, \"B c\" decimal(12, 2), Zed row(at timestamp(3) with time zone, ok boolean), more map(varchar, row(n integer))))"
+    assert exact(kind) == "array(row(\"sku\" varchar, \"B c\" decimal(12, 2), \"Zed\" row(\"at\" timestamp(3) with time zone, \"ok\" boolean), \"more\" map(varchar, row(\"n\" integer))))"
+    assert placed(kind, "[{\"Zed\": {\"ok\": true, \"at\": \"2026-01-01 00:00:00.000 UTC\"}, \"sku\": \"a,\\\"b\", \"B c\": 1.50, \"more\": {\"x\\n\": {\"n\": 3}}}, null, {\"sku\": \"c\"}]") ==
+        "[[\"a,\\\"b\",1.50,[\"2026-01-01 00:00:00.000 UTC\",true],{\"x\\n\":[3]}],null,[\"c\",null,null,null]]"
+    // A list stays one, and so does what has no names or the same name twice.
+    assert placed(kind, "[[\"a\",1,[null,true],{}]]") == "[[\"a\",1,[null,true],{}]]"
+    assert placed("row(integer, varchar)", "[1,\"x\"]") == "[1,\"x\"]"
+    assert placed("row(a integer, a integer)", "{\"a\":1}") == "{\"a\":1}"
+    assert placed("array(varchar)", "[\"x\"]") == "[\"x\"]" && placed(kind, "not json") == "not json"
+    // An unknown name makes one value too many.
+    assert placed("row(a integer, b integer)", "{\"a\":1,\"c\":2}") == "[1,null,null]"
+    assert from_json("j", "array(integer)") == "cast(j as array(integer))" && from_json("j", "map(varchar, date)") == "cast(cast(j as map(varchar, varchar)) as map(varchar, date))"
+    assert from_json("j", "array(row(Raw varbinary, n integer))") ==
+        "transform(array[cast(j as array(row(\"Raw\" varchar, \"n\" integer)))], v0 -> transform(v0, v1 -> if(v1 is null, null, cast(row(from_base64(v1[1]), cast(v1[2] as integer)) as row(\"Raw\" varbinary, \"n\" integer)))))[1]"
+    assert exact("timestamp(3) with time zone") == "timestamp(3) with time zone" && exact("row(double precision, interval day to second)") == "row(double precision, interval day to second)"
+}

@@ -308,7 +308,7 @@ pub fn findings(kind: bloodql.db.Kind, p: Plan, sql: str, convex: bool = false) 
         let bare = bloodql.complete.written(kind, table)
         w.tables.push(Named { alias: if alias == "" { table.clone() } else { alias.clone() }, table: table.clone(), path: if schema == "" { bare } else { "${bloodql.complete.written(kind, schema)}.$bare" } })
     }
-    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p, sql), .SqlServer => sqlserver_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else { expected_findings(mut w, p) } }
+    if p.measured { match kind { .Postgres => postgres_findings(mut w, p, sql), .MySql => mysql_findings(mut w, p), .ClickHouse => clickhouse_findings(mut w, p, sql), .SqlServer => sqlserver_findings(mut w, p), .Trino => trino_findings(mut w, p), _ => () } } else if kind == .SqlServer { sqlserver_findings(mut w, p) } else if kind == .Sqlite { sqlite_findings(mut w, p, sql) } else { if kind == .ClickHouse { expected_blocks(mut w, p, sql) } else if kind == .Trino { trino_expected(mut w, p) } else { expected_findings(mut w, p) } }
     told_not_to(mut w, p)
     // The most first, and what weighs the same stays in order.
     let out: Vec<Finding> = []
@@ -630,6 +630,75 @@ priv fn clickhouse_findings(mut w: Work, p: Plan, sql: str) {
 priv fn joined_rows(text: str) -> f64 {
     for one in std.text.split(text, " · ") { let t = std.text.trim(one); if std.text.starts_with(t, "rows ") && !std.text.starts_with(t, "rows estimated") { return count_in(t[5..t.len()]) ?? 0.0 } }
     0.0
+}
+
+/// What Trino has to work out for every row, and cannot tell from what it knows about a file. It turns `year(day) = 2026` into two
+/// dates by itself, so what is still in the plan does stand in the way.
+const DATE_WORK: [str; 14] = ["date_format", "format_datetime", "month", "quarter", "week", "day", "day_of_month", "day_of_week", "day_of_year", "hour", "minute", "to_iso8601", "date_add", "date_diff"]
+const OTHER_WORK: [str; 14] = ["cast", "try_cast", "lower", "upper", "trim", "ltrim", "rtrim", "substring", "replace", "concat", "coalesce", "abs", "round", "to_unixtime"]
+
+/// The first such function in the filter of a scan with the column it is about.
+priv fn hidden_from_trino(s: Step) -> Option<(str, str, bool)> {
+    let text = note(s, "filter")
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if opens_quote(c) { i = quote_end(text, i) + 1; continue }
+        if !in_name(c) { i += 1; continue }
+        let from = i
+        while i < text.len() && in_name(text.byte(i)) { i += 1 }
+        if i >= text.len() || text.byte(i) != '(' || from > 0 && text.byte(from - 1) == '$' { continue }
+        let name = std.text.lower(text[from..i])
+        let dates = false
+        for one in DATE_WORK { if one == name { dates = true } }
+        if !dates { let known = false; for one in OTHER_WORK { if one == name { known = true } }; if !known { continue } }
+        let inside = text[i + 1..closes(text, i)].clone()
+        for column in s.reads { if bloodql.compare.mentions(inside, column) { return .Some((name, column.clone(), dates)) } }
+    }
+    .None
+}
+
+priv fn behind_a_function(i: u64, call: (str, str, bool), title: str, part: f64) -> Finding {
+    let (name, column, dates) = call
+    Finding { step: i, title: title.clone(), why: "Trino knows the smallest and the largest $column of every file and skips those that cannot fit. With ${if name == "cast" || name == "try_cast" { "a cast" } else { name }} around the column it cannot, so it opens all of them.", help: if dates { "Compare $column itself with the first and the last day you want." } else { "Compare $column itself, the way it is stored." }, part }
+}
+
+/// What the plan of Trino already shows before anything ran.
+priv fn trino_expected(mut w: Work, p: Plan) {
+    for i in 0..p.steps.len() {
+        let s: view Step = p.steps[i]
+        let through = s.through ?? 0.0
+        if s.table == "" || !std.text.starts_with(s.name, "ScanFilter") || through < 1_000_000.0 { continue }
+        if hidden_from_trino(s) is .Some(call) { w.out.push(behind_a_function(i, call, "Would read all ${rows_text(through)} of ${s.table}", std.f64.max(s.share, 0.2))) }
+    }
+}
+
+/// Trino reads what is somewhere else, so what counts is how much of it comes in and what has to fit into memory.
+priv fn trino_findings(mut w: Work, p: Plan) {
+    for i in 0..p.steps.len() {
+        let s: view Step = p.steps[i]
+        let part = part_of(p, i)
+        if std.text.ends_with(s.name, "Join") {
+            let sides: Vec<u64> = []
+            let k = i + 1
+            while k < p.steps.len() && p.steps[k].depth > s.depth { if p.steps[k].depth == s.depth + 1 { sides.push(k) }; k += 1 }
+            if sides.len() != 2 { continue }
+            let (left, right) = (p.steps[sides[0]].rows ?? 0.0, p.steps[sides[1]].rows ?? 0.0)
+            if s.name == "CrossJoin" {
+                let all = s.rows ?? 0.0
+                if left > 1.0 && right > 1.0 && all >= 1_000_000.0 { w.out.push(Finding { step: i, title: "Pairs every row with every other", why: "${rows_text(left)} on one side and ${rows_text(right)} on the other make ${rows_text(all)}.", help: "Say in the join which rows belong together. A condition with = is the quickest.", part: std.f64.max(part, 0.3) }) }
+            } else if right >= 100_000.0 && right > left * 4.0 {
+                w.out.push(Finding { step: i, title: "Keeps ${rows_text(right)} in memory for a join", why: "The second side is the one that is kept, and it is larger than the ${many(left)} rows of the first.", help: "Trino picks the sides by what it knows about the tables. Run analyze on both of them, so it knows how large they are.", part: std.f64.max(part * 0.7, 0.2) })
+            }
+        }
+        if s.table != "" && std.text.starts_with(s.name, "ScanFilter") {
+            let came = count_in(note(s, "read")) ?? 0.0
+            let kept = s.rows ?? 0.0
+            if came >= 1_000_000.0 && kept * 2.0 <= came { if hidden_from_trino(s) is .Some(call) { w.out.push(behind_a_function(i, call, "Reads ${rows_text(came)} to keep ${many(kept)}", std.f64.max(part, 0.2))); continue } }
+            if came < 1_000_000.0 || kept * 100.0 > came { continue }
+            w.out.push(Finding { step: i, title: "Reads ${rows_text(came)} to keep ${many(kept)}", why: "Nothing says where in ${s.table} the rows are that fit, so all of them are read.", help: "In a data lake, partition or sort the table by a column of this filter. In a database behind Trino, an index helps there.", part: std.f64.max(part, 0.2) })
+        }
+    }
 }
 
 /// SQLite measures nothing, so this is only about how it goes through a table.

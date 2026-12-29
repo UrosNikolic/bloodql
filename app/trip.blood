@@ -15,6 +15,8 @@ pub struct Trip {
     has: bloodql.catalog.Contents = bloodql.catalog.Contents {}
     away: u64 = 0
     wants: u64 = 0
+    /// Whether it is the question what keeps the tables behind Trino.
+    asks_store: bool = false
     lost: str = ""
     locked: bool = false
     there: bloodql.intake.There = .Refuse
@@ -111,6 +113,7 @@ priv fn trip_to(mut s: State, at: u64) needs { bloodql.db.Engines } {
     t.problem = ""
     s.tickets += 1
     t.wants = s.tickets
+    t.asks_store = false
     let _ = bloodql.db.run(t.away, t.wants, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(t.to.kind, t.to.side()))])
     s.copied_to = t.to.id.clone()
     s.trip = .Some(move t)
@@ -134,8 +137,18 @@ fn trip_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
     if done.ticket == old.wants {
         let t = old.clone()
         t.wants = 0
-        if done.status == .Ok {
+        let more = t.asks_store
+        t.asks_store = false
+        if done.status == .Ok && t.to.kind == .Trino && !more {
             t.has = bloodql.catalog.contents(done.handle, done.rows)
+            t.asks_store = true
+            s.tickets += 1
+            t.wants = s.tickets
+            let _ = bloodql.db.run(t.away, t.wants, .Read, 10_000, [bloodql.db.Statement.ours(bloodql.catalog.guarded_sql(t.to.kind)[0])])
+        } else if done.status == .Ok || more {
+            let first = t.has.clone()
+            // A server may keep the second list to itself.
+            if !more { t.has = bloodql.catalog.contents(done.handle, done.rows) } else if done.status == .Ok { t.has = bloodql.catalog.with_store(move first, bloodql.catalog.contents(done.handle, done.rows)) }
             t.place = usual_schema(t.to, t.has.schemas, t.schema)
             trip_ticks(mut t)
         } else { t.locked = asks_password(done.failure.message); t.lost = if t.locked { "${t.to.name} needs its password.\nOpen it once and type it there." } else { "${t.to.name} did not answer.\n${done.failure.message}" } }
@@ -470,7 +483,7 @@ fn trip_sheet(s: State, b: Trip, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let rows = 0u64
     for i in 0..b.tables.len() { if b.on[i] { if b.tables[i].rows is .Some(n) { rows += n } } }
     let lost = b.lost != ""
-    let alike = bloodql.crossing.between(b.from, b.to).alike()
+    let alike = bloodql.moving.scripts_fit(bloodql.crossing.between(b.from, b.to), s.has, b.has)
     let busy = b.reading is .Some(_)
     let meets = false
     if b.wants == 0 { for o in b.tables { if trip_there(b, o.name) { meets = true } } }
@@ -509,13 +522,13 @@ fn trip_sheet(s: State, b: Trip, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                 }
             }
             if !lost { v.col("choices", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 6.0, right: 22.0, bottom: 0.0 } }) { mut v =>
-                if trip_meets(b) && b.to.kind != .ClickHouse && !b.to.is_convex() { choice_row(mut v, t, "there", "Rows that are already there", ["Refuse", "Leave alone", "Update"], match b.there { .Refuse => 0u64, .Stay => 1, .Change => 2 }, .TripThere) }
+                if trip_meets(b) && b.to.kind != .ClickHouse && b.to.kind != .Trino && !b.to.is_convex() { choice_row(mut v, t, "there", "Rows that are already there", ["Refuse", "Leave alone", "Update"], match b.there { .Refuse => 0u64, .Stay => 1, .Change => 2 }, .TripThere) }
                 if alike { choice_row(mut v, t, "all", "Views, functions and triggers", ["Leave them out", "Take them along"], if b.all { 1 } else { 0 }, .TripAll) }
                 choice_row(mut v, t, "skip", "When a row does not fit", ["Skip the table", "Skip the row"], if b.skip { 1 } else { 0 }, .TripSkip)
             } }
             if b.problem != "" { v.col("problem", ui.Box { h: .Hug, pad: ui.Insets { left: 22.0, top: 10.0, right: 22.0, bottom: 0.0 } }) { mut v => v.text_box("text", b.problem, .Fill, .Hug, red) } }
             v.row("foot", ui.Box { h: fixed(66.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
-                if !lost { v.text("left", if busy { "Reading the tables" } else if b.wants != 0 { "Connecting" } else if alike { "Keys, indexes and links come along" } else if b.from.is_convex() && b.to.is_convex() { trip_ids(b) } else if b.to.is_convex() { "Every row becomes a document, and indexes belong into convex/schema.ts" } else if b.to.kind == .ClickHouse { "ClickHouse has no links between tables" } else { "Keys, indexes and links come along, defaults do not" }, if busy { mid } else { dim }) }
+                if !lost { v.text("left", if busy { "Reading the tables" } else if b.wants != 0 { "Connecting" } else if alike { if b.to.kind == .Trino { "Notes and options come along" } else { "Keys, indexes and links come along" } } else if b.from.is_convex() && b.to.is_convex() { trip_ids(b) } else if b.to.is_convex() { "Every row becomes a document, and indexes belong into convex/schema.ts" } else if b.to.kind == .ClickHouse { "ClickHouse has no links between tables" } else if b.to.kind == .Trino { "Trino has no keys, and no links between tables" } else { "Keys, indexes and links come along, defaults do not" }, if busy { mid } else { dim }) }
                 v.spacer("push", .Fill, fixed(1.0))
                 if b.to.label == .Production && !lost { v.text("where", "${bloodql.grid.start(b.to.name, 24)} is production", red); v.spacer("gap", fixed(6.0), fixed(1.0)) }
                 button(mut v, t, "cancel", "Cancel", false, .Close)

@@ -25,7 +25,7 @@ pub fn Thing.of(kind: bloodql.db.Kind, o: bloodql.catalog.Object, facts: [bloodq
     let script = ""
     for f in facts { if f.section == "Definition" { script = f.value.clone() } }
     if kind == .SqlServer && bloodql.objects.sqlserver_text(o.kind) { script = bloodql.objects.sqlserver_module(o, script, false) }
-    Thing { object: o.clone(), facts: facts.to_vec(), script: if kind == .ClickHouse { settled(script) } else { script } }
+    Thing { object: o.clone(), facts: facts.to_vec(), script: if kind == .ClickHouse { settled(script) } else if kind == .Trino { bloodql.catalog.trino_script(o, script) } else { script } }
 }
 
 /// One schema with everything in it.
@@ -387,6 +387,67 @@ priv fn whole_columns(kind: bloodql.db.Kind, old: [Part], new: [Part], mine: Thi
     }
 }
 
+/// The columns of one table of Trino. What it cannot change is left to the person.
+priv fn trino_columns(new: [Part], mine: Thing, model: Thing, table: str, mut d: Difference, mut steps: Steps) {
+    for n in columns(model) {
+        let name = bloodql.catalog.name_in(.Trino, n.name)
+        let found: Option<bloodql.catalog.Fact> = .None
+        for o in columns(mine) { if o.name == n.name { found = .Some(o.clone()) } }
+        let i = part_of(new, "column", n.name) ?? continue
+        let .Some(o) = found else {
+            steps.columns.push("alter table $table add column ${new[i].text}")
+            d.lines.push("New column ${n.name}, ${n.kind}")
+            continue
+        }
+        if n.kind != o.kind { steps.columns.push("alter table $table alter column $name set data type ${n.kind}"); d.lines.push("${n.name} becomes ${n.kind} instead of ${o.kind}") }
+        if n.value != o.value {
+            steps.columns.push(if n.value == "" { "alter table $table alter column $name drop default" } else { "alter table $table alter column $name set default ${n.value}" })
+            d.lines.push(if n.value == "" { "${n.name} loses its default" } else { "${n.name} defaults to ${n.value}" })
+        }
+        if n.detail != o.detail {
+            // Trino 484 looks for a column with the quotes as part of its name.
+            let plain = bloodql.catalog.easy_name(.Trino, n.name) == n.name
+            if n.detail == "required" { d.by_hand.push("${n.name} has to have a value, and Trino cannot say that of a column that is there") }
+            else if !plain { d.by_hand.push("${n.name} may be empty, and Trino cannot change that for a name with quotes") }
+            else { steps.columns.push("alter table $table alter column ${n.name} drop not null"); d.lines.push("${n.name} may be empty") }
+        }
+        if n.note != o.note {
+            steps.last.push("comment on column $table.$name is ${if n.note == "" { "null" } else { bloodql.edits.literal(.Trino, .Some(n.note.clone())) }}")
+            d.lines.push("New note for ${n.name}")
+        }
+    }
+    for o in columns(mine) {
+        let kept = false
+        for n in columns(model) { if n.name == o.name { kept = true } }
+        if !kept { steps.columns.push("alter table $table drop column ${bloodql.catalog.name_in(.Trino, o.name)}"); d.lines.push("Without column ${o.name}") }
+    }
+}
+
+/// The properties behind the brackets of a table, each with its value.
+priv fn trino_properties(script: str) -> Vec<(str, str)> {
+    let s = bloodql.ddl.first(script)
+    let out: Vec<(str, str)> = []
+    let all = bloodql.ddl.definitions(s)
+    if all.len() == 0 { return out }
+    let text = s[bloodql.ddl.token(s, all[all.len() - 1].to).to..s.len()].clone()
+    for one in bloodql.ddl.definitions(text) {
+        let part = text[one.from..one.to].clone()
+        let name = bloodql.ddl.token(part, 0)
+        out.push((part[name.from..name.to].clone(), std.text.trim(part[bloodql.ddl.token(part, name.to).to..part.len()]).clone()))
+    }
+    out
+}
+
+/// The clause that makes them the same, or nothing when both have the same.
+priv fn trino_options(a: str, b: str) -> str {
+    let was = trino_properties(a)
+    let will = trino_properties(b)
+    let sets: Vec<str> = []
+    for (name, value) in will { let same = false; for (n, v) in was { if n == name && tight(v) == tight(value) { same = true } }; if !same { sets.push("$name = $value") } }
+    for (name, _) in was { let there = false; for (n, _) in will { if n == name { there = true } }; if !there { sets.push("$name = default") } }
+    std.text.join(sets, ", ")
+}
+
 priv fn sqlserver_column_type(sql: str) -> str {
     let .Some(clause) = bloodql.ddl.clause(sql, ["constraint", "null", "not"]) else { return sql.clone() }
     std.text.trim(sql[0..clause.from]).clone()
@@ -546,10 +607,15 @@ priv fn tables_differ(kind: bloodql.db.Kind, mine: Thing, model: Thing, from: st
     } else {
         if kind == .Postgres { pg_columns(mine, model, from, to, table, mut d, mut steps) }
         else if kind == .SqlServer { sqlserver_columns(old, new, mine, model, table, mut d, mut steps) }
+        else if kind == .Trino { trino_columns(new, mine, model, table, mut d, mut steps) }
         else { whole_columns(kind, old, new, mine, model, table, mut d, mut steps) }
         rules(kind, old, new, table, mut d, mut steps)
         let (was, will) = (options(a), options(b))
-        if was != will {
+        if kind == .Trino {
+            // A table of Iceberg can take another format, order or partitions. The files that are there stay as they are.
+            let more = trino_options(a, b)
+            if more != "" { if std.text.contains(a, "format_version") && std.text.contains(b, "format_version") { steps.columns.push("alter table $table set properties $more"); d.lines.push("Other options, $more") } else { d.by_hand.push("Other options, $more") } }
+        } else if was != will {
             if kind == .MySql && !std.text.contains(was, "PARTITION") && !std.text.contains(will, "PARTITION") { steps.columns.push("alter table $table $will"); d.lines.push("Other options, $will") } else { d.by_hand.push(if will == "" { "Without ${was}" } else { "Made with $will" }) }
         }
     }
@@ -619,7 +685,7 @@ priv fn others_differ(kind: bloodql.db.Kind, mine: Thing, will: str, longer: boo
         let next = bloodql.objects.edited(kind, own, will)
         // SQL Server never changes the type or the start of a sequence, and a type not at all.
         let stays = kind == .SqlServer && (what == "sequence" && tight(sequence_head(mine.script)) != tight(sequence_head(bare(will, to))) || std.text.ends_with(what, "type"))
-        if next == "" || stays || what == "materialized view" { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" || late && kind == .SqlServer { steps.views.push(as_is(mine.object.name, next)) } else { steps.kinds.push(next) }
+        if next == "" || stays || what == "materialized view" && kind != .Trino { d.lines = []; d.by_hand.push("Another definition, which cannot be changed in place") } else if what == "view" || late && (kind == .SqlServer || kind == .Trino) { steps.views.push(as_is(mine.object.name, next)) } else { steps.kinds.push(next) }
     }
     d
 }
@@ -760,7 +826,7 @@ priv fn made(kind: bloodql.db.Kind, t: Thing, from: str, to: str) -> str {
         let place = bloodql.edits.literal(kind, .Some(bloodql.catalog.sqlserver_schema(from)))
         return std.text.replace(text, "N'SCHEMA', $place,", "N'SCHEMA', ${bloodql.edits.literal(kind, .Some(own.schema.clone()))},")
     }
-    let text = if from == to { t.script.clone() } else if kind == .ClickHouse { moved(t.script, from, "${bloodql.catalog.name_in(kind, to)}.") } else { bare(t.script, from) }
+    let text = if from == to { t.script.clone() } else if kind == .ClickHouse || kind == .Trino { moved(t.script, from, "${bloodql.catalog.name_in(kind, to)}.") } else { bare(t.script, from) }
     if like_table(t.object) && kind != .Postgres { return bloodql.ddl.renamed(text, path(kind, to, t.object.name)) }
     text
 }
@@ -954,7 +1020,7 @@ pub fn between(kind: bloodql.db.Kind, mine: Side, model: Side) -> Found {
         for text in list {
             // Scripts name nothing outside their own schema, so this decides where they go.
             if !any && kind == .Postgres { out.work.push(bloodql.db.Statement.of("set local search_path = ${bloodql.catalog.name_in(kind, to)}, public")) ; out.work.push(bloodql.db.Statement.of("set local check_function_bodies = off")) }
-            if !any && kind == .MySql { out.work.push(bloodql.db.Statement.of("use ${bloodql.catalog.name_in(kind, to)}")) }
+            if !any && (kind == .MySql || kind == .Trino) { out.work.push(bloodql.db.Statement.of("use ${bloodql.catalog.name_in(kind, to)}")) }
             any = true
             for one in split(kind, text) { out.work.push(bloodql.db.Statement.of(one)) }
         }

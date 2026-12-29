@@ -15,7 +15,7 @@ pub fn indexes_statement(kind: bloodql.db.Kind, schema: str) -> bloodql.db.State
             sql: "select table_name, index_name, non_unique = 0, if(sub_part is null and index_type = 'BTREE', column_name, null) from information_schema.statistics where table_schema = ?1 and index_name <> 'PRIMARY' order by table_name, index_name, seq_in_index"
             values: [.Some(schema.clone())]
         }
-        .ClickHouse => bloodql.db.Statement.of("select '', '', '', '' where 1 = 0")
+        .ClickHouse | .Trino => bloodql.db.Statement.of("select '', '', '', '' where 1 = 0")
         .SqlServer => bloodql.db.Statement {
             sql: "select t.name, i.name, i.is_unique, case when i.type in (1, 2) and i.has_filter = 0 and c.is_computed = 0 and k.is_descending_key = 0 and not exists (select 1 from sys.index_columns j where j.object_id = i.object_id and j.index_id = i.index_id and j.is_included_column = 1) then c.name end from sys.tables t join sys.schemas s on s.schema_id = t.schema_id join sys.indexes i on i.object_id = t.object_id left join sys.index_columns k on k.object_id = i.object_id and k.index_id = i.index_id and k.key_ordinal > 0 left join sys.columns c on c.object_id = k.object_id and c.column_id = k.column_id where s.name = @p1 and i.index_id > 0 and i.is_primary_key = 0 and i.is_disabled = 0 and i.is_hypothetical = 0 order by t.name, i.name, k.key_ordinal"
             values: [.Some(schema.clone())]
@@ -37,7 +37,7 @@ pub fn links_statement(kind: bloodql.db.Kind, schema: str) -> bloodql.db.Stateme
             sql: "select k.table_name, k.constraint_name, k.column_name, k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name, lower(r.delete_rule) from information_schema.key_column_usage k join information_schema.referential_constraints r on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name and r.table_name = k.table_name where k.table_schema = ?1 and k.referenced_table_name is not null order by k.table_name, k.constraint_name, k.ordinal_position"
             values: [.Some(schema.clone())]
         }
-        .ClickHouse => bloodql.db.Statement.of("select '', '', '', '', '', '', '' where 1 = 0")
+        .ClickHouse | .Trino => bloodql.db.Statement.of("select '', '', '', '', '', '', '' where 1 = 0")
         .SqlServer => bloodql.db.Statement {
             sql: "select t.name, f.name, c.name, fs.name, ft.name, fc.name, lower(replace(f.delete_referential_action_desc, '_', ' ')) from sys.foreign_keys f join sys.foreign_key_columns k on k.constraint_object_id = f.object_id join sys.tables t on t.object_id = k.parent_object_id join sys.schemas s on s.schema_id = t.schema_id join sys.columns c on c.object_id = k.parent_object_id and c.column_id = k.parent_column_id join sys.tables ft on ft.object_id = k.referenced_object_id join sys.schemas fs on fs.schema_id = ft.schema_id join sys.columns fc on fc.object_id = k.referenced_object_id and fc.column_id = k.referenced_column_id where s.name = @p1 and f.is_disabled = 0 order by t.name, f.name, k.constraint_column_id"
             values: [.Some(schema.clone())]
@@ -118,7 +118,7 @@ priv fn when_gone(gone: str) -> str { if gone == "cascade" || gone == "set null"
 /// `long` are the columns whose values have no limit, of which MySQL only puts the beginning into an index.
 pub fn after(to: bloodql.db.Kind, schema: str, tables: [str], indexes: [Index], links: [Link], long: [(str, str)]) -> Vec<Step> {
     let out: Vec<Step> = []
-    if to == .ClickHouse { return out }
+    if to == .ClickHouse || to == .Trino { return out }
     let chosen = tables.to_vec()
     // PostgreSQL and SQLite require distinct index names within a schema.
     let used: Vec<str> = []
@@ -198,14 +198,21 @@ pub struct Reading {
     pub known: Vec<str> = []
     /// Whether the documents of a table keep their ids, between two deployments of Convex.
     pub ids: Vec<bool> = []
+    /// What keeps the tables behind Trino on the other end, when that is known.
+    pub store: str = ""
+    /// Whether the scripts of one end run on the other.
+    pub alike: bool = false
 }
+
+/// Whether the scripts of one end run on the other. A script of Trino names what only one kind of catalog has.
+pub fn scripts_fit(ends: bloodql.crossing.Ends, has: bloodql.catalog.Contents, there: bloodql.catalog.Contents) -> bool { ends.alike() && (ends.to != .Trino || has.store != "" && has.store == there.store) }
 
 /// `all` brings views, functions and everything else along, which only works between databases of one kind.
 pub fn begin(ends: bloodql.crossing.Ends, has: bloodql.catalog.Contents, there: bloodql.catalog.Contents, schema: str, place: str, names: [str], all: bool) -> Reading {
     let from = ends.from
     let to = ends.to
-    let alike = ends.alike()
-    let out = Reading { from, to, ends, lasting: to == .ClickHouse, schema: schema.clone(), place: place.clone() }
+    let alike = scripts_fit(ends, has, there)
+    let out = Reading { alike, from, to, ends, lasting: to == .ClickHouse, schema: schema.clone(), place: place.clone(), store: there.store.clone() }
     let chosen = names.to_vec()
     for t in there.objects { if t.schema == place && t.form != .Other { out.known.push(t.name.clone()) } }
     for o in has.objects {
@@ -221,7 +228,7 @@ pub fn begin(ends: bloodql.crossing.Ends, has: bloodql.catalog.Contents, there: 
             out.asks.push(.Fields(i))
             let same: Option<bloodql.catalog.Object> = .None
             for t in there.objects { if t.schema == place && t.form != .Other && (t.name == o.name || to == .Sqlite && std.text.lower(t.name) == std.text.lower(o.name)) { same = .Some(t.clone()) } }
-            if same is .Some(_) { out.asks.push(.There(i)); if to != .ClickHouse { out.asks.push(.Keys(i)) } }
+            if same is .Some(_) { out.asks.push(.There(i)); if to != .ClickHouse && to != .Trino { out.asks.push(.Keys(i)) } }
             out.there.push(move same)
         }
         if alike && bloodql.compare.counts(from, o) && (wanted || !bloodql.rows_fit(o) || o.kind == "partition") {
@@ -304,7 +311,7 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
     let names: Vec<str> = []
     for t in r.tables { names.push(t.name.clone()) }
     let order = in_order(names, r.links)
-    let alike = r.ends.alike()
+    let alike = r.alike
     let convex = r.ends.to_side == .Convex
     let again = bloodql.compare.Afresh {}
     if alike {
@@ -328,7 +335,7 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
         let table = bloodql.intake.Table { schema: if r.to == .Sqlite { "" } else { r.place.clone() }, name: name.clone() }
         let copy = bloodql.crossing.Copy {
             ends, source: bloodql.intake.Table { schema: if r.from == .Sqlite { "" } else { r.schema.clone() }, name: name.clone() }, fields: r.fields[i].clone(), table: move table
-            goes: bloodql.crossing.new_goes(ends, r.fields[i], alike), keys: bloodql.crossing.keys(r.ends, r.fields[i]), new: r.there[i] is .None, skip, one_file: r.one_file, lasting: r.lasting
+            goes: bloodql.intake.trino_goes(r.store, bloodql.crossing.new_goes(ends, r.fields[i], alike)), keys: bloodql.crossing.keys(r.ends, r.fields[i]), new: r.there[i] is .None, skip, one_file: r.one_file, lasting: r.lasting
         }
         if r.there[i] is .Some(o) {
             copy.table.name = o.name.clone()
@@ -362,7 +369,7 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
         out.copies.push(move copy)
     }
     for l in r.links {
-        if l.schema != "" && l.schema != r.schema || !std.Vec.contains(made, l.table) || std.Vec.contains(names, l.target) || std.Vec.contains(r.known, l.target) || r.to == .ClickHouse { continue }
+        if l.schema != "" && l.schema != r.schema || !std.Vec.contains(made, l.table) || std.Vec.contains(names, l.target) || std.Vec.contains(r.known, l.target) || r.to == .ClickHouse || r.to == .Trino { continue }
         out.loose.push("${l.table} points at ${l.target}, which is not there")
     }
     // SQLite takes the links with the table and looks at them only here, when both ends are there.
@@ -388,7 +395,7 @@ pub fn plan(r: Reading, there: bloodql.intake.There, skip: bool, all: bool) -> P
     let odd = 0u64
     for one in after(r.to, r.place, made, r.indexes, r.links, long) { out.after.push(one.clone()) }
     for _ in r.odd { odd += 1 }
-    if r.to == .ClickHouse { if r.indexes.len() > 0 || r.links.len() > 0 { out.left.push("indexes and links, which ClickHouse does not have") } } else if odd > 0 { out.left.push("$odd ${if odd == 1 { "index" } else { "indexes" }} written in a way only ${r.from.name()} knows") }
+    if r.to == .ClickHouse || r.to == .Trino { if r.indexes.len() > 0 || r.links.len() > 0 { out.left.push("indexes and links, which ${r.to.name()} does not have") } } else if odd > 0 { out.left.push("$odd ${if odd == 1 { "index" } else { "indexes" }} written in a way only ${r.from.name()} knows") }
     out.left.push("defaults, rules, views and functions")
     out
 }

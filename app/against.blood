@@ -6,6 +6,8 @@ const LIST_TICKET: u64 = 1
 const APPLY_TICKET: u64 = 2
 const KEEP_TICKET: u64 = 3
 const DRAW_TICKET: u64 = 4
+/// Materialized views of Trino stand in a list of their own.
+const MORE_TICKET: u64 = 5
 const FIRST_TICKET: u64 = 10
 
 @derive(Copy, Eq)
@@ -24,6 +26,9 @@ pub struct Against {
     home: u64 = 0
     away: u64 = 0
     lists: u64 = 0
+    /// What is known of each side while that second list is on its way.
+    early_here: bloodql.catalog.Contents = bloodql.catalog.Contents {}
+    early_there: bloodql.catalog.Contents = bloodql.catalog.Contents {}
     a: Vec<bloodql.compare.Thing> = []
     b: Vec<bloodql.compare.Thing> = []
     /// What each ticket asked for: which side, which thing, and whether only its script.
@@ -67,7 +72,7 @@ fn open_compare(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys
     close_compare(mut s)
     if s.current is .None { return }
     s.against.open = true
-    s.against.mine = if s.table is .Some(i) { s.has.objects[i].schema.clone() } else if s.has.schemas.len() > 0 { s.has.schemas[0].clone() } else { "" }
+    s.against.mine = if s.table is .Some(i) { s.has.objects[i].schema.clone() } else if s.current is .Some(c) { bloodql.connection.usual_schema(c, s.has.schemas) } else { "" }
     // Without another connection there is only one place to look.
     let others = 0u64
     for c in s.connections { if comparable(s, c) { others += 1 } }
@@ -251,15 +256,19 @@ fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
             return
         }
         let has = bloodql.catalog.contents(done.handle, done.rows)
-        if s.against.step != .Reading {
-            s.against.schemas = has.schemas.clone()
-            choose_model(mut s, "")
+        if kind_of(s) == .Trino {
+            s.against.lists += 1
+            if done.session == s.against.away { s.against.early_there = move has } else { s.against.early_here = move has }
+            let _ = bloodql.db.run(done.session, MORE_TICKET, .Read, 10_000, [bloodql.db.Statement.ours(bloodql.catalog.guarded_sql(.Trino)[0])])
             return
         }
-        if s.against.home == s.against.away {
-            ask_inside(mut s, false, has)
-            ask_inside(mut s, true, has)
-        } else { ask_inside(mut s, done.session == s.against.away, has) }
+        if !list_came(mut s, done.session, has) { return }
+    } else if done.ticket == MORE_TICKET {
+        if s.against.lists > 0 { s.against.lists -= 1 }
+        if done.status == .Lost { stop_compare(mut s, done.failure.message); return }
+        let first = if done.session == s.against.away { s.against.early_there.clone() } else { s.against.early_here.clone() }
+        let has = if done.status == .Ok { bloodql.catalog.with_store(move first, bloodql.catalog.contents(done.handle, done.rows)) } else { first }
+        if !list_came(mut s, done.session, has) { return }
     } else if done.ticket >= FIRST_TICKET && done.ticket - FIRST_TICKET < s.against.asked.len() {
         let (other, i, script) = s.against.asked[done.ticket - FIRST_TICKET]
         // Behind some poolers every question can reach another server, which does not know the plan.
@@ -275,6 +284,20 @@ fn compare_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engin
         }
     }
     if s.against.step == .Reading && s.against.lists == 0 && s.against.drawings == 0 && s.against.came == s.against.asked.len() { finish_compare(mut s) }
+}
+
+/// What one side has, or both when they are the same. False while it was only to choose a schema.
+priv fn list_came(mut s: State, session: u64, has: bloodql.catalog.Contents) -> bool needs { bloodql.db.Engines } {
+    if s.against.step != .Reading {
+        s.against.schemas = has.schemas.clone()
+        choose_model(mut s, "")
+        return false
+    }
+    if s.against.home == s.against.away {
+        ask_inside(mut s, false, has)
+        ask_inside(mut s, true, has)
+    } else { ask_inside(mut s, session == s.against.away, has) }
+    true
 }
 
 const ANSWERED: str = "answered"
@@ -542,7 +565,7 @@ fn compare_page(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn engine_word(s: State) -> str { match kind_of(s) { .Sqlite => if on_convex(s) { "Convex" } else { "SQLite" }, .MySql => "MySQL", .ClickHouse => "ClickHouse", .SqlServer => "SQL Server", _ => "Postgres" } }
+priv fn engine_word(s: State) -> str { match kind_of(s) { .Sqlite => if on_convex(s) { "Convex" } else { "SQLite" }, .MySql => "MySQL", .ClickHouse => "ClickHouse", .SqlServer => "SQL Server", .Trino => "Trino", _ => "Postgres" } }
 
 /// The place in the list of connections of the one shown at this place on the page.
 fn comparable_at(s: State, at: u64) -> Option<bloodql.connection.Connection> {

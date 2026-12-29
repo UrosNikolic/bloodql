@@ -29,13 +29,18 @@ static void word_over(Script *c) {
     c->letters = 0;
     c->words++;
     const char *w = c->word;
-    if (c->words == 1) c->begun = !strcasecmp(w, "create");
+    bool trino = c->engine == 'r', closes = c->ended;
+    // A query of Trino can bring a function of its own along, as in `with function f() ... select f()`.
+    if (c->words == 1) c->begun = !strcasecmp(w, "create") || (trino && !strcasecmp(w, "with"));
     else if (c->begun && c->words <= 6) {
         if (c->engine == 's' && !strcasecmp(w, "trigger")) c->trigger = true;
-        if (c->engine == 'p' && (!strcasecmp(w, "function") || !strcasecmp(w, "procedure"))) c->routine = true;
+        if ((c->engine == 'p' || trino) && (!strcasecmp(w, "function") || !strcasecmp(w, "procedure"))) c->routine = true;
     }
     c->ended = !strcasecmp(w, "end");
     if (!c->routine) return;
+    // `end if` closes something that was not counted, and `end case` was closed by its first word.
+    if (trino && closes && (!strcasecmp(w, "if") || !strcasecmp(w, "loop") || !strcasecmp(w, "while") || !strcasecmp(w, "repeat"))) { c->blocks++; return; }
+    if (trino && closes && !strcasecmp(w, "case")) return;
     if (!strcasecmp(w, "begin") || (c->blocks && !strcasecmp(w, "case"))) c->blocks++;
     else if (c->ended && c->blocks) c->blocks--;
 }
@@ -198,13 +203,13 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             if (fresh) { c->solid = true; c->begin = i; c->first = c->line; }
             if (p != ';') c->ended = false;
             if (c->engine == 'p') { if (p == '(') c->parens++; else if (p == ')' && c->parens) c->parens--; }
-            if (p == '\'' || p == '"' || (p == '`' && c->engine != 'p')) {
+            if (p == '\'' || p == '"' || (p == '`' && c->engine != 'p' && c->engine != 'r')) {
                 c->mode = p;
                 c->slash = c->engine == 'm' || c->engine == 'c' ? p != '`' || c->engine == 'c' : c->engine == 'p' && p == '\'' && (before | 32) == 'e';
             } else if (p == '[' && c->engine == 't') {
                 c->mode = ']';
                 c->slash = false;
-            } else if (p == '$' && (c->engine == 'p' || c->engine == 'c')) {
+            } else if (p == '$' && (c->engine == 'p' || c->engine == 'c' || c->engine == 'r')) {
                 size_t e = i + 1;
                 while (e < left && e - i < sizeof c->tag - 2 && letter(from[e])) e++;
                 if (e < left && from[e] == '$' && !isdigit((unsigned char)q)) {
@@ -447,7 +452,7 @@ void script_run(Session *s, Request *q, Result *r) {
         ok = false;
     }
     if (s->cancelled && !ok) result_fail(r, BQL_CANCELLED, "Stopped.");
-    bool kept = s->engine->lasting || u.skip || u.engine == 'm';
+    bool kept = s->engine->lasting || u.skip || u.engine == 'm' || u.engine == 'r';
     r->affected = ok || kept ? u.done : 0;
     r->written = u.failed;
     // What the script set for the session, such as a search path, must not stay.

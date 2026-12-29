@@ -295,8 +295,8 @@ static Token *split(const char *sql, char engine, bool other, size_t *count, boo
         const char *from = p;
         uint8_t kind = SIGN;
         size_t cut = 0;
-        if (*p == '\'') { p = over_quote(p, engine == 'c' || (engine == 'm') != other); kind = TEXT; cut = 1; }
-        else if (*p == '"' || (*p == '`' && engine != 'p')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"' && !other)); kind = QUOTED; cut = 1; }
+        if (*p == '\'') { p = over_quote(p, engine == 'c' || engine == 'f' || (engine == 'm') != other); kind = TEXT; cut = 1; }
+        else if (*p == '"' || (*p == '`' && engine != 'p' && engine != 'f')) { p = over_quote(p, engine == 'c' || (engine == 'm' && *p == '"' && !other)); kind = QUOTED; cut = 1; }
         else if (*p == '[' && engine == 's') { while (*p && *p != ']') p++; if (*p) p++; kind = QUOTED; cut = 1; }
         // What stands for a value in SQLite can have brackets and quotes of its own, and nothing gives one here.
         else if (engine == 's' && strchr("$@#:?", *p)) { *odd = true; p++; }
@@ -693,7 +693,7 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
         }
         // `with a as (`
         bool queried = is(next, "as") && (sign(&t[i + 2], '(') || (is(&t[i + 2], "materialized") && sign(&t[i + 3], '(')) || (is(&t[i + 2], "not") && is(&t[i + 3], "materialized")));
-        if (engine == 'p' && from == i && place[i] != FROM && !sign(next, '.') && !sign(next, '(') && !is(before, "as") && !queried && !(updates && place[i] == SET && sign(next, '=')))
+        if ((engine == 'p' || engine == 'f') && from == i && place[i] != FROM && !sign(next, '.') && !sign(next, '(') && !is(before, "as") && !queried && !(updates && place[i] == SET && sign(next, '=')))
             for (size_t k = 0; k < row_count; k++)
                 if (rows[k] != i && part[rows[k]] == part[i] && t[rows[k]].n == one->n && strncasecmp(t[rows[k]].p, one->p, one->n) == 0) why = SHOW_FIRST;
         if (why || sign(next, '.') || !hidden_here(own, one->p, one->n, engine)) continue;
@@ -728,6 +728,6 @@ const char *gives_away(const char *own, const char *sql, char engine) {
     // MySQL runs what stands in these comments, or does not, depending on its version.
     if (engine == 'm' && (strstr(sql, "/*!") || strstr(sql, "/*M!"))) return SHOW_FIRST;
     const char *why = tells(own, sql, engine, false);
-    if (!why && (engine == 'm' || engine == 'p') && strchr(sql, '\\')) why = tells(own, sql, engine, true);
+    if (!why && (engine == 'm' || engine == 'p' || engine == 'f') && strchr(sql, '\\')) why = tells(own, sql, engine, true);
     return why;
 }

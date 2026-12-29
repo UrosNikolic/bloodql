@@ -65,6 +65,12 @@ BloodQL is tested with Trino 484 and needs 431 or newer.
 
 The [Trino page of the help](help/12-trino.md) shows the rest, from joining two catalogs to cleaning up the files of a lake.
 
+## Snowflake
+
+Paste an address such as `snowflake://ana@acme/SHOP/PUBLIC?warehouse=WH&role=ANALYST`, or choose Add a database, then Set up by hand, then Snowflake. Fill in the account, the database and the schema, with a warehouse and role when the account needs them. Sign in with a token, which is a programmatic access token, an OAuth access token, or a key-pair JWT that you made elsewhere. Unquoted names fold to capitals, as Snowflake does. BloodQL sends a token only over an encrypted connection and speaks the Snowflake SQL API directly with no driver.
+
+The [Snowflake page of the help](help/12-snowflake.md) shows the rest.
+
 ## Your old connections
 
 The start page pulls over the connections you have in TablePlus, DBeaver, DataGrip, DBX or pgAdmin.

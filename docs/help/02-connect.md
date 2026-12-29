@@ -36,6 +36,10 @@ Choose Convex and paste the Cloud URL of the deployment and its deploy key, both
 
 Choose Trino and fill in the host, the catalog and the schema. Sign in with a password, with a token, or in the browser when your company has its own sign-in. Trino takes all three only over an encrypted connection. Work with Trino has the rest.
 
+## Snowflake
+
+Choose Snowflake and fill in the account, the database and the schema, with a warehouse and role when the account needs them. Sign in with a token, which is a programmatic access token, an OAuth access token, or a key-pair JWT that you made elsewhere. Snowflake takes a token only over an encrypted connection. Unquoted names fold to capitals, as Snowflake does, such as `SHOP/PUBLIC`. Work with Snowflake has the rest.
+
 ## Passwords
 
 They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects. On Linux it reaches the keyring through `secret-tool`, which Ubuntu and Debian leave out, and `sudo apt install libsecret-tools` brings it. A password can also come from a command, which fits 1Password, Bitwarden, Vault and AWS.

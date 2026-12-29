@@ -776,7 +776,7 @@ Step 1 comes first because it answers the largest question, which is whether Blo
 | Motion | Smooth transitions with a setting to turn them off, decided 23 December 2026 |
 | Agents | Everything can be configured and done by an agent, decided 23 December 2026 |
 | Polish | Every piece gets ten rounds of polish, and every check that was run is written down as a scenario, decided 23 December 2026 |
-| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. Cloudflare D1 and SQL Server came with contributions. Convex was asked for on GitHub, decided 27 December 2026, and so was Trino, decided 29 December 2026. Teradata stays out, since only what can be tried for real and supported completely comes in, decided 28 December 2026 |
+| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. Cloudflare D1 and SQL Server came with contributions. Convex was asked for on GitHub, decided 27 December 2026, and so was Trino, decided 29 December 2026. Snowflake is proposed, not decided yet. A first part (token sign-in, browsing, read-only queries) is proposed, not decided either. Teradata stays out, since only what can be tried for real and supported completely comes in, decided 28 December 2026 |
 | Is the name safe to use | Open. Suggested to ask Anomaly before the first public release, since it plays on their language's name |
 | Do we require Apple Silicon | Open. Suggested yes, until Blood supports more |
 | Do schedules need a server from the start | Open. Suggested no, since the command line tool covers it |

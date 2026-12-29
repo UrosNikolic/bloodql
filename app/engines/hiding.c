@@ -216,6 +216,42 @@ enum { WORD, QUOTED, TEXT, NUMBER, SIGN };
 typedef struct { const char *p; size_t n; uint8_t kind; bool label; } Token;
 enum { OTHER, LIST, FROM, SET, ARGS };
 
+// Whether a key of a JSON value, however deep, is the name of something hidden.
+bool hidden_inside(const char *own, const char *p, size_t n) {
+    size_t i = 0;
+    while (i < n && isspace((unsigned char)p[i])) i++;
+    if (i == n || (p[i] != '{' && p[i] != '[')) return false;
+    for (; i < n; i++) {
+        if (p[i] != '"') continue;
+        size_t from = ++i;
+        while (i < n && p[i] != '"') i += p[i] == '\\' ? 2 : 1;
+        if (i >= n) return false;
+        size_t next = i + 1;
+        while (next < n && isspace((unsigned char)p[next])) next++;
+        if (next < n && p[next] == ':' && hidden_name(own, p + from, i - from)) return true;
+    }
+    return false;
+}
+
+// The same for the fields that the type of a column names, such as `row(email varchar)`.
+bool hidden_field(const char *own, const char *type) {
+    const char *p = strchr(type, '(');
+    while (p && *p) {
+        if (*p == '"' || *p == '`') {
+            const char *end = strchr(p + 1, *p);
+            if (!end) return false;
+            if (hidden_name(own, p + 1, (size_t)(end - p - 1))) return true;
+            p = end + 1;
+        } else if (isalpha((unsigned char)*p) || *p == '_' || (unsigned char)*p >= 128) {
+            const char *from = p;
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '$' || (unsigned char)*p >= 128) p++;
+            // A name has its type behind it.
+            if (*p == ' ' && hidden_name(own, from, (size_t)(p - from))) return true;
+        } else p++;
+    }
+    return false;
+}
+
 static bool is(const Token *t, const char *w) { return t->kind == WORD && !t->label && t->n == strlen(w) && strncasecmp(t->p, w, t->n) == 0; }
 static bool sign(const Token *t, char c) { return t->kind == SIGN && *t->p == c; }
 // The sign behind the last piece. An empty text or name is not that.
@@ -403,6 +439,43 @@ static bool plain_rows(const Token *t, size_t i) {
     return is_name(&t[at - 1]) && named(t[at - 1].p, t[at - 1].n, single);
 }
 
+// Also behind a dot, where a word is no word of the language.
+static bool called(const Token *t, const char *name) { return is_name(t) && t->n == strlen(name) && !strncasecmp(t->p, name, t->n); }
+
+// What only Trino has. The smallest and largest value of each column stand in its statistics and beside its files,
+// some functions take a whole query as a text, and a pattern gives its columns names of its own.
+static bool trino_tells(const char *own, const Token *t, size_t n, size_t first) {
+    if (is(&t[first], "show") && is(&t[first + 1], "stats")) return true;
+    for (size_t i = first; i < n; i++) {
+        const Token *one = &t[i], *next = &t[i + 1];
+        if (one->kind == QUOTED) {
+            const char *sign_at = memchr(one->p, '$', one->n);
+            if (!sign_at) continue;
+            size_t left = one->n - (size_t)(sign_at + 1 - one->p);
+            // Only these say nothing about values. A partition is named after them, and so is the folder of a file.
+            if (sign_at == one->p || !one_of(sign_at + 1, left, (const char *const[]){ "snapshots", "refs", "history", "metadata_log_entries", "properties", "data", NULL })) return true;
+        }
+        if (one->kind == TEXT && one->n > 6 && (!strncasecmp(one->p, "lax", 3) || !strncasecmp(one->p, "strict", 6)) && hidden_path(own, one, 'r')) return true;
+        if (is(one, "match_recognize")) return true;
+        if (called(one, "runtime") && sign(next, '.') && called(&t[i + 2], "queries")) return true;
+        if (is(one, "element_at") && sign(next, '(')) for (size_t k = i + 2, deep = 1; k < n && deep; k++) {
+            if (sign(&t[k], '(')) deep++; else if (sign(&t[k], ')')) deep--; else if (t[k].kind == TEXT && hidden_here(own, t[k].p, t[k].n, 'r')) return true;
+        }
+        // `table(shop.system.query(query => '…'))`
+        if (is(one, "table") && sign(next, '(')) {
+            size_t k = i + 2;
+            while (is_name(&t[k]) && sign(&t[k + 1], '.')) k += 2;
+            if (is_name(&t[k]) && sign(&t[k + 1], '(') && !one_of(t[k].p, t[k].n, (const char *const[]){ "sequence", "exclude_columns", "table_changes", NULL })) return true;
+            // `table(…) as u(a, b)` gives the columns other names.
+            size_t deep = 0;
+            for (k = i + 1; k < n; k++) { if (sign(&t[k], '(')) deep++; else if (sign(&t[k], ')') && !--deep) break; }
+            if (k < n && is(&t[k + 1], "as")) k++;
+            if (k + 1 < n && is_name(&t[k + 1]) && sign(&t[k + 2], '(')) return true;
+        }
+    }
+    return false;
+}
+
 static const char *tells(const char *own, const char *sql, char engine, bool other) {
     static const char *const starts[] = { "select", "distinct", "all", "returning", "output", NULL };
     static const char *const elsewhere[] = { "where", "on", "having", "order", "group", "limit", "window", "using", "qualify", "prewhere", "offset", "fetch", "values", "sample", NULL };
@@ -495,8 +568,11 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
         if (makes && i < first + 6 && any(&t[i], bodies)) why = SHOW_FIRST;
     }
     // Rows as one text have no columns that could be left out.
+    if (engine == 'r' && !why && trino_tells(own, t, n, first)) why = SHOW_FIRST;
+    // Stopping a query is all that this one does.
+    bool stops = engine == 'r' && first + 5 < n && is(&t[first], "call") && called(&t[first + 1], "system") && called(&t[first + 3], "runtime") && called(&t[first + 5], "kill_query");
     if (engine == 'c') for (size_t i = 2; i + 1 < n && !why; i++) if (is(&t[i], "format") && is_name(&t[i + 1]) && (i + 2 == n || sign(&t[i + 2], ';') || is(&t[i + 2], "settings"))) why = SHOW_FIRST;
-    if (is(&t[first], "do") || is(&t[first], "prepare") || is(&t[first], "execute") || is(&t[first], "call") || is(&t[first], "handler") || is(&t[first], "declare")) why = SHOW_FIRST;
+    if (is(&t[first], "do") || is(&t[first], "prepare") || is(&t[first], "execute") || (is(&t[first], "call") && !stops) || is(&t[first], "handler") || is(&t[first], "declare")) why = SHOW_FIRST;
 
     uint8_t *state = calloc(n + 2, 1);
     // Whether a SELECT began there that has no FROM yet.
@@ -533,7 +609,7 @@ static const char *tells(const char *own, const char *sql, char engine, bool oth
         bool compares = is(one, "from") && is(last, "distinct") && (is(&t[i - 2], "is") || (is(&t[i - 2], "not") && is(&t[i - 3], "is")));
         // PostgreSQL and MySQL have TABLE users for SELECT * FROM users.
         static const char *const goes_on[] = { "union", "intersect", "except", "all", "distinct", "as", NULL };
-        if ((engine == 'p' || engine == 'm') && is(one, "table") && i > first && !listing[deep] && is_name(&t[i + 1])
+        if ((engine == 'p' || engine == 'm' || engine == 'r') && is(one, "table") && i > first && !listing[deep] && is_name(&t[i + 1])
             && (sign(last, '(') || sign(last, ')') || any(last, goes_on) || (inserts && is_name(last) && !is(last, "into")))) why = SHOW_FIRST;
         // ClickHouse takes FROM users for SELECT * FROM users, unless SELECT comes behind it.
         if (engine == 'c' && is(one, "from") && (i == first || sign(last, '(') || sign(last, ')') || any(last, goes_on)) && (state[deep] != LIST)) {

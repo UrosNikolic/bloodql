@@ -155,6 +155,73 @@ test "PAGE-02 every page from both ends has the right rows, in every order" {
     }
 }
 
+/// All ids that are here, in the order of their numbers.
+priv fn in_order(s: State) -> str needs { bloodql.db.Engines } {
+    let all: Vec<u64> = []
+    for r in 0..s.grid.rows { all.push((try std.num.parse_u64(bloodql.db.cell(s.grid.handle, r, 0) ?? "")).ok() ?? 0) }
+    std.Vec.sort(mut all)
+    let out = ""
+    for i in 0..all.len() { out.push("${if i == 0 { "" } else { "," }}${all[i]}") }
+    out
+}
+
+@tag("lab")
+test "PAGE-09 a table of Trino has every row once, though its rows come in another order every time" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live } {
+        let c = lab("56604", .Trino, "lake/pages_test", "reader")
+        c.tls = .Required
+        let old = ["drop table if exists lake.pages_test.sold", "drop schema if exists lake.pages_test"]
+        make(14, c.target(), old)
+        make(14, c.target(), ["create schema lake.pages_test", "create table lake.pages_test.sold (id bigint, shop integer, day date, note varchar, tags map(varchar, integer))"])
+        // Seven files, which the server reads at the same time.
+        for k in 0..7 { make(14, c.target(), ["insert into lake.pages_test.sold select n, n % 7, date '2026-01-01' + interval '1' day * (n % 40), if(n % 3 > 0, 'n' || cast(n % 50 as varchar)), null from unnest(sequence(${k * 150 + 1}, ${k * 150 + 150})) t(n)"]) }
+        for (how, sorts) in [("by its key", Vec.new<(str, bool)>()), ("by shop", [("shop", false)]), ("by day down and shop up", [("day", true), ("shop", false)]), ("by note", [("note", false)]), ("by note down", [("note", true)])] {
+            // Without a sort there is no order to hold the pages against.
+            if sorts.len() == 0 { continue }
+            let s = State { folder: "" }
+            s.prefs.page = 100
+            enter(mut s, c, "lab-only")
+            all_here(mut s)
+            open_named(mut s, "sold")
+            s.sorts = sorts.clone()
+            walk(mut s, "trino $how")
+            leave(mut s)
+        }
+        // Ten rows are there twice, and have to stay that way.
+        make(14, c.target(), ["insert into lake.pages_test.sold select * from lake.pages_test.sold where id <= 10"])
+        let want = ""
+        for i in 1..1051 { want.push("${if i == 1 { "" } else { "," }}$i${if i <= 10 { ",$i" } else { "" }}") }
+        for how in ["scrolling", "all at once", "page by page"] {
+            let s = State { folder: "" }
+            s.prefs.page = 100
+            enter(mut s, c, "lab-only")
+            all_here(mut s)
+            open_named(mut s, "sold")
+            let first = ids(s)
+            assert s.grid.rows == 100
+            for _k in 0..40 {
+                if !s.grid.more { break }
+                if how == "page by page" { go(mut s, .Next) } else {
+                    if how == "all at once" { s.every = true }
+                    s.at = std.i64.MAX / 2
+                    more_rows(mut s)
+                    all_here(mut s)
+                }
+                // What was there stays where it was.
+                assert std.text.starts_with(ids(s), first)
+            }
+            assert "$how ${in_order(s)}" == "$how $want"
+            // The other end has an order, and so has the way back from it.
+            go(mut s, .Last)
+            assert s.selected == s.grid.rows - 1
+            go(mut s, .First)
+            assert s.selected == 0
+            leave(mut s)
+        }
+        make(14, c.target(), old)
+    }
+}
+
 test "PAGE-03 pages of a file, also where the key is a text" {
     provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Clock = std.sys.Clock.Live, std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "bloodql_pages")?

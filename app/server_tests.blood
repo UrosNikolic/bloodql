@@ -170,3 +170,62 @@ test "MSSQL-39 a user who may not look at the server is told which right is miss
     assert refusal(kind, "Lock request time out period exceeded.", "reader") is .None
     assert refusal(kind, "The SELECT permission was denied on the object 'orders', database 'shop', schema 'dbo'.", "reader") is .None
 }
+
+@tag("lab")
+test "TRINO-12 the server page of Trino counts, shows what runs, stops it and lists the settings" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        let target = "host='127.0.0.1' port='56584' dbname='tpch/tiny' user='reader' sslmode='disable'"
+        let look = bloodql.db.Engines.open(bloodql.db.Kind.Trino.number(), target, "", "", "", "")
+        let other = bloodql.db.Engines.open(bloodql.db.Kind.Trino.number(), target, "", "", "", "")
+        let mark = "${std.sys.Clock.wall().ns}"
+        for _ in 0..3 { assert tell_all(look, .Read, "select custkey from customer where custkey < 10 or custkey = -$mark") == "" }
+        let all = loads(table(look, costliest(.Trino, "", 0, 60, 9000)))
+        let .Some(one) = found(all, mark) else { assert false; return }
+        assert one.calls == 3.0 && one.total >= one.slowest && one.total > 0.0 && one.rows == 27.0 && (one.looked ?? 0.0) >= 4500.0
+        assert all.all >= one.total && (all.over ?? 0.0) >= 0.0
+        // Nothing older than a second is left when only the last second counts.
+        assert found(loads(table(look, costliest(.Trino, "", 0, 86400, 9000))), mark) is .Some(_)
+        let steps = plan_steps(.Trino, one.sql)
+        assert bloodql.db.run(look, 3, .Read, 0, [bloodql.db.Statement.of(steps[0])])
+        let r = bloodql.db.wait()
+        assert bloodql.plan_of(r, .Trino) is .Some(_)
+        bloodql.db.Engines.free(r.handle)
+        // Runs with other values are the same statement, and it is planned with those of one of them.
+        for one in ["3", "7"] {
+            assert bloodql.db.run(look, 3, .Read, 0, [bloodql.db.Statement { sql: "select 'it''s', $mark from customer where custkey = cast(? as bigint)", values: [.Some(one.clone())] }])
+            let r = bloodql.db.wait_for(look, 3, 30_000)
+            assert r.status == .Ok
+            bloodql.db.Engines.free(r.handle)
+        }
+        let .Some(both) = found(loads(table(look, costliest(.Trino, "", 0, 60, 9000))), "'it''s', $mark") else { assert false; return }
+        assert both.calls == 2.0 && std.text.ends_with(both.sql, "cast(? as bigint)") && std.text.ends_with(both.sample, "cast('7' as bigint)")
+        assert bloodql.db.run(look, 3, .Read, 0, [bloodql.db.Statement.of(plan_steps(.Trino, both.sample)[0])])
+        let planned = bloodql.db.wait_for(look, 3, 30_000)
+        assert bloodql.plan_of(planned, .Trino) is .Some(_)
+        bloodql.db.Engines.free(planned.handle)
+        // A query that takes long, stopped from another connection.
+        assert bloodql.db.run(other, 7, .Read, 0, [bloodql.db.Statement.of("select count(*) from tpch.sf100.lineitem a where a.comment like '%$mark%'")])
+        let mine: Option<Busy> = .None
+        for _ in 0..60 {
+            for b in busy(table(look, running(.Trino))) { if std.text.contains(b.sql, mark) { mine = .Some(b.clone()) } }
+            if mine is .Some(b) { if b.waits == "" && b.ms > 0.0 { break } }
+            let _ = tell_all(look, .Read, "select 1")
+        }
+        let .Some(b) = mine else { assert false; return }
+        assert b.user == "reader" && b.state == "active" && b.program != ""
+        assert bloodql.db.run(look, 9, .Plain, 0, [bloodql.db.Statement.of(stop(.Trino, b.id, false))])
+        let ended = bloodql.db.wait_for(other, 7, 20_000)
+        assert ended.ticket == 7 && ended.status != .Ok && std.text.contains(ended.failure.message, "stopped it in BloodQL")
+        bloodql.db.Engines.free(ended.handle)
+        let dials = bloodql.dials.read(.Trino, table(look, bloodql.dials.ask(.Trino)))
+        let (plain, lake) = (0u64, 0u64)
+        for d in dials { if d.name == "query_max_run_time" { assert d.group == "Queries" && d.value != "" && !d.changed; plain += 1 }; if std.text.starts_with(d.name, "lake.") { assert d.group == "lake"; lake += 1 } }
+        assert dials.len() > 80 && plain == 1 && lake > 5
+        // Every one of them can be set to what it has.
+        let wrong = ""
+        for d in dials { if d.value != "" && d.name != "spooling_unsupported_warning" && wrong.len() < 400 { let sql = std.text.replace(bloodql.dials.change(.Trino, d), ";", ""); let said = tell_all(look, .Plain, sql); if said != "" { wrong = "$wrong | $sql $said" } } }
+        assert wrong == ""
+        bloodql.db.Engines.close(look)
+        bloodql.db.Engines.close(other)
+    }
+}

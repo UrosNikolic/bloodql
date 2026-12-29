@@ -329,7 +329,9 @@ priv fn asker_call(mut s: State, i: u64, call: bloodql.asking.Call) -> bool need
         "measure_schema" => {
             if lacks(s, .Sizes) is .Some(why) { call_done(mut s, i, why, false); return true }
             let what = bloodql.asking.arg(call.args, "about")
-            let .Some(sql) = measure_sql(kind, what == "unused") else {
+            let seen: Vec<bloodql.catalog.Object> = []
+            if kind == .Trino && what != "unused" && bloodql.space.tells_sizes(s.has.store) { for o in s.has.objects { if !bloodql.asking.hides_table(hidden, o.schema, o.name) { seen.push(o.clone()) } } }
+            let .Some(sql) = (if kind == .Trino { bloodql.space.trino_largest(seen) } else { measure_sql(kind, what == "unused") }) else {
                 call_done(mut s, i, if what == "unused" { "${kind.name()} does not count this." } else { size_guess(s, hidden) }, false)
                 return true
             }
@@ -461,6 +463,13 @@ priv fn rows_plain(done: bloodql.db.Outcome) -> str needs { bloodql.db.Engines }
     out
 }
 
+/// Whether PostgreSQL complains about what is written, and not about something it met in a row.
+priv fn about_the_words(code: str) -> bool {
+    if code == "" || code == "reading" { return true }
+    for one in ["42", "0A", "25", "3D", "3F", "53", "57", "08", "58"] { if std.text.starts_with(code, one) { return true } }
+    false
+}
+
 /// The database answered something the model wanted to know.
 fn errand_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     let .Some(old) = s.asker.errand.clone() else { return }
@@ -474,9 +483,11 @@ fn errand_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engine
     let sql = bloodql.asking.arg(args, "sql")
     if done.status != .Ok {
         if done.status == .Lost { bloodql.db.Engines.close(s.asker.data); s.asker.data = 0 }
-        if e.name == "measure_schema" && kind == .Sqlite && done.status != .Lost { let text = size_guess(s, hidden); call_done(mut s, e.call, text, false); asker_calls(mut s); return }
+        if e.name == "measure_schema" && (kind == .Sqlite || kind == .Trino) && done.status != .Lost { let text = size_guess(s, hidden); call_done(mut s, e.call, text, false); asker_calls(mut s); return }
         let known = "$sql ${bloodql.asking.arg(args, "code")}"
-        let why = bloodql.asking.without_names(bloodql.asking.without_values("${done.failure.message}${if done.failure.hint == "" { "" } else { "\n${done.failure.hint}" }}", known, s.map.whole), hidden, s.map.whole)
+        // What goes wrong with a value can say it, and this assistant may not see any.
+        let told = kind != .Postgres || e.name == "read_rows" || s.current is .Some(c) && c.assistant == .Always || about_the_words(done.failure.code)
+        let why = if !told { "The database could not work with a value it met. What it said is left out, because it may hold a row." } else { bloodql.asking.without_names(bloodql.asking.error_without_values("${done.failure.message}${if done.failure.hint == "" { "" } else { "\n${done.failure.hint}" }}", known, s.map.whole), hidden, s.map.whole) }
         let what = if e.name == "show_board" { "This query of the board is wrong.\n${e.list[e.at].sql}\n" } else { "" }
         call_done(mut s, e.call, "$what$why", true)
         asker_calls(mut s)
@@ -559,7 +570,8 @@ fn asker_keep(mut s: State) needs { std.sys.Fs } {
     bloodql.store.make_folder("${s.folder}/assistant")
     let folder = asker_folder(s)
     bloodql.store.make_folder(folder)
-    let _ = bloodql.store.write_private("$folder/${s.asker.talk.id}.json", std.json.encode(s.asker.talk))
+    let file = "$folder/${s.asker.talk.id}.json"
+    if bloodql.store.write_private(file, std.json.encode(s.asker.talk), true) { s.settle.push(move file) }
 }
 
 /// The conversations of this connection, the newest first.

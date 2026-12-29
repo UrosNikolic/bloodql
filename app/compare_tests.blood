@@ -13,6 +13,12 @@ priv fn read(s: u64, kind: bloodql.db.Kind, schema: str) -> Side needs { bloodql
     let r = bloodql.db.wait()
     let has = bloodql.catalog.contents(r.handle, r.rows)
     bloodql.db.Engines.free(r.handle)
+    if kind == .Trino {
+        assert bloodql.db.run(s, 1, .Read, 5000, [bloodql.db.Statement.ours(bloodql.catalog.guarded_sql(kind)[0])])
+        let more = bloodql.db.wait()
+        has = bloodql.catalog.with_store(move has, bloodql.catalog.contents(more.handle, more.rows))
+        bloodql.db.Engines.free(more.handle)
+    }
     let out = Side { schema: schema.clone() }
     for o in has.objects {
         if o.schema != schema { continue }
@@ -227,5 +233,45 @@ test "COMPARE-06 views on a table that changes are made again in the right order
             assert "$port $back" == "$port "
             assert did(base, .Plain, [bloodql.db.Statement.of("drop database views_test with (force)")]) == ""
         }
+    }
+}
+
+@tag("lab")
+test "TRINO-17 a schema of Trino becomes the same as another one, and a table is duplicated into files of its own" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = bloodql.db.Engines.open(14, "host='127.0.0.1' port='56584' user='reader' dbname='lake/default' sslmode='disable'", "", "", "", "")
+        let (mine, model) = ("mine_${std.sys.Clock.wall().ns}", "model_${std.sys.Clock.wall().ns}")
+        let sql = "create schema $mine; create schema $model;
+create table $mine.people (id bigint not null, name varchar not null, age integer, old integer, note varchar comment 'old words') comment 'Before' with (format = 'ORC');
+create table $model.people (id bigint not null, name varchar, age bigint, note varchar comment 'it''s new', \"Born at\" date) comment 'After; all' with (format = 'PARQUET', partitioning = array['id']);
+create table $mine.gone (a integer); create table $model.fresh (a integer comment 'x', b array(row(c date))) comment 'New one';
+create table $mine.strict (a integer); create table $model.strict (a integer not null);
+insert into $mine.people values (1, 'Ana', 30, 2, 'x');
+create view $mine.names as select id from lake.$mine.people; create view $model.names as select id, name from lake.$model.people;
+create view $model.more as select count(*) n from lake.$model.names;
+create materialized view $mine.sums as select 1 a; create materialized view $model.sums as select 2 a"
+        for one in bloodql.editor.statements(sql, .Trino) { assert did(s, .Plain, [bloodql.db.Statement.of(sql[one.from..one.to].clone())]) == "" }
+        let f = between(.Trino, read(s, .Trino, mine), read(s, .Trino, model))
+        let words = told(f)
+        for one in ["+ table fresh", "+ view more", "- table gone", "~ view names", "~ materialized view sums\n  Another definition", "~ table people\n  name may be empty\n  age becomes bigint instead of integer\n  New note for note\n  New column born at, date\n  Without column old\n  Other options, format = 'PARQUET', partitioning = ARRAY['id']\n  Another note\n"] {
+            if !std.text.contains(words, one) { assert words == one }
+        }
+        assert !std.text.contains(f.script(), "location =") && !std.text.contains(f.script(), "lake.")
+        // The second table has the options of the first, and files of its own.
+        assert did(s, .Plain, [bloodql.db.Statement.of("insert into $model.people values (1, 'Ana', 30, null, date '1990-02-28')")]) == ""
+        let o = bloodql.catalog.Object { schema: model.clone(), name: "people", kind: "table" }
+        let script = bloodql.catalog.script_statement(.Trino, o) ?? bloodql.db.Statement.of("")
+        assert bloodql.db.run(s, 900, .Read, 10, [script])
+        let done = bloodql.db.wait_for(s, 900, 20_000)
+        let twin = bloodql.objects.copied(.Trino, o, bloodql.db.cell(done.handle, 0, 0) ?? "", [])
+        bloodql.db.Engines.free(done.handle)
+        assert std.text.contains(twin, "PARQUET") && !std.text.contains(twin, "location")
+        for one in bloodql.editor.statements(twin, .Trino) { assert did(s, .Plain, [bloodql.db.Statement.of(twin[one.from..one.to].clone())]) == "" }
+        assert did(s, .Plain, [bloodql.db.Statement.of("drop table $model.people_copy")]) == ""
+        assert did(s, .Read, [bloodql.db.Statement.of("select 1 / count(*) from $model.people where name = 'Ana'")]) == ""
+        let left = matched(s, .Trino, mine, s, model)
+        assert left == "~ table strict\n  by hand, a has to have a value, and Trino cannot say that of a column that is there\n\n"
+        for one in [mine, model] { assert did(s, .Plain, [bloodql.db.Statement.of("drop schema $one cascade")]) == "" }
+        bloodql.db.Engines.close(s)
     }
 }

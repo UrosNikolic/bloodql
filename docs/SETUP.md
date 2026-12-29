@@ -51,6 +51,20 @@ You can also choose From another app and type the folder of your project. BloodQ
 
 The [Convex page of the help](help/12-convex.md) shows the rest, from filters on an index to calling a function as one of your users.
 
+## Trino
+
+Paste an address such as `trino://ana@trino.example.com:8443/lake/sales`, or the `jdbc:trino://` link you already have. To type it in, choose Add a database, then Set up by hand, then Trino.
+
+1. Fill in the host and the port. Without a certificate Trino answers on 8080, and with one usually on 8443 or 443
+2. Write the catalog and the schema with a slash between them, such as `lake/sales`
+3. Choose how you sign in
+
+**Password** and **Token** are kept in your keyring, or come from a command. **Browser** is for a company with its own sign-in, such as Okta or Entra. Its page opens once for all tabs, and the sign-in is kept in your keyring until it runs out. A client certificate goes under Encryption. Trino takes any of them only over an encrypted connection.
+
+BloodQL is tested with Trino 484 and needs 431 or newer.
+
+The [Trino page of the help](help/12-trino.md) shows the rest, from joining two catalogs to cleaning up the files of a lake.
+
 ## Your old connections
 
 The start page pulls over the connections you have in TablePlus, DBeaver, DataGrip, DBX or pgAdmin.

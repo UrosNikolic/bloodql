@@ -34,6 +34,9 @@ typedef struct {
     const char *type;
     // Hears how much of that file is sent.
     _Atomic uint64_t *sent;
+    // Hears every header of an answer, with this in front, or null.
+    void (*heard)(void *hears, const char *name, const char *value);
+    void *hears;
 } Web;
 
 void web_push(Buf *b, const char *data, size_t len);

@@ -11,5 +11,8 @@
 bool hidden_name(const char *own, const char *name, size_t n);
 // Whether a value is an email address, a phone number, a card, a bank account or a social security number.
 bool personal_value(const char *p, size_t n, bool text);
+// A key of a JSON value, or a field that the type of a column names.
+bool hidden_inside(const char *own, const char *p, size_t n);
+bool hidden_field(const char *own, const char *type);
 // Why a statement could give away what is hidden, or NULL. `engine` is p, m, s or c.
 const char *gives_away(const char *own, const char *sql, char engine);

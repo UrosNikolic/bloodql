@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-    <img src="docs/pictures/hero.svg" width="100%" alt="BloodQL, the fastest open source database GUI. PostgreSQL, MySQL, SQL Server, SQLite, ClickHouse and Convex. Count Starcula, a small red star drop with fangs, floats over a city at night.">
+    <img src="docs/pictures/hero.svg" width="100%" alt="BloodQL, the fastest open source database GUI. PostgreSQL, MySQL, SQL Server, SQLite, ClickHouse, Convex and Trino. Count Starcula, a small red star drop with fangs, floats over a city at night.">
   </picture>
 </p>
 
@@ -189,6 +189,7 @@ We read their docs so you don’t have to. [Every source is here](docs/COMPARED.
 - **SSH and jump hosts** from the OpenSSH settings you already have, or typed into the connection
 - **[SQL Server](docs/SETUP.md#sql-server)** with no driver to install. Sign in with a login, a Windows account, Kerberos or Microsoft Entra, see which index a slow query wants, and pull in a million rows in about two seconds
 - **[Convex](docs/SETUP.md#convex)** with real SQL and joins on your documents. Rows change live while your app writes, `ctx.db` queries and your own functions run right in the editor, and logs, cron jobs, files, variables and backups are all in the same window
+- **[Trino](docs/SETUP.md#trino)** with every catalog in one window. Join a lake with PostgreSQL in one query, edit Iceberg rows in the grid, tidy up small files with a press, and sign in through your company's own page
 - **Cloudflare D1** like any other database. Ids of any size are exact, and edits you save together all go in or none does
 - **DuckDB files** that end in `.duckdb`, to read, query and edit, with the `libduckdb` your computer has (`brew install duckdb`)
 - **SQLite files on another computer** over SSH. All it needs there is Python 3, and 50,000 rows went in in 0.8 seconds over a line of 80 ms

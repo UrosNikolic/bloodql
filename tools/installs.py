@@ -22,7 +22,7 @@ rpm -q bloodql >/dev/null || into || { grep -iE 'problem|provide|require' /tmp/s
 ZYPP_OUT = "zypper -nq remove bloodql >/dev/null 2>&1"
 PACMAN = """pacman -Syu --noconfirm --needed base-devel namcap >/tmp/said 2>&1 || { tail -5 /tmp/said; exit 1; }
 useradd -m maker && install -d -o maker /tmp/make && cp /files/arch/PKGBUILD /tmp/make/ && cp /files/BloodQL-linux-x86_64.tar.gz /tmp/make/bloodql-bin-$(sed -n 's/^pkgver=//p' /files/arch/PKGBUILD).tar.gz
-chown -R maker /tmp/make && cd /tmp/make && pacman -S --noconfirm --needed dbus fontconfig freetype2 harfbuzz hicolor-icon-theme libxcb libxkbcommon wayland >/dev/null 2>&1
+chown -R maker /tmp/make && cd /tmp/make && bash -c '. ./PKGBUILD && pacman -S --noconfirm --needed "${depends[@]}"' >/tmp/said 2>&1 || { tail -5 /tmp/said; exit 1; }
 su maker -c 'makepkg -f' >/tmp/said 2>&1 || { tail -15 /tmp/said; exit 1; }
 su maker -c 'namcap PKGBUILD *.pkg.tar*' | grep ' E: ' && echo "namcap has something to say"
 pacman -U --noconfirm *.pkg.tar* >/dev/null 2>&1; cd /"""

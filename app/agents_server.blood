@@ -14,10 +14,20 @@ priv fn told_ours(mut s: Server, c: bloodql.connection.Connection, work: [str], 
 
 priv fn sizes(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } fails { No } {
     let c = readable(s, args)?
-    let all = bloodql.space.read(c.kind, told_ours(mut s, c, bloodql.space.ask(c.kind), 20_000)?)
-    for sql in bloodql.space.more(c.kind) { if (try told_ours(mut s, c, [sql.clone()], 2000)).ok() is .Some(rows) { all.and(bloodql.space.read(c.kind, rows)) } }
+    let all = bloodql.space.read(c.kind, try { told_ours(mut s, c, bloodql.space.ask(c.kind), 20_000)? } catch { No { why } => {
+        let .Some(sql) = bloodql.space.ask_less(c.kind, why) else { fail No { why: why.clone() } }
+        told_ours(mut s, c, [sql.clone()], 2000)?
+    } })
+    let has = if c.kind == .Trino { contents(mut s, c)? } else { bloodql.catalog.Contents {} }
+    let list = bloodql.space.more(c.kind, has)
+    let i = 0u64
+    while i < list.len() {
+        if (try told_ours(mut s, c, [list[i].clone()], 2000)).ok() is .Some(rows) { all.and(bloodql.space.read(c.kind, rows)) } else { for one in bloodql.space.apart(list[i]) { list.push(one.clone()) } }
+        i += 1
+    }
     let by: bloodql.space.Rank = match std.text.lower(std.text.trim(text_of(args, "by"))) { "" | "size" => .Size, "indexes" => .Indexes, "rows" => .Rows, "loose" => .Loose, _ => fail No { why: "by is one of size, indexes, rows and loose." } }
     let most = number_of(args, "rows", 20, 200)
+    if bloodql.powers.store_lacks(has.store, .Sizes) is .Some(why) { if c.kind == .Trino { return "$why\n${told_places(c.kind, all)}" } }
     let out = if all.file is .Some((bytes, empty)) { "The file has ${bloodql.size_text(bytes)}, ${bloodql.size_text(empty)} of it empty.\n" } else { "" }
     for w in all.words { out.push("${w.text}.${if w.stop == "" { "" } else { " stop_query with the id ${w.stop} stops it." }}\n") }
     let order = bloodql.space.ranked(all.tables, by, text_of(args, "find"))
@@ -27,16 +37,21 @@ priv fn sizes(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.Eng
         if n >= most || out.len() > MOST_TEXT { break }
         n += 1
         let r: view bloodql.space.Room = all.tables[i]
-        out.push("${r.key()}, ${bloodql.size_text(r.all())}, ${bloodql.size_text(r.indexes)} of it indexes")
+        out.push("${r.key()}, ${bloodql.size_text(r.all())}${if c.kind == .Trino { "" } else { ", ${bloodql.size_text(r.indexes)} of it indexes" }}")
         if r.rows is .Some(k) { out.push(", about ${bloodql.data.grouped(k)} rows") }
-        if r.loose is .Some(k) { out.push(match c.kind { .MySql => ", ${bloodql.size_text(k)} empty", .ClickHouse => ", ${bloodql.data.grouped(k)} parts", _ => ", ${bloodql.data.grouped(k)} dead rows" }) }
+        if r.loose is .Some(k) { out.push(match c.kind { .MySql => ", ${bloodql.size_text(k)} empty", .ClickHouse => ", ${bloodql.data.grouped(k)} parts", .Trino => ", ${bloodql.how_many(k, "file", "files")}${if r.parts > 0 { ", ${bloodql.data.grouped(r.parts)} deleted rows still in them" } else { "" }}", _ => ", ${bloodql.data.grouped(k)} dead rows" }) }
         if c.kind == .Postgres { out.push(match r.cleaned { .Some(x) => ", vacuumed ${bloodql.space.ago(x)}", .None => ", never vacuumed" }) }
         out.push("\n")
     }
-    if all.places.len() > 1 {
-        out.push("\nDatabases on this server\n")
-        for p in all.places { out.push("${p.name}${match p.bytes { .Some(b) => ", ${bloodql.size_text(b)}", .None => "" }}\n") }
-    }
+    out.push(told_places(c.kind, all))
+    out
+}
+
+/// The other databases of the server, or the catalogs, and what is known about each.
+priv fn told_places(kind: bloodql.db.Kind, all: bloodql.space.Space) -> str {
+    if all.places.len() < 2 { return "" }
+    let out = "\n${if kind == .Trino { "Catalogs" } else { "Databases" }} on this server\n"
+    for p in all.places { out.push("${p.name}${match p.bytes { .Some(b) => ", ${bloodql.size_text(b)}", .None => "" }}${if p.kept != "" { ", ${p.kept}" } else { "" }}\n") }
     out
 }
 
@@ -54,14 +69,22 @@ priv fn maintain(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.
     if c.access == .ReadOnly { fail No { why: "${c.name} is set to never change. The person can change that in the settings of the connection." } }
     let name = std.text.trim(text_of(args, "table")).clone()
     let path = ""
+    let fill = Option<bloodql.catalog.Fill>.None
     if name != "" {
-        let .Some(r) = sized_table(bloodql.space.read(c.kind, told_ours(mut s, c, bloodql.space.ask(c.kind), 20_000)?), name) else { fail No { why: "There is no single table called $name. get_sizes lists them, with their schema where there is one." } }
+        let all = if c.kind == .Trino { bloodql.space.Space {} } else { bloodql.space.read(c.kind, told_ours(mut s, c, bloodql.space.ask(c.kind), 20_000)?) }
+        let has = if c.kind == .Trino || c.kind == .Postgres { contents(mut s, c)? } else { bloodql.catalog.Contents {} }
+        if c.kind == .Trino {
+            if bloodql.powers.store_lacks(has.store, .Care) is .Some(why) { fail No { why } }
+            for o in has.objects { if o.kind == "table" || o.kind == "materialized view" { all.tables.push(bloodql.space.Room { schema: o.schema.clone(), name: o.name.clone() }) } }
+        }
+        let .Some(r) = sized_table(all, name) else { fail No { why: "There is no single table called $name. get_sizes lists them, with their schema where there is one." } }
         path = bloodql.care_path(c.kind, r)
+        if has.objects.len() > 0 { for o in has.objects { if o.name == r.name && o.schema == r.schema { fill = o.fill } } }
     }
     let key = std.text.lower(std.text.trim(text_of(args, "action"))).clone()
-    let .Some(one) = bloodql.care.find(c.kind, path, key) else {
+    let .Some(one) = bloodql.care.find(c.kind, path, key, fill) else {
         let can: Vec<str> = []
-        for x in bloodql.care.list(c.kind, path) { can.push("${x.key}, which is ${std.text.lower(x.name)}") }
+        for x in bloodql.care.list(c.kind, path, fill) { can.push("${x.key}, which is ${std.text.lower(x.name)}") }
         fail No { why: if can.len() == 0 { "Nothing can be done with the whole database here. Name a table." } else { "action is one of ${std.text.join(can, "; ")}." } }
     }
     let r = request(s, args)?

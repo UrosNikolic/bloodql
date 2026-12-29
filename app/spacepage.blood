@@ -2,7 +2,7 @@
 namespace bloodql
 
 /// One action on a table that goes on in the background.
-pub struct Caring { pub kind: bloodql.db.Kind, pub care: bloodql.care.Care, pub about: str, pub said: str = "", pub bad: bool = false }
+pub struct Caring { pub kind: bloodql.db.Kind, pub care: bloodql.care.Care, pub about: str, pub schema: str = "", pub on: str = "", pub said: str = "", pub bad: bool = false }
 
 fn ask_space(mut s: State) needs { bloodql.db.Engines } {
     let work: Vec<bloodql.db.Statement> = []
@@ -30,38 +30,64 @@ priv fn grown_since(mut s: State, mut all: bloodql.space.Space) -> Option<i64> n
     days
 }
 
+/// Whether the page only has the list of databases, as in a catalog of Trino that does not tell how large its tables are.
+fn only_places(s: State) -> bool { kind_of(s) == .Trino && lacks(s, .Sizes) is .Some(_) }
+
+fn shows_places(s: State) -> bool { s.server.places || only_places(s) }
+
 fn space_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Clock } {
     let all = bloodql.space.read(kind_of(s), rows)
-    s.server.grown = grown_since(mut s, mut all)
+    let late = kind_of(s) == .Trino
+    // The short list does not say which catalog this connection is in.
+    if late && rows.len > 0 && rows[0].len() == 1 { if s.current is .Some(c) { let mine = std.text.split(c.database, "/")[0].clone(); for i in 0..all.places.len() { all.places[i].here = all.places[i].name == mine } } }
+    if !late { s.server.grown = grown_since(mut s, mut all) }
     // The rest is asked on its own, and what it said before stays until then.
     s.server.plain = all.clone()
     all.and(s.server.beside)
     s.server.space = .Some(move all)
+    s.server.asking = bloodql.space.more(kind_of(s), s.has)
     s.server.more = 0
     s.server.coming = bloodql.space.Space {}
     rank_space(mut s)
-    if s.server.places { house_seen(mut s); ask_copies(mut s); return }
-    if s.server.open != "" { if room_open(s) is .None { s.server.open = "" } else { ask_pieces(mut s); return } }
+    if shows_places(s) { house_seen(mut s); ask_copies(mut s); return }
+    // Tables that come later are looked at once they are all there.
+    if s.server.open != "" && !late { if room_open(s) is .None { s.server.open = "" } else { ask_pieces(mut s); return } }
     ask_copies(mut s)
 }
 
 /// The next question that not every user gets an answer to.
 fn ask_copies(mut s: State) needs { bloodql.db.Engines } {
-    let list = bloodql.space.more(kind_of(s))
-    if s.server.more >= list.len() { return }
-    s.server.ticket = ask_beside(mut s, bloodql.db.Statement.ours(list[s.server.more]), 2000)
+    if s.server.more >= s.server.asking.len() { return }
+    s.server.ticket = ask_beside(mut s, bloodql.db.Statement.ours(s.server.asking[s.server.more]), 2000)
     s.server.asked = .Copies
 }
 
-fn copies_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines } {
+/// Nothing is said about a question that was refused, but what was asked together can still be asked one by one.
+fn copies_refused(mut s: State) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Clock } {
+    for one in bloodql.space.apart(s.server.asking[s.server.more]) { s.server.asking.push(one.clone()) }
+    copies_came(mut s, [])
+}
+
+fn copies_came(mut s: State, rows: [Vec<Option<str>>]) needs { bloodql.db.Engines, std.sys.Fs, std.sys.Clock } {
     if s.server.space is .None { return }
     s.server.coming.and(bloodql.space.read(kind_of(s), rows))
     s.server.more += 1
-    if s.server.more < bloodql.space.more(kind_of(s)).len() { ask_copies(mut s); return }
-    let all = s.server.plain.clone()
+    let done = s.server.more >= s.server.asking.len()
+    // The first time, tables show as they come. Later the old ones stay until all the new ones are there.
+    if done || s.server.coming.tables.len() > 0 && s.server.beside.tables.len() == 0 {
+        if done && s.server.coming.tables.len() > 0 {
+            let fresh = s.server.coming.clone()
+            s.server.grown = grown_since(mut s, mut fresh)
+            s.server.coming = move fresh
+        }
+        let all = s.server.plain.clone()
+        all.and(s.server.coming)
+        s.server.space = .Some(move all)
+        rank_space(mut s)
+    }
+    if !done { ask_copies(mut s); return }
     s.server.beside = s.server.coming.clone()
-    all.and(s.server.beside)
-    s.server.space = .Some(move all)
+    if kind_of(s) == .Trino && !shows_places(s) && s.server.open != "" { if room_open(s) is .None { s.server.open = "" } else if s.server.pieces is .None { ask_pieces(mut s) } }
 }
 
 fn rank_space(mut s: State) {
@@ -86,7 +112,8 @@ priv fn ask_pieces(mut s: State) needs { bloodql.db.Engines } {
     let .Some(r) = room_open(s) else { return }
     let kind = kind_of(s)
     if s.server.ticket != 0 { bloodql.db.Engines.cancel(watch_session(mut s), s.server.ticket) }
-    s.server.ticket = ask_beside(mut s, bloodql.db.Statement { sql: bloodql.space.pieces(kind, !s.server.unseen), values: [.Some(r.schema.clone()), .Some(r.name.clone())], ours: true }, 2000)
+    let work = if kind == .Trino { bloodql.db.Statement.ours(bloodql.space.trino_pieces(r.schema, r.name)) } else { bloodql.db.Statement { sql: bloodql.space.pieces(kind, !s.server.unseen), values: [.Some(r.schema.clone()), .Some(r.name.clone())], ours: true } }
+    s.server.ticket = ask_beside(mut s, move work, 2000)
     s.server.asked = .Pieces
 }
 
@@ -96,26 +123,53 @@ fn care_path(kind: bloodql.db.Kind, r: bloodql.space.Room) -> str { if r.schema 
 /// What is meant by the key of an action, for the table that is open or for the whole database.
 fn care_meant(s: State, key: str, whole: bool) -> Option<Caring> {
     let kind = kind_of(s)
-    let (path, about) = if whole { ("", "") } else { match room_open(s) { .Some(r) => (care_path(kind, r), r.name.clone()), .None => return .None } }
-    let .Some(one) = bloodql.care.find(kind, path, key) else { return .None }
+    let (path, about, schema) = if whole { ("", "", "") } else { match room_open(s) { .Some(r) => (care_path(kind, r), r.name.clone(), r.schema.clone()), .None => return .None } }
+    let .Some(one) = bloodql.care.find(kind, path, key, if whole { .None } else { fill_of(s, schema, about) }) else { return .None }
     let place = if about == "" { match s.current { .Some(c) => c.name.clone(), .None => "" } } else { about }
-    .Some(Caring { kind, care: move one, about: move place })
+    .Some(Caring { kind, care: move one, about: move place, schema: move schema, on: connection_id(s) })
 }
 
+/// Whether a table is a materialized view that can be refreshed, and how.
+fn fill_of(s: State, schema: str, name: str) -> Option<bloodql.catalog.Fill> {
+    for o in s.has.objects { if o.fill is .Some(how) { if o.name == name && o.schema == schema { return .Some(how) } } }
+    .None
+}
+
+/// The same for one that was chosen in a list, or that could not be read.
+fn refill_meant(s: State, i: u64) -> Option<Caring> {
+    if i >= s.has.objects.len() { return .None }
+    let o = s.has.objects[i].clone()
+    let .Some(one) = bloodql.care.find(kind_of(s), o.path(kind_of(s)), "refresh", o.fill) else { return .None }
+    .Some(Caring { kind: kind_of(s), care: move one, about: o.name.clone(), schema: o.schema.clone(), on: connection_id(s) })
+}
+
+/// The new rows are there, so a window that shows the view reads it again.
+priv fn refilled(mut s: State, w: Caring) {
+    if w.care.key != "refresh" || w.on != connection_id(s) || s.session == 0 { return }
+    for i in 0..s.has.objects.len() {
+        if s.has.objects[i].name != w.about || s.has.objects[i].schema != w.schema { continue }
+        if s.has.objects[i].fill is .Some(old) { s.has.objects[i].fill = .Some(bloodql.catalog.Fill { empty: false, live: old.live }) }
+        if s.screen == .Data && s.table == .Some(i) { s.comeback.due = true; s.comeback.back = true }
+    }
+}
+
+/// Whether the name of an action needs the name of what it is done to, since it can be chosen away from its page.
+priv fn key_names(w: Caring) -> bool { w.care.key == "refresh" }
+
 /// Whether an action asks before it begins. What stops others from working always does, and so does everything on Production.
-fn care_gate(s: State, key: str, whole: bool, msg: Msg) -> Gate {
+fn care_gate(s: State, meant: Option<Caring>, msg: Msg) -> Gate {
     let .Some(c) = s.current else { return .Pass }
-    let .Some(w) = care_meant(s, key, whole) else { return .Pass }
+    let .Some(w) = meant else { return .Pass }
     if c.access == .ReadOnly { return .Refuse { why: "${read_only(c)}, so nothing can be done to its tables from here" } }
     let strict = c.access == .Name
     if !w.care.heavy && !strict && c.label != .Production { return .Pass }
     let where_to = if c.label == .Production { " ${c.name} is a production database." } else { "" }
-    .Ask { proof: Proof { title: "${w.care.name}?", about: "${w.care.about} ${w.care.locks}$where_to", button: w.care.name.clone(), name: if strict { c.name.clone() } else { "" }, then: msg.clone() } }
+    .Ask { proof: Proof { title: "${w.care.name}${if key_names(w) { " ${bloodql.grid.start(w.about, 40)}" } else { "" }}?", about: "${w.care.about} ${w.care.locks}$where_to", button: w.care.name.clone(), name: if strict { c.name.clone() } else { "" }, then: msg.clone() } }
 }
 
 /// Begins an action in a session of its own, since it can take minutes.
-fn begin_care(mut s: State, key: str, whole: bool) needs { bloodql.db.Engines, std.sys.Clock } {
-    let .Some(w) = care_meant(s, key, whole) else { return }
+fn begin_care(mut s: State, move meant: Option<Caring>) needs { bloodql.db.Engines, std.sys.Clock } {
+    let .Some(w) = meant else { return }
     let .Some(c) = s.current else { return }
     for j in s.jobs { if j.state == .Going { if j.care is .Some(old) { if old.care.sql == w.care.sql { tell(mut s, "This is going on already"); return } } } }
     // The sample shop is only in the memory of its one session.
@@ -145,7 +199,7 @@ fn cared(mut s: State, i: u64, done: bloodql.db.Outcome) needs { bloodql.db.Engi
         w.said = said
         w.bad = bad
         s.jobs[i].state = if bad { .Failed } else { .Done }
-        if bad { s.jobs[i].note = w.said.clone() }
+        if bad { s.jobs[i].note = w.said.clone() } else { refilled(mut s, w) }
     } else {
         s.jobs[i].state = .Failed
         // PostgreSQL leaves what was built so far, and only a drop takes it away.
@@ -166,7 +220,7 @@ fn care_words(j: Job, w: Caring) -> str {
 
 fn space_words(s: State) -> str {
     let .Some(all) = s.server.space else { return "" }
-    if s.server.places { return how_many(all.places.len(), "database", "databases") }
+    if shows_places(s) { return if kind_of(s) == .Trino { how_many(all.places.len(), "catalog", "catalogs") } else { how_many(all.places.len(), "database", "databases") } }
     if all.file is .Some((bytes, empty)) { return "${size_text(bytes)}${if empty > bytes / 100 { ", ${size_text(empty)} of it empty" } else { "" }}" }
     let n = all.tables.len()
     if n == 0 { return "" }
@@ -179,12 +233,15 @@ fn space_words(s: State) -> str {
 
 priv fn days_ago(d: i64) -> str { if d <= 1 { "yesterday" } else { "$d days ago" } }
 
-priv fn loose_name(kind: bloodql.db.Kind) -> str { match kind { .Postgres => "Dead rows", .MySql => "Empty room", .ClickHouse => "Parts", _ => "" } }
+priv fn loose_name(kind: bloodql.db.Kind) -> str { match kind { .Postgres => "Dead rows", .MySql => "Empty room", .ClickHouse => "Parts", .Trino => "Files", _ => "" } }
+
+/// Trino joins files below 100 MB. Many that are far smaller than that slow every query down.
+priv const SMALL_FILE: u64 = 16_000_000
 
 /// So much that somebody should look at it. PostgreSQL cleans up by itself from a fifth of the rows on.
 priv fn is_loose(kind: bloodql.db.Kind, r: bloodql.space.Room) -> bool {
     let n = r.loose ?? 0
-    match kind { .Postgres => n > 10_000 && n > (r.rows ?? 0) / 4, .MySql => n > 100_000_000 && n > r.all() / 2, .ClickHouse => n > 1000, _ => false }
+    match kind { .Postgres => n > 10_000 && n > (r.rows ?? 0) / 4, .MySql => n > 100_000_000 && n > r.all() / 2, .ClickHouse => n > 1000, .Trino => n > 100 && r.all() / n < SMALL_FILE, _ => false }
 }
 
 priv fn grew_text(g: Option<i64>) -> str { match g { .None => "", .Some(n) => if n == 0 { "0" } else { "${if n > 0 { "+" } else { "−" }}${size_text(n.unsigned_abs())}" } } }
@@ -209,7 +266,8 @@ fn space_table(s: State, w: f32, h: f32, t: bloodql.theme.Theme, mut v: ui.View<
         rule(mut v, "words-line", t.line)
     }
     let room = h - used
-    if s.server.places { houses_table(s, all, w, room, t, mut v); return }
+    if shows_places(s) { houses_table(s, all, w, room, t, mut v); return }
+    if all.tables.len() == 0 && s.server.more < s.server.asking.len() { waiting_rows(mut v, t); return }
     if all.tables.len() == 0 {
         let large = if all.file is .Some((bytes, _e)) { bytes > 4_000_000_000 } else { false }
         nothing_here(mut v, t, if large { "The file is too large to measure" } else { "There are no tables yet" }, if large { "Every page of it would have to be read for the size of its tables." } else { "The size of each one shows here." }, "")
@@ -228,7 +286,7 @@ priv fn room_list(s: State, all: bloodql.space.Space, w: f32, h: f32, t: bloodql
     let heads: Vec<Head> = []
     let by = s.server.rank
     heads.push(Head { name: "Size", wide: 150.0, on: by == .Size, msg: .Some(.ServerRank(.Size)) })
-    heads.push(Head { name: "Indexes", wide: 76.0, on: by == .Indexes, msg: .Some(.ServerRank(.Indexes)) })
+    if kind != .Trino { heads.push(Head { name: "Indexes", wide: 76.0, on: by == .Indexes, msg: .Some(.ServerRank(.Indexes)) }) }
     if kind != .Sqlite {
         heads.push(Head { name: "Rows", wide: 100.0, on: by == .Rows, msg: .Some(.ServerRank(.Rows)) })
         heads.push(Head { name: loose_name(kind), wide: 90.0, on: by == .Loose, msg: .Some(.ServerRank(.Loose)) })
@@ -236,7 +294,8 @@ priv fn room_list(s: State, all: bloodql.space.Space, w: f32, h: f32, t: bloodql
     if s.server.grown is .Some(d) { heads.push(Head { name: if d <= 1 { "Since yesterday" } else { "In $d days" }, wide: 100.0, on: by == .Grew, msg: .Some(.ServerRank(.Grew)) }) }
     ledger(s, "Table", heads, n, w, h, t, mut v) { i =>
         let r: view bloodql.space.Room = all.tables[s.server.order[i]]
-        let cells: Vec<str> = [size_text(r.all()), if r.indexes == 0 { "" } else { size_text(r.indexes) }]
+        let cells: Vec<str> = [size_text(r.all())]
+        if kind != .Trino { cells.push(if r.indexes == 0 { "" } else { size_text(r.indexes) }) }
         if kind != .Sqlite {
             cells.push(match r.rows { .Some(n) => bloodql.data.grouped(n), .None => "" })
             cells.push(match r.loose { .Some(n) => if kind == .MySql { if n == 0 { "0" } else { size_text(n) } } else { bloodql.data.grouped(n) }, .None => "" })
@@ -260,10 +319,14 @@ priv fn room_pane(s: State, r: bloodql.space.Room, w: f32, t: bloodql.theme.Them
     let number = ink(mut v, 12.5, bloodql.theme.MONO, t.mid)
     v.scroll("room", ui.Box { h: .Fill, pad: ui.Insets { left: 18.0, top: 12.0, right: 18.0, bottom: 0.0 } }) { mut v =>
         pane_top(mut v, t, r.key(), advice_width(server_room(s).0) == 0.0, .ServerTable(r.key()))
-        let facts: Vec<(str, str)> = [("Rows and their values", size_text(r.data)), ("Indexes", size_text(r.indexes))]
+        let facts: Vec<(str, str)> = if kind == .Trino { [("Size", size_text(r.data))] } else { [("Rows and their values", size_text(r.data)), ("Indexes", size_text(r.indexes))] }
         if r.rows is .Some(n) { facts.push(("Rows, about", bloodql.data.grouped(n))) }
         if r.loose is .Some(n) { facts.push((loose_name(kind), if kind == .MySql { size_text(n) } else { bloodql.data.grouped(n) })) }
-        if r.parts > 1 { facts.push(("Partitions", bloodql.data.grouped(r.parts))) }
+        if kind == .Trino {
+            if r.loose is .Some(n) { if n > 1 { facts.push(("One file, on average", size_text(r.data / n))) } }
+            if r.parts > 0 { facts.push(("Deleted rows still in the files", bloodql.data.grouped(r.parts))) }
+            if r.counted is .Some(x) { facts.push(("Last change", bloodql.space.ago(x))) }
+        } else if r.parts > 1 { facts.push(("Partitions", bloodql.data.grouped(r.parts))) }
         if kind == .Postgres {
             facts.push(("Vacuumed", match r.cleaned { .Some(x) => bloodql.space.ago(x), .None => "never" }))
             facts.push(("Analyzed", match r.counted { .Some(x) => bloodql.space.ago(x), .None => "never" }))
@@ -273,7 +336,7 @@ priv fn room_pane(s: State, r: bloodql.space.Room, w: f32, t: bloodql.theme.Them
         pane_facts(mut v, t, facts)
         v.row("open", ui.Box { h: fixed(52.0), align: .Center }) { mut v => button(mut v, t, "rows", "Open the rows", false, .ServerRows(r.key())) }
         if s.server.pieces is .Some(pieces) { if weighs(pieces) {
-            v.text("pieces", if kind == .ClickHouse { "Columns" } else { "Indexes" }, strong)
+            v.text("pieces", if kind == .ClickHouse { "Columns" } else if kind == .Trino { "Partitions" } else { "Indexes" }, strong)
             v.spacer("pieces-gap", fixed(1.0), fixed(4.0))
             for i in 0..std.num.min<u64>(pieces.len(), 40) {
                 let p: view bloodql.space.Piece = pieces[i]
@@ -285,7 +348,7 @@ priv fn room_pane(s: State, r: bloodql.space.Room, w: f32, t: bloodql.theme.Them
                     v.text("size", size_text(p.bytes), number)
                 }
             }
-            if pieces.len() > 40 { v.text("rest", "and ${pieces.len() - 40} more", dim) }
+            if pieces.len() > 40 { v.text("rest", "and ${bloodql.data.grouped(pieces.len() - 40)} more", dim) }
             v.spacer("pieces-end", fixed(1.0), fixed(14.0))
         } }
         care_list(s, false, care_path(kind, r), room, t, mut v)
@@ -307,7 +370,7 @@ fn care_list(s: State, whole: bool, path: str, room: f32, t: bloodql.theme.Theme
     let strong = ink(mut v, 13.0, bloodql.theme.SANS_MEDIUM, t.ink)
     let mid = ink(mut v, 13.0, bloodql.theme.SANS, t.mid)
     let dim = ink(mut v, 13.0, bloodql.theme.SANS, t.dim)
-    let all = bloodql.care.list(kind_of(s), path)
+    let all = bloodql.care.list(kind_of(s), path, if whole { .None } else { match room_open(s) { .Some(r) => fill_of(s, r.schema, r.name), .None => .None } })
     for i in 0..all.len() {
         let one: view bloodql.care.Care = all[i]
         v.col_at("care", i, ui.Box { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 14.0 } }) { mut v =>

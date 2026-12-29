@@ -7,7 +7,14 @@ pub struct Step {
     name: str
     /// The table, the index or the columns it works on.
     about: str = ""
+    /// The table and the index on their own, where the database says them apart. Their names may hold spaces.
+    table: str = ""
+    alias: str = ""
+    index: str = ""
     notes: Vec<(str, str)> = []
+    /// The columns a scan of Trino reads, and the rows it was expected to go through for them.
+    reads: Vec<str> = []
+    through: Option<f64> = .None
     cost: Option<f64> = .None
     /// The rows it was expected to give, and those that it gave, over all its runs.
     guess: Option<f64> = .None
@@ -22,6 +29,16 @@ pub struct Step {
     ended: bool = false
     /// The part of all the work that happens in this step, from 0 to 1.
     share: f64 = 0.0
+}
+
+/// What a step reads, the way the plan calls it.
+pub fn Step.place(s: Step) -> str {
+    if s.table != "" { return s.table.clone() }
+    // ClickHouse says the table and nothing else.
+    if std.text.starts_with(s.name, "ReadFrom") { return s.about.clone() }
+    let out = s.about.clone()
+    for word in [" using ", " USING ", " VIRTUAL TABLE ", " over ", " (", ", "] { if (try std.text.find(out, word)).ok() is .Some(at) { out = out[0..at].clone() } }
+    std.text.trim(out).clone()
 }
 
 pub struct Plan { steps: Vec<Step> = [], measured: bool = false, total: Option<f64> = .None, planning: Option<f64> = .None, slowest: Option<u64> = .None
@@ -59,6 +76,7 @@ pub fn before(sql: str, kind: bloodql.db.Kind, measure: bool) -> str {
         .Postgres => if measure { "explain (analyze, buffers, settings, format json) " } else { "explain (settings, format json) " }
         .MySql => if first != "select" && first != "with" && first != "table" && first != "values" { "explain " } else if measure { "explain analyze " } else { "explain format=tree " }
         .ClickHouse => if measure { "explain analyze " } else { "explain json = 1, indexes = 1 " }
+        .Trino => if measure { "explain analyze " } else { "explain (type distributed, format json) " }
         _ => "explain query plan "
     }
     text.clone()
@@ -75,6 +93,7 @@ pub fn read(kind: bloodql.db.Kind, names: [str], rows: [Vec<Option<str>>]) -> Pl
         .MySql => if names.len() > 1 { mysql_rows(mut p, names, rows) } else { mysql_tree(mut p, all) }
         .ClickHouse => if std.text.starts_with(std.text.trim(all), "[") || std.text.starts_with(std.text.trim(all), "{") { clickhouse(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { clickhouse_text(mut p, all) }
         .SqlServer => sqlserver(mut p, all)
+        .Trino => if std.text.starts_with(std.text.trim(all), "{") { trino(mut p, all) catch { _ => fail Unread { why: "This plan has a shape BloodQL does not know." } } } else { trino_text(mut p, all) }
         _ => sqlite(mut p, rows)
     }
     if p.steps.len() == 0 { fail Unread { why: "The database gave no plan." } }
@@ -193,7 +212,7 @@ priv fn postgres_step(mut p: Plan, c: std.json.Cursor, depth: u64, sharing: f64)
     if index != "" { about.push(if about == "" { index } else { " using $index" }) }
     let sub = c.str_or("Subplan Name", "")?
     if sub != "" { about = if about == "" { sub.clone() } else { "$about, $sub" } }
-    let s = Step { depth, name, about, cost: c.opt_f64("Total Cost")?, guess: c.opt_f64("Plan Rows")? }
+    let s = Step { depth, name, about, table, alias, index, cost: c.opt_f64("Total Cost")?, guess: c.opt_f64("Plan Rows")? }
     if p.measured {
         s.loops = c.f64_or("Actual Loops", 1.0)?
         // Every worker counts as a run of its own, and they work at the same time.
@@ -233,6 +252,11 @@ priv fn number_after(text: str, word: str) -> Option<f64> {
     (try std.num.parse_f64(part)).ok()
 }
 
+/// What stands before and after the first of a word. Without it everything stands before.
+priv fn halves(text: str, word: str) -> (str, str) {
+    if (try std.text.find(text, word)).ok() is .Some(at) { (text[0..at].clone(), text[at + word.len()..text.len()].clone()) } else { (text.clone(), "") }
+}
+
 priv fn mysql_tree(mut p: Plan, text: str) {
     let copy = text.clone()
     for line in std.text.split(copy, "\n") {
@@ -269,6 +293,13 @@ priv fn mysql_tree(mut p: Plan, text: str) {
         for (word, wide) in [(": ", 2u64), (" on ", 4), (" using ", 1), (" (", 1)] { if (try std.text.find(body, word)).ok() is .Some(k) { if k < cut { cut = k; skip = wide } } }
         s.name = body[0..cut].clone()
         s.about = std.text.trim(body[std.num.min<u64>(cut + skip, body.len())..body.len()]).clone()
+        if std.text.ends_with(s.name, "scan") || std.text.ends_with(s.name, "lookup") {
+            let (table, rest) = halves(s.about, " using ")
+            // What it keeps for itself stands in angle brackets.
+            if !std.text.starts_with(table, "<") { s.table = move table }
+            for word in [" over (", " (", ", "] { rest = halves(rest, word).0.clone() }
+            s.index = move rest
+        }
         p.steps.push(move s)
     }
 }
@@ -308,6 +339,11 @@ priv fn sqlite(mut p: Plan, rows: [Vec<Option<str>>]) {
         let s = Step { depth, name: text.clone() }
         for (word, name) in [("SCAN ", "Scan"), ("SEARCH ", "Search"), ("USE TEMP B-TREE FOR ", "Sort in a temporary index")] {
             if std.text.starts_with(text, word) { s.name = name.clone(); s.about = text[word.len()..text.len()].clone() }
+            if std.text.starts_with(text, word) && name != "Sort in a temporary index" {
+                let table = s.about.clone()
+                for end in [" USING ", " VIRTUAL TABLE ", " LEFT-JOIN"] { table = halves(table, end).0.clone() }
+                s.table = move table
+            }
         }
         if s.name == text && text.len() > 1 { s.name = "${text[0..1]}${std.text.lower(text[1..text.len()])}" }
         p.steps.push(move s)

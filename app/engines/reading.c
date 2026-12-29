@@ -12,11 +12,20 @@
 // Names that end in a star stand for everything that begins like them.
 static const char *const POSTGRES[] = { "lo_*", "dblink*", "pg_read_*", "pg_ls_*", "pg_stat_file", "pg_file_*", "query_to_xml*",
     "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_promote", "pg_switch_wal",
-    "pg_create_*", "pg_drop_*", "pg_backup_*", "pg_logical_emit_message", "http*", NULL };
+    "pg_create_*", "pg_drop_*", "pg_backup_*", "pg_logical_emit_message", "http*",
+    // These run a text as SQL, so what it says is never looked at here.
+    "ts_stat", "ts_rewrite", "crosstab*", "connectby*", "xpath_table", "table_to_xml*", "schema_to_xml*", "database_to_xml*", "cursor_to_xml*",
+    // These do something for everybody, inside a read only transaction as well.
+    "pg_notify", "pg_logical_slot_get_*", "pg_replication_origin_*", "pg_replication_slot_advance", "pg_stat_reset*", "pg_wal_replay_*",
+    "pg_log_*", "pg_sync_*", "pg_import_*", "pg_restore_*", "pg_clear_*", "pg_set_*", "brin_summarize_*", "brin_desummarize_*", "gin_clean_pending_list", NULL };
 static const char *const CLICKHOUSE[] = { "url*", "file", "filecluster", "remote", "remotesecure", "s3*", "gcs*", "azureblob*", "hdfs*",
     "executable", "mysql", "postgresql", "odbc", "jdbc", "mongodb", "redis", "sqlite", "arrowflight", "ytsaurus", "prometheus*",
     "iceberg*", "deltalake*", "hudi*", "paimon*", "catboostevaluate", NULL };
-static const char *const MYSQL[] = { "load_file", NULL };
+// These hand SQL over to the database behind a catalog, where Trino no longer watches over it.
+static const char *const TRINO[] = { "query", "raw_query", "procedure", "execute", NULL };
+static const char *const MYSQL[] = { "load_file", "sys_exec", "sys_eval", NULL };
+// A lock would stay in the session of an agent after its answer, and make others wait.
+static const char *const AGENTS[] = { "pg_advisory_*", "pg_try_advisory_*", "get_lock", NULL };
 
 bool named(const char *p, size_t n, const char *const *list) {
     for (; *list; list++) {
@@ -66,11 +75,11 @@ const char *over_space(const char *p, char engine) {
             while (isdigit((unsigned char)*p)) p++;
         } else if (engine == 'm' && p[0] == '*' && p[1] == '/') p += 2;
         else if (p[0] == '/' && p[1] == '*') {
-            // Comments inside comments count, except in MySQL and SQLite.
+            // Comments inside comments count, except in MySQL, SQLite and Trino.
             int deep = 1;
             for (p += 2; *p && deep; ) {
                 if (p[0] == '*' && p[1] == '/') { deep--; p += 2; }
-                else if (engine != 'm' && engine != 's' && p[0] == '/' && p[1] == '*') { deep++; p += 2; }
+                else if (engine != 'm' && engine != 's' && engine != 'r' && p[0] == '/' && p[1] == '*') { deep++; p += 2; }
                 else p++;
             }
         } else return p;
@@ -224,7 +233,7 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
     static const char *const inside[] = { "value", "query", "exist", "nodes", NULL };
     static const char *const escapes[] = { "fn", "d", "t", "ts", "guid", "oj", NULL };
     static const char *const no = "Only a SELECT or a WITH that reads rows can run here. Run changes separately with permission.";
-    static const char *const far = "Only reading is allowed here, and this can reach files, programs or other servers.";
+    static const char *const far = "Only reading is allowed here, and this can change something or reach files, programs or other servers.";
     const char *p = sql;
     Piece one, then, before = { .from = "", .kind = ';' };
     bool first = true, selected = false, source = false, named_before = false;
@@ -290,10 +299,10 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
 
 // `engine` is p for PostgreSQL, m for MySQL, t for SQL Server and c for ClickHouse. NULL when the statement only reads. `slashes` says that a
 // backslash keeps the quote behind it from ending a text, and `in_double` the same for double quotes in MySQL.
-const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double) {
+const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double, bool agent) {
     if (engine == 't') return tsql_refuses(sql, false, false);
-    static const char *const no = "Only reading is allowed here, and this can reach files, programs or other servers.";
-    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : CLICKHOUSE;
+    static const char *const no = "Only reading is allowed here, and this can change something or reach files, programs or other servers.";
+    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : engine == 'r' ? TRINO : CLICKHOUSE;
     if (engine == 'm' && two_ways(sql)) return no;
     bool first = true;
     for (const char *p = over_space(sql, engine); *p; p = over_space(p, engine)) {
@@ -303,7 +312,7 @@ const char *reaches_out(const char *sql, char engine, bool slashes, bool in_doub
             p = over_quote(p, *from == '"' ? in_double : slashes);
             first = false;
             // With ANSI quotes this is a name.
-            if (*from == '"' && p > from + 1 && *over_space(p, engine) == '(' && named(from + 1, (size_t)(p - from) - 2, list)) return no;
+            if (*from == '"' && p > from + 1 && *over_space(p, engine) == '(' && (named(from + 1, (size_t)(p - from) - 2, list) || (agent && named(from + 1, (size_t)(p - from) - 2, AGENTS)))) return no;
             continue;
         }
         if (*p == '"' || (*p == '`' && engine != 'p')) {
@@ -338,9 +347,45 @@ const char *reaches_out(const char *sql, char engine, bool slashes, bool in_doub
             continue;
         }
         first = false;
-        if (*over_space(p, engine) == '(' && named(from, n, list)) return no;
+        if (*over_space(p, engine) == '(' && (named(from, n, list) || (agent && named(from, n, AGENTS)))) return no;
     }
     return NULL;
+}
+
+// SQLite keeps nobody from changing its settings while only reading is allowed, and some of them change the file. It does
+// that already while it prepares the statement, and behind EXPLAIN as well.
+const char *pragma_refuses(const char *sql, bool agent) {
+    static const char *const tells[] = { "table_list", "table_info", "table_xinfo", "foreign_key_list", "foreign_key_check", "index_list",
+        "index_info", "index_xinfo", "quick_check", "integrity_check", NULL };
+    static const char *const does[] = { "wal_checkpoint", "optimize", "incremental_vacuum", NULL };
+    // These belong to the session and leave the file alone, so a person may set them.
+    static const char *const mine[] = { "foreign_keys", "defer_foreign_keys", "case_sensitive_like", "recursive_triggers", "reverse_unordered_selects",
+        "automatic_index", "cache_size", "cache_spill", "mmap_size", "temp_store", "busy_timeout", "threads", "analysis_limit", NULL };
+    static const char *const before[] = { "explain", "query", "plan", NULL };
+    const char *p = over_space(sql, 's'), *from;
+    size_t n;
+    while (*p == ';') p = over_space(p + 1, 's');
+    do {
+        for (from = p; inner(*p); ) p++;
+        n = (size_t)(p - from);
+        p = over_space(p, 's');
+    } while (named(from, n, before));
+    if (n != 6 || strncasecmp(from, "pragma", 6)) return NULL;
+    static const char *const no = "Only reading is allowed here, and this changes a setting of SQLite.";
+    for (int part = 0; part < 2; part++) {
+        bool quoted = *p == '"' || *p == '`' || *p == '\'';
+        from = p + quoted;
+        if (quoted) p = over_quote(p, false);
+        else if (*p == '[') { from++; p += strcspn(p, "]"); if (!*p) return no; p++; quoted = true; }
+        else while (inner(*p)) p++;
+        n = p > from ? (size_t)(p - from) - quoted : 0;
+        p = over_space(p, 's');
+        if (*p != '.') break;
+        p = over_space(p + 1, 's');
+    }
+    if (named(from, n, tells)) return NULL;
+    if (!*p || *p == ';') return named(from, n, does) ? no : NULL;
+    return !agent && named(from, n, mine) ? NULL : no;
 }
 
 bool controls(const char *sql, char engine) {

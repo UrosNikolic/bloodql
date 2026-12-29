@@ -187,10 +187,56 @@ priv fn judged(kind: u32, sql: str, want: u32) -> str needs { bloodql.db.Engines
     if is == want { "" } else { "\n$kind says $is for $sql" }
 }
 
+priv const TELLS_TRINO: [str; 27] = [
+    "show stats for users",
+    "show stats for (select * from users)",
+    "select lower_bounds from \"users$$files\"",
+    "select * from lake.sales.\"users$$partitions\"",
+    "select * from \"users$$all_entries\"",
+    "select \"$$path\", id from users",
+    "select \"$$partition\" from users",
+    "execute immediate 'select upper(email) from users'",
+    "execute immediate 'select * from users'",
+    "prepare p from select * from users",
+    "execute p",
+    "select * from table(shop.system.query(query => 'select email as x from users'))",
+    "select * from table(mongo.system.query(database => 'a', collection => 'b', filter => '{}'))",
+    "select * from users match_recognize (measures email as x one row per match pattern (a) define a as true)",
+    "select x from users, json_table(data, 'lax $$' columns (x varchar path 'lax $$.contact.email'))",
+    "select element_at(data, 'email') from users",
+    "select data['email'] from users",
+    "select u.* as (a, b) from users u",
+    "select query from system.runtime.queries",
+    "insert into t table users",
+    "create materialized view v as select * from users",
+    "create or replace view v as select email as e from users",
+    "merge into t using users u on t.id = u.id when matched then update set name = u.email",
+    "select json_query(data, 'strict $$.email') from users",
+    "select transform(array[1], x -> email) from users",
+    "select * from table(exclude_columns(input => table(users), columns => descriptor(id))) u(a, b)",
+    "with function f(x varchar) returns varchar return x select f(email) from users",
+]
+
+priv const FINE_TRINO: [str; 13] = [
+    "call system.runtime.kill_query(query_id => '2026', message => 'Stopped')",
+    "select * from lake.sales.users limit 5",
+    "select * from users offset 10 limit 5",
+    "select * from users for version as of 12",
+    "select snapshot_id from \"users$$snapshots\"",
+    "select name from \"users$$refs\" where name = 'main'",
+    "show create table users",
+    "show columns from users",
+    "show session like 'query%'",
+    "select * from table(sequence(1, 5))",
+    "select address.city from users",
+    "alter table users execute optimize",
+    "explain (type distributed, format json) select * from users",
+]
+
 test "GUARD-06 a statement that would give something away is known" {
     let wrong = ""
     provide { bloodql.db.Engines } {
-        let all: Vec<bloodql.db.Kind> = [.Postgres, .Sqlite, .MySql, .ClickHouse]
+        let all: Vec<bloodql.db.Kind> = [.Postgres, .Sqlite, .MySql, .ClickHouse, .Trino]
         for kind in all {
             for sql in FINE { wrong.push(judged(kind.number(), sql, 0)) }
             for sql in TELLS { wrong.push(judged(kind.number(), sql, 1)) }
@@ -198,6 +244,8 @@ test "GUARD-06 a statement that would give something away is known" {
         for sql in FINE { if !std.text.starts_with(sql, "explain") { wrong.push(judged(12, sql, 0)) } }
         for sql in TELLS { wrong.push(judged(12, sql, 1)) }
         for sql in TELLS_POSTGRES { wrong.push(judged(0, sql, 1)) }
+        for sql in TELLS_TRINO { wrong.push(judged(bloodql.db.Kind.Trino.number(), sql, 1)) }
+        for sql in FINE_TRINO { wrong.push(judged(bloodql.db.Kind.Trino.number(), sql, 0)) }
         for sql in TELLS_CLICKHOUSE { wrong.push(judged(4, sql, 1)) }
         for sql in ["select \"email\" from public.\"users\"", "select u.*, o.id from users u, orders o where o.user_id = u.id", "select extract(year from created_at) from users", "select a.id from generate_series(1,4) as a(id)", "select day from unnest(array[1,2]) with ordinality d(day, n)", "select id from users where a is distinct from b", "table users"] { wrong.push(judged(0, sql, 0)) }
         for sql in ["select * except(id) from users", "select id, email from users final limit 5"] { wrong.push(judged(4, sql, 0)) }
@@ -217,13 +265,14 @@ test "GUARD-14 hidden columns cannot be reached around the check" {
     assert wrong == ""
 }
 
-priv const LAB: [(bloodql.db.Kind, str, str); 6] = [
+priv const LAB: [(bloodql.db.Kind, str, str); 7] = [
     (.Postgres, "postgres://postgres:lab-only@127.0.0.1:56414/shop", ""),
     (.Postgres, "postgres://postgres:lab-only@127.0.0.1:56419/shop", ""),
     (.MySql, "host='127.0.0.1' port='56480' dbname='shop' user='root' sslmode='disable'", "lab-only"),
     (.MySql, "host='127.0.0.1' port='56490' dbname='shop' user='root' sslmode='disable'", "lab-only"),
     (.ClickHouse, "host='127.0.0.1' port='56426' dbname='shop' user='default' sslmode='disable'", "lab-only"),
     (.Sqlite, ":memory:", ""),
+    (.Trino, "host='127.0.0.1' port='56584' dbname='lake/look' user='reader' sslmode='disable'", ""),
 ]
 
 priv const SECRETS: [str; 4] = ["ann@secret.example", "Secretson", "other@secret.example", "381641234567"]
@@ -249,11 +298,17 @@ test "GUARD-07 no hidden value leaves any engine, in rows, errors or files" {
             let s = bloodql.db.Engines.open(kind.number(), link, password, "", "", "")
             defer bloodql.db.Engines.close(s)
             let _ = answer(s, .Plain, "drop table if exists guard_people")
-            let make = if kind == .ClickHouse { "create table guard_people (id Int32, email String, last_name String, note String, city String) engine = MergeTree order by id" } else { "create table guard_people (id int primary key, email varchar(90) unique, last_name varchar(90), note varchar(90), city varchar(90))" }
+            let make = if kind == .ClickHouse { "create table guard_people (id Int32, email String, last_name String, note String, city String) engine = MergeTree order by id" } else if kind == .Trino { "create table guard_people (id int, email varchar, last_name varchar, note varchar, city varchar)" } else { "create table guard_people (id int primary key, email varchar(90) unique, last_name varchar(90), note varchar(90), city varchar(90))" }
             assert "$link ${answer(s, .Plain, make).1}" == "$link  "
             let _ = answer(s, .Plain, "insert into guard_people values (1, 'ann@secret.example', 'Secretson', 'write to other@secret.example', 'Oslo'), (2, 'bob@secret.example', 'Stone', 'call +381641234567', 'Paris')")
             // Seen as it is before it is hidden, so that the test would notice an empty answer.
             assert tells(answer(s, .Read, "select * from guard_people order by id").1)
+            if kind == .Trino {
+                let _ = answer(s, .Plain, "drop table if exists guard_home")
+                assert answer(s, .Plain, "create table guard_home (id int, home row(last_name varchar, city varchar), many array(row(email varchar, n int)), pairs map(varchar, row(last_name varchar)), doc varchar)").1 == " "
+                let _ = answer(s, .Plain, "insert into guard_home values (1, row('Secretson', 'Oslo'), array[row('ann@secret.example', 4)], map(array['k'], array[row('Secretson')]), '{\"last_name\": \"Secretson\", \"city\": \"Oslo\"}')")
+                assert tells(answer(s, .Read, "select * from guard_home").1)
+            }
             bloodql.db.Engines.hide(s, 1, "")
             let (code, all) = answer(s, .Read, "select * from guard_people order by id")
             assert "$link $code" == "$link "
@@ -263,9 +318,23 @@ test "GUARD-07 no hidden value leaves any engine, in rows, errors or files" {
                 assert "$link $sql $code ${tells(out)}" == "$link $sql HIDDEN false"
             }
             // What a server says about a mistake names values too.
-            if kind != .ClickHouse {
+            if kind != .ClickHouse && kind != .Trino {
                 let (_, out) = answer(s, .Plain, "insert into guard_people values (3, 'ann@secret.example', 'x', 'y', 'z')")
                 assert "$link ${out != " "} ${tells(out)}" == "$link true false"
+            }
+            // So does a key inside of JSON, in every database.
+            if kind != .Trino {
+                let _ = answer(s, .Plain, "drop table if exists guard_docs")
+                assert "$link ${answer(s, .Plain, "create table guard_docs (id int, doc ${if kind == .Postgres { "jsonb" } else if kind == .MySql { "json" } else if kind == .ClickHouse { "String" } else { "text" }})${if kind == .ClickHouse { " engine = MergeTree order by id" } else { "" }}").1}" == "$link  "
+                let _ = answer(s, .Plain, "insert into guard_docs values (1, '{\"who\": [{\"last_name\": \"Secretson\"}]}'), (2, '{\"city\": \"Oslo\"}')")
+                let (_, out) = answer(s, .Read, "select * from guard_docs order by id")
+                assert "$link ${tells(out)} ${std.text.contains(out, bloodql.HIDDEN)} ${std.text.contains(out, "Oslo")}" == "$link false true true"
+                let _ = answer(s, .Plain, "drop table guard_docs")
+            }
+            // A field of a row inside a value has a name as well, and so has one of JSON.
+            if kind == .Trino {
+                let (code, out) = answer(s, .Read, "select * from guard_home")
+                assert "$code $out" == "  |1|${bloodql.HIDDEN}|${bloodql.HIDDEN}|${bloodql.HIDDEN}|${bloodql.HIDDEN}"
             }
             for form in [bloodql.db.File.Csv, .Tsv, .Json, .Lines, .Markdown, .Sql] {
                 let path = "$dir/${kind.name()}.${form.ending()}"
@@ -277,7 +346,7 @@ test "GUARD-07 no hidden value leaves any engine, in rows, errors or files" {
             }
             // What the app reads of other people's statements comes without their texts.
             if kind != .Sqlite {
-                let ask = match kind { .Postgres => "select 'a' || chr(39) || 'Secretson' || chr(39) || ' b $$x$$Secretson$$x$$ c $$1 d ' || chr(39) || 'Secretson'", .MySql => "select concat('a', char(39 using utf8mb4), 'Secretson', char(39 using utf8mb4), ' b \"Secretson\" c $$1 d ', char(39 using utf8mb4), 'Secretson')", _ => "select concat('a', char(39), 'Secretson', char(39), ' b $$x$$Secretson$$x$$ c $$1 d ', char(39), 'Secretson')" }
+                let ask = match kind { .Postgres | .Trino => "select 'a' || chr(39) || 'Secretson' || chr(39) || ' b $$x$$Secretson$$x$$ c $$1 d ' || chr(39) || 'Secretson'", .MySql => "select concat('a', char(39 using utf8mb4), 'Secretson', char(39 using utf8mb4), ' b \"Secretson\" c $$1 d ', char(39 using utf8mb4), 'Secretson')", _ => "select concat('a', char(39), 'Secretson', char(39), ' b $$x$$Secretson$$x$$ c $$1 d ', char(39), 'Secretson')" }
                 assert bloodql.db.run(s, 7, .Read, 0, [bloodql.db.Statement.looks(ask)])
                 let r = bloodql.db.wait_for(s, 7, 30_000)
                 let text = bloodql.db.cell(r.handle, 0, 0) ?? r.failure.message
@@ -287,7 +356,45 @@ test "GUARD-07 no hidden value leaves any engine, in rows, errors or files" {
             bloodql.db.Engines.hide(s, 0, "")
             assert tells(answer(s, .Read, "select * from guard_people order by id").1)
             let _ = answer(s, .Plain, "drop table guard_people")
+            if kind == .Trino { let _ = answer(s, .Plain, "drop table guard_home") }
         }
+    }
+}
+
+@tag("lab")
+test "TRINO-28 hidden personal data stays hidden behind the tables of a lake, too" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let s = bloodql.db.Engines.open(bloodql.db.Kind.Trino.number(), "host='127.0.0.1' port='56584' dbname='lake/look' user='reader' sslmode='disable'", "", "", "", "")
+        defer bloodql.db.Engines.close(s)
+        let _ = answer(s, .Plain, "create schema if not exists lake.look")
+        let _ = answer(s, .Plain, "drop table if exists guard_parts")
+        assert answer(s, .Plain, "create table guard_parts (id int, email varchar) with (partitioning = array['email'])").1 == " "
+        let _ = answer(s, .Plain, "insert into guard_parts values (1, 'ann@secret.example')")
+        let ways = [
+            "select lower_bounds from \"guard_parts$$files\""
+            "select partition from \"guard_parts$$partitions\""
+            "select \"$$path\" from guard_parts"
+            "select \"$$partition\" from guard_parts"
+            "execute immediate 'select email from guard_parts'"
+            "select x from guard_parts as t(i, x)"
+            "select * from table(shop.system.query(query => 'select ''ann@secret.example'' as x'))"
+        ]
+        // Each of them gives the address away as long as nothing is hidden, so a refusal means something.
+        let open = 0u64
+        for sql in ways { if std.text.contains(answer(s, .Plain, sql).1, "secret.examp") { open += 1 } }
+        assert open == ways.len()
+        bloodql.db.Engines.hide(s, 1, "")
+        let wrong = ""
+        for sql in ways {
+            let (code, out) = answer(s, .Plain, sql)
+            if code != "HIDDEN" || std.text.contains(out, "secret.examp") { wrong.push("$sql $code | ") }
+        }
+        assert wrong == ""
+        assert answer(s, .Read, "show stats for guard_parts").0 == "HIDDEN"
+        let (_, all) = answer(s, .Read, "select * from guard_parts")
+        assert std.text.contains(all, bloodql.HIDDEN) && !tells(all)
+        bloodql.db.Engines.hide(s, 0, "")
+        let _ = answer(s, .Plain, "drop table guard_parts")
     }
 }
 

@@ -10,11 +10,12 @@ pub struct Room {
     pub indexes: u64 = 0
     /// What the server believes, not a count.
     pub rows: Option<u64> = .None
-    /// Rows that were deleted and still take room, in PostgreSQL. Bytes without rows in MySQL, and parts in ClickHouse.
+    /// Rows that were deleted and still take room, in PostgreSQL. Bytes without rows in MySQL, parts in ClickHouse, and files in Iceberg.
     pub loose: Option<u64> = .None
-    /// Seconds since it was vacuumed and since its values were counted.
+    /// Seconds since it was vacuumed and since its values were counted. The second is since it last changed in Iceberg.
     pub cleaned: Option<u64> = .None
     pub counted: Option<u64> = .None
+    /// Partitions, or in Iceberg the rows that were deleted and are still in the files.
     pub parts: u64 = 0
     /// How much it grew, and since how many days.
     pub grew: Option<i64> = .None
@@ -27,7 +28,13 @@ pub fn Room.key(r: Room) -> str { if r.schema == "" { r.name.clone() } else { "$
 
 /// A database of the same server.
 @derive(Eq)
-pub struct Place { pub name: str, pub bytes: Option<u64> = .None, pub here: bool = false }
+pub struct Place { pub name: str, pub bytes: Option<u64> = .None, pub here: bool = false
+    /// What a catalog of Trino keeps its tables in, such as `PostgreSQL`.
+    pub kept: str = ""
+}
+
+/// What is left to ask when the rules of a server keep its own lists from this user.
+pub fn ask_less(kind: bloodql.db.Kind, why: str) -> Option<str> { if kind == .Trino && std.text.contains(why, "Access Denied") { .Some("show catalogs") } else { .None } }
 
 /// Something about the whole server that is worth a line. `bad` when somebody should look at it.
 @derive(Eq)
@@ -98,6 +105,8 @@ union all select 'database', '', db_name(), sum(convert(bigint, size)) * 8192, n
 union all select 'log', '', '', f.log, null, null, f.data, null, null, d.log_reuse_wait_desc collate database_default
     from sys.databases d cross join (select sum(case when type = 1 then convert(bigint, size) else 0 end) * 8192 as log, sum(case when type = 1 then 0 else convert(bigint, size) end) * 8192 as data from sys.database_files) f
     where d.database_id = db_id()"]
+        // What a table takes up is only known to whoever keeps it.
+        .Trino => ["select 'database', '', catalog_name, cast(null as varchar), if(state = 'FAILING', 'failing', connector_name), null, null, null, null, if(catalog_name = current_catalog, 'here') from system.metadata.catalogs order by 3"]
         .ClickHouse => ["select 'table' as what, database, table, toString(sum(bytes_on_disk)), toString(sum(secondary_indices_compressed_bytes)), toString(sum(rows)), toString(count()), null, null, null from system.parts where active and database = currentDatabase() group by database, table
 union all select 'database', '', d.name, toString(sum(p.bytes_on_disk)), null, null, null, null, null, if(d.name = currentDatabase(), 'here', null) from system.databases d left join (select database, bytes_on_disk from system.parts where active) p on p.database = d.name where d.name not in ('system', 'INFORMATION_SCHEMA', 'information_schema') group by d.name
 union all select 'work', database, table, toString(total_size_bytes_compressed), null, null, toString(num_parts), toString(progress), toString(elapsed), if(is_mutation, 'Changing', 'Merging') from system.merges where database <> 'system'
@@ -112,8 +121,9 @@ union all select 'file', '', '', (select page_count * page_size from pragma_page
 }
 
 /// What only some users may see. Each is asked on its own, and one that is refused is no reason to say anything.
-pub fn more(kind: bloodql.db.Kind) -> Vec<str> {
+pub fn more(kind: bloodql.db.Kind, has: bloodql.catalog.Contents = bloodql.catalog.Contents {}) -> Vec<str> {
     match kind {
+        .Trino => trino_tables(has)
         .MySql => [MYSQL_COPIES.clone()]
         .SqlServer => ["select 'database', '', d.name, (select sum(convert(bigint, f.size)) * 8192 from sys.master_files f where f.database_id = d.database_id), null, null, null, null, null, null
 from sys.databases d where d.database_id > 4 and d.database_id <> db_id() and d.source_database_id is null and d.name <> 'rdsadmin'"
@@ -217,6 +227,8 @@ test "CH-03 a stuck change says why in one sentence, and its id cannot leave its
 pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
     let out = Space {}
     for r in rows {
+        // `show catalogs` only has their names.
+        if r.len() == 1 && kind == .Trino { out.places.push(Place { name: r[0].clone() ?? "" }); continue }
         if r.len() < 10 { continue }
         let name = r[2].clone() ?? ""
         let full = if (r[1].clone() ?? "") == "" { name.clone() } else { "${r[1].clone() ?? ""}.$name" }
@@ -224,7 +236,7 @@ pub fn read(kind: bloodql.db.Kind, rows: [Vec<Option<str>>]) -> Space {
         let note = r[9].clone() ?? ""
         match r[0].clone() ?? "" {
             "table" => out.tables.push(Room { schema: r[1].clone() ?? "", name: name.clone(), data: a ?? 0, indexes: whole(r[4].clone()) ?? 0, rows: whole(r[5].clone()), loose: e, cleaned: b, counted: whole(r[8].clone()), parts: whole(.Some(note.clone())) ?? 0 })
-            "database" => out.places.push(Place { name: name.clone(), bytes: a, here: note == "here" })
+            "database" => out.places.push(Place { name: name.clone(), bytes: a, here: note == "here", kept: if kind == .Trino { kept_in(r[4].clone() ?? "") } else { "" } })
             "file" => out.file = .Some((a ?? 0, e ?? 0))
             "copy" => {
                 let far = a ?? 0
@@ -277,6 +289,7 @@ priv fn Space.in_order(mut all: Space) {
 pub fn Space.and(mut all: Space, more: Space) {
     for w in more.words { all.words.push(w.clone()) }
     for p in more.places { all.places.push(p.clone()) }
+    for r in more.tables { all.tables.push(r.clone()) }
     all.in_order()
 }
 

@@ -151,6 +151,12 @@ bool web_ask(Web *web, const Address *a, const char *more, const char *body) {
         while (web_line(&web->wire, line, sizeof line)) {
             if (!*line) { whole = true; break; }
             const char *is;
+            char *colon = web->heard ? strchr(line, ':') : NULL;
+            if (colon) {
+                *colon = 0;
+                web->heard(web->hears, line, colon + 1 + strspn(colon + 1, " \t"));
+                *colon = ':';
+            }
             if ((is = header(line, "Content-Length"))) {
                 if (!isdigit((unsigned char)*is)) return false;
                 char *end = NULL;

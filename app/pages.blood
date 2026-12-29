@@ -60,9 +60,29 @@ fn ways(s: State, up: bool) -> Vec<(str, bool)> needs { bloodql.db.Engines } {
     // Ids of Convex are random, and the newest documents are what somebody looks for.
     if s.sorts.len() == 0 && on_convex(s) && !hides_name(s, "_creationTime") { for f in s.fields { if f.name == "_creationTime" { last = true; had.push("_creationTime"); out.push(("_creationTime", !up)) } } }
     // The key goes the way of the last sort, so one index can serve all of it.
-    for f in s.fields { if f.primary && !std.Vec.contains(had, f.name) && !hides_name(s, f.name) { out.push((f.name.clone(), last != up)) } }
+    for f in s.fields { if f.tells() && !std.Vec.contains(had, f.name) && !hides_name(s, f.name) { out.push((f.name.clone(), last != up)) } }
+    // Trino has no keys and reads many files at once, so rows that are alike in these columns change places all the time.
+    // All the other columns settle that. From the start of a table without a sort it is not needed, see `more_rows`.
+    if kind == .Trino && (out.len() > 0 || goes_far(s)) { for f in s.fields { if !std.Vec.contains(had, f.name) && !hides_name(s, f.name) && trino_orderable(f.kind) { out.push((f.name.clone(), last != up)) } } }
     out
 }
+
+/// Whether the page that is asked for, or shown, does not begin where the table does.
+priv fn goes_far(s: State) -> bool {
+    if by_pages(s) { return true }
+    let spot = match s.turning { .Some(t) => t.spot.clone(), .None => spot_now(s) }
+    spot.back || spot.from > 0
+}
+
+/// Whether Trino can sort by this type. What it cannot compare may stand inside of a list as well.
+fn trino_orderable(kind: str) -> bool {
+    let low = std.text.lower(kind)
+    for no in ["map(", "json", "variant", "hyperloglog", "digest", "geometry", "geography", "function(", "unknown", "color"] { if std.text.contains(low, no) { return false } }
+    true
+}
+
+/// Whether rows come in another order every time, and nothing says which one was meant.
+fn shuffled(s: State) -> bool needs { bloodql.db.Engines } { kind_of(s) == .Trino && ways(s, false).len() == 0 }
 
 priv fn sql_server_orderable(kind: str) -> bool {
     let base = bloodql.edits.plain_name(std.text.lower(kind))
@@ -103,7 +123,7 @@ fn edge(s: State, last: bool) -> Vec<Edge> needs { bloodql.db.Engines } {
     let kind = kind_of(s)
     if s.grid.rows == 0 { return out }
     let keyed = false
-    for f in s.fields { if f.primary { if hides_name(s, f.name) { return out }; keyed = true } }
+    for f in s.fields { if f.tells() { if hides_name(s, f.name) { return out }; keyed = true } }
     if !keyed { return out }
     let all = ways(s, false)
     let row = if last { s.grid.rows - 1 } else { 0 }
@@ -169,8 +189,8 @@ fn turn(mut s: State, spot: Spot, up: bool, land: Land, skip: u64, after: Vec<Ed
     forget_full(mut s)
     s.problem = ""
     s.span = .None
-    let work = page_statement(s, skip, after, most, up)
     s.turning = .Some(PageTurn { spot: spot.clone(), up, land })
+    let work = page_statement(s, skip, after, most, up)
     s.wants_rows = ask(mut s, move work, most)
 }
 
@@ -205,9 +225,12 @@ fn center_row(mut s: State) needs { bloodql.db.Engines } {
     s.at = bloodql.scroll.clamp(bloodql.scroll.units(s.selected.to_f32() * row_h(s) - high / 2.0), total(s), high, row_h(s))
 }
 
+/// Whether the table has a column that Trino can sort by, so there is another end to begin at.
+fn sorts_somehow(s: State) -> bool needs { bloodql.db.Engines } { for f in s.fields { if trino_orderable(f.kind) && !hides_name(s, f.name) { return true } }; false }
+
 fn last_page(mut s: State) needs { bloodql.db.Engines } {
     let of = spot_of(s)
-    if ways(s, true).len() > 0 { turn(mut s, Spot { back: true, of }, true, .Bottom, 0, [], page_size(s)); return }
+    if ways(s, true).len() > 0 || kind_of(s) == .Trino && sorts_somehow(s) { turn(mut s, Spot { back: true, of }, true, .Bottom, 0, [], page_size(s)); return }
     // Without an order there is no other end to begin at, so here the rows are counted.
     if s.wants_count != 0 { return }
     let only = if s.filtered == "" { "" } else { " where (${s.filtered}\n)" }
@@ -260,6 +283,7 @@ fn page_go(mut s: State, move what: PageDo) -> bool needs { bloodql.db.Engines }
             let to = (first / size + 1) * size
             if to < s.grid.rows && see.end < s.grid.rows { s.selected = to; s.at = bloodql.scroll.clamp(bloodql.scroll.units(to.to_f32() * row_h(s)), s.grid.rows, high, row_h(s)); return true }
             if !s.grid.more { s.at = std.i64.MAX / 2; s.selected = std.num.max<u64>(s.grid.rows, 1) - 1; return true }
+            if shuffled(s) { s.goes_to = .Some(to); more_shuffled(mut s, size); return true }
             let from_here = edge(s, true)
             if at.back {
                 let k = std.num.min<u64>(size, at.from)

@@ -564,6 +564,8 @@ int lite_prepare(Lite *db, const char *sql, LiteStmt **out, const char **rest) {
     take(&a, &is, 1);
     take(&a, &reads, 1);
     uint32_t params = take_number(&a), columns = take_number(&a);
+    // SQLite has fewer of both, so this is not what our program there answers.
+    if (params > 65535 || columns > 65535) { over(&a); lost(s); return s->rc; }
     if (rest) *rest = sql + (told <= strlen(sql) ? told : strlen(sql));
     if (is && s->rc == SQLITE_OK) {
         LiteStmt *st = *out = room(sizeof *st);

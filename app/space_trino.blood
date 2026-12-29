@@ -1,0 +1,92 @@
+/// How large the tables of an Iceberg catalog are. Trino keeps no list of it, but every version of a table has a summary with
+/// its size, its rows and its files, and that is one small file to read for each table.
+namespace bloodql.space
+
+/// Tables in one question. More at once take as long as they would one after another.
+priv const AT_ONCE: u64 = 25
+
+/// The names Trino has for what it reads, as everybody else writes them.
+priv const KEEPERS: [(str, str); 37] = [("iceberg", "Iceberg"), ("hive", "Hive"), ("delta_lake", "Delta Lake"), ("delta-lake", "Delta Lake"), ("hudi", "Hudi"), ("memory", "Memory"), ("blackhole", "Black hole"), ("postgresql", "PostgreSQL"), ("mysql", "MySQL"), ("mariadb", "MariaDB"), ("sqlserver", "SQL Server"), ("oracle", "Oracle"), ("clickhouse", "ClickHouse"), ("redshift", "Redshift"), ("snowflake", "Snowflake"), ("bigquery", "BigQuery"), ("singlestore", "SingleStore"), ("vertica", "Vertica"), ("duckdb", "DuckDB"), ("mongodb", "MongoDB"), ("cassandra", "Cassandra"), ("elasticsearch", "Elasticsearch"), ("opensearch", "OpenSearch"), ("redis", "Redis"), ("kafka", "Kafka"), ("druid", "Druid"), ("pinot", "Pinot"), ("prometheus", "Prometheus"), ("gsheets", "Google Sheets"), ("exasol", "Exasol"), ("lakehouse", "Lakehouse"), ("loki", "Loki"), ("thrift", "Thrift"), ("faker", "Made-up data"), ("ignite", "Ignite"), ("tpch", "Sample data, TPC-H"), ("tpcds", "Sample data, TPC-DS")]
+
+fn kept_in(name: str) -> str {
+    if name == "failing" { return "Cannot be reached" }
+    for (known, said) in KEEPERS { if known == name { return said.clone() } }
+    if name == "system" || name == "jmx" { "The server itself" } else { name.clone() }
+}
+
+/// Whether this kind of catalog says how large its tables are.
+pub fn tells_sizes(store: str) -> bool { store == "iceberg" }
+
+priv const TRINO_HEAD: str = "select 'table', s, n, element_at(m, 'total-files-size'), null, cast(cast(element_at(m, 'total-records') as bigint) - coalesce(cast(element_at(m, 'total-position-deletes') as bigint), 0) as varchar), cast(coalesce(cast(element_at(m, 'total-data-files') as bigint), 0) + coalesce(cast(element_at(m, 'total-delete-files') as bigint), 0) as varchar), null, cast(cast(to_unixtime(current_timestamp) - to_unixtime(at) as bigint) as varchar), element_at(m, 'total-position-deletes') from (\n"
+
+/// The version everybody reads is the one called main. A newer one can belong to a branch.
+priv fn trino_table(schema: str, name: str) -> str {
+    let place = bloodql.catalog.name_in(.Trino, schema)
+    let (versions, names) = (bloodql.catalog.name_in(.Trino, "$name$$snapshots"), bloodql.catalog.name_in(.Trino, "$name$$refs"))
+    "select ${bloodql.edits.literal(.Trino, .Some(schema.clone()))} as s, ${bloodql.edits.literal(.Trino, .Some(name.clone()))} as n, max(v.committed_at) as at, max_by(v.summary, v.committed_at) as m from $place.$versions v join $place.$names r on r.snapshot_id = v.snapshot_id where r.name = 'main'"
+}
+
+/// The questions that together tell the size of every table there is.
+pub fn trino_tables(has: bloodql.catalog.Contents) -> Vec<str> {
+    let out: Vec<str> = []
+    if !tells_sizes(has.store) { return out }
+    let some: Vec<str> = []
+    for o in has.objects {
+        // The catalog lists its own tables in a schema called system.
+        if o.kind != "table" && o.kind != "materialized view" || o.schema == "system" { continue }
+        some.push(trino_table(o.schema, o.name))
+        if some.len() == AT_ONCE { out.push("$TRINO_HEAD${std.text.join(some, "\nunion all\n")}\n)"); some = [] }
+    }
+    if some.len() > 0 { out.push("$TRINO_HEAD${std.text.join(some, "\nunion all\n")}\n)") }
+    out
+}
+
+/// The largest tables in one answer that reads well, out of the first hundred. None where the catalog tells no sizes.
+pub fn trino_largest(objects: [bloodql.catalog.Object]) -> Option<str> {
+    let some: Vec<str> = []
+    for o in objects { if (o.kind == "table" || o.kind == "materialized view") && o.schema != "system" && some.len() < 100 { some.push(trino_table(o.schema, o.name)) } }
+    if some.len() == 0 { return .None }
+    .Some("select s || '.' || n as \"table\", format('%.1f MB', cast(element_at(m, 'total-files-size') as double) / 1048576) as size, cast(element_at(m, 'total-records') as bigint) as about_rows from (\n${std.text.join(some, "\nunion all\n")}\n) order by cast(element_at(m, 'total-files-size') as bigint) desc nulls last limit 25")
+}
+
+/// One table that cannot be read spoils the answer for all it was asked with, so those are asked one by one then.
+pub fn apart(sql: str) -> Vec<str> {
+    if !std.text.starts_with(sql, TRINO_HEAD) { return [] }
+    let inner = sql[TRINO_HEAD.len()..sql.len() - 2].clone()
+    let all = std.text.split(inner, "\nunion all\n")
+    let out: Vec<str> = []
+    if all.len() > 1 { for one in all { out.push("$TRINO_HEAD$one\n)") } }
+    out
+}
+
+/// The parts a table is split into, the largest first. A year is kept as a number since 1970, and a column that is called
+/// `year` itself holds what it says.
+pub fn trino_pieces(schema: str, name: str) -> str {
+    let place = bloodql.catalog.name_in(.Trino, schema)
+    let (s, n) = (bloodql.edits.literal(.Trino, .Some(schema.clone())), bloodql.edits.literal(.Trino, .Some(name.clone())))
+    "select array_join(transform(map_entries(cast(cast(p.partition as json) as map(varchar, json))), e -> e[1] || ' ' || coalesce(case when contains(c.names, e[1]) then json_extract_scalar(e[2], '$$') when e[1] like '%^_year' escape '^' then cast(1970 + cast(json_extract_scalar(e[2], '$$') as bigint) as varchar) when e[1] like '%^_month' escape '^' then date_format(date_add('month', cast(json_extract_scalar(e[2], '$$') as bigint), date '1970-01-01'), '%Y-%m') when e[1] like '%^_hour' escape '^' then date_format(date_add('hour', cast(json_extract_scalar(e[2], '$$') as bigint), timestamp '1970-01-01 00:00:00'), '%Y-%m-%d %H:00') else json_extract_scalar(e[2], '$$') end, 'null')), ', '), cast(p.total_size as varchar), null, cast(p.file_count as varchar) || if(p.file_count = 1, ' file', ' files') from $place.${bloodql.catalog.name_in(.Trino, "$name$$partitions")} p cross join (select array_agg(column_name) as names from information_schema.columns where table_schema = $s and table_name = $n) c order by p.total_size desc"
+}
+
+test "SPACE-09 a catalog says what it keeps its tables in" {
+    let rows: Vec<Vec<Option<str>>> = []
+    for (name, kind) in [("hive", "hive"), ("lake", "iceberg"), ("old", "failing"), ("own", "acme"), ("shop", "postgresql")] {
+        rows.push([.Some("database"), .Some(""), .Some(name.clone()), .None, .Some(kind.clone()), .None, .None, .None, .None, if name == "lake" { .Some("here") } else { .None }])
+    }
+    let said: Vec<str> = []
+    for p in read(.Trino, rows).places { said.push("${p.name} ${p.kept} ${p.here}") }
+    assert std.text.join(said, ", ") == "hive Hive false, lake Iceberg true, old Cannot be reached false, own acme false, shop PostgreSQL false"
+}
+
+test "SPACE-08 the tables of a lake are asked in a few questions, and one by one when one of them is broken" {
+    let has = bloodql.catalog.Contents { store: "iceberg" }
+    for i in 0..60 { has.objects.push(bloodql.catalog.Object { schema: "sales", name: "it's $i", kind: "table" }) }
+    has.objects.push(bloodql.catalog.Object { schema: "sales", name: "seen", kind: "view" })
+    has.objects.push(bloodql.catalog.Object { schema: "system", name: "iceberg_tables", kind: "table" })
+    let all = trino_tables(has)
+    assert all.len() == 3 && apart(all[0]).len() == 25 && apart(all[2]).len() == 10
+    assert std.text.contains(all[2], "\"it's 59$$snapshots\"") && std.text.contains(all[2], "'it''s 59' as n") && !std.text.contains(all[2], "seen") && !std.text.contains(all[2], "iceberg_tables")
+    let one = apart(all[0])[3].clone()
+    assert std.text.contains(one, "it''s 3'") && apart(one).len() == 0 && apart("select 1").len() == 0
+    has.store = "hive"
+    assert trino_tables(has).len() == 0
+}

@@ -12,8 +12,8 @@
 // So many rows that do not fit are listed. The rest are only counted.
 enum { MOST_BAD = 100000, MOST_BAD_STOPPING = 1000, MOST_SHOWN = 300 };
 
-static void bad_row(Load *l, uint64_t line, const char *column, const char *value, size_t n, const char *problem) {
-    if (l->bads >= MOST_BAD) return;
+static void bad_row(Load *l, uint64_t line, char *key, const char *column, const char *value, size_t n, const char *problem) {
+    if (l->bads >= MOST_BAD) { free(key); return; }
     if (l->bads == l->bad_room) {
         l->bad_room = l->bad_room ? l->bad_room * 2 : 64;
         l->bad = realloc(l->bad, l->bad_room * sizeof *l->bad);
@@ -23,9 +23,22 @@ static void bad_row(Load *l, uint64_t line, const char *column, const char *valu
     if (cut) { n = MOST_SHOWN; while (n && ((uint8_t)value[n] & 0xC0) == 0x80) n--; }
     char *shown = value ? malloc(n + 4) : NULL;
     if (shown) { memcpy(shown, value, n); memcpy(shown + n, cut ? "\xE2\x80\xA6" : "", cut ? 4 : 1); }
-    l->bad[l->bads] = (Bad){ line, (uint32_t)l->bads, column, shown, copy_text(problem) };
+    l->bad[l->bads] = (Bad){ line, (uint32_t)l->bads, column, shown, copy_text(problem), key };
     l->bads++;
 }
+
+// The key of the row at hand, for a copy of a table that has one.
+static const Cell *key_cell(const Load *l) { return l->tells >= 0 && l->tells < l->src->count && !l->src->cells[l->tells].null ? &l->src->cells[l->tells] : NULL; }
+
+static char *text_of(const char *p, size_t n) {
+    char *out = malloc(n + 1);
+    if (!out) abort();
+    memcpy(out, p, n);
+    out[n] = 0;
+    return out;
+}
+
+static char *key_here(const Load *l) { const Cell *c = key_cell(l); return c ? text_of(c->data, c->len) : NULL; }
 
 static int by_line(const void *a, const void *b) {
     const Bad *x = a, *y = b;
@@ -63,8 +76,8 @@ static void hex(Buf *o, const char *p, size_t n) {
 static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
     Buf *o = &l->rows;
     if (l->way->put) { l->way->put(l, at, as, p, n); return; }
-    if (l->engine == 's') {
-        // SQLite gets the values themselves, so they are only kept until then.
+    if (l->engine == 's' || l->engine == 'r') {
+        // SQLite gets the values themselves, and Trino one column after the other, so they are only kept until then.
         uint8_t head[9] = { (uint8_t)as };
         uint64_t len = n;
         memcpy(head + 1, &len, 8);
@@ -97,6 +110,8 @@ static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
     else escaped(o, p, n);
     if (at + 1 == l->count) buf_add(o, "\n", 1);
 }
+
+void load_put(Load *l, uint32_t at, int as, const char *p, size_t n) { put(l, at, as, p, n); }
 
 typedef struct { const char *p; size_t n; } Part;
 
@@ -243,6 +258,22 @@ static size_t in_digits(char *text, size_t n, size_t room) {
 
 static bool widens(const Load *l, const Target *t) { return l->engine == 't' && l->before && *l->before && !t->required && !strcasecmp(t->type, SHORT_TEXT); }
 
+// Days that Postgres has and others do not. They never end, come before the year one, or have a year of more than four
+// digits. SQLite has only text for a day, so it keeps them as they are.
+static bool far_day(const char *p, size_t n, int *kind) {
+    if ((n == 8 && !strncasecmp(p, "infinity", 8)) || (n == 9 && !strncasecmp(p, "-infinity", 9))) { *kind = KIND_DATE; return true; }
+    size_t digits = 0;
+    while (digits < n && isdigit((unsigned char)p[digits])) digits++;
+    bool before = n > 3 && !strncasecmp(p + n - 3, " bc", 3);
+    if (before) n -= 3;
+    if (digits < 4 || digits > 6 || n <= digits || p[digits] != '-' || n - digits > 40 || !(before || digits > 4)) return false;
+    // The rest is like any other day. The year 2000 has all of them.
+    char near[48], out[48];
+    memcpy(near, "2000", 4);
+    memcpy(near + 4, p + digits, n - digits);
+    return read_when(near, n - digits + 4, ORDER_YEAR, kind, out);
+}
+
 // Writes one value down for the server, or says why it does not fit.
 static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, char *why, size_t room) {
     if (l->way->fit) {
@@ -275,10 +306,10 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
                 return "This is not a number.";
             }
             size_t k = read_number(p, n, s->comma, true, small);
-            if (!k && t->kind == KIND_REAL) {
+            if (!k && t->kind != KIND_WHOLE) {
                 static const char *const words[] = { "nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity" };
                 for (int i = 0; i < 7; i++) if (strlen(words[i]) == n && !strncasecmp(words[i], p, n)) {
-                    if (l->engine == 'm' || l->engine == 't' || (l->engine == 's' && (i == 0 || l->s->engine->lasting))) return "This database cannot keep a number like this.";
+                    if (l->engine == 'm' || l->engine == 't' || ((l->engine == 'c' || l->engine == 'r') && t->kind == KIND_EXACT) || (l->engine == 's' && (i == 0 || l->s->engine->lasting))) return "This database cannot keep a number like this.";
                     if (l->engine == 's') { put(l, at, AS_NUMBER, words[i][0] == '-' ? "-9e999" : "9e999", words[i][0] == '-' ? 6 : 5); return NULL; }
                     const char *as = i == 0 ? l->engine == 'c' ? "nan" : "NaN" : words[i][0] == '-' ? l->engine == 'c' ? "-inf" : "-Infinity" : l->engine == 'c' ? "inf" : "Infinity";
                     put(l, at, AS_NUMBER, as, strlen(as));
@@ -288,7 +319,6 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             if (!k) {
                 int yes = read_truth(p, n, false);
                 if (yes >= 0 && t->kind == KIND_WHOLE) { put(l, at, AS_NUMBER, yes ? "1" : "0", 1); return NULL; }
-                if (t->kind == KIND_EXACT && n == 3 && !strncasecmp(p, "nan", 3) && l->engine == 'p') { put(l, at, AS_NUMBER, "NaN", 3); return NULL; }
                 return "This is not a number.";
             }
             if (t->kind == KIND_REAL) { put(l, at, AS_NUMBER, small, k); return NULL; }
@@ -346,7 +376,12 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
             if (!read_when(p, n, t->order, &kind, day)) {
                 // Another order that fits only one way is meant that way.
                 if (t->order != ORDER_YEAR && read_when(p, n, ORDER_YEAR, &kind, day)) goto known;
-                if (l->engine == 'p' && ((n == 8 && !strncasecmp(p, "infinity", 8)) || (n == 9 && !strncasecmp(p, "-infinity", 9)))) { put(l, at, AS_TEXT, p, n); return NULL; }
+                if (far_day(p, n, &kind)) {
+                    if (l->engine != 'p' && l->engine != 's') return "This database cannot keep a date like this.";
+                    if (t->kind == KIND_DATE && kind != KIND_DATE) return "This has a time of day, and the column only keeps the date.";
+                    put(l, at, AS_TEXT, p, n);
+                    return NULL;
+                }
                 if (n == 10 && !memcmp(p, "0000-00-00", 10)) return "This day does not exist.";
                 return t->kind == KIND_DATE ? "This is not a date." : "This is not a date and time.";
             }
@@ -373,7 +408,8 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
         }
         case KIND_JSON:
             if (json && c->raw) { put(l, at, AS_TEXT, p, n); return NULL; }
-            if (is_json(p, n) && (!json || ((*p == '{' || *p == '[') && t->order != TEXT_IS_TEXT))) { put(l, at, AS_TEXT, p, n); return NULL; }
+            // A column of text in another database that holds JSON is read the way a CSV is.
+            if (is_json(p, n) && (!json || (t->order != TEXT_IS_TEXT && (*p == '{' || *p == '[' || is_cross(s->path))))) { put(l, at, AS_TEXT, p, n); return NULL; }
             if (!json) return "This is not JSON.";
             l->space.len = 0;
             json_text(&l->space, c->data, c->len);
@@ -425,6 +461,13 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
         }
         if (!is_uuid(p, n)) return "This is not a UUID.";
     }
+    // JSON that is only a text keeps its quotes in a column of text, or it would not be JSON any more.
+    if (text && json && !c->raw && t->order == TEXT_IS_TEXT && is_cross(s->path)) {
+        l->space.len = 0;
+        json_text(&l->space, p, n);
+        p = l->space.data;
+        n = l->space.len;
+    }
     if (!good_letters((const uint8_t *)p, n)) {
         if (l->engine != 'c') return "These bytes are not text in UTF-8.";
     }
@@ -450,7 +493,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
 // ---- sending
 
 // Where rows cannot be taken back, the first one that the server refuses ends it.
-static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo; }
+static bool lasting(const Load *l) { return l->s->engine->lasting && !*l->undo && (!l->way->waits || l->direct); }
 static bool too_many(const Load *l) { return !l->skip && (l->bad_rows >= MOST_BAD_STOPPING || (l->refused && lasting(l))); }
 
 // Whether a server refused a row because its key is there already. Each has a code of its own for that.
@@ -466,20 +509,26 @@ static bool flush(Load *l) {
     uint32_t at = l->sent;
     if (!l->window) l->window = l->way->rows;
     while (at < l->held) {
-        if (l->gone[at]) { at++; continue; }
+        if (l->gone[at]) { at++; if (l->suspect) l->suspect--; if (l->sure) l->sure--; continue; }
         if (s->cancelled) { result_fail(l->r, BQL_CANCELLED, "Stopped."); return false; }
-        uint32_t end = at;
-        while (end < l->held && end - at < l->window && !l->gone[end]) end++;
+        // Half of the rows that hold a bad one, until it stands alone.
+        uint32_t end = at, most = l->sure ? l->sure : l->alone || l->suspect == 1 ? 1 : l->suspect ? l->suspect / 2 : l->window;
+        if (!l->sure) l->alone = false;
+        while (end < l->held && end - at < most && !l->gone[end]) end++;
         l->from = at;
         l->many = end - at;
         l->done = 0;
-        l->fault = -1;
+        l->fault = l->guess = -1;
         l->fatal = false;
         if (l->way->send(s, l, l->r)) {
             // It may have taken fewer than it was offered.
             l->in += l->many;
             at += l->many;
-            l->window = l->window < l->way->rows / 8 ? l->window * 8 : l->way->rows;
+            l->since += l->many;
+            bool sought = l->suspect || l->sure;
+            l->suspect -= l->many < l->suspect ? l->many : l->suspect;
+            l->sure -= l->many < l->sure ? l->many : l->sure;
+            if (!sought) l->window = l->window < l->way->rows / 4 ? l->window * 4 : l->way->rows;
             s->seen_rows = l->in;
             continue;
         }
@@ -487,10 +536,13 @@ static bool flush(Load *l) {
         l->in += l->done;
         at += l->done;
         l->many -= l->done;
+        l->since += l->done;
         if (l->fatal || s->cancelled || r->status != BQL_ERROR) return false;
         if (l->fault < 0 && l->many > 1) {
-            // Somewhere in here is a row that does not fit. The first half comes next.
-            l->window = l->many / 2;
+            // Somewhere in here is a row that does not fit.
+            l->suspect = l->many;
+            l->alone = l->guess >= 0 && l->guess < l->many;
+            l->sure = l->alone ? (uint32_t)l->guess : 0;
             result_forget(r);
             continue;
         }
@@ -498,7 +550,15 @@ static bool flush(Load *l) {
         if (which >= l->held) which = at;
         const char *column = NULL;
         if (r->hint && !strncmp(r->hint, "column ", 7)) for (uint32_t i = 0; i < l->count; i++) if (!strcmp(l->targets[i].plain, r->hint + 7)) column = l->targets[i].plain;
-        bad_row(l, l->lines[which], column, NULL, 0, r->error ? r->error : "The server did not take this row.");
+        // The rows before it are good and were taken back with it, so they go alone, and only once more.
+        l->sure = which - at;
+        l->suspect = 0;
+        l->alone = false;
+        // Rows like this tend to come at the same distance, so the next block is about that long.
+        l->since += which - at;
+        l->window = l->since < 16 ? 16 : l->since < l->way->rows ? l->since : l->way->rows;
+        l->since = 0;
+        bad_row(l, l->lines[which], l->tells >= 0 ? text_of(l->keys.data + l->key_at[which], l->key_at[which + 1] - l->key_at[which]) : NULL, column, NULL, 0, r->error ? r->error : "The server did not take this row.");
         l->clash |= is_clash(r);
         result_forget(r);
         l->gone[which] = 1;
@@ -507,7 +567,7 @@ static bool flush(Load *l) {
         if (too_many(l)) break;
     }
     l->held = l->sent = 0;
-    l->rows.len = 0;
+    l->rows.len = l->keys.len = 0;
     return !too_many(l);
 }
 
@@ -521,16 +581,16 @@ static bool take(Source *src, void *arg) {
     bool plain = src->form == FORM_CSV || src->form == FORM_TSV;
     if (src->odd || (plain && src->count != src->columns)) {
         if (!src->odd) snprintf(why, sizeof why, "This line has %u %s instead of %u.", src->count, src->count == 1 ? "value" : "values", src->columns);
-        bad_row(l, src->line, NULL, src->count ? src->cells[0].data : "", src->count ? src->cells[0].len : 0, src->odd ? src->odd : why);
+        bad_row(l, src->line, key_here(l), NULL, src->count ? src->cells[0].data : "", src->count ? src->cells[0].len : 0, src->odd ? src->odd : why);
         bad = true;
     } else for (uint32_t i = 0; i < l->count; i++) {
         const Target *t = &l->targets[i];
         const Cell *c = t->from < src->count ? &src->cells[t->from] : NULL;
         const char *no = fit(l, i, t, c, why, sizeof why);
         if (l->narrow) return false;
-        if (no) { bad_row(l, src->line, t->plain, c && !c->null ? c->data : NULL, c ? c->len : 0, no); bad = true; }
+        if (no) { bad_row(l, src->line, key_here(l), t->plain, c && !c->null ? c->data : NULL, c ? c->len : 0, no); bad = true; }
     }
-    if (!bad && l->largest && l->rows.len - from > l->largest) { bad_row(l, src->line, NULL, NULL, 0, "This row is larger than the server takes at once."); bad = true; }
+    if (!bad && l->largest && l->rows.len - from > l->largest) { bad_row(l, src->line, key_here(l), NULL, NULL, 0, "This row is larger than the server takes at once."); bad = true; }
     if (bad || l->trying) {
         l->rows.len = from;
         l->bad_rows += bad;
@@ -541,10 +601,17 @@ static bool take(Source *src, void *arg) {
         l->starts = realloc(l->starts, (l->room + 1) * sizeof *l->starts);
         l->lines = realloc(l->lines, l->room * sizeof *l->lines);
         l->gone = realloc(l->gone, l->room);
-        if (!l->starts || !l->lines || !l->gone) abort();
+        if (l->tells >= 0) l->key_at = realloc(l->key_at, (l->room + 1) * sizeof *l->key_at);
+        if (!l->starts || !l->lines || !l->gone || (l->tells >= 0 && !l->key_at)) abort();
     }
     l->starts[l->held] = from;
     l->lines[l->held] = src->line;
+    if (l->tells >= 0) {
+        const Cell *key = key_cell(l);
+        l->key_at[l->held] = l->keys.len;
+        if (key) buf_add(&l->keys, key->data, key->len);
+        l->key_at[l->held + 1] = l->keys.len;
+    }
     l->gone[l->held++] = 0;
     l->starts[l->held] = l->rows.len;
     // After a row that did not fit they go in small parts until all is well again.
@@ -576,6 +643,7 @@ uint32_t load_each(const Load *l, Buf *out, int which, const char *between, cons
 }
 
 void load_waiting(const Load *l, Buf *out) {
+    if (l->waiting) { buf_say(out, l->waiting); return; }
     if (l->engine == 'p') buf_say(out, "pg_temp.");
     if (l->engine == 's') buf_say(out, "temp.");
     if (l->engine == 't') buf_say(out, "#");
@@ -717,8 +785,8 @@ Source *source_from(const Statement *st) {
 }
 
 static void tell_bad(Load *l, Result *r) {
-    // A sheet, a Parquet file and another table have rows and no lines.
-    const char *const names[] = { is_cross(l->src->path) || l->src->form == FORM_EXCEL || l->src->form == FORM_PARQUET ? "Row" : "Line", "Column", "Value", "Problem" };
+    // A sheet, a Parquet file and another table have rows and no lines. A table gives them in any order, so its key says more.
+    const char *const names[] = { l->tells >= 0 ? l->src->names[l->tells] : is_cross(l->src->path) || l->src->form == FORM_EXCEL || l->src->form == FORM_PARQUET ? "Row" : "Line", "Column", "Value", "Problem" };
     static const char *const types[] = { "bigint", "text", "text", "text" };
     result_columns(r, 4);
     for (int i = 0; i < 4; i++) { r->names[i] = copy_text(names[i]); r->types[i] = copy_text(types[i]); }
@@ -726,7 +794,8 @@ static void tell_bad(Load *l, Result *r) {
     for (uint64_t i = 0; i < l->bads; i++) {
         const Bad *b = &l->bad[i];
         char line[24];
-        result_value(r, line, (size_t)snprintf(line, sizeof line, "%llu", (unsigned long long)b->line), false);
+        if (b->key) result_value(r, b->key, strlen(b->key), false);
+        else result_value(r, line, (size_t)snprintf(line, sizeof line, "%llu", (unsigned long long)b->line), l->tells >= 0);
         result_value(r, b->column ? b->column : "", b->column ? strlen(b->column) : 0, !b->column);
         result_value(r, b->value ? b->value : "", b->value ? strlen(b->value) : 0, !b->value);
         result_value(r, b->problem, strlen(b->problem), false);
@@ -832,6 +901,8 @@ static bool load_once(Session *s, Request *q, Result *r) {
         source_columns(l->src, names);
         for (uint32_t i = 0; i < names; i++) l->src->names[i] = copy_text(q->list[3].values[PLACE_VALUES + i]);
     }
+    // A copy has no sheet, and says there which of its values is the key.
+    l->tells = is_cross(l->src->path) && l->src->sheet && *l->src->sheet && number(l->src->sheet) < l->src->columns ? (int64_t)number(l->src->sheet) : -1;
     // Earlier batches cannot be taken back, so every value is tried before the first one goes in.
     bool fine = !l->way->know || l->way->know(s, l, r);
     if (fine && ((!l->skip && lasting(l)) || l->ahead)) {
@@ -840,12 +911,13 @@ static bool load_once(Session *s, Request *q, Result *r) {
         l->trying = false;
         // The rows that stay out are found and told once more.
         if (l->skip) {
-            for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); }
+            for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); free(l->bad[i].key); }
             l->bads = l->bad_rows = 0;
         }
     }
     if (fine && l->way->begin(s, l, r)) {
         bool read = read_all(l);
+        l->last = true;
         bool whole = read && !l->narrow && !too_many(l) && r->status == BQL_OK && flush(l) && r->status == BQL_OK && !s->cancelled;
         bool keep = whole && (l->skip || !l->bad_rows);
         if (l->there == THERE_COUNT) { fine = keep && count_waiting(l); keep = false; }
@@ -880,10 +952,11 @@ static bool load_once(Session *s, Request *q, Result *r) {
     char what[40] = "IMPORT";
     if (l->there != THERE_STOP) snprintf(what, sizeof what, "IMPORT %llu", (unsigned long long)l->fresh);
     r->command = copy_text(what);
-    for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); }
+    for (uint64_t i = 0; i < l->bads; i++) { free(l->bad[i].value); free(l->bad[i].problem); free(l->bad[i].key); }
     free(l->bad);
     free(l->rows.data); free(l->space.data); free(l->other.data);
     free(l->starts); free(l->lines); free(l->gone);
+    free(l->keys.data); free(l->key_at);
     free(l->targets);
     source_free(l->src);
     // A server that could not take back what was in has said so, and that stands.

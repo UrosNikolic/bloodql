@@ -26,6 +26,9 @@ typedef struct {
     uint8_t *place;
     bool down[MOST_KEYS];
     int64_t key[MOST_KEYS], before[MOST_KEYS];
+    // The key of every row that is held, when it is one number.
+    int64_t *held;
+    uint32_t room;
     // Whether every row of this batch came behind the one before, whether one did not after that was announced,
     // whether a message is on its way, how much of the rows went with it, and whether this batch waits until it is whole.
     bool climbs, loose, sending, told, stuck;
@@ -200,7 +203,17 @@ void sqlserver_put(Load *l, uint32_t at, bool null, const char *p, size_t n) {
         int size = whole_size(&l->targets[at]);
         tds_put(out, (uint64_t)size, 1);
         tds_put(out, v, (unsigned)size);
-        if (own && own->place[at]) own->key[own->place[at] - 1] = (int64_t)v;
+        if (own && own->place[at]) {
+            own->key[own->place[at] - 1] = (int64_t)v;
+            if (own->keys == 1) {
+                if (l->held >= own->room) {
+                    own->room = own->room ? own->room * 2 : 4096;
+                    own->held = realloc(own->held, own->room * sizeof *own->held);
+                    if (!own->held) abort();
+                }
+                own->held[l->held] = (int64_t)v;
+            }
+        }
     } else if (form == REAL) {
         char text[128];
         size_t k = n < sizeof text - 1 ? n : sizeof text - 1;
@@ -257,6 +270,7 @@ static void forget(Load *l) {
     if (!own) return;
     free(own->empty);
     free(own->place);
+    free(own->held);
     free(own->head.data);
     free(own->bulk.data);
     free(own->ordered.data);
@@ -499,6 +513,17 @@ static void refused(Session *s, Load *l, Result *said, Result *r) {
     result_drop(state);
 }
 
+// The server names the value that was there already, as in `The duplicate key value is (97).` The last row with this key
+// is one that does not fit, unless it was about another index.
+static void guess(Load *l, const char *why) {
+    const Own *own = l->own;
+    const char *open = why && own->keys == 1 && own->held ? strrchr(why, '(') : NULL;
+    char *end = NULL;
+    long long key = open ? strtoll(open + 1, &end, 10) : 0;
+    if (!open || end == open + 1 || *end != ')') return;
+    for (uint32_t i = l->many; i--;) if (own->held[l->from + i] == key) { l->guess = i; return; }
+}
+
 // Whether the last row comes behind the one before it, the way the table is ordered.
 static bool follows(Own *own, bool first) {
     int64_t way = 0;
@@ -564,7 +589,7 @@ static bool send_rows(Session *s, Load *l, Result *r) {
         ok = run(s, own->match.data, said) && result_number(said, &fresh);
         if (ok) l->fresh += fresh;
     }
-    if (!ok) refused(s, l, said, r);
+    if (!ok) { refused(s, l, said, r); guess(l, said->error); }
     result_drop(said);
     return ok;
 }

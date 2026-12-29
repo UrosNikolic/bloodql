@@ -624,6 +624,9 @@ test "MSSQL-25 SQL Server says how it runs a statement, measures it and names th
         let sql = "select note from dbo.plan_visits where shop = 17"
         let p = sqlserver_plan(s, sql, false)
         assert !p.measured && p.total is .None && p.steps.len() >= 1 && p.steps[0].depth == 0
+        // The index is offered before anything ran as well.
+        let early = bloodql.explain.findings(.SqlServer, p, sql)
+        assert early.len() == 1 && "${early[0].sql}" == "create index plan_visits_shop on dbo.plan_visits (shop)"
         // Nothing stays planned only.
         let one = sqlserver_ok(s, bloodql.db.Statement.of("select 1 as a"))
         assert one.rows == 1 && one.columns[0].name == "a"
@@ -1915,5 +1918,53 @@ test "MSSQL-52 an import waits for a table somebody else has, and can be stopped
             std.sys.Stdio.eprintln("$stop $said $took ms")
             if stop { assert said == "Status.Stopped Stopped. 0" && took < 4000 } else { assert said == "Status.Ok  60000" }
         }
+    } }
+}
+
+@tag("lab")
+test "FOLLOW-04 SQL Server tells every column of a link" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        for sql in [
+            "drop table if exists dbo.bql_pair_from, dbo.bql_pair_to"
+            "create table dbo.bql_pair_to ([Order <No.>] varchar(20) not null, line int not null, primary key ([Order <No.>], line))"
+            "create table dbo.bql_pair_from (id int identity primary key, line int, who int default 3, [order] varchar(20), twice as line * 2, need int not null, foreign key ([order], line) references dbo.bql_pair_to ([Order <No.>], line))"
+        ] { bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain).handle) }
+        let r = sqlserver_ok(s, bloodql.catalog.fields_statement(.SqlServer, bloodql.catalog.Object { schema: "dbo", name: "bql_pair_from", kind: "table", form: .Table }))
+        let words: Vec<str> = []
+        for f in bloodql.catalog.fields(r.handle, r.rows) {
+            words.push("${f.name} ${bloodql.new_word(f)}")
+            let want: Vec<(str, str)> = if f.name == "line" || f.name == "order" { [("order", "Order <No.>"), ("line", "line")] } else { [] }
+            assert f.pairs == want
+        }
+        bloodql.db.Engines.free(r.handle)
+        assert std.text.join(words, ", ") == "id default, line null, who default, order null, twice computed, need needed"
+        bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of("drop table dbo.bql_pair_from, dbo.bql_pair_to"), .Plain).handle)
+    } }
+}
+
+@tag("lab")
+test "ROWS-16 a unique index of SQL Server stands in for a missing key" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines } {
+        let .Some(c) = sqlserver_lab() else { return }
+        let s = c.open("")
+        defer { bloodql.db.Engines.close(s) }
+        for (columns, want) in [
+            ("a int primary key, b int not null unique", "a"),
+            ("a int not null, b int not null, c int not null, unique (a, b), unique (c)", "c"),
+            ("a int not null, b int not null, c int, unique (c), unique (a, b)", "a b"),
+            ("a int unique, b int not null", ""),
+            ("a int not null, b int not null, index only_some unique (a) where b > 0", ""),
+        ] {
+            for sql in ["drop table if exists dbo.bql_stand_in", "create table dbo.bql_stand_in ($columns)"] { bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of(sql), .Plain).handle) }
+            let r = sqlserver_ok(s, bloodql.catalog.fields_statement(.SqlServer, bloodql.catalog.Object { schema: "dbo", name: "bql_stand_in", kind: "table", form: .Table }))
+            let keys: Vec<str> = []
+            for f in bloodql.catalog.fields(r.handle, r.rows) { if f.tells() { keys.push(f.name.clone()) } }
+            bloodql.db.Engines.free(r.handle)
+            assert "$columns ${std.text.join(keys, " ")}" == "$columns $want"
+        }
+        bloodql.db.Engines.free(sqlserver_ok(s, bloodql.db.Statement.of("drop table dbo.bql_stand_in"), .Plain).handle)
     } }
 }

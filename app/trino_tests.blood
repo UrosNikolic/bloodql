@@ -1,0 +1,820 @@
+namespace bloodql
+
+// These need the lab's Trino: `bin/lab up tr484`, then `blood test app/trino_tests.blood --tag lab`.
+
+priv fn trino_say(session: u64, mode: bloodql.db.Mode, work: bloodql.db.Statement) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(session, 1, mode, 1000, [work.clone()])
+    let from = std.sys.Clock.wall().ns
+    loop {
+        if bloodql.db.take() is .Some(done) {
+            let out = if done.status != .Ok { "failed ${done.failure.message} @${done.failure.position}" } else {
+                let text = "${done.affected}"
+                for r in 0..std.num.min(done.rows, 20) { text = "$text;"; for c in 0..done.columns.len() { text = "$text ${bloodql.db.cell(done.handle, r, c) ?? "NULL"}" } }
+                "$text"
+            }
+            bloodql.db.Engines.free(done.handle)
+            return out
+        }
+        assert std.sys.Clock.wall().ns - from < 20_000_000_000
+    }
+}
+
+priv fn trino_open() -> u64 needs { bloodql.db.Engines } { bloodql.db.Engines.open(14, "host='127.0.0.1' port='56584' user='reader' dbname='memory/default' sslmode='disable'", "", "", "", "") }
+
+@tag("lab")
+test "TRINO-01 rows, mistakes and changes come back as they are" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let wrong = ""
+        for (mode, sql, says) in [
+            (bloodql.db.Mode.Read, "select 9223372036854775807, 1.50, 'é\"\n', null, x'00ff', array[1, null], map(array['a'], array[1]), nan(), true;", "1; 9223372036854775807 1.50 é\"\n NULL \\x00ff [1,null] {\"a\":1} NaN true"),
+            (.Read, "select\n  nope from tpch.tiny.nation", "failed Column 'nope' cannot be resolved @10"),
+            (.Plain, "selec 1", "failed mismatched input 'selec'. @1"),
+            (.Read, "create table memory.default.never (a int)", "failed Only reading is allowed here, and this statement does more than read. @0"),
+            (.Read, "/* /* */ select 1", "1; 1"),
+            (.Read, "explain analyze create table memory.default.never as select 1 a", "failed Cannot execute write in a read-only transaction @0"),
+            (.Read, "select * from table(shop.system.query(query => 'select 1'))", "failed Only reading is allowed here, and this can change something or reach files, programs or other servers. @0"),
+            (.Plain, "drop table if exists memory.default.engine_test", "0"),
+            (.Plain, "create table memory.default.engine_test (id bigint, name varchar)", "0"),
+            (.Plain, "insert into memory.default.engine_test values (1, 'a'), (2, 'b')", "2"),
+            (.Read, "select count(*) from tpch.sf1.orders", "1; 1500000"),
+        ] {
+            let got = trino_say(s, mode, bloodql.db.Statement.of(sql))
+            if got != says { wrong = "$wrong\n$sql\n  $got" }
+        }
+        assert wrong == ""
+        assert trino_say(s, .Read, bloodql.db.Statement { sql: "select name from memory.default.engine_test where id = cast(? as bigint) and coalesce(?, 'it''s') = 'it''s'", values: [.Some("2"), .None] }) == "1; b"
+        assert std.text.starts_with(trino_say(s, .Read, bloodql.db.Statement.of("select orderkey from tpch.sf1.orders")), "1000;")
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("drop table memory.default.engine_test")) == "0"
+        bloodql.db.Engines.close(s)
+    }
+}
+
+priv fn trino_with(port: u32, more: str, password: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let s = bloodql.db.Engines.open(14, "host='localhost' port='$port' dbname='tpch/tiny' connect_timeout='10' $more", password, "", "", "")
+    let out = trino_say(s, .Read, bloodql.db.Statement.of("select current_user"))
+    bloodql.db.Engines.close(s)
+    out
+}
+
+@tag("lab")
+test "TRINO-02 a password and a token sign in over an encrypted line only" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let ca = "sslmode='verify-full' sslrootcert='build/lab/certificates/ca.crt'"
+        let token = std.text.trim(std.sys.Fs.read_text("build/lab/trino.token") catch { _ => "" })
+        let wrong = ""
+        for (port, more, password, says) in [
+            (56604u32, "$ca user='reader'", "lab-only", "1; reader"),
+            (56604, "$ca user='reader'", "wrong", "failed Trino refused the user name, password or token. @0"),
+            (56604, "$ca user='reader'", "", "failed This Trino server wants to know who you are. Enter a password or choose Browser in the connection settings. @0"),
+            (56604, "$ca user='reader' options='token'", token, "1; reader"),
+            (56604, "$ca user='reader' options='token'", "not.a.token", "failed Trino refused the user name, password or token. @0"),
+            (56584, "sslmode='disable' user='somebody'", "", "1; somebody"),
+        ] {
+            let got = trino_with(port, more, password)
+            if got != says { wrong = "$wrong\n$more\n  $got" }
+        }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "TRINO-03 a statement that is stopped ends on the server as well, and the session goes on" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let mark = "stop_test_${std.sys.Clock.wall().ns}"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select 1")) == "1; 1"
+        assert bloodql.db.run(s, 7, .Read, 10, [bloodql.db.Statement.of("select count(*) as $mark from tpch.sf100.lineitem a cross join tpch.sf100.lineitem b")])
+        std.sys.Clock.sleep(std.time.millis(1500))
+        let from = std.sys.Clock.wall().ns
+        bloodql.db.Engines.cancel(s, 7)
+        loop {
+            if bloodql.db.take() is .Some(done) {
+                assert done.status == .Stopped
+                bloodql.db.Engines.free(done.handle)
+                break
+            }
+            assert std.sys.Clock.wall().ns - from < 3_000_000_000
+        }
+        // The server needs a moment to let go of its workers.
+        loop {
+            if trino_say(s, .Read, bloodql.db.Statement.of("select count(*) from system.runtime.queries where query like 'select count(*) as $mark%' and state not in ('FINISHED', 'FAILED')")) == "1; 0" { break }
+            assert std.sys.Clock.wall().ns - from < 5_000_000_000
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        bloodql.db.Engines.close(s)
+    }
+}
+
+/// Every kind of column with a value of it, what it is asked for, and whether the row is found.
+priv fn trino_asks() -> Vec<(str, str, Vec<(bloodql.where.Op, str, str, bool)>)> {
+    [
+        ("varchar", "'Ana O''Neil 50%_a'", [(.Is, "Ana O'Neil 50%_a", "", true), (.Not, "Ana", "", true), (.NotOrNull, "Ana", "", true), (.Contains, "o'neil 50%_", "", true), (.Contains, "50_", "", false), (.Lacks, "zoë", "", true), (.Starts, "ANA", "", true), (.Ends, "_A", "", true), (.OneOf, "x, Ana O'Neil 50%_a", "", true), (.NoneOf, "x, y", "", true), (.Null, "", "", false), (.Filled, "", "", true)])
+        ("char(6)", "'ab'", [(.Is, "ab", "", true), (.Starts, "A", "", true)])
+        ("bigint", "9223372036854775807", [(.Is, "9223372036854775807", "", true), (.More, "9223372036854775806", "", true), (.Between, "1", "5", false), (.OneOf, "1, 2", "", false)])
+        ("decimal(12,2)", "1.50", [(.Is, "1.5", "", true), (.Less, "1.51", "", true)])
+        ("double", "1250", [(.Is, "1250", "", true), (.AtLeast, "1250.5", "", false)])
+        ("real", "1.5", [(.Is, "1.5", "", true)])
+        ("boolean", "true", [(.True, "", "", true), (.False, "", "", false)])
+        ("date", "date '2026-02-28'", [(.Is, "2026-02-28", "", true), (.Between, "2026-02-01", "2026-02-28", true), (.Less, "2026-02-28", "", false), (.Last, "100000 days", "", true)])
+        ("timestamp(3)", "timestamp '2026-02-28 23:59:59.999'", [(.Is, "2026-02-28", "", true), (.Not, "2026-02-28", "", false), (.Between, "2026-02-01", "2026-02-28", true), (.AtLeast, "2026-02-28 23:59:59.999", "", true), (.Last, "5 weeks", "", false)])
+        ("timestamp(6) with time zone", "now() - interval '1' day", [(.Last, "2 days", "", true), (.Last, "12 hours", "", false), (.AtLeast, "2026-01-01", "", true)])
+        ("time(3)", "time '12:30:00.500'", [(.Is, "12:30:00.5", "", true), (.Contains, "12:30", "", true)])
+        ("uuid", "uuid '6d7f0f60-0000-4000-8000-000000000001'", [(.Is, "6d7f0f60-0000-4000-8000-000000000001", "", true), (.Contains, "6D7F", "", true), (.NoneOf, "6d7f0f60-0000-4000-8000-000000000002", "", true)])
+        ("ipaddress", "ipaddress '10.0.0.1'", [(.Is, "10.0.0.1", "", true), (.Contains, "10.", "", true)])
+        ("json", "json '{\"a\":[1,2]}'", [(.Is, "{\"a\": [1, 2]}", "", true), (.Contains, "\"A\"", "", true)])
+        ("array(varchar)", "array['x', 'it''s']", [(.Is, "[\"x\",\"it's\"]", "", true), (.Contains, "it's", "", true)])
+        ("map(varchar, integer)", "map(array['k'], array[1])", [(.Is, "{\"k\":1}", "", true), (.Contains, "\"k\"", "", true)])
+        ("row(a integer, \"b c\" varchar)", "row(1, 'z')", [(.Is, "[1,\"z\"]", "", true), (.Contains, "z", "", true)])
+        ("varbinary", "x'00ff'", [(.Is, "\\x00ff", "", true), (.Not, "\\x00", "", true)])
+        ("interval day to second", "interval '2' day", [(.Filled, "", "", true)])
+    ]
+}
+
+@tag("lab")
+test "TRINO-06 a filter finds its rows in every kind of column, and can be chosen again" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let wrong = ""
+        for (kind, value, all) in trino_asks() {
+            let columns = [bloodql.where.Column { name: "Order", kind: kind.clone() }]
+            let known = bloodql.where.ops_of(.Trino, columns[0])
+            for (op, a, b, found) in all {
+                if !known.contains(op) { wrong = "$wrong\n$kind cannot be asked that"; continue }
+                let groups: Vec<Vec<bloodql.where.Cond>> = [[bloodql.where.Cond { column: "Order", op, value: a.clone(), to: b.clone() }]]
+                let sql = bloodql.where.sql(.Trino, columns, groups) catch { e => "?? ${e.why}" }
+                let got = trino_say(s, .Read, bloodql.db.Statement.of("select count(*) from (select $value as \"Order\") where $sql"))
+                if got != (if found { "1; 1" } else { "1; 0" }) { wrong = "$wrong\n$kind $sql\n  $got" }
+                let back = bloodql.where.read(.Trino, columns, sql)
+                let same = match back { .Some(g) => (bloodql.where.sql(.Trino, columns, g) catch { _ => "" }) == sql && g[0][0].op == op, .None => false }
+                if !same { wrong = "$wrong\n$kind $sql\n  cannot be chosen again" }
+            }
+        }
+        assert wrong == ""
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-07 a saved row is the one that was shown, and never two" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let path = "\"lake\".\"look\".\"save_${std.sys.Clock.wall().ns}\""
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema if not exists lake.look")) == "0"
+        // A column of every type that Iceberg keeps, and rows in which each of them holds something awkward.
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create table $path (n integer, big bigint, price decimal(20,3), f double, r real, ok boolean, d date, at timestamp(6), seen timestamp(6) with time zone, t time(6), u uuid, raw varbinary, list array(varchar), pairs map(varchar, integer), whole row(a integer, b varchar), note varchar)")) == "0"
+        let same = "2, 5, 1.500, 1e0, real '1', true, date '2026-01-01', timestamp '2026-01-01 00:00:00', timestamp '2026-01-01 00:00:00 UTC', time '01:00:00', uuid '6d7f0f60-0000-4000-8000-000000000001', x'', array[], map(), row(1, 'x'), 'twice'"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("insert into $path values (1, 9223372036854775807, 12345678901234567.125, 0.1, real '1.1', false, date '0001-01-01', timestamp '2026-02-28 23:59:59.999999', timestamp '2026-02-28 23:59:59.5 Europe/Belgrade', time '23:59:59.000001', uuid '6d7f0f60-0000-4000-8000-000000000001', x'00ff', array['it''s', null], map(array['k \"q\"'], array[1]), row(null, 'z'), 'it''s ? é\n'), ($same), ($same), (3, null, null, nan(), -infinity(), null, null, null, null, null, null, null, null, null, null, null)")) == "4"
+        let wrong = ""
+        for (n, set, to, says) in [("1", "note", "new ' ?", "1"), ("1", "note", "it's ? é\n", "1"), ("3", "price", "7.5", "1"), ("1", "list", "[\"a\",null]", "1"), ("1", "pairs", "{\"z\":9}", "1"), ("1", "raw", "\\x0102", "1"), ("1", "seen", "2026-03-01 10:00:00 America/New_York", "1"), ("1", "whole", "[5,\"y\"]", "1"), ("2", "note", "one of them", "failed More than one row looks exactly like this one, so nothing was changed. @0"), ("1", "big", "abc", "failed Cannot cast 'abc' to BIGINT")] {
+            assert bloodql.db.run(s, 2, .Read, 5, [bloodql.db.Statement.of("select * from $path where n = $n")])
+            let e = bloodql.edits.Edit { connection: "c", path: path.clone(), table: "save", act: .Change }
+            loop {
+                if bloodql.db.take() is .Some(done) {
+                    assert done.status == .Ok
+                    for c in 0..done.columns.len() {
+                        let kind = done.columns[c].kind.clone()
+                        let old = bloodql.db.cell(done.handle, 0, c)
+                        e.keys.push(bloodql.edits.Part { column: done.columns[c].name.clone(), old: old.clone(), kind: kind.clone() })
+                        if done.columns[c].name == set { e.set(set, old, .Some(to.clone())); if e.part(set) is .Some(p) { e.parts[p].kind = kind } }
+                    }
+                    bloodql.db.Engines.free(done.handle)
+                    break
+                }
+            }
+            // Every value finds its own row, so a failure names the column.
+            for k in e.keys {
+                let one = bloodql.edits.Edit { act: .Remove, path: path.clone(), connection: "c", table: "save", keys: [k.clone()] }
+                let ask = one.statements(.Trino)[0].clone()
+                ask.expected = .None
+                let got = trino_say(s, .Read, ask)
+                if !std.text.starts_with(got, "1;") && !std.text.starts_with(got, "2;") { wrong = "$wrong|${k.column} ${k.kind} ${k.old ?? "null"}: $got" }
+            }
+            if wrong != "" { break }
+            let work = e.statements(.Trino)
+            let got = trino_say(s, .Plain, work[0].clone())
+            if std.text.starts_with(got, "1;") { got = trino_say(s, .Plain, work[1].clone()) }
+            if !std.text.starts_with(got, says) { wrong = "$wrong\n$n $set\n  $got\n  ${work[1].sql}" }
+            if says == "1" {
+                // The same edit again finds nothing, since the row is another one now.
+                let again = trino_say(s, .Plain, work[0].clone())
+                if !std.text.starts_with(again, "failed The row may have been changed") { wrong = "$wrong\n$n $set again\n  $again" }
+            }
+        }
+        assert wrong == ""
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select count(*) from $path where note = 'twice'")) == "1; 2"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("drop table $path")) == "0"
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-08 a named value reaches Trino as what it is" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let rows = "(values (1, '5', 'a', date '2026-01-31', timestamp '2026-01-31 10:00:00'), (2, '5 apples', 'b', date '2026-02-01', timestamp '2026-02-01 10:00:00'), (5, 'it''s', 'c', null, null)) as t(id, code, name, day, at)"
+        let wrong = ""
+        for (sql, want, text, answer) in [
+            ("select id from $rows where id = :v", bloodql.params.Want.Any, Option<str>.Some("5"), "1; 5"),
+            ("select id from $rows where name = :v", .Any, .Some("b"), "1; 2"),
+            ("select id from $rows where code = :v", .Text, .Some("5"), "1; 1"),
+            ("select id from $rows where code = :v", .Any, .Some("it's"), "1; 5"),
+            ("select id from $rows where code = :v", .Any, .Some("' or 1 = 1 -- "), "0"),
+            ("select id from $rows where id in (:v) order by id", .List, .Some("1, 5"), "2; 1; 5"),
+            ("select id from $rows where name in (:v) order by id", .List, .Some("a, 'c'"), "2; 1; 5"),
+            ("select id from $rows where id in (:v)", .List, .Some(""), "0"),
+            ("select id from $rows order by id limit :v", .Any, .Some("2"), "2; 1; 2"),
+            ("select id from $rows order by id offset :v limit :v", .Number, .Some("1"), "1; 2"),
+            ("select id from $rows where id > :v and id < :v + 4", .Number, .Some("1"), "1; 2"),
+            ("select id from $rows where id * 1e0 > :v", .Any, .Some("2.5"), "1; 5"),
+            ("select count(*) from $rows having count(*) > :v", .Any, .Some("2"), "1; 3"),
+            ("select id from $rows where :v is null or id = 1 order by id", .Any, .None, "3; 1; 2; 5"),
+            ("select id from $rows where day = :v", .Date, .Some("2026-01-31"), "1; 1"),
+            ("select id from $rows where at > :v", .Any, .Some("2026-02-01"), "1; 2"),
+            ("select id from $rows where at = :v", .Time, .Some("2026-01-31 10:00"), "1; 1"),
+            ("select id from $rows where (id = 1) = :v order by id", .YesNo, .Some("yes"), "1; 1"),
+            ("-- it's ? here\nselect id from $rows /* don't ? */ where id = :v", .Any, .Some("2"), "1; 2"),
+        ] {
+            let b = bloodql.params.bound(sql, .Trino, [bloodql.params.Value { name: "v", want, text: text.clone() }])?
+            let got = trino_say(s, .Read, b.statement)
+            if got != answer { wrong = "$wrong | $want ${text ?? "null"}: $got, not $answer" }
+        }
+        assert wrong == ""
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-09 a plan is one tree, whatever number of parts it has" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let sql = "select c.name, count(*) n from tpch.tiny.customer c join tpch.tiny.orders o on o.custkey = c.custkey where o.orderdate > date '1995-01-01' and c.name like 'Customer, [x = 1%' or c.custkey < 100 group by c.name order by 2 desc limit 5"
+        for measure in [false, true] {
+            assert bloodql.db.run(s, 3, .Read, 10, [bloodql.db.Statement.of("${bloodql.explain.before(sql, .Trino, measure)}$sql")])
+            let p = loop { if bloodql.db.take() is .Some(done) {
+                assert "${done.status} ${done.failure.message}" == "Status.Ok "
+                let text = bloodql.db.cell(done.handle, 0, 0)
+                bloodql.db.Engines.free(done.handle)
+                break bloodql.explain.read(.Trino, ["Query Plan"], [[text]])?
+            } }
+            let tables = ""
+            let ends = 0u64
+            for i in 0..p.steps.len() {
+                let one: view bloodql.explain.Step = p.steps[i]
+                // Every step but the first stands below another one.
+                assert if i == 0 { one.depth == 0 } else { one.depth > 0 && one.depth <= p.steps[i - 1].depth + 1 }
+                assert bloodql.explain.what_is(.Trino, one) != ""
+                if one.table != "" { tables = "$tables ${one.table}"; assert one.guess is .Some(_); if measure { assert (one.rows ?? 0.0) > 0.0 } }
+                if one.name == "RemoteSource" { ends += 1; assert i + 1 < p.steps.len() && p.steps[i + 1].depth == one.depth + 1 }
+            }
+            assert std.text.contains(tables, "tpch.tiny.customer") && std.text.contains(tables, "tpch.tiny.orders") && ends >= 2
+            assert p.measured == measure && p.slowest is .Some(_)
+            if measure { assert (p.total ?? 0.0) > 0.0 && (p.planning ?? 0.0) > 0.0 && (p.steps[0].ms ?? 0.0) >= (p.steps[0].own ?? 0.0) } else { assert p.steps[0].name == "Output" && (p.steps[0].cost ?? 0.0) > 100_000.0 }
+        }
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-18 a measured plan says what made it slow" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let wrong = ""
+        for (sql, says) in [
+            ("select count(*) from tpch.sf1.lineitem where comment like '%furious%' and shipdate = date '1995-03-01'", "Reads 6,001,215 rows to keep "),
+            ("select count(*) from tpch.tiny.customer c cross join tpch.tiny.orders o where c.acctbal > o.totalprice", "Pairs every row with every other"),
+            ("select c.name from tpch.tiny.customer c join tpch.tiny.orders o on o.custkey = c.custkey", ""),
+        ] {
+            assert bloodql.db.run(s, 3, .Read, 10, [bloodql.db.Statement.of("${bloodql.explain.before(sql, .Trino, true)}$sql")])
+            let done = bloodql.db.wait_for(s, 3, 30_000)
+            assert "${done.status} ${done.failure.message}" == "Status.Ok "
+            let p = bloodql.explain.read(.Trino, ["Query Plan"], [[bloodql.db.cell(done.handle, 0, 0)]])?
+            bloodql.db.Engines.free(done.handle)
+            let got = ""
+            for f in bloodql.explain.findings(.Trino, p, sql) { got.push("${f.title} | ") }
+            if if says == "" { got != "" } else { !std.text.contains(got, says) } { wrong = "$wrong $sql gave $got;" }
+        }
+        assert wrong == ""
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-31 a function around a column that makes Trino read every file is named, before and after" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let name = "wrapped_${std.sys.Clock.wall().ns}"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema lake.$name")) == "0"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create table lake.$name.sold with (partitioning = array['year(day)']) as select orderkey as id, orderdate as day, orderstatus as state from tpch.sf1.orders")) == "1500000"
+        let wrong = ""
+        for (what, says) in [
+            ("date_format(day, '%Y-%m') = '1995-03'", "With date_format around the column"),
+            ("month(day) = 3 and state <> 'X'", "With month around the column"),
+            ("lower(state) = 'never'", "Compare state itself, the way it is stored."),
+            ("cast(day as varchar) like '1995-03%'", "With a cast around the column"),
+            // Trino turns these into dates by itself.
+            ("year(day) = 1995", ""),
+            ("date_trunc('month', day) = date '1995-03-01'", ""),
+            ("day between date '1995-03-01' and date '1995-03-31'", ""),
+            ("state = 'lower(state)'", ""),
+        ] {
+            for measure in [false, true] {
+                let sql = "select count(id) from lake.$name.sold where $what"
+                assert bloodql.db.run(s, 3, .Read, 10, [bloodql.db.Statement.of("${bloodql.explain.before(sql, .Trino, measure)}$sql")])
+                let done = bloodql.db.wait_for(s, 3, 30_000)
+                assert "${done.status} ${done.failure.message}" == "Status.Ok "
+                let p = bloodql.explain.read(.Trino, ["Query Plan"], [[bloodql.db.cell(done.handle, 0, 0)]])?
+                bloodql.db.Engines.free(done.handle)
+                let got = ""
+                for f in bloodql.explain.findings(.Trino, p, sql) { got.push("${f.title}. ${f.why} ${f.help} | ") }
+                if if says == "" { std.text.contains(got, "around the column") } else { !std.text.contains(got, says) || !std.text.contains(got, "1,500,000 rows") } { wrong.push(" | $what $measure gave $got") }
+            }
+        }
+        for sql in ["drop table lake.$name.sold", "drop schema lake.$name"] { assert trino_say(s, .Plain, bloodql.db.Statement.of(sql)) == "0" }
+        assert wrong == ""
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-10 every function that is offered is there, and every kept word is quoted" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        assert bloodql.db.run(s, 4, .Read, 5000, [bloodql.db.Statement.of("show functions")])
+        let known = loop { if bloodql.db.take() is .Some(done) {
+            let all = " "
+            for r in 0..done.rows { all.push("${std.text.lower(bloodql.db.cell(done.handle, r, 0) ?? "")} ") }
+            bloodql.db.Engines.free(done.handle)
+            break all
+        } }
+        // These are part of the language, so the server does not list them.
+        let grammar = " coalesce nullif cast try_cast try unnest extract json_value json_query json_exists trim substring normalize listagg current_date "
+        let wrong = ""
+        for name in std.text.split(bloodql.complete.trino_functions(), " ") { if !std.text.contains(known, " $name ") && !std.text.contains(grammar, " $name ") { wrong = "$wrong $name" } }
+        assert wrong == ""
+        // Each word as the name of a column, written the way the app writes it.
+        let tried: Vec<str> = []
+        for word in std.text.split(std.text.trim(bloodql.catalog.reserved_words()), " ") { if word != "" && !std.Vec.contains(tried, word) { tried.push(word.clone()) } }
+        let list = ""
+        for word in tried { list.push("${if list == "" { "" } else { ", " }}1 as ${bloodql.catalog.easy_name(.Trino, word)}") }
+        let got = trino_say(s, .Read, bloodql.db.Statement.of("select $list"))
+        assert std.text.starts_with(got, "1;")
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-13 a table is made, changed and renamed the way Trino writes it" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let schema = "shape_${std.sys.Clock.wall().ns}"
+        let ok = "0"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema lake.$schema")) == ok
+        // The table as the form describes it. The open schema is another one, so nothing may move there.
+        let m = fresh_making(.Trino, "c", schema)
+        m.name = "Big Order"
+        m.columns = []
+        for kind in bloodql.intake.types(.Trino) { if kind != "json" { m.columns.push(NewColumn { name: if m.columns.len() == 0 { "first" } else { "a ${m.columns.len()}" }, kind: kind.clone(), must: m.columns.len() == 0 }) } }
+        assert make_wrong(.Trino, m, bloodql.catalog.Contents {}) == ""
+        let sql = "use lake.$schema"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of(sql)) == ok
+        assert trino_say(s, .Plain, bloodql.db.Statement.of(make_sql(.Trino, m))) == ok
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema lake.${schema}_b")) == ok
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("use lake.${schema}_b")) == ok
+        // Everything that can change, in one go.
+        let all: Vec<bloodql.changes.Change> = []
+        let one = bloodql.changes.Change { connection: "c", schema: schema.clone(), table: "big order", what: .Kind }
+        for (what, name, to, kind, on) in [(bloodql.changes.What.Kind, "a 2", "bigint", "integer", false), (.Required, "first", "", "varchar", false), (.Note, "a 1", "it's a note", "", false), (.DropColumn, "a 4", "", "", false), (.NameColumn, "a 5", "Yes No", "", false), (.AddColumn, "new one", "said 'so'", "array(varchar)", false), (.NameTable, "", "small order", "", false)] {
+            let c = one.clone()
+            c.what = what
+            c.name = name.clone()
+            c.to = to.clone()
+            c.kind = kind.clone()
+            c.on = on
+            all.push(move c)
+        }
+        let p = bloodql.changes.plan(all, .Trino)
+        assert p.problem == "" && p.work.len() == 7
+        let wrong = ""
+        for w in p.work { let said = trino_say(s, .Plain, w.clone()); if said != ok { wrong = "$wrong | ${w.sql} $said" } }
+        assert wrong == ""
+        let now = trino_say(s, .Read, bloodql.db.Statement.of("select column_name || ' ' || data_type || ' ' || is_nullable from information_schema.columns where table_schema = '$schema' and table_name = 'small order' and column_name in ('first', 'a 2', 'a 4', 'yes no', 'new one') order by 1"))
+        assert now == "4; a 2 bigint YES; first varchar YES; new one array(varchar) YES; yes no boolean YES"
+        // What it has none of is refused before anything runs.
+        for what in [bloodql.changes.What.AddIndex, .AddRule, .DropTrigger, .DropIndex, .DropRule] { let c = one.clone(); c.what = what; c.name = "x"; c.columns = ["id"]; c.kind = "check"; c.to = "1 = 1"; assert std.text.starts_with(bloodql.changes.plan([c], .Trino).problem, "Trino has no") }
+        let odd = one.clone()
+        odd.what = .Required
+        odd.name = "a 1"
+        assert std.text.ends_with(bloodql.changes.plan([odd], .Trino).problem, "because its name needs quotes.")
+        // A view keeps its schema when it gets another name.
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create view lake.$schema.v as select count(*) as a from lake.$schema.\"small order\"")) == ok
+        let view_ = bloodql.catalog.Object { schema: schema.clone(), name: "v", kind: "view" }
+        let r = Renaming { connection: "c", of: view_.clone(), what: .Object, old: "v", name: "w x" }
+        assert trino_say(s, .Plain, bloodql.db.Statement.of(rename_sql(.Trino, r))) == ok
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select a from \"$schema\".\"w x\"")) == "1; 0"
+        let uses = trino_say(s, .Read, bloodql.db.Statement.of(uses_sql(.Trino, [Sought { table: "Small Order" }])))
+        assert std.text.contains(uses, "$schema.w x")
+        for end in ["truncate table lake.$schema.\"small order\"", "drop view lake.$schema.\"w x\"", "drop table lake.$schema.\"small order\"", rename_sql(.Trino, Renaming { connection: "c", of: view_, what: .Schema, old: schema.clone(), name: "${schema}_c" }), "drop schema lake.${schema}_c", "drop schema lake.${schema}_b"] {
+            let said = trino_say(s, .Plain, bloodql.db.Statement.of(end))
+            assert "$end $said" == "$end $ok"
+        }
+        bloodql.db.Engines.close(s)
+    }
+}
+
+/// Waits for one request, and says how it went.
+priv fn trino_done(session: u64, ticket: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let done = bloodql.db.wait_for(session, ticket, 40_000)
+    let out = if done.status == .Ok { "${done.affected} ${done.command}" } else { "failed ${done.failure.message}" }
+    // Rows that did not fit come with their line, and the server's words for them are its own business.
+    for r in 0..std.num.min(done.rows, 5) { out.push("; ${bloodql.db.cell(done.handle, r, 0) ?? "NULL"} ${bloodql.db.cell(done.handle, r, 1) ?? "NULL"} ${bloodql.db.cell(done.handle, r, 2) ?? "NULL"}") }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+@tag("lab")
+test "TRINO-14 a file goes into a table whole or not at all" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let s = trino_open()
+        let name = "load_${std.sys.Clock.wall().ns}"
+        let dir = std.os.temp_dir("/tmp", "bloodql_trino")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let ok = "0"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema lake.$name")) == ok
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("use lake.$name")) == ok
+        let rows = "id,name,price,at,seen,data\n"
+        for i in 0..30_000 { rows.push("$i,\"it's ${if i % 7 == 0 { "é \"\"$i\"\"\nnew line" } else { "row $i" }}\",${i % 900}.25,2026-03-01 10:00:${if i % 60 < 10 { "0" } else { "" }}${i % 60}.123456,2026-03-01 10:00:00+02:00,\"[$i, null]\"\n") }
+        std.sys.Fs.write_atomic("$dir/a.csv", rows)?
+        let l = bloodql.intake.Look { how: bloodql.intake.How { path: "$dir/a.csv", form: 0, apart: 44 }, columns: [] }
+        for (n, word) in [("id", "whole"), ("name", "text"), ("price", "exact 5 2"), ("at", "stamp"), ("seen", "moment"), ("data", "text")] { l.columns.push(bloodql.intake.Found { name: n.clone(), word: word.clone() }) }
+        let goes: Vec<bloodql.intake.Goes> = []
+        for (i, n, kind) in [(0u64, "id", "bigint"), (1, "name", "varchar"), (2, "price", "decimal(18, 2)"), (3, "at", "timestamp(6)"), (4, "seen", "timestamp(6) with time zone"), (5, "data", "array(integer)")] { goes.push(bloodql.intake.Goes { from: i, name: n.clone(), kind: kind.clone() }) }
+        let t = bloodql.intake.Table { schema: name.clone(), name: "Big One" }
+        assert bloodql.intake.start(s, 5, .Trino, l, t, goes, .None, true, false, bloodql.intake.Same {})
+        assert trino_done(s, 5) == "30000 IMPORT"
+        let all = "select count(*), count(distinct id), sum(price), max(at), min(seen), sum(data[1]), count_if(data[2] is null), count_if(name like 'it''s é \"%\"' || chr(10) || 'new line') from \"Big One\""
+        assert trino_say(s, .Read, bloodql.db.Statement.of(all)) == "1; 30000 30000 13402500.00 2026-03-01 10:00:59.123456 2026-03-01 08:00:00.000000 UTC 449985000 30000 4286"
+        // It is one change to the table, and nothing of ours stays behind.
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select count(*) from \"big one$$snapshots\"")) == "1; 2"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("show tables")) == "1; big one"
+        // One bad row in the middle keeps everything out, and stays out alone when somebody says so. The server refuses this one.
+        goes[3].kind = "time(6)"
+        goes[3].name = "at"
+        let few = "id,name,price,at,seen,data\n1,a,1,10:00,,\n2,b,2,25:99,,[1]\n3,c,3,11:00,,\"{1}\"\n4,d,4,12:00:00.5,,[2]\n"
+        std.sys.Fs.write_atomic("$dir/a.csv", few)?
+        t.name = "few"
+        assert bloodql.intake.start(s, 6, .Trino, l, t, goes, .None, true, false, bloodql.intake.Same {})
+        let bad = trino_done(s, 6)
+        assert bad == "failed 2 rows do not fit, so nothing was imported.; 3 NULL NULL; 4 data {1}"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("show tables")) == "1; big one"
+        assert bloodql.intake.start(s, 7, .Trino, l, t, goes, .None, true, true, bloodql.intake.Same {})
+        assert trino_done(s, 7) == "2 IMPORT; 3 NULL NULL; 4 data {1}"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select id, at, data from few order by 1")) == "2; 1 10:00:00.000000 NULL; 4 12:00:00.500000 [2]"
+        // Rows that are there get the values of the file, the last one of a repeated key counts, and the others come in.
+        std.sys.Fs.write_atomic("$dir/a.csv", "id,name,price,at,seen,data\n4,first,4,12:00,,[2]\n4,last,4,13:00,,[3]\n9,new,9,14:00,,\n,none,1,,,\n")?
+        // Trino has no keys. What is called like one is offered instead.
+        assert trino_say(s, .Read, bloodql.catalog.keys_statement(.Trino, bloodql.catalog.Object { schema: name.clone(), name: "few" })) == "1; id id"
+        let same = bloodql.intake.Same { there: .Change, keys: ["id"] }
+        assert bloodql.intake.start(s, 8, .Trino, l, t, goes, .None, false, false, same)
+        assert trino_done(s, 8) == "4 IMPORT 2"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select id, name, at from few order by 1")) == "4; 1 a 10:00:00.000000; 4 last 13:00:00.000000; 9 new 14:00:00.000000; NULL none NULL"
+        same.there = .Stay
+        std.sys.Fs.write_atomic("$dir/a.csv", "id,name,price,at,seen,data\n4,never,4,12:00,,[2]\n10,ten,9,14:00,,\n")?
+        assert bloodql.intake.start(s, 9, .Trino, l, t, goes, .None, false, false, same)
+        assert trino_done(s, 9) == "2 IMPORT 1"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select id, name from few where id > 1 order by 1")) == "3; 4 last; 9 new; 10 ten"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("show tables")) == "2; big one; few"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("drop schema lake.$name cascade")) == ok
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-26 a new table of a lake lies the way the form says" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let name = "lies_${std.sys.Clock.wall().ns}"
+        let wrong = ""
+        for (catalog, store) in [("lake", "iceberg"), ("hive", "hive"), ("delta", "delta_lake")] {
+            let _ = trino_say(s, .Plain, bloodql.db.Statement.of("create schema $catalog.$name"))
+            let _ = trino_say(s, .Plain, bloodql.db.Statement.of("use $catalog.$name"))
+            let formats = make_formats(store)
+            if formats.len() == 0 { formats.push("") }
+            for f in formats {
+                let m = Making { connection: "c", schema: name.clone(), name: "as_${std.text.lower(f)}", store: store.clone(), format: f.clone(), parts: if store == "iceberg" { "month(day), city" } else { "city" }, order: "Amount desc" }
+                // CSV of Hive only knows text.
+                for (c, kind) in [("city", "varchar"), ("day", if f == "CSV" { "varchar" } else { "date" }), ("Amount", if f == "CSV" { "varchar" } else { "bigint" })] { m.columns.push(NewColumn { name: c.clone(), kind: kind.clone() }) }
+                let made = trino_say(s, .Plain, bloodql.db.Statement.of(make_sql(.Trino, m)))
+                if made != "0" { wrong.push(" | $store $f $made") }
+            }
+            let _ = trino_say(s, .Plain, bloodql.db.Statement.of("drop schema $catalog.$name cascade"))
+        }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "TRINO-29 the assistant hears how large the tables of a lake are" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let all: Vec<bloodql.catalog.Object> = []
+        for name in ["customers", "orders"] { all.push(bloodql.catalog.Object { schema: "roastery", name: name.clone(), kind: "table" }) }
+        all.push(bloodql.catalog.Object { schema: "roastery", name: "paid_orders", kind: "view" })
+        let .Some(sql) = bloodql.space.trino_largest(all) else { assert false; return }
+        let _ = trino_say(s, .Plain, bloodql.db.Statement.of("use lake.roastery"))
+        let said = trino_say(s, .Read, bloodql.db.Statement.of(sql))
+        assert std.text.starts_with(said, "2; roastery.orders ") && std.text.contains(said, " MB 1500000; roastery.customers ") && std.text.ends_with(said, " MB 150000")
+        assert bloodql.space.trino_largest([]) is .None
+    }
+}
+
+@tag("lab")
+test "TRINO-15 every kind of catalog gets the types it has, and a table comes back from one as it was" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let s = trino_open()
+        let name = "kinds_${std.sys.Clock.wall().ns}"
+        let wrong = ""
+        for (catalog, store) in [("lake", "iceberg"), ("hive", "hive"), ("delta", "delta_lake"), ("memory", "memory"), ("shop", "postgresql")] {
+            assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema $catalog.$name")) == "0"
+            assert trino_say(s, .Plain, bloodql.db.Statement.of("use $catalog.$name")) == "0"
+            let list = trino_say(s, .Read, bloodql.db.Statement.of(bloodql.catalog.guarded_sql(.Trino)[0]))
+            if !std.text.contains(list, "catalog $store") { wrong.push(" | $catalog is $list") }
+            let m = Making { connection: "c", schema: name.clone(), name: "every" }
+            for kind in bloodql.intake.types_at(.Trino, store) { m.columns.push(NewColumn { name: "c${m.columns.len()}", kind: kind.clone() }) }
+            let made = trino_say(s, .Plain, bloodql.db.Statement.of(make_sql(.Trino, m)))
+            if made != "0" { wrong.push(" | $catalog $made") }
+        }
+        assert wrong == ""
+        // A table of PostgreSQL goes there and back. What a catalog has no type for comes back as the same text.
+        let pg = bloodql.db.Engines.open(0, "host='127.0.0.1' port='56419' dbname='shop' user='postgres' sslmode='disable'", "lab-only", "", "", "")
+        let dir = std.os.temp_dir("/tmp", "bloodql_trino")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let columns = [("id", "bigint", "9007199254740993"), ("small", "smallint", "-7"), ("exact", "numeric(20,6)", "12345678901234.567890"), ("real_", "double precision", "0.1"), ("yes", "boolean", "true"), ("day", "date", "1969-07-20"),
+            ("at", "timestamp", "2026-02-03 04:05:06.123"), ("seen", "timestamptz", "2026-02-03 04:05:06.123+05"), ("words", "text", "it's \"é\" 😀\n\\N, \t"), ("bytes", "bytea", "\\x00ff10"), ("u", "uuid", "11111111-2222-3333-4444-555555555555"), ("j", "jsonb", "{\"a\": [1, null]}"), ("l", "text[]", "{a,NULL,\"b, c\"}")]
+        let defs: Vec<str> = []
+        let texts: Vec<str> = []
+        let blanks: Vec<str> = []
+        for (n, kind, text) in columns { defs.push("$n $kind"); texts.push("${bloodql.edits.literal(.Postgres, .Some(text.clone()))}::$kind"); blanks.push(if n == "id" { "1" } else { "null" }) }
+        // The schema is there already, since Trino made it in the same database.
+        assert trino_say(pg, .Plain, bloodql.db.Statement.of("create table $name.a (${std.text.join(defs, ", ")}, primary key (id))")) == "0"
+        assert trino_say(pg, .Plain, bloodql.db.Statement.of("insert into $name.a values (${std.text.join(texts, ", ")}), (${std.text.join(blanks, ", ")})")) == "2"
+        for (catalog, store) in [("lake", "iceberg"), ("hive", "hive"), ("memory", "memory"), ("shop", "postgresql")] {
+            assert trino_say(s, .Plain, bloodql.db.Statement.of("use $catalog.$name")) == "0"
+            let source = pg
+            let from = bloodql.db.Kind.Postgres
+            for (to, target, into) in [(bloodql.db.Kind.Trino, s, "there"), (.Postgres, pg, "back_$catalog")] {
+                let o = bloodql.catalog.Object { schema: name.clone(), name: if to == .Trino { "a" } else { "there" }, kind: "table" }
+                assert bloodql.db.run(source, 3, .Read, 100, [bloodql.catalog.fields_statement(from, o)])
+                let f = bloodql.db.wait_for(source, 3, 20_000)
+                let fields = bloodql.catalog.fields(f.handle, f.rows)
+                bloodql.db.Engines.free(f.handle)
+                let ends = bloodql.crossing.Ends { from, to }
+                let copy = bloodql.crossing.Copy {
+                    ends, source: bloodql.intake.Table { schema: name.clone(), name: o.name.clone() }, fields: fields.clone(), table: bloodql.intake.Table { schema: name.clone(), name: into.clone() }
+                    goes: bloodql.intake.trino_goes(if to == .Trino { store.clone() } else { "" }, bloodql.crossing.new_goes(ends, fields, false)), keys: bloodql.crossing.keys(ends, fields), new: true
+                }
+                assert bloodql.crossing.start(source, 5, target, 6, copy, dir)
+                let went = trino_done(target, 6)
+                bloodql.db.Engines.cancel(source, 5)
+                if went != "2 IMPORT" { wrong.push(" | $catalog $into $went") }
+                source = s
+                from = .Trino
+            }
+            // The types may be others, so the values are compared the way they are written.
+            let same: Vec<str> = []
+            for (n, kind, _) in columns { same.push(if kind == "jsonb" || kind == "text[]" { "(select ${if kind == "jsonb" { "x.$n" } else { "to_jsonb(x.$n)" }} is not distinct from case when pg_typeof(y.$n)::text = 'text[]' then to_jsonb(y.$n) else y.$n::text::jsonb end)" } else { "x.$n is not distinct from y.$n::text::$kind" }) }
+            let off: Vec<str> = []
+            for i in 0..same.len() { off.push("case when ${same[i]} then '' else '${columns[i].0} ' || coalesce(y.${columns[i].0}::text, 'null') || ' ' end") }
+            let got = trino_say(pg, .Read, bloodql.db.Statement.of("select ${std.text.join(off, " || ")} from $name.a x join $name.back_$catalog y on x.id = y.id::text::bigint order by x.id"))
+            if got != "0; ; " { wrong.push(" | $catalog $got") }
+        }
+        assert wrong == ""
+        for one in ["lake", "hive", "delta", "memory"] { assert trino_say(s, .Plain, bloodql.db.Statement.of("drop schema $one.$name cascade")) == "0" }
+        assert trino_say(pg, .Plain, bloodql.db.Statement.of("drop schema $name cascade")) == "0"
+        bloodql.db.Engines.close(s)
+        bloodql.db.Engines.close(pg)
+    }
+}
+
+@tag("lab")
+test "TRINO-16 rows saved as SQL go back in as the same rows, and functions with a body stay one statement" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let s = trino_open()
+        let name = "saved_${std.sys.Clock.wall().ns}"
+        let dir = std.os.temp_dir("/tmp", "bloodql_trino")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let every = [("bigint", "-9223372036854775808"), ("double", "nan()"), ("double", "-infinity()"), ("double", "1.2345678901234567E300"), ("real", "real '0.1'"), ("decimal(38,2)", "12345678901234567890.10"), ("number", "number '1.5'"), ("boolean", "false"),
+            ("varchar", "'it''s; \"é\" -- 😀\n$$$$ `\\'"), ("char(5)", "'abc'"), ("varbinary", "X'00ff'"), ("date", "date '-0001-01-01'"), ("time(6)", "time '10:00:00.123456'"), ("time(3) with time zone", "time '10:00:00.123+02:00'"),
+            ("timestamp(12)", "timestamp '2026-01-01 10:00:00.123456789012'"), ("timestamp(3) with time zone", "timestamp '2026-01-01 10:00:00.123 Europe/Berlin'"), ("interval day to second", "interval '1 02:03:04.567' day to second"), ("interval year to month", "interval '1-2' year to month"),
+            ("uuid", "uuid '11111111-2222-3333-4444-555555555555'"), ("ipaddress", "ipaddress '10.0.0.1'"), ("json", "json '{\"a\": \"it''s\"}'"), ("array(varchar)", "array['a', null, 'it''s \"b\", c']"), ("map(varchar, bigint)", "map(array['a'], array[bigint '9007199254740993'])"),
+            ("row(a bigint, b varchar)", "row(1, 'x')"), ("array(row(a date))", "array[row(date '2026-01-01')]"), ("array(varbinary)", "array[X'00ff10', null]"), ("map(varchar, json)", "map(array['k'], array[json '{\"a\": [1]}'])"),
+            ("row(\"A b\" array(json), at timestamp(3) with time zone, bytes varbinary)", "row(array[json '1', null], timestamp '2026-01-01 10:00:00 UTC', X'ff')"), ("map(date, array(uuid))", "map(array[date '2026-01-01'], array[array[uuid '11111111-2222-3333-4444-555555555555']])")]
+        let defs: Vec<str> = []
+        let texts: Vec<str> = []
+        for i in 0..every.len() {
+            defs.push("c$i ${every[i].0}")
+            texts.push("cast(${every[i].1} as ${every[i].0})")
+        }
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema memory.$name")) == "0"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("use memory.$name")) == "0"
+        for one in ["one", "two"] { assert trino_say(s, .Plain, bloodql.db.Statement.of("create table $one (n integer, ${std.text.join(defs, ", ")})")) == "0" }
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("insert into one values (1, ${std.text.join(texts, ", ")})")) == "1"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("insert into one (n) values (2)")) == "1"
+        let file = "$dir/rows.sql"
+        assert bloodql.db.run_to(s, 4, bloodql.db.Statement.of("select * from one"), file, bloodql.db.Look { form: .Sql, kind: .Trino, name: "two" })
+        assert trino_done(s, 4) == "2 $file"
+        assert bloodql.intake.run_script(s, 5, bloodql.intake.How { path: file.clone(), form: 5 }, false)
+        let went = trino_done(s, 5)
+        assert went == "1 SCRIPT"
+        // A file has a session of its own, and what it chose is gone afterwards.
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("use memory.$name")) == "0"
+        let was = trino_say(s, .Read, bloodql.db.Statement.of("select * from one order by n"))
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select * from two order by n")) == was
+        assert std.text.contains(was, "\\x00ff") && std.text.contains(was, "9007199254740993")
+        // One column alone, and more rows than one statement takes.
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create table lists (r row(a bigint, b varchar))")) == "0"
+        assert bloodql.db.run_to(s, 6, bloodql.db.Statement.of("select cast(row(orderkey, rpad(comment, 400, 'x')) as row(a bigint, b varchar)) r from tpch.tiny.orders limit 4000"), "$dir/lists.sql", bloodql.db.Look { form: .Sql, kind: .Trino, name: "memory.$name.lists" })
+        assert trino_done(s, 6) == "4000 $dir/lists.sql"
+        assert bloodql.intake.run_script(s, 7, bloodql.intake.How { path: "$dir/lists.sql", form: 5 }, false)
+        let lists = trino_done(s, 7)
+        assert lists == "8 SCRIPT"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select count(*), sum(length(r.b)) from memory.$name.lists")) == "1; 4000 1600000"
+        // The semicolons inside of a body end nothing, in a file and in the editor.
+        let work = "create function memory.$name.f(a bigint) returns bigint begin declare x bigint default 1; if a > 2 then set x = a; end if; case when x > 1 then set x = x + 1; else set x = 0; end case; while x < 10 do set x = x + 1; end while; return case when x > 5 then x else 0 end; end;\ncreate table made as with function g(a bigint) returns bigint begin return a + 1; end select 1 a;\nselect \"case\" from (values 1) t (\"case\");\ninsert into made values (memory.$name.f(3))"
+        assert bloodql.editor.statements(work, .Trino).len() == 4
+        assert bloodql.editor.statements("with function g(a bigint) returns bigint begin return a + 1; end select g(2); select 2", .Trino).len() == 2
+        std.sys.Fs.write_atomic("$dir/body.sql", "use memory.$name;\n${std.text.replace(work, "create table made as with function g(a bigint) returns bigint begin return a + 1; end select 1 a", "create table made (a bigint)")}")?
+        assert bloodql.intake.run_script(s, 8, bloodql.intake.How { path: "$dir/body.sql", form: 5 }, false)
+        let ran = trino_done(s, 8)
+        assert ran == "5 SCRIPT"
+        // What ran before a mistake stays, and the number says so.
+        std.sys.Fs.write_atomic("$dir/half.sql", "insert into memory.$name.made values (1);\ninsert into memory.$name.made values ('x');\ninsert into memory.$name.made values (2);")?
+        assert bloodql.intake.run_script(s, 9, bloodql.intake.How { path: "$dir/half.sql", form: 5 }, false)
+        let half = bloodql.db.wait_for(s, 9, 20_000)
+        let halted = half.failure.message.clone()
+        let line = (bloodql.db.cell(half.handle, 0, 0) ?? "").clone()
+        assert half.affected == 1 && half.status == .Error
+        bloodql.db.Engines.free(half.handle)
+        assert "$line $halted" == "2 Insert query has mismatched column types: Table: [bigint], Query: [varchar(1)]"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select a from memory.$name.made order by 1")) == "2; 1; 10"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("drop schema memory.$name cascade")) == "0"
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-20 a lake says how large its tables are, and every action for one works" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let name = "care_${std.sys.Clock.wall().ns}"
+        for sql in ["create schema lake.$name", "create table lake.$name.\"big one\" (id bigint, day date, year integer, note varchar) with (partitioning = array['month(day)', 'year'])", "create materialized view lake.$name.seen as select year, count(*) n from lake.$name.\"big one\" group by year", "create view lake.$name.view as select 1 a"] {
+            assert trino_say(s, .Plain, bloodql.db.Statement.of(sql)) == "0"
+        }
+        for i in 0..3 { assert trino_say(s, .Plain, bloodql.db.Statement.of("insert into lake.$name.\"big one\" select x, date '2026-01-15' + interval '1' month * (x % 2), 2026, 'n' from unnest(sequence(1, 100)) t(x)")) == "100" }
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("delete from lake.$name.\"big one\" where id = 7")) == "3"
+        let at = bloodql.db.Engines.open(14, "host='127.0.0.1' port='56584' user='reader' dbname='lake/$name' sslmode='disable'", "", "", "", "")
+        let has = bloodql.catalog.Contents {}
+        for sql in [bloodql.catalog.contents_sql(.Trino), bloodql.catalog.guarded_sql(.Trino)[0].clone()] {
+            assert bloodql.db.run(at, 2, .Read, 5000, [bloodql.db.Statement.of(sql)])
+            let done = bloodql.db.wait_for(at, 2, 20_000)
+            let some = bloodql.catalog.contents(done.handle, done.rows)
+            bloodql.db.Engines.free(done.handle)
+            has = if has.objects.len() == 0 { move some } else { bloodql.catalog.with_store(move has, some) }
+        }
+        assert has.store == "iceberg"
+        let mine: Vec<bloodql.catalog.Object> = []
+        for o in has.objects { if o.schema == name { mine.push(o.clone()) } }
+        assert mine.len() == 3
+        has.objects = move mine
+        // One that is broken takes the others along, until each is asked for itself.
+        let all = bloodql.space.trino_tables(has)
+        assert all.len() == 1 && bloodql.space.apart(all[0]).len() == 2
+        let first = trino_say(at, .Read, bloodql.db.Statement.of(all[0]))
+        assert !std.text.starts_with(first, "failed") || first == ""
+        let gone = has.objects.clone()
+        gone.push(bloodql.catalog.Object { schema: name.clone(), name: "gone", kind: "table" })
+        let spoiled = bloodql.space.trino_tables(bloodql.catalog.Contents { objects: move gone, store: "iceberg" })
+        assert std.text.starts_with(trino_say(at, .Read, bloodql.db.Statement.of(spoiled[0])), "failed")
+        let space = bloodql.space.Space {}
+        for sql in bloodql.space.apart(spoiled[0]) {
+            assert bloodql.db.run(at, 3, .Read, 100, [bloodql.db.Statement.of(sql)])
+            let done = bloodql.db.wait_for(at, 3, 20_000)
+            if done.status == .Ok { space.and(bloodql.space.read(.Trino, bloodql.answer_rows(done))) } else { bloodql.db.Engines.free(done.handle) }
+        }
+        assert space.tables.len() == 2
+        let big = bloodql.space.ranked(space.tables, .Rows, "")[0]
+        assert space.tables[big].name == "big one" && space.tables[big].rows == .Some(297) && space.tables[big].data > 1000 && (space.tables[big].loose ?? 0) >= 6 && space.tables[big].parts == 3
+        let parts = trino_say(at, .Read, bloodql.db.Statement.of(bloodql.space.trino_pieces(name, "big one")))
+        assert std.text.contains(parts, "day_month 2026-01, year 2026") && std.text.contains(parts, "day_month 2026-02, year 2026")
+        // Everything that can be done is done, and says what came of it.
+        let wrong = ""
+        for o in has.objects {
+            if o.kind == "view" { continue }
+            for one in bloodql.care.list(.Trino, o.path(.Trino), o.fill) {
+                assert bloodql.db.run(at, 4, .Plain, 100, [bloodql.db.Statement.of(one.sql)])
+                let done = bloodql.db.wait_for(at, 4, 60_000)
+                if done.status != .Ok { wrong.push(" | ${o.name} ${one.key} ${done.failure.message}"); bloodql.db.Engines.free(done.handle); continue }
+                let said = bloodql.care.outcome(.Trino, one.key, bloodql.answer_rows(done)).0
+                if o.kind == "table" && one.key == "optimize" && !std.text.ends_with(said, "files are now 2") { wrong.push(" | $said") }
+                if one.key == "orphans" && said != "There were no lost files" { wrong.push(" | $said") }
+            }
+        }
+        assert wrong == ""
+        assert trino_say(at, .Read, bloodql.db.Statement.of("select n from seen")) == "1; 297"
+        // The catalogs of the server, and what they keep their tables in.
+        assert bloodql.db.run(at, 5, .Read, 100, [bloodql.db.Statement.of(bloodql.space.ask(.Trino)[0])])
+        let said = ""
+        for p in bloodql.space.read(.Trino, bloodql.answer_rows(bloodql.db.wait_for(at, 5, 20_000))).places { if p.name == "lake" || p.name == "shop" { said.push("${p.name} ${p.kept} ${p.here}, ") } }
+        assert said == "lake Iceberg true, shop PostgreSQL false, "
+        // And the picture of all tables, the columns for a new board, and the rest of what the pages ask for.
+        for sql in [bloodql.diagram.statement(.Trino).sql, bloodql.starters.columns_sql(.Trino), bloodql.dials.ask(.Trino), bloodql.server.running(.Trino), bloodql.server.costliest(.Trino, "", 0, 900, 50)] {
+            assert bloodql.db.run(at, 6, .Read, 5000, [bloodql.db.Statement.of(sql)])
+            let done = bloodql.db.wait_for(at, 6, 20_000)
+            if done.status != .Ok { wrong.push(" | ${done.failure.message} in ${sql[0..60]}") }
+            bloodql.db.Engines.free(done.handle)
+        }
+        assert wrong == ""
+        for sql in ["drop materialized view lake.$name.seen", "drop view lake.$name.view", "drop table lake.$name.\"big one\"", "drop schema lake.$name"] { assert trino_say(s, .Plain, bloodql.db.Statement.of(sql)) == "0" }
+        bloodql.db.Engines.close(at)
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-22 a row inside of a value shows its names, and no field is lost when it is saved" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live } {
+        let s = trino_open()
+        let path = "\"lake\".\"look\".\"named_${std.sys.Clock.wall().ns}\""
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create schema if not exists lake.look")) == "0"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("create table $path (id integer, items array(row(sku varchar, \"Unit price\" decimal(12,2), \"Zed\" row(\"Ok\" boolean, at date))), pairs map(varchar, row(\"N\" integer)))")) == "0"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("insert into $path values (1, array[row('a\"b', 1.50, row(true, date '2026-01-02')), null, row(null, null, null)], map(array['x'], array[row(3)]))")) == "1"
+        assert bloodql.db.run(s, 2, .Read, 5, [bloodql.db.Statement.of("select * from $path")])
+        let done = bloodql.db.wait_for(s, 2, 20_000)
+        assert done.status == .Ok && done.rows == 1
+        let e = bloodql.edits.Edit { connection: "c", path: path.clone(), table: "named", act: .Change }
+        for c in 0..done.columns.len() { e.keys.push(bloodql.edits.Part { column: done.columns[c].name.clone(), old: bloodql.db.cell(done.handle, 0, c), kind: done.columns[c].kind.clone() }) }
+        bloodql.db.Engines.free(done.handle)
+        let (old, kind) = (e.keys[1].old.clone() ?? "", e.keys[1].kind.clone())
+        assert old == "[{\"sku\":\"a\\\"b\",\"Unit price\":\"1.50\",\"Zed\":{\"Ok\":true,\"at\":\"2026-01-02\"}},null,{\"sku\":null,\"Unit price\":null,\"Zed\":null}]"
+        assert e.keys[2].old == .Some("{\"x\":{\"N\":3}}")
+        // Another order, one field less, and one with a capital letter that Trino would forget.
+        e.set("items", .Some(old.clone()), .Some("[{\"Zed\": {\"Ok\": false}, \"Unit price\": 2.25, \"sku\": \"c\"}]"))
+        if e.part("items") is .Some(p) { e.parts[p].kind = kind.clone() }
+        let work = e.statements(.Trino)
+        assert trino_say(s, .Plain, work[0].clone()) == "1; 1"
+        assert std.text.starts_with(trino_say(s, .Plain, work[1].clone()), "1")
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select items[1].\"Unit price\", items[1].\"Zed\".\"Ok\", items[1].sku, items[1].\"Zed\".at is null, cardinality(items) from $path")) == "1; 2.25 false c true 1"
+        // A name that is not there is refused instead of being forgotten.
+        let bad = bloodql.edits.Edit { connection: "c", path: path.clone(), table: "named", act: .Change, keys: [bloodql.edits.Part { column: "id", old: .Some("1"), kind: "integer" }] }
+        bad.set("items", .Some(""), .Some("[{\"skuu\": \"c\"}]"))
+        if bad.part("items") is .Some(p) { bad.parts[p].kind = kind.clone() }
+        let refused = trino_say(s, .Plain, bad.statements(.Trino)[1].clone())
+        assert std.text.starts_with(refused, "failed") && std.text.contains(refused, "Expected a json array with 3 elements, but got 4")
+        // A statement that is copied to somewhere else says the same.
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("insert into $path values (2, ${bloodql.edits.literal_for(.Trino, kind, .Some(old.clone()))}, null)")) == "1"
+        assert trino_say(s, .Read, bloodql.db.Statement.of("select items[1].\"Unit price\", items[1].\"Zed\".\"Ok\", items[1].\"Zed\".at from $path where id = 2")) == "1; 1.50 true 2026-01-02"
+        assert trino_say(s, .Plain, bloodql.db.Statement.of("drop table $path")) == "0"
+        bloodql.db.Engines.close(s)
+    }
+}
+
+@tag("lab")
+test "TRINO-30 somebody who may not read the system catalog still sees tables, sizes and scripts" {
+    provide { std.sys.Stdio = std.sys.SystemStdio, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv, std.os.Libc, std.sys.Random.Fixed, std.sys.Clock = std.sys.Clock.Live } { provide { bloodql.db.Engines, bloodql.picture.Pictures } {
+        let s = trino_open()
+        let name = "closed_${std.sys.Clock.wall().ns}"
+        for sql in ["create schema lake.$name", "create table lake.$name.people as select 1 as id, 'Ann' as name", "create view lake.$name.seen as select name from lake.$name.people", "create materialized view lake.$name.kept as select name from lake.$name.people"] {
+            assert !std.text.starts_with(trino_say(s, .Plain, bloodql.db.Statement.of(sql)), "failed")
+        }
+        let g = bloodql.db.Engines.open(14, "host='127.0.0.1' port='56584' user='guest' dbname='lake/$name' sslmode='disable'", "", "", "", "")
+        let refused = trino_say(g, .Read, bloodql.db.Statement.of(bloodql.space.ask(.Trino)[0]))
+        assert std.text.contains(refused, "Access Denied: Cannot access catalog system")
+        // Without the list of materialized views the uses of a name still come from the views.
+        let wants = [Sought { table: "people" }]
+        assert std.text.starts_with(trino_say(g, .Read, bloodql.db.Statement.of(uses_sql(.Trino, wants))), "failed")
+        assert std.text.contains(trino_say(g, .Read, bloodql.db.Statement.of(uses_sql(.Trino, wants, true))), "$name.seen")
+        bloodql.db.Engines.close(g)
+        let dir = std.os.temp_dir("/tmp", "bloodql_closed")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        assert bloodql.store.save(dir, [bloodql.connection.Connection { id: "t", name: "Test", kind: .Trino, host: "127.0.0.1", port: "56584", user: "guest", database: "lake/$name", tls: .Off, agents: .ReadOnly }])
+        let srv = bloodql.agents.Server { folder: dir.clone(), saves: "$dir/exports", home: dir.clone() }
+        let wrong = ""
+        for (tool, args, want) in [
+            ("list_tables", "", "people"),
+            ("describe_table", "\"table\":\"$name.people\"", "varchar"),
+            ("describe_table", "\"table\":\"$name.kept\"", "kept, materialized view"),
+            ("describe_table", "\"table\":\"$name.kept\"", "CREATE MATERIALIZED VIEW"),
+            ("get_sizes", "", "$name.people"),
+            ("get_sizes", "", "tpch"),
+            ("run_query", "\"sql\":\"select name from people\"", "Ann"),
+            ("costly_queries", "", "This user may not see what the server does"),
+            ("get_activity", "", "This user may not see what the server does"),
+        ] {
+            let said = bloodql.agents.answer(mut srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"connection\":\"Test\"${if args == "" { "" } else { ",$args" }}}}}")
+            if !std.text.contains(said, want) { wrong.push(" | $tool $said") }
+        }
+        assert wrong == ""
+        for sql in ["drop materialized view lake.$name.kept", "drop view lake.$name.seen", "drop table lake.$name.people", "drop schema lake.$name"] { assert trino_say(s, .Plain, bloodql.db.Statement.of(sql)) == "0" }
+        bloodql.db.Engines.close(s)
+    } }
+}

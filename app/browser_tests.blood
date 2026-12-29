@@ -1,0 +1,161 @@
+/// Runs through `tools/private.py browser`, which gives it a keyring and a browser that goes to every page by itself.
+namespace bloodql.db
+
+priv const COMPANY: str = "host='localhost' port='56604' dbname='tpch/tiny' connect_timeout='10' options='browser' sslmode='verify-full' sslrootcert='build/lab/certificates/ca.crt'"
+
+priv fn at_home(name: str) -> str needs { std.sys.Env } { "${std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? ""}/$name" }
+
+/// How often the browser was opened so far.
+priv fn opened() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let all = std.sys.Fs.read_text(at_home("opened")) catch { _ => "" }
+    std.text.split(all, "\n").len() - 1
+}
+
+/// Says how the company lets in the next one, such as `user=ana&seconds=5`.
+priv fn next_one(how: str) needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.write(at_home("next"), std.bytes.of_str(how)) catch { _ => () } }
+
+priv fn ask_who(s: u64, ticket: u64) needs { Engines } { assert run(s, ticket, .Read, 1, [Statement.of("select current_user")]) }
+
+/// Answers what waits the way a person does, until `many` statements are over. What each said stands in the order they were asked.
+priv fn person(many: u64, goes: bool) -> Vec<str> needs { Engines, std.sys.Clock } {
+    let out: Vec<(u64, str)> = []
+    let seen = ""
+    let until = std.sys.Clock.wall().ns + 20_000_000_000
+    while out.len() < many && std.sys.Clock.wall().ns < until {
+        let q = question()
+        if q != "" && q != seen {
+            let lines = std.text.split(q, "\n")
+            assert lines[1] == "page" && lines[3] == "localhost" && std.text.starts_with(lines[4], "https://localhost:56604/oauth2/token/initiate/")
+            if goes { Engines.visit(lines[4]) } else { Engines.answer(std.num.parse_u64(lines[0]) catch { _ => 0 }, 0, "") }
+            seen = q
+        }
+        if take() is .Some(r) {
+            out.push((r.ticket, if r.status == .Ok { cell(r.handle, 0, 0) ?? "null" } else { "${r.failure.code}: ${r.failure.message}" }))
+            Engines.free(r.handle)
+        } else { Engines.wait(20) }
+    }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    let said: Vec<str> = []
+    for (_, text) in out { said.push(text.clone()) }
+    said
+}
+
+priv fn door(user: str, secret: str) -> u64 needs { Engines } { Engines.open(14, "$COMPANY user='$user'", "", secret, "", "") }
+
+test "TRINO-23 one sign-in in the browser opens every session, and is there again after a restart" {
+    provide { Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        // Without a window nobody could answer, so it says where to sign in.
+        let alone = door("", "bloodql-company")
+        ask_who(alone, 1)
+        assert person(1, true) == ["browser: Trino wants you to sign in again. Open this connection in the BloodQL window and sign in there."]
+        Engines.close(alone)
+        Engines.shows_questions()
+        let before = opened()
+        // A few tabs open at once, and the person signs in for all of them.
+        let all: Vec<u64> = []
+        for i in 0..4 { let s = door("", "bloodql-company"); ask_who(s, i + 1); all.push(s) }
+        assert person(4, true) == ["reader", "reader", "reader", "reader"]
+        assert opened() == before + 1
+        assert question() == ""
+        let later = door("", "bloodql-company")
+        ask_who(later, 9)
+        assert person(1, false) == ["reader"]
+        all.push(later)
+        for s in all { Engines.close(s) }
+        // The keyring has it for the next time, together with where it belongs to.
+        let kept = ""
+        for _ in 0..100 {
+            let k = Engines.open(Kind.Keyring.number(), "x", "", "", "", "")
+            assert run(k, 1, .Plain, 1, [Statement { sql: "read", values: [.Some("bloodql-company#browser")] }])
+            let r = wait()
+            kept = cell(r.handle, 0, 0) ?? ""
+            Engines.free(r.handle)
+            Engines.close(k)
+            if kept != "" { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert std.text.starts_with(kept, "localhost|56604|\ney")
+        // Signing out forgets it here and there, and the next session asks again.
+        Engines.forget_browser("bloodql-company")
+        next_one("user=ana")
+        let other = door("", "bloodql-company")
+        ask_who(other, 1)
+        assert person(1, true) == ["ana"]
+        assert opened() == before + 2
+        Engines.close(other)
+        Engines.forget_browser("bloodql-company")
+    }
+}
+
+test "TRINO-24 a sign-in that runs out is renewed in the middle, and one that is refused or given up says so" {
+    provide { Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Env = std.sys.SystemEnv, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        Engines.shows_questions()
+        next_one("seconds=2")
+        let s = door("", "")
+        ask_who(s, 1)
+        assert person(1, true) == ["reader"]
+        assert run(s, 2, .Plain, 1, [Statement.of("set session query_max_run_time = '7m'")])
+        let r = wait()
+        assert r.status == .Ok
+        Engines.free(r.handle)
+        // Trino allows a minute more than the token says.
+        std.sys.Clock.sleep(std.time.millis(64_000))
+        assert run(s, 3, .Read, 1, [Statement.of("select value from (select current_user value) where current_user = 'reader'")])
+        assert person(1, true) == ["reader"]
+        // What the session had set is still there.
+        assert run(s, 4, .Read, 9, [Statement.of("show session like 'query_max_run_time'")])
+        let kept = wait()
+        assert (cell(kept.handle, 0, 1) ?? "") == "7m"
+        Engines.free(kept.handle)
+        Engines.close(s)
+        // The company says no.
+        next_one("refuse=1")
+        let no = door("ana", "")
+        ask_who(no, 1)
+        let said = person(1, true)
+        assert said.len() == 1 && std.text.starts_with(said[0], "browser: The sign-in did not work.")
+        Engines.close(no)
+        // The person says no, and nobody who waited with them is asked again.
+        let tabs: Vec<u64> = []
+        for i in 0..3 { let t = door("ana", ""); ask_who(t, i + 1); tabs.push(t) }
+        let from = std.sys.Clock.wall().ns
+        assert person(3, false) == ["browser: Signing in was cancelled.", "browser: Signing in was cancelled.", "browser: Signing in was cancelled."]
+        assert std.sys.Clock.wall().ns - from < 3_000_000_000
+        for t in tabs { Engines.close(t) }
+        // What comes a moment later belongs to the same no. After that the page comes again.
+        let late = door("ana", "")
+        ask_who(late, 1)
+        assert person(1, true) == ["browser: Signing in was cancelled."]
+        Engines.close(late)
+        std.sys.Clock.sleep(std.time.millis(1600))
+        // Stopping the statement stops the waiting as well.
+        let stop = door("ana", "")
+        ask_who(stop, 1)
+        while question() == "" { Engines.wait(20) }
+        Engines.cancel(stop, 1)
+        assert wait().status == .Stopped
+        assert question() == ""
+        Engines.close(stop)
+        // Closing the tab does too, without waiting for the page.
+        let gone = door("ana", "")
+        ask_who(gone, 1)
+        while question() == "" { Engines.wait(20) }
+        Engines.close(gone)
+        while question() != "" { assert std.sys.Clock.wall().ns - from < 10_000_000_000; Engines.wait(20) }
+    }
+}
+
+test "TRINO-25 a client certificate says who somebody is, also when its key is locked" {
+    provide { Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Env = std.sys.SystemEnv } {
+        let target = "host='localhost' port='56604' dbname='tpch/tiny' connect_timeout='10' sslmode='verify-full' sslrootcert='build/lab/certificates/ca.crt' sslcert='${at_home("client.crt")}' sslkey='${at_home("client.key")}'"
+        let out: Vec<str> = []
+        for (user, phrase) in [("ana", "lab phrase"), ("", "lab phrase"), ("ana", "wrong"), ("somebody", "lab phrase")] {
+            let s = Engines.open(14, "$target user='$user'", "", "", "", "")
+            Engines.way(s, 4, phrase)
+            ask_who(s, 1)
+            for text in person(1, false) { out.push(text.clone()) }
+            Engines.close(s)
+        }
+        assert out == ["ana", "ana", "key: This is not the passphrase of the client key.", "PERMISSION_DENIED: Access Denied: User ana cannot impersonate user somebody"]
+    }
+}

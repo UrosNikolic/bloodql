@@ -127,7 +127,7 @@ def schedule_checks():
         os.environ["BLOODQL_PACKED"] = "yes"
     out = []
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
-        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/cloudwork.py", "CF-15"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/sends_on.py", "MSSQL-43"), ("tools/signs_in.py", "MSSQL-47"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/older.py", "APP-08"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/broken_replies.py", "MSSQL-37"), ("tools/guessing.py", "GUARD-15"), ("tools/monkey.py", "MONKEY-01")]):
+        for path, first, ran in pool.map(lambda one: (*one, run(sys.executable, one[0])), [("tools/schedules.py", "SCHED-07"), ("tools/cloudwork.py", "CF-15"), ("tools/sending.py", "SEND-01"), ("tools/stranger.py", "BOARD-37"), ("tools/files.py", "EXPORT-01"), ("tools/arriving.py", "IMPORT-04"), ("tools/sends_on.py", "MSSQL-43"), ("tools/signs_in.py", "MSSQL-47"), ("tools/crossing.py", "CROSS-03"), ("tools/backing.py", "BACKUP-07"), ("tools/gate.py", "GATE-01"), ("tools/updates.py", "RENEW-05"), ("tools/beside.py", "RENEW-22"), ("tools/older.py", "APP-08"), ("tools/packages.py", "PACK-03"), ("tools/matching.py", "IMPORT-13"), ("tools/several.py", "MOVE-03"), ("tools/trino_copies.py", "TRINO-19"), ("tools/planning.py", "PLAN-02"), ("tools/linking.py", "MAP-33"), ("tools/broken_replies.py", "MSSQL-37"), ("tools/guessing.py", "GUARD-15"), ("tools/holes.py", "AGENT-28"), ("tools/fuzz.py", "FUZZ-01"), ("tools/monkey.py", "MONKEY-01")]):
             told = re.findall(r"^([A-Z]+-\d+) (pass|FAIL) ([^:\n]+)", ran.stdout, re.M)
             log = built.stdout[-2000:] + ran.stdout + ran.stderr
             out += [(name, title, state == "pass", log) for name, state, title in told]
@@ -195,6 +195,13 @@ def agents_can_too():
     return [("AGENT-19", "Whatever the window can do, an agent can do or the page says why not", ran.returncode == 0, ran.stdout + ran.stderr)]
 
 
+def short_names():
+    """The other names that suggested tables get, on every kind of database."""
+    ran = run(sys.executable, "tools/aliases.py")
+    told = re.findall(r"^(pass|FAIL)  (COMPLETE-14)  ([^,.\n]+)", ran.stdout, re.M)
+    return [(name, title, state == "pass", ran.stdout + ran.stderr) for state, name, title in told] or [("COMPLETE-14", "tools/aliases.py ran to its end", False, ran.stdout + ran.stderr)]
+
+
 def ending_with_threads():
     """Ends a small program, with the same library and the app's own `ending.c`, while its threads end too."""
     import concurrent.futures, random
@@ -221,7 +228,22 @@ def letters_at_every_size():
     if made.returncode:
         return [("SIZE-02", name, False, made.stderr[-600:])]
     ran = run(program, "assets/fonts")
-    return [("SIZE-02", name, ran.returncode == 0, ran.stdout + ran.stderr)]
+    return [("SIZE-02", name, ran.returncode in (0, 4), ran.stdout + ran.stderr),
+            ("TEXT-07", "A backtick stands beside its letter, and a real accent on it", ran.returncode in (0, 1), ran.stdout + ran.stderr)]
+
+
+def lines_both_ways():
+    """Reads off where the letters of Hebrew and mixed lines stand, with the drawing of the ui library."""
+    if sys.platform != "linux":
+        return []
+    name, program = "Hebrew, Arabic and what stands between them is drawn the way it is read", os.path.join(ROOT, "build", "ways")
+    needs = ["harfbuzz", "freetype2", "fontconfig"]
+    flags = run("pkg-config", "--cflags", *needs).stdout.split(), run("pkg-config", "--libs", *needs).stdout.split()
+    made = run("cc", "-O1", "-w", *flags[0], "tools/ways.c", "-o", program, *flags[1], "-lm", "-lpthread")
+    if made.returncode:
+        return [("TEXT-06", name, False, made.stderr[-600:])]
+    ran = run(program, "assets/fonts")
+    return [("TEXT-06", name, ran.returncode == 0, ran.stdout + ran.stderr)]
 
 
 def changed_files():
@@ -317,7 +339,7 @@ def files_with_tests():
 
 def database_checks():
     """Every test that names a scenario, against the oldest and newest Postgres in the lab."""
-    lab = run("bin/lab", "up", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ch24", "ch26")
+    lab = run("bin/lab", "up", "pg14", "pg16", "pg19", "my80", "my84", "my9", "ch24", "ch26", "tr484")
     results = []
     files = files_with_tests()
 
@@ -326,6 +348,8 @@ def database_checks():
             return path, run(sys.executable, "tools/private.py")
         if path == "app/far_tests.blood":
             return path, run(sys.executable, "tools/private.py", "far")
+        if path == "app/browser_tests.blood":
+            return path, run(sys.executable, "tools/private.py", "browser")
         if path == "app/ways_tests.blood":
             return path, run(sys.executable, "tools/private.py", "ways")
         if path == "app/trust_tests.blood":
@@ -373,8 +397,10 @@ def main():
     setup += misplaced_handlers()
     setup += clashing_names()
     setup += agents_can_too()
+    setup += short_names()
     setup += ending_with_threads()
     setup += letters_at_every_size()
+    setup += lines_both_ways()
     setup += changed_files()
     setup += speed_checks()
     setup += schedule_checks()

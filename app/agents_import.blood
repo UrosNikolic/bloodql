@@ -11,6 +11,8 @@ priv fn file_of(s: Server, args: std.json.Value) -> bloodql.intake.How needs { s
     if !std.text.starts_with(path, "/") { fail No { why: "Give the whole path of the file, beginning with /." } }
     if !bloodql.can_read(path) { fail No { why: "BloodQL imports csv, tsv, txt, json, jsonl, xlsx, parquet and sql files, also with .gz behind that." } }
     let is = std.sys.Fs.stat(path) catch { _ => fail No { why: "There is no file $path." } }
+    // What programs keep to themselves, such as their keys, lies behind a dot.
+    if s.home != "" && std.text.starts_with(path, "${s.home}/") && std.text.contains(path[s.home.len()..path.len()], "/.") || std.text.contains(path, "/../") { fail No { why: "Files in hidden folders are not for agents. Ask the person to import it, or to put it somewhere else." } }
     if is.kind == .Dir { fail No { why: "$path is a folder." } }
     let how = bloodql.intake.How { path: move path, sheet: text_of(args, "sheet") }
     match text_of(args, "separator") { "" => (), "tab" => how.apart = 9, one => { if one.len() != 1 { fail No { why: "separator is one letter, or tab." } }; how.apart = one.byte(0).to_u32() } }
@@ -45,7 +47,7 @@ priv fn look_told(mut s: Server, args: std.json.Value) -> str needs { bloodql.db
     if l.sheets.len() > 1 { out.push("Sheets: "); for i in 0..l.sheets.len() { out.push("${if i > 0 { ", " } else { "" }}${l.sheets[i]}") }; out.push("\n") }
     if l.odd > 0 { out.push("${l.odd} lines have more or fewer values than the others\n") }
     if l.how.is_sql() {
-        for i in 0..std.num.min<u64>(l.statements.len(), SCRIPT_SHOWN) { out.push("Line ${l.statements[i].0}: ${bloodql.grid.start(l.statements[i].1, 200)}\n") }
+        for i in 0..std.num.min<u64>(l.statements.len(), SCRIPT_SHOWN) { out.push("Line ${l.statements[i].0}: ${bloodql.grid.start(bloodql.library.without_texts(l.statements[i].1), 200)}\n") }
         return out
     }
     l.ids = l.keeps_ids(.None)
@@ -53,7 +55,7 @@ priv fn look_told(mut s: Server, args: std.json.Value) -> str needs { bloodql.db
     for i in 0..l.columns.len() {
         if out.len() > MOST_TEXT { break }
         let f: view bloodql.intake.Found = l.columns[i]
-        out.push("${if f.name == "" { "Column ${i + 1}" } else { f.name.clone() }}, ${goes[i].kind}${if f.nulls > 0 { ", ${f.nulls} empty" } else { "" }}${if f.misfits > 0 { ", ${bloodql.intake.misfit_words(f)}" } else { "" }}${if f.sample == "" { "" } else { ", such as ${f.sample}" }}\n")
+        out.push("${if f.name == "" { "Column ${i + 1}" } else { f.name.clone() }}, ${goes[i].kind}${if f.nulls > 0 { ", ${f.nulls} empty" } else { "" }}${if f.misfits > 0 { ", ${bloodql.intake.misfit_words(f)}" } else { "" }}\n")
     }
     out
 }
@@ -90,9 +92,9 @@ priv fn told_goes(l: bloodql.intake.Look, usual: [bloodql.intake.Goes], text: st
 }
 
 /// A few of the rows that did not fit.
-priv fn misfits_told(done: bloodql.db.Outcome, how: bloodql.intake.How) -> str needs { bloodql.db.Engines } {
+priv fn misfits_told(done: bloodql.db.Outcome, how: bloodql.intake.How, key: str = "") -> str needs { bloodql.db.Engines } {
     let sql = how.is_sql()
-    let place = if how.form == 6 || how.form == 7 { "Row" } else { "Line" }
+    let place = if key != "" { key.clone() } else if how.form == 6 || how.form == 7 { "Row" } else { "Line" }
     let out = ""
     for r in 0..std.num.min<u64>(done.rows, 10) {
         let line = bloodql.db.cell(done.handle, r, 0) ?? ""
@@ -106,6 +108,7 @@ priv fn misfits_told(done: bloodql.db.Outcome, how: bloodql.intake.How) -> str n
 /// The key that was asked for, or the main one.
 priv fn matched_by(kind: bloodql.db.Kind, wanted: str, all: [Vec<str>]) -> Vec<str> fails { No } {
     if kind == .ClickHouse { fail No { why: "ClickHouse has no keys that tell rows apart, so rows can only be added there." } }
+    if all.len == 0 && kind == .Trino { fail No { why: "Trino knows no keys, and no column here is called like one. Say in matched_by which columns tell the rows apart." } }
     if all.len == 0 { fail No { why: "The file has no column for a primary key or a unique index of this table, so nothing says which rows are there already." } }
     if std.text.trim(wanted) == "" { return all[0].clone() }
     let names: Vec<str> = []
@@ -115,10 +118,20 @@ priv fn matched_by(kind: bloodql.db.Kind, wanted: str, all: [Vec<str>]) -> Vec<s
         for one in key { if !std.Vec.contains(names, one) { same = false } }
         if same { return key.clone() }
     }
+    if kind == .Trino { fail No { why: "The table or what goes into it has no $wanted." } }
     fail No { why: "No primary key or unique index of this table is made of $wanted, or the file lacks one of its columns." }
 }
 
 priv fn grouped_text(text: str) -> str { bloodql.data.grouped(std.num.parse_u64(text) catch { _ => 0u64 }) }
+
+/// Trino knows no keys, so any columns can be named there.
+priv fn with_wanted(kind: bloodql.db.Kind, wanted: str, move keys: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    if kind != .Trino || std.text.trim(wanted) == "" { return keys }
+    let names: Vec<str> = []
+    for one in std.text.split(wanted, ",") { names.push(std.text.trim(one).clone()) }
+    keys.push(move names)
+    keys
+}
 
 /// How many rows are new and how many are there, for the person who decides.
 priv fn counted_rows(mut s: Server, c: bloodql.connection.Connection, l: bloodql.intake.Look, table: bloodql.intake.Table, goes: [bloodql.intake.Goes], same: bloodql.intake.Same) -> str needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { No } {
@@ -184,7 +197,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
         let has = contents(mut s, c)?
         let name = std.text.trim(text_of(args, "table")).clone()
         if name == "" { name = bloodql.intake.new_name(l) }
-        table = bloodql.intake.Table { schema: home_schema(c, has.schemas), name: name.clone() }
+        table = bloodql.intake.Table { schema: bloodql.connection.usual_schema(c, has.schemas), name: name.clone() }
         for one in has.schemas { if std.text.starts_with(name, "$one.") && name.len() > one.len() + 1 { table = bloodql.intake.Table { schema: one.clone(), name: name[one.len() + 1..name.len()].clone() } } }
         let fields: Vec<bloodql.catalog.Field> = []
         let unique: Vec<Vec<str>> = []
@@ -201,7 +214,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
             if same.there != .Refuse { unique = keys_of(mut s, c, o)? }
         }
         l.ids = l.keeps_ids(into)
-        goes = told_goes(l, if new { bloodql.intake.new_goes(c.kind, l) } else { bloodql.intake.old_goes(l, fields) }, text_of(args, "columns"), fields, new)?
+        goes = told_goes(l, if new { bloodql.intake.trino_goes(has.store, bloodql.intake.new_goes(c.kind, l)) } else { bloodql.intake.old_goes(l, fields) }, text_of(args, "columns"), fields, new)?
         if new {
             key = bloodql.intake.key_of(l)
             let wanted = text_of(args, "key")
@@ -211,7 +224,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
                 if key is .None && wanted != "none" { fail No { why: "No column will be called $wanted, so it cannot be the key." } }
             }
         }
-        if same.there != .Refuse && !new { same.keys = matched_by(c.kind, text_of(args, "matched_by"), bloodql.intake.keys_in(goes, unique))? }
+        if same.there != .Refuse && !new { same.keys = matched_by(c.kind, text_of(args, "matched_by"), bloodql.intake.keys_in(goes, with_wanted(c.kind, text_of(args, "matched_by"), unique)))? }
         let lacks = if new || same.there != .Refuse { "" } else { bloodql.intake.lacking(goes, fields) }
         if lacks != "" { fail No { why: "The table needs a value in $lacks, and nothing goes there." } }
         let why = bloodql.intake.wrong(c.kind, l, table, goes, new)
@@ -228,7 +241,7 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     allowed(s, r)?
     // The person allowed this file and no other.
     let is = std.sys.Fs.stat(l.how.path) catch { _ => fail No { why: "The file is gone." } }
-    if is.len != was.len || is.modified.ns != was.modified.ns { fail No { why: "The file changed while the person was deciding, so nothing was imported. Ask again." } }
+    if is.len != was.len || is.modified.ns != was.modified.ns || is.changed.ns != was.changed.ns || is.inode != was.inode { fail No { why: "The file changed while the person was deciding, so nothing was imported. Ask again." } }
     // A session of its own, since a script can set things that have to go with it.
     let session = c.open("")
     s.ticket += 1
@@ -252,10 +265,3 @@ priv fn import(mut s: Server, args: std.json.Value) -> str needs { bloodql.db.En
     "Done. ${bloodql.data.grouped(n)} ${if n == 1 { "row" } else { "rows" }} went into ${full_name(table.schema, table.name)}${if left > 0 { ", and ${bloodql.data.grouped(left)} did not fit" } else { "" }}.$bad"
 }
 
-/// Where a table goes when nobody names a schema.
-priv fn home_schema(c: bloodql.connection.Connection, all: [str]) -> str {
-    if all.len == 0 { return "" }
-    let wanted = if c.kind == .Postgres { "public" } else if c.kind == .SqlServer { "dbo" } else { c.database.clone() }
-    for one in all { if one == wanted { return wanted } }
-    all[0].clone()
-}

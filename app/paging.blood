@@ -18,7 +18,7 @@ priv fn room_of(kind: str) -> Option<u64> {
 /// What to ask for instead of a column that can hold large values, or nothing when it is always small.
 fn start_of(kind: bloodql.db.Kind, f: bloodql.catalog.Field, name: str) -> str {
     // A key finds the row again, so it always comes whole.
-    if f.primary { return "" }
+    if f.tells() { return "" }
     let k = std.text.lower(f.kind)
     if kind == .Postgres {
         if k == "bytea" { return "substring($name from 1 for ${START / 2})" }
@@ -65,12 +65,12 @@ fn order_of(s: State, up: bool = false) -> str needs { bloodql.db.Engines } {
     let out = ""
     for (name, down) in ways(s, up) {
         if out != "" { out.push(", ") }
-        out.push("$from${bloodql.catalog.name_in(kind, name)}${if down { " desc" } else { "" }}${if up && kind == .ClickHouse && ends_empty(s, name) { " nulls first" } else { "" }}")
+        out.push("$from${bloodql.catalog.name_in(kind, name)}${if down { " desc" } else { "" }}${if up && (kind == .Trino || kind == .ClickHouse && ends_empty(s, name)) { " nulls first" } else { "" }}")
     }
     if out == "" { "" } else { " order by $out" }
 }
 
-/// ClickHouse puts what is empty, or no number, at the end in both directions. So from the end it has to come first.
+/// ClickHouse puts what is empty, or no number, at the end in both directions, and Trino what is empty. So from the end it has to come first.
 priv fn ends_empty(s: State, name: str) -> bool {
     for f in s.fields { if f.name == name { return f.nullable || std.text.contains(f.kind, "Nullable") || std.text.contains(f.kind, "Float") } }
     true
@@ -79,6 +79,7 @@ priv fn ends_empty(s: State, name: str) -> bool {
 /// A row limit after an order, when a query reads from an offset.
 fn window_of(kind: bloodql.db.Kind, order: str, skip: u64, most: u64) -> str {
     if kind == .SqlServer { return "${if order == "" { " order by (select null)" } else { order.clone() }} offset $skip rows fetch next $most rows only" }
+    if kind == .Trino { return "$order offset $skip limit $most" }
     "$order limit $most offset $skip"
 }
 
@@ -111,6 +112,7 @@ fn page_statement(s: State, skip: u64, after: [Edge], most: u64, up: bool = fals
     }
     if after.len() > 0 { only.push("${if only == "" { " where" } else { " and" }} ${behind(s, after, up, mut values)}") }
     if skip > 0 && after.len() == 0 { if from_count(s, skip, up) is .Some(from) { only.push("${if only == "" { " where" } else { " and" }} $from") } else { count = " offset $skip" } }
+    if kind_of(s) == .Trino && count != "" { return bloodql.db.Statement { sql: "select $list from ${open_path(s)}$only${window_of(.Trino, order_of(s, up), skip, most + 1)}", values } }
     // One row more than is kept, which tells whether there are any more.
     bloodql.db.Statement { sql: "select $list from ${open_path(s)}$only${order_of(s, up)} limit ${most + 1}$count", values }
 }
@@ -122,7 +124,7 @@ fn from_count(s: State, skip: u64, up: bool) -> Option<str> needs { bloodql.db.E
     if on_convex(s) { return .None }
     let all = ways(s, up)
     let keyed = false
-    for f in s.fields { if f.primary { if hides_name(s, f.name) { return .None }; keyed = true } }
+    for f in s.fields { if f.tells() { if hides_name(s, f.name) { return .None }; keyed = true } }
     // MySQL compares several columns without its index.
     if !keyed || kind == .ClickHouse || kind == .MySql && all.len() > 1 { return .None }
     let names = ""
@@ -151,6 +153,8 @@ fn load_rows(mut s: State) needs { bloodql.db.Engines } {
 fn stop_more(mut s: State) needs { bloodql.db.Engines } {
     if s.wants_more != 0 { bloodql.db.Engines.cancel(s.session, s.wants_more) }
     s.wants_more = 0
+    s.more_new = false
+    s.goes_to = .None
     s.every = false
     s.stuck = false
 }
@@ -167,6 +171,7 @@ fn more_rows(mut s: State) needs { bloodql.db.Engines } {
     if !s.every && !by_pages(s) && has_before(s) && see.first < 60 && s.grid.rows > 0 && !s.editing && s.held == 0.0 && s.wants_full == 0 { rows_before(mut s); return }
     if !s.grid.more || !s.every && (by_pages(s) || see.end + 120 < s.grid.rows) { return }
     let most = if s.every { MOST_AT_ONCE } else { std.num.min<u64>(std.num.max<u64>(page_size(s), s.grid.rows), MOST_AT_ONCE) }
+    if shuffled(s) { more_shuffled(mut s, most); return }
     let at = spot_now(s)
     let key = edge(s, true)
     s.more_up = false
@@ -178,6 +183,18 @@ fn more_rows(mut s: State) needs { bloodql.db.Engines } {
     }
     let work = page_statement(s, skip, key, most, s.more_up)
     s.wants_more = ask(mut s, move work, most)
+}
+
+/// Asks for the rows that are here and more, since nothing says which ones are the next. What is here already is left out when
+/// they come. For all rows it doubles every time, so that a long table is not read over and over.
+fn more_shuffled(mut s: State, most: u64) needs { bloodql.db.Engines } {
+    if s.wants_more != 0 || s.wants_rows != 0 { return }
+    s.more_before = false
+    s.more_up = false
+    s.more_new = true
+    let all = s.grid.rows + if s.every { std.num.max<u64>(most, s.grid.rows) } else { most }
+    let work = page_statement(s, 0, [], all)
+    s.wants_more = ask(mut s, move work, all)
 }
 
 priv fn rows_before(mut s: State) needs { bloodql.db.Engines } {
@@ -211,11 +228,15 @@ fn more_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines 
         s.grid.like(done.handle)
         if s.more_up { bloodql.db.Engines.reverse(done.handle) }
         if s.more_before { before_came(mut s, done); if away { swap(mut s) }; return }
-        s.grid.rows = bloodql.db.Engines.append(s.grid.handle, done.handle)
+        s.grid.rows = if s.more_new { bloodql.db.Engines.append_new(s.grid.handle, done.handle) } else { bloodql.db.Engines.append(s.grid.handle, done.handle) }
+        s.more_new = false
+        if s.goes_to is .Some(row) { s.goes_to = .None; s.selected = std.num.min<u64>(row, s.grid.rows - 1); s.at = bloodql.scroll.units(s.selected.to_f32() * row_h(s)) }
         if s.spot.back { s.spot.from -= std.num.min<u64>(s.spot.from, done.rows); s.grid.more = s.spot.from > 0 && done.rows > 0 } else { s.grid.more = done.truncated }
         if !s.grid.more { s.every = false }
     } else {
         s.every = false
+        s.more_new = false
+        s.goes_to = .None
         s.stuck = true
         if done.status == .Error && any_through(s) { give_up(mut s, done.failure.message) } else if done.status != .Stopped { s.note = done.failure.message.clone() }
     }

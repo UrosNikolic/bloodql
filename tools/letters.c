@@ -12,15 +12,34 @@ static float wide(UiText *t, uint32_t face, uint16_t size, float scale) {
     return w / scale;
 }
 
+// A sign that looks like an accent has to stand beside the letter in front of it. A real accent still sits on its letter.
+static int accents(UiText *t, uint32_t face) {
+    static const char *const ALONE[] = {"`path` or `e`", "a^b", "a~b", "e\xc2\xa8 ", "e\xc2\xb4 ", "a\xc2\xaf ", "c\xc2\xb8 "};
+    int bad = 0;
+    float w = 0;
+    ui_text_set_scale(t, 1.0f);
+    SizedFont *f = get_font(t, face, 13 * 16), *other = get_font(t, FALLBACK_SLOT, 13 * 16);
+    for (size_t i = 0; i < sizeof ALONE / sizeof *ALONE; i++) {
+        uint32_t many = shape(t, f, other, 13 * 16, (const uint8_t *)ALONE[i], (uint32_t)strlen(ALONE[i]), &w);
+        for (uint32_t k = 0; k < many; k++) if (t->shaped[k].dx != 0 || t->shaped[k].dy != 0) { printf("letter %u of %s is moved by %.1f\n", k, ALONE[i], t->shaped[k].dx); bad++; }
+    }
+    // Several accents on one letter have no sign of their own, so the font has to place the last one.
+    static const char *ON = "x\xcc\x81";
+    uint32_t many = shape(t, f, other, 13 * 16, (const uint8_t *)ON, (uint32_t)strlen(ON), &w);
+    if (many != 2 || (t->shaped[1].dx == 0 && t->shaped[1].adv != 0)) { printf("a real accent no longer sits on its letter\n"); bad++; }
+    return bad;
+}
+
 int main(int n, char **v) {
     static const char *FILES[] = {"IBMPlexSans-Regular.ttf", "IBMPlexSans-Medium.ttf", "IBMPlexSans-SemiBold.ttf", "IBMPlexMono-Regular.ttf"};
     UiText *t = n > 1 ? ui_text_create(1.0f) : NULL;
     if (!t) return 2;
-    int bad = 0, seen = 0;
+    int bad = 0, seen = 0, moved = 0;
     for (uint32_t k = 0; k < 4; k++) {
         char path[PATH_CAP];
         int len = snprintf(path, sizeof path, "%s/%s", v[1], FILES[k]);
         if (!ui_text_register_face(t, UI_FACE_USER + k, (const uint8_t *)path, (uint64_t)len, 0)) { printf("no %s\n", path); return 2; }
+        moved += accents(t, UI_FACE_USER + k);
         // Sizes are sixteenths of a point, from 11 to 20.
         for (uint16_t size = 11 * 16; size <= 20 * 16; size += 8) {
             float real = wide(t, UI_FACE_USER + k, size, 64.0f);
@@ -33,7 +52,7 @@ int main(int n, char **v) {
             }
         }
     }
-    printf("%d of %d too wide\n", bad, seen);
+    printf("%d of %d too wide\n%d accents moved\n", bad, seen, moved);
     ui_text_destroy(t);
-    return bad ? 1 : 0;
+    return (bad ? 1 : 0) | (moved ? 4 : 0);
 }

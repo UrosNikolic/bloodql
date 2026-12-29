@@ -211,8 +211,24 @@ static bool refuse(Result *r, const char *why) {
     return false;
 }
 
-// Sends the password locked with the server's public key, for a connection that is not encrypted.
-static bool send_locked(Conn *c, const char *password, const uint8_t *salt, uint8_t ask, Result *r) {
+// Whether nobody can stand between here and the server, because it is this computer or SSH leads there.
+static bool nobody_between(const Session *s) {
+    if ((s->ssh && *s->ssh) || (s->proxy_command && *s->proxy_command)) return true;
+    char *host = wire_setting(s->target, "host", "localhost");
+    bool here = !*host || *host == '/' || !strcasecmp(host, "localhost") || !strcmp(host, "::1") || !strncmp(host, "127.", 4);
+    free(host);
+    return here;
+}
+
+// Sends the password locked with the server's public key, for a connection that is not encrypted. Anybody on the way could
+// send a key of their own and read it, so that is only done where nobody can be.
+static bool send_locked(Conn *c, Session *s, const char *password, const uint8_t *salt, uint8_t ask, Result *r) {
+    if (!nobody_between(s)) {
+        refuse(r, "This user's password would travel in a way that others on the network can read, so it was not sent. Turn encryption on for this connection.");
+        free(r->code);
+        r->code = copy_text("tls");
+        return false;
+    }
     if (!transmit(c, &ask, 1) || !receive(c)) return refuse(r, "The server hung up while signing in.");
     if (kind(c) != 1) return refuse(r, "The server did not send its key, so the password was not sent. Turn encryption on.");
     size_t n = strlen(password) + 1;
@@ -314,7 +330,7 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
             } else if ((strcmp(plugin, "sha256_password") == 0 || strcmp(plugin, "mysql_clear_password") == 0) && c->wire.ssl) {
                 transmit(c, password, strlen(password) + 1);
             } else if (strcmp(plugin, "sha256_password") == 0) {
-                if (!send_locked(c, password, salt, 1, r)) break;
+                if (!send_locked(c, s, password, salt, 1, r)) break;
             } else {
                 char text[200];
                 snprintf(text, sizeof text, strcmp(plugin, "mysql_clear_password") == 0 ? "This user signs in with a plain password, so encryption has to be on."
@@ -324,7 +340,7 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
             }
         } else if (what == 1 && c->len > 1 && c->packet[1] == 4) {
             if (c->wire.ssl) transmit(c, password, strlen(password) + 1);
-            else if (!send_locked(c, password, salt, 2, r)) break;
+            else if (!send_locked(c, s, password, salt, 2, r)) break;
         } else if (what != 1) {
             refuse(r, "The server did not answer the way MySQL does.");
             break;
@@ -656,7 +672,10 @@ static void raw_value(Result *r, const char *data, size_t n, bool bits, uint32_t
 static bool rows(Session *s, Request *q, Result *r, const char *sql) {
     Conn *c = s->conn;
     Cursor p = packet(c);
-    uint32_t columns = (uint32_t)counted(&p, NULL);
+    uint64_t said = counted(&p, NULL);
+    // No table and no question has more, so this is not an answer of MySQL.
+    if (said > 65535) { lost(c, r); return false; }
+    uint32_t columns = (uint32_t)said;
     result_columns(r, columns);
     uint32_t *widths = calloc(columns ? columns : 1, sizeof *widths);
     if (!widths) abort();
@@ -791,7 +810,7 @@ static bool one_at(Session *s, Request *q, const Statement *st, Result *r, uint3
         bool slashes = !(c->status & NO_BACKSLASHES);
         for (int i = 0; i < 2 && !no; i++) {
             no = not_reading(st->sql, s->starting, slashes, i == 0 && slashes);
-            if (!no) no = reaches_out(st->sql, 'm', slashes, i == 0 && slashes);
+            if (!no) no = reaches_out(st->sql, 'm', slashes, i == 0 && slashes, s->agent);
         }
     }
     if (no) {

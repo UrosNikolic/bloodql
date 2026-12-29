@@ -1,0 +1,205 @@
+/// Reads the plans of Trino. A plan comes in parts, one for each group of computers, and a step names the part it hears from.
+namespace bloodql.explain
+
+/// A step as its part of the plan tells it, before the parts are put together.
+priv struct Found { part: str, step: Step, from: Vec<str> = [] }
+
+/// The plan that comes back as JSON.
+pub fn trino(mut p: Plan, text: str) fails { std.json.Bad } {
+    let found: Vec<Found> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(text))
+    while c.next_field()? is .Some(f) { let part = f.key_str()?; trino_node(mut found, part, f.value, 0)? }
+    trino_joined(mut p, found)
+}
+
+priv fn trino_node(mut found: Vec<Found>, part: str, c: std.json.Cursor, depth: u64) fails { std.json.Bad } {
+    let said: Vec<(str, str)> = []
+    if c.opt_field("descriptor")? is .Some(d) {
+        let i = d.clone()
+        while i.next_field()? is .Some(f) { said.push((f.key_str()?, f.value.as_str()?)) }
+    }
+    let one = trino_step(part, depth, c.str_or("name", "Step")?, said)
+    if c.opt_field("estimates")? is .Some(list) {
+        let i = list.clone()
+        // A step that reads, filters and computes at once has a guess for each of them, and the last is what it gives.
+        while i.next_elem()? is .Some(guess) {
+            if guess.opt_field("outputRowCount")? is .Some(n) { if n.kind()? == .Number { let rows = n.as_f64()?; if one.step.through is .None { one.step.through = .Some(rows) }; one.step.guess = .Some(rows) } else { one.step.guess = .None } }
+            if guess.opt_field("cpuCost")? is .Some(n) { if n.kind()? == .Number { one.step.cost = .Some(std.f64.max(one.step.cost ?? 0.0, n.as_f64()?)) } }
+        }
+    }
+    if c.opt_field("details")? is .Some(list) { let i = list.clone(); while i.next_elem()? is .Some(line) { trino_detail(mut one.step, line.as_str()?) } }
+    found.push(move one)
+    if c.opt_field("children")? is .Some(list) { let i = list.clone(); while i.next_elem()? is .Some(below) { trino_node(mut found, part, below, depth + 1)? } }
+}
+
+/// The plan of a statement that ran, which Trino only draws as text.
+pub fn trino_text(mut p: Plan, text: str) {
+    p.measured = true
+    let found: Vec<Found> = []
+    let part = ""
+    // The first line behind the head of a part is its first step.
+    let head = false
+    for line in std.text.split(text, "\n") {
+        let (at, wide, turn) = edge_of(line)
+        let body = std.text.trim(line[at..line.len()]).clone()
+        if body == "" { continue }
+        if wide == 0 && std.text.starts_with(body, "Fragment ") { part = std.text.split(body, " ")[1].clone(); head = true; continue }
+        if part == "" {
+            if between(body, "Planning: ", ",") is .Some(x) { p.planning = trino_time(x) }
+            if between(body, "Execution: ", ",") is .Some(x) { p.total = trino_time(x) }
+            continue
+        }
+        let first = found.len() == 0 || found[found.len() - 1].part != part
+        if head {
+            if !std.text.starts_with(body, "Output partitioning:") { continue }
+            head = false
+            continue
+        }
+        if turn || first {
+            let open = (try std.text.find(body, "[")).ok() ?? body.len()
+            let inside = if body.len() > open + 1 { body[open + 1..body.len() - 1].clone() } else { "" }
+            found.push(trino_step(part, if turn && wide > 4 { (wide - 4) / 3 } else { 0 }, body[0..open].clone(), trino_pairs(inside)))
+            continue
+        }
+        let last = found.len() - 1
+        if std.text.starts_with(body, "Layout: ") { continue }
+        if std.text.starts_with(body, "Estimates: ") {
+            let parts = std.text.split(body, "}/{")
+            if between(parts[parts.len() - 1], "rows: ", " (") is .Some(x) { found[last].step.guess = trino_count(x) }
+        } else if std.text.starts_with(body, "CPU: ") {
+            if between(body, "Scheduled: ", " (") is .Some(x) { found[last].step.own = trino_time(x) }
+            if between(body, "Output: ", " row") is .Some(x) { found[last].step.rows = trino_count(x) }
+            for (key, from) in [("CPU", "CPU: "), ("Waited", "Blocked: ")] { if between(body, from, " (") is .Some(x) { if (trino_time(x) ?? 0.0) > 0.0 { found[last].step.notes.push((key.clone(), x)) } } }
+        } else if std.text.starts_with(body, "Input: ") {
+            for (key, from) in [("Read", "Input: "), ("Filtered out", "Filtered: "), ("Read from storage", "Physical input: "), ("Splits", "Splits: ")] { if between(body, from, ", ") is .Some(x) { found[last].step.notes.push((key.clone(), x)) } }
+        } else if std.text.starts_with(body, "Input avg.") || std.text.contains(body, ") Input avg.") { continue } else { trino_detail(mut found[last].step, body) }
+    }
+    trino_joined(mut p, found)
+    for i in 0..p.steps.len() { let k = p.steps.len() - 1 - i; let ms = taken(p, k); p.steps[k].ms = .Some(ms + (p.steps[k].own ?? 0.0)) }
+}
+
+/// Where the words of a line begin, how far from the edge that is, and whether a step begins there.
+priv fn edge_of(line: str) -> (u64, u64, bool) {
+    let at = 0u64
+    let wide = 0u64
+    let turn = false
+    while at < line.len() {
+        if line.byte(at) == ' ' { at += 1; wide += 1; continue }
+        if at + 3 > line.len() || line.byte(at) != 0xe2 || line.byte(at + 1) != 0x94 { break }
+        if line.byte(at + 2) == 0x80 { turn = true }
+        at += 3
+        wide += 1
+    }
+    (at, wide, turn)
+}
+
+/// What stands between the brackets of a step, such as `count = 5, orderBy = [n DESC]`.
+priv fn trino_pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let deep = 0i64
+    let quote = 0u8
+    let from = 0u64
+    for i in 0..text.len() + 1 {
+        let b = if i < text.len() { text.byte(i) } else { ',' }
+        if i < text.len() {
+            if quote != 0 { if b == quote { quote = 0 }; continue }
+            if b == '\'' || b == '"' { quote = b; continue }
+            if b == '(' || b == '[' || b == '{' { deep += 1 } else if b == ')' || b == ']' || b == '}' { deep -= 1 }
+        }
+        if b != ',' || (deep != 0 && i < text.len()) { continue }
+        let one = std.text.trim(text[from..i]).clone()
+        from = i + 1
+        if (try std.text.find(one, " = ")).ok() is .Some(k) { out.push((one[0..k].clone(), one[k + 3..one.len()].clone())) }
+    }
+    out
+}
+
+priv fn trino_step(part: str, depth: u64, name: str, said: [(str, str)]) -> Found {
+    let s = Step { depth, name: name.clone() }
+    let from: Vec<str> = []
+    for (key, value) in said {
+        let v = if std.text.starts_with(value, "[") && std.text.ends_with(value, "]") { value[1..value.len() - 1].clone() } else { value.clone() }
+        if v == "" || v == "{}" { continue }
+        match key {
+            "sourceFragmentIds" => for one in std.text.split(v, ",") { from.push(std.text.trim(one).clone()) }
+            "table" | "target" => { s.table = trino_table(v); s.about = s.table.clone() }
+            "criteria" => s.about = v
+            "keys" | "orderBy" => { if s.about == "" { s.about = v.clone() }; s.notes.push((if key == "keys" { "Grouped by" } else { "Order" }, v)) }
+            "filterPredicate" | "filter" => s.notes.push(("Filter", v))
+            "dynamicFilters" => s.notes.push(("Filter from a join", v))
+            "count" => s.notes.push(("Rows at most", v))
+            "type" => s.notes.push(("Part", std.text.lower(v)))
+            "distribution" => s.notes.push(("Distribution", std.text.lower(v)))
+            "partitioning" => s.notes.push(("Split up", std.text.lower(std.text.replace(v, "_", " "))))
+            "columnNames" => s.notes.push(("Columns", v))
+            _ => s.notes.push((key.clone(), v))
+        }
+    }
+    Found { part: part.clone(), step: move s, from: move from }
+}
+
+/// `lake.look.people` out of `lake:look.people$data@4177127631667215748`.
+priv fn trino_table(text: str) -> str {
+    let words = std.text.split(text, " ")
+    // Other databases say the table twice, the second time with its catalog.
+    let one = if words.len() > 1 && std.text.starts_with(words[1], "${std.text.split(words[0], ":")[0]}.") { words[1].clone() } else { words[0].clone() }
+    for sign in ["$$data@", "@"] { if (try std.text.find(one, sign)).ok() is .Some(at) { one = one[0..at].clone() } }
+    std.text.replace(one, ":", ".")
+}
+
+/// A line below a step. Which column a scan calls what is of no use to a reader.
+priv fn trino_detail(mut s: Step, line: str) {
+    let t = std.text.trim(line)
+    if t == "" || std.text.starts_with(t, "::") || std.text.starts_with(t, "Distribution: ") || std.text.starts_with(t, "dynamicFilterAssignments") { return }
+    if (try std.text.find(t, " := ")).ok() is .Some(at) {
+        if s.table != "" { s.reads.push(t[0..at].clone()) }
+        if s.table != "" || s.name == "Output" { return }
+        s.notes.push((t[0..at].clone(), t[at + 4..t.len()].clone()))
+    } else if s.table == "" { s.notes.push(("", t.clone())) }
+}
+
+/// Puts the part that a step hears from below that step.
+priv fn trino_joined(mut p: Plan, found: [Found]) {
+    if found.len == 0 { return }
+    let done: Vec<str> = []
+    trino_part(mut p, found, mut done, found[0].part, 0)
+    // The cost of a step is its own here, and everywhere else it holds the steps below.
+    for i in 0..p.steps.len() {
+        let k = p.steps.len() - 1 - i
+        let sum = p.steps[k].cost ?? 0.0
+        let j = k + 1
+        while j < p.steps.len() && p.steps[j].depth > p.steps[k].depth { if p.steps[j].depth == p.steps[k].depth + 1 { sum += p.steps[j].cost ?? 0.0 }; j += 1 }
+        if !p.measured { p.steps[k].cost = .Some(sum) }
+    }
+}
+
+priv fn trino_part(mut p: Plan, found: [Found], mut done: Vec<str>, part: str, depth: u64) {
+    if std.Vec.contains(done, part) { return }
+    done.push(part.clone())
+    for one in found {
+        if one.part != part { continue }
+        let s = one.step.clone()
+        s.depth += depth
+        let below = s.depth + 1
+        p.steps.push(move s)
+        for next in one.from { trino_part(mut p, found, mut done, next, below) }
+    }
+}
+
+/// Milliseconds out of `1.70s` or `892.08us`.
+priv fn trino_time(text: str) -> Option<f64> {
+    let t = std.text.trim(text)
+    let i = 0u64
+    while i < t.len() && (t.byte(i) == '.' || (t.byte(i) >= '0' && t.byte(i) <= '9')) { i += 1 }
+    let .Some(n) = (try std.num.parse_f64(t[0..i])).ok() else { return .None }
+    match t[i..t.len()] { "ns" => .Some(n / 1.0e6), "us" => .Some(n / 1000.0), "ms" => .Some(n), "s" => .Some(n * 1000.0), "m" => .Some(n * 60_000.0), "h" => .Some(n * 3.6e6), "d" => .Some(n * 8.64e7), _ => .None }
+}
+
+/// A number the way Trino shortens it, such as `326.89k`. It writes a question mark when it does not know.
+priv fn trino_count(text: str) -> Option<f64> {
+    let t = std.text.trim(text)
+    if t == "" { return .None }
+    let times = match t.byte(t.len() - 1) { 'k' | 'K' => 1.0e3, 'M' => 1.0e6, 'B' | 'G' => 1.0e9, 'T' => 1.0e12, _ => 1.0f64 }
+    let .Some(n) = (try std.num.parse_f64(t[0..if times > 1.0 { t.len() - 1 } else { t.len() }])).ok() else { return .None }
+    .Some(n * times)
+}

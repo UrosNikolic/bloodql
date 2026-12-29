@@ -12,6 +12,12 @@ pub enum Span { All, Hour, Day, Week }
 /// In seconds, where nothing means everything.
 pub fn Span.seconds(s: Span) -> u64 { match s { .All => 0, .Hour => 3600, .Day => 86400, .Week => 604800 } }
 
+/// Drivers put these around every question, and nobody can make them quicker.
+priv const TRINO_WORK: str = "upper(substr(ltrim(query), 1, 5)) not in ('START', 'COMMI', 'ROLLB')"
+
+/// What stands inside of a statement with values, which Trino keeps wrapped. Outside of its quotes, so hiding personal data leaves the rest of it readable.
+priv const TRINO_INSIDE: str = "coalesce(replace(regexp_extract(query, '^EXECUTE IMMEDIATE ''([^'']*(?:''''[^'']*)*)''', 1), '''''', ''''), query)"
+
 /// One statement with everything it cost, over all its runs.
 @derive(Eq)
 pub struct Load {
@@ -28,6 +34,8 @@ pub struct Load {
     pub bytes: Option<f64> = .None
     pub disk: Option<f64> = .None
     pub user: str = ""
+    /// The statement with the values of one of its runs, where it needs them to be planned.
+    pub sample: str = ""
 }
 
 pub struct Loads {
@@ -63,6 +71,7 @@ pub fn refusal(kind: bloodql.db.Kind, why: str, user: str) -> Option<Off> {
             let who = bloodql.catalog.name_in(kind, if user == "" { "user" } else { user })
             .Some(Off { title: "This user may not see what the server does", why: "Somebody with more rights can run this for the user of this connection.", sql: if server { "use master; grant view server state to $who" } else { "grant view database state to $who" } })
         }
+        .Trino => if std.text.contains(l, "access denied") { .Some(Off { title: "This user may not see what the server does", why: "Trino tells that in its catalog called system. Whoever writes the access rules of the server can open it for reading." }) } else { .None }
         _ => .None
     }
 }
@@ -84,7 +93,10 @@ pub fn off(schema: str, available: bool, libraries: str) -> Option<Off> {
     .None
 }
 
-/// The query for the costliest statements of the database that is open. Only ClickHouse can look back so many seconds.
+/// Whether the server knows when each statement ran, so that it can look back some time.
+pub fn knows_when(kind: bloodql.db.Kind) -> bool { kind == .ClickHouse || kind == .Trino }
+
+/// The query for the costliest statements of the database that is open. Two servers can look back so many seconds.
 pub fn costliest(kind: bloodql.db.Kind, schema: str, version: u64, back: u64, most: u64) -> str {
     match kind {
         .Postgres => {
@@ -108,6 +120,14 @@ where a.attribute = 'dbid' and convert(int, a.value) = db_id() and t.encrypted =
             let recent = if back == 0 { "" } else { " and event_time > now() - $back and event_date >= toDate(now() - $back)" }
             "select toString(normalized_query_hash) as h, any(query), count(), sum(query_duration_ms) as t, max(query_duration_ms), sum(result_rows + written_rows), sum(read_rows), sum(read_bytes), null, any(user), sum(sum(query_duration_ms)) over (), dateDiff('second', min(min(event_time)) over (), now()) from system.query_log where type != 'QueryStart' and is_initial_query and current_database = currentDatabase() and query not like '%system.query_log%'$recent group by h order by t desc limit $most"
         }
+        // Trino keeps its latest queries in memory, and what each of its computers did for them.
+        .Trino => {
+            let recent = if back == 0 { "" } else { " and created > now() - interval '$back' second" }
+            "with work as (select query_id, sum(processed_input_rows) as looked, sum(physical_input_bytes) as bytes, sum(if(stage_id like '%.0', output_rows)) as given from system.runtime.tasks group by 1),
+asked as (select query_id, query as whole, $TRINO_INSIDE as query, \"user\" as who, created, cast(date_diff('millisecond', created, coalesce(\"end\", now())) as double) as ms from system.runtime.queries where query not like '%system.runtime.%' and state <> 'QUEUED' and $TRINO_WORK$recent)
+select to_hex(md5(to_utf8(a.query))), a.query, count(*), sum(a.ms), max(a.ms), sum(w.given), sum(w.looked), sum(w.bytes), null, arbitrary(a.who), sum(sum(a.ms)) over (), date_diff('second', min(min(a.created)) over (), now()), max(a.whole)
+from asked a left join work w on w.query_id = a.query_id group by a.query order by 4 desc limit $most"
+        }
         _ => ""
     }
 }
@@ -122,7 +142,12 @@ pub fn loads(rows: [Vec<Option<str>>]) -> Loads {
         let sql = r[1].clone() ?? ""
         // MySQL cuts long samples in the middle of a word, and then only its own short form is whole.
         if r.len() > 12 && std.text.ends_with(sql, "...") { sql = r[12].clone() ?? sql }
-        if r.len() > 12 { sql = unspaced(sql) }
+        let sample = ""
+        if r.len() > 12 {
+            sql = unspaced(sql)
+            let whole = r[12].clone() ?? ""
+            if std.text.starts_with(whole, "EXECUTE IMMEDIATE '") { let (_, full) = unwrapped(whole); if full != sql { sample = move full } }
+        }
         // The question for where the numbers are is only asked by this page.
         if sql == "" || std.text.starts_with(sql, "select coalesce((select n.nspname from pg_extension e") { continue }
         if std.text.starts_with(sql, "<insufficient privilege>") { out.hidden = true; continue }
@@ -130,7 +155,7 @@ pub fn loads(rows: [Vec<Option<str>>]) -> Loads {
         out.over = number(r[11])
         // Settings and the ends of transactions are only worth a look when they take long.
         if housekeeping(sql) && (number(r[3]) ?? 0.0) < out.all * 0.01 { continue }
-        out.list.push(Load { id: r[0].clone() ?? "", sql: std.text.trim(sql).clone(), calls: number(r[2]) ?? 0.0, total: number(r[3]) ?? 0.0, slowest: number(r[4]) ?? 0.0, rows: number(r[5]) ?? 0.0, looked: number(r[6]), bytes: number(r[7]), disk: number(r[8]), user: r[9].clone() ?? "" })
+        out.list.push(Load { id: r[0].clone() ?? "", sql: std.text.trim(sql).clone(), calls: number(r[2]) ?? 0.0, total: number(r[3]) ?? 0.0, slowest: number(r[4]) ?? 0.0, rows: number(r[5]) ?? 0.0, looked: number(r[6]), bytes: number(r[7]), disk: number(r[8]), user: r[9].clone() ?? "", sample: move sample })
     }
     out
 }
@@ -363,6 +388,7 @@ outer apply (select min(a.transaction_begin_time) as since from sys.dm_tran_sess
 where s.is_user_process = 1 and s.session_id <> @@spid and (r.session_id is not null or s.open_transaction_count > 0)
     and (s.database_id = db_id() or s.session_id in (select id from held)) order by coalesce(x.since, r.start_time), s.session_id"
         .MySql => "select p.id, coalesce(p.info, (select h.sql_text from performance_schema.events_statements_current h join performance_schema.threads t on t.thread_id = h.thread_id where t.processlist_id = p.id order by h.event_id desc limit 1)), p.user, '', p.host, if(p.command = 'Sleep', 'idle in transaction', 'active'), coalesce(p.state, ''), p.time * 1000, timestampdiff(microsecond, x.trx_started, now(6)) / 1000, concat_ws(',', (select group_concat(distinct b.processlist_id) from performance_schema.data_lock_waits w join performance_schema.threads r on r.thread_id = w.requesting_thread_id join performance_schema.threads b on b.thread_id = w.blocking_thread_id where r.processlist_id = p.id), (select group_concat(distinct b.processlist_id) from performance_schema.metadata_locks w join performance_schema.threads r on r.thread_id = w.owner_thread_id join performance_schema.metadata_locks g on g.object_type = w.object_type and g.object_schema <=> w.object_schema and g.object_name <=> w.object_name and g.lock_status = 'GRANTED' and g.owner_thread_id <> w.owner_thread_id join performance_schema.threads b on b.thread_id = g.owner_thread_id where r.processlist_id = p.id and w.lock_status = 'PENDING')), (select group_concat(distinct l.object_name) from performance_schema.data_locks l join performance_schema.threads r on r.thread_id = l.thread_id where r.processlist_id = p.id and l.lock_status = 'GRANTED' and l.lock_mode like '%X%') from information_schema.processlist p left join information_schema.innodb_trx x on x.trx_mysql_thread_id = p.id where p.id <> connection_id() and p.command not in ('Daemon', 'Binlog Dump') and (p.command <> 'Sleep' or x.trx_id is not null) and (p.db = database() or p.db is null) order by p.time desc"
+        .Trino => "select query_id, $TRINO_INSIDE, \"user\", source, '', 'active', case state when 'QUEUED' then 'waits in line' when 'PLANNING' then 'is being planned' when 'FINISHING' then 'is ending' else '' end, date_diff('millisecond', created, now()), null, '', '' from system.runtime.queries where state not in ('FINISHED', 'FAILED') and query not like '%system.runtime.%' order by created"
         .ClickHouse => "select query_id, query, user, client_name, IPv6NumToString(address), 'active', '', elapsed * 1000, null, '', '' from system.processes where is_initial_query and query_id != queryID() order by elapsed desc"
         _ => ""
     }
@@ -401,6 +427,12 @@ priv fn below(list: [Busy], i: u64, depth: u64, mut done: Vec<bool>, mut out: Ve
     for k in 0..list.len { let waits = false; for id in list[k].behind { if id == list[i].id { waits = true } }; if waits && depth < 20 { below(list, k, depth + 1, mut done, mut out) } }
 }
 
+/// Why something could not be stopped, in words that say what helps.
+pub fn unstopped(kind: bloodql.db.Kind, why: str) -> str {
+    let denied = kind == .Trino && std.text.contains(why, "Access Denied") && (std.text.contains(why, "kill_query") || std.text.contains(why, "catalog system"))
+    if denied { "This user may not stop queries. Whoever writes the access rules of the server can allow kill_query." } else { why.clone() }
+}
+
 /// Stops what a session runs, or ends the session with everything it has open.
 pub fn stop(kind: bloodql.db.Kind, id: str, all: bool) -> str {
     // The id came from the server, but it goes into a statement.
@@ -410,6 +442,7 @@ pub fn stop(kind: bloodql.db.Kind, id: str, all: bool) -> str {
         .SqlServer => if all && ((try std.num.parse_u64(id)).ok() ?? 0) > 0 { "kill $id" } else { "" }
         .MySql => if all { "kill $id" } else { "kill query $id" }
         .ClickHouse => "kill query where query_id = '$id' async"
+        .Trino => "call system.runtime.kill_query(query_id => '$id', message => 'Somebody stopped it in BloodQL')"
         _ => ""
     }
 }

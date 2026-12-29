@@ -305,3 +305,155 @@ test "PLACES-01 a database is made, renamed and deleted on every server" {
         }
     }
 }
+
+@tag("lab")
+test "CARE-02 a materialized view is filled and then refreshed" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers("fill_test") {
+            if l.kind != .Postgres { continue }
+            let s = begin(l)
+            let _ = good(s, "create table sold (kind text, n int)")
+            let _ = good(s, "insert into sold values ('a', 1), ('b', 2)")
+            for name in ["plain", "Quick one"] { let _ = good(s, "create materialized view \"$name\" as select kind, sum(n) as n from sold group by kind with no data") }
+            let _ = good(s, "create unique index on \"Quick one\" (kind)")
+            let _ = good(s, "create unique index on plain (kind) where n > 0")
+            for round in 0..2 {
+                assert bloodql.db.run(s, 7, .Read, 50_000, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.Postgres))])
+                let r = bloodql.db.wait_for(s, 7, 30_000)
+                assert r.status == .Ok
+                let all = bloodql.catalog.contents(r.handle, r.rows)
+                bloodql.db.Engines.free(r.handle)
+                let seen = 0u64
+                for o in all.objects {
+                    if o.form == .Table { assert o.fill is .None }
+                    let .Some(how) = o.fill else { continue }
+                    seen += 1
+                    // An index over some of the rows is not enough for the server.
+                    assert how.empty == (round == 0) && how.live == (o.name == "Quick one")
+                    let .Some(one) = bloodql.care.find(.Postgres, o.path(.Postgres), "refresh", o.fill) else { assert false; return }
+                    let _ = good(s, one.sql)
+                    assert good(s, "select sum(n)::text from ${o.path(.Postgres)}")[0][0] == .Some("${3 + round * 4}")
+                }
+                assert seen == 2
+                let _ = good(s, "insert into sold values ('c', 4)")
+            }
+            end(l, s)
+        }
+    }
+}
+
+@tag("lab")
+test "ROWS-15 a new row says what each cell will hold" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers("new_test") {
+            let pg = l.kind == .Postgres
+            if !pg && l.kind != .MySql { continue }
+            let s = begin(l)
+            if pg { let _ = good(s, "create domain mood as text default 'calm'") }
+            let _ = good(s, "create table t (id ${if pg { "serial" } else { "int auto_increment" }} primary key, a int not null, b int, c int not null default 7, d int generated always as (a * 2) stored${if pg { ", e mood not null" } else { "" }})")
+            let work = bloodql.catalog.fields_statement(l.kind, bloodql.catalog.Object { schema: if pg { "public" } else { "new_test" }, name: "t", form: .Table, kind: "table" })
+            assert bloodql.db.run(s, 7, .Read, 1000, [move work])
+            let r = bloodql.db.wait_for(s, 7, 30_000)
+            assert r.status == .Ok
+            let words: Vec<str> = []
+            for f in bloodql.catalog.fields(r.handle, r.rows) { words.push("${f.name} ${bloodql.new_word(f)}") }
+            bloodql.db.Engines.free(r.handle)
+            assert std.text.join(words, ", ") == "id default, a needed, b null, c default, d computed${if pg { ", e default" } else { "" }}"
+            // What it promises is what the database does.
+            let _ = good(s, "insert into t (a) values (1)")
+            assert good(s, "select b, c, d from t") == [[.None, .Some("7"), .Some("2")]]
+            end(l, s)
+        }
+    }
+}
+
+@tag("lab")
+test "FOLLOW-04 every column of a link knows the others" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers("pair_test") {
+            if l.kind == .ClickHouse { continue }
+            let s = begin(l)
+            let q = quote_of(l.kind)
+            let _ = good(s, "create table order_lines (${q}Order No.$q varchar(20), line int, note int, primary key (${q}Order No.$q, line))")
+            let _ = good(s, "create table people (id int primary key)")
+            let _ = good(s, "create table sent (id int primary key, line int, who int, ${q}order$q varchar(20), foreign key (${q}order$q, line) references order_lines (${q}Order No.$q, line), foreign key (who) references people (id))")
+            let work = bloodql.catalog.fields_statement(l.kind, bloodql.catalog.Object { schema: if l.kind == .Postgres { "public" } else { "pair_test" }, name: "sent", form: .Table, kind: "table" })
+            assert bloodql.db.run(s, 7, .Read, 1000, [move work])
+            let r = bloodql.db.wait_for(s, 7, 30_000)
+            assert r.status == .Ok
+            let both = [("order", "Order No."), ("line", "line")]
+            for f in bloodql.catalog.fields(r.handle, r.rows) {
+                let want: Vec<(str, str)> = []
+                if f.name == "line" || f.name == "order" { for (a, b) in both { want.push((a.clone(), b.clone())) } }
+                assert f.pairs == want && (f.link == "order_lines") == (want.len() > 0) && (f.link == "people") == (f.name == "who")
+            }
+            bloodql.db.Engines.free(r.handle)
+            end(l, s)
+        }
+    }
+}
+
+priv fn quote_of(kind: bloodql.db.Kind) -> str { if kind == .MySql { "`" } else { "\"" } }
+
+@tag("lab")
+test "ROWS-16 a unique index that is always filled stands in for a missing key" {
+    provide { bloodql.db.Engines, std.sys.Stdio = std.sys.SystemStdio, std.sys.Clock = std.sys.Clock.Live } {
+        for l in servers("stand_test") {
+            if l.kind == .ClickHouse { continue }
+            let s = begin(l)
+            let schema = if l.kind == .Postgres { "public" } else { "stand_test" }
+            for (name, sql, more, want) in [
+                ("keyed", "a int primary key, b int not null unique", "", "a"),
+                ("two", "a int not null, b int not null, c int not null, unique (a, b), unique (c)", "", if l.kind == .MySql { "a b" } else { "c" }), // MySQL takes the first one and calls it the key itself.
+                ("pair", "a int not null, b int not null, c int, unique (c), unique (a, b)", "", "a b"),
+                ("empty_ones", "a int unique, b int not null", "", ""),
+                ("plain", "a int not null, b int", "create index plain_a on plain (a)", ""),
+                ("partly", "a int not null, b int", if l.kind == .Postgres { "create unique index partly_a on partly (a) where b > 0" } else { "" }, ""),
+                ("beside", "a int not null, b int not null", if l.kind == .Postgres { "create unique index beside_a on beside (a) include (b)" } else { "create unique index beside_a on beside (a)" }, "a"),
+            ] {
+                let _ = good(s, "create table $name ($sql)")
+                if more != "" { let _ = good(s, more) }
+                let work = bloodql.catalog.fields_statement(l.kind, bloodql.catalog.Object { schema: schema.clone(), name: name.clone(), form: .Table, kind: "table" })
+                assert bloodql.db.run(s, 7, .Read, 1000, [move work])
+                let r = bloodql.db.wait_for(s, 7, 30_000)
+                assert r.status == .Ok
+                let keys: Vec<str> = []
+                for f in bloodql.catalog.fields(r.handle, r.rows) { if f.tells() { keys.push(f.name.clone()) } }
+                bloodql.db.Engines.free(r.handle)
+                assert "$name ${std.text.join(keys, " ")}" == "$name $want"
+            }
+            end(l, s)
+        }
+    }
+}
+
+/// Stops something from the page about the server and waits for what the window says then.
+priv fn told_to_stop(c: bloodql.connection.Connection, password: str, id: str) -> (str, str) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let s = bloodql.State { folder: "", screen: .Server }
+    s.current = .Some(c.clone())
+    bloodql.remember_password(mut s, c.id, password)
+    s.session = c.open(password)
+    bloodql.end_session(mut s, id, false)
+    let early = match s.undone { .Some(u) => u.text.clone(), .None => s.note.clone() }
+    for _k in 0..2000 {
+        if s.server.ticket == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+        bloodql.collect(mut s)
+    }
+    let late = match s.undone { .Some(u) => u.text.clone(), .None => s.note.clone() }
+    bloodql.leave(mut s)
+    (early, late)
+}
+
+@tag("lab")
+test "SERVER-06 the window says that something stopped only once it did" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Stdio = std.sys.SystemStdio } {
+        let guest = bloodql.connection.Connection { id: "g", name: "Lake", kind: .Trino, host: "127.0.0.1", port: "56584", user: "guest", database: "lake/roastery", tls: .Off, access: .Open }
+        let (early, late) = told_to_stop(guest, "", "20260101_000000_00000_aaaaa")
+        assert early == ""
+        assert late == "This user may not stop queries. Whoever writes the access rules of the server can allow kill_query."
+        let pg = bloodql.connection.Connection { id: "p", name: "Shop", kind: .Postgres, host: "127.0.0.1", port: "56419", user: "postgres", database: "shop", tls: .Off, access: .Open }
+        let (before, after) = told_to_stop(pg, "lab-only", "1999999")
+        assert before == "" && after == "It had ended already"
+    }
+}

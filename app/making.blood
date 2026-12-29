@@ -21,9 +21,14 @@ pub struct Making {
     pub ticket: u64 = 0
     /// Its columns come from what is put into it, so it only gets a name.
     pub bare: bool = false
+    /// What stands behind the catalog of Trino. A lake also wants to know how its files lie.
+    pub store: str = ""
+    pub format: str = ""
+    pub parts: str = ""
+    pub order: str = ""
 }
 
-pub enum MakeDo { Open, OpenIn(u64), Name(str), Schema(u64), Column(u64, Part, str), Kind(u64, u64), Default(u64, u64), Key(u64), Must(u64), Drop(u64), Below(u64), Focus(u64), FocusName, Step { row: u64, part: Part, back: bool }, At(u64, Part), Query, Go }
+pub enum MakeDo { Open, OpenIn(u64), Name(str), Schema(u64), Column(u64, Part, str), Kind(u64, u64), Default(u64, u64), Key(u64), Must(u64), Drop(u64), Below(u64), Focus(u64), FocusName, Step { row: u64, part: Part, back: bool }, At(u64, Part), Format(u64), Parts(str), Order(str), Query, Go }
 
 /// What stands in the default of a column that counts by itself.
 priv const NEXT: str = "next number"
@@ -37,6 +42,8 @@ fn make_defaults(kind: bloodql.db.Kind) -> Vec<str> {
         .Sqlite => ["", NEXT, "current_timestamp", "current_date", "0", "''"]
         .ClickHouse => ["", "now()", "today()", "0", "true", "false", "''", "generateUUIDv4()"]
         .SqlServer => ["", NEXT, "current_timestamp", "sysutcdatetime()", "0", "1", "N''", "newid()"]
+        // Trino takes no expression here, and many of its catalogs take no default at all.
+        .Trino => ["", "0", "true", "false", "''"]
         _ => ["", NEXT, "now()", "current_date", "0", "true", "false", "''", "gen_random_uuid()", "'{}'"]
     }
 }
@@ -49,7 +56,7 @@ fn likely_kind(kind: bloodql.db.Kind, name: str) -> str {
     let all = bloodql.intake.types(kind)
     if n == "" { return "" }
     if n == "id" || std.text.ends_with(n, "_id") || std.text.ends_with(n, "count") { return first_of(all, ["bigint", "UInt64", "integer"]) }
-    if std.text.ends_with(n, "_at") { return first_of(all, ["timestamptz", "datetime(6)", "DateTime64(6)", "datetime2", "datetime2(7)", "datetime"]) }
+    if std.text.ends_with(n, "_at") { return first_of(all, ["timestamptz", "timestamp(6) with time zone", "datetime(6)", "DateTime64(6)", "datetime2", "datetime2(7)", "datetime"]) }
     if std.text.ends_with(n, "date") || std.text.ends_with(n, "_on") || n == "birthday" { return first_of(all, ["date", "Date32"]) }
     if std.text.starts_with(n, "is_") || std.text.starts_with(n, "has_") { return first_of(all, ["boolean", "Bool", "bit"]) }
     for one in ["price", "total", "amount", "cost"] { if std.text.ends_with(n, one) { return first_of(all, ["numeric", "decimal(18, 2)", "Decimal(18, 2)"]) } }
@@ -58,7 +65,7 @@ fn likely_kind(kind: bloodql.db.Kind, name: str) -> str {
 
 fn fresh_making(kind: bloodql.db.Kind, connection: str, schema: str) -> Making {
     let m = Making { connection: connection.clone(), schema: schema.clone() }
-    m.columns.push(NewColumn { name: "id", kind: likely_kind(kind, "id"), default: if kind == .ClickHouse { "" } else { NEXT }, must: true, key: true })
+    m.columns.push(NewColumn { name: "id", kind: likely_kind(kind, "id"), default: if kind == .ClickHouse || kind == .Trino { "" } else { NEXT }, must: true, key: kind != .Trino })
     m.columns.push(NewColumn {})
     m
 }
@@ -67,6 +74,92 @@ fn fresh_making(kind: bloodql.db.Kind, connection: str, schema: str) -> Making {
 priv fn real_columns(m: Making) -> Vec<NewColumn> {
     let out: Vec<NewColumn> = []
     for c in m.columns { if std.text.trim(c.name) != "" || c.chosen && std.text.trim(c.kind) != "" { out.push(c.clone()) } }
+    out
+}
+
+/// The formats a lake can keep the files of a table in. The first one is what it takes by itself.
+fn make_formats(store: str) -> Vec<str> {
+    match store {
+        "iceberg" => ["PARQUET", "ORC", "AVRO"]
+        "hive" => ["PARQUET", "ORC", "AVRO", "JSON", "CSV", "TEXTFILE"]
+        _ => []
+    }
+}
+
+fn is_lake(store: str) -> bool { store == "iceberg" || store == "hive" || store == "delta_lake" }
+
+/// `day(at), city` as its two parts. A comma inside brackets or quotes belongs to its part.
+priv fn lake_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let deep = 0i64
+    let quoted = false
+    let from = 0u64
+    for i in 0..text.len() + 1 {
+        let b = if i < text.len() { text.byte(i) } else { ',' }
+        if b == '"' { quoted = !quoted }
+        if quoted && i < text.len() { continue }
+        if b == '(' { deep += 1 } else if b == ')' { deep -= 1 }
+        if b != ',' || deep > 0 && i < text.len() { continue }
+        let one = std.text.trim(text[from..i]).clone()
+        if one != "" { out.push(move one) }
+        from = i + 1
+    }
+    out
+}
+
+/// The column that such a part is about, without its function and its direction.
+priv fn lake_column(part: str) -> str {
+    let t = std.text.trim(part).clone()
+    if t != "" && t.byte(0) != '"' {
+        if (try std.text.find(t, "(")).ok() is .Some(k) {
+            let inside = std.text.trim(t[k + 1..t.len()]).clone()
+            t = inside.clone()
+        }
+    }
+    if t != "" && t.byte(0) == '"' {
+        let rest = t[1..t.len()].clone()
+        return if (try std.text.find(rest, "\"")).ok() is .Some(k) { rest[0..k].clone() } else { rest }
+    }
+    for i in 0..t.len() { let b = t.byte(i); if b == ' ' || b == ',' || b == ')' { return t[0..i].clone() } }
+    t
+}
+
+priv fn texts(all: [str]) -> str {
+    let some: Vec<str> = []
+    for one in all { some.push(bloodql.edits.literal(.Trino, .Some(one.clone()))) }
+    "array[${std.text.join(some, ", ")}]"
+}
+
+/// How the files of a lake lie, as the options behind the columns.
+priv fn lake_options(m: Making) -> str {
+    let out: Vec<str> = []
+    if m.format != "" && std.Vec.contains(make_formats(m.store), m.format) { out.push("format = '${m.format}'") }
+    let parts = lake_parts(m.parts)
+    if parts.len() > 0 { out.push("${if m.store == "iceberg" { "partitioning" } else { "partitioned_by" }} = ${texts(parts)}") }
+    let order = if m.store == "iceberg" { lake_parts(m.order) } else { [] }
+    if order.len() > 0 { out.push("sorted_by = ${texts(order)}") }
+    if out.len() == 0 { "" } else { "\nwith (\n    ${std.text.join(out, ",\n    ")}\n)" }
+}
+
+/// An example out of the columns that are there, so nobody has to know how it is written.
+priv fn lake_example(m: Making, order: bool) -> str {
+    let all = real_columns(m)
+    if order { for c in all { if std.text.trim(c.name) != "" { return "Such as ${bloodql.grid.start(std.text.trim(c.name), 20)}" } }; return "None" }
+    for c in all {
+        let kind = std.text.lower(c.kind)
+        let day = std.text.starts_with(kind, "timestamp") || kind == "date"
+        if day && m.store == "iceberg" || kind == "date" { return "Such as ${if m.store == "iceberg" { "day(${bloodql.grid.start(std.text.trim(c.name), 20)})" } else { bloodql.grid.start(std.text.trim(c.name), 20) }}" }
+    }
+    "None"
+}
+
+/// Hive wants the columns of its partitions last, in their order.
+priv fn parts_last(m: Making, move all: Vec<NewColumn>) -> Vec<NewColumn> {
+    let names: Vec<str> = []
+    for one in lake_parts(m.parts) { names.push(std.text.lower(lake_column(one)).clone()) }
+    let out: Vec<NewColumn> = []
+    for c in all { if !std.Vec.contains(names, std.text.lower(std.text.trim(c.name)).clone()) { out.push(c.clone()) } }
+    for n in names { for c in all { if std.text.lower(std.text.trim(c.name)) == n { out.push(c.clone()) } } }
     out
 }
 
@@ -79,7 +172,7 @@ fn make_path(kind: bloodql.db.Kind, m: Making) -> str {
 /// The statement for the table as it is described now.
 fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
     if m.bare { return "create table ${if std.text.trim(m.name) == "" { "…" } else { make_path(kind, m) }}" }
-    let all = real_columns(m)
+    let all = if m.store == "hive" { parts_last(m, real_columns(m)) } else { real_columns(m) }
     let keys: Vec<str> = []
     for c in all { if c.key { keys.push(bloodql.catalog.name_in(kind, std.text.trim(c.name))) } }
     let out = "create table ${if std.text.trim(m.name) == "" { "…" } else { make_path(kind, m) }} ("
@@ -93,6 +186,10 @@ fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
         if kind == .ClickHouse {
             out.push(" ${if c.must || c.key || type_of == "" { type_of } else { "Nullable(${bloodql.edits.bare(type_of)})" }}")
             if start != "" { out.push(" default $start") }
+            continue
+        }
+        if kind == .Trino {
+            out.push(" $type_of${if start == "" { "" } else { " default $start" }}${if c.must { " not null" } else { "" }}")
             continue
         }
         // Only this very type counts by itself in SQLite.
@@ -109,8 +206,9 @@ fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
         if start != "" && !counts { out.push(" default $start") }
         if alone { out.push(" primary key") }
     }
-    if keys.len() > 1 && kind != .ClickHouse { out.push(",\n    primary key (${std.text.join(keys, ", ")})") }
+    if keys.len() > 1 && kind != .ClickHouse && kind != .Trino { out.push(",\n    primary key (${std.text.join(keys, ", ")})") }
     out.push("\n)")
+    if kind == .Trino && is_lake(m.store) { out.push(lake_options(m)) }
     if kind == .ClickHouse { out.push("\nengine = MergeTree\norder by ${if keys.len() == 1 { keys[0].clone() } else if keys.len() == 0 { "tuple()" } else { "(${std.text.join(keys, ", ")})" }}") }
     out
 }
@@ -138,6 +236,7 @@ fn make_wrong(kind: bloodql.db.Kind, m: Making, has: bloodql.catalog.Contents) -
         if std.text.trim(c.kind) != "" && !bloodql.changes.whole(c.kind) { return "The type of $n is not finished." }
         let start = std.text.trim(c.default)
         if start == NEXT {
+            if kind == .Trino { return "Trino does not count rows by itself, so $n needs another default." }
             if kind == .ClickHouse { return "ClickHouse does not count rows by itself, so $n needs another default." }
             if kind == .Sqlite && !(c.key && keys == 1) { return "SQLite only counts the key of a table, and only when it is one column." }
             if kind == .SqlServer {
@@ -145,6 +244,17 @@ fn make_wrong(kind: bloodql.db.Kind, m: Making, has: bloodql.catalog.Contents) -
                 identity = true
             }
         } else if start != "" && !bloodql.changes.whole(start) { return "The default of $n is not finished. Text needs quotes around it." }
+    }
+    if kind == .Trino && is_lake(m.store) {
+        for (text, what) in [(m.parts.clone(), "partitions"), (if m.store == "iceberg" { m.order.clone() } else { "" }, "order")] {
+            for one in lake_parts(text) {
+                if !bloodql.changes.whole(one) { return if what == "order" { "The order is not finished." } else { "The partitions are not finished." } }
+                let n = lake_column(one)
+                if !std.Vec.contains(names, std.text.lower(n).clone()) { return "The $what ${if what == "order" { "names" } else { "name" }} ${if n == "" { one.clone() } else { n }}, and the table has no such column." }
+                if what == "partitions" && m.store != "iceberg" && std.text.contains(one, "(") { return "Only Iceberg takes a function for its partitions. Name the column itself." }
+            }
+        }
+        if m.store != "iceberg" && names.len() > 0 && lake_parts(m.parts).len() >= names.len() { return "At least one column has to stay outside of the partitions." }
     }
     ""
 }
@@ -156,6 +266,9 @@ fn make_open(mut s: State, schema: str) {
     let kept = match s.making_kept { .Some(m) => m.connection == id, .None => false }
     let m = if kept { s.making_kept.clone() ?? fresh_making(kind_of(s), id, schema) } else { fresh_making(kind_of(s), id, schema) }
     m.bare = lacks(s, .Shape) is .Some(_)
+    m.store = s.has.store.clone()
+    // Hive lets every column be empty.
+    if !kept && s.has.store == "hive" { for i in 0..m.columns.len() { m.columns[i].must = false } }
     m.ticket = 0
     m.problem = ""
     if schema != "" || !kept { m.schema = schema.clone() }
@@ -257,13 +370,14 @@ fn make_do(mut s: State, move what: MakeDo, mut c: ui.Cmds<Msg>) needs { bloodql
     let kind = kind_of(s)
     let m = old.clone()
     m.problem = ""
+    let ends = match what { .Parts(_) | .Order(_) | .Format(_) => true, _ => false }
     match what {
         .Name(text) => m.name = std.text.replace(text, "\n", " ").clone()
         .Schema(i) => { if i < s.has.schemas.len() { m.schema = s.has.schemas[i].clone() } }
         .Column(i, part, text) => { if i < m.columns.len() {
             let clean = std.text.replace(text, "\n", " ").clone()
             match part {
-                .Name => { if !m.columns[i].chosen { m.columns[i].kind = likely_kind(kind, clean) }; m.columns[i].name = move clean }
+                .Name => { if !m.columns[i].chosen { m.columns[i].kind = bloodql.intake.trino_type(s.has.store, likely_kind(kind, clean)) }; m.columns[i].name = move clean }
                 .Type => { m.columns[i].chosen = std.text.trim(clean) != ""; m.columns[i].kind = move clean }
                 _ => m.columns[i].default = move clean
             }
@@ -273,14 +387,22 @@ fn make_do(mut s: State, move what: MakeDo, mut c: ui.Cmds<Msg>) needs { bloodql
             let block = ui.key("root").child("make-place").child("make").child("sql").child("block")
             c.reveal(block, block.child("line").index(above + 1))
         } }
-        .Kind(i, k) => { let all = bloodql.intake.types(kind); if i < m.columns.len() && k < all.len() { m.columns[i].kind = all[k].clone(); m.columns[i].chosen = true }; s.pop = .None }
+        .Kind(i, k) => { let all = bloodql.intake.types_at(kind, s.has.store); if i < m.columns.len() && k < all.len() { m.columns[i].kind = all[k].clone(); m.columns[i].chosen = true }; s.pop = .None }
         .Default(i, k) => { let all = make_defaults(kind); if i < m.columns.len() && k < all.len() { m.columns[i].default = all[k].clone() }; s.pop = .None }
+        .Format(k) => { let all = make_formats(m.store); if k < all.len() { m.format = all[k].clone() }; s.pop = .None }
+        .Parts(text) => m.parts = std.text.replace(text, "\n", " ").clone()
+        .Order(text) => m.order = std.text.replace(text, "\n", " ").clone()
         // Every key has to have a value.
         .Key(i) => { if i < m.columns.len() { m.columns[i].key = !m.columns[i].key; if m.columns[i].key { m.columns[i].must = true } } }
         .Must(i) => { if i < m.columns.len() && !m.columns[i].key { m.columns[i].must = !m.columns[i].must } }
         .Drop(i) => { if i < m.columns.len() { let _ = m.columns.remove(i) catch { _ => return } } }
         .Below(i) => c.after(now, .Make(.Focus(i + 1)))
         _ => ()
+    }
+    // The options stand at the end of the SQL, which may be below the edge.
+    if ends {
+        let block = ui.key("root").child("make-place").child("make").child("sql").child("block")
+        c.reveal(block, block.child("line").index(std.text.split(make_sql(kind, m), "\n").len() - 1))
     }
     // There is always one empty line to type into.
     let last = m.columns.len()
@@ -303,6 +425,21 @@ priv fn make_field(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, hint: 
         if opens is .Some(about) {
             v.row("open", ui.Box { w: fixed(22.0), h: fixed(22.0), align: .Center, justify: .Center, style: arrow }) { mut v => bloodql.icons.draw(mut v, "icon", .Down, 11.0, t.dim) }
             v.on_press { r => .Menu { about, x: r.x + r.w + 4.0 - wide, y: r.y + r.h + 7.0 } }
+        }
+    }
+}
+
+/// One of the choices of a lake, with its name before it.
+priv fn lake_field(mut v: ui.View<Msg>, t: bloodql.theme.Theme, key: str, name: str, hint: str, value: str, order: bool) {
+    let field = v.style(ui.Style { bg: .Some(t.frame), border: .Some(t.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(3.0, 0.0) })
+    let typed = v.style(ui.Style { bg: .Some(t.frame), hover_bg: .Some(t.frame), pressed_bg: .Some(t.frame), color: .Some(if value == "" { t.dim } else { t.ink }), caret_ink: .Some(t.ink), font: ui.Font.sized(12.5, bloodql.theme.MONO) })
+    let dim = ink(mut v, 12.0, bloodql.theme.SANS, t.dim)
+    v.row(key, ui.Box { h: fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+        v.text("label", name, dim)
+        v.row("box", ui.Box { h: fixed(30.0), align: .Center, style: field }) { mut v =>
+            v.field("text", hint, value, ui.FieldSpec { h: fixed(28.0), style: typed }) { move text => .Make(if order { .Order(move text) } else { .Parts(move text) }) }
+            v.named(name)
+            v.on_key(.Enter, ui.Mods { cmd: true }, .Make(.Go))
         }
     }
 }
@@ -352,7 +489,7 @@ fn make_sheet(s: State, m: Making, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                 v.text_box("type", "Type", fixed(kind_w), .Hug, dim)
                 v.text_box("default", "Default", fixed(default_w), .Hug, dim)
                 v.text_box("must", "Required", fixed(58.0), .Hug, dim)
-                v.text_box("key", "Key", fixed(30.0), .Hug, dim)
+                if has_keys(kind_of(s)) { v.text_box("key", "Key", fixed(30.0), .Hug, dim) }
                 v.spacer("drop", fixed(26.0), fixed(1.0))
             } }
             if !m.bare { v.scroll("columns", ui.Box { h: .Fill, pad: ui.Insets { left: 22.0, top: 0.0, right: 22.0, bottom: 8.0 } }) { mut v =>
@@ -364,7 +501,7 @@ fn make_sheet(s: State, m: Making, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                         make_field(mut v, t, "type", "", c.kind, kind_w, i, .Type, .Some(.MakeKind(i)))
                         make_field(mut v, t, "default", if blank { "" } else { "none" }, c.default, default_w, i, .Default, .Some(.MakeDefault(i)))
                         v.row("must", ui.Box { w: fixed(58.0), align: .Center, justify: .Center }) { mut v => if !blank { tick_box(mut v, t, "${c.name} needs a value", if c.must { 2 } else { 0 }, .Make(.Must(i))) } }
-                        v.row("key", ui.Box { w: fixed(30.0), align: .Center, justify: .Center }) { mut v => if !blank { tick_box(mut v, t, "${c.name} is the key", if c.key { 2 } else { 0 }, .Make(.Key(i))) } }
+                        if has_keys(kind_of(s)) { v.row("key", ui.Box { w: fixed(30.0), align: .Center, justify: .Center }) { mut v => if !blank { tick_box(mut v, t, "${c.name} is the key", if c.key { 2 } else { 0 }, .Make(.Key(i))) } } }
                         if blank { v.spacer("drop", fixed(26.0), fixed(1.0)) } else {
                             v.row("drop", ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: small }) { mut v =>
                                 v.on_click(.Make(.Drop(i)))
@@ -374,6 +511,12 @@ fn make_sheet(s: State, m: Making, t: bloodql.theme.Theme, mut v: ui.View<Msg>) 
                         }
                     }
                 }
+            } }
+            if !m.bare && kind == .Trino && is_lake(m.store) { v.row("lake", ui.Box { h: fixed(48.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(22.0, 0.0) }) { mut v =>
+                let formats = make_formats(m.store)
+                if formats.len() > 0 { chooser(mut v, t, "format", "Files", if m.format == "" { formats[0].clone() } else { m.format.clone() }, .MakeFormat) }
+                lake_field(mut v, t, "parts", "Partitions", lake_example(m, false), m.parts, false)
+                if m.store == "iceberg" { lake_field(mut v, t, "order", "Sorted by", lake_example(m, true), m.order, true) }
             } }
             v.col("sql", ui.Box { h: fixed(if m.bare { 48.0 } else { sql_h }), pad: ui.Insets { left: 22.0, top: 6.0, right: 22.0, bottom: 0.0 } }) { mut v =>
                 v.scroll("block", ui.Box { h: .Fill, pad: ui.Insets.xy(14.0, 10.0), style: block }) { mut v =>
@@ -417,6 +560,43 @@ test "ALTER-08 a new table is written as each database wants it" {
     two.columns[0].default = ""
     two.columns[1].key = true
     assert std.text.ends_with(make_sql(.Postgres, two), ",\n    primary key (\"id\", \"customer_id\")\n)")
+}
+
+test "TRINO-26 the files of a lake are laid out as somebody typed it" {
+    let m = Making { connection: "c", schema: "sales", name: "orders", store: "iceberg" }
+    for (name, kind) in [("id", "bigint"), ("City", "varchar"), ("created_at", "timestamp(6)")] { m.columns.push(NewColumn { name: name.clone(), kind: kind.clone() }) }
+    let has = bloodql.catalog.Contents {}
+    assert std.text.ends_with(make_sql(.Trino, m), "\n)")
+    m.format = "ORC"
+    m.parts = "day(created_at), bucket(id, 16), "
+    m.order = "city desc nulls last"
+    let sql = make_sql(.Trino, m)
+    assert std.text.ends_with(sql, "\n)\nwith (\n    format = 'ORC',\n    partitioning = array['day(created_at)', 'bucket(id, 16)'],\n    sorted_by = array['city desc nulls last']\n)")
+    assert make_wrong(.Trino, m, has) == ""
+    m.parts = "day(made_at)"
+    assert make_wrong(.Trino, m, has) == "The partitions name made_at, and the table has no such column."
+    m.parts = "day(created_at"
+    assert make_wrong(.Trino, m, has) == "The partitions are not finished."
+    m.parts = ""
+    m.order = "\"no, such\" desc"
+    assert make_wrong(.Trino, m, has) == "The order names no, such, and the table has no such column."
+    // Hive wants them last, whatever order somebody typed them in.
+    m.store = "hive"
+    m.parts = "city, id"
+    let hive = make_sql(.Trino, m)
+    assert std.text.contains(hive, "timestamp(6),\n    City varchar,\n    id bigint\n)") || std.text.contains(hive, "timestamp(6),\n    \"City\" varchar,\n    \"id\" bigint\n)")
+    assert std.text.contains(hive, "partitioned_by = array['city', 'id']") && !std.text.contains(hive, "sorted_by")
+    m.parts = "city, id, created_at"
+    assert make_wrong(.Trino, m, has) == "At least one column has to stay outside of the partitions."
+    m.parts = "day(created_at)"
+    assert std.text.starts_with(make_wrong(.Trino, m, has), "Only Iceberg takes a function")
+    // The examples come from the columns that are there.
+    assert lake_example(m, true) == "Such as id" && lake_example(m, false) == "None"
+    m.store = "iceberg"
+    assert lake_example(m, false) == "Such as day(created_at)"
+    // A catalog that is no lake has none of this.
+    m.store = "postgresql"
+    assert !std.text.contains(make_sql(.Trino, m), "with (") && make_wrong(.Trino, m, has) == ""
 }
 
 test "ALTER-08 what cannot work is said before anything runs" {

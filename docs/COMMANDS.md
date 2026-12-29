@@ -48,7 +48,7 @@ A new command goes into the first table when it does something. The second table
 | `remove_schedule` | PlanGone |
 | `costly_queries` | ServerPage ServerBy ServerFind ServerLoad ServerOpen ServerCopy ServerAgain ServerSpan |
 | `get_sizes` | ServerRank ServerTable ServerPlaces |
-| `maintain` | Care ServerCare ServerWhole |
+| `maintain` | Care Refill ServerCare ServerWhole |
 | `get_users` | ServerPerson |
 | `get_server_settings` | ServerWords ServerEvery |
 | `get_notifications` | Hear |
@@ -69,6 +69,7 @@ A new command goes into the first table when it does something. The second table
 | setting `side_wide` `aside_wide` | Panel |
 | setting `go_on` | GoOn |
 | setting `suggest` | Suggest |
+| setting `alias` | Alias |
 | setting `check` | Check |
 | setting `live` | Pulse |
 | setting `sql_case` `sql_wide` `sql_indent` `sql_comma` | TidySet Tidy |
@@ -99,7 +100,7 @@ A new command goes into the first table when it does something. The second table
 
 | Why | Commands |
 | --- | --- |
-| Passwords and codes are typed by a person, and a test message goes out with them | Answer AnswerUser Unlock Sign DoorTyped DoorGo ProofTyped ProofGo ProofStop PlanTry |
+| Passwords and codes are typed by a person, and a test message goes out with them | Answer AnswerUser Unlock Sign SignOut DoorTyped DoorGo ProofTyped ProofGo ProofStop PlanTry |
 | It says yes or no to an agent | Decide |
 | It shows or hides on screen what agents never see | Stored Reveal LogCopy LogShow Conceal LockNow |
 | A value of a connection can be a key, so a person gives it | HideValue |

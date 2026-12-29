@@ -117,7 +117,7 @@ static void veil(Result *r) {
         const char *name = r->names[i] ? r->names[i] : "", *place = r->places[i] ? strrchr(r->places[i], '\n') : NULL;
         int kind = r->types[i] ? kind_in(r->types[i], r->flow ? r->flow->engine : 0) : KIND_TEXT;
         bool numbers = kind != KIND_TEXT && kind != KIND_JSON && kind != KIND_NESTED;
-        r->veiled[i] = (hidden_name(r->hides, name, strlen(name)) || (place && hidden_name(r->hides, place + 1, strlen(place + 1)))) ? 1 : numbers ? 2 : 0;
+        r->veiled[i] = (hidden_name(r->hides, name, strlen(name)) || (place && hidden_name(r->hides, place + 1, strlen(place + 1))) || (kind == KIND_NESTED && r->types[i] && hidden_field(r->hides, r->types[i]))) ? 1 : numbers ? 2 : 0;
         // A column of numbers in a file cannot hold dots.
         if (r->veiled[i] == 1 && r->flow && numbers) r->veiled[i] = 3;
     }
@@ -210,7 +210,7 @@ void result_value(Result *r, const char *data, size_t len, bool null) {
         if (!r->veiled) veil(r);
         uint8_t how = r->veiled[r->filled];
         if (how == 3) null = true;
-        else if (how == 1 || personal_value(data, len, how != 2)) { data = HIDDEN; len = sizeof HIDDEN - 1; r->raw = false; }
+        else if (how == 1 || personal_value(data, len, how != 2) || (!how && hidden_inside(r->hides, data, len))) { data = HIDDEN; len = sizeof HIDDEN - 1; r->raw = false; }
     }
     if (r->flow) { flow_value(r->flow, r, data, len, null); return; }
     size_t at = (size_t)r->rows * r->columns + r->filled;
@@ -268,13 +268,9 @@ bool result_number(const Result *r, uint64_t *out) {
     return true;
 }
 
-// Puts the rows of one answer behind those of another with the same columns. Returns how many there are then.
-uint64_t bql_append(uint64_t to, uint64_t from) {
-    Result *a = (Result *)(uintptr_t)to;
-    const Result *b = (const Result *)(uintptr_t)from;
-    if (!a || !b || a->columns != b->columns) return a ? a->rows : 0;
-    const uint8_t *p = (const uint8_t *)b->text.data;
-    for (uint64_t i = 0; i < b->rows * b->columns; i++) {
+// Puts so many values that begin at `p` behind those of an answer. Returns where the next one begins.
+static const uint8_t *take_over(Result *a, const uint8_t *p, uint64_t values) {
+    for (uint64_t i = 0; i < values; i++) {
         uint64_t len = 0;
         int shift = 0;
         for (;; shift += 7) {
@@ -285,6 +281,73 @@ uint64_t bql_append(uint64_t to, uint64_t from) {
         result_value(a, (const char *)p, len ? (size_t)len - 1 : 0, len == 0);
         if (len) p += len - 1;
     }
+    return p;
+}
+
+// Puts the rows of one answer behind those of another with the same columns. Returns how many there are then.
+uint64_t bql_append(uint64_t to, uint64_t from) {
+    Result *a = (Result *)(uintptr_t)to;
+    const Result *b = (const Result *)(uintptr_t)from;
+    if (!a || !b || a->columns != b->columns) return a ? a->rows : 0;
+    take_over(a, (const uint8_t *)b->text.data, b->rows * b->columns);
+    return a->rows;
+}
+
+static const uint8_t *row_end(const uint8_t *p, uint32_t columns) {
+    for (uint32_t i = 0; i < columns; i++) {
+        uint64_t len = 0;
+        int shift = 0;
+        for (;; shift += 7) {
+            len |= (uint64_t)(*p & 127) << shift;
+            if (*p++ < 128) break;
+        }
+        if (len) p += len - 1;
+    }
+    return p;
+}
+
+typedef struct { uint64_t hash; size_t at, len; uint64_t many; } Seen;
+
+// The place of a row among those that were seen, or an empty one.
+static Seen *seen_at(Seen *all, uint64_t mask, const char *base, const uint8_t *row, size_t len) {
+    uint64_t hash = 14695981039346656037u;
+    for (size_t i = 0; i < len; i++) hash = (hash ^ row[i]) * 1099511628211u;
+    for (uint64_t i = hash & mask;; i = (i + 1) & mask) {
+        Seen *one = &all[i];
+        if (!one->len) { one->hash = hash; return one; }
+        if (one->hash == hash && one->len == len && !memcmp(base + one->at, row, len)) return one;
+    }
+}
+
+// Like `bql_append`, for a table whose rows come in another order every time. The other answer has everything that is here
+// already, as far as the table still has it, and more. A row that is there twice stays twice.
+uint64_t bql_append_new(uint64_t to, uint64_t from) {
+    Result *a = (Result *)(uintptr_t)to;
+    const Result *b = (const Result *)(uintptr_t)from;
+    if (!a || !b || a == b || a->columns != b->columns || !a->columns) return a ? a->rows : 0;
+    uint64_t room = 16;
+    while (room < a->rows * 2) room *= 2;
+    Seen *all = must(calloc(room, sizeof *all));
+    // The text of `a` moves while it grows, so what was seen is compared with a copy of it.
+    char *old = must(malloc(a->text.len + 1));
+    memcpy(old, a->text.data ? a->text.data : "", a->text.len);
+    const uint8_t *p = (const uint8_t *)old;
+    for (uint64_t row = 0; row < a->rows; row++) {
+        const uint8_t *end = row_end(p, a->columns);
+        Seen *one = seen_at(all, room - 1, old, p, (size_t)(end - p));
+        if (!one->len) { one->at = (size_t)((const char *)p - old); one->len = (size_t)(end - p); }
+        one->many++;
+        p = end;
+    }
+    p = (const uint8_t *)b->text.data;
+    for (uint64_t row = 0; row < b->rows; row++) {
+        const uint8_t *end = row_end(p, b->columns);
+        Seen *one = seen_at(all, room - 1, old, p, (size_t)(end - p));
+        if (one->len && one->many) one->many--; else take_over(a, p, b->columns);
+        p = end;
+    }
+    free(all);
+    free(old);
     return a->rows;
 }
 
@@ -540,7 +603,7 @@ static void no_failure(Result *r) {
 // sounds like trouble in the server.
 static void explain_far_side(const Session *s, Result *r) {
     if (!s->ssh || !*s->ssh || !r->error || s->cancelled) return;
-    const char *hung_up[] = { "server closed the connection unexpectedly", "The server hung up", "The connection to the server was lost", "The server did not answer the way" };
+    const char *hung_up[] = { "server closed the connection unexpectedly", "The server hung up", "Could not start an encrypted connection. unexpected eof while reading", "The connection to the server was lost", "The server did not answer the way" };
     for (size_t i = 0; i < sizeof hung_up / sizeof *hung_up; i++) {
         if (!strstr(r->error, hung_up[i])) continue;
         result_fail(r, BQL_LOST, "SSH works, but no database answers behind it. Check host and port, as the SSH server sees them.");
@@ -588,7 +651,7 @@ bool session_open(Session *s, Result *r) {
 
 // Blood's Kind.number also includes jobs that do not talk to databases.
 static char speaks(uint32_t kind) {
-    return kind == 12 ? 't' : kind < 5 ? "pskmc"[kind] : 'p';
+    return kind == 12 ? 't' : kind == 14 ? 'r' : kind < 5 ? "pskmc"[kind] : 'p';
 }
 
 // Seconds that go on while the computer sleeps.
@@ -784,11 +847,11 @@ int32_t bql_wake_fd(void) {
 }
 
 // `kind` is 0 for PostgreSQL, 1 for SQLite, 2 for the system keyring, 3 for MySQL and
-// 4 for ClickHouse. D1 uses 11, SQL Server uses 12, Convex uses 13 and DuckDB 14. Nothing is contacted until
+// 4 for ClickHouse. D1 uses 11, SQL Server uses 12, Convex uses 13, Trino uses 14 and DuckDB uses 15. Nothing is contacted until
 // the first request. An empty password is looked up in the keyring under `secret`.
 uint64_t bql_open(uint32_t kind, const uint8_t *target, size_t target_len, const uint8_t *password, size_t password_len,
                   const uint8_t *secret, size_t secret_len, const uint8_t *ssh, size_t ssh_len, const uint8_t *ssh_key, size_t ssh_key_len) {
-    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine, &convex_engine, &duck_engine };
+    static const Engine *const engines[] = { &pg_engine, &sqlite_engine, &keyring_engine, &mysql_engine, &clickhouse_engine, &timer_engine, &hook_engine, &mail_engine, &door_engine, &mind_engine, &renew_engine, &d1_engine, &sqlserver_engine, &convex_engine, &trino_engine, &duck_engine };
     if (kind >= sizeof engines / sizeof *engines) return 0;
     bql_wake_fd();
     Session *s = must(calloc(1, sizeof *s));

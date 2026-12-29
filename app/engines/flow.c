@@ -1,3 +1,4 @@
+#include "trino.h"
 #include "cross.h"
 #include "read.h"
 
@@ -71,6 +72,12 @@ int kind_of(const char *type) {
 
 // Some names mean something else in SQL Server. PostgreSQL writes money with a sign and commas, and its bit is a row of bits.
 int kind_in(const char *type, char engine) {
+    if (engine == 'r') {
+        if (begins(type, "row(")) return KIND_NESTED;
+        if (strcasecmp(type, "number") == 0) return KIND_EXACT;
+        // The digits of the seconds stand before it, as in `timestamp(6) with time zone`.
+        if (begins(type, "timestamp") && strcasestr(type, "with time zone")) return KIND_MOMENT;
+    }
     if (engine != 't') return kind_of(type);
     if (begins(type, "money") || begins(type, "smallmoney")) return KIND_EXACT;
     if (strcasecmp(type, "bit") == 0) return KIND_BOOL;
@@ -143,7 +150,10 @@ bool read_stamp(const char *p, size_t n, int64_t *micros, bool *zone) {
     }
     if (h > 24 || m > 59 || s > 60) return false;
     int64_t off = 0;
-    if (i < n && (p[i] == 'Z' || p[i] == 'z')) { *zone = true; i++; }
+    // Trino writes ` UTC` or ` +02:00`.
+    if (i + 1 < n && p[i] == ' ' && (p[i + 1] == '+' || p[i + 1] == '-' || n - i == 4)) i++;
+    if (n - i == 3 && !memcmp(p + i, "UTC", 3)) { *zone = true; i += 3; }
+    else if (i < n && (p[i] == 'Z' || p[i] == 'z')) { *zone = true; i++; }
     else if (i < n && (p[i] == '+' || p[i] == '-')) {
         int64_t oh, om = 0, os = 0, sign = p[i] == '-' ? -1 : 1;
         if (!digits(p + i + 1, n - i - 1, 2, &oh)) return false;
@@ -488,8 +498,16 @@ static void document_cell(Buf *o, const Cell *c) {
     }
 }
 
-static void json_cell(Buf *o, const Cell *c, int kind, const char *type) {
+static bool is_json_null(const char *p, size_t n) {
+    while (n && isspace((unsigned char)*p)) { p++; n--; }
+    while (n && isspace((unsigned char)p[n - 1])) n--;
+    return n == 4 && !memcmp(p, "null", 4);
+}
+
+static void json_cell(Buf *o, const Cell *c, int kind, const char *type, char engine) {
     if (c->null) buf_say(o, "null");
+    // Trino hands lists out as JSON already.
+    else if (kind == KIND_NESTED && engine == 'r' && is_json(c->data, c->len)) buf_add(o, c->data, c->len);
     else if (kind == KIND_NESTED && c->len && json_list(o, c->data, c->len, type)) return;
     else if ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len)) buf_add(o, c->data, c->len);
     else if (kind == KIND_BOOL && is_truth(c)) buf_say(o, c->data[0] == 't' || c->data[0] == '1' ? "true" : "false");
@@ -546,7 +564,11 @@ static bool json_row(Flow *f, const Result *r) {
             // Another database would not know the ways of Convex, but what is a number, a list or a text stays one.
             for (size_t k = 0; k < c->len; k++) buf_add(&f->out, c->data[k] == '\n' || c->data[k] == '\r' ? " " : c->data + k, 1);
         } else if (c->is && !c->null) json_text(&f->out, c->data, c->len);
-        else json_cell(&f->out, &f->cells[i], f->kinds[i], f->types[i]);
+        else {
+            json_cell(&f->out, c, f->kinds[i], f->types[i], f->engine);
+            // On the way to another database a null that is JSON itself has a space behind it, and one that means no value has none.
+            if (cross && !c->null && f->kinds[i] == KIND_JSON && is_json_null(c->data, c->len)) buf_say(&f->out, " ");
+        }
     }
     if (first) buf_say(&f->out, "{");
     buf_say(&f->out, f->which == FORM_JSON ? "}" : "}\n");
@@ -660,11 +682,55 @@ static void sql_cell(Buf *o, const Cell *c, int kind, char engine) {
     buf_add(o, "'", 1);
 }
 
+static void in_sql_quotes(Buf *o, const char *p, size_t n) {
+    buf_say(o, "'");
+    for (size_t i = 0; i < n; i++) { if (p[i] == '\'') buf_add(o, "'", 1); buf_add(o, p + i, 1); }
+    buf_say(o, "'");
+}
+
+// Trino turns no text into anything else by itself, so every value says what it is.
+static void trino_cell(Buf *o, const Cell *c, int kind, const char *type) {
+    const char *before = "", *after = "";
+    if (c->null) { buf_say(o, "null"); return; }
+    if (kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) {
+        if (plain_number(c->data, c->len)) { buf_add(o, c->data, c->len); return; }
+        if (c->len == 3 && !memcmp(c->data, "NaN", 3)) { buf_say(o, "nan()"); return; }
+        if (c->len >= 8 && !memcmp(c->data + c->len - 8, "Infinity", 8)) { buf_say(o, c->data[0] == '-' ? "-infinity()" : "infinity()"); return; }
+    }
+    if (kind == KIND_BOOL && is_truth(c)) { buf_say(o, c->data[0] == 't' || c->data[0] == '1' ? "true" : "false"); return; }
+    if (kind == KIND_BYTES && c->len >= 2 && !memcmp(c->data, "\\x", 2)) { buf_say(o, "X'"); buf_add(o, c->data + 2, c->len - 2); buf_say(o, "'"); return; }
+    if (kind == KIND_DATE) before = "date ";
+    else if (kind == KIND_STAMP || kind == KIND_MOMENT) before = "timestamp ";
+    else if (begins(type, "time(") || begins(type, "time ") || !strcasecmp(type, "time")) before = "time ";
+    else if (kind == KIND_JSON) { before = "json_parse("; after = ")"; }
+    else if (kind == KIND_NESTED) {
+        Buf json = { 0 }, list = { 0 }, why = { 0 };
+        bool fits = trino_placed(&list, type, c->data, c->len, &why);
+        buf_say(&json, "json_parse(");
+        in_sql_quotes(&json, fits ? list.data : c->data, fits ? list.len : c->len);
+        free(list.data);
+        free(why.data);
+        buf_add(&json, ")", 2);
+        trino_from_json(o, json.data, type);
+        free(json.data);
+        return;
+    }
+    else if (begins(type, "interval")) { before = "interval "; after = strcasestr(type, "month") ? " year to month" : " day to second"; }
+    else if (*type && !begins(type, "varchar") && strcasecmp(type, "unknown") != 0) before = "cast(";
+    buf_say(o, before);
+    in_sql_quotes(o, c->data, c->len);
+    if (begins(before, "cast(")) { buf_say(o, " as "); buf_say(o, type); buf_say(o, ")"); }
+    buf_say(o, after);
+}
+
 static bool sql_begin(Flow *f, const Result *r) { (void)r; if (f->head) buf_say(&f->out, f->head); return true; }
 
 static bool sql_row(Flow *f, const Result *r) {
     Buf *o = &f->out;
-    if (f->rows % 500 == 0) {
+    bool trino = f->engine == 'r';
+    // A statement of Trino has room for a million letters. What is flushed is not in `out` any more, so it is counted here.
+    if (f->rows % 500 == 0 || (trino && f->said > 700000)) {
+        f->said = 0;
         if (f->rows) buf_say(o, ";\n");
         buf_say(o, "insert into ");
         buf_say(o, f->name);
@@ -672,14 +738,18 @@ static bool sql_row(Flow *f, const Result *r) {
         for (uint32_t i = 0; i < f->columns; i++) { if (i) buf_say(o, ", "); sql_name(o, f->names[i], f->engine); }
         buf_say(o, ") values\n");
     } else buf_say(o, ",\n");
-    buf_say(o, "  (");
+    size_t from = o->len;
+    // A row that is the only value would be taken for the whole line.
+    buf_say(o, trino && f->columns == 1 ? "  row(" : "  (");
     for (uint32_t i = 0; i < f->columns; i++) {
         const Cell *c = &f->cells[i];
         if (i) buf_say(o, ", ");
+        if (trino) { trino_cell(o, c, f->kinds[i], f->types[i]); continue; }
         if (r->documents && f->engine == 's' && document_sql(o, c)) continue;
         sql_cell(o, c, f->kinds[i], f->engine);
     }
     buf_say(o, ")");
+    f->said += o->len - from;
     return true;
 }
 

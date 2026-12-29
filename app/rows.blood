@@ -32,22 +32,24 @@ fn total(s: State) -> u64 { s.grid.rows + adds(s).len() }
 /// Why a row cannot be told from others while its key is hidden, or nothing. An edit would look for the dots.
 fn key_hidden(s: State, row: u64) -> Option<str> needs { bloodql.db.Engines } {
     if !is_hiding(s) || row >= s.grid.rows { return .None }
+    // Without keys, all of a row tells it from the others.
+    let all = kind_of(s) == .Trino || kind_of(s) == .ClickHouse
     let fields: [bloodql.catalog.Field] = if s.screen == .Queries { if known_at(s, s.grid.origin.path) is .Some(k) { s.sources[k].fields } else { [] } } else { s.fields }
     for f in fields {
-        if !f.primary { continue }
-        for i in 0..s.grid.columns.len() { if is_column(s, i, f.name) && bloodql.db.cell_start(s.grid.handle, row, i) == .Some(HIDDEN.clone()) { return .Some("The key of this row is hidden. Show personal data to edit it.") } }
+        if !f.tells() && !all { continue }
+        for i in 0..s.grid.columns.len() { if is_column(s, i, f.name) && bloodql.db.cell_start(s.grid.handle, row, i) == .Some(HIDDEN.clone()) { return .Some(if all { "${kind_of(s).name()} finds a row by all of its values, and some are hidden here. Show personal data to edit it." } else { "The key of this row is hidden. Show personal data to edit it." }) } }
     }
     .None
 }
 
-/// What finds a row again, or nothing when its table has no primary key.
+/// What finds a row again, or nothing when nothing in its table is unique.
 fn keys_at(s: State, row: u64) -> Vec<bloodql.edits.Part> needs { bloodql.db.Engines } {
     if key_hidden(s, row) is .Some(_) { return [] }
     let out: Vec<bloodql.edits.Part> = []
     let fields: [bloodql.catalog.Field] = if s.screen == .Queries { if known_at(s, s.grid.origin.path) is .Some(k) { s.sources[k].fields } else { [] } } else { s.fields }
     let kind = kind_of(s)
     for f in fields {
-        if !f.primary { continue }
+        if !f.tells() { continue }
         if kind == .ClickHouse && !comes_first(f) { continue }
         if kind == .SqlServer && bloodql.edits.refused(kind, f.kind) is .Some(_) { return [] }
         let before = out.len()
@@ -60,6 +62,13 @@ fn keys_at(s: State, row: u64) -> Vec<bloodql.edits.Part> needs { bloodql.db.Eng
             }
         }
         if kind == .SqlServer && out.len() == before { return [] }
+    }
+    if kind == .Trino {
+        // It knows of no keys. A type that cannot be compared leaves the row without anything that tells it for sure.
+        for f in fields {
+            if bloodql.edits.refused(kind, f.kind) is .Some(_) { continue }
+            for i in 0..s.grid.columns.len() { if is_column(s, i, f.name) { out.push(bloodql.edits.Part { column: f.name.clone(), old: bloodql.db.cell(s.grid.handle, row, i), kind: f.kind.clone() }); break } }
+        }
     }
     if kind_of(s) == .ClickHouse {
         // Nothing is unique there, so the rest of the row belongs to it as well.
@@ -85,6 +94,8 @@ fn blank(s: State, act: bloodql.edits.Act) -> bloodql.edits.Edit {
     let e = bloodql.edits.Edit { connection: connection_id(s), path: open_path(s), table: table_name(s), act }
     if on_convex(s) { e.store = bloodql.edits.DOCUMENT.clone() }
     if kind_of(s) == .MySql && s.fields.len() > 0 { e.store = s.fields[0].store.clone() }
+    // All of a row tells it there, so the start of it is enough to call it.
+    if kind_of(s) == .Trino { e.named = .Some(0) }
     if kind_of(s) == .ClickHouse {
         let n = 0u64
         for f in s.fields {
@@ -165,6 +176,9 @@ fn saved_value(s: State, row: u64, column: u64) -> Option<str> needs { bloodql.d
 /// What stands where there is no value.
 fn no_value(s: State, unset: bool) -> str { if !unset { "null" } else if on_convex(s) { "unset" } else { "default" } }
 
+/// What a new row gets where nobody typed anything.
+fn new_word(f: bloodql.catalog.Field) -> str { if f.filled == "g" { "computed" } else if f.filled != "" { "default" } else if f.nullable { "null" } else { "needed" } }
+
 /// The same for one cell. In a new document some fields come from Convex and others have to be filled in.
 fn cell_word(s: State, row: u64, column: u64, unset: bool) -> str {
     if unset && row >= s.grid.rows && on_convex(s) {
@@ -172,6 +186,9 @@ fn cell_word(s: State, row: u64, column: u64, unset: bool) -> str {
             if f.name == "_id" || f.name == "_creationTime" { return "by Convex" }
             if bloodql.edits.is_needed(f.store) { return "needed" }
         }
+    } else if unset && row >= s.grid.rows && kind_of(s) != .ClickHouse {
+        // ClickHouse has a value of its own for every type.
+        if field_of(s, column) is .Some(f) { return new_word(f) }
     }
     no_value(s, unset)
 }
@@ -197,8 +214,28 @@ fn short_of(s: State) -> Option<(u64, u64, str)> needs { bloodql.db.Engines } {
     .None
 }
 
-/// Why the open table cannot be changed, or nothing when it can.
+/// Why the rows of the open table cannot be changed, or nothing when they can.
 fn locked(s: State) -> Option<str> needs { bloodql.db.Engines } {
+    if closed(s) is .Some(why) { return .Some(why.clone()) }
+    if s.screen == .Queries || kind_of(s) == .ClickHouse { return .None }
+    if kind_of(s) == .Trino { return unlike(s) }
+    for f in s.fields { if f.tells() { return .None } }
+    .Some("Nothing in this table is unique, so a row cannot be told apart from its copies. New rows can be added.")
+}
+
+/// Why no row of the open table of Trino can be found by all that is in it. New rows are free of that.
+priv fn unlike(s: State) -> Option<str> needs { bloodql.db.Engines } {
+    if hides_here(s) && !s.revealed { return .Some("Trino finds a row by all of its values, and some are hidden here. Show personal data to edit it.") }
+    if any_through(s) { return .Some("A column here is read by a rule. Show it as stored to edit rows.") }
+    for f in s.fields { if bloodql.edits.refused(.Trino, f.kind) is .None { return .None } }
+    .Some("Nothing in this table can be compared, so a row cannot be told from the others. New rows can be added.")
+}
+
+/// The same for one row. A new one is known without a key.
+fn held(s: State, row: u64) -> Option<str> needs { bloodql.db.Engines } { if s.screen == .Data && row >= s.grid.rows { closed(s) } else { locked(s) } }
+
+/// Why the open table takes no changes at all, not even new rows.
+fn closed(s: State) -> Option<str> needs { bloodql.db.Engines } {
     if s.screen == .Queries { return answer_locked(s) }
     let .Some(open) = s.table else { return .Some("Open a table first.") }
     let .Some(c) = s.current else { return .Some("Open a table first.") }
@@ -216,13 +253,10 @@ fn locked(s: State) -> Option<str> needs { bloodql.db.Engines } {
         }
         return .None
     }
-    let keyed = false
-    for f in s.fields { if f.primary {
-        keyed = true
+    for f in s.fields { if f.tells() {
         if hides_name(s, f.name) { return .Some("The key of this table is hidden, so its rows cannot be told apart. Show personal data to edit them.") }
         if kind_of(s) == .SqlServer && bloodql.edits.refused(.SqlServer, f.kind) is .Some(_) { return .Some("The key ${f.name} is of a type that cannot be compared exactly, so its rows cannot be edited here.") }
     } }
-    if !keyed { return .Some("This table has no primary key, so a row cannot be told apart from its copies.") }
     .None
 }
 
@@ -241,7 +275,7 @@ fn field_of(s: State, column: u64) -> Option<bloodql.catalog.Field> {
 fn may_type(mut s: State) -> Option<str> needs { bloodql.db.Engines } {
     s.note = ""
     if s.editing || s.selected >= total(s) { return .None }
-    if locked(s) is .Some(why) { s.note = why.clone(); return .None }
+    if held(s, s.selected) is .Some(why) { s.note = why.clone(); return .None }
     let .Some(f) = field_of(s, s.column) else { s.note = worked_out(s); return .None }
     if stays(s, f) is .Some(why) { s.note = why.clone(); return .None }
     if refused_here(s, s.column, f) is .Some(why) { s.note = why.clone(); return .None }
@@ -310,7 +344,7 @@ fn put(mut s: State, value: Option<str>) needs { bloodql.db.Engines } {
 }
 
 /// Whether a statement has to know the type of this column to write a value of it.
-fn needs_type(s: State, f: bloodql.catalog.Field) -> bool { let kind = kind_of(s); kind == .ClickHouse || kind == .SqlServer || on_convex(s) || bloodql.edits.is_bytes(kind, f.kind) }
+fn needs_type(s: State, f: bloodql.catalog.Field) -> bool { let kind = kind_of(s); kind == .ClickHouse || kind == .SqlServer || kind == .Trino || on_convex(s) || bloodql.edits.is_bytes(kind, f.kind) }
 
 fn table_name(s: State) -> str { if s.screen == .Queries { return s.grid.origin.table.clone() }; match s.table { .Some(i) => s.has.objects[i].name.clone(), .None => "" } }
 
@@ -370,7 +404,7 @@ priv fn set_nothing(mut s: State, value: Option<str>) needs { bloodql.db.Engines
     s.note = ""
     if s.selected >= total(s) { return }
     if is_block(s) { let _ = set_cells(mut s, value); return }
-    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    if held(s, s.selected) is .Some(why) { s.note = why.clone(); return }
     let .Some(f) = field_of(s, s.column) else { s.note = worked_out(s); return }
     if stays(s, f) is .Some(why) { s.note = why.clone(); return }
     if no_room(s, f, value) is .Some(why) { s.note = why.clone(); return }
@@ -390,7 +424,7 @@ fn no_room(s: State, f: bloodql.catalog.Field, value: Option<str>) -> Option<str
 /// Adds a row, empty or as a copy of the selected one. A copy gets a key of its own.
 /// Why no row can be added to the open table, or nothing when one can.
 fn full(s: State) -> Option<str> needs { bloodql.db.Engines } {
-    if locked(s) is .Some(why) { return .Some(why.clone()) }
+    if closed(s) is .Some(why) { return .Some(why.clone()) }
     if s.table is .Some(i) { if s.has.objects[i].kind == "system table" { return .Some("Convex writes ${s.has.objects[i].name} itself, so no row can be added.") } }
     .None
 }
@@ -408,7 +442,7 @@ fn add_row(mut s: State, copy: bool) needs { bloodql.db.Engines } {
         for i in 0..s.grid.columns.len() {
             let .Some(f) = field_of(s, i) else { continue }
             if rule_for(s, f) is .Some(_) { s.note = "${f.name} is read by a rule and was left out of the copy."; continue }
-            if (f.primary && !ch) || f.fixed == "nested" || (kind_of(s) == .SqlServer && (f.filled == "g" || f.filled == "n")) || refused_here(s, i, f) is .Some(_) { continue }
+            if (f.tells() && !ch) || f.fixed == "nested" || (kind_of(s) == .SqlServer && (f.filled == "g" || f.filled == "n")) || refused_here(s, i, f) is .Some(_) { continue }
             let value = shown(s, from, s.selected, i, true)
             if !value.unset { new.set(f.name, .None, value.text) }
             if needs_type(s, f) { if new.part(f.name) is .Some(p) { new.parts[p].kind = f.kind.clone() } }
@@ -439,7 +473,7 @@ priv fn first_to_fill(s: State) -> Option<u64> needs { bloodql.db.Engines } {
 fn remove_row(mut s: State) needs { bloodql.db.Engines } {
     s.note = ""
     if s.selected >= total(s) { return }
-    if locked(s) is .Some(why) { s.note = why.clone(); return }
+    if held(s, s.selected) is .Some(why) { s.note = why.clone(); return }
     if key_hidden(s, s.selected) is .Some(why) { s.note = why.clone(); return }
     trace_from(mut s)
     let edit = edit_at(s, s.selected)
@@ -458,7 +492,7 @@ fn remove_row(mut s: State) needs { bloodql.db.Engines } {
     for i in 0..s.grid.columns.len() {
         if kind_of(s) == .ClickHouse { break }
         let .Some(f) = field_of(s, i) else { continue }
-        if f.primary || refused_here(s, i, f) is .Some(_) { continue }
+        if f.tells() || refused_here(s, i, f) is .Some(_) { continue }
         // SQL Server writes a date or a part of a number in another way when it turns it into text.
         gone.parts.push(bloodql.edits.Part { column: f.name.clone(), old: value_at(s, s.selected, i), kind: if kind_of(s) == .SqlServer || bloodql.edits.is_bytes(kind_of(s), f.kind) { f.kind.clone() } else { "" } })
     }
@@ -486,6 +520,10 @@ fn save(mut s: State) needs { bloodql.db.Engines } {
     if s.current is .Some(c) { if c.access == .ReadOnly { s.save_problem = "${read_only(c)}."; return } }
     s.save_problem = ""
     let kind = kind_of(s)
+    // Neither has a way to write a row of nothing but defaults.
+    if kind == .Trino || kind == .ClickHouse {
+        for i in all { if s.edits[i].act == .Add && s.edits[i].parts.len() == 0 { s.save_problem = "The new row of ${s.edits[i].table} is empty. Fill in a value, or undo it."; return } }
+    }
     let work: Vec<bloodql.db.Statement> = []
     // Without transactions, everything that can go wrong is looked for before the first change.
     if kind == .ClickHouse { for i in all { for one in s.edits[i].checks() { work.push(one.clone()) } } }
@@ -519,7 +557,7 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
         trace_forget(mut s)
         for k in 0..all.len() { let _ = s.edits.remove(all[all.len() - 1 - k]) catch { _ => continue } }
         if shaped(s).len() > 0 {
-            if !s.saving_shape && (stage.len() == 0 || kind_of(s) == .MySql || kind_of(s) == .ClickHouse) { save(mut s); return }
+            if !s.saving_shape && (stage.len() == 0 || kind_of(s) == .MySql || kind_of(s) == .ClickHouse || kind_of(s) == .Trino) { save(mut s); return }
             arrived(mut s, stage)
             if shaped(s).len() > 0 { save(mut s) }
             return
@@ -549,7 +587,7 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
     }
     if begun { for k in 0..all.len() { n += s.edits[all[k]].statements(kind).len(); if step < n && at == all.len() { at = k } } }
     let kept: Vec<u64> = []
-    if begun && at < all.len() { for k in 0..at { if kind == .ClickHouse || kind == .MySql && s.edits[all[k]].store != "" { kept.push(all[k]) } } }
+    if begun && at < all.len() { for k in 0..at { if kind == .ClickHouse || kind == .Trino || kind == .MySql && s.edits[all[k]].store != "" { kept.push(all[k]) } } }
     let saved = kept.len()
     let place = if at < all.len() { "${s.edits[all[at]].table}, ${s.edits[all[at]].place()}. " } else { "" }
     // Only what the server was asked to keep is in doubt.
@@ -557,7 +595,7 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
     let doubt: Vec<u64> = []
     if done.status == .Lost {
         for k in 0..all.len() {
-            let alone = kind == .ClickHouse || s.edits[all[k]].store != ""
+            let alone = kind == .ClickHouse || kind == .Trino || s.edits[all[k]].store != ""
             // What was kept leaves the list, so those after it move up.
             if (alone && k == at && begun && stage > 0) || (!alone && stage == 2) { doubt.push(all[k] - (if k >= at { saved } else { before(kept, all[k]) })) }
         }
@@ -567,7 +605,7 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
     } else if done.status == .Lost && doubt.len() == 0 { lost_whole(saved, false) } else if done.status == .Lost {
         "The connection was lost while saving. Reload the table to see whether the changes arrived. ${done.failure.message}"
     } else if done.failure.code == "conflict" {
-        if kind == .ClickHouse {
+        if kind == .ClickHouse || kind == .Trino {
             "$place${sentence(done.failure.message)} ${so_far(saved)}"
         } else if saved > 0 {
             "${place}Someone else changed or deleted this row. ${so_far(saved)}"
@@ -584,7 +622,7 @@ fn saved(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines, std
         if s.screen == .Queries { read_answer_again(mut s); s.stale = true } else { load_rows(mut s) }
     }
     if doubt.len() > 0 { fate_begin(mut s, doubt, saved) }
-    if done.failure.code == "conflict" && kind != .ClickHouse && saved == 0 && at < all.len() { ask_theirs(mut s, all[at]) }
+    if done.failure.code == "conflict" && kind != .ClickHouse && kind != .Trino && saved == 0 && at < all.len() { ask_theirs(mut s, all[at]) }
 }
 
 /// How many statements the edits of rows take.
@@ -632,8 +670,8 @@ priv fn shape_failed(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.
     let place = if at < shapes.len() { let (part, _, _) = told(shapes[at]); "${shapes[at].table}${if part == "" { "" } else { ", $part" }}. " } else { "" }
     let gently = shapes.len() > 0 && shapes[0].gently
     let kept = if gently { UNFINISHED } else { "Nothing was saved." }
-    if kind == .MySql || kind == .ClickHouse || gently {
-        // These two keep every change as it is made. What is done already must not run again.
+    if kind == .MySql || kind == .ClickHouse || kind == .Trino || gently {
+        // These keep every change as it is made. What is done already must not run again.
         let finished: Vec<u64> = []
         for k in 0..shapes.len() {
             let last = 0u64
@@ -746,7 +784,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
     let lines = 0u64
     for i in all { lines += if s.edits[i].act == .Change { s.edits[i].parts.len() } else { 1u64 } }
     lines += shapes.len()
-    let about = if kind_of(s) == .ClickHouse { cost(s, all) } else if kind_of(s) == .MySql { no_way_back(s, all) } else if saves_apart(s, all) { "Convex saves these one after another. If one fails, those before it stay." } else { "" }
+    let about = if kind_of(s) == .ClickHouse { cost(s, all) } else if kind_of(s) == .MySql { no_way_back(s, all) } else if kind_of(s) == .Trino && all.len() > 1 { "Trino saves these one after another. If one fails, those before it stay." } else if saves_apart(s, all) { "Convex saves these one after another. If one fails, those before it stay." } else { "" }
     let heavy = false
     for i in shapes {
         let c: view bloodql.changes.Change = s.changes[i]
@@ -821,7 +859,7 @@ fn review(s: State, t: bloodql.theme.Theme, mut v: ui.View<Msg>) {
                                     let values = ""
                                     for one in e.parts {
                                         if values != "" { values.push(", ") }
-                                        values.push("${one.column} ${flat(as_read(s, e, one).1)}")
+                                        values.push("${one.column} ${plainly(as_read(s, e, one).1)}")
                                     }
                                     v.text_box("after", if values == "" { if e.documents() { "An empty document" } else { "All defaults" } } else { one_row(bloodql.grid.start(values, 200), 480.0, 13.2) }, .Fill, .Hug, new)
                                 } else {
@@ -944,6 +982,21 @@ fn flat(value: Option<str>) -> str {
     bloodql.grid.one_line(bloodql.grid.start(text, 200))
 }
 
+/// The same with quotes around a text that could be taken for something else, which are the words null and unset and spaces at its ends.
+fn plainly(value: Option<str>) -> str {
+    let shown = flat(value)
+    let .Some(text) = value else { return shown }
+    if text == "" || text == bloodql.edits.UNSET || text.len() > 200 { return shown }
+    let word = if text.len() <= 5 { std.text.lower(text) } else { "" }
+    if word == "null" || word == "unset" || text.byte(0) == ' ' || text.byte(text.len() - 1) == ' ' { "'$shown'" } else { shown }
+}
+
+/// Line breaks and tabs written out, for two texts that differ in nothing else.
+priv fn spelled(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(bloodql.grid.start(text, 200), "\r", "\\r"), "\n", "\\n"), "\t", "\\t") }
+
+/// A text without anything that only makes room.
+priv fn bare_of(text: str) -> str { let out = text.clone(); for one in ["\r", "\n", "\t", " "] { out = std.text.replace(out, one, "") }; out }
+
 /// How much of a value the review has room for.
 priv const REVIEWED: u64 = 22
 
@@ -965,20 +1018,25 @@ priv fn read_as(look: bloodql.formats.Format, value: Option<str>) -> Option<str>
 
 /// The value from before and the new one, both from where they begin to differ when that would be cut off.
 fn both_show(old: Option<str>, new: Option<str>) -> (str, str) {
-    let same = (flat(old), flat(new))
+    let same = (plainly(old), plainly(new))
     let .Some(a) = old else { return same }
     let .Some(b) = new else { return same }
     let end = std.num.min<u64>(a.len(), b.len())
     let longer = std.num.max<u64>(a.len(), b.len())
-    if longer <= REVIEWED { return same }
+    if a != b && longer <= 200 && bare_of(a) == bare_of(b) { let (c, d) = (spelled(a), spelled(b)); if c != a || d != b { return both_show(.Some(move c), .Some(move d)) } }
+    // Quotes take room as well.
+    if std.num.max<u64>(longer, std.num.max<u64>(same.0.len(), same.1.len())) <= REVIEWED { return same }
     let at = 0u64
     while at < end && a.byte(at) == b.byte(at) { at += 1 }
     if at + 6 <= REVIEWED { return same }
     // A few letters before it say where that is, and as many as there is room for. The dots take three.
-    at = std.num.min<u64>(at - 8, longer + 3 - REVIEWED)
+    at = std.num.min<u64>(at - 8, longer + (if std.text.ends_with(a, " ") || std.text.ends_with(b, " ") { 5 } else { 3 }) - REVIEWED)
     while at > 0 && a.byte(at) & 0xc0 == 0x80 { at -= 1 }
-    ("…${flat(.Some(a[at..].clone()))}", "…${flat(.Some(b[at..].clone()))}")
+    (ending(a[at..]), ending(b[at..]))
 }
+
+/// The end of a long value, with quotes when it ends in a space.
+priv fn ending(text: str) -> str { let end = "…${flat(.Some(text.clone()))}"; if text != "" && text.byte(text.len() - 1) == ' ' { "'$end'" } else { end } }
 
 /// Whether the chosen column is one that can be typed into.
 fn can_change(s: State) -> bool needs { bloodql.db.Engines } {

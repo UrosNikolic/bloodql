@@ -58,12 +58,14 @@ typedef struct Loader {
     void (*over)(Load *l);
     const char *(*fit)(Load *l, uint32_t at, const Target *t, const Cell *c, bool *mine, char *why, size_t room);
     void (*put)(Load *l, uint32_t at, int as, const char *p, size_t n);
+    // Nothing can be taken back, so rows wait in a table of ours until all of them are good.
+    bool waits;
 } Loader;
 
 // How a value goes to `put`.
 enum { LOAD_NULL, LOAD_TEXT, LOAD_BYTES, LOAD_NUMBER, LOAD_LIST };
 
-typedef struct { uint64_t line; uint32_t order; const char *column; char *value, *problem; } Bad;
+typedef struct { uint64_t line; uint32_t order; const char *column; char *value, *problem, *key; } Bad;
 
 struct Load {
     const Loader *way;
@@ -83,6 +85,11 @@ struct Load {
     bool trying;
     // Set by `know` when the values decide what a column becomes, so all of them are looked at first.
     bool ahead;
+    // What is held now is the end of the file.
+    bool last;
+    // For a loader whose rows wait, the name of that table once it is there, and whether they go in directly all the same.
+    char *waiting;
+    bool direct;
     // One of the four above, and how many rows were not in the table before.
     int there;
     uint64_t fresh;
@@ -91,8 +98,19 @@ struct Load {
     size_t *starts;
     uint64_t *lines;
     uint8_t *gone;
+    // Which value of a row somebody finds it by, or -1, and that value of every row that is held.
+    int64_t tells;
+    Buf keys;
+    size_t *key_at;
     uint32_t held, room;
     uint32_t from, many, done, window, sent;
+    // So many of the next rows are known to hold one that does not fit, and so many went in since the last such row.
+    uint32_t suspect, since;
+    // So many before it are thought to be good and go first, and the one after them goes alone when it is only a guess.
+    uint32_t sure;
+    bool alone;
+    // Which of the rows that were sent it may have been by the words of the server, or -1.
+    int64_t guess;
     int64_t fault;
     bool fatal, made, refused;
     // A row was refused because its key is there already.
@@ -122,6 +140,8 @@ bool good_letters(const uint8_t *p, size_t n);
 // The file that a request tells about, with how it is written.
 Source *source_from(const Statement *st);
 void load_run(Session *s, Request *q, Result *r);
+// Writes a value down as it stands.
+void load_put(Load *l, uint32_t at, int as, const char *p, size_t n);
 // `insert into t (a, b)` or what else begins with these words.
 void load_names(const Load *l, Buf *out, const char *begin);
 // The columns one after another, each written like `pattern` with its name instead of `@` and its number,

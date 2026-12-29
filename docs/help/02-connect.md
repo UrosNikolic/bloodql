@@ -32,13 +32,17 @@ Tables, edits, queries, boards, the diagram, imports, copies and agents work as 
 
 Choose Convex and paste the Cloud URL of the deployment and its deploy key, both from its settings in the dashboard. Copy the whole address, because the region is part of it. A server of your own takes an address such as `http://127.0.0.1:3210` and its admin key. Work with Convex has the rest.
 
+## Trino
+
+Choose Trino and fill in the host, the catalog and the schema. Sign in with a password, with a token, or in the browser when your company has its own sign-in. Trino takes all three only over an encrypted connection. Work with Trino has the rest.
+
 ## Passwords
 
 They stay in the keyring of your computer and are never written to a file. If there is no keyring, BloodQL asks when it connects. On Linux it reaches the keyring through `secret-tool`, which Ubuntu and Debian leave out, and `sudo apt install libsecret-tools` brings it. A password can also come from a command, which fits 1Password, Bitwarden, Vault and AWS.
 
 ## Certificates
 
-The Certificates page says how strict to be. The strictest choice checks who the server is, and a connection that is refused says why.
+The Certificates page says how strict to be. Required keeps others from reading along, and does not check who the server is. The strictest choice checks that too, so take it for a server that you reach over the internet. A connection that is refused says why.
 
 ## For every session
 

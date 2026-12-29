@@ -42,6 +42,9 @@ static uint64_t list(In *in, int *type) {
     if (n > (uint64_t)(in->end - in->p)) { in->bad = true; return 0; }
     return n;
 }
+static void skip(In *in, int type, int deep);
+// In a list or a map a yes or no takes a byte, while in a struct it is part of the type.
+static void skip_item(In *in, int type, int deep) { if (type == 1 || type == 2) byte(in); else skip(in, type, deep); }
 static void skip(In *in, int type, int deep) {
     if (deep > DEEP) in->bad = true;
     if (in->bad) return;
@@ -52,8 +55,8 @@ static void skip(In *in, int type, int deep) {
         case 4: case 5: case 6: vary(in); break;
         case 7: if (in->end - in->p < 8) in->bad = true; else in->p += 8; break;
         case 8: { uint64_t n = vary(in); if (n > (uint64_t)(in->end - in->p)) in->bad = true; else in->p += n; break; }
-        case 9: case 10: { uint64_t n = list(in, &t); while (n-- && !in->bad) { if (t <= 2) byte(in); else skip(in, t, deep + 1); } break; }
-        case 11: { uint64_t n = vary(in); if (!n) break; int kv = byte(in); while (n-- && !in->bad) { skip(in, kv >> 4, deep + 1); skip(in, kv & 15, deep + 1); } break; }
+        case 9: case 10: { uint64_t n = list(in, &t); while (n-- && !in->bad) skip_item(in, t, deep + 1); break; }
+        case 11: { uint64_t n = vary(in); if (!n) break; int kv = byte(in); if (n > (uint64_t)(in->end - in->p)) in->bad = true; while (n-- && !in->bad) { skip_item(in, kv >> 4, deep + 1); skip_item(in, kv & 15, deep + 1); } break; }
         case 12: while ((t = field(in, &id))) skip(in, t, deep + 1); break;
         default: in->bad = true;
     }
@@ -152,6 +155,8 @@ static void element_read(In *in, Element *e) {
         default: break;
     }
     if (!e->name) e->name = copy_text("");
+    // The largest decimal there is has 76 digits, and what writes one down has room for no more.
+    if (e->scale < 0 || e->scale > 76 || e->width < 0 || e->width > 1 << 24) in->bad = true;
 }
 
 // Walks one part of the tree and keeps the columns at its ends. A list has levels that only say that it is one, and
@@ -186,11 +191,13 @@ static void branch(File *f, In *in, uint64_t *left, const char *path, int def, i
 static bool about(File *f, In *in) {
     int id = 0, t, kind;
     while ((t = field(in, &id)) && !in->bad) {
-        if (id == 2 && t == 9) {
+        // The columns come once, and before the groups that count on them.
+        if (id == 2 && t == 9 && !f->count && !f->groups) {
             uint64_t left = list(in, &kind);
             branch(f, in, &left, "", 0, 0, 0, 0, 0);
         } else if (id == 3) f->rows = (uint64_t)zigzag(in);
-        else if (id == 4 && t == 9) {
+        else if (id == 2) in->bad = true;
+        else if (id == 4 && t == 9 && !f->groups) {
             uint64_t n = list(in, &kind);
             f->groups = calloc(n + 1, sizeof *f->groups);
             if (!f->groups) abort();
@@ -223,7 +230,8 @@ static bool about(File *f, In *in) {
                     } else skip(in, u, 0);
                 }
             }
-        } else skip(in, t, 0);
+        } else if (id == 4) in->bad = true;
+        else skip(in, t, 0);
     }
     return !in->bad && f->count > 0;
 }
@@ -450,13 +458,15 @@ static bool places(const Leaf *l, int encoding, const uint8_t *p, const uint8_t 
         free(v);
         return ok;
     }
-    if (encoding == 6 || encoding == 7) {
+    // Only texts are packed like this. A number would be read past its end.
+    if ((encoding == 6 || encoding == 7) && (l->type == P_BYTES || (l->type == P_FIXED && encoding == 7))) {
         // The lengths come first, and in 7 also how much each value shares with the one before.
         int64_t *shared = NULL, *lengths = NULL;
         uint64_t a = n, b = 0, total = 0;
         bool ok = (encoding == 6 || (steps(&p, end, &shared, &a, n) && a == n)) && steps(&p, end, &lengths, &b, n) && b == n;
         for (uint64_t i = 0; ok && i < n; i++) {
             int64_t back = shared ? shared[i] : 0, before = i && shared ? shared[i - 1] + lengths[i - 1] : 0;
+            if (l->type == P_FIXED && back + lengths[i] != (int64_t)w) ok = false;
             if (lengths[i] < 0 || back < 0 || (shared && back > before) || lengths[i] > INT32_MAX || back > INT32_MAX) ok = false;
             total += (uint64_t)(back + lengths[i]);
             if (total > (uint64_t)4 << 30) ok = false;
@@ -480,7 +490,7 @@ static bool places(const Leaf *l, int encoding, const uint8_t *p, const uint8_t 
     }
     if (encoding == 9 && w) {
         // All first bytes of the values, then all second ones.
-        if ((uint64_t)(end - p) < n * w) return false;
+        if ((uint64_t)(end - p) / w < n) return false;
         buf_room(made, n * w + 1);
         for (uint64_t i = 0; i < n; i++) { for (size_t k = 0; k < w; k++) made->data[i * w + k] = (char)p[k * n + i]; out[i] = (Spot){ (uint8_t *)made->data + i * w, (uint32_t)w }; }
         return true;
@@ -491,7 +501,8 @@ static bool places(const Leaf *l, int encoding, const uint8_t *p, const uint8_t 
 static bool unpack(int codec, const uint8_t *p, size_t n, size_t size, Buf *out) {
     out->len = 0;
     if (size > (size_t)4 << 30) return false;
-    buf_room(out, size + 16);
+    // It grows as the bytes come, because a damaged file can claim any size.
+    buf_room(out, (size < 1u << 20 ? size : 1u << 20) + 16);
     bool ok = codec == 1 ? snappy_unpack(p, n, out, size) : codec == 2 ? inflate_memory(p, n, 1, out, size) : codec == 6 ? zstd_unpack(p, n, out, size) : codec == 7 ? lz4_unpack(p, n, out, size) : false;
     return ok && out->len == size;
 }
@@ -549,12 +560,13 @@ static bool chunk_read(File *f, const Leaf *l, const Chunk *c, Filled *out, uint
                 }
             } else skip(&in, t, 0);
         }
-        if (in.bad || packed > (uint64_t)(in.end - in.p) || values > 1u << 31 || def_bytes < 0 || rep_bytes < 0) { ok = false; break; }
+        if (in.bad || packed > (uint64_t)(in.end - in.p) || values > 1u << 27 || (!l->most_rep && kind != 2 && values > rows - out->rows) || def_bytes < 0 || rep_bytes < 0) { ok = false; break; }
         const uint8_t *p = in.p, *end = p + packed;
         in.p = end;
         if (kind == 2) {
             // The values that others point at.
             if (c->codec) { if (!unpack(c->codec, p, packed, plain, &dict_page)) { ok = false; break; } p = (uint8_t *)dict_page.data; end = p + dict_page.len; }
+            if (values > ((uint64_t)(end - p) + 1) * 8) { ok = false; break; }
             free(dict);
             dict = malloc((values + 1) * sizeof *dict);
             if (!dict) abort();

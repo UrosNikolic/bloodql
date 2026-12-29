@@ -6,7 +6,7 @@
 #include <openssl/evp.h>
 
 typedef struct {
-    // How a person knows the database, who runs it, and the word that stands before the key.
+    // How a person knows the database, who runs it, and the word that stands before the key, or null when the headers say it.
     const char *title, *owner, *scheme;
     // How much of an answer is read, in megabytes, and what to do when it is more.
     uint32_t most;

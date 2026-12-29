@@ -1,0 +1,65 @@
+/// Reads what a query needs to know of the other catalogs of a Trino, one short question at a time.
+namespace bloodql
+
+/// Where the connection is, as its catalog and its schema.
+priv fn catalog_here(s: State) -> (str, str) {
+    let .Some(c) = s.current else { return ("", "") }
+    let parts = std.text.splitn(c.database, "/", 2)
+    (if parts.len() > 0 { parts[0].clone() } else { "" }, if parts.len() > 1 { parts[1].clone() } else { "" })
+}
+
+/// Forgets what was read, because tables may have changed.
+fn forget_abroad(mut s: State) {
+    s.abroad = bloodql.complete.Abroad {}
+    s.wants_abroad = 0
+    s.abroad_seen = ""
+}
+
+/// Asks for the next thing that the statement at the caret names.
+fn look_abroad(mut s: State) needs { bloodql.db.Engines } {
+    if s.screen != .Queries || s.session == 0 || s.wants_abroad != 0 || !s.map.loaded || kind_of(s) != .Trino { return }
+    if s.abroad.own == "" {
+        let (catalog, schema) = catalog_here(s)
+        if catalog == "" { return }
+        s.abroad.own = move catalog
+        s.abroad.usual = move schema
+        s.wants_abroad = ask(mut s, bloodql.db.Statement.ours("show catalogs"), 10_000)
+        return
+    }
+    let sql = ""
+    for one in s.layout.statements { if s.code.caret >= one.from { sql = if one.to - one.from <= bloodql.check.LONGEST { s.code.text[one.from..one.to].clone() } else { "" } } }
+    if sql == s.abroad_seen { return }
+    match s.abroad.wanted(sql, .Trino) {
+        .Some((catalog, schema)) => {
+            s.abroad.asked.push((catalog.clone(), schema.clone()))
+            s.wants_abroad = ask(mut s, bloodql.complete.abroad_statement(catalog, schema), 200_000)
+        }
+        .None => s.abroad_seen = move sql
+    }
+}
+
+fn abroad_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines } {
+    s.wants_abroad = 0
+    // Somebody who may not look there gets no suggestions, and nothing they write is called wrong.
+    if done.status != .Ok { return }
+    let names: Vec<str> = []
+    if s.abroad.asked.len() == 0 || s.abroad.asked[s.abroad.asked.len() - 1].1 == "" { for r in 0..done.rows { names.push(bloodql.db.cell(done.handle, r, 0) ?? "") } }
+    if s.abroad.asked.len() == 0 { s.abroad.catalogs = move names } else {
+        let (catalog, schema) = s.abroad.asked[s.abroad.asked.len() - 1].clone()
+        if schema == "" { s.abroad.schemas.push((move catalog, move names)) } else {
+            let place = bloodql.complete.Place { catalog: move catalog, schema: move schema }
+            for r in 0..done.rows {
+                let table = bloodql.db.cell(done.handle, r, 0) ?? ""
+                if place.nodes.len() == 0 || place.nodes[place.nodes.len() - 1].name != table { place.nodes.push(bloodql.diagram.Node { schema: place.schema.clone(), name: move table }) }
+                let last = place.nodes.len() - 1
+                place.nodes[last].fields.push(bloodql.diagram.Field { name: bloodql.db.cell(done.handle, r, 1) ?? "", kind: bloodql.db.cell(done.handle, r, 2) ?? "", nullable: bloodql.db.cell(done.handle, r, 3) == .Some("true"), primary: false, unique: false, linked: false })
+            }
+            s.abroad.places.push(move place)
+        }
+    }
+    s.marks.known = []
+    s.marks.old = true
+    // The list shows as if the answer had been there all along, unless somebody went on or already chooses from it.
+    let still = s.offered_at == .Some(s.code.caret) && match s.hint { .Some(h) => h.at == 0 && !h.sieve, .None => true }
+    if still { offer_now(mut s, false) }
+}

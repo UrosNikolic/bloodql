@@ -10,7 +10,7 @@
 #include <strings.h>
 
 // Names that end in a star stand for everything that begins like them.
-static const char *const POSTGRES[] = { "lo_*", "dblink*", "pg_read_*", "pg_ls_*", "pg_stat_file", "pg_file_*", "query_to_xml*",
+static const char *const POSTGRES[] = { "lo_*", "dblink*", "pg_read_*", "pg_ls_*", "pg_logdir_ls", "pg_stat_file", "pg_file_*", "query_to_xml*",
     "pg_terminate_backend", "pg_cancel_backend", "pg_reload_conf", "pg_rotate_logfile", "pg_promote", "pg_switch_wal", "pg_switch_xlog",
     "pg_create_*", "pg_drop_*", "pg_backup_*", "pg_start_backup", "pg_stop_backup", "pg_logical_emit_message", "http*",
     // These run a text as SQL, so what it says is never looked at here.

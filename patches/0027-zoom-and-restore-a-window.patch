@@ -1,0 +1,237 @@
+Let the desktop zoom and restore the window that received the clicks.
+
+The Mac uses Window > Zoom. On Linux the compositor or window manager chooses
+the bounds and tells us when the window is maximized. Some Wayland compositors
+leave the size to the app when the window comes back.
+
+diff --git a/pkg/ui/host/abi.blood b/pkg/ui/host/abi.blood
+--- a/pkg/ui/host/abi.blood
++++ b/pkg/ui/host/abi.blood
+@@ -511,6 +511,12 @@
+     fn font_features(host: u64, face: u64, features: [u8]) -> u64 = "blood_ui_font_features"
+ }
+
++/// Zoom or restore one document window without entering full screen.
++@target(os = "macos", os = "linux")
++pub extern service WindowZoom {
++    fn toggle(host: u64) = "blood_ui_toggle_zoom"
++}
++
+ /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
+ /// so wiring `ui.WindowHost` never grants raw Objective-C / CoreFoundation pointer dereferencing,
+ /// and library callers pay `Cap.Unsafe` unless explicitly handed `ui.MacUnsafeHost`.
+diff --git a/pkg/ui/mac/shell_mac.m b/pkg/ui/mac/shell_mac.m
+--- a/pkg/ui/mac/shell_mac.m
++++ b/pkg/ui/mac/shell_mac.m
+@@ -3526,6 +3526,15 @@
+     return mus;
+ }
+
++void blood_ui_toggle_zoom(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->headless || !s->window || s->is_panel) return;
++    if (s->window.styleMask & NSWindowStyleMaskFullScreen) return;
++    @autoreleasepool {
++        [s->window performZoom:nil];
++    }
++}
++
+ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
+     BORROW_SHELL(s, host);
+     if (!s || s->headless || !s->window || s->is_panel) return 0;
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -164,6 +164,8 @@
+     bool                  configured;
+     int32_t               pending_w, pending_h;
+     bool                  pending_full;
++    bool                  pending_maximized, maximized;
++    int32_t               restore_w, restore_h;
+     double                ptr_x, ptr_y;
+     bool                  axis_fine;
+
+@@ -284,6 +286,7 @@
+ UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
++UI_LINUX_INTERNAL void     wayland_toggle_zoom(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMetrics *out);
+ #if UI_LINUX_HAS_TEXT_INPUT
+@@ -300,6 +303,7 @@
+ UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
+ UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);
++UI_LINUX_INTERNAL void     x11_toggle_zoom(LinuxShell *s);
+ UI_LINUX_INTERNAL void     x11_set_title(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t fill_x11_display(LinuxShell *s, bool at_pointer, UiDisplayMetrics *out);
+
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1068,6 +1068,13 @@
+     }
+     if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_visible(s);
+     return 1;
++}
++
++void blood_ui_toggle_zoom(uint64_t host) {
++    BORROW_SHELL(s, host);
++    if (!s || s->dead || s->is_panel) return;
++    if (s->kind == UI_SURFACE_WAYLAND) wayland_toggle_zoom(s);
++    if (s->kind == UI_SURFACE_XCB) x11_toggle_zoom(s);
+ }
+
+ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
+@@ -1889,6 +1896,8 @@
+     return 0;
+ }
+
++void blood_ui_toggle_zoom(uint64_t host) { (void)host; }
++
+ uint64_t blood_linux_toggle_fullscreen(uint64_t host) {
+     (void)host;
+     errno = ENOSYS;
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -614,9 +614,11 @@
+     s->pending_w = w;
+     s->pending_h = h;
+     s->pending_full = false;
++    s->pending_maximized = false;
+     const uint32_t *st;
+     wl_array_for_each(st, states) {
+         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
++        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->pending_maximized = true;
+     }
+ }
+ static void top_close(void *d, struct xdg_toplevel *t) {
+@@ -628,6 +630,18 @@
+ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
+     LinuxShell *s = d;
+     xdg_surface_ack_configure(xs, ser);
++    // A compositor may leave either dimension to us when restoring. Save surface
++    // coordinates so a change in the app's scale does not change the restore size.
++    if (!s->maximized && !s->fullscreen && s->pending_maximized) {
++        s->restore_w = (int32_t)lroundf(s->w_pt * ui_scale_of(s));
++        s->restore_h = (int32_t)lroundf(s->h_pt * ui_scale_of(s));
++    }
++    if (!s->pending_maximized && !s->pending_full && s->restore_w > 0) {
++        if (!s->pending_w) s->pending_w = s->restore_w;
++        if (!s->pending_h) s->pending_h = s->restore_h;
++        s->restore_w = s->restore_h = 0;
++    }
++    s->maximized = s->pending_maximized;
+     s->fullscreen = s->pending_full;
+     s->configured = true;
+     if (s->pending_w > 0 && s->pending_h > 0) {
+@@ -1033,6 +1047,13 @@
+     if (!s || !s->xdg_top) return;
+     xdg_toplevel_set_title(s->xdg_top, s->title);
+     if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
++}
++
++UI_LINUX_INTERNAL void wayland_toggle_zoom(LinuxShell *s) {
++    if (!s->xdg_top || s->fullscreen) return;
++    if (s->maximized) xdg_toplevel_unset_maximized(s->xdg_top);
++    else xdg_toplevel_set_maximized(s->xdg_top);
++    wl_display_flush(s->wl_dpy);
+ }
+
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s) {
+diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1458,22 +1458,48 @@
+     xcb_flush(s->xcb);
+ }
+
+-UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level) {
+-    if (!s->xcb || s->net_state == XCB_ATOM_NONE || s->net_above == XCB_ATOM_NONE) return 0u;
++static uint64_t x11_request_state(LinuxShell *s, uint32_t action, xcb_atom_t first, xcb_atom_t second) {
++    if (!s->xcb || !s->net_state || !first) return 0u;
+     xcb_client_message_event_t cm;
+     memset(&cm, 0, sizeof(cm));
+     cm.response_type = XCB_CLIENT_MESSAGE;
+     cm.format = 32;
+     cm.window = s->xwin;
+     cm.type = s->net_state;
+-    cm.data.data32[0] = level >= UI_WINDOW_LEVEL_FLOATING ? 1u : 0u;
+-    cm.data.data32[1] = s->net_above;
++    cm.data.data32[0] = action;
++    cm.data.data32[1] = first;
++    cm.data.data32[2] = second;
+     cm.data.data32[3] = 1u;
+     xcb_send_event(s->xcb, 0, s->xroot,
+                    XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+                    (const char *)&cm);
+     xcb_flush(s->xcb);
+     return 1u;
++}
++
++UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level) {
++    return x11_request_state(s, level >= UI_WINDOW_LEVEL_FLOATING ? 1u : 0u, s->net_above, XCB_ATOM_NONE);
++}
++
++UI_LINUX_INTERNAL void x11_toggle_zoom(LinuxShell *s) {
++    if (!s->xcb || !s->net_state) return;
++    xcb_atom_t horz = intern(s->xcb, "_NET_WM_STATE_MAXIMIZED_HORZ");
++    xcb_atom_t vert = intern(s->xcb, "_NET_WM_STATE_MAXIMIZED_VERT");
++    if (!horz || !vert) return;
++    // The window manager can change either axis independently. Restore only
++    // when both are maximized, otherwise ask for both in one request.
++    xcb_get_property_reply_t *reply = xcb_get_property_reply(s->xcb,
++        xcb_get_property(s->xcb, 0, s->xwin, s->net_state, XCB_ATOM_ATOM, 0, 64), NULL);
++    if (!reply) return;
++    bool wide = false, tall = false, full = false;
++    const xcb_atom_t *states = xcb_get_property_value(reply);
++    for (uint32_t i = 0; reply->format == 32 && i < reply->value_len; i++) {
++        if (states[i] == horz) wide = true;
++        if (states[i] == vert) tall = true;
++        if (states[i] == s->net_full) full = true;
++    }
++    free(reply);
++    if (!full) x11_request_state(s, wide && tall ? 0u : 1u, horz, vert);
+ }
+
+ UI_LINUX_INTERNAL void x11_set_title(LinuxShell *s) {
+@@ -1489,21 +1515,7 @@
+ }
+
+ UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s) {
+-    if (!s->xcb) return 0;
+-    // _NET_WM_STATE_TOGGLE (2) of the fullscreen state, sent to the root as the EWMH asks.
+-    xcb_client_message_event_t cm;
+-    memset(&cm, 0, sizeof(cm));
+-    cm.response_type = XCB_CLIENT_MESSAGE;
+-    cm.format = 32;
+-    cm.window = s->xwin;
+-    cm.type = s->net_state;
+-    cm.data.data32[0] = 2;
+-    cm.data.data32[1] = s->net_full;
+-    cm.data.data32[3] = 1;
+-    xcb_send_event(s->xcb, 0, s->xroot,
+-                   XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY,
+-                   (const char *)&cm);
+-    xcb_flush(s->xcb);
++    if (!x11_request_state(s, 2u, s->net_full, XCB_ATOM_NONE)) return 0;
+     s->fullscreen = !s->fullscreen;
+     return 1;
+ }
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -92,7 +92,10 @@
+         assert (destroy.find("wgpuSurfaceUnconfigure(g->surface);") ?? 99999) < (destroy.find("wgpuDeviceRelease(g->device);") ?? 99999)
+         assert c.contains("xcb_connection_has_error(s->xcb)") && wl.contains("wl_display_get_error(s->wl_dpy)")
+         assert wl.contains("xdg_toplevel_set_title(s->xdg_top, s->title);") && wl.contains("xdg_toplevel_set_fullscreen(s->xdg_top, NULL);")
+-        assert x11.contains("cm.data.data32[1] = s->net_full;")
++        assert x11.contains("x11_request_state(s, 2u, s->net_full, XCB_ATOM_NONE)")
++        assert x11.contains("cm.data.data32[1] = first;") && x11.contains("cm.data.data32[2] = second;")
++        assert x11.contains("_NET_WM_STATE_MAXIMIZED_HORZ") && x11.contains("_NET_WM_STATE_MAXIMIZED_VERT")
++        assert wl.contains("xdg_toplevel_set_maximized(s->xdg_top)") && wl.contains("xdg_toplevel_unset_maximized(s->xdg_top)")
+         for src in [c, sh_h, wl, x11, gpu, text, h] {
+             assert !src.contains("Knife") && !src.contains("knife") && !src.contains("gui2") && !src.contains("blood_mac_")
+         }

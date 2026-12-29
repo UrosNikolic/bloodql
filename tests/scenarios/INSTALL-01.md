@@ -4,4 +4,6 @@
 
 **Expected.** The system brings every library by itself. The program says its version and answers the agent. Nothing is left after removing it. When a server of openSUSE hands out a list without a library every desktop has, the check asks up to three times and says which library was missing.
 
+On Arch the recipe names everything the program needs, also what a fresh system does not have.
+
 **Checked by.** `tools/installs.py` in `.github/workflows/packages.yml`

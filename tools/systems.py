@@ -224,7 +224,7 @@ pkgdesc='{ABOUT}'
 arch=('x86_64')
 url='{SITE}'
 license=('MIT')
-depends=('dbus' 'fontconfig' 'freetype2' 'gcc-libs' 'glibc' 'hicolor-icon-theme' 'harfbuzz' 'libxcb' 'libxkbcommon' 'wayland')
+depends=('dbus' 'fontconfig' 'freetype2' 'glibc' 'harfbuzz' 'hicolor-icon-theme' 'libgcc' 'libxcb' 'libxkbcommon' 'wayland')
 optdepends=('vulkan-driver: draw with the graphics card'
             'libsecret: keep passwords in the keyring'
             'xdg-utils: open links and folders'

@@ -32,6 +32,8 @@ pub struct Asker {
     works: bool = false
     found: Vec<(str, str)> = []
     listing: str = ""
+    routes: bloodql.asking.OpenAiRoutes = bloodql.asking.OpenAiRoutes {}
+    routes_loaded: bool = false
     /// What was hidden when the session with the database was opened.
     veil: str = ""
     /// How wide a person made it.
@@ -101,6 +103,20 @@ fn asker_id(s: State) -> str { match s.current { .Some(c) => if c.id == "" { "?$
 priv fn keeps_talks(s: State) -> bool { s.asker.of != "" && !std.text.starts_with(s.asker.of, "?") }
 
 fn asker_folder(s: State) -> str { "${s.folder}/assistant/${s.asker.of}" }
+
+fn asker_routes_file(s: State) -> str { "${s.folder}/openai-chat.json" }
+
+/// Load the cache on the first OpenAI question, away from startup and from other providers.
+fn asker_next_model(mut s: State) -> bloodql.asking.Model needs { std.sys.Fs } {
+    let m = asks_model(s)
+    if m.maker != .OpenAi { return m }
+    if !s.asker.routes_loaded {
+        let saved = std.sys.Fs.read_text(asker_routes_file(s)) catch { _ => "" }
+        s.asker.routes = std.json.decode<bloodql.asking.OpenAiRoutes>(saved) catch { _ => bloodql.asking.OpenAiRoutes {} }
+        s.asker.routes_loaded = true
+    }
+    s.asker.routes.pick(m)
+}
 
 /// Follows the open connection. Its last conversation is not opened again by itself.
 fn asker_follow(mut s: State) needs { bloodql.db.Engines, std.sys.Fs } {
@@ -205,11 +221,16 @@ fn asker_go(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs 
 
 /// Sends everything so far to the model.
 priv fn asker_think(mut s: State) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
-    let m = asks_model(s)
+    let m = asker_next_model(mut s)
     if s.asker.talk.system == "" {
         let engine = kind_of(s).name()
         s.asker.talk.system = bloodql.asking.system(engine, "", if on_convex(s) { bloodql.connection.SPEAKS.clone() } else { "" }, asker_sees(s))
     }
+    asker_send(mut s, m)
+}
+
+/// Both attempts appear in Sent, but the question and the results of tools are added only once.
+priv fn asker_send(mut s: State, m: bloodql.asking.Model) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
     let upto = s.asker.talk.turns.len()
     let text = bloodql.asking.body(s.asker.talk, m, upto)
     s.asker.talk.sent.push(bloodql.asking.Sent { at: std.sys.Clock.wall().ns, upto, bytes: text.len() })
@@ -232,15 +253,29 @@ fn mind_came(mut s: State, done: bloodql.db.Outcome) needs { bloodql.db.Engines,
     asker_changed(mut s)
     bloodql.db.Engines.close(done.session)
     s.asker.mind = 0
-    let m = asks_model(s)
     let whole = h.over || h.stop != ""
     let last = s.asker.talk.sent.len()
-    if last > 0 { s.asker.talk.sent[last - 1].took = h.took; s.asker.talk.sent[last - 1].gave = h.gave }
-    if done.status != .Ok { s.asker.problem = bloodql.asking.trouble(m, done.failure.code, done.failure.message, done.failure.hint) } else if h.wrong != "" { s.asker.problem = h.wrong.clone() } else if !whole { s.asker.problem = "The answer broke off." }
+    if last == 0 || last != s.asker.talk.to.len() { s.asker.problem = "The request was lost. Start a new conversation."; return }
+    let m = s.asker.talk.to[last - 1].clone()
+    s.asker.talk.sent[last - 1].took = h.took
+    s.asker.talk.sent[last - 1].gave = h.gave
+    if done.status != .Ok {
+        if h.fallback(m, done.failure.code, done.failure.message) is .Some(next) {
+            // Settings or visibility may have changed while the request was in flight.
+            if next == asks_model(s) && s.asker.talk.sees == asker_sight(s) {
+                asker_send(mut s, next)
+                return
+            }
+        }
+        s.asker.problem = bloodql.asking.trouble(m, done.failure.code, done.failure.message, done.failure.hint)
+    } else if h.wrong != "" { s.asker.problem = h.wrong.clone() } else if !whole { s.asker.problem = "The answer broke off." }
     let t = h.turn(whole && s.asker.problem == "")
     if s.asker.problem != "" { t.stop = "broken" }
     // A server that found nothing to say has still answered.
     if t.bits.len() == 0 && s.asker.problem == "" && bloodql.asking.stop_text(t.stop, t.model) == "" { s.asker.problem = "The model sent an empty answer." }
+    if s.asker.problem == "" && s.asker.routes.remember(m, t) {
+        let _ = bloodql.store.write_private(asker_routes_file(s), std.json.encode(s.asker.routes), true)
+    }
     if t.bits.len() > 0 || (s.asker.problem == "" && t.stop != "") { s.asker.talk.turns.push(t.clone()) }
     if t.waits() { asker_calls(mut s) } else { asker_keep(mut s) }
 }

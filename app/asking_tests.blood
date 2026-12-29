@@ -111,6 +111,137 @@ test "TALK-03 an answer in the way of OpenAI arrives, in pieces or whole" {
     let doc = std.json.Value.parse(body(talk, Model { maker: .OpenAi, name: "gpt" }, 2))?
     let list = items(doc.get("messages")?)
     assert list.len() == 5 && word(list[0], "role") == "system" && word(list[3], "tool_call_id") == "c1" && word(list[4], "content") == NO_RESULT
+    // Switch to Astra in this same conversation.
+    let switched = std.json.Value.parse(body(talk, OpenAiRoutes {}.pick(Model { maker: .OpenAi, name: "gpt-6.3-astra" }), 2))?
+    let input = items(switched.get("input")?)
+    assert input.len() == 6 && word(input[1], "content") == "Let me look."
+    assert word(input[2], "type") == "function_call" && word(input[2], "call_id") == "c1" && word(input[4], "call_id") == "c1"
+}
+
+test "TALK-32 older conversations still show the request that went out" {
+    let old = Model { maker: .OpenAi, name: "earlier" }
+    let before = "{\"maker\":${std.json.encode(Maker.OpenAi)},\"address\":\"\",\"name\":\"earlier\",\"effort\":\"\"}"
+    assert std.json.decode<Model>(before)? == old
+}
+
+const NO_RESPONSES: str = "{\"error\":{\"message\":\"The requested model 'example' is not supported with the Responses API.\",\"param\":\"model\",\"code\":\"model_not_found\"}}"
+
+test "TALK-32 the first real question finds the endpoint and only a working fallback is saved" {
+    let routes = OpenAiRoutes {}
+    let model = Model { maker: .OpenAi, name: "example" }
+    let first = routes.pick(model)
+    let h = Hearing { maker: .OpenAi }
+    assert first.chat() == "https://api.openai.com/v1/responses"
+    let .Some(next) = h.fallback(first, "404", NO_RESPONSES) else { assert false; return }
+    assert next.chat() == "https://api.openai.com/v1/chat/completions" && next == model
+    assert h.fallback(next, "404", NO_RESPONSES) is .None
+    let talk = Talk { system: "Help", turns: [Turn { asks: true, text: "Hello" }], to: [first.clone(), next.clone()] }
+    let saved = std.json.decode<Talk>(std.json.encode(talk))?
+    let a = std.json.Value.parse(body(saved, saved.to[0], 1))?
+    let b = std.json.Value.parse(body(saved, saved.to[1], 1))?
+    assert word(items(a.get("input")?)[0], "content") == "Hello"
+    assert word(items(b.get("messages")?)[1], "content") == "Hello" && items(b.get("messages")?).len() == 2
+    assert has(items(b.get("tools")?)[0], "function") && !has(b, "input")
+    assert !routes.remember(next, Turn { stop: "broken", bits: [Bit { text: "partial" }] })
+    assert !routes.remember(next, Turn { stop: "stop" }) && routes.pick(model) == first
+    let answer = hear_all(.OpenAi, ["{\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}", "[DONE]"]).turn(true)
+    assert routes.remember(next, answer) && !routes.remember(next, answer)
+    let loaded = std.json.decode<OpenAiRoutes>(std.json.encode(routes))?
+    assert loaded.pick(model) == next
+    assert loaded.pick(Model { maker: .OpenAi, name: "example", effort: "high" }).responses
+    assert loaded.pick(Model { maker: .OpenAi, name: "gpt-5.4" }).responses
+    assert !loaded.pick(Model { maker: .Other, name: "example" }).responses
+    assert !routes.remember(first, answer) && !std.text.contains(std.json.encode(routes), "Hello")
+    let calls = hear_all(.OpenAi, ["{\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c\",\"function\":{\"name\":\"board_guide\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}"]).turn(true)
+    let tools = OpenAiRoutes {}
+    assert calls.waits() && tools.remember(next, calls) && tools.pick(model) == next
+}
+
+test "TALK-32 only an explicit endpoint rejection before streaming permits a retry" {
+    let h = Hearing { maker: .OpenAi }
+    let m = OpenAiRoutes {}.pick(Model { maker: .OpenAi, name: "example" })
+    assert h.fallback(m, "400", "{\"error\":{\"code\":\"unsupported_endpoint\"}}") is .Some(_)
+    assert h.fallback(m, "400", "{\"error\":{\"message\":\"This model is not supported in the v1/responses endpoint.\"}}") is .Some(_)
+    for status in ["", "401", "403", "408", "429", "500", "503"] {
+        assert h.fallback(m, status, NO_RESPONSES) is .None
+    }
+    for said in ["not json", "{}", "{\"error\":{\"code\":\"model_not_found\",\"message\":\"Model unavailable or access denied.\"}}",
+                 "{\"error\":{\"param\":\"temperature\",\"message\":\"This model's temperature is not supported with the Responses API.\"}}",
+                 "{\"error\":{\"message\":\"This model does not support tools.\"}}"] {
+        assert h.fallback(m, "404", said) is .None
+    }
+    assert h.fallback(Model { maker: .Other, name: "example" }, "400", NO_RESPONSES) is .None
+    h.hear("{\"type\":\"response.created\"}")
+    assert h.fallback(m, "404", NO_RESPONSES) is .None
+}
+
+test "TALK-31 Astra takes tools and thinking together on the Responses API" {
+    let m = OpenAiRoutes {}.pick(Model { maker: .OpenAi, name: "gpt-6.3-astra" })
+    assert m.chat() == "https://api.openai.com/v1/responses"
+    let talk = Talk { system: "Help", turns: [Turn { asks: true, text: "Which indexes?" }] }
+    let doc = std.json.Value.parse(body(talk, m, 1))?
+    assert flag(doc, "stream") && !flag(doc, "store") && has(doc, "store") && word(doc, "instructions") == "Help"
+    assert !has(doc, "reasoning") && !has(doc, "reasoning_effort") && !has(doc, "messages")
+    let input = items(doc.get("input")?)
+    assert input.len() == 1 && word(input[0], "role") == "user" && word(input[0], "content") == "Which indexes?"
+    let all = items(doc.get("tools")?)
+    assert all.len() == tools().len()
+    for one in all {
+        assert word(one, "type") == "function" && word(one, "name") != "" && has(one, "parameters") && !has(one, "function")
+        assert has(one, "strict") && !flag(one, "strict")
+    }
+    m.effort = "high"
+    assert word(std.json.Value.parse(body(talk, m, 1))?.get("reasoning")?, "effort") == "high"
+    // A server that speaks Chat Completions may use the same name.
+    for maker in [Maker.Other, Maker.Ollama] {
+        let other = OpenAiRoutes {}.pick(Model { maker, name: m.name.clone(), address: "https://a.example/v1" })
+        assert std.text.ends_with(other.chat(), "/chat/completions")
+        let old = std.json.Value.parse(body(talk, other, 1))?
+        assert has(old, "messages") && has(items(old.get("tools")?)[0], "function")
+    }
+}
+
+test "TALK-31 Astra streams text and gets its reasoning, calls and answers back in order" {
+    let h = hear_all(.OpenAi, [
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\"}}",
+        "{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"Let me \"}",
+        "{\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"look.\"}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"type\":\"function_call\",\"name\":\"measure_schema\",\"call_id\":\"call_a\"}}",
+        "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":2,\"delta\":\"{\"}",
+    ])
+    assert !h.over && h.busy_with() == .Some("measure_schema") && h.turn(false).said() == "Let me look."
+    assert h.turn(false).calls.len() == 0
+    let thought = "{\"type\":\"reasoning\",\"id\":\"rs_a\",\"summary\":[],\"encrypted_content\":\"opaque\"}"
+    let text = "{\"type\":\"message\",\"id\":\"msg_a\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"Let me look.\"}]}"
+    let call = "{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"measure_schema\",\"arguments\":\"{\\\"about\\\":\\\"unused\\\"}\"}"
+    let next = "{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"board_guide\",\"arguments\":\"{}\"}"
+    h.hear("{\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":$call}")
+    assert !h.over && h.turn(false).calls.len() == 0
+    h.hear("{\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":11,\"output_tokens\":7},\"output\":[$thought,$text,$call,$next]}}")
+    assert h.over && h.model == "gpt-6.3-astra" && h.took == 11 && h.gave == 7
+    let t = h.turn(true)
+    assert t.waits() && t.said() == "Let me look." && t.calls.len() == 2 && t.calls[0].id == "call_a" && arg(t.calls[0].args, "about") == "unused"
+    t.calls[0].result = .Some("None.")
+    let talk = Talk { turns: [Turn { asks: true, text: "Which indexes?" }, move t] }
+    let m = OpenAiRoutes {}.pick(Model { maker: .OpenAi, name: "gpt-6.3-astra" })
+    let input = items(std.json.Value.parse(body(talk, m, 2))?.get("input")?)
+    assert input.len() == 7 && word(input[1], "encrypted_content") == "opaque" && word(input[2], "phase") == "commentary"
+    assert word(input[3], "id") == "fc_a" && word(input[4], "call_id") == "call_b"
+    assert word(input[5], "type") == "function_call_output" && word(input[5], "call_id") == "call_a" && word(input[5], "output") == "None."
+    assert word(input[6], "call_id") == "call_b" && word(input[6], "output") == NO_RESULT
+    assert !std.text.contains(body(talk, Model { maker: .Other, name: "gpt" }, 2), "opaque")
+    let answer = hear_all(.OpenAi, ["{\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"None.\"}]}]}"])
+    assert answer.over && !answer.turn(true).waits() && answer.turn(true).said() == "None."
+}
+
+test "TALK-31 an incomplete or failed response never runs a tool" {
+    let cut = hear_all(.OpenAi, ["{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"read_rows\",\"arguments\":\"{}\"}]}}"])
+    assert cut.over && cut.stop == "length" && cut.turn(true).calls.len() == 0
+    let failed = hear_all(.OpenAi, ["{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"Busy\"}}}"])
+    assert failed.over && failed.wrong == "Busy"
+    let refused = hear_all(.OpenAi, ["{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"Sorry.\"}]}]}}"])
+    assert refused.stop == "refusal" && refused.turn(true).said() == "Sorry." && !refused.turn(true).waits()
 }
 
 test "TALK-04 what breaks off or cannot be read is never used" {

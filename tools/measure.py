@@ -10185,6 +10185,51 @@ def pressed_once(display, mouse, system, env):
         h.close()
 
 
+def lists_in_front(display, mouse, system, env):
+    """What a window lets choose from opens in front of it. Clicked with the mouse, since a list behind it can still be reached by keys."""
+    import sqlite3
+
+    h = Hands(display, mouse, "")
+    path = os.path.join(h.home, "front.db")
+    with sqlite3.connect(path) as db:
+        db.execute("create table notes (id integer primary key, v text)")
+    h.start_file(path)
+
+    def click(name):
+        found = next((n for n in h.tree() if n["name"] == name and n["role"] != "label"), None)
+        if found is None:
+            return False
+        x, y, w, tall = found["box"]
+        mouse.click(int(x + w / 2), int(y + tall / 2))
+        time.sleep(0.6)
+        return True
+
+    try:
+        with Run(display, "--empty") as run:
+            h.sees("Hands", 10)
+            h.press("Hands")
+            h.sees("notes")
+            h.press("Hands, Local")
+            h.sees("Edit Hands")
+            h.press("Edit Hands")
+            h.sees("Test connection")
+            opened = click("Colour, None")
+            h.look("front-colours")
+            chosen = click("Green")
+            confirm("CONN-37", "A colour is clicked in the list of the form", opened and chosen and "Colour, Green" in h.words(), h.words()[-400:])
+            click("Colour, Green")
+            subprocess.run(["wtype", "-s", "100", "-k", "Escape"], env=display.env, check=True)
+            time.sleep(0.4)
+            confirm("CONN-37", "Escape closes the list and leaves the form", "Orange" not in h.words() and "Test connection" in h.words(), h.words()[-400:])
+            click("Save")
+            time.sleep(0.6)
+            with open(os.path.join(h.home, "connections.toml")) as f:
+                kept = f.read()
+            confirm("CONN-37", "Save keeps the colour", 'color = "green"' in kept and run.alive(), kept)
+    finally:
+        h.close()
+
+
 def page_is_kept(display, mouse, system, env):
     """Somebody chooses a table and goes to Queries while the database still opens. The table was made anew since last time."""
     h = Hands(display, mouse, "window_page_test")
@@ -13379,7 +13424,7 @@ def main():
         (None, reading_the_help),
         (None, opening_from_a_terminal),
         (None, signing_in),
-        (None, server_talk), (None, connection_folders), (None, planned_backups),
+        (None, server_talk), (None, connection_folders), (None, lists_in_front), (None, planned_backups),
         (None, hunting),
         (None, arranging),
         (None, pasting),

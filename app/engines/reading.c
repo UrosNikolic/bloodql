@@ -23,6 +23,9 @@ static const char *const CLICKHOUSE[] = { "url*", "file", "filecluster", "remote
     "iceberg*", "deltalake*", "hudi*", "paimon*", "catboostevaluate", NULL };
 // These hand SQL over to the database behind a catalog, where Trino no longer watches over it.
 static const char *const TRINO[] = { "query", "raw_query", "procedure", "execute", NULL };
+// Snowflake moves files, runs procedures and changes the account through commands and functions of its own.
+static const char *const SNOWFLAKE[] = { "system$*", "copy", "put", "get", "call", "execute", "create", "alter", "undrop", NULL };
+static const char *const SNOWFLAKE_STARTS[] = { "copy", "put", "get", "call", "execute", "create", "alter", "undrop", NULL };
 static const char *const MYSQL[] = { "load_file", "sys_exec", "sys_eval", NULL };
 // A lock would stay in the session of an agent after its answer, and make others wait.
 static const char *const AGENTS[] = { "pg_advisory_*", "pg_try_advisory_*", "get_lock", NULL };
@@ -66,9 +69,9 @@ const char *over_space(const char *p, char engine) {
         size_t sign = engine == 't' ? parts(p, &space) : 0;
         if (sign && space) p += sign;
         else if (isspace((unsigned char)*p) || (engine == 't' && *p > 0 && *p < ' ')) p++;
-        else if ((p[0] == '-' && p[1] == '-' && (engine != 'm' || !p[2] || isspace((unsigned char)p[2]) || iscntrl((unsigned char)p[2]))) || (*p == '#' && (engine == 'm' || engine == 'c')))
+        else if ((p[0] == '-' && p[1] == '-' && (engine != 'm' || !p[2] || isspace((unsigned char)p[2]) || iscntrl((unsigned char)p[2]))) || (engine == 'f' && p[0] == '/' && p[1] == '/') || (*p == '#' && (engine == 'm' || engine == 'c')))
             // Only in these two does a carriage return alone end the line.
-            while (*p && *p != '\n' && ((engine != 't' && engine != 'p') || *p != '\r')) p++;
+            while (*p && *p != '\n' && ((engine != 't' && engine != 'p' && engine != 'f') || *p != '\r')) p++;
         else if (engine == 'm' && p[0] == '/' && p[1] == '*' && (p[2] == '!' || (p[2] == 'M' && p[3] == '!'))) {
             // MySQL runs what stands in these.
             p += p[2] == '!' ? 3 : 4;
@@ -302,7 +305,7 @@ const char *tsql_refuses(const char *sql, bool planned, bool ours) {
 const char *reaches_out(const char *sql, char engine, bool slashes, bool in_double, bool agent) {
     if (engine == 't') return tsql_refuses(sql, false, false);
     static const char *const no = "Only reading is allowed here, and this can change something or reach files, programs or other servers.";
-    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : engine == 'r' ? TRINO : CLICKHOUSE;
+    const char *const *list = engine == 'p' ? POSTGRES : engine == 'm' ? MYSQL : engine == 'r' ? TRINO : engine == 'f' ? SNOWFLAKE : CLICKHOUSE;
     if (engine == 'm' && two_ways(sql)) return no;
     bool first = true;
     for (const char *p = over_space(sql, engine); *p; p = over_space(p, engine)) {
@@ -315,7 +318,7 @@ const char *reaches_out(const char *sql, char engine, bool slashes, bool in_doub
             if (*from == '"' && p > from + 1 && *over_space(p, engine) == '(' && (named(from + 1, (size_t)(p - from) - 2, list) || (agent && named(from + 1, (size_t)(p - from) - 2, AGENTS)))) return no;
             continue;
         }
-        if (*p == '"' || (*p == '`' && engine != 'p')) {
+        if (*p == '"' || (*p == '`' && engine != 'p' && engine != 'f')) {
             p = over_quote(p, engine == 'c');
             from++;
             n = p > from ? (size_t)(p - from) - 1 : 0;
@@ -340,6 +343,7 @@ const char *reaches_out(const char *sql, char engine, bool slashes, bool in_doub
                 if (n == 1 && (*from == 'u' || *from == 'U') && p[0] == '&' && p[1] == '"') return no;
                 if (first && ((n == 4 && (strncasecmp(from, "copy", 4) == 0 || strncasecmp(from, "call", 4) == 0 || strncasecmp(from, "load", 4) == 0)) || (n == 2 && strncasecmp(from, "do", 2) == 0))) return no;
             }
+            if (engine == 'f' && first && named(from, n, SNOWFLAKE_STARTS)) return no;
         } else {
             // A number such as 1e5 is no name.
             if (isdigit((unsigned char)*p)) while (inner(*p)) p++; else p++;

@@ -234,6 +234,7 @@ priv fn ago(kind: bloodql.db.Kind, n: str, unit: str, per: i64) -> str {
         .Sqlite => if unit == "week" { "unixepoch('now', '-${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7} days')$times" } else { "unixepoch('now', '-$n ${unit}s')$times" }
         .SqlServer => "datediff_big(second, '19700101', dateadd($unit, -$n, sysutcdatetime()))$times"
         .Trino => { let (m, u) = trino_span(n, unit); "cast(to_unixtime(now() - interval '$m' $u) as bigint)$times" }
+        .Snowflake => "to_unixtime(dateadd($unit, -$n, current_timestamp()))$times"
         // A decimal number would keep the database from using an index on the column.
         _ => "(extract(epoch from now() - interval '$n ${unit}s')$times)::bigint"
     }
@@ -297,6 +298,7 @@ priv fn value_of(kind: bloodql.db.Kind, c: Column, t: str) -> str {
 /// The column as text, for looking inside a value.
 priv fn as_text(kind: bloodql.db.Kind, c: Column, name: str) -> str {
     if kind == .SqlServer { return "cast($name as nvarchar(max))" }
+    if kind == .Snowflake && sense(kind, c) != .Text { return "cast($name as varchar)" }
     if kind == .Trino && sense(kind, c) != .Text { return bloodql.edits.trino_text(name, c.kind) }
     if sense(kind, c) == .Text || kind == .MySql || kind == .Sqlite { return name.clone() }
     if kind == .ClickHouse { "toString($name)" } else { "$name::text" }
@@ -305,7 +307,9 @@ priv fn as_text(kind: bloodql.db.Kind, c: Column, name: str) -> str {
 priv fn like(kind: bloodql.db.Kind, before: str, t: str, after: str) -> str {
     let safe = std.text.replace(std.text.replace(std.text.replace(t, "\\", "\\\\"), "%", "\\%"), "_", "\\_")
     if kind == .SqlServer { safe = std.text.replace(safe, "[", "\\[") }
-    "${bloodql.edits.literal(kind, .Some("$before$safe$after"))}${if (kind == .Sqlite || kind == .SqlServer || kind == .Trino) && safe != t { " escape '\\'" } else { "" }}"
+    // Snowflake reads a backslash in a text as the start of an escape, so the mark itself needs two.
+    let mark = if kind == .Snowflake { " escape '\\\\'" } else { " escape '\\'" }
+    "${bloodql.edits.literal(kind, .Some("$before$safe$after"))}${if (kind == .Sqlite || kind == .SqlServer || kind == .Trino || kind == .Snowflake) && safe != t { mark } else { "" }}"
 }
 
 /// Two quotes stand for a value that is there and empty.
@@ -344,6 +348,7 @@ priv fn one_sql(kind: bloodql.db.Kind, c: Column, d: Cond, group: u64, at: u64) 
             .Sqlite => if unit == "week" { "$name >= datetime('now', '-${(std.num.parse_u64(n) catch { _ => 0u64 }) * 7} days')" } else { "$name >= datetime('now', '-$n ${unit}s')" }
             .SqlServer => "$name >= dateadd($unit, -$n, ${if std.text.starts_with(std.text.lower(c.kind), "datetimeoffset") { "sysdatetimeoffset()" } else { "sysdatetime()" }})"
             .Trino => { let (m, u) = trino_span(n, unit); "$name >= now() - interval '$m' $u" }
+            .Snowflake => "$name >= dateadd($unit, -$n, current_timestamp())"
             _ => "$name >= now() - interval '$n ${unit}s'"
         }
     }
@@ -451,7 +456,7 @@ priv struct Reader { toks: Vec<Tok>, i: u64 = 0, kind: bloodql.db.Kind, columns:
 
 priv fn toks(kind: bloodql.db.Kind, t: str) -> Option<Vec<Tok>> {
     let out: Vec<Tok> = []
-    let slash = kind == .MySql || kind == .ClickHouse
+    let slash = kind == .MySql || kind == .ClickHouse || kind == .Snowflake
     let i = 0u64
     while i < t.len() {
         let b = t.byte(i)
@@ -627,9 +632,11 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
     let trino_cast = lowered && r.run(["cast", "("])
     let wrapped = r.run(["toString", "("]) || r.run(["tostring", "("])
     let cast_sql_server = r.kind == .SqlServer && r.run(["cast", "("])
+    let cast_snowflake = r.kind == .Snowflake && r.run(["cast", "("])
     let c = r.column()?
     if wrapped && !r.sign(")") { return .None }
     if cast_sql_server && !r.run(["as", "nvarchar", "(", "max", ")", ")"]) { return .None }
+    if cast_snowflake && !r.run(["as", "varchar", ")"]) { return .None }
     if trino_cast && (!r.word("as") || !r.word(if trino_json { "json" } else { "varchar" }) || !r.sign(")")) || trino_json && !r.sign(")") || lowered && !r.sign(")") { return .None }
     if lowered { let .Some(want) = toks(r.kind, as_text(r.kind, c, bloodql.catalog.easy_name(r.kind, c.name))) else { return .None }; if want.len() + 1 != r.i - trino_from { return .None } }
     let cast = r.run(["::", "text"])
@@ -648,8 +655,8 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
     let small = r.word("like")
     if lowered != (small && r.kind == .Trino) || lowered && !r.run(["lower", "("]) { return .None }
     if small || r.word("ilike") {
-        // Postgres and ClickHouse keep capitals apart here, which the choices do not.
-        if small && (r.kind == .Postgres || r.kind == .ClickHouse) { return .None }
+        // Postgres, ClickHouse and Snowflake keep capitals apart here, which the choices do not.
+        if small && (r.kind == .Postgres || r.kind == .ClickHouse || r.kind == .Snowflake) { return .None }
         if r.i >= r.toks.len() { return .None }
         let .Text { s } = r.toks[r.i] else { return .None }
         let pattern = s.clone()
@@ -657,7 +664,7 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
         if lowered && !r.sign(")") { return .None }
         let marked = false
         if r.word("escape") { if r.i >= r.toks.len() { return .None }; if r.toks[r.i] is .Text { s: mark } { if mark != "\\" { return .None } } else { return .None }; r.i += 1; marked = true }
-        if (r.kind == .Sqlite || r.kind == .SqlServer || r.kind == .Trino) && !marked && std.text.contains(pattern, "\\") { return .None }
+        if (r.kind == .Sqlite || r.kind == .SqlServer || r.kind == .Trino || r.kind == .Snowflake) && !marked && std.text.contains(pattern, "\\") { return .None }
         if r.kind == .SqlServer && !marked && std.text.contains(pattern, "[") { return .None }
         let (op, value) = unlike(pattern, r.kind)?
         if no && op != .Contains { return .None }
@@ -700,6 +707,18 @@ priv fn Reader.cond(mut r: Reader) -> Option<Cond> {
             if !std.text.starts_with(n, "-") || !r.sign(",") { return .None }
             if !r.word("sysdatetime") && !r.word("sysdatetimeoffset") { return .None }
             if !r.run(["(", ")", ")"]) { return .None }
+            let text = "${n[1..n.len()]} $unit"
+            let _ = span(text)?
+            return .Some(Cond { column: name, op: .Last, value: one_of(text) })
+        }
+        if r.kind == .Snowflake && r.run(["dateadd", "("]) {
+            if r.i >= r.toks.len() { return .None }
+            let .Word { s: unit } = r.toks[r.i] else { return .None }
+            r.i += 1
+            if !r.sign(",") { return .None }
+            let n = r.value(c)?
+            if !std.text.starts_with(n, "-") || !r.sign(",") { return .None }
+            if !r.word("current_timestamp") || !r.run(["(", ")"]) { return .None }
             let text = "${n[1..n.len()]} $unit"
             let _ = span(text)?
             return .Some(Cond { column: name, op: .Last, value: one_of(text) })
@@ -822,7 +841,7 @@ pub fn with(kind: bloodql.db.Kind, columns: [Column], before: str, one: str) -> 
 /// A filter somebody typed, the way the database gets it, and what is wrong with it if it never ends.
 /// A day beside a number that shows as a time becomes that number. Otherwise it would be compared with a text, and nothing is ever found.
 pub fn sent(kind: bloodql.db.Kind, columns: [Column], t: str) -> (str, str) {
-    let slash = kind == .MySql || kind == .ClickHouse
+    let slash = kind == .MySql || kind == .ClickHouse || kind == .Snowflake
     let out = ""
     let kept = 0u64
     let i = 0u64
@@ -892,7 +911,7 @@ test "FILTER-20 a day typed beside a number that shows as a time is found" {
 // scenario: FILTER-22
 test "FILTER-22 a number that shows as a time can be asked for the last days" {
     let columns = [Column { name: "made", kind: "bigint", look: bloodql.formats.Format { shape: .Time, per: 1_000 } }, Column { name: "seen", kind: "bigint", look: bloodql.formats.Format { shape: .Time, per: 1 } }]
-    for kind in [bloodql.db.Kind.Postgres, bloodql.db.Kind.MySql, bloodql.db.Kind.Sqlite, bloodql.db.Kind.ClickHouse, bloodql.db.Kind.SqlServer, bloodql.db.Kind.Trino] {
+    for kind in [bloodql.db.Kind.Postgres, bloodql.db.Kind.MySql, bloodql.db.Kind.Sqlite, bloodql.db.Kind.ClickHouse, bloodql.db.Kind.SqlServer, bloodql.db.Kind.Trino, bloodql.db.Kind.Snowflake] {
         let groups: Vec<Vec<Cond>> = [[Cond { column: "made", op: .Last, value: "7 days" }, Cond { column: "seen", op: .Last, value: "12 hours" }]]
         let text = sql(kind, columns, groups) catch { e => "${e.why}" }
         assert sent(kind, columns, text).0 == text

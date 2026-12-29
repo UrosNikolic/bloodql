@@ -72,6 +72,17 @@ int kind_of(const char *type) {
 
 // Some names mean something else in SQL Server. PostgreSQL writes money with a sign and commas, and its bit is a row of bits.
 int kind_in(const char *type, char engine) {
+    if (engine == 'f') {
+        // Snowflake writes modifiers after the type name, as in number(38,0) or timestamp_tz(9).
+        char low[64];
+        size_t n = 0;
+        for (const char *p = type; *p && *p != '(' && n + 1 < sizeof low; p++) low[n++] = (char)tolower((unsigned char)*p);
+        low[n] = 0;
+        if (strcmp(low, "number") == 0) return KIND_EXACT;
+        if (strcmp(low, "timestamp_tz") == 0) return KIND_MOMENT;
+        if (strcmp(low, "variant") == 0 || strcmp(low, "object") == 0 || strcmp(low, "array") == 0) return KIND_JSON;
+        return kind_of(type);
+    }
     if (engine == 'r') {
         if (begins(type, "row(")) return KIND_NESTED;
         if (strcasecmp(type, "number") == 0) return KIND_EXACT;

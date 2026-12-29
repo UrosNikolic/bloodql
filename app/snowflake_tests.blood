@@ -1,0 +1,560 @@
+/// Snowflake speaks its SQL API over HTTP. These tests run against a local Python mock.
+namespace bloodql
+
+/// The statement the form runs to show who a connection is.
+priv const SNOW_WHO: str = "select current_account() || ', signed in as ' || current_user() || coalesce(', ' || current_database(), '') || coalesce('.' || current_schema(), '')"
+
+priv fn snow_connection(dir: str) -> bloodql.connection.Connection needs { std.sys.Fs } {
+    bloodql.connection.Connection {
+        id: "snowflake-test"
+        name: "Mock Snowflake"
+        kind: .Snowflake
+        host: "127.0.0.1"
+        port: "8791"
+        tls: .Off
+        user: "ana"
+        database: "SHOP/PUBLIC"
+        sign: .Token
+        proxy_command: "python3 tools/pretend_snowflake.py {port} '$dir/snowflake.db'"
+        access: .Ask
+        agents: .Ask
+    }
+}
+
+priv fn snow_open(dir: str) -> u64 needs { bloodql.db.Engines, std.sys.Fs } {
+    let c = snow_connection(dir)
+    c.open("snowflake-token")
+}
+
+priv fn snow_exec(s: u64, mode: bloodql.db.Mode, list: [bloodql.db.Statement], max: u64 = 1000) -> bloodql.db.Outcome needs { bloodql.db.Engines, std.sys.Clock } {
+    assert bloodql.db.run(s, 1, mode, max, list)
+    bloodql.db.wait_for(s, 1, 15_000)
+}
+
+test "SNOW-02 a token signs in, and a wrong or missing one is refused" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow02")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // The right token opens, and the connection knows its account, user, database and schema.
+        let s = snow_open(dir)
+        let who = snow_exec(s, .Read, [bloodql.db.Statement.of(SNOW_WHO)])
+        assert who.status == .Ok && (bloodql.db.cell(who.handle, 0, 0) ?? "") == "ACCT, signed in as ANA, SHOP.PUBLIC"
+        bloodql.db.Engines.free(who.handle)
+        bloodql.db.Engines.close(s)
+
+        // Unquoted context names fold to capitals on the way out.
+        let ctx = bloodql.connection.Connection {
+            id: "snowflake-case"
+            name: "Mock Snowflake Case"
+            kind: .Snowflake
+            host: "127.0.0.1"
+            port: "8791"
+            tls: .Off
+            user: "ana"
+            database: "shop/public"
+            warehouse: "wh"
+            role: "analyst"
+            sign: .Token
+            proxy_command: "python3 tools/pretend_snowflake.py {port} '$dir/case.db'"
+            access: .Ask
+            agents: .Ask
+        }
+        let cs = ctx.open("snowflake-token")
+        let cr = snow_exec(cs, .Read, [bloodql.db.Statement.of("select current_database() || '.' || current_schema() || ' ' || current_warehouse() || ' ' || current_role()")])
+        assert cr.status == .Ok && (bloodql.db.cell(cr.handle, 0, 0) ?? "") == "SHOP.PUBLIC WH ANALYST"
+        bloodql.db.Engines.free(cr.handle)
+
+        // A name in double quotes keeps its case.
+        let qs = snow_exec(cs, .Read, [bloodql.db.Statement.of("use database \"shop\"")])
+        assert qs.status == .Ok && qs.affected == 0
+        bloodql.db.Engines.free(qs.handle)
+        let qd = snow_exec(cs, .Read, [bloodql.db.Statement.of("select current_database()")])
+        assert qd.status == .Ok && (bloodql.db.cell(qd.handle, 0, 0) ?? "") == "shop"
+        bloodql.db.Engines.free(qd.handle)
+        bloodql.db.Engines.close(cs)
+
+        // A wrong token and no token each say plainly what to do.
+        let wrongs = snow_connection(dir)
+        let ws = wrongs.open("not-the-token")
+        let wr = snow_exec(ws, .Read, [bloodql.db.Statement.of("select 1")])
+        assert wr.status == .Lost && wr.failure.code == "28P01" && wr.failure.message == "Snowflake refused the token."
+        bloodql.db.Engines.free(wr.handle)
+        bloodql.db.Engines.close(ws)
+
+        let blank = snow_connection(dir)
+        let ns = blank.open("")
+        let nr = snow_exec(ns, .Read, [bloodql.db.Statement.of("select 1")])
+        assert nr.status == .Lost && nr.failure.code == "token" && nr.failure.message == "This Snowflake account wants to know who you are. Enter a token in the connection settings."
+        bloodql.db.Engines.free(nr.handle)
+        bloodql.db.Engines.close(ns)
+
+        // A token over a plain line to a host that is not this computer is refused before anything is sent.
+        let far = bloodql.connection.Connection { kind: .Snowflake, host: "db.example.com", user: "ana", tls: .Off }
+        assert far.problem() == .Some("Snowflake only answers over an encrypted connection. Choose Full check.")
+        let fs = far.open("secret")
+        let fr = snow_exec(fs, .Read, [bloodql.db.Statement.of("select 1")])
+        assert fr.status == .Lost && fr.failure.message == "Snowflake takes a token only over an encrypted connection. Turn encryption on."
+        bloodql.db.Engines.free(fr.handle)
+        bloodql.db.Engines.close(fs)
+
+        // An address that is not Snowflake answers 404 to the SQL API, and the engine says so.
+        // The D1 mock needs its own token before it gives that 404.
+        let other = bloodql.connection.Connection {
+            id: "snowflake-other"
+            kind: .Snowflake
+            host: "127.0.0.1"
+            port: "8791"
+            tls: .Off
+            user: "ana"
+            database: "SHOP/PUBLIC"
+            sign: .Token
+            proxy_command: "python3 tools/pretend_d1.py {port} '$dir/other.db'"
+        }
+        let os = other.open("d1-test-token")
+        let or = snow_exec(os, .Read, [bloodql.db.Statement.of("select 1")])
+        assert or.status == .Lost && or.failure.message == "The server did not answer the way Snowflake does. Check the account address."
+        bloodql.db.Engines.free(or.handle)
+        bloodql.db.Engines.close(os)
+    }
+}
+
+test "SNOW-02 reopening keeps the warehouse and role after a token retry" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_reopen")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let c = snow_connection(dir)
+        c.warehouse = "wh"
+        c.role = "analyst"
+        // The first session caches a wrong token. The next one retries in the same session with a fresh one.
+        c.password_from = "echo x >> '$dir/token-log'; if [ $$(wc -l < '$dir/token-log') -eq 1 ]; then echo wrong-token; else echo snowflake-token; fi"
+        let fit = c.open("")
+        let fr = snow_exec(fit, .Read, [bloodql.db.Statement.of("select 1")])
+        assert fr.status == .Lost && fr.failure.code == "28P01" && fr.failure.message == "Snowflake refused the token."
+        bloodql.db.Engines.free(fr.handle)
+        bloodql.db.Engines.close(fit)
+        let s = c.open("")
+        let r = snow_exec(s, .Read, [bloodql.db.Statement.of("select current_warehouse() || ' ' || current_role()")])
+        assert r.status == .Ok && (bloodql.db.cell(r.handle, 0, 0) ?? "") == "WH ANALYST"
+        bloodql.db.Engines.free(r.handle)
+        bloodql.db.Engines.close(s)
+    }
+}
+
+test "SNOW-03 the sidebar lists schemas, tables, views and columns" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow03")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = snow_open(dir)
+
+        let cat = snow_exec(s, .Read, [bloodql.db.Statement.ours(bloodql.catalog.contents_sql(.Snowflake))])
+        assert cat.status == .Ok
+        let has = bloodql.catalog.contents(cat.handle, cat.rows)
+        bloodql.db.Engines.free(cat.handle)
+        assert has.schemas.len() == 1 && has.schemas[0] == "PUBLIC"
+        assert has.objects.len() == 4
+        let leak = ""
+        for s in has.schemas { if s == "INFORMATION_SCHEMA" { leak = "$leak schema $s" } }
+        for o in has.objects { if o.schema == "INFORMATION_SCHEMA" { leak = "$leak ${o.name}" } }
+        assert leak == ""
+        let tables = ""
+        let views = ""
+        let wrong = ""
+        for o in has.objects {
+            if o.schema != "PUBLIC" { wrong = "$wrong ${o.name} is not in PUBLIC" }
+            if o.kind == "table" { tables = "$tables ${o.name} ${o.section}" } else if o.kind == "view" { views = "$views ${o.name} ${o.section}" } else { wrong = "$wrong ${o.name} has kind ${o.kind}" }
+            if o.form == .Table && o.kind != "table" { wrong = "$wrong ${o.name} has the wrong form" }
+            if o.form == .View && o.kind != "view" { wrong = "$wrong ${o.name} has the wrong form" }
+            // Sizes are not part of browsing a Snowflake database here.
+            if o.rows is .Some(_) { wrong = "$wrong ${o.name} has a size" }
+        }
+        assert wrong == ""
+        assert tables == " BIG Tables CUSTOMERS Tables ORDERS Tables" && views == " BIG_ORDERS Views"
+
+        // Columns of a table, as the sidebar reads them for filtering.
+        let table = bloodql.catalog.Object { schema: "PUBLIC", name: "ORDERS", kind: "table" }
+        let fr = snow_exec(s, .Read, [bloodql.catalog.fields_statement(.Snowflake, table.clone())])
+        assert fr.status == .Ok
+        let fields = bloodql.catalog.fields(fr.handle, fr.rows)
+        bloodql.db.Engines.free(fr.handle)
+        let names = ""
+        for f in fields { names = "$names|${f.name} ${f.kind} ${f.nullable}" }
+        assert names == "|ID NUMBER(38,0) true|CUSTOMER TEXT(16777216) true|TOTAL FLOAT true"
+
+        // Structure on the table, and the columns of the view.
+        let ir = snow_exec(s, .Read, [bloodql.catalog.inside_statement(.Snowflake, table, .Own)])
+        assert ir.status == .Ok
+        let facts = bloodql.catalog.facts(ir.handle, ir.rows)
+        bloodql.db.Engines.free(ir.handle)
+        let cols = ""
+        let defs = 0u64
+        for f in facts {
+            if f.section == "Columns" { cols = "$cols|${f.name} ${f.kind} ${f.detail}" }
+            if f.section == "Definition" { defs += 1 }
+        }
+        assert cols == "|ID NUMBER(38,0) |CUSTOMER TEXT(16777216) |TOTAL FLOAT " && defs == 1
+
+        let view_ = bloodql.catalog.Object { schema: "PUBLIC", name: "BIG_ORDERS", kind: "view" }
+        let vr = snow_exec(s, .Read, [bloodql.catalog.inside_statement(.Snowflake, view_, .Own)])
+        assert vr.status == .Ok
+        let vfacts = bloodql.catalog.facts(vr.handle, vr.rows)
+        bloodql.db.Engines.free(vr.handle)
+        let vcols = ""
+        for f in vfacts { if f.section == "Columns" { vcols = "$vcols|${f.name} ${f.kind}" } }
+        assert vcols == "|ID NUMBER(38,0)|TOTAL FLOAT"
+
+        bloodql.db.Engines.close(s)
+    }
+}
+
+test "SNOW-04 values and their types arrive as they are" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow04")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = snow_open(dir)
+
+        // Classic JSON sends every value as text; types and units decide what it becomes.
+        let r = snow_exec(s, .Read, [bloodql.db.Statement.of("select * from TYPES")])
+        assert r.status == .Ok && r.rows == 1 && r.columns.len() == 12
+        let kinds: Vec<str> = []
+        for c in 0..r.columns.len() { kinds.push(r.columns[c].kind.clone()) }
+        assert std.text.join(kinds, ",") == "number,float,varchar,boolean,date,time,timestamp_ntz,timestamp_ltz,timestamp_tz,binary,variant,varchar"
+        let vals: Vec<str> = []
+        for i in 0..12 { vals.push(bloodql.db.cell(r.handle, 0, i) ?? "NULL") }
+        assert std.text.join(vals, "|") == "42|1.5|hello|true|2024-02-29|01:01:01.5|2024-02-29 12:34:56.789|2024-02-29 12:34:56.789|2024-02-29 12:34:56.789 +00:00|\\x0aff|{\"a\":1}|NULL"
+        bloodql.db.Engines.free(r.handle)
+
+        // jsonv2 sends numbers, a boolean and a null as JSON values.
+        let v2 = snow_exec(s, .Read, [bloodql.db.Statement.of("select * from TYPES_V2")])
+        assert v2.status == .Ok && v2.rows == 1 && v2.columns.len() == 5
+        let kinds2: Vec<str> = []
+        for c in 0..v2.columns.len() { kinds2.push(v2.columns[c].kind.clone()) }
+        assert std.text.join(kinds2, ",") == "number,float,boolean,varchar,varchar"
+        let vals2: Vec<str> = []
+        for i in 0..5 { vals2.push(bloodql.db.cell(v2.handle, 0, i) ?? "NULL") }
+        assert std.text.join(vals2, "|") == "42|1.25|true|hello|NULL"
+        bloodql.db.Engines.free(v2.handle)
+
+        // A time past a day and a timestamp offset out of range stay as the server sent them.
+        let odd = snow_exec(s, .Read, [bloodql.db.Statement.of("select * from TYPES_ODD")])
+        assert odd.status == .Ok && odd.rows == 1 && odd.columns.len() == 2
+        assert (bloodql.db.cell(odd.handle, 0, 0) ?? "") == "90000" && (bloodql.db.cell(odd.handle, 0, 1) ?? "") == "1709210096.789000000 100"
+        bloodql.db.Engines.free(odd.handle)
+
+        // Bindings reach the statement as what they are, and a large whole number keeps every digit.
+        let b = snow_exec(s, .Read, [bloodql.db.Statement { sql: "select ? as a, ? as b from ORDERS limit 1", values: [.Some("9007199254740993"), .Some("it's")] }])
+        assert b.status == .Ok && b.rows == 1 && b.columns.len() == 2
+        assert (bloodql.db.cell(b.handle, 0, 0) ?? "") == "9007199254740993" && (bloodql.db.cell(b.handle, 0, 1) ?? "") == "it's"
+        bloodql.db.Engines.free(b.handle)
+
+        // A backslash keeps a quote inside a string, and the placeholder after it still binds.
+        let e = snow_exec(s, .Read, [bloodql.db.Statement { sql: "select 'a\\'' as s, ? as v", values: [.Some("bound")] }])
+        assert e.status == .Ok && e.rows == 1 && e.columns.len() == 2
+        assert (bloodql.db.cell(e.handle, 0, 0) ?? "") == "a'" && (bloodql.db.cell(e.handle, 0, 1) ?? "") == "bound"
+        bloodql.db.Engines.free(e.handle)
+
+        // A // comment runs, and a quote or ? inside it changes nothing.
+        let sl = snow_exec(s, .Read, [bloodql.db.Statement { sql: "// it's a comment with a ?\nselect ? as v", values: [.Some("bound")] }])
+        assert sl.status == .Ok && sl.rows == 1 && sl.columns.len() == 1
+        assert (bloodql.db.cell(sl.handle, 0, 0) ?? "") == "bound"
+        bloodql.db.Engines.free(sl.handle)
+
+        bloodql.db.Engines.close(s)
+    }
+}
+
+test "SNOW-05 a statement that is stopped ends on the server as well" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow05")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = snow_open(dir)
+
+        // Two checks in progress, then the answer.
+        let wait_r = snow_exec(s, .Read, [bloodql.db.Statement.of("select 'wait'")])
+        assert wait_r.status == .Ok && wait_r.rows == 1 && (bloodql.db.cell(wait_r.handle, 0, 0) ?? "") == "waited"
+        bloodql.db.Engines.free(wait_r.handle)
+
+        // A statement that stays in progress stops locally and is cancelled on the mock.
+        assert bloodql.db.run(s, 7, .Read, 100, [bloodql.db.Statement.of("select 'cancel'")])
+        std.sys.Clock.sleep(std.time.millis(400))
+        bloodql.db.Engines.cancel(s, 7)
+        let done = bloodql.db.wait_for(s, 7, 5_000)
+        assert done.status == .Stopped && done.failure.message == "Stopped."
+        bloodql.db.Engines.free(done.handle)
+        let cancels = std.sys.Fs.read_text("$dir/snowflake.db.cancels") catch { _ => "" }
+        assert cancels.len() > 0
+
+        // The session goes on with the next statement.
+        let after = snow_exec(s, .Read, [bloodql.db.Statement.of("select 1")])
+        assert after.status == .Ok && (bloodql.db.cell(after.handle, 0, 0) ?? "") == "1"
+        bloodql.db.Engines.free(after.handle)
+        bloodql.db.Engines.close(s)
+    }
+}
+
+test "SNOW-06 reading mode refuses a statement that changes anything" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow06")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = snow_open(dir)
+
+        let wrong = ""
+        for sql in [
+            "insert into ORDERS (ID, CUSTOMER, TOTAL) values (9, 'ZED', 1.0)",
+            "create table X (ID int)",
+            "drop table ORDERS",
+            "put file:///tmp/a @stage",
+            "call do_something()",
+        ] {
+            let r = snow_exec(s, .Read, [bloodql.db.Statement.of(sql)])
+            if r.status != .Error || r.failure.code != "reading" || r.failure.message != "Only reading is allowed here, and this statement does more than read." {
+                wrong = "$wrong\n$sql -> ${r.status} ${r.failure.code} ${r.failure.message}"
+            }
+            bloodql.db.Engines.free(r.handle)
+        }
+        assert wrong == ""
+
+        // A procedure in dollar quotes and a second statement are refused before anything is sent.
+        let log = "$dir/snowflake.db.requests"
+        let before = std.sys.Fs.read_text(log) catch { _ => "" }
+        for sql in [
+            "with p as procedure (x int) returns int language sql as $$ begin return x; end $$ call p()",
+            "select 1; delete from ORDERS",
+            "with x as (select 1) delete from ORDERS",
+        ] {
+            let r = snow_exec(s, .Read, [bloodql.db.Statement.of(sql)])
+            if r.status != .Error || r.failure.code != "reading" || r.failure.message != "Only reading is allowed here, and this statement does more than read." {
+                wrong = "$wrong\\n$sql -> ${r.status} ${r.failure.code} ${r.failure.message}"
+            }
+            bloodql.db.Engines.free(r.handle)
+        }
+        assert wrong == ""
+        assert (std.sys.Fs.read_text(log) catch { _ => "" }) == before
+
+        // Reading with a CTE, replace() and words inside a string still passes.
+        for (sql, want) in [
+            ("with x as (select 1) select * from x", "1"),
+            ("select replace('ab', 'a', 'c')", "cb"),
+            ("select 'delete; drop'", "delete; drop"),
+        ] {
+            let r = snow_exec(s, .Read, [bloodql.db.Statement.of(sql)])
+            if r.status != .Ok || (bloodql.db.cell(r.handle, 0, 0) ?? "") != want {
+                wrong = "$wrong\\n$sql -> ${r.status} ${bloodql.db.cell(r.handle, 0, 0) ?? ""}"
+            }
+            bloodql.db.Engines.free(r.handle)
+        }
+        assert wrong == ""
+
+        // A backslash inside a string does not end it, so what follows still reaches out and is refused.
+        let trap = snow_exec(s, .Read, [bloodql.db.Statement.of("select 'a\\'' || system$$get_tag('A','B','C') || 'x'")])
+        assert trap.status == .Error && trap.failure.code == "reading" && trap.failure.message == "Only reading is allowed here, and this can change something or reach files, programs or other servers."
+        bloodql.db.Engines.free(trap.handle)
+
+        let count = snow_exec(s, .Read, [bloodql.db.Statement.of("select count(*) from ORDERS")])
+        assert count.status == .Ok && (bloodql.db.cell(count.handle, 0, 0) ?? "") == "5"
+        bloodql.db.Engines.free(count.handle)
+
+        // use role is answered by the engine itself, and goes on with the session.
+        let role = snow_exec(s, .Read, [bloodql.db.Statement.of("use role analyst")])
+        assert role.status == .Ok && role.affected == 0 && role.rows == 0
+        bloodql.db.Engines.free(role.handle)
+        let who = snow_exec(s, .Read, [bloodql.db.Statement.of("select current_role()")])
+        assert who.status == .Ok && (bloodql.db.cell(who.handle, 0, 0) ?? "") == "ANALYST"
+        bloodql.db.Engines.free(who.handle)
+
+        // An agent gets the same refusal.
+        bloodql.db.Engines.hide(s, 4, "")
+        let ai = snow_exec(s, .Read, [bloodql.db.Statement.of("call do_something()")])
+        assert ai.status == .Error && ai.failure.code == "reading" && ai.failure.message == "Only reading is allowed here, and this statement does more than read."
+        bloodql.db.Engines.free(ai.handle)
+        bloodql.db.Engines.hide(s, 0, "")
+
+        bloodql.db.Engines.close(s)
+    }
+}
+
+test "SNOW-07 a mistake points at its place in the statement" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow07")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = snow_open(dir)
+
+        let wrong = ""
+        for (sql, position, code) in [
+            ("select * from MISSING_TABLE", 15u32, "002003"),
+            ("select * from ORDERS where", 26u32, "001003"),
+            ("select nope from ORDERS", 8u32, "002003"),
+        ] {
+            let r = snow_exec(s, .Read, [bloodql.db.Statement.of(sql)])
+            // Snowflake counts the place from 0 in the message; the app shows it from 1.
+            if r.status != .Error || !std.text.starts_with(r.failure.message, "SQL compilation error: error line 1 at position ${position - 1}") || r.failure.position != position || r.failure.code != code {
+                wrong = "$wrong\n$sql -> ${r.status} @${r.failure.position} ${r.failure.code} ${r.failure.message}"
+            }
+            bloodql.db.Engines.free(r.handle)
+        }
+        assert wrong == ""
+        bloodql.db.Engines.close(s)
+
+        // A wrong token is said in plain words, with no position to point at.
+        let c = snow_connection(dir)
+        let bs = c.open("not-the-token")
+        let br = snow_exec(bs, .Read, [bloodql.db.Statement.of("select 1")])
+        assert br.status == .Lost && br.failure.code == "28P01" && br.failure.message == "Snowflake refused the token."
+        bloodql.db.Engines.free(br.handle)
+        bloodql.db.Engines.close(bs)
+    }
+}
+
+test "SNOW-08 a large answer comes in pages" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow08")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = snow_open(dir)
+
+        // All three parts of BIG arrive once, in order.
+        let all = snow_exec(s, .Read, [bloodql.db.Statement.of("select * from BIG")], 100)
+        assert all.status == .Ok && all.rows == 8 && !all.truncated && all.columns.len() == 2
+        let got: Vec<str> = []
+        for r in 0..all.rows { got.push("${bloodql.db.cell(all.handle, r, 0) ?? "NULL"}:${bloodql.db.cell(all.handle, r, 1) ?? "NULL"}") }
+        assert std.text.join(got, ",") == "1:row 1,2:row 2,3:row 3,4:row 4,5:row 5,6:row 6,7:row 7,8:row 8"
+        bloodql.db.Engines.free(all.handle)
+
+        // A limit part way through leaves four rows and says the answer is cut off.
+        let few = snow_exec(s, .Read, [bloodql.db.Statement.of("select * from BIG")], 4)
+        assert few.status == .Ok && few.rows == 4 && few.truncated
+        let four: Vec<str> = []
+        for r in 0..few.rows { four.push(bloodql.db.cell(few.handle, r, 0) ?? "NULL") }
+        assert std.text.join(four, ",") == "1,2,3,4"
+        bloodql.db.Engines.free(few.handle)
+
+        // Five rows come over two parts.
+        let orders = snow_exec(s, .Read, [bloodql.db.Statement.of("select id from ORDERS order by id")], 100)
+        assert orders.status == .Ok && orders.rows == 5 && !orders.truncated
+        let ids: Vec<str> = []
+        for r in 0..orders.rows { ids.push(bloodql.db.cell(orders.handle, r, 0) ?? "NULL") }
+        assert std.text.join(ids, ",") == "1,2,3,4,5"
+        bloodql.db.Engines.free(orders.handle)
+
+        bloodql.db.Engines.close(s)
+    }
+}
+
+test "SNOW-09 use changes the context without asking the server" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow09")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let ctx = bloodql.connection.Connection {
+            id: "snowflake-case"
+            name: "Mock Snowflake Case"
+            kind: .Snowflake
+            host: "127.0.0.1"
+            port: "8791"
+            tls: .Off
+            user: "ana"
+            database: "shop/public"
+            warehouse: "wh"
+            role: "analyst"
+            sign: .Token
+            proxy_command: "python3 tools/pretend_snowflake.py {port} '$dir/case.db'"
+            access: .Ask
+            agents: .Ask
+        }
+        let s = ctx.open("snowflake-token")
+        let start = snow_exec(s, .Read, [bloodql.db.Statement.of("select current_database() || '.' || current_schema() || ' ' || current_warehouse() || ' ' || current_role()")])
+        assert start.status == .Ok && (bloodql.db.cell(start.handle, 0, 0) ?? "") == "SHOP.PUBLIC WH ANALYST"
+        bloodql.db.Engines.free(start.handle)
+
+        let wrong = ""
+        for (use_sql, ask, want) in [
+            ("use database SHOP", "select current_database()", "SHOP"),
+            ("use schema PUBLIC", "select current_schema()", "PUBLIC"),
+            ("use schema DB.SCHEMA", "select current_database() || '.' || current_schema()", "DB.SCHEMA"),
+            ("use warehouse wh", "select current_warehouse()", "WH"),
+            ("use role analyst", "select current_role()", "ANALYST"),
+            ("use database \"shop\"", "select current_database()", "shop"),
+        ] {
+            let before = std.sys.Fs.read_text("$dir/case.db.requests") catch { _ => "" }
+            let u = snow_exec(s, .Read, [bloodql.db.Statement.of(use_sql)])
+            if u.status != .Ok || u.affected != 0 || u.rows != 0 { wrong = "$wrong\n$use_sql -> ${u.status} ${u.affected} ${u.rows} ${u.failure.message}" }
+            bloodql.db.Engines.free(u.handle)
+            let after = std.sys.Fs.read_text("$dir/case.db.requests") catch { _ => "" }
+            if after != before { wrong = "$wrong\n$use_sql was sent to the server" }
+            let q = snow_exec(s, .Read, [bloodql.db.Statement.of(ask)])
+            if q.status != .Ok || (bloodql.db.cell(q.handle, 0, 0) ?? "") != want { wrong = "$wrong\n$use_sql -> ${q.status} ${bloodql.db.cell(q.handle, 0, 0) ?? ""} (wanted $want)" }
+            bloodql.db.Engines.free(q.handle)
+        }
+        assert wrong == ""
+        bloodql.db.Engines.close(s)
+    }
+}
+
+priv fn snow_requests(dir: str) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/snowflake.db.requests") catch { _ => "" }
+    let n = 0u64
+    for line in std.text.split(text, "\n") { if line != "" { n += 1 } }
+    n
+}
+
+test "SNOW-10 unfinished Snowflake surfaces are refused" {
+    provide { bloodql.db.Engines, std.sys.Fs = std.sys.SystemFs, std.os.Libc, std.sys.Clock = std.sys.Clock.Live } {
+        let dir = std.os.temp_dir("/tmp", "bloodql_snow_snow10")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let s = snow_open(dir)
+        let c = snow_connection(dir)
+
+        // A statement works first, so the server is up and the log has requests.
+        let warm = snow_exec(s, .Read, [bloodql.db.Statement.of("select 1")])
+        assert warm.status == .Ok && (bloodql.db.cell(warm.handle, 0, 0) ?? "") == "1"
+        bloodql.db.Engines.free(warm.handle)
+
+        let before = snow_requests(dir)
+        assert bloodql.powers.lacks(c, .Server) == .Some("Snowflake does not show its server here yet. Its own pages show that.")
+        assert bloodql.powers.lacks(c, .Shape) == .Some("Snowflake tables cannot be changed here yet. A Snowflake worksheet can do it.")
+        assert make_wrong(.Snowflake, Making { connection: "" }, bloodql.catalog.Contents {}) == "Snowflake tables cannot be created here yet. A Snowflake worksheet can do it."
+        let goes: Vec<bloodql.intake.Goes> = []
+        assert bloodql.intake.wrong(.Snowflake, bloodql.intake.Look { how: bloodql.intake.How { path: "" } }, bloodql.intake.Table { name: "ORDERS" }, goes, true) == "Snowflake tables cannot take rows here yet. A Snowflake worksheet can load them."
+        assert bloodql.explain.wrong(.Snowflake) == "Snowflake writes its query plans as text lines, which BloodQL cannot show as steps yet."
+        let closed_state = State {
+            folder: ""
+            screen: .Data
+            table: .Some(0)
+            current: .Some(c.clone())
+            has: bloodql.catalog.Contents { objects: [bloodql.catalog.Object { schema: "PUBLIC", name: "ORDERS", form: .Table }] }
+        }
+        assert closed(closed_state) == .Some("Snowflake can be read here for now. Changing rows and tables comes in the next part.")
+        assert snow_requests(dir) == before
+
+        // Reading rows with a filter that bloodql.where builds for Snowflake works.
+        let columns = [bloodql.where.Column { name: "TOTAL", kind: "FLOAT" }]
+        let groups: Vec<Vec<bloodql.where.Cond>> = [[bloodql.where.Cond { column: "TOTAL", op: .More, value: "20" }]]
+        let cond = bloodql.where.sql(.Snowflake, columns, groups) catch { e => e.why.clone() }
+        assert cond == "\"TOTAL\" > 20"
+        let filtered = snow_exec(s, .Read, [bloodql.db.Statement.of("select ID from ORDERS where $cond order by ID")])
+        assert filtered.status == .Ok && filtered.rows == 3
+        let ids = ""
+        for r in 0..filtered.rows { ids = "$ids${if r > 0 { "," } else { "" }}${bloodql.db.cell(filtered.handle, r, 0) ?? ""}" }
+        bloodql.db.Engines.free(filtered.handle)
+        assert ids == "3,4,5"
+
+        // The diagram query reads the tables and their columns.
+        let picture = snow_exec(s, .Read, [bloodql.diagram.statement(.Snowflake)])
+        assert picture.status == .Ok && picture.rows == 10
+        let drawn = bloodql.diagram.read(picture.handle, picture.rows)
+        bloodql.db.Engines.free(picture.handle)
+        assert drawn.nodes.len() == 4
+        let kinds = ""
+        for n in drawn.nodes { if n.name == "ORDERS" { for f in n.fields { kinds = "$kinds|${f.name} ${f.kind}" } } }
+        assert kinds == "|ID NUMBER(38,0)|CUSTOMER TEXT(16777216)|TOTAL FLOAT"
+
+        // Copying rows out uses the same run_to path as an export.
+        let file = "$dir/orders.csv"
+        assert bloodql.db.run_to(s, 2, bloodql.db.Statement.of("select ID, CUSTOMER from ORDERS where $cond order by ID"), file, bloodql.db.Look { form: .Csv, kind: .Snowflake, name: "ORDERS" })
+        let done = bloodql.db.wait_for(s, 2, 15_000)
+        assert done.status == .Ok && done.affected == 3
+        bloodql.db.Engines.free(done.handle)
+        let copied = std.sys.Fs.read_text(file) catch { _ => "" }
+        assert std.text.contains(copied, "3,CY") && std.text.contains(copied, "4,DI") && std.text.contains(copied, "5,ED")
+
+        bloodql.db.Engines.close(s)
+    }
+}

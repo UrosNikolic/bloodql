@@ -6,12 +6,13 @@
 
 ```
 bloodql shop.db
+bloodql shop.duckdb
 bloodql report.sql
 bloodql shop.dbml
 bloodql postgres://ana@db.example.com/shop
 ```
 
-Or right-click a SQLite, SQL or DBML file and open it with BloodQL.
+Or right-click a SQLite, DuckDB, SQL or DBML file and open it with BloodQL.
 
 ## Print a saved query
 

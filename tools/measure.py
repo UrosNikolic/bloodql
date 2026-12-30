@@ -10220,6 +10220,9 @@ def past_of_a_table(display, mouse, system, env):
             h.press("See its history")
             came = h.until(lambda: all(v in [n["name"] for n in h.tree()] for v in ("111", "222", "333")))
             confirm("MARIA-17", "See its history shows every version of the rows by itself", came and run.alive(), h.words()[-600:])
+            h.press("Data")
+            stays = h.until(lambda: any(n["name"].startswith("Filter") for n in h.tree()) and "Keys and rules" not in h.words(), 3)
+            confirm("MARIA-17", "What was open before stays as it was", stays, h.words()[-600:])
     finally:
         h.end()
         h.close()

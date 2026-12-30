@@ -170,26 +170,50 @@ def broken_files(place):
 
 
 def password_on_the_way(place):
+    """MySQL 8.4, and MariaDB both with the same way to sign in and with PAM, which wants the password itself."""
+    wrong = []
+    for name, port, how in (("my84", 56484, "with caching_sha2_password by"), ("ma131", 56331, "via caching_sha2_password using password"), ("ma131", 56331, "via pam")):
+        wrong += password_to(place, name, port, how)
+    return wrong
+
+
+def password_to(place, server, port, how):
+    maria = server != "my84"
+
     def root(sql):
-        done = subprocess.run(["docker", "exec", "-i", lab.ours("my84"), "mysql", "-uroot", f"-p{lab.PASSWORD}"], input=sql, capture_output=True, text=True)
+        client = ["mariadb", "--skip-ssl"] if maria else ["mysql"]
+        done = subprocess.run(["docker", "exec", "-i", lab.ours(server), *client, "-uroot", f"-p{lab.PASSWORD}"], input=sql, capture_output=True, text=True)
         assert done.returncode == 0, done.stderr[-300:]
 
-    address = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", lab.ours("my84")], capture_output=True, text=True, check=True).stdout.strip()
+    def inside(line):
+        subprocess.run(["docker", "exec", lab.ours(server), "sh", "-c", line], capture_output=True, text=True)
+
+    address = subprocess.run(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", lab.ours(server)], capture_output=True, text=True, check=True).stdout.strip()
+    secret = "" if how == "via pam" else f"('{lab.PASSWORD}')" if maria else f" '{lab.PASSWORD}'"
+    if how == "via pam":
+        inside(f"useradd {USER}; echo {USER}:{lab.PASSWORD} | chpasswd")
     # A new user, since the server remembers who signed in before and then needs no password on the way.
-    root(f"drop user if exists {USER}; create user {USER} identified with caching_sha2_password by '{lab.PASSWORD}'; grant select on shop.* to {USER};")
+    root(f"drop user if exists {USER}; create user {USER} identified {how}{secret}; grant select on shop.* to {USER};")
+    kept = f"{place.home}/config/connections.toml"
+    with open(kept) as f:
+        before = f.read()
     try:
-        with open(f"{place.home}/config/connections.toml", "a") as f:
-            for name, host, port, lock in (("far", address, 3306, "off"), ("locked", address, 3306, "required"), ("near", "127.0.0.1", 56484, "off")):
-                f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "mysql"\nlabel = "local"\nchanges = "never"\nagents = "read"\nhost = "{host}"\nport = "{port}"\ndatabase = "shop"\nuser = "{USER}"\nencryption = "{lock}"\n')
+        with open(kept, "a") as f:
+            for name, host, at, lock in (("far", address, 3306, "off"), ("locked", address, 3306, "required"), ("near", "127.0.0.1", port, "off")):
+                f.write(f'[[connection]]\nid = "{name}"\nname = "{name}"\nengine = "mysql"\nlabel = "local"\nchanges = "never"\nagents = "read"\nhost = "{host}"\nport = "{at}"\ndatabase = "shop"\nuser = "{USER}"\nencryption = "{lock}"\n')
         wrong = []
         for name, want in (("far", False), ("locked", True), ("near", True)):
             root("flush privileges;")
             good, said = place.ask(name, "select 1 as one")
             if good != want or (not want and "was not sent" not in said):
-                wrong.append(f"{name} said {said[:160]}")
+                wrong.append(f"{server} {how} {name} said {said[:160]}")
         return wrong
     finally:
         root(f"drop user {USER};")
+        if how == "via pam":
+            inside(f"userdel {USER}")
+        with open(kept, "w") as f:
+            f.write(before)
 
 
 CHECKS = (
@@ -198,7 +222,7 @@ CHECKS = (
     ("AGENT-30", "a connection that changed while the person decided gets nothing", changed_meanwhile),
     ("AGENT-31", "an agent hears the columns of a file but no value, and nothing of hidden folders", files_told),
     ("IMPORT-21", "damaged Excel and Parquet files are refused and the app goes on", broken_files),
-    ("CONN-34", "a password for MySQL is not sent where others could read it", password_on_the_way),
+    ("CONN-34", "a password for MySQL or MariaDB is not sent where others could read it", password_on_the_way),
 )
 
 

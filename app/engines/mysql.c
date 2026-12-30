@@ -239,15 +239,18 @@ static bool nobody_between(const Session *s) {
     return here;
 }
 
+// Refuses to send a password over a line that others can read. The code is what the button to turn encryption on goes by.
+static bool in_the_open(Result *r) {
+    refuse(r, "This user's password would travel in a way that others on the network can read, so it was not sent. Turn encryption on for this connection.");
+    free(r->code);
+    r->code = copy_text("tls");
+    return false;
+}
+
 // Sends the password locked with the server's public key, for a connection that is not encrypted. Anybody on the way could
 // send a key of their own and read it, so that is only done where nobody can be.
 static bool send_locked(Conn *c, Session *s, const char *password, const uint8_t *salt, uint8_t ask, Result *r) {
-    if (!nobody_between(s)) {
-        refuse(r, "This user's password would travel in a way that others on the network can read, so it was not sent. Turn encryption on for this connection.");
-        free(r->code);
-        r->code = copy_text("tls");
-        return false;
-    }
+    if (!nobody_between(s)) return in_the_open(r);
     if (!transmit(c, &ask, 1) || !receive(c)) return hung_up(c, r);
     if (kind(c) != 1) return refuse(r, "The server did not send its key, so the password was not sent. Turn encryption on.");
     size_t n = strlen(password) + 1;
@@ -390,12 +393,12 @@ static bool sign_in(Conn *c, Session *s, Result *r) {
                 if (!maria_parsec(password, challenge, q.p, (size_t)(q.end - q.p), reply)) { refuse(r, "The server asked for the password in a way BloodQL does not know."); break; }
                 transmit(c, reply, 96);
             } else if (strcmp(plugin, "dialog") == 0) {
-                if (!(c->wire.ssl || nobody_between(s))) { refuse(r, "This user signs in with a plain password, so encryption has to be on."); break; }
+                if (!(c->wire.ssl || nobody_between(s))) { in_the_open(r); break; }
                 if (!talk(c, password, r)) break;
             } else {
                 char text[200];
-                snprintf(text, sizeof text, strcmp(plugin, "mysql_clear_password") == 0 ? "This user signs in with a plain password, so encryption has to be on."
-                                                                                       : "This user signs in with %s, which BloodQL does not know.", plugin);
+                if (strcmp(plugin, "mysql_clear_password") == 0) { in_the_open(r); break; }
+                snprintf(text, sizeof text, "This user signs in with %s, which BloodQL does not know.", plugin);
                 refuse(r, text);
                 break;
             }

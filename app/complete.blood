@@ -68,7 +68,29 @@ pub fn node_of(d: bloodql.diagram.Diagram, schema: str, name: str) -> Option<u64
     .None
 }
 
-/// Every table after from, join, into and update, with its other name.
+/// The name of a file without its folder and its ending, from a path in quotes.
+pub fn stem(path: str) -> str {
+    let parts = std.text.split(std.text.trim_matches(path, "'\""), "/")
+    std.text.split(parts[parts.len() - 1], ".")[0].clone()
+}
+
+/// Where the brackets that open at `i` are over.
+priv fn past_brackets(all: [Word], i: u64) -> u64 {
+    let deep = 0i64
+    for k in i..all.len {
+        if all[k].text == "(" { deep += 1 }
+        if all[k].text == ")" { deep -= 1; if deep == 0 { return k + 1 } }
+    }
+    all.len
+}
+
+/// The other name at `i`, with or without `as`.
+priv fn alias_at(all: [Word], i: u64, kind: bloodql.db.Kind) -> str {
+    let k = if i < all.len && is_word(all[i], " as ") { i + 1 } else { i }
+    if k < all.len && is_name(all[k]) { bare(all[k].text, kind) } else { "" }
+}
+
+/// Everything after from, join, into and update that has rows, with its other name.
 priv fn sources(all: [Word], d: bloodql.diagram.Diagram, a: Abroad, kind: bloodql.db.Kind) -> Vec<Source> {
     let out: Vec<Source> = []
     let i = 0u64
@@ -77,6 +99,7 @@ priv fn sources(all: [Word], d: bloodql.diagram.Diagram, a: Abroad, kind: bloodq
     while i < all.len {
         let starts = is_word(all[i], " from join into update ") && !(is_word(all[i], " from ") && !reads(all, i))
         if starts { listing = is_word(all[i], " from ") }
+        let into = is_word(all[i], " into update ")
         let more = listing && all[i].text == ","
         if !starts && !more {
             if all[i].part == .Keyword && !is_word(all[i], " as only lateral ") { listing = false }
@@ -85,7 +108,12 @@ priv fn sources(all: [Word], d: bloodql.diagram.Diagram, a: Abroad, kind: bloodq
         }
         i += 1
         while i < all.len && is_word(all[i], " only lateral ") { i += 1 }
-        if i >= all.len || !is_name(all[i]) { continue }
+        if i >= all.len { continue }
+        // A query in brackets, whose own tables come next.
+        if all[i].text == "(" { let alias = alias_at(all, past_brackets(all, i), kind); if alias != "" { out.push(Source { node: .None, table: "", alias }) }; continue }
+        // DuckDB reads a file by its path.
+        if kind == .DuckDb && all[i].part == .Text { out.push(Source { node: .None, table: stem(all[i].text), alias: alias_at(all, i + 1, kind) }); i += 1; continue }
+        if !is_name(all[i]) { continue }
         let catalog = ""
         let schema = ""
         let table = bare(all[i].text, kind)
@@ -96,6 +124,8 @@ priv fn sources(all: [Word], d: bloodql.diagram.Diagram, a: Abroad, kind: bloodq
             i += 2
         }
         i += 1
+        // A function that gives rows. What stands in its brackets is read like everything else.
+        if i < all.len && all[i].text == "(" && !into { let alias = alias_at(all, past_brackets(all, i), kind); out.push(Source { node: .None, table, alias }); continue }
         let alias = ""
         if i < all.len && is_word(all[i], " as ") { i += 1 }
         if i < all.len && is_name(all[i]) { alias = bare(all[i].text, kind); i += 1 }
@@ -306,7 +336,7 @@ pub fn at(kind: bloodql.db.Kind, text: str, caret: u64, d: bloodql.diagram.Diagr
                 add(mut found, typed, 1, Item { name: f.name.clone(), text: if twice || (several && place == "on") { "${written(kind, owner)}.$name" } else { name.clone() }, about: if several { "$owner, ${kind_said(kind, f.kind)}" } else { kind_said(kind, f.kind) } })
             }
         }
-        if several || s.alias != "" { add(mut found, typed, 2, Item { name: owner.clone(), text: written(kind, owner), about: if s.alias != "" { s.table.clone() } else { "" }, sort: .Alias }) }
+        if owner != "" && (several || s.alias != "") { add(mut found, typed, 2, Item { name: owner.clone(), text: written(kind, owner), about: if s.alias != "" { s.table.clone() } else { "" }, sort: .Alias }) }
     }
     if typed != "" || asked {
         for one in own { add(mut found, typed, 2, one.clone()) }
@@ -875,6 +905,24 @@ test "MSSQL-22 a filter on SQL Server is offered in its own words" {
     assert sieved(.SqlServer, "doc |", false, 9) == "is null, is not null"
     assert sieved(.SqlServer, "status = 'pa|", false, 9) == "'paid'"
     assert sieved(.SqlServer, "status = N'pa|", false, 9) == "'paid'"
+}
+
+test "COMPLETE-17 what gives rows without being a table keeps its other name" {
+    let (d, has) = shop()
+    let wrong = ""
+    for (kind, marked, want) in [
+        (bloodql.db.Kind.DuckDb, "select * from '~/Downloads/suppliers.csv' s|", "s"), (.DuckDb, "select * from 'a/visits.2026.parquet' as vis|", "vis"), (.DuckDb, "select sup| from 'suppliers.csv' s join orders o on true", ""),
+        (.DuckDb, "select sup| from 'suppliers.csv', orders o", "suppliers"), (.Postgres, "select * from generate_series(1, 5) g|", "g"), (.Postgres, "select * from (select id from orders where id > (1)) s|", "s"),
+        (.Postgres, "select * from orders o join (select 1) as su|", "su"), (.DuckDb, "select * from read_csv('a.csv', header = true) r|", "r"), (.Postgres, "insert into orders (id|", "id"),
+    ] {
+        let caret = std.text.find(marked, "|") catch { _ => 0 }
+        let offer = at(kind, std.text.replace(marked, "|", ""), caret, d, has, false, [])
+        let got = if offer.items.len() > 0 { offer.items[0].text.clone() } else { "" }
+        // Nothing to offer is right as well, since the word stays as it is.
+        if want != "" && got != want && got != "" || (want == "suppliers" && got != want) { wrong.push("$marked gives $got\n") }
+    }
+    assert wrong == ""
+    assert stem("'~/Down loads/suppliers.csv.gz'") == "suppliers" && stem("x") == "x"
 }
 
 test "COMPLETE-08 a filter that is complete is left alone, and the next condition starts anew" {

@@ -76,12 +76,20 @@ def left(home):
     return sorted(os.path.relpath(os.path.join(d, f), home) for d, _, files in os.walk(home) for f in files if not f.endswith(".lock"))
 
 
+failed = 0
+
+
+def confirm(name, title, good, saw):
+    global failed
+    failed += 0 if good else 1
+    print(f"{name} {'pass' if good else 'FAIL'} {title}{'' if good else ': ' + str(saw)[:900]}", flush=True)
+
+
 def main():
     duck.fetch()
     version, name, _, _ = duck.wanted()
     wanted = [f"engines/duckdb-{version}/{duck.NAME}"]
     server = Server()
-    confirm = measure.confirm
     with tempfile.TemporaryDirectory(prefix="bloodql-") as folder:
         home = lambda n: os.path.join(folder, n)
         server.answer = sent_on("/moved")
@@ -122,7 +130,7 @@ def main():
             three = list(pool.map(lambda _: get(server.place, home("three")), range(3)))
         confirm("DUCK-20", "Three at once fetch it once", all(code == 0 for code, _ in three) and len(server.asked) == before + 1 and left(home("three")) == wanted, (three, len(server.asked) - before))
     server.shutdown()
-    return 1 if any(one["state"] == "FAIL" for one in measure.noted()) else 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ import sys
 import tempfile
 import time
 
+import duck
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CERTIFICATES = os.path.join(ROOT, "build", "lab", "certificates")
 # The image that has tc in it.
@@ -653,6 +655,7 @@ def main(arguments):
     if command == "up":
         [container(name) for name in rest]
         make_certificates()
+        duck.fetch()
         every(up, rest or [name for name in SERVERS if not is_sqlserver(name)])
     elif command == "down":
         [container(name) for name in rest]

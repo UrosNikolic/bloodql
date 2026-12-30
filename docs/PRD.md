@@ -2,7 +2,7 @@
 
 ## What this is
 
-BloodQL is a desktop database client for PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, ClickHouse, Cloudflare D1, Convex and Trino, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
+BloodQL is a desktop database client for PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, DuckDB, ClickHouse, Cloudflare D1, Convex and Trino, written in Blood. It opens in one bounce, stays small in memory, and covers the whole job. You connect, look at rows, change them, change the tables, draw the schema, write and schedule queries, and turn them into dashboards and reports. A coding agent can do the same work through MCP, with you approving what matters.
 
 BloodQL is open source under the MIT licence.
 
@@ -82,7 +82,7 @@ These are targets, not measurements. Nothing has been built yet. In Anomaly's ow
 
 | ID | Requirement | Done when |
 | --- | --- | --- |
-| C1 | Connect to PostgreSQL 9.4 and later, MySQL 8.0 and later, MariaDB 10.6 and later, SQL Server 2019 and later, SQLite 3 files, ClickHouse 24.8 and later, Cloudflare D1, Convex in its cloud or on a server of your own, and Trino 484. | The regression run passes against every supported major version. |
+| C1 | Connect to PostgreSQL 9.4 and later, MySQL 8.0 and later, MariaDB 10.6 and later, SQL Server 2019 and later, SQLite 3 files, DuckDB files from 1.1 on, ClickHouse 24.8 and later, Cloudflare D1, Convex in its cloud or on a server of your own, and Trino 484. | The regression run passes against every supported major version. |
 | C1a | Connect to Cloudflare D1 with an account, a database and an API token. | The CF scenarios pass, and `tools/d1.py` finds no difference between the pretend server and the real one. |
 | C1b | Connect to SQL Server 2019 and later with a login, a Windows account, a Kerberos ticket or a Microsoft Entra token. | The MSSQL scenarios pass on 2019, 2022 and 2025, and on one that only takes strict encryption. |
 | C2 | Paste a link or a file path. The app reads engine, host, port, database, user and options from it. | `postgres://`, `mysql://`, `mariadb://`, `clickhouse://`, `sqlite:` and plain paths all work, and a bad link says which part is wrong. |
@@ -449,7 +449,7 @@ One search opens tables, columns, queries, snippets, boards, connections, settin
 | I3 | Export a table, a selection or a result as CSV, TSV, JSON, JSON lines, Parquet, Excel, Markdown or SQL. | 10 million rows export without memory growing. |
 | I4 | Copy a table between connections, including between engines, with a type mapping you can change. | PostgreSQL to ClickHouse and SQLite to PostgreSQL are both tested. |
 | I4a | Copy several tables or a whole database to another connection, in the order in which they refer to each other. | Rows, keys, indexes and links are all there afterwards, and the counts agree. |
-| I5 | Back up and restore with `pg_dump` and `pg_restore`, `mysqldump`, `mariadb-dump`, SQLite's own backup, and ClickHouse `BACKUP`. A restore makes a new database unless told otherwise. | The app checks that tool and server versions match. Stopping leaves no half file and no half database. |
+| I5 | Back up and restore with `pg_dump` and `pg_restore`, `mysqldump`, `mariadb-dump`, SQLite's own backup, an exact copy of a DuckDB file, and ClickHouse `BACKUP`. A restore makes a new database unless told otherwise. | The app checks that tool and server versions match. Stopping leaves no half file and no half database. |
 | I6 | Long jobs show progress, can be cancelled, and keep running when you switch tabs. | A notification says when they finish. |
 | I7 | An import can update the rows whose key is already there, or leave them alone. | The review says beforehand how many are new and how many change. |
 
@@ -522,6 +522,7 @@ A project folder can live in a git repository, which is how a team shares querie
 | PostgreSQL | Blood's `pkg/pg`, extended | Already has the protocol, SCRAM, COPY and notifications |
 | MySQL and MariaDB | Our own client for their protocol | Blood's `sql` package knows the MySQL dialect but has no way to connect |
 | SQLite | The official SQLite library | Blood's own version cannot do recursive queries, right joins or some writes, and user files must be safe |
+| DuckDB | DuckDB's own library, fetched with one press the first time somebody opens such a file | It is 28 MB to fetch and 97 MB on the disk, which nobody should carry who never opens such a file |
 | ClickHouse | Our own client over HTTP, with its binary format and compression | No Blood client exists |
 | SSH | The system OpenSSH | No Blood package exists, and this respects existing setups |
 | Encryption | An audited TLS library, called from Blood | Blood's own has no audit, no TLS 1.2 and no client certificates |
@@ -593,7 +594,7 @@ When you say **run the regression test**, an agent starts the databases, runs ev
 
 ### Scenarios for every engine
 
-Each of these runs on every supported version of PostgreSQL, MySQL, MariaDB, SQL Server, SQLite and ClickHouse, on Cloudflare D1, on Convex and on Trino, where it applies.
+Each of these runs on every supported version of PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, DuckDB and ClickHouse, on Cloudflare D1, on Convex and on Trino, where it applies.
 
 | ID | Scenario | Expected |
 | --- | --- | --- |
@@ -696,6 +697,42 @@ MariaDB began as MySQL and has gone its own way since. The scenarios of MySQL ru
 | SL-04 | Rebuild a table that has indexes, triggers, views and foreign keys | All are back, and the integrity check passes |
 | SL-05 | The computer loses power during a save | The file opens, with all of the save or none of it |
 | SL-06 | A 50 GB file | Opens as fast as a small one |
+
+### DuckDB
+
+DuckDB lets in one program that writes or many that read, changes little about a table by itself, and its SQL can reach every file of the computer. These scenarios are about that. `tests/scenarios` has the steps.
+
+| ID | Scenario |
+| --- | --- |
+| DUCK-01 | A DuckDB file is read, changed all or nothing, and mistakes say where they are |
+| DUCK-02 | A file is only held while somebody here works on it, and two tabs share it |
+| DUCK-03 | Schemas with several parts and types with their own names are written right |
+| DUCK-04 | Everything in a DuckDB file is listed, and says what it is |
+| DUCK-05 | A rule leaves the script of a table, wherever it stands |
+| DUCK-06 | A table takes every change, also with an index, a trigger or a rule in the way |
+| DUCK-07 | Rows are edited, added and deleted in the window, also without a key |
+| DUCK-08 | Every type is edited in the window and finds its row again without a key |
+| DUCK-09 | A table without a key is paged through, and its rows are found by all they hold |
+| DUCK-10 | What BloodQL offers for DuckDB is really there, and what it writes is understood |
+| DUCK-11 | A file goes into a table whole or not at all, and every row that does not fit is named |
+| DUCK-12 | A file of statements runs as one change, or leaves out what fails |
+| DUCK-13 | A table goes into every other database and comes back as it was |
+| DUCK-14 | A script means the same in another schema |
+| DUCK-15 | Tables that point at each other are written again in an order DuckDB takes |
+| DUCK-16 | One schema is made to match another one and keeps its rows |
+| DUCK-17 | Every computer gets the engine that is made for it |
+| DUCK-18 | An agent sees every list of a file, and nothing outside of it |
+| DUCK-19 | One command brings the engine |
+| DUCK-20 | An engine that does not arrive whole is never kept |
+| DUCK-21 | The Server page knows sizes, columns, settings and what to do |
+| DUCK-22 | A backup is an exact copy, and one that comes back leaves the old file beside it |
+| DUCK-23 | A plan says its steps in words, and only advises what helps there |
+| DUCK-24 | Every kind of plan reads well, and an index is tried and taken back |
+| DUCK-25 | Hidden columns cannot be reached with what only DuckDB can say |
+| DUCK-26 | Hidden fields inside structs, maps, lists and unions stay hidden |
+| DUCK-27 | The form tests a DuckDB file, and brings the engine |
+| DUCK-28 | What DuckDB refuses is said in words a person can use |
+| DUCK-29 | Triggers made in the form run on DuckDB |
 
 ### ClickHouse
 
@@ -802,7 +839,7 @@ Step 1 comes first because it answers the largest question, which is whether Blo
 | Motion | Smooth transitions with a setting to turn them off, decided 23 December 2026 |
 | Agents | Everything can be configured and done by an agent, decided 23 December 2026 |
 | Polish | Every piece gets ten rounds of polish, and every check that was run is written down as a scenario, decided 23 December 2026 |
-| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. Cloudflare D1 and SQL Server came with contributions. Convex was asked for on GitHub, decided 27 December 2026, and so was Trino, decided 29 December 2026, and MariaDB, decided 30 December 2026. Teradata stays out, since only what can be tried for real and supported completely comes in, decided 28 December 2026 |
+| Engines in 1.0 | PostgreSQL, MySQL, SQLite and ClickHouse, decided 23 December 2026. Cloudflare D1 and SQL Server came with contributions. Convex was asked for on GitHub, decided 27 December 2026, and so was Trino, decided 29 December 2026, and MariaDB and DuckDB, decided 30 December 2026. Teradata stays out, since only what can be tried for real and supported completely comes in, decided 28 December 2026 |
 | Is the name safe to use | Open. Suggested to ask Anomaly before the first public release, since it plays on their language's name |
 | Do we require Apple Silicon | Open. Suggested yes, until Blood supports more |
 | Do schedules need a server from the start | Open. Suggested no, since the command line tool covers it |

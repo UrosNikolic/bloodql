@@ -55,6 +55,14 @@ BloodQL is tested with MariaDB 10.6, 10.11, 11.4, 11.8 and 13.1. Backups need `m
 
 The [MariaDB page of the help](help/12-mariadb.md) shows the rest, from the rows of last week to fixing a slow query.
 
+## DuckDB
+
+Paste the path of the file, or run `bloodql shop.duckdb`. To type it in, choose Add a database, then Set up by hand, then DuckDB.
+
+The first time, press Get the engine. It is DuckDB's own library, 28 MB, straight from DuckDB's release page, and BloodQL checks that it is the very one it was tested with. It stays on this computer and nothing else has to be installed. `bloodql get duckdb` does the same without the window.
+
+The [DuckDB page of the help](help/12-duckdb.md) shows the rest, from editing lists to asking a CSV file.
+
 ## Convex
 
 Open your project in the Convex dashboard, go to the settings of the deployment, and copy two things. The Cloud URL, such as `https://happy-otter-123.eu-west-1.convex.cloud`, and a deploy key.

@@ -124,7 +124,7 @@ stdenv.mkDerivation {
   ];
 
   meta = {
-    description = "Desktop client for PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, ClickHouse, Convex and Trino";
+    description = "Desktop client for PostgreSQL, MySQL, MariaDB, SQL Server, SQLite, DuckDB, ClickHouse, Convex and Trino";
     homepage = "https://bloodql.com";
     downloadPage = "https://github.com/UrosNikolic/bloodql";
     license = with lib.licenses; [

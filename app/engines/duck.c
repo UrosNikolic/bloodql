@@ -1,5 +1,6 @@
 // DuckDB files. See `duck_file.c` for who has a file open, and `duck_values.c` for how its values are read.
 #include "duck.h"
+#include "load.h"
 #include "reading.h"
 
 #include <stdio.h>
@@ -289,7 +290,7 @@ static bool rows(Duck *d, Request *q, const char *sql, DuckResult *result, const
     return ok;
 }
 
-static bool one(Session *s, Request *q, const Statement *st, Result *r) {
+bool duck_one(Session *s, Request *q, const Statement *st, Result *r) {
     Duck *d = s->conn;
     bool read = (q->flags & BQL_READ_ONLY) != 0;
     void *extracted = NULL, *statement = NULL;
@@ -360,7 +361,7 @@ static void duck_run(Session *s, Request *q, Result *r) {
         // A statement that fails undoes itself here, when nothing came before it.
         bool begun = hand && !s->open && !controls(st->sql, 'd') && quiet(d, "BEGIN TRANSACTION", NULL);
         if (begun) s->open = true;
-        ok = !s->cancelled && one(s, q, st, r);
+        ok = !s->cancelled && duck_one(s, q, st, r);
         if (ok && st->expected >= 0 && r->affected != (uint64_t)st->expected) {
             char text[200];
             snprintf(text, sizeof text, "This would have changed %llu %s instead of %lld, so nothing was changed. The row may have been changed or deleted by someone else.",
@@ -387,4 +388,4 @@ static void duck_run(Session *s, Request *q, Result *r) {
     duck_done(d);
 }
 
-const Engine duck_engine = { duck_open, duck_run, duck_close, duck_cancel, duck_cancel, .speaks = 'd', .title = "DuckDB", .tries = true };
+const Engine duck_engine = { duck_open, duck_run, duck_close, duck_cancel, duck_cancel, .loader = &duck_loader, .speaks = 'd', .title = "DuckDB", .tries = true };

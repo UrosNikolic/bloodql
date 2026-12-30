@@ -1,0 +1,153 @@
+/// Files that go into a table of DuckDB. A failing statement there ends the whole transaction, so what does not fit is found before.
+namespace bloodql
+
+priv fn duck_place(name: str) -> (str, u64) needs { bloodql.db.Engines, std.sys.Clock, std.sys.Fs } {
+    bloodql.db.Engines.duck_home("build/lab/duckdb")
+    let path = "build/lab/duck-$name-${std.sys.Clock.wall().ns}.duckdb"
+    std.sys.Fs.write_atomic(path, "") catch { _ => () }
+    (path.clone(), bloodql.db.Engines.open(15, path, "", "", "", ""))
+}
+
+/// How many rows went in, what the answer is called, and the rows that did not fit.
+priv fn duck_took(session: u64) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let done = bloodql.db.wait_for(session, 1, 60000)
+    let out = if done.status == .Ok { "${done.affected} ${done.command}" } else { "failed ${done.failure.message}" }
+    for r in 0..done.rows { out.push(";"); for c in 0..done.columns.len() { out.push(" ${bloodql.db.cell(done.handle, r, c) ?? "NULL"}") } }
+    bloodql.db.Engines.free(done.handle)
+    out
+}
+
+priv fn duck_ask(session: u64, sql: str) -> str needs { bloodql.db.Engines, std.sys.Clock } {
+    let all: Vec<bloodql.db.Statement> = []
+    for one in bloodql.editor.statements(sql, .DuckDb) { all.push(bloodql.db.Statement.of(sql[one.from..one.to].clone())) }
+    let reads = std.text.starts_with(sql, "select") || std.text.starts_with(sql, "from")
+    assert bloodql.db.run(session, 1, if reads { .Read } else { .Whole }, 100, all)
+    duck_took(session)
+}
+
+priv fn duck_columns(all: [(str, str, str)]) -> (Vec<bloodql.intake.Found>, Vec<bloodql.intake.Goes>) {
+    let found: Vec<bloodql.intake.Found> = []
+    let goes: Vec<bloodql.intake.Goes> = []
+    for i in 0..all.len() {
+        found.push(bloodql.intake.Found { name: all[i].0.clone(), word: all[i].1.clone() })
+        goes.push(bloodql.intake.Goes { from: i, name: all[i].0.clone(), kind: all[i].2.clone() })
+    }
+    (found, goes)
+}
+
+@tag("lab")
+test "DUCK-11 a file goes into a table of DuckDB whole or not at all, and every row that does not fit is named" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_place("load")
+        let dir = std.os.temp_dir("/tmp", "bloodql_duck")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let wrong = ""
+        let same = bloodql.intake.Same {}
+        let how = bloodql.intake.How { path: "$dir/a.csv", form: 0, apart: 44 }
+        // A new table with every kind of value.
+        let rows = "id,name,price,at,seen,data,raw,s\n"
+        for i in 0..150_000 { rows.push("$i,\"it's ${if i % 7 == 0 { "é \"\"$i\"\"\nnew line" } else { "row $i" }}\",${i % 900}.25,2026-03-01 10:00:${if i % 60 < 10 { "0" } else { "" }}${i % 60}.123456,2026-03-01 10:00:00+02:00,\"[$i, null]\",\\x00ff,\"{\"\"a\"\": $i, \"\"b\"\": \"\"x\"\"}\"\n") }
+        std.sys.Fs.write_atomic("$dir/a.csv", rows)?
+        let (found, goes) = duck_columns([("id", "whole", "bigint"), ("name", "text", "varchar"), ("price", "exact 5 2", "decimal(18, 2)"), ("at", "stamp", "timestamp"), ("seen", "moment", "timestamptz"), ("data", "text", "integer[]"), ("raw", "text", "blob"), ("s", "text", "struct(a integer, b varchar)")])
+        let l = bloodql.intake.Look { how: how.clone(), columns: move found }
+        let t = bloodql.intake.Table { schema: "main", name: "Big One" }
+        let begun = std.sys.Clock.now()
+        assert bloodql.intake.start(s, 1, .DuckDb, l, t, goes, .Some(0), true, false, same)
+        let got = duck_took(s)
+        let took = (std.sys.Clock.now() - begun) / 1_000_000
+        if got != "150000 IMPORT" { wrong.push("new $got\n") }
+        got = duck_ask(s, "select count(*), sum(price), max(\"at\"), epoch(min(seen)), sum(data[1]), count_if(data[2] is null), min(octet_length(raw)), max(s.a), count_if(name like 'it''s é \"%\"' || chr(10) || 'new line'), (select count(*) from duckdb_tables() where table_name like 'bloodql%') from \"Big One\"")
+        if got != "1 ; 150000 67372500.00 2026-03-01 10:00:59.123456 1772352000.0 11249925000 150000 2 149999 21429 0" { wrong.push("held $got\n") }
+        // A table with rules. Every row that breaks one is named with its line, and so is one that is no value at all.
+        got = duck_ask(s, "create schema \"a b\"; create table \"a b\".place (code varchar primary key); insert into \"a b\".place values ('x'), ('y'); create table \"a b\".\"T.1\" (id integer primary key, \"the place\" varchar references \"a b\".place(code), n integer check (n > 0), u varchar, v integer[], m map(varchar, integer), unique (u, n)); insert into \"a b\".\"T.1\" values (1, 'x', 5, 'one', [1], map {'a': 1})")
+        if !std.text.starts_with(got, "1 ") { wrong.push("made $got\n") }
+        std.sys.Fs.write_atomic("$dir/a.csv", "id,the place,n,u,v,m\n2,y,1,a,\"[1, 2]\",\"{\"\"k\"\": 3}\"\n1,x,2,b,,\n3,nowhere,3,c,,\n4,,0,d,,\n5,x,7,e,\"[1, \"\"z\"\"]\",\n6,x,7,f,\"[4, null]\",\"{\"\"k\"\": \"\"z\"\"}\"\n7,x,8,g,\"[1, NULL, 2]\",{k=5}\n2,x,9,h,,\n8,x,5,one,,\n9,x,5,i,,\n10,x,5,i,,\n11,x,5,,,\n12,x,5,,,\n99999999999,x,1,j,,\n13,x,1.5,k,,\n14,x,1,l,\"[1\",\n")?
+        let (seen, into) = duck_columns([("id", "whole", "integer"), ("the place", "text", "varchar"), ("n", "whole", "integer"), ("u", "text", "varchar"), ("v", "text", "integer[]"), ("m", "text", "map(varchar, integer)")])
+        into[0].needs = true
+        l.columns = seen.clone()
+        t = bloodql.intake.Table { schema: "a b", name: "T.1" }
+        assert bloodql.intake.start(s, 1, .DuckDb, l, t, into, .None, false, false, same)
+        got = duck_took(s)
+        let bad = "; 3 NULL NULL There is already a row with this id.; 4 NULL NULL There is no row for this the place in place.; 5 NULL NULL The table only takes rows with (n > 0).; 6 v [1, \"z\"] This is no value for integer[].; 7 m {\"k\": \"z\"} This is no value for map(varchar, integer).; 9 NULL NULL There is already a row with this id.; 10 NULL NULL There is already a row with this u and n.; 12 NULL NULL There is already a row with this u and n.; 15 id 99999999999 This number is too large for integer.; 16 n 1.5 This column only keeps whole numbers.; 17 v [1 This is no value for integer[]."
+        if got != "failed 11 rows do not fit, so nothing was imported.$bad" { wrong.push("rules $got\n") }
+        got = duck_ask(s, "select count(*) from \"a b\".\"T.1\"")
+        if got != "1 ; 1" { wrong.push("kept out $got\n") }
+        assert bloodql.intake.start(s, 1, .DuckDb, l, t, into, .None, false, true, same)
+        got = duck_took(s)
+        if got != "5 IMPORT$bad" { wrong.push("skipped $got\n") }
+        got = duck_ask(s, "select id, \"the place\", n, u, v, m from \"a b\".\"T.1\" order by id")
+        if got != "6 ; 1 x 5 one [1] {\"a\": 1}; 2 y 1 a [1, 2] {\"k\": 3}; 7 x 8 g [1, null, 2] {\"k\": 5}; 9 x 5 i NULL NULL; 11 x 5 NULL NULL NULL; 12 x 5 NULL NULL NULL" { wrong.push("after $got\n") }
+        // Rows that are there get the values of the file, the last one of a repeated key counts, and the others come in.
+        std.sys.Fs.write_atomic("$dir/a.csv", "id,the place,n,u,v,m\n2,x,3,first,,\n2,x,4,last,[9],\n20,y,5,new,,\n21,q,5,new,,\n")?
+        let change = bloodql.intake.Same { there: .Change, keys: ["id"] }
+        assert bloodql.intake.count(s, 1, .DuckDb, l, t, into, ["id"])
+        got = duck_took(s)
+        if !std.text.ends_with(got, "; 4 2 1") { wrong.push("count $got\n") }
+        assert bloodql.intake.start(s, 1, .DuckDb, l, t, into, .None, false, true, change)
+        got = duck_took(s)
+        if got != "3 IMPORT 1; 5 NULL NULL There is no row for this the place in place." { wrong.push("change $got\n") }
+        change.there = .Stay
+        std.sys.Fs.write_atomic("$dir/a.csv", "id,the place,n,u,v,m\n2,x,3,never,,\n30,y,5,more,,\n")?
+        assert bloodql.intake.start(s, 1, .DuckDb, l, t, into, .None, false, false, change)
+        got = duck_took(s)
+        if got != "2 IMPORT 1" { wrong.push("stay $got\n") }
+        got = duck_ask(s, "select id, n, u, v from \"a b\".\"T.1\" where id in (2, 20, 30) order by id")
+        if got != "3 ; 2 4 last [9]; 20 5 new NULL; 30 5 more NULL" { wrong.push("changed $got\n") }
+        // A key that DuckDB itself refuses at the end takes everything back, and the session goes on.
+        change.there = .Change
+        std.sys.Fs.write_atomic("$dir/a.csv", "id,the place,n,u,v,m\n40,x,5,more,,\n")?
+        assert bloodql.intake.start(s, 1, .DuckDb, l, t, into, .None, false, false, change)
+        got = duck_took(s)
+        if !std.text.starts_with(got, "failed ") { wrong.push("twice $got\n") }
+        got = duck_ask(s, "select count(*) from \"a b\".\"T.1\"")
+        if got != "1 ; 8" { wrong.push("goes on $got\n") }
+        // The same file again, with every row there already.
+        rows = "id,name\n"
+        for i in 0..150_000 { rows.push("$i,x\n") }
+        std.sys.Fs.write_atomic("$dir/a.csv", rows)?
+        let (few, short) = duck_columns([("id", "whole", "bigint"), ("name", "text", "varchar")])
+        l.columns = few.clone()
+        t = bloodql.intake.Table { schema: "main", name: "Big One" }
+        begun = std.sys.Clock.now()
+        assert bloodql.intake.start(s, 1, .DuckDb, l, t, short, .None, false, true, same)
+        got = duck_took(s)
+        let again = (std.sys.Clock.now() - begun) / 1_000_000
+        if !std.text.starts_with(got, "0 IMPORT; 2 NULL NULL There is already a row with this id.") { wrong.push("again ${got[0..std.num.min<u64>(got.len(), 300)]}\n") }
+        std.os.print("150,000 rows of 8 columns in $took ms, and 150,000 that are there already in $again ms\n")?
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}
+
+@tag("lab")
+test "DUCK-12 a file of statements runs in DuckDB as one change, or leaves out what fails" {
+    provide { bloodql.db.Engines, std.sys.Clock = std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.os.Libc } {
+        let (_, s) = duck_place("script")
+        let dir = std.os.temp_dir("/tmp", "bloodql_duck")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let wrong = ""
+        let how = bloodql.intake.How { path: "$dir/a.sql", form: 5 }
+        let good = "begin transaction;\ncreate schema shop;\ncreate table shop.t(id integer, s struct(a integer), w varchar default 'a;b'); -- one; two\ncreate macro twice(x) as x * 2;\ninsert into shop.t values (1, {'a': 1}, $$$$it's; fine$$$$), (twice(2), null, 'x');\npivot shop.t on w using count(*);\ncommit;\n"
+        std.sys.Fs.write_atomic("$dir/a.sql", good)?
+        assert bloodql.intake.run_script(s, 1, how, false)
+        let got = duck_took(s)
+        if got != "5 SCRIPT" { wrong.push("good $got\n") }
+        got = duck_ask(s, "select id, s, w from shop.t order by id")
+        if got != "2 ; 1 {\"a\": 1} it's; fine; 4 NULL x" { wrong.push("holds $got\n") }
+        std.sys.Fs.write_atomic("$dir/a.sql", "insert into shop.t(id) values (7);\ninsert into shop.nothing values (1);\ninsert into shop.t(id) values (8);\n")?
+        assert bloodql.intake.run_script(s, 1, how, false)
+        got = duck_took(s)
+        if !std.text.starts_with(got, "failed ") || !std.text.contains(got, "; 2 insert into shop.nothing values (1)") { wrong.push("bad $got\n") }
+        got = duck_ask(s, "select count(*) from shop.t")
+        if got != "1 ; 2" { wrong.push("taken back $got\n") }
+        assert bloodql.intake.run_script(s, 1, how, true)
+        got = duck_took(s)
+        if !std.text.starts_with(got, "2 SCRIPT; 2 insert into shop.nothing") { wrong.push("left out $got\n") }
+        got = duck_ask(s, "select count(*) from shop.t")
+        if got != "1 ; 4" { wrong.push("the rest $got\n") }
+        bloodql.db.Engines.close(s)
+        if wrong != "" { std.os.print("$wrong\n")? }
+        assert wrong == ""
+    }
+}

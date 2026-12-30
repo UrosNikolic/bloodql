@@ -105,7 +105,7 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             if (c->mode == M_LINE) { if (p == '\n') c->mode = M_PLAIN; continue; }
             if (c->mode == M_BLOCK) {
                 if (p == '*' && q == '/') { i++; if (!--c->deep) c->mode = M_PLAIN; }
-                else if (p == '/' && q == '*' && (c->engine == 'p' || c->engine == 't')) { i++; c->deep++; }
+                else if (p == '/' && q == '*' && (c->engine == 'p' || c->engine == 't' || c->engine == 'd')) { i++; c->deep++; }
                 continue;
             }
             if (c->mode == M_TAG) {
@@ -204,13 +204,13 @@ size_t script_take(Script *c, char *data, size_t n, bool last) {
             if (fresh) { c->solid = true; c->begin = i; c->first = c->line; }
             if (p != ';') c->ended = false;
             if (c->engine == 'p') { if (p == '(') c->parens++; else if (p == ')' && c->parens) c->parens--; }
-            if (p == '\'' || p == '"' || (p == '`' && c->engine != 'p' && c->engine != 'r')) {
+            if (p == '\'' || p == '"' || (p == '`' && c->engine != 'p' && c->engine != 'r' && c->engine != 'd')) {
                 c->mode = p;
-                c->slash = c->engine == 'm' || c->engine == 'c' ? p != '`' || c->engine == 'c' : c->engine == 'p' && p == '\'' && (before | 32) == 'e';
+                c->slash = c->engine == 'm' || c->engine == 'c' ? p != '`' || c->engine == 'c' : (c->engine == 'p' || c->engine == 'd') && p == '\'' && (before | 32) == 'e';
             } else if (p == '[' && c->engine == 't') {
                 c->mode = ']';
                 c->slash = false;
-            } else if (p == '$' && (c->engine == 'p' || c->engine == 'c' || c->engine == 'r')) {
+            } else if (p == '$' && (c->engine == 'p' || c->engine == 'c' || c->engine == 'r' || c->engine == 'd')) {
                 size_t e = i + 1;
                 while (e < left && e - i < sizeof c->tag - 2 && letter(from[e])) e++;
                 if (e < left && from[e] == '$' && !isdigit((unsigned char)q)) {
@@ -369,8 +369,9 @@ static bool one_statement(Script *c, char *sql, size_t n, uint64_t line) {
     if (u->q->bare && about_people(sql, n)) return true;
     if (u->engine == 'p' && is_word(sql, "set") && turns_off_unknown(u, sql)) return true;
     bool turns = is_word(sql, "begin") || is_word(sql, "commit") || is_word(sql, "start transaction") || (is_word(sql, "end") && n < 20);
-    if (u->engine == 's' && s->engine->lasting) { if (turns) return true; }
-    else if (!u->skip && (u->engine == 'p' || u->engine == 's' || u->engine == 't')) {
+    // A statement that fails in a transaction of DuckDB takes all others along, so none is kept open where some may fail.
+    if ((u->engine == 's' && s->engine->lasting) || (u->engine == 'd' && u->skip)) { if (turns) return true; }
+    else if (!u->skip && (u->engine == 'p' || u->engine == 's' || u->engine == 't' || u->engine == 'd')) {
         // It all stays one transaction, also where the file has its own. SQLite only listens to a PRAGMA outside of one.
         if (u->engine == 't') {
             if (!sqlserver_managed_sql(sql)) {
@@ -433,6 +434,7 @@ void script_run(Session *s, Request *q, Result *r) {
     src->script = &c;
     src->seen = &s->seen_bytes;
     s->seen_rows = s->seen_bytes = 0;
+    if (s->engine->loader->open && !s->engine->loader->open(s, r)) { source_free(src); return; }
     bool read = source_read(src);
     if (u.waits && r->status == BQL_OK && !s->cancelled) read = send_group(&u) && read;
     bool ok = read && r->status == BQL_OK && !s->cancelled;

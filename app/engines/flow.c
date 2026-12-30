@@ -79,6 +79,13 @@ int kind_in(const char *type, char engine) {
         // The digits of the seconds stand before it, as in `timestamp(6) with time zone`.
         if (begins(type, "timestamp") && strcasestr(type, "with time zone")) return KIND_MOMENT;
     }
+    if (engine == 'd') {
+        size_t n = strlen(type);
+        if ((n && type[n - 1] == ']') || begins(type, "struct(") || begins(type, "union(")) return KIND_NESTED;
+        if (begins(type, "hugeint") || begins(type, "uhugeint") || begins(type, "bignum")) return KIND_EXACT;
+        if (begins(type, "utinyint") || begins(type, "usmallint") || begins(type, "ubigint")) return KIND_WHOLE;
+        if (begins(type, "enum(")) return KIND_TEXT;
+    }
     if (engine == 'm' && begins(type, "vector")) return KIND_NESTED;
     if (engine != 't') return kind_of(type);
     if (begins(type, "money") || begins(type, "smallmoney")) return KIND_EXACT;
@@ -508,8 +515,8 @@ static bool is_json_null(const char *p, size_t n) {
 
 static void json_cell(Buf *o, const Cell *c, int kind, const char *type, char engine) {
     if (c->null) buf_say(o, "null");
-    // Trino hands lists out as JSON already, and a vector of MySQL looks like one.
-    else if (kind == KIND_NESTED && (engine == 'r' || engine == 'm') && is_json(c->data, c->len)) buf_add(o, c->data, c->len);
+    // Trino and DuckDB hand lists out as JSON already, and a vector of MySQL looks like one.
+    else if (kind == KIND_NESTED && (engine == 'r' || engine == 'm' || engine == 'd') && is_json(c->data, c->len)) buf_add(o, c->data, c->len);
     else if (kind == KIND_NESTED && c->len && json_list(o, c->data, c->len, type)) return;
     else if ((kind == KIND_WHOLE || kind == KIND_REAL || kind == KIND_EXACT) && plain_number(c->data, c->len)) buf_add(o, c->data, c->len);
     else if (kind == KIND_BOOL && is_truth(c)) buf_say(o, c->data[0] == 't' || c->data[0] == '1' ? "true" : "false");
@@ -726,6 +733,17 @@ static void trino_cell(Buf *o, const Cell *c, int kind, const char *type) {
     buf_say(o, after);
 }
 
+// DuckDB makes most values out of their text by itself, but reads a list or bytes in a way of its own.
+static bool duck_cell(Buf *o, const Cell *c, int kind, const char *type) {
+    if (c->null) return false;
+    if (kind == KIND_BYTES && c->len >= 2 && !memcmp(c->data, "\\x", 2)) { buf_say(o, "from_hex('"); buf_add(o, c->data + 2, c->len - 2); buf_say(o, "')"); return true; }
+    if (kind != KIND_NESTED) return false;
+    in_sql_quotes(o, c->data, c->len);
+    buf_say(o, "::json::");
+    buf_say(o, type);
+    return true;
+}
+
 static bool sql_begin(Flow *f, const Result *r) { (void)r; if (f->head) buf_say(&f->out, f->head); return true; }
 
 static bool sql_row(Flow *f, const Result *r) {
@@ -749,6 +767,7 @@ static bool sql_row(Flow *f, const Result *r) {
         if (i) buf_say(o, ", ");
         if (trino) { trino_cell(o, c, f->kinds[i], f->types[i]); continue; }
         if (r->documents && f->engine == 's' && document_sql(o, c)) continue;
+        if (f->engine == 'd' && duck_cell(o, c, f->kinds[i], f->types[i])) continue;
         sql_cell(o, c, f->kinds[i], f->engine);
     }
     buf_say(o, ")");

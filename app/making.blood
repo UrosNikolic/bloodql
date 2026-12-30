@@ -45,6 +45,7 @@ fn make_defaults(kind: bloodql.db.Kind) -> Vec<str> {
         .SqlServer => ["", NEXT, "current_timestamp", "sysutcdatetime()", "0", "1", "N''", "newid()"]
         // Trino takes no expression here, and many of its catalogs take no default at all.
         .Trino => ["", "0", "true", "false", "''"]
+        .DuckDb => ["", NEXT, "now()", "current_date", "0", "true", "false", "''", "uuid()", "[]"]
         _ => ["", NEXT, "now()", "current_date", "0", "true", "false", "''", "gen_random_uuid()", "'{}'"]
     }
 }
@@ -170,7 +171,13 @@ fn make_path(kind: bloodql.db.Kind, m: Making) -> str {
     if m.schema == "" { name } else { "${bloodql.catalog.space_in(kind, m.schema)}.$name" }
 }
 
-/// The statement for the table as it is described now.
+/// The sequence behind a column of DuckDB.
+priv fn counter(m: Making, c: NewColumn) -> str {
+    let name = bloodql.catalog.name_in(.DuckDb, "${std.text.trim(m.name)}_${std.text.trim(c.name)}_seq")
+    if m.schema == "" { name } else { "${bloodql.catalog.space_in(.DuckDb, m.schema)}.$name" }
+}
+
+/// The statement for the table as it is described now. DuckDB can need one more in front of it.
 fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
     if m.bare { return "create table ${if std.text.trim(m.name) == "" { "…" } else { make_path(kind, m) }}" }
     let all = if m.store == "hive" { parts_last(m, real_columns(m)) } else { real_columns(m) }
@@ -206,10 +213,17 @@ fn make_sql(kind: bloodql.db.Kind, m: Making) -> str {
         if (c.must || c.key && kind == .Sqlite) && !alone { out.push(" not null") } else if !c.key { out.push(bloodql.intake.may_lack(kind, c.kind)) }
         if counts && kind == .MySql { out.push(" auto_increment") }
         if start != "" && !counts { out.push(" default $start") }
+        if counts && kind == .DuckDb { out.push(" default nextval(${bloodql.edits.literal(kind, .Some(counter(m, c)))})") }
         if alone { out.push(" primary key") }
     }
     if keys.len() > 1 && kind != .ClickHouse && kind != .Trino { out.push(",\n    primary key (${std.text.join(keys, ", ")})") }
     out.push("\n)")
+    if kind == .DuckDb {
+        // It has no columns that count by themselves, so each one takes its numbers from a sequence.
+        let first = ""
+        for c in all { if std.text.trim(c.default) == NEXT { first.push("create sequence if not exists ${counter(m, c)};\n") } }
+        return "$first$out"
+    }
     if kind == .Trino && is_lake(m.store) { out.push(lake_options(m)) }
     if kind == .ClickHouse { out.push("\nengine = MergeTree\norder by ${if keys.len() == 1 { keys[0].clone() } else if keys.len() == 0 { "tuple()" } else { "(${std.text.join(keys, ", ")})" }}") }
     out
@@ -324,6 +338,14 @@ fn make_came(mut s: State, done: bloodql.db.Outcome) -> bool needs { bloodql.db.
     true
 }
 
+priv fn make_work(kind: bloodql.db.Kind, m: Making) -> Vec<bloodql.db.Statement> {
+    let sql = make_sql(kind, m)
+    if kind != .DuckDb { return [bloodql.db.Statement.of(sql)] }
+    let out: Vec<bloodql.db.Statement> = []
+    for one in bloodql.editor.statements(sql, kind) { out.push(bloodql.db.Statement.of(sql[one.from..one.to].clone())) }
+    out
+}
+
 priv fn make_go(mut s: State) needs { bloodql.db.Engines } {
     let .Some(old) = s.making else { return }
     if old.ticket != 0 || s.session == 0 { return }
@@ -332,7 +354,7 @@ priv fn make_go(mut s: State) needs { bloodql.db.Engines } {
     if m.problem == "" {
         s.tickets += 1
         m.ticket = s.tickets
-        if !bloodql.db.run(s.session, m.ticket, .Plain, 0, [bloodql.db.Statement.of(make_sql(kind_of(s), m))]) { m.ticket = 0; m.problem = "This could not be started. Try again." }
+        if !bloodql.db.run(s.session, m.ticket, if kind_of(s) == .DuckDb { .Whole } else { .Plain }, 0, make_work(kind_of(s), m)) { m.ticket = 0; m.problem = "This could not be started. Try again." }
     }
     s.making = .Some(move m)
 }

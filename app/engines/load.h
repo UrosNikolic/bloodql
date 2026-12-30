@@ -60,6 +60,8 @@ typedef struct Loader {
     void (*put)(Load *l, uint32_t at, int as, const char *p, size_t n);
     // Nothing can be taken back, so rows wait in a table of ours until all of them are good.
     bool waits;
+    // Before the first statement of a script, where a file has to be held open for all of them.
+    bool (*open)(Session *s, Result *r);
 } Loader;
 
 // How a value goes to `put`.
@@ -112,6 +114,10 @@ struct Load {
     // Which of the rows that were sent it may have been by the words of the server, or -1.
     int64_t guess;
     int64_t fault;
+    // The value that did not fit, for as long as `send` needs to be asked again, or null.
+    const char *fault_value;
+    // Counts how often the rows that are held were replaced by others.
+    uint64_t batch;
     bool fatal, made, refused;
     // A row was refused because its key is there already.
     bool clash;
@@ -125,7 +131,7 @@ struct Load {
     void *own;
 };
 
-extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader, sqlserver_loader, convex_loader;
+extern const Loader pg_loader, mysql_loader, sqlite_loader, clickhouse_loader, sqlserver_loader, convex_loader, duck_loader;
 bool sqlserver_statement(Session *s, Request *q, const Statement *st, Result *r);
 // Rows for the INSERT BULK before them, one value of such a row, and the form it takes.
 bool sqlserver_rows(Session *s, const void *data, size_t len, bool last, Result *r);

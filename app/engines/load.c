@@ -77,8 +77,8 @@ static void hex(Buf *o, const char *p, size_t n) {
 static void put(Load *l, uint32_t at, int as, const char *p, size_t n) {
     Buf *o = &l->rows;
     if (l->way->put) { l->way->put(l, at, as, p, n); return; }
-    if (l->engine == 's' || l->engine == 'r') {
-        // SQLite gets the values themselves, and Trino one column after the other, so they are only kept until then.
+    if (l->engine == 's' || l->engine == 'r' || l->engine == 'd') {
+        // SQLite and DuckDB get the values themselves, and Trino one column after the other, so they are only kept until then.
         uint8_t head[9] = { (uint8_t)as };
         uint64_t len = n;
         memcpy(head + 1, &len, 8);
@@ -378,7 +378,7 @@ static const char *fit(Load *l, uint32_t at, const Target *t, const Cell *c, cha
                 // Another order that fits only one way is meant that way.
                 if (t->order != ORDER_YEAR && read_when(p, n, ORDER_YEAR, &kind, day)) goto known;
                 if (far_day(p, n, &kind)) {
-                    if (l->engine != 'p' && l->engine != 's') return "This database cannot keep a date like this.";
+                    if (l->engine != 'p' && l->engine != 's' && l->engine != 'd') return "This database cannot keep a date like this.";
                     if (t->kind == KIND_DATE && kind != KIND_DATE) return "This has a time of day, and the column only keeps the date.";
                     put(l, at, AS_TEXT, p, n);
                     return NULL;
@@ -528,6 +528,7 @@ static bool flush(Load *l) {
         l->done = 0;
         l->fault = l->guess = -1;
         l->fatal = false;
+        l->fault_value = NULL;
         if (l->way->send(s, l, l->r)) {
             // It may have taken fewer than it was offered.
             l->in += l->many;
@@ -566,7 +567,7 @@ static bool flush(Load *l) {
         l->since += which - at;
         l->window = l->since < 16 ? 16 : l->since < l->way->rows ? l->since : l->way->rows;
         l->since = 0;
-        bad_row(l, l->lines[which], l->tells >= 0 ? text_of(l->keys.data + l->key_at[which], l->key_at[which + 1] - l->key_at[which]) : NULL, column, NULL, 0, r->error ? r->error : "The server did not take this row.");
+        bad_row(l, l->lines[which], l->tells >= 0 ? text_of(l->keys.data + l->key_at[which], l->key_at[which + 1] - l->key_at[which]) : NULL, column, l->fault_value, l->fault_value ? strlen(l->fault_value) : 0, r->error ? r->error : "The server did not take this row.");
         l->clash |= is_clash(r);
         result_forget(r);
         l->gone[which] = 1;
@@ -575,6 +576,7 @@ static bool flush(Load *l) {
         if (too_many(l)) break;
     }
     l->held = l->sent = 0;
+    l->batch++;
     l->rows.len = l->keys.len = 0;
     return !too_many(l);
 }
@@ -740,7 +742,8 @@ static void understand_type(Load *l, Target *t) {
     uint64_t a = open ? strtoull(open + 1, NULL, 10) : 0;
     const char *comma = open ? strchr(open, ',') : NULL;
     if (l->engine != 's') {
-        if (t->kind == KIND_TEXT && open) {
+        // DuckDB takes a length and then keeps any text.
+        if (t->kind == KIND_TEXT && open && l->engine != 'd') {
             if (!strncasecmp(type, "varchar", 7) || !strncasecmp(type, "char", 4) || !strncasecmp(type, "nvarchar", 8) || !strncasecmp(type, "nchar", 5)) t->length = a;
             if (!strncasecmp(type, "FixedString", 11)) { t->length = a; t->in_bytes = true; }
         }
@@ -753,6 +756,7 @@ static void understand_type(Load *l, Target *t) {
                 int bits = l->engine == 'c' && isdigit((unsigned char)type[7]) ? atoi(type + 7) : 0;
                 if (bits) { t->digits = bits == 32 ? 9 : bits == 64 ? 18 : bits == 128 ? 38 : 76; t->scale = (int)a; }
                 if (!t->digits && l->engine == 'm') t->digits = 10;
+                if (!open && l->engine == 'd') { t->digits = 18; t->scale = 3; }
             } else if (l->engine == 't') { t->digits = !strncasecmp(type, "small", 5) ? 10 : 19; t->scale = 4; }
             else { t->digits = 80; t->scale = 0; }
         }
@@ -761,6 +765,7 @@ static void understand_type(Load *l, Target *t) {
     t->below = true;
     if (t->kind != KIND_WHOLE || l->engine == 's') return;
     if (l->engine == 'c') { t->below = strncasecmp(type, "U", 1) != 0; t->bits = atoi(type + (t->below ? 3 : 4)); if (t->bits < 8 || t->bits > 64) t->bits = 64; return; }
+    if (l->engine == 'd' && (*type | 32) == 'u') { t->below = false; type++; }
     t->bits = !strncasecmp(type, "tinyint", 7) ? 8 : !strncasecmp(type, "small", 5) || !strcasecmp(type, "int2") ? 16 : !strncasecmp(type, "mediumint", 9) ? 24 : !strncasecmp(type, "big", 3) || !strcasecmp(type, "int8") ? 64 : 32;
     if (strcasestr(type, "unsigned") || (l->engine == 't' && t->bits == 8)) t->below = false;
 }

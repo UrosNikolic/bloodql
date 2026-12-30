@@ -21,6 +21,18 @@ enum { DUCK_BOOLEAN = 1, DUCK_TINYINT, DUCK_SMALLINT, DUCK_INTEGER, DUCK_BIGINT,
 
 #define DUCK(F) \
     F(const char *, duckdb_library_version, (void)) \
+    F(int, duckdb_appender_create_ext, (void *, const char *, const char *, const char *, void **)) \
+    F(const char *, duckdb_appender_error, (void *)) \
+    F(int, duckdb_appender_close, (void *)) \
+    F(int, duckdb_appender_destroy, (void **)) \
+    F(int, duckdb_append_data_chunk, (void *, void *)) \
+    F(void *, duckdb_create_logical_type, (int)) \
+    F(void *, duckdb_create_data_chunk, (void **, uint64_t)) \
+    F(void, duckdb_data_chunk_reset, (void *)) \
+    F(void, duckdb_data_chunk_set_size, (void *, uint64_t)) \
+    F(void, duckdb_vector_ensure_validity_writable, (void *)) \
+    F(void, duckdb_validity_set_row_invalid, (uint64_t *, uint64_t)) \
+    F(void, duckdb_vector_assign_string_element_len, (void *, uint64_t, const char *, uint64_t)) \
     F(int, duckdb_create_config, (void **)) \
     F(int, duckdb_set_config, (void *, const char *, const char *)) \
     F(void, duckdb_destroy_config, (void **)) \
@@ -146,5 +158,7 @@ bool duck_begin(Duck *d, DuckWay way, Result *r);
 // The work is over. A file that nobody needs is let go soon after, so that other programs can have it.
 void duck_done(Duck *d);
 void duck_stop(Duck *d);
+// One statement of a request, with the file open for it already.
+bool duck_one(Session *s, Request *q, const Statement *st, Result *r);
 // Takes over what DuckDB says about a mistake in `sql`, which can be null.
 void duck_failure(Result *r, const char *why, const char *sql);

@@ -782,7 +782,7 @@ void backup_run(Session *s, Request *q, Result *r) {
     if (s->engine == &pg_engine) pg_reach(s, &to);
     else if (s->engine == &mysql_engine) mysql_reach(s, &to);
     else if (s->engine != &sqlite_engine) { result_fail(r, BQL_ERROR, "There are no backups of this."); return; }
-    if (to.locked && (!strcmp(st->sql, "save") || !strcmp(st->sql, "restore"))) result_fail(r, BQL_ERROR, "The programs of MySQL cannot open a client key with a passphrase. Use a key without one for backups.");
+    if (to.locked && (!strcmp(st->sql, "save") || !strcmp(st->sql, "restore"))) result_fail(r, BQL_ERROR, "mysqldump and mariadb-dump cannot open a client key with a passphrase. Use a key without one for backups.");
     else if (!strcmp(st->sql, "find")) find(&to, st, r);
     else if (!strcmp(st->sql, "look")) look(s, &to, st, r);
     else if (!strcmp(st->sql, "save")) save(s, &to, st, r);
